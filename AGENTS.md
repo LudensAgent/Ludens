@@ -204,11 +204,16 @@ simplify timing.
     cross-layer architecture, explain the proposal and obtain approval
     before implementation.
 
-### 6.2 Mandatory Code Review Skill
+### 6.2 Review Skill Selection
 
-Every development task must use the following review skill:
+Use review skills according to the kind of change. Specialized skills
+supplement the mandatory general review; they do not replace it.
 
-``` bash
+#### Mandatory: `code-review`
+
+Every development task must use:
+
+```bash
 npx skills add mattpocock/skills --skill code-review
 ```
 
@@ -216,28 +221,101 @@ Run the command as needed to install or update the skill, then actually
 invoke and follow the installed `code-review` skill. Installing the
 skill is not itself a review.
 
--   Review the actual diff, not just the task description.
--   If installation or skill execution fails, stop before committing and
-    report the blocker.
--   Do not replace this review with self-review, tests, or a generic
-    checklist.
--   Review at least correctness, edge cases, failure paths, type safety,
-    permissions, side effects, autonomy boundaries, game-specific
-    leakage, evidence, cancellation, concurrency, tests, and unnecessary
-    complexity.
+The review must inspect the actual diff and the relevant surrounding
+code. Keep the review scope aligned with the task and changed behavior;
+do not expand a focused review into an unrelated repository-wide audit.
+
+Review applicable areas, including:
+
+- correctness, edge cases, and failure paths;
+- type safety, input validation, and API contracts;
+- permissions, side effects, and resource usage;
+- autonomy boundaries and game-specific leakage;
+- evidence, state transitions, cancellation, and concurrency;
+- relevant tests, regressions, and unnecessary complexity.
+
+If installation or skill execution fails, stop before committing and
+report the blocker. Do not replace the skill review with self-review,
+tests, or a generic checklist.
+
+#### Conditional: `codebase-design`
+
+Use this when a change modifies or introduces:
+
+- module boundaries or dependency direction;
+- public interfaces, contracts, or shared types;
+- Mind Runtime, Context Engine, Agent Loop, or Adapter architecture;
+- a cross-cutting refactor or a new subsystem.
+
+Install when needed:
+
+```bash
+npx skills add mattpocock/skills --skill codebase-design
+```
+
+Use it to assess whether responsibilities are cohesive, interfaces are
+appropriately small, dependencies point in the intended direction, and
+the design avoids unnecessary abstraction. Do not run it for routine,
+localized bug fixes or documentation-only changes.
+
+#### Conditional: `diagnosing-bugs`
+
+Use this when the task is primarily root-cause analysis of a bug,
+intermittent failure, performance regression, deadlock, stuck execution,
+or unexpected state transition.
+
+Install when needed:
+
+```bash
+npx skills add mattpocock/skills --skill diagnosing-bugs
+```
+
+Use it to establish a reproducible symptom, gather evidence, test
+competing hypotheses, identify the mechanism causing the failure, and
+add a focused regression test. Do not use it as a reason to broaden the
+task beyond the reported failure class.
+
+#### Conditional: `differential-review`
+
+Use an available differential-review skill for security-sensitive
+changes, permission or sandbox changes, persistence/migration changes,
+or high-risk cross-layer modifications. Review the final diff against
+the base revision and relevant call paths. This is an additional
+independent audit, not a replacement for `code-review`.
+
+Only invoke this skill when it is installed and its instructions are
+available. Do not invent an installation command or claim it ran when
+it did not.
+
+#### Skill selection rules
+
+-   `code-review` is mandatory for every development task.
+-   `codebase-design` is conditional on architectural or interface
+    changes.
+-   `diagnosing-bugs` is conditional on root-cause bug or performance
+    investigations.
+-   `differential-review` is conditional on security-sensitive or
+    otherwise high-risk diffs.
+-   Do not invoke every review skill on every task. Choose the smallest
+    set that adequately covers the actual change.
+-   If a required conditional skill is unavailable, report that
+    limitation and use the mandatory review process; do not pretend the
+    specialized review occurred.
+-   Record which skills were selected and why in the task summary.
 
 ### 6.3 Review → Fix → Review loop
 
 This loop is mandatory:
 
-``` text
+```text
 Implement
   → Run relevant checks
-  → Run code-review skill
-  → Fix all valid findings
+  → Run mandatory code-review skill
+  → Run applicable specialized review skill(s)
+  → Fix valid findings within the approved scope
   → Run affected checks
-  → Run code-review skill again
-  → Repeat until explicitly approved
+  → Re-run every review skill affected by the changes
+  → Repeat until the required reviews explicitly pass
   → Final diff and staging check
   → Commit
 ```
@@ -245,7 +323,7 @@ Implement
 Rules:
 
 -   Every code change made in response to review requires another
-    review.
+    review of the changed diff.
 -   If a later edit changes the reviewed diff, review again.
 -   Fix all valid findings. A finding may be rejected only with a
     specific, documented reason.
@@ -254,11 +332,15 @@ Rules:
 -   If a finding requires changing product or architecture boundaries,
     stop and ask for approval.
 -   An empty result, failed tool call, ambiguous result, or "no
-    findings" without an explicit approval according to the skill is not
-    a pass.
+    findings" without an explicit approval according to the skill is
+    not a pass.
 -   Tests and review are separate gates: both must pass.
--   **No commit is allowed until the latest code-review run explicitly
-    passes and no valid blocking finding remains.**
+-   Specialized review findings must be resolved or explicitly
+    documented; they cannot be ignored because the general review
+    passed.
+-   **No commit is allowed until the latest mandatory code-review run
+    explicitly passes, all applicable specialized reviews pass, and
+    no valid blocking finding remains.**
 
 ### 6.4 Commit gate and report
 
@@ -275,7 +357,9 @@ Report the review in the task summary:
 
 ``` text
 Code Review
-- Skill: mattpocock/skills / code-review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: [name(s), or none]
+- Reason for specialized review: [architecture / root-cause / security-risk / not applicable]
 - Review rounds: N
 - Findings fixed: N
 - Remaining findings: none (or documented false positives)
