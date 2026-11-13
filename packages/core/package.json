@@ -1,0 +1,11 @@
+{
+  "name": "@ludens/core",
+  "version": "0.1.0",
+  "description": "Ludens core: human-like mind, layered memory, learned code skills, body runtime, LLM layer, agent archive, and the two minimal IO interfaces.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+
+  }
+}
