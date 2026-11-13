@@ -437,6 +437,14 @@ Never claim a review, test, or commit that did not happen.
 -   Prefer functional array methods (`map`, `filter`, `flatMap`); use
     type guards in filters.
 -   Follow the existing config self-export pattern in `src/config`.
+-   Import package modules through the package self-reference
+    (`@ludens/core/<module>`), including same-directory source modules;
+    do not use `./...` or `../...` for package modules. Test helpers
+    under `packages/core/test` remain relative (`../helpers.ts` /
+    `./helpers.ts`). The public subpaths are `@ludens/core`,
+    `@ludens/core/protocol`, `@ludens/core/providers`, and
+    `@ludens/core/session`; wildcard subpaths such as
+    `@ludens/core/session/*` are internal seams.
 -   In Effect generators, bind services to named variables before
     calling methods; avoid nested service yields.
 -   Avoid speculative abstractions, empty modules, and configuration

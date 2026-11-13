@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isProviderError } from "../../src/protocol/errors.ts";
-import type { MindMessage, ToolCall } from "../../src/protocol/message.ts";
+import { isProviderError } from "@ludens/core/protocol/errors.ts";
+import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
   ToolDefinition,
-} from "../../src/protocol/model.ts";
-import { validateModelRequest } from "../../src/protocol/validation.ts";
+} from "@ludens/core/protocol/model.ts";
+import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import { baseRequest, userMessage } from "../helpers.ts";
 
 const queryTool: ToolDefinition = {

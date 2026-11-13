@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { toolResultToMessage } from "../../src/protocol/message.ts";
-import { toOpenAiChatRequest } from "../../src/providers/openai-chat-mapper.ts";
+import { toolResultToMessage } from "@ludens/core/protocol/message.ts";
+import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
 import { baseRequest } from "../helpers.ts";
 
 test("converts tool results and round-trips assistant reasoning content", () => {

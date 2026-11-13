@@ -1,8 +1,12 @@
 import type {
   ExternalExecutionId,
   MessageId,
+  ModelCallId,
+  RunId,
+  SessionId,
   ToolCallId,
-} from "./ids.ts";
+  TurnId,
+} from "@ludens/core/protocol/ids.ts";
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
@@ -26,8 +30,30 @@ export type ToolResultStatus =
   | "failed"
   | "cancelled";
 
+/**
+ * P1 kinds only. P2/P5 extend this union with interruption notices and
+ * observations when those producers exist.
+ */
+export type MessageKind = "summary" | "runtime_notice";
+
 export interface MessageMetadata {
+  sessionId?: SessionId;
+  turnId?: TurnId;
+  runId?: RunId;
+  modelCallId?: ModelCallId;
+
+  /** Provenance label such as "user", "adapter", "runtime". */
+  source?: string;
+
+  /** Opaque references resolved by later context layers. */
+  contextRefs?: string[];
+
   externalExecutionId?: ExternalExecutionId;
+
+  /** True when produced by runtime bookkeeping, not by the model or the game. */
+  synthetic?: boolean;
+
+  kind?: MessageKind;
 
   /** Tool outcome as reported by evidence, never inferred. */
   toolResultStatus?: ToolResultStatus | "unknown";

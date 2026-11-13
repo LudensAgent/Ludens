@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isProviderError } from "../../src/protocol/errors.ts";
-import type { ProviderErrorCode } from "../../src/protocol/errors.ts";
-import type { ModelRequest } from "../../src/protocol/model.ts";
-import { createOpenAiCompatibleProvider } from "../../src/providers/openai-compatible-provider.ts";
-import type { OpenAiCompatibleProviderOptions } from "../../src/providers/openai-compatible-provider.ts";
+import { isProviderError } from "@ludens/core/protocol/errors.ts";
+import type { ProviderErrorCode } from "@ludens/core/protocol/errors.ts";
+import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import { createOpenAiCompatibleProvider } from "@ludens/core/providers/openai-compatible-provider.ts";
+import type { OpenAiCompatibleProviderOptions } from "@ludens/core/providers/openai-compatible-provider.ts";
 import {
   baseRequest,
   bodyOf,
