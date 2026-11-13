@@ -5,6 +5,7 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
+import { isReasoningMode } from "@ludens/core/session/types.ts";
 import type {
   ExecutionRef,
   ExecutionRefStatus,
@@ -212,7 +213,7 @@ export function validateExecutionRef(input: unknown): ExecutionRef {
 }
 
 export function validateReasoningMode(input: unknown): ReasoningMode {
-  if (input !== "fast" && input !== "deliberate") {
+  if (!isReasoningMode(input)) {
     throw invalidInput("reasoningMode must be fast or deliberate");
   }
   return input;

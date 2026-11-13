@@ -50,6 +50,7 @@ import type {
   SessionId,
   ToolCallId,
   TranscriptAppendResult,
+  TranscriptEntry,
   TranscriptRange,
   TranscriptSearchResult,
   TurnId,
@@ -267,6 +268,154 @@ function applyValidatedBatch(
   }
   for (const id of validated.resolvedToolCallIds) {
     loaded.pendingToolCalls.delete(id);
+  }
+}
+
+interface ToolCallOwner {
+  name: string;
+  runId?: RunId;
+  turnId?: TurnId;
+}
+
+/**
+ * Recovers ExecutionRefs that were lost between persisting a running Tool
+ * Result and recording the external execution.
+ *
+ * Only facts already present in the transcript are used. Existing refs are
+ * never overwritten; conflicting or incomplete evidence is reported instead.
+ */
+async function recoverExecutionRefs(
+  stores: SessionStores,
+  sessionId: SessionId,
+  entries: TranscriptEntry[],
+  repairs: RestoreRepair[]
+): Promise<void> {
+  const callOwners = new Map<ToolCallId, ToolCallOwner>();
+  for (const entry of entries) {
+    if (entry.message.role !== "assistant") {
+      continue;
+    }
+    for (const call of entry.message.toolCalls ?? []) {
+      callOwners.set(call.id, {
+        name: call.name,
+        ...(entry.message.metadata?.runId === undefined
+          ? {}
+          : { runId: entry.message.metadata.runId }),
+        ...(entry.message.metadata?.turnId === undefined
+          ? {}
+          : { turnId: entry.message.metadata.turnId }),
+      });
+    }
+  }
+
+  for (const entry of entries) {
+    const message = entry.message;
+    if (
+      message.role !== "tool" ||
+      message.metadata?.toolResultStatus !== "running"
+    ) {
+      continue;
+    }
+
+    const toolCallId = message.toolCallId;
+    const externalExecutionId = message.metadata.externalExecutionId;
+    const runId = message.metadata.runId;
+    const turnId = message.metadata.turnId;
+
+    if (externalExecutionId === undefined) {
+      repairs.push({
+        code: "execution_ref_missing_evidence",
+        message: `running tool result ${message.id} has no externalExecutionId`,
+        refs: [message.id],
+      });
+      continue;
+    }
+    if (
+      toolCallId === undefined ||
+      runId === undefined ||
+      turnId === undefined
+    ) {
+      repairs.push({
+        code: "execution_ref_missing_correlation",
+        message: `running tool result ${message.id} is missing tool call, run, or turn correlation`,
+        refs: [message.id],
+      });
+      continue;
+    }
+
+    const owner = callOwners.get(toolCallId);
+    if (owner === undefined) {
+      repairs.push({
+        code: "execution_ref_missing_capability",
+        message: `running tool result ${message.id} has no matching assistant tool call`,
+        refs: [message.id],
+      });
+      continue;
+    }
+    if (
+      (owner.runId !== undefined && owner.runId !== runId) ||
+      (owner.turnId !== undefined && owner.turnId !== turnId)
+    ) {
+      repairs.push({
+        code: "execution_ref_invalid_correlation",
+        message: `running tool result ${message.id} disagrees with its assistant tool call correlation`,
+        refs: [message.id, toolCallId],
+      });
+      continue;
+    }
+
+    const run = await stores.sessions.getRun(runId);
+    const turn = await stores.sessions.getTurn(turnId);
+    if (
+      run === null ||
+      turn === null ||
+      run.sessionId !== sessionId ||
+      turn.sessionId !== sessionId ||
+      run.turnId !== turnId
+    ) {
+      repairs.push({
+        code: "execution_ref_invalid_correlation",
+        message: `running tool result ${message.id} references a missing or foreign run/turn`,
+        refs: [message.id, runId, turnId],
+      });
+      continue;
+    }
+
+    const capability = owner.name;
+    const existing = await stores.sessions.getExecution(externalExecutionId);
+    if (existing !== null) {
+      if (
+        existing.sessionId !== sessionId ||
+        existing.turnId !== turnId ||
+        existing.runId !== runId ||
+        existing.toolCallId !== toolCallId ||
+        existing.capability !== capability
+      ) {
+        repairs.push({
+          code: "execution_ref_conflict",
+          message: `execution ${externalExecutionId} is bound to different facts`,
+          refs: [externalExecutionId, message.id],
+        });
+      }
+      continue;
+    }
+
+    await stores.sessions.upsertExecution({
+      externalExecutionId,
+      sessionId,
+      turnId,
+      runId,
+      toolCallId,
+      capability,
+      status: "running",
+      startedAt: message.createdAt,
+      updatedAt: message.createdAt,
+    });
+    repairs.push({
+      code: "execution_ref_recovered",
+      message: `execution ${externalExecutionId} was recovered from a running tool result`,
+      refs: [externalExecutionId, message.id],
+    });
   }
 }
 
@@ -645,6 +794,8 @@ export function createSessionManager(
       } else {
         snapshot = await fallback();
       }
+
+      await recoverExecutionRefs(stores, sessionId, transcriptEntries, repairs);
 
       const interruptedRunIds: RunId[] = [];
       const interruptedTurnIds: TurnId[] = [];
