@@ -548,7 +548,14 @@ export function fromOpenAiChatResponse(
       : undefined;
 
   let finishReason = mapFinishReason(rawFinishReason);
-  if (toolCalls !== undefined) {
+  if (
+    toolCalls !== undefined &&
+    finishReason !== "length" &&
+    finishReason !== "content_filter" &&
+    finishReason !== "other"
+  ) {
+    // Keep terminal reasons: a truncated or filtered response must not look
+    // like a normal tool-call response just because partial calls are present.
     finishReason = "tool_calls";
   } else if (rawFinishReason === "tool_calls") {
     throw protocolError(

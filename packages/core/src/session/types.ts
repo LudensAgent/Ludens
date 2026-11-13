@@ -35,6 +35,10 @@ export type TranscriptSequence = number;
 
 export type ReasoningMode = "fast" | "deliberate";
 
+export function isReasoningMode(value: unknown): value is ReasoningMode {
+  return value === "fast" || value === "deliberate";
+}
+
 export type SessionStatus = "active" | "suspended" | "closed";
 
 export type TurnStatus =

@@ -37,13 +37,23 @@ export interface ModelRequest {
   metadata?: Record<string, unknown>;
 }
 
-export type FinishReason =
-  | "stop"
-  | "tool_calls"
-  | "length"
-  | "content_filter"
-  | "other"
-  | "error";
+export const FINISH_REASONS = [
+  "stop",
+  "tool_calls",
+  "length",
+  "content_filter",
+  "other",
+  "error",
+] as const;
+
+export type FinishReason = (typeof FINISH_REASONS)[number];
+
+export function isFinishReason(value: unknown): value is FinishReason {
+  return (
+    typeof value === "string" &&
+    (FINISH_REASONS as readonly string[]).includes(value)
+  );
+}
 
 export interface TokenUsage {
   inputTokens: number;
@@ -60,6 +70,12 @@ export interface ProviderResponseMetadata {
 
   requestId?: string;
   latencyMs?: number;
+
+  /**
+   * Raw provider finish reason. Adapters must preserve it when a missing or
+   * unknown wire value is normalized to "other", so consumers can distinguish
+   * a genuine "other" from an unrecognized terminal state.
+   */
   rawFinishReason?: string;
 
   /** Observational provider-specific fields. Never used for control flow. */

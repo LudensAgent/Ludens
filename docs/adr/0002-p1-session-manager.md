@@ -73,7 +73,14 @@ Event Manager 能共享同一个逻辑 Mind Session，并在重启后恢复历�
    - 下一次请求候选历史 = 已恢复的 Active Context + Transcript 中
      `sequence > transcriptAnchor` 的新消息；续接后重新做 Tool Call / Tool Result 配对校验。
    - checkpoint 版本以文件名解析出的版本为准；`ContextCheckpoint` 没有顶层 `version` 字段。
-   - 冷恢复把残留非终态 Run/Turn 标记为 interrupted；不修改 ExecutionRef。
+   - 冷恢复把残留非终态 Run/Turn 标记为 interrupted；不修改已存在的 ExecutionRef。
+   - 冷恢复可从未登记但已持久化的 `running` Tool Result 幂等补登记缺失的 ExecutionRef：
+     使用同一 `externalExecutionId`、Tool Call / Run / Turn 关联与 assistant Tool Call 的
+     capability；assistant owner 的 run/turn 与 Tool Result 不一致、引用的 run/turn
+     不存在/不属于当前 Session、或 `run.turnId` 与 Tool Result 的 turnId 不一致时
+     记录 `execution_ref_invalid_correlation`，不补登记；
+     已有冲突 ref 不覆盖并记录 `execution_ref_conflict`；证据不完整时只记录 repair，
+     不伪造 ref。
    - 恢复不追加 Observation，不把离线时间当作 Agent 的经历。
 
 6. **执行引用**
@@ -118,7 +125,9 @@ Event Manager 能共享同一个逻辑 Mind Session，并在重启后恢复历�
 ## Validation
 
 - `npx tsc --noEmit` 通过。
-- `node --test --experimental-test-coverage "test/**/*.test.ts"`：129 个测试通过。
-- 覆盖率：line 97.98% / branch 95.88% / funcs 98.03%。
-- 剩余未覆盖分支为损坏数据、竞态与防御性回退路径，记录在 P1 实施文档 15.1.1。
+- 全量 `node --test "test/**/*.test.ts"`：254 个测试通过（Session 113 个，
+  含空 ref 恢复与幂等、证据不完整、run/turn 缺失、owner 关联不一致、冲突不覆盖用例）。
+- 覆盖率（Session 测试套件 all files）：line 97.16% / branch 95.23% / funcs 97.21%。
+- 新 ExecutionRef 恢复分支除防御性 missing-capability 外均覆盖；剩余未覆盖分支为损坏数据、
+  竞态与防御性回退路径，记录在 P1 实施文档 15.1.1。
 - 按 `AGENTS.md` 执行 `code-review` 与 `codebase-design`；审查结论记录在任务总结。

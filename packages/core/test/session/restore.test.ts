@@ -15,7 +15,11 @@ import { SessionError } from "@ludens/core/session/errors.ts";
 import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
-import type { MindSession } from "@ludens/core/session/types.ts";
+import type {
+  MindMessage,
+  MindSession,
+  RestoreResult,
+} from "@ludens/core/session/types.ts";
 import {
   createClock,
   createIds,
@@ -452,6 +456,307 @@ test("interrupts stale runs and turns on cold restore", async () => {
       ),
       true
     );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+interface ActiveRunSeed {
+  manager: SessionManager;
+  sessionId: string;
+  turnId: string;
+  runId: string;
+}
+
+async function seedActiveRun(
+  ctx: FileContext
+): Promise<ActiveRunSeed> {
+  const manager = await ctx.createManager();
+  const session = await manager.create("world_1");
+  await manager.appendMessages(session.id, [userMessage("msg_user")]);
+  const turn = await manager.createTurn(session.id, {
+    type: "user_input",
+    content: "go",
+  });
+  await manager.updateTurnStatus(session.id, turn.id, "running");
+  const run = await manager.createRun(session.id, turn.id, "fast");
+  await manager.updateRunStatus(session.id, run.id, "running");
+  return {
+    manager,
+    sessionId: session.id,
+    turnId: turn.id,
+    runId: run.id,
+  };
+}
+
+async function coldRestore(
+  ctx: FileContext,
+  sessionId: string
+): Promise<{ reopened: SessionManager; restored: RestoreResult }> {
+  const reopened = await ctx.reopenManager();
+  return { reopened, restored: await reopened.restore(sessionId) };
+}
+
+function assistantWithCalls(
+  seed: ActiveRunSeed,
+  calls: Array<{ id: string; name: string }>,
+  metadata: { turnId: string; runId: string }
+): MindMessage {
+  return {
+    id: `msg_assistant_${calls[0].id}`,
+    role: "assistant",
+    createdAt: 1_001,
+    toolCalls: calls.map((call) => ({
+      id: call.id,
+      name: call.name,
+      arguments: {},
+    })),
+    metadata: {
+      sessionId: seed.sessionId,
+      turnId: metadata.turnId,
+      runId: metadata.runId,
+    },
+  };
+}
+
+function acceptedToolResult(
+  seed: ActiveRunSeed,
+  toolCallId: string,
+  metadata: {
+    turnId?: string;
+    runId?: string;
+    externalExecutionId?: string;
+  },
+  createdAt = 1_002
+): MindMessage {
+  return {
+    id: `msg_tool_${toolCallId}`,
+    role: "tool",
+    toolCallId,
+    content: "accepted",
+    createdAt,
+    metadata: {
+      sessionId: seed.sessionId,
+      toolResultStatus: "running",
+      ...(metadata.turnId === undefined ? {} : { turnId: metadata.turnId }),
+      ...(metadata.runId === undefined ? {} : { runId: metadata.runId }),
+      ...(metadata.externalExecutionId === undefined
+        ? {}
+        : { externalExecutionId: metadata.externalExecutionId }),
+    },
+  };
+}
+
+test("cold restore recovers execution refs from running tool results", async () => {
+  const ctx = await createFileContext();
+  try {
+    const seed = await seedActiveRun(ctx);
+    await seed.manager.appendMessages(seed.sessionId, [
+      assistantWithCalls(
+        seed,
+        [{ id: "call_1", name: "test__external_start" }],
+        { turnId: seed.turnId, runId: seed.runId }
+      ),
+      acceptedToolResult(seed, "call_1", {
+        turnId: seed.turnId,
+        runId: seed.runId,
+        externalExecutionId: "exec_1",
+      }),
+    ]);
+
+    const { reopened, restored } = await coldRestore(ctx, seed.sessionId);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "execution_ref_recovered"
+      ),
+      true
+    );
+    assert.deepEqual(restored.report.openExternalExecutionIds, ["exec_1"]);
+
+    const refs = await reopened.listOpenExecutionRefs(seed.sessionId);
+    assert.equal(refs.length, 1);
+    assert.deepEqual(
+      {
+        externalExecutionId: refs[0].externalExecutionId,
+        sessionId: refs[0].sessionId,
+        turnId: refs[0].turnId,
+        runId: refs[0].runId,
+        toolCallId: refs[0].toolCallId,
+        capability: refs[0].capability,
+        status: refs[0].status,
+        startedAt: refs[0].startedAt,
+        updatedAt: refs[0].updatedAt,
+      },
+      {
+        externalExecutionId: "exec_1",
+        sessionId: seed.sessionId,
+        turnId: seed.turnId,
+        runId: seed.runId,
+        toolCallId: "call_1",
+        capability: "test__external_start",
+        status: "running",
+        startedAt: 1_002,
+        updatedAt: 1_002,
+      }
+    );
+
+    const reopenedAgain = await ctx.reopenManager();
+    const again = await reopenedAgain.restore(seed.sessionId);
+    assert.equal(
+      again.report.repairs.some(
+        (repair) => repair.code === "execution_ref_recovered"
+      ),
+      false
+    );
+    assert.equal(
+      (await reopenedAgain.listOpenExecutionRefs(seed.sessionId)).length,
+      1
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+interface InvalidExecutionCase {
+  name: string;
+  expectedCode: string;
+  buildMessages: (seed: ActiveRunSeed) => MindMessage[];
+}
+
+const invalidExecutionCases: InvalidExecutionCase[] = [
+  {
+    name: "missing external execution id",
+    expectedCode: "execution_ref_missing_evidence",
+    buildMessages: (seed) => [
+      assistantWithCalls(seed, [{ id: "call_1", name: "test__first" }], {
+        turnId: seed.turnId,
+        runId: seed.runId,
+      }),
+      acceptedToolResult(seed, "call_1", {
+        turnId: seed.turnId,
+        runId: seed.runId,
+      }),
+    ],
+  },
+  {
+    name: "missing run and turn metadata",
+    expectedCode: "execution_ref_missing_correlation",
+    buildMessages: (seed) => [
+      assistantWithCalls(seed, [{ id: "call_1", name: "test__first" }], {
+        turnId: seed.turnId,
+        runId: seed.runId,
+      }),
+      acceptedToolResult(seed, "call_1", {
+        externalExecutionId: "exec_2",
+      }),
+    ],
+  },
+  {
+    name: "missing run and turn records",
+    expectedCode: "execution_ref_invalid_correlation",
+    buildMessages: (seed) => [
+      assistantWithCalls(seed, [{ id: "call_1", name: "test__first" }], {
+        turnId: "turn_missing",
+        runId: "run_missing",
+      }),
+      acceptedToolResult(seed, "call_1", {
+        turnId: "turn_missing",
+        runId: "run_missing",
+        externalExecutionId: "exec_3",
+      }),
+    ],
+  },
+  {
+    name: "assistant owner correlation mismatch",
+    expectedCode: "execution_ref_invalid_correlation",
+    buildMessages: (seed) => [
+      assistantWithCalls(seed, [{ id: "call_1", name: "test__first" }], {
+        turnId: seed.turnId,
+        runId: "run_missing",
+      }),
+      acceptedToolResult(seed, "call_1", {
+        turnId: seed.turnId,
+        runId: seed.runId,
+        externalExecutionId: "exec_4",
+      }),
+    ],
+  },
+];
+
+test("cold restore rejects running tool results with invalid execution evidence", async (t) => {
+  for (const testCase of invalidExecutionCases) {
+    await t.test(testCase.name, async () => {
+      const ctx = await createFileContext();
+      try {
+        const seed = await seedActiveRun(ctx);
+        await seed.manager.appendMessages(
+          seed.sessionId,
+          testCase.buildMessages(seed)
+        );
+        const { reopened, restored } = await coldRestore(ctx, seed.sessionId);
+        assert.equal(
+          restored.report.repairs.some(
+            (repair) => repair.code === testCase.expectedCode
+          ),
+          true,
+          testCase.expectedCode
+        );
+        assert.equal(
+          (await reopened.listOpenExecutionRefs(seed.sessionId)).length,
+          0
+        );
+      } finally {
+        await ctx.cleanup();
+      }
+    });
+  }
+});
+
+test("cold restore does not overwrite conflicting execution refs", async () => {
+  const ctx = await createFileContext();
+  try {
+    const seed = await seedActiveRun(ctx);
+    await seed.manager.appendMessages(seed.sessionId, [
+      assistantWithCalls(
+        seed,
+        [
+          { id: "call_1", name: "test__first" },
+          { id: "call_2", name: "test__second" },
+        ],
+        { turnId: seed.turnId, runId: seed.runId }
+      ),
+    ]);
+    await seed.manager.recordExecutionRef({
+      externalExecutionId: "exec_3",
+      sessionId: seed.sessionId,
+      turnId: seed.turnId,
+      runId: seed.runId,
+      toolCallId: "call_2",
+      capability: "test__second",
+      status: "running",
+      startedAt: 1_000,
+      updatedAt: 1_000,
+    });
+    await seed.manager.appendMessages(seed.sessionId, [
+      acceptedToolResult(seed, "call_1", {
+        turnId: seed.turnId,
+        runId: seed.runId,
+        externalExecutionId: "exec_3",
+      }),
+    ]);
+
+    const { reopened, restored } = await coldRestore(ctx, seed.sessionId);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "execution_ref_conflict"
+      ),
+      true
+    );
+
+    const refs = await reopened.listOpenExecutionRefs(seed.sessionId);
+    assert.equal(refs.length, 1);
+    assert.equal(refs[0].toolCallId, "call_2");
+    assert.equal(refs[0].capability, "test__second");
   } finally {
     await ctx.cleanup();
   }

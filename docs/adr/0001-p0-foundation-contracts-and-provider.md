@@ -30,6 +30,8 @@ P0 必须在 P1 Session Manager 和 P2 Agent Loop 之前建立统一的模型协
    - `ProviderRegistry` 提供 `register` / `get` / `require` / `list`。
    - `validateModelRequest` 负责角色、content、Tool Call / Tool Result 配对等 Provider-neutral 结构校验。
    - OpenAI Chat Completions mapper 负责请求/响应、Tool Call、Usage 和错误映射；OpenAI tool 名称正则留在该 mapper。
+   - `finish_reason` 的 `length` / `content_filter` 在响应带 Tool Call 时仍保留原值，
+     不得覆盖为 `tool_calls`；缺失或未知值归一化为 `other`，由 Agent Loop 失败关闭。
    - `createOpenAiCompatibleProvider` 是通用实现；`createDeepSeekProvider` 只是 preset。
 3. P0 只实现非流式 `generate`。`ModelStreamEvent`、`ModelProvider.stream?`、`stream_options` 与 SSE 实现属于 P0.5。
 4. 不自动重试、不自动切换模型；超时与取消通过 `AbortSignal` 显式处理。

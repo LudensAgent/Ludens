@@ -24,11 +24,23 @@ export interface ToolCall {
   argumentsError?: string;
 }
 
-export type ToolResultStatus =
-  | "completed"
-  | "running"
-  | "failed"
-  | "cancelled";
+export const TOOL_RESULT_STATUSES = [
+  "completed",
+  "running",
+  "failed",
+  "cancelled",
+] as const;
+
+export type ToolResultStatus = (typeof TOOL_RESULT_STATUSES)[number];
+
+export function isToolResultStatus(
+  value: unknown
+): value is ToolResultStatus {
+  return (
+    typeof value === "string" &&
+    (TOOL_RESULT_STATUSES as readonly string[]).includes(value)
+  );
+}
 
 /**
  * P1 kinds only. P2/P5 extend this union with interruption notices and

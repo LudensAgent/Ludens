@@ -538,6 +538,53 @@ test("parses normal responses and usage", async () => {
   assert.equal(partialUsage.usage, undefined);
 });
 
+test("preserves terminal finish reasons when tool calls are present", () => {
+  const toolCallMessage = {
+    content: null,
+    tool_calls: [
+      {
+        id: "call_1",
+        type: "function",
+        function: { name: "query_state", arguments: "{}" },
+      },
+    ],
+  };
+
+  for (const raw of ["length", "content_filter"]) {
+    const response = fromOpenAiChatResponse(
+      {
+        id: "resp",
+        model: "model-name",
+        choices: [{ finish_reason: raw, message: toolCallMessage }],
+      },
+      baseRequest(),
+      context
+    );
+    assert.equal(response.finishReason, raw, raw);
+    assert.equal(response.metadata.rawFinishReason, raw, raw);
+    assert.equal(response.toolCalls?.length, 1, raw);
+  }
+
+  for (const raw of ["weird", undefined]) {
+    const response = fromOpenAiChatResponse(
+      {
+        id: "resp",
+        model: "model-name",
+        choices: [
+          {
+            ...(raw === undefined ? {} : { finish_reason: raw }),
+            message: toolCallMessage,
+          },
+        ],
+      },
+      baseRequest(),
+      context
+    );
+    assert.equal(response.finishReason, "other", String(raw));
+    assert.equal(response.metadata.rawFinishReason, raw, String(raw));
+  }
+});
+
 test("maps finish reasons", () => {
   const cases: Array<[string, string | undefined, string]> = [
     ["stop", "stop", "stop"],

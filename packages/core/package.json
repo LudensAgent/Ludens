@@ -11,7 +11,11 @@
     "./providers": "./src/providers/index.ts",
     "./providers/*": "./src/providers/*",
     "./session": "./src/session/index.ts",
-    "./session/*": "./src/session/*"
+    "./session/*": "./src/session/*",
+    "./tools": "./src/tools/index.ts",
+    "./tools/*": "./src/tools/*",
+    "./agent": "./src/agent/index.ts",
+    "./agent/*": "./src/agent/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

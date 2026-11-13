@@ -3,6 +3,9 @@ import {
   isRecord,
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
+import {
+  isToolResultStatus as isBaseToolResultStatus,
+} from "@ludens/core/protocol/message.ts";
 import type {
   MessageKind,
   MessageMetadata,
@@ -15,14 +18,6 @@ const MESSAGE_KINDS: ReadonlySet<MessageKind> = new Set([
   "runtime_notice",
 ]);
 
-const TOOL_RESULT_STATUSES: ReadonlySet<ToolResultStatus | "unknown"> = new Set([
-  "completed",
-  "running",
-  "failed",
-  "cancelled",
-  "unknown",
-]);
-
 export function isMessageKind(value: unknown): value is MessageKind {
   return (
     typeof value === "string" &&
@@ -33,10 +28,7 @@ export function isMessageKind(value: unknown): value is MessageKind {
 export function isToolResultStatus(
   value: unknown
 ): value is ToolResultStatus | "unknown" {
-  return (
-    typeof value === "string" &&
-    TOOL_RESULT_STATUSES.has(value as ToolResultStatus | "unknown")
-  );
+  return isBaseToolResultStatus(value) || value === "unknown";
 }
 
 /**

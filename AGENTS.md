@@ -442,8 +442,9 @@ Never claim a review, test, or commit that did not happen.
     do not use `./...` or `../...` for package modules. Test helpers
     under `packages/core/test` remain relative (`../helpers.ts` /
     `./helpers.ts`). The public subpaths are `@ludens/core`,
-    `@ludens/core/protocol`, `@ludens/core/providers`, and
-    `@ludens/core/session`; wildcard subpaths such as
+    `@ludens/core/protocol`, `@ludens/core/providers`,
+    `@ludens/core/session`, `@ludens/core/tools`, and
+    `@ludens/core/agent`; wildcard subpaths such as
     `@ludens/core/session/*` are internal seams.
 -   In Effect generators, bind services to named variables before
     calling methods; avoid nested service yields.
