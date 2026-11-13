@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ProviderError, isProviderError } from "../../src/protocol/errors.ts";
+import { ProviderError, isProviderError } from "@ludens/core/protocol/errors.ts";
 
 test("ProviderError carries coded metadata and defaults", () => {
   const cause = new Error("cause");

@@ -5,7 +5,13 @@
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./protocol": "./src/protocol/index.ts",
+    "./protocol/*": "./src/protocol/*",
+    "./providers": "./src/providers/index.ts",
+    "./providers/*": "./src/providers/*",
+    "./session": "./src/session/index.ts",
+    "./session/*": "./src/session/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

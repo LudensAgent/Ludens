@@ -1,25 +1,25 @@
 import {
   ProviderError,
   isProviderError,
-} from "../protocol/errors.ts";
-import type { ProviderErrorCode } from "../protocol/errors.ts";
+} from "@ludens/core/protocol/errors.ts";
+import type { ProviderErrorCode } from "@ludens/core/protocol/errors.ts";
 import {
   isNonEmptyString,
   isReasoningEffort,
   isRecord,
-} from "../protocol/guards.ts";
-import type { ProviderId } from "../protocol/ids.ts";
+} from "@ludens/core/protocol/guards.ts";
+import type { ProviderId } from "@ludens/core/protocol/ids.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
-} from "../protocol/model.ts";
-import { validateModelRequest } from "../protocol/validation.ts";
+} from "@ludens/core/protocol/model.ts";
+import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import {
   fromOpenAiChatResponse,
   toOpenAiChatRequest,
-} from "./openai-chat-mapper.ts";
-import type { ReasoningDialect } from "./openai-chat-types.ts";
-import type { ModelProvider } from "./model-provider.ts";
+} from "@ludens/core/providers/openai-chat-mapper.ts";
+import type { ReasoningDialect } from "@ludens/core/providers/openai-chat-types.ts";
+import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ERROR_MESSAGE_LENGTH = 512;

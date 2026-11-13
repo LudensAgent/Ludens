@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isProviderError } from "../../src/protocol/errors.ts";
-import type { ModelProvider } from "../../src/providers/model-provider.ts";
-import { createProviderRegistry } from "../../src/providers/provider-registry.ts";
+import { isProviderError } from "@ludens/core/protocol/errors.ts";
+import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
+import { createProviderRegistry } from "@ludens/core/providers/provider-registry.ts";
 
 function createProvider(id: string): ModelProvider {
   return {

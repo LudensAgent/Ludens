@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
-import type { MindMessage } from "../src/protocol/message.ts";
-import type { ModelRequest } from "../src/protocol/model.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 
 export type FetchInput = Parameters<typeof fetch>[0];
 export type FetchInit = NonNullable<Parameters<typeof fetch>[1]>;

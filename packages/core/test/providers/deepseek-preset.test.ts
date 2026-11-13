@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createDeepSeekProvider } from "../../src/providers/deepseek-provider.ts";
+import { createDeepSeekProvider } from "@ludens/core/providers/deepseek-provider.ts";
 import { baseRequest, bodyOf, createFetch, headersOf } from "../helpers.ts";
 
 function textResponse(): Response {

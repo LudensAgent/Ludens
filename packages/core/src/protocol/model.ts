@@ -1,5 +1,5 @@
-import type { ModelCallId, ProviderId } from "./ids.ts";
-import type { MindMessage, ToolCall } from "./message.ts";
+import type { ModelCallId, ProviderId } from "@ludens/core/protocol/ids.ts";
+import type { MindMessage, ToolCall } from "@ludens/core/protocol/message.ts";
 
 export interface ToolDefinition {
   name: string;

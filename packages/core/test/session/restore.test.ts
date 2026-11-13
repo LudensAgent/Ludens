@@ -1,0 +1,542 @@
+import assert from "node:assert/strict";
+import {
+  appendFile,
+  mkdtemp,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { SessionError } from "@ludens/core/session/errors.ts";
+import { createFileSessionStorage } from "@ludens/core/session/file-storage.ts";
+import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+import type { MindSession } from "@ludens/core/session/types.ts";
+import {
+  createClock,
+  createIds,
+  expectSessionError,
+  userMessage,
+} from "./helpers.ts";
+
+interface FileContext {
+  dataDir: string;
+  sessionsDir: string;
+  createManager(): Promise<SessionManager>;
+  reopenManager(): Promise<SessionManager>;
+  cleanup(): Promise<void>;
+}
+
+async function createFileContext(): Promise<FileContext> {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-restore-"));
+  const sessionsDir = join(dataDir, "sessions");
+  let storage = createFileSessionStorage({ dataDir });
+  await storage.init();
+
+  const closeStorage = async (): Promise<void> => {
+    await storage.close();
+  };
+
+  return {
+    dataDir,
+    sessionsDir,
+    async createManager() {
+      return createSessionManager({
+        storage,
+        clock: createClock(),
+        generateId: createIds(),
+      });
+    },
+    async reopenManager() {
+      await closeStorage();
+      storage = createFileSessionStorage({ dataDir });
+      await storage.init();
+      return createSessionManager({
+        storage,
+        clock: createClock(5000),
+        generateId: createIds(),
+      });
+    },
+    async cleanup() {
+      await closeStorage();
+      await rm(dataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function sessionFile(ctx: FileContext, sessionId: string): string {
+  return join(ctx.sessionsDir, sessionId, "session.json");
+}
+
+function activeContextFile(ctx: FileContext, sessionId: string): string {
+  return join(ctx.sessionsDir, sessionId, "active-context.json");
+}
+
+function transcriptFile(ctx: FileContext, sessionId: string): string {
+  return join(ctx.sessionsDir, sessionId, "transcript.jsonl");
+}
+
+async function readSessionJson(
+  ctx: FileContext,
+  sessionId: string
+): Promise<{ formatVersion: number; session: MindSession }> {
+  return JSON.parse(await readFile(sessionFile(ctx, sessionId), "utf8")) as {
+    formatVersion: number;
+    session: MindSession;
+  };
+}
+
+async function writeSessionJson(
+  ctx: FileContext,
+  sessionId: string,
+  value: { formatVersion: number; session: MindSession }
+): Promise<void> {
+  await writeFile(sessionFile(ctx, sessionId), JSON.stringify(value), "utf8");
+}
+
+async function seedSession(
+  ctx: FileContext
+): Promise<{ manager: SessionManager; sessionId: string }> {
+  const manager = await ctx.createManager();
+  const session = await manager.create("world_1");
+  await manager.appendMessages(session.id, [userMessage("msg_user")]);
+  return { manager, sessionId: session.id };
+}
+
+test("restores transcript and active context after a restart", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await manager.saveCheckpoint(sessionId, {
+      reason: "manual",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(restored.report.transcriptVersion, 1);
+    assert.equal(restored.report.activeContextVersion, 2);
+    assert.deepEqual(restored.report.repairs, []);
+    assert.equal((await reopened.getTranscript(sessionId)).length, 1);
+    assert.equal((await reopened.getActiveContext(sessionId)).version, 2);
+
+    const again = await reopened.restore(sessionId);
+    assert.deepEqual(again.report.repairs, []);
+    assert.deepEqual(again.report.interruptedRunIds, []);
+    assert.deepEqual(again.report.interruptedTurnIds, []);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("ignores and repairs a trailing partial transcript line", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { sessionId } = await seedSession(ctx);
+    await appendFile(transcriptFile(ctx, sessionId), '{"formatVersion":1', "utf8");
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "trailing_partial_line_ignored"
+      ),
+      true
+    );
+    assert.equal((await reopened.getTranscript(sessionId)).length, 1);
+
+    await reopened.appendMessages(sessionId, [
+      userMessage("msg_after"),
+    ]);
+    const messages = await reopened.getTranscript(sessionId);
+    assert.deepEqual(
+      messages.map((message) => message.id),
+      ["msg_user", "msg_after"]
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("advances a lagging transcript version and rejects an ahead version", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { sessionId } = await seedSession(ctx);
+    const sessionJson = await readSessionJson(ctx, sessionId);
+    sessionJson.session.transcriptVersion = 0;
+    await writeSessionJson(ctx, sessionId, sessionJson);
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "transcript_version_advanced"
+      ),
+      true
+    );
+    assert.equal(restored.report.transcriptVersion, 1);
+
+    const ahead = await readSessionJson(ctx, sessionId);
+    ahead.session.transcriptVersion = 5;
+    await writeSessionJson(ctx, sessionId, ahead);
+
+    const reopenedAhead = await ctx.reopenManager();
+    await expectSessionError(
+      reopenedAhead.restore(sessionId),
+      "session_corrupt"
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("restores a missing active context from a checkpoint", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    const checkpoint = await manager.saveCheckpoint(sessionId, {
+      reason: "manual",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+    await unlink(activeContextFile(ctx, sessionId));
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(restored.report.usedCheckpointId, checkpoint.id);
+    assert.equal(restored.report.activeContextVersion, 3);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) =>
+          repair.code === "active_context_restored_from_checkpoint"
+      ),
+      true
+    );
+    assert.equal((await reopened.getActiveContext(sessionId)).version, 3);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("rejects a missing active context when no checkpoint exists", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await unlink(activeContextFile(ctx, sessionId));
+
+    const reopened = await ctx.reopenManager();
+    await expectSessionError(
+      reopened.restore(sessionId),
+      "session_corrupt"
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("repairs an active context that is one version ahead", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    const active = JSON.parse(
+      await readFile(activeContextFile(ctx, sessionId), "utf8")
+    ) as { formatVersion: number; snapshot: { version: number } };
+    active.snapshot.version = 2;
+    await writeFile(
+      activeContextFile(ctx, sessionId),
+      JSON.stringify(active),
+      "utf8"
+    );
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(restored.report.activeContextVersion, 2);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "active_context_version_advanced"
+      ),
+      true
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("restores from a checkpoint when the active context is corrupt", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    const checkpoint = await manager.saveCheckpoint(sessionId, {
+      reason: "manual",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+    await writeFile(activeContextFile(ctx, sessionId), "{", "utf8");
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.equal(restored.report.usedCheckpointId, checkpoint.id);
+    assert.equal((await reopened.getActiveContext(sessionId)).version, 3);
+
+    const [recoveredMessage] = await reopened.getTranscript(sessionId);
+    const next = await reopened.saveCheckpoint(sessionId, {
+      reason: "recovery",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message: recoveredMessage, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+    assert.equal(next.snapshot.version, 4);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+
+test("version allocation skips corrupt high-version checkpoint files", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    await manager.saveCheckpoint(sessionId, {
+      reason: "manual",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+    await writeFile(
+      join(
+        ctx.sessionsDir,
+        sessionId,
+        "checkpoints",
+        "000000000009-ckpt_corrupt.json"
+      ),
+      "{",
+      "utf8"
+    );
+
+    const next = await manager.saveCheckpoint(sessionId, {
+      reason: "manual",
+      snapshot: {
+        transcriptAnchor: 1,
+        items: [{ message, transcriptSequence: 1 }],
+        documentRefs: [],
+      },
+      removedMessageIds: [],
+      preservedReferences: [],
+      tokensBefore: 1,
+      tokensAfter: 1,
+    });
+    assert.equal(next.snapshot.version, 10);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("interrupts stale runs and turns on cold restore", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const turn = await manager.createTurn(sessionId, {
+      type: "user_input",
+      content: "go",
+    });
+    await manager.updateTurnStatus(sessionId, turn.id, "running");
+    const run = await manager.createRun(sessionId, turn.id, "fast");
+    await manager.updateRunStatus(sessionId, run.id, "running");
+
+    const reopened = await ctx.reopenManager();
+    const restored = await reopened.restore(sessionId);
+    assert.deepEqual(restored.report.interruptedRunIds, [run.id]);
+    assert.deepEqual(restored.report.interruptedTurnIds, [turn.id]);
+    assert.equal(
+      restored.report.repairs.some(
+        (repair) => repair.code === "run_interrupted"
+      ),
+      true
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("rejects restore of a closed session", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    await manager.close(sessionId);
+    const reopened = await ctx.reopenManager();
+    await expectSessionError(
+      reopened.restore(sessionId),
+      "session_closed"
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("restore does not append observations", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const before = await manager.getTranscript(sessionId);
+    const reopened = await ctx.reopenManager();
+    await reopened.restore(sessionId);
+    const after = await reopened.getTranscript(sessionId);
+    assert.deepEqual(
+      after.map((message) => message.id),
+      before.map((message) => message.id)
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("session corruption is not hidden behind an empty context", async () => {
+  const ctx = await createFileContext();
+  try {
+    const { manager, sessionId } = await seedSession(ctx);
+    const [message] = await manager.getTranscript(sessionId);
+    await manager.saveActiveContext(sessionId, {
+      sessionId,
+      version: 0,
+      transcriptAnchor: 1,
+      items: [{ message, transcriptSequence: 1 }],
+      documentRefs: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    const active = JSON.parse(
+      await readFile(activeContextFile(ctx, sessionId), "utf8")
+    ) as { formatVersion: number; snapshot: { version: number } };
+    active.snapshot.version = 9;
+    await writeFile(
+      activeContextFile(ctx, sessionId),
+      JSON.stringify(active),
+      "utf8"
+    );
+
+    const reopened = await ctx.reopenManager();
+    await expectSessionError(
+      reopened.restore(sessionId),
+      "session_corrupt"
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("unknown session restore fails with session_not_found", async () => {
+  const ctx = await createFileContext();
+  try {
+    const manager = await ctx.createManager();
+    await expectSessionError(
+      manager.restore("ses_missing"),
+      "session_not_found"
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test("SessionError exposes its code", () => {
+  const error = new SessionError("session_corrupt", "bad");
+  assert.equal(error.code, "session_corrupt");
+});
