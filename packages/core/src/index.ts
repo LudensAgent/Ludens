@@ -4,3 +4,4 @@ export * from "@ludens/core/session";
 export * from "@ludens/core/tools";
 export * from "@ludens/core/context";
 export * from "@ludens/core/agent";
+export * from "@ludens/core/reasoning";

@@ -13,7 +13,11 @@ import type {
 import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
+import type {
+  AgentModelResolution,
+  AgentRequestBuilder,
+  AgentRunResolutionInput,
+} from "@ludens/core/agent/types.ts";
 
 const DEFAULT_MAX_HISTORY_MESSAGES = 100;
 
@@ -24,8 +28,11 @@ function isAborted(signal: AbortSignal | undefined): boolean {
 export interface SimpleAgentRequestBuilderOptions {
   sessions: SessionManager;
 
-  /** Model name used for every request. */
-  model: string;
+  /**
+   * Model name, or a resolver evaluated once per build. Resolve from
+   * `input.reasoningMode` to give each Run its own model.
+   */
+  model: AgentModelResolution;
 
   /** Fallback output cap when the Run Budget does not set one. */
   maxOutputTokens: number;
@@ -33,7 +40,10 @@ export interface SimpleAgentRequestBuilderOptions {
   /** Stable system prompt. It is prepended to every request. */
   systemPrompt?: string;
 
-  /** Optional reasoning transport settings. Omitted means provider default. */
+  /**
+   * Static reasoning transport settings. This builder does not resolve them per
+   * Run; use the context request builder for mode-dependent reasoning.
+   */
   reasoning?: ReasoningRequest;
 
   /**
@@ -81,6 +91,11 @@ function trimHistory(
 /**
  * Builds a ModelRequest from the Active Context plus the transcript tail.
  *
+ * Transitional, model-only builder. It does not resolve the ReasoningProfile,
+ * ReasoningRequest, or ContextRetrievalPlan per Run, so a Run's mode cannot
+ * change all of its execution configuration here. Production reasoning-mode
+ * wiring must use createContextAgentRequestBuilder.
+ *
  * This is deliberately small and replaceable: P3 owns context selection,
  * compaction, memory/knowledge retrieval, and token budgeting. The builder
  * only reads already-persisted session messages and the supplied tool
@@ -89,7 +104,19 @@ function trimHistory(
 export function createSimpleAgentRequestBuilder(
   options: SimpleAgentRequestBuilderOptions
 ): AgentRequestBuilder {
-  if (!isNonEmptyString(options.model)) {
+  if (
+    typeof options.model !== "string" &&
+    typeof options.model !== "function"
+  ) {
+    throw new AgentLoopError(
+      "invalid_input",
+      "model must be a non-empty string or a resolver function"
+    );
+  }
+  if (
+    typeof options.model === "string" &&
+    !isNonEmptyString(options.model)
+  ) {
     throw new AgentLoopError("invalid_input", "model must be a non-empty string");
   }
   if (!isPositiveInteger(options.maxOutputTokens)) {
@@ -133,6 +160,20 @@ export function createSimpleAgentRequestBuilder(
   const generateRequestId =
     options.generateRequestId ?? (() => `mcall_${randomUUID()}`);
 
+  const resolveModel = (input: AgentRunResolutionInput): string => {
+    const model =
+      typeof options.model === "function"
+        ? options.model(input)
+        : options.model;
+    if (!isNonEmptyString(model)) {
+      throw new AgentLoopError(
+        "invalid_input",
+        "resolved model must be a non-empty string"
+      );
+    }
+    return model;
+  };
+
   return {
     async build(input, signal?: AbortSignal) {
       if (isAborted(signal)) {
@@ -141,6 +182,13 @@ export function createSimpleAgentRequestBuilder(
           "model request build was cancelled"
         );
       }
+      const model = resolveModel({
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        runId: input.runId,
+        reasoningMode: input.reasoningMode,
+        budget: input.budget,
+      });
       const snapshot = await options.sessions.getActiveContext(
         input.sessionId
       );
@@ -190,7 +238,7 @@ export function createSimpleAgentRequestBuilder(
 
       const request: ModelRequest = {
         requestId: generateRequestId(),
-        model: options.model,
+        model,
         messages,
         tools: input.tools,
         maxOutputTokens,

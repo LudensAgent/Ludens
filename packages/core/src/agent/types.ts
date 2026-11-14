@@ -53,19 +53,38 @@ export interface AgentRunResult {
 }
 
 /**
+ * Run-stable fields a configuration resolver may observe. Per-call values such
+ * as the current tool snapshot are intentionally excluded so a resolver cannot
+ * change the model or profile in the middle of a Run.
+ */
+export interface AgentRunResolutionInput {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  reasoningMode: ReasoningMode;
+  budget: AgentRunBudget;
+}
+
+export interface AgentBuildInput extends AgentRunResolutionInput {
+  tools: ToolDefinition[];
+}
+
+/**
+ * A fixed model name or a resolver evaluated for each build. Resolvers must be
+ * deterministic for the Run input so every Model Call in one Run uses the same
+ * configuration.
+ */
+export type AgentModelResolution =
+  | string
+  | ((input: AgentRunResolutionInput) => string);
+
+/**
  * Transitional request builder seam. P3 Context Engine replaces the
  * implementation without changing the Agent Loop contract.
  */
 export interface AgentRequestBuilder {
   build(
-    input: {
-      sessionId: SessionId;
-      turnId: TurnId;
-      runId: RunId;
-      reasoningMode: ReasoningMode;
-      tools: ToolDefinition[];
-      budget: AgentRunBudget;
-    },
+    input: AgentBuildInput,
     signal?: AbortSignal
   ): Promise<ModelRequest>;
 }

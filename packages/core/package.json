@@ -17,7 +17,9 @@
     "./context": "./src/context/index.ts",
     "./context/*": "./src/context/*",
     "./agent": "./src/agent/index.ts",
-    "./agent/*": "./src/agent/*"
+    "./agent/*": "./src/agent/*",
+    "./reasoning": "./src/reasoning/index.ts",
+    "./reasoning/*": "./src/reasoning/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

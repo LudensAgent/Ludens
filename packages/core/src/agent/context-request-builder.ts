@@ -14,7 +14,12 @@ import type {
 } from "@ludens/core/protocol/ids.ts";
 import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
 import { AgentLoopError } from "@ludens/core/agent/errors.ts";
-import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
+import type {
+  AgentBuildInput,
+  AgentModelResolution,
+  AgentRequestBuilder,
+  AgentRunResolutionInput,
+} from "@ludens/core/agent/types.ts";
 import { isContextError } from "@ludens/core/context/errors.ts";
 import type {
   CompactionResult,
@@ -27,9 +32,7 @@ import type {
 } from "@ludens/core/context/types.ts";
 import type { MindTrigger } from "@ludens/core/session/types.ts";
 
-type AgentBuildInput = Parameters<AgentRequestBuilder["build"]>[0];
-
-type Resolvable<T> = T | ((input: AgentBuildInput) => T);
+type Resolvable<T> = T | ((input: AgentRunResolutionInput) => T);
 
 export type ContextBuildFailureStage = "build" | "compact" | "rebuild";
 
@@ -52,8 +55,11 @@ export interface ContextBuildFailure {
 export interface ContextAgentRequestBuilderOptions {
   engine: ContextEngine;
 
-  /** Model name used for every request. */
-  model: string;
+  /**
+   * Model name, or a resolver evaluated once per build. Resolve from
+   * `input.reasoningMode` to give each Run its own model.
+   */
+  model: AgentModelResolution;
 
   /**
    * Profile selected by P4/P2. The engine consumes it and never chooses the
@@ -87,7 +93,7 @@ export interface ContextAgentRequestBuilderOptions {
    */
   compactTargetTokens?:
     | number
-    | ((input: AgentBuildInput, profile: ContextProfile) => number);
+    | ((input: AgentRunResolutionInput, profile: ContextProfile) => number);
 
   generateModelCallId?: () => ModelCallId;
 
@@ -115,9 +121,9 @@ function invalid(message: string): AgentLoopError {
   return new AgentLoopError("invalid_input", message);
 }
 
-function resolve<T>(value: Resolvable<T>, input: AgentBuildInput): T {
+function resolve<T>(value: Resolvable<T>, input: AgentRunResolutionInput): T {
   return typeof value === "function"
-    ? (value as (input: AgentBuildInput) => T)(input)
+    ? (value as (input: AgentRunResolutionInput) => T)(input)
     : value;
 }
 
@@ -174,15 +180,25 @@ function failureOf(
 /**
  * Adapts the P3 Context Engine to the P2 AgentRequestBuilder seam.
  *
- * Every model call supplies a fresh `modelCallId`, the exact tool definition
- * snapshot, and the caller-selected profile/trigger/focus/signals. The adapter
- * does not choose goals, tools, or reasoning modes, and does not write the
- * transcript.
+ * Every build resolves the model, profile, reasoning request, retrieval plan,
+ * focus, signals, and trigger from Run-stable input. Each model call also
+ * gets a fresh `modelCallId` and the exact tool definition snapshot. The
+ * adapter does not choose goals, tools, or reasoning modes, and does not write
+ * the transcript.
  */
 export function createContextAgentRequestBuilder(
   options: ContextAgentRequestBuilderOptions
 ): AgentRequestBuilder {
-  if (!isNonEmptyString(options.model)) {
+  if (
+    typeof options.model !== "string" &&
+    typeof options.model !== "function"
+  ) {
+    throw invalid("model must be a non-empty string or a resolver function");
+  }
+  if (
+    typeof options.model === "string" &&
+    !isNonEmptyString(options.model)
+  ) {
     throw invalid("model must be a non-empty string");
   }
   if (
@@ -239,7 +255,16 @@ export function createContextAgentRequestBuilder(
 
   return {
     async build(input, signal?: AbortSignal) {
-      const profile = resolve(options.profile, input);
+      // Resolvers observe only Run-stable fields. The tool snapshot changes
+      // between Model Calls and must not influence the Run's configuration.
+      const resolutionInput: AgentRunResolutionInput = {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        runId: input.runId,
+        reasoningMode: input.reasoningMode,
+        budget: input.budget,
+      };
+      const profile = resolve(options.profile, resolutionInput);
       if (
         !isRecord(profile) ||
         !isRecord(profile.budget) ||
@@ -249,6 +274,10 @@ export function createContextAgentRequestBuilder(
       }
       if (profile.mode !== input.reasoningMode) {
         throw invalid("profile.mode must match reasoningMode");
+      }
+      const model = resolve(options.model, resolutionInput);
+      if (!isNonEmptyString(model)) {
+        throw invalid("resolved model must be a non-empty string");
       }
       const runCap = input.budget.maxOutputTokens;
       if (runCap !== undefined && !isPositiveInteger(runCap)) {
@@ -263,17 +292,17 @@ export function createContextAgentRequestBuilder(
         turnId: input.turnId,
         runId: input.runId,
       };
-      const signals = resolve(options.signals ?? [], input);
-      const focus = resolve(options.focus ?? {}, input);
-      const trigger = resolve(options.trigger, input);
+      const signals = resolve(options.signals ?? [], resolutionInput);
+      const focus = resolve(options.focus ?? {}, resolutionInput);
+      const trigger = resolve(options.trigger, resolutionInput);
       const reasoning =
         options.reasoning === undefined
           ? undefined
-          : resolve(options.reasoning, input);
+          : resolve(options.reasoning, resolutionInput);
       const retrievalPlan =
         options.retrievalPlan === undefined
           ? undefined
-          : resolve(options.retrievalPlan, input);
+          : resolve(options.retrievalPlan, resolutionInput);
       const nextModelCallId = (): ModelCallId => {
         const id = generateModelCallId();
         if (!isNonEmptyString(id)) {
@@ -284,7 +313,7 @@ export function createContextAgentRequestBuilder(
       const requestFor = (modelCallId: ModelCallId) => ({
         ...ids,
         modelCallId,
-        model: options.model,
+        model,
         profile: {
           ...profile,
           budget: { ...profile.budget, maxOutputTokens },
@@ -314,7 +343,7 @@ export function createContextAgentRequestBuilder(
 
         const configuredTarget =
           typeof options.compactTargetTokens === "function"
-            ? options.compactTargetTokens(input, profile)
+            ? options.compactTargetTokens(resolutionInput, profile)
             : options.compactTargetTokens;
         const targetTokens =
           configuredTarget ??
