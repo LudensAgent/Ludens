@@ -360,6 +360,81 @@ test("rejects unpaired tool calls before the provider sees them", async () => {
   }
 });
 
+test("resolves the model for each run and rejects an empty resolution", async () => {
+  const harness = await createInMemoryHarness();
+  try {
+    const session = await harness.manager.create("world_model_resolver");
+    await harness.manager.appendMessages(session.id, [
+      userMessage("msg_1", session.id),
+    ]);
+    const builder = createSimpleAgentRequestBuilder(
+      optionsOf(harness.manager, {
+        model: (input) =>
+          input.reasoningMode === "fast"
+            ? "fast-model"
+            : "deliberate-model",
+      })
+    );
+    const input = {
+      sessionId: session.id,
+      turnId: "turn_1",
+      tools: [],
+      budget: baseBudget,
+    };
+
+    const fast = await builder.build({
+      ...input,
+      runId: "run_1",
+      reasoningMode: "fast",
+    });
+    const deliberate = await builder.build({
+      ...input,
+      runId: "run_2",
+      reasoningMode: "deliberate",
+    });
+    assert.equal(fast.model, "fast-model");
+    assert.equal(deliberate.model, "deliberate-model");
+
+    const empty = createSimpleAgentRequestBuilder(
+      optionsOf(harness.manager, { model: () => "" })
+    );
+    await assert.rejects(
+      empty.build({
+        ...input,
+        runId: "run_3",
+        reasoningMode: "fast",
+      }),
+      (error: unknown) =>
+        error instanceof AgentLoopError && error.code === "invalid_input"
+    );
+
+    let seenKeys: string[] = [];
+    const narrow = createSimpleAgentRequestBuilder(
+      optionsOf(harness.manager, {
+        model: (resolutionInput) => {
+          seenKeys = Object.keys(resolutionInput).sort();
+          return "narrow-model";
+        },
+      })
+    );
+    const narrowed = await narrow.build({
+      ...input,
+      runId: "run_4",
+      reasoningMode: "fast",
+    });
+    assert.equal(narrowed.model, "narrow-model");
+    assert.deepEqual(seenKeys, [
+      "budget",
+      "reasoningMode",
+      "runId",
+      "sessionId",
+      "turnId",
+    ]);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("request builder factory validates its options", async () => {
   const harness = await createInMemoryHarness();
   try {
@@ -368,6 +443,7 @@ test("request builder factory validates its options", async () => {
       overrides: Record<string, unknown>;
     }> = [
       { name: "empty model", overrides: { model: "" } },
+      { name: "invalid model type", overrides: { model: 42 } },
       { name: "zero maxOutputTokens", overrides: { maxOutputTokens: 0 } },
       { name: "empty system prompt", overrides: { systemPrompt: "" } },
       {

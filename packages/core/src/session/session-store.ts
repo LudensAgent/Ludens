@@ -133,6 +133,17 @@ function parseSession(value: unknown, sessionId: SessionId): MindSession {
   ) {
     throw corrupt("session.json.session.currentGoalRef must be a string");
   }
+  let currentReasoningMode: MindSession["currentReasoningMode"];
+  if (raw.currentReasoningMode !== undefined) {
+    try {
+      currentReasoningMode = validateReasoningMode(raw.currentReasoningMode);
+    } catch (error) {
+      throw corrupt(
+        "session.json.session.currentReasoningMode is invalid",
+        error
+      );
+    }
+  }
   if (!isNonNegativeInteger(raw.createdAt)) {
     throw corrupt("session.json.session.createdAt is invalid");
   }
@@ -165,6 +176,9 @@ function parseSession(value: unknown, sessionId: SessionId): MindSession {
     ...(raw.currentGoalRef === undefined
       ? {}
       : { currentGoalRef: raw.currentGoalRef }),
+    ...(currentReasoningMode === undefined
+      ? {}
+      : { currentReasoningMode }),
     ...(raw.closedAt === undefined ? {} : { closedAt: raw.closedAt }),
   };
 }

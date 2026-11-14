@@ -4,7 +4,10 @@ import {
   isReasoningEffort,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
-import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import type {
+  ModelRequest,
+  ReasoningRequest,
+} from "@ludens/core/protocol/model.ts";
 
 interface ToolCallState {
   seenIds: Set<string>;
@@ -17,6 +20,45 @@ function invalid(message: string): ProviderError {
     message,
     retryable: false,
   });
+}
+
+export type ReasoningRequestRead =
+  | { valid: true; value: ReasoningRequest }
+  | { valid: false; issue: string };
+
+/**
+ * Checks the provider-neutral reasoning shape once so every boundary uses the
+ * same rules. Callers choose their own error type from the returned issue.
+ */
+export function readReasoningRequest(
+  input: unknown,
+  label = "reasoning"
+): ReasoningRequestRead {
+  if (!isRecord(input)) {
+    return { valid: false, issue: `${label} must be an object` };
+  }
+  if (typeof input.enabled !== "boolean") {
+    return { valid: false, issue: `${label}.enabled must be a boolean` };
+  }
+  if (input.effort !== undefined && !isReasoningEffort(input.effort)) {
+    return {
+      valid: false,
+      issue: `${label}.effort must be one of low, medium, high, max`,
+    };
+  }
+  if (input.enabled === false && input.effort !== undefined) {
+    return {
+      valid: false,
+      issue: `${label}.effort requires reasoning.enabled to be true`,
+    };
+  }
+  return {
+    valid: true,
+    value: {
+      enabled: input.enabled,
+      ...(input.effort === undefined ? {} : { effort: input.effort }),
+    },
+  };
 }
 
 function messageLabel(message: unknown, index: number): string {
@@ -209,27 +251,9 @@ export function validateModelRequest(
     throw invalid("metadata must be an object");
   }
   if (request.reasoning !== undefined) {
-    if (!isRecord(request.reasoning)) {
-      throw invalid("reasoning must be an object");
-    }
-    if (typeof request.reasoning.enabled !== "boolean") {
-      throw invalid("reasoning.enabled must be a boolean");
-    }
-    if (
-      request.reasoning.effort !== undefined &&
-      !isReasoningEffort(request.reasoning.effort)
-    ) {
-      throw invalid(
-        "reasoning.effort must be one of low, medium, high, max"
-      );
-    }
-    if (
-      request.reasoning.enabled === false &&
-      request.reasoning.effort !== undefined
-    ) {
-      throw invalid(
-        "reasoning.effort requires reasoning.enabled to be true"
-      );
+    const reasoning = readReasoningRequest(request.reasoning);
+    if (!reasoning.valid) {
+      throw invalid(reasoning.issue);
     }
   }
 

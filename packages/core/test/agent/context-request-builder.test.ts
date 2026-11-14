@@ -159,6 +159,56 @@ test("adapter builds through the engine with caller-owned inputs", async () => {
   }
 });
 
+test("adapter resolves the model and profile per run", async () => {
+  const harness = await createAgentHarness({
+    responses: [textResponse("done")],
+    trigger: { type: "user_input", content: "hello" },
+  });
+  try {
+    const traces: string[] = [];
+    const deliberateProfile: ContextProfile = {
+      ...profile,
+      mode: "deliberate",
+      retrieval: "full",
+    };
+    const builder = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: (input) =>
+        input.reasoningMode === "fast"
+          ? "fast-model"
+          : "deliberate-model",
+      profile: (input) =>
+        input.reasoningMode === "fast" ? profile : deliberateProfile,
+      trigger: harness.turn.trigger,
+      onBuild: (result) => {
+        traces.push(result.trace.profileMode);
+      },
+    });
+    const base = { ...runInputOf(harness), tools: [] };
+
+    const fast = await builder.build({ ...base, reasoningMode: "fast" });
+    const deliberate = await builder.build({
+      ...base,
+      reasoningMode: "deliberate",
+    });
+    assert.equal(fast.model, "fast-model");
+    assert.equal(deliberate.model, "deliberate-model");
+    assert.equal(fast.maxOutputTokens, 123);
+    assert.equal(deliberate.maxOutputTokens, 123);
+    assert.deepEqual(traces, ["fast", "deliberate"]);
+
+    const empty = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: () => "",
+      profile,
+      trigger: harness.turn.trigger,
+    });
+    await expectInvalid(empty.build(base), "empty resolved model");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("adapter validates options and generated model call ids", async () => {
   const harness = await createAgentHarness({
     responses: [textResponse("done")],
@@ -174,6 +224,7 @@ test("adapter validates options and generated model call ids", async () => {
     };
     const cases: Array<{ name: string; options: unknown }> = [
       { name: "empty model", options: { ...valid, model: "" } },
+      { name: "invalid model type", options: { ...valid, model: 42 } },
       { name: "missing engine", options: { ...valid, engine: {} } },
       { name: "missing profile", options: { ...valid, profile: undefined } },
       { name: "missing trigger", options: { ...valid, trigger: undefined } },

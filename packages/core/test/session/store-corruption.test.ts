@@ -119,6 +119,7 @@ test("parses and rejects malformed session.json records", async () => {
       { formatVersion: 1, session: { ...base, transcriptVersion: -1 } },
       { formatVersion: 1, session: { ...base, activeContextVersion: -1 } },
       { formatVersion: 1, session: { ...base, currentGoalRef: 1 } },
+      { formatVersion: 1, session: { ...base, currentReasoningMode: "turbo" } },
       { formatVersion: 1, session: { ...base, createdAt: -1 } },
       { formatVersion: 1, session: { ...base, updatedAt: -1 } },
       { formatVersion: 1, session: { ...base, closedAt: -1 } },

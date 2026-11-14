@@ -136,6 +136,16 @@ export interface SessionManager {
     reasoningMode: ReasoningMode
   ): Promise<MindRun>;
 
+  /**
+   * Persists the mode intended for subsequent Runs. It does not create a Turn
+   * or Run, does not apply a default, and does not modify an existing Run's
+   * recorded mode.
+   */
+  setReasoningMode(
+    sessionId: SessionId,
+    mode: ReasoningMode
+  ): Promise<MindSession>;
+
   updateRunStatus(
     sessionId: SessionId,
     runId: RunId,
@@ -1296,6 +1306,27 @@ export function createSessionManager(
     });
   };
 
+  const setReasoningMode = async (
+    sessionId: SessionId,
+    mode: ReasoningMode
+  ): Promise<MindSession> => {
+    assertSessionId(sessionId);
+    requireLoaded(sessionId);
+    const validatedMode = validateReasoningMode(mode);
+    return withSessionTransaction(sessionId, async (stores) => {
+      const session = await getSessionOrThrow(stores, sessionId);
+      assertOpen(session);
+      if (session.currentReasoningMode === validatedMode) {
+        return clone(session);
+      }
+      session.currentReasoningMode = validatedMode;
+      session.updatedAt = clock();
+      await stores.sessions.update(session);
+      updateLoadedSession(session);
+      return clone(session);
+    });
+  };
+
   const updateRunStatus = async (
     sessionId: SessionId,
     runId: RunId,
@@ -1801,6 +1832,7 @@ export function createSessionManager(
     createTurn,
     updateTurnStatus,
     createRun,
+    setReasoningMode,
     updateRunStatus,
     incrementRunCounters,
     recordExecutionRef,

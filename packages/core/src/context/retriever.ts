@@ -11,6 +11,7 @@ import {
 import type { TranscriptSearchResult } from "@ludens/core/session/types.ts";
 import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
+import { CONTEXT_RETRIEVAL_SOURCES } from "@ludens/core/context/types.ts";
 import {
   parseContextEntry,
   parseDocumentReference,
@@ -58,15 +59,9 @@ export interface ContextRetriever {
   retrieve(request: ContextRetrievalRequest): Promise<ContextRetrievalResult>;
 }
 
-const RETRIEVAL_SOURCES: ReadonlySet<string> =
-  new Set<ContextRetrievalSource>([
-    "memory",
-    "knowledge",
-    "worldState",
-    "cognitive",
-    "capability",
-    "transcript",
-  ]);
+const RETRIEVAL_SOURCES: ReadonlySet<string> = new Set(
+  CONTEXT_RETRIEVAL_SOURCES
+);
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);

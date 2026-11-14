@@ -236,13 +236,17 @@ export interface ContextPorts {
   capability?: CapabilityPort;
 }
 
+export const CONTEXT_RETRIEVAL_SOURCES = Object.freeze([
+  "memory",
+  "knowledge",
+  "worldState",
+  "cognitive",
+  "capability",
+  "transcript",
+] as const);
+
 export type ContextRetrievalSource =
-  | "memory"
-  | "knowledge"
-  | "worldState"
-  | "cognitive"
-  | "capability"
-  | "transcript";
+  (typeof CONTEXT_RETRIEVAL_SOURCES)[number];
 
 /** Explicit retrieval scope. A profile alone never queries external sources. */
 export interface ContextRetrievalPlan {

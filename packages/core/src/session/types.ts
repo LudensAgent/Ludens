@@ -33,10 +33,15 @@ export type {
 export type CheckpointId = string;
 export type TranscriptSequence = number;
 
-export type ReasoningMode = "fast" | "deliberate";
+export const REASONING_MODES = ["fast", "deliberate"] as const;
+
+export type ReasoningMode = (typeof REASONING_MODES)[number];
 
 export function isReasoningMode(value: unknown): value is ReasoningMode {
-  return value === "fast" || value === "deliberate";
+  return (
+    typeof value === "string" &&
+    (REASONING_MODES as readonly string[]).includes(value)
+  );
 }
 
 export type SessionStatus = "active" | "suspended" | "closed";
@@ -105,6 +110,13 @@ export interface MindSession {
 
   /** External reference only. SessionManager never sets or derives it. */
   currentGoalRef?: string;
+
+  /**
+   * Persistence point for the mode subsequent Runs should use. P1 stores and
+   * returns it verbatim; it does not derive, apply, or default the value. The
+   * reasoning layer owns those decisions.
+   */
+  currentReasoningMode?: ReasoningMode;
 
   createdAt: number;
   updatedAt: number;
