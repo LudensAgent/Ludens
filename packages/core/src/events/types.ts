@@ -1,0 +1,211 @@
+import type {
+  RunId,
+  SessionId,
+  TurnId,
+} from "@ludens/core/protocol/ids.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type {
+  ReasoningMode,
+  RunStatus,
+  SessionStatus,
+} from "@ludens/core/session/types.ts";
+
+export const EVENT_URGENCIES = [
+  "low",
+  "normal",
+  "high",
+  "critical",
+] as const;
+
+export type EventUrgency = (typeof EVENT_URGENCIES)[number];
+
+export const EVENT_HANDLINGS = [
+  "passive",
+  "fast_wakeup",
+  "deliberate_wakeup",
+  "interrupt",
+] as const;
+
+export type EventHandling = (typeof EVENT_HANDLINGS)[number];
+
+export const EVENT_EVIDENCE_SOURCES = [
+  "direct_observation",
+  "game_event",
+  "inference",
+] as const;
+
+export type EventEvidenceSource =
+  (typeof EVENT_EVIDENCE_SOURCES)[number];
+
+export interface EventEvidence {
+  source: EventEvidenceSource;
+  confidence?: number;
+  observedAt?: number;
+}
+
+/**
+ * Retrieval hints for P3. Entries are query keys, not confirmed facts, and do
+ * not create required sources. P5 never guarantees that a provider exists.
+ */
+export interface ContextRequirements {
+  worldState?: string[];
+  memory?: string[];
+  knowledge?: string[];
+  cognitive?: string[];
+  capabilities?: string[];
+  transcript?: string[];
+}
+
+/** Adapter-facing event contract. It carries facts and hints only. */
+export interface GameSignal {
+  id: string;
+
+  /**
+   * The Session this Adapter is bound to. It must never be read from the
+   * event payload; the ingress layer verifies that the Session exists.
+   */
+  sessionId: SessionId;
+
+  gameId: string;
+
+  /** Adapter source id, distinct from `EventEvidence.source`. */
+  source: string;
+
+  category: string;
+  type: string;
+  urgency: EventUrgency;
+
+  /**
+   * Concise factual summary from the Adapter. It must not contain walkthroughs,
+   * action instructions, or unverified inference. This is a contract obligation
+   * on the Adapter; it is not machine-checkable and is not filtered here.
+   */
+  summary: string;
+
+  /** Source timestamp, Unix milliseconds. */
+  timestamp: number;
+
+  /** Retained for diagnostics only; never enters Prompt / Observation. */
+  payload: unknown;
+
+  handlingHint?: EventHandling;
+  evidence?: EventEvidence;
+  contextRequirements?: ContextRequirements;
+  coalesceKey?: string;
+}
+
+/** Runtime representation after ingress validation and normalization. */
+export interface MindEvent {
+  id: string;
+  sessionId: SessionId;
+  source: string;
+  gameId?: string;
+
+  category: string;
+  type: string;
+  urgency: EventUrgency;
+
+  summary: string;
+  payload: unknown;
+
+  /** Event occurrence time from source. */
+  createdAt: number;
+
+  /** First time this event / coalesce group entered the queue. */
+  firstSeenAt?: number;
+
+  handlingHint?: EventHandling;
+  evidence?: EventEvidence;
+  contextRequirements?: ContextRequirements;
+  coalesceKey?: string;
+
+  coalescedEventIds?: string[];
+  coalesceCount?: number;
+}
+
+/**
+ * Facts supplied by the application composition layer. P5 never reads Agent
+ * Loop internals or derives budget pressure by itself.
+ */
+export interface MindEventContext {
+  sessionId: SessionId;
+  now: number;
+  sessionStatus: SessionStatus;
+
+  activeTurnId?: TurnId;
+  activeRunId?: RunId;
+  activeRunStatus?: RunStatus;
+
+  currentMode?: ReasoningMode;
+
+  wakeupCountInWindow?: number;
+  maxWakeupsInWindow?: number;
+  lastWakeupAt?: number;
+
+  budgetPressure?: boolean;
+}
+
+export interface EventDecision {
+  wakeup: boolean;
+  handling: EventHandling;
+  urgency: EventUrgency;
+
+  /** Suggestion only; P4 makes the final mode decision. */
+  suggestedMode?: ReasoningMode;
+
+  interruptCurrentRun: boolean;
+  deferred: boolean;
+
+  contextRequirements?: ContextRequirements;
+  eventIds: string[];
+  reason: string;
+}
+
+export interface PublishResult {
+  eventId: string;
+  accepted: boolean;
+  duplicate: boolean;
+
+  /** Event id of the previous representative absorbed into this event. */
+  coalescedWith?: string;
+
+  /** Event ids removed by the bounded queue; never silently lost. */
+  dropped?: string[];
+  coalescedEventIds?: string[];
+  coalesceCount?: number;
+
+  queueSize: number;
+}
+
+export interface EventProcessResult {
+  sessionId: SessionId;
+  events: MindEvent[];
+  decision: EventDecision | null;
+  observations: MindMessage[];
+  wakeup?: WakeupResult;
+
+  /** Whether the selected events were removed from the queue. */
+  consumed: boolean;
+  /** Whether events remain queued for a later safe boundary. */
+  deferred: boolean;
+}
+
+export interface WakeupResult {
+  sessionId: SessionId;
+  started: boolean;
+  turnId?: TurnId;
+  runId?: RunId;
+  reason?: string;
+}
+
+export interface GameEventSource {
+  readonly id: string;
+
+  subscribe(
+    listener: (raw: unknown) => void | Promise<void>
+  ): Promise<() => void>;
+}
+
+export interface GameEventNormalizer {
+  normalize(raw: unknown): GameSignal | GameSignal[] | null;
+}

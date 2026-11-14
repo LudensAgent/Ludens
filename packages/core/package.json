@@ -19,7 +19,9 @@
     "./agent": "./src/agent/index.ts",
     "./agent/*": "./src/agent/*",
     "./reasoning": "./src/reasoning/index.ts",
-    "./reasoning/*": "./src/reasoning/*"
+    "./reasoning/*": "./src/reasoning/*",
+    "./events": "./src/events/index.ts",
+    "./events/*": "./src/events/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
