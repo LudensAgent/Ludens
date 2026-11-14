@@ -1,0 +1,984 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  createCapabilityResolver,
+  resolveCapabilityAvailability,
+} from "@ludens/core/extensions/capabilities.ts";
+import { ExtensionError } from "@ludens/core/extensions/errors.ts";
+import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import type { ResourceView } from "@ludens/core/extensions/resources.ts";
+import type { ResourceProvider } from "@ludens/core/extensions/types.ts";
+import type { ContextEntry } from "@ludens/core/context/types.ts";
+import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import { testContext, testTool, toolCall } from "../tools/helpers.ts";
+import {
+  capabilityDescriptor,
+  capabilityProvider,
+  completeResult,
+  documentReference,
+  knowledgeEntry,
+  knowledgeProvider,
+  memoryProvider,
+  resourceEntry,
+  TEST_ACCESS,
+} from "./helpers.ts";
+import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";
+
+const TOOL_ACCESS = { ...TEST_ACCESS, sessionId: "ses_test" };
+
+function serviceFor(providers: ResourceProvider[]) {
+  const viewRef = { current: resourceView(providers) };
+  return createResourceService({
+    access: TOOL_ACCESS,
+    view: () => viewRef.current,
+    limits: TEST_LIMITS,
+    clock: () => 1_000,
+    generateRequestId: () => "req_1",
+  });
+}
+
+function json(content: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(content);
+  assert.equal(typeof parsed, "object");
+  assert.notEqual(parsed, null);
+  return parsed as Record<string, unknown>;
+}
+
+function entriesOf(value: Record<string, unknown>): Array<
+  Record<string, unknown>
+> {
+  const entries = value.entries;
+  assert.ok(Array.isArray(entries));
+  return entries as Array<Record<string, unknown>>;
+}
+
+function setup(providers: ResourceProvider[]) {
+  const service = serviceFor(providers);
+  const registry = createToolRegistry();
+  for (const tool of createResourceTools({ service })) {
+    registry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({ registry });
+  return { service, registry, dispatcher };
+}
+
+test("resource__query returns bounded entries and a reusable ref", async () => {
+  const knowledge = knowledgeProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry",
+            sourceId: "rules",
+            content: "Rule text",
+          }),
+        ],
+        references: [
+          documentReference({ id: "ref", documentId: "rules" }),
+        ],
+      });
+    },
+  });
+  const { dispatcher } = setup([knowledge]);
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "knowledge",
+        query: "rules",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(result.status, "completed");
+  const body = json(result.content);
+  assert.equal(body.completeness, "complete");
+  const entries = entriesOf(body);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].content, "Rule text");
+  assert.deepEqual(entries[0].ref, {
+    providerId: "knowledge_1",
+    documentId: "rules",
+  });
+  assert.equal(
+    (result.metadata as { generation?: number }).generation,
+    1
+  );
+
+  const references = body.references as Array<Record<string, unknown>>;
+  assert.deepEqual(references[0].ref, {
+    providerId: "knowledge_1",
+    documentId: "rules",
+    contentHash: "hash_1",
+  });
+});
+
+test("resource__read follows an exact ref and reports null as not found", async () => {
+  const knowledge = knowledgeProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({ id: "entry", sourceId: "rules" }),
+        ],
+      });
+    },
+    async read(request) {
+      if (request.ref.documentId === "missing") {
+        return null;
+      }
+      return {
+        ref: {
+          providerId: "knowledge_1",
+          documentId: request.ref.documentId,
+          version: "1.0",
+        },
+        entry: knowledgeEntry({
+          sourceId: request.ref.documentId,
+          sourceVersion: "1.0",
+          content: "Full rule body",
+        }),
+        references: [
+          documentReference({
+            id: "ref_1",
+            documentId: "rules",
+            contentHash: "hash_1",
+          }),
+        ],
+        truncated: false,
+      };
+    },
+  });
+  const { dispatcher } = setup([knowledge]);
+  const [found] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "rules",
+        mode: "latest",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(found.status, "completed");
+  const body = json(found.content);
+  const entry = body.entry as Record<string, unknown>;
+  assert.equal(entry.content, "Full rule body");
+  const references = body.references as Array<Record<string, unknown>>;
+  assert.deepEqual(references[0].ref, {
+    providerId: "knowledge_1",
+    documentId: "rules",
+    contentHash: "hash_1",
+  });
+
+  const [missing] = await dispatcher.dispatch(
+    [
+      toolCall("call_2", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "missing",
+        mode: "latest",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(missing.status, "failed");
+  assert.equal(
+    (missing.metadata as { errorCode?: string }).errorCode,
+    "resource_not_found"
+  );
+});
+
+test("anchored reads default to exact and foreign sessions are denied", async () => {
+  const modes: string[] = [];
+  let reads = 0;
+  let searches = 0;
+  const knowledge = knowledgeProvider({
+    async search() {
+      searches += 1;
+      return completeResult();
+    },
+    async read(request) {
+      reads += 1;
+      modes.push(request.mode);
+      const version =
+        request.mode === "latest" ? "2.0" : "1.0";
+      return {
+        ref: {
+          providerId: "knowledge_1",
+          documentId: request.ref.documentId,
+          version,
+          contentHash: request.ref.contentHash ?? "hash_1",
+        },
+        entry: knowledgeEntry({
+          sourceId: request.ref.documentId,
+          sourceVersion: version,
+          content: `Version ${version}`,
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const { dispatcher } = setup([knowledge]);
+  const readArgs = (
+    extra: Record<string, unknown>
+  ): Record<string, unknown> => ({
+    providerId: "knowledge_1",
+    documentId: "rules",
+    ...extra,
+  });
+
+  const [versioned] = await dispatcher.dispatch(
+    [toolCall("call_v", "resource__read", readArgs({ version: "1.0" }))],
+    testContext()
+  );
+  assert.equal(versioned.status, "completed");
+  assert.equal(
+    (json(versioned.content).ref as { version?: string }).version,
+    "1.0"
+  );
+
+  const [hashed] = await dispatcher.dispatch(
+    [
+      toolCall(
+        "call_h",
+        "resource__read",
+        readArgs({ contentHash: "hash_1" })
+      ),
+    ],
+    testContext()
+  );
+  assert.equal(hashed.status, "completed");
+  assert.equal(
+    (json(hashed.content).ref as { version?: string }).version,
+    "1.0"
+  );
+
+  const [bare] = await dispatcher.dispatch(
+    [toolCall("call_b", "resource__read", readArgs({}))],
+    testContext()
+  );
+  assert.equal(
+    (json(bare.content).ref as { version?: string }).version,
+    "2.0"
+  );
+
+  const [explicit] = await dispatcher.dispatch(
+    [
+      toolCall(
+        "call_l",
+        "resource__read",
+        readArgs({ version: "1.0", mode: "latest" })
+      ),
+    ],
+    testContext()
+  );
+  assert.equal(
+    (json(explicit.content).ref as { version?: string }).version,
+    "2.0"
+  );
+  assert.deepEqual(modes, ["exact", "exact", "latest", "latest"]);
+
+  const foreign = { ...testContext(), sessionId: "ses_2" };
+  const before = { reads, searches };
+  const [foreignRead] = await dispatcher.dispatch(
+    [toolCall("call_x", "resource__read", readArgs({}))],
+    foreign
+  );
+  assert.equal(foreignRead.status, "failed");
+  assert.equal(
+    (foreignRead.metadata as { errorCode?: string }).errorCode,
+    "resource_access_denied"
+  );
+  const [foreignQuery] = await dispatcher.dispatch(
+    [
+      toolCall("call_y", "resource__query", {
+        source: "knowledge",
+        query: "rules",
+      }),
+    ],
+    foreign
+  );
+  assert.equal(foreignQuery.status, "failed");
+  assert.equal(
+    (foreignQuery.metadata as { errorCode?: string }).errorCode,
+    "resource_access_denied"
+  );
+  const [foreignList] = await dispatcher.dispatch(
+    [toolCall("call_z", "capability__list", {})],
+    foreign
+  );
+  assert.equal(foreignList.status, "failed");
+  assert.equal(
+    (foreignList.metadata as { errorCode?: string }).errorCode,
+    "resource_access_denied"
+  );
+  assert.deepEqual({ reads, searches }, before);
+});
+
+test("unauthorized sources and providers surface as failed tool results", async () => {
+  const adapterProvider = memoryProvider({
+    id: "memory_adapter",
+    scope: "adapter",
+    adapterId: "adapter_a",
+  });
+  const { dispatcher } = setup([adapterProvider]);
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "memory",
+        query: "base",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(
+    (result.metadata as { errorCode?: string }).errorCode,
+    "provider_not_found"
+  );
+
+  const [explicit] = await dispatcher.dispatch(
+    [
+      toolCall("call_2", "resource__query", {
+        source: "memory",
+        query: "base",
+        providerIds: ["memory_adapter"],
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(explicit.status, "failed");
+  assert.equal(
+    (explicit.metadata as { errorCode?: string }).errorCode,
+    "resource_access_denied"
+  );
+});
+
+test("cancelled tool calls are reported without fabricating results", async () => {
+  const memory = memoryProvider({
+    async search() {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return completeResult({
+        entries: [resourceEntry()],
+      });
+    },
+  });
+  const { dispatcher } = setup([memory]);
+  const controller = new AbortController();
+  controller.abort();
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "memory",
+        query: "anything",
+      }),
+    ],
+    testContext(controller.signal)
+  );
+  assert.equal(result.status, "cancelled");
+  assert.equal(
+    (result.metadata as { errorCode?: string }).errorCode,
+    "aborted"
+  );
+});
+
+test("capability__list separates guides from executable skills", async () => {
+  const capability = capabilityProvider({
+    async list() {
+      return {
+        items: [
+          capabilityDescriptor({
+            id: "guide",
+            name: "Guide",
+            usage: { type: "guide" },
+          }),
+          capabilityDescriptor({
+            id: "mine",
+            name: "Mine",
+            kind: "tool",
+            usage: { type: "tool", executionToolName: "game__mine" },
+          }),
+          capabilityDescriptor({
+            id: "missing",
+            name: "Missing",
+            kind: "tool",
+            usage: {
+              type: "tool",
+              executionToolName: "game__missing",
+            },
+          }),
+        ],
+        truncated: false,
+      };
+    },
+  });
+  const service = serviceFor([capability]);
+  const registry = createToolRegistry();
+  registry.register(testTool({ name: "game__mine" }));
+  for (const tool of createResourceTools({ service })) {
+    registry.register(tool);
+  }
+  const resolver = createCapabilityResolver(registry);
+  const resolvedService = createResourceService({
+    access: TOOL_ACCESS,
+    view: () => resourceView([capability]),
+    limits: TEST_LIMITS,
+    clock: () => 1_000,
+    generateRequestId: () => "req_1",
+    resolveCapability: resolver,
+  });
+  const resolvedRegistry = createToolRegistry();
+  resolvedRegistry.register(testTool({ name: "game__mine" }));
+  for (const tool of createResourceTools({ service: resolvedService })) {
+    resolvedRegistry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({
+    registry: resolvedRegistry,
+  });
+
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_1", "capability__list", {})],
+    testContext()
+  );
+  assert.equal(result.status, "completed");
+  const body = json(result.content);
+  const items = body.items as Array<Record<string, unknown>>;
+  assert.equal(items.length, 3);
+  const guide = items.find((item) => item.name === "Guide");
+  assert.equal(guide?.usage !== undefined, true);
+  assert.equal(
+    (guide?.usage as { type: string }).type,
+    "guide"
+  );
+  const mine = items.find((item) => item.name === "Mine");
+  assert.equal(mine?.availability, "available");
+  const missing = items.find((item) => item.name === "Missing");
+  assert.equal(missing?.availability, "unavailable");
+  assert.match(
+    String(missing?.unavailableReason),
+    /game__missing/
+  );
+});
+
+test("tool schemas reject missing required arguments before the handler", async () => {
+  const { dispatcher } = setup([memoryProvider()]);
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_1", "resource__query", { source: "memory" })],
+    testContext()
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(
+    (result.metadata as { errorCode?: string }).errorCode,
+    "invalid_arguments"
+  );
+});
+
+test("resource tools declare bounded read-only contracts", () => {
+  const { registry } = setup([memoryProvider()]);
+  for (const tool of registry.list()) {
+    assert.equal(tool.sideEffect, "none");
+    assert.equal(tool.executionMode, "immediate");
+    assert.deepEqual(tool.permissions, []);
+    assert.equal(tool.category.length > 0, true);
+  }
+  const query = registry.get("resource__query");
+  const queryProperties = (
+    query?.parameters as {
+      properties: Record<string, Record<string, unknown>>;
+    }
+  ).properties;
+  assert.deepEqual(queryProperties.source.enum, [
+    "memory",
+    "knowledge",
+    "cognitive",
+    "worldState",
+    "capability",
+  ]);
+  assert.equal(queryProperties.providerIds.maxItems, 32);
+  assert.equal(queryProperties.limit.minimum, 1);
+  assert.equal(queryProperties.limit.maximum, 32);
+  assert.equal(queryProperties.query.maxLength, 2_000);
+  const read = registry.get("resource__read");
+  const readProperties = (
+    read?.parameters as {
+      properties: Record<string, Record<string, unknown>>;
+    }
+  ).properties;
+  assert.equal(readProperties.providerId.maxLength, 2_000);
+  assert.equal(readProperties.cursor.maxLength, 64_000);
+  assert.equal(registry.get("capability__list") !== undefined, true);
+});
+
+test("handler failures become failed or cancelled tool results", async () => {
+  const cancelled = memoryProvider({
+    async search() {
+      throw new ExtensionError("cancelled", "provider stopped");
+    },
+  });
+  const cancelledRun = setup([cancelled]);
+  const [cancelledResult] = await cancelledRun.dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "memory",
+        query: "q",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(cancelledResult.status, "cancelled");
+  assert.equal(
+    (cancelledResult.metadata as { errorCode?: string }).errorCode,
+    "cancelled"
+  );
+
+  const readFailure = knowledgeProvider({
+    async read() {
+      throw new ExtensionError(
+        "provider_unavailable",
+        "read backend down"
+      );
+    },
+  });
+  const readRun = setup([readFailure]);
+  const [readResult] = await readRun.dispatcher.dispatch(
+    [
+      toolCall("call_2", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "doc",
+        mode: "latest",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(readResult.status, "failed");
+  assert.equal(
+    (readResult.metadata as { errorCode?: string }).errorCode,
+    "provider_unavailable"
+  );
+
+  const listFailure = capabilityProvider({
+    async list() {
+      throw new ExtensionError("provider_unavailable", "catalog down");
+    },
+  });
+  const listRun = setup([listFailure]);
+  const [listResult] = await listRun.dispatcher.dispatch(
+    [toolCall("call_3", "capability__list", {})],
+    testContext()
+  );
+  assert.equal(listResult.status, "failed");
+  assert.equal(
+    (listResult.metadata as { errorCode?: string }).errorCode,
+    "provider_unavailable"
+  );
+});
+
+test("capability availability preserves an existing reason and limited tools", () => {
+  const descriptor = capabilityDescriptor({
+    kind: "tool",
+    usage: { type: "tool", executionToolName: "game__mine" },
+    unavailableReason: "requires a tool that is not installed",
+  });
+  const unavailable = resolveCapabilityAvailability(descriptor, {
+    isToolAvailable: () => false,
+  });
+  assert.equal(unavailable.availability, "unavailable");
+  assert.equal(
+    unavailable.unavailableReason,
+    "requires a tool that is not installed"
+  );
+
+  const registry = createToolRegistry();
+  registry.register(
+    testTool({ name: "game__mine", availability: "limited" })
+  );
+  const resolver = createCapabilityResolver(registry);
+  const limited = resolver(descriptor);
+  assert.equal(limited.availability, "available");
+  const denied = createCapabilityResolver(registry, {
+    isToolAuthorized: () => false,
+  })(descriptor);
+  assert.equal(denied.availability, "unavailable");
+  const explicitUndefined = createCapabilityResolver(registry, {
+    isToolAuthorized: undefined,
+  })(descriptor);
+  assert.equal(explicitUndefined.availability, "available");
+
+  const bare = capabilityDescriptor({
+    kind: "tool",
+    usage: { type: "tool", executionToolName: "game__mine" },
+  });
+  const deniedBare = createCapabilityResolver(registry, {
+    isToolAuthorized: () => false,
+  })(bare);
+  assert.equal(deniedBare.availability, "unavailable");
+  assert.match(String(deniedBare.unavailableReason), /not authorized/);
+  const authorizedAllowed = createCapabilityResolver(registry, {
+    isToolAuthorized: () => true,
+  })(bare);
+  assert.equal(authorizedAllowed.availability, "available");
+
+  registry.unregister("game__mine");
+  registry.register(
+    testTool({ name: "game__mine", availability: "unavailable" })
+  );
+  const disabled = resolver(descriptor);
+  assert.equal(disabled.availability, "unavailable");
+  const disabledBare = resolver(bare);
+  assert.equal(disabledBare.availability, "unavailable");
+  assert.match(
+    String(disabledBare.unavailableReason),
+    /not available in the current tool view/
+  );
+});
+
+test("optional query, read, and catalog arguments are forwarded", async () => {
+  const knowledge = knowledgeProvider({
+    async search(request) {
+      if (request.cursor === "page_2") {
+        return completeResult({
+          entries: [
+            knowledgeEntry({
+              id: "entry_2",
+              sourceId: "doc",
+              title: "Second",
+              sourceVersion: "2.0",
+              contentHash: "hash_2",
+              content: "second",
+            }),
+          ],
+        });
+      }
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_1",
+            sourceId: "doc",
+            title: "First",
+            sourceVersion: "1.0",
+            contentHash: "hash_1",
+            content: "first",
+          }),
+        ],
+        references: [
+          documentReference({
+            id: "ref_1",
+            documentId: "doc",
+            version: "1.0",
+            section: "rules",
+          }),
+        ],
+        truncated: true,
+        nextCursor: "page_2",
+      });
+    },
+    async read(request) {
+      return {
+        ref: {
+          providerId: "knowledge_1",
+          documentId: request.ref.documentId,
+          version: "1.0",
+          section: "rules",
+          contentHash: "hash_1",
+        },
+        entry: knowledgeEntry({
+          sourceId: request.ref.documentId,
+          title: "First",
+          sourceVersion: "1.0",
+          contentHash: "hash_1",
+          content: "full body",
+        }),
+        references: [],
+        truncated: false,
+        nextCursor: "read_2",
+      };
+    },
+  });
+  const capability = capabilityProvider({
+    async list() {
+      return {
+        items: [capabilityDescriptor({ id: "skill" })],
+        truncated: true,
+        nextCursor: "catalog_2",
+      };
+    },
+  });
+  const { dispatcher } = setup([knowledge, capability]);
+
+  const [first] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "knowledge",
+        query: "rules",
+        providerIds: ["knowledge_1"],
+        limit: 2,
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(first.status, "completed");
+  const firstBody = json(first.content);
+  const firstEntries = entriesOf(firstBody);
+  assert.equal(firstEntries[0].title, "First");
+  assert.deepEqual(firstEntries[0].ref, {
+    providerId: "knowledge_1",
+    documentId: "doc",
+    version: "1.0",
+    contentHash: "hash_1",
+  });
+  const references = firstBody.references as Array<Record<string, unknown>>;
+  assert.deepEqual(references[0].ref, {
+    providerId: "knowledge_1",
+    documentId: "doc",
+    version: "1.0",
+    section: "rules",
+    contentHash: "hash_1",
+  });
+
+  const [second] = await dispatcher.dispatch(
+    [
+      toolCall("call_2", "resource__query", {
+        source: "knowledge",
+        query: "rules",
+        providerIds: ["knowledge_1"],
+        limit: 2,
+        cursor: String(firstBody.nextCursor),
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(second.status, "completed");
+  assert.equal(entriesOf(json(second.content))[0].title, "Second");
+
+  const [read] = await dispatcher.dispatch(
+    [
+      toolCall("call_3", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "doc",
+        version: "1.0",
+        section: "rules",
+        contentHash: "hash_1",
+        mode: "latest",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(read.status, "completed");
+  const readBody = json(read.content);
+  assert.equal(
+    (readBody.entry as Record<string, unknown>).content,
+    "full body"
+  );
+  assert.match(String(readBody.nextCursor), /^rcur_/);
+
+  const [readPage] = await dispatcher.dispatch(
+    [
+      toolCall("call_3b", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "doc",
+        mode: "latest",
+        cursor: String(readBody.nextCursor),
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(readPage.status, "completed");
+
+  const [exact] = await dispatcher.dispatch(
+    [
+      toolCall("call_4", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "doc",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(exact.status, "completed");
+
+  const [exactRead] = await dispatcher.dispatch(
+    [
+      toolCall("call_4b", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "doc",
+        version: "1.0",
+        mode: "exact",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(exactRead.status, "completed");
+
+  const [catalog] = await dispatcher.dispatch(
+    [
+      toolCall("call_5", "capability__list", {
+        query: "craft",
+        tags: ["skill"],
+        limit: 2,
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(catalog.status, "completed");
+  const catalogBody = json(catalog.content);
+  assert.match(String(catalogBody.nextCursor), /^ccur_/);
+
+  const [catalogPage] = await dispatcher.dispatch(
+    [
+      toolCall("call_6", "capability__list", {
+        query: "craft",
+        tags: ["skill"],
+        limit: 2,
+        cursor: String(catalogBody.nextCursor),
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(catalogPage.status, "completed");
+});
+
+test("defensive serialization and handler-error paths stay bounded", async () => {
+  const fakeService = {
+    access: TOOL_ACCESS,
+    createCallContext() {
+      return {
+        access: TOOL_ACCESS,
+        generation: 1,
+        requestId: "req",
+        signal: new AbortController().signal,
+        limits: TEST_LIMITS,
+      };
+    },
+    async query() {
+      return {
+        entries: [
+          resourceEntry({
+            id: "bad_ref",
+            sourceId: "not-a-canonical-id",
+          }),
+        ],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+    async read() {
+      throw new Error("unexpected read failure");
+    },
+    async listCapabilities() {
+      throw new Error("unexpected catalog failure");
+    },
+  } as unknown as Parameters<typeof createResourceTools>[0]["service"];
+
+  const registry = createToolRegistry();
+  for (const tool of createResourceTools({ service: fakeService })) {
+    registry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({ registry });
+
+  const [query] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "memory",
+        query: "q",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(query.status, "completed");
+  assert.equal(
+    (entriesOf(json(query.content))[0].ref),
+    undefined
+  );
+
+  const [read] = await dispatcher.dispatch(
+    [
+      toolCall("call_2", "resource__read", {
+        providerId: "memory_1",
+        documentId: "doc",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(read.status, "failed");
+  assert.equal(
+    (read.metadata as { errorCode?: string }).errorCode,
+    "handler_error"
+  );
+
+  const [catalog] = await dispatcher.dispatch(
+    [toolCall("call_3", "capability__list", {})],
+    testContext()
+  );
+  assert.equal(catalog.status, "failed");
+  assert.equal(
+    (catalog.metadata as { errorCode?: string }).errorCode,
+    "handler_error"
+  );
+});
+
+test("non-canonical read identities serialize without a ref", async () => {
+  const fakeService = {
+    access: TOOL_ACCESS,
+    createCallContext() {
+      return {
+        access: TOOL_ACCESS,
+        generation: 1,
+        requestId: "req",
+        signal: new AbortController().signal,
+        limits: TEST_LIMITS,
+      };
+    },
+    async query() {
+      return {
+        entries: [],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+    async read() {
+      return {
+        ref: { providerId: "memory_1", documentId: "doc" },
+        entry: resourceEntry({ sourceId: "not-canonical" }),
+        references: [
+          {
+            id: "ref",
+            source: "knowledge",
+            documentId: "not-canonical",
+            contentHash: "hash",
+          },
+        ],
+        truncated: false,
+      };
+    },
+    async listCapabilities() {
+      return { items: [], truncated: false };
+    },
+  } as unknown as Parameters<typeof createResourceTools>[0]["service"];
+  const registry = createToolRegistry();
+  for (const tool of createResourceTools({ service: fakeService })) {
+    registry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({ registry });
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__read", {
+        providerId: "memory_1",
+        documentId: "doc",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(result.status, "completed");
+  const body = json(result.content);
+  assert.equal(
+    (body.entry as Record<string, unknown>).ref,
+    undefined
+  );
+  const references = body.references as Array<Record<string, unknown>>;
+  assert.equal(references[0].ref, undefined);
+});
