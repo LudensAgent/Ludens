@@ -23,7 +23,9 @@
     "./events": "./src/events/index.ts",
     "./events/*": "./src/events/*",
     "./execution": "./src/execution/index.ts",
-    "./execution/*": "./src/execution/*"
+    "./execution/*": "./src/execution/*",
+    "./extensions": "./src/extensions/index.ts",
+    "./extensions/*": "./src/extensions/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

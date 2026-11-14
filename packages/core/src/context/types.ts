@@ -199,9 +199,37 @@ export interface ContextPortSearchRequest {
   signal?: AbortSignal;
 }
 
+export interface ContextRetrievalProviderIssue {
+  providerId: string;
+  code: string;
+  retryable: boolean;
+  message: string;
+}
+
+/**
+ * Provider-level completeness evidence for one retrieval source. It is kept
+ * separate from entries so a partial source cannot be mistaken for an empty
+ * successful search. Types live in P3; P7 maps its own diagnostics into this
+ * shape without a reverse dependency.
+ */
+export interface ContextRetrievalDiagnostics {
+  completeness: "complete" | "partial";
+  failedProviderIds: string[];
+  notQueriedProviderIds: string[];
+  truncated: boolean;
+  issues: ContextRetrievalProviderIssue[];
+  nextCursor?: string;
+}
+
+export interface ContextRetrievalSourceDiagnostics
+  extends ContextRetrievalDiagnostics {
+  source: ContextRetrievalSource;
+}
+
 export interface ContextPortResult {
   entries: ContextEntry[];
   references: DocumentReference[];
+  diagnostics?: ContextRetrievalDiagnostics;
 }
 
 export interface MemoryPort {
@@ -503,6 +531,9 @@ export interface ContextRetrievalTrace {
    * contributed no selected entries.
    */
   omittedReferenceIds?: string[];
+
+  /** Provider-level completeness evidence for this source. */
+  diagnostics?: ContextRetrievalDiagnostics;
 }
 
 export interface ContextRetrievalResult {
@@ -515,6 +546,9 @@ export interface ContextRetrievalResult {
    */
   unavailableSources: ContextRetrievalSource[];
   traces: ContextRetrievalTrace[];
+
+  /** Present only when at least one source reported provider diagnostics. */
+  diagnostics?: ContextRetrievalSourceDiagnostics[];
 }
 
 export interface ContextBuildTrace {
@@ -543,6 +577,9 @@ export interface ContextBuildTrace {
   selectedGroupIds?: string[];
   droppedGroups?: ContextDroppedGroupTrace[];
   retrieval?: ContextRetrievalTrace[];
+
+  /** Provider completeness evidence retained alongside per-source traces. */
+  retrievalDiagnostics?: ContextRetrievalSourceDiagnostics[];
 
   builtAt: number;
   durationMs: number;
@@ -582,6 +619,9 @@ export interface ContextBuildResult {
   droppedEntryIds: string[];
   trimmedMessageIds: MessageId[];
   unavailableSources: string[];
+
+  /** Present only when at least one source reported provider diagnostics. */
+  retrievalDiagnostics?: ContextRetrievalSourceDiagnostics[];
 
   trace: ContextBuildTrace;
 }

@@ -1,0 +1,227 @@
+# P7 Extension Provider 操作手册
+
+| 项目 | 内容 |
+|---|---|
+| 范围 | `@ludens/core/extensions` |
+| 设计基线 | `ops/mind-runtime/ludens-mind-runtime-p7-external-cognition-final-implementation-zh.md` |
+| ADR | `docs/adr/0009-external-cognitive-resources-p7.md` |
+| 状态 | P7 A+B 接缝；真实后端接入需单独验收（C 级） |
+
+本手册描述如何实现 Provider、Adapter 与组合层接线。它不授予权限，也不
+规定 Agent 必须查询什么。
+
+## 1. Provider 类型与来源
+
+| kind | 查询方法 | `ContextEntry.source` | 文档引用 |
+|---|---|---|---|
+| `memory` | `search` | `memory` | 不允许 |
+| `knowledge` | `search` / `read?` | `knowledge` | `knowledge` |
+| `cognitive` | `query` | `cognitive` | 不允许 |
+| `worldState` | `getCurrentState` | `world` | 不允许 |
+| `capability` | `search` / `read?` / `list?` | `skill` | `skill` |
+
+Provider 必须声明 `id`、`kind`、`scope`；adapter-scope 还必须声明
+`adapterId`。不要用方法形状猜 kind。
+
+Provider 返回的 entry/reference 身份在 P7 接收边界被命名空间化：
+
+- `entry.id` 是 Provider 内局部标识，不必全局唯一。
+- `entry.sourceId` 是 Provider 内文档标识；进入 P3 后变成规范文档身份。
+- `DocumentReference.documentId` 是 Provider 内文档标识；`version`/
+  `section`/`contentHash` 必须能定位实际版本/章节。
+- 不要把任意文件路径或 URL 放进 `documentId`；通用 read 不接受任意路径。
+
+## 2. 访问范围
+
+`ResourceAccessContext` 由组合层创建，包含：
+
+```text
+sessionId + principalKey + binding?
+binding = adapterId + worldKey + executionBindingKey
+```
+
+- `executionBindingKey` 从 P6 `ExecutionBinding {portId, scopeId}` 确定性派生。
+- 工具参数与模型输出不得构造/覆盖这些字段。
+- adapter-scope Provider 只在匹配 binding 下可见；general-scope 不表示
+  可以读取所有 Session/世界的私有数据。
+- 查询前落实访问范围，不先向后端查出全部数据再过滤。
+
+## 3. 结果契约
+
+Provider 查询返回：
+
+```ts
+{
+  entries, references,
+  completeness: "complete" | "partial",
+  issues, truncated,
+  nextCursor?
+}
+```
+
+约束：
+
+- `completeness` 只描述本次声明范围内是否所有目标 Provider 正常返回。
+- 部分失败必须用 `partial` + `issues` 表达；不要返回空成功。
+- `nextCursor` 只在确实有下一页时返回；不能凭返回条数猜。
+- entry content/title/reference 数量、issue 数量/消息、cursor 长度都有
+  硬上限；P7 还会应用本次调用的更紧预算。
+- 非 worldState 不得声明 `freshness: current`；历史记忆/文档不是当前
+  观察。缺少 `observedAt` 时不要把 `retrievedAt` 当作观察时间。
+- DocumentReference 只用于真正的 knowledge/skill 来源；memory/world/
+  cognitive 使用 entry/证据引用。
+
+### 错误与取消
+
+- 抛出错误 -> 该 Provider 失败；P7 保留其他成功 Provider 的数据并标记
+  partial。全部失败 -> `provider_unavailable`。
+- 超时 -> `provider_timeout`；调用方取消 -> `cancelled`；迟到结果不会被
+  接纳。
+- 错误消息必须脱敏；不要放凭据、连接串、完整堆栈或原始世界数据。
+- 非法 entry/reference/issue 归属/大小 -> `provider_invalid_result`，
+  整个 Provider 结果失败。
+
+## 4. Read 语义
+
+- `mode: "exact"` 必须提供 `version` 或 `contentHash` 锚点；Provider 返回
+  的版本/章节/hash 必须与请求一致，否则 `resource_version_changed`。
+- `mode: "latest"` 允许返回新版本；新 ref 会返回给调用方。
+- P2 `resource__read` 省略 `mode` 时：ref 带 version/contentHash 即
+  `exact`，无锚点才用 `latest`；显式 mode 始终优先。精确版本不可得时
+  明确失败，不自动改读最新版。
+- `null` 表示 Provider 确认资源不存在；`undefined` 是非法结果
+  （`provider_invalid_result`），不能当作“不存在”。
+- `nextCursor` 必须是 Provider 自己声明的续页游标；P7 会包装并绑定
+  Provider/文档/version/section/hash/access/generation/catalogRevision。
+- 正文超过本次 `maxReadChars` 时 P7 截断并标记；截断文本不能冒充完整原文，
+  原始 `contentHash` 保留。
+- Read 只路由到 `ref.providerId`；不得在 A 失败后转向 B 搜索同名 ID。
+
+## 5. Capability / Skill
+
+```ts
+interface CapabilityDescriptor {
+  id; ownerId; providerId?; name; description;
+  kind: "skill" | "tool" | "api";
+  availability; unavailableReason?; version?; tags?;
+  documentRef?;
+  usage:
+    | { type: "guide"; relatedTools? }
+    | { type: "tool"; executionToolName };
+}
+```
+
+- `ownerId`/`providerId` 由注册/Provider 身份派生；descriptor 不能改写。
+- guide Skill 不需要 `executionToolName`；它可以指导组合多个工具。
+- tool Skill 必须指向当前 P2 工具视图；工具缺失/不可用时 P7 降级为
+  `unavailable` 并保留原因。可用性仍受 P2 AccessPolicy 约束。
+- `capability__list` 只返回轻量元数据；正文通过 `resource__read` 读取。
+- 读到 Skill 不等于自动执行；执行由 Agent 选择 P2/P6 工具。
+- 工具闭包绑定一个 `ResourceAccessContext`；Handler 校验
+  `ToolCallContext.sessionId` 与绑定一致，跨 Session 安装/调用返回
+  `resource_access_denied`。参数不暴露 sessionId，不能替代这项检查。
+
+## 6. Adapter Manifest 与生命周期
+
+```ts
+interface GameAdapterManifest {
+  adapterId; gameId; gameVersion?;
+  extensionVersion; capabilities; eventTypes;
+}
+```
+
+Adapter 可实现：
+
+- `getToolProviders()`：返回 `ToolProviderPort[]`；P7 只读取工具定义，
+  不调用嵌套 Provider 的 initialize/shutdown。
+- `getResourceProviders()`：返回五类 Provider。
+- `getEventSource()` + `getEventNormalizer()`：必须成对；订阅/解绑由
+  组合层负责。
+- `getExecutionPort()`：binding 必须与当前 `executionBindingKey` 一致；
+  有 long-running 工具时应提供。
+- `initialize()/shutdown()`：P7 每次激活/卸载调用一次。
+
+激活顺序：
+
+1. 注册候选（不可见）。
+2. 预检 manifest/kind/身份/工具名/目录/事件/执行 binding。
+3. Adapter initialize（超时）。
+4. 组合层 `ExtensionLifecycleGuard` 独占窗口重新检查 blockers。
+5. 提交工具注册与 Resource View，generation + 1。
+6. 成功后开放新请求；失败回滚；回滚失败保持 admission closed。
+
+`ExtensionLifecycleGuard` 必须由组合层实现，并共享 Run/查询/执行接纳窗口。
+P7 在无守卫、in-flight 查询、另一个 active adapter 或 guard blockers 时
+返回 `activation_blocked`；它不会自动取消执行、释放 unknown 占用或清空
+P5 队列。
+
+工具所有权：
+
+- 只注销本 registration 注册且 handler 仍匹配的工具；同名不足以证明
+  所有权。
+- 同名冲突在提交前失败，不覆盖 Core 或别人的工具。
+- `externalExecutionOwner: p6` 原样保留，不从 Skill 文本或模型参数推导。
+
+## 7. 组合层接线清单
+
+- [ ] 为每个 Session/绑定创建一份 Registry；不要全局共享可变 live view。
+- [ ] 提供 `ResourceAccessContext`（含 binding）与 `ExtensionLifecycleGuard`。
+- [ ] 注册通用 Provider / Adapter，再 `activate`，再 `getContextPorts()`。
+- [ ] 将 `createResourceTools({service: registry})` 注册到 P2 ToolRegistry。
+- [ ] P3 Context Engine 使用 `registry.getContextPorts()`。
+- [ ] P5 订阅/解绑使用组合层捕获的 Source/Normalizer；不要用 live getter
+      重新解释迟到回调。
+- [ ] P6 Runtime 持有固定 ExecutionPort/binding；旧执行/通知解决前不要
+      卸载旧 Adapter。
+- [ ] 生产环境接入共享接纳窗口；T7 测试守卫不等于生产安全证明。
+- [ ] 守卫覆盖整个 Run/Context Build（含两次 Port 查询之间），而不是只
+      覆盖单次 Provider 调用；否则同一 Build 可能混用两代视图。
+- [ ] `resource__read` 省略 mode 时的 exact/latest 规则由工具实现；不要
+      在组合层重写或强制改成 latest。
+- [ ] 工具实例只安装到其绑定的 Session ToolRegistry；跨 Session 复用
+      必须经过明确的重新绑定/授权，不能只依赖闭包里的 AccessContext。
+
+## 8. 真实后端接入（C 级）检查清单
+
+- [ ] 连接、认证、超时、重试、取消语义可观察。
+- [ ] 后端分页与 `nextCursor` 真实可用；不伪造“还有下一页”。
+- [ ] 模型可见的 cursor 有独立预算或会话级短句柄；超限时明确报告无法
+      继续分页，不声称已读完。SHA-256 摘要不是压缩或授权机制。
+- [ ] 文档版本/章节/hash 与来源时间可追溯。
+- [ ] 空间记忆绑定 worldKey、维度/坐标系与观察时间。
+- [ ] 当前观察标注 `observedAt`；过期时返回 stale/unknown 或重新采样。
+- [ ] 经济估计带依据、假设与不确定性，不直接改目标/权限。
+- [ ] 失败、部分失败、取消、恢复与重新观察有测试证据。
+- [ ] 未接入前不要写“生产可用”或“真实模型已证明 Skill 选择质量”。
+
+## 9. 不支持的用法
+
+- 通过 Provider 自动写入长期记忆、自动总结对话或调用未配置的模型服务。
+- 用通用 `resource__read` 读取任意文件/URL。
+- 用 Provider 结果覆盖 System/Runtime 指令、权限、目标或 Reasoning Mode。
+- 用 P7 自动选择来源、重排跨来源结果或执行 Skill。
+- 在 P7 内实现游戏地图、方块、配方或导航算法。
+
+## 10. 错误码速查
+
+| code | 含义 |
+|---|---|
+| `invalid_input` | 参数、Manifest、Provider 或工具定义不合法 |
+| `provider_not_found` | 当前视图没有授权 Provider/来源 |
+| `provider_unavailable` | 所有目标 Provider 失败或不可用 |
+| `provider_timeout` | 查询/读取超时 |
+| `provider_invalid_result` | Provider 返回非法/越权/超限结果 |
+| `resource_not_found` | Read 确认资源不存在（null） |
+| `resource_version_changed` | exact 版本/章节/hash 已变化 |
+| `resource_access_denied` | 调用上下文/权限/limits 不匹配 |
+| `unsupported_operation` | 该 Provider 不支持 read/list 等操作 |
+| `binding_mismatch` | Adapter/Provider/ExecutionPort 与当前绑定不一致 |
+| `stale_resource_view` | 调用或 cursor 属于旧 generation/catalog |
+| `query_budget_exceeded` | 响应字节预算裁剪时作为 ResourceIssue 报告；条目/正文预算超限以截断标记，不作为异常抛出 |
+| `adapter_not_found` | 未注册的 Adapter |
+| `activation_blocked` | 生命周期守卫/在途请求/admission 关闭 |
+| `tool_name_conflict` | 工具同名冲突 |
+| `activation_failed` | 预检、initialize 或提交阶段失败 |
+| `rollback_failed` | 激活失败且回滚不完整；admission 保持关闭 |
+| `cleanup_failed` | Adapter/Tool 清理未完成，可 `retryCleanup` |
+| `cancelled` | 调用被取消 |

@@ -45,6 +45,7 @@ import {
 import { validateContextFocus } from "@ludens/core/context/validation.ts";
 import { createContextValidator } from "@ludens/core/context/validator.ts";
 import type {
+  ContextRetrievalSourceDiagnostics,
   CompactionRequest,
   CompactionResult,
   ContextBuildRequest,
@@ -66,6 +67,17 @@ function invalidRequest(message: string): ContextError {
 
 function budgetExhausted(message: string, details: Record<string, unknown>): ContextError {
   return new ContextError("budget_exhausted", message, { details });
+}
+
+function cloneDiagnostics(
+  diagnostics: ContextRetrievalSourceDiagnostics[] | undefined
+): ContextRetrievalSourceDiagnostics[] | undefined {
+  return diagnostics?.map((item) => ({
+    ...item,
+    failedProviderIds: [...item.failedProviderIds],
+    notQueriedProviderIds: [...item.notQueriedProviderIds],
+    issues: item.issues.map((issue) => ({ ...issue })),
+  }));
 }
 
 function mergeDocumentRefs(
@@ -561,6 +573,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         activeContextVersion: active.version,
         transcriptAnchor: active.transcriptAnchor,
         ...(unreadHistory === undefined ? {} : { unreadHistory }),
+        ...(retrieval.diagnostics === undefined
+          ? {}
+          : {
+              retrievalDiagnostics: cloneDiagnostics(
+                retrieval.diagnostics
+              ),
+            }),
         budget: input.profile.budget,
         breakdown: assembled.breakdown,
         builtAt,
@@ -581,6 +600,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         droppedEntryIds: [...dropped.keys()],
         trimmedMessageIds: selection.trimmedMessageIds,
         unavailableSources: retrieval.unavailableSources,
+        ...(retrieval.diagnostics === undefined
+          ? {}
+          : {
+              retrievalDiagnostics: cloneDiagnostics(
+                retrieval.diagnostics
+              ),
+            }),
         trace,
       };
     },

@@ -21,9 +21,11 @@ import type {
   ContextPortResult,
   ContextPortSearchRequest,
   ContextPorts,
+  ContextRetrievalDiagnostics,
   ContextRetrievalPlan,
   ContextRetrievalResult,
   ContextRetrievalSource,
+  ContextRetrievalSourceDiagnostics,
   ContextRetrievalTrace,
   DocumentReference,
 } from "@ludens/core/context/types.ts";
@@ -65,6 +67,185 @@ const RETRIEVAL_SOURCES: ReadonlySet<string> = new Set(
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);
+}
+
+function isCancellationError(error: unknown): boolean {
+  return (
+    (isContextError(error) && error.code === "cancelled") ||
+    (isRecord(error) && error.code === "cancelled")
+  );
+}
+
+const MAX_DIAGNOSTIC_ISSUES = 32;
+const MAX_DIAGNOSTIC_MESSAGE = 500;
+const MAX_DIAGNOSTIC_CONTENT = 600;
+const MAX_DIAGNOSTIC_ITEMS = 8;
+
+function parseProviderIds(
+  value: unknown,
+  label: string
+): string[] {
+  if (!Array.isArray(value)) {
+    throw new ContextError(
+      "invalid_context",
+      `${label} must be an array`
+    );
+  }
+  const ids: string[] = [];
+  for (const item of value) {
+    if (!isNonEmptyString(item)) {
+      throw new ContextError(
+        "invalid_context",
+        `${label} must contain non-empty strings`
+      );
+    }
+    if (!ids.includes(item)) {
+      ids.push(item);
+    }
+  }
+  return ids.slice(0, MAX_DIAGNOSTIC_ISSUES);
+}
+
+function parseRetrievalDiagnostics(
+  value: unknown,
+  label: string
+): ContextRetrievalDiagnostics {
+  if (!isRecord(value)) {
+    throw new ContextError(
+      "invalid_context",
+      `${label} must be an object`
+    );
+  }
+  if (
+    value.completeness !== "complete" &&
+    value.completeness !== "partial"
+  ) {
+    throw new ContextError(
+      "invalid_context",
+      `${label}.completeness is invalid`
+    );
+  }
+  if (typeof value.truncated !== "boolean") {
+    throw new ContextError(
+      "invalid_context",
+      `${label}.truncated must be a boolean`
+    );
+  }
+  if (!Array.isArray(value.issues)) {
+    throw new ContextError(
+      "invalid_context",
+      `${label}.issues must be an array`
+    );
+  }
+  const issues = value.issues
+    .slice(0, MAX_DIAGNOSTIC_ISSUES)
+    .map((item, index) => {
+      const itemLabel = `${label}.issues[${index}]`;
+      if (!isRecord(item)) {
+        throw new ContextError(
+          "invalid_context",
+          `${itemLabel} must be an object`
+        );
+      }
+      if (!isNonEmptyString(item.providerId)) {
+        throw new ContextError(
+          "invalid_context",
+          `${itemLabel}.providerId is invalid`
+        );
+      }
+      if (!isNonEmptyString(item.code)) {
+        throw new ContextError(
+          "invalid_context",
+          `${itemLabel}.code is invalid`
+        );
+      }
+      if (typeof item.retryable !== "boolean") {
+        throw new ContextError(
+          "invalid_context",
+          `${itemLabel}.retryable is invalid`
+        );
+      }
+      if (typeof item.message !== "string") {
+        throw new ContextError(
+          "invalid_context",
+          `${itemLabel}.message is invalid`
+        );
+      }
+      return {
+        providerId: item.providerId,
+        code: item.code,
+        retryable: item.retryable,
+        message:
+          item.message.length <= MAX_DIAGNOSTIC_MESSAGE
+            ? item.message
+            : `${item.message.slice(0, MAX_DIAGNOSTIC_MESSAGE - 3)}...`,
+      };
+    });
+  if (value.nextCursor !== undefined && !isNonEmptyString(value.nextCursor)) {
+    throw new ContextError(
+      "invalid_context",
+      `${label}.nextCursor is invalid`
+    );
+  }
+  return {
+    completeness: value.completeness,
+    failedProviderIds: parseProviderIds(
+      value.failedProviderIds,
+      `${label}.failedProviderIds`
+    ),
+    notQueriedProviderIds: parseProviderIds(
+      value.notQueriedProviderIds,
+      `${label}.notQueriedProviderIds`
+    ),
+    truncated: value.truncated,
+    issues,
+    ...(value.nextCursor === undefined
+      ? {}
+      : { nextCursor: value.nextCursor }),
+  };
+}
+
+function diagnosticEntry(
+  source: ContextRetrievalSource,
+  diagnostics: ContextRetrievalDiagnostics,
+  now: number
+): ContextEntry {
+  const providers = [
+    ...new Set([
+      ...diagnostics.failedProviderIds,
+      ...diagnostics.notQueriedProviderIds,
+    ]),
+  ].slice(0, MAX_DIAGNOSTIC_ITEMS);
+  const codes = [
+    ...new Set(diagnostics.issues.map((item) => item.code)),
+  ].slice(0, MAX_DIAGNOSTIC_ITEMS);
+  const detail = [
+    providers.length === 0 ? "" : `providers: ${providers.join(", ")}`,
+    codes.length === 0 ? "" : `issues: ${codes.join(", ")}`,
+  ]
+    .filter((part) => part.length > 0)
+    .join("; ");
+  const content = `Retrieval diagnostic: ${source} results are incomplete${
+    detail.length === 0 ? "" : ` (${detail})`
+  }. Do not treat them as exhaustive.`;
+  return {
+    id: `ctx_retrieval_diagnostic_${source}`,
+    type: "observation",
+    source: "runtime",
+    title: "Retrieval diagnostic",
+    content:
+      content.length <= MAX_DIAGNOSTIC_CONTENT
+        ? content
+        : `${content.slice(0, MAX_DIAGNOSTIC_CONTENT - 3)}...`,
+    createdAt: now,
+    provenance: "source",
+    freshness: "current",
+    synthetic: true,
+    metadata: {
+      retrievalSource: source,
+      completeness: "partial",
+    },
+  };
 }
 
 function validatePlan(plan: unknown): ContextRetrievalPlan {
@@ -124,7 +305,11 @@ function validatePlan(plan: unknown): ContextRetrievalPlan {
 function validatePortResult(
   value: unknown,
   label: string
-): { entries: ContextEntry[]; references: DocumentReference[] } {
+): {
+  entries: ContextEntry[];
+  references: DocumentReference[];
+  diagnostics?: ContextRetrievalDiagnostics;
+} {
   if (!isRecord(value)) {
     throw new ContextError(
       "invalid_context",
@@ -146,6 +331,14 @@ function validatePortResult(
     references: references.map((reference, index) =>
       parseDocumentReference(reference, `${label}.references[${index}]`)
     ),
+    ...(value.diagnostics === undefined
+      ? {}
+      : {
+          diagnostics: parseRetrievalDiagnostics(
+            value.diagnostics,
+            `${label}.diagnostics`
+          ),
+        }),
   };
 }
 
@@ -255,6 +448,7 @@ export function createContextRetriever(
       const entryIds = new Set<string>();
       const referenceIds = new Set<string>();
       const unavailableSources: ContextRetrievalSource[] = [];
+      const sourceDiagnostics: ContextRetrievalSourceDiagnostics[] = [];
       const traces: ContextRetrievalTrace[] = [];
       const query = plan.query ?? "";
 
@@ -268,7 +462,18 @@ export function createContextRetriever(
           error: unknown,
           status: "unavailable" | "failed"
         ): void => {
-          if (isContextError(error) && error.code === "cancelled") {
+          if (isCancelled(request.signal) || isCancellationError(error)) {
+            throw new ContextError(
+              "cancelled",
+              "retrieval was cancelled",
+              { cause: error }
+            );
+          }
+          if (
+            isContextError(error) &&
+            error.code === "provider_required_unavailable" &&
+            required.has(source)
+          ) {
             throw error;
           }
           const trace: ContextRetrievalTrace = {
@@ -375,6 +580,30 @@ export function createContextRetriever(
 
         try {
           const parsed = validatePortResult(result, source);
+          if (isCancelled(request.signal)) {
+            throw new ContextError("cancelled", "retrieval was cancelled");
+          }
+          if (parsed.diagnostics !== undefined) {
+            if (
+              required.has(source) &&
+              parsed.diagnostics.completeness === "partial"
+            ) {
+              throw new ContextError(
+                "provider_required_unavailable",
+                `required retrieval source ${source} is incomplete`,
+                {
+                  details: {
+                    source,
+                    diagnostics: parsed.diagnostics,
+                  },
+                }
+              );
+            }
+            sourceDiagnostics.push({
+              source,
+              ...parsed.diagnostics,
+            });
+          }
           const omittedEntryIds: string[] = [];
           let acceptedEntries = 0;
           for (const entry of parsed.entries) {
@@ -397,6 +626,20 @@ export function createContextRetriever(
             referenceIds.add(reference.id);
             references.push(reference);
           }
+          if (
+            parsed.diagnostics !== undefined &&
+            parsed.diagnostics.completeness === "partial"
+          ) {
+            const diagnostic = diagnosticEntry(
+              source,
+              parsed.diagnostics,
+              clock()
+            );
+            if (!entryIds.has(diagnostic.id)) {
+              entryIds.add(diagnostic.id);
+              entries.push(diagnostic);
+            }
+          }
           traces.push({
             source,
             status: "ok",
@@ -408,6 +651,9 @@ export function createContextRetriever(
             ...(omittedReferenceIds.length === 0
               ? {}
               : { omittedReferenceIds }),
+            ...(parsed.diagnostics === undefined
+              ? {}
+              : { diagnostics: parsed.diagnostics }),
           });
         } catch (error) {
           fail(error);
@@ -418,7 +664,15 @@ export function createContextRetriever(
         throw new ContextError("cancelled", "retrieval was cancelled");
       }
 
-      return { entries, references, unavailableSources, traces };
+      return {
+        entries,
+        references,
+        unavailableSources,
+        traces,
+        ...(sourceDiagnostics.length === 0
+          ? {}
+          : { diagnostics: sourceDiagnostics }),
+      };
     },
   };
 }
