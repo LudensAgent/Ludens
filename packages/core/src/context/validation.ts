@@ -1,0 +1,312 @@
+import {
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPlainObject,
+  isPositiveInteger,
+  isRecord,
+  isStringArray,
+} from "@ludens/core/protocol/guards.ts";
+import { ContextError } from "@ludens/core/context/errors.ts";
+import type {
+  ContextEntry,
+  ContextEntryType,
+  ContextFreshness,
+  ContextProvenance,
+  ContextSignal,
+  ContextSourceKind,
+  DocumentReference,
+} from "@ludens/core/context/types.ts";
+
+const ENTRY_TYPES: ReadonlySet<string> = new Set<ContextEntryType>([
+  "observation",
+  "tool_result",
+  "skill",
+  "knowledge",
+  "memory",
+  "document",
+  "decision",
+  "state",
+  "event",
+  "execution",
+]);
+
+const SOURCE_KINDS: ReadonlySet<string> = new Set<ContextSourceKind>([
+  "session",
+  "memory",
+  "knowledge",
+  "skill",
+  "world",
+  "cognitive",
+  "event",
+  "execution",
+  "runtime",
+]);
+
+const PROVENANCES: ReadonlySet<string> = new Set<ContextProvenance>([
+  "source",
+  "extracted",
+  "summary",
+  "inferred",
+]);
+
+const FRESHNESS_VALUES: ReadonlySet<string> = new Set<ContextFreshness>([
+  "current",
+  "recent",
+  "historical",
+  "unknown",
+]);
+
+function invalid(label: string, message: string): ContextError {
+  return new ContextError("invalid_context", `${label} ${message}`);
+}
+
+function optionalNonEmptyString(
+  raw: Record<string, unknown>,
+  field: string,
+  label: string
+): string | undefined {
+  const value = raw[field];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isNonEmptyString(value)) {
+    throw invalid(label, `has an invalid ${field}`);
+  }
+  return value;
+}
+
+function optionalString(
+  raw: Record<string, unknown>,
+  field: string,
+  label: string
+): string | undefined {
+  const value = raw[field];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw invalid(label, `has an invalid ${field}`);
+  }
+  return value;
+}
+
+/**
+ * Validates one externally supplied context entry.
+ *
+ * Unknown fields are discarded so provider payloads cannot smuggle additional
+ * structure into the request. The result is a plain, typed value.
+ */
+export function parseContextEntry(
+  value: unknown,
+  label: string
+): ContextEntry {
+  if (!isRecord(value)) {
+    throw invalid(label, "must be an object");
+  }
+  if (!isNonEmptyString(value.id)) {
+    throw invalid(label, "must have a non-empty id");
+  }
+  if (typeof value.type !== "string" || !ENTRY_TYPES.has(value.type)) {
+    throw invalid(label, "has an invalid type");
+  }
+  if (
+    typeof value.source !== "string" ||
+    !SOURCE_KINDS.has(value.source)
+  ) {
+    throw invalid(label, "has an invalid source");
+  }
+  if (typeof value.content !== "string") {
+    throw invalid(label, "must have string content");
+  }
+  if (!isNonNegativeInteger(value.createdAt)) {
+    throw invalid(label, "must have a non-negative createdAt");
+  }
+  if (
+    typeof value.provenance !== "string" ||
+    !PROVENANCES.has(value.provenance)
+  ) {
+    throw invalid(label, "has an invalid provenance");
+  }
+  if (
+    typeof value.freshness !== "string" ||
+    !FRESHNESS_VALUES.has(value.freshness)
+  ) {
+    throw invalid(label, "has an invalid freshness");
+  }
+  if (
+    value.transcriptSequence !== undefined &&
+    !isPositiveInteger(value.transcriptSequence)
+  ) {
+    throw invalid(label, "has an invalid transcriptSequence");
+  }
+  if (
+    value.tokenCount !== undefined &&
+    !isNonNegativeInteger(value.tokenCount)
+  ) {
+    throw invalid(label, "has an invalid tokenCount");
+  }
+  if (
+    value.expiresAt !== undefined &&
+    !isNonNegativeInteger(value.expiresAt)
+  ) {
+    throw invalid(label, "has an invalid expiresAt");
+  }
+  if (
+    value.importance !== undefined &&
+    (typeof value.importance !== "number" ||
+      !Number.isFinite(value.importance))
+  ) {
+    throw invalid(label, "has an invalid importance");
+  }
+  if (
+    value.synthetic !== undefined &&
+    typeof value.synthetic !== "boolean"
+  ) {
+    throw invalid(label, "has an invalid synthetic flag");
+  }
+  if (value.references !== undefined && !isStringArray(value.references)) {
+    throw invalid(label, "has invalid references");
+  }
+  if (
+    (value.provenance === "extracted" || value.provenance === "summary") &&
+    (value.references === undefined || value.references.length === 0)
+  ) {
+    throw invalid(
+      label,
+      "must retain references for extracted or summary content"
+    );
+  }
+  if (
+    value.metadata !== undefined &&
+    !isPlainObject(value.metadata)
+  ) {
+    throw invalid(label, "has invalid metadata");
+  }
+
+  const sourceId = optionalString(value, "sourceId", label);
+  const sourceVersion = optionalString(value, "sourceVersion", label);
+  const title = optionalString(value, "title", label);
+  const contentHash = optionalNonEmptyString(value, "contentHash", label);
+
+  return {
+    id: value.id,
+    type: value.type as ContextEntryType,
+    source: value.source as ContextSourceKind,
+    content: value.content,
+    createdAt: value.createdAt,
+    provenance: value.provenance as ContextProvenance,
+    freshness: value.freshness as ContextFreshness,
+    ...(sourceId === undefined ? {} : { sourceId }),
+    ...(sourceVersion === undefined ? {} : { sourceVersion }),
+    ...(title === undefined ? {} : { title }),
+    ...(contentHash === undefined ? {} : { contentHash }),
+    ...(value.transcriptSequence === undefined
+      ? {}
+      : { transcriptSequence: value.transcriptSequence }),
+    ...(value.tokenCount === undefined
+      ? {}
+      : { tokenCount: value.tokenCount }),
+    ...(value.expiresAt === undefined ? {} : { expiresAt: value.expiresAt }),
+    ...(value.importance === undefined
+      ? {}
+      : { importance: value.importance }),
+    ...(value.synthetic === undefined
+      ? {}
+      : { synthetic: value.synthetic }),
+    ...(value.references === undefined
+      ? {}
+      : { references: [...value.references] }),
+    ...(value.metadata === undefined
+      ? {}
+      : { metadata: { ...value.metadata } }),
+  };
+}
+
+export function parseContextSignal(
+  value: unknown,
+  label: string
+): ContextSignal {
+  if (!isRecord(value)) {
+    throw invalid(label, "must be an object");
+  }
+  if (!isNonEmptyString(value.id)) {
+    throw invalid(label, "must have a non-empty id");
+  }
+  if (
+    value.kind !== "event" &&
+    value.kind !== "observation" &&
+    value.kind !== "execution"
+  ) {
+    throw invalid(label, "has an invalid kind");
+  }
+  if (!isNonEmptyString(value.summary)) {
+    throw invalid(label, "must have a non-empty summary");
+  }
+  if (!isNonNegativeInteger(value.createdAt)) {
+    throw invalid(label, "must have a non-negative createdAt");
+  }
+  if (value.source !== undefined && typeof value.source !== "string") {
+    throw invalid(label, "has an invalid source");
+  }
+  if (value.references !== undefined && !isStringArray(value.references)) {
+    throw invalid(label, "has invalid references");
+  }
+  if (
+    value.tokenCount !== undefined &&
+    !isNonNegativeInteger(value.tokenCount)
+  ) {
+    throw invalid(label, "has an invalid tokenCount");
+  }
+  return {
+    id: value.id,
+    kind: value.kind,
+    summary: value.summary,
+    createdAt: value.createdAt,
+    ...(value.source === undefined ? {} : { source: value.source }),
+    ...(value.references === undefined
+      ? {}
+      : { references: [...value.references] }),
+    ...(value.tokenCount === undefined
+      ? {}
+      : { tokenCount: value.tokenCount }),
+  };
+}
+
+export function parseDocumentReference(
+  value: unknown,
+  label: string
+): DocumentReference {
+  if (!isRecord(value)) {
+    throw invalid(label, "must be an object");
+  }
+  if (!isNonEmptyString(value.id)) {
+    throw invalid(label, "must have a non-empty id");
+  }
+  if (
+    value.source !== "skill" &&
+    value.source !== "knowledge" &&
+    value.source !== "file"
+  ) {
+    throw invalid(label, "has an invalid source");
+  }
+  if (!isNonEmptyString(value.documentId)) {
+    throw invalid(label, "must have a non-empty documentId");
+  }
+  if (!isNonEmptyString(value.contentHash)) {
+    throw invalid(label, "must have a non-empty contentHash");
+  }
+  const section = optionalString(value, "section", label);
+  const version = optionalString(value, "version", label);
+  const summary = optionalString(value, "summary", label);
+  const relevance = optionalString(value, "relevance", label);
+  return {
+    id: value.id,
+    source: value.source,
+    documentId: value.documentId,
+    contentHash: value.contentHash,
+    ...(section === undefined ? {} : { section }),
+    ...(version === undefined ? {} : { version }),
+    ...(summary === undefined ? {} : { summary }),
+    ...(relevance === undefined ? {} : { relevance }),
+  };
+}

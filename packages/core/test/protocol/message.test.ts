@@ -1,8 +1,43 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { toolResultToMessage } from "@ludens/core/protocol/message.ts";
+import {
+  isSummaryMessage,
+  toolResultToMessage,
+} from "@ludens/core/protocol/message.ts";
 import { toOpenAiChatRequest } from "@ludens/core/providers/openai-chat-mapper.ts";
 import { baseRequest } from "../helpers.ts";
+
+test("summary messages are identified by kind or the sum_ id convention", () => {
+  const cases = [
+    {
+      name: "summary metadata kind",
+      message: {
+        id: "msg_summary",
+        metadata: { kind: "summary" as const },
+      },
+      expected: true,
+    },
+    {
+      name: "sum_ id convention",
+      message: { id: "sum_1" },
+      expected: true,
+    },
+    {
+      name: "ordinary message",
+      message: { id: "msg_1" },
+      expected: false,
+    },
+    {
+      name: "other metadata kind",
+      message: { id: "msg_2", metadata: { kind: "runtime_notice" as const } },
+      expected: false,
+    },
+  ];
+
+  for (const { name, message, expected } of cases) {
+    assert.equal(isSummaryMessage(message), expected, name);
+  }
+});
 
 test("converts tool results and round-trips assistant reasoning content", () => {
   const completed = toolResultToMessage(

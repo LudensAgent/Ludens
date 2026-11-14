@@ -1,0 +1,1361 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ContextError } from "@ludens/core/context/errors.ts";
+import { groupMessages } from "@ludens/core/context/groups.ts";
+import { selectContext } from "@ludens/core/context/selector.ts";
+import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import type {
+  ContextEntry,
+  ContextProfile,
+  ContextSelectionRequest,
+} from "@ludens/core/context/types.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { MindTrigger } from "@ludens/core/session/types.ts";
+
+const estimator = createTokenEstimator({
+  asciiCharsPerToken: 4,
+  cjkCharsPerToken: 1,
+  digitCharsPerToken: 1,
+  punctuationCharsPerToken: 1,
+  jsonCharsPerToken: 1,
+  otherCharsPerToken: 1,
+  messageOverhead: 0,
+  toolOverhead: 0,
+  safetyRatio: 1,
+});
+
+const profile = (options: {
+  maxInputTokens?: number;
+  maxHistoryMessages?: number;
+  maxDynamicEntries?: number;
+} = {}): ContextProfile => ({
+  mode: "fast",
+  budget: {
+    maxInputTokens: options.maxInputTokens ?? 10_000,
+    maxOutputTokens: 100,
+  },
+  maxHistoryMessages: options.maxHistoryMessages ?? 10,
+  maxDynamicEntries: options.maxDynamicEntries ?? 10,
+  retrieval: "minimal",
+});
+
+const user = (
+  id: string,
+  content = "hello",
+  overrides: Partial<MindMessage> = {}
+): MindMessage => ({
+  id,
+  role: "user",
+  content,
+  createdAt: 1,
+  ...overrides,
+});
+
+const assistant = (
+  id: string,
+  content = "done",
+  overrides: Partial<MindMessage> = {}
+): MindMessage => ({
+  id,
+  role: "assistant",
+  content,
+  createdAt: 2,
+  ...overrides,
+});
+
+const assistantCall = (
+  id: string,
+  callId: string,
+  overrides: Partial<MindMessage> = {}
+): MindMessage => ({
+  id,
+  role: "assistant",
+  createdAt: 2,
+  toolCalls: [{ id: callId, name: "inspect", arguments: {} }],
+  ...overrides,
+});
+
+const at = (message: MindMessage, sequence: number) => ({
+  message,
+  transcriptSequence: sequence,
+});
+
+const scheduled: MindTrigger = { type: "scheduled", reason: "x" };
+
+function request(
+  overrides: Partial<ContextSelectionRequest> = {}
+): ContextSelectionRequest {
+  return {
+    profile: profile(),
+    trigger: scheduled,
+    focus: {},
+    signals: [],
+    groups: [],
+    activeExecutions: [],
+    retrievedEntries: [],
+    estimator,
+    fixedTokens: 0,
+    now: 100,
+    ...overrides,
+  };
+}
+
+function expectContextError(
+  fn: () => unknown,
+  code: ContextError["code"],
+  label: string
+): void {
+  assert.throws(
+    fn,
+    (error: unknown) => {
+      assert.ok(error instanceof ContextError, label);
+      assert.equal(error.code, code, label);
+      return true;
+    },
+    label
+  );
+}
+
+test("selection retains mandatory focus, executions, and the current turn", () => {
+  const trigger: MindTrigger = { type: "user_input", content: "go" };
+  const groups = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    trigger,
+    entries: [
+      at(user("msg_u1", "old", { metadata: { turnId: "turn_0" } }), 1),
+      at(assistant("msg_a1", "old reply"), 2),
+      at(user("msg_u2", "go", { metadata: { turnId: "turn_1" } }), 3),
+      at(assistant("msg_a2", "working", { metadata: { turnId: "turn_1" } }), 4),
+    ],
+  });
+
+  const result = selectContext(
+    request({
+      trigger,
+      groups,
+      focus: {
+        goal: {
+          id: "goal_1",
+          description: "reach safety",
+          status: "active",
+          constraints: ["do not attack"],
+        },
+        stateSummary: "standing near the gate",
+        activeTaskIds: ["task_1"],
+        importantDecisions: [
+          { id: "decision_1", summary: "avoid the north road" },
+        ],
+      },
+      activeExecutions: [
+        {
+          externalExecutionId: "exec_1",
+          status: "running",
+          capability: "move",
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u1", "msg_a1", "msg_u2", "msg_a2"]
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    [
+      "goal:goal_1",
+      "state:summary",
+      "state:tasks",
+      "decision:decision_1",
+      "execution:exec_1",
+    ]
+  );
+  assert.deepEqual(result.droppedGroups, []);
+  assert.deepEqual(result.droppedEntries, []);
+  assert.equal(result.historyTokens, 7);
+  assert.equal(result.dynamicEntries[0].references?.includes("goal:goal_1"), true);
+  assert.equal(
+    result.dynamicEntries[0].references?.includes("constraint:goal_1:0"),
+    true
+  );
+});
+
+test("selection trims whole groups and drops incomplete history", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(assistant("msg_a1"), 2),
+      at(user("msg_u2"), 3),
+      at(assistant("msg_a2"), 4),
+    ],
+  });
+  const trimmed = selectContext(
+    request({ groups, profile: profile({ maxHistoryMessages: 2 }) })
+  );
+  assert.deepEqual(
+    trimmed.history.map((message) => message.id),
+    ["msg_u2", "msg_a2"]
+  );
+  assert.deepEqual(
+    trimmed.droppedGroups.map((group) => [group.groupId, group.reason]),
+    [
+      ["group:seq:2", "max_history"],
+      ["group:seq:1", "max_history"],
+    ]
+  );
+  assert.deepEqual(
+    trimmed.trimmedMessageIds,
+    ["msg_u1", "msg_a1"]
+  );
+
+  const incomplete = groupMessages({
+    estimator,
+    entries: [at(assistantCall("msg_call", "call_1"), 1)],
+  });
+  const dropped = selectContext(request({ groups: incomplete }));
+  assert.deepEqual(dropped.history, []);
+  assert.deepEqual(
+    dropped.droppedGroups.map((group) => [group.groupId, group.reason]),
+    [["group:seq:1", "incomplete"]]
+  );
+});
+
+test("a pinned incomplete group is invalid context", () => {
+  const groups = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    entries: [
+      at(
+        assistantCall("msg_call", "call_1", { metadata: { turnId: "turn_1" } }),
+        1
+      ),
+    ],
+  });
+  expectContextError(
+    () => selectContext(request({ groups })),
+    "invalid_context",
+    "pinned incomplete group"
+  );
+});
+
+test("selection respects the hard input budget at group boundaries", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(assistant("msg_a1"), 2),
+      at(user("msg_u2"), 3),
+      at(assistant("msg_a2"), 4),
+    ],
+  });
+  const result = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 15 }),
+    })
+  );
+
+  // Scheduled trigger costs 11 tokens; the remaining 4 hold the newest three
+  // single-message groups. The oldest two-token group is trimmed whole.
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_a1", "msg_u2", "msg_a2"]
+  );
+  assert.deepEqual(result.trimmedMessageIds, ["msg_u1"]);
+  assert.deepEqual(result.droppedGroups, [
+    { groupId: "group:seq:1", reason: "over_limit" },
+  ]);
+
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          groups,
+          profile: profile({ maxInputTokens: 5 }),
+          fixedTokens: 10,
+        })
+      ),
+    "budget_exhausted",
+    "fixed tokens over budget"
+  );
+
+  const pinned = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    entries: [
+      at(user("msg_u", "hello", { metadata: { turnId: "turn_1" } }), 1),
+    ],
+  });
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          groups: pinned,
+          profile: profile({ maxInputTokens: 11 }),
+        })
+      ),
+    "budget_exhausted",
+    "pinned turn plus trigger over budget"
+  );
+});
+
+test("signals are selected newest-first within the optional cap", () => {
+  const result = selectContext(
+    request({
+      profile: profile({ maxDynamicEntries: 2 }),
+      signals: [
+        { id: "s1", kind: "event", summary: "one", createdAt: 1 },
+        { id: "s2", kind: "observation", summary: "two", createdAt: 2 },
+        { id: "s3", kind: "execution", summary: "three", createdAt: 3 },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "signal:s3", "signal:s2"]
+  );
+  assert.deepEqual(
+    result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["signal:s1", "max_dynamic_entries"]]
+  );
+
+  const tight = selectContext(
+    request({
+      profile: profile({ maxInputTokens: 12 }),
+      signals: [
+        { id: "s1", kind: "event", summary: "one", createdAt: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(tight.droppedEntries.map((item) => item.entry.id), [
+    "signal:s1",
+  ]);
+  assert.equal(tight.droppedEntries[0].reason, "over_limit");
+});
+
+test("retrieved entries displace older history but not recent history", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(user("msg_u2"), 2),
+      at(user("msg_u3"), 3),
+    ],
+  });
+  const retrieved: ContextEntry = {
+    id: "retrieved_1",
+    type: "knowledge",
+    source: "knowledge",
+    content: "abcd",
+    createdAt: 1,
+    provenance: "source",
+    freshness: "recent",
+  };
+
+  const result = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 16 }),
+      retrievedEntries: [retrieved],
+    })
+  );
+
+  // Trigger 10 + history 6 fills the 16-token budget; the 1-token retrieved
+  // entry displaces the oldest two-token group.
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u2", "msg_u3"]
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "retrieved_1"]
+  );
+  assert.deepEqual(result.droppedGroups, [
+    { groupId: "group:seq:1", reason: "over_limit" },
+  ]);
+
+  const tooLarge: ContextEntry = {
+    ...retrieved,
+    id: "retrieved_large",
+    content: "a".repeat(100),
+  };
+  const oversized = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 17 }),
+      retrievedEntries: [tooLarge],
+    })
+  );
+  assert.deepEqual(
+    oversized.history.map((message) => message.id),
+    ["msg_u1", "msg_u2", "msg_u3"]
+  );
+  assert.deepEqual(oversized.droppedEntries.map((item) => item.entry.id), [
+    "retrieved_large",
+  ]);
+  assert.equal(oversized.droppedEntries[0].reason, "over_limit");
+  assert.deepEqual(oversized.droppedGroups, []);
+});
+
+test("triggers become explicit dynamic facts without unknown payloads", () => {
+  const scheduledResult = selectContext(
+    request({ trigger: { type: "scheduled", reason: "maintenance" } })
+  );
+  assert.equal(scheduledResult.dynamicEntries[0].id, "trigger:scheduled");
+  assert.match(
+    scheduledResult.dynamicEntries[0].content,
+    /maintenance/
+  );
+
+  const gameEvent = selectContext(
+    request({
+      trigger: {
+        type: "game_event",
+        event: "rain started",
+        payload: { secret: "do not leak" },
+      },
+    })
+  );
+  assert.equal(gameEvent.dynamicEntries[0].id, "trigger:event");
+  assert.match(gameEvent.dynamicEntries[0].content, /rain started/);
+  assert.equal(
+    gameEvent.dynamicEntries[0].content.includes("secret"),
+    false
+  );
+
+  const withSignal = selectContext(
+    request({
+      trigger: { type: "game_event", event: "rain started", payload: {} },
+      signals: [
+        { id: "event_1", kind: "event", summary: "rain started", createdAt: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(
+    withSignal.dynamicEntries.map((entry) => entry.id),
+    ["trigger:event", "signal:event_1"],
+    "the trigger fact must survive even when a signal exists"
+  );
+
+  const completed = selectContext(
+    request({
+      trigger: {
+        type: "execution_completed",
+        externalExecutionId: "exec_1",
+        result: { secret: "do not leak" },
+      },
+    })
+  );
+  assert.equal(completed.dynamicEntries[0].id, "trigger:execution:exec_1");
+  assert.match(completed.dynamicEntries[0].content, /completed/);
+  assert.equal(
+    completed.dynamicEntries[0].content.includes("do not leak"),
+    false
+  );
+
+  const failed = selectContext(
+    request({
+      trigger: {
+        type: "execution_failed",
+        externalExecutionId: "exec_2",
+        error: new Error("boom"),
+      },
+    })
+  );
+  assert.match(failed.dynamicEntries[0].content, /failed/);
+  assert.match(failed.dynamicEntries[0].content, /Error details omitted/);
+});
+
+test("execution triggers keep both trigger and signal facts", () => {
+  const result = selectContext(
+    request({
+      trigger: {
+        type: "execution_completed",
+        externalExecutionId: "exec_1",
+        result: {},
+      },
+      signals: [
+        { id: "event", kind: "event", summary: "unrelated", createdAt: 1 },
+        {
+          id: "exec_without_ref",
+          kind: "execution",
+          summary: "other",
+          createdAt: 2,
+        },
+        {
+          id: "exec_signal",
+          kind: "execution",
+          summary: "done",
+          createdAt: 3,
+          references: ["execution:exec_1"],
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    [
+      "trigger:execution:exec_1",
+      "signal:exec_signal",
+      "signal:exec_without_ref",
+      "signal:event",
+    ]
+  );
+});
+
+test("retrieved duplicates and the optional dynamic cap are recorded", () => {
+  const retrieved: ContextEntry = {
+    id: "retrieved_1",
+    type: "memory",
+    source: "memory",
+    content: "abcd",
+    createdAt: 1,
+    provenance: "source",
+    freshness: "recent",
+  };
+
+  const duplicate = selectContext(
+    request({ retrievedEntries: [retrieved, { ...retrieved }] })
+  );
+  assert.deepEqual(
+    duplicate.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "retrieved_1"]
+  );
+  assert.deepEqual(
+    duplicate.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["retrieved_1", "duplicate"]]
+  );
+
+  const capped = selectContext(
+    request({
+      profile: profile({ maxDynamicEntries: 0 }),
+      retrievedEntries: [retrieved],
+    })
+  );
+  assert.deepEqual(
+    capped.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled"]
+  );
+  assert.deepEqual(
+    capped.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["retrieved_1", "max_dynamic_entries"]]
+  );
+});
+
+test("user input must already be present in the transcript", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [at(assistant("msg_a1"), 1)],
+  });
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          groups,
+          trigger: { type: "user_input", content: "go" },
+        })
+      ),
+    "invalid_context",
+    "missing current user input"
+  );
+});
+
+test("the newest optional history group is not displaced by retrieval", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [at(user("msg_u1"), 1)],
+  });
+  const retrieved: ContextEntry = {
+    id: "retrieved_1",
+    type: "knowledge",
+    source: "knowledge",
+    content: "abcdefghij",
+    createdAt: 1,
+    provenance: "source",
+    freshness: "recent",
+  };
+
+  const result = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 13 }),
+      retrievedEntries: [retrieved],
+    })
+  );
+
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u1"]
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled"]
+  );
+  assert.deepEqual(
+    result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["retrieved_1", "over_limit"]]
+  );
+});
+
+test("an incomplete group is a hard history window boundary", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(assistant("msg_a1"), 2),
+      at(assistantCall("msg_call", "call_1"), 3),
+    ],
+  });
+  const result = selectContext(request({ groups }));
+
+  assert.deepEqual(result.history, []);
+  assert.deepEqual(
+    result.droppedGroups.map((group) => [group.groupId, group.reason]),
+    [
+      ["group:seq:3", "incomplete"],
+      ["group:seq:2", "max_history"],
+      ["group:seq:1", "max_history"],
+    ]
+  );
+});
+
+test("cross-source dynamic ids are deduplicated", () => {
+  const result = selectContext(
+    request({
+      signals: [
+        { id: "s1", kind: "event", summary: "one", createdAt: 2 },
+      ],
+      retrievedEntries: [
+        {
+          id: "signal:s1",
+          type: "memory",
+          source: "memory",
+          content: "duplicate",
+          createdAt: 1,
+          provenance: "source",
+          freshness: "recent",
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "signal:s1"]
+  );
+  assert.deepEqual(
+    result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["signal:s1", "duplicate"]]
+  );
+});
+
+test("pinned messages may exceed maxHistoryMessages", () => {
+  const groups = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    entries: [
+      at(
+        user("msg_u", "hello", { metadata: { turnId: "turn_1" } }),
+        1
+      ),
+      at(
+        assistant("msg_a", "done", { metadata: { turnId: "turn_1" } }),
+        2
+      ),
+    ],
+  });
+  const result = selectContext(
+    request({
+      groups,
+      profile: profile({ maxHistoryMessages: 1 }),
+    })
+  );
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u", "msg_a"]
+  );
+});
+
+test("a too-large newest group stops the optional history window", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(assistant("msg_a1"), 2),
+      at(
+        {
+          id: "msg_call",
+          role: "assistant",
+          createdAt: 3,
+          toolCalls: [
+            { id: "c1", name: "inspect", arguments: {} },
+            { id: "c2", name: "inspect", arguments: {} },
+          ],
+        },
+        3
+      ),
+      at(
+        {
+          id: "msg_t1",
+          role: "tool",
+          toolCallId: "c1",
+          content: "ok",
+          createdAt: 4,
+        },
+        4
+      ),
+      at(
+        {
+          id: "msg_t2",
+          role: "tool",
+          toolCallId: "c2",
+          content: "ok",
+          createdAt: 5,
+        },
+        5
+      ),
+    ],
+  });
+
+  const result = selectContext(
+    request({ groups, profile: profile({ maxHistoryMessages: 2 }) })
+  );
+  assert.deepEqual(result.history, []);
+  assert.deepEqual(
+    result.droppedGroups.map((group) => [group.groupId, group.reason]),
+    [
+      ["group:seq:3", "max_history"],
+      ["group:seq:2", "max_history"],
+      ["group:seq:1", "max_history"],
+    ]
+  );
+});
+
+test("focus execution ids are merged with open execution refs", () => {
+  const result = selectContext(
+    request({
+      focus: {
+        activeExternalExecutionIds: ["exec_focus", "exec_open"],
+      },
+      activeExecutions: [
+        {
+          externalExecutionId: "exec_open",
+          status: "running",
+          capability: "move",
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    [
+      "execution:exec_open",
+      "execution:exec_focus",
+      "trigger:scheduled",
+    ]
+  );
+  assert.match(
+    result.dynamicEntries[1].content,
+    /is unknown/
+  );
+});
+
+test("trigger facts remain mandatory when the dynamic cap is zero", () => {
+  const result = selectContext(
+    request({
+      profile: profile({ maxDynamicEntries: 0 }),
+      trigger: { type: "game_event", event: "rain", payload: {} },
+      signals: [
+        { id: "event_1", kind: "event", summary: "rain", createdAt: 1 },
+      ],
+    })
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:event"]
+  );
+  assert.deepEqual(
+    result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["signal:event_1", "max_dynamic_entries"]]
+  );
+});
+
+test("duplicate dynamic ids and mismatched user input are rejected", () => {
+  const duplicateSignals = selectContext(
+    request({
+      signals: [
+        { id: "s1", kind: "event", summary: "one", createdAt: 1 },
+        { id: "s1", kind: "event", summary: "two", createdAt: 2 },
+      ],
+    })
+  );
+  assert.deepEqual(
+    duplicateSignals.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "signal:s1"]
+  );
+  assert.deepEqual(
+    duplicateSignals.droppedEntries.map((item) => [
+      item.entry.id,
+      item.reason,
+    ]),
+    [["signal:s1", "duplicate"]]
+  );
+
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          focus: {
+            importantDecisions: [
+              { id: "d1", summary: "one" },
+              { id: "d1", summary: "two" },
+            ],
+          },
+        })
+      ),
+    "invalid_context",
+    "duplicate focus ids"
+  );
+
+  const pinned = groupMessages({
+    estimator,
+    trigger: { type: "user_input", content: "old" },
+    entries: [at(user("msg_u", "old"), 1)],
+  });
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          groups: pinned,
+          trigger: { type: "user_input", content: "new" },
+        })
+      ),
+    "invalid_context",
+    "mismatched user input"
+  );
+
+  const accepted = selectContext(
+    request({
+      groups: pinned,
+      trigger: { type: "user_input", content: "old" },
+    })
+  );
+  assert.deepEqual(
+    accepted.history.map((message) => message.id),
+    ["msg_u"]
+  );
+});
+
+test("selection validates boundary input", () => {
+  const base = request();
+  const baseProfile = profile();
+  const group = (
+    overrides: Record<string, unknown> = {}
+  ): Record<string, unknown> => ({
+    id: "group_1",
+    messages: [],
+    pinned: false,
+    complete: true,
+    tokenCount: 0,
+    ...overrides,
+  });
+  const cases: Array<{ name: string; value: unknown }> = [
+    { name: "null request", value: null },
+    { name: "invalid profile", value: { ...base, profile: null } },
+    {
+      name: "invalid mode",
+      value: { ...base, profile: { ...baseProfile, mode: "other" } },
+    },
+    {
+      name: "invalid budget object",
+      value: { ...base, profile: { ...baseProfile, budget: null } },
+    },
+    {
+      name: "invalid max input",
+      value: {
+        ...base,
+        profile: {
+          ...baseProfile,
+          budget: { maxInputTokens: 0, maxOutputTokens: 1 },
+        },
+      },
+    },
+    {
+      name: "invalid max output",
+      value: {
+        ...base,
+        profile: {
+          ...baseProfile,
+          budget: { maxInputTokens: 1, maxOutputTokens: 0 },
+        },
+      },
+    },
+    {
+      name: "invalid max history",
+      value: { ...base, profile: { ...baseProfile, maxHistoryMessages: -1 } },
+    },
+    {
+      name: "invalid max dynamic",
+      value: { ...base, profile: { ...baseProfile, maxDynamicEntries: -1 } },
+    },
+    {
+      name: "invalid max tools",
+      value: { ...base, profile: { ...baseProfile, maxToolDefinitions: 0 } },
+    },
+    {
+      name: "invalid retrieval",
+      value: { ...base, profile: { ...baseProfile, retrieval: "other" } },
+    },
+    { name: "invalid fixed tokens", value: { ...base, fixedTokens: -1 } },
+    { name: "invalid now", value: { ...base, now: -1 } },
+    { name: "invalid groups", value: { ...base, groups: "no" } },
+    { name: "non-object group", value: { ...base, groups: [null] } },
+    {
+      name: "invalid group id",
+      value: { ...base, groups: [group({ id: "" })] },
+    },
+    {
+      name: "invalid group messages",
+      value: { ...base, groups: [group({ messages: "no" })] },
+    },
+    {
+      name: "invalid group pinned",
+      value: { ...base, groups: [group({ pinned: "yes" })] },
+    },
+    {
+      name: "invalid group complete",
+      value: { ...base, groups: [group({ complete: "yes" })] },
+    },
+    {
+      name: "invalid group message",
+      value: {
+        ...base,
+        groups: [group({ messages: [{ id: "", role: "user", createdAt: 1 }] })],
+      },
+    },
+    {
+      name: "duplicate group id",
+      value: {
+        ...base,
+        groups: [group(), group()],
+      },
+    },
+    {
+      name: "duplicate message id",
+      value: {
+        ...base,
+        groups: [
+          group({
+            messages: [
+              { id: "msg_1", role: "user", createdAt: 1 },
+              { id: "msg_1", role: "assistant", createdAt: 2 },
+            ],
+          }),
+        ],
+      },
+    },
+    {
+      name: "invalid group tokens",
+      value: { ...base, groups: [group({ tokenCount: -1 })] },
+    },
+    {
+      name: "missing active executions",
+      value: { ...base, activeExecutions: undefined },
+    },
+    {
+      name: "invalid active executions",
+      value: { ...base, activeExecutions: "no" },
+    },
+    {
+      name: "invalid execution fact",
+      value: { ...base, activeExecutions: [{ externalExecutionId: "" }] },
+    },
+    {
+      name: "invalid execution status",
+      value: {
+        ...base,
+        activeExecutions: [
+          { externalExecutionId: "exec_1", status: "other" },
+        ],
+      },
+    },
+    {
+      name: "invalid execution capability",
+      value: {
+        ...base,
+        activeExecutions: [
+          {
+            externalExecutionId: "exec_1",
+            status: "running",
+            capability: 1,
+          },
+        ],
+      },
+    },
+    {
+      name: "invalid estimator",
+      value: { ...base, estimator: null },
+    },
+    {
+      name: "incomplete estimator",
+      value: { ...base, estimator: { estimateText: () => 1 } },
+    },
+    {
+      name: "invalid estimator value",
+      value: {
+        ...base,
+        estimator: {
+          estimateText: () => Number.NaN,
+          estimateMessage: () => 1,
+          estimateTool: () => 1,
+        },
+      },
+    },
+    { name: "invalid signals", value: { ...base, signals: "no" } },
+    {
+      name: "invalid signal shape",
+      value: { ...base, signals: [{ id: "s" }] },
+    },
+    {
+      name: "invalid retrieved entries",
+      value: { ...base, retrievedEntries: "no" },
+    },
+    {
+      name: "invalid retrieved entry",
+      value: { ...base, retrievedEntries: [{ id: "r" }] },
+    },
+    {
+      name: "invalid current turn",
+      value: { ...base, currentTurnId: 1 },
+    },
+    {
+      name: "invalid focus",
+      value: { ...base, focus: null },
+    },
+    {
+      name: "invalid focus goal type",
+      value: { ...base, focus: { goal: "no" } },
+    },
+    {
+      name: "invalid focus goal id",
+      value: { ...base, focus: { goal: { description: "d" } } },
+    },
+    {
+      name: "invalid focus goal description",
+      value: { ...base, focus: { goal: { id: "g" } } },
+    },
+    {
+      name: "invalid focus goal status",
+      value: { ...base, focus: { goal: { id: "g", description: "d", status: 1 } } },
+    },
+    {
+      name: "invalid focus constraints",
+      value: {
+        ...base,
+        focus: { goal: { id: "g", description: "d", constraints: "no" } },
+      },
+    },
+    {
+      name: "invalid state summary",
+      value: { ...base, focus: { stateSummary: 1 } },
+    },
+    {
+      name: "invalid active tasks",
+      value: { ...base, focus: { activeTaskIds: [1] } },
+    },
+    {
+      name: "empty active task id",
+      value: { ...base, focus: { activeTaskIds: [""] } },
+    },
+    {
+      name: "invalid active executions",
+      value: { ...base, focus: { activeExternalExecutionIds: [1] } },
+    },
+    {
+      name: "empty execution id",
+      value: { ...base, focus: { activeExternalExecutionIds: [""] } },
+    },
+    {
+      name: "invalid decisions list",
+      value: { ...base, focus: { importantDecisions: "no" } },
+    },
+    {
+      name: "invalid decision shape",
+      value: { ...base, focus: { importantDecisions: [{ id: "d" }] } },
+    },
+    {
+      name: "invalid decision references",
+      value: {
+        ...base,
+        focus: {
+          importantDecisions: [
+            { id: "d", summary: "s", references: [1] },
+          ],
+        },
+      },
+    },
+    {
+      name: "invalid trigger object",
+      value: { ...base, trigger: null },
+    },
+    {
+      name: "invalid trigger type value",
+      value: { ...base, trigger: { type: 1 } },
+    },
+    {
+      name: "invalid user trigger",
+      value: { ...base, trigger: { type: "user_input" } },
+    },
+    {
+      name: "invalid game event trigger",
+      value: { ...base, trigger: { type: "game_event" } },
+    },
+    {
+      name: "invalid execution trigger",
+      value: { ...base, trigger: { type: "execution_completed" } },
+    },
+    {
+      name: "invalid scheduled trigger",
+      value: { ...base, trigger: { type: "scheduled" } },
+    },
+    {
+      name: "invalid trigger type",
+      value: { ...base, trigger: { type: "other" } },
+    },
+  ];
+
+  for (const { name, value } of cases) {
+    expectContextError(
+      () => selectContext(value as never),
+      "invalid_request",
+      name
+    );
+  }
+});
+
+test("unexpected caller errors propagate unchanged", () => {
+  const throwing = Object.defineProperty({}, "id", {
+    get() {
+      throw new Error("signal boom");
+    },
+  });
+  assert.throws(
+    () => selectContext(request({ signals: [throwing as never] })),
+    /signal boom/
+  );
+});
+
+test("retrieved entry metadata is included in the token estimate", () => {
+  const result = selectContext(
+    request({
+      retrievedEntries: [
+        {
+          id: "retrieved_meta",
+          type: "memory",
+          source: "memory",
+          content: "abcd",
+          createdAt: 1,
+          provenance: "source",
+          freshness: "recent",
+          metadata: { origin: "test" },
+        },
+      ],
+    })
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "retrieved_meta"]
+  );
+});
+
+test("execution facts dedupe and exclude the trigger execution", () => {
+  const result = selectContext(
+    request({
+      trigger: {
+        type: "execution_completed",
+        externalExecutionId: "exec_1",
+        result: {},
+      },
+      activeExecutions: [
+        {
+          externalExecutionId: "exec_1",
+          status: "running",
+          capability: "move",
+        },
+        {
+          externalExecutionId: "exec_open",
+          status: "running",
+          capability: "move",
+        },
+        {
+          externalExecutionId: "exec_open",
+          status: "running",
+          capability: "move",
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["execution:exec_open", "trigger:execution:exec_1"]
+  );
+});
+
+test("current turn correlation accepts a normalized user message", () => {
+  const groups = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    trigger: { type: "user_input", content: "new" },
+    entries: [
+      at(user("msg_u", "old", { metadata: { turnId: "turn_1" } }), 1),
+    ],
+  });
+  const result = selectContext(
+    request({
+      groups,
+      trigger: { type: "user_input", content: "new" },
+      currentTurnId: "turn_1",
+    })
+  );
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u"]
+  );
+});
+
+test("assistant turn correlation cannot satisfy user-input verification", () => {
+  const groups = groupMessages({
+    estimator,
+    currentTurnId: "turn_1",
+    trigger: { type: "user_input", content: "new" },
+    entries: [
+      at(user("msg_u", "old"), 1),
+      at(
+        assistant("msg_a", "reply", { metadata: { turnId: "turn_1" } }),
+        2
+      ),
+    ],
+  });
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          groups,
+          trigger: { type: "user_input", content: "new" },
+          currentTurnId: "turn_1",
+        })
+      ),
+    "invalid_context",
+    "assistant-only turn correlation"
+  );
+});
+
+test("retrieved entries can trim multiple older groups", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [
+      at(user("msg_u1"), 1),
+      at(user("msg_u2"), 2),
+      at(user("msg_u3"), 3),
+    ],
+  });
+  const retrieved: ContextEntry = {
+    id: "retrieved_1",
+    type: "knowledge",
+    source: "knowledge",
+    content: "abcdefghijkl",
+    createdAt: 1,
+    provenance: "source",
+    freshness: "recent",
+  };
+
+  const result = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 17 }),
+      retrievedEntries: [retrieved],
+    })
+  );
+
+  assert.deepEqual(
+    result.history.map((message) => message.id),
+    ["msg_u3"]
+  );
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => entry.id),
+    ["trigger:scheduled", "retrieved_1"]
+  );
+  assert.deepEqual(
+    result.droppedGroups.map((group) => [group.groupId, group.reason]),
+    [
+      ["group:seq:1", "retrieved_priority"],
+      ["group:seq:2", "retrieved_priority"],
+    ]
+  );
+});
+
+test("selection re-checks the hard budget after reassembly estimates", () => {
+  let calls = 0;
+  const unstable = {
+    estimateText: () => {
+      calls += 1;
+      return calls > 2 ? 10_000 : 1;
+    },
+    estimateMessage: () => 1,
+    estimateTool: () => 1,
+  };
+
+  expectContextError(
+    () =>
+      selectContext(
+        request({
+          estimator: unstable,
+        })
+      ),
+    "budget_exhausted",
+    "reassembly estimate exceeds budget"
+  );
+});
+
+test("selection is deterministic for identical inputs", () => {
+  const groups = groupMessages({
+    estimator,
+    entries: [at(user("msg_u1"), 1), at(assistant("msg_a1"), 2)],
+  });
+  const input = request({
+    groups,
+    signals: [
+      { id: "s1", kind: "event", summary: "one", createdAt: 1 },
+      { id: "s2", kind: "event", summary: "two", createdAt: 1 },
+    ],
+    retrievedEntries: [
+      {
+        id: "r1",
+        type: "memory",
+        source: "memory",
+        content: "one",
+        createdAt: 1,
+        provenance: "source",
+        freshness: "recent",
+      },
+      {
+        id: "r2",
+        type: "memory",
+        source: "memory",
+        content: "two",
+        createdAt: 1,
+        provenance: "source",
+        freshness: "recent",
+      },
+    ],
+  });
+
+  assert.deepEqual(selectContext(input), selectContext(input));
+});

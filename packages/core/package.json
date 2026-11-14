@@ -14,6 +14,8 @@
     "./session/*": "./src/session/*",
     "./tools": "./src/tools/index.ts",
     "./tools/*": "./src/tools/*",
+    "./context": "./src/context/index.ts",
+    "./context/*": "./src/context/*",
     "./agent": "./src/agent/index.ts",
     "./agent/*": "./src/agent/*"
   },

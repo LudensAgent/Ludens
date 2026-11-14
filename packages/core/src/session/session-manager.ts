@@ -88,6 +88,12 @@ export interface SessionManager {
     range?: TranscriptRange
   ): Promise<MindMessage[]>;
 
+  /** Read-only transcript access that preserves the real sequence numbers. */
+  getTranscriptEntries(
+    sessionId: SessionId,
+    range?: TranscriptRange
+  ): Promise<TranscriptEntry[]>;
+
   searchTranscript(
     sessionId: SessionId,
     query: string,
@@ -985,15 +991,22 @@ export function createSessionManager(
     });
   };
 
+  const getTranscriptEntries = async (
+    sessionId: SessionId,
+    range?: TranscriptRange
+  ): Promise<TranscriptEntry[]> => {
+    assertSessionId(sessionId);
+    return storage.read((stores) =>
+      stores.transcript.read(sessionId, range)
+    );
+  };
+
   const getTranscript = async (
     sessionId: SessionId,
     range?: TranscriptRange
   ): Promise<MindMessage[]> => {
-    assertSessionId(sessionId);
-    return storage.read(async (stores) => {
-      const entries = await stores.transcript.read(sessionId, range);
-      return entries.map((entry) => entry.message);
-    });
+    const entries = await getTranscriptEntries(sessionId, range);
+    return entries.map((entry) => entry.message);
   };
 
   const searchTranscript = async (
@@ -1778,6 +1791,7 @@ export function createSessionManager(
     close,
     appendMessages,
     getTranscript,
+    getTranscriptEntries,
     searchTranscript,
     getActiveContext,
     saveActiveContext,
