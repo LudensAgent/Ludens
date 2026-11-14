@@ -25,6 +25,7 @@ export interface AgentRunBudget {
 export type AgentRunEndReason =
   | "final_response"
   | "budget_exhausted"
+  | "external_handoff"
   | "timeout"
   | "cancelled"
   | "interrupted"

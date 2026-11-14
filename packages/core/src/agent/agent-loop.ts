@@ -23,6 +23,7 @@ import {
   isProviderError,
 } from "@ludens/core/protocol/errors.ts";
 import { AgentLoopError } from "@ludens/core/agent/errors.ts";
+import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import type {
   AgentLoop,
   AgentLoopDependencies,
@@ -435,7 +436,6 @@ export function createAgentLoop(
   ) {
     throw invalidInput("generateMessageId must be a function");
   }
-
   const clock = deps.clock ?? (() => Date.now());
   const generateMessageId =
     deps.generateMessageId ?? (() => `msg_${randomUUID()}`);
@@ -510,7 +510,8 @@ export function createAgentLoop(
       const recordExecutionRefs = async (
         results: ToolResult[],
         calls: ToolCall[],
-        createdAt: number
+        createdAt: number,
+        toolSnapshot: ToolRegistry
       ): Promise<void> => {
         const callById = new Map(calls.map((call) => [call.id, call]));
         for (const result of results) {
@@ -524,6 +525,12 @@ export function createAgentLoop(
               "tool_protocol_error",
               `running tool result ${result.callId} is missing execution evidence`
             );
+          }
+          // Ownership is trusted from the request-fixed registry snapshot;
+          // the Execution Runtime is the only writer for its executions.
+          const owner = toolSnapshot.get(call.name);
+          if (owner?.externalExecutionOwner === "p6") {
+            continue;
           }
           await deps.sessions.recordExecutionRef({
             externalExecutionId,
@@ -785,9 +792,40 @@ export function createAgentLoop(
                 await deps.sessions.incrementRunCounters(sessionId, runId, {
                   toolCalls: results.length,
                 });
-                await recordExecutionRefs(results, toDispatch, createdAt);
+                await recordExecutionRefs(
+                  results,
+                  toDispatch,
+                  createdAt,
+                  toolSnapshot
+                );
               } catch (error) {
                 outcome = toolFailure(error);
+                break;
+              }
+
+              if (
+                results.some((result) => result.status === "running")
+              ) {
+                const abortedAfterTools = abortOutcome();
+                const closePendingReason =
+                  deferred > 0
+                    ? "tool call budget exhausted; the call was not executed"
+                    : undefined;
+                outcome =
+                  abortedAfterTools === undefined
+                    ? {
+                        status: "completed",
+                        endReason: "external_handoff",
+                        ...(closePendingReason === undefined
+                          ? {}
+                          : { closePendingReason }),
+                      }
+                    : {
+                        ...abortedAfterTools,
+                        ...(closePendingReason === undefined
+                          ? {}
+                          : { closePendingReason }),
+                      };
                 break;
               }
             }

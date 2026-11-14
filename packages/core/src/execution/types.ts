@@ -1,0 +1,444 @@
+import type {
+  ExternalExecutionId,
+  MessageId,
+  RunId,
+  SessionId,
+  ToolCallId,
+  TurnId,
+} from "@ludens/core/protocol/ids.ts";
+
+export const EXECUTION_STATUSES = [
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+] as const;
+
+export type ExecutionStatus = (typeof EXECUTION_STATUSES)[number];
+
+export const EXECUTION_TERMINAL_STATUSES = [
+  "completed",
+  "failed",
+  "cancelled",
+] as const;
+
+export type ExecutionTerminalStatus =
+  (typeof EXECUTION_TERMINAL_STATUSES)[number];
+
+export function isExecutionStatus(
+  value: unknown
+): value is ExecutionStatus {
+  return (
+    typeof value === "string" &&
+    (EXECUTION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isExecutionTerminalStatus(
+  value: unknown
+): value is ExecutionTerminalStatus {
+  return (
+    typeof value === "string" &&
+    (EXECUTION_TERMINAL_STATUSES as readonly string[]).includes(
+      value
+    )
+  );
+}
+
+export const EXECUTION_ACTORS = [
+  "agent",
+  "runtime",
+  "operator",
+  "adapter",
+] as const;
+
+export type ExecutionActor = (typeof EXECUTION_ACTORS)[number];
+
+export interface ExecutionOrigin {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  toolCallId: ToolCallId;
+}
+
+export interface ExecutionBinding {
+  portId: string;
+  /** Adapter-provided environment / actor instance scope. */
+  scopeId: string;
+}
+
+export interface ExecutionAccessContext {
+  sessionId: SessionId;
+
+  /** Audit label only, never an authority token. */
+  actor: ExecutionActor;
+  authorizationRef?: string;
+}
+
+export interface ExecutionValidity {
+  decisionVersion?: string;
+  worldRevision?: string;
+
+  /** Information time behind the decision, not the start time. */
+  observedAt?: number;
+
+  /** Limits the first start only, not the running task lifetime. */
+  notAfter?: number;
+}
+
+export interface ExecutionStartRequest extends ExecutionOrigin {
+  capability: string;
+  arguments: Record<string, unknown>;
+  validity?: ExecutionValidity;
+
+  /** Stable across retries; defaults from the full origin. */
+  idempotencyKey?: string;
+
+  /** Trusted tool / Adapter declaration, never model-supplied. */
+  resourceKeys?: readonly string[];
+}
+
+export interface ExecutionProgress {
+  stage?: string;
+  /** Fraction in [0, 1]. */
+  fraction?: number;
+  summary: string;
+}
+
+export interface ExecutionSnapshot {
+  executionId: ExternalExecutionId;
+
+  status: ExecutionStatus;
+
+  /** Known state revision; may be absent when unknown. */
+  revision?: number;
+  observedAt: number;
+  summary: string;
+
+  resultRefs?: readonly string[];
+  progress?: ExecutionProgress;
+  error?: { code: string; message: string };
+}
+
+export const EXTERNAL_EXECUTION_EVENT_TYPES = [
+  "progress",
+  "completed",
+  "failed",
+  "cancelled",
+  "important_event",
+] as const;
+
+export type ExternalExecutionEventType =
+  (typeof EXTERNAL_EXECUTION_EVENT_TYPES)[number];
+
+export interface ExternalExecutionEvent {
+  eventId: string;
+  executionId: ExternalExecutionId;
+
+  /** Ordering against getStatus snapshots for one execution. */
+  revision: number;
+  occurredAt: number;
+
+  type: ExternalExecutionEventType;
+  summary: string;
+
+  snapshot?: ExecutionSnapshot;
+  resultRefs?: readonly string[];
+}
+
+export type ExecutionStartResult =
+  | {
+      kind: "accepted";
+      executionId: ExternalExecutionId;
+      snapshot: ExecutionSnapshot;
+
+      /** True when an existing logical start was returned. */
+      deduplicated: boolean;
+
+      /** Whether the P1 ExecutionRef projection is already current. */
+      refSync: "synced" | "pending";
+    }
+  | {
+      kind: "uncertain";
+      executionId: ExternalExecutionId;
+      reason: string;
+    };
+
+export type ExecutionCancelResult =
+  | { kind: "requested"; executionId: ExternalExecutionId }
+  | { kind: "already_terminal"; snapshot: ExecutionSnapshot }
+  | { kind: "unsupported"; reason: string }
+  | {
+      kind: "unconfirmed";
+      executionId: ExternalExecutionId;
+      reason: string;
+    };
+
+export interface ExecutionRecoveryReport {
+  checked: number;
+  reconciled: number;
+  unknown: number;
+  pendingRefSync: number;
+  pendingDelivery: number;
+
+  nextCursor?: string;
+  issues: Array<{
+    executionId?: ExternalExecutionId;
+    code: string;
+    message: string;
+  }>;
+}
+
+export interface ExecutionRuntime {
+  start(
+    request: ExecutionStartRequest,
+    access: ExecutionAccessContext,
+    signal?: AbortSignal
+  ): Promise<ExecutionStartResult>;
+
+  getStatus(
+    executionId: ExternalExecutionId,
+    access: ExecutionAccessContext,
+    signal?: AbortSignal
+  ): Promise<ExecutionSnapshot>;
+
+  cancel(
+    executionId: ExternalExecutionId,
+    request: { requestId: string; reason: string },
+    access: ExecutionAccessContext,
+    signal?: AbortSignal
+  ): Promise<ExecutionCancelResult>;
+
+  /**
+   * Session/scoped open or unknown execution summaries. Terminal records are
+   * filtered out, so a page may be shorter than `limit`; continue while
+   * `nextCursor` is present.
+   */
+  list(input: {
+    access: ExecutionAccessContext;
+    cursor?: string;
+    limit?: number;
+  }): Promise<{
+    items: ExecutionSnapshot[];
+    nextCursor?: string;
+  }>;
+
+  recover(
+    input: {
+      sessionId?: SessionId;
+      cursor?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<ExecutionRecoveryReport>;
+
+  shutdown(): Promise<void>;
+}
+
+/** One bound Adapter execution interface; no multi-driver routing. */
+export interface ExternalExecutionRequest
+  extends ExecutionStartRequest {
+  /** Allocated and persisted by P6 before start. */
+  executionId: ExternalExecutionId;
+  binding: ExecutionBinding;
+  idempotencyKey: string;
+  requestFingerprint: string;
+}
+
+export type ExternalStartReply =
+  | { kind: "accepted"; snapshot: ExecutionSnapshot }
+  | { kind: "rejected"; code: string; reason: string };
+
+export type ExternalStatusReply =
+  | { kind: "known"; snapshot: ExecutionSnapshot }
+  | { kind: "unknown"; reason: string };
+
+export type ExternalCancelReply =
+  | { kind: "requested" }
+  | { kind: "terminal"; snapshot: ExecutionSnapshot }
+  | { kind: "unsupported"; reason: string };
+
+export interface ExecutionPort {
+  readonly binding: ExecutionBinding;
+
+  start(
+    request: ExternalExecutionRequest,
+    signal?: AbortSignal
+  ): Promise<ExternalStartReply>;
+
+  getStatus(
+    executionId: ExternalExecutionId,
+    signal?: AbortSignal
+  ): Promise<ExternalStatusReply>;
+
+  cancel(
+    executionId: ExternalExecutionId,
+    request: { requestId: string; reason: string },
+    signal?: AbortSignal
+  ): Promise<ExternalCancelReply>;
+
+  subscribe(
+    listener: (event: ExternalExecutionEvent) => void
+  ): () => void;
+}
+
+export interface ExecutionVersionCheckInput {
+  binding: ExecutionBinding;
+  origin: ExecutionOrigin;
+  capability: string;
+  arguments: Record<string, unknown>;
+  validity?: ExecutionValidity;
+}
+
+export type ExecutionVersionCheck =
+  | { valid: true; checked: readonly string[] }
+  | { valid: false; reason: string };
+
+export interface ExecutionVersionGuard {
+  validate(
+    input: ExecutionVersionCheckInput,
+    signal?: AbortSignal
+  ): Promise<ExecutionVersionCheck>;
+}
+
+/**
+ * Read-only origin validation before any external side effect. The
+ * composition layer implements it from P1; the execution core never reads P1
+ * storage directly.
+ */
+export interface ExecutionOriginValidator {
+  validate(
+    origin: ExecutionOrigin
+  ): Promise<{ valid: boolean; reason?: string }>;
+}
+
+export const EXECUTION_LAUNCH_PHASES = [
+  "prepared",
+  "dispatching",
+  "accepted",
+  "rejected",
+  "uncertain",
+] as const;
+
+export type ExecutionLaunchPhase =
+  (typeof EXECUTION_LAUNCH_PHASES)[number];
+
+export const EXECUTION_KNOWLEDGE_STATES = [
+  "known",
+  "unknown",
+] as const;
+
+export type ExecutionKnowledge =
+  (typeof EXECUTION_KNOWLEDGE_STATES)[number];
+
+export const EXECUTION_REF_SYNC_STATES = [
+  "none",
+  "pending",
+  "synced",
+] as const;
+
+export type ExecutionRefSync =
+  (typeof EXECUTION_REF_SYNC_STATES)[number];
+
+export const NOTICE_DELIVERY_STAGES = [
+  "pending_observation",
+  "pending_wakeup",
+  "settled",
+] as const;
+
+export type NoticeDeliveryStage =
+  (typeof NOTICE_DELIVERY_STAGES)[number];
+
+export interface ExecutionNotice {
+  id: string;
+  executionId: ExternalExecutionId;
+  origin: ExecutionOrigin;
+
+  /** Absent for runtime uncertainty notices. */
+  revision?: number;
+  type: "completed" | "failed" | "cancelled" | "important_event";
+  occurredAt: number;
+  summary: string;
+  resultRefs: readonly string[];
+}
+
+export type ExecutionNoticeWakeupState =
+  | { state: "pending"; reason: string }
+  | { state: "not_required"; reason: string }
+  | { state: "started"; turnId: TurnId; runId: RunId };
+
+export type ExecutionNoticeDeliveryResult =
+  | {
+      stage: "pending";
+      reason: string;
+      retryable: boolean;
+    }
+  | {
+      stage: "observed";
+      observationMessageIds: readonly MessageId[];
+      wakeup: ExecutionNoticeWakeupState;
+    };
+
+/** Composition adapter that delivers one persisted execution notice. */
+export interface ExecutionNoticeSink {
+  deliver(
+    notice: ExecutionNotice,
+    signal?: AbortSignal
+  ): Promise<ExecutionNoticeDeliveryResult>;
+}
+
+export interface NoticeDeliveryRecord {
+  notice: ExecutionNotice;
+  stage: NoticeDeliveryStage;
+  observationMessageIds?: readonly string[];
+  turnId?: TurnId;
+  runId?: RunId;
+  attempts: number;
+  nextAttemptAt?: number;
+  lastError?: string;
+
+  /** Why delivery settled without a wakeup. */
+  settledReason?: string;
+}
+
+export interface ExecutionCancelIntent {
+  requestId: string;
+  reason: string;
+  actor: ExecutionActor;
+  state: "pending" | "requested" | "confirmed" | "unsupported";
+}
+
+export interface ExecutionControlRecord {
+  executionId: ExternalExecutionId;
+  origin: ExecutionOrigin;
+  binding: ExecutionBinding;
+  capability: string;
+  idempotencyKey: string;
+  requestFingerprint: string;
+  resourceKeys: readonly string[];
+  validity?: ExecutionValidity;
+
+  version: number;
+  phase: ExecutionLaunchPhase;
+  createdAt: number;
+  updatedAt: number;
+
+  knowledge: ExecutionKnowledge;
+  lastKnown?: ExecutionSnapshot;
+
+  refSync: ExecutionRefSync;
+  cancelIntent?: ExecutionCancelIntent;
+  notifications: readonly NoticeDeliveryRecord[];
+  lastIssue?: { code: string; message: string };
+}
+
+export type ReservationResult =
+  | { kind: "created"; record: ExecutionControlRecord }
+  | { kind: "existing"; record: ExecutionControlRecord }
+  | {
+      kind: "conflict";
+      code: "key_mismatch" | "resource_busy";
+      executionIds: ExternalExecutionId[];
+    };

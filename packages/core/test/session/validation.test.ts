@@ -185,7 +185,7 @@ test("rejects invalid message batches", () => {
         userMessage("msg_1", sessionId),
         userMessage("msg_1", sessionId),
       ],
-      code: "invalid_message",
+      code: "duplicate_message",
     },
     {
       name: "seen message id",
@@ -194,7 +194,7 @@ test("rejects invalid message batches", () => {
         ...emptyState(),
         seenMessageIds: new Set(["msg_1"]),
       },
-      code: "invalid_message",
+      code: "duplicate_message",
     },
     {
       name: "system empty content",

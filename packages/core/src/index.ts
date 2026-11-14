@@ -6,3 +6,4 @@ export * from "@ludens/core/context";
 export * from "@ludens/core/agent";
 export * from "@ludens/core/reasoning";
 export * from "@ludens/core/events";
+export * from "@ludens/core/execution";

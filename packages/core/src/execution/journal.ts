@@ -1,0 +1,708 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rm,
+} from "node:fs/promises";
+import { join } from "node:path";
+
+import {
+  ExecutionError,
+  invalidExecutionInput,
+} from "@ludens/core/execution/errors.ts";
+import type {
+  ExecutionBinding,
+  ExecutionControlRecord,
+  ExecutionOrigin,
+  ExecutionValidity,
+  ReservationResult,
+} from "@ludens/core/execution/types.ts";
+import { isExecutionTerminalStatus } from "@ludens/core/execution/types.ts";
+import {
+  validateExecutionBinding,
+  validateExecutionControlRecord,
+  validateExecutionOrigin,
+  validateExecutionStartRequest,
+} from "@ludens/core/execution/validation.ts";
+import { isNonNegativeInteger } from "@ludens/core/protocol/guards.ts";
+import type { SessionId } from "@ludens/core/protocol/ids.ts";
+
+const MAX_PENDING_PAGE = 100;
+const JOURNAL_FORMAT_VERSION = 1;
+
+export interface ListPendingInput {
+  sessionId?: SessionId;
+  binding?: ExecutionBinding;
+  cursor?: string;
+  limit: number;
+}
+
+export interface ExecutionJournal {
+  /** Atomically checks identity and resources, then stores a prepared record. */
+  reserve(record: ExecutionControlRecord): Promise<ReservationResult>;
+
+  get(
+    executionId: string
+  ): Promise<ExecutionControlRecord | null>;
+
+  findByKey(
+    binding: ExecutionBinding,
+    sessionId: SessionId,
+    key: string
+  ): Promise<ExecutionControlRecord | null>;
+
+  compareAndSet(
+    record: ExecutionControlRecord,
+    expectedVersion: number
+  ): Promise<void>;
+
+  listPending(input: ListPendingInput): Promise<{
+    records: ExecutionControlRecord[];
+    nextCursor?: string;
+  }>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .map(
+        ([key, item]) =>
+          `${JSON.stringify(key)}:${canonicalJson(item)}`
+      );
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function deriveIdempotencyKey(
+  origin: ExecutionOrigin
+): string {
+  return `origin:${sha256(
+    canonicalJson(validateExecutionOrigin(origin))
+  )}`;
+}
+
+export interface ExecutionFingerprintInput {
+  origin: ExecutionOrigin;
+  binding: ExecutionBinding;
+  capability: string;
+  arguments: Record<string, unknown>;
+  resourceKeys?: readonly string[];
+  validity?: ExecutionValidity;
+}
+
+/**
+ * Fingerprint covers the full origin, binding, capability, canonical
+ * arguments, resource declarations, and validity constraints.
+ */
+export function computeRequestFingerprint(
+  input: ExecutionFingerprintInput
+): string {
+  const origin = validateExecutionOrigin(input.origin);
+  const binding = validateExecutionBinding(input.binding);
+  const start = validateExecutionStartRequest({
+    ...origin,
+    capability: input.capability,
+    arguments: input.arguments,
+    ...(input.validity === undefined
+      ? {}
+      : { validity: input.validity }),
+    ...(input.resourceKeys === undefined
+      ? {}
+      : { resourceKeys: input.resourceKeys }),
+  });
+  return sha256(
+    canonicalJson({
+      origin: {
+        sessionId: origin.sessionId,
+        turnId: origin.turnId,
+        runId: origin.runId,
+        toolCallId: origin.toolCallId,
+      },
+      binding,
+      capability: start.capability,
+      arguments: start.arguments,
+      resourceKeys: [...(start.resourceKeys ?? [])].sort(),
+      ...(start.validity === undefined
+        ? {}
+        : { validity: start.validity }),
+    })
+  );
+}
+
+function sameOrigin(
+  left: ExecutionOrigin,
+  right: ExecutionOrigin
+): boolean {
+  return (
+    left.sessionId === right.sessionId &&
+    left.turnId === right.turnId &&
+    left.runId === right.runId &&
+    left.toolCallId === right.toolCallId
+  );
+}
+
+function sameBinding(
+  left: ExecutionBinding,
+  right: ExecutionBinding
+): boolean {
+  return (
+    left.portId === right.portId &&
+    left.scopeId === right.scopeId
+  );
+}
+
+function sameResources(
+  left: readonly string[],
+  right: readonly string[]
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every(
+    (value, index) => value === sortedRight[index]
+  );
+}
+
+function sameValidity(
+  left: ExecutionControlRecord,
+  right: ExecutionControlRecord
+): boolean {
+  return (
+    canonicalJson(left.validity ?? null) ===
+    canonicalJson(right.validity ?? null)
+  );
+}
+
+/** A replay may carry a newly allocated executionId. */
+function sameLogicalRequest(
+  left: ExecutionControlRecord,
+  right: ExecutionControlRecord
+): boolean {
+  return (
+    sameOrigin(left.origin, right.origin) &&
+    sameBinding(left.binding, right.binding) &&
+    left.capability === right.capability &&
+    left.idempotencyKey === right.idempotencyKey &&
+    left.requestFingerprint === right.requestFingerprint &&
+    sameResources(left.resourceKeys, right.resourceKeys) &&
+    sameValidity(left, right)
+  );
+}
+
+/** CAS may not rewrite creation provenance or fingerprint-covered facts. */
+function sameImmutableIdentity(
+  left: ExecutionControlRecord,
+  right: ExecutionControlRecord
+): boolean {
+  return (
+    left.executionId === right.executionId &&
+    left.createdAt === right.createdAt &&
+    sameLogicalRequest(left, right)
+  );
+}
+
+function holdsResources(record: ExecutionControlRecord): boolean {
+  if (record.phase === "rejected") {
+    return false;
+  }
+  return !(
+    record.lastKnown !== undefined &&
+    isExecutionTerminalStatus(record.lastKnown.status)
+  );
+}
+
+function isPending(record: ExecutionControlRecord): boolean {
+  if (
+    record.phase === "prepared" ||
+    record.phase === "dispatching" ||
+    record.phase === "uncertain"
+  ) {
+    return true;
+  }
+  if (
+    record.phase === "accepted" &&
+    (record.lastKnown === undefined ||
+      !isExecutionTerminalStatus(record.lastKnown.status))
+  ) {
+    return true;
+  }
+  if (record.knowledge === "unknown") {
+    return true;
+  }
+  if (record.refSync === "pending") {
+    return true;
+  }
+  if (
+    record.cancelIntent !== undefined &&
+    (record.cancelIntent.state === "pending" ||
+      record.cancelIntent.state === "requested")
+  ) {
+    return true;
+  }
+  return record.notifications.some(
+    (delivery) => delivery.stage !== "settled"
+  );
+}
+
+function encodeCursor(record: ExecutionControlRecord): string {
+  return `${record.createdAt}|${record.executionId}`;
+}
+
+function decodeCursor(cursor: string): {
+  createdAt: number;
+  executionId: string;
+} {
+  const separator = cursor.indexOf("|");
+  if (separator <= 0) {
+    throw invalidExecutionInput("journal cursor is invalid");
+  }
+  const createdAt = Number(cursor.slice(0, separator));
+  const executionId = cursor.slice(separator + 1);
+  if (
+    !Number.isFinite(createdAt) ||
+    createdAt < 0 ||
+    executionId.length === 0
+  ) {
+    throw invalidExecutionInput("journal cursor is invalid");
+  }
+  return { createdAt, executionId };
+}
+
+function compareRecords(
+  left: ExecutionControlRecord,
+  right: ExecutionControlRecord
+): number {
+  if (left.createdAt !== right.createdAt) {
+    return left.createdAt - right.createdAt;
+  }
+  return left.executionId < right.executionId ? -1 : 1;
+}
+
+function afterCursor(
+  record: ExecutionControlRecord,
+  cursor: { createdAt: number; executionId: string }
+): boolean {
+  if (record.createdAt !== cursor.createdAt) {
+    return record.createdAt > cursor.createdAt;
+  }
+  return record.executionId > cursor.executionId;
+}
+
+interface JournalPersistence {
+  load(): Promise<ExecutionControlRecord[]>;
+  save(record: ExecutionControlRecord): Promise<void>;
+}
+
+function cloneRecord(
+  record: ExecutionControlRecord
+): ExecutionControlRecord {
+  return structuredClone(record);
+}
+
+function createJournalWithPersistence(
+  persistence: JournalPersistence
+): ExecutionJournal {
+  const records = new Map<string, ExecutionControlRecord>();
+  let loaded = false;
+  let lock: Promise<void> = Promise.resolve();
+
+  const withLock = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = lock.then(task, task);
+    lock = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  };
+
+  const ensureLoaded = async (): Promise<void> => {
+    if (loaded) {
+      return;
+    }
+    const stored = await persistence.load();
+    records.clear();
+    for (const record of stored) {
+      records.set(record.executionId, record);
+    }
+    loaded = true;
+  };
+
+  const reserve = (
+    input: ExecutionControlRecord
+  ): Promise<ReservationResult> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const record = validateExecutionControlRecord(input);
+      if (record.phase !== "prepared") {
+        throw invalidExecutionInput(
+          "reserve requires a prepared control record"
+        );
+      }
+      if (record.version !== 0) {
+        throw invalidExecutionInput(
+          "reserve requires a record at version 0"
+        );
+      }
+
+      const byId = records.get(record.executionId);
+      if (byId !== undefined) {
+        return sameLogicalRequest(byId, record)
+          ? { kind: "existing", record: cloneRecord(byId) }
+          : {
+              kind: "conflict",
+              code: "key_mismatch",
+              executionIds: [byId.executionId],
+            };
+      }
+
+      const byOrigin = [...records.values()].find((candidate) =>
+        sameOrigin(candidate.origin, record.origin)
+      );
+      if (byOrigin !== undefined) {
+        return sameLogicalRequest(byOrigin, record)
+          ? { kind: "existing", record: cloneRecord(byOrigin) }
+          : {
+              kind: "conflict",
+              code: "key_mismatch",
+              executionIds: [byOrigin.executionId],
+            };
+      }
+
+      const byKey = [...records.values()].find(
+        (candidate) =>
+          sameBinding(candidate.binding, record.binding) &&
+          candidate.origin.sessionId ===
+            record.origin.sessionId &&
+          candidate.idempotencyKey === record.idempotencyKey
+      );
+      if (byKey !== undefined) {
+        // sameLogicalRequest includes the origin, so a match here would have
+        // been found by the origin check above.
+        return {
+          kind: "conflict",
+          code: "key_mismatch",
+          executionIds: [byKey.executionId],
+        };
+      }
+
+      const busy = new Set<string>();
+      for (const candidate of records.values()) {
+        if (
+          !holdsResources(candidate) ||
+          !sameBinding(candidate.binding, record.binding)
+        ) {
+          continue;
+        }
+        if (
+          candidate.resourceKeys.some((key) =>
+            record.resourceKeys.includes(key)
+          )
+        ) {
+          busy.add(candidate.executionId);
+        }
+      }
+      if (busy.size > 0) {
+        return {
+          kind: "conflict",
+          code: "resource_busy",
+          executionIds: [...busy].sort(),
+        };
+      }
+
+      await persistence.save(record);
+      records.set(record.executionId, cloneRecord(record));
+      return { kind: "created", record: cloneRecord(record) };
+    });
+
+  const get = (
+    executionId: string
+  ): Promise<ExecutionControlRecord | null> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const record = records.get(executionId);
+      return record === undefined ? null : cloneRecord(record);
+    });
+
+  const findByKey = (
+    binding: ExecutionBinding,
+    sessionId: SessionId,
+    key: string
+  ): Promise<ExecutionControlRecord | null> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const record = [...records.values()].find(
+        (candidate) =>
+          sameBinding(candidate.binding, binding) &&
+          candidate.origin.sessionId === sessionId &&
+          candidate.idempotencyKey === key
+      );
+      return record === undefined ? null : cloneRecord(record);
+    });
+
+  const compareAndSet = (
+    input: ExecutionControlRecord,
+    expectedVersion: number
+  ): Promise<void> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const record = validateExecutionControlRecord(input);
+      if (!isNonNegativeInteger(expectedVersion)) {
+        throw invalidExecutionInput(
+          "expected version must be a non-negative integer"
+        );
+      }
+      const existing = records.get(record.executionId);
+      if (existing === undefined) {
+        throw new ExecutionError(
+          "execution_not_found",
+          `execution ${record.executionId} does not exist`
+        );
+      }
+      if (existing.version !== expectedVersion) {
+        throw new ExecutionError(
+          "stale_snapshot",
+          `execution ${record.executionId} is at version ${existing.version}`
+        );
+      }
+      if (record.version !== expectedVersion + 1) {
+        throw invalidExecutionInput(
+          "control.version must increase by exactly one"
+        );
+      }
+      if (record.updatedAt < existing.updatedAt) {
+        throw invalidExecutionInput(
+          "control.updatedAt must not move backwards"
+        );
+      }
+      if (!sameImmutableIdentity(existing, record)) {
+        throw new ExecutionError(
+          "binding_mismatch",
+          `execution ${record.executionId} identity is immutable`
+        );
+      }
+      await persistence.save(record);
+      records.set(record.executionId, cloneRecord(record));
+    });
+
+  const listPending = (
+    input: ListPendingInput
+  ): Promise<{
+    records: ExecutionControlRecord[];
+    nextCursor?: string;
+  }> =>
+    withLock(async () => {
+      await ensureLoaded();
+      if (
+        !isNonNegativeInteger(input.limit) ||
+        input.limit < 1 ||
+        input.limit > MAX_PENDING_PAGE
+      ) {
+        throw invalidExecutionInput(
+          `journal limit must be between 1 and ${MAX_PENDING_PAGE}`
+        );
+      }
+      const cursor =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor);
+      const matching = [...records.values()]
+        .filter(
+          (record) =>
+            isPending(record) &&
+            (input.sessionId === undefined ||
+              record.origin.sessionId === input.sessionId) &&
+            (input.binding === undefined ||
+              (record.binding.portId === input.binding.portId &&
+                record.binding.scopeId === input.binding.scopeId)) &&
+            (cursor === undefined || afterCursor(record, cursor))
+        )
+        .sort(compareRecords);
+      const page = matching.slice(0, input.limit);
+      const last = page[page.length - 1];
+      return {
+        records: page.map(cloneRecord),
+        ...(matching.length > page.length && last !== undefined
+          ? { nextCursor: encodeCursor(last) }
+          : {}),
+      };
+    });
+
+  return {
+    reserve,
+    get,
+    findByKey,
+    compareAndSet,
+    listPending,
+  };
+}
+
+export function createInMemoryExecutionJournal(): ExecutionJournal {
+  return createJournalWithPersistence({
+    async load() {
+      return [];
+    },
+    async save() {
+      return undefined;
+    },
+  });
+}
+
+export interface FileExecutionJournalOptions {
+  dataDir: string;
+}
+
+function fileNameFor(executionId: string): string {
+  return `${encodeURIComponent(executionId)}.json`;
+}
+
+function executionIdFromFileName(fileName: string): string | null {
+  if (!fileName.endsWith(".json")) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(fileName.slice(0, -5));
+  } catch {
+    return null;
+  }
+}
+
+export function createFileExecutionJournal(
+  options: FileExecutionJournalOptions
+): ExecutionJournal {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.dataDir !== "string" ||
+    options.dataDir.length === 0
+  ) {
+    throw invalidExecutionInput(
+      "file journal dataDir must be a non-empty string"
+    );
+  }
+  const dataDir = options.dataDir;
+  let prepared: Promise<void> | undefined;
+
+  const ensureDir = async (): Promise<void> => {
+    if (prepared === undefined) {
+      prepared = mkdir(dataDir, { recursive: true }).then(
+        () => undefined
+      );
+    }
+    try {
+      await prepared;
+    } catch (error) {
+      prepared = undefined;
+      throw error;
+    }
+  };
+
+  return createJournalWithPersistence({
+    async load() {
+      let names: string[];
+      try {
+        await ensureDir();
+        names = await readdir(dataDir);
+      } catch (error) {
+        throw new ExecutionError(
+          "journal_write_failed",
+          "journal directory is unreadable",
+          { cause: error, details: { dataDir } }
+        );
+      }
+      const records: ExecutionControlRecord[] = [];
+      for (const name of names) {
+        const executionId = executionIdFromFileName(name);
+        if (executionId === null) {
+          continue;
+        }
+        try {
+          const raw = await readFile(join(dataDir, name), "utf8");
+          const envelope = JSON.parse(raw) as unknown;
+          if (
+            typeof envelope !== "object" ||
+            envelope === null ||
+            (envelope as { formatVersion?: unknown })
+              .formatVersion !== JOURNAL_FORMAT_VERSION
+          ) {
+            throw new Error("unsupported journal record format");
+          }
+          const record = validateExecutionControlRecord(
+            (envelope as { record?: unknown }).record
+          );
+          if (record.executionId !== executionId) {
+            throw new Error(
+              "journal record executionId does not match its file name"
+            );
+          }
+          records.push(record);
+        } catch (error) {
+          throw new ExecutionError(
+            "journal_write_failed",
+            `journal record ${name} is unreadable`,
+            { cause: error, details: { file: name } }
+          );
+        }
+      }
+      return records;
+    },
+
+    async save(record) {
+      const name = fileNameFor(record.executionId);
+      const path = join(dataDir, name);
+      const temporary = `${path}.tmp-${randomUUID()}`;
+      let handle: Awaited<ReturnType<typeof open>> | undefined;
+      try {
+        await ensureDir();
+        handle = await open(temporary, "w");
+        await handle.writeFile(
+          JSON.stringify({
+            formatVersion: JOURNAL_FORMAT_VERSION,
+            record,
+          }),
+          "utf8"
+        );
+        await handle.sync();
+        await handle.close();
+        handle = undefined;
+        await rename(temporary, path);
+      } catch (error) {
+        // Best-effort cleanup; the primary failure is reported below.
+        if (handle !== undefined) {
+          try {
+            await handle.close();
+          } catch {
+            // The primary failure already carries the diagnostic.
+          }
+        }
+        try {
+          await rm(temporary, { force: true });
+        } catch {
+          // The primary failure already carries the diagnostic.
+        }
+        throw new ExecutionError(
+          "journal_write_failed",
+          `journal record ${record.executionId} could not be saved`,
+          {
+            cause: error,
+            details: { executionId: record.executionId },
+          }
+        );
+      }
+    },
+  });
+}

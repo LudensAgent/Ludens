@@ -792,11 +792,8 @@ test("agent loop factory rejects invalid injected functions", () => {
       () =>
         createAgentLoop({
           ...deps,
-          ...(patch as unknown as {
-            clock: () => number;
-            generateMessageId: () => string;
-          }),
-        }),
+          ...patch,
+        } as never),
       (error: unknown) =>
         error instanceof AgentLoopError && error.code === "invalid_input"
     );

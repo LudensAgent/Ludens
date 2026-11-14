@@ -21,6 +21,7 @@ import {
   type WakeupPort,
   type WakeupRequest,
 } from "@ludens/core/events/wakeup.ts";
+import { SessionError } from "@ludens/core/session/errors.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {
@@ -1559,6 +1560,161 @@ test("public wakeup converts port failures into an explicit result", async () =>
     );
     assert.equal(result.started, false);
     assert.equal(result.reason, "unavailable");
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("wakeup requests carry a stable delivery key", async () => {
+  const harness = await setup();
+  try {
+    await harness.manager.publish(
+      event({ sessionId: harness.sessionId, id: "evt_delivery" })
+    );
+    const result = await harness.manager.process(
+      harness.sessionId,
+      context({ sessionId: harness.sessionId })
+    );
+
+    assert.equal(result.wakeup?.started, true);
+    assert.equal(harness.wakeup.calls.length, 1);
+    assert.equal(
+      harness.wakeup.calls[0].deliveryKey,
+      "evt_delivery"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("deterministic observation ids tolerate an appended batch", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_append_once");
+    const wakeup = createWakeupRecorder();
+    let appendCalls = 0;
+    const manager = createEventManager({
+      sessions: {
+        get: base.manager.get,
+        async appendMessages() {
+          appendCalls += 1;
+          throw new SessionError(
+            "duplicate_message",
+            "messages[0] duplicates message id"
+          );
+        },
+      },
+      wakeup: wakeup.port,
+      generateObservationId: (item) => `msg_obs_${item.id}`,
+    });
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_append_once", urgency: "high" })
+    );
+
+    const result = await manager.process(
+      session.id,
+      context({ sessionId: session.id })
+    );
+    assert.equal(appendCalls, 1);
+    assert.equal(result.consumed, true);
+    assert.deepEqual(
+      result.observations.map((message) => message.id),
+      ["msg_obs_evt_append_once"]
+    );
+    assert.deepEqual(
+      result.wakeup,
+      {
+        sessionId: session.id,
+        started: true,
+        turnId: "turn_1",
+        runId: "run_1",
+      }
+    );
+    assert.equal((await manager.consume(session.id)).length, 0);
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("a duplicate observation without deterministic ids is a failure", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_duplicate_observation");
+    const wakeup = createWakeupRecorder();
+    const manager = createEventManager({
+      sessions: {
+        get: base.manager.get,
+        async appendMessages() {
+          throw new SessionError(
+            "duplicate_message",
+            "messages[0] duplicates message id"
+          );
+        },
+      },
+      wakeup: wakeup.port,
+    });
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_duplicate", urgency: "high" })
+    );
+
+    await assert.rejects(
+      manager.process(session.id, context({ sessionId: session.id })),
+      expectEventError("observation_failed")
+    );
+    assert.equal(wakeup.calls.length, 0);
+    assert.equal((await manager.consume(session.id)).length, 1);
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("deterministic observation ids append only missing observations", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_partial_append");
+    const wakeup = createWakeupRecorder();
+    const appended: string[] = [];
+    const manager = createEventManager({
+      sessions: {
+        get: base.manager.get,
+        async appendMessages(_sessionId, messages) {
+          const id = messages[0]?.id ?? "";
+          if (id === "msg_obs_evt_a") {
+            throw new SessionError(
+              "duplicate_message",
+              "messages[0] duplicates message id"
+            );
+          }
+          appended.push(id);
+          return {
+            firstSequence: 1,
+            lastSequence: 1,
+            version: 1,
+          };
+        },
+      },
+      wakeup: wakeup.port,
+      generateObservationId: (item) => `msg_obs_${item.id}`,
+    });
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_a", urgency: "high" })
+    );
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_b", urgency: "high" })
+    );
+
+    const result = await manager.process(
+      session.id,
+      context({ sessionId: session.id })
+    );
+    assert.equal(result.consumed, true);
+    assert.deepEqual(
+      result.observations.map((message) => message.id),
+      ["msg_obs_evt_a", "msg_obs_evt_b"]
+    );
+    assert.deepEqual(appended, ["msg_obs_evt_b"]);
+    assert.equal(wakeup.calls.length, 1);
+    assert.equal((await manager.consume(session.id)).length, 0);
   } finally {
     await base.cleanup();
   }

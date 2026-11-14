@@ -36,6 +36,7 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 import type { MessageId } from "@ludens/core/protocol/ids.ts";
+import { SessionError } from "@ludens/core/session/errors.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type { SessionId } from "@ludens/core/session/types.ts";
 
@@ -58,6 +59,13 @@ export interface EventManagerOptions {
   maxEventsPerProcess?: number;
   clock?: () => number;
   generateMessageId?: () => MessageId;
+
+  /**
+   * Deterministic observation id per event. Supplying it makes observation
+   * append idempotent: a duplicate Message id means the batch was already
+   * appended by an earlier attempt.
+   */
+  generateObservationId?: (event: MindEvent) => MessageId;
 }
 
 export interface EventManager {
@@ -212,6 +220,7 @@ export function createEventManager(
   }
   const observationBuilder =
     options.observationBuilder ?? createObservationBuilder();
+  const generateObservationId = options.generateObservationId;
   if (!hasMethods(observationBuilder, ["build"])) {
     throw invalidEventInput(
       "event manager observation builder must provide build"
@@ -549,17 +558,38 @@ export function createEventManager(
         events: participants,
         decision,
         now,
-        generateMessageId,
+        generateMessageId:
+          generateObservationId ?? (() => generateMessageId()),
       });
 
-      try {
-        await sessions.appendMessages(sessionId, observations);
-      } catch (error) {
-        throw new EventError(
+      const appendFailure = (error: unknown): EventError =>
+        new EventError(
           "observation_failed",
           "event observation append failed",
           { cause: error, details: { sessionId } }
         );
+      if (generateObservationId !== undefined) {
+        for (const observation of observations) {
+          try {
+            await sessions.appendMessages(sessionId, [observation]);
+          } catch (error) {
+            if (
+              error instanceof SessionError &&
+              error.code === "duplicate_message"
+            ) {
+              // Only this observation id already exists; other observations
+              // in the batch are still appended individually.
+              continue;
+            }
+            throw appendFailure(error);
+          }
+        }
+      } else {
+        try {
+          await sessions.appendMessages(sessionId, observations);
+        } catch (error) {
+          throw appendFailure(error);
+        }
       }
 
       await queue.remove(sessionId, decision.eventIds);

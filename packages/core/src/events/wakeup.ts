@@ -15,7 +15,10 @@ import {
 } from "@ludens/core/events/validation.ts";
 import type { ContextRetrievalPlan } from "@ludens/core/context/types.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+import {
+  isNonEmptyString,
+  isRecord,
+} from "@ludens/core/protocol/guards.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type {
@@ -28,6 +31,9 @@ import type {
 
 export interface WakeupRequest {
   sessionId: SessionId;
+
+  /** Stable identity for retrying acceptance of this delivery. */
+  deliveryKey?: string;
 
   /**
    * Participating events for composition-layer correlation. They retain the
@@ -167,6 +173,7 @@ export function buildWakeupRequest(
     sessionId: input.sessionId,
     events,
     decision,
+    deliveryKey: primaryEvent(events, decision, input.sessionId).id,
     trigger,
     ...(decision.contextRequirements === undefined
       ? {}
@@ -180,6 +187,7 @@ export function buildWakeupRequest(
 
 export interface SessionWakeupStartInput {
   sessionId: SessionId;
+  deliveryKey?: string;
   turn: MindTurn;
   events: MindEvent[];
   decision: EventDecision;
@@ -193,8 +201,25 @@ export interface SessionWakeupStartResult {
   reason?: string;
 }
 
+export interface WakeupDeliveryRecord {
+  turnId: TurnId;
+  runId?: RunId;
+}
+
+/** Composition-owned idempotent acceptance record for delivery keys. */
+export interface WakeupDeliveryStore {
+  find(deliveryKey: string): Promise<WakeupDeliveryRecord | null>;
+  save(
+    deliveryKey: string,
+    record: WakeupDeliveryRecord
+  ): Promise<void>;
+}
+
 export interface SessionWakeupPortOptions {
   sessions: Pick<SessionManager, "createTurn" | "updateTurnStatus">;
+
+  /** Without it, delivery-key retries may create another Turn. */
+  delivery?: WakeupDeliveryStore;
 
   /**
    * Application composition: P4 pending/event evaluation, final profile,
@@ -224,9 +249,20 @@ export function createSessionWakeupPort(
       "session wakeup port requires createTurn, updateTurnStatus, and startTurn"
     );
   }
+  if (
+    options.delivery !== undefined &&
+    (!isRecord(options.delivery) ||
+      typeof options.delivery.find !== "function" ||
+      typeof options.delivery.save !== "function")
+  ) {
+    throw invalidEventInput(
+      "session wakeup delivery must provide find and save"
+    );
+  }
 
   const sessions = options.sessions;
   const startTurn = options.startTurn;
+  const delivery = options.delivery;
 
   const markTurnFailed = async (
     sessionId: SessionId,
@@ -282,6 +318,34 @@ export function createSessionWakeupPort(
         reason,
       });
 
+      if (
+        request.deliveryKey !== undefined &&
+        delivery !== undefined
+      ) {
+        let existing: unknown;
+        try {
+          existing = await delivery.find(request.deliveryKey);
+        } catch (error) {
+          return failed(undefined, errorMessage(error));
+        }
+        if (existing !== null) {
+          if (
+            !isRecord(existing) ||
+            !isNonEmptyString(existing.turnId)
+          ) {
+            return failed(undefined, "delivery record is invalid");
+          }
+          return {
+            sessionId: request.sessionId,
+            started: true,
+            turnId: existing.turnId,
+            ...(isNonEmptyString(existing.runId)
+              ? { runId: existing.runId }
+              : {}),
+          };
+        }
+      }
+
       let turn: MindTurn;
       try {
         turn = await sessions.createTurn(
@@ -305,6 +369,9 @@ export function createSessionWakeupPort(
       try {
         started = await startTurn({
           sessionId: request.sessionId,
+          ...(request.deliveryKey === undefined
+            ? {}
+            : { deliveryKey: request.deliveryKey }),
           turn,
           events,
           decision,
@@ -338,6 +405,22 @@ export function createSessionWakeupPort(
             : "turn start failed";
         await markTurnFailed(request.sessionId, turn.id, reason);
         return failed(turn.id, reason);
+      }
+
+      if (
+        request.deliveryKey !== undefined &&
+        delivery !== undefined
+      ) {
+        try {
+          await delivery.save(request.deliveryKey, {
+            turnId: turn.id,
+            ...(isNonEmptyString(started.runId)
+              ? { runId: started.runId }
+              : {}),
+          });
+        } catch {
+          // The Run already started; retrying the wakeup may duplicate it.
+        }
       }
 
       return {

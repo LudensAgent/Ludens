@@ -9,6 +9,7 @@ import type {
 import {
   createSessionWakeupPort,
   type SessionWakeupStartInput,
+  type WakeupDeliveryRecord,
   type WakeupRequest,
 } from "@ludens/core/events/wakeup.ts";
 import { createInMemoryHarness } from "../session/helpers.ts";
@@ -86,6 +87,7 @@ test("the reference port creates a Turn in the existing Session", async () => {
     const result = await port.wake(
       request({
         sessionId: session.id,
+        deliveryKey: "execnotice_1",
         contextRetrievalPlan: { sources: ["memory"] },
         signal,
       })
@@ -100,6 +102,7 @@ test("the reference port creates a Turn in the existing Session", async () => {
       sources: ["memory"],
     });
     assert.equal(calls[0]?.signal, signal);
+    assert.equal(calls[0]?.deliveryKey, "execnotice_1");
     assert.equal(calls[0]?.turn.trigger.type, "game_event");
     assert.equal(calls[0]?.decision.eventIds[0], "evt_1");
     assert.equal(
@@ -421,4 +424,170 @@ test("port options are validated", () => {
       startTurn: "start" as never,
     })
   );
+});
+
+test("a delivery key reuses the accepted Turn and Run", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_delivery_key");
+    const accepted = new Map<string, WakeupDeliveryRecord>();
+    const calls: SessionWakeupStartInput[] = [];
+    const port = createSessionWakeupPort({
+      sessions: base.manager,
+      delivery: {
+        async find(deliveryKey) {
+          return accepted.get(deliveryKey) ?? null;
+        },
+        async save(deliveryKey, record) {
+          accepted.set(deliveryKey, record);
+        },
+      },
+      async startTurn(input) {
+        calls.push(input);
+        return { started: true, runId: "run_1" };
+      },
+    });
+
+    const first = await port.wake(
+      request({ sessionId: session.id, deliveryKey: "execnotice_1" })
+    );
+    const second = await port.wake(
+      request({ sessionId: session.id, deliveryKey: "execnotice_1" })
+    );
+
+    assert.equal(first.started, true);
+    assert.equal(second.started, true);
+    assert.equal(second.turnId, first.turnId);
+    assert.equal(second.runId, "run_1");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(accepted.get("execnotice_1"), {
+      turnId: first.turnId,
+      runId: "run_1",
+    });
+    const turns = await base.storage.read((stores) =>
+      stores.sessions.listTurns(session.id)
+    );
+    assert.equal(turns.length, 1);
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("a delivery store failure is reported without starting a Turn", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_delivery_failure");
+    let started = 0;
+    const port = createSessionWakeupPort({
+      sessions: base.manager,
+      delivery: {
+        async find() {
+          throw new Error("store unavailable");
+        },
+        async save() {
+          // unused
+        },
+      },
+      async startTurn() {
+        started += 1;
+        return { started: true };
+      },
+    });
+
+    const result = await port.wake(
+      request({ sessionId: session.id, deliveryKey: "execnotice_1" })
+    );
+    assert.equal(result.started, false);
+    assert.equal(result.reason, "store unavailable");
+    assert.equal(started, 0);
+    assert.deepEqual(
+      await base.storage.read((stores) =>
+        stores.sessions.listTurns(session.id)
+      ),
+      []
+    );
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("an invalid delivery record is not treated as accepted", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_delivery_invalid");
+    const port = createSessionWakeupPort({
+      sessions: base.manager,
+      delivery: {
+        async find() {
+          return { turnId: "" };
+        },
+        async save() {
+          // unused
+        },
+      },
+      async startTurn() {
+        return { started: true };
+      },
+    });
+
+    const result = await port.wake(
+      request({ sessionId: session.id, deliveryKey: "execnotice_1" })
+    );
+    assert.equal(result.started, false);
+    assert.equal(result.reason, "delivery record is invalid");
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("the delivery store shape is validated", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    assert.throws(
+      () =>
+        createSessionWakeupPort({
+          sessions: base.manager,
+          delivery: { find: "nope" } as never,
+          async startTurn() {
+            return { started: true };
+          },
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof EventError);
+        assert.equal(error.code, "invalid_input");
+        return true;
+      }
+    );
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("a delivery save failure still reports the started run", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_delivery_save");
+    const port = createSessionWakeupPort({
+      sessions: base.manager,
+      delivery: {
+        async find() {
+          return null;
+        },
+        async save() {
+          throw new Error("store unavailable");
+        },
+      },
+      async startTurn() {
+        return { started: true, runId: "run_1" };
+      },
+    });
+
+    const result = await port.wake(
+      request({ sessionId: session.id, deliveryKey: "execnotice_1" })
+    );
+    assert.equal(result.started, true);
+    assert.equal(result.runId, "run_1");
+  } finally {
+    await base.cleanup();
+  }
 });
