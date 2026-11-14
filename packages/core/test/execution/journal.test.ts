@@ -1,0 +1,1169 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import {
+  computeRequestFingerprint,
+  createFileExecutionJournal,
+  createInMemoryExecutionJournal,
+  deriveIdempotencyKey,
+} from "@ludens/core/execution/journal.ts";
+import { createExecutionRegistry } from "@ludens/core/execution/registry.ts";
+import { validateExecutionStartRequest } from "@ludens/core/execution/validation.ts";
+import type {
+  ExecutionControlRecord,
+  ExecutionOrigin,
+  NoticeDeliveryRecord,
+} from "@ludens/core/execution/types.ts";
+
+function origin(
+  overrides: Partial<ExecutionOrigin> = {}
+): ExecutionOrigin {
+  return {
+    sessionId: "ses_1",
+    turnId: "turn_1",
+    runId: "run_1",
+    toolCallId: "call_1",
+    ...overrides,
+  };
+}
+
+function control(
+  overrides: Partial<ExecutionControlRecord> = {}
+): ExecutionControlRecord {
+  return {
+    executionId: "exec_1",
+    origin: origin(),
+    binding: { portId: "port", scopeId: "scope" },
+    capability: "example.long_task",
+    idempotencyKey: "key_1",
+    requestFingerprint: "fp_1",
+    resourceKeys: [],
+    version: 0,
+    phase: "prepared",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    knowledge: "known",
+    refSync: "none",
+    notifications: [],
+    ...overrides,
+  };
+}
+
+function notice(
+  id = "notice_1",
+  executionId = "exec_1"
+): NoticeDeliveryRecord {
+  return {
+    notice: {
+      id,
+      executionId,
+      origin: origin(),
+      revision: 2,
+      type: "completed",
+      occurredAt: 1_500,
+      summary: "Execution completed.",
+      resultRefs: ["artifact:1"],
+    },
+    stage: "pending_observation",
+    attempts: 0,
+  };
+}
+
+function expectCode(
+  promise: Promise<unknown>,
+  code: ExecutionError["code"]
+): Promise<void> {
+  return assert.rejects(promise, (error: unknown) => {
+    assert.ok(error instanceof ExecutionError, String(error));
+    assert.equal(error.code, code);
+    return true;
+  });
+}
+
+test("idempotency keys and request fingerprints are stable", () => {
+  assert.equal(
+    deriveIdempotencyKey(origin()),
+    deriveIdempotencyKey(origin())
+  );
+  assert.deepEqual(
+    validateExecutionStartRequest({
+      ...origin(),
+      capability: "example.long_task",
+      arguments: {},
+      validity: {},
+    }),
+    validateExecutionStartRequest({
+      ...origin(),
+      capability: "example.long_task",
+      arguments: {},
+    })
+  );
+  assert.notEqual(
+    deriveIdempotencyKey(origin()),
+    deriveIdempotencyKey(origin({ toolCallId: "call_2" }))
+  );
+
+  const base = {
+    origin: origin(),
+    binding: { portId: "port", scopeId: "scope" },
+    capability: "example.long_task",
+    arguments: { b: 2, a: 1 },
+    resourceKeys: ["move", "actor:1"],
+    validity: { decisionVersion: "d1", observedAt: 10 },
+  };
+  assert.equal(
+    computeRequestFingerprint(base),
+    computeRequestFingerprint({
+      ...base,
+      arguments: { a: 1, b: 2 },
+      resourceKeys: ["actor:1", "move"],
+    })
+  );
+  assert.notEqual(
+    computeRequestFingerprint(base),
+    computeRequestFingerprint({
+      ...base,
+      arguments: { a: 1, b: 3 },
+    })
+  );
+  assert.notEqual(
+    computeRequestFingerprint(base),
+    computeRequestFingerprint({
+      ...base,
+      validity: { decisionVersion: "d2", observedAt: 10 },
+    })
+  );
+  assert.notEqual(
+    computeRequestFingerprint(base),
+    computeRequestFingerprint({
+      ...base,
+      binding: { portId: "other", scopeId: "scope" },
+    })
+  );
+  assert.equal(
+    computeRequestFingerprint({
+      origin: origin(),
+      binding: { portId: "port", scopeId: "scope" },
+      capability: "example.long_task",
+      arguments: {},
+    }),
+    computeRequestFingerprint({
+      origin: origin(),
+      binding: { portId: "port", scopeId: "scope" },
+      capability: "example.long_task",
+      arguments: {},
+      resourceKeys: [],
+    })
+  );
+  assert.equal(
+    computeRequestFingerprint({
+      origin: origin(),
+      binding: { portId: "port", scopeId: "scope" },
+      capability: "example.long_task",
+      arguments: {},
+    }),
+    computeRequestFingerprint({
+      origin: origin(),
+      binding: { portId: "port", scopeId: "scope" },
+      capability: "example.long_task",
+      arguments: {},
+      validity: {},
+    })
+  );
+});
+
+test("reserve is identity- and resource-idempotent", async () => {
+  const journal = createInMemoryExecutionJournal();
+
+  const created = await journal.reserve(control());
+  assert.equal(created.kind, "created");
+  if (created.kind !== "created") {
+    return;
+  }
+  created.record.capability = "mutated";
+  assert.equal(
+    (await journal.get("exec_1"))?.capability,
+    "example.long_task"
+  );
+
+  assert.equal(
+    (await journal.reserve(control())).kind,
+    "existing"
+  );
+  assert.deepEqual(
+    await journal.reserve(
+      control({ capability: "other.capability" })
+    ),
+    {
+      kind: "conflict",
+      code: "key_mismatch",
+      executionIds: ["exec_1"],
+    }
+  );
+
+  assert.deepEqual(
+    await journal.reserve(
+      control({
+        executionId: "exec_2",
+        idempotencyKey: "key_2",
+        requestFingerprint: "fp_2",
+      })
+    ),
+    {
+      kind: "conflict",
+      code: "key_mismatch",
+      executionIds: ["exec_1"],
+    }
+  );
+
+  assert.deepEqual(
+    await journal.reserve(
+      control({
+        executionId: "exec_3",
+        origin: origin({ toolCallId: "call_3" }),
+        idempotencyKey: "key_1",
+        requestFingerprint: "fp_3",
+      })
+    ),
+    {
+      kind: "conflict",
+      code: "key_mismatch",
+      executionIds: ["exec_1"],
+    }
+  );
+
+  await expectCode(
+    journal.reserve(control({ phase: "accepted" })),
+    "invalid_input"
+  );
+  await expectCode(journal.reserve(null as never), "invalid_input");
+
+  const resourceJournal = createInMemoryExecutionJournal();
+  await resourceJournal.reserve(
+    control({
+      executionId: "exec_r1",
+      resourceKeys: ["actor:1"],
+    })
+  );
+  const busy = await resourceJournal.reserve(
+    control({
+      executionId: "exec_r2",
+      origin: origin({ toolCallId: "call_2" }),
+      idempotencyKey: "key_2",
+      requestFingerprint: "fp_2",
+      resourceKeys: ["actor:1"],
+    })
+  );
+  assert.deepEqual(busy, {
+    kind: "conflict",
+    code: "resource_busy",
+    executionIds: ["exec_r1"],
+  });
+
+  await resourceJournal.compareAndSet(
+    control({
+      executionId: "exec_r1",
+      resourceKeys: ["actor:1"],
+      version: 1,
+      phase: "accepted",
+      knowledge: "known",
+      lastKnown: {
+        executionId: "exec_r1",
+        status: "completed",
+        observedAt: 2_000,
+        summary: "done",
+      },
+      updatedAt: 2_000,
+    }),
+    0
+  );
+  assert.equal(
+    (
+      await resourceJournal.reserve(
+        control({
+          executionId: "exec_r3",
+          origin: origin({ toolCallId: "call_3" }),
+          idempotencyKey: "key_3",
+          requestFingerprint: "fp_3",
+          resourceKeys: ["actor:1"],
+        })
+      )
+    ).kind,
+    "created"
+  );
+});
+
+test("compareAndSet guards versions and immutable identity", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(control());
+
+  await journal.compareAndSet(
+    control({ version: 1, phase: "dispatching", updatedAt: 1_100 }),
+    0
+  );
+  assert.equal((await journal.get("exec_1"))?.phase, "dispatching");
+
+  await expectCode(
+    journal.compareAndSet(control({ version: 2 }), 0),
+    "stale_snapshot"
+  );
+  await expectCode(
+    journal.compareAndSet(control({ version: 3 }), 1),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.compareAndSet(
+      control({
+        version: 2,
+        capability: "changed",
+        updatedAt: 1_200,
+      }),
+      1
+    ),
+    "binding_mismatch"
+  );
+  await expectCode(
+    journal.compareAndSet(
+      control({ executionId: "exec_missing", version: 1 }),
+      0
+    ),
+    "execution_not_found"
+  );
+  await expectCode(
+    journal.compareAndSet(control({ version: 1 }) as never, -1),
+    "invalid_input"
+  );
+});
+
+test("terminal identity remains queryable and reusable", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(control());
+  const terminal = control({
+    version: 1,
+    phase: "accepted",
+    knowledge: "known",
+    lastKnown: {
+      executionId: "exec_1",
+      status: "completed",
+      observedAt: 2_000,
+      summary: "done",
+    },
+    updatedAt: 2_000,
+  });
+  await journal.compareAndSet(terminal, 0);
+
+  assert.deepEqual(
+    await journal.findByKey(
+      { portId: "port", scopeId: "scope" },
+      "ses_1",
+      "key_1"
+    ),
+    terminal
+  );
+  assert.equal(
+    (await journal.reserve(control())).kind,
+    "existing"
+  );
+});
+
+test("listPending includes unresolved records with stable cursors", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(
+    control({
+      executionId: "exec_1",
+      createdAt: 1_000,
+      notifications: [notice()],
+    })
+  );
+  await journal.reserve(
+    control({
+      executionId: "exec_2",
+      origin: origin({ toolCallId: "call_2" }),
+      idempotencyKey: "key_2",
+      requestFingerprint: "fp_2",
+      createdAt: 1_001,
+      updatedAt: 1_001,
+      knowledge: "unknown",
+    })
+  );
+  await journal.reserve(
+    control({
+      executionId: "exec_3",
+      origin: origin({ toolCallId: "call_3" }),
+      idempotencyKey: "key_3",
+      requestFingerprint: "fp_3",
+      createdAt: 1_002,
+      updatedAt: 1_002,
+      refSync: "pending",
+    })
+  );
+  await journal.reserve(
+    control({
+      executionId: "exec_4",
+      origin: origin({
+        sessionId: "ses_2",
+        toolCallId: "call_4",
+      }),
+      idempotencyKey: "key_4",
+      requestFingerprint: "fp_4",
+      createdAt: 1_003,
+      updatedAt: 1_003,
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_4",
+      origin: origin({
+        sessionId: "ses_2",
+        toolCallId: "call_4",
+      }),
+      idempotencyKey: "key_4",
+      requestFingerprint: "fp_4",
+      createdAt: 1_003,
+      updatedAt: 1_100,
+      version: 1,
+      phase: "accepted",
+      lastKnown: {
+        executionId: "exec_4",
+        status: "running",
+        observedAt: 1_050,
+        summary: "running",
+      },
+    }),
+    0
+  );
+  await journal.reserve(
+    control({
+      executionId: "exec_5",
+      origin: origin({ toolCallId: "call_5" }),
+      idempotencyKey: "key_5",
+      requestFingerprint: "fp_5",
+      createdAt: 1_004,
+      updatedAt: 1_004,
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_5",
+      origin: origin({ toolCallId: "call_5" }),
+      idempotencyKey: "key_5",
+      requestFingerprint: "fp_5",
+      createdAt: 1_004,
+      updatedAt: 1_300,
+      version: 1,
+      phase: "accepted",
+      lastKnown: {
+        executionId: "exec_5",
+        status: "completed",
+        observedAt: 1_300,
+        summary: "done",
+      },
+    }),
+    0
+  );
+
+  const first = await journal.listPending({ limit: 2 });
+  assert.deepEqual(
+    first.records.map((record) => record.executionId),
+    ["exec_1", "exec_2"]
+  );
+  assert.equal(first.nextCursor !== undefined, true);
+
+  const second = await journal.listPending({
+    limit: 2,
+    cursor: first.nextCursor,
+  });
+  assert.deepEqual(
+    second.records.map((record) => record.executionId),
+    ["exec_3", "exec_4"]
+  );
+
+  const sessionTwo = await journal.listPending({
+    sessionId: "ses_2",
+    limit: 10,
+  });
+  assert.deepEqual(
+    sessionTwo.records.map((record) => record.executionId),
+    ["exec_4"]
+  );
+
+  await expectCode(
+    journal.listPending({ limit: 0 }),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.listPending({ limit: 101 }),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.listPending({ limit: 1, cursor: "bad" }),
+    "invalid_input"
+  );
+});
+
+test("a replay with a new execution id returns the existing record", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(control());
+  const replay = await journal.reserve(
+    control({ executionId: "exec_replay" })
+  );
+  assert.equal(replay.kind, "existing");
+  if (replay.kind === "existing") {
+    assert.equal(replay.record.executionId, "exec_1");
+  }
+
+  const sameId = await journal.reserve(
+    control({ createdAt: 2_000, updatedAt: 2_000 })
+  );
+  assert.equal(sameId.kind, "existing");
+  if (sameId.kind === "existing") {
+    assert.equal(sameId.record.createdAt, 1_000);
+  }
+
+  assert.deepEqual(
+    await journal.reserve(
+      control({ requestFingerprint: "fp_other" })
+    ),
+    {
+      kind: "conflict",
+      code: "key_mismatch",
+      executionIds: ["exec_1"],
+    }
+  );
+});
+
+test("concurrent reserves create exactly one record", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const results = await Promise.all([
+    journal.reserve(control()),
+    journal.reserve(control()),
+  ]);
+  assert.deepEqual(
+    results.map((result) => result.kind).sort(),
+    ["created", "existing"]
+  );
+  const pending = await journal.listPending({ limit: 10 });
+  assert.equal(pending.records.length, 1);
+});
+
+test("CAS freezes provenance and visibility constraints", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(control({ updatedAt: 1_200 }));
+
+  await expectCode(
+    journal.compareAndSet(
+      control({
+        version: 1,
+        createdAt: 999,
+        updatedAt: 1_300,
+      }),
+      0
+    ),
+    "binding_mismatch"
+  );
+  await expectCode(
+    journal.compareAndSet(
+      control({
+        version: 1,
+        validity: { decisionVersion: "changed" },
+        updatedAt: 1_300,
+      }),
+      0
+    ),
+    "binding_mismatch"
+  );
+  await expectCode(
+    journal.compareAndSet(
+      control({ version: 1, updatedAt: 1_100 }),
+      0
+    ),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.reserve(control({ version: 1 })),
+    "invalid_input"
+  );
+});
+
+test("unknown and dispatching executions keep their resources", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const first = control({
+    executionId: "exec_1",
+    resourceKeys: ["actor:1"],
+    updatedAt: 1_200,
+  });
+  await journal.reserve(first);
+
+  await journal.compareAndSet(
+    {
+      ...first,
+      version: 1,
+      phase: "accepted",
+      knowledge: "unknown",
+      updatedAt: 1_300,
+    },
+    0
+  );
+  const second = control({
+    executionId: "exec_2",
+    origin: origin({ toolCallId: "call_2" }),
+    idempotencyKey: "key_2",
+    requestFingerprint: "fp_2",
+    resourceKeys: ["actor:1"],
+  });
+  assert.deepEqual(await journal.reserve(second), {
+    kind: "conflict",
+    code: "resource_busy",
+    executionIds: ["exec_1"],
+  });
+
+  await journal.compareAndSet(
+    {
+      ...first,
+      version: 2,
+      phase: "dispatching",
+      knowledge: "unknown",
+      updatedAt: 1_400,
+    },
+    1
+  );
+  assert.deepEqual(await journal.reserve(second), {
+    kind: "conflict",
+    code: "resource_busy",
+    executionIds: ["exec_1"],
+  });
+});
+
+test("file journal restores identities and pending records", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  try {
+    const journal = createFileExecutionJournal({ dataDir });
+    await journal.reserve(
+      control({
+        executionId: "exec/1",
+        notifications: [notice("notice_1", "exec/1")],
+      })
+    );
+    await journal.compareAndSet(
+      control({
+        executionId: "exec/1",
+        version: 1,
+        phase: "accepted",
+        knowledge: "unknown",
+        refSync: "pending",
+        notifications: [notice("notice_1", "exec/1")],
+        updatedAt: 1_200,
+      }),
+      0
+    );
+
+    const files = await readdir(dataDir);
+    assert.equal(files.length, 1);
+
+    const reopened = createFileExecutionJournal({ dataDir });
+    const restored = await reopened.get("exec/1");
+    assert.equal(restored?.phase, "accepted");
+    assert.equal(restored?.version, 1);
+    const pending = await reopened.listPending({ limit: 10 });
+    assert.deepEqual(
+      pending.records.map((record) => record.executionId),
+      ["exec/1"]
+    );
+    assert.equal(
+      (
+        await reopened.findByKey(
+          { portId: "port", scopeId: "scope" },
+          "ses_1",
+          "key_1"
+        )
+      )?.executionId,
+      "exec/1"
+    );
+    assert.equal(
+      (await reopened.reserve(control({ executionId: "exec/1" })))
+        .kind,
+      "existing"
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("file journal reports unreadable or unwritable records", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  try {
+    await writeFile(
+      join(dataDir, "broken.json"),
+      "{not-json",
+      "utf8"
+    );
+    const journal = createFileExecutionJournal({ dataDir });
+    await expectCode(
+      journal.get("anything"),
+      "journal_write_failed"
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+
+  const parent = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  const filePath = join(parent, "not-a-directory");
+  try {
+    await writeFile(filePath, "x", "utf8");
+    const journal = createFileExecutionJournal({
+      dataDir: filePath,
+    });
+    await expectCode(
+      journal.reserve(control()),
+      "journal_write_failed"
+    );
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("registry is a rebuildable index over the journal", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(
+    control({
+      executionId: "exec_1",
+      resourceKeys: ["actor:1"],
+      notifications: [notice()],
+    })
+  );
+  await journal.reserve(
+    control({
+      executionId: "exec_2",
+      origin: origin({ sessionId: "ses_2", toolCallId: "call_2" }),
+      idempotencyKey: "key_2",
+      requestFingerprint: "fp_2",
+      updatedAt: 1_001,
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_2",
+      origin: origin({ sessionId: "ses_2", toolCallId: "call_2" }),
+      idempotencyKey: "key_2",
+      requestFingerprint: "fp_2",
+      version: 1,
+      phase: "accepted",
+      lastKnown: {
+        executionId: "exec_2",
+        status: "running",
+        observedAt: 1_100,
+        summary: "running",
+      },
+      updatedAt: 1_100,
+    }),
+    0
+  );
+
+  const registry = createExecutionRegistry(journal);
+  await registry.rebuild();
+  assert.deepEqual(
+    (await registry.findByOrigin(origin()))?.executionId,
+    "exec_1"
+  );
+  assert.deepEqual(
+    (
+      await registry.findByResource(
+        { portId: "port", scopeId: "scope" },
+        "actor:1"
+      )
+    ).map((record) => record.executionId),
+    ["exec_1"]
+  );
+  assert.deepEqual(
+    (
+      await registry.listBySession("ses_2")
+    ).map((record) => record.executionId),
+    ["exec_2"]
+  );
+
+  const found = await registry.findByIdempotencyKey(
+    { portId: "port", scopeId: "scope" },
+    "ses_1",
+    "key_1"
+  );
+  assert.equal(found?.executionId, "exec_1");
+
+  const fetched = await registry.get("exec_1");
+  assert.ok(fetched);
+  fetched.capability = "mutated";
+  assert.equal(
+    (await registry.findByOrigin(origin()))?.capability,
+    "example.long_task"
+  );
+
+  registry.clear();
+  assert.equal(await registry.findByOrigin(origin()), null);
+  assert.equal(
+    (await registry.get("exec_1"))?.executionId,
+    "exec_1"
+  );
+
+  await expectCode(
+    registry.listBySession("ses_1", 0),
+    "invalid_input"
+  );
+  await expectCode(
+    registry.listBySession("ses_1", 101),
+    "invalid_input"
+  );
+});
+
+test("rejected reservations release resources and freeze identity", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(
+    control({
+      executionId: "exec_r1",
+      resourceKeys: ["actor:1"],
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_r1",
+      resourceKeys: ["actor:1"],
+      version: 1,
+      phase: "rejected",
+      updatedAt: 1_100,
+    }),
+    0
+  );
+
+  assert.equal(
+    (
+      await journal.reserve(
+        control({
+          executionId: "exec_r2",
+          origin: origin({ toolCallId: "call_2" }),
+          idempotencyKey: "key_2",
+          requestFingerprint: "fp_2",
+          resourceKeys: ["actor:1"],
+        })
+      )
+    ).kind,
+    "created"
+  );
+  await expectCode(
+    journal.compareAndSet(
+      control({
+        executionId: "exec_r1",
+        resourceKeys: ["actor:1", "extra"],
+        version: 2,
+        phase: "rejected",
+        updatedAt: 1_200,
+      }),
+      1
+    ),
+    "binding_mismatch"
+  );
+});
+
+test("pending records include unknown, ref-sync, and cancel intents", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const acceptedTerminal = (
+    executionId: string,
+    overrides: Partial<ExecutionControlRecord>
+  ): ExecutionControlRecord =>
+    control({
+      executionId,
+      origin: origin({ toolCallId: `call_${executionId}` }),
+      idempotencyKey: `key_${executionId}`,
+      requestFingerprint: `fp_${executionId}`,
+      version: 1,
+      phase: "accepted",
+      lastKnown: {
+        executionId,
+        status: "completed",
+        observedAt: 1_500,
+        summary: "done",
+      },
+      createdAt: 1_000,
+      updatedAt: 1_500,
+      ...overrides,
+    });
+
+  const baseFor = (
+    executionId: string
+  ): ExecutionControlRecord =>
+    control({
+      executionId,
+      origin: origin({ toolCallId: `call_${executionId}` }),
+      idempotencyKey: `key_${executionId}`,
+      requestFingerprint: `fp_${executionId}`,
+    });
+
+  await journal.reserve(baseFor("exec_u"));
+  await journal.compareAndSet(
+    acceptedTerminal("exec_u", { knowledge: "unknown" }),
+    0
+  );
+  await journal.reserve(baseFor("exec_r"));
+  await journal.compareAndSet(
+    acceptedTerminal("exec_r", { refSync: "pending" }),
+    0
+  );
+  await journal.reserve(baseFor("exec_c"));
+  await journal.compareAndSet(
+    acceptedTerminal("exec_c", {
+      cancelIntent: {
+        requestId: "cancel_1",
+        reason: "operator request",
+        actor: "operator",
+        state: "requested",
+      },
+    }),
+    0
+  );
+  const noticeX = notice("notice_x", "exec_x");
+  noticeX.notice = {
+    ...noticeX.notice,
+    origin: origin({ toolCallId: "call_exec_x" }),
+  };
+  await journal.reserve(baseFor("exec_x"));
+  await journal.compareAndSet(
+    acceptedTerminal("exec_x", {
+      notifications: [noticeX],
+    }),
+    0
+  );
+
+  const pending = await journal.listPending({ limit: 10 });
+  assert.deepEqual(
+    pending.records.map((record) => record.executionId),
+    ["exec_c", "exec_r", "exec_u", "exec_x"]
+  );
+  await expectCode(
+    journal.listPending({ limit: 1, cursor: "-1|x" }),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.listPending({ limit: 1, cursor: "x|x" }),
+    "invalid_input"
+  );
+  await expectCode(
+    journal.listPending({ limit: 1, cursor: "1|" }),
+    "invalid_input"
+  );
+});
+
+test("file journal skips unrelated and undecodable files", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  try {
+    await writeFile(join(dataDir, "notes.txt"), "x", "utf8");
+    await writeFile(
+      join(dataDir, "%E0%A4%A.json"),
+      "{}",
+      "utf8"
+    );
+    const journal = createFileExecutionJournal({ dataDir });
+    assert.equal(await journal.get("missing"), null);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("file journal rejects unsupported envelopes and mismatched ids", async () => {
+  const unsupported = await mkdtemp(
+    join(tmpdir(), "ludens-execution-")
+  );
+  try {
+    await writeFile(
+      join(unsupported, "exec_bad.json"),
+      JSON.stringify({ formatVersion: 2, record: {} }),
+      "utf8"
+    );
+    await expectCode(
+      createFileExecutionJournal({
+        dataDir: unsupported,
+      }).get("exec_bad"),
+      "journal_write_failed"
+    );
+  } finally {
+    await rm(unsupported, { recursive: true, force: true });
+  }
+
+  const mismatch = await mkdtemp(
+    join(tmpdir(), "ludens-execution-")
+  );
+  try {
+    await writeFile(
+      join(mismatch, "mismatch.json"),
+      JSON.stringify({
+        formatVersion: 1,
+        record: control(),
+      }),
+      "utf8"
+    );
+    await expectCode(
+      createFileExecutionJournal({
+        dataDir: mismatch,
+      }).get("missing"),
+      "journal_write_failed"
+    );
+  } finally {
+    await rm(mismatch, { recursive: true, force: true });
+  }
+});
+
+test("file journal validates options and reports save failures", async () => {
+  assert.throws(
+    () => createFileExecutionJournal({ dataDir: "" }),
+    (error: unknown) =>
+      error instanceof ExecutionError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () => createFileExecutionJournal(null as never),
+    (error: unknown) =>
+      error instanceof ExecutionError &&
+      error.code === "invalid_input"
+  );
+
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-execution-"));
+  try {
+    const journal = createFileExecutionJournal({ dataDir });
+    const longId = "a".repeat(256);
+    await expectCode(
+      journal.reserve(control({ executionId: longId })),
+      "journal_write_failed"
+    );
+    assert.equal(await journal.get(longId), null);
+    assert.equal(
+      (await journal.reserve(control({ executionId: "exec_ok" })))
+        .kind,
+      "created"
+    );
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("registry excludes released resources and orders ties", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const registry = createExecutionRegistry(journal);
+  const base = (
+    executionId: string,
+    createdAt: number
+  ): ExecutionControlRecord =>
+    control({
+      executionId,
+      origin: origin({ toolCallId: `call_${executionId}` }),
+      idempotencyKey: `key_${executionId}`,
+      requestFingerprint: `fp_${executionId}`,
+      resourceKeys: ["actor:1"],
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+  const rejected: ExecutionControlRecord = {
+    ...base("exec_rejected", 1_000),
+    version: 1,
+    phase: "rejected",
+    updatedAt: 1_100,
+  };
+  await journal.reserve(base("exec_rejected", 1_000));
+  await journal.compareAndSet(rejected, 0);
+
+  const done: ExecutionControlRecord = {
+    ...base("exec_done", 1_000),
+    version: 1,
+    phase: "accepted",
+    lastKnown: {
+      executionId: "exec_done",
+      status: "completed",
+      observedAt: 2_000,
+      summary: "done",
+    },
+    updatedAt: 2_000,
+  };
+  await journal.reserve(base("exec_done", 1_000));
+  await journal.compareAndSet(done, 0);
+
+  await journal.reserve(base("exec_c", 900));
+  await journal.reserve({
+    ...base("exec_a", 1_000),
+    resourceKeys: ["actor:a"],
+  });
+  await journal.reserve({
+    ...base("exec_b", 1_000),
+    resourceKeys: ["actor:b"],
+  });
+
+  await registry.rebuild();
+  await registry.remember(rejected);
+  await registry.remember(done);
+  assert.deepEqual(
+    (
+      await registry.findByResource(
+        { portId: "port", scopeId: "scope" },
+        "actor:1"
+      )
+    ).map((record) => record.executionId),
+    ["exec_c"]
+  );
+  assert.deepEqual(
+    (
+      await registry.listBySession("ses_1", 10)
+    ).map((record) => record.executionId),
+    [
+      "exec_c",
+      "exec_a",
+      "exec_b",
+      "exec_done",
+      "exec_rejected",
+    ]
+  );
+  assert.equal(
+    (await registry.get("exec_done"))?.executionId,
+    "exec_done"
+  );
+});
+
+test("registry remembers only committed current versions", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const registry = createExecutionRegistry(journal);
+  await expectCode(
+    registry.remember(control({ executionId: "exec_missing" })),
+    "execution_not_found"
+  );
+
+  await journal.reserve(control());
+  await expectCode(
+    registry.remember(control({ version: 3 })),
+    "stale_snapshot"
+  );
+  await registry.remember(control());
+  assert.equal(
+    (await registry.get("exec_1"))?.executionId,
+    "exec_1"
+  );
+});
+
+test("registry rebuild pages through more than one pending batch", async () => {
+  const journal = createInMemoryExecutionJournal();
+  for (let index = 0; index < 101; index += 1) {
+    await journal.reserve(
+      control({
+        executionId: `exec_${String(index).padStart(3, "0")}`,
+        origin: origin({ toolCallId: `call_${index}` }),
+        idempotencyKey: `key_${index}`,
+        requestFingerprint: `fp_${index}`,
+        createdAt: 1_000 + index,
+        updatedAt: 1_000 + index,
+      })
+    );
+  }
+  const registry = createExecutionRegistry(journal);
+  await registry.rebuild();
+  assert.equal(
+    (await registry.get("exec_100"))?.executionId,
+    "exec_100"
+  );
+});

@@ -21,7 +21,9 @@
     "./reasoning": "./src/reasoning/index.ts",
     "./reasoning/*": "./src/reasoning/*",
     "./events": "./src/events/index.ts",
-    "./events/*": "./src/events/*"
+    "./events/*": "./src/events/*",
+    "./execution": "./src/execution/index.ts",
+    "./execution/*": "./src/execution/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

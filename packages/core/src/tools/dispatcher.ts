@@ -224,9 +224,13 @@ function normalizeHandlerResult(
   if (status === "running" && raw.externalExecutionId === undefined) {
     return invalid("running results require externalExecutionId");
   }
-  if (tool.executionMode === "long_running" && status === "completed") {
+  if (
+    tool.executionMode === "long_running" &&
+    status === "completed" &&
+    raw.externalExecutionId === undefined
+  ) {
     return invalid(
-      "long_running tools must return running with externalExecutionId instead of completed"
+      "long_running tools may return completed only with the externalExecutionId of the accepted execution"
     );
   }
   if (raw.metadata !== undefined && !isPlainObject(raw.metadata)) {

@@ -7,6 +7,7 @@ export type SessionErrorCode =
   | "session_corrupt"
   | "invalid_transition"
   | "invalid_message"
+  | "duplicate_message"
   | "invalid_input"
   | "tool_pairing"
   | "version_conflict"

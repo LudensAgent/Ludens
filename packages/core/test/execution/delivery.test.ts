@@ -1,0 +1,1402 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
+import { SessionError } from "@ludens/core/session/errors.ts";
+import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
+import type { ReceiptInspection } from "@ludens/core/execution/receipt-barrier.ts";
+import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
+import type {
+  ExecutionControlRecord,
+  ExecutionNotice,
+  NoticeDeliveryRecord,
+} from "@ludens/core/execution/types.ts";
+import type { EventManager } from "@ludens/core/events/event-manager.ts";
+import { EventError } from "@ludens/core/events/errors.ts";
+import type {
+  EventDecision,
+  EventProcessResult,
+  MindEvent,
+  PublishResult,
+  WakeupResult,
+} from "@ludens/core/events/types.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+
+const origin = {
+  sessionId: "ses_1",
+  turnId: "turn_1",
+  runId: "run_1",
+  toolCallId: "call_1",
+};
+
+function barrierFor(
+  inspection: ReceiptInspection = { state: "pending" }
+) {
+  return {
+    async inspect() {
+      return inspection;
+    },
+  };
+}
+
+function notice(overrides: Partial<ExecutionNotice> = {}): ExecutionNotice {
+  return {
+    id: "execnotice_1",
+    executionId: "exec_1",
+    origin,
+    revision: 2,
+    type: "completed",
+    occurredAt: 2_000,
+    summary: "finished",
+    resultRefs: [],
+    ...overrides,
+  };
+}
+
+function delivery(
+  overrides: Partial<NoticeDeliveryRecord> = {}
+): NoticeDeliveryRecord {
+  return {
+    notice: notice(),
+    stage: "pending_observation",
+    attempts: 0,
+    ...overrides,
+  };
+}
+
+function record(
+  entry: NoticeDeliveryRecord = delivery()
+): ExecutionControlRecord {
+  return {
+    executionId: "exec_1",
+    origin,
+    binding: { portId: "port", scopeId: "scope" },
+    capability: "test__long",
+    idempotencyKey: "key_1",
+    requestFingerprint: "fingerprint_1",
+    resourceKeys: [],
+    version: 1,
+    phase: "accepted",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    knowledge: "known",
+    lastKnown: {
+      executionId: "exec_1",
+      status: "completed",
+      revision: 2,
+      observedAt: 2_000,
+      summary: "finished",
+    },
+    refSync: "none",
+    notifications: [entry],
+  };
+}
+
+function decision(
+  overrides: Partial<EventDecision> = {}
+): EventDecision {
+  return {
+    wakeup: true,
+    handling: "fast_wakeup",
+    urgency: "normal",
+    interruptCurrentRun: false,
+    deferred: false,
+    eventIds: ["execnotice_1"],
+    reason: "execution completed",
+    ...overrides,
+  };
+}
+
+function observation(
+  id = "msg_1",
+  ref = "execnotice_1"
+): MindMessage {
+  return {
+    id,
+    role: "user",
+    content: "[Event observation]",
+    createdAt: 2_000,
+    metadata: {
+      sessionId: "ses_1",
+      synthetic: true,
+      kind: "runtime_notice",
+      contextRefs: [ref],
+    },
+  };
+}
+
+function processedEvent(): MindEvent {
+  return {
+    id: "execnotice_1",
+    sessionId: "ses_1",
+    source: "execution",
+    category: "execution",
+    type: "execution_completed",
+    urgency: "normal",
+    summary: "finished",
+    payload: {},
+    createdAt: 2_000,
+  };
+}
+
+interface FakeEvents {
+  events: Pick<
+    EventManager,
+    "publish" | "process" | "evaluate" | "wakeup"
+  >;
+  counts: {
+    publish: number;
+    process: number;
+    evaluate: number;
+    wakeup: number;
+  };
+  publishedEvents: MindEvent[];
+}
+
+function fakeEvents(options: {
+  published?: PublishResult | (() => Promise<PublishResult>);
+  processed?: EventProcessResult | (() => Promise<EventProcessResult>);
+  evaluated?: EventDecision;
+  woken?: WakeupResult;
+}): FakeEvents {
+  const counts = { publish: 0, process: 0, evaluate: 0, wakeup: 0 };
+  const publishedEvents: MindEvent[] = [];
+  return {
+    counts,
+    publishedEvents,
+    events: {
+      async publish(event) {
+        counts.publish += 1;
+        publishedEvents.push(event);
+        if (typeof options.published === "function") {
+          return options.published();
+        }
+        return (
+          options.published ?? {
+            eventId: "execnotice_1",
+            accepted: true,
+            duplicate: false,
+            queueSize: 1,
+          }
+        );
+      },
+      async process() {
+        counts.process += 1;
+        if (typeof options.processed === "function") {
+          return options.processed();
+        }
+        if (options.processed === undefined) {
+          throw new Error("unexpected process call");
+        }
+        return options.processed;
+      },
+      async evaluate() {
+        counts.evaluate += 1;
+        return options.evaluated ?? decision();
+      },
+      async wakeup() {
+        counts.wakeup += 1;
+        return (
+          options.woken ?? {
+            sessionId: "ses_1",
+            started: false,
+            reason: "busy",
+          }
+        );
+      },
+    },
+  };
+}
+
+async function bridgeHarness(options: {
+  entry?: NoticeDeliveryRecord;
+  inspection?: ReceiptInspection;
+  events?: FakeEvents;
+  maxAttempts?: number;
+}): Promise<{
+  journal: ExecutionJournal;
+  sink: ReturnType<typeof createExecutionNoticeBridge>;
+  events: FakeEvents;
+  load(): Promise<NoticeDeliveryRecord | undefined>;
+}> {
+  const journal = createInMemoryExecutionJournal();
+  const entry = options.entry ?? delivery();
+  const reserved = await journal.reserve({
+    ...record(entry),
+    version: 0,
+    phase: "prepared",
+    lastKnown: undefined,
+    notifications: [],
+  });
+  assert.equal(reserved.kind, "created");
+  const prepared = await journal.get("exec_1");
+  assert.notEqual(prepared, null);
+  await journal.compareAndSet(
+    {
+      ...record(entry),
+      version: 1,
+      updatedAt: 1_001,
+    },
+    0
+  );
+  const events =
+    options.events ?? fakeEvents({ processed: () => {
+      throw new Error("process not configured");
+    } });
+  let now = 10_000;
+  const sink = createExecutionNoticeBridge({
+    journal,
+    barrier: {
+      async inspect() {
+        return (
+          options.inspection ?? {
+            state: "settled",
+            receiptMessageId: "msg_tool",
+          }
+        );
+      },
+    },
+    events: events.events,
+    context: (sessionId) => ({
+      sessionId,
+      now,
+      sessionStatus: "active",
+    }),
+    clock: () => (now += 1),
+    maxAttempts: options.maxAttempts ?? 3,
+    backoffMs: 100,
+  });
+  return {
+    journal,
+    sink,
+    events,
+    async load() {
+      const current = await journal.get("exec_1");
+      return current?.notifications.find(
+        (item) => item.notice.id === entry.notice.id
+      );
+    },
+  };
+}
+
+const settledProcess: EventProcessResult = {
+  sessionId: "ses_1",
+  events: [processedEvent()],
+  decision: decision(),
+  observations: [observation(), observation("msg_other", "other_notice")],
+  wakeup: {
+    sessionId: "ses_1",
+    started: true,
+    turnId: "turn_2",
+    runId: "run_2",
+  },
+  consumed: true,
+  deferred: false,
+};
+
+test("the bridge waits for the receipt barrier", async () => {
+  const pending = await bridgeHarness({
+    inspection: { state: "pending" },
+  });
+  const pendingResult = await pending.sink.deliver(notice());
+  assert.equal(pendingResult.stage, "pending");
+  assert.equal(
+    pendingResult.stage === "pending" ? pendingResult.retryable : false,
+    true
+  );
+  const pendingEntry = await pending.load();
+  assert.equal(pendingEntry?.stage, "pending_observation");
+  assert.equal(pendingEntry?.attempts, 1);
+  assert.equal(pendingEntry?.lastError, "the original tool batch is not fully paired");
+  assert.equal(pendingEntry?.nextAttemptAt, 10_101);
+
+  const missing = await bridgeHarness({
+    inspection: { state: "missing", reason: "no assistant message" },
+  });
+  const missingResult = await missing.sink.deliver(notice());
+  assert.equal(missingResult.stage, "pending");
+  assert.equal(
+    missingResult.stage === "pending" ? missingResult.retryable : true,
+    false
+  );
+});
+
+test("the bridge observes once and records the started run", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({ processed: settledProcess }),
+  });
+
+  const result = await harness.sink.deliver(notice());
+  assert.deepEqual(result, {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "started",
+      turnId: "turn_2",
+      runId: "run_2",
+    },
+  });
+  const entry = await harness.load();
+  assert.equal(entry?.stage, "settled");
+  assert.deepEqual(entry?.observationMessageIds, ["msg_1"]);
+  assert.equal(entry?.turnId, "turn_2");
+  assert.equal(entry?.runId, "run_2");
+  assert.equal(entry?.attempts, 1);
+
+  const replay = await harness.sink.deliver(notice());
+  assert.deepEqual(replay, result);
+  assert.deepEqual(harness.events.counts, {
+    publish: 1,
+    process: 1,
+    evaluate: 0,
+    wakeup: 0,
+  });
+});
+
+test("the bridge keeps a queued notice pending until P5 accepts it", async () => {
+  const full = await bridgeHarness({
+    events: fakeEvents({
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: false,
+        queueSize: 32,
+        dropped: [],
+      },
+    }),
+  });
+  const fullResult = await full.sink.deliver(notice());
+  assert.equal(fullResult.stage, "pending");
+  assert.equal(
+    fullResult.stage === "pending" ? fullResult.retryable : false,
+    true
+  );
+  assert.equal((await full.load())?.stage, "pending_observation");
+
+  const deferred = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        observations: [],
+        wakeup: undefined,
+        consumed: false,
+        deferred: true,
+      },
+    }),
+  });
+  const deferredResult = await deferred.sink.deliver(notice());
+  assert.equal(deferredResult.stage, "pending");
+  assert.equal((await deferred.load())?.stage, "pending_observation");
+});
+
+test("the bridge retries only the wakeup after an observation", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: {
+          sessionId: "ses_1",
+          started: false,
+          reason: "wakeup budget exhausted",
+        },
+      },
+      woken: {
+        sessionId: "ses_1",
+        started: true,
+        turnId: "turn_2",
+        runId: "run_2",
+      },
+    }),
+  });
+
+  const first = await harness.sink.deliver(notice());
+  assert.equal(first.stage, "observed");
+  assert.equal(
+    first.stage === "observed" ? first.wakeup.state : "wrong",
+    "pending"
+  );
+  const pendingWakeup = await harness.load();
+  assert.equal(pendingWakeup?.stage, "pending_wakeup");
+  assert.deepEqual(pendingWakeup?.observationMessageIds, ["msg_1"]);
+
+  const second = await harness.sink.deliver(notice());
+  assert.deepEqual(second, {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "started",
+      turnId: "turn_2",
+      runId: "run_2",
+    },
+  });
+  assert.deepEqual(harness.events.counts, {
+    publish: 1,
+    process: 1,
+    evaluate: 1,
+    wakeup: 1,
+  });
+  assert.equal((await harness.load())?.stage, "settled");
+});
+
+test("a passive decision settles without requiring a wakeup", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: undefined,
+        decision: decision({
+          wakeup: false,
+          handling: "passive",
+          reason: "below the wake threshold",
+        }),
+      },
+    }),
+  });
+
+  const result = await harness.sink.deliver(notice());
+  assert.deepEqual(result, {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "not_required",
+      reason: "below the wake threshold",
+    },
+  });
+  assert.equal((await harness.load())?.stage, "settled");
+});
+
+test("the bridge bounds attempts and never hides a failed delivery", async () => {
+  const exhausted = await bridgeHarness({
+    entry: delivery({
+      attempts: 3,
+      lastError: "queue is full",
+    }),
+    maxAttempts: 3,
+  });
+  const exhaustedResult = await exhausted.sink.deliver(notice());
+  assert.equal(exhaustedResult.stage, "pending");
+  assert.equal(
+    exhaustedResult.stage === "pending"
+      ? exhaustedResult.retryable
+      : true,
+    false
+  );
+  assert.deepEqual(exhausted.events.counts, {
+    publish: 0,
+    process: 0,
+    evaluate: 0,
+    wakeup: 0,
+  });
+
+  const failing = await bridgeHarness({
+    events: fakeEvents({
+      processed: () =>
+        Promise.reject(
+          new EventError("observation_failed", "append failed")
+        ),
+    }),
+  });
+  const failingResult = await failing.sink.deliver(notice());
+  assert.equal(failingResult.stage, "pending");
+  assert.equal(
+    failingResult.stage === "pending" ? failingResult.retryable : false,
+    true
+  );
+  assert.equal((await failing.load())?.lastError, "append failed");
+});
+
+test("a cancelled delivery request is not treated as a delivery attempt", async () => {
+  const harness = await bridgeHarness({});
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    harness.sink.deliver(notice(), controller.signal),
+    (error: unknown) =>
+      error instanceof ExecutionError && error.code === "cancelled"
+  );
+  assert.equal((await harness.load())?.attempts, 0);
+});
+function invalidOptions(): Array<{ name: string; options: unknown }> {
+  const valid = {
+    journal: createInMemoryExecutionJournal(),
+    barrier: barrierFor(),
+    events: fakeEvents({ processed: settledProcess }).events,
+    context: () => ({
+      sessionId: "ses_1",
+      now: 1_000,
+      sessionStatus: "active" as const,
+    }),
+  };
+  return [
+    { name: "null options", options: null },
+    { name: "invalid journal", options: { ...valid, journal: {} } },
+    { name: "invalid barrier", options: { ...valid, barrier: {} } },
+    {
+      name: "invalid events",
+      options: { ...valid, events: { publish() {} } },
+    },
+    { name: "invalid context", options: { ...valid, context: "no" } },
+  ];
+}
+
+test("the bridge rejects invalid dependencies", () => {
+  for (const testCase of invalidOptions()) {
+    assert.throws(
+      () => createExecutionNoticeBridge(testCase.options as never),
+      (error: unknown) =>
+        error instanceof ExecutionError &&
+        error.code === "invalid_input",
+      testCase.name
+    );
+  }
+});
+
+function nullAfterFirstRead(journal: ExecutionJournal): ExecutionJournal {
+  let reads = 0;
+  return {
+    ...journal,
+    async get(executionId) {
+      reads += 1;
+      return reads === 1 ? journal.get(executionId) : null;
+    },
+  };
+}
+
+test("missing delivery records are reported without creating one", async () => {
+  const harness = await bridgeHarness({});
+  const absentRecord = await harness.sink.deliver(
+    notice({ executionId: "exec_absent" })
+  );
+  assert.deepEqual(absentRecord, {
+    stage: "pending",
+    reason: "execution record is missing",
+    retryable: false,
+  });
+  const absentNotice = await harness.sink.deliver(
+    notice({ id: "execnotice_absent" })
+  );
+  assert.deepEqual(absentNotice, {
+    stage: "pending",
+    reason: "notice delivery record is unavailable",
+    retryable: false,
+  });
+});
+
+function bridgeWith(
+  journal: ExecutionJournal,
+  events: Pick<
+    EventManager,
+    "publish" | "process" | "evaluate" | "wakeup"
+  >,
+  inspection: ReceiptInspection = { state: "pending" }
+): ReturnType<typeof createExecutionNoticeBridge> {
+  return createExecutionNoticeBridge({
+    journal,
+    barrier: barrierFor(inspection),
+    events,
+    context: (sessionId) => ({
+      sessionId,
+      now: 1_000,
+      sessionStatus: "active",
+    }),
+    clock: () => 20_000,
+    backoffMs: 100,
+  });
+}
+
+test("a disappearing delivery record is reported as pending", async () => {
+  const seed = await bridgeHarness({ inspection: { state: "pending" } });
+  const sink = bridgeWith(
+    nullAfterFirstRead(seed.journal),
+    fakeEvents({}).events
+  );
+  assert.deepEqual(await sink.deliver(notice()), {
+    stage: "pending",
+    reason: "notice delivery record is unavailable",
+    retryable: false,
+  });
+
+  const wakeupSeed = await bridgeHarness({
+    entry: delivery({
+      stage: "pending_wakeup",
+      observationMessageIds: ["msg_1"],
+    }),
+  });
+  const wakeupSink = bridgeWith(
+    nullAfterFirstRead(wakeupSeed.journal),
+    fakeEvents({}).events
+  );
+  assert.deepEqual(await wakeupSink.deliver(notice()), {
+    stage: "pending",
+    reason: "notice delivery record is unavailable",
+    retryable: false,
+  });
+});
+
+test("the bridge classifies delivery and retry failures", async () => {
+  const closed = await bridgeHarness({
+    events: fakeEvents({
+      processed: () =>
+        Promise.reject(new SessionError("session_closed", "closed")),
+    }),
+  });
+  const closedResult = await closed.sink.deliver(notice());
+  assert.equal(closedResult.stage, "pending");
+  assert.equal(
+    closedResult.stage === "pending" ? closedResult.retryable : true,
+    false
+  );
+
+  const inactive = await bridgeHarness({
+    events: fakeEvents({
+      processed: () =>
+        Promise.reject(new EventError("session_not_active", "paused")),
+    }),
+  });
+  const inactiveResult = await inactive.sink.deliver(notice());
+  assert.equal(
+    inactiveResult.stage === "pending"
+      ? inactiveResult.retryable
+      : true,
+    false
+  );
+
+  const publishFailure = await bridgeHarness({
+    events: fakeEvents({
+      published: () => Promise.reject(new Error("queue unavailable")),
+    }),
+  });
+  const publishResult = await publishFailure.sink.deliver(notice());
+  assert.equal(
+    publishResult.stage === "pending" ? publishResult.retryable : false,
+    true
+  );
+  assert.equal(
+    (await publishFailure.load())?.lastError,
+    "queue unavailable"
+  );
+
+  const missingSession = await bridgeHarness({
+    events: fakeEvents({
+      published: () =>
+        Promise.reject(new EventError("session_not_found", "gone")),
+    }),
+  });
+  const missingResult = await missingSession.sink.deliver(notice());
+  assert.equal(
+    missingResult.stage === "pending" ? missingResult.retryable : true,
+    false
+  );
+});
+
+test("a consumed notice settles without a second observation", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: {
+        ...settledProcess,
+        decision: null,
+        observations: [],
+        events: [],
+        consumed: false,
+        deferred: false,
+        wakeup: undefined,
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.reason : "",
+    "the notice event was already consumed but its observation is unconfirmed"
+  );
+
+  const known = await bridgeHarness({
+    entry: delivery({
+      observationMessageIds: ["msg_1"],
+    }),
+    events: fakeEvents({
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: {
+        ...settledProcess,
+        decision: null,
+        observations: [],
+        events: [],
+        consumed: false,
+        deferred: false,
+        wakeup: undefined,
+      },
+    }),
+  });
+  assert.deepEqual(await known.sink.deliver(notice()), {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "not_required",
+      reason: "the queued notice was already consumed",
+    },
+  });
+  assert.equal((await known.load())?.stage, "settled");
+});
+
+test("retry failures keep the observation and wakeup intent", async () => {
+  const evaluateFailure = await bridgeHarness({
+    entry: delivery({
+      stage: "pending_wakeup",
+      observationMessageIds: ["msg_1"],
+      attempts: 1,
+    }),
+  });
+  const evaluateResult = await bridgeWith(
+    evaluateFailure.journal,
+    {
+      async publish() {
+        throw new Error("publish retried");
+      },
+      async process() {
+        throw new Error("process retried");
+      },
+      async evaluate() {
+        throw new Error("policy unavailable");
+      },
+      async wakeup() {
+        throw new Error("wakeup retried");
+      },
+    }
+  ).deliver(notice());
+  assert.equal(evaluateResult.stage, "observed");
+  assert.deepEqual(
+    evaluateResult.stage === "observed"
+      ? evaluateResult.observationMessageIds
+      : [],
+    ["msg_1"]
+  );
+  assert.equal(
+    evaluateResult.stage === "observed"
+      ? evaluateResult.wakeup.state
+      : "wrong",
+    "pending"
+  );
+  const evaluateEntry = await evaluateFailure.load();
+  assert.equal(evaluateEntry?.stage, "pending_wakeup");
+  assert.equal(evaluateEntry?.lastError, "policy unavailable");
+
+  const wakeupFailure = await bridgeHarness({
+    entry: delivery({
+      stage: "pending_wakeup",
+      observationMessageIds: ["msg_1"],
+    }),
+  });
+  const wakeupResult = await bridgeWith(wakeupFailure.journal, {
+    async publish() {
+      throw new Error("publish retried");
+    },
+    async process() {
+      throw new Error("process retried");
+    },
+    async evaluate() {
+      return decision();
+    },
+    async wakeup() {
+      throw new Error("wakeup failed");
+    },
+  }).deliver(notice());
+  assert.equal(wakeupResult.stage, "observed");
+  assert.equal(
+    wakeupResult.stage === "observed" ? wakeupResult.wakeup.state : "wrong",
+    "pending"
+  );
+  assert.equal((await wakeupFailure.load())?.lastError, "wakeup failed");
+});
+
+test("a wakeup retry without a wake decision settles", async () => {
+  const harness = await bridgeHarness({
+    entry: delivery({
+      stage: "pending_wakeup",
+      observationMessageIds: ["msg_1"],
+    }),
+    events: fakeEvents({
+      evaluated: decision({ wakeup: false, reason: "no longer needed" }),
+    }),
+  });
+  assert.deepEqual(await harness.sink.deliver(notice()), {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: { state: "not_required", reason: "no longer needed" },
+  });
+  assert.equal((await harness.load())?.stage, "settled");
+});
+
+test("a wakeup without traceable ids stays pending", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: { sessionId: "ses_1", started: true },
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.deepEqual(result.stage === "observed" ? result.wakeup : null, {
+    state: "pending",
+    reason: "wakeup started without a traceable turn and run",
+  });
+});
+
+test("a settled delivery without a started run reports not_required", async () => {
+  const harness = await bridgeHarness({
+    entry: delivery({
+      stage: "settled",
+      observationMessageIds: ["msg_1"],
+    }),
+  });
+  assert.deepEqual(await harness.sink.deliver(notice()), {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "not_required",
+      reason: "delivery is already settled",
+    },
+  });
+});
+
+test("pending results expose exhausted attempts and capped backoff", async () => {
+  const almost = await bridgeHarness({
+    entry: delivery({ attempts: 2 }),
+    inspection: { state: "pending" },
+    maxAttempts: 3,
+  });
+  const result = await almost.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.match(
+    result.stage === "pending" ? result.reason : "",
+    /attempts exhausted/
+  );
+  assert.equal(result.stage === "pending" ? result.retryable : true, false);
+
+  const capped = await bridgeHarness({
+    entry: delivery({ attempts: 20 }),
+    inspection: { state: "pending" },
+    maxAttempts: 25,
+  });
+  const cappedResult = await capped.sink.deliver(notice());
+  assert.equal(cappedResult.stage, "pending");
+  assert.equal((await capped.load())?.nextAttemptAt, 70_001);
+});
+
+test("a stale CAS is retried and other journal failures surface", async () => {
+  const seed = await bridgeHarness({ inspection: { state: "pending" } });
+  let cas = 0;
+  const retrying: ExecutionJournal = {
+    ...seed.journal,
+    async compareAndSet(record, expected) {
+      cas += 1;
+      if (cas === 1) {
+        throw new ExecutionError("stale_snapshot", "raced");
+      }
+      return seed.journal.compareAndSet(record, expected);
+    },
+  };
+  const result = await bridgeWith(
+    retrying,
+    fakeEvents({}).events
+  ).deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(cas, 2);
+  assert.equal((await seed.load())?.attempts, 1);
+
+  const failing: ExecutionJournal = {
+    ...seed.journal,
+    async compareAndSet() {
+      throw new Error("disk full");
+    },
+  };
+  await assert.rejects(
+    bridgeWith(failing, fakeEvents({}).events).deliver(notice()),
+    /disk full/
+  );
+});
+test("session failures during delivery are not retried forever", async () => {
+  for (const code of ["session_not_found", "invalid_input"] as const) {
+    const harness = await bridgeHarness({
+      events: fakeEvents({
+        processed: () => Promise.reject(new SessionError(code, code)),
+      }),
+    });
+    const result = await harness.sink.deliver(notice());
+    assert.equal(result.stage, "pending", code);
+    assert.equal(
+      result.stage === "pending" ? result.retryable : true,
+      false,
+      code
+    );
+  }
+});
+
+test("a delivery record that vanishes during a write is reported", async () => {
+  const seed = await bridgeHarness({ inspection: { state: "pending" } });
+  let reads = 0;
+  const vanishing: ExecutionJournal = {
+    ...seed.journal,
+    async get(executionId) {
+      reads += 1;
+      const current = await seed.journal.get(executionId);
+      if (reads === 1 || current === null) {
+        return current;
+      }
+      return { ...current, notifications: [] };
+    },
+  };
+  const result = await bridgeWith(
+    vanishing,
+    fakeEvents({}).events
+  ).deliver(notice());
+  assert.deepEqual(result, {
+    stage: "pending",
+    reason: "notice delivery record is unavailable",
+    retryable: false,
+  });
+
+  const settleSeed = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        decision: null,
+        observations: [],
+        wakeup: undefined,
+      },
+    }),
+  });
+  let settleReads = 0;
+  const settleVanishing: ExecutionJournal = {
+    ...settleSeed.journal,
+    async get(executionId) {
+      settleReads += 1;
+      const current = await settleSeed.journal.get(executionId);
+      if (settleReads === 1 || current === null) {
+        return current;
+      }
+      return { ...current, notifications: [] };
+    },
+  };
+  assert.deepEqual(
+    await bridgeWith(
+      settleVanishing,
+      fakeEvents({
+        processed: {
+          ...settledProcess,
+          decision: null,
+          observations: [],
+          wakeup: undefined,
+        },
+      }).events,
+      { state: "settled", receiptMessageId: "msg_tool" }
+    ).deliver(notice()),
+    {
+      stage: "pending",
+      reason: "notice delivery record is unavailable",
+      retryable: false,
+    }
+  );
+});
+
+test("an invalid event request is not retried", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: () =>
+        Promise.reject(new EventError("invalid_input", "bad input")),
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.retryable : true,
+    false
+  );
+});
+
+test("a stopped wakeup without a reason still reports pending", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: { sessionId: "ses_1", started: false },
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.deepEqual(result.stage === "observed" ? result.wakeup : null, {
+    state: "pending",
+    reason: "wakeup did not start a run",
+  });
+});
+
+test("a duplicate publish continues to observation", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      published: {
+        eventId: "execnotice_1",
+        accepted: false,
+        duplicate: true,
+        queueSize: 0,
+      },
+      processed: settledProcess,
+    }),
+  });
+  assert.deepEqual(await harness.sink.deliver(notice()), {
+    stage: "observed",
+    observationMessageIds: ["msg_1"],
+    wakeup: {
+      state: "started",
+      turnId: "turn_2",
+      runId: "run_2",
+    },
+  });
+});
+
+test("a permanently contended journal reports a pending delivery", async () => {
+  const seed = await bridgeHarness({ inspection: { state: "pending" } });
+  const contended: ExecutionJournal = {
+    ...seed.journal,
+    async compareAndSet() {
+      throw new ExecutionError("stale_snapshot", "raced");
+    },
+  };
+  assert.deepEqual(
+    await bridgeWith(contended, fakeEvents({}).events).deliver(notice()),
+    {
+      stage: "pending",
+      reason: "notice delivery record update was contended",
+      retryable: true,
+    }
+  );
+});
+
+test("the bridge defaults its clock when none is supplied", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({ processed: settledProcess }),
+  });
+  const sink = createExecutionNoticeBridge({
+    journal: harness.journal,
+    barrier: barrierFor({ state: "settled", receiptMessageId: "msg_tool" }),
+    events: harness.events.events,
+    context: (sessionId) => ({
+      sessionId,
+      now: 1_000,
+      sessionStatus: "active",
+    }),
+  });
+  assert.equal((await sink.deliver(notice())).stage, "observed");
+});
+
+test("a notice outside the processed batch is not settled", async () => {
+  const behind = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        events: [{ ...processedEvent(), id: "other_event" }],
+        observations: [observation("msg_other", "other_event")],
+        decision: decision({ eventIds: ["other_event"] }),
+      },
+    }),
+  });
+  const result = await behind.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.reason : "",
+    "the notice is still queued behind other events"
+  );
+  assert.equal((await behind.load())?.stage, "pending_observation");
+});
+
+test("an unconsumed decision stays pending", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        observations: [],
+        wakeup: undefined,
+        consumed: false,
+        deferred: false,
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.reason : "",
+    "P5 did not consume the notice"
+  );
+});
+
+test("a missing decision without a duplicate publish stays pending", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        decision: null,
+        observations: [],
+        events: [],
+        consumed: false,
+        deferred: false,
+        wakeup: undefined,
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.reason : "",
+    "P5 returned no decision for the queued notice"
+  );
+});
+
+test("a passive settled reason survives a replay", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: undefined,
+        decision: decision({
+          wakeup: false,
+          handling: "passive",
+          reason: "below the wake threshold",
+        }),
+      },
+    }),
+  });
+  await harness.sink.deliver(notice());
+  assert.equal(
+    (await harness.load())?.settledReason,
+    "below the wake threshold"
+  );
+
+  const replay = await harness.sink.deliver(notice());
+  assert.deepEqual(
+    replay.stage === "observed" ? replay.wakeup : null,
+    {
+      state: "not_required",
+      reason: "below the wake threshold",
+    }
+  );
+});
+
+test("a settle write that vanishes is reported", async () => {
+  const seed = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: undefined,
+        decision: decision({
+          wakeup: false,
+          handling: "passive",
+          reason: "no wake needed",
+        }),
+      },
+    }),
+  });
+  let reads = 0;
+  const vanishing: ExecutionJournal = {
+    ...seed.journal,
+    async get(executionId) {
+      reads += 1;
+      const current = await seed.journal.get(executionId);
+      if (reads === 1 || current === null) {
+        return current;
+      }
+      return { ...current, notifications: [] };
+    },
+  };
+  assert.deepEqual(
+    await bridgeWith(
+      vanishing,
+      fakeEvents({
+        processed: {
+          ...settledProcess,
+          wakeup: undefined,
+          decision: decision({
+            wakeup: false,
+            handling: "passive",
+            reason: "no wake needed",
+          }),
+        },
+      }).events,
+      { state: "settled", receiptMessageId: "msg_tool" }
+    ).deliver(notice()),
+    {
+      stage: "pending",
+      reason: "notice delivery record is unavailable",
+      retryable: false,
+    }
+  );
+});
+
+test("a wake decision without a matching observation stays pending", async () => {
+  const harness = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        observations: [observation("msg_other", "other_notice")],
+      },
+    }),
+  });
+  const result = await harness.sink.deliver(notice());
+  assert.equal(result.stage, "pending");
+  assert.equal(
+    result.stage === "pending" ? result.reason : "",
+    "the notice observation was not appended"
+  );
+  assert.equal((await harness.load())?.stage, "pending_observation");
+});
+
+test("settled and wakeup writes report journal contention as retryable", async () => {
+  const settledSeed = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: undefined,
+        decision: decision({
+          wakeup: false,
+          handling: "passive",
+          reason: "no wake needed",
+        }),
+      },
+    }),
+  });
+  const contendedSettle: ExecutionJournal = {
+    ...settledSeed.journal,
+    async compareAndSet() {
+      throw new ExecutionError("stale_snapshot", "raced");
+    },
+  };
+  assert.deepEqual(
+    await bridgeWith(
+      contendedSettle,
+      fakeEvents({
+        processed: {
+          ...settledProcess,
+          wakeup: undefined,
+          decision: decision({
+            wakeup: false,
+            handling: "passive",
+            reason: "no wake needed",
+          }),
+        },
+      }).events,
+      { state: "settled", receiptMessageId: "msg_tool" }
+    ).deliver(notice()),
+    {
+      stage: "pending",
+      reason: "notice delivery record update was contended",
+      retryable: true,
+    }
+  );
+
+  const wakeupSeed = await bridgeHarness({
+    events: fakeEvents({
+      processed: {
+        ...settledProcess,
+        wakeup: {
+          sessionId: "ses_1",
+          started: false,
+          reason: "busy",
+        },
+      },
+    }),
+  });
+  const contendedWakeup: ExecutionJournal = {
+    ...wakeupSeed.journal,
+    async compareAndSet() {
+      throw new ExecutionError("stale_snapshot", "raced");
+    },
+  };
+  assert.deepEqual(
+    await bridgeWith(
+      contendedWakeup,
+      fakeEvents({
+        processed: {
+          ...settledProcess,
+          wakeup: {
+            sessionId: "ses_1",
+            started: false,
+            reason: "busy",
+          },
+        },
+      }).events,
+      { state: "settled", receiptMessageId: "msg_tool" }
+    ).deliver(notice()),
+    {
+      stage: "pending",
+      reason: "notice delivery record update was contended",
+      retryable: true,
+    }
+  );
+});
+
+test("a fast terminal tool result suppresses the duplicate notice", async () => {
+  const harness = await bridgeHarness({
+    inspection: {
+      state: "settled",
+      receiptMessageId: "msg_tool",
+      receiptStatus: "completed",
+      externalExecutionId: "exec_1",
+    },
+  });
+  assert.deepEqual(await harness.sink.deliver(notice()), {
+    stage: "observed",
+    observationMessageIds: [],
+    wakeup: {
+      state: "not_required",
+      reason: "the terminal fact was already returned in the tool result",
+    },
+  });
+  assert.deepEqual(harness.events.counts, {
+    publish: 0,
+    process: 0,
+    evaluate: 0,
+    wakeup: 0,
+  });
+  const entry = await harness.load();
+  assert.equal(entry?.stage, "settled");
+  assert.equal(
+    entry?.settledReason,
+    "the terminal fact was already returned in the tool result"
+  );
+
+  const running = await bridgeHarness({
+    inspection: {
+      state: "settled",
+      receiptMessageId: "msg_tool",
+      receiptStatus: "running",
+      externalExecutionId: "exec_1",
+    },
+    events: fakeEvents({ processed: settledProcess }),
+  });
+  assert.equal((await running.sink.deliver(notice())).stage, "observed");
+  assert.equal(running.events.counts.publish, 1);
+  assert.equal(running.events.counts.process, 1);
+
+  const foreign = await bridgeHarness({
+    inspection: {
+      state: "settled",
+      receiptMessageId: "msg_tool",
+      receiptStatus: "completed",
+      externalExecutionId: "exec_other",
+    },
+    events: fakeEvents({ processed: settledProcess }),
+  });
+  assert.equal((await foreign.sink.deliver(notice())).stage, "observed");
+  assert.equal(foreign.events.counts.publish, 1);
+});

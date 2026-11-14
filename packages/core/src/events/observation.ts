@@ -14,7 +14,7 @@ export interface ObservationBuildInput {
   events: MindEvent[];
   decision: EventDecision;
   now: number;
-  generateMessageId: () => MessageId;
+  generateMessageId: (event: MindEvent) => MessageId;
 }
 
 export interface ObservationBuilder {
@@ -69,7 +69,7 @@ function buildMessage(
   ].join("\n");
 
   return {
-    id: input.generateMessageId(),
+    id: input.generateMessageId(event),
     role: "user",
     content,
     createdAt: input.now,

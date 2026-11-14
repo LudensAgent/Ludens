@@ -152,6 +152,26 @@ Model / Tool 循环，P3 从 Transcript 选择上下文。缺少的是一条领�
   同步重用同一 EventManager 向同一 Session 发布事件。
 - 未实现语义去重、真实 Minecraft Adapter 迁移或 P6/P7/P8 功能。
 
+## P6 Update (2026-11-15)
+
+P6-T5 为可靠终态反馈增加了最小 P5 增量：
+
+- `EventManagerOptions.generateObservationId`：组合层可提供按事件派生的
+  确定性 Observation ID；启用时逐条追加 Observation，某个 ID 已存在
+  （`SessionError` code `duplicate_message`）只跳过该条，其余仍追加。
+- `WakeupRequest.deliveryKey`：由主事件 ID 稳定派生；
+  `SessionWakeupPort` 可选 `WakeupDeliveryStore`，同一 deliveryKey 返回
+  已接纳的 Turn/Run，不重建 Run。未提供 store 时仍可能产生重复 Turn，
+  组合层必须接线。store 的 save 在 Run 已启动后失败时不会被吞成“未启动”，
+  但崩溃窗口内重试仍可能重复 Run；这是当前参考端口的已知限制。
+- 执行 notice 映射为 `source/category = execution`、
+  `type = execution_<status>`，summary 含 Execution ID、状态与 revision；
+  payload 只保留受限关联字段。
+- `appendMessages` 的重复消息 ID 现在使用结构化 code
+  `duplicate_message`，不再与一般 `invalid_message` 混用。
+
+这些增量不改变 P5 的被动事件语义、策略职责或 Observation 来源规则。
+
 ## Validation
 
 - P5-T1 至 P5-T6 已完成独立 review、测试和 commit；P5-T7 在本次交付的

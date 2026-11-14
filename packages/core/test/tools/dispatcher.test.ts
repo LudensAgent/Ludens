@@ -573,13 +573,9 @@ test("dispatcher normalizes handler results and rejects invalid shapes", async (
       result: { status: "completed", content: "x", callId: "fake" },
     },
     {
-      name: "long_running tool reporting completed",
+      name: "long_running tool reporting completed without execution id",
       executionMode: "long_running",
-      result: {
-        status: "completed",
-        content: "done",
-        externalExecutionId: "exec_1",
-      },
+      result: { status: "completed", content: "done" },
     },
   ];
 
@@ -631,6 +627,7 @@ test("dispatcher normalizes handler results and rejects invalid shapes", async (
     registry: registryWith(
       testTool({
         name: "test__completed_with_id",
+        executionMode: "long_running",
         handler: async () => ({
           status: "completed",
           content: "done",

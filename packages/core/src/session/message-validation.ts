@@ -208,7 +208,10 @@ export function validateMessageBatch(
       throw invalid(`${label}.id must be a non-empty string`);
     }
     if (seen.has(id)) {
-      throw invalid(`${label} duplicates message id ${id}`);
+      throw new SessionError(
+        "duplicate_message",
+        `${label} duplicates message id ${id}`
+      );
     }
 
     const role = candidate.role;

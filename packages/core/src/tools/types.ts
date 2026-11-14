@@ -107,6 +107,13 @@ export interface RegisteredTool {
   /** Runtime-only metadata such as origin and tags. Never sent to the model. */
   metadata?: Record<string, unknown>;
 
+  /**
+   * Who owns the running ExecutionRef for this tool. Defaults to `legacy`,
+   * which keeps the P2 write path. `p6` requires an external execution
+   * runtime to create and update the ref.
+   */
+  externalExecutionOwner?: "legacy" | "p6";
+
   /** Tool-specific validator, run after the schema validator passes. */
   validateArguments?: ToolArgumentValidator;
 

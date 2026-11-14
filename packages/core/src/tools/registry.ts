@@ -124,6 +124,15 @@ function assertDefinition(tool: unknown): asserts tool is RegisteredTool {
     throw invalidDefinition(`tool ${tool.name} metadata must be an object`);
   }
   if (
+    tool.externalExecutionOwner !== undefined &&
+    tool.externalExecutionOwner !== "legacy" &&
+    tool.externalExecutionOwner !== "p6"
+  ) {
+    throw invalidDefinition(
+      `tool ${tool.name} externalExecutionOwner must be "legacy" or "p6"`
+    );
+  }
+  if (
     tool.validateArguments !== undefined &&
     typeof tool.validateArguments !== "function"
   ) {

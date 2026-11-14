@@ -173,6 +173,15 @@ test("registry validates tool definitions", () => {
       code: "invalid_tool_definition",
     },
     {
+      name: "unknown external execution owner",
+      tool: {
+        ...base,
+        externalExecutionOwner:
+          "P6" as unknown as RegisteredTool["externalExecutionOwner"],
+      },
+      code: "invalid_tool_definition",
+    },
+    {
       name: "non-function validator",
       tool: {
         ...base,

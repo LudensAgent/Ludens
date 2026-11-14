@@ -14,6 +14,7 @@ import type {
   RunStatus,
 } from "@ludens/core/session/types.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludens/core/session/storage.ts";
 import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
 import type {
@@ -189,6 +190,7 @@ export interface RunUpdate {
 }
 
 export interface AgentHarness {
+  storage: SessionStorage;
   manager: SessionManager;
   session: MindSession;
   turn: MindTurn;
@@ -302,6 +304,7 @@ export async function createAgentHarness(
   };
 
   return {
+    storage,
     manager,
     session,
     turn,

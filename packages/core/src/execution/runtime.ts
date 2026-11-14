@@ -1,0 +1,1886 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import {
+  ExecutionError,
+  invalidExecutionInput,
+} from "@ludens/core/execution/errors.ts";
+import {
+  computeRequestFingerprint,
+  deriveIdempotencyKey,
+  type ExecutionJournal,
+} from "@ludens/core/execution/journal.ts";
+import type { ExecutionRegistry } from "@ludens/core/execution/registry.ts";
+import type {
+  ExecutionAccessContext,
+  ExecutionBinding,
+  ExecutionCancelResult,
+  ExecutionControlRecord,
+  ExecutionNotice,
+  ExecutionOrigin,
+  ExecutionRecoveryReport,
+  ExecutionRuntime,
+  ExecutionSnapshot,
+  ExecutionStartRequest,
+  ExecutionStartResult,
+  ExecutionStatus,
+  ExecutionVersionGuard,
+  ExecutionVersionCheck,
+  ExternalExecutionEvent,
+  ExternalExecutionRequest,
+  ExecutionOriginValidator,
+  ExecutionPort,
+} from "@ludens/core/execution/types.ts";
+import {
+  isExecutionTerminalStatus,
+  type ExecutionTerminalStatus,
+  type NoticeDeliveryRecord,
+} from "@ludens/core/execution/types.ts";
+import {
+  validateExecutionAccessContext,
+  validateExecutionBinding,
+  validateExecutionCancelRequest,
+  validateExecutionOrigin,
+  validateExecutionStartRequest,
+  validateExternalCancelReply,
+  validateExternalExecutionEvent,
+  validateExternalStartReply,
+  validateExternalStatusReply,
+} from "@ludens/core/execution/validation.ts";
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
+import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+
+export interface ExecutionRuntimeOptions {
+  port: ExecutionPort;
+  journal: ExecutionJournal;
+
+  /** Read-only origin validation owned by the composition layer. */
+  originValidator: ExecutionOriginValidator;
+
+  sessions: Pick<SessionManager, "recordExecutionRef"> &
+    Partial<Pick<SessionManager, "listOpenExecutionRefs">>;
+
+  registry?: ExecutionRegistry;
+  versionGuard?: ExecutionVersionGuard;
+
+  generateExecutionId?: () => string;
+  clock?: () => number;
+  onEventError?: (error: unknown, event: ExternalExecutionEvent) => void;
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function phaseStatus(
+  record: ExecutionControlRecord
+): ExecutionStatus {
+  switch (record.phase) {
+    case "prepared":
+    case "dispatching":
+      return "queued";
+    case "accepted":
+      return record.lastKnown?.status ?? "running";
+    case "uncertain":
+      return "unknown";
+    case "rejected":
+      return "failed";
+  }
+}
+
+type KnownSnapshot = ExecutionSnapshot & {
+  status: Exclude<ExecutionStatus, "unknown">;
+};
+
+function isKnownSnapshot(
+  snapshot: ExecutionSnapshot
+): snapshot is KnownSnapshot {
+  return snapshot.status !== "unknown";
+}
+
+function synthesizeSnapshot(
+  record: ExecutionControlRecord
+): ExecutionSnapshot {
+  const status = phaseStatus(record);
+  return {
+    executionId: record.executionId,
+    status,
+    ...(record.lastKnown?.revision === undefined
+      ? {}
+      : { revision: record.lastKnown.revision }),
+    observedAt: record.updatedAt,
+    summary:
+      record.lastKnown?.summary ??
+      `Execution ${record.executionId} is ${status}.`,
+  };
+}
+
+function acceptedFromRecord(
+  record: ExecutionControlRecord,
+  deduplicated: boolean
+): ExecutionStartResult {
+  return {
+    kind: "accepted",
+    executionId: record.executionId,
+    snapshot: record.lastKnown ?? synthesizeSnapshot(record),
+    deduplicated,
+    refSync: record.refSync === "synced" ? "synced" : "pending",
+  };
+}
+
+function existingResult(
+  record: ExecutionControlRecord,
+  deduplicated: boolean
+): ExecutionStartResult {
+  if (record.phase === "rejected") {
+    throw new ExecutionError(
+      "port_rejected",
+      record.lastIssue?.message ?? "execution was rejected",
+      { details: { executionId: record.executionId } }
+    );
+  }
+  if (
+    record.phase === "prepared" ||
+    record.phase === "dispatching" ||
+    record.phase === "uncertain"
+  ) {
+    return {
+      kind: "uncertain",
+      executionId: record.executionId,
+      reason:
+        record.lastIssue?.message ??
+        "execution start is unconfirmed",
+    };
+  }
+  return acceptedFromRecord(record, deduplicated);
+}
+
+function noticeId(executionId: string, key: string): string {
+  const digest = createHash("sha256")
+    .update(`${executionId}:${key}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `execnotice_${digest}`;
+}
+
+function buildTerminalNotice(
+  record: ExecutionControlRecord,
+  snapshot: ExecutionSnapshot,
+  status: ExecutionTerminalStatus
+): ExecutionNotice {
+  return {
+    id: noticeId(
+      record.executionId,
+      snapshot.revision === undefined
+        ? `terminal:${status}`
+        : `${snapshot.revision}:${status}`
+    ),
+    executionId: record.executionId,
+    origin: record.origin,
+    ...(snapshot.revision === undefined
+      ? {}
+      : { revision: snapshot.revision }),
+    type: status,
+    occurredAt: snapshot.observedAt,
+    summary: snapshot.summary,
+    resultRefs: snapshot.resultRefs ?? [],
+  };
+}
+
+function pendingNotice(notice: ExecutionNotice): NoticeDeliveryRecord {
+  return { notice, stage: "pending_observation", attempts: 0 };
+}
+
+export function createExecutionRuntime(
+  options: ExecutionRuntimeOptions
+): ExecutionRuntime {
+  if (!isRecord(options)) {
+    throw invalidExecutionInput(
+      "execution runtime options must be an object"
+    );
+  }
+  if (
+    !isRecord(options.port) ||
+    typeof options.port.start !== "function" ||
+    typeof options.port.getStatus !== "function" ||
+    typeof options.port.cancel !== "function" ||
+    typeof options.port.subscribe !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime port must provide start, getStatus, cancel, and subscribe"
+    );
+  }
+  if (
+    !isRecord(options.journal) ||
+    typeof options.journal.reserve !== "function" ||
+    typeof options.journal.get !== "function" ||
+    typeof options.journal.findByKey !== "function" ||
+    typeof options.journal.compareAndSet !== "function" ||
+    typeof options.journal.listPending !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime journal is invalid"
+    );
+  }
+  if (
+    !isRecord(options.originValidator) ||
+    typeof options.originValidator.validate !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime originValidator is invalid"
+    );
+  }
+  if (
+    !isRecord(options.sessions) ||
+    typeof options.sessions.recordExecutionRef !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime sessions must provide recordExecutionRef"
+    );
+  }
+  if (
+    options.sessions.listOpenExecutionRefs !== undefined &&
+    typeof options.sessions.listOpenExecutionRefs !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime listOpenExecutionRefs must be a function"
+    );
+  }
+  if (
+    options.registry !== undefined &&
+    (typeof options.registry !== "object" ||
+      options.registry === null ||
+      typeof options.registry.remember !== "function")
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime registry must provide remember"
+    );
+  }
+  if (
+    options.versionGuard !== undefined &&
+    (typeof options.versionGuard !== "object" ||
+      options.versionGuard === null ||
+      typeof options.versionGuard.validate !== "function")
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime versionGuard is invalid"
+    );
+  }
+  if (
+    options.clock !== undefined &&
+    typeof options.clock !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime clock must be a function"
+    );
+  }
+  if (
+    options.generateExecutionId !== undefined &&
+    typeof options.generateExecutionId !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime generateExecutionId must be a function"
+    );
+  }
+  if (
+    options.onEventError !== undefined &&
+    typeof options.onEventError !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime onEventError must be a function"
+    );
+  }
+
+  const port = options.port;
+  const journal = options.journal;
+  const originValidator = options.originValidator;
+  const sessions = options.sessions;
+  const registry = options.registry;
+  const versionGuard = options.versionGuard;
+  const clock = options.clock ?? Date.now;
+  const generateExecutionId =
+    options.generateExecutionId ?? (() => `exec_${randomUUID()}`);
+  const onEventError = options.onEventError;
+  const binding = validateExecutionBinding(port.binding);
+  const locks = new Map<string, Promise<unknown>>();
+  let shutDown = false;
+  let admissionPaused = false;
+
+  const remember = async (
+    record: ExecutionControlRecord
+  ): Promise<void> => {
+    if (registry !== undefined) {
+      await registry.remember(record);
+    }
+  };
+
+  const report = (
+    error: unknown,
+    event: ExternalExecutionEvent
+  ): void => {
+    if (onEventError === undefined) {
+      return;
+    }
+    try {
+      onEventError(error, event);
+    } catch {
+      // An observer must not break execution event handling.
+    }
+  };
+
+  const withExecutionLock = <T>(
+    executionId: string,
+    task: () => Promise<T>
+  ): Promise<T> => {
+    const previous = locks.get(executionId) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const tail = run.then(
+      () => undefined,
+      () => undefined
+    );
+    locks.set(executionId, tail);
+    void tail.finally(() => {
+      if (locks.get(executionId) === tail) {
+        locks.delete(executionId);
+      }
+    });
+    return run;
+  };
+
+  const projectRef = async (
+    record: ExecutionControlRecord,
+    snapshot: KnownSnapshot
+  ): Promise<{
+    record: ExecutionControlRecord;
+    refSync: "synced" | "pending";
+  }> => {
+    const status =
+      snapshot.status === "queued" ||
+      snapshot.status === "running"
+        ? "running"
+        : snapshot.status;
+    const needsProjection =
+      record.refSync !== "synced" ||
+      isExecutionTerminalStatus(snapshot.status);
+    if (!needsProjection) {
+      return { record, refSync: "synced" };
+    }
+
+    try {
+      await sessions.recordExecutionRef({
+        externalExecutionId: record.executionId,
+        sessionId: record.origin.sessionId,
+        turnId: record.origin.turnId,
+        runId: record.origin.runId,
+        toolCallId: record.origin.toolCallId,
+        capability: record.capability,
+        status,
+        startedAt: record.createdAt,
+        updatedAt: clock(),
+      });
+      if (record.refSync !== "synced") {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: clock(),
+          refSync: "synced",
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return { record: next, refSync: "synced" };
+      }
+      return { record, refSync: "synced" };
+    } catch (error) {
+      const next: ExecutionControlRecord = {
+        ...record,
+        version: record.version + 1,
+        updatedAt: clock(),
+        refSync: "pending",
+        lastIssue: {
+          code: "execution_ref_sync_pending",
+          message: errorMessage(error),
+        },
+      };
+      await journal.compareAndSet(next, record.version);
+      await remember(next);
+      return { record: next, refSync: "pending" };
+    }
+  };
+
+  const applySnapshot = async (
+    executionId: string,
+    snapshot: ExecutionSnapshot
+  ): Promise<{
+    snapshot: ExecutionSnapshot;
+    refSync: "synced" | "pending";
+  }> => {
+    return withExecutionLock(executionId, async () => {
+      const record = await journal.get(executionId);
+      if (record === null) {
+        throw new ExecutionError(
+          "execution_not_found",
+          `execution ${executionId} does not exist`
+        );
+      }
+      if (
+        record.binding.portId !== binding.portId ||
+        record.binding.scopeId !== binding.scopeId
+      ) {
+        throw new ExecutionError(
+          "binding_mismatch",
+          `execution ${executionId} belongs to another binding`
+        );
+      }
+      const now = clock();
+      if (record.phase === "rejected") {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: now,
+          lastIssue: {
+            code: "rejected_after_start",
+            message: "event arrived after an explicit rejection",
+          },
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return {
+          snapshot: synthesizeSnapshot(next),
+          refSync: next.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+      const existing = record.lastKnown;
+
+      if (
+        existing !== undefined &&
+        isExecutionTerminalStatus(existing.status)
+      ) {
+        if (
+          isExecutionTerminalStatus(snapshot.status) &&
+          snapshot.status !== existing.status
+        ) {
+          const next: ExecutionControlRecord = {
+            ...record,
+            version: record.version + 1,
+            updatedAt: now,
+            lastIssue: {
+              code: "terminal_conflict",
+              message: `execution is already ${existing.status}`,
+            },
+          };
+          await journal.compareAndSet(next, record.version);
+          await remember(next);
+          return {
+            snapshot: existing,
+            refSync: next.refSync === "synced" ? "synced" : "pending",
+          };
+        }
+        if (!isExecutionTerminalStatus(snapshot.status)) {
+          const next: ExecutionControlRecord = {
+            ...record,
+            version: record.version + 1,
+            updatedAt: now,
+            lastIssue: {
+              code: "stale_snapshot",
+              message: "late event ignored after a terminal state",
+            },
+          };
+          await journal.compareAndSet(next, record.version);
+          await remember(next);
+          return {
+            snapshot: existing,
+            refSync: next.refSync === "synced" ? "synced" : "pending",
+          };
+        }
+        return {
+          snapshot: existing,
+          refSync: record.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+
+      if (
+        existing?.revision !== undefined &&
+        snapshot.revision !== undefined &&
+        snapshot.revision < existing.revision
+      ) {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: now,
+          lastIssue: {
+            code: "stale_snapshot",
+            message: "execution event is older than the stored snapshot",
+          },
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return {
+          snapshot: existing,
+          refSync: record.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+
+      if (
+        existing?.revision !== undefined &&
+        snapshot.revision === existing.revision &&
+        snapshot.status !== existing.status
+      ) {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: now,
+          lastIssue: {
+            code: "stale_snapshot",
+            message: "conflicting snapshot at the same revision",
+          },
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return {
+          snapshot: existing,
+          refSync: record.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+
+      if (!isKnownSnapshot(snapshot)) {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: now,
+          knowledge: "unknown",
+          lastIssue: {
+            code: "unknown_status",
+            message: "execution status is unknown",
+          },
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return {
+          snapshot: synthesizeSnapshot(next),
+          refSync: record.refSync === "synced" ? "synced" : "pending",
+        };
+      }
+
+      const terminalNotice = isExecutionTerminalStatus(snapshot.status)
+        ? buildTerminalNotice(record, snapshot, snapshot.status)
+        : undefined;
+      const next: ExecutionControlRecord = {
+        ...record,
+        version: record.version + 1,
+        updatedAt: now,
+        phase:
+          record.phase === "prepared" ||
+          record.phase === "dispatching"
+            ? "accepted"
+            : record.phase,
+        knowledge: "known",
+        lastKnown: snapshot,
+        notifications:
+          terminalNotice === undefined ||
+          record.notifications.some(
+            (entry) => entry.notice.id === terminalNotice.id
+          )
+            ? record.notifications
+            : [...record.notifications, pendingNotice(terminalNotice)],
+      };
+      await journal.compareAndSet(next, record.version);
+      await remember(next);
+      const projected = await projectRef(next, snapshot);
+      return {
+        snapshot: projected.record.lastKnown ?? snapshot,
+        refSync: projected.refSync,
+      };
+    });
+  };
+
+  const recordImportantNotice = async (
+    event: ExternalExecutionEvent
+  ): Promise<void> => {
+    await withExecutionLock(event.executionId, async () => {
+      const record = await journal.get(event.executionId);
+      if (record === null) {
+        return;
+      }
+      if (
+        record.binding.portId !== binding.portId ||
+        record.binding.scopeId !== binding.scopeId
+      ) {
+        throw new ExecutionError(
+          "binding_mismatch",
+          `execution ${event.executionId} belongs to another binding`
+        );
+      }
+      const notice: ExecutionNotice = {
+        id: noticeId(event.executionId, event.eventId),
+        executionId: event.executionId,
+        origin: record.origin,
+        revision: event.revision,
+        type: "important_event",
+        occurredAt: event.occurredAt,
+        summary: event.summary,
+        resultRefs: event.resultRefs ?? [],
+      };
+      if (
+        record.notifications.some(
+          (entry) => entry.notice.id === notice.id
+        )
+      ) {
+        return;
+      }
+      const next: ExecutionControlRecord = {
+        ...record,
+        version: record.version + 1,
+        updatedAt: clock(),
+        notifications: [
+          ...record.notifications,
+          pendingNotice(notice),
+        ],
+        ...(event.snapshot === undefined
+          ? {}
+          : {
+              lastIssue: {
+                code: "ignored_snapshot",
+                message:
+                  "important_event snapshot is not applied to execution state",
+              },
+            }),
+      };
+      await journal.compareAndSet(next, record.version);
+      await remember(next);
+    });
+  };
+
+  const handlePortEvent = async (
+    raw: ExternalExecutionEvent
+  ): Promise<void> => {
+    if (shutDown) {
+      return;
+    }
+    try {
+      const event = validateExternalExecutionEvent(raw);
+      if (event.type === "important_event") {
+        await recordImportantNotice(event);
+        return;
+      }
+      const snapshot =
+        (event.snapshot === undefined
+          ? undefined
+          : {
+              ...event.snapshot,
+              revision:
+                event.snapshot.revision ?? event.revision,
+            }) ??
+        (event.type === "completed" ||
+        event.type === "failed" ||
+        event.type === "cancelled"
+          ? {
+              executionId: event.executionId,
+              status: event.type,
+              revision: event.revision,
+              observedAt: event.occurredAt,
+              summary: event.summary,
+              ...(event.resultRefs === undefined
+                ? {}
+                : { resultRefs: event.resultRefs }),
+            }
+          : undefined);
+      if (snapshot === undefined) {
+        return;
+      }
+      await applySnapshot(event.executionId, snapshot);
+    } catch (error) {
+      report(error, raw);
+    }
+  };
+
+  const unsubscribe = port.subscribe((event) => {
+    void handlePortEvent(event);
+  });
+
+  const assertRunning = (): void => {
+    if (shutDown) {
+      throw new ExecutionError(
+        "unsupported",
+        "execution runtime is shut down"
+      );
+    }
+    if (admissionPaused) {
+      throw new ExecutionError(
+        "journal_write_failed",
+        "execution admission is paused after a journal failure"
+      );
+    }
+  };
+
+  const assertAccess = (
+    access: ExecutionAccessContext,
+    origin: ExecutionOrigin
+  ): void => {
+    if (access.sessionId !== origin.sessionId) {
+      throw new ExecutionError(
+        "permission_denied",
+        "access session does not own this execution"
+      );
+    }
+  };
+
+  const start = async (
+    rawRequest: ExecutionStartRequest,
+    rawAccess: ExecutionAccessContext,
+    signal?: AbortSignal
+  ): Promise<ExecutionStartResult> => {
+    assertRunning();
+    const request = validateExecutionStartRequest(rawRequest);
+    const access = validateExecutionAccessContext(rawAccess);
+    assertAccess(access, request);
+    if (isAborted(signal)) {
+      throw new ExecutionError("cancelled", "start was cancelled");
+    }
+
+    const idempotencyKey =
+      request.idempotencyKey ?? deriveIdempotencyKey(request);
+    const fingerprint = computeRequestFingerprint({
+      origin: request,
+      binding,
+      capability: request.capability,
+      arguments: request.arguments,
+      ...(request.resourceKeys === undefined
+        ? {}
+        : { resourceKeys: request.resourceKeys }),
+      ...(request.validity === undefined
+        ? {}
+        : { validity: request.validity }),
+    });
+
+    const existing = await journal.findByKey(
+      binding,
+      request.sessionId,
+      idempotencyKey
+    );
+    if (existing !== null) {
+      if (existing.requestFingerprint !== fingerprint) {
+        throw new ExecutionError(
+          "duplicate_execution",
+          "idempotency key was used with different request facts",
+          { details: { executionId: existing.executionId } }
+        );
+      }
+      return existingResult(existing, true);
+    }
+
+    try {
+      const originCheck = await originValidator.validate(request);
+      if (!originCheck.valid) {
+        throw new ExecutionError(
+          "binding_mismatch",
+          originCheck.reason ?? "execution origin is invalid"
+        );
+      }
+    } catch (error) {
+      if (error instanceof ExecutionError) {
+        throw error;
+      }
+      throw new ExecutionError(
+        "binding_mismatch",
+        "execution origin validation failed",
+        { cause: error }
+      );
+    }
+
+    if (request.validity !== undefined) {
+      if (
+        request.validity.notAfter !== undefined &&
+        clock() > request.validity.notAfter
+      ) {
+        throw new ExecutionError(
+          "stale_decision",
+          "execution validity expired before start"
+        );
+      }
+      if (versionGuard === undefined) {
+        throw new ExecutionError(
+          "guard_unavailable",
+          "validity constraints require a version guard"
+        );
+      }
+      let check: ExecutionVersionCheck;
+      try {
+        check = await versionGuard.validate(
+          {
+            binding,
+            origin: request,
+            capability: request.capability,
+            arguments: request.arguments,
+            validity: request.validity,
+          },
+          signal
+        );
+      } catch (error) {
+        throw new ExecutionError(
+          "guard_unavailable",
+          "version guard failed",
+          { cause: error }
+        );
+      }
+      if (!check.valid) {
+        throw new ExecutionError(
+          "stale_decision",
+          check.reason
+        );
+      }
+    }
+
+    if (isAborted(signal)) {
+      throw new ExecutionError("cancelled", "start was cancelled");
+    }
+
+    const executionId = generateExecutionId();
+    if (
+      typeof executionId !== "string" ||
+      executionId.length === 0
+    ) {
+      throw invalidExecutionInput(
+        "generated execution id must be a non-empty string"
+      );
+    }
+    const now = clock();
+    const record: ExecutionControlRecord = {
+      executionId,
+      origin: {
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        runId: request.runId,
+        toolCallId: request.toolCallId,
+      },
+      binding,
+      capability: request.capability,
+      idempotencyKey,
+      requestFingerprint: fingerprint,
+      resourceKeys: [...(request.resourceKeys ?? [])],
+      ...(request.validity === undefined
+        ? {}
+        : { validity: request.validity }),
+      version: 0,
+      phase: "prepared",
+      createdAt: now,
+      updatedAt: now,
+      knowledge: "unknown",
+      refSync: "none",
+      notifications: [],
+    };
+
+    const reservation = await journal.reserve(record);
+    if (reservation.kind === "conflict") {
+      if (reservation.code === "resource_busy") {
+        throw new ExecutionError(
+          "resource_busy",
+          "requested execution resources are busy",
+          { details: { executionIds: reservation.executionIds } }
+        );
+      }
+      throw new ExecutionError(
+        "duplicate_execution",
+        "execution identity conflict",
+        { details: { executionIds: reservation.executionIds } }
+      );
+    }
+    if (reservation.kind === "existing") {
+      return existingResult(reservation.record, true);
+    }
+    await remember(record);
+
+    if (isAborted(signal)) {
+      const rejected: ExecutionControlRecord = {
+        ...record,
+        version: 1,
+        phase: "rejected",
+        updatedAt: clock(),
+      };
+      await journal.compareAndSet(rejected, 0);
+      await remember(rejected);
+      throw new ExecutionError(
+        "cancelled",
+        "start was cancelled before dispatch"
+      );
+    }
+
+    const dispatching: ExecutionControlRecord = {
+      ...record,
+      version: 1,
+      phase: "dispatching",
+      updatedAt: clock(),
+    };
+    await journal.compareAndSet(dispatching, 0);
+    await remember(dispatching);
+
+    const externalRequest: ExternalExecutionRequest = {
+      ...request,
+      executionId,
+      binding,
+      idempotencyKey,
+      requestFingerprint: fingerprint,
+    };
+
+    let reply: Awaited<ReturnType<typeof validateExternalStartReply>>;
+    try {
+      reply = validateExternalStartReply(
+        await port.start(externalRequest, signal),
+        executionId
+      );
+    } catch (error) {
+      const reason = errorMessage(error);
+      let reconciled: ExecutionSnapshot | undefined;
+      try {
+        const statusReply = validateExternalStatusReply(
+          await port.getStatus(executionId, signal),
+          executionId
+        );
+        if (
+          statusReply.kind === "known" &&
+          isKnownSnapshot(statusReply.snapshot)
+        ) {
+          reconciled = statusReply.snapshot;
+        }
+      } catch {
+        // The status query is a best-effort reconciliation.
+      }
+
+      if (reconciled !== undefined) {
+        try {
+          const applied = await applySnapshot(
+            executionId,
+            reconciled
+          );
+          return {
+            kind: "accepted",
+            executionId,
+            snapshot: applied.snapshot,
+            deduplicated: false,
+            refSync: applied.refSync,
+          };
+        } catch {
+          admissionPaused = true;
+          return {
+            kind: "accepted",
+            executionId,
+            snapshot: reconciled,
+            deduplicated: false,
+            refSync: "pending",
+          };
+        }
+      }
+
+      const settled = await withExecutionLock(
+        executionId,
+        async () => {
+          let current: ExecutionControlRecord | null;
+          try {
+            current = await journal.get(executionId);
+          } catch {
+            return {
+              kind: "uncertain",
+              executionId,
+              reason,
+            } satisfies ExecutionStartResult;
+          }
+          if (current === null) {
+            return {
+              kind: "uncertain",
+              executionId,
+              reason,
+            } satisfies ExecutionStartResult;
+          }
+          if (
+            current.lastKnown !== undefined ||
+            current.phase === "accepted" ||
+            current.phase === "rejected" ||
+            current.phase === "uncertain"
+          ) {
+            return existingResult(current, false);
+          }
+          const uncertain: ExecutionControlRecord = {
+            ...current,
+            version: current.version + 1,
+            phase: "uncertain",
+            knowledge: "unknown",
+            updatedAt: clock(),
+            lastIssue: {
+              code: "execution_start_unknown",
+              message: reason,
+            },
+          };
+          try {
+            await journal.compareAndSet(
+              uncertain,
+              current.version
+            );
+            await remember(uncertain);
+          } catch {
+            admissionPaused = true;
+          }
+          return {
+            kind: "uncertain",
+            executionId,
+            reason,
+          } satisfies ExecutionStartResult;
+        }
+      );
+      return settled;
+    }
+
+    if (reply.kind === "rejected") {
+      return withExecutionLock(executionId, async () => {
+        const current = await journal.get(executionId);
+        if (
+          current !== null &&
+          (current.lastKnown !== undefined ||
+            current.phase === "accepted" ||
+            current.phase === "rejected")
+        ) {
+          return existingResult(current, false);
+        }
+        if (current === null) {
+          throw new ExecutionError(
+            "port_rejected",
+            reply.reason,
+            { details: { executionId, code: reply.code } }
+          );
+        }
+        const rejected: ExecutionControlRecord = {
+          ...current,
+          version: current.version + 1,
+          phase: "rejected",
+          updatedAt: clock(),
+          lastIssue: { code: reply.code, message: reply.reason },
+        };
+        await journal.compareAndSet(rejected, current.version);
+        await remember(rejected);
+        throw new ExecutionError(
+          "port_rejected",
+          reply.reason,
+          {
+            details: {
+              executionId,
+              code: reply.code,
+            },
+          }
+        );
+      });
+    }
+
+    try {
+      const applied = await applySnapshot(
+        executionId,
+        reply.snapshot
+      );
+      return {
+        kind: "accepted",
+        executionId,
+        snapshot: applied.snapshot,
+        deduplicated: false,
+        refSync: applied.refSync,
+      };
+    } catch {
+      admissionPaused = true;
+      let current: ExecutionControlRecord | null = null;
+      try {
+        current = await journal.get(executionId);
+      } catch {
+        // Keep the Port snapshot when the journal is unavailable.
+      }
+      return {
+        kind: "accepted",
+        executionId,
+        snapshot:
+          current?.lastKnown ?? reply.snapshot,
+        deduplicated: false,
+        refSync: "pending",
+      };
+    }
+  };
+
+  const getStatus = async (
+    executionId: string,
+    rawAccess: ExecutionAccessContext,
+    signal?: AbortSignal
+  ): Promise<ExecutionSnapshot> => {
+    if (isAborted(signal)) {
+      throw new ExecutionError(
+        "cancelled",
+        "status request was cancelled"
+      );
+    }
+    const access = validateExecutionAccessContext(rawAccess);
+    const record = await journal.get(executionId);
+    if (record === null) {
+      throw new ExecutionError(
+        "execution_not_found",
+        `execution ${executionId} does not exist`
+      );
+    }
+    assertAccess(access, record.origin);
+    if (
+      record.binding.portId !== binding.portId ||
+      record.binding.scopeId !== binding.scopeId
+    ) {
+      throw new ExecutionError(
+        "binding_mismatch",
+        `execution ${executionId} belongs to another binding`
+      );
+    }
+    return record.lastKnown ?? synthesizeSnapshot(record);
+  };
+
+  const assertBinding = (record: ExecutionControlRecord): void => {
+    if (
+      record.binding.portId !== binding.portId ||
+      record.binding.scopeId !== binding.scopeId
+    ) {
+      throw new ExecutionError(
+        "binding_mismatch",
+        `execution ${record.executionId} belongs to another binding`
+      );
+    }
+  };
+
+  const updateRecord = async (
+    executionId: string,
+    patch:
+      | Partial<ExecutionControlRecord>
+      | ((
+          current: ExecutionControlRecord
+        ) => Partial<ExecutionControlRecord>)
+  ): Promise<ExecutionControlRecord> => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const current = await journal.get(executionId);
+      if (current === null) {
+        throw new ExecutionError(
+          "execution_not_found",
+          `execution ${executionId} does not exist`
+        );
+      }
+      const resolved =
+        typeof patch === "function" ? patch(current) : patch;
+      const next: ExecutionControlRecord = {
+        ...current,
+        ...resolved,
+        version: current.version + 1,
+        updatedAt: clock(),
+      };
+      try {
+        await journal.compareAndSet(next, current.version);
+        await remember(next);
+        return next;
+      } catch (error) {
+        if (
+          error instanceof ExecutionError &&
+          error.code === "stale_snapshot"
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new ExecutionError(
+      "stale_snapshot",
+      `execution ${executionId} changed while updating control state`
+    );
+  };
+
+  const tryUpdateRecord = async (
+    executionId: string,
+    patch:
+      | Partial<ExecutionControlRecord>
+      | ((
+          current: ExecutionControlRecord
+        ) => Partial<ExecutionControlRecord>)
+  ): Promise<void> => {
+    try {
+      await updateRecord(executionId, patch);
+    } catch {
+      // The external fact is already known; the intent can be reconciled.
+    }
+  };
+
+  const cancel = async (
+    executionId: string,
+    rawRequest: unknown,
+    rawAccess: unknown,
+    signal?: AbortSignal
+  ): Promise<ExecutionCancelResult> => {
+    assertRunning();
+    if (isAborted(signal)) {
+      throw new ExecutionError(
+        "cancelled",
+        "cancel request was cancelled"
+      );
+    }
+    const request = validateExecutionCancelRequest(rawRequest);
+    const access = validateExecutionAccessContext(rawAccess);
+
+    const admission = await withExecutionLock(
+      executionId,
+      async (): Promise<
+        | { kind: "done"; result: ExecutionCancelResult }
+        | { kind: "dispatch"; record: ExecutionControlRecord }
+      > => {
+        const record = await journal.get(executionId);
+        if (record === null) {
+          throw new ExecutionError(
+            "execution_not_found",
+            `execution ${executionId} does not exist`
+          );
+        }
+        assertAccess(access, record.origin);
+        assertBinding(record);
+
+        if (
+          record.phase === "rejected" ||
+          (record.lastKnown !== undefined &&
+            isExecutionTerminalStatus(record.lastKnown.status))
+        ) {
+          return {
+            kind: "done",
+            result: {
+              kind: "already_terminal",
+              snapshot:
+                record.lastKnown ?? synthesizeSnapshot(record),
+            },
+          };
+        }
+
+        const intent = record.cancelIntent;
+        if (intent !== undefined) {
+          if (intent.state === "unsupported") {
+            return {
+              kind: "done",
+              result: {
+                kind: "unsupported",
+                reason:
+                  record.lastIssue?.message ?? "cancel is unsupported",
+              },
+            };
+          }
+          if (intent.state === "confirmed") {
+            const snapshot = record.lastKnown;
+            return {
+              kind: "done",
+              result:
+                snapshot !== undefined &&
+                isExecutionTerminalStatus(snapshot.status)
+                  ? { kind: "already_terminal", snapshot }
+                  : {
+                      kind: "unconfirmed",
+                      executionId,
+                      reason:
+                        record.lastIssue?.message ??
+                        "cancel is confirmed but no terminal state is recorded",
+                    },
+            };
+          }
+          if (intent.state === "requested") {
+            return {
+              kind: "done",
+              result: { kind: "requested", executionId },
+            };
+          }
+          return {
+            kind: "done",
+            result: {
+              kind: "unconfirmed",
+              executionId,
+              reason:
+                record.lastIssue?.message ??
+                "a cancel request is already pending",
+            },
+          };
+        }
+
+        const admitted = await updateRecord(executionId, {
+          cancelIntent: {
+            requestId: request.requestId,
+            reason: request.reason,
+            actor: access.actor,
+            state: "pending",
+          },
+        });
+        return { kind: "dispatch", record: admitted };
+      }
+    );
+
+    if (admission.kind === "done") {
+      return admission.result;
+    }
+    const withIntent = admission.record;
+
+    let reply;
+    try {
+      reply = validateExternalCancelReply(
+        await port.cancel(
+          executionId,
+          { requestId: request.requestId, reason: request.reason },
+          signal
+        ),
+        executionId
+      );
+    } catch (error) {
+      const reason = errorMessage(error);
+      await tryUpdateRecord(executionId, {
+        lastIssue: {
+          code: "cancellation_unconfirmed",
+          message: reason,
+        },
+      });
+      return { kind: "unconfirmed", executionId, reason };
+    }
+
+    if (reply.kind === "unsupported") {
+      await tryUpdateRecord(executionId, {
+        cancelIntent: {
+          ...withIntent.cancelIntent!,
+          state: "unsupported",
+        },
+        lastIssue: {
+          code: "cancellation_unsupported",
+          message: reply.reason,
+        },
+      });
+      return { kind: "unsupported", reason: reply.reason };
+    }
+
+    if (reply.kind === "terminal") {
+      let applied: ExecutionSnapshot = reply.snapshot;
+      type FallbackOutcome =
+        | "applied"
+        | "existing"
+        | "conflict"
+        | "stale";
+      const outcome: { value: FallbackOutcome } = {
+        value: "applied",
+      };
+      try {
+        const projection = await applySnapshot(
+          executionId,
+          reply.snapshot
+        );
+        applied = projection.snapshot;
+      } catch {
+        // The Port confirmed a terminal state; re-read the record that won
+        // the race and persist the reply only if it is still current.
+        try {
+          // validateExternalCancelReply enforces a terminal snapshot.
+          const terminalStatus =
+            reply.snapshot.status as ExecutionTerminalStatus;
+          const updated = await updateRecord(
+            executionId,
+            (current) => {
+              outcome.value = "applied";
+              const intent = {
+                ...(current.cancelIntent ??
+                  withIntent.cancelIntent!),
+                state: "confirmed" as const,
+              };
+              const existing = current.lastKnown;
+              if (
+                existing !== undefined &&
+                isExecutionTerminalStatus(existing.status)
+              ) {
+                if (existing.status === reply.snapshot.status) {
+                  outcome.value = "existing";
+                  return {
+                    refSync: "pending",
+                    cancelIntent: intent,
+                  };
+                }
+                outcome.value = "conflict";
+                return {
+                  lastIssue: {
+                    code: "terminal_conflict",
+                    message: `execution is already ${existing.status}`,
+                  },
+                  cancelIntent: intent,
+                };
+              }
+              if (
+                existing?.revision !== undefined &&
+                reply.snapshot.revision !== undefined &&
+                reply.snapshot.revision <= existing.revision
+              ) {
+                outcome.value = "stale";
+                return {
+                  lastIssue: {
+                    code: "stale_snapshot",
+                    message:
+                      "terminal cancel reply is older than the recorded state",
+                  },
+                  cancelIntent: {
+                    ...intent,
+                    state: "requested",
+                  },
+                };
+              }
+              const notice = buildTerminalNotice(
+                current,
+                reply.snapshot,
+                terminalStatus
+              );
+              return {
+                phase: "accepted",
+                knowledge: "known",
+                lastKnown: reply.snapshot,
+                refSync: "pending",
+                notifications: current.notifications.some(
+                  (entry) => entry.notice.id === notice.id
+                )
+                  ? current.notifications
+                  : [
+                      ...current.notifications,
+                      pendingNotice(notice),
+                    ],
+                cancelIntent: intent,
+                lastIssue: undefined,
+              };
+            }
+          );
+          applied = updated.lastKnown ?? reply.snapshot;
+          if (outcome.value === "conflict") {
+            return {
+              kind: "already_terminal",
+              snapshot:
+                updated.lastKnown ?? synthesizeSnapshot(updated),
+            };
+          }
+          if (outcome.value === "existing") {
+            await tryUpdateRecord(executionId, (current) =>
+              current.cancelIntent === undefined
+                ? {}
+                : {
+                    cancelIntent: {
+                      ...current.cancelIntent,
+                      state: "confirmed",
+                    },
+                  }
+            );
+            return { kind: "already_terminal", snapshot: applied };
+          }
+          if (outcome.value === "stale") {
+            return {
+              kind: "unconfirmed",
+              executionId,
+              reason:
+                "terminal cancel reply is older than the recorded state",
+            };
+          }
+        } catch {
+          await tryUpdateRecord(executionId, {
+            cancelIntent: {
+              ...withIntent.cancelIntent!,
+              state: "requested",
+            },
+            lastIssue: {
+              code: "cancellation_unconfirmed",
+              message:
+                "terminal cancel reply could not be persisted",
+            },
+          });
+          return {
+            kind: "unconfirmed",
+            executionId,
+            reason:
+              "the Port confirmed a terminal state but it could not be persisted",
+          };
+        }
+      }
+
+      if (!isExecutionTerminalStatus(applied.status)) {
+        await tryUpdateRecord(executionId, (current) => ({
+          cancelIntent: {
+            ...withIntent.cancelIntent!,
+            state: "requested",
+          },
+          ...(current.lastIssue === undefined
+            ? {
+                lastIssue: {
+                  code: "cancellation_unconfirmed",
+                  message:
+                    "terminal cancel reply conflicts with the recorded state",
+                },
+              }
+            : {}),
+        }));
+        return {
+          kind: "unconfirmed",
+          executionId,
+          reason:
+            "the Port confirmed a terminal state but the local state disagrees",
+        };
+      }
+
+      const current = await journal.get(executionId);
+      const conflicting =
+        applied.status !== reply.snapshot.status ||
+        current?.lastIssue?.code === "stale_snapshot" ||
+        current?.lastIssue?.code === "terminal_conflict";
+      await tryUpdateRecord(executionId, {
+        cancelIntent: {
+          ...withIntent.cancelIntent!,
+          state: "confirmed",
+        },
+        ...(conflicting ? {} : { lastIssue: undefined }),
+      });
+      return {
+        kind: "already_terminal",
+        snapshot: current?.lastKnown ?? applied,
+      };
+    }
+
+    await tryUpdateRecord(executionId, {
+      cancelIntent: {
+        ...withIntent.cancelIntent!,
+        state: "requested",
+      },
+      lastIssue: undefined,
+    });
+    return { kind: "requested", executionId };
+  };
+
+  const list = async (rawInput: unknown): Promise<{
+    items: ExecutionSnapshot[];
+    nextCursor?: string;
+  }> => {
+    if (!isRecord(rawInput)) {
+      throw invalidExecutionInput(
+        "execution list input must be an object"
+      );
+    }
+    const access = validateExecutionAccessContext(rawInput.access);
+    const limit = rawInput.limit ?? 50;
+    if (
+      typeof limit !== "number" ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      throw invalidExecutionInput(
+        "execution list limit must be an integer between 1 and 100"
+      );
+    }
+    if (
+      rawInput.cursor !== undefined &&
+      typeof rawInput.cursor !== "string"
+    ) {
+      throw invalidExecutionInput(
+        "execution list cursor must be a string"
+      );
+    }
+    const page = await journal.listPending({
+      sessionId: access.sessionId,
+      binding,
+      limit,
+      ...(rawInput.cursor === undefined
+        ? {}
+        : { cursor: rawInput.cursor }),
+    });
+    const items = page.records
+      .map((record) => record.lastKnown ?? synthesizeSnapshot(record))
+      .filter((snapshot) => !isExecutionTerminalStatus(snapshot.status));
+    return {
+      items,
+      ...(page.nextCursor === undefined
+        ? {}
+        : { nextCursor: page.nextCursor }),
+    };
+  };
+
+  const ensureTerminalNotice = async (
+    record: ExecutionControlRecord
+  ): Promise<ExecutionControlRecord> => {
+    const snapshot = record.lastKnown;
+    if (
+      snapshot === undefined ||
+      !isExecutionTerminalStatus(snapshot.status)
+    ) {
+      return record;
+    }
+    const notice = buildTerminalNotice(
+      record,
+      snapshot,
+      snapshot.status
+    );
+    if (
+      record.notifications.some(
+        (entry) => entry.notice.id === notice.id
+      )
+    ) {
+      return record;
+    }
+    const next: ExecutionControlRecord = {
+      ...record,
+      version: record.version + 1,
+      updatedAt: clock(),
+      notifications: [
+        ...record.notifications,
+        pendingNotice(notice),
+      ],
+    };
+    await journal.compareAndSet(next, record.version);
+    await remember(next);
+    return next;
+  };
+
+  const recover = async (
+    rawInput: unknown,
+    signal?: AbortSignal
+  ): Promise<ExecutionRecoveryReport> => {
+    assertRunning();
+    if (isAborted(signal)) {
+      throw new ExecutionError(
+        "cancelled",
+        "recovery was cancelled"
+      );
+    }
+    if (!isRecord(rawInput)) {
+      throw invalidExecutionInput(
+        "execution recovery input must be an object"
+      );
+    }
+    if (
+      rawInput.sessionId !== undefined &&
+      (typeof rawInput.sessionId !== "string" ||
+        rawInput.sessionId.length === 0)
+    ) {
+      throw invalidExecutionInput(
+        "execution recovery sessionId must be a non-empty string"
+      );
+    }
+    if (
+      rawInput.cursor !== undefined &&
+      typeof rawInput.cursor !== "string"
+    ) {
+      throw invalidExecutionInput(
+        "execution recovery cursor must be a string"
+      );
+    }
+    const limit = rawInput.limit ?? 50;
+    if (
+      typeof limit !== "number" ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      throw invalidExecutionInput(
+        "execution recovery limit must be an integer between 1 and 100"
+      );
+    }
+
+    const page = await journal.listPending({
+      limit,
+      ...(rawInput.sessionId === undefined
+        ? {}
+        : { sessionId: rawInput.sessionId }),
+      ...(rawInput.cursor === undefined
+        ? {}
+        : { cursor: rawInput.cursor }),
+    });
+
+    const report: ExecutionRecoveryReport = {
+      checked: 0,
+      reconciled: 0,
+      unknown: 0,
+      pendingRefSync: 0,
+      pendingDelivery: 0,
+      issues: [],
+    };
+
+    for (const listed of page.records) {
+      if (isAborted(signal)) {
+        throw new ExecutionError(
+          "cancelled",
+          "recovery was cancelled"
+        );
+      }
+      report.checked += 1;
+      if (
+        listed.binding.portId !== binding.portId ||
+        listed.binding.scopeId !== binding.scopeId
+      ) {
+        report.issues.push({
+          executionId: listed.executionId,
+          code: "binding_mismatch",
+          message: "execution belongs to another binding",
+        });
+        continue;
+      }
+
+      let record = listed;
+
+      if (record.phase === "prepared") {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "prepared_not_dispatched",
+          message:
+            "prepared execution was never dispatched; it requires new authorization",
+        });
+        continue;
+      }
+
+      if (
+        record.lastKnown === undefined ||
+        !isExecutionTerminalStatus(record.lastKnown.status)
+      ) {
+        try {
+          const reply = validateExternalStatusReply(
+            await port.getStatus(record.executionId, signal),
+            record.executionId
+          );
+          if (reply.kind === "known") {
+            const applied = await applySnapshot(
+              record.executionId,
+              reply.snapshot
+            );
+            const matches =
+              applied.snapshot.status === reply.snapshot.status &&
+              applied.snapshot.revision ===
+                reply.snapshot.revision;
+            if (matches) {
+              report.reconciled += 1;
+            } else {
+              report.issues.push({
+                executionId: record.executionId,
+                code: "reconciliation_conflict",
+                message: `Port reported ${reply.snapshot.status} at revision ${
+                  reply.snapshot.revision ?? "unknown"
+                }, but the record kept ${applied.snapshot.status} at revision ${
+                  applied.snapshot.revision ?? "unknown"
+                }`,
+              });
+            }
+            const latest = await journal.get(record.executionId);
+            if (latest !== null) {
+              record = latest;
+            }
+          } else {
+            report.unknown += 1;
+          }
+        } catch (error) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "status_query_failed",
+            message: errorMessage(error),
+          });
+        }
+      }
+
+      try {
+        record = await ensureTerminalNotice(record);
+      } catch (error) {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "notice_repair_failed",
+          message: errorMessage(error),
+        });
+      }
+
+      if (
+        record.refSync === "pending" &&
+        record.lastKnown !== undefined &&
+        isKnownSnapshot(record.lastKnown)
+      ) {
+        try {
+          const projected = await projectRef(record, record.lastKnown);
+          record = projected.record;
+        } catch (error) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "ref_projection_failed",
+            message: errorMessage(error),
+          });
+        }
+      }
+      if (record.refSync === "pending") {
+        report.pendingRefSync += 1;
+      }
+      report.pendingDelivery += record.notifications.filter(
+        (entry) => entry.stage !== "settled"
+      ).length;
+    }
+
+    const listOpenRefs = sessions.listOpenExecutionRefs;
+    if (listOpenRefs === undefined) {
+      if (rawInput.sessionId !== undefined) {
+        report.issues.push({
+          code: "legacy_ref_scan_unavailable",
+          message:
+            "listOpenExecutionRefs is not wired; legacy refs were not scanned",
+        });
+      }
+    } else {
+      if (rawInput.sessionId === undefined) {
+        report.issues.push({
+          code: "legacy_ref_scan_skipped",
+          message:
+            "legacy ref scanning requires a sessionId",
+        });
+      } else {
+        try {
+          const refs = await listOpenRefs(rawInput.sessionId);
+          for (const ref of refs) {
+            const existing = await journal.get(
+              ref.externalExecutionId
+            );
+            if (existing === null) {
+              let detail = "";
+              try {
+                const reply = validateExternalStatusReply(
+                  await port.getStatus(
+                    ref.externalExecutionId,
+                    signal
+                  ),
+                  ref.externalExecutionId
+                );
+                detail =
+                  reply.kind === "known"
+                    ? `Port reports ${reply.snapshot.status}`
+                    : "Port reports unknown";
+              } catch (error) {
+                detail = `Port query failed: ${errorMessage(error)}`;
+              }
+              report.issues.push({
+                executionId: ref.externalExecutionId,
+                code: "legacy_execution_ref",
+                message: `P1 open ref (${ref.status}) has no Journal record; ${detail}; no legacy identity is fabricated`,
+              });
+            }
+          }
+        } catch (error) {
+          report.issues.push({
+            code: "legacy_ref_scan_failed",
+            message: errorMessage(error),
+          });
+        }
+      }
+    }
+
+    return {
+      ...report,
+      ...(page.nextCursor === undefined
+        ? {}
+        : { nextCursor: page.nextCursor }),
+    };
+  };
+
+  return {
+    start,
+    getStatus,
+    cancel,
+    list,
+    recover,
+    async shutdown() {
+      if (shutDown) {
+        return;
+      }
+      shutDown = true;
+      unsubscribe();
+    },
+  };
+}

@@ -108,6 +108,10 @@ Model → Tool → Result → Model 循环，并在完成、预算耗尽、取�
      （session / turn / run / toolCall / externalExecutionId）。
    - 当前 Run 可以在回执后继续决策，也可以在预算/完成时结束；不等待外部任务。
    - 不对原 `toolCallId` 再写第二条 Tool Result。
+   - **P6 修订（2026-11-15）**：只有 `externalExecutionOwner` 为
+     `legacy`（缺省）的工具由 Agent Loop 写 running Ref；声明为 `p6`
+     的工具由 Execution Runtime 独占写入。长任务在接纳握手内已终态时，
+     Dispatcher 允许带 `externalExecutionId` 的合法 `completed` 结果。
 
 8. **过渡 Request Builder**
    - 组合 Active Context items 与 `transcriptAnchor` 之后的 Transcript 消息，按 message id 去重。
@@ -172,3 +176,17 @@ Model → Tool → Result → Model 循环，并在完成、预算耗尽、取�
 - 未覆盖项：`recordExecutionRefs` 的纵深防御守卫、Provider 响应与 abort 同时完成的竞态、
   外层 catch / outcome fallback，以及 Request Builder 去重循环的重复 id 分支。
 - `code-review`（Standards + Spec）与 `codebase-design` 在提交前执行；结论与修复记录见任务总结。
+
+## P6 Update (2026-11-15)
+
+P6 引入 `external_handoff`：当一批 Tool Result 中存在 `running` 结果时，
+当前 Run 以 `completed + external_handoff` 结束，不再发起下一次 Model
+Call；deferred calls 仍以 unknown 结果收尾。该路径优先于 model budget
+exhaustion，并在调用方取消时让取消优先。详见
+`docs/tasks/p6-execution-runtime.md`。
+
+最终基线进一步规定 Ref 写入所有权：`RegisteredTool.externalExecutionOwner`
+（缺省 `legacy`）来自本次请求固定的注册快照；`p6` 工具由 Execution
+Runtime 通过 P1 `recordExecutionRef` 独占写入，P2 不重复写 running Ref。
+执行 capability 必须使用注册工具名，以便 P1 冷恢复的 Ref 重建与运行时
+投影一致。

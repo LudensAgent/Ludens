@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import type {
+  ExecutionControlRecord,
+  ExecutionOrigin,
+  NoticeDeliveryRecord,
+} from "@ludens/core/execution/types.ts";
+import {
+  EXECUTION_LIMITS,
+  validateExecutionControlRecord,
+  validateExecutionNotice,
+  validateNoticeDeliveryRecord,
+} from "@ludens/core/execution/validation.ts";
+
+function origin(): ExecutionOrigin {
+  return {
+    sessionId: "ses_1",
+    turnId: "turn_1",
+    runId: "run_1",
+    toolCallId: "call_1",
+  };
+}
+
+function notice(): NoticeDeliveryRecord {
+  return {
+    notice: {
+      id: "notice_1",
+      executionId: "exec_1",
+      origin: origin(),
+      revision: 2,
+      type: "completed",
+      occurredAt: 1_500,
+      summary: "Execution completed.",
+      resultRefs: ["artifact:1"],
+    },
+    stage: "pending_wakeup",
+    observationMessageIds: ["msg_1"],
+    turnId: "turn_2",
+    runId: "run_2",
+    attempts: 1,
+    nextAttemptAt: 2_000,
+    lastError: "busy",
+  };
+}
+
+function record(): ExecutionControlRecord {
+  return {
+    executionId: "exec_1",
+    origin: origin(),
+    binding: { portId: "port", scopeId: "scope" },
+    capability: "example.long_task",
+    idempotencyKey: "key_1",
+    requestFingerprint: "fp_1",
+    resourceKeys: ["actor:1"],
+    validity: { decisionVersion: "d1", observedAt: 10 },
+    version: 2,
+    phase: "accepted",
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    knowledge: "unknown",
+    lastKnown: {
+      executionId: "exec_1",
+      status: "completed",
+      observedAt: 1_500,
+      summary: "done",
+    },
+    refSync: "pending",
+    cancelIntent: {
+      requestId: "cancel_1",
+      reason: "operator request",
+      actor: "operator",
+      state: "requested",
+    },
+    notifications: [notice()],
+    lastIssue: { code: "degraded", message: "retry pending" },
+  };
+}
+
+function expectInvalid(fn: () => unknown): void {
+  assert.throws(fn, (error: unknown) => {
+    assert.ok(error instanceof ExecutionError, String(error));
+    assert.equal(error.code, "invalid_input");
+    return true;
+  });
+}
+
+test("a fully populated control record round-trips", () => {
+  assert.deepEqual(validateExecutionControlRecord(record()), record());
+  assert.deepEqual(
+    validateExecutionNotice(notice().notice),
+    notice().notice
+  );
+  assert.deepEqual(
+    validateNoticeDeliveryRecord(notice()),
+    notice()
+  );
+});
+
+test("control records reject invalid lifecycles and bookkeeping", () => {
+  const cases: Array<{ name: string; input: unknown }> = [
+    { name: "non-object", input: null },
+    { name: "missing origin", input: { ...record(), origin: null } },
+    { name: "updated before created", input: { ...record(), updatedAt: 999 } },
+    {
+      name: "lastKnown id mismatch",
+      input: {
+        ...record(),
+        lastKnown: {
+          ...record().lastKnown,
+          executionId: "exec_2",
+        },
+      },
+    },
+    {
+      name: "notifications not array",
+      input: { ...record(), notifications: "none" },
+    },
+    {
+      name: "too many notifications",
+      input: {
+        ...record(),
+        notifications: Array.from(
+          { length: EXECUTION_LIMITS.maxNotifications + 1 },
+          (_, index) => {
+            const delivery = notice();
+            delivery.notice = {
+              ...delivery.notice,
+              id: `notice_${index}`,
+            };
+            return delivery;
+          }
+        ),
+      },
+    },
+    {
+      name: "notice origin mismatch",
+      input: {
+        ...record(),
+        notifications: [
+          {
+            ...notice(),
+            notice: {
+              ...notice().notice,
+              origin: {
+                ...notice().notice.origin,
+                toolCallId: "call_other",
+              },
+            },
+          },
+        ],
+      },
+    },
+    {
+      name: "notice execution mismatch",
+      input: {
+        ...record(),
+        notifications: [
+          {
+            ...notice(),
+            notice: {
+              ...notice().notice,
+              executionId: "exec_2",
+            },
+          },
+        ],
+      },
+    },
+    {
+      name: "cancel intent not object",
+      input: { ...record(), cancelIntent: "cancel" },
+    },
+    {
+      name: "cancel intent state",
+      input: {
+        ...record(),
+        cancelIntent: {
+          ...record().cancelIntent,
+          state: "done",
+        },
+      },
+    },
+    {
+      name: "cancel intent actor",
+      input: {
+        ...record(),
+        cancelIntent: {
+          ...record().cancelIntent,
+          actor: "model",
+        },
+      },
+    },
+    {
+      name: "last issue not object",
+      input: { ...record(), lastIssue: "issue" },
+    },
+    {
+      name: "last issue empty code",
+      input: {
+        ...record(),
+        lastIssue: { code: "", message: "x" },
+      },
+    },
+    { name: "negative version", input: { ...record(), version: -1 } },
+    { name: "fractional version", input: { ...record(), version: 1.5 } },
+    { name: "unknown phase", input: { ...record(), phase: "sent" } },
+    { name: "unknown knowledge", input: { ...record(), knowledge: "maybe" } },
+    { name: "unknown ref sync", input: { ...record(), refSync: "lost" } },
+  ];
+
+  for (const { name, input } of cases) {
+    assert.throws(
+      () => validateExecutionControlRecord(input),
+      (error: unknown) => {
+        assert.ok(error instanceof ExecutionError, name);
+        assert.equal(error.code, "invalid_input", name);
+        return true;
+      }
+    );
+  }
+});
+
+test("notice delivery requires an object", () => {
+  expectInvalid(() => validateNoticeDeliveryRecord(null));
+});
+
+test("notices and delivery records reject invalid shapes", () => {
+  const cases: Array<{ name: string; input: unknown }> = [
+    { name: "notice non-object", input: null },
+    {
+      name: "notice type",
+      input: { ...notice().notice, type: "progress" },
+    },
+    {
+      name: "notice empty id",
+      input: { ...notice().notice, id: "" },
+    },
+    {
+      name: "notice negative revision",
+      input: { ...notice().notice, revision: -1 },
+    },
+    {
+      name: "notice negative occurredAt",
+      input: { ...notice().notice, occurredAt: -1 },
+    },
+    {
+      name: "notice too many refs",
+      input: {
+        ...notice().notice,
+        resultRefs: Array.from(
+          { length: EXECUTION_LIMITS.maxResultRefs + 1 },
+          (_, index) => `ref:${index}`
+        ),
+      },
+    },
+    {
+      name: "delivery stage",
+      input: { ...notice(), stage: "sent" },
+    },
+    {
+      name: "delivery too many observation ids",
+      input: {
+        ...notice(),
+        observationMessageIds: Array.from(
+          { length: EXECUTION_LIMITS.maxObservationIds + 1 },
+          (_, index) => `msg_${index}`
+        ),
+      },
+    },
+    {
+      name: "delivery empty turn id",
+      input: { ...notice(), turnId: "" },
+    },
+    {
+      name: "delivery empty run id",
+      input: { ...notice(), runId: "" },
+    },
+    {
+      name: "delivery fractional attempts",
+      input: { ...notice(), attempts: 1.5 },
+    },
+    {
+      name: "delivery negative next attempt",
+      input: { ...notice(), nextAttemptAt: -1 },
+    },
+    {
+      name: "delivery empty last error",
+      input: { ...notice(), lastError: "" },
+    },
+  ];
+
+  for (const { name, input } of cases) {
+    assert.throws(
+      () => {
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          "notice" in input
+        ) {
+          validateNoticeDeliveryRecord(input);
+        } else {
+          validateExecutionNotice(input);
+        }
+      },
+      (error: unknown) => {
+        assert.ok(error instanceof ExecutionError, name);
+        assert.equal(error.code, "invalid_input", name);
+        return true;
+      }
+    );
+  }
+});
