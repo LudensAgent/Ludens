@@ -1,0 +1,736 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  MAX_CONTEXT_QUERY_LENGTH,
+  toContextRetrievalPlan,
+} from "@ludens/core/events/context-requirements.ts";
+import { EventError } from "@ludens/core/events/errors.ts";
+import {
+  createDefaultEventPolicy,
+  type DefaultEventPolicyOptions,
+} from "@ludens/core/events/policy.ts";
+import type {
+  EventDecision,
+  MindEvent,
+  MindEventContext,
+} from "@ludens/core/events/types.ts";
+import {
+  EVENT_LIMITS,
+  validateEventDecision,
+} from "@ludens/core/events/validation.ts";
+
+function event(overrides: Partial<MindEvent> = {}): MindEvent {
+  return {
+    id: "evt_1",
+    sessionId: "ses_1",
+    source: "adapter_1",
+    gameId: "game_1",
+    category: "world",
+    type: "entity_spotted",
+    urgency: "normal",
+    summary: "A wolf is visible.",
+    payload: { entityId: "wolf_1" },
+    createdAt: 1000,
+    ...overrides,
+  };
+}
+
+function context(
+  overrides: Partial<MindEventContext> = {}
+): MindEventContext {
+  return {
+    sessionId: "ses_1",
+    now: 5_000,
+    sessionStatus: "active",
+    ...overrides,
+  };
+}
+
+const directEvidence = {
+  source: "direct_observation",
+} as const;
+
+test("context requirements map to hints, never required sources", () => {
+  assert.equal(toContextRetrievalPlan(undefined), undefined);
+  assert.equal(toContextRetrievalPlan({}), undefined);
+  assert.equal(
+    toContextRetrievalPlan({
+      worldState: [],
+      memory: [],
+    }),
+    undefined
+  );
+  assert.equal(
+    toContextRetrievalPlan({}, { query: "wolf" }),
+    undefined
+  );
+
+  const plan = toContextRetrievalPlan(
+    {
+      worldState: ["nearby"],
+      memory: ["wolf"],
+      knowledge: ["entity behavior"],
+      cognitive: ["focus"],
+      capabilities: ["observe"],
+      transcript: ["recent"],
+    },
+    { query: "wolf spotted", limit: 5 }
+  );
+  assert.deepEqual(plan, {
+    sources: [
+      "worldState",
+      "memory",
+      "knowledge",
+      "cognitive",
+      "capability",
+      "transcript",
+    ],
+    query: "wolf spotted",
+    limit: 5,
+  });
+  assert.equal(plan?.requiredSources, undefined);
+
+  const partial = toContextRetrievalPlan({
+    transcript: ["recent"],
+  });
+  assert.deepEqual(partial, { sources: ["transcript"] });
+});
+
+test("context retrieval options are bounded", () => {
+  const requirements = { memory: ["wolf"] };
+  assert.throws(
+    () => toContextRetrievalPlan(requirements, { query: "" }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () =>
+      toContextRetrievalPlan(requirements, {
+        query: "x".repeat(MAX_CONTEXT_QUERY_LENGTH + 1),
+      }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () => toContextRetrievalPlan(requirements, { limit: 0 }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () => toContextRetrievalPlan(requirements, { limit: 1.5 }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+});
+
+test("default policy decisions follow urgency, evidence, and runtime facts", async (t) => {
+  const cases: Array<{
+    name: string;
+    events: MindEvent[];
+    context?: Partial<MindEventContext>;
+    options?: DefaultEventPolicyOptions;
+    expected: Partial<EventDecision>;
+  }> = [
+    {
+      name: "empty batch",
+      events: [],
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: false,
+        eventIds: [],
+        suggestedMode: undefined,
+        reason: "no events",
+      },
+    },
+    {
+      name: "inference-only batch never wakes",
+      events: [
+        event({
+          urgency: "critical",
+          evidence: { source: "inference" },
+          contextRequirements: { memory: ["inferred"] },
+        }),
+      ],
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: false,
+        reason: "inference-only batch",
+      },
+    },
+    {
+      name: "low urgency without evidence stays passive",
+      events: [event({ urgency: "low" })],
+      expected: { wakeup: false, handling: "passive" },
+    },
+    {
+      name: "normal event without evidence stays passive",
+      events: [event({ urgency: "normal" })],
+      expected: { wakeup: false, handling: "passive" },
+    },
+    {
+      name: "high urgency wakes fast",
+      events: [event({ urgency: "high" })],
+      context: {
+        activeTurnId: "turn_1",
+        currentMode: "fast",
+        lastWakeupAt: 4_000,
+      },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        suggestedMode: "fast",
+      },
+    },
+    {
+      name: "the strongest handling hint wins",
+      events: [
+        event({
+          id: "evt_1",
+          urgency: "low",
+          handlingHint: "passive",
+          contextRequirements: { memory: ["first"] },
+        }),
+        event({
+          id: "evt_2",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          contextRequirements: { memory: ["second"] },
+        }),
+      ],
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        suggestedMode: "fast",
+      },
+    },
+    {
+      name: "a low passive hint cannot suppress a critical factual event",
+      events: [
+        event({
+          id: "evt_low",
+          urgency: "low",
+          handlingHint: "passive",
+        }),
+        event({
+          id: "evt_critical",
+          urgency: "critical",
+          evidence: directEvidence,
+        }),
+      ],
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+        urgency: "critical",
+        suggestedMode: "deliberate",
+      },
+    },
+    {
+      name: "critical with factual evidence wakes deliberately",
+      events: [
+        event({ urgency: "critical", evidence: directEvidence }),
+      ],
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+        suggestedMode: "deliberate",
+      },
+    },
+    {
+      name: "critical without evidence does not auto-deliberate",
+      events: [event({ urgency: "critical" })],
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        suggestedMode: "fast",
+      },
+    },
+    {
+      name: "fast hint wakes a low urgency event",
+      events: [event({ urgency: "low", handlingHint: "fast_wakeup" })],
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        suggestedMode: "fast",
+      },
+    },
+    {
+      name: "deliberate hint wakes a normal event",
+      events: [
+        event({ urgency: "normal", handlingHint: "deliberate_wakeup" }),
+      ],
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+        suggestedMode: "deliberate",
+      },
+    },
+    {
+      name: "passive hint stays passive",
+      events: [
+        event({ urgency: "critical", handlingHint: "passive" }),
+      ],
+      expected: { wakeup: false, handling: "passive" },
+    },
+    {
+      name: "interrupt hint without an active run downgrades",
+      events: [
+        event({
+          urgency: "critical",
+          handlingHint: "interrupt",
+          contextRequirements: { memory: ["interrupt"] },
+        }),
+      ],
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+        interruptCurrentRun: false,
+        suggestedMode: "deliberate",
+      },
+    },
+    {
+      name: "interrupt hint requires an active run and threshold",
+      events: [
+        event({
+          urgency: "critical",
+          handlingHint: "interrupt",
+          contextRequirements: { transcript: ["interrupt context"] },
+        }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+      },
+      expected: {
+        wakeup: true,
+        handling: "interrupt",
+        interruptCurrentRun: true,
+        suggestedMode: "deliberate",
+      },
+    },
+    {
+      name: "interrupt hint below the default threshold defers",
+      events: [
+        event({
+          urgency: "high",
+          handlingHint: "interrupt",
+          contextRequirements: { memory: ["interrupt"] },
+        }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+      },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        interruptCurrentRun: false,
+      },
+    },
+    {
+      name: "configured interrupt threshold authorizes high urgency",
+      events: [
+        event({ urgency: "high", handlingHint: "interrupt" }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+      },
+      options: { interruptUrgency: "high" },
+      expected: {
+        wakeup: true,
+        handling: "interrupt",
+        interruptCurrentRun: true,
+      },
+    },
+    {
+      name: "critical urgency alone never interrupts an active run",
+      events: [event({ urgency: "critical", evidence: directEvidence })],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+      },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        interruptCurrentRun: false,
+      },
+    },
+    {
+      name: "ordinary events defer while a run is active",
+      events: [
+        event({
+          urgency: "high",
+          contextRequirements: { memory: ["deferred"] },
+        }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "waiting_tool",
+      },
+      expected: { wakeup: false, handling: "passive", deferred: true },
+    },
+    {
+      name: "a completed run does not defer events",
+      events: [event({ urgency: "high" })],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "completed",
+      },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "an untyped active run is treated as active",
+      events: [event({ urgency: "high" })],
+      context: { activeRunId: "run_1" },
+      expected: { wakeup: false, deferred: true },
+    },
+    {
+      name: "normal wakeups respect the rate limit",
+      events: [
+        event({
+          urgency: "high",
+          contextRequirements: { memory: ["limited"] },
+        }),
+      ],
+      context: {
+        wakeupCountInWindow: 4,
+        maxWakeupsInWindow: 4,
+      },
+      expected: { wakeup: false, handling: "passive", deferred: true },
+    },
+    {
+      name: "an unset wakeup count is zero in the window",
+      events: [event({ urgency: "high" })],
+      context: { maxWakeupsInWindow: 4 },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "critical wakeups bypass the ordinary rate limit",
+      events: [
+        event({ urgency: "critical", evidence: directEvidence }),
+      ],
+      context: {
+        wakeupCountInWindow: 4,
+        maxWakeupsInWindow: 4,
+      },
+      expected: {
+        wakeup: true,
+        handling: "deliberate_wakeup",
+      },
+    },
+    {
+      name: "budget pressure defers ordinary wakeups",
+      events: [
+        event({
+          urgency: "high",
+          contextRequirements: { memory: ["budget"] },
+        }),
+      ],
+      context: { budgetPressure: true },
+      expected: { wakeup: false, deferred: true },
+    },
+    {
+      name: "budget pressure allows an explicit fast exception",
+      events: [event({ urgency: "low", handlingHint: "fast_wakeup" })],
+      context: { budgetPressure: true },
+      options: { allowFastWakeupUnderBudgetPressure: true },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "budget pressure defers critical events by default",
+      events: [
+        event({ urgency: "critical", evidence: directEvidence }),
+      ],
+      context: { budgetPressure: true },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+      },
+    },
+    {
+      name: "budget pressure never turns deliberate into fast",
+      events: [
+        event({ urgency: "critical", evidence: directEvidence }),
+      ],
+      context: { budgetPressure: true },
+      options: { allowFastWakeupUnderBudgetPressure: true },
+      expected: { wakeup: false, deferred: true },
+    },
+    {
+      name: "budget pressure allows a critical fast candidate when enabled",
+      events: [event({ urgency: "critical" })],
+      context: { budgetPressure: true },
+      options: { allowFastWakeupUnderBudgetPressure: true },
+      expected: { wakeup: true, handling: "fast_wakeup" },
+    },
+    {
+      name: "budget pressure defers authorized interrupts",
+      events: [
+        event({ urgency: "critical", handlingHint: "interrupt" }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+        budgetPressure: true,
+      },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        interruptCurrentRun: false,
+      },
+    },
+    {
+      name: "fast exceptions are off by default under budget pressure",
+      events: [event({ urgency: "low", handlingHint: "fast_wakeup" })],
+      context: { budgetPressure: true },
+      expected: { wakeup: false, deferred: true },
+    },
+    {
+      name: "inactive sessions never wake",
+      events: [
+        event({
+          urgency: "critical",
+          evidence: directEvidence,
+          contextRequirements: { memory: ["inactive"] },
+        }),
+      ],
+      context: { sessionStatus: "suspended" },
+      expected: { wakeup: false, handling: "passive", deferred: true },
+    },
+    {
+      name: "only the bounded participant set drives the decision",
+      events: [
+        event({ id: "evt_1", urgency: "high" }),
+        event({ id: "evt_2", urgency: "high" }),
+        event({
+          id: "evt_3",
+          urgency: "critical",
+          evidence: directEvidence,
+        }),
+      ],
+      options: { maxEventsPerDecision: 2 },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        urgency: "high",
+        eventIds: ["evt_1", "evt_2"],
+      },
+    },
+    {
+      name: "retrieval hints are merged for the decision",
+      events: [
+        event({
+          id: "evt_1",
+          contextRequirements: {
+            memory: ["wolf"],
+            knowledge: ["entity behavior"],
+          },
+        }),
+        event({
+          id: "evt_2",
+          contextRequirements: {
+            memory: ["wolf", "north"],
+            transcript: ["recent"],
+          },
+        }),
+      ],
+      expected: {
+        contextRequirements: {
+          memory: ["wolf", "north"],
+          knowledge: ["entity behavior"],
+          transcript: ["recent"],
+        },
+      },
+    },
+  ];
+
+  for (const { name, events, context: contextOverrides, options, expected } of cases) {
+    await t.test(name, async () => {
+      const policy = createDefaultEventPolicy(options);
+      const decision = await policy.evaluate(
+        events,
+        context(contextOverrides)
+      );
+      validateEventDecision(decision);
+      assert.notEqual(decision.reason.length, 0);
+      for (const [key, value] of Object.entries(expected)) {
+        assert.deepEqual(
+          (decision as unknown as Record<string, unknown>)[key],
+          value,
+          `${name}: ${key}`
+        );
+      }
+      assert.equal(
+        decision.deferred && decision.wakeup,
+        false,
+        `${name}: deferred must not wake`
+      );
+    });
+  }
+});
+
+test("policy decisions are deterministic", async () => {
+  const policy = createDefaultEventPolicy();
+  const events = [
+    event({ id: "evt_1", urgency: "high" }),
+    event({
+      id: "evt_2",
+      urgency: "critical",
+      evidence: directEvidence,
+      contextRequirements: { memory: ["wolf"] },
+    }),
+  ];
+  const first = await policy.evaluate(events, context());
+  const second = await policy.evaluate(events, context());
+  assert.deepEqual(first, second);
+});
+
+test("policy evaluation is pure and selects no goals or actions", async () => {
+  const policy = createDefaultEventPolicy({
+    allowFastWakeupUnderBudgetPressure: true,
+  });
+  const events = [
+    event({
+      urgency: "critical",
+      evidence: directEvidence,
+      contextRequirements: { memory: ["wolf"] },
+    }),
+  ];
+  const facts = context({
+    wakeupCountInWindow: 0,
+    maxWakeupsInWindow: 4,
+  });
+  const eventsBefore = structuredClone(events);
+  const factsBefore = structuredClone(facts);
+
+  const decision = await policy.evaluate(events, facts);
+
+  assert.deepEqual(events, eventsBefore);
+  assert.deepEqual(facts, factsBefore);
+  assert.equal("goal" in decision, false);
+  assert.equal("action" in decision, false);
+  assert.equal("method" in decision, false);
+});
+
+test("policy options and inputs are validated", async (t) => {
+  assert.throws(
+    () => createDefaultEventPolicy({ maxEventsPerDecision: 0 }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () =>
+      createDefaultEventPolicy({
+        maxEventsPerDecision:
+          EVENT_LIMITS.maxDecisionEventIds + 1,
+      }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () =>
+      createDefaultEventPolicy({
+        interruptUrgency: "urgent" as never,
+      }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+  assert.throws(
+    () =>
+      createDefaultEventPolicy({
+        allowFastWakeupUnderBudgetPressure: "yes" as never,
+      }),
+    (error: unknown) =>
+      error instanceof EventError &&
+      error.code === "invalid_input"
+  );
+
+  const policy = createDefaultEventPolicy();
+  const invalidEvents: Array<{ name: string; events: unknown }> = [
+    { name: "events is not an array", events: "evt_1" },
+    { name: "invalid event", events: [{ ...event(), summary: "" }] },
+  ];
+  for (const { name, events } of invalidEvents) {
+    await t.test(name, async () => {
+      await assert.rejects(
+        policy.evaluate(events as MindEvent[], context()),
+        (error: unknown) =>
+          error instanceof EventError &&
+          error.code === "invalid_input"
+      );
+    });
+  }
+
+  const invalidContexts: Array<{
+    name: string;
+    context: unknown;
+  }> = [
+    { name: "non-object context", context: null },
+    { name: "missing context fields", context: {} },
+    {
+      name: "unknown session status",
+      context: { ...context(), sessionStatus: "open" },
+    },
+    { name: "negative now", context: { ...context(), now: -1 } },
+    {
+      name: "non-boolean budget pressure",
+      context: { ...context(), budgetPressure: "yes" },
+    },
+    {
+      name: "unknown current mode",
+      context: { ...context(), currentMode: "deep" },
+    },
+    {
+      name: "unknown run status",
+      context: {
+        ...context(),
+        activeRunId: "run_1",
+        activeRunStatus: "done",
+      },
+    },
+    {
+      name: "negative wakeup count",
+      context: { ...context(), wakeupCountInWindow: -1 },
+    },
+    {
+      name: "negative wakeup window",
+      context: { ...context(), maxWakeupsInWindow: -1 },
+    },
+  ];
+  for (const { name, context: invalid } of invalidContexts) {
+    await t.test(name, async () => {
+      await assert.rejects(
+        policy.evaluate([event()], invalid as never),
+        (error: unknown) =>
+          error instanceof EventError &&
+          error.code === "invalid_input"
+      );
+    });
+  }
+
+  await t.test("cross-session events are rejected", async () => {
+    await assert.rejects(
+      policy.evaluate(
+        [event({ sessionId: "ses_2" })],
+        context()
+      ),
+      (error: unknown) =>
+        error instanceof EventError &&
+        error.code === "invalid_input"
+    );
+  });
+});

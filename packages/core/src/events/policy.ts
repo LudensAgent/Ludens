@@ -1,0 +1,409 @@
+import { mergeContextRequirements } from "@ludens/core/events/context-requirements.ts";
+import { invalidEventInput } from "@ludens/core/events/errors.ts";
+import { EVENT_URGENCIES } from "@ludens/core/events/types.ts";
+import type {
+  ContextRequirements,
+  EventDecision,
+  EventHandling,
+  EventUrgency,
+  MindEvent,
+  MindEventContext,
+} from "@ludens/core/events/types.ts";
+import {
+  EVENT_LIMITS,
+  validateMindEvent,
+  validateMindEventContext,
+} from "@ludens/core/events/validation.ts";
+import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
+import type {
+  ReasoningMode,
+  RunStatus,
+} from "@ludens/core/session/types.ts";
+
+export interface EventPolicyEngine {
+  /**
+   * Evaluates supplied facts only. Callers should pass Queue-ordered events;
+   * the first `maxEventsPerDecision` events participate.
+   */
+  evaluate(
+    events: MindEvent[],
+    context: MindEventContext
+  ): Promise<EventDecision>;
+}
+
+export interface DefaultEventPolicyOptions {
+  /** Maximum events whose facts participate in one decision. */
+  maxEventsPerDecision?: number;
+
+  /** Allows fast wakeups for non-critical events under budget pressure. */
+  allowFastWakeupUnderBudgetPressure?: boolean;
+
+  /** Lowest urgency an explicit interrupt hint may act on. */
+  interruptUrgency?: EventUrgency;
+}
+
+const DEFAULT_MAX_EVENTS_PER_DECISION = 32;
+
+const HANDLING_RANK: Record<EventHandling, number> = {
+  passive: 0,
+  fast_wakeup: 1,
+  deliberate_wakeup: 2,
+  interrupt: 3,
+};
+
+const URGENCY_RANK: Record<EventUrgency, number> = {
+  low: 0,
+  normal: 1,
+  high: 2,
+  critical: 3,
+};
+
+// Run states that still occupy the Session. Mirrors P1 RunStatus.
+const ACTIVE_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
+  "queued",
+  "running",
+  "waiting_tool",
+  "waiting_external",
+]);
+
+interface DecisionFields {
+  wakeup: boolean;
+  handling: EventHandling;
+  urgency: EventUrgency;
+  suggestedMode?: ReasoningMode;
+  interruptCurrentRun: boolean;
+  deferred: boolean;
+  contextRequirements?: ContextRequirements;
+  eventIds: string[];
+  reason: string;
+}
+
+function makeDecision(fields: DecisionFields): EventDecision {
+  return {
+    wakeup: fields.wakeup,
+    handling: fields.handling,
+    urgency: fields.urgency,
+    ...(fields.suggestedMode === undefined
+      ? {}
+      : { suggestedMode: fields.suggestedMode }),
+    interruptCurrentRun: fields.interruptCurrentRun,
+    deferred: fields.deferred,
+    ...(fields.contextRequirements === undefined
+      ? {}
+      : { contextRequirements: fields.contextRequirements }),
+    eventIds: fields.eventIds,
+    reason: fields.reason,
+  };
+}
+
+function passiveDecision(
+  fields: Omit<
+    DecisionFields,
+    "wakeup" | "handling" | "suggestedMode" | "interruptCurrentRun"
+  >
+): EventDecision {
+  return makeDecision({
+    ...fields,
+    wakeup: false,
+    handling: "passive",
+    interruptCurrentRun: false,
+  });
+}
+
+function maxUrgency(events: MindEvent[]): EventUrgency {
+  let result: EventUrgency = "low";
+  for (const event of events) {
+    if (URGENCY_RANK[event.urgency] > URGENCY_RANK[result]) {
+      result = event.urgency;
+    }
+  }
+  return result;
+}
+
+function fallbackHandling(
+  urgency: EventUrgency,
+  hasFactualEvidence: boolean
+): EventHandling {
+  if (urgency === "high") {
+    return "fast_wakeup";
+  }
+  if (urgency === "critical") {
+    return hasFactualEvidence
+      ? "deliberate_wakeup"
+      : "fast_wakeup";
+  }
+  return "passive";
+}
+
+/**
+ * Each event contributes its own hint or urgency fallback. The batch takes
+ * the strongest effective handling, so one low-urgency passive hint cannot
+ * suppress a critical factual event in the same batch.
+ */
+function effectiveHandling(event: MindEvent): EventHandling {
+  return (
+    event.handlingHint ??
+    fallbackHandling(
+      event.urgency,
+      event.evidence !== undefined &&
+        event.evidence.source !== "inference"
+    )
+  );
+}
+
+function hasActiveRun(context: MindEventContext): boolean {
+  return (
+    context.activeRunId !== undefined &&
+    (context.activeRunStatus === undefined ||
+      ACTIVE_RUN_STATUSES.has(context.activeRunStatus))
+  );
+}
+
+/** Only called for a non-passive, non-interrupt handling. */
+function suggestedModeFor(handling: EventHandling): ReasoningMode {
+  return handling === "fast_wakeup" ? "fast" : "deliberate";
+}
+
+function wakeupReason(
+  handling: EventHandling,
+  winningHint: EventHandling | undefined,
+  urgency: EventUrgency,
+  downgradedFromInterrupt: boolean
+): string {
+  if (downgradedFromInterrupt) {
+    return "interrupt suggestion without an active run downgraded to deliberate wakeup";
+  }
+  if (handling === "deliberate_wakeup") {
+    return winningHint === "deliberate_wakeup"
+      ? "deliberate wakeup suggested by event"
+      : "critical factual evidence requires deliberate wakeup";
+  }
+  if (winningHint === "fast_wakeup") {
+    return "fast wakeup suggested by event";
+  }
+  return urgency === "critical"
+    ? "critical urgency without factual evidence uses fast wakeup"
+    : "high urgency requires fast wakeup";
+}
+
+/**
+ * Deterministic event policy. It reads only the supplied events and context
+ * facts; it never writes the Queue or Session, creates a Turn / Run, calls P4,
+ * or executes a game action.
+ */
+export function createDefaultEventPolicy(
+  options?: DefaultEventPolicyOptions
+): EventPolicyEngine {
+  const maxEventsPerDecision =
+    options?.maxEventsPerDecision ??
+    DEFAULT_MAX_EVENTS_PER_DECISION;
+  if (
+    !isPositiveInteger(maxEventsPerDecision) ||
+    maxEventsPerDecision > EVENT_LIMITS.maxDecisionEventIds
+  ) {
+    throw invalidEventInput(
+      `maxEventsPerDecision must be an integer between 1 and ${EVENT_LIMITS.maxDecisionEventIds}`
+    );
+  }
+  const allowFastWakeupUnderBudgetPressure =
+    options?.allowFastWakeupUnderBudgetPressure ?? false;
+  if (typeof allowFastWakeupUnderBudgetPressure !== "boolean") {
+    throw invalidEventInput(
+      "allowFastWakeupUnderBudgetPressure must be a boolean"
+    );
+  }
+  const interruptUrgency = options?.interruptUrgency ?? "critical";
+  if (
+    !(EVENT_URGENCIES as readonly string[]).includes(interruptUrgency)
+  ) {
+    throw invalidEventInput("interruptUrgency is invalid");
+  }
+
+  const evaluate = async (
+    events: MindEvent[],
+    context: MindEventContext
+  ): Promise<EventDecision> => {
+    if (!Array.isArray(events)) {
+      throw invalidEventInput("events must be an array");
+    }
+    const validatedContext = validateMindEventContext(context);
+    const validatedEvents = events.map(validateMindEvent);
+    if (
+      validatedEvents.some(
+        (event) => event.sessionId !== validatedContext.sessionId
+      )
+    ) {
+      throw invalidEventInput(
+        "event sessionId must match the event context sessionId"
+      );
+    }
+    const participants = validatedEvents.slice(
+      0,
+      maxEventsPerDecision
+    );
+    const eventIds = participants.map((event) => event.id);
+
+    if (participants.length === 0) {
+      return passiveDecision({
+        urgency: "low",
+        deferred: false,
+        eventIds,
+        reason: "no events",
+      });
+    }
+
+    let contextRequirements: ContextRequirements | undefined;
+    for (const event of participants) {
+      contextRequirements = mergeContextRequirements(
+        contextRequirements,
+        event.contextRequirements
+      );
+    }
+    const urgency = maxUrgency(participants);
+
+    if (
+      participants.every(
+        (event) => event.evidence?.source === "inference"
+      )
+    ) {
+      return passiveDecision({
+        urgency,
+        deferred: false,
+        contextRequirements,
+        eventIds,
+        reason: "inference-only batch",
+      });
+    }
+
+    if (validatedContext.sessionStatus !== "active") {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: `session is ${validatedContext.sessionStatus}`,
+      });
+    }
+
+    let handling: EventHandling = "passive";
+    let winningHint: EventHandling | undefined;
+    for (const event of participants) {
+      const candidate = effectiveHandling(event);
+      if (HANDLING_RANK[candidate] > HANDLING_RANK[handling]) {
+        handling = candidate;
+        winningHint = event.handlingHint;
+      }
+    }
+
+    const activeRun = hasActiveRun(validatedContext);
+    let interruptAuthorized = false;
+    let downgradedFromInterrupt = false;
+
+    if (handling === "interrupt") {
+      if (!activeRun) {
+        handling = "deliberate_wakeup";
+        downgradedFromInterrupt = true;
+      } else if (
+        URGENCY_RANK[urgency] < URGENCY_RANK[interruptUrgency]
+      ) {
+        return passiveDecision({
+          urgency,
+          deferred: true,
+          contextRequirements,
+          eventIds,
+          reason:
+            "interrupt suggestion below the policy threshold while a run is active",
+        });
+      } else {
+        interruptAuthorized = true;
+      }
+    }
+
+    if (activeRun && !interruptAuthorized) {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: "deferred while a run is active",
+      });
+    }
+
+    const rateLimited =
+      validatedContext.maxWakeupsInWindow !== undefined &&
+      (validatedContext.wakeupCountInWindow ?? 0) >=
+        validatedContext.maxWakeupsInWindow;
+    if (
+      !interruptAuthorized &&
+      rateLimited &&
+      urgency !== "critical"
+    ) {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: "wakeup rate limit reached",
+      });
+    }
+
+    const budgetBlocked =
+      validatedContext.budgetPressure === true &&
+      !(
+        handling === "fast_wakeup" &&
+        allowFastWakeupUnderBudgetPressure
+      );
+    if (budgetBlocked) {
+      return passiveDecision({
+        urgency,
+        deferred: true,
+        contextRequirements,
+        eventIds,
+        reason: "deferred under budget pressure",
+      });
+    }
+
+    if (interruptAuthorized) {
+      return makeDecision({
+        wakeup: true,
+        handling: "interrupt",
+        urgency,
+        suggestedMode: "deliberate",
+        interruptCurrentRun: true,
+        deferred: false,
+        contextRequirements,
+        eventIds,
+        reason: "event requested an interrupt and policy authorized it",
+      });
+    }
+
+    if (handling === "passive") {
+      return passiveDecision({
+        urgency,
+        deferred: false,
+        contextRequirements,
+        eventIds,
+        reason: "passive event",
+      });
+    }
+
+    return makeDecision({
+      wakeup: true,
+      handling,
+      urgency,
+      suggestedMode: suggestedModeFor(handling),
+      interruptCurrentRun: false,
+      deferred: false,
+      contextRequirements,
+      eventIds,
+      reason: wakeupReason(
+        handling,
+        winningHint,
+        urgency,
+        downgradedFromInterrupt
+      ),
+    });
+  };
+
+  return { evaluate };
+}
