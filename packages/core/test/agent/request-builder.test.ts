@@ -399,3 +399,69 @@ test("request builder factory validates its options", async () => {
     await harness.cleanup();
   }
 });
+
+test("simple builder rejects a cancelled signal", async () => {
+  const harness = await createInMemoryHarness();
+  try {
+    const session = await harness.manager.create("world_cancel");
+    const builder = createSimpleAgentRequestBuilder(optionsOf(harness.manager));
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      builder.build(
+        {
+          sessionId: session.id,
+          turnId: "turn_1",
+          runId: "run_1",
+          reasoningMode: "fast",
+          tools: [],
+          budget: baseBudget,
+        },
+        controller.signal
+      ),
+      (error: unknown) =>
+        error instanceof AgentLoopError && error.code === "cancelled"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("simple builder observes cancellation after a transcript read", async () => {
+  const harness = await createInMemoryHarness();
+  try {
+    const session = await harness.manager.create("world_cancel_late");
+    await harness.manager.appendMessages(session.id, [
+      userMessage("msg_1", session.id),
+    ]);
+    const controller = new AbortController();
+    const sessions = {
+      ...harness.manager,
+      getTranscript: async (
+        ...args: Parameters<typeof harness.manager.getTranscript>
+      ) => {
+        const result = await harness.manager.getTranscript(...args);
+        controller.abort();
+        return result;
+      },
+    };
+    const builder = createSimpleAgentRequestBuilder(optionsOf(sessions));
+    await assert.rejects(
+      builder.build(
+        {
+          sessionId: session.id,
+          turnId: "turn_1",
+          runId: "run_1",
+          reasoningMode: "fast",
+          tools: [],
+          budget: baseBudget,
+        },
+        controller.signal
+      ),
+      (error: unknown) =>
+        error instanceof AgentLoopError && error.code === "cancelled"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

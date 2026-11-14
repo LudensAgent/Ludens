@@ -2,6 +2,7 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
 import type {
+  ContextEntry,
   TokenEstimator,
   TokenEstimatorOptions,
 } from "@ludens/core/context/types.ts";
@@ -279,4 +280,36 @@ export function createTokenEstimator(
       return Math.ceil(raw * resolved.safetyRatio);
     },
   };
+}
+
+/**
+ * Estimates the provider-visible cost of a dynamic context entry.
+ *
+ * Metadata is counted conservatively even though the default assembler renders
+ * id, title, type, freshness, provenance, content, references, and a provenance
+ * note for extracted/summary entries; overestimating is safer than
+ * under-budgeting the request. References are counted because they carry
+ * evidence identifiers into the prompt.
+ */
+export function estimateEntryTokens(
+  entry: ContextEntry,
+  estimator: TokenEstimator
+): number {
+  let tokens = estimator.estimateText(entry.content);
+  if (entry.title !== undefined) {
+    tokens += estimator.estimateText(entry.title);
+  }
+  if ((entry.references?.length ?? 0) > 0) {
+    tokens += estimator.estimateText(entry.references?.join(" ") ?? "");
+  }
+  if (entry.metadata !== undefined) {
+    tokens += estimator.estimateText(JSON.stringify(entry.metadata));
+  }
+  if (!Number.isFinite(tokens) || tokens < 0) {
+    throw new ContextError(
+      "invalid_request",
+      "token estimator returned an invalid value"
+    );
+  }
+  return tokens;
 }

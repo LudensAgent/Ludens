@@ -3,7 +3,9 @@ import {
   isNonNegativeInteger,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
+import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import { truncateTextToTokens } from "@ludens/core/context/truncate.ts";
 import type {
   ContextEntry,
   ContextExtractor,
@@ -12,8 +14,6 @@ import type {
   ExtractionResult,
   TokenEstimator,
 } from "@ludens/core/context/types.ts";
-
-const TRUNCATION_MARKER = "[…truncated…]";
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);
@@ -44,51 +44,6 @@ function validateRequest(request: unknown): ExtractionRequest {
     targetTokens,
     preserveReferences,
   };
-}
-
-function truncateContent(
-  content: string,
-  availableTokens: number,
-  estimator: TokenEstimator
-): { content: string; tokenCount: number } | null {
-  if (availableTokens <= 0) {
-    return null;
-  }
-  const marker = ` ${TRUNCATION_MARKER} `;
-  const markerTokens = estimator.estimateText(marker);
-  if (markerTokens > availableTokens) {
-    return null;
-  }
-
-  const characters = Array.from(content);
-  const build = (keep: number): string => {
-    const head = Math.ceil(keep / 2);
-    const tail = Math.floor(keep / 2);
-    const headText = characters.slice(0, head).join("");
-    const tailText = characters.slice(characters.length - tail).join("");
-    return `${headText}${marker}${tailText}`;
-  };
-
-  let low = 0;
-  let high = characters.length;
-  let best = build(0);
-  let bestTokens = estimator.estimateText(best);
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = build(middle);
-    const tokens = estimator.estimateText(candidate);
-    if (tokens <= availableTokens) {
-      best = candidate;
-      bestTokens = tokens;
-      low = middle + 1;
-    } else {
-      high = middle - 1;
-    }
-  }
-
-  return bestTokens <= availableTokens
-    ? { content: best, tokenCount: bestTokens }
-    : null;
 }
 
 function documentReference(entry: ContextEntry): DocumentReference | undefined {
@@ -139,7 +94,7 @@ export function createTruncatingExtractor(
       let remaining = request.targetTokens;
 
       for (const entry of request.entries) {
-        if (signal?.aborted === true) {
+        if (isCancelled(signal)) {
           throw new ContextError("cancelled", "extraction was cancelled");
         }
 
@@ -153,7 +108,11 @@ export function createTruncatingExtractor(
         let extracted: { content: string; tokenCount: number } | null = null;
 
         if (!keep) {
-          extracted = truncateContent(entry.content, remaining, estimator);
+          extracted = truncateTextToTokens(
+            entry.content,
+            remaining,
+            estimator
+          );
           if (extracted === null) {
             dropped.push({ id: entry.id, reason: "over_limit" });
             continue;

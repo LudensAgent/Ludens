@@ -57,14 +57,17 @@ export interface AgentRunResult {
  * implementation without changing the Agent Loop contract.
  */
 export interface AgentRequestBuilder {
-  build(input: {
-    sessionId: SessionId;
-    turnId: TurnId;
-    runId: RunId;
-    reasoningMode: ReasoningMode;
-    tools: ToolDefinition[];
-    budget: AgentRunBudget;
-  }): Promise<ModelRequest>;
+  build(
+    input: {
+      sessionId: SessionId;
+      turnId: TurnId;
+      runId: RunId;
+      reasoningMode: ReasoningMode;
+      tools: ToolDefinition[];
+      budget: AgentRunBudget;
+    },
+    signal?: AbortSignal
+  ): Promise<ModelRequest>;
 }
 
 export interface AgentLoopDependencies {

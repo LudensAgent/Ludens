@@ -10,6 +10,7 @@ import { ContextError } from "@ludens/core/context/errors.ts";
 import type {
   ContextEntry,
   ContextEntryType,
+  ContextFocus,
   ContextFreshness,
   ContextProvenance,
   ContextSignal,
@@ -58,6 +59,78 @@ const FRESHNESS_VALUES: ReadonlySet<string> = new Set<ContextFreshness>([
 
 function invalid(label: string, message: string): ContextError {
   return new ContextError("invalid_context", `${label} ${message}`);
+}
+
+function invalidRequest(message: string): ContextError {
+  return new ContextError("invalid_request", message);
+}
+
+/** Validates caller-supplied focus before any selection or compaction work. */
+export function validateContextFocus(
+  value: unknown
+): asserts value is ContextFocus {
+  if (!isRecord(value)) {
+    throw invalidRequest("focus must be an object");
+  }
+  if (value.goal !== undefined) {
+    if (
+      !isRecord(value.goal) ||
+      !isNonEmptyString(value.goal.id) ||
+      !isNonEmptyString(value.goal.description)
+    ) {
+      throw invalidRequest("focus.goal is invalid");
+    }
+    if (
+      value.goal.status !== undefined &&
+      typeof value.goal.status !== "string"
+    ) {
+      throw invalidRequest("focus.goal.status is invalid");
+    }
+    if (
+      value.goal.constraints !== undefined &&
+      !isStringArray(value.goal.constraints)
+    ) {
+      throw invalidRequest("focus.goal.constraints is invalid");
+    }
+  }
+  if (
+    value.stateSummary !== undefined &&
+    typeof value.stateSummary !== "string"
+  ) {
+    throw invalidRequest("focus.stateSummary is invalid");
+  }
+  for (const field of [
+    "activeTaskIds",
+    "activeExternalExecutionIds",
+  ] as const) {
+    const ids = value[field];
+    if (
+      ids !== undefined &&
+      (!Array.isArray(ids) || ids.some((id) => !isNonEmptyString(id)))
+    ) {
+      throw invalidRequest(`focus.${field} is invalid`);
+    }
+  }
+  if (value.importantDecisions !== undefined) {
+    if (!Array.isArray(value.importantDecisions)) {
+      throw invalidRequest("focus.importantDecisions is invalid");
+    }
+    for (const decision of value.importantDecisions) {
+      if (
+        !isRecord(decision) ||
+        !isNonEmptyString(decision.id) ||
+        !isNonEmptyString(decision.summary)
+      ) {
+        throw invalidRequest("focus decision is invalid");
+      }
+      if (
+        decision.references !== undefined &&
+        !isStringArray(decision.references)
+      ) {
+        throw invalidRequest("focus decision references are invalid");
+      }
+    }
+  }
 }
 
 function optionalNonEmptyString(

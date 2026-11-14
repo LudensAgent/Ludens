@@ -699,3 +699,81 @@ test("cancelling before the first model call interrupts without a request", asyn
     await harness.cleanup();
   }
 });
+
+test("cancellation during request build ends the run as interrupted", async () => {
+  let notifyStarted: (() => void) | undefined;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  const harness = await createAgentHarness({
+    responses: [textResponse("unused")],
+    requestBuilder: {
+      async build(_input, signal) {
+        notifyStarted?.();
+        if (signal?.aborted !== true) {
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), {
+              once: true,
+            });
+          });
+        }
+        throw new AgentLoopError("cancelled", "build cancelled");
+      },
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const run = harness.loop.run(runInputOf(harness), controller.signal);
+    await started;
+    controller.abort();
+    const result = await run;
+
+    assert.equal(result.status, "interrupted");
+    assert.equal(result.endReason, "cancelled");
+    assert.equal(result.modelCallCount, 0);
+    assert.equal(harness.provider.requests.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("cancellation interrupts an uncooperative request build", async () => {
+  let notifyStarted: (() => void) | undefined;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  const harness = await createAgentHarness({
+    responses: [textResponse("unused")],
+    requestBuilder: {
+      build() {
+        notifyStarted?.();
+        return new Promise(() => {});
+      },
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const run = harness.loop.run(runInputOf(harness), controller.signal);
+    await started;
+    controller.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("run did not interrupt")),
+        5_000
+      );
+    });
+    let result;
+    try {
+      result = await Promise.race([run, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    assert.equal(result.status, "interrupted");
+    assert.equal(result.endReason, "cancelled");
+    assert.equal(result.modelCallCount, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});

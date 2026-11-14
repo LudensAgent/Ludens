@@ -1,0 +1,1114 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import { ContextError } from "@ludens/core/context/errors.ts";
+import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import type {
+  ContextBuildRequest,
+  ContextEngine,
+  ContextProfile,
+} from "@ludens/core/context/types.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
+import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
+import { SessionError } from "@ludens/core/session/errors.ts";
+import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import type { MindSession } from "@ludens/core/session/types.ts";
+import {
+  assistantToolCall,
+  createInMemoryHarness,
+  toolResultMessage,
+} from "../session/helpers.ts";
+
+const estimator = createTokenEstimator({
+  asciiCharsPerToken: 4,
+  cjkCharsPerToken: 1,
+  digitCharsPerToken: 1,
+  punctuationCharsPerToken: 1,
+  jsonCharsPerToken: 1,
+  otherCharsPerToken: 1,
+  messageOverhead: 0,
+  toolOverhead: 0,
+  safetyRatio: 1,
+});
+
+const profile = (
+  options: { maxInputTokens?: number; maxDynamicEntries?: number } = {}
+): ContextProfile => ({
+  mode: "fast",
+  budget: {
+    maxInputTokens: options.maxInputTokens ?? 10_000,
+    maxOutputTokens: 100,
+  },
+  maxHistoryMessages: 10,
+  maxDynamicEntries: options.maxDynamicEntries ?? 10,
+  retrieval: "minimal",
+});
+
+const user = (id = "msg_user", content = "go"): MindMessage => ({
+  id,
+  role: "user",
+  content,
+  createdAt: 1000,
+});
+
+const assistant = (id = "msg_assistant", content = "done"): MindMessage => ({
+  id,
+  role: "assistant",
+  content,
+  createdAt: 1001,
+});
+
+const tool: ToolDefinition = {
+  name: "inspect",
+  description: "inspect something",
+  parameters: { type: "object" },
+};
+
+interface Harness {
+  manager: SessionManager;
+  session: MindSession;
+  engine: ContextEngine;
+  cleanup(): Promise<void>;
+}
+
+async function createHarness(
+  options: {
+    messages?: MindMessage[];
+    ports?: Parameters<typeof createContextEngine>[0]["ports"];
+    tools?: Parameters<typeof createContextEngine>[0]["tools"];
+  } = {}
+): Promise<Harness> {
+  const base = await createInMemoryHarness();
+  const session = await base.manager.create("world_1");
+  await base.manager.appendMessages(
+    session.id,
+    options.messages ?? [user(), assistant()]
+  );
+  const engine = createEngine(base.manager, {
+    ...(options.ports === undefined ? {} : { ports: options.ports }),
+    ...(options.tools === undefined ? {} : { tools: options.tools }),
+    clock: (() => {
+      let value = 5000;
+      return () => {
+        value += 1;
+        return value;
+      };
+    })(),
+    generateMessageId: (() => {
+      let sequence = 0;
+      return (prefix) => `${prefix}_${++sequence}`;
+    })(),
+  });
+  return {
+    manager: base.manager,
+    session,
+    engine,
+    cleanup: base.cleanup,
+  };
+}
+
+function createEngine(
+  sessions: SessionManager,
+  overrides: Partial<Parameters<typeof createContextEngine>[0]> = {}
+) {
+  return createContextEngine({
+    sessions,
+    prompts: {
+      systemPrompt: () => "SYSTEM PROMPT",
+      runtimeInstructions: () => "RUNTIME INSTRUCTIONS",
+    },
+    tokenEstimator: estimator,
+    validateModelRequest,
+    ...overrides,
+  });
+}
+
+function buildInput(
+  sessionId: string,
+  overrides: Partial<ContextBuildRequest> = {}
+): ContextBuildRequest {
+  return {
+    sessionId,
+    turnId: "turn_1",
+    runId: "run_1",
+    modelCallId: "mcall_1",
+    model: "fake-model",
+    profile: profile(),
+    trigger: { type: "user_input", content: "go" },
+    focus: {},
+    signals: [],
+    tools: [],
+    ...overrides,
+  };
+}
+
+function expectEngineError(
+  promise: Promise<unknown>,
+  code: ContextError["code"],
+  label: string
+): Promise<void> {
+  return assert.rejects(
+    promise,
+    (error: unknown) => {
+      assert.ok(error instanceof ContextError, label);
+      assert.equal(error.code, code, label);
+      return true;
+    },
+    label
+  );
+}
+
+test("engine builds a provider-neutral request with trace evidence", async () => {
+  const harness = await createHarness();
+  try {
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        focus: {
+          goal: {
+            id: "goal_1",
+            description: "reach safety",
+            constraints: ["do not attack"],
+          },
+          activeTaskIds: ["task_1"],
+        },
+        tools: [tool],
+        reasoning: { enabled: true, effort: "low" },
+      })
+    );
+
+    assert.equal(result.request.requestId, "mcall_1");
+    assert.equal(result.request.model, "fake-model");
+    assert.deepEqual(result.request.tools, [tool]);
+    assert.deepEqual(result.request.reasoning, {
+      enabled: true,
+      effort: "low",
+    });
+    assert.deepEqual(
+      result.request.messages.map((message) => message.role),
+      ["system", "system", "system", "user", "assistant"]
+    );
+    assert.equal(
+      result.request.messages.filter(
+        (message) => message.id === "msg_user"
+      ).length,
+      1
+    );
+    assert.match(
+      result.request.messages[2].content ?? "",
+      /Goal: reach safety/
+    );
+    assert.deepEqual(result.selectedEntryIds, [
+      "goal:goal_1",
+      "state:tasks",
+    ]);
+    assert.deepEqual(result.trace.selectedGroupIds, [
+      "group:seq:1",
+      "group:seq:2",
+    ]);
+    assert.equal(result.trace.sessionId, harness.session.id);
+    assert.equal(result.trace.turnId, "turn_1");
+    assert.equal(result.trace.runId, "run_1");
+    assert.equal(result.trace.modelCallId, "mcall_1");
+    assert.equal(result.trace.profileMode, "fast");
+    assert.equal(result.trace.activeContextVersion, 0);
+    assert.equal(result.trace.transcriptAnchor, 0);
+    assert.deepEqual(
+      result.trace.entries.map(({ entryId, included, reason }) => ({
+        entryId,
+        included,
+        reason,
+      })),
+      [
+        { entryId: "goal:goal_1", included: true, reason: "selected" },
+        { entryId: "state:tasks", included: true, reason: "selected" },
+      ]
+    );
+    assert.equal(result.breakdown.budget, 10_000);
+    assert.ok(result.breakdown.total <= result.breakdown.budget);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine merges an existing Active Context with post-anchor history", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("msg_old_u", "a".repeat(4_000)),
+      assistant("msg_old_a", "b".repeat(4_000)),
+      user("msg_cur_u", "go"),
+      assistant("msg_cur_a", "done"),
+    ],
+  });
+  try {
+    const compaction = await harness.engine.compact({
+      sessionId: harness.session.id,
+      reason: "budget",
+      targetTokens: 50,
+      focus: {},
+    });
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id)
+    );
+
+    assert.ok(
+      result.trace.selectedGroupIds?.includes(
+        `group:summary:${compaction.summaryMessageId}`
+      )
+    );
+    const requestUserMessages = result.request.messages.filter(
+      (message) => message.role === "user"
+    );
+    assert.equal(requestUserMessages.length, 1);
+    assert.equal(requestUserMessages[0].id, "msg_cur_u");
+    assert.ok(
+      result.request.messages.some(
+        (message) => message.id === compaction.summaryMessageId
+      )
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine uses the tool snapshot and catalog fallback", async () => {
+  const catalog = {
+    definitions: () => [tool],
+  };
+  const harness = await createHarness({ tools: catalog });
+  try {
+    const fallback = await harness.engine.buildRequest(
+      buildInput(harness.session.id, { tools: undefined })
+    );
+    assert.deepEqual(fallback.request.tools, [tool]);
+
+    const explicit = await harness.engine.buildRequest(
+      buildInput(harness.session.id, { tools: [] })
+    );
+    assert.deepEqual(explicit.request.tools, []);
+
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id, {
+          profile: { ...profile(), maxToolDefinitions: 0 },
+          tools: [tool],
+        })
+      ),
+      "budget_exhausted",
+      "tool definition cap"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine retrieves only planned sources and tracks failures", async () => {
+  let calls = 0;
+  const harness = await createHarness({
+    ports: {
+      memory: {
+        search: async () => {
+          calls += 1;
+          return {
+            entries: [
+              {
+                id: "memory:1",
+                type: "memory",
+                source: "memory",
+                content: "remembered fact",
+                createdAt: 1,
+                provenance: "source",
+                freshness: "recent",
+                references: ["memory:1"],
+              },
+            ],
+            references: [
+              {
+                id: "ref_1",
+                source: "knowledge",
+                documentId: "doc_1",
+                contentHash: "hash",
+              },
+            ],
+          };
+        },
+      },
+    },
+  });
+  try {
+    const noPlan = await harness.engine.buildRequest(
+      buildInput(harness.session.id)
+    );
+    assert.equal(calls, 0);
+    assert.deepEqual(noPlan.documentRefs, []);
+
+    const planned = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        retrievalPlan: { sources: ["memory", "knowledge"] },
+      })
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(planned.unavailableSources, ["knowledge"]);
+    assert.deepEqual(planned.selectedEntryIds, ["memory:1"]);
+    // doc_1 is not linked to the selected memory entry, so it is not used
+    // evidence and must not enter the result.
+    assert.deepEqual(planned.documentRefs, []);
+    assert.equal(planned.trace.retrieval?.[0].status, "ok");
+    assert.equal(planned.trace.retrieval?.[1].status, "unavailable");
+
+    const dropped = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: profile({ maxDynamicEntries: 0 }),
+        retrievalPlan: { sources: ["memory"] },
+      })
+    );
+    assert.deepEqual(dropped.selectedEntryIds, []);
+    assert.deepEqual(dropped.droppedEntryIds, ["memory:1"]);
+    assert.deepEqual(dropped.documentRefs, []);
+
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id, {
+          retrievalPlan: {
+            sources: ["knowledge"],
+            requiredSources: ["knowledge"],
+          },
+        })
+      ),
+      "provider_required_unavailable",
+      "required missing port"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine supports explicit transcript retrieval", async () => {
+  const harness = await createHarness();
+  try {
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        retrievalPlan: { sources: ["transcript"], query: "go" },
+      })
+    );
+    assert.deepEqual(
+      result.selectedEntryIds,
+      ["transcript:msg_user"]
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine enforces budgets and cancellation", async () => {
+  const harness = await createHarness();
+  try {
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id, {
+          profile: profile({ maxInputTokens: 1 }),
+        })
+      ),
+      "budget_exhausted",
+      "fixed budget"
+    );
+
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id),
+        (() => {
+          const controller = new AbortController();
+          controller.abort();
+          return controller.signal;
+        })()
+      ),
+      "cancelled",
+      "pre-aborted build"
+    );
+
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id),
+        {} as AbortSignal
+      ),
+      "invalid_request",
+      "invalid signal"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine validates boundary input and session availability", async () => {
+  const harness = await createHarness();
+  try {
+    const cases: Array<{ name: string; input: unknown }> = [
+      { name: "non-object input", input: null },
+      {
+        name: "empty sessionId",
+        input: { ...buildInput(harness.session.id), sessionId: "" },
+      },
+      {
+        name: "empty runId",
+        input: { ...buildInput(harness.session.id), runId: "" },
+      },
+      {
+        name: "empty model",
+        input: { ...buildInput(harness.session.id), model: "" },
+      },
+      {
+        name: "missing profile",
+        input: { ...buildInput(harness.session.id), profile: null },
+      },
+      {
+        name: "zero input budget",
+        input: {
+          ...buildInput(harness.session.id),
+          profile: {
+            ...profile(),
+            budget: { maxInputTokens: 0, maxOutputTokens: 1 },
+          },
+        },
+      },
+      {
+        name: "invalid focus goal",
+        input: {
+          ...buildInput(harness.session.id),
+          focus: { goal: { id: "g" } },
+        },
+      },
+      {
+        name: "invalid history limit",
+        input: {
+          ...buildInput(harness.session.id),
+          profile: { ...profile(), maxHistoryMessages: -1 },
+        },
+      },
+      {
+        name: "invalid signals",
+        input: { ...buildInput(harness.session.id), signals: "no" },
+      },
+      {
+        name: "invalid tools",
+        input: { ...buildInput(harness.session.id), tools: "no" },
+      },
+      {
+        name: "invalid retrieval plan",
+        input: { ...buildInput(harness.session.id), retrievalPlan: "no" },
+      },
+    ];
+    for (const { name, input } of cases) {
+      await expectEngineError(
+        harness.engine.buildRequest(input as never),
+        "invalid_request",
+        name
+      );
+    }
+
+    await expectEngineError(
+      harness.engine.buildRequest(buildInput("ses_missing")),
+      "session_unavailable",
+      "missing session"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+
+  const closed = await createHarness();
+  try {
+    await closed.manager.close(closed.session.id);
+    await expectEngineError(
+      closed.engine.buildRequest(buildInput(closed.session.id)),
+      "session_unavailable",
+      "closed session"
+    );
+  } finally {
+    await closed.cleanup();
+  }
+});
+
+test("engine bounds the empty-active transcript window and records unread history", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("m1"),
+      assistant("m2"),
+      user("m3"),
+      assistant("m4"),
+      user("m5"),
+      assistant("m6"),
+    ],
+  });
+  try {
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile(), maxHistoryMessages: 2 },
+      })
+    );
+    assert.deepEqual(result.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 4,
+    });
+    const ids = result.request.messages.map((message) => message.id);
+    assert.ok(ids.includes("m5"));
+    assert.ok(ids.includes("m6"));
+    assert.equal(ids.includes("m1"), false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine bounds an event-triggered window without requiring a user message", async () => {
+  const harness = await createHarness({
+    messages: [assistant("m1"), assistant("m2"), assistant("m3")],
+  });
+  try {
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile(), maxHistoryMessages: 1 },
+        trigger: { type: "game_event", event: "storm", payload: {} },
+      })
+    );
+    assert.deepEqual(result.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 2,
+    });
+    const ids = result.request.messages.map((message) => message.id);
+    assert.ok(ids.includes("m3"));
+    assert.equal(ids.includes("m1"), false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine rejects a build with no transcript history", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_empty");
+    const engine = createEngine(base.manager);
+    await expectEngineError(
+      engine.buildRequest(buildInput(session.id)),
+      "invalid_context",
+      "empty transcript"
+    );
+  } finally {
+    await base.cleanup();
+  }
+});
+
+test("engine expands a bounded transcript window to a complete tool group", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("m1", "older"),
+      assistant("m2", "ack"),
+      user("m3", "go"),
+      assistantToolCall("m4", "call_1"),
+      toolResultMessage("m5", "call_1"),
+    ],
+  });
+  try {
+    const narrow = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile(), maxHistoryMessages: 2 },
+      })
+    );
+    assert.deepEqual(narrow.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 1,
+    });
+    const narrowIds = narrow.request.messages.map((message) => message.id);
+    assert.ok(narrowIds.includes("m3"));
+    assert.ok(narrowIds.includes("m4"));
+    assert.ok(narrowIds.includes("m5"));
+
+    const tiny = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile(), maxHistoryMessages: 1 },
+      })
+    );
+    assert.deepEqual(tiny.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 2,
+    });
+    const tinyIds = tiny.request.messages.map((message) => message.id);
+    assert.ok(tinyIds.includes("m3"));
+    assert.ok(tinyIds.includes("m4"));
+    assert.ok(tinyIds.includes("m5"));
+
+    const wide = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: { ...profile(), maxHistoryMessages: 3 },
+      })
+    );
+    assert.deepEqual(wide.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 2,
+    });
+    const ids = wide.request.messages.map((message) => message.id);
+    assert.ok(ids.includes("m3"));
+    assert.ok(ids.includes("m4"));
+    assert.ok(ids.includes("m5"));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine delegates validation and compaction", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("msg_old_u", "a".repeat(4_000)),
+      assistant("msg_old_a", "b".repeat(4_000)),
+      user(),
+      assistant(),
+    ],
+  });
+  try {
+    const built = await harness.engine.buildRequest(
+      buildInput(harness.session.id)
+    );
+    const validation = await harness.engine.validate({
+      sessionId: harness.session.id,
+      request: built.request,
+      turnId: "turn_1",
+      trigger: { type: "user_input", content: "go" },
+      focus: {},
+      profile: profile(),
+      dynamicEntries: [],
+      documentRefs: [],
+    });
+    assert.deepEqual(validation, { valid: true, issues: [] });
+
+    const compaction = await harness.engine.compact({
+      sessionId: harness.session.id,
+      reason: "manual",
+      targetTokens: 50,
+      focus: {},
+    });
+    assert.ok(compaction.checkpointId.startsWith("ckpt_"));
+    assert.ok(compaction.summaryMessageId.startsWith("sum_"));
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine uses open execution facts and default dependencies", async () => {
+  const harness = await createHarness();
+  try {
+    const engine = createEngine({
+      ...harness.manager,
+      listOpenExecutionRefs: async () => [
+        {
+          externalExecutionId: "exec_1",
+          sessionId: harness.session.id,
+          turnId: "turn_1",
+          runId: "run_1",
+          toolCallId: "call_1",
+          capability: "move",
+          status: "running",
+          startedAt: 1,
+          updatedAt: 2,
+        },
+      ],
+    });
+    const result = await engine.buildRequest(
+      buildInput(harness.session.id, {
+        focus: { activeExternalExecutionIds: ["exec_1"] },
+      })
+    );
+    assert.ok(result.selectedEntryIds.includes("execution:exec_1"));
+    assert.match(result.request.messages[2].content ?? "", /exec_1/);
+
+    const defaultEngine = createContextEngine({
+      sessions: harness.manager,
+      prompts: {
+        systemPrompt: () => "SYSTEM PROMPT",
+        runtimeInstructions: () => "",
+      },
+      validateModelRequest,
+    });
+    const defaultResult = await defaultEngine.buildRequest(
+      buildInput(harness.session.id)
+    );
+    assert.match(defaultResult.request.messages[0].id, /^ctx_/);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine maps session failures and anchor corruption", async () => {
+  const harness = await createHarness();
+  try {
+    const cases: Array<{
+      name: string;
+      sessions: SessionManager;
+      code: ContextError["code"];
+    }> = [
+      {
+        name: "session lookup error",
+        sessions: {
+          ...harness.manager,
+          get: async () => {
+            throw new SessionError("storage_unavailable", "down");
+          },
+        },
+        code: "session_unavailable",
+      },
+      {
+        name: "generic lookup error",
+        sessions: {
+          ...harness.manager,
+          get: async () => {
+            throw new Error("down");
+          },
+        },
+        code: "session_unavailable",
+      },
+      {
+        name: "active context error",
+        sessions: {
+          ...harness.manager,
+          getActiveContext: async () => {
+            throw new Error("down");
+          },
+        },
+        code: "session_unavailable",
+      },
+      {
+        name: "transcript error",
+        sessions: {
+          ...harness.manager,
+          getTranscriptEntries: async () => {
+            throw new Error("down");
+          },
+        },
+        code: "session_unavailable",
+      },
+      {
+        name: "execution refs error",
+        sessions: {
+          ...harness.manager,
+          listOpenExecutionRefs: async () => {
+            throw new Error("down");
+          },
+        },
+        code: "session_unavailable",
+      },
+      {
+        name: "anchor ahead",
+        sessions: {
+          ...harness.manager,
+          getActiveContext: async () => ({
+            sessionId: harness.session.id,
+            version: 0,
+            transcriptAnchor: 99,
+            items: [],
+            documentRefs: [],
+            createdAt: 0,
+            updatedAt: 0,
+          }),
+        },
+        code: "invalid_context",
+      },
+      {
+        name: "active item beyond anchor",
+        sessions: {
+          ...harness.manager,
+          getActiveContext: async () => ({
+            sessionId: harness.session.id,
+            version: 1,
+            transcriptAnchor: 1,
+            items: [
+              { message: user("msg_beyond"), transcriptSequence: 2 },
+            ],
+            documentRefs: [],
+            createdAt: 0,
+            updatedAt: 0,
+          }),
+        },
+        code: "invalid_context",
+      },
+    ];
+
+    for (const { name, sessions, code } of cases) {
+      await expectEngineError(
+        createEngine(sessions).buildRequest(buildInput(harness.session.id)),
+        code,
+        name
+      );
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine rejects invalid prompt sources and validator dependency", async () => {
+  const harness = await createHarness();
+  try {
+    assert.throws(
+      () =>
+        createContextEngine({
+          sessions: harness.manager,
+          prompts: {
+            systemPrompt: () => "S",
+            runtimeInstructions: () => "",
+          },
+          validateModelRequest: null as never,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof ContextError);
+        assert.equal(error.code, "invalid_request");
+        return true;
+      }
+    );
+
+    const emptySystem = createEngine(harness.manager, {
+      prompts: {
+        systemPrompt: () => "",
+        runtimeInstructions: () => "",
+      },
+    });
+    await expectEngineError(
+      emptySystem.buildRequest(buildInput(harness.session.id)),
+      "invalid_request",
+      "empty system prompt"
+    );
+
+    const badRuntime = createEngine(harness.manager, {
+      prompts: {
+        systemPrompt: () => "S",
+        runtimeInstructions: () => 1 as never,
+      },
+    });
+    await expectEngineError(
+      badRuntime.buildRequest(buildInput(harness.session.id)),
+      "invalid_request",
+      "invalid runtime instructions"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine observes cancellation after load and extraction", async () => {
+  const harness = await createHarness();
+  try {
+    const afterLoad = new AbortController();
+    const loadEngine = createEngine({
+      ...harness.manager,
+      getActiveContext: async () => {
+        const active = await harness.manager.getActiveContext(
+          harness.session.id
+        );
+        afterLoad.abort();
+        return active;
+      },
+    });
+    await expectEngineError(
+      loadEngine.buildRequest(
+        buildInput(harness.session.id),
+        afterLoad.signal
+      ),
+      "cancelled",
+      "cancel after load"
+    );
+
+    const afterExtraction = new AbortController();
+    const extractEngine = createEngine(harness.manager, {
+      extractor: {
+        extract: async () => {
+          afterExtraction.abort();
+          return {
+            entries: [],
+            references: [],
+            droppedEntryIds: [],
+            dropped: [],
+          };
+        },
+      },
+    });
+    await expectEngineError(
+      extractEngine.buildRequest(
+        buildInput(harness.session.id),
+        afterExtraction.signal
+      ),
+      "cancelled",
+      "cancel after extraction"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine records pruned, extracted, and selector-dropped evidence", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("msg_old_u", "a".repeat(4_000)),
+      assistant("msg_old_a", "b".repeat(4_000)),
+      user(),
+      assistant(),
+    ],
+  });
+  try {
+    const engine = createEngine(harness.manager, {
+      ports: {
+        memory: {
+          search: async () => ({
+            entries: [
+              {
+                id: "kept",
+                type: "memory",
+                source: "memory",
+                sourceId: "obj",
+                contentHash: "h",
+                content: "fact A",
+                createdAt: 1,
+                provenance: "source",
+                freshness: "recent",
+                references: ["memory:kept"],
+              },
+              {
+                id: "dup",
+                type: "memory",
+                source: "memory",
+                sourceId: "obj",
+                contentHash: "h",
+                content: "fact B",
+                createdAt: 2,
+                provenance: "source",
+                freshness: "recent",
+                references: ["memory:dup"],
+              },
+              {
+                id: "other",
+                type: "memory",
+                source: "memory",
+                content: "fact C",
+                createdAt: 3,
+                provenance: "source",
+                freshness: "recent",
+                references: ["memory:other"],
+              },
+              {
+                id: "huge",
+                type: "memory",
+                source: "memory",
+                content: "h".repeat(4_000),
+                createdAt: 4,
+                provenance: "source",
+                freshness: "recent",
+              },
+            ],
+            references: [],
+          }),
+        },
+      },
+    });
+
+    const result = await engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: {
+          ...profile({ maxInputTokens: 200, maxDynamicEntries: 3 }),
+          maxHistoryMessages: 2,
+        },
+        signals: [
+          { id: "s1", kind: "event", summary: "one", createdAt: 1 },
+          { id: "s2", kind: "event", summary: "two", createdAt: 2 },
+          { id: "s3", kind: "event", summary: "three", createdAt: 3 },
+        ],
+        retrievalPlan: { sources: ["memory"] },
+      })
+    );
+
+    assert.deepEqual(result.selectedEntryIds, [
+      "signal:s3",
+      "signal:s2",
+      "signal:s1",
+    ]);
+    assert.deepEqual(result.droppedEntryIds, [
+      "dup",
+      "huge",
+      "other",
+      "kept",
+    ]);
+    assert.deepEqual(
+      result.trace.entries
+        .filter((entry) => !entry.included)
+        .map((entry) => [entry.entryId, entry.reason]),
+      [
+        ["dup", "duplicate"],
+        ["huge", "unreferenced"],
+        ["other", "max_dynamic_entries"],
+        ["kept", "max_dynamic_entries"],
+      ]
+    );
+    // The two older groups were never read: the bounded window is reported as
+    // unread history instead of fake per-group drop evidence.
+    assert.deepEqual(result.trace.droppedGroups, []);
+    assert.deepEqual(result.trace.unreadHistory, {
+      fromSequence: 1,
+      toSequence: 2,
+    });
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine keeps document references only for selected content", async () => {
+  const reference = {
+    id: "ref_doc",
+    source: "knowledge" as const,
+    documentId: "doc_1",
+    contentHash: "hash",
+  };
+  const linked = {
+    id: "ref_linked",
+    source: "knowledge" as const,
+    documentId: "doc_linked",
+    contentHash: "hash",
+  };
+  const harness = await createHarness({
+    ports: {
+      knowledge: {
+        search: async () => ({
+          entries: [
+            {
+              id: "knowledge:1",
+              type: "knowledge",
+              source: "knowledge",
+              sourceId: "doc_1",
+              contentHash: "hash",
+              content: "document summary",
+              createdAt: 1,
+              provenance: "source",
+              freshness: "recent",
+              references: ["doc_linked"],
+            },
+          ],
+          references: [reference, linked],
+        }),
+      },
+    },
+  });
+  try {
+    const kept = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        retrievalPlan: { sources: ["knowledge"] },
+      })
+    );
+    assert.deepEqual(
+      kept.documentRefs.map((item) => item.id),
+      ["ref_doc", "ref_linked", "docref:knowledge:1"]
+    );
+
+    const dropped = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: profile({ maxDynamicEntries: 0 }),
+        retrievalPlan: { sources: ["knowledge"] },
+      })
+    );
+    assert.deepEqual(dropped.selectedEntryIds, []);
+    assert.deepEqual(dropped.documentRefs, []);
+  } finally {
+    await harness.cleanup();
+  }
+});

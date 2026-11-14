@@ -175,6 +175,16 @@ test("selection retains mandatory focus, executions, and the current turn", () =
   assert.deepEqual(result.droppedGroups, []);
   assert.deepEqual(result.droppedEntries, []);
   assert.equal(result.historyTokens, 7);
+  assert.deepEqual(
+    result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    [
+      ["goal:goal_1", "focus"],
+      ["state:summary", "focus"],
+      ["state:tasks", "focus"],
+      ["decision:decision_1", "focus"],
+      ["execution:exec_1", "focus"],
+    ]
+  );
   assert.equal(result.dynamicEntries[0].references?.includes("goal:goal_1"), true);
   assert.equal(
     result.dynamicEntries[0].references?.includes("constraint:goal_1:0"),
@@ -315,8 +325,12 @@ test("signals are selected newest-first within the optional cap", () => {
   );
 
   assert.deepEqual(
-    result.dynamicEntries.map((entry) => entry.id),
-    ["trigger:scheduled", "signal:s3", "signal:s2"]
+    result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    [
+      ["trigger:scheduled", "trigger"],
+      ["signal:s3", "signal"],
+      ["signal:s2", "signal"],
+    ]
   );
   assert.deepEqual(
     result.droppedEntries.map((item) => [item.entry.id, item.reason]),
@@ -371,8 +385,11 @@ test("retrieved entries displace older history but not recent history", () => {
     ["msg_u2", "msg_u3"]
   );
   assert.deepEqual(
-    result.dynamicEntries.map((entry) => entry.id),
-    ["trigger:scheduled", "retrieved_1"]
+    result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    [
+      ["trigger:scheduled", "trigger"],
+      ["retrieved_1", "retrieval"],
+    ]
   );
   assert.deepEqual(result.droppedGroups, [
     { groupId: "group:seq:1", reason: "over_limit" },
@@ -1289,8 +1306,11 @@ test("retrieved entries can trim multiple older groups", () => {
     ["msg_u3"]
   );
   assert.deepEqual(
-    result.dynamicEntries.map((entry) => entry.id),
-    ["trigger:scheduled", "retrieved_1"]
+    result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    [
+      ["trigger:scheduled", "trigger"],
+      ["retrieved_1", "retrieval"],
+    ]
   );
   assert.deepEqual(
     result.droppedGroups.map((group) => [group.groupId, group.reason]),

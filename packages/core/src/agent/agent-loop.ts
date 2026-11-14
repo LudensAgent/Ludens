@@ -623,20 +623,42 @@ export function createAgentLoop(
 
             const toolSnapshot = deps.tools.snapshot();
 
-            let request: ModelRequest;
-            try {
-              request = await deps.requestBuilder.build({
-                sessionId,
-                turnId,
-                runId,
-                reasoningMode: input.reasoningMode,
-                tools: toolSnapshot.definitions(),
-                budget,
-              });
-            } catch (error) {
-              outcome = failedOutcome("internal_error", error);
+            const buildResult = await Promise.race([
+              deps.requestBuilder
+                .build(
+                  {
+                    sessionId,
+                    turnId,
+                    runId,
+                    reasoningMode: input.reasoningMode,
+                    tools: toolSnapshot.definitions(),
+                    budget,
+                  },
+                  runSignal
+                )
+                .then(
+                  (value) => ({ kind: "request" as const, value }),
+                  (error) => ({ kind: "error" as const, error })
+                ),
+              abortedPromise.then(() => ({ kind: "aborted" as const })),
+            ]);
+            if (buildResult.kind === "aborted") {
+              outcome = abortOutcome() ?? {
+                status: "interrupted",
+                endReason: "cancelled",
+              };
               break;
             }
+            if (buildResult.kind === "error") {
+              const abortedDuringBuild = abortOutcome();
+              if (abortedDuringBuild !== undefined) {
+                outcome = abortedDuringBuild;
+                break;
+              }
+              outcome = failedOutcome("internal_error", buildResult.error);
+              break;
+            }
+            const request: ModelRequest = buildResult.value;
 
             const abortedBeforeCall = abortOutcome();
             if (abortedBeforeCall !== undefined) {

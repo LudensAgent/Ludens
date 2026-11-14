@@ -35,7 +35,10 @@ function invalidMessage(message: string): SessionError {
 }
 
 
-function sameMessageCopy(item: MindMessage, transcript: MindMessage): boolean {
+export function sameMessageCopy(
+  item: MindMessage,
+  transcript: MindMessage
+): boolean {
   const itemMeta = item.metadata;
   const transcriptMeta = transcript.metadata;
   return (

@@ -1,0 +1,364 @@
+import { randomUUID } from "node:crypto";
+
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import {
+  isNonEmptyString,
+  isPositiveInteger,
+  isRecord,
+} from "@ludens/core/protocol/guards.ts";
+import type {
+  ModelCallId,
+  RunId,
+  SessionId,
+  TurnId,
+} from "@ludens/core/protocol/ids.ts";
+import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
+import { AgentLoopError } from "@ludens/core/agent/errors.ts";
+import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
+import { isContextError } from "@ludens/core/context/errors.ts";
+import type {
+  CompactionResult,
+  ContextBuildResult,
+  ContextEngine,
+  ContextFocus,
+  ContextProfile,
+  ContextRetrievalPlan,
+  ContextSignal,
+} from "@ludens/core/context/types.ts";
+import type { MindTrigger } from "@ludens/core/session/types.ts";
+
+type AgentBuildInput = Parameters<AgentRequestBuilder["build"]>[0];
+
+type Resolvable<T> = T | ((input: AgentBuildInput) => T);
+
+export type ContextBuildFailureStage = "build" | "compact" | "rebuild";
+
+/**
+ * Lightweight diagnostics for a failed build stage. It never adds request
+ * messages; `details` are copied from the engine error.
+ */
+export interface ContextBuildFailure {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  modelCallId: ModelCallId;
+  stage: ContextBuildFailureStage;
+
+  code?: string;
+  message: string;
+  details?: unknown;
+}
+
+export interface ContextAgentRequestBuilderOptions {
+  engine: ContextEngine;
+
+  /** Model name used for every request. */
+  model: string;
+
+  /**
+   * Profile selected by P4/P2. The engine consumes it and never chooses the
+   * reasoning mode itself.
+   */
+  profile: Resolvable<ContextProfile>;
+
+  /**
+   * Trigger for the current turn. P2 supplies it explicitly; the engine never
+   * infers a trigger from transcript content.
+   */
+  trigger: Resolvable<MindTrigger>;
+
+  focus?: Resolvable<ContextFocus>;
+  signals?: Resolvable<ContextSignal[]>;
+  retrievalPlan?: Resolvable<ContextRetrievalPlan>;
+
+  /** Passed through from P2/P4; omitted means provider default. */
+  reasoning?: Resolvable<ReasoningRequest>;
+
+  /**
+   * On `budget_exhausted`, compact once and rebuild with a fresh modelCallId.
+   * Disabled by leaving `autoCompact` false. The retry is never repeated.
+   */
+  autoCompact?: boolean;
+
+  /**
+   * Compaction target used by the automatic retry. Defaults to half of the
+   * profile input budget. A caller-supplied function receives the resolved
+   * profile and the build input.
+   */
+  compactTargetTokens?:
+    | number
+    | ((input: AgentBuildInput, profile: ContextProfile) => number);
+
+  generateModelCallId?: () => ModelCallId;
+
+  /**
+   * Observability hook for the build result. The trace is never copied into
+   * the provider request.
+   */
+  onBuild?: (result: ContextBuildResult, input: AgentBuildInput) => void;
+
+  /**
+   * Reports a failed build stage with structured metadata and no prompt
+   * content. Called for the initial budget failure even when the automatic
+   * compaction retry succeeds.
+   */
+  onBuildError?: (failure: ContextBuildFailure) => void;
+
+  /**
+   * Reports a completed automatic compaction (removed messages and token
+   * change) without putting compaction details into the provider request.
+   */
+  onCompact?: (result: CompactionResult, input: AgentBuildInput) => void;
+}
+
+function invalid(message: string): AgentLoopError {
+  return new AgentLoopError("invalid_input", message);
+}
+
+function resolve<T>(value: Resolvable<T>, input: AgentBuildInput): T {
+  return typeof value === "function"
+    ? (value as (input: AgentBuildInput) => T)(input)
+    : value;
+}
+
+/**
+ * Compaction can only remove history or optional evidence. Fixed prompt/tool
+ * tokens, tool-definition caps, and mandatory focus/current-turn overruns are
+ * not recoverable by compaction and must fail directly.
+ */
+function shouldAutoCompact(error: unknown): boolean {
+  if (!isContextError(error) || error.code !== "budget_exhausted") {
+    return false;
+  }
+  const details = error.details ?? {};
+  if ("maxToolDefinitions" in details) {
+    return false;
+  }
+  if ("requiredTokens" in details || "pinnedTokens" in details) {
+    return false;
+  }
+  if (
+    "breakdown" in details ||
+    "dynamicTokens" in details ||
+    "historyTokens" in details
+  ) {
+    return true;
+  }
+  return !("fixedTokens" in details);
+}
+
+function failureOf(
+  stage: ContextBuildFailureStage,
+  error: unknown,
+  ids: { sessionId: SessionId; turnId: TurnId; runId: RunId },
+  modelCallId: ModelCallId
+): ContextBuildFailure {
+  if (isContextError(error)) {
+    return {
+      ...ids,
+      modelCallId,
+      stage,
+      code: error.code,
+      message: error.message,
+      ...(error.details === undefined ? {} : { details: error.details }),
+    };
+  }
+  return {
+    ...ids,
+    modelCallId,
+    stage,
+    message: errorMessage(error),
+  };
+}
+
+/**
+ * Adapts the P3 Context Engine to the P2 AgentRequestBuilder seam.
+ *
+ * Every model call supplies a fresh `modelCallId`, the exact tool definition
+ * snapshot, and the caller-selected profile/trigger/focus/signals. The adapter
+ * does not choose goals, tools, or reasoning modes, and does not write the
+ * transcript.
+ */
+export function createContextAgentRequestBuilder(
+  options: ContextAgentRequestBuilderOptions
+): AgentRequestBuilder {
+  if (!isNonEmptyString(options.model)) {
+    throw invalid("model must be a non-empty string");
+  }
+  if (
+    options.engine === undefined ||
+    options.engine === null ||
+    typeof options.engine.buildRequest !== "function"
+  ) {
+    throw invalid("engine must provide buildRequest");
+  }
+  if (options.profile === undefined || options.profile === null) {
+    throw invalid("profile is required");
+  }
+  if (options.trigger === undefined || options.trigger === null) {
+    throw invalid("trigger is required");
+  }
+  if (
+    options.generateModelCallId !== undefined &&
+    typeof options.generateModelCallId !== "function"
+  ) {
+    throw invalid("generateModelCallId must be a function");
+  }
+  if (options.onBuild !== undefined && typeof options.onBuild !== "function") {
+    throw invalid("onBuild must be a function");
+  }
+  if (options.onBuildError !== undefined && typeof options.onBuildError !== "function") {
+    throw invalid("onBuildError must be a function");
+  }
+  if (options.onCompact !== undefined && typeof options.onCompact !== "function") {
+    throw invalid("onCompact must be a function");
+  }
+  if (
+    options.autoCompact !== undefined &&
+    typeof options.autoCompact !== "boolean"
+  ) {
+    throw invalid("autoCompact must be a boolean");
+  }
+  if (
+    options.compactTargetTokens !== undefined &&
+    typeof options.compactTargetTokens !== "number" &&
+    typeof options.compactTargetTokens !== "function"
+  ) {
+    throw invalid("compactTargetTokens must be a number or function");
+  }
+  if (
+    typeof options.compactTargetTokens === "number" &&
+    !isPositiveInteger(options.compactTargetTokens)
+  ) {
+    throw invalid("compactTargetTokens must be a positive integer");
+  }
+
+  const generateModelCallId =
+    options.generateModelCallId ?? (() => `mcall_${randomUUID()}`);
+  const autoCompact = options.autoCompact ?? true;
+
+  return {
+    async build(input, signal?: AbortSignal) {
+      const profile = resolve(options.profile, input);
+      if (
+        !isRecord(profile) ||
+        !isRecord(profile.budget) ||
+        !isPositiveInteger(profile.budget.maxOutputTokens)
+      ) {
+        throw invalid("profile.budget.maxOutputTokens is invalid");
+      }
+      if (profile.mode !== input.reasoningMode) {
+        throw invalid("profile.mode must match reasoningMode");
+      }
+      const runCap = input.budget.maxOutputTokens;
+      if (runCap !== undefined && !isPositiveInteger(runCap)) {
+        throw invalid("budget.maxOutputTokens must be a positive integer");
+      }
+      const maxOutputTokens =
+        runCap === undefined
+          ? profile.budget.maxOutputTokens
+          : Math.min(profile.budget.maxOutputTokens, runCap);
+      const ids = {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        runId: input.runId,
+      };
+      const signals = resolve(options.signals ?? [], input);
+      const focus = resolve(options.focus ?? {}, input);
+      const trigger = resolve(options.trigger, input);
+      const reasoning =
+        options.reasoning === undefined
+          ? undefined
+          : resolve(options.reasoning, input);
+      const retrievalPlan =
+        options.retrievalPlan === undefined
+          ? undefined
+          : resolve(options.retrievalPlan, input);
+      const nextModelCallId = (): ModelCallId => {
+        const id = generateModelCallId();
+        if (!isNonEmptyString(id)) {
+          throw invalid("generateModelCallId returned an invalid id");
+        }
+        return id;
+      };
+      const requestFor = (modelCallId: ModelCallId) => ({
+        ...ids,
+        modelCallId,
+        model: options.model,
+        profile: {
+          ...profile,
+          budget: { ...profile.budget, maxOutputTokens },
+        },
+        trigger,
+        focus,
+        signals,
+        tools: input.tools,
+        ...(reasoning === undefined ? {} : { reasoning }),
+        ...(retrievalPlan === undefined ? {} : { retrievalPlan }),
+      });
+
+      let modelCallId = nextModelCallId();
+      let result: ContextBuildResult;
+      try {
+        result = await options.engine.buildRequest(
+          requestFor(modelCallId),
+          signal
+        );
+      } catch (error) {
+        options.onBuildError?.(
+          failureOf("build", error, ids, modelCallId)
+        );
+        if (!autoCompact || !shouldAutoCompact(error)) {
+          throw error;
+        }
+
+        const configuredTarget =
+          typeof options.compactTargetTokens === "function"
+            ? options.compactTargetTokens(input, profile)
+            : options.compactTargetTokens;
+        const targetTokens =
+          configuredTarget ??
+          Math.max(1, Math.floor(profile.budget.maxInputTokens / 2));
+        if (!isPositiveInteger(targetTokens)) {
+          throw invalid("compactTargetTokens must be a positive integer");
+        }
+
+        let compaction: CompactionResult;
+        try {
+          compaction = await options.engine.compact(
+            {
+              sessionId: input.sessionId,
+              reason: "budget",
+              targetTokens,
+              focus,
+              turnId: input.turnId,
+            },
+            signal
+          );
+        } catch (compactError) {
+          options.onBuildError?.(
+            failureOf("compact", compactError, ids, modelCallId)
+          );
+          throw compactError;
+        }
+        options.onCompact?.(compaction, input);
+
+        modelCallId = nextModelCallId();
+        try {
+          result = await options.engine.buildRequest(
+            requestFor(modelCallId),
+            signal
+          );
+        } catch (rebuildError) {
+          options.onBuildError?.(
+            failureOf("rebuild", rebuildError, ids, modelCallId)
+          );
+          throw rebuildError;
+        }
+      }
+
+      options.onBuild?.(result, input);
+      return result.request;
+    },
+  };
+}
