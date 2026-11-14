@@ -4,12 +4,12 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
-  isStringArray,
 } from "@ludens/core/protocol/guards.ts";
 import type { MindTrigger } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
 import type {
   ContextEntry,
+  ContextEntryOrigin,
   ContextExternalExecutionFact,
   ContextFocus,
   ContextMessageGroup,
@@ -17,11 +17,12 @@ import type {
   ContextSelectionRequest,
   ContextSelectionResult,
   ContextSignal,
-  TokenEstimator,
 } from "@ludens/core/context/types.ts";
+import { estimateEntryTokens } from "@ludens/core/context/token-estimator.ts";
 import {
   parseContextEntry,
   parseContextSignal,
+  validateContextFocus,
 } from "@ludens/core/context/validation.ts";
 
 const FRESHNESS_RANK = {
@@ -50,68 +51,6 @@ function parseCallerInput<T>(parse: () => T): T {
       });
     }
     throw error;
-  }
-}
-
-function validateFocus(focus: unknown): asserts focus is ContextFocus {
-  if (!isRecord(focus)) {
-    throw invalidRequest("selection focus must be an object");
-  }
-  if (focus.goal !== undefined) {
-    if (
-      !isRecord(focus.goal) ||
-      !isNonEmptyString(focus.goal.id) ||
-      !isNonEmptyString(focus.goal.description)
-    ) {
-      throw invalidRequest("selection focus.goal is invalid");
-    }
-    if (
-      focus.goal.status !== undefined &&
-      typeof focus.goal.status !== "string"
-    ) {
-      throw invalidRequest("selection focus.goal.status is invalid");
-    }
-    if (
-      focus.goal.constraints !== undefined &&
-      !isStringArray(focus.goal.constraints)
-    ) {
-      throw invalidRequest("selection focus.goal.constraints is invalid");
-    }
-  }
-  if (
-    focus.stateSummary !== undefined &&
-    typeof focus.stateSummary !== "string"
-  ) {
-    throw invalidRequest("selection focus.stateSummary is invalid");
-  }
-  for (const field of ["activeTaskIds", "activeExternalExecutionIds"] as const) {
-    const value = focus[field];
-    if (value === undefined) {
-      continue;
-    }
-    if (!Array.isArray(value) || value.some((id) => !isNonEmptyString(id))) {
-      throw invalidRequest(`selection focus.${field} is invalid`);
-    }
-  }
-  if (focus.importantDecisions !== undefined) {
-    if (!Array.isArray(focus.importantDecisions)) {
-      throw invalidRequest("selection focus.importantDecisions is invalid");
-    }
-    for (const decision of focus.importantDecisions) {
-      if (
-        !isRecord(decision) ||
-        !isNonEmptyString(decision.id) ||
-        !isNonEmptyString(decision.summary)
-      ) {
-        throw invalidRequest("selection focus has an invalid decision");
-      }
-      if (
-        decision.references !== undefined &&
-        !isStringArray(decision.references)
-      ) {
-        throw invalidRequest("selection focus has invalid decision references");
-      }
-    }
   }
 }
 
@@ -287,7 +226,7 @@ function validateSelectionInput(request: unknown): void {
   ) {
     throw invalidRequest("selection currentTurnId is invalid");
   }
-  validateFocus(request.focus);
+  validateContextFocus(request.focus);
   validateTrigger(request.trigger);
 }
 
@@ -298,33 +237,18 @@ function budgetExhausted(
   return new ContextError("budget_exhausted", message, { details });
 }
 
-function entryTokens(entry: ContextEntry, estimator: TokenEstimator): number {
-  let tokens = estimator.estimateText(entry.content);
-  if (entry.title !== undefined) {
-    tokens += estimator.estimateText(entry.title);
-  }
-  if (entry.references !== undefined && entry.references.length > 0) {
-    tokens += estimator.estimateText(entry.references.join(" "));
-  }
-  if (entry.metadata !== undefined) {
-    tokens += estimator.estimateText(JSON.stringify(entry.metadata));
-  }
-  if (!Number.isFinite(tokens) || tokens < 0) {
-    throw invalidRequest("token estimator returned an invalid value");
-  }
-  return tokens;
-}
-
 function runtimeEntry(
-  entry: Omit<ContextEntry, "provenance" | "freshness"> & {
+  entry: Omit<ContextEntry, "provenance" | "freshness" | "origin"> & {
     provenance?: ContextEntry["provenance"];
     freshness?: ContextEntry["freshness"];
-  }
+  },
+  origin: ContextEntryOrigin
 ): ContextEntry {
   return {
     ...entry,
     provenance: entry.provenance ?? "source",
     freshness: entry.freshness ?? "current",
+    origin,
   };
 }
 
@@ -362,7 +286,7 @@ function focusEntries(
           `goal:${goal.id}`,
           ...constraints.map((_, index) => `constraint:${goal.id}:${index}`),
         ],
-      })
+      }, "focus")
     );
   }
 
@@ -376,7 +300,7 @@ function focusEntries(
         content: focus.stateSummary,
         createdAt: now,
         importance: 2,
-      })
+      }, "focus")
     );
   }
 
@@ -394,7 +318,7 @@ function focusEntries(
         createdAt: now,
         importance: 2,
         references: focus.activeTaskIds.map((id) => `task:${id}`),
-      })
+      }, "focus")
     );
   }
 
@@ -413,7 +337,7 @@ function focusEntries(
           ...(decision.references ?? []),
           `decision:${decision.id}`,
         ],
-      })
+      }, "focus")
     );
   }
 
@@ -434,7 +358,7 @@ function focusEntries(
         createdAt: now,
         importance: 2,
         references: [`execution:${execution.externalExecutionId}`],
-      })
+      }, "focus")
     );
   }
 
@@ -460,7 +384,7 @@ function triggerEntry(
         ].join("\n"),
         createdAt: now,
         importance: 2,
-      });
+      }, "trigger");
     case "execution_completed":
     case "execution_failed": {
       const reference = `execution:${trigger.externalExecutionId}`;
@@ -482,7 +406,7 @@ function triggerEntry(
         createdAt: now,
         importance: 2,
         references: [reference],
-      });
+      }, "trigger");
     }
     case "scheduled":
       return runtimeEntry({
@@ -493,7 +417,7 @@ function triggerEntry(
         content: `Scheduled trigger: ${trigger.reason}`,
         createdAt: now,
         importance: 1,
-      });
+      }, "trigger");
   }
 }
 
@@ -527,7 +451,7 @@ function signalEntry(signal: ContextSignal): ContextEntry {
     ...(signal.references === undefined
       ? {}
       : { references: [...signal.references] }),
-  });
+  }, "signal");
 }
 
 function compareIds(a: string, b: string): number {
@@ -630,7 +554,7 @@ export function selectContext(
     ...(derivedTrigger === undefined ? [] : [derivedTrigger]),
   ];
   const requiredTokens = requiredDynamic.reduce(
-    (total, entry) => total + entryTokens(entry, estimator),
+    (total, entry) => total + estimateEntryTokens(entry, estimator),
     0
   );
 
@@ -690,7 +614,7 @@ export function selectContext(
       droppedEntries.push({ entry, reason: "duplicate" });
       continue;
     }
-    const tokens = entryTokens(entry, estimator);
+    const tokens = estimateEntryTokens(entry, estimator);
     if (selectedSignals.length >= optionalSignalCap) {
       droppedEntries.push({ entry, reason: "max_dynamic_entries" });
       continue;
@@ -774,13 +698,13 @@ export function selectContext(
       droppedEntries.push({ entry, reason: "duplicate" });
       continue;
     }
-    const tokens = entryTokens(entry, estimator);
+    const tokens = estimateEntryTokens(entry, estimator);
     if (retrievedCount >= profile.maxDynamicEntries - selectedSignals.length) {
       droppedEntries.push({ entry, reason: "max_dynamic_entries" });
       continue;
     }
     if (historyTokens + retrievedTokens + tokens <= historyPool) {
-      selectedRetrieved.push(entry);
+      selectedRetrieved.push({ ...entry, origin: "retrieval" });
       seenDynamicIds.add(entry.id);
       retrievedTokens += tokens;
       retrievedCount += 1;
@@ -808,7 +732,7 @@ export function selectContext(
     ) {
       trimOldest("retrieved_priority");
     }
-    selectedRetrieved.push(entry);
+    selectedRetrieved.push({ ...entry, origin: "retrieval" });
     seenDynamicIds.add(entry.id);
     retrievedTokens += tokens;
     retrievedCount += 1;
@@ -829,7 +753,7 @@ export function selectContext(
     ...selectedRetrieved,
   ];
   const dynamicTokens = dynamicEntries.reduce(
-    (total, entry) => total + entryTokens(entry, estimator),
+    (total, entry) => total + estimateEntryTokens(entry, estimator),
     0
   );
   const totalHistoryTokens = historyTokens + pinnedTokens;

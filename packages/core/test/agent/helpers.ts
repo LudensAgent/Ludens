@@ -9,6 +9,7 @@ import type {
   FailureInfo,
   MindRun,
   MindSession,
+  MindTrigger,
   MindTurn,
   RunStatus,
 } from "@ludens/core/session/types.ts";
@@ -171,6 +172,13 @@ export interface AgentHarnessOptions {
   wrapSessions?: (sessions: SessionManager) => SessionManager;
   dispatcher?: ToolDispatcher;
   requestBuilder?: AgentRequestBuilder;
+  requestBuilderFactory?: (context: {
+    sessions: SessionManager;
+    turn: MindTurn;
+    model: string;
+  }) => AgentRequestBuilder;
+  trigger?: MindTrigger;
+  userMessage?: MindMessage;
   defaultGenerators?: boolean;
   model?: string;
 }
@@ -207,13 +215,16 @@ export async function createAgentHarness(
   });
 
   const session = await manager.create("world_agent");
-  const turn = await manager.createTurn(session.id, {
-    type: "user_input",
-    content: "go",
-  });
+  const turn = await manager.createTurn(
+    session.id,
+    options.trigger ?? {
+      type: "user_input",
+      content: "go",
+    }
+  );
   await manager.updateTurnStatus(session.id, turn.id, "running");
   await manager.appendMessages(session.id, [
-    userMessage("msg_user", session.id),
+    options.userMessage ?? userMessage("msg_user", session.id),
   ]);
   const run = await manager.createRun(session.id, turn.id, "fast");
 
@@ -247,6 +258,11 @@ export async function createAgentHarness(
   let requestSequence = 0;
   const requestBuilder =
     options.requestBuilder ??
+    options.requestBuilderFactory?.({
+      sessions,
+      turn,
+      model: options.model ?? "fake-model",
+    }) ??
     createSimpleAgentRequestBuilder({
       sessions,
       model: options.model ?? "fake-model",

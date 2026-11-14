@@ -126,6 +126,16 @@ export type ContextProvenance =
   | "summary"
   | "inferred";
 
+/**
+ * Where the entry entered the request. The assembler uses this to keep
+ * retrieved external content in an explicitly untrusted section.
+ */
+export type ContextEntryOrigin =
+  | "focus"
+  | "trigger"
+  | "signal"
+  | "retrieval";
+
 export type ContextFreshness =
   | "current"
   | "recent"
@@ -161,6 +171,9 @@ export interface ContextEntry {
 
   provenance: ContextProvenance;
   freshness: ContextFreshness;
+
+  /** Set by P3 selection; provider-supplied values are discarded. */
+  origin?: ContextEntryOrigin;
 
   /** True when content was produced by extraction or summarization. */
   synthetic?: boolean;
@@ -276,6 +289,39 @@ export type ContextSelectionDropReason =
   | "max_history"
   | "incomplete"
   | "retrieved_priority";
+
+export interface ContextAssemblyRequest {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  modelCallId: ModelCallId;
+  model: string;
+
+  profile: ContextProfile;
+
+  systemPrompt: string;
+  runtimeInstructions: string;
+
+  history: MindMessage[];
+  dynamicEntries: ContextEntry[];
+  tools: ToolDefinition[];
+
+  reasoning?: ReasoningRequest;
+
+  /** Caller/provider output cap; the profile reserve may not exceed it. */
+  maxOutputTokensCap?: number;
+
+  estimator: TokenEstimator;
+  validateModelRequest: (request: ModelRequest) => void;
+
+  generateMessageId: (prefix: "ctx") => string;
+  now: number;
+}
+
+export interface ContextAssemblyResult {
+  request: ModelRequest;
+  breakdown: ContextTokenBreakdown;
+}
 
 export interface ContextSelectionResult {
   history: MindMessage[];
@@ -477,6 +523,12 @@ export interface ContextBuildTrace {
   activeContextVersion: number;
   transcriptAnchor: TranscriptSequence;
 
+  /**
+   * Older transcript range intentionally not loaded when there is no Active
+   * Context. It records a bounded window, not absent history.
+   */
+  unreadHistory?: SequenceCoverage;
+
   budget: ContextBudget;
   breakdown: ContextTokenBreakdown;
 
@@ -582,6 +634,26 @@ export interface CompactionRequest {
   reason: CompactionReason;
   targetTokens: number;
   focus: ContextFocus;
+
+  /** Current turn correlation, when available, to protect its groups. */
+  turnId?: TurnId;
+}
+
+export interface ContextCompactionTrace {
+  sessionId: SessionId;
+  reason: CompactionReason;
+  activeContextVersion: number;
+  targetTokens: number;
+
+  removedGroupIds: string[];
+  retainedGroupIds: string[];
+  removedMessageIds: MessageId[];
+  summaryMessageId: MessageId;
+
+  tokensBefore: number;
+  tokensAfter: number;
+  builtAt: number;
+  durationMs: number;
 }
 
 export interface CompactionResult {
@@ -591,6 +663,14 @@ export interface CompactionResult {
   preservedReferences: string[];
   tokensBefore: number;
   tokensAfter: number;
+  trace?: ContextCompactionTrace;
+}
+
+export interface ContextSummaryValidationInput {
+  messageId: MessageId;
+  covers: SequenceCoverage;
+  sourceMessageIds: MessageId[];
+  preservedReferences: string[];
 }
 
 export interface ContextValidationInput {
@@ -604,11 +684,25 @@ export interface ContextValidationInput {
   focus?: ContextFocus;
   profile?: ContextProfile;
   selectedEntryIds?: string[];
+
+  /** Selected dynamic entries, when available, for precise reference checks. */
+  dynamicEntries?: ContextEntry[];
+  documentRefs?: DocumentReference[];
+
+  /** Checkpoint references, when validating a compacted context. */
+  preservedReferences?: string[];
+
+  /** Summary metadata, when validating a compacted context. */
+  summary?: ContextSummaryValidationInput;
 }
 
 export interface ContextValidationResult {
   valid: boolean;
   issues: string[];
+}
+
+export interface ContextValidator {
+  validate(input: ContextValidationInput): Promise<ContextValidationResult>;
 }
 
 export interface ContextEngine {

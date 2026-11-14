@@ -2,7 +2,8 @@ export type AgentLoopErrorCode =
   | "invalid_input"
   | "invalid_run_state"
   | "tool_protocol_error"
-  | "timeout";
+  | "timeout"
+  | "cancelled";
 
 export class AgentLoopError extends Error {
   readonly code: AgentLoopErrorCode;

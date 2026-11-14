@@ -17,6 +17,10 @@ import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
 
 const DEFAULT_MAX_HISTORY_MESSAGES = 100;
 
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 export interface SimpleAgentRequestBuilderOptions {
   sessions: SessionManager;
 
@@ -130,13 +134,25 @@ export function createSimpleAgentRequestBuilder(
     options.generateRequestId ?? (() => `mcall_${randomUUID()}`);
 
   return {
-    async build(input) {
+    async build(input, signal?: AbortSignal) {
+      if (isAborted(signal)) {
+        throw new AgentLoopError(
+          "cancelled",
+          "model request build was cancelled"
+        );
+      }
       const snapshot = await options.sessions.getActiveContext(
         input.sessionId
       );
       const tail = await options.sessions.getTranscript(input.sessionId, {
         fromSequence: snapshot.transcriptAnchor + 1,
       });
+      if (isAborted(signal)) {
+        throw new AgentLoopError(
+          "cancelled",
+          "model request build was cancelled"
+        );
+      }
 
       const activeMessages = snapshot.items.map((item) => item.message);
       let messages = trimHistory(

@@ -9,6 +9,7 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 import type { TranscriptSearchResult } from "@ludens/core/session/types.ts";
+import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
 import {
   parseContextEntry,
@@ -69,10 +70,6 @@ const RETRIEVAL_SOURCES: ReadonlySet<string> =
 
 function invalid(message: string): ContextError {
   return new ContextError("invalid_request", message);
-}
-
-function isCancelled(signal: AbortSignal | undefined): boolean {
-  return signal?.aborted === true;
 }
 
 function validatePlan(plan: unknown): ContextRetrievalPlan {
