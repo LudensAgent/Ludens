@@ -5,6 +5,7 @@ import {
   isRecord,
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
+import { isSummaryMessage } from "@ludens/core/protocol/message.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import {
   isMessageKind,
@@ -155,7 +156,7 @@ function validateMetadata(
   ) {
     throw invalid(`${label} with kind ${kind} must be synthetic`);
   }
-  if (kind === "summary" || messageId.startsWith("sum_")) {
+  if (isSummaryMessage({ id: messageId, metadata: normalized })) {
     throw invalid(`${label} is a summary message and cannot enter the transcript`);
   }
   if (

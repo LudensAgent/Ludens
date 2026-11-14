@@ -6,6 +6,7 @@ import {
   isRecord,
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
+import { isSummaryMessage } from "@ludens/core/protocol/message.ts";
 import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
 import { isCheckpointReason } from "@ludens/core/session/checkpoint-utils.ts";
 import { SessionError, invalidInput } from "@ludens/core/session/errors.ts";
@@ -33,13 +34,6 @@ function invalidMessage(message: string): SessionError {
   return new SessionError("invalid_message", message);
 }
 
-
-function isSummaryMessage(message: ActiveContextItem["message"]): boolean {
-  return (
-    message.metadata?.kind === "summary" ||
-    message.id.startsWith("sum_")
-  );
-}
 
 function sameMessageCopy(item: MindMessage, transcript: MindMessage): boolean {
   const itemMeta = item.metadata;

@@ -123,6 +123,26 @@ for (const harness of harnesses) {
       assert.equal(messages[0].metadata?.sessionId, session.id);
       assert.equal(messages[1].metadata?.sessionId, session.id);
 
+      const entries = await h.manager.getTranscriptEntries(session.id);
+      assert.deepEqual(
+        entries.map((entry) => entry.sequence),
+        [1, 2, 3]
+      );
+      assert.deepEqual(
+        entries.map((entry) => entry.message.id),
+        ["msg_user", "msg_assistant", "msg_tool"]
+      );
+      assert.equal(new Set(entries.map((entry) => entry.appendedAt)).size, 1);
+
+      const entryRange = await h.manager.getTranscriptEntries(session.id, {
+        fromSequence: 2,
+        toSequence: 2,
+      });
+      assert.deepEqual(
+        entryRange.map((entry) => [entry.sequence, entry.message.id]),
+        [[2, "msg_assistant"]]
+      );
+
       const range = await h.manager.getTranscript(session.id, {
         fromSequence: 2,
         toSequence: 3,

@@ -87,6 +87,18 @@ export interface MindMessage {
   metadata?: MessageMetadata;
 }
 
+/**
+ * Summary messages live only in the Active Context and are identified by
+ * either their metadata kind or the P1 `sum_` id convention.
+ */
+export function isSummaryMessage(
+  message: Pick<MindMessage, "id" | "metadata">
+): boolean {
+  return (
+    message.metadata?.kind === "summary" || message.id.startsWith("sum_")
+  );
+}
+
 export interface ToolResult {
   callId: ToolCallId;
   status: ToolResultStatus;
