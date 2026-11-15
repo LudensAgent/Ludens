@@ -31,7 +31,9 @@
     "./metrics": "./src/metrics/index.ts",
     "./metrics/*": "./src/metrics/*",
     "./subagents": "./src/subagents/index.ts",
-    "./subagents/*": "./src/subagents/*"
+    "./subagents/*": "./src/subagents/*",
+    "./runtime": "./src/runtime/index.ts",
+    "./runtime/*": "./src/runtime/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

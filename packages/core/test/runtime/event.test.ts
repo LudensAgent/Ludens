@@ -1,0 +1,827 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
+import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
+import type {
+  GameEventNormalizer,
+  GameEventSource,
+  GameSignal,
+  MindEvent,
+} from "@ludens/core/events/types.ts";
+import { createDefaultModePolicy } from "@ludens/core/reasoning/policy.ts";
+import {
+  buildReasoningProfiles,
+  DEFAULT_FAST_REASONING_TEMPLATE,
+} from "@ludens/core/reasoning/profiles.ts";
+import {
+  createMindRuntimeInst,
+  isMindRuntimeError,
+} from "@ludens/core/runtime/index.ts";
+import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
+import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
+import type { SessionStorage } from "@ludens/core/session/storage.ts";
+import {
+  createFakeProvider,
+  delayedResponse,
+  textResponse,
+} from "../agent/helpers.ts";
+import { createClock } from "../session/helpers.ts";
+import {
+  createRuntimeHarness,
+  expectRuntimeError,
+  readSessionRecords,
+  runtimePrompts,
+  waitFor,
+} from "./helpers.ts";
+
+const profiles = buildReasoningProfiles({
+  provider: "fake",
+  models: { fast: "fast-model", deliberate: "deliberate-model" },
+});
+
+const binding: ResourceBinding = {
+  adapterId: "adapter_a",
+  worldKey: "world_1",
+  executionBindingKey: "exec_binding_1",
+};
+
+function createFakeSource(id = "source_1") {
+  const listeners = new Set<
+    (raw: unknown) => void | Promise<void>
+  >();
+  return {
+    source: {
+      id,
+      async subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    } satisfies GameEventSource,
+    normalizer: {
+      normalize(raw) {
+        return raw as GameSignal;
+      },
+    } satisfies GameEventNormalizer,
+    async emit(raw: unknown) {
+      await Promise.all(
+        [...listeners].map((listener) => listener(raw))
+      );
+    },
+    listenerCount() {
+      return listeners.size;
+    },
+  };
+}
+
+function signal(
+  sessionId: string,
+  overrides: Partial<GameSignal> = {}
+): GameSignal {
+  return {
+    id: "evt_1",
+    sessionId,
+    gameId: "game_1",
+    source: "adapter_1",
+    category: "world",
+    type: "entity_spotted",
+    urgency: "high",
+    summary: "A wolf is visible.",
+    timestamp: 1_000,
+    payload: { entityId: "wolf_1" },
+    evidence: { source: "direct_observation" },
+    contextRequirements: { memory: ["wolf"] },
+    ...overrides,
+  };
+}
+
+async function createGatedStorage(): Promise<{
+  storage: SessionStorage;
+  gate: Promise<void>;
+  cleanup: () => Promise<void>;
+}> {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  let transactionStarted: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    transactionStarted = resolve;
+  });
+  let firstTransaction = true;
+  const storage: SessionStorage = {
+    ...base,
+    async transaction(sessionId, fn) {
+      if (firstTransaction) {
+        firstTransaction = false;
+        transactionStarted();
+      }
+      return base.transaction(sessionId, fn);
+    },
+  };
+  return { storage, gate, cleanup: () => base.close() };
+}
+
+test("a passive event creates no Run", async (t) => {
+  const provider = createFakeProvider([textResponse("never")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_passive_event",
+  });
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_passive",
+      urgency: "low",
+      handlingHint: "passive",
+      summary: "The wind is quiet.",
+    }),
+  });
+
+  assert.equal(processed.decision?.wakeup, false);
+  assert.equal(processed.decision?.deferred, false);
+  assert.equal(processed.wakeup, undefined);
+  assert.equal(processed.consumed, true);
+  assert.equal(provider.requests.length, 0);
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 0);
+  assert.equal(records.runs.length, 0);
+  await runtime.closeSession(session.id);
+});
+
+test("an event deferred while a Run is active creates no Turn", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow")),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_deferred_event",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+  await waitFor(
+    () => provider.requests.length === 1,
+    "model request"
+  );
+
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_deferred",
+      urgency: "low",
+      summary: "The wind is quiet.",
+    }),
+  });
+  assert.equal(processed.decision?.deferred, true);
+  assert.equal(processed.wakeup, undefined);
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+
+  await running;
+  await runtime.closeSession(session.id);
+});
+
+test("an event wakeup uses the same Run entry and context path", async (t) => {
+  const provider = createFakeProvider([textResponse("noted")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_event",
+  });
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_wake" }),
+  });
+
+  assert.equal(processed.decision?.wakeup, true);
+  assert.equal(processed.wakeup?.started, true);
+  assert.equal(processed.observations.length, 1);
+  assert.equal(
+    processed.observations[0].metadata?.contextRefs?.includes(
+      "evt_wake"
+    ),
+    true
+  );
+  assert.equal(provider.requests.length, 1);
+  assert.equal(provider.requests[0]?.model, "fast-model");
+  assert.equal(
+    provider.requests[0]?.messages.some(
+      (message) =>
+        message.content?.includes("A wolf is visible.") === true
+    ),
+    true
+  );
+
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].trigger.type, "game_event");
+  assert.equal(records.turns[0].status, "completed");
+  assert.equal(records.runs[0].reasoningMode, "fast");
+  assert.equal(records.runs[0].status, "completed");
+  assert.equal(processed.wakeup?.turnId, records.turns[0].id);
+  assert.equal(processed.wakeup?.runId, records.runs[0].id);
+  await runtime.closeSession(session.id);
+});
+
+test("duplicate wakeup delivery does not create a duplicate Turn", async (t) => {
+  const provider = createFakeProvider([textResponse("once")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_duplicate_event",
+  });
+  const first = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_dup" }),
+  });
+  assert.equal(first.wakeup?.started, true);
+
+  await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_dup" }),
+  });
+
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.runs.length, 1);
+  assert.equal(provider.requests.length, 1);
+  await runtime.closeSession(session.id);
+});
+
+test("a critical interrupt targets the active Run and wakes a new Run", async (t) => {
+  const basePolicy = createDefaultModePolicy();
+  const policy = {
+    evaluate(input: Parameters<typeof basePolicy.evaluate>[0]) {
+      if (
+        input.suggestionSource === "event" &&
+        input.suggestedMode !== undefined
+      ) {
+        return {
+          mode: input.suggestedMode,
+          previousMode: input.currentMode,
+          changed: input.suggestedMode !== input.currentMode,
+          reason: "event mode suggestion",
+          source: "event_suggestion" as const,
+        };
+      }
+      return basePolicy.evaluate(input);
+    },
+  };
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow")),
+    textResponse("after interrupt"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { policy },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_interrupt_event",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+  await waitFor(
+    () => provider.requests.length === 1,
+    "model request"
+  );
+  assert.notEqual(
+    (await runtime.getSessionStatus(session.id)).activeRun,
+    undefined
+  );
+
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_interrupt",
+      urgency: "critical",
+      handlingHint: "interrupt",
+      summary: "A creeper is next to you.",
+    }),
+  });
+  assert.equal(processed.decision?.interruptCurrentRun, true);
+  assert.equal(processed.wakeup?.started, true);
+
+  const interrupted = await running;
+  assert.equal(interrupted.status, "interrupted");
+  assert.equal(interrupted.endReason, "cancelled");
+  assert.equal(provider.requests.length, 2);
+  assert.equal(provider.requests[1]?.model, "deliberate-model");
+
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 2);
+  assert.equal(records.runs.length, 2);
+  const firstTurn = records.turns.find(
+    (turn) => turn.id === interrupted.turnId
+  );
+  assert.equal(firstTurn?.status, "interrupted");
+  const secondTurn = records.turns.find(
+    (turn) => turn.id === processed.wakeup?.turnId
+  );
+  assert.equal(secondTurn?.trigger.type, "game_event");
+  assert.equal(secondTurn?.status, "completed");
+  const secondRun = records.runs.find(
+    (run) => run.id === processed.wakeup?.runId
+  );
+  assert.equal(secondRun?.reasoningMode, "deliberate");
+  assert.equal(secondRun?.status, "completed");
+  await runtime.closeSession(session.id);
+});
+
+test("event ingress starts, stops on suspend and reconnects on restore", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("first"),
+    textResponse("second"),
+  ]);
+  const fake = createFakeSource();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    events: {
+      sources: [{ source: fake.source, normalizer: fake.normalizer }],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ingress_event",
+  });
+  assert.equal(fake.listenerCount(), 1);
+
+  await fake.emit(signal(session.id, { id: "evt_ingress_1" }));
+  assert.equal(provider.requests.length, 1);
+
+  await runtime.suspendSession(session.id);
+  assert.equal(fake.listenerCount(), 0);
+  await fake.emit(signal(session.id, { id: "evt_ingress_2" }));
+  assert.equal(provider.requests.length, 1);
+
+  await runtime.restoreSession(session.id);
+  assert.equal(fake.listenerCount(), 1);
+  await fake.emit(signal(session.id, { id: "evt_ingress_3" }));
+  assert.equal(provider.requests.length, 2);
+
+  await runtime.closeSession(session.id);
+  assert.equal(fake.listenerCount(), 0);
+});
+
+test("publishEvent validates its input boundary and accepts raw events", async (t) => {
+  const provider = createFakeProvider([textResponse("raw event noted")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_event_boundary",
+  });
+  const cases: Array<{
+    name: string;
+    code: MindRuntimeErrorCode;
+    input: unknown;
+  }> = [
+    { name: "null input", code: "invalid_input", input: null },
+    {
+      name: "empty input",
+      code: "invalid_input",
+      input: {},
+    },
+    {
+      name: "both event and signal",
+      code: "invalid_input",
+      input: { event: {}, signal: signal(session.id) },
+    },
+    {
+      name: "event without a session",
+      code: "invalid_input",
+      input: { event: {} },
+    },
+    {
+      name: "foreign session",
+      code: "session_not_active",
+      input: { signal: signal("ses_foreign") },
+    },
+  ];
+  for (const item of cases) {
+    await assert.rejects(
+      runtime.publishEvent(item.input as never),
+      expectRuntimeError(item.code, item.name),
+      item.name
+    );
+  }
+
+  const raw: MindEvent = {
+    id: "evt_raw",
+    sessionId: session.id,
+    source: "adapter_1",
+    category: "world",
+    type: "entity_spotted",
+    urgency: "high",
+    summary: "A raw event.",
+    payload: {},
+    createdAt: 1_000,
+    evidence: { source: "direct_observation" },
+  };
+  const processed = await runtime.publishEvent({ event: raw });
+  assert.equal(processed.wakeup?.started, true);
+  assert.equal(provider.requests.length, 1);
+  await runtime.closeSession(session.id);
+});
+
+test("a wakeup start failure marks the Turn failed without a Run", async (t) => {
+  const policy = {
+    evaluate() {
+      throw new Error("policy failed");
+    },
+  };
+  const provider = createFakeProvider([textResponse("never")]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { policy },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_failure",
+  });
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_policy_fail" }),
+  });
+  assert.equal(processed.wakeup?.started, false);
+  assert.match(processed.wakeup?.reason ?? "", /policy failed/);
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].status, "failed");
+  assert.equal(records.runs.length, 0);
+  await runtime.closeSession(session.id);
+});
+
+test("an ingress subscription failure is reported and persists no Session", async (t) => {
+  const working = createFakeSource("working");
+  const failing = {
+    source: {
+      id: "failing",
+      async subscribe() {
+        throw new Error("subscribe failed");
+      },
+    },
+    normalizer: {
+      normalize(raw: unknown) {
+        return raw as GameSignal;
+      },
+    },
+  };
+  const harness = await createRuntimeHarness(
+    createFakeProvider([]),
+    profiles,
+    {
+      events: {
+        sources: [
+          {
+            source: working.source,
+            normalizer: working.normalizer,
+          },
+          failing,
+        ],
+      },
+    }
+  );
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  await assert.rejects(
+    runtime.createSession({
+      worldSessionId: "world_ingress_failure",
+    }),
+    expectRuntimeError("event_ingress_failed", "ingress failure")
+  );
+  assert.equal(working.listenerCount(), 0);
+  const existing = await harness.storage.read((stores) =>
+    stores.sessions.findByWorldSession("world_ingress_failure")
+  );
+  assert.equal(existing, null);
+});
+
+test("an event retrieval plan stands in for a profile without one", async (t) => {
+  const noPlanProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      retrievalPlan: undefined,
+    },
+  });
+  const provider = createFakeProvider([textResponse("noted")]);
+  const harness = await createRuntimeHarness(
+    provider,
+    noPlanProfiles
+  );
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_event_plan",
+  });
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_no_profile_plan" }),
+  });
+  assert.equal(processed.wakeup?.started, true);
+  assert.equal(provider.requests.length, 1);
+  await runtime.closeSession(session.id);
+});
+
+test("an event is rejected while Session lifecycle is changing", async (t) => {
+  const gated = await createGatedStorage();
+  t.after(gated.cleanup);
+  const runtime = createMindRuntimeInst({
+    model: createFakeProvider([]),
+    storage: gated.storage,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_event_close_race",
+  });
+  const closing = runtime.closeSession(session.id);
+  await gated.gate;
+
+  await assert.rejects(
+    runtime.publishEvent({
+      signal: signal(session.id, { id: "evt_during_close" }),
+    }),
+    expectRuntimeError("session_busy", "event during close")
+  );
+  await closing;
+});
+
+test("ingress processing is rejected during a lifecycle change", async (t) => {
+  const gated = await createGatedStorage();
+  t.after(gated.cleanup);
+  const fake = createFakeSource();
+  const errors: unknown[] = [];
+  const runtime = createMindRuntimeInst({
+    model: createFakeProvider([]),
+    storage: gated.storage,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+    events: {
+      sources: [
+        { source: fake.source, normalizer: fake.normalizer },
+      ],
+      onError(error) {
+        errors.push(error);
+      },
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ingress_lifecycle",
+  });
+  const closing = runtime.closeSession(session.id);
+  await gated.gate;
+  await fake.emit(
+    signal(session.id, { id: "evt_ingress_close" })
+  );
+  await closing;
+
+  assert.equal(errors.length, 1);
+  const error = errors[0];
+  assert.equal(isMindRuntimeError(error), true);
+  if (isMindRuntimeError(error)) {
+    assert.equal(error.code, "session_busy");
+  }
+});
+
+test("a restore ingress failure is reported and can be retried", async (t) => {
+  const listeners = new Set<(raw: unknown) => void | Promise<void>>();
+  let fail = false;
+  const source = {
+    id: "toggle",
+    async subscribe(listener: (raw: unknown) => void | Promise<void>) {
+      if (fail) {
+        throw new Error("resubscribe failed");
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  } satisfies GameEventSource;
+  const normalizer = {
+    normalize(raw: unknown) {
+      return raw as GameSignal;
+    },
+  } satisfies GameEventNormalizer;
+  const harness = await createRuntimeHarness(
+    createFakeProvider([]),
+    profiles,
+    { events: { sources: [{ source, normalizer }] } }
+  );
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_restore_ingress",
+  });
+  await runtime.suspendSession(session.id);
+  fail = true;
+  const degraded = await runtime.restoreSession(session.id);
+  assert.equal(degraded.ready, false);
+  assert.deepEqual(degraded.issues, [
+    "event ingress failed: resubscribe failed",
+    "session repair session_activated: suspended session activated",
+  ]);
+  fail = false;
+  const restored = await runtime.restoreSession(session.id);
+  assert.equal(restored.ready, true);
+  assert.deepEqual(restored.issues, []);
+  assert.equal(listeners.size, 1);
+  await runtime.closeSession(session.id);
+});
+
+test("delivery state is removed when a Session closes", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("one"),
+    textResponse("two"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const first = await runtime.createSession({
+    worldSessionId: "world_delivery_one",
+  });
+  await runtime.publishEvent({
+    signal: signal(first.id, { id: "evt_shared" }),
+  });
+  const firstRecords = await readSessionRecords(
+    harness.storage,
+    first.id
+  );
+  assert.equal(firstRecords.turns.length, 1);
+  await runtime.closeSession(first.id);
+
+  const second = await runtime.createSession({
+    worldSessionId: "world_delivery_two",
+  });
+  const processed = await runtime.publishEvent({
+    signal: signal(second.id, { id: "evt_shared" }),
+  });
+  assert.equal(processed.wakeup?.started, true);
+  const secondRecords = await readSessionRecords(
+    harness.storage,
+    second.id
+  );
+  assert.equal(secondRecords.turns.length, 1);
+  assert.equal(secondRecords.runs.length, 1);
+  assert.equal(provider.requests.length, 2);
+  await runtime.closeSession(second.id);
+});
+
+test("an ingress rejects a signal for a foreign Session", async (t) => {
+  const fake = createFakeSource();
+  const errors: unknown[] = [];
+  const harness = await createRuntimeHarness(
+    createFakeProvider([]),
+    profiles,
+    {
+      events: {
+        sources: [
+          { source: fake.source, normalizer: fake.normalizer },
+        ],
+        onError(error) {
+          errors.push(error);
+        },
+      },
+    }
+  );
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_foreign_ingress_owner",
+  });
+
+  const other = createMindRuntimeInst({
+    model: createFakeProvider([]),
+    storage: harness.storage,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+  });
+  const foreign = await other.createSession({
+    worldSessionId: "world_foreign_ingress",
+  });
+  await other.shutdown();
+
+  await fake.emit(
+    signal(foreign.id, { id: "evt_foreign" })
+  );
+
+  assert.equal(errors.length, 1);
+  const error = errors[0];
+  assert.equal(isMindRuntimeError(error), true);
+  if (isMindRuntimeError(error)) {
+    assert.equal(error.code, "session_not_active");
+  }
+  const foreignRecords = await readSessionRecords(
+    harness.storage,
+    foreign.id
+  );
+  assert.equal(foreignRecords.turns.length, 0);
+  const foreignTranscript = await harness.storage.read((stores) =>
+    stores.transcript.read(foreign.id)
+  );
+  assert.equal(foreignTranscript.length, 0);
+
+  await runtime.closeSession(session.id);
+});
+
+test("an adapter event source is subscribed through the same ingress", async (t) => {
+  const provider = createFakeProvider([textResponse("adapter event")]);
+  const fake = createFakeSource("adapter_source");
+  const adapter: GameAdapterPort = {
+    manifest: {
+      adapterId: "adapter_a",
+      gameId: "game_1",
+      extensionVersion: "1.0.0",
+      capabilities: [],
+      eventTypes: ["entity_spotted"],
+    },
+    getResourceProviders: () => [],
+    getEventSource: () => fake.source,
+    getEventNormalizer: () => fake.normalizer,
+  };
+  const harness = await createRuntimeHarness(provider, profiles, {
+    adapter: {
+      adapter,
+      binding,
+      principalKey: "user_1",
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_adapter_event",
+  });
+  assert.equal(fake.listenerCount(), 1);
+
+  await fake.emit(
+    signal(session.id, { id: "evt_adapter_source" })
+  );
+  assert.equal(provider.requests.length, 1);
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].trigger.type, "game_event");
+
+  await runtime.closeSession(session.id);
+  assert.equal(fake.listenerCount(), 0);
+});

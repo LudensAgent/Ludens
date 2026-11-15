@@ -11,3 +11,4 @@ export * from "@ludens/core/extensions";
 export * from "@ludens/core/hooks";
 export * from "@ludens/core/metrics";
 export * from "@ludens/core/subagents";
+export * from "@ludens/core/runtime";

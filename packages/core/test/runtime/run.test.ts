@@ -1,0 +1,1021 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
+import { createInMemoryReasoningRequestStore } from "@ludens/core/reasoning/pending-requests.ts";
+import { createDefaultModePolicy } from "@ludens/core/reasoning/policy.ts";
+import { buildReasoningProfiles } from "@ludens/core/reasoning/profiles.ts";
+import {
+  createMindRuntimeInst,
+  isMindRuntimeError,
+} from "@ludens/core/runtime/index.ts";
+import {
+  MindRuntimeError,
+  type MindRuntimeErrorCode,
+} from "@ludens/core/runtime/errors.ts";
+import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
+import { createSessionManager } from "@ludens/core/session/session-manager.ts";
+import type { SessionStorage } from "@ludens/core/session/storage.ts";
+import {
+  createFakeProvider,
+  delayedResponse,
+  textResponse,
+  toolResponse,
+} from "../agent/helpers.ts";
+import { createClock } from "../session/helpers.ts";
+import { testTool } from "../tools/helpers.ts";
+import {
+  createRuntimeHarness,
+  expectRuntimeError,
+  readSessionRecords,
+  runtimePrompts,
+  waitFor,
+} from "./helpers.ts";
+
+const profiles = buildReasoningProfiles({
+  provider: "fake",
+  models: { fast: "fast-model", deliberate: "deliberate-model" },
+});
+
+test("a direct Run completes Model -> Tool -> Result -> Model", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_echo",
+        name: "test__echo",
+        arguments: { value: "hello" },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: {
+      initial: [
+        testTool({
+          name: "test__echo",
+          async handler(args) {
+            return {
+              status: "completed",
+              content: `echo:${String(args.value)}`,
+            };
+          },
+        }),
+      ],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_direct_run",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "say hello" },
+  });
+
+  assert.equal(result.status, "completed", result.endReason);
+  assert.equal(result.endReason, "final_response");
+  assert.equal(result.modelCallCount, 2);
+  assert.equal(result.toolCallCount, 1);
+  assert.equal(result.turnId.startsWith("turn_"), true);
+
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  assert.deepEqual(
+    transcript.map((entry) => entry.message.role),
+    ["user", "assistant", "tool", "assistant"]
+  );
+  assert.equal(transcript[0].message.content, "say hello");
+  assert.equal(transcript[0].message.metadata?.source, "user");
+  assert.equal(transcript[0].message.metadata?.runId !== undefined, true);
+  assert.equal(transcript[2].message.toolCallId, "call_echo");
+  assert.equal(
+    transcript[2].message.metadata?.toolResultStatus,
+    "completed"
+  );
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.length, 1);
+  assert.equal(records.runs[0].status, "completed");
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].id, result.turnId);
+  assert.equal(records.turns[0].status, "completed");
+
+  await runtime.closeSession(session.id);
+});
+
+test("a pending mode request affects only the next Run", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode",
+        name: "reasoning__request_mode",
+        arguments: { mode: "deliberate", reason: "plan ahead" },
+      },
+    ]),
+    textResponse("fast run complete"),
+    textResponse("deliberate run complete"),
+    textResponse("still deliberate"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_request",
+  });
+
+  const first = await runtime.run({
+    trigger: { type: "user_input", content: "start" },
+  });
+  assert.equal(first.status, "completed");
+  assert.equal(provider.requests[0]?.model, "fast-model");
+  assert.equal(provider.requests[1]?.model, "fast-model");
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).currentReasoningMode,
+    undefined
+  );
+
+  const second = await runtime.run({
+    trigger: { type: "user_input", content: "plan" },
+  });
+  assert.equal(second.status, "completed");
+  assert.equal(provider.requests[2]?.model, "deliberate-model");
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).currentReasoningMode,
+    "deliberate"
+  );
+
+  const third = await runtime.run({
+    trigger: { type: "user_input", content: "continue" },
+  });
+  assert.equal(third.status, "completed");
+  assert.equal(
+    provider.requests[3]?.model,
+    "deliberate-model",
+    "the consumed pending request must not repeat"
+  );
+
+  await runtime.closeSession(session.id);
+});
+
+test("a failed mode evaluation does not consume the pending request", async (t) => {
+  const pendingStore = createInMemoryReasoningRequestStore();
+  const basePolicy = createDefaultModePolicy();
+  let failNext = false;
+  const policy = {
+    evaluate(input: Parameters<typeof basePolicy.evaluate>[0]) {
+      if (failNext) {
+        failNext = false;
+        throw new Error("policy unavailable");
+      }
+      return basePolicy.evaluate(input);
+    },
+  };
+  const provider = createFakeProvider([
+    textResponse("deliberate run complete"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { policy, pendingStore },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_failed_transition",
+  });
+
+  const externalSessions = createSessionManager({
+    storage: harness.storage,
+    clock: createClock(),
+    generateId: (prefix) => `${prefix}_external`,
+  });
+  const externalModes = createReasoningModeManager({
+    sessions: externalSessions,
+    profiles,
+    pendingStore,
+    clock: createClock(),
+    generateRequestId: () => "mreq_external",
+  });
+  await externalModes.requestMode({
+    sessionId: session.id,
+    mode: "deliberate",
+    reason: "plan ahead",
+    source: "agent",
+  });
+
+  failNext = true;
+  await assert.rejects(
+    runtime.run({ trigger: { type: "user_input", content: "start" } }),
+    /policy unavailable/
+  );
+  assert.notEqual(
+    await externalModes.peekPendingRequest(session.id),
+    null,
+    "a failed evaluation must leave the request pending"
+  );
+  const before = await readSessionRecords(harness.storage, session.id);
+  assert.equal(before.turns.length, 0);
+  assert.equal(before.runs.length, 0);
+
+  const retried = await runtime.run({
+    trigger: { type: "user_input", content: "start again" },
+  });
+  assert.equal(retried.status, "completed");
+  assert.equal(provider.requests[0]?.model, "deliberate-model");
+  assert.equal(
+    await externalModes.peekPendingRequest(session.id),
+    null
+  );
+
+  await runtime.closeSession(session.id);
+});
+
+test("valid focus and signals are accepted by the Run boundary", async (t) => {
+  const provider = createFakeProvider([textResponse("noted")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_focus_signals",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "look around" },
+    focus: { stateSummary: "watching a wolf" },
+    signals: [
+      {
+        id: "sig_1",
+        kind: "observation",
+        summary: "A wolf is nearby.",
+        createdAt: 1,
+      },
+    ],
+  });
+
+  assert.equal(result.status, "completed", result.endReason);
+  assert.equal(provider.requests.length, 1);
+  await runtime.closeSession(session.id);
+});
+
+test("an already aborted signal yields an interrupted Run", async (t) => {
+  const provider = createFakeProvider([textResponse("never")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_preaborted",
+  });
+  const controller = new AbortController();
+  controller.abort("stop");
+
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "hello" },
+    signal: controller.signal,
+  });
+  assert.equal(result.status, "interrupted");
+  assert.equal(result.endReason, "cancelled");
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs[0]?.status, "interrupted");
+  assert.equal(records.turns[0]?.status, "interrupted");
+  await runtime.closeSession(session.id);
+});
+
+test("aborting an active Run returns interrupted and clears active state", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow")),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_abort",
+  });
+  const controller = new AbortController();
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+    signal: controller.signal,
+  });
+
+  await waitFor(
+    () => provider.requests.length === 1,
+    "model request"
+  );
+  controller.abort("stop");
+
+  const result = await running;
+  assert.equal(result.status, "interrupted");
+  assert.equal(result.endReason, "cancelled");
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).activeRun,
+    undefined
+  );
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs[0]?.status, "interrupted");
+  assert.equal(records.turns[0]?.status, "interrupted");
+  await runtime.closeSession(session.id);
+});
+
+test("a setup failure records failed Run and Turn states", async (t) => {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  t.after(() => base.close());
+  const provider = createFakeProvider([textResponse("never")]);
+  let generated = 0;
+  const runtime = createMindRuntimeInst({
+    model: provider,
+    storage: base,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+    generateId: (prefix) => {
+      if (prefix === "msg") {
+        return "";
+      }
+      generated += 1;
+      return `${prefix}_${generated}`;
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_setup_failure",
+  });
+  await assert.rejects(
+    runtime.run({
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    expectRuntimeError("invalid_input", "invalid user message id")
+  );
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(base, session.id);
+  assert.equal(records.runs.length, 1);
+  assert.equal(records.runs[0].status, "failed");
+  assert.equal(records.runs[0].failure?.code, "invalid_input");
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].status, "failed");
+  assert.equal(records.turns[0].failure?.code, "invalid_input");
+});
+
+test("a suspended Session rejects Run before consuming Pending", async (t) => {
+  const pendingStore = createInMemoryReasoningRequestStore();
+  const provider = createFakeProvider([textResponse("deliberate done")]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { pendingStore },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_suspended_run",
+  });
+  await runtime.suspendSession(session.id);
+
+  const externalSessions = createSessionManager({
+    storage: harness.storage,
+    clock: createClock(),
+    generateId: (prefix) => `${prefix}_external`,
+  });
+  const externalModes = createReasoningModeManager({
+    sessions: externalSessions,
+    profiles,
+    pendingStore,
+    clock: createClock(),
+    generateRequestId: () => "mreq_external",
+  });
+  await externalModes.requestMode({
+    sessionId: session.id,
+    mode: "deliberate",
+    reason: "plan ahead",
+    source: "agent",
+  });
+
+  await assert.rejects(
+    runtime.run({ trigger: { type: "user_input", content: "start" } }),
+    expectRuntimeError("session_not_active", "suspended run")
+  );
+  assert.notEqual(
+    await externalModes.peekPendingRequest(session.id),
+    null,
+    "a rejected admission must not consume Pending"
+  );
+  assert.equal(provider.requests.length, 0);
+
+  await runtime.restoreSession(session.id);
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "start" },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(provider.requests[0]?.model, "deliberate-model");
+  await runtime.closeSession(session.id);
+});
+
+test("budget exhaustion completes the Run and Turn with evidence", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      { id: "call_1", name: "test__echo", arguments: { value: "a" } },
+    ]),
+    toolResponse([
+      { id: "call_2", name: "test__echo", arguments: { value: "b" } },
+    ]),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: {
+      initial: [testTool({ name: "test__echo" })],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_budget",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "keep calling" },
+  });
+
+  assert.equal(result.status, "budget_exhausted");
+  assert.equal(result.endReason, "budget_exhausted");
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs[0]?.status, "completed");
+  assert.equal(records.turns[0]?.status, "completed");
+  await runtime.closeSession(session.id);
+});
+
+test("a Run is rejected while Session lifecycle is changing", async (t) => {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  t.after(() => base.close());
+  let transactionStarted: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    transactionStarted = resolve;
+  });
+  let firstTransaction = true;
+  const storage: SessionStorage = {
+    ...base,
+    async transaction(sessionId, fn) {
+      if (firstTransaction) {
+        firstTransaction = false;
+        transactionStarted();
+      }
+      return base.transaction(sessionId, fn);
+    },
+  };
+  const provider = createFakeProvider([]);
+  const runtime = createMindRuntimeInst({
+    model: provider,
+    storage,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_lifecycle_race",
+  });
+  const closing = runtime.closeSession(session.id);
+  await gate;
+
+  await assert.rejects(
+    runtime.run({
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    expectRuntimeError("session_busy", "run during close")
+  );
+  await closing;
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).sessionStatus,
+    "closed"
+  );
+});
+
+test("a throwing id generator is persisted with its runtime error code", async (t) => {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  t.after(() => base.close());
+  const provider = createFakeProvider([textResponse("never")]);
+  let generated = 0;
+  const runtime = createMindRuntimeInst({
+    model: provider,
+    storage: base,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+    generateId: (prefix) => {
+      if (prefix === "msg") {
+        throw new MindRuntimeError(
+          "invalid_input",
+          "bad generated id"
+        );
+      }
+      generated += 1;
+      return `${prefix}_${generated}`;
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_throwing_id",
+  });
+  await assert.rejects(
+    runtime.run({
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    expectRuntimeError("invalid_input", "throwing id generator")
+  );
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(base, session.id);
+  assert.equal(records.runs[0]?.failure?.code, "invalid_input");
+  assert.equal(records.turns[0]?.failure?.code, "invalid_input");
+});
+
+test("an AgentLoop start failure persists failed Run and Turn states", async (t) => {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  t.after(() => base.close());
+  let transactions = 0;
+  const storage: SessionStorage = {
+    ...base,
+    async transaction(sessionId, fn) {
+      transactions += 1;
+      if (transactions === 5) {
+        throw new Error("run start failed");
+      }
+      return base.transaction(sessionId, fn);
+    },
+  };
+  const provider = createFakeProvider([textResponse("never")]);
+  const runtime = createMindRuntimeInst({
+    model: provider,
+    storage,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_loop_start_failure",
+  });
+  await assert.rejects(
+    runtime.run({
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    /not queued/
+  );
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(base, session.id);
+  assert.equal(records.runs[0]?.status, "failed");
+  assert.equal(
+    records.runs[0]?.failure?.code,
+    "invalid_run_state"
+  );
+  assert.equal(records.turns[0]?.status, "failed");
+  assert.equal(
+    records.turns[0]?.failure?.code,
+    "invalid_run_state"
+  );
+});
+
+test("a raw setup error is recorded as internal_error", async (t) => {
+  const base = createInMemorySessionStorage();
+  await base.init();
+  t.after(() => base.close());
+  const provider = createFakeProvider([textResponse("never")]);
+  let generated = 0;
+  const runtime = createMindRuntimeInst({
+    model: provider,
+    storage: base,
+    prompts: runtimePrompts,
+    profiles,
+    clock: createClock(),
+    generateId: (prefix) => {
+      if (prefix === "msg") {
+        throw new Error("raw id failure");
+      }
+      generated += 1;
+      return `${prefix}_${generated}`;
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_raw_setup_failure",
+  });
+  await assert.rejects(
+    runtime.run({
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    /raw id failure/
+  );
+  const records = await readSessionRecords(base, session.id);
+  assert.equal(
+    records.runs[0]?.failure?.code,
+    "internal_error"
+  );
+  assert.equal(
+    records.turns[0]?.failure?.code,
+    "internal_error"
+  );
+});
+
+test("a provider failure is persisted on the Run and Turn", async (t) => {
+  const provider = createFakeProvider([
+    async () => {
+      throw new Error("provider down");
+    },
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_provider_failure",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "hello" },
+  });
+
+  assert.equal(result.status, "failed");
+  assert.equal(result.endReason, "provider_error");
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.length, 1);
+  assert.equal(records.runs[0].status, "failed");
+  assert.equal(records.runs[0].failure?.code, "provider_error");
+  assert.equal(records.turns.length, 1);
+  assert.equal(records.turns[0].status, "failed");
+  assert.equal(records.turns[0].failure?.code, "provider_error");
+
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  assert.deepEqual(
+    transcript.map((entry) => entry.message.role),
+    ["user"]
+  );
+
+  await runtime.closeSession(session.id);
+});
+
+test("concurrent Runs are rejected and status exposes the active Run", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(50, textResponse("slow")),
+    textResponse("second"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_concurrent",
+  });
+  const first = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+
+  let active: { turnId?: string; runId?: string } | undefined;
+  await waitFor(async () => {
+    active = (await runtime.getSessionStatus(session.id)).activeRun;
+    return active !== undefined;
+  }, "activeRun");
+  assert.notEqual(active, undefined);
+
+  await assert.rejects(
+    runtime.run({ trigger: { type: "user_input", content: "second" } }),
+    expectRuntimeError("session_busy", "concurrent run")
+  );
+
+  const result = await first;
+  assert.equal(result.status, "completed");
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).activeRun,
+    undefined
+  );
+  assert.equal(provider.requests.length, 1);
+
+  await runtime.closeSession(session.id);
+});
+
+test("suspend and close are rejected while a Run is active", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow")),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_lifecycle_run",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+  await waitFor(
+    () => provider.requests.length === 1,
+    "model request"
+  );
+
+  await assert.rejects(
+    runtime.suspendSession(session.id),
+    expectRuntimeError("session_busy", "suspend active run")
+  );
+  await assert.rejects(
+    runtime.closeSession(session.id),
+    expectRuntimeError("session_busy", "close active run")
+  );
+  await assert.rejects(
+    runtime.restoreSession(session.id),
+    expectRuntimeError("session_busy", "restore active run")
+  );
+  await assert.rejects(
+    runtime.createSession({ worldSessionId: "world_during_run" }),
+    expectRuntimeError("session_busy", "create during active run")
+  );
+
+  const result = await running;
+  assert.equal(result.status, "completed");
+  await runtime.closeSession(session.id);
+});
+
+test("shutdown aborts and drains an active Run", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow")),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_shutdown_run",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+  await waitFor(
+    () => provider.requests.length === 1,
+    "model request"
+  );
+
+  const stopping = runtime.shutdown();
+  const [result] = await Promise.all([running, stopping]);
+  assert.equal(result.status, "interrupted");
+  assert.equal(result.endReason, "cancelled");
+
+  const status = await runtime.getSessionStatus(session.id);
+  assert.equal(status.sessionStatus, "active");
+  assert.equal(status.runtimeState, "not_loaded");
+});
+
+test("shutdown rejects a Run that has not created its Turn yet", async (t) => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let peeked = false;
+  const pendingStore = {
+    async put() {},
+    async peek() {
+      peeked = true;
+      await gate;
+      return null;
+    },
+    async acknowledge() {
+      return true;
+    },
+  };
+  const provider = createFakeProvider([textResponse("never")]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { pendingStore },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_shutdown_setup",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "hello" },
+  });
+  await waitFor(() => peeked, "pending peek");
+  const stopping = runtime.shutdown();
+  release();
+
+  const results = await Promise.allSettled([running, stopping]);
+  assert.equal(results[0].status, "rejected");
+  if (results[0].status === "rejected") {
+    assert.ok(isMindRuntimeError(results[0].reason));
+    assert.equal(results[0].reason.code, "runtime_shutdown");
+  }
+  assert.equal(results[1].status, "fulfilled");
+  assert.equal(provider.requests.length, 0);
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.turns.length, 0);
+  assert.equal(records.runs.length, 0);
+});
+
+test("a declined pending request is acknowledged without changing mode", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode",
+        name: "reasoning__request_mode",
+        arguments: { mode: "deliberate", reason: "plan ahead" },
+      },
+    ]),
+    textResponse("fast one"),
+    textResponse("fast two"),
+    textResponse("fast three"),
+  ]);
+  const basePolicy = createDefaultModePolicy();
+  let honorAgentRequest = false;
+  const policy = {
+    evaluate(input: Parameters<typeof basePolicy.evaluate>[0]) {
+      if (
+        input.suggestionSource === "agent" &&
+        !honorAgentRequest
+      ) {
+        return {
+          mode: input.currentMode,
+          previousMode: input.currentMode,
+          changed: false,
+          reason: "agent request declined",
+          source: "policy" as const,
+        };
+      }
+      return basePolicy.evaluate(input);
+    },
+  };
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: { policy },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_declined_mode",
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "start" },
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "plan" },
+  });
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).currentReasoningMode,
+    undefined
+  );
+
+  honorAgentRequest = true;
+  await runtime.run({
+    trigger: { type: "user_input", content: "continue" },
+  });
+
+  assert.deepEqual(
+    provider.requests.map((request) => request.model),
+    ["fast-model", "fast-model", "fast-model", "fast-model"],
+    "the declined request must not remain pending"
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("Run input and Session admission are validated before a Turn", async (t) => {
+  const harness = await createRuntimeHarness(
+    createFakeProvider([]),
+    profiles
+  );
+  t.after(harness.cleanup);
+
+  const empty = createMindRuntimeInst(harness.options);
+  t.after(() => empty.shutdown());
+  await assert.rejects(
+    empty.run({ trigger: { type: "user_input", content: "hello" } }),
+    expectRuntimeError("session_not_active", "no active session")
+  );
+
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_run_validation",
+  });
+
+  const cases: Array<{
+    name: string;
+    code: MindRuntimeErrorCode;
+    invoke: () => Promise<unknown>;
+  }> = [
+    {
+      name: "run input is not an object",
+      code: "invalid_input",
+      invoke: () => runtime.run(null as never),
+    },
+    {
+      name: "missing trigger",
+      code: "invalid_input",
+      invoke: () => runtime.run({} as never),
+    },
+    {
+      name: "empty user input",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          trigger: { type: "user_input", content: "" },
+        }),
+    },
+    {
+      name: "invalid signal",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          trigger: { type: "user_input", content: "hello" },
+          signal: "no" as never,
+        }),
+    },
+    {
+      name: "invalid focus",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          trigger: { type: "user_input", content: "hello" },
+          focus: 1 as never,
+        }),
+    },
+    {
+      name: "invalid signals",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          trigger: { type: "user_input", content: "hello" },
+          signals: 1 as never,
+        }),
+    },
+    {
+      name: "invalid signal element",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          trigger: { type: "user_input", content: "hello" },
+          signals: [{}] as never,
+        }),
+    },
+    {
+      name: "empty session id",
+      code: "invalid_input",
+      invoke: () =>
+        runtime.run({
+          sessionId: "",
+          trigger: { type: "user_input", content: "hello" },
+        }),
+    },
+  ];
+
+  for (const item of cases) {
+    await assert.rejects(
+      item.invoke(),
+      expectRuntimeError(item.code, item.name),
+      item.name
+    );
+  }
+
+  const other = createMindRuntimeInst(harness.options);
+  const foreign = await other.createSession({
+    worldSessionId: "world_foreign_run",
+  });
+  await other.shutdown();
+  await assert.rejects(
+    runtime.run({
+      sessionId: foreign.id,
+      trigger: { type: "user_input", content: "hello" },
+    }),
+    expectRuntimeError("session_not_active", "foreign session")
+  );
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.turns.length, 0);
+  assert.equal(records.runs.length, 0);
+
+  await runtime.closeSession(session.id);
+});
