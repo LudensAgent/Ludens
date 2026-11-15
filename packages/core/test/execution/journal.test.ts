@@ -835,6 +835,11 @@ test("rejected reservations release resources and freeze identity", async () => 
     }),
     0
   );
+  assert.deepEqual(
+    await journal.listPending({ limit: 10 }),
+    { records: [] },
+    "an explicitly rejected record is terminal and not pending"
+  );
 
   assert.equal(
     (
@@ -862,6 +867,90 @@ test("rejected reservations release resources and freeze identity", async () => 
       1
     ),
     "binding_mismatch"
+  );
+});
+
+test("pending excludes rejected and reconciled terminal records", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await journal.reserve(control({ executionId: "exec_rejected" }));
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_rejected",
+      version: 1,
+      phase: "rejected",
+      knowledge: "unknown",
+      updatedAt: 1_100,
+    }),
+    0
+  );
+
+  const uncertainOrigin = origin({ toolCallId: "call_uncertain" });
+  await journal.reserve(
+    control({
+      executionId: "exec_uncertain",
+      origin: uncertainOrigin,
+      idempotencyKey: "key_uncertain",
+      requestFingerprint: "fp_uncertain",
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_uncertain",
+      origin: uncertainOrigin,
+      idempotencyKey: "key_uncertain",
+      requestFingerprint: "fp_uncertain",
+      version: 1,
+      phase: "uncertain",
+      updatedAt: 1_100,
+      lastKnown: {
+        executionId: "exec_uncertain",
+        status: "completed",
+        observedAt: 1_100,
+        summary: "done",
+      },
+    }),
+    0
+  );
+
+  assert.deepEqual(
+    await journal.listPending({ limit: 10 }),
+    { records: [] },
+    "rejected and reconciled terminal records are not pending"
+  );
+
+  const noticeOrigin = origin({ toolCallId: "call_notice" });
+  const rejectedNotice = notice(
+    "notice_rej",
+    "exec_rejected_notice"
+  );
+  rejectedNotice.notice.origin = noticeOrigin;
+  await journal.reserve(
+    control({
+      executionId: "exec_rejected_notice",
+      origin: noticeOrigin,
+      idempotencyKey: "key_notice",
+      requestFingerprint: "fp_notice",
+    })
+  );
+  await journal.compareAndSet(
+    control({
+      executionId: "exec_rejected_notice",
+      origin: noticeOrigin,
+      idempotencyKey: "key_notice",
+      requestFingerprint: "fp_notice",
+      phase: "rejected",
+      version: 1,
+      updatedAt: 1_100,
+      notifications: [rejectedNotice],
+    }),
+    0
+  );
+  assert.deepEqual(
+    (await journal.listPending({ limit: 10 })).records.map(
+      (record) => record.executionId
+    ),
+    ["exec_rejected_notice"],
+    "an unsettled notice on a rejected record stays pending"
   );
 });
 

@@ -1095,6 +1095,552 @@ test("getStatus enforces access and cancellation", async () => {
   );
 });
 
+test("getStatus reconciles non-terminal executions with the port", async () => {
+  let statusCalls = 0;
+  const { runtime, journal } = createRuntime({
+    statusImpl: async (executionId) => {
+      statusCalls += 1;
+      return {
+        kind: "known",
+        snapshot: {
+          executionId,
+          status: "completed",
+          revision: 2,
+          observedAt: 1_100,
+          summary: "done",
+        },
+      };
+    },
+  });
+  await runtime.start(request(), access);
+  assert.equal(statusCalls, 0);
+
+  const status = await runtime.getStatus("exec_1", access);
+  assert.equal(status.status, "completed");
+  assert.equal(statusCalls, 1);
+  assert.equal(
+    (await journal.get("exec_1"))?.lastKnown?.status,
+    "completed"
+  );
+
+  const terminalRead = await runtime.getStatus("exec_1", access);
+  assert.equal(terminalRead.status, "completed");
+  assert.equal(
+    statusCalls,
+    1,
+    "confirmed terminal state is served without another port query"
+  );
+});
+
+test("an unknown status query keeps the last known snapshot", async () => {
+  let statusCalls = 0;
+  const { runtime, journal } = createRuntime({
+    statusImpl: async () => {
+      statusCalls += 1;
+      return { kind: "unknown", reason: "temporarily unreachable" };
+    },
+  });
+  await runtime.start(request(), access);
+
+  const status = await runtime.getStatus("exec_1", access);
+  assert.equal(status.status, "running");
+  assert.equal(statusCalls, 1);
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "unknown");
+  assert.equal(record?.lastIssue?.code, "unknown_status");
+});
+
+test("a failed status query keeps the last known snapshot and records diagnostics", async () => {
+  const { runtime, journal } = createRuntime({
+    statusImpl: async () => {
+      throw new Error("port unreachable");
+    },
+  });
+  await runtime.start(request(), access);
+
+  const status = await runtime.getStatus("exec_1", access);
+  assert.equal(status.status, "running");
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "unknown");
+  assert.equal(record?.lastIssue?.code, "status_query_failed");
+});
+
+test("a failed status merge keeps the last confirmed evidence", async () => {
+  const journal = createInMemoryExecutionJournal();
+  let failCas = false;
+  const wrapped: ExecutionJournal = {
+    ...journal,
+    async compareAndSet(record, expectedVersion) {
+      if (failCas && record.executionId === "exec_1") {
+        throw new ExecutionError("journal_write_failed", "cas failed");
+      }
+      return journal.compareAndSet(record, expectedVersion);
+    },
+  };
+  const { runtime } = createRuntime({
+    journal: wrapped,
+    statusImpl: async (executionId) => ({
+      kind: "known",
+      snapshot: {
+        executionId,
+        status: "completed",
+        revision: 2,
+        observedAt: 1_100,
+        summary: "done",
+      },
+    }),
+  });
+  await runtime.start(request(), access);
+  failCas = true;
+
+  const status = await runtime.getStatus("exec_1", access);
+  assert.equal(status.status, "running");
+  assert.equal(
+    (await journal.get("exec_1"))?.lastKnown?.status,
+    "running"
+  );
+});
+
+test("getStatus reports cancellation when the status query is aborted", async () => {
+  const controller = new AbortController();
+  const { runtime } = createRuntime({
+    statusImpl: async () => {
+      controller.abort();
+      throw new Error("query aborted");
+    },
+  });
+  await runtime.start(request(), access);
+
+  await expectCode(
+    runtime.getStatus("exec_1", access, controller.signal),
+    "cancelled"
+  );
+});
+
+test("getStatus reports cancellation when the status merge is aborted", async () => {
+  const controller = new AbortController();
+  const journal = createInMemoryExecutionJournal();
+  let failNextCas = false;
+  const wrapped: ExecutionJournal = {
+    ...journal,
+    async compareAndSet(record, expectedVersion) {
+      if (failNextCas && record.executionId === "exec_1") {
+        failNextCas = false;
+        controller.abort();
+        throw new ExecutionError("journal_write_failed", "cas failed");
+      }
+      return journal.compareAndSet(record, expectedVersion);
+    },
+  };
+  const { runtime } = createRuntime({
+    journal: wrapped,
+    statusImpl: async (executionId) => ({
+      kind: "known",
+      snapshot: {
+        executionId,
+        status: "completed",
+        revision: 2,
+        observedAt: 1_100,
+        summary: "done",
+      },
+    }),
+  });
+  await runtime.start(request(), access);
+  failNextCas = true;
+
+  await expectCode(
+    runtime.getStatus("exec_1", access, controller.signal),
+    "cancelled"
+  );
+});
+
+test("getStatus observes cancellation during the journal read", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const controller = new AbortController();
+  let abortOnGet = false;
+  const wrapped: ExecutionJournal = {
+    ...journal,
+    async get(executionId) {
+      if (abortOnGet) {
+        controller.abort();
+      }
+      return journal.get(executionId);
+    },
+  };
+  const { runtime } = createRuntime({ journal: wrapped });
+  await runtime.start(request(), access);
+  abortOnGet = true;
+
+  await expectCode(
+    runtime.getStatus("exec_1", access, controller.signal),
+    "cancelled"
+  );
+});
+
+test("a terminal fact wins over an in-flight unknown status query", async () => {
+  let releaseStatus!: (
+    value: Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  ) => void;
+  const statusGate = new Promise<
+    Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  >((resolve) => {
+    releaseStatus = resolve;
+  });
+  const { runtime, port, journal } = createRuntime({
+    statusImpl: () => statusGate,
+  });
+  await runtime.start(request(), access);
+
+  const pendingStatus = runtime.getStatus("exec_1", access);
+  port.emit({
+    eventId: "evt_complete",
+    executionId: "exec_1",
+    revision: 2,
+    occurredAt: 1_100,
+    type: "completed",
+    summary: "done",
+  });
+  await flush();
+  releaseStatus({ kind: "unknown", reason: "query raced with an event" });
+
+  const status = await pendingStatus;
+  assert.equal(status.status, "completed");
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "known");
+  assert.equal(record?.lastIssue, undefined);
+});
+
+test("a failed older status query does not downgrade a newer fact", async () => {
+  let calls = 0;
+  let rejectOld!: (error: unknown) => void;
+  const oldQuery = new Promise<never>((_resolve, reject) => {
+    rejectOld = reject;
+  });
+  const { runtime, journal } = createRuntime({
+    statusImpl: async (executionId) => {
+      calls += 1;
+      if (calls === 1) {
+        return oldQuery;
+      }
+      return {
+        kind: "known",
+        snapshot: {
+          executionId,
+          status: "running",
+          revision: 3,
+          observedAt: 1_100,
+          summary: "newer",
+        },
+      };
+    },
+  });
+  await runtime.start(request(), access);
+
+  const oldPending = runtime.getStatus("exec_1", access);
+  await flush();
+  const newer = await runtime.getStatus("exec_1", access);
+  assert.equal(newer.status, "running");
+  assert.equal(newer.revision, 3);
+  assert.equal((await journal.get("exec_1"))?.knowledge, "known");
+
+  rejectOld(new Error("old query failed"));
+  const older = await oldPending;
+  assert.equal(older.status, "running");
+  assert.equal(older.revision, 3);
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "known");
+  assert.equal(record?.lastIssue, undefined);
+});
+
+test("a stale status write keeps the existing recorded fact", async () => {
+  const journal = createInMemoryExecutionJournal();
+  let failNextCas = false;
+  const wrapped: ExecutionJournal = {
+    ...journal,
+    async compareAndSet(record, expectedVersion) {
+      if (
+        failNextCas &&
+        record.lastIssue?.code === "status_query_failed"
+      ) {
+        failNextCas = false;
+        throw new ExecutionError(
+          "stale_snapshot",
+          "synthetic conflict"
+        );
+      }
+      return journal.compareAndSet(record, expectedVersion);
+    },
+  };
+  const { runtime } = createRuntime({
+    journal: wrapped,
+    statusImpl: async () => {
+      throw new Error("port down");
+    },
+  });
+  await runtime.start(request(), access);
+  failNextCas = true;
+
+  const status = await runtime.getStatus("exec_1", access);
+  assert.equal(status.status, "running");
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "known");
+  assert.equal(record?.lastIssue, undefined);
+});
+
+test("status diagnostics are best-effort across storage failures", async () => {
+  const modes = [
+    "read_throws",
+    "read_missing",
+    "cas_fails",
+    "stale_read_fails",
+    "cache_fails",
+  ] as const;
+
+  for (const mode of modes) {
+    const base = createInMemoryExecutionJournal();
+    let armed = false;
+    let reads = 0;
+    const journal: ExecutionJournal = {
+      ...base,
+      async get(executionId) {
+        if (armed) {
+          reads += 1;
+          if (mode === "read_throws" && reads === 2) {
+            throw new Error("journal unavailable");
+          }
+          if (mode === "read_missing" && reads === 2) {
+            return null;
+          }
+          if (mode === "stale_read_fails" && reads === 3) {
+            throw new Error("journal unavailable after conflict");
+          }
+        }
+        return base.get(executionId);
+      },
+      async compareAndSet(record, expectedVersion) {
+        if (
+          armed &&
+          (mode === "cas_fails" || mode === "stale_read_fails") &&
+          record.lastIssue?.code === "status_query_failed"
+        ) {
+          throw mode === "cas_fails"
+            ? new Error("journal write failed")
+            : new ExecutionError("stale_snapshot", "synthetic conflict");
+        }
+        return base.compareAndSet(record, expectedVersion);
+      },
+    };
+    const registry = createExecutionRegistry(base);
+    const guardedRegistry: ExecutionRegistry = {
+      ...registry,
+      async remember(record) {
+        if (
+          armed &&
+          mode === "cache_fails" &&
+          record.lastIssue?.code === "status_query_failed"
+        ) {
+          throw new Error("registry unavailable");
+        }
+        return registry.remember(record);
+      },
+    };
+    const { runtime } = createRuntime({
+      journal,
+      registry: guardedRegistry,
+      statusImpl: async () => {
+        throw new Error("port down");
+      },
+    });
+    await runtime.start(request(), access);
+    armed = true;
+
+    if (mode === "read_throws") {
+      await assert.rejects(
+        runtime.getStatus("exec_1", access),
+        /journal unavailable/
+      );
+    } else {
+      const status = await runtime.getStatus("exec_1", access);
+      assert.equal(status.status, "running", mode);
+    }
+    const record = await base.get("exec_1");
+    assert.equal(
+      record?.knowledge,
+      mode === "cache_fails" ? "unknown" : "known",
+      mode
+    );
+    assert.equal(
+      record?.lastIssue?.code,
+      mode === "cache_fails" ? "status_query_failed" : undefined,
+      mode
+    );
+  }
+});
+
+test("an older status snapshot cannot overwrite a newer fact", async () => {
+  let calls = 0;
+  let resolveOld!: (
+    value: Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  ) => void;
+  const oldQuery = new Promise<
+    Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  >((resolve) => {
+    resolveOld = resolve;
+  });
+  const { runtime, journal } = createRuntime({
+    statusImpl: async (executionId) => {
+      calls += 1;
+      if (calls === 1) {
+        return oldQuery;
+      }
+      return {
+        kind: "known",
+        snapshot: {
+          executionId,
+          status: "running",
+          revision: 3,
+          observedAt: 1_100,
+          summary: "newer",
+        },
+      };
+    },
+  });
+  await runtime.start(request(), access);
+
+  const oldPending = runtime.getStatus("exec_1", access);
+  await flush();
+  const newer = await runtime.getStatus("exec_1", access);
+  assert.equal(newer.status, "running");
+  assert.equal(newer.revision, 3);
+
+  resolveOld({
+    kind: "known",
+    snapshot: {
+      executionId: "exec_1",
+      status: "running",
+      revision: 2,
+      observedAt: 1_050,
+      summary: "older",
+    },
+  });
+  const older = await oldPending;
+  assert.equal(older.status, "running");
+  assert.equal(older.revision, 3);
+  const record = await journal.get("exec_1");
+  assert.equal(record?.lastKnown?.status, "running");
+  assert.equal(record?.lastKnown?.revision, 3);
+  assert.equal(record?.lastIssue?.code, "stale_snapshot");
+});
+
+test("an older unknown reply does not downgrade a newer fact", async () => {
+  let calls = 0;
+  let resolveOld!: (
+    value: Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  ) => void;
+  const oldQuery = new Promise<
+    Awaited<ReturnType<ExecutionPort["getStatus"]>>
+  >((resolve) => {
+    resolveOld = resolve;
+  });
+  const { runtime, journal } = createRuntime({
+    statusImpl: async (executionId) => {
+      calls += 1;
+      if (calls === 1) {
+        return oldQuery;
+      }
+      return {
+        kind: "known",
+        snapshot: {
+          executionId,
+          status: "running",
+          revision: 3,
+          observedAt: 1_100,
+          summary: "newer",
+        },
+      };
+    },
+  });
+  await runtime.start(request(), access);
+
+  const oldPending = runtime.getStatus("exec_1", access);
+  await flush();
+  const newer = await runtime.getStatus("exec_1", access);
+  assert.equal(newer.status, "running");
+  assert.equal(newer.revision, 3);
+
+  resolveOld({ kind: "unknown", reason: "older query lost" });
+  const older = await oldPending;
+  assert.equal(older.status, "running");
+  assert.equal(older.revision, 3);
+  const record = await journal.get("exec_1");
+  assert.equal(record?.knowledge, "known");
+  assert.equal(record?.lastIssue, undefined);
+});
+
+test("important events after rejection are diagnosed without notices", async () => {
+  const { runtime, port, journal } = createRuntime({
+    async startImpl() {
+      return { kind: "rejected", code: "busy", reason: "busy" };
+    },
+  });
+  await expectCode(runtime.start(request(), access), "port_rejected");
+  port.emit({
+    eventId: "evt_important_after_reject",
+    executionId: "exec_1",
+    revision: 2,
+    occurredAt: 1_000,
+    type: "important_event",
+    summary: "late important event",
+  });
+  await flush();
+
+  const record = await journal.get("exec_1");
+  assert.equal(record?.lastIssue?.code, "rejected_after_start");
+  assert.equal(record?.notifications.length, 0);
+});
+
+test("an abort after reservation records a cancelled pre-dispatch state", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const controller = new AbortController();
+  const wrapped: ExecutionJournal = {
+    ...journal,
+    async reserve(record) {
+      controller.abort();
+      return journal.reserve(record);
+    },
+  };
+  const { runtime, port } = createRuntime({ journal: wrapped });
+
+  await expectCode(
+    runtime.start(request(), access, controller.signal),
+    "cancelled"
+  );
+  const record = await journal.get("exec_1");
+  assert.equal(record?.phase, "rejected");
+  assert.equal(record?.lastKnown?.status, "cancelled");
+  assert.match(record?.lastKnown?.summary ?? "", /before dispatch/);
+  await expectCode(runtime.start(request(), access), "cancelled");
+
+  port.emit({
+    eventId: "evt_late_after_cancel",
+    executionId: "exec_1",
+    revision: 2,
+    occurredAt: 1_000,
+    type: "completed",
+    summary: "late",
+  });
+  await flush();
+  assert.equal(
+    (await journal.get("exec_1"))?.lastIssue?.code,
+    "rejected_after_start"
+  );
+  assert.equal(
+    (await runtime.getStatus("exec_1", access)).status,
+    "cancelled",
+    "a late event does not replace the recorded cancellation"
+  );
+});
+
 test("a rejected start replays as rejected and stays failed", async () => {
   const { runtime, port } = createRuntime({
     async startImpl() {
@@ -1171,6 +1717,82 @@ test("a prepared reservation can be replayed without dispatch", async () => {
     assert.equal(result.executionId, "exec_prepared");
   }
   assert.equal(port.starts.length, 0);
+  await runtime.shutdown();
+});
+
+test("cancelling a prepared reservation releases resources without a port call", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const binding = { portId: "port", scopeId: "scope" };
+  const preparedRequest = request({
+    idempotencyKey: "prepared_key",
+    resourceKeys: ["actor:1"],
+  });
+  const fingerprint = computeRequestFingerprint({
+    origin: preparedRequest,
+    binding,
+    capability: preparedRequest.capability,
+    arguments: preparedRequest.arguments,
+    resourceKeys: preparedRequest.resourceKeys,
+  });
+  await journal.reserve({
+    executionId: "exec_prepared",
+    origin: preparedRequest,
+    binding,
+    capability: preparedRequest.capability,
+    idempotencyKey: "prepared_key",
+    requestFingerprint: fingerprint,
+    resourceKeys: ["actor:1"],
+    version: 0,
+    phase: "prepared",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    knowledge: "unknown",
+    refSync: "none",
+    notifications: [],
+  });
+  const port = createFakePort();
+  const runtime = createExecutionRuntime({
+    port: port.port,
+    journal,
+    originValidator: {
+      async validate() {
+        return { valid: true };
+      },
+    },
+    sessions: createSessions().sessions,
+    generateExecutionId: () => "exec_next",
+    clock: () => 2_000,
+  });
+
+  const cancelled = await runtime.cancel(
+    "exec_prepared",
+    { requestId: "cancel_1", reason: "not needed" },
+    access
+  );
+  assert.equal(cancelled.kind, "already_terminal");
+  if (cancelled.kind === "already_terminal") {
+    assert.equal(cancelled.snapshot.status, "cancelled");
+    assert.match(cancelled.snapshot.summary, /before dispatch/);
+  }
+  assert.equal(port.cancels(), 0);
+  const rejected = await journal.get("exec_prepared");
+  assert.equal(rejected?.phase, "rejected");
+  assert.equal(rejected?.cancelIntent?.state, "confirmed");
+  assert.equal(rejected?.lastIssue?.code, "cancelled_before_dispatch");
+  assert.deepEqual(
+    await journal.listPending({ limit: 10 }),
+    { records: [] }
+  );
+
+  const next = await runtime.start(
+    request({
+      idempotencyKey: "next_key",
+      toolCallId: "call_2",
+      resourceKeys: ["actor:1"],
+    }),
+    access
+  );
+  assert.equal(next.kind, "accepted");
   await runtime.shutdown();
 });
 

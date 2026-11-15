@@ -46,6 +46,7 @@ function resourceView(): ResourceView {
             entries: [
               knowledgeEntry({
                 id: "entry_1",
+                sourceId: "intro",
                 content: "A furnace needs eight cobblestone.",
               }),
             ],

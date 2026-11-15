@@ -4,7 +4,7 @@ import type {
   ExecutionOrigin,
 } from "@ludens/core/execution/types.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { isExecutionTerminalStatus } from "@ludens/core/execution/types.ts";
+import { isExecutionClosed } from "@ludens/core/execution/types.ts";
 import {
   ExecutionError,
   invalidExecutionInput,
@@ -74,13 +74,7 @@ function sameBinding(
 }
 
 function holdsResources(record: ExecutionControlRecord): boolean {
-  if (record.phase === "rejected") {
-    return false;
-  }
-  return !(
-    record.lastKnown !== undefined &&
-    isExecutionTerminalStatus(record.lastKnown.status)
-  );
+  return !isExecutionClosed(record);
 }
 
 function cloneRecord(

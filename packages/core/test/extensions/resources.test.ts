@@ -7,6 +7,7 @@ import {
 } from "@ludens/core/extensions/errors.ts";
 import type { ExtensionErrorCode } from "@ludens/core/extensions/errors.ts";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
+import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
 import type {
   CapabilityDescriptor,
   ResourceAccessContext,
@@ -282,6 +283,222 @@ test("item, content, provider, and response limits are visible", async () => {
   assert.ok(bytePage.entries.length < 3);
   assert.ok(
     bytePage.issues.some((item) => item.code === "query_budget_exceeded")
+  );
+});
+
+test("byte-budget trimming drops references from providers without entries", async () => {
+  const first = knowledgeProvider({
+    id: "knowledge_a",
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_a",
+            sourceId: "doc_a",
+            content: "a".repeat(1_200),
+          }),
+        ],
+        references: [
+          documentReference({
+            id: "ref_a",
+            documentId: "doc_a",
+            contentHash: "hash_a",
+          }),
+        ],
+      });
+    },
+  });
+  const second = knowledgeProvider({
+    id: "knowledge_b",
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_b",
+            sourceId: "doc_b",
+            content: "b".repeat(1_200),
+          }),
+        ],
+        references: [
+          documentReference({
+            id: "ref_b",
+            documentId: "doc_b",
+            contentHash: "hash_b",
+          }),
+        ],
+      });
+    },
+  });
+  const { service } = makeService([first, second], {
+    limits: { maxResponseBytes: 2_400 },
+  });
+
+  const result = await service.query(
+    { source: "knowledge", query: "rules" },
+    service.createCallContext()
+  );
+  assert.equal(result.entries.length, 1);
+  assert.equal(
+    result.references.length,
+    1,
+    "references belong only to providers with accepted entries"
+  );
+  assert.deepEqual(
+    decodeResourceIdentity(result.entries[0]?.sourceId),
+    { kind: "document", providerId: "knowledge_a", key: "doc_a" },
+    "the retained entry belongs to the first provider"
+  );
+  assert.deepEqual(
+    decodeResourceIdentity(result.references[0]?.documentId),
+    { kind: "document", providerId: "knowledge_a", key: "doc_a" },
+    "the retained reference belongs to the same provider as the entry"
+  );
+  assert.equal(result.truncated, true);
+});
+
+test("entry trimming does not pay for another provider's references", async () => {
+  const small = knowledgeProvider({
+    id: "knowledge_a",
+    async search() {
+      return completeResult({
+        entries: [knowledgeEntry({ id: "entry_a", sourceId: "doc_a" })],
+        references: [
+          documentReference({ id: "ref_a", documentId: "doc_a" }),
+        ],
+      });
+    },
+  });
+  const heavyDocuments = Array.from(
+    { length: 200 },
+    (_, index) => `doc_b_${index}`
+  );
+  const referenceHeavy = knowledgeProvider({
+    id: "knowledge_b",
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_b",
+            sourceId: "doc_b",
+            references: heavyDocuments,
+          }),
+        ],
+        references: heavyDocuments.map((documentId, index) =>
+          documentReference({
+            id: `ref_b_${index}`,
+            documentId,
+            contentHash: `hash_b_${index}`,
+          })
+        ),
+      });
+    },
+  });
+  const { service } = makeService([small, referenceHeavy], {
+    limits: { maxResponseBytes: 5_000 },
+  });
+
+  const result = await service.query(
+    { source: "knowledge", query: "rules" },
+    service.createCallContext()
+  );
+  assert.equal(
+    result.entries.length,
+    1,
+    "the entry is affordable once the removed provider's references are gone"
+  );
+  assert.equal(result.references.length, 1);
+  assert.deepEqual(
+    decodeResourceIdentity(result.references[0]?.documentId),
+    { kind: "document", providerId: "knowledge_a", key: "doc_a" }
+  );
+});
+
+test("same-provider references follow document linkage", async () => {
+  const provider = knowledgeProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_1",
+            sourceId: "doc_1",
+            content: "a".repeat(1_200),
+          }),
+          knowledgeEntry({
+            id: "entry_2",
+            sourceId: "doc_2",
+            content: "b".repeat(1_200),
+          }),
+        ],
+        references: [
+          documentReference({ id: "ref_1", documentId: "doc_1" }),
+          documentReference({ id: "ref_2", documentId: "doc_2" }),
+        ],
+      });
+    },
+  });
+  const { service } = makeService([provider], {
+    limits: { maxResponseBytes: 2_400 },
+  });
+
+  const result = await service.query(
+    { source: "knowledge", query: "rules" },
+    service.createCallContext()
+  );
+  assert.equal(result.entries.length, 1);
+  assert.deepEqual(
+    result.references
+      .map((reference) => decodeResourceIdentity(reference.documentId))
+      .map((identity) => identity?.key),
+    ["doc_1"],
+    "a reference for a removed document is not retained by provider identity alone"
+  );
+});
+
+test("associated and shared document references survive trimming", async () => {
+  const provider = knowledgeProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "entry_1",
+            sourceId: "doc_1",
+            references: ["doc_2", "doc_shared"],
+            content: "a".repeat(1_200),
+          }),
+          knowledgeEntry({
+            id: "entry_2",
+            sourceId: "doc_2",
+            references: ["doc_shared"],
+            content: "b".repeat(1_200),
+          }),
+        ],
+        references: [
+          documentReference({ id: "ref_1", documentId: "doc_1" }),
+          documentReference({ id: "ref_2", documentId: "doc_2" }),
+          documentReference({
+            id: "ref_shared",
+            documentId: "doc_shared",
+          }),
+        ],
+      });
+    },
+  });
+  const { service } = makeService([provider], {
+    limits: { maxResponseBytes: 3_200 },
+  });
+
+  const result = await service.query(
+    { source: "knowledge", query: "rules" },
+    service.createCallContext()
+  );
+  assert.equal(result.entries.length, 1);
+  assert.deepEqual(
+    result.references
+      .map((reference) => decodeResourceIdentity(reference.documentId))
+      .map((identity) => identity?.key)
+      .sort(),
+    ["doc_1", "doc_2", "doc_shared"],
+    "associated and shared references linked by the retained entry stay"
   );
 });
 
