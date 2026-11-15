@@ -8,3 +8,5 @@ export * from "@ludens/core/reasoning";
 export * from "@ludens/core/events";
 export * from "@ludens/core/execution";
 export * from "@ludens/core/extensions";
+export * from "@ludens/core/hooks";
+export * from "@ludens/core/metrics";
