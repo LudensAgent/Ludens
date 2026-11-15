@@ -4,7 +4,10 @@ import test from "node:test";
 import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
 import { createSimpleAgentRequestBuilder } from "@ludens/core/agent/request-builder.ts";
 import { createEventManager } from "@ludens/core/events/event-manager.ts";
-import { createSessionWakeupPort } from "@ludens/core/events/wakeup.ts";
+import {
+  createInMemoryWakeupDeliveryStore,
+  createSessionWakeupPort,
+} from "@ludens/core/events/wakeup.ts";
 import type { ResourceView } from "@ludens/core/extensions/resources.ts";
 import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
 import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
@@ -357,17 +360,9 @@ test("real research continues after main handoff without polluting the main sess
   ]);
   const run = await sessions.createRun(session.id, turn.id, "fast");
 
-  const deliveries = new Map<string, { turnId: string; runId?: string }>();
   const wakeup = createSessionWakeupPort({
     sessions,
-    delivery: {
-      async find(key) {
-        return deliveries.get(key) ?? null;
-      },
-      async save(key, record) {
-        deliveries.set(key, record);
-      },
-    },
+    delivery: createInMemoryWakeupDeliveryStore(),
     async startTurn(input) {
       await sessions.updateTurnStatus(
         input.sessionId,

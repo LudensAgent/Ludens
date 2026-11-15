@@ -47,12 +47,19 @@ import type {
   MindEvent,
   MindEventContext,
 } from "@ludens/core/events/types.ts";
-import { createSessionWakeupPort } from "@ludens/core/events/wakeup.ts";
+import {
+  createInMemoryWakeupDeliveryStore,
+  createSessionWakeupPort,
+  createWakeupDeliveryKey,
+  turnEndedBeforeRunMessage,
+} from "@ludens/core/events/wakeup.ts";
 import type {
   RunInterruptPort,
   SessionWakeupStartInput,
   SessionWakeupStartResult,
+  WakeupAcceptance,
   WakeupDeliveryRecord,
+  WakeupDeliveryStore,
   WakeupPort,
 } from "@ludens/core/events/wakeup.ts";
 import {
@@ -96,9 +103,17 @@ import { createReasoningModeRequestTool } from "@ludens/core/reasoning/request-t
 import type { ReasoningProfiles } from "@ludens/core/reasoning/types.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import type { SessionErrorCode } from "@ludens/core/session/errors.ts";
+import {
+  createInMemorySessionLeaseStore,
+  createSessionLeaseOwnerId,
+  DEFAULT_SESSION_LEASE_TTL_MS,
+  SessionLeaseError,
+  type SessionLease,
+} from "@ludens/core/session/lease.ts";
 import type { IdPrefix, SessionManager } from "@ludens/core/session/session-manager.ts";
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
 import { validateMindTrigger } from "@ludens/core/session/session-validation.ts";
+import { isTerminalStatus } from "@ludens/core/session/storage.ts";
 import type {
   MindRun,
   MindSession,
@@ -137,6 +152,7 @@ import {
   MindRuntimeError,
 } from "@ludens/core/runtime/errors.ts";
 import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
+import { CLEANUP_STEP_NAMES } from "@ludens/core/runtime/types.ts";
 import type {
   CreateMindSessionInput,
   MindRuntimeAdapterOptions,
@@ -150,6 +166,16 @@ import type {
   MindRuntimeSessionStatus,
   MindRuntimeSubagentOptions,
   PublishMindEventInput,
+  CleanupFailure,
+  CleanupItem,
+  CleanupReport,
+  CleanupStatus,
+  CleanupStepName,
+  MindRuntimeRecoveryReport,
+  RecoveryStageStatus,
+  ShutdownOptions,
+  WakeupDeliveryRecoveryIssueCode,
+  WakeupDeliveryRecoveryReport,
 } from "@ludens/core/runtime/types.ts";
 
 interface ResolvedSubagentOptions {
@@ -169,6 +195,8 @@ interface NoticeSource {
 interface NoticeDeliveryPass {
   /** Notices observed in this pass, including wakeup-pending results. */
   observed: number;
+  /** At least one notice delivery is not settled. */
+  pending: boolean;
   /** Earliest persisted retry time for a still-pending delivery. */
   retryAt?: number;
 }
@@ -190,7 +218,61 @@ interface SessionComposition {
   /** Set only for the Run that currently owns this composition. */
   requestBuilder: AgentRequestBuilder | null;
 
+  /** Per-ingress stop evidence for the shutdown report. */
+  stopIngressSteps(
+    skip: ReadonlySet<string>,
+    wait: CleanupWait
+  ): Promise<CleanupStepReport>;
+
+  /** Per-resource disposal evidence. Idempotent per step. */
+  cleanupSteps(
+    skip: ReadonlySet<string>,
+    wait: CleanupWait
+  ): Promise<CleanupStepReport>;
+
   dispose(): Promise<void>;
+}
+
+type CleanupWaitResult =
+  | { status: "completed" }
+  | { status: "failed"; error: unknown }
+  | { status: "timed_out" };
+
+type CleanupWait = (
+  promise: Promise<unknown>
+) => Promise<CleanupWaitResult>;
+
+interface CleanupStepFailure extends CleanupFailure {
+  cause?: unknown;
+}
+
+interface CleanupStepReport {
+  completed: CleanupStepName[];
+  failed: CleanupStepFailure[];
+  pending: CleanupStepName[];
+}
+
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+const BLOCKING_SESSION_REPAIRS = new Set(["orphan_run"]);
+const PARTIAL_SESSION_REPAIRS = new Set([
+  "execution_ref_missing_evidence",
+  "execution_ref_missing_correlation",
+  "execution_ref_missing_capability",
+  "execution_ref_invalid_correlation",
+  "execution_ref_conflict",
+  "active_context_corrupt",
+]);
+
+function cleanupError(error: unknown): CleanupFailure["error"] {
+  const code =
+    isRecord(error) && typeof error.code === "string"
+      ? error.code
+      : undefined;
+  return {
+    ...(code === undefined ? {} : { code }),
+    message: errorMessage(error),
+  };
 }
 
 interface CompositionContext {
@@ -243,6 +325,12 @@ interface StartRunInput {
   signals: readonly ContextSignal[];
   wakeup?: WakeupRunInput;
   signal?: AbortSignal;
+
+  /**
+   * Called after the Turn and Run were accepted, before the AgentLoop runs.
+   * A rejection marks the Run failed and prevents execution.
+   */
+  onRunAccepted?: (accepted: WakeupAcceptance) => Promise<void>;
 }
 
 interface ValidatedRunInput {
@@ -654,6 +742,22 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
         );
       }
     }
+    if (events.wakeupDelivery !== undefined) {
+      assertMethods(events.wakeupDelivery, "events.wakeupDelivery", [
+        "find",
+        "save",
+      ]);
+      for (const method of ["list", "clearSession"] as const) {
+        const value = (events.wakeupDelivery as Record<string, unknown>)[
+          method
+        ];
+        if (value !== undefined && typeof value !== "function") {
+          throw invalidConfiguration(
+            `events.wakeupDelivery.${method} must be a function`
+          );
+        }
+      }
+    }
     if (
       events.maxEventsPerProcess !== undefined &&
       !isPositiveInteger(events.maxEventsPerProcess)
@@ -844,6 +948,38 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
   }
   if (input.generateId !== undefined) {
     assertFunction(input.generateId, "generateId");
+  }
+
+  const lease = input.lease;
+  if (lease !== undefined) {
+    if (!isRecord(lease)) {
+      throw invalidConfiguration("lease must be an object");
+    }
+    if (lease.store !== undefined) {
+      assertMethods(lease.store, "lease.store", [
+        "acquire",
+        "withFence",
+        "renew",
+        "release",
+        "inspect",
+      ]);
+    }
+    if (
+      lease.ttlMs !== undefined &&
+      !isPositiveInteger(lease.ttlMs)
+    ) {
+      throw invalidConfiguration(
+        "lease.ttlMs must be a positive integer"
+      );
+    }
+    if (
+      lease.ownerId !== undefined &&
+      !isNonEmptyString(lease.ownerId)
+    ) {
+      throw invalidConfiguration(
+        "lease.ownerId must be a non-empty string"
+      );
+    }
   }
 
   return input as unknown as MindRuntimeInstOptions;
@@ -1423,6 +1559,96 @@ async function createSessionComposition(
     telemetry
   );
 
+  /**
+   * Cleanup steps are long-lived across shutdown retries. A timed-out wait
+   * does not fail the underlying operation: the same promise is reused by the
+   * next attempt. A completed step is never started again; an explicitly
+   * failed step may be retried.
+   */
+  const settledCleanup = new Set<CleanupStepName>();
+  const inFlightCleanup = new Map<
+    CleanupStepName,
+    Promise<void>
+  >();
+  const startCleanupStep = (
+    name: CleanupStepName,
+    task: () => Promise<unknown>
+  ): Promise<void> => {
+    if (settledCleanup.has(name)) {
+      return Promise.resolve();
+    }
+    const existing = inFlightCleanup.get(name);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const promise = (async () => {
+      try {
+        await task();
+        settledCleanup.add(name);
+      } finally {
+        inFlightCleanup.delete(name);
+      }
+    })();
+    inFlightCleanup.set(name, promise);
+    return promise;
+  };
+
+  const cleanupResources = async (
+    skip: ReadonlySet<string>,
+    wait: CleanupWait
+  ): Promise<CleanupStepReport> => {
+    const completed: CleanupStepName[] = [];
+    const failed: CleanupStepFailure[] = [];
+    const pending: CleanupStepName[] = [];
+    const record = async (
+      name: CleanupStepName,
+      task: () => Promise<unknown>
+    ): Promise<void> => {
+      const outcome = await wait(startCleanupStep(name, task));
+      if (outcome.status === "completed") {
+        completed.push(name);
+      } else if (outcome.status === "timed_out") {
+        pending.push(name);
+      } else {
+        failed.push({
+          name,
+          error: cleanupError(outcome.error),
+          cause: outcome.error,
+        });
+      }
+    };
+    for (const [index, ingress] of ingresses.entries()) {
+      const name = `event_ingress:${index}:dispose` as const;
+      if (!skip.has(name)) {
+        await record(name, () => ingress.dispose());
+      }
+    }
+    for (const [index, runtime] of [
+      execution,
+      subagentExecution,
+    ].entries()) {
+      if (runtime === null) {
+        continue;
+      }
+      const name =
+        index === 0
+          ? CLEANUP_STEP_NAMES.executionRuntime
+          : CLEANUP_STEP_NAMES.subagentRuntime;
+      if (!skip.has(name)) {
+        await record(name, () => runtime.shutdown());
+      }
+    }
+    if (extensions !== null && !skip.has(CLEANUP_STEP_NAMES.adapter)) {
+      // A prior shutdown may have closed the registry with pending adapter
+      // cleanup; retry that before the normal shutdown pass.
+      await record(CLEANUP_STEP_NAMES.adapter, async () => {
+        await extensions.retryCleanup();
+        await extensions.shutdown();
+      });
+    }
+    return { completed, failed, pending };
+  };
+
   return {
     session,
     tools,
@@ -1443,35 +1669,51 @@ async function createSessionComposition(
             : { adapterInitialContextAt }),
         }),
     requestBuilder: null,
+    async stopIngressSteps(skip, wait) {
+      const completed: CleanupStepName[] = [];
+      const failed: CleanupStepFailure[] = [];
+      const pending: CleanupStepName[] = [];
+      for (const [index, ingress] of ingresses.entries()) {
+        const name = `event_ingress:${index}:stop` as const;
+        if (skip.has(name)) {
+          continue;
+        }
+        const outcome = await wait(
+          startCleanupStep(name, () => ingress.stop())
+        );
+        if (outcome.status === "completed") {
+          completed.push(name);
+        } else if (outcome.status === "timed_out") {
+          pending.push(name);
+        } else {
+          failed.push({
+            name,
+            error: cleanupError(outcome.error),
+            cause: outcome.error,
+          });
+        }
+      }
+      return { completed, failed, pending };
+    },
+    cleanupSteps: cleanupResources,
     async dispose() {
-      let firstError: unknown;
-      for (const ingress of ingresses) {
-        try {
-          await ingress.dispose();
-        } catch (error) {
-          firstError ??= error;
+      const result = await cleanupResources(
+        new Set(),
+        async (promise) => {
+          try {
+            await promise;
+            return { status: "completed" };
+          } catch (error) {
+            return { status: "failed", error };
+          }
         }
-      }
-      for (const runtime of [execution, subagentExecution]) {
-        try {
-          await runtime?.shutdown();
-        } catch (error) {
-          firstError ??= error;
-        }
-      }
-      try {
-        await ownedExtensions?.shutdown();
-      } catch (error) {
-        firstError ??= isExtensionError(error)
-          ? new MindRuntimeError(
-              "cleanup_failed",
-              error.message,
-              { cause: error }
-            )
-          : error;
-      }
-      if (firstError !== undefined) {
-        throw firstError;
+      );
+      if (result.failed.length > 0) {
+        throw new MindRuntimeError(
+          "cleanup_failed",
+          result.failed[0].error.message,
+          { cause: result.failed[0].cause }
+        );
       }
     },
   };
@@ -1506,8 +1748,250 @@ export function createMindRuntimeInst(
         };
 
   const profiles = validateProfiles(options.profiles);
+  const pendingStoreOwned =
+    options.reasoning?.pendingStore === undefined;
+  const subagentArtifactsOwned =
+    options.subagents !== undefined &&
+    options.subagents.artifacts === undefined;
+  const subagentJournalOwned =
+    options.subagents !== undefined &&
+    options.subagents.journal === undefined;
+
+  const leaseStore =
+    options.lease?.store ??
+    createInMemorySessionLeaseStore({ clock });
+  const leaseTtlMs =
+    options.lease?.ttlMs ?? DEFAULT_SESSION_LEASE_TTL_MS;
+  const leaseOwnerId =
+    options.lease?.ownerId ?? createSessionLeaseOwnerId();
+  let heldLease: SessionLease | null = null;
+  let creationLeaseHeld = false;
+  let leaseLost = false;
+  let leaseGeneration = 0;
+  let leaseRenewTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeRun: ActiveRun | null = null;
+
+  const stopLeaseRenewal = (): void => {
+    if (leaseRenewTimer !== null) {
+      clearTimeout(leaseRenewTimer);
+      leaseRenewTimer = null;
+    }
+  };
+
+  const markLeaseLost = (reason: string): MindRuntimeError => {
+    leaseLost = true;
+    leaseGeneration += 1;
+    stopLeaseRenewal();
+    activeRun?.controller.abort(reason);
+    return new MindRuntimeError("lease_lost", reason);
+  };
+
+  /**
+   * Renews only the lease generation that scheduled the attempt. A release or
+   * new acquisition during the store call invalidates the result instead of
+   * resurrecting a stale lease.
+   */
+  const renewLease = async (
+    lease: SessionLease,
+    generation: number
+  ): Promise<void> => {
+    let result;
+    try {
+      result = await leaseStore.renew({
+        sessionId: lease.sessionId,
+        ownerId: leaseOwnerId,
+        fencingToken: lease.fencingToken,
+        ttlMs: leaseTtlMs,
+      });
+    } catch (error) {
+      if (generation !== leaseGeneration) {
+        return;
+      }
+      throw markLeaseLost(
+        `session ${lease.sessionId} lease renewal failed: ${errorMessage(error)}`
+      );
+    }
+    if (
+      generation !== leaseGeneration ||
+      heldLease === null ||
+      heldLease.sessionId !== lease.sessionId ||
+      heldLease.fencingToken !== lease.fencingToken
+    ) {
+      return;
+    }
+    if (!result.renewed || result.lease === undefined) {
+      throw markLeaseLost(
+        `session ${lease.sessionId} lease is no longer owned: ${
+          result.reason ?? "unknown"
+        }`
+      );
+    }
+    heldLease = result.lease;
+  };
+
+  const scheduleLeaseRenewal = (): void => {
+    stopLeaseRenewal();
+    if (heldLease === null || leaseLost) {
+      return;
+    }
+    const delay = Math.min(
+      MAX_TIMER_DELAY_MS,
+      Math.max(1_000, Math.floor(leaseTtlMs / 3))
+    );
+    const generation = leaseGeneration;
+    const timer = setTimeout(() => {
+      leaseRenewTimer = null;
+      const lease = heldLease;
+      if (
+        lease === null ||
+        leaseLost ||
+        generation !== leaseGeneration
+      ) {
+        return;
+      }
+      void renewLease(lease, generation).then(
+        () => {
+          if (
+            heldLease !== null &&
+            !leaseLost &&
+            generation === leaseGeneration
+          ) {
+            scheduleLeaseRenewal();
+          }
+        },
+        () => undefined
+      );
+    }, delay);
+    timer.unref();
+    leaseRenewTimer = timer;
+  };
+
+  const acquireLease = async (
+    sessionId: SessionId
+  ): Promise<SessionLease> => {
+    if (heldLease !== null && heldLease.sessionId !== sessionId) {
+      throw new MindRuntimeError(
+        "session_busy",
+        `runtime already holds a lease for session ${heldLease.sessionId}`
+      );
+    }
+    let result;
+    try {
+      result = await leaseStore.acquire({
+        sessionId,
+        ownerId: leaseOwnerId,
+        ttlMs: leaseTtlMs,
+      });
+    } catch (error) {
+      throw new MindRuntimeError(
+        "storage_unavailable",
+        `session ${sessionId} lease acquire failed: ${errorMessage(error)}`,
+        { cause: error }
+      );
+    }
+    if (!result.acquired) {
+      throw new MindRuntimeError(
+        "session_busy",
+        `session ${sessionId} is owned by another runtime (${result.lease.ownerId})`
+      );
+    }
+    leaseGeneration += 1;
+    heldLease = result.lease;
+    leaseLost = false;
+    scheduleLeaseRenewal();
+    return result.lease;
+  };
+
+  const releaseLease = async (sessionId: SessionId): Promise<void> => {
+    const lease = heldLease;
+    if (lease === null || lease.sessionId !== sessionId) {
+      return;
+    }
+    leaseGeneration += 1;
+    stopLeaseRenewal();
+    heldLease = null;
+    creationLeaseHeld = false;
+    const wasLost = leaseLost;
+    leaseLost = false;
+    let result;
+    try {
+      result = await leaseStore.release({
+        sessionId,
+        ownerId: leaseOwnerId,
+        fencingToken: lease.fencingToken,
+      });
+    } catch (error) {
+      heldLease = lease;
+      leaseLost = wasLost;
+      scheduleLeaseRenewal();
+      throw new MindRuntimeError(
+        "storage_unavailable",
+        `session ${sessionId} lease release failed: ${errorMessage(error)}`,
+        { cause: error }
+      );
+    }
+    if (!result.released && !wasLost) {
+      heldLease = lease;
+      leaseLost = wasLost;
+      scheduleLeaseRenewal();
+      throw new MindRuntimeError(
+        "lease_lost",
+        `session ${sessionId} lease could not be released: ${
+          result.reason ?? "another runtime owns it"
+        }`
+      );
+    }
+  };
+
+  /**
+   * Runs one Session write under the lease store's per-Session fence. The
+   * ownership check and the write commit are serialized against acquire /
+   * release, so a takeover cannot interleave after a successful check.
+   */
+  const withLeaseWrite = async <T>(
+    sessionId: SessionId,
+    task: () => Promise<T>
+  ): Promise<T> => {
+    const lease = heldLease;
+    if (lease === null || lease.sessionId !== sessionId) {
+      throw new MindRuntimeError(
+        "lease_lost",
+        `runtime does not hold a lease for session ${sessionId}`
+      );
+    }
+    if (leaseLost) {
+      throw new MindRuntimeError(
+        "lease_lost",
+        `session ${sessionId} lease was lost`
+      );
+    }
+    try {
+      return await leaseStore.withFence(
+        {
+          sessionId,
+          ownerId: leaseOwnerId,
+          fencingToken: lease.fencingToken,
+          ttlMs: leaseTtlMs,
+        },
+        task
+      );
+    } catch (error) {
+      if (error instanceof SessionLeaseError) {
+        if (error.code === "lease_store_unavailable") {
+          throw new MindRuntimeError(
+            "storage_unavailable",
+            error.message,
+            { cause: error }
+          );
+        }
+        throw markLeaseLost(error.message);
+      }
+      throw error;
+    }
+  };
+
   let preparedSessionId: string | undefined;
-  const sessions = createSessionManager({
+  const rawSessions = createSessionManager({
     storage: options.storage,
     clock,
     generateId: (prefix: IdPrefix) => {
@@ -1519,6 +2003,92 @@ export function createMindRuntimeInst(
       return generateId(prefix);
     },
   });
+  // Every Session-mutating method runs under the lease fence. Reads stay
+  // direct. The fence and the write are serialized against acquire/release,
+  // so a takeover cannot interleave after a successful ownership check.
+  const sessions: SessionManager = {
+    ...rawSessions,
+    async create(worldSessionId, adapterId) {
+      if (!creationLeaseHeld || heldLease === null) {
+        throw new MindRuntimeError(
+          "lease_lost",
+          "runtime does not hold a creation lease"
+        );
+      }
+      const sessionId = heldLease.sessionId;
+      return withLeaseWrite(sessionId, () =>
+        rawSessions.create(worldSessionId, adapterId)
+      );
+    },
+    restore: (sessionId) =>
+      withLeaseWrite(sessionId, () => rawSessions.restore(sessionId)),
+    suspend: (sessionId) =>
+      withLeaseWrite(sessionId, () => rawSessions.suspend(sessionId)),
+    close: (sessionId) =>
+      withLeaseWrite(sessionId, () => rawSessions.close(sessionId)),
+    appendMessages: (sessionId, messages) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.appendMessages(sessionId, messages)
+      ),
+    saveActiveContext: (sessionId, snapshot, expectedVersion) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.saveActiveContext(
+          sessionId,
+          snapshot,
+          expectedVersion
+        )
+      ),
+    saveCheckpoint: (sessionId, draft, expectedVersion) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.saveCheckpoint(sessionId, draft, expectedVersion)
+      ),
+    createTurn: (sessionId, trigger) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.createTurn(sessionId, trigger)
+      ),
+    updateTurnStatus: (sessionId, turnId, status, failure) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.updateTurnStatus(
+          sessionId,
+          turnId,
+          status,
+          failure
+        )
+      ),
+    createRun: (sessionId, turnId, mode) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.createRun(sessionId, turnId, mode)
+      ),
+    setReasoningMode: (sessionId, mode) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.setReasoningMode(sessionId, mode)
+      ),
+    updateRunStatus: (sessionId, runId, status, failure) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.updateRunStatus(
+          sessionId,
+          runId,
+          status,
+          failure
+        )
+      ),
+    incrementRunCounters: (sessionId, runId, delta) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.incrementRunCounters(sessionId, runId, delta)
+      ),
+    recordExecutionRef: (ref) =>
+      withLeaseWrite(ref.sessionId, () =>
+        rawSessions.recordExecutionRef(ref)
+      ),
+    closeUnresolvedToolCalls: (sessionId, runId, reason) =>
+      withLeaseWrite(sessionId, () =>
+        rawSessions.closeUnresolvedToolCalls(
+          sessionId,
+          runId,
+          reason
+        )
+      ),
+  };
 
   let modes: ReasoningModeManager;
   try {
@@ -1646,7 +2216,12 @@ export function createMindRuntimeInst(
 
   let active: SessionComposition | null = null;
   let shuttingDown = false;
-  let shutdownPromise: Promise<void> | null = null;
+  let shutdownCompleted = false;
+  let shutdownReport: CleanupReport | null = null;
+  let shutdownInFlight: Promise<CleanupReport> | null = null;
+  const shutdownCompletedItems = new Set<string>();
+  const shutdownFailedItems = new Map<string, CleanupFailure>();
+  const shutdownInFlightSteps = new Map<string, Promise<void>>();
   let queueTail: Promise<unknown> = Promise.resolve();
   let deliveryTail: Promise<void> = Promise.resolve();
   const deliveryTimers = new Map<
@@ -1657,7 +2232,6 @@ export function createMindRuntimeInst(
   let runInProgress = false;
   let runCompletion: Promise<void> | null = null;
   let resolveRunCompletion: (() => void) | null = null;
-  let activeRun: ActiveRun | null = null;
 
   let startRunRef:
     | ((input: StartRunInput) => Promise<MindRuntimeRunResult>)
@@ -1665,11 +2239,27 @@ export function createMindRuntimeInst(
   let scheduleExecutionNotice: (sessionId: SessionId) => void = () =>
     undefined;
 
-  const wakeupDeliveries = new Map<
-    SessionId,
-    Map<string, WakeupDeliveryRecord>
-  >();
+  const wakeupDeliveryStore: WakeupDeliveryStore =
+    options.events?.wakeupDelivery ??
+    createInMemoryWakeupDeliveryStore();
   const wakeupPorts = new Map<SessionId, WakeupPort>();
+  const wakeupKey = createWakeupDeliveryKey;
+  const scopedDelivery = (
+    sessionId: SessionId
+  ): Pick<WakeupDeliveryStore, "find" | "save"> => ({
+    find(deliveryKey) {
+      return wakeupDeliveryStore.find(
+        wakeupKey(sessionId, deliveryKey)
+      );
+    },
+    save(deliveryKey, record) {
+      const scopedKey = wakeupKey(sessionId, deliveryKey);
+      return wakeupDeliveryStore.save(scopedKey, {
+        ...record,
+        deliveryKey: scopedKey,
+      });
+    },
+  });
 
   const wakeupStartTurn = async (
     input: SessionWakeupStartInput
@@ -1677,31 +2267,97 @@ export function createMindRuntimeInst(
     // Sessions cannot be created before the factory returns, so a wakeup can
     // only arrive after startRun is installed.
     const startRun = startRunRef!;
-    try {
-      const result = await startRun({
-        sessionId: input.sessionId,
-        trigger: input.turn.trigger,
-        focus: {},
-        signals: [],
-        wakeup: {
-          existingTurn: input.turn,
-          ...(input.contextRetrievalPlan === undefined
-            ? {}
-            : { retrievalPlan: input.contextRetrievalPlan }),
-          ...(input.decision.suggestedMode === undefined
-            ? {}
-            : {
-                suggestedMode: input.decision.suggestedMode,
-                suggestionReason: input.decision.reason,
-              }),
-        },
-        ...(input.signal === undefined
+    let acceptedRunId: RunId | undefined;
+    let settled = false;
+    let resolveAccepted: () => void = () => undefined;
+    let rejectAccepted: (error: unknown) => void = () => undefined;
+    const accepted = new Promise<void>((resolve, reject) => {
+      resolveAccepted = resolve;
+      rejectAccepted = reject;
+    });
+    const completion = startRun({
+      sessionId: input.sessionId,
+      trigger: input.turn.trigger,
+      focus: {},
+      signals: [],
+      wakeup: {
+        existingTurn: input.turn,
+        ...(input.contextRetrievalPlan === undefined
           ? {}
-          : { signal: input.signal }),
-      });
-      return { started: true, runId: result.runId };
+          : { retrievalPlan: input.contextRetrievalPlan }),
+        ...(input.decision.suggestedMode === undefined
+          ? {}
+          : {
+              suggestedMode: input.decision.suggestedMode,
+              suggestionReason: input.decision.reason,
+            }),
+      },
+      async onRunAccepted(acceptedInfo) {
+        // Set before the callback: createRun already succeeded, so a store
+        // failure must not be reported as "no Run started".
+        acceptedRunId = acceptedInfo.runId;
+        try {
+          await input.onAccepted?.(acceptedInfo);
+        } catch (error) {
+          if (!settled) {
+            settled = true;
+            rejectAccepted(error);
+          }
+          throw error;
+        }
+        if (!settled) {
+          settled = true;
+          resolveAccepted();
+        }
+      },
+      ...(input.signal === undefined
+        ? {}
+        : { signal: input.signal }),
+    });
+    // The Run continues in the background. Its later failure is persisted by
+    // startRun and reported through onError, never as an unhandled rejection.
+    void completion.then(
+      () => {
+        // Contract guard: startRun signals acceptance before executing the
+        // loop. If that changes, fail the wakeup instead of hanging it.
+        if (!settled) {
+          settled = true;
+          rejectAccepted(
+            new Error("Run ended before acceptance was reported")
+          );
+        }
+      },
+      (error) => {
+        if (!settled) {
+          settled = true;
+          rejectAccepted(error);
+          return;
+        }
+        try {
+          options.events?.onError?.(error, {
+            kind: "wakeup_run",
+            sessionId: input.sessionId,
+          });
+        } catch {
+          // An error observer must not break the event path.
+        }
+      }
+    );
+    try {
+      await accepted;
+      return acceptedRunId === undefined
+        ? { started: false, reason: "Run acceptance was not reported" }
+        : { started: true, runId: acceptedRunId };
     } catch (error) {
-      return { started: false, reason: errorMessage(error) };
+      // Let startRun finish persisting the failed Turn/Run before reporting.
+      await completion.catch(() => undefined);
+      return acceptedRunId === undefined
+        ? { started: false, reason: errorMessage(error) }
+        : {
+            started: true,
+            runId: acceptedRunId,
+            reason: errorMessage(error),
+          };
     }
   };
 
@@ -1709,18 +2365,10 @@ export function createMindRuntimeInst(
     async wake(request) {
       let port = wakeupPorts.get(request.sessionId);
       if (port === undefined) {
-        const deliveries = new Map<string, WakeupDeliveryRecord>();
-        wakeupDeliveries.set(request.sessionId, deliveries);
         port = createSessionWakeupPort({
           sessions,
-          delivery: {
-            async find(deliveryKey) {
-              return deliveries.get(deliveryKey) ?? null;
-            },
-            async save(deliveryKey, record) {
-              deliveries.set(deliveryKey, record);
-            },
-          },
+          delivery: scopedDelivery(request.sessionId),
+          clock,
           startTurn: wakeupStartTurn,
         });
         wakeupPorts.set(request.sessionId, port);
@@ -1729,28 +2377,313 @@ export function createMindRuntimeInst(
     },
   };
 
-  const clearWakeupDeliveries = (sessionId: SessionId): void => {
+  const clearWakeupDeliveries = async (
+    sessionId: SessionId
+  ): Promise<void> => {
     wakeupPorts.delete(sessionId);
-    wakeupDeliveries.delete(sessionId);
+    await wakeupDeliveryStore.clearSession?.(sessionId);
+  };
+
+  /**
+   * Verifies persisted delivery records against SessionManager Turn/Run facts.
+   * It never starts a Run: an accepted Run is reconciled, an unresolved Turn
+   * is left pending for re-delivery, and an unknown record blocks readiness.
+   */
+  const reconcileWakeupDeliveries = async (
+    sessionId: SessionId
+  ): Promise<WakeupDeliveryRecoveryReport | null> => {
+    const storeWideIssue = "*";
+    const list = wakeupDeliveryStore.list;
+    if (list === undefined) {
+      return {
+        checked: 0,
+        delivered: 0,
+        pending: 0,
+        failed: 0,
+        updated: 0,
+        issues: [
+          {
+            deliveryKey: storeWideIssue,
+            code: "list_unsupported",
+            message:
+              "wakeup delivery store cannot list records; restart reconciliation is unavailable",
+            blocking: true,
+          },
+        ],
+      };
+    }
+    const report: WakeupDeliveryRecoveryReport = {
+      checked: 0,
+      delivered: 0,
+      pending: 0,
+      failed: 0,
+      updated: 0,
+      issues: [],
+    };
+    let records: WakeupDeliveryRecord[];
+    try {
+      records = await list(sessionId);
+    } catch (error) {
+      report.issues.push({
+        deliveryKey: storeWideIssue,
+        code: "list_failed",
+        message: errorMessage(error),
+        blocking: true,
+      });
+      return report;
+    }
+    report.checked = records.length;
+    const issue = (
+      deliveryKey: string,
+      code: WakeupDeliveryRecoveryIssueCode,
+      message: string,
+      blocking: boolean
+    ): void => {
+      report.issues.push({ deliveryKey, code, message, blocking });
+    };
+    const markDelivered = async (
+      deliveryKey: string,
+      record: WakeupDeliveryRecord,
+      runId?: RunId
+    ): Promise<void> => {
+      await wakeupDeliveryStore.save(deliveryKey, {
+        ...record,
+        stage: "delivered",
+        ...(runId === undefined ? {} : { runId }),
+        updatedAt: clock(),
+        lastError: undefined,
+        failureKind: undefined,
+        nextAttemptAt: undefined,
+      });
+      report.updated += 1;
+      report.delivered += 1;
+    };
+    const settleRun = async (
+      deliveryKey: string,
+      record: WakeupDeliveryRecord,
+      run: MindRun
+    ): Promise<void> => {
+      if (isTerminalStatus(run.status)) {
+        await markDelivered(deliveryKey, record, run.id);
+      } else {
+        report.pending += 1;
+        issue(
+          deliveryKey,
+          "run_still_active",
+          `Run ${run.id} is ${run.status}; it was not restarted`,
+          false
+        );
+      }
+    };
+
+    for (const record of records) {
+      const deliveryKey = record.deliveryKey;
+      try {
+        if (record.sessionId !== sessionId) {
+          issue(
+            deliveryKey,
+            "session_mismatch",
+            `record belongs to ${record.sessionId}`,
+            true
+          );
+          continue;
+        }
+        switch (record.stage) {
+          case "delivered": {
+            if (
+              record.turnId !== undefined &&
+              (await sessions.getTurn(sessionId, record.turnId)) === null
+            ) {
+              issue(
+                deliveryKey,
+                "missing_turn",
+                `record references missing Turn ${record.turnId}`,
+                true
+              );
+              continue;
+            }
+            const run =
+              record.runId === undefined
+                ? null
+                : await sessions.getRun(
+                    sessionId,
+                    record.runId
+                  );
+            if (record.runId !== undefined && run === null) {
+              issue(
+                deliveryKey,
+                "missing_run",
+                `record references missing Run ${record.runId}`,
+                true
+              );
+              continue;
+            }
+            if (run !== null && !isTerminalStatus(run.status)) {
+              // A crash mid-Run can leave a delivered record while P1 has not
+              // yet settled the Run. Never claim the delivery is clean.
+              report.pending += 1;
+              issue(
+                deliveryKey,
+                "run_still_active",
+                `Run ${run.id} is ${run.status}; delivered record was not reconciled`,
+                false
+              );
+            } else {
+              report.delivered += 1;
+            }
+            break;
+          }
+          case "run_accepted": {
+            if (record.runId === undefined) {
+              issue(
+                deliveryKey,
+                "missing_run_id",
+                "run_accepted record has no runId",
+                true
+              );
+              continue;
+            }
+            const run = await sessions.getRun(
+              sessionId,
+              record.runId
+            );
+            if (run === null) {
+              issue(
+                deliveryKey,
+                "missing_run",
+                `record references missing Run ${record.runId}`,
+                true
+              );
+              continue;
+            }
+            await settleRun(deliveryKey, record, run);
+            break;
+          }
+          case "turn_created": {
+            if (record.turnId === undefined) {
+              issue(
+                deliveryKey,
+                "missing_turn_id",
+                "turn_created record has no turnId",
+                true
+              );
+              continue;
+            }
+            const turn = await sessions.getTurn(
+              sessionId,
+              record.turnId
+            );
+            if (turn === null) {
+              issue(
+                deliveryKey,
+                "missing_turn",
+                `record references missing Turn ${record.turnId}`,
+                true
+              );
+              continue;
+            }
+            const run = await sessions.findRunByTurn(
+              sessionId,
+              record.turnId
+            );
+            if (run !== null) {
+              await settleRun(deliveryKey, record, run);
+            } else if (isTerminalStatus(turn.status)) {
+              const reason = turnEndedBeforeRunMessage(turn);
+              await wakeupDeliveryStore.save(deliveryKey, {
+                ...record,
+                stage: "failed",
+                updatedAt: clock(),
+                lastError: reason,
+                failureKind: "permanent",
+              });
+              report.updated += 1;
+              report.failed += 1;
+              issue(
+                deliveryKey,
+                "turn_ended_without_run",
+                reason,
+                false
+              );
+            } else {
+              report.pending += 1;
+              issue(
+                deliveryKey,
+                "awaiting_redelivery",
+                `Turn ${turn.id} has no Run; re-delivery can resume it`,
+                false
+              );
+            }
+            break;
+          }
+          case "received":
+          case "observation_persisted": {
+            report.pending += 1;
+            issue(
+              deliveryKey,
+              "awaiting_redelivery",
+              record.stage === "observation_persisted"
+                ? "Observation was persisted but no Turn was recorded"
+                : "event was received but no Turn was recorded",
+              false
+            );
+            break;
+          }
+          case "failed": {
+            report.failed += 1;
+            const kind =
+              record.failureKind === undefined
+                ? "unclassified"
+                : record.failureKind;
+            const retry =
+              record.nextAttemptAt === undefined
+                ? ""
+                : `; next attempt at ${record.nextAttemptAt}`;
+            issue(
+              deliveryKey,
+              "previous_failure",
+              `${record.lastError ?? "delivery previously failed"} (${kind}${retry})`,
+              false
+            );
+            break;
+          }
+        }
+      } catch (error) {
+        issue(
+          deliveryKey,
+          "inspection_failed",
+          errorMessage(error),
+          true
+        );
+      }
+    }
+    return report;
   };
 
   const interruptPort: RunInterruptPort = {
     async interrupt(sessionId, runId, reason) {
       if (
-        activeRun === null ||
-        activeRun.sessionId !== sessionId ||
-        activeRun.runId !== runId
+        activeRun !== null &&
+        activeRun.sessionId === sessionId &&
+        activeRun.runId === runId
       ) {
-        throw new MindRuntimeError(
-          "session_busy",
-          `run ${runId} is not the active run for session ${sessionId}`
-        );
+        activeRun.controller.abort(reason);
+        const completion = runCompletion;
+        if (completion !== null) {
+          await completion;
+        }
+        return;
       }
-      activeRun.controller.abort(reason);
-      const completion = runCompletion;
-      if (completion !== null) {
-        await completion;
+      // A repeated interrupt that arrives after the Run finished is a no-op.
+      // A different non-terminal Run means the request targets a stale Run.
+      const run = await sessions.getRun(sessionId, runId);
+      if (run !== null && isTerminalStatus(run.status)) {
+        return;
       }
+      throw new MindRuntimeError(
+        "session_busy",
+        `run ${runId} is not the active run for session ${sessionId}`
+      );
     },
   };
 
@@ -1807,7 +2740,16 @@ export function createMindRuntimeInst(
     if (lifecycleLock) {
       throw sessionChanging(sessionId);
     }
-    return events.process(sessionId, await eventContext(sessionId));
+    // The snapshot is for observability; the factory resolves fresh Run facts
+    // after P5 acquires the per-Session lock, so an interrupt cannot target a
+    // Run that is no longer active.
+    const snapshot = await eventContext(sessionId);
+    return events.process(
+      sessionId,
+      snapshot,
+      undefined,
+      () => eventContext(sessionId)
+    );
   };
 
   const ingressPublisher = {
@@ -2020,6 +2962,7 @@ export function createMindRuntimeInst(
     sessionId: SessionId
   ): Promise<NoticeDeliveryPass> => {
     let observed = 0;
+    let pending = false;
     let retryAt: number | undefined;
     const noteRetry = (value: number | undefined): void => {
       // Contended journal writes cannot persist nextAttemptAt; retry on a
@@ -2048,10 +2991,16 @@ export function createMindRuntimeInst(
             if (result.stage === "observed") {
               observed += 1;
               if (result.wakeup.state === "pending") {
+                pending = true;
                 needsRetry = true;
               }
-            } else if (result.retryable) {
-              needsRetry = true;
+            } else {
+              // A non-retryable pending result is still unresolved evidence;
+              // it must not be reported as a completed notice stage.
+              pending = true;
+              if (result.retryable) {
+                needsRetry = true;
+              }
             }
           }
           if (needsRetry) {
@@ -2072,6 +3021,7 @@ export function createMindRuntimeInst(
     }
     return {
       observed,
+      pending,
       ...(retryAt === undefined ? {} : { retryAt }),
     };
   };
@@ -2122,7 +3072,7 @@ export function createMindRuntimeInst(
   const runDeliveryPass = async (
     composition: SessionComposition,
     sessionId: SessionId
-  ): Promise<number> => {
+  ): Promise<NoticeDeliveryPass> => {
     const pass = await deliverCompositionNotices(
       composition,
       sessionId
@@ -2132,7 +3082,7 @@ export function createMindRuntimeInst(
     } else {
       scheduleDeliveryRetry(sessionId, pass.retryAt);
     }
-    return pass.observed;
+    return pass;
   };
 
   /**
@@ -2264,7 +3214,27 @@ export function createMindRuntimeInst(
       const stale = active;
       const staleId = stale.session.id;
       active = null;
-      await releaseComposition(stale, staleId);
+      let cleanupError: unknown;
+      try {
+        await releaseComposition(stale, staleId, true);
+      } catch (error) {
+        cleanupError = error;
+      }
+      try {
+        await releaseLease(staleId);
+      } catch (error) {
+        cleanupError ??= error;
+      }
+      if (cleanupError !== undefined) {
+        try {
+          options.events?.onError?.(cleanupError, {
+            kind: "stale_session_cleanup",
+            sessionId: staleId,
+          });
+        } catch {
+          // An error observer must not block the next Session.
+        }
+      }
     }
   };
 
@@ -2301,7 +3271,6 @@ export function createMindRuntimeInst(
     composition: SessionComposition,
     sessionId: SessionId
   ): Promise<void> => {
-    clearWakeupDeliveries(sessionId);
     clearDeliveryTimer(sessionId);
     let firstError: unknown;
     try {
@@ -2326,13 +3295,21 @@ export function createMindRuntimeInst(
    */
   const releaseComposition = async (
     composition: SessionComposition,
-    sessionId: SessionId
+    sessionId: SessionId,
+    clearDelivery = false
   ): Promise<void> => {
     let firstError: unknown;
+    if (clearDelivery) {
+      try {
+        await clearWakeupDeliveries(sessionId);
+      } catch (error) {
+        firstError = error;
+      }
+    }
     try {
       await modes.clearRateLimitState(sessionId);
     } catch (error) {
-      firstError = error;
+      firstError ??= error;
     }
     try {
       await disposeComposition(composition, sessionId);
@@ -2422,6 +3399,37 @@ export function createMindRuntimeInst(
           compositionContext,
           provisional
         );
+        const releaseCreationLease = async (): Promise<
+          string | undefined
+        > => {
+          creationLeaseHeld = false;
+          try {
+            await releaseLease(provisionalId);
+            return undefined;
+          } catch (error) {
+            return errorMessage(error);
+          }
+        };
+        try {
+          await acquireLease(provisionalId);
+          creationLeaseHeld = true;
+        } catch (error) {
+          let cleanupFailure: string | undefined;
+          try {
+            await composition.dispose();
+          } catch (cleanupError) {
+            cleanupFailure = errorMessage(cleanupError);
+          }
+          throw new MindRuntimeError(
+            isMindRuntimeError(error) ? error.code : "cleanup_failed",
+            `${errorMessage(error)}${
+              cleanupFailure === undefined
+                ? ""
+                : `; cleanup failed: ${cleanupFailure}`
+            }`,
+            { cause: error }
+          );
+        }
         try {
           await startIngresses(composition);
         } catch (error) {
@@ -2431,12 +3439,17 @@ export function createMindRuntimeInst(
           } catch (cleanupError) {
             cleanupFailure = errorMessage(cleanupError);
           }
+          const leaseFailure = await releaseCreationLease();
           throw new MindRuntimeError(
             "event_ingress_failed",
             `event ingress failed: ${errorMessage(error)}${
               cleanupFailure === undefined
                 ? ""
                 : `; cleanup failed: ${cleanupFailure}`
+            }${
+              leaseFailure === undefined
+                ? ""
+                : `; lease release failed: ${leaseFailure}`
             }`,
             { cause: error }
           );
@@ -2456,12 +3469,24 @@ export function createMindRuntimeInst(
           } catch (cleanupError) {
             cleanupFailure = errorMessage(cleanupError);
           }
-          if (cleanupFailure !== undefined) {
+          const leaseFailure = await releaseCreationLease();
+          if (
+            cleanupFailure !== undefined ||
+            leaseFailure !== undefined
+          ) {
             throw new MindRuntimeError(
               error instanceof SessionError
                 ? SESSION_ERROR_CODE_MAP[error.code]
                 : "cleanup_failed",
-              `${errorMessage(error)}; cleanup failed: ${cleanupFailure}`,
+              `${errorMessage(error)}${
+                cleanupFailure === undefined
+                  ? ""
+                  : `; cleanup failed: ${cleanupFailure}`
+              }${
+                leaseFailure === undefined
+                  ? ""
+                  : `; lease release failed: ${leaseFailure}`
+              }`,
               { cause: error }
             );
           }
@@ -2469,6 +3494,7 @@ export function createMindRuntimeInst(
         } finally {
           preparedSessionId = undefined;
         }
+        creationLeaseHeld = false;
         composition.session = session;
         active = composition;
         emitSessionReady(session, false);
@@ -2515,12 +3541,44 @@ export function createMindRuntimeInst(
         );
 
         const wasComposed = active !== null;
-        const result = await sessions.restore(sessionId);
+        if (!wasComposed) {
+          await acquireLease(sessionId);
+        }
+        let result;
+        try {
+          result = await sessions.restore(sessionId);
+        } catch (error) {
+          if (!wasComposed) {
+            try {
+              await releaseLease(sessionId);
+            } catch (cleanupError) {
+              throw new MindRuntimeError(
+                "cleanup_failed",
+                `${errorMessage(error)}; lease release failed: ${errorMessage(cleanupError)}`,
+                { cause: error }
+              );
+            }
+          }
+          throw error;
+        }
         if (active === null) {
-          active = await createSessionComposition(
-            compositionContext,
-            result.session
-          );
+          try {
+            active = await createSessionComposition(
+              compositionContext,
+              result.session
+            );
+          } catch (error) {
+            try {
+              await releaseLease(sessionId);
+            } catch (cleanupError) {
+              throw new MindRuntimeError(
+                "cleanup_failed",
+                `${errorMessage(error)}; lease release failed: ${errorMessage(cleanupError)}`,
+                { cause: error }
+              );
+            }
+            throw error;
+          }
         } else {
           active.session = result.session;
         }
@@ -2532,15 +3590,23 @@ export function createMindRuntimeInst(
         }
         const issues: string[] =
           ingressFailure === undefined ? [] : [ingressFailure];
-        let blocking = ingressFailure !== undefined;
+        const sessionIssues: string[] = [];
+        const executionIssues: string[] = [];
+        const subagentIssues: string[] = [];
+        const wakeupIssues: string[] = [];
+        let gameRecoveryFailed = false;
+        let subagentRecoveryFailed = false;
+        let noticeFailure: string | undefined;
 
         for (const note of result.report.repairs) {
-          issues.push(`session repair ${note.code}: ${note.message}`);
+          const message = `session repair ${note.code}: ${note.message}`;
+          issues.push(message);
+          sessionIssues.push(message);
         }
         if (result.report.interruptedRunIds.length > 0) {
-          issues.push(
-            `P1 repaired interrupted runs: ${result.report.interruptedRunIds.join(", ")}`
-          );
+          const message = `P1 repaired interrupted runs: ${result.report.interruptedRunIds.join(", ")}`;
+          issues.push(message);
+          sessionIssues.push(message);
         }
         // Recovery only reconciles known executions and notices; it never
         // re-runs accepted external work.
@@ -2574,21 +3640,30 @@ export function createMindRuntimeInst(
                 subagentRecovery = aggregate;
               }
               for (const issue of report.issues) {
-                issues.push(
-                  `${label} recovery${
-                    issue.executionId === undefined
-                      ? ""
-                      : ` ${issue.executionId}`
-                  }: ${issue.code}: ${issue.message}`
-                );
+                const message = `${label} recovery${
+                  issue.executionId === undefined
+                    ? ""
+                    : ` ${issue.executionId}`
+                }: ${issue.code}: ${issue.message}`;
+                issues.push(message);
+                if (isGame) {
+                  executionIssues.push(message);
+                } else {
+                  subagentIssues.push(message);
+                }
               }
               cursor = report.nextCursor;
             } while (cursor !== undefined);
           } catch (error) {
-            issues.push(
-              `${label} recovery failed: ${errorMessage(error)}`
-            );
-            blocking = true;
+            const message = `${label} recovery failed: ${errorMessage(error)}`;
+            issues.push(message);
+            if (isGame) {
+              executionIssues.push(message);
+              gameRecoveryFailed = true;
+            } else {
+              subagentIssues.push(message);
+              subagentRecoveryFailed = true;
+            }
           }
         }
         // Prefer the game report; fall back to the subagent report when the
@@ -2601,36 +3676,208 @@ export function createMindRuntimeInst(
         );
         const hasSubagentRuntime =
           active.subagentExecution !== null;
-        const unreconciled = openRefs.filter((ref) =>
-          isResearchCapability(ref.capability)
-            ? !hasSubagentRuntime
-            : !hasGameExecutionRuntime
+        const unreconciledResearch = openRefs.filter(
+          (ref) =>
+            isResearchCapability(ref.capability) &&
+            !hasSubagentRuntime
         );
+        const unreconciledGame = openRefs.filter(
+          (ref) =>
+            !isResearchCapability(ref.capability) &&
+            !hasGameExecutionRuntime
+        );
+        const unreconciled = [
+          ...unreconciledGame,
+          ...unreconciledResearch,
+        ];
         if (unreconciled.length > 0) {
           issues.push(
             `${unreconciled.length} open external execution(s) have no P6 runtime for their binding: ${unreconciled
               .map((ref) => ref.externalExecutionId)
               .join(", ")}`
           );
-          blocking = true;
+        }
+
+        let wakeupRecovery: WakeupDeliveryRecoveryReport | null = null;
+        try {
+          wakeupRecovery = await reconcileWakeupDeliveries(sessionId);
+          for (const issue of wakeupRecovery?.issues ?? []) {
+            const message = `wakeup delivery ${issue.deliveryKey}: ${issue.code}: ${issue.message}`;
+            issues.push(message);
+            wakeupIssues.push(message);
+          }
+        } catch (error) {
+          const message = `wakeup delivery reconciliation failed: ${errorMessage(error)}`;
+          issues.push(message);
+          wakeupIssues.push(message);
         }
 
         let observedNotices = 0;
+        let noticePending = false;
+        const noticeIssues: string[] = [];
         if (active.noticeSources.length > 0) {
           try {
-            observedNotices = await runDeliveryPass(
-              active,
-              sessionId
-            );
+            const pass = await runDeliveryPass(active, sessionId);
+            observedNotices = pass.observed;
+            noticePending = pass.pending;
+            if (noticePending) {
+              const message =
+                pass.retryAt === undefined
+                  ? "notice delivery is pending; no automatic retry was scheduled"
+                  : "notice delivery is pending; a bounded retry was scheduled";
+              issues.push(message);
+              noticeIssues.push(message);
+            }
           } catch (error) {
-            issues.push(
-              `notice delivery failed: ${errorMessage(error)}`
-            );
-            blocking = true;
+            const message = `notice delivery failed: ${errorMessage(error)}`;
+            issues.push(message);
+            noticeIssues.push(message);
+            noticeFailure = message;
           }
         }
 
-        const ready = !blocking;
+        const recoveryStatus = (
+          hasRuntime: boolean,
+          failed: boolean,
+          report: ExecutionRecoveryReport | null,
+          unreconciled: number
+        ): RecoveryStageStatus => {
+          if (!hasRuntime) {
+            return unreconciled > 0 ? "blocked" : "skipped";
+          }
+          if (failed) {
+            return "blocked";
+          }
+          if (report === null) {
+            return "partial";
+          }
+          return report.issues.length > 0 ||
+            report.unknown > 0 ||
+            report.pendingRefSync > 0 ||
+            report.pendingDelivery > 0
+            ? "partial"
+            : "completed";
+        };
+        const executionStatus = recoveryStatus(
+          hasGameExecutionRuntime,
+          gameRecoveryFailed,
+          gameRecovery,
+          unreconciledGame.length
+        );
+        const subagentStatus = recoveryStatus(
+          hasSubagentRuntime,
+          subagentRecoveryFailed,
+          subagentRecovery,
+          unreconciledResearch.length
+        );
+        const wakeupStatus: RecoveryStageStatus =
+          wakeupRecovery === null ||
+          wakeupRecovery.issues.some((issue) => issue.blocking)
+            ? "blocked"
+            : wakeupRecovery.pending > 0 ||
+                wakeupRecovery.failed > 0 ||
+                wakeupRecovery.issues.length > 0
+              ? "partial"
+              : "completed";
+        const repairCodes = result.report.repairs.map(
+          (repair) => repair.code
+        );
+        const sessionStatus: RecoveryStageStatus =
+          repairCodes.some((code) =>
+            BLOCKING_SESSION_REPAIRS.has(code)
+          )
+            ? "blocked"
+            : repairCodes.some((code) =>
+                  PARTIAL_SESSION_REPAIRS.has(code)
+                )
+              ? "partial"
+              : "completed";
+        if (unreconciledGame.length > 0) {
+          executionIssues.push(
+            `${unreconciledGame.length} open external execution(s) have no P6 runtime`
+          );
+        }
+        if (unreconciledResearch.length > 0) {
+          subagentIssues.push(
+            `${unreconciledResearch.length} research execution(s) have no P6 runtime`
+          );
+        }
+        if (subagentArtifactsOwned) {
+          subagentIssues.push(
+            "runtime-owned in-memory artifact store: cross-process recovery is unavailable"
+          );
+        }
+        if (subagentJournalOwned) {
+          subagentIssues.push(
+            "runtime-owned in-memory Journal: cross-process recovery is unavailable"
+          );
+        }
+        const reasoningIssues = pendingStoreOwned
+          ? [
+              "pending mode requests are advisory; the runtime-owned in-memory store is not restored across process restarts",
+            ]
+          : [];
+        const stages: MindRuntimeRecoveryReport["stages"] = [
+          {
+            name: "lease",
+            source: "SessionLeaseStore",
+            status: "completed",
+            issues: [],
+          },
+          {
+            name: "session",
+            source: "SessionManager",
+            status: sessionStatus,
+            issues: sessionIssues,
+          },
+          {
+            name: "adapter",
+            source: "GameExtensionRegistry",
+            status:
+              ingressFailure === undefined ? "completed" : "blocked",
+            issues:
+              ingressFailure === undefined ? [] : [ingressFailure],
+          },
+          {
+            name: "execution",
+            source: "P6 Execution Journal",
+            status: executionStatus,
+            issues: executionIssues,
+          },
+          {
+            name: "subagent",
+            source: "P8 Subagent Artifact/Journal",
+            status: subagentStatus,
+            issues: subagentIssues,
+          },
+          {
+            name: "wakeup",
+            source: "WakeupDeliveryStore",
+            status: wakeupStatus,
+            issues: wakeupIssues,
+          },
+          {
+            name: "notice",
+            source: "P6 Execution Journal / Notice Bridge",
+            status: noticeFailure
+              ? "blocked"
+              : noticePending
+                ? "partial"
+                : "completed",
+            issues: noticeIssues,
+          },
+          {
+            name: "reasoning",
+            source: "ReasoningRequestStore",
+            status: "completed",
+            issues: reasoningIssues,
+          },
+        ];
+        const ready = stages.every(
+          (stage) =>
+            stage.status === "completed" ||
+            stage.status === "skipped"
+        );
         if (ready && (!wasComposed || before.status !== "active")) {
           emitSessionReady(result.session, true);
         }
@@ -2639,6 +3886,8 @@ export function createMindRuntimeInst(
           ...result,
           adapter: active.extensions?.getActive() ?? null,
           executionRecovery,
+          wakeupRecovery,
+          recovery: { stages },
           observedNotices,
           ready,
           issues,
@@ -2796,11 +4045,15 @@ export function createMindRuntimeInst(
               input.sessionId,
               input.trigger
             ));
-          await sessions.updateTurnStatus(
-            input.sessionId,
-            turn.id,
-            "running"
-          );
+          // A resumed delivery may reference a Turn left "running" by a crash
+          // between the status update and Run creation.
+          if (turn.status !== "running") {
+            await sessions.updateTurnStatus(
+              input.sessionId,
+              turn.id,
+              "running"
+            );
+          }
           run = await sessions.createRun(
             input.sessionId,
             turn.id,
@@ -2857,6 +4110,12 @@ export function createMindRuntimeInst(
 
         let result: AgentRunResult;
         try {
+          // Acceptance is signalled only after activeRun is installed, so an
+          // interrupt that follows the wakeup result can resolve the handle.
+          await input.onRunAccepted?.({
+            turnId: activeTurn.id,
+            runId: activeRunRecord.id,
+          });
           result = await loop.run(
             {
               sessionId: input.sessionId,
@@ -2980,7 +4239,11 @@ export function createMindRuntimeInst(
           throw sessionChanging(sessionId);
         }
         const composition = requireComposition(sessionId);
-        return runDeliveryPass(composition, sessionId);
+        const pass = await runDeliveryPass(
+          composition,
+          sessionId
+        );
+        return pass.observed;
       })
     );
 
@@ -3086,7 +4349,22 @@ export function createMindRuntimeInst(
           if (active?.session.id === sessionId) {
             const stale = active;
             active = null;
-            await releaseComposition(stale, sessionId);
+            let releaseError: unknown;
+            try {
+              await releaseComposition(stale, sessionId, true);
+            } catch (error) {
+              releaseError = error;
+            }
+            try {
+              await releaseLease(sessionId);
+            } catch (error) {
+              releaseError ??= error;
+            }
+            if (releaseError !== undefined) {
+              throw releaseError;
+            }
+          } else {
+            await releaseLease(sessionId);
           }
           return;
         }
@@ -3127,65 +4405,546 @@ export function createMindRuntimeInst(
         }
         await sessions.close(sessionId);
         active = null;
-        await releaseComposition(composition, sessionId);
+        let releaseError: unknown;
+        try {
+          await releaseComposition(composition, sessionId, true);
+        } catch (error) {
+          releaseError = error;
+        }
+        try {
+          await releaseLease(sessionId);
+        } catch (error) {
+          releaseError ??= error;
+        }
+        if (releaseError !== undefined) {
+          throw releaseError;
+        }
         })
       )
     );
 
-  const doShutdown = async (): Promise<void> => {
-    shuttingDown = true;
-    // Wait for an admitted mutation to finish before releasing composed state;
-    // a mutation queued after this point sees the shutdown flag and rejects.
-    await queueTail;
-    const completion = runCompletion;
-    const running = activeRun;
-    if (running !== null) {
-      running.controller.abort("runtime shutdown");
+  const validateShutdownOptions = (
+    options: ShutdownOptions | undefined
+  ): ShutdownOptions => {
+    if (options === undefined) {
+      return {};
     }
-    // A Run that was admitted before shutdown is stopped and drained before
-    // composed state is released. Hard shutdown deadlines and a structured
-    // cleanup report remain F3 hardening.
-    if (completion !== null) {
-      await completion;
+    if (!isRecord(options)) {
+      throw invalidRuntimeInput("shutdown options must be an object");
     }
-    await awaitDeliveryTail();
-    const composition = active;
-    active = null;
-    let firstError: unknown;
-    if (composition !== null) {
-      try {
-        await releaseComposition(
-          composition,
-          composition.session.id
-        );
-      } catch (error) {
-        firstError = error;
-      }
+    if (
+      options.deadlineAt !== undefined &&
+      (typeof options.deadlineAt !== "number" ||
+        !Number.isFinite(options.deadlineAt))
+    ) {
+      throw invalidRuntimeInput(
+        "shutdown.deadlineAt must be a finite number"
+      );
     }
-    wakeupPorts.clear();
-    wakeupDeliveries.clear();
-    // The active composition's dispose() clears its delivery timer; this
-    // runtime admits only one active Session, so no timer remains here.
-    try {
-      await events.dispose();
-    } catch (error) {
-      firstError ??= error;
+    if (
+      options.timeoutMs !== undefined &&
+      !isPositiveInteger(options.timeoutMs)
+    ) {
+      throw invalidRuntimeInput(
+        "shutdown.timeoutMs must be a positive integer"
+      );
     }
-    try {
-      await ownedHooks?.dispose();
-    } catch (error) {
-      firstError ??= error;
+    if (
+      options.runPolicy !== undefined &&
+      options.runPolicy !== "wait" &&
+      options.runPolicy !== "abort"
+    ) {
+      throw invalidRuntimeInput(
+        "shutdown.runPolicy must be wait or abort"
+      );
     }
-    if (firstError !== undefined) {
-      throw firstError;
-    }
+    return options;
   };
 
-  const shutdown = (): Promise<void> => {
-    if (shutdownPromise === null) {
-      shutdownPromise = doShutdown();
+  const doShutdown = async (
+    options: ShutdownOptions
+  ): Promise<CleanupReport> => {
+    const startedAt = clock();
+    const deadlineAt =
+      options.deadlineAt ??
+      startedAt + (options.timeoutMs ?? 30_000);
+    const pending: CleanupItem[] = [];
+    const activeRuns: RunId[] = [];
+    let activeExecutions: string[] = [];
+    let pendingNotices: string[] = [];
+    let timedOut = false;
+
+    const remaining = (): number => deadlineAt - clock();
+    const waitUntil = async (
+      promise: Promise<unknown>
+    ): Promise<CleanupWaitResult> => {
+      if (remaining() <= 0) {
+        return { status: "timed_out" };
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<CleanupWaitResult>((resolve) => {
+        timer = setTimeout(
+          () => resolve({ status: "timed_out" }),
+          Math.min(
+            MAX_TIMER_DELAY_MS,
+            Math.max(1, remaining())
+          )
+        );
+        timer.unref();
+      });
+      const outcome = await Promise.race<CleanupWaitResult>([
+        promise.then(
+          () => ({ status: "completed" }),
+          (error) => ({ status: "failed", error })
+        ),
+        timeout,
+      ]);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      return outcome;
+    };
+    const waitForValue = async <T>(
+      promise: Promise<T>
+    ): Promise<
+      | { status: "completed"; value: T }
+      | { status: "failed"; error: unknown }
+      | { status: "timed_out" }
+    > => {
+      if (remaining() <= 0) {
+        return { status: "timed_out" };
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<{ status: "timed_out" }>(
+        (resolve) => {
+          timer = setTimeout(
+            () => resolve({ status: "timed_out" }),
+            Math.min(
+              MAX_TIMER_DELAY_MS,
+              Math.max(1, remaining())
+            )
+          );
+          timer.unref();
+        }
+      );
+      const outcome = await Promise.race([
+        promise.then(
+          (value) => ({ status: "completed" as const, value }),
+          (error) => ({ status: "failed" as const, error })
+        ),
+        timeout,
+      ]);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      return outcome;
+    };
+    const clearPending = (name: string): void => {
+      for (let index = pending.length - 1; index >= 0; index -= 1) {
+        if (pending[index].name === name) {
+          pending.splice(index, 1);
+        }
+      }
+    };
+    const addPending = (name: string, detail?: string): void => {
+      clearPending(name);
+      shutdownCompletedItems.delete(name);
+      shutdownFailedItems.delete(name);
+      pending.push({
+        name,
+        ...(detail === undefined ? {} : { detail }),
+      });
+    };
+    const markCompleted = (name: string): void => {
+      shutdownCompletedItems.add(name);
+      shutdownFailedItems.delete(name);
+      clearPending(name);
+    };
+    const markFailed = (name: string, error: unknown): void => {
+      shutdownFailedItems.set(name, {
+        name,
+        error: cleanupError(error),
+      });
+      shutdownCompletedItems.delete(name);
+      clearPending(name);
+    };
+    const markFailedStep = (
+      failure: CleanupStepFailure
+    ): void => {
+      shutdownFailedItems.set(failure.name, failure);
+      shutdownCompletedItems.delete(failure.name);
+      clearPending(failure.name);
+    };
+    let compositionPending = false;
+    const mergeSteps = (steps: CleanupStepReport): void => {
+      for (const name of steps.completed) {
+        markCompleted(name);
+      }
+      for (const failure of steps.failed) {
+        markFailedStep(failure);
+      }
+      for (const name of steps.pending) {
+        addPending(name);
+        compositionPending = true;
+        timedOut = true;
+      }
+    };
+    const finish = (): CleanupReport => {
+      const status: CleanupStatus = timedOut
+        ? "timed_out"
+        : shutdownFailedItems.size > 0
+          ? "completed_with_errors"
+          : "completed";
+      const report: CleanupReport = {
+        status,
+        startedAt,
+        completedAt: clock(),
+        deadlineAt,
+        completed: [...shutdownCompletedItems].map((name) => ({
+          name,
+        })),
+        failed: [...shutdownFailedItems.values()].map(
+          ({ name, error }) => ({ name, error })
+        ),
+        pending,
+        activeRuns,
+        activeExecutions,
+        pendingNotices,
+        retryable: status !== "completed",
+      };
+      shutdownReport = report;
+      shutdownCompleted = status === "completed";
+      return report;
+    };
+
+    const retainLeaseOwnership = (): void => {
+      // Invalidate an in-flight renewal before stopping the timer; otherwise
+      // its completion could reschedule after the shutdown gave up on it.
+      leaseGeneration += 1;
+      stopLeaseRenewal();
+    };
+    const retainPendingResources = (): void => {
+      if (active !== null) {
+        addPending(CLEANUP_STEP_NAMES.composition);
+      }
+      if (heldLease !== null) {
+        addPending(CLEANUP_STEP_NAMES.lease);
+        // A stuck shutdown must not renew ownership forever.
+        retainLeaseOwnership();
+      }
+    };
+    const startShutdownStep = (
+      name: string,
+      task: () => Promise<unknown>
+    ): Promise<void> => {
+      if (shutdownCompletedItems.has(name)) {
+        return Promise.resolve();
+      }
+      const existing = shutdownInFlightSteps.get(name);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const promise = (async () => {
+        try {
+          await task();
+          shutdownCompletedItems.add(name);
+          shutdownFailedItems.delete(name);
+        } finally {
+          shutdownInFlightSteps.delete(name);
+        }
+      })();
+      shutdownInFlightSteps.set(name, promise);
+      return promise;
+    };
+    const runCleanupStep = async (
+      name: CleanupStepName,
+      task: () => Promise<unknown>
+    ): Promise<void> => {
+      // A timed-out wait does not fail the task; a retry reuses the in-flight
+      // promise. Only an explicitly failed task starts a new attempt.
+      const outcome = await waitUntil(startShutdownStep(name, task));
+      if (outcome.status === "completed") {
+        markCompleted(name);
+      } else if (outcome.status === "timed_out") {
+        addPending(name);
+        timedOut = true;
+      } else {
+        markFailed(name, outcome.error);
+      }
+    };
+
+    shuttingDown = true;
+    markCompleted(CLEANUP_STEP_NAMES.admission);
+
+    // Wait for an admitted mutation to finish before releasing composed state.
+    const queueOutcome = await waitUntil(queueTail);
+    if (queueOutcome.status !== "completed") {
+      if (queueOutcome.status === "failed") {
+        markFailed(
+          CLEANUP_STEP_NAMES.admissionDrain,
+          queueOutcome.error
+        );
+      } else {
+        addPending(CLEANUP_STEP_NAMES.admissionDrain);
+        timedOut = true;
+      }
+      retainPendingResources();
+      return finish();
     }
-    return shutdownPromise;
+
+    const composition = active;
+    const sessionId = composition?.session.id;
+
+    if (composition !== null) {
+      mergeSteps(
+        await composition.stopIngressSteps(
+          shutdownCompletedItems,
+          waitUntil
+        )
+      );
+    }
+
+    const drainRun = async (): Promise<boolean> => {
+      const running = activeRun;
+      if (running === null) {
+        markCompleted(CLEANUP_STEP_NAMES.runDrain);
+        return true;
+      }
+      activeRuns.push(running.runId);
+      if (options.runPolicy !== "wait") {
+        running.controller.abort("runtime shutdown");
+      }
+      const completion = runCompletion;
+      const outcome =
+        completion === null
+          ? { status: "completed" as const }
+          : await waitUntil(completion);
+      if (outcome.status === "timed_out") {
+        addPending(CLEANUP_STEP_NAMES.runDrain, running.runId);
+        timedOut = true;
+        retainPendingResources();
+        return false;
+      }
+      activeRuns.length = 0;
+      markCompleted(CLEANUP_STEP_NAMES.runDrain);
+      return true;
+    };
+
+    if (!(await drainRun())) {
+      return finish();
+    }
+    if (sessionId !== undefined) {
+      clearDeliveryTimer(sessionId);
+    }
+    // A delivery pass may start another wakeup Run; drain both within a
+    // bounded number of passes so the shutdown cannot loop forever.
+    for (let pass = 0; pass < 3; pass += 1) {
+      const deliveryOutcome = await waitUntil(awaitDeliveryTail());
+      if (deliveryOutcome.status === "timed_out") {
+        addPending(CLEANUP_STEP_NAMES.deliveryDrain);
+        timedOut = true;
+        retainPendingResources();
+        return finish();
+      }
+      markCompleted(CLEANUP_STEP_NAMES.deliveryDrain);
+      if (activeRun === null) {
+        break;
+      }
+      if (!(await drainRun())) {
+        return finish();
+      }
+    }
+    if (activeRun !== null) {
+      addPending(
+        CLEANUP_STEP_NAMES.runDrain,
+        activeRun.runId
+      );
+      timedOut = true;
+      retainPendingResources();
+      return finish();
+    }
+
+    if (composition !== null && sessionId !== undefined) {
+      const collector = composition;
+      const refsOutcome = await waitForValue(
+        sessions.listOpenExecutionRefs(sessionId)
+      );
+      if (refsOutcome.status === "completed") {
+        activeExecutions = refsOutcome.value.map(
+          (ref) => ref.externalExecutionId
+        );
+        markCompleted(CLEANUP_STEP_NAMES.executionState);
+      } else if (refsOutcome.status === "timed_out") {
+        addPending(CLEANUP_STEP_NAMES.executionState);
+        timedOut = true;
+      } else {
+        markFailed(
+          CLEANUP_STEP_NAMES.executionState,
+          refsOutcome.error
+        );
+      }
+
+      const noticeOutcome = await waitUntil(
+        (async () => {
+          const seen = new Set<string>();
+          for (const source of collector.noticeSources) {
+            let cursor: string | undefined;
+            do {
+              const page = await source.journal.listPending({
+                sessionId,
+                limit: 100,
+                ...(cursor === undefined ? {} : { cursor }),
+              });
+              for (const record of page.records) {
+                for (const delivery of record.notifications) {
+                  if (delivery.stage !== "settled") {
+                    seen.add(delivery.notice.id);
+                  }
+                }
+              }
+              cursor = page.nextCursor;
+            } while (cursor !== undefined);
+          }
+          pendingNotices = [...seen];
+        })()
+      );
+      if (noticeOutcome.status === "completed") {
+        markCompleted(CLEANUP_STEP_NAMES.noticeState);
+      } else if (noticeOutcome.status === "timed_out") {
+        addPending(CLEANUP_STEP_NAMES.noticeState);
+        timedOut = true;
+      } else {
+        markFailed(
+          CLEANUP_STEP_NAMES.noticeState,
+          noticeOutcome.error
+        );
+      }
+    } else {
+      markCompleted(CLEANUP_STEP_NAMES.executionState);
+      markCompleted(CLEANUP_STEP_NAMES.noticeState);
+    }
+
+    if (composition !== null) {
+      mergeSteps(
+        await composition.cleanupSteps(
+          shutdownCompletedItems,
+          waitUntil
+        )
+      );
+    }
+
+    if (sessionId !== undefined) {
+      if (
+        !shutdownCompletedItems.has(
+          CLEANUP_STEP_NAMES.reasoningState
+        )
+      ) {
+        await runCleanupStep(
+          CLEANUP_STEP_NAMES.reasoningState,
+          () => modes.clearRateLimitState(sessionId)
+        );
+      }
+      if (
+        !shutdownCompletedItems.has(
+          CLEANUP_STEP_NAMES.eventSessionState
+        )
+      ) {
+        await runCleanupStep(
+          CLEANUP_STEP_NAMES.eventSessionState,
+          () => events.clearSessionState(sessionId)
+        );
+      }
+      clearDeliveryTimer(sessionId);
+      wakeupPorts.delete(sessionId);
+    } else {
+      markCompleted(CLEANUP_STEP_NAMES.reasoningState);
+      markCompleted(CLEANUP_STEP_NAMES.eventSessionState);
+    }
+
+    if (
+      !shutdownCompletedItems.has(CLEANUP_STEP_NAMES.eventManager)
+    ) {
+      await runCleanupStep(
+        CLEANUP_STEP_NAMES.eventManager,
+        () => events.dispose()
+      );
+    }
+    if (!shutdownCompletedItems.has(CLEANUP_STEP_NAMES.hooks)) {
+      await runCleanupStep(
+        CLEANUP_STEP_NAMES.hooks,
+        async () => {
+          await ownedHooks?.dispose();
+        }
+      );
+    }
+
+    const compositionFailed = [
+      ...shutdownFailedItems.keys(),
+    ].some(
+      (name) =>
+        name.startsWith("event_ingress:") ||
+        name === CLEANUP_STEP_NAMES.executionRuntime ||
+        name === CLEANUP_STEP_NAMES.subagentRuntime ||
+        name === CLEANUP_STEP_NAMES.adapter
+    );
+    const hasNonLeaseFailure = [
+      ...shutdownFailedItems.keys(),
+    ].some((name) => name !== CLEANUP_STEP_NAMES.lease);
+    const retainLease =
+      timedOut || compositionPending || hasNonLeaseFailure;
+    const leaseSessionId = heldLease?.sessionId ?? sessionId;
+    if (leaseSessionId !== undefined) {
+      if (retainLease) {
+        // The composition still owns resources. Keep the lease for a retry,
+        // but stop renewing so a permanently stuck shutdown eventually
+        // releases ownership through TTL expiry.
+        retainLeaseOwnership();
+        addPending(CLEANUP_STEP_NAMES.lease);
+        if (active !== null) {
+          addPending(CLEANUP_STEP_NAMES.composition);
+        }
+      } else {
+        await runCleanupStep(CLEANUP_STEP_NAMES.lease, () =>
+          releaseLease(leaseSessionId)
+        );
+      }
+    } else {
+      leaseGeneration += 1;
+      stopLeaseRenewal();
+      heldLease = null;
+      leaseLost = false;
+      markCompleted(CLEANUP_STEP_NAMES.lease);
+    }
+
+    if (
+      shutdownFailedItems.size === 0 &&
+      !timedOut &&
+      !compositionPending &&
+      !compositionFailed
+    ) {
+      active = null;
+    }
+    // Delivery records are deliberately retained across shutdown so a
+    // restarted runtime can reconcile accepted Runs instead of duplicating
+    // them. Session close clears its own records.
+    return finish();
+  };
+
+  const shutdown = async (
+    options?: ShutdownOptions
+  ): Promise<CleanupReport> => {
+    const validated = validateShutdownOptions(options);
+    if (shutdownCompleted && shutdownReport !== null) {
+      return shutdownReport;
+    }
+    if (shutdownInFlight !== null) {
+      return shutdownInFlight;
+    }
+    const run = doShutdown(validated);
+    shutdownInFlight = run.finally(() => {
+      shutdownInFlight = null;
+    });
+    return shutdownInFlight;
   };
 
   return {

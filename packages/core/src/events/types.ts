@@ -192,6 +192,12 @@ export interface EventProcessResult {
 
 export interface WakeupResult {
   sessionId: SessionId;
+  /**
+   * `true` means the Turn and Run were accepted. The Run may still be
+   * executing; its outcome is persisted separately and reported through the
+   * runtime's event error sink. A duplicate delivery key returns `true` for
+   * the already accepted Turn/Run and does not start another Run.
+   */
   started: boolean;
   turnId?: TurnId;
   runId?: RunId;

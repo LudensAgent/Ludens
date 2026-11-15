@@ -321,6 +321,7 @@ test("file-backed rebuild delivers the stored result without rerunning research"
   await firstRuntime.shutdown();
 
   const rebuiltCalls: string[] = [];
+  let rebuiltResolveCalls = 0;
   const rebuiltJournal: ExecutionJournal = createFileExecutionJournal({
     dataDir: journalPath,
   });
@@ -328,7 +329,10 @@ test("file-backed rebuild delivers the stored result without rerunning research"
     port: createSubagentExecutionPort({
       runner: scriptedRunner(rebuiltCalls),
       artifacts: createFileResearchArtifactStore({ dataDir: artifactPath }),
-      resolveWork: () => workSpec(session.id),
+      resolveWork: () => {
+        rebuiltResolveCalls += 1;
+        return workSpec(session.id);
+      },
       clock: () => 1_000,
       generateId: () => `id_rebuilt_${++ids}`,
       generateEpoch: () => "epoch_rebuilt",
@@ -352,6 +356,11 @@ test("file-backed rebuild delivers the stored result without rerunning research"
   assert.equal(recovery.reconciled, 0);
   assert.equal(recovery.pendingDelivery, 1);
   assert.deepEqual(rebuiltCalls, []);
+  assert.equal(
+    rebuiltResolveCalls,
+    0,
+    "recovery must not request a new grant or work spec"
+  );
   const rebuiltStatus = await rebuiltRuntime.getStatus(executionId, access);
   assert.equal(rebuiltStatus.status, "completed");
   assert.deepEqual(rebuiltStatus.resultRefs, firstResultRefs);

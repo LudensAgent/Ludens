@@ -83,10 +83,16 @@ export interface EventManager {
     limit?: number
   ): Promise<MindEvent[]>;
 
+  /**
+   * `contextFactory`, when supplied, is resolved after the per-Session lock is
+   * acquired. It prevents a stale `activeRunId` from deciding an interrupt.
+   * `context` remains the caller's snapshot, used by wrappers for telemetry.
+   */
   process(
     sessionId: SessionId,
     context: MindEventContext,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    contextFactory?: () => Promise<MindEventContext>
   ): Promise<EventProcessResult>;
 
   wakeup(
@@ -443,18 +449,23 @@ export function createEventManager(
   const process = (
     sessionId: SessionId,
     context: MindEventContext,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    contextFactory?: () => Promise<MindEventContext>
   ): Promise<EventProcessResult> => {
     return withSessionLock(sessionId, async () => {
       assertNotDisposed();
       assertNotAborted(signal, false);
       await requireActiveSession(sessionId);
-      if (!isRecord(context)) {
+      const effective =
+        contextFactory === undefined
+          ? context
+          : await contextFactory();
+      if (!isRecord(effective)) {
         throw invalidEventInput(
           "event context must be an object"
         );
       }
-      if (context.sessionId !== sessionId) {
+      if (effective.sessionId !== sessionId) {
         throw invalidEventInput(
           "event context sessionId must match the processed session"
         );
@@ -479,7 +490,7 @@ export function createEventManager(
       const decision = validateEventDecision(
         await policy.evaluate(
           batch,
-          effectiveContext(sessionId, context, now)
+          effectiveContext(sessionId, effective, now)
         )
       );
 
@@ -521,7 +532,7 @@ export function createEventManager(
       }
 
       if (decision.interruptCurrentRun) {
-        const runId = context.activeRunId;
+        const runId = effective.activeRunId;
         if (interrupt === undefined || runId === undefined) {
           return {
             sessionId,

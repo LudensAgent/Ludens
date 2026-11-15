@@ -518,9 +518,24 @@ test("shutdown reports adapter cleanup failure", async (t) => {
   await runtime.createSession({
     worldSessionId: "world_shutdown_cleanup",
   });
-  await assert.rejects(
-    runtime.shutdown(),
-    expectRuntimeError("cleanup_failed", "shutdown cleanup")
+  const report = await runtime.shutdown();
+  assert.equal(report.status, "completed_with_errors");
+  assert.equal(report.retryable, true);
+  assert.equal(
+    report.failed.some((failure) => failure.name === "adapter"),
+    true
+  );
+  assert.equal(
+    report.completed.some((item) => item.name === "event_manager"),
+    true
+  );
+  assert.equal(
+    report.pending.some((item) => item.name === "lease"),
+    true
+  );
+  assert.equal(
+    report.pending.some((item) => item.name === "composition"),
+    true
   );
 });
 

@@ -97,6 +97,39 @@ function signal(
   };
 }
 
+async function waitForWakeupRun(
+  runtime: ReturnType<typeof createMindRuntimeInst>,
+  provider: ReturnType<typeof createFakeProvider>,
+  storage: SessionStorage,
+  sessionId: string,
+  requestCount: number,
+  turnId?: string
+): Promise<void> {
+  await waitFor(
+    () => provider.requests.length >= requestCount,
+    "wakeup model request"
+  );
+  await waitFor(async () => {
+    const records = await readSessionRecords(storage, sessionId);
+    const turn =
+      turnId === undefined
+        ? records.turns[records.turns.length - 1]
+        : records.turns.find((item) => item.id === turnId);
+    return (
+      turn !== undefined &&
+      (turn.status === "completed" ||
+        turn.status === "interrupted" ||
+        turn.status === "failed")
+    );
+  }, "wakeup run completion");
+  // A terminal Turn is persisted before startRun clears runInProgress; wait
+  // for the runtime to release the Run so close/suspend cannot race runBusy.
+  await waitFor(async () => {
+    const status = await runtime.getSessionStatus(sessionId);
+    return status.activeRun === undefined;
+  }, "wakeup run idle");
+}
+
 async function createGatedStorage(): Promise<{
   storage: SessionStorage;
   gate: Promise<void>;
@@ -217,6 +250,7 @@ test("an event wakeup uses the same Run entry and context path", async (t) => {
     ),
     true
   );
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
   assert.equal(provider.requests[0]?.model, "fast-model");
   assert.equal(
@@ -255,10 +289,13 @@ test("duplicate wakeup delivery does not create a duplicate Turn", async (t) => 
     signal: signal(session.id, { id: "evt_dup" }),
   });
   assert.equal(first.wakeup?.started, true);
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
 
-  await runtime.publishEvent({
+  const second = await runtime.publishEvent({
     signal: signal(session.id, { id: "evt_dup" }),
   });
+  assert.equal(second.wakeup?.started, true);
+  assert.equal(second.wakeup?.runId, first.wakeup?.runId);
 
   const records = await readSessionRecords(
     harness.storage,
@@ -329,6 +366,14 @@ test("a critical interrupt targets the active Run and wakes a new Run", async (t
   const interrupted = await running;
   assert.equal(interrupted.status, "interrupted");
   assert.equal(interrupted.endReason, "cancelled");
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    2,
+    processed.wakeup?.turnId
+  );
   assert.equal(provider.requests.length, 2);
   assert.equal(provider.requests[1]?.model, "deliberate-model");
 
@@ -355,6 +400,219 @@ test("a critical interrupt targets the active Run and wakes a new Run", async (t
   await runtime.closeSession(session.id);
 });
 
+test("an interrupt is processed while a wakeup-started Run is active", async (t) => {
+  let releaseSlow: ((value: ReturnType<typeof textResponse>) => void) | undefined;
+  const slow = new Promise<ReturnType<typeof textResponse>>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const provider = createFakeProvider([
+    () => slow,
+    textResponse("after wakeup interrupt"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_interrupt",
+  });
+  const started = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_wakeup_start" }),
+  });
+  assert.equal(started.wakeup?.started, true);
+  await waitFor(
+    () => provider.requests.length === 1,
+    "wakeup model request"
+  );
+
+  const interrupted = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_wakeup_interrupt",
+      urgency: "critical",
+      handlingHint: "interrupt",
+      summary: "A creeper is next to you.",
+    }),
+  });
+  assert.equal(interrupted.decision?.interruptCurrentRun, true);
+  assert.equal(interrupted.wakeup?.started, true);
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    2,
+    interrupted.wakeup?.turnId
+  );
+
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 2);
+  assert.equal(records.runs.length, 2);
+  assert.equal(
+    records.turns.find((turn) => turn.id === started.wakeup?.turnId)
+      ?.status,
+    "interrupted"
+  );
+  assert.equal(
+    records.turns.find(
+      (turn) => turn.id === interrupted.wakeup?.turnId
+    )?.status,
+    "completed"
+  );
+  const firstRun = records.runs.find(
+    (run) => run.turnId === started.wakeup?.turnId
+  );
+  const secondRun = records.runs.find(
+    (run) => run.turnId === interrupted.wakeup?.turnId
+  );
+  assert.ok(firstRun?.finishedAt !== undefined);
+  assert.ok(secondRun?.createdAt !== undefined);
+  assert.ok(
+    (firstRun?.finishedAt ?? 0) <= (secondRun?.createdAt ?? 0),
+    "the replacement Run must start only after the old Run finished"
+  );
+  assert.equal(provider.requests.length, 2);
+
+  releaseSlow?.(textResponse("late slow response"));
+  await slow;
+  await Promise.resolve();
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  assert.equal(
+    transcript.some(
+      (entry) => entry.message.content?.includes("late slow") === true
+    ),
+    false
+  );
+});
+
+test("concurrent repeated interrupts do not duplicate state transitions", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow direct")),
+    textResponse("after repeated interrupt"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_repeated_interrupt",
+  });
+  const running = runtime.run({
+    trigger: { type: "user_input", content: "slow" },
+  });
+  await waitFor(
+    () => provider.requests.length === 1,
+    "direct model request"
+  );
+
+  const [first, second] = await Promise.all([
+    runtime.publishEvent({
+      signal: signal(session.id, {
+        id: "evt_interrupt_once",
+        urgency: "critical",
+        handlingHint: "interrupt",
+        summary: "A creeper is next to you.",
+      }),
+    }),
+    runtime.publishEvent({
+      signal: signal(session.id, {
+        id: "evt_interrupt_twice",
+        urgency: "critical",
+        handlingHint: "interrupt",
+        summary: "The creeper is still there.",
+      }),
+    }),
+  ]);
+  // The two signals may be coalesced into one decision; either way, both
+  // publish calls resolve and the old Run is interrupted exactly once.
+  assert.equal(first.decision?.interruptCurrentRun, true);
+  assert.equal(second.decision === null || second.decision === undefined, true);
+  const interrupted = await running;
+  assert.equal(interrupted.status, "interrupted");
+
+  const wakeupTurnId =
+    first.wakeup?.started === true
+      ? first.wakeup.turnId
+      : second.wakeup?.started === true
+        ? second.wakeup.turnId
+        : undefined;
+  if (wakeupTurnId !== undefined) {
+    await waitForWakeupRun(
+      runtime,
+      provider,
+      harness.storage,
+      session.id,
+      provider.requests.length,
+      wakeupTurnId
+    );
+  }
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(
+    records.runs.filter(
+      (run) => run.turnId === interrupted.turnId
+    ).length,
+    1,
+    "the interrupted Run must not be restarted or duplicated"
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("an ordinary event during a wakeup-started Run is deferred", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow wakeup")),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_deferred",
+  });
+  const started = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_wakeup_deferred" }),
+  });
+  assert.equal(started.wakeup?.started, true);
+  await waitFor(
+    () => provider.requests.length === 1,
+    "wakeup model request"
+  );
+
+  const deferred = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_ordinary_during_wakeup",
+      urgency: "low",
+      summary: "The wind is quiet.",
+    }),
+  });
+  assert.equal(deferred.decision?.deferred, true);
+  assert.equal(deferred.wakeup, undefined);
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.length, 1);
+
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    1,
+    started.wakeup?.turnId
+  );
+  await runtime.closeSession(session.id);
+});
+
 test("event ingress starts, stops on suspend and reconnects on restore", async (t) => {
   const provider = createFakeProvider([
     textResponse("first"),
@@ -376,6 +634,7 @@ test("event ingress starts, stops on suspend and reconnects on restore", async (
   assert.equal(fake.listenerCount(), 1);
 
   await fake.emit(signal(session.id, { id: "evt_ingress_1" }));
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
 
   await runtime.suspendSession(session.id);
@@ -386,6 +645,7 @@ test("event ingress starts, stops on suspend and reconnects on restore", async (
   await runtime.restoreSession(session.id);
   assert.equal(fake.listenerCount(), 1);
   await fake.emit(signal(session.id, { id: "evt_ingress_3" }));
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 2);
   assert.equal(provider.requests.length, 2);
 
   await runtime.closeSession(session.id);
@@ -451,6 +711,7 @@ test("publishEvent validates its input boundary and accepts raw events", async (
   };
   const processed = await runtime.publishEvent({ event: raw });
   assert.equal(processed.wakeup?.started, true);
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
   await runtime.closeSession(session.id);
 });
@@ -561,6 +822,7 @@ test("an event retrieval plan stands in for a profile without one", async (t) =>
     signal: signal(session.id, { id: "evt_no_profile_plan" }),
   });
   assert.equal(processed.wakeup?.started, true);
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
   await runtime.closeSession(session.id);
 });
@@ -668,6 +930,12 @@ test("a restore ingress failure is reported and can be retried", async (t) => {
   fail = true;
   const degraded = await runtime.restoreSession(session.id);
   assert.equal(degraded.ready, false);
+  assert.equal(
+    degraded.recovery.stages.find(
+      (stage) => stage.name === "adapter"
+    )?.status,
+    "blocked"
+  );
   assert.deepEqual(degraded.issues, [
     "event ingress failed: resubscribe failed",
     "session repair session_activated: suspended session activated",
@@ -675,6 +943,12 @@ test("a restore ingress failure is reported and can be retried", async (t) => {
   fail = false;
   const restored = await runtime.restoreSession(session.id);
   assert.equal(restored.ready, true);
+  assert.equal(
+    restored.recovery.stages.find(
+      (stage) => stage.name === "adapter"
+    )?.status,
+    "completed"
+  );
   assert.deepEqual(restored.issues, []);
   assert.equal(listeners.size, 1);
   await runtime.closeSession(session.id);
@@ -696,6 +970,7 @@ test("delivery state is removed when a Session closes", async (t) => {
   await runtime.publishEvent({
     signal: signal(first.id, { id: "evt_shared" }),
   });
+  await waitForWakeupRun(runtime, provider, harness.storage, first.id, 1);
   const firstRecords = await readSessionRecords(
     harness.storage,
     first.id
@@ -710,6 +985,7 @@ test("delivery state is removed when a Session closes", async (t) => {
     signal: signal(second.id, { id: "evt_shared" }),
   });
   assert.equal(processed.wakeup?.started, true);
+  await waitForWakeupRun(runtime, provider, harness.storage, second.id, 2);
   const secondRecords = await readSessionRecords(
     harness.storage,
     second.id
@@ -814,6 +1090,7 @@ test("an adapter event source is subscribed through the same ingress", async (t)
   await fake.emit(
     signal(session.id, { id: "evt_adapter_source" })
   );
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
   const records = await readSessionRecords(
     harness.storage,

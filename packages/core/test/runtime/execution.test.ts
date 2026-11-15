@@ -270,7 +270,8 @@ async function seedTerminalNotice(
   journal: ExecutionJournal,
   executionId: string,
   occurredAt: number,
-  summary: string
+  summary: string,
+  attempts = 0
 ): Promise<void> {
   const record = await journal.get(executionId);
   assert.ok(record, "the execution record must exist");
@@ -303,7 +304,7 @@ async function seedTerminalNotice(
           occurredAt,
           summary,
           stage: "pending_observation",
-          attempts: 0,
+          attempts,
         }),
       ],
     },
@@ -406,6 +407,48 @@ test("external execution composes, waits for the receipt barrier, and wakes thro
   await runtime.closeSession(session.id);
   const status = await runtime.getSessionStatus(session.id);
   assert.equal(status.sessionStatus, "closed");
+});
+
+test("shutdown reports open external executions without canceling them", async (t) => {
+  const clock = createClock(2_000);
+  const port = createFakePort();
+  const journal = createInMemoryExecutionJournal();
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_shutdown_exec",
+        name: "test__long_task",
+        arguments: { value: "east" },
+      },
+    ]),
+  ]);
+  const harness = await createHarness(provider, {
+    clock,
+    tools: { accessPolicy: allowAll },
+    execution: {
+      journal,
+      port: port.port,
+      tools: longRunningTools,
+    },
+  });
+  const runtime = composeRuntime(t, harness);
+  const session = await runtime.createSession({
+    worldSessionId: "world_shutdown_execution",
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "start" },
+  });
+  const executionId = port.starts[0]!.executionId;
+
+  const report = await runtime.shutdown();
+  assert.equal(report.status, "completed");
+  assert.deepEqual(report.activeExecutions, [executionId]);
+  assert.equal(port.starts.length, 1);
+  assert.equal(
+    port.statusCalls.length,
+    0,
+    "shutdown must not probe or cancel external executions"
+  );
 });
 
 test("Run finalization delivers a notice that was pending before the Run", async (t) => {
@@ -531,7 +574,7 @@ test("restore recovers execution evidence and delivers pending notices without r
   t.after(() => runtimeB.shutdown());
 
   const restored = await runtimeB.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
   assert.ok(
     restored.issues.some((issue) =>
       issue.includes("prepared_not_dispatched")
@@ -547,6 +590,12 @@ test("restore recovers execution evidence and delivers pending notices without r
     ),
     "the recovery report must carry prepared_not_dispatched"
   );
+  assert.equal(
+    restored.recovery.stages.find(
+      (stage) => stage.name === "execution"
+    )?.status,
+    "partial"
+  );
   // Wakeup cannot start while lifecycle state is changing; the persisted
   // stage is pending_wakeup, not a lost notice.
   assert.equal(
@@ -556,6 +605,10 @@ test("restore recovers execution evidence and delivers pending notices without r
   assert.equal(providerB.requests.length, 0);
 
   assert.equal(await runtimeB.deliverPendingNotices(session.id), 1);
+  await waitFor(
+    () => providerB.requests.length === 1,
+    "notice wakeup request"
+  );
   assert.equal(providerB.requests.length, 1);
   assert.equal(
     (await journal.get(executionId))?.notifications[0]?.stage,
@@ -615,7 +668,7 @@ test("a wakeup Run that fails still settles the delivered notice", async (t) => 
   });
   t.after(() => runtimeB.shutdown());
   const restored = await runtimeB.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
   assert.equal(await runtimeB.deliverPendingNotices(session.id), 1);
   const record = await journal.get(executionId);
   // The wakeup Run started and then failed; the notice was observed and its
@@ -676,6 +729,66 @@ test("shutdown completes with a pending retry timer", async (t) => {
   await runtimeB.shutdown();
 });
 
+test("restore reports a non-retryable pending notice as partial", async (t) => {
+  const clock = createClock(7_000);
+  const port = createFakePort();
+  const journal = createInMemoryExecutionJournal();
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_exhausted_notice",
+        name: "test__long_task",
+        arguments: { value: "north" },
+      },
+    ]),
+  ]);
+  const harness = await createHarness(provider, {
+    clock,
+    tools: { accessPolicy: allowAll },
+    execution: {
+      journal,
+      port: port.port,
+      tools: longRunningTools,
+    },
+  });
+  const runtime = composeRuntime(t, harness);
+  const session = await runtime.createSession({
+    worldSessionId: "world_exhausted_notice",
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "start" },
+  });
+  const executionId = port.starts[0]!.executionId;
+  await seedTerminalNotice(
+    journal,
+    executionId,
+    clock(),
+    "completed but delivery exhausted",
+    5
+  );
+  await runtime.shutdown();
+
+  const reopened = createMindRuntimeInst({
+    ...harness.options,
+    model: createFakeProvider([]),
+  });
+  t.after(() => reopened.shutdown());
+  const restored = await reopened.restoreSession(session.id);
+  assert.equal(restored.ready, false);
+  assert.equal(
+    restored.recovery.stages.find(
+      (stage) => stage.name === "notice"
+    )?.status,
+    "partial"
+  );
+  assert.equal(
+    restored.issues.some((issue) =>
+      issue.includes("no automatic retry")
+    ),
+    true
+  );
+});
+
 test("restore without a P6 runtime reports unreconciled open external executions", async (t) => {
   const clock = createClock(6_500);
   const port = createFakePort();
@@ -717,6 +830,12 @@ test("restore without a P6 runtime reports unreconciled open external executions
   t.after(() => runtimeB.shutdown());
   const restored = await runtimeB.restoreSession(session.id);
   assert.equal(restored.ready, false);
+  assert.equal(
+    restored.recovery.stages.find(
+      (stage) => stage.name === "execution"
+    )?.status,
+    "blocked"
+  );
   assert.ok(
     restored.issues.some((issue) =>
       issue.includes("have no P6 runtime for their binding")
@@ -807,7 +926,7 @@ test("restore keeps each execution port on its own binding", async (t) => {
   });
   t.after(() => runtimeB.shutdown());
   const restored = await runtimeB.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
   assert.ok(gamePort.statusCalls.includes(gameId));
   assert.ok(
     !gamePort.statusCalls.includes(researchId),
@@ -1601,13 +1720,25 @@ test("subagent composition registers bounded research tools and releases its adm
 
   const callsBeforeNotice = provider.requests.length;
   assert.equal(callsBeforeNotice, 1);
-  // The post-Run check may already have delivered this notice; an explicit
-  // call is idempotent and must not start a second wakeup Run.
-  await runtime.deliverPendingNotices(session.id);
+  // The post-Run delivery starts its wakeup Run without blocking the caller.
   await waitFor(
     () => provider.requests.length === 2,
     "research notice wakeup"
   );
+  await waitFor(async () => {
+    const records = await readSessionRecords(
+      harness.storage,
+      session.id
+    );
+    return records.turns.every(
+      (turn) =>
+        turn.status === "completed" ||
+        turn.status === "interrupted" ||
+        turn.status === "failed"
+    );
+  }, "research wakeup completion");
+  // An explicit call after the wakeup Run is idempotent.
+  assert.equal(await runtime.deliverPendingNotices(session.id), 0);
   const settled = await researchJournal.get(executionId);
   assert.equal(settled?.notifications[0]?.stage, "settled");
   assert.equal(provider.requests.length, 2);
@@ -2226,7 +2357,7 @@ test("restore pages through more than one recovery page", async (t) => {
   });
   t.after(() => runtimeB.shutdown());
   const restored = await runtimeB.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
   assert.ok(restored.executionRecovery !== null);
   assert.ok(
     restored.executionRecovery.checked >= 51,
@@ -2304,7 +2435,7 @@ test("subagent-only recovery pages are fully merged into the public report", asy
   });
   t.after(() => runtimeB.shutdown());
   const restored = await runtimeB.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
   assert.ok(restored.executionRecovery !== null);
   assert.ok(
     restored.executionRecovery.checked >= 51,

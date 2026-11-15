@@ -12,7 +12,10 @@ import { ExecutionError } from "../../packages/core/src/execution/errors.ts";
 import { SubagentError } from "../../packages/core/src/subagents/types.ts";
 import { createToolRegistry } from "../../packages/core/src/tools/registry.ts";
 import { createSharedAdmissionWindow } from "../../packages/core/src/subagents/admission.ts";
-import { createSessionWakeupPort } from "../../packages/core/src/events/wakeup.ts";
+import {
+  createInMemoryWakeupDeliveryStore,
+  createSessionWakeupPort,
+} from "../../packages/core/src/events/wakeup.ts";
 import { createHookManager } from "../../packages/core/src/hooks/manager.ts";
 import { createResearchRuntimeComposition } from "./composition.ts";
 
@@ -122,20 +125,9 @@ export async function runResearchSmoke(
   let wakeups = 0;
   let subsequentRun = false;
   let resourceReleases = 0;
-  const deliveries = new Map<
-    string,
-    { turnId: string; runId?: string }
-  >();
   const wakeup = createSessionWakeupPort({
     sessions,
-    delivery: {
-      async find(deliveryKey) {
-        return deliveries.get(deliveryKey) ?? null;
-      },
-      async save(deliveryKey, record) {
-        deliveries.set(deliveryKey, record);
-      },
-    },
+    delivery: createInMemoryWakeupDeliveryStore(),
     async startTurn(input) {
       await sessions.updateTurnStatus(
         input.sessionId,
