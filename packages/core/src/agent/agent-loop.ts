@@ -803,6 +803,26 @@ export function createAgentLoop(
                 break;
               }
 
+              const completion =
+                deferred === 0 &&
+                !results.some((result) => result.status === "running")
+                  ? deps.afterToolBatchCommitted?.({
+                      sessionId,
+                      turnId,
+                      runId,
+                      calls: [...toDispatch],
+                      results: results.map((result) => ({ ...result })),
+                      deferred,
+                    })
+                  : undefined;
+              if (completion?.endRun === true) {
+                outcome = {
+                  status: "completed",
+                  endReason: "task_report",
+                };
+                break;
+              }
+
               if (
                 results.some((result) => result.status === "running")
               ) {

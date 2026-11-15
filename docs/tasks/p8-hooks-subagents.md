@@ -5,7 +5,7 @@
 | 阶段 | P8 — Hooks, Isolated Subagents & Runtime Observability |
 | 设计依据 | `ops/mind-runtime/ludens-mind-runtime-p8-hooks-subagents-final-implementation-zh.md` |
 | 当前分支 | `dev/mind-runtime` |
-| 状态 | T0–T2 Completed；T3–T9 Not Started |
+| 状态 | T0–T7 Completed；T8–T9 Not Started |
 | 更新日期 | 2026-11-15 |
 
 > 本文是 P8 实施的唯一进度依据。每批开始前先读本文确认当前批次；完成实现、专项测试、
@@ -81,11 +81,11 @@ External Cognition。P8 需要补齐三类能力：
 | T0 | 真实接口核对与任务文档 | 契约映射与增量清单 | Completed |
 | T1 | Hook 类型、有界队列、超时/丢弃/诊断 | 观测不影响业务 | Completed |
 | T2 | Model/Tool/Context/P5/Session wrappers + Metrics | 真实测量边界、无重复计数 | Completed |
-| T3 | 委派权限、子资源 factory、共享预算与 lease | 不复制 Handler、不越权 | Not Started |
-| T4 | 证据账本、私有 report、隔离 Runner | 证据真实、一次提交 | Not Started |
-| T5 | SubagentExecutionPort、结果保存与恢复 | P6 幂等、先存后终态 | Not Started |
-| T6 | 主工具、P5/P6 回流与组合入口 | 异步交接、固定 binding | Not Started |
-| T7 | 全链与故障验证 | 并发、取消、迟到、重启 | Not Started |
+| T3 | 委派权限、子资源 factory、共享预算与 lease | 不复制 Handler、不越权 | Completed |
+| T4 | 证据账本、私有 report、隔离 Runner | 证据真实、一次提交 | Completed |
+| T5 | SubagentExecutionPort、结果保存与恢复 | P6 幂等、先存后终态 | Completed |
+| T6 | 主工具、P5/P6 回流与组合入口 | 异步交接、固定 binding | Completed |
+| T7 | 全链与故障验证 | 并发、取消、迟到、重启 | Completed |
 | T8 | 基准与诊断输出 | 可复现、无虚假收益 | Not Started |
 | T9 | ADR、运行手册、最终验收 | A/B 分开、限制明确 | Not Started |
 
@@ -241,7 +241,7 @@ External Cognition。P8 需要补齐三类能力：
     未覆盖分支为 `unavailableSources.length > 0` 的 true 路径；partial 行为已由
     retrievalDiagnostics 路径覆盖，记录为合理例外。
 - Review：
-  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 4 轮）。
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 3 轮）。
   - 专项 skill：codebase-design（新增公共模块与接口）。
   - 修复发现：遥测 seam 阻断业务、确定性/重试 attempt 身份、cross-kind 去重冲突、
     counts 生命周期上限、rejected/executed 与拒绝原因区分、partial/completeness、
@@ -257,6 +257,295 @@ External Cognition。P8 需要补齐三类能力：
   - 缺少 `metadata.sessionId` 的模型调用只产生诊断，不进入指标覆盖。
   - `tool_handler`/`research` 类型在 T2 无生产者，snapshot 以 `observed=false` 明示。
 - 下一批：T3（委派权限、预算与共享接纳）。
+
+### P8-T3 — 委派权限、子资源与共享接纳
+
+- 状态：Completed
+- 范围：`src/subagents/{types,delegation,admission,index}.ts`、
+  `test/subagents/`、`package.json`、根 `index.ts`、AGENTS.md 公共子路径列表。
+- 实际修改：
+  - 新增 `ResearchGrant`/`ResearchBudget`/`DelegationAdmissionPolicy` 校验与
+    `SubagentError`；拒绝空任务、空授权、过期授权、child 与 owner 相同等输入。
+  - `createDelegatedResearchResources` 使用固定 committed view，创建全新的子 Session
+    资源工具与 P3 ports；工具集合为 approved ∩ parent 可委派（available/immediate/
+    sideEffect none）∩ grant ∩ task requested；空 providerIds 表示无来源。
+  - 子资源访问使用 child session + parent principal/binding；每次工具、端口查询与
+    createCallContext 都重新检查过期、撤销、释放与授权版本；端口按工具白名单收敛
+    （无 query 工具则无检索端口，无 read 工具则无 read）。
+  - 不暴露原始 ResourceService，避免绕过逐调用检查；`release()` 幂等并使 grant 失效，
+    同时通过 composition 提供的回调释放读取 lease。
+  - `createDelegationLedger`：同步原子预留、同 fingerprint+owner+parentRun+budget
+    重试复用、不同 fingerprint 冲突、owner/global/父 Run 启动上限、owner 窗口
+    model/tool 预算（活动任务跨窗口仍占用），历史有界且保留窗口内记录。
+  - `createSharedAdmissionWindow`：读 lease（run/query/subagent/handoff）与嵌套继承，
+    公开 lease 为冻结副本；结构提交在任何 await 之前取得独占标志，检查读 lease 与
+    composition blockers，期间拒绝新 lease 与并发提交。
+- 保留行为：未修改 P0–P7 契约；不依赖 Hooks/Metrics；单进程范围。
+- Tests：
+  - T3 专项测试 26 passed；`npm run typecheck` 通过；`npm test` 1112 passed。
+  - 覆盖率：`delegation.ts` 100% line / 95.78% branch / 100% funcs；
+    `admission.ts` 100% / 99.32% / 100%；`types.ts` 100%。
+    剩余分支为可选端口组合与防御性检查，分支目标 ≥95% 已满足。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 3 轮 + 最终
+    微观确认）。
+  - 专项 skill：codebase-design（新增公共模块与接口）。
+  - 修复发现：端口/service 逐调用门禁、toolNames 收敛、结构提交 TOCTOU、fingerprint
+    别名、原型名 owner、跨 owner lease、history 容量与窗口预算、幂等重试顺序、
+    inherited lease 校验、child/owner 分离、requested 收窄、lease 释放接线。
+  - 最终结果：两轴 PASS，无剩余阻塞项。
+- 已知限制：
+  - 单进程 helper；跨进程锁、热迁移与多代资源调度不在本批。
+  - ledger 不为主模型保留容量；组合层需在 T6 接线主调用优先级。
+  - 释放后再次 admit 同一 taskId 由 P6 canonical ID/幂等层阻止（T5）。
+  - 已通过 active 检查的在途工具/端口调用可能于 release 后完成；新调用会被拒，
+    取消依赖 T4 Runner 的 signal 传播。
+  - parent 授权来自工具快照与 composition 提供的 approvedToolNames；不反射
+    ToolAccessPolicy 运行时决策。
+  - 端口 read 仍使用 P3 adapter 的 latest 模式；T4 关闭自动 RetrievalPlan 或通过
+    exact 工具读取。
+  - `grant.toolNames` 必须非空；requested 中超出 grant 的名称按交集静默移除。
+- 下一批：T4（证据账本、私有 report、隔离 Runner）。
+
+### P8-T4 — 证据账本、私有 Report 与隔离 Runner
+
+- 状态：Completed
+- 范围：`src/subagents/{evidence,report-tool,runner}.ts`、`src/agent/{types,agent-loop}.ts`
+  （可选完成接缝）、`src/subagents/types.ts`、`src/subagents/index.ts`、
+  `test/subagents/{evidence,runner}.test.ts`。
+- 实际修改：
+  - 证据账本为工具结果与显式供给材料分配 Runtime 证据 ID；ref、exposure
+    （query/list=snippet，read=section）、observedAt 与 hash 均取自 Tool Result，
+    不采信模型参数；excerpt/证据数/引用数均有界。
+  - 证据两阶段提交：Tool Handler 完成时暂存，Agent Loop 持久化完整批次后由 Runner
+    调用 `commitToolCalls` 提升；未提交结果不可被 report 引用。
+  - 私有 `subagent__report`：固定 schema，校验 supported 结论必须引用存在证据，
+    拒绝未知/重复/越界 ID 与超限结果；必须在单独一批中执行；成功后一次提交。
+  - P2 新增可选、默认关闭的 `afterToolBatchCommitted`：仅在完整批次提交后调用，
+    不接收 running/deferred 批次，不执行工具、不改历史、不扩权。
+  - 隔离 Runner：独立内存 SessionStorage/SessionManager、`analysis:<taskId>`、
+    固定 Profile/provider、只包含任务输入的子 Transcript；不传父历史、不传
+    retrievalPlan/ports，自动检索关闭。
+  - 预算：Agent Loop 调用/工具/时长上限，Context Profile 输入输出上限，Provider
+    usage 累计与总量保护；usage 缺失与 unsettled 分开记录。
+  - 结果：`completed` 仅在有有效 report 时成立；missing_report、budget_exhausted、
+    timeout、cancelled、provider failure 分别返回；completeness 由已读 inputRefs、
+    工具失败与 partial 证据汇总，来源截断单独写入 `truncated`；超限按“结论+其关联证据”
+    整体裁剪并记录
+    omitted，极端情况下返回最小 result_too_large。
+  - release 失败与不可见清理问题通过 `diagnostics` 暴露；提前校验与 setup 异常也
+    释放委派 lease。
+- 保留行为：不依赖 P5/P6；不写父 Session；不新增游戏动作；报告不冒充成功。
+- Tests：
+  - T4 专项测试 33 passed（subagents 合计 59）；`npm run typecheck` 通过；
+    `npm test` 1145 passed。
+  - 覆盖率：`evidence.ts` 100% line / 97.44% branch / 100% funcs；
+    `report-tool.ts` 100% / 100% / 100%；`runner.ts` 97.53% / 96.37% / 100%。
+    runner 未覆盖行为为不可达防御路径：child/owner 身份不匹配、setup 异常 rethrow、
+    access policy 的外来 Session 与非只读工具拒绝；由受信任组合与注册表保证，
+    记录为合理例外。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 3 轮，最终两轴 PASS）。
+  - 专项 skill：codebase-design（新增公共接缝与模块）。
+  - 修复发现：证据 ref/exposure 来源、两阶段提交、completeness 目标引用、
+    裁剪单位与 omitted、最小结果上界、unsettled usage、身份/grant 校验、release
+    诊断与异常路径、P2 deferred/running 接缝、report 边界去重。
+  - 最终结果：两轴 PASS，无剩余阻塞项。
+- 已知限制：
+  - `complete` 表示协议完成、提供的 inputRefs 已读且无失败/降级，不代表穷尽所有知识。
+  - 正常分页/长度截断只置 `truncated` 或引用范围，不降低 completeness；completeness
+    只反映来源失败、partial 与已读目标缺失。summary 的最终缩减不进入 omitted 计数。
+  - 路径极小的 `maxResultBytes` 可能小于最小失败信封；此时返回最小 `result_too_large`
+    （保留 usage），但仍可能超出该病态上限。
+  - 缺失 usage 的调用按每次请求的输入/输出上界保守结算，可能提前触发 budget_exhausted。
+  - `observedAt` 取来源 entry 时间，不是 Runtime 观察时间；`retrievedAt` 才是读取时间。
+  - unsettledCalls 由“模型调用数 − 已结算 usage 调用数”推导；Provider 取消后补报的
+    usage 仍可能未知。
+  - 未提交的暂存证据仍占用证据预算；临时 child Transcript 随内存存储丢弃。
+  - `maxInputTokensPerCall` 由 Context 预算约束，不是 Provider 级硬输入保证。
+- 下一批：T5（P6 compute Port 与结果存储）。
+
+### P8-T5 — P6 Compute Port 与结果存储
+
+- 状态：Completed
+- 范围：`src/subagents/{artifact-store,execution-port}.ts`、
+  `src/subagents/{delegation,runner,index}.ts`（共享任务校验与导出）、
+  `src/execution/runtime.ts`（窄兼容修复）、
+  `test/subagents/execution-port*.test.ts`。
+- 实际修改：
+  - 新增最小 `ResearchExecutionRecord`/`ResearchArtifact` 与
+    `ResearchArtifactStore`（in-memory 实现；文件后端留待 T7 实现同一接口）。
+  - 固定 compute binding `subagent_research/compute`；实现现有 `ExecutionPort`
+    的 start/getStatus/cancel/subscribe，并附加 `declareWorkerLost` 恢复接缝。
+  - start 在持久化最小 manifest（fingerprint、origin、binding、generation、
+    grant/delegation、profile、可选预算预留 ID、specDigest）后才启动 worker 并快速
+    返回 running；重复/并发启动按 fingerprint 复用或拒绝，且不会启动第二个 worker。
+  - artifact 持久化 bounded report/evidence/references/usage 与内容 SHA-256 hash；
+    终态与 artifact 在同一次 store 写入中原子提交；写入失败返回
+    `result_store_failed` 失败终态，绝不发布未持久化的 completed；artifact 保留
+    usage/diagnostics。
+  - 每个 taskId 使用任务级串行队列，cancel/finish/declare 不会互相覆盖或回退已提交
+    终态；取消意图先持久化再中止 worker，迟到 completed 记为 cancelled 且不产生
+    resultRef。
+  - 若 artifact/终态写入全部失败，保留进程内 volatile 失败终态供 getStatus/declare
+    读取并通知 P6，不发布未持久化的 completed；finish 读取失败会释放活动 worker 槽，
+    便于之后确认 worker loss。
+  - 无法确认 worker 存活时 getStatus 返回 unknown；只有 composition 显式
+    `declareWorkerLost(executionId, epoch)` 才写 failed(worker_lost)，且不重跑。
+  - getStatus/cancel/declare 的 store 读取失败返回 unknown/unsupported/null，不再
+    向 P6 抛出裸错误；start 的同步 runner 异常转为失败终态并释放资源。
+  - 共享 `readResearchTaskInput` 供 Runner/Port 使用；修正读取输入 refs 的
+    version/section/contentHash 校验。
+  - P6 事件路径对 CAS `stale_snapshot` 做有界重试，解决“快速终态事件与 cancel
+    intent 更新竞争”导致的终态丢失；start/recover 行为不变。
+- 保留行为：不新增通用 workflow journal；Journal/Ref/Notice/Receipt 仍由 P6 拥有；
+  单进程范围。
+- Tests：
+  - T5 专项测试 22 passed（subagents 合计 81）；`npm run typecheck` 通过；
+    `npm test` 1167 passed。
+  - 覆盖率：`execution-port.ts` 100% line / 95.35% branch / 100% funcs；
+    `artifact-store.ts` 100% / 100% / 100%。包含真实 P6 Runtime + Journal +
+    binding filter、快速终态、取消竞争、worker loss、store 故障等场景。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 2 轮）。
+  - 专项 skill：codebase-design（新增 ExecutionPort/存储 seam）。
+  - 修复发现：终态写入失败仍发 completed、store 无串行化、同步 runner 抛错、
+    store 读取错误外泄、manifest 字段不足、usage/diagnostics 丢失、既有记录身份
+    校验、共享任务校验与 P6 快速终态竞争。
+  - 最终结果：两轮复审后修复全部阻塞项，最终门禁 PASS（见后续记录）。
+- 已知限制：
+  - 仅内存 artifact store；文件后端与进程重启后的真实重建属于 T7。
+  - 并发重复 start 会在 admission 锁之前调用 resolveWork；P6 Journal 已按幂等键拦截
+    常规重复，composition 仍须保证 resolveWork 无副作用，或由 resources.release
+    同时释放预算预留。
+  - store 不提供枚举；恢复由 P6 Journal 待处理记录驱动，composition 已持有旧 epoch
+    才能调用 declareWorkerLost。
+  - worker 在终态前丢失时，其未上报 usage 无法保存；预算预留层仍需按预留结算。
+  - start 对既有 running 记录直接返回 accepted，不重启 worker；worker 存活判断由
+    getStatus/declare 区分。
+  - P6 事件 CAS 重试是有界窄修复，start/recover 的冲突处理保持原语义；集成测试通过
+    快速取消终态覆盖该路径。
+  - 双重写入失败时的 volatile 终态只存在于当前进程；P6 Journal 仍记录失败事件，
+    重启后以 P6 记录与 artifact store 对账为准。
+- 下一批：T6（主工具、P5/P6 回流与组合入口）。
+
+### P8-T6 — 主工具与组合接线
+
+- 状态：Completed
+- 范围：`src/subagents/tools.ts`、`src/subagents/index.ts`、`src/subagents/types.ts`、
+  `src/subagents/execution-port.ts`（异步 resolveWork 与错误映射）、
+  `src/execution/notice-bridge.ts`（可选事件映射接缝）、
+  `examples/research-runtime/{composition,run-smoke}.ts`、
+  `packages/core/test/subagents/{tools-composition,example-composition}.test.ts`。
+- 实际修改：
+  - 新增主工具 `subagent__research`（P6 long_running、external sideEffect、
+    research:start 权限、externalExecutionOwner=p6）、`subagent__result`（只读、
+    Session+binding+capability 所有权校验、按单元裁剪并返回 omittedForTool 计数）
+    与 `subagent__cancel`（仅走 compute runtime，research:cancel 权限）。
+  - research 工具通过真实 Agent Loop 返回 running Tool Result 并触发
+    external_handoff；result/cancel 不触碰游戏执行。
+  - 提供 Core 外 `examples/research-runtime` 组合：真实 P1/P5/P6、固定 compute
+    binding、artifact store、工具、共享接纳 lease（含 admission_busy 与 blocker
+    原因）、P5 notice 交付、session-ready 观测、WakeupDeliveryStore 与后续 Turn/Run。
+  - P6 notice bridge 增加可选 `eventForNotice`：研究事件以 direct_observation 标记，
+    携带带 kind 标签的短结论、completeness、limitations、evidence IDs 与 resultRefs，
+    Observation 不再只有通用摘要。
+  - `eventForNotice` 必须保留 notice id 与 session；抛错或改变身份时按 pending
+    observation/wakeup 记录，不逃逸 `deliver`，也不中止 `deliverPending`。
+  - resolveWork 支持异步并映射 `SubagentError` code；阻塞时释放已取得资源。
+  - result 工具的 minimal 信封保留 failure、artifactFailure、completeness、
+    truncated 与调用/时长事实；strict 末级回退保留 taskId、状态、省略信封与可容纳
+    的 failure code。省略单元以 omittedForTool 计数显式标注，尺寸检查计入省略字段；
+    正常 ASCII taskId 下返回体不超过 `maxResultBytes`。
+- 保留行为：游戏 Runtime 与 compute Runtime 使用各自固定 binding；research 工具
+  不选择目标/策略/额外资源；无第二个应用框架。
+- Tests：
+  - T6 专项测试 6 passed（subagents 合计 87）；`npm run typecheck` 通过；
+    `npm test` 1174 passed。
+  - 覆盖率：`tools.ts` 100% line / 96.97% branch / 100% funcs（未覆盖分支为
+    artifact 可选字段的一种缺失组合）；
+    `execution-port.ts` 100% / 96.93% / 100%；
+    `notice-bridge.ts` 100% / 97.63% / 100%；
+    `examples/research-runtime/composition.ts` 100% / 52.63% / 100%（示例接线，
+    未覆盖分支为默认 clock/id generator、无 admission、无 hooks、artifact 缺失
+    时的映射分支），run-smoke 98.60% / 82.50% / 85.71%（示例入口；21-22、29 为
+    非 SubagentError/未知错误防御分支，334-335 为状态轮询的慢 worker 等待分支）。
+    示例不作为公开发布模块，防御分支不追求全部分支覆盖。
+  - 负向覆盖：result 的 binding/capability 错配、eventForNotice 抛错/身份漂移、
+    blocked admission 的 lease 与资源释放、后续 Run 回流。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 4 轮，最终两轴 PASS）。
+  - 专项 skill：codebase-design（新增主工具与组合 seam）。
+  - 修复发现：结果裁剪可解释性与字节上界、admission 错误码与资源释放、
+    session-ready 未接线、P5 研究 Observation 内容、wakeup delivery store、
+    research 权限声明、binding/capability 所有权、示例入口清理；
+    第二轮标准轴新增：eventForNotice 未防护/身份未校验、minimal 信封丢失失败
+    证据、省略字段未计入尺寸、负向测试与 released 硬编码。
+  - 第三/四轮：修正文档与实际 strict 回退一致、字节命名、清理失败可见与
+    admission_busy 错误码断言；最终标准轴与规格轴均 PASS，无阻塞发现。
+- 已知限制：
+  - 示例组合仅 compute Runtime；游戏+compute blocker 汇总与真实 P7/游戏全链在 T7。
+  - 示例分支覆盖主要覆盖正常/阻塞路径；可选防御分支未全部执行，示例不作为
+    公开发布模块。
+  - result 工具的最小上限为 512 字节；更小配置被拒绝。极端 taskId + 超长 failure
+    code 时 strict 回退先删除 failure code，再只保留 taskId、执行状态、
+    truncatedForTool 与 omittedForTool。taskId 为结果查找标识，不会被截断；因此
+    多字节极端 taskId（如 256 个非 ASCII 字符）本身可超过 512 字节。运行时 ID
+    generator 产生 ASCII ID，正常路径不触发该防御分支。
+  - cancel 工具依赖 P6 runtime 的 origin/binding 校验，不在工具层重复 capability
+    检查；result 工具则同时校验 Session、binding 与 capability。
+  - 自定义 compute binding 需与标准 `SUBAGENT_COMPUTE_BINDING` 一致，否则 result
+    工具按所有权拒绝。
+  - wakeup 测试创建后续 Turn/Run，但未执行真实模型 Run；真实回流运行在 T7。
+- 下一批：T7（P1–P7 全链与故障验证）。
+
+### P8-T7 — 端到端与故障验证
+
+- 状态：Completed
+- 范围：`src/subagents/artifact-store.ts`（文件后端）、
+  `test/subagents/{artifact-store,restart,e2e-handoff,p7-window}.test.ts`、
+  `test/subagents/runner.test.ts`（迟到结果）；不新增抽象。
+- 实际修改：
+  - `createFileResearchArtifactStore({dataDir})`：同 `ResearchArtifactStore` 接口，
+    temp 文件 + fsync + rename 原子写；读取校验 envelope、origin/binding、状态、
+    usage（含可选 token 字段）、artifact/report 可选字段（含 failure、conclusion
+    元素）与有限时间值；写入方使用 performance.now 产生的小数 duration 可正常读回。
+  - 重启聚合：文件 journal + 文件 artifact store，首次 Runtime 完成研究并留下
+    pending notice；重建 Journal/Port/Runtime 后 recover 只报告 pendingDelivery，
+    runner 调用数为 0，getStatus 返回同一终态与 resultRefs；notice 只交付一次。
+  - 异步交接聚合：真实 P1/P2/P3/P5/P6 + 真实隔离 Runner、脚本化 child 模型、
+    受版本控制的 knowledge 文档 + Fake 游戏 Runtime。主 Run external_handoff 后
+    research 仍 running、game 仍 running；中止主 Run signal 不取消 child/game；
+    跨 binding 的 getStatus 被拒绝；结果回流生成一条含 resultRef/completeness/
+    evidence IDs 的有界 Observation，主 Transcript 不含 child 报告/证据正文，
+    游戏执行未被取消。
+  - P7 安全窗口：真实 P7 registry；查询 in-flight 时 `registerProvider` 返回
+    `activation_blocked` / `inflight_query`；取消后以 provider 内的 deferred 等待
+    迟到结果完成，确认 generation 未改变、in-flight 已释放，后续注册只增加一次
+    generation，不使用固定 sleep。
+  - 迟到证据：取消后的迟到资源结果不进入 evidence，cancelled outcome 无 report。
+- Tests：
+  - 新增 11 个测试；subagents 合计 98；`npm test` 1185 passed；
+    `npm run typecheck` 通过。
+  - 覆盖率：`artifact-store.ts` 100% line / 100% branch / 94.74% funcs
+    （未覆盖函数为 put 失败清理中的 close().catch 回调；行覆盖完整）；
+    `runner.ts` 97.34% / 96.80% / 100%（未覆盖行沿用 T4 记录的不可达防御路径）。
+  - 新增测试均使用固定 Clock/ID、Deferred 屏障、调用计数；完成等待使用有界轮询，
+    不以固定 sleep 证明“未发生”。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 2 轮，最终两轴 PASS）。
+  - 专项 skill：无（未改变模块边界；文件后端实现既有接口）。
+  - 修复发现：浮点 duration/时间戳读回失败、artifact failure/conclusion 未校验、
+    P7 迟到断言用 1ms sleep、真实 child P1–P7 链路被 stub、父取消隔离与
+    binding 隔离未断言、有界 Observation 未断言、死代码与测试命名。
+  - differential-review：本仓库未安装独立 skill，未声称执行；按 AGENTS 记录限制。
+- 已知限制：
+  - 文件后端校验 envelope 与 artifact 关键字段；evidence/reference 元素内部结构
+    仍由写入方（受信任 Port）保证。
+  - 重启验证使用 P1 内存 Session 与 Fake/脚本化模型；真实模型与真实游戏进程重启
+    属 C 级上线核验，未在本批声称完成。
+  - P7 迟到查询验证覆盖“取消后不改变已提交 view/证据”；不验证跨进程热迁移。
+- 下一批：T8（基准与诊断）。
 
 ## 6. 风险与限制
 

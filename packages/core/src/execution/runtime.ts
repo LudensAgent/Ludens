@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   ExecutionError,
   invalidExecutionInput,
+  isExecutionError,
 } from "@ludens/core/execution/errors.ts";
 import {
   computeRequestFingerprint,
@@ -687,7 +688,22 @@ export function createExecutionRuntime(
       if (snapshot === undefined) {
         return;
       }
-      await applySnapshot(event.executionId, snapshot);
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await applySnapshot(event.executionId, snapshot);
+          return;
+        } catch (error) {
+          lastError = error;
+          if (
+            !isExecutionError(error) ||
+            error.code !== "stale_snapshot"
+          ) {
+            throw error;
+          }
+        }
+      }
+      throw lastError;
     } catch (error) {
       report(error, raw);
     }

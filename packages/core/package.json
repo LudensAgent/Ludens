@@ -29,7 +29,9 @@
     "./hooks": "./src/hooks/index.ts",
     "./hooks/*": "./src/hooks/*",
     "./metrics": "./src/metrics/index.ts",
-    "./metrics/*": "./src/metrics/*"
+    "./metrics/*": "./src/metrics/*",
+    "./subagents": "./src/subagents/index.ts",
+    "./subagents/*": "./src/subagents/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
