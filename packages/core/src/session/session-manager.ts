@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 
-import { isNonEmptyString } from "@ludens/core/protocol/guards.ts";
+import {
+  isNonEmptyString,
+  isRecord,
+} from "@ludens/core/protocol/guards.ts";
 import { parseActiveContextSnapshot } from "@ludens/core/session/active-context-store.ts";
 import type { RestoreRepair } from "@ludens/core/session/checkpoint-manager.ts";
 import {
@@ -123,6 +126,12 @@ export interface SessionManager {
 
   createTurn(sessionId: SessionId, trigger: MindTrigger): Promise<MindTurn>;
 
+  /** Read-only Turn fact used by composition-level reconciliation. */
+  getTurn(
+    sessionId: SessionId,
+    turnId: TurnId
+  ): Promise<MindTurn | null>;
+
   updateTurnStatus(
     sessionId: SessionId,
     turnId: TurnId,
@@ -135,6 +144,25 @@ export interface SessionManager {
     turnId: TurnId,
     reasoningMode: ReasoningMode
   ): Promise<MindRun>;
+
+  /** Read-only Run fact used by composition-level reconciliation. */
+  getRun(sessionId: SessionId, runId: RunId): Promise<MindRun | null>;
+
+  /** Read-only lookup of the Run belonging to a Turn, if one was accepted. */
+  findRunByTurn(
+    sessionId: SessionId,
+    turnId: TurnId
+  ): Promise<MindRun | null>;
+
+  /**
+   * Read-only lookup of a Turn whose game-event trigger references this event.
+   * Delivery recovery uses it when a crash left the Turn without a delivery
+   * record; it never creates or mutates a Turn.
+   */
+  findTurnByEvent(
+    sessionId: SessionId,
+    eventId: string
+  ): Promise<MindTurn | null>;
 
   /**
    * Persists the mode intended for subsequent Runs. It does not create a Turn
@@ -1223,6 +1251,25 @@ export function createSessionManager(
     });
   };
 
+  const getTurn = async (
+    sessionId: SessionId,
+    turnId: TurnId
+  ): Promise<MindTurn | null> => {
+    assertSessionId(sessionId);
+    if (!isNonEmptyString(turnId)) {
+      throw new SessionError(
+        "invalid_input",
+        "turnId must be a non-empty string"
+      );
+    }
+    return storage.transaction(sessionId, async (stores) => {
+      const turn = await stores.sessions.getTurn(turnId);
+      return turn !== null && turn.sessionId === sessionId
+        ? turn
+        : null;
+    });
+  };
+
   const updateTurnStatus = async (
     sessionId: SessionId,
     turnId: TurnId,
@@ -1303,6 +1350,69 @@ export function createSessionManager(
       await stores.sessions.update(session);
       updateLoadedSession(session);
       return run;
+    });
+  };
+
+  const getRun = async (
+    sessionId: SessionId,
+    runId: RunId
+  ): Promise<MindRun | null> => {
+    assertSessionId(sessionId);
+    if (!isNonEmptyString(runId)) {
+      throw new SessionError(
+        "invalid_input",
+        "runId must be a non-empty string"
+      );
+    }
+    return storage.transaction(sessionId, async (stores) => {
+      const run = await stores.sessions.getRun(runId);
+      return run !== null && run.sessionId === sessionId ? run : null;
+    });
+  };
+
+  const findRunByTurn = async (
+    sessionId: SessionId,
+    turnId: TurnId
+  ): Promise<MindRun | null> => {
+    assertSessionId(sessionId);
+    if (!isNonEmptyString(turnId)) {
+      throw new SessionError(
+        "invalid_input",
+        "turnId must be a non-empty string"
+      );
+    }
+    return storage.transaction(sessionId, async (stores) => {
+      const runs = await stores.sessions.listRuns(sessionId);
+      return runs.find((run) => run.turnId === turnId) ?? null;
+    });
+  };
+
+  const findTurnByEvent = async (
+    sessionId: SessionId,
+    eventId: string
+  ): Promise<MindTurn | null> => {
+    assertSessionId(sessionId);
+    if (!isNonEmptyString(eventId)) {
+      throw new SessionError(
+        "invalid_input",
+        "eventId must be a non-empty string"
+      );
+    }
+    return storage.transaction(sessionId, async (stores) => {
+      const turns = await stores.sessions.listTurns(sessionId);
+      return (
+        turns.find((turn) => {
+          if (turn.trigger.type !== "game_event") {
+            return false;
+          }
+          const payload = turn.trigger.payload;
+          return (
+            isRecord(payload) &&
+            Array.isArray(payload.eventIds) &&
+            payload.eventIds.includes(eventId)
+          );
+        }) ?? null
+      );
     });
   };
 
@@ -1876,8 +1986,12 @@ export function createSessionManager(
     getCheckpoint,
     listCheckpoints,
     createTurn,
+    getTurn,
     updateTurnStatus,
     createRun,
+    getRun,
+    findRunByTurn,
+    findTurnByEvent,
     setReasoningMode,
     updateRunStatus,
     incrementRunCounters,

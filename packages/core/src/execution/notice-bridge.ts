@@ -558,7 +558,8 @@ export function createExecutionNoticeBridge(
       processed = await events.process(
         sessionId,
         await contextFor(sessionId, clock()),
-        signal
+        signal,
+        async () => contextFor(sessionId, clock())
       );
     } catch (error) {
       return markPending(

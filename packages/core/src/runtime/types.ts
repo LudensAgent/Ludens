@@ -22,6 +22,7 @@ import type {
   GameSignal,
   MindEvent,
 } from "@ludens/core/events/types.ts";
+import type { WakeupDeliveryStore } from "@ludens/core/events/wakeup.ts";
 import type {
   AdapterInitialContext,
   GameAdapterPort,
@@ -44,6 +45,7 @@ import type {
   ReasoningProfiles,
   ReasoningRequestStore,
 } from "@ludens/core/reasoning/types.ts";
+import type { SessionLeaseStore } from "@ludens/core/session/lease.ts";
 import type { SessionStorage } from "@ludens/core/session/storage.ts";
 import type {
   MindSession,
@@ -116,7 +118,9 @@ export interface MindRuntimeReasoningOptions {
 
   /**
    * Advisory Pending Mode Request store. A supplied store is borrowed; without
-   * one, a runtime-owned in-memory store is used.
+   * one, a runtime-owned in-memory store is used. Pending requests are
+   * advisory and the default store is not restored across process restarts;
+   * inject a persistent store if they must survive.
    */
   pendingStore?: ReasoningRequestStore;
 
@@ -131,6 +135,14 @@ export interface MindRuntimeEventSourceOptions {
 export interface MindRuntimeEventOptions {
   /** Borrowed explicit sources in addition to the active adapter's source. */
   sources?: readonly MindRuntimeEventSourceOptions[];
+
+  /**
+   * Borrowed Wakeup delivery store. Without it the runtime owns an in-memory
+   * store. A persistent store must provide `list` for restart reconciliation;
+   * cross-process deployment additionally needs atomic create/CAS semantics
+   * that `createFileWakeupDeliveryStore` does not provide.
+   */
+  wakeupDelivery?: WakeupDeliveryStore;
 
   wakeupRateLimit?: WakeupRateLimitOptions;
   maxEventsPerProcess?: number;
@@ -162,13 +174,50 @@ export interface MindRuntimeSubagentOptions {
     request: ExternalExecutionRequest
   ) => ResearchWorkSpec | Promise<ResearchWorkSpec>;
 
-  /** Borrowed artifact store; an owned in-memory store is used when absent. */
+  /**
+   * Borrowed artifact store. An owned in-memory store is used when absent;
+   * that default supports single-process recovery only. Inject a persistent
+   * store for cross-process recovery.
+   */
   artifacts?: ResearchArtifactStore;
 
-  /** Borrowed Journal; an owned in-memory Journal is used when absent. */
+  /**
+   * Borrowed Journal. An owned in-memory Journal is used when absent; that
+   * default supports single-process recovery only. Inject a persistent
+   * Journal for cross-process recovery.
+   */
   journal?: ExecutionJournal;
   maxResultBytes?: number;
   admission?: SharedAdmissionWindow;
+}
+
+export interface MindRuntimeLeaseOptions {
+  /**
+   * Borrowed lease store. Without it the runtime owns an in-memory store.
+   *
+   * Mode A (one process, one Runtime) needs no sharing. Mode B (one process,
+   * several Runtimes) must share one explicit store. Mode C (multi-process)
+   * needs an atomic shared store that F3 does not provide.
+   *
+   * A borrowed store must use the same clock as the runtime and implement
+   * `withFence` atomically: the ownership check and the Session write must be
+   * serialized against acquire/release, or a takeover can interleave between
+   * them. A store without `withFence` is rejected at construction.
+   */
+  store?: SessionLeaseStore;
+
+  /**
+   * Lease TTL. Defaults to 60 seconds. Renewal runs at max(1 second, TTL/3),
+   * so choose a TTL comfortably above 3 seconds for reliable idle renewal.
+   */
+  ttlMs?: number;
+
+  /**
+   * Owner identity. Defaults to a generated `runtime_<uuid>`. It must be
+   * unique per live Runtime instance. Re-acquiring with the same owner rotates
+   * the fencing token and invalidates the older lease handle.
+   */
+  ownerId?: string;
 }
 
 export interface MindRuntimeObservabilityOptions {
@@ -194,7 +243,8 @@ export interface MindRuntimeObservabilityOptions {
  *   caller-supplied clocks/ID generators.
  * - Owned: the SessionManager, the single AgentLoop, per-Session
  *   ToolRegistry/Dispatcher, ContextEngine, GameExtensionRegistry,
- *   EventManager/ingresses/WakeupDeliveryStore, ExecutionRuntime,
+ *   EventManager/ingresses, a runtime-owned in-memory WakeupDeliveryStore
+ *   when `events.wakeupDelivery` is absent, ExecutionRuntime,
  *   ReasoningModeManager, an owned Hook/Metrics backend created from
  *   `hookOptions`/`metricsOptions`, and the in-memory Subagent
  *   artifact/Journal defaults created when those options are absent.
@@ -241,6 +291,13 @@ export interface MindRuntimeInstOptions {
   reasoning?: MindRuntimeReasoningOptions;
   observability?: MindRuntimeObservabilityOptions;
 
+  /**
+   * Session ownership lease. The default is an owned in-memory store, which
+   * supports Mode A and, when shared explicitly, Mode B. Cross-process fencing
+   * is an accepted F3 limitation.
+   */
+  lease?: MindRuntimeLeaseOptions;
+
   /** Borrowed wall clock. Defaults to Date.now. */
   clock?: () => number;
 
@@ -253,19 +310,96 @@ export interface CreateMindSessionInput {
   adapterId?: string;
 }
 
+export type WakeupDeliveryRecoveryIssueCode =
+  | "list_unsupported"
+  | "list_failed"
+  | "session_mismatch"
+  | "missing_turn"
+  | "missing_run"
+  | "missing_run_id"
+  | "missing_turn_id"
+  | "run_still_active"
+  | "turn_ended_without_run"
+  | "awaiting_redelivery"
+  | "previous_failure"
+  | "inspection_failed";
+
+export type RecoveryStageName =
+  | "lease"
+  | "session"
+  | "adapter"
+  | "execution"
+  | "subagent"
+  | "wakeup"
+  | "notice"
+  | "reasoning";
+
+export type RecoveryStageStatus =
+  | "completed"
+  | "partial"
+  | "blocked"
+  | "skipped";
+
+export interface MindRuntimeRecoveryStage {
+  name: RecoveryStageName;
+  /** Authority that owns the facts reconciled by this stage. */
+  source: string;
+  /**
+   * `completed` may still carry advisory issues (repairs, documented
+   * limitations). `partial` means an authority reported unresolved or unknown
+   * facts; both `partial` and `blocked` make `ready` false. `skipped` means
+   * the stage does not apply to this composition.
+   */
+  status: RecoveryStageStatus;
+  issues: string[];
+}
+
+/**
+ * Ordered restore reconciliation evidence. The order is lease, Session,
+ * adapter/provider view, execution, subagent, wakeup delivery, notice
+ * delivery, reasoning: ownership precedes Session facts; Session and adapter
+ * facts precede external reconciliation; execution and subagent journals are
+ * reconciled before their notices/wakeups can be delivered; reasoning pending
+ * is advisory and last. Subagent precedes wakeup/notice because research
+ * notices are delivered through the same event path.
+ */
+export interface MindRuntimeRecoveryReport {
+  stages: MindRuntimeRecoveryStage[];
+}
+
+export interface WakeupDeliveryRecoveryIssue {
+  deliveryKey: string;
+  code: WakeupDeliveryRecoveryIssueCode;
+  message: string;
+  /** A blocking issue makes the Session not ready. */
+  blocking: boolean;
+}
+
+export interface WakeupDeliveryRecoveryReport {
+  checked: number;
+  delivered: number;
+  pending: number;
+  failed: number;
+  /** Records transitioned to a later stage during reconciliation. */
+  updated: number;
+  issues: WakeupDeliveryRecoveryIssue[];
+}
+
 /**
  * Runtime-level restore evidence. The P1 RestoreResult is preserved; runtime
  * facts are added separately so a partial setup is never presented as a fully
  * ready Session.
  *
- * In F2.1, `ready` means the P1 Session and local tool/context/reasoning
- * composition are ready. A Session bound to a `gameAdapterId` is reported as
- * not ready until the Adapter composition package binds and activates it;
- * that limitation is listed in `issues`.
+ * `ready` is true only when every stage in `recovery` is `completed` or
+ * `skipped`. A `partial` stage (unresolved or unknown authority facts) or a
+ * `blocked` stage makes it false. `completed` may still carry advisory issues,
+ * and `issues` preserves the cross-stage diagnostics.
  */
 export interface MindRuntimeRestoreResult extends RestoreResult {
   adapter: ExtensionViewInfo | null;
   executionRecovery: ExecutionRecoveryReport | null;
+  wakeupRecovery: WakeupDeliveryRecoveryReport | null;
+  recovery: MindRuntimeRecoveryReport;
   /** Notices observed (not necessarily settled) by this restore pass. */
   observedNotices: number;
   ready: boolean;
@@ -298,6 +432,74 @@ export interface MindRuntimeRunResult extends AgentRunResult {
 export type PublishMindEventInput =
   | { readonly event: MindEvent }
   | { readonly signal: GameSignal };
+
+export type CleanupStatus =
+  | "completed"
+  | "completed_with_errors"
+  | "timed_out";
+
+export const CLEANUP_STEP_NAMES = {
+  admission: "admission",
+  admissionDrain: "admission_drain",
+  runDrain: "run_drain",
+  deliveryDrain: "delivery_drain",
+  executionState: "execution_state",
+  noticeState: "notice_state",
+  reasoningState: "reasoning_state",
+  eventSessionState: "event_session_state",
+  eventManager: "event_manager",
+  hooks: "hooks",
+  lease: "lease",
+  composition: "composition",
+  executionRuntime: "execution_runtime",
+  subagentRuntime: "subagent_runtime",
+  adapter: "adapter",
+} as const;
+
+export type CleanupStepName =
+  | (typeof CLEANUP_STEP_NAMES)[keyof typeof CLEANUP_STEP_NAMES]
+  | `event_ingress:${number}:stop`
+  | `event_ingress:${number}:dispose`;
+
+export interface CleanupItem {
+  name: string;
+  detail?: string;
+}
+
+export interface CleanupFailure {
+  name: string;
+  error: { code?: string; message: string };
+}
+
+export interface ShutdownOptions {
+  /** Absolute runtime clock deadline. */
+  deadlineAt?: number;
+  /**
+   * Relative deadline; ignored when `deadlineAt` is supplied. Defaults to
+   * 30 seconds.
+   */
+  timeoutMs?: number;
+  /** Defaults to "abort". */
+  runPolicy?: "wait" | "abort";
+}
+
+/**
+ * Structured shutdown evidence. A timed-out or failed resource is reported and
+ * left for a later shutdown; it is never presented as completed.
+ */
+export interface CleanupReport {
+  status: CleanupStatus;
+  startedAt: number;
+  completedAt?: number;
+  deadlineAt?: number;
+  completed: CleanupItem[];
+  failed: CleanupFailure[];
+  pending: CleanupItem[];
+  activeRuns: RunId[];
+  activeExecutions: string[];
+  pendingNotices: string[];
+  retryable: boolean;
+}
 
 export interface MindRuntimeSessionStatus {
   sessionId: SessionId;
@@ -336,7 +538,13 @@ export interface MindRuntimeInst {
   getSessionStatus(sessionId: SessionId): Promise<MindRuntimeSessionStatus>;
   suspendSession(sessionId: SessionId): Promise<void>;
   closeSession(sessionId: SessionId): Promise<void>;
-  shutdown(): Promise<void>;
+
+  /**
+   * Stops admission, drains or aborts the active Run, drains delivery, and
+   * releases owned resources within the deadline. Repeated calls retry
+   * unfinished items; a fully completed shutdown is idempotent.
+   */
+  shutdown(options?: ShutdownOptions): Promise<CleanupReport>;
 }
 
 // Re-exported so callers do not need to import Session internals to type the

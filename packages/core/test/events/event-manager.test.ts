@@ -437,6 +437,49 @@ test("authorized interrupts run before observation and wakeup", async () => {
   }
 });
 
+test("a fresh context factory overrides a stale interrupt target", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const interrupt = createInterruptRecorder();
+    const manager = createEventManager({
+      sessions: base.manager,
+      wakeup: createWakeupRecorder().port,
+      interrupt: interrupt.port,
+    });
+    const session = await base.manager.create(
+      "world_interrupt_factory"
+    );
+    await manager.publish(
+      event({
+        sessionId: session.id,
+        urgency: "critical",
+        handlingHint: "interrupt",
+      })
+    );
+
+    const result = await manager.process(
+      session.id,
+      context({ sessionId: session.id }),
+      undefined,
+      async () =>
+        context({
+          sessionId: session.id,
+          activeRunId: "run_fresh",
+          activeRunStatus: "running",
+        })
+    );
+
+    assert.equal(result.decision?.interruptCurrentRun, true);
+    assert.deepEqual(
+      interrupt.calls.map((call) => call.runId),
+      ["run_fresh"]
+    );
+    assert.equal(result.observations.length, 1);
+  } finally {
+    await base.cleanup();
+  }
+});
+
 test("an unavailable interrupt port defers without observation", async () => {
   const harness = await setup();
   try {

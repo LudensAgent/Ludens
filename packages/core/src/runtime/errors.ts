@@ -11,6 +11,7 @@ export const MIND_RUNTIME_ERROR_CODES = [
   "binding_mismatch",
   "adapter_unavailable",
   "event_ingress_failed",
+  "lease_lost",
   "runtime_shutdown",
   "cleanup_failed",
 ] as const;

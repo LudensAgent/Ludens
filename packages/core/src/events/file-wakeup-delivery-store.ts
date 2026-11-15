@@ -3,6 +3,7 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   rename,
   rm,
 } from "node:fs/promises";
@@ -12,17 +13,25 @@ import {
   EventError,
   invalidEventInput,
 } from "@ludens/core/events/errors.ts";
-import type {
-  WakeupDeliveryRecord,
-  WakeupDeliveryStore,
+import {
+  prepareWakeupDeliverySave,
+  validateWakeupDeliveryRecord,
+  type WakeupDeliveryRecord,
+  type WakeupDeliveryStore,
 } from "@ludens/core/events/wakeup.ts";
 import {
   isNonEmptyString,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
+import type { SessionId } from "@ludens/core/session/types.ts";
 
 export interface FileWakeupDeliveryStoreOptions {
   dataDir: string;
+}
+
+interface StoredRecord {
+  path: string;
+  record: WakeupDeliveryRecord;
 }
 
 function fileNameFor(deliveryKey: string): string {
@@ -31,20 +40,42 @@ function fileNameFor(deliveryKey: string): string {
     .digest("hex")}.json`;
 }
 
-function parseRecord(raw: unknown): WakeupDeliveryRecord {
-  if (
-    !isRecord(raw) ||
-    !isNonEmptyString(raw.turnId) ||
-    (raw.runId !== undefined && !isNonEmptyString(raw.runId))
-  ) {
-    throw invalidEventInput(
-      "wakeup delivery record is corrupt"
+async function readRecord(path: string): Promise<WakeupDeliveryRecord> {
+  const text = await readFile(path, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new EventError(
+      "invalid_input",
+      "wakeup delivery record is corrupt",
+      { cause: error }
     );
   }
-  return {
-    turnId: raw.turnId,
-    ...(raw.runId === undefined ? {} : { runId: raw.runId }),
-  };
+  return validateWakeupDeliveryRecord(parsed);
+}
+
+async function readStoredRecords(
+  directory: string
+): Promise<StoredRecord[]> {
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+  const stored: StoredRecord[] = [];
+  for (const name of names.sort()) {
+    if (!name.endsWith(".json")) {
+      continue;
+    }
+    const path = join(directory, name);
+    stored.push({ path, record: await readRecord(path) });
+  }
+  return stored;
 }
 
 /**
@@ -52,6 +83,10 @@ function parseRecord(raw: unknown): WakeupDeliveryRecord {
  * temporary file and rename so a crash never leaves a partially written
  * acceptance record. A corrupt record is an error, never "not found": treating
  * it as absent could create a duplicate Run.
+ *
+ * This is not a multi-process coordination primitive. Two processes sharing
+ * `dataDir` can race between `find` and `save`; cross-process deployment needs
+ * a store with atomic create/CAS semantics.
  */
 export function createFileWakeupDeliveryStore(
   options: FileWakeupDeliveryStoreOptions
@@ -72,35 +107,21 @@ export function createFileWakeupDeliveryStore(
           "wakeup delivery key must be a non-empty string"
         );
       }
-      let text: string;
       try {
-        text = await readFile(fileFor(deliveryKey), "utf8");
+        return await readRecord(fileFor(deliveryKey));
       } catch (error) {
         if (isRecord(error) && error.code === "ENOENT") {
           return null;
         }
         throw error;
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch (error) {
-        throw new EventError(
-          "invalid_input",
-          "wakeup delivery record is corrupt",
-          { cause: error }
-        );
-      }
-      return parseRecord(parsed);
     },
 
     async save(deliveryKey, record) {
-      if (!isNonEmptyString(deliveryKey)) {
-        throw invalidEventInput(
-          "wakeup delivery key must be a non-empty string"
-        );
-      }
-      const parsed = parseRecord(record);
+      const validated = prepareWakeupDeliverySave(
+        deliveryKey,
+        record
+      );
       await mkdir(directory, { recursive: true });
       const target = fileFor(deliveryKey);
       const temporary = `${target}.${randomUUID()}.tmp`;
@@ -108,7 +129,7 @@ export function createFileWakeupDeliveryStore(
         const handle = await open(temporary, "w");
         try {
           await handle.writeFile(
-            `${JSON.stringify(parsed)}\n`,
+            `${JSON.stringify(validated)}\n`,
             "utf8"
           );
           await handle.sync();
@@ -123,6 +144,32 @@ export function createFileWakeupDeliveryStore(
           // Keep the original failure.
         }
         throw error;
+      }
+    },
+
+    async list(sessionId: SessionId) {
+      if (!isNonEmptyString(sessionId)) {
+        throw invalidEventInput(
+          "wakeup delivery sessionId must be a non-empty string"
+        );
+      }
+      const stored = await readStoredRecords(directory);
+      return stored
+        .filter(({ record }) => record.sessionId === sessionId)
+        .map(({ record }) => record);
+    },
+
+    async clearSession(sessionId: SessionId) {
+      if (!isNonEmptyString(sessionId)) {
+        throw invalidEventInput(
+          "wakeup delivery sessionId must be a non-empty string"
+        );
+      }
+      const stored = await readStoredRecords(directory);
+      for (const { path, record } of stored) {
+        if (record.sessionId === sessionId) {
+          await rm(path, { force: true });
+        }
       }
     },
   };

@@ -481,6 +481,100 @@ for (const harness of harnesses) {
     }
   });
 
+  test(`${harness.name}: read-only Turn and Run facts for delivery recovery`, async () => {
+    const h: Harness = await harness.create();
+    try {
+      const session = await h.manager.create("world_facts");
+      const gameTurn = await h.manager.createTurn(session.id, {
+        type: "game_event",
+        event: "entity_spotted",
+        payload: { eventIds: ["evt_1"] },
+      });
+      const scheduledTurn = await h.manager.createTurn(session.id, {
+        type: "scheduled",
+        reason: "tick",
+      });
+      await h.manager.updateTurnStatus(
+        session.id,
+        gameTurn.id,
+        "running"
+      );
+      const run = await h.manager.createRun(
+        session.id,
+        gameTurn.id,
+        "fast"
+      );
+
+      assert.equal(
+        (await h.manager.getTurn(session.id, gameTurn.id))?.id,
+        gameTurn.id
+      );
+      assert.equal(
+        await h.manager.getTurn(session.id, "turn_missing"),
+        null
+      );
+      assert.equal(
+        (await h.manager.getRun(session.id, run.id))?.id,
+        run.id
+      );
+      assert.equal(
+        await h.manager.getRun(session.id, "run_missing"),
+        null
+      );
+      assert.equal(
+        (await h.manager.findRunByTurn(session.id, gameTurn.id))?.id,
+        run.id
+      );
+      assert.equal(
+        await h.manager.findRunByTurn(session.id, scheduledTurn.id),
+        null
+      );
+      assert.equal(
+        (await h.manager.findTurnByEvent(session.id, "evt_1"))?.id,
+        gameTurn.id
+      );
+      assert.equal(
+        await h.manager.findTurnByEvent(session.id, "evt_missing"),
+        null
+      );
+
+      await expectSessionError(
+        h.manager.getTurn("", gameTurn.id),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.getTurn(session.id, ""),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.getRun("", run.id),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.getRun(session.id, ""),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.findRunByTurn("", gameTurn.id),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.findRunByTurn(session.id, ""),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.findTurnByEvent("", "evt_1"),
+        "invalid_input"
+      );
+      await expectSessionError(
+        h.manager.findTurnByEvent(session.id, ""),
+        "invalid_input"
+      );
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   test(`${harness.name}: execution refs are recorded, scoped, and never polled`, async () => {
     const h: Harness = await harness.create();
     try {

@@ -313,7 +313,13 @@ test("shutdown preserves external execution recovery state without rerunning it"
     model: createFakeProvider([]),
   });
   const restored = await second.restoreSession(session.id);
-  assert.equal(restored.ready, true);
+  assert.equal(restored.ready, false);
+  assert.equal(
+    restored.recovery.stages.find(
+      (stage) => stage.name === "execution"
+    )?.status,
+    "partial"
+  );
   assert.ok(restored.executionRecovery !== null);
   assert.ok(restored.executionRecovery.checked >= 1);
   assert.equal(
