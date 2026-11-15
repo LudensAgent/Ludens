@@ -43,6 +43,12 @@ export interface ExecutionNoticeBridgeOptions {
   clock?: () => number;
   maxAttempts?: number;
   backoffMs?: number;
+
+  /**
+   * Optional event mapping hook. It may enrich the P5 Observation with
+   * bounded domain facts but cannot change delivery state or the execution.
+   */
+  eventForNotice?: (notice: ExecutionNotice) => MindEvent | Promise<MindEvent>;
 }
 
 function boundedSummary(value: string): string {
@@ -109,6 +115,9 @@ function isRetryable(error: unknown): boolean {
       error.code !== "invalid_input"
     );
   }
+  if (error instanceof ExecutionError) {
+    return error.code !== "invalid_input";
+  }
   return true;
 }
 
@@ -158,6 +167,15 @@ export function createExecutionNoticeBridge(
     throw new ExecutionError(
       "invalid_input",
       "execution notice bridge events must provide publish, process, evaluate, and wakeup"
+    );
+  }
+  if (
+    options.eventForNotice !== undefined &&
+    typeof options.eventForNotice !== "function"
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      "eventForNotice must be a function"
     );
   }
   if (typeof options.context !== "function") {
@@ -380,13 +398,39 @@ export function createExecutionNoticeBridge(
     };
   };
 
+  const eventFor = async (notice: ExecutionNotice): Promise<MindEvent> => {
+    const event =
+      options.eventForNotice === undefined
+        ? eventFromNotice(notice)
+        : await options.eventForNotice(notice);
+    if (
+      event.id !== notice.id ||
+      event.sessionId !== notice.origin.sessionId
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        "eventForNotice must preserve the notice id and session"
+      );
+    }
+    return event;
+  };
+
   const retryWakeup = async (
     delivery: NoticeDeliveryRecord,
     signal: AbortSignal | undefined
   ): Promise<ExecutionNoticeDeliveryResult> => {
     const notice = delivery.notice;
     const sessionId = notice.origin.sessionId;
-    const event = eventFromNotice(notice);
+    let event: MindEvent;
+    try {
+      event = await eventFor(notice);
+    } catch (error) {
+      return markWakeupPending(
+        delivery,
+        delivery.observationMessageIds,
+        errorMessage(error)
+      );
+    }
     const now = clock();
 
     let decision: EventDecision;
@@ -477,7 +521,17 @@ export function createExecutionNoticeBridge(
       );
     }
 
-    const event = eventFromNotice(notice);
+    let event: MindEvent;
+    try {
+      event = await eventFor(notice);
+    } catch (error) {
+      return markPending(
+        delivery,
+        { stage: "pending_observation" },
+        errorMessage(error),
+        isRetryable(error)
+      );
+    }
     let duplicatePublish = false;
     try {
       const published = await events.publish(event);

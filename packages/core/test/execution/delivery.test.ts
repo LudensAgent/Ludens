@@ -214,6 +214,7 @@ async function bridgeHarness(options: {
   inspection?: ReceiptInspection;
   events?: FakeEvents;
   maxAttempts?: number;
+  eventForNotice?: (notice: ExecutionNotice) => MindEvent;
 }): Promise<{
   journal: ExecutionJournal;
   sink: ReturnType<typeof createExecutionNoticeBridge>;
@@ -266,6 +267,9 @@ async function bridgeHarness(options: {
     clock: () => (now += 1),
     maxAttempts: options.maxAttempts ?? 3,
     backoffMs: 100,
+    ...(options.eventForNotice === undefined
+      ? {}
+      : { eventForNotice: options.eventForNotice }),
   });
   return {
     journal,
@@ -294,6 +298,86 @@ const settledProcess: EventProcessResult = {
   consumed: true,
   deferred: false,
 };
+
+function mappedEvent(overrides: Partial<MindEvent> = {}): MindEvent {
+  return {
+    id: "execnotice_1",
+    sessionId: "ses_1",
+    source: "execution",
+    category: "execution",
+    type: "execution_completed",
+    urgency: "normal",
+    summary: "finished",
+    payload: {},
+    createdAt: 2_000,
+    ...overrides,
+  };
+}
+
+test("the bridge holds delivery when event mapping fails or changes identity", async () => {
+  const thrown = await bridgeHarness({
+    eventForNotice() {
+      throw new Error("artifact store unavailable");
+    },
+  });
+  const thrownResult = await thrown.sink.deliver(notice());
+  assert.equal(thrownResult.stage, "pending");
+  assert.equal(
+    thrownResult.stage === "pending" ? thrownResult.retryable : false,
+    true
+  );
+  const thrownEntry = await thrown.load();
+  assert.equal(thrownEntry?.stage, "pending_observation");
+  assert.equal(thrownEntry?.lastError, "artifact store unavailable");
+
+  const mismatched = await bridgeHarness({
+    eventForNotice: () => mappedEvent({ id: "other_notice" }),
+  });
+  const mismatchedResult = await mismatched.sink.deliver(notice());
+  assert.equal(mismatchedResult.stage, "pending");
+  assert.equal(
+    mismatchedResult.stage === "pending"
+      ? mismatchedResult.retryable
+      : true,
+    false
+  );
+  const mismatchedEntry = await mismatched.load();
+  assert.equal(mismatchedEntry?.stage, "pending_observation");
+  assert.equal(
+    mismatchedEntry?.lastError,
+    "eventForNotice must preserve the notice id and session"
+  );
+
+  const moved = await bridgeHarness({
+    eventForNotice: () => mappedEvent({ sessionId: "ses_other" }),
+  });
+  const movedResult = await moved.sink.deliver(notice());
+  assert.equal(movedResult.stage, "pending");
+  assert.equal(
+    (await moved.load())?.lastError,
+    "eventForNotice must preserve the notice id and session"
+  );
+
+  const retry = await bridgeHarness({
+    entry: delivery({
+      stage: "pending_wakeup",
+      attempts: 1,
+      observationMessageIds: [],
+    }),
+    eventForNotice() {
+      throw new Error("artifact store unavailable during wakeup");
+    },
+  });
+  const retryResult = await retry.sink.deliver(notice());
+  assert.equal(retryResult.stage, "observed");
+  assert.equal(
+    retryResult.stage === "observed" ? retryResult.wakeup.state : "",
+    "pending"
+  );
+  const retryEntry = await retry.load();
+  assert.equal(retryEntry?.stage, "pending_wakeup");
+  assert.equal(retryEntry?.lastError, "artifact store unavailable during wakeup");
+});
 
 test("the bridge waits for the receipt barrier", async () => {
   const pending = await bridgeHarness({
@@ -538,6 +622,10 @@ function invalidOptions(): Array<{ name: string; options: unknown }> {
       options: { ...valid, events: { publish() {} } },
     },
     { name: "invalid context", options: { ...valid, context: "no" } },
+    {
+      name: "invalid eventForNotice",
+      options: { ...valid, eventForNotice: "no" },
+    },
   ];
 }
 

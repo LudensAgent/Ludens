@@ -4,7 +4,11 @@ import type {
   SessionId,
   TurnId,
 } from "@ludens/core/protocol/ids.ts";
-import type { MindMessage } from "@ludens/core/protocol/message.ts";
+import type {
+  MindMessage,
+  ToolCall,
+  ToolResult,
+} from "@ludens/core/protocol/message.ts";
 import type {
   ModelRequest,
   ToolDefinition,
@@ -26,6 +30,7 @@ export type AgentRunEndReason =
   | "final_response"
   | "budget_exhausted"
   | "external_handoff"
+  | "task_report"
   | "timeout"
   | "cancelled"
   | "interrupted"
@@ -90,6 +95,23 @@ export interface AgentRequestBuilder {
   ): Promise<ModelRequest>;
 }
 
+export interface ToolBatchCompletionInput {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  calls: readonly ToolCall[];
+  results: readonly ToolResult[];
+  deferred: number;
+}
+
+/**
+ * Optional, default-absent completion seam. It runs only after a tool batch
+ * has been fully persisted. Returning `{ endRun: true }` asks P2 to end the
+ * current Run; the callback cannot execute tools, change history, or widen
+ * permissions.
+ */
+export type ToolBatchCompletion = { endRun: true };
+
 export interface AgentLoopDependencies {
   sessions: SessionManager;
   tools: ToolRegistry;
@@ -97,6 +119,10 @@ export interface AgentLoopDependencies {
   provider: ModelProvider;
 
   requestBuilder: AgentRequestBuilder;
+
+  afterToolBatchCommitted?: (
+    input: ToolBatchCompletionInput
+  ) => ToolBatchCompletion | undefined;
 
   /** Defaults to Date.now. Injectable for deterministic tests. */
   clock?: () => number;
