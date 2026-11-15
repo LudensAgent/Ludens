@@ -604,6 +604,13 @@ export interface ContextBuildRequest {
    */
   tools?: ToolDefinition[];
 
+  /**
+   * Bounded, caller-derived usage guidance for the tools in `tools`. It is
+   * rendered as part of the runtime instructions (not as an observation) and
+   * participates in fixed-token budgeting.
+   */
+  runtimeGuidance?: string;
+
   /** Passed through from P2/P4; the Context Engine does not choose it. */
   reasoning?: ReasoningRequest;
 

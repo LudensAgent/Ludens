@@ -541,3 +541,54 @@ test("simple builder observes cancellation after a transcript read", async () =>
     await harness.cleanup();
   }
 });
+
+test("prepends tool guidance after the stable system prompt", async () => {
+  const harness = await createInMemoryHarness();
+  try {
+    const session = await harness.manager.create("world_builder");
+    await harness.manager.appendMessages(session.id, [
+      userMessage("msg_1", session.id),
+    ]);
+    const builder = createSimpleAgentRequestBuilder(
+      optionsOf(harness.manager, { systemPrompt: "SYSTEM" })
+    );
+
+    const request = await builder.build({
+      sessionId: session.id,
+      turnId: "turn_1",
+      runId: "run_1",
+      reasoningMode: "fast",
+      tools: [],
+      toolGuidance: "PACKAGE GUIDE",
+      budget: baseBudget,
+    });
+
+    assert.deepEqual(
+      request.messages.map((message) => ({
+        role: message.role,
+        content: message.content,
+      })),
+      [
+        { role: "system", content: "SYSTEM" },
+        { role: "system", content: "PACKAGE GUIDE" },
+        { role: "user", content: "hello" },
+      ]
+    );
+
+    const empty = await builder.build({
+      sessionId: session.id,
+      turnId: "turn_1",
+      runId: "run_1",
+      reasoningMode: "fast",
+      tools: [],
+      toolGuidance: "",
+      budget: baseBudget,
+    });
+    assert.deepEqual(
+      empty.messages.map((message) => message.content),
+      ["SYSTEM", "hello"]
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

@@ -3,7 +3,10 @@ import test from "node:test";
 
 import { ToolError } from "@ludens/core/tools/errors.ts";
 import type { ToolErrorCode } from "@ludens/core/tools/errors.ts";
-import { createToolRegistry } from "@ludens/core/tools/registry.ts";
+import {
+  createToolRegistry,
+  isToolExposureSnapshot,
+} from "@ludens/core/tools/registry.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
 import { testTool } from "./helpers.ts";
 
@@ -381,4 +384,74 @@ test("definitions return sorted copies isolated from the registry", () => {
     (tool.parameters.properties as Record<string, unknown>).value,
     { type: "string" }
   );
+});
+
+test("tool exposure snapshots require registry methods and valid metadata", () => {
+  const registry = createToolRegistry();
+  const valid = {
+    ...registry,
+    exposure: {
+      revision: 0,
+      packages: [
+        { id: "pkg", version: "1.0.0", contentHash: "abc" },
+      ],
+      guidance: "GUIDE",
+      diagnostics: [],
+    },
+  };
+  assert.equal(isToolExposureSnapshot(valid), true);
+  assert.equal(isToolExposureSnapshot(registry), false);
+
+  const invalid: Array<{ name: string; value: unknown }> = [
+    { name: "null", value: null },
+    { name: "primitive", value: 1 },
+    { name: "negative revision", value: { ...valid, exposure: { ...valid.exposure, revision: -1 } } },
+    { name: "packages not an array", value: { ...valid, exposure: { ...valid.exposure, packages: "pkg" } } },
+    {
+      name: "package ref missing content hash",
+      value: {
+        ...valid,
+        exposure: {
+          ...valid.exposure,
+          packages: [{ id: "pkg", version: "1.0.0" }],
+        },
+      },
+    },
+    { name: "non-string guidance", value: { ...valid, exposure: { ...valid.exposure, guidance: 1 } } },
+    { name: "non-string diagnostics", value: { ...valid, exposure: { ...valid.exposure, diagnostics: [1] } } },
+    { name: "missing registry method", value: { ...valid, register: undefined } },
+  ];
+  for (const { name, value } of invalid) {
+    assert.equal(isToolExposureSnapshot(value), false, name);
+  }
+});
+
+test("definitions deep-copy nested array parameter values", () => {
+  const registry = createToolRegistry();
+  registry.register(
+    testTool({
+      name: "a__tool",
+      parameters: {
+        type: "object",
+        properties: {
+          mode: { type: "string", enum: ["fast", "slow"] },
+        },
+        additionalProperties: false,
+      },
+    })
+  );
+
+  const first = registry.definitions();
+  const properties = first[0]!.parameters.properties as Record<
+    string,
+    { enum: string[] }
+  >;
+  properties.mode.enum.push("mutated");
+
+  const second = registry.definitions();
+  const original = second[0]!.parameters.properties as Record<
+    string,
+    { enum: string[] }
+  >;
+  assert.deepEqual(original.mode.enum, ["fast", "slow"]);
 });

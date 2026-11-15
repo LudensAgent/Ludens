@@ -91,6 +91,7 @@ import {
   isNonNegativeInteger,
   isPositiveInteger,
   isRecord,
+  isStringArray,
 } from "@ludens/core/protocol/guards.ts";
 import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
@@ -147,6 +148,18 @@ import type {
 import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
+import { createToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
+import { validateToolDisclosureLimits } from "@ludens/core/tool-packages/exposure.ts";
+import type { ToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
+import { createToolPackageAccessPolicy } from "@ludens/core/tool-packages/policy.ts";
+import { createToolPackageTools } from "@ludens/core/tool-packages/tools.ts";
+import {
+  TOOL_PACKAGE_LIMITS,
+  TOOL_PACKAGE_TOOL_NAMES,
+  type ToolDisclosureLimits,
+  type ToolPackageCatalog,
+} from "@ludens/core/tool-packages/types.ts";
 import {
   isMindRuntimeError,
   MindRuntimeError,
@@ -165,6 +178,7 @@ import type {
   MindRuntimeRunResult,
   MindRuntimeSessionStatus,
   MindRuntimeSubagentOptions,
+  MindRuntimeToolPackageOptions,
   PublishMindEventInput,
   CleanupFailure,
   CleanupItem,
@@ -185,6 +199,13 @@ interface ResolvedSubagentOptions {
   journal: ExecutionJournal;
   maxResultBytes?: number;
   admission?: SharedAdmissionWindow;
+}
+
+interface ResolvedToolPackages {
+  catalog: ToolPackageCatalog;
+  residentToolNames: readonly string[];
+  preloadedPackageIds: readonly string[];
+  limits?: Partial<ToolDisclosureLimits>;
 }
 
 interface NoticeSource {
@@ -214,6 +235,9 @@ interface SessionComposition {
   closeGuards: readonly ExecutionCloseGuard[];
   adapterInitialContext?: AdapterInitialContext;
   adapterInitialContextAt?: number;
+
+  /** Present only in progressive disclosure mode. */
+  disclosure?: ToolDisclosureController;
 
   /** Set only for the Run that currently owns this composition. */
   requestBuilder: AgentRequestBuilder | null;
@@ -301,6 +325,7 @@ interface CompositionContext {
   accessPolicy?: ToolAccessPolicy;
   defaultTimeoutMs?: number;
   ports?: ContextPorts;
+  toolPackages?: ResolvedToolPackages;
 }
 
 interface ActiveRun {
@@ -510,6 +535,93 @@ function invalidConfiguration(
 
 function invalidRuntimeInput(message: string): MindRuntimeError {
   return new MindRuntimeError("invalid_input", message);
+}
+
+function resolveToolPackages(
+  value: unknown
+): ResolvedToolPackages | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw invalidConfiguration("toolPackages must be an object");
+  }
+  const mode = value.mode === undefined ? "all" : value.mode;
+  if (mode !== "all" && mode !== "progressive") {
+    throw invalidConfiguration(
+      "toolPackages.mode must be all or progressive"
+    );
+  }
+  const configured =
+    value.packages !== undefined ||
+    value.residentToolNames !== undefined ||
+    value.preloadedPackageIds !== undefined ||
+    value.limits !== undefined;
+  if (mode === "all") {
+    if (configured) {
+      throw invalidConfiguration(
+        "toolPackages configuration requires mode progressive"
+      );
+    }
+    return undefined;
+  }
+  const residentToolNames =
+    value.residentToolNames === undefined ? [] : value.residentToolNames;
+  if (!isStringArray(residentToolNames)) {
+    throw invalidConfiguration(
+      "toolPackages.residentToolNames must be a string array"
+    );
+  }
+  const preloadedPackageIds =
+    value.preloadedPackageIds === undefined
+      ? []
+      : value.preloadedPackageIds;
+  if (!isStringArray(preloadedPackageIds)) {
+    throw invalidConfiguration(
+      "toolPackages.preloadedPackageIds must be a string array"
+    );
+  }
+  for (const packageId of preloadedPackageIds) {
+    if (
+      packageId.length === 0 ||
+      packageId.length > TOOL_PACKAGE_LIMITS.maxIdChars
+    ) {
+      throw invalidConfiguration(
+        "toolPackages.preloadedPackageIds must contain bounded non-empty ids"
+      );
+    }
+  }
+  const packages =
+    value.packages === undefined ? [] : value.packages;
+  if (!Array.isArray(packages)) {
+    throw invalidConfiguration("toolPackages.packages must be an array");
+  }
+  let limits: ToolDisclosureLimits | undefined;
+  if (value.limits !== undefined) {
+    try {
+      limits = validateToolDisclosureLimits(value.limits);
+    } catch (error) {
+      throw invalidConfiguration(
+        "toolPackages.limits is invalid",
+        error
+      );
+    }
+  }
+  let catalog: ToolPackageCatalog;
+  try {
+    catalog = createToolPackageCatalog(packages);
+  } catch (error) {
+    throw invalidConfiguration(
+      "toolPackages configuration is invalid",
+      error
+    );
+  }
+  return {
+    catalog,
+    residentToolNames: [...residentToolNames],
+    preloadedPackageIds: [...preloadedPackageIds],
+    ...(limits === undefined ? {} : { limits }),
+  };
 }
 
 function toRuntimeSessionError(error: SessionError): MindRuntimeError {
@@ -1155,6 +1267,7 @@ async function createSessionComposition(
     accessPolicy,
     defaultTimeoutMs,
     ports,
+    toolPackages,
   } = context;
   const tools = createToolRegistry();
   registerComposedTools(tools, systemTools, pinnedTools);
@@ -1163,10 +1276,16 @@ async function createSessionComposition(
     ...(metrics === undefined ? {} : { metrics }),
     clock,
   };
+  const sessionAccessPolicy =
+    toolPackages !== undefined && accessPolicy === undefined
+      ? createToolPackageAccessPolicy({ sessionId: session.id })
+      : accessPolicy;
   const dispatcher = wrapToolDispatcher(
     createToolDispatcher({
       registry: tools,
-      ...(accessPolicy === undefined ? {} : { accessPolicy }),
+      ...(sessionAccessPolicy === undefined
+        ? {}
+        : { accessPolicy: sessionAccessPolicy }),
       ...(defaultTimeoutMs === undefined
         ? {}
         : { defaultTimeoutMs }),
@@ -1545,6 +1664,37 @@ async function createSessionComposition(
     })
   );
 
+  let disclosure: ToolDisclosureController | undefined;
+  if (toolPackages !== undefined) {
+    try {
+      const residentToolNames = [
+        ...new Set([
+          ...Object.values(TOOL_PACKAGE_TOOL_NAMES),
+          ...toolPackages.residentToolNames,
+        ]),
+      ];
+      disclosure = createToolDisclosureController({
+        registry: tools,
+        catalog: toolPackages.catalog,
+        residentToolNames,
+        preloadedPackageIds: toolPackages.preloadedPackageIds,
+        ...(toolPackages.limits === undefined
+          ? {}
+          : { limits: toolPackages.limits }),
+      });
+      for (const tool of createToolPackageTools({
+        controller: disclosure,
+      })) {
+        registerComposedTool(tool);
+      }
+    } catch (error) {
+      throw invalidConfiguration(
+        "tool disclosure configuration is invalid",
+        error
+      );
+    }
+  }
+
   const mergedPorts = mergeContextPorts(ports, adapterPorts);
   const ownedExtensions = extensions;
   const engine = wrapContextEngine(
@@ -1654,6 +1804,7 @@ async function createSessionComposition(
     tools,
     dispatcher,
     engine,
+    ...(disclosure === undefined ? {} : { disclosure }),
     extensions,
     ingresses,
     execution,
@@ -2782,11 +2933,17 @@ export function createMindRuntimeInst(
     },
   };
 
+  const resolvedToolPackages = resolveToolPackages(
+    options.toolPackages
+  );
   const compositionContext: CompositionContext = {
     sessions,
     prompts: pinnedPrompts,
     systemTools,
     pinnedTools,
+    ...(resolvedToolPackages === undefined
+      ? {}
+      : { toolPackages: resolvedToolPackages }),
     ...(options.adapter === undefined
       ? {}
       : { adapter: options.adapter }),
@@ -3126,6 +3283,16 @@ export function createMindRuntimeInst(
   };
 
   const emptySnapshot = createToolRegistry().snapshot();
+  const activeToolView = (): ToolRegistry | undefined => {
+    if (active === null) {
+      return undefined;
+    }
+    if (active.disclosure !== undefined) {
+      return active.disclosure.currentSnapshot();
+    }
+    return active.tools;
+  };
+
   const routedRegistry: ToolRegistry = {
     register() {
       throw invalidRuntimeInput(
@@ -3138,16 +3305,22 @@ export function createMindRuntimeInst(
       );
     },
     get(name) {
-      return active?.tools.get(name);
+      return activeToolView()?.get(name);
     },
     list() {
-      return active?.tools.list() ?? [];
+      return activeToolView()?.list() ?? [];
     },
     definitions() {
-      return active?.tools.definitions() ?? [];
+      return activeToolView()?.definitions() ?? [];
     },
     snapshot() {
-      return active === null ? emptySnapshot : active.tools.snapshot();
+      if (active === null) {
+        return emptySnapshot;
+      }
+      if (active.disclosure !== undefined) {
+        return active.disclosure.currentSnapshot() ?? emptySnapshot;
+      }
+      return active.tools.snapshot();
     },
   };
 
@@ -3179,6 +3352,16 @@ export function createMindRuntimeInst(
     dispatcher: routedDispatcher,
     provider: modelProvider,
     requestBuilder: routedBuilder,
+    onToolBatchCommitted: (input) => {
+      if (active?.session.id === input.sessionId) {
+        active.disclosure?.commitBatch({
+          sessionId: input.sessionId,
+          runId: input.runId,
+          calls: input.calls,
+          results: input.results,
+        });
+      }
+    },
     clock,
     generateMessageId: () => generateId("msg"),
   });
@@ -4075,6 +4258,10 @@ export function createMindRuntimeInst(
               },
             ]);
           }
+          composition.disclosure?.beginRun({
+            sessionId: input.sessionId,
+            runId: run.id,
+          });
         } catch (error) {
           await persistFailure(
             input.sessionId,
@@ -4152,6 +4339,9 @@ export function createMindRuntimeInst(
       } finally {
         input.signal?.removeEventListener("abort", onAbort);
         activeRun = null;
+        if (run !== undefined) {
+          composition.disclosure?.endRun(run.id);
+        }
         composition.requestBuilder = null;
         runInProgress = false;
         resolveRunCompletion?.();

@@ -23,6 +23,7 @@ import {
   isProviderError,
 } from "@ludens/core/protocol/errors.ts";
 import { AgentLoopError } from "@ludens/core/agent/errors.ts";
+import { isToolExposureSnapshot } from "@ludens/core/tools/registry.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import type {
   AgentLoop,
@@ -630,6 +631,9 @@ export function createAgentLoop(
 
             const toolSnapshot = deps.tools.snapshot();
 
+            const toolGuidance = isToolExposureSnapshot(toolSnapshot)
+              ? toolSnapshot.exposure.guidance
+              : undefined;
             const buildResult = await Promise.race([
               deps.requestBuilder
                 .build(
@@ -640,6 +644,9 @@ export function createAgentLoop(
                     reasoningMode: input.reasoningMode,
                     tools: toolSnapshot.definitions(),
                     budget,
+                    ...(toolGuidance === undefined
+                      ? {}
+                      : { toolGuidance }),
                   },
                   runSignal
                 )
@@ -803,18 +810,26 @@ export function createAgentLoop(
                 break;
               }
 
-              const completion =
+              const batchCommitted =
                 deferred === 0 &&
-                !results.some((result) => result.status === "running")
-                  ? deps.afterToolBatchCommitted?.({
-                      sessionId,
-                      turnId,
-                      runId,
-                      calls: [...toDispatch],
-                      results: results.map((result) => ({ ...result })),
-                      deferred,
-                    })
-                  : undefined;
+                !results.some((result) => result.status === "running");
+              const committedInput = batchCommitted
+                ? {
+                    sessionId,
+                    turnId,
+                    runId,
+                    calls: [...toDispatch],
+                    results: results.map((result) => ({ ...result })),
+                    deferred,
+                  }
+                : undefined;
+              if (committedInput !== undefined) {
+                deps.onToolBatchCommitted?.(committedInput);
+              }
+              const completion =
+                committedInput === undefined
+                  ? undefined
+                  : deps.afterToolBatchCommitted?.(committedInput);
               if (completion?.endRun === true) {
                 // Cancellation or timeout that landed while the batch was
                 // being persisted still takes precedence over completion.

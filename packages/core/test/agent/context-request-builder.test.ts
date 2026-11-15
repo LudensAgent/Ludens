@@ -719,3 +719,32 @@ test("adapter compacts a selector history overrun", async () => {
     await harness.cleanup();
   }
 });
+
+test("maps exposure guidance to P3 runtimeGuidance", async () => {
+  const harness = await createAgentHarness({
+    responses: [textResponse("done")],
+    trigger: { type: "user_input", content: "hello" },
+  });
+  try {
+    const builder = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "hello" },
+      autoCompact: false,
+    });
+
+    const request = await builder.build({
+      ...runInputOf(harness),
+      tools: [],
+      toolGuidance: "PACKAGE GUIDE",
+    });
+
+    assert.deepEqual(
+      request.messages.map((message) => message.content),
+      ["SYSTEM PROMPT", "PACKAGE GUIDE", "hello"]
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

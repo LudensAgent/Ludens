@@ -1123,3 +1123,88 @@ test("engine keeps document references only for selected content", async () => {
     await harness.cleanup();
   }
 });
+
+test("runtime guidance joins runtime instructions and is budgeted", async () => {
+  const harness = await createHarness();
+  try {
+    const baseline = await harness.engine.buildRequest(
+      buildInput(harness.session.id)
+    );
+    const guided = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        runtimeGuidance: "PACKAGE GUIDE",
+      })
+    );
+
+    const runtimeMessage = guided.request.messages[1];
+    assert.equal(runtimeMessage?.role, "system");
+    assert.equal(
+      runtimeMessage?.content,
+      "RUNTIME INSTRUCTIONS\n\nPACKAGE GUIDE"
+    );
+    assert.equal(
+      guided.request.messages.length,
+      baseline.request.messages.length,
+      "guidance reuses the runtime message"
+    );
+    assert.ok(
+      guided.breakdown.runtime > baseline.breakdown.runtime,
+      "guidance participates in runtime token accounting"
+    );
+
+    const empty = await harness.engine.buildRequest(
+      buildInput(harness.session.id, { runtimeGuidance: "" })
+    );
+    assert.deepEqual(
+      empty.request.messages.map((message) => message.content),
+      baseline.request.messages.map((message) => message.content)
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("runtime guidance stands alone when base instructions are empty", async () => {
+  const harness = await createHarness();
+  try {
+    const engine = createEngine(harness.manager, {
+      prompts: {
+        systemPrompt: () => "SYSTEM PROMPT",
+        runtimeInstructions: () => "",
+      },
+    });
+    const result = await engine.buildRequest(
+      buildInput(harness.session.id, { runtimeGuidance: "GUIDE ONLY" })
+    );
+
+    assert.equal(result.request.messages[0]?.content, "SYSTEM PROMPT");
+    assert.equal(result.request.messages[1]?.role, "system");
+    assert.equal(result.request.messages[1]?.content, "GUIDE ONLY");
+    assert.equal(result.request.messages[2]?.role, "user");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("invalid runtime guidance is rejected", async () => {
+  const harness = await createHarness();
+  try {
+    const cases: Array<{ name: string; value: unknown }> = [
+      { name: "non-string", value: 1 },
+      { name: "oversized", value: "x".repeat(16_001) },
+    ];
+    for (const { name, value } of cases) {
+      await expectEngineError(
+        harness.engine.buildRequest(
+          buildInput(harness.session.id, {
+            runtimeGuidance: value as never,
+          })
+        ),
+        "invalid_request",
+        name
+      );
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});

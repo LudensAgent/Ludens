@@ -1,6 +1,7 @@
 import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
 import {
   isNonEmptyString,
+  isNonNegativeInteger,
   isPlainObject,
   isPositiveInteger,
   isRecord,
@@ -29,6 +30,11 @@ const TOOL_CATEGORY_SET: ReadonlySet<string> = new Set(TOOL_CATEGORIES);
 const EXECUTION_MODE_SET: ReadonlySet<string> = new Set(TOOL_EXECUTION_MODES);
 const SIDE_EFFECT_SET: ReadonlySet<string> = new Set(TOOL_SIDE_EFFECTS);
 const AVAILABILITY_SET: ReadonlySet<string> = new Set(TOOL_AVAILABILITIES);
+
+/** Shared provider-facing tool name check used at registration boundaries. */
+export function isToolName(value: unknown): value is string {
+  return typeof value === "string" && TOOL_NAME_PATTERN.test(value);
+}
 
 /**
  * Stores runtime tool definitions and exposes provider-facing definitions.
@@ -66,6 +72,83 @@ export interface ToolRegistry {
   snapshot(): ToolRegistry;
 }
 
+/** Pins the package version and content associated with a visible tool set. */
+export interface ToolExposurePackageRef {
+  readonly id: string;
+  readonly version: string;
+  readonly contentHash: string;
+}
+
+/**
+ * Model-call exposure evidence attached to a restricted registry view.
+ * Guidance is runtime context, never a world observation, Memory entry, or
+ * permission grant. Diagnostics are trace evidence and are not prompt text.
+ */
+export interface ToolExposureMetadata {
+  /** Monotonic disclosure revision within the current Run. */
+  readonly revision: number;
+
+  /** Accepted packages pinned to this Model Call, in stable order. */
+  readonly packages: readonly ToolExposurePackageRef[];
+
+  /** Bounded package usage guidance, present only in progressive mode. */
+  readonly guidance?: string;
+
+  readonly diagnostics: readonly string[];
+}
+
+/**
+ * A restricted ToolRegistry that is also the exact set used for dispatch.
+ * Consumers must not substitute a different registry between request building
+ * and execution of the returned tool batch.
+ */
+export interface ToolExposureSnapshot extends ToolRegistry {
+  readonly exposure: ToolExposureMetadata;
+}
+
+export function isToolExposureSnapshot(
+  value: unknown
+): value is ToolExposureSnapshot {
+  if (!isRecord(value)) {
+    return false;
+  }
+  for (const method of [
+    "register",
+    "unregister",
+    "get",
+    "list",
+    "definitions",
+    "snapshot",
+  ] as const) {
+    if (typeof value[method] !== "function") {
+      return false;
+    }
+  }
+  if (!isRecord(value.exposure)) {
+    return false;
+  }
+  const exposure = value.exposure;
+  if (
+    !isNonNegativeInteger(exposure.revision) ||
+    !Array.isArray(exposure.packages) ||
+    !isStringArray(exposure.diagnostics)
+  ) {
+    return false;
+  }
+  for (const entry of exposure.packages) {
+    if (
+      !isRecord(entry) ||
+      !isNonEmptyString(entry.id) ||
+      !isNonEmptyString(entry.version) ||
+      !isNonEmptyString(entry.contentHash)
+    ) {
+      return false;
+    }
+  }
+  const guidance = exposure.guidance;
+  return guidance === undefined || typeof guidance === "string";
+}
+
 function invalidDefinition(message: string): ToolError {
   return new ToolError("invalid_tool_definition", message);
 }
@@ -85,7 +168,7 @@ function assertDefinition(tool: unknown): asserts tool is RegisteredTool {
   if (!isRecord(tool)) {
     throw invalidDefinition("tool must be an object");
   }
-  if (typeof tool.name !== "string" || !TOOL_NAME_PATTERN.test(tool.name)) {
+  if (!isToolName(tool.name)) {
     throw new ToolError(
       "invalid_tool_name",
       `Invalid tool name: ${String(tool.name)}`

@@ -62,6 +62,8 @@ import type {
   SequenceCoverage,
 } from "@ludens/core/context/types.ts";
 
+const MAX_RUNTIME_GUIDANCE_CHARS = 16_000;
+
 function invalidRequest(message: string): ContextError {
   return new ContextError("invalid_request", message);
 }
@@ -236,6 +238,22 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
     throw invalidRequest("context build request.tools is invalid");
   }
   if (
+    input.runtimeGuidance !== undefined &&
+    typeof input.runtimeGuidance !== "string"
+  ) {
+    throw invalidRequest(
+      "context build request.runtimeGuidance is invalid"
+    );
+  }
+  if (
+    typeof input.runtimeGuidance === "string" &&
+    input.runtimeGuidance.length > MAX_RUNTIME_GUIDANCE_CHARS
+  ) {
+    throw invalidRequest(
+      `context build request.runtimeGuidance exceeds ${MAX_RUNTIME_GUIDANCE_CHARS} characters`
+    );
+  }
+  if (
     input.retrievalPlan !== undefined &&
     !isRecord(input.retrievalPlan)
   ) {
@@ -395,13 +413,26 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         profile: input.profile,
         focus: input.focus,
       });
-      const runtimeInstructions = deps.prompts.runtimeInstructions({
+      const baseRuntimeInstructions = deps.prompts.runtimeInstructions({
         profile: input.profile,
         focus: input.focus,
       });
-      if (!isNonEmptyString(systemPrompt) || typeof runtimeInstructions !== "string") {
+      if (
+        !isNonEmptyString(systemPrompt) ||
+        typeof baseRuntimeInstructions !== "string"
+      ) {
         throw invalidRequest("prompt source returned invalid content");
       }
+      // Tool disclosure guidance is caller-derived usage information, not an
+      // observation. It shares the runtime message so it is budgeted and
+      // remains subordinate to the stable system prompt.
+      const runtimeInstructions =
+        input.runtimeGuidance === undefined ||
+        input.runtimeGuidance.length === 0
+          ? baseRuntimeInstructions
+          : baseRuntimeInstructions.length === 0
+            ? input.runtimeGuidance
+            : `${baseRuntimeInstructions}\n\n${input.runtimeGuidance}`;
 
       const tools = input.tools ?? deps.tools?.definitions() ?? [];
       if (

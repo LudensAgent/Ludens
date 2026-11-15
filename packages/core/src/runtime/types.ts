@@ -66,6 +66,10 @@ import type {
 } from "@ludens/core/subagents/types.ts";
 import type { ToolAccessPolicy } from "@ludens/core/tools/dispatcher.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import type {
+  ToolDisclosureLimits,
+  ToolPackageInput,
+} from "@ludens/core/tool-packages/types.ts";
 
 export interface MindRuntimeToolOptions {
   /**
@@ -82,6 +86,24 @@ export interface MindRuntimeToolOptions {
 
   /** Used when a tool does not declare its own timeout. */
   defaultTimeoutMs?: number;
+}
+
+export type ToolDisclosureMode = "all" | "progressive";
+
+export interface MindRuntimeToolPackageOptions {
+  /** Defaults to `all`, preserving the full registered tool view. */
+  mode?: ToolDisclosureMode;
+
+  /** Trusted packages. Only valid with `mode: "progressive"`. */
+  packages?: readonly ToolPackageInput[];
+
+  /** Tools always visible in progressive mode, in addition to management. */
+  residentToolNames?: readonly string[];
+
+  /** Packages activated when each Run begins. */
+  preloadedPackageIds?: readonly string[];
+
+  limits?: Partial<ToolDisclosureLimits>;
 }
 
 export interface MindRuntimeContextOptions {
@@ -284,6 +306,12 @@ export interface MindRuntimeInstOptions {
 
   /** Tool registry/dispatcher configuration for owned per-Session state. */
   tools?: MindRuntimeToolOptions;
+
+  /**
+   * Optional system tool package disclosure. Defaults to `all`; progressive
+   * mode must be explicit and only affects the model-visible tool projection.
+   */
+  toolPackages?: MindRuntimeToolPackageOptions;
 
   /** Borrowed Context ports supplied by the composition layer. */
   context?: MindRuntimeContextOptions;
