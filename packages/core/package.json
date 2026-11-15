@@ -25,7 +25,11 @@
     "./execution": "./src/execution/index.ts",
     "./execution/*": "./src/execution/*",
     "./extensions": "./src/extensions/index.ts",
-    "./extensions/*": "./src/extensions/*"
+    "./extensions/*": "./src/extensions/*",
+    "./hooks": "./src/hooks/index.ts",
+    "./hooks/*": "./src/hooks/*",
+    "./metrics": "./src/metrics/index.ts",
+    "./metrics/*": "./src/metrics/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

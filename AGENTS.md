@@ -446,7 +446,8 @@ Never claim a review, test, or commit that did not happen.
     `@ludens/core/session`, `@ludens/core/tools`,
     `@ludens/core/context`, `@ludens/core/agent`,
     `@ludens/core/reasoning`, `@ludens/core/events`,
-    `@ludens/core/execution`, and `@ludens/core/extensions`; wildcard
+    `@ludens/core/execution`, `@ludens/core/extensions`,
+    `@ludens/core/hooks`, and `@ludens/core/metrics`; wildcard
     subpaths such as `@ludens/core/session/*` are internal seams.
 -   In Effect generators, bind services to named variables before
     calling methods; avoid nested service yields.
