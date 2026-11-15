@@ -479,6 +479,17 @@ test("engine validates boundary input and session availability", async () => {
         },
       },
       {
+        name: "missing trigger",
+        input: { ...buildInput(harness.session.id), trigger: undefined },
+      },
+      {
+        name: "invalid trigger",
+        input: {
+          ...buildInput(harness.session.id),
+          trigger: { type: "user_input", content: "" },
+        },
+      },
+      {
         name: "invalid history limit",
         input: {
           ...buildInput(harness.session.id),

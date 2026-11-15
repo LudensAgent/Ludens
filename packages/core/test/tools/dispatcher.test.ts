@@ -657,6 +657,10 @@ test("dispatcher validates invocation structure and configuration", async () => 
     [{ id: "call_1", name: "x", arguments: [] }],
     [{ id: "call_1", name: "x", arguments: {}, rawArguments: 1 }],
     [{ id: "call_1", name: "x", arguments: {}, argumentsError: 1 }],
+    [
+      toolCall("call_1", "example__echo"),
+      toolCall("call_1", "example__echo"),
+    ],
   ];
   for (const calls of badCalls) {
     await assert.rejects(

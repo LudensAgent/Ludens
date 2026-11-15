@@ -298,6 +298,17 @@ test("rejects malformed checkpoint files and skips them in list/latest", async (
       { formatVersion: 1, checkpoint: { ...valid.checkpoint, id: "" } },
       {
         formatVersion: 1,
+        checkpoint: {
+          ...valid.checkpoint,
+          id: "ckpt_other",
+          snapshot: {
+            ...valid.checkpoint.snapshot,
+            checkpointId: "ckpt_other",
+          },
+        },
+      },
+      {
+        formatVersion: 1,
         checkpoint: { ...valid.checkpoint, sessionId: "ses_other" },
       },
       {

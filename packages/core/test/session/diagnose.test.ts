@@ -106,10 +106,12 @@ test("inspect reports malformed envelopes and stray checkpoint files", async () 
       "utf8"
     );
     await writeFile(transcriptJsonl(ctx, session.id), "{bad}\n", "utf8");
-    assert.ok(
-      issueCodes(await ctx.manager.diagnose(session.id)).includes(
-        "transcript_corrupt"
-      )
+    const corruptTranscript = await ctx.manager.diagnose(session.id);
+    assert.equal(
+      corruptTranscript.issues.filter(
+        (issue) => issue.code === "transcript_corrupt"
+      ).length,
+      1
     );
     await writeFile(
       transcriptJsonl(ctx, session.id),
@@ -345,13 +347,112 @@ test("reports checkpoint corruption and duplicate versions", async () => {
     const corrupted = await ctx.manager.diagnose(session.id);
     assert.ok(issueCodes(corrupted).includes("checkpoint_invalid"));
 
-    const validName = (await readFile(
+    const validCheckpointJson = (await readFile(
       join(checkpointDir, "000000000002-ckpt_1.json"),
       "utf8"
     )) as string;
+
+    const readSavedCheckpoint = () =>
+      JSON.parse(validCheckpointJson) as {
+        formatVersion: number;
+        checkpoint: {
+          id: string;
+          sessionId: string;
+          snapshot: Record<string, unknown> & {
+            version: number;
+            checkpointId: string;
+          };
+          [key: string]: unknown;
+        };
+      };
+
+    const corruptVariants: Array<{
+      name: string;
+      file: string;
+      mutate(checkpoint: {
+        snapshot: Record<string, unknown>;
+        [key: string]: unknown;
+      }): void;
+    }> = [
+      {
+        name: "checkpoint id does not match its file name",
+        file: "000000000098-ckpt_mismatch.json",
+        mutate(checkpoint) {
+          checkpoint.id = "ckpt_other";
+        },
+      },
+      {
+        name: "checkpoint content is semantically invalid",
+        file: "000000000097-ckpt_semantic.json",
+        mutate(checkpoint) {
+          checkpoint.id = "ckpt_semantic";
+          checkpoint.sessionId = "ses_other";
+          checkpoint.snapshot = {
+            ...checkpoint.snapshot,
+            version: 97,
+            checkpointId: "ckpt_semantic",
+          };
+        },
+      },
+    ];
+
+    for (const variant of corruptVariants) {
+      const content = readSavedCheckpoint();
+      variant.mutate(content.checkpoint);
+      await writeFile(
+        join(checkpointDir, variant.file),
+        JSON.stringify(content),
+        "utf8"
+      );
+      const diagnosis = await ctx.manager.diagnose(session.id);
+      assert.ok(
+        diagnosis.issues.some(
+          (issue) =>
+            issue.code === "checkpoint_invalid" &&
+            issue.refs?.includes(variant.file) === true
+        ),
+        variant.name
+      );
+    }
+
+    const collisionVersions = [95, 96];
+    for (const version of collisionVersions) {
+      const content = readSavedCheckpoint();
+      content.checkpoint.id = "ckpt_shared";
+      content.checkpoint.snapshot = {
+        ...content.checkpoint.snapshot,
+        version,
+        checkpointId: "ckpt_shared",
+      };
+      await writeFile(
+        join(
+          checkpointDir,
+          `${String(version).padStart(12, "0")}-ckpt_shared.json`
+        ),
+        JSON.stringify(content),
+        "utf8"
+      );
+    }
+    const collision = await ctx.manager.diagnose(session.id);
+    const collidingFiles = collision.issues
+      .filter(
+        (issue) =>
+          issue.code === "checkpoint_invalid" &&
+          issue.refs?.some((ref) => ref.endsWith("-ckpt_shared.json")) === true
+      )
+      .flatMap((issue) => issue.refs ?? []);
+    assert.deepEqual(
+      collidingFiles,
+      ["000000000096-ckpt_shared.json"],
+      "only the higher-version colliding file is flagged"
+    );
+
+    const duplicateContent = readSavedCheckpoint();
+    duplicateContent.checkpoint.id = "ckpt_dup";
+    duplicateContent.checkpoint.snapshot.checkpointId = "ckpt_dup";
     await writeFile(
       join(checkpointDir, "000000000002-ckpt_dup.json"),
-      validName,
+      JSON.stringify(duplicateContent),
       "utf8"
     );
     const duplicate = await ctx.manager.diagnose(session.id);

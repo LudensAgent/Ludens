@@ -45,7 +45,7 @@ async function listCheckpointFiles(
 function parseCheckpoint(
   value: unknown,
   sessionId: SessionId,
-  fileVersion: number
+  file: CheckpointFileName
 ): ContextCheckpoint {
   if (!isRecord(value)) {
     throw checkpointCorrupt("checkpoint file must be an object");
@@ -59,6 +59,11 @@ function parseCheckpoint(
   }
   if (!isNonEmptyString(raw.id)) {
     throw checkpointCorrupt("checkpoint.id must be a non-empty string");
+  }
+  if (raw.id !== file.id) {
+    throw checkpointCorrupt(
+      `checkpoint ${raw.id} does not match its file name ${file.id}`
+    );
   }
   if (!isNonEmptyString(raw.sessionId) || raw.sessionId !== sessionId) {
     throw checkpointCorrupt(
@@ -85,7 +90,7 @@ function parseCheckpoint(
       `checkpoint ${raw.id} snapshot belongs to a different session`
     );
   }
-  if (snapshot.version !== fileVersion) {
+  if (snapshot.version !== file.version) {
     throw checkpointCorrupt(
       `checkpoint ${raw.id} version does not match its file name`
     );
@@ -159,7 +164,7 @@ async function readCheckpointFile(
   if (value === null) {
     throw checkpointCorrupt(`checkpoint ${file.id} disappeared`);
   }
-  return parseCheckpoint(value, sessionId, file.version);
+  return parseCheckpoint(value, sessionId, file);
 }
 
 export function createFileCheckpointStore(io: SessionIo): CheckpointStore {

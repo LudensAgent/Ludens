@@ -12,6 +12,7 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import { validateMindTrigger } from "@ludens/core/session/session-validation.ts";
 import type {
   ActiveContextSnapshot,
   ExecutionRef,
@@ -219,6 +220,15 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
     throw invalidRequest("context build request.profile is invalid");
   }
   validateContextFocus(input.focus);
+  try {
+    validateMindTrigger(input.trigger);
+  } catch (error) {
+    throw new ContextError(
+      "invalid_request",
+      "context build request.trigger is invalid",
+      { cause: error }
+    );
+  }
   if (input.signals !== undefined && !Array.isArray(input.signals)) {
     throw invalidRequest("context build request.signals is invalid");
   }

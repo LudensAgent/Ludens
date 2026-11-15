@@ -113,6 +113,29 @@ test("ingress subscribes once and stops publishing after stop", async () => {
   assert.deepEqual(signals.map((signal) => signal.id), ["evt_1"]);
 });
 
+test("ingress rejects a source without an unsubscribe function", async () => {
+  const { publisher } = createPublisher();
+  const source: GameEventSource = {
+    id: "bad-source",
+    async subscribe() {
+      return undefined as unknown as () => void;
+    },
+  };
+  const ingress = createEventIngress({
+    source,
+    normalizer: createFakeNormalizer({ sessionId: "ses_1" }),
+    publisher,
+  });
+
+  await assert.rejects(
+    ingress.start(),
+    (error: unknown) =>
+      error instanceof EventError && error.code === "invalid_input"
+  );
+  assert.equal(ingress.isRunning(), false);
+  await ingress.stop();
+});
+
 test("ingress reconnect replaces the subscription without duplicates", async () => {
   const fake = createFakeEventSource({ retainListener: true });
   const { publisher, signals } = createPublisher();

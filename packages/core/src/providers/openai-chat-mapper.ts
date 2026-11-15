@@ -401,10 +401,16 @@ function mapToolCall(value: unknown, index: number): ToolCall {
     );
   }
 
-  const rawArguments =
-    typeof value.function.arguments === "string"
-      ? value.function.arguments
-      : "";
+  const wireArguments = value.function.arguments;
+  if (
+    wireArguments !== undefined &&
+    wireArguments !== null &&
+    typeof wireArguments !== "string"
+  ) {
+    throw protocolError(`${callLabel}.function.arguments must be a string`);
+  }
+
+  const rawArguments = wireArguments ?? "";
 
   return {
     id: value.id,

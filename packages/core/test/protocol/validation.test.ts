@@ -265,6 +265,16 @@ test("rejects malformed messages", () => {
       /must not have toolCalls/,
     ],
     [
+      "tool message toolCalls",
+      [
+        assistant([{ id: "call_1" }]),
+        toolResult("call_1", {
+          toolCalls: [{ id: "call_2", name: "query_state", arguments: {} }],
+        }),
+      ],
+      /must not have toolCalls/,
+    ],
+    [
       "non-tool toolCallId",
       [userMessage({ toolCallId: "call_1" })],
       /must not have a toolCallId/,
@@ -425,7 +435,56 @@ test("rejects malformed tools and tool calls", () => {
       baseRequest({
         messages: [assistant([{ id: "call_1", arguments: [] }])],
       }),
-      /arguments must be an object/,
+      /arguments must be a plain object/,
+    ],
+    [
+      "non-plain arguments",
+      baseRequest({
+        messages: [assistant([{ id: "call_1", arguments: new Map() }])],
+      }),
+      /arguments must be a plain object/,
+    ],
+    [
+      "non-string rawArguments",
+      baseRequest({
+        messages: [
+          {
+            id: "msg_assistant",
+            role: "assistant",
+            createdAt: 1,
+            toolCalls: [
+              {
+                id: "call_1",
+                name: "query_state",
+                arguments: {},
+                rawArguments: 42 as unknown as string,
+              },
+            ],
+          },
+        ],
+      }),
+      /rawArguments must be a string/,
+    ],
+    [
+      "non-string argumentsError",
+      baseRequest({
+        messages: [
+          {
+            id: "msg_assistant",
+            role: "assistant",
+            createdAt: 1,
+            toolCalls: [
+              {
+                id: "call_1",
+                name: "query_state",
+                arguments: {},
+                argumentsError: 42 as unknown as string,
+              },
+            ],
+          },
+        ],
+      }),
+      /argumentsError must be a string/,
     ],
     [
       "duplicate tool call id",
