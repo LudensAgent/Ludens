@@ -1,9 +1,11 @@
 import { ProviderError } from "@ludens/core/protocol/errors.ts";
 import {
   isNonEmptyString,
+  isPlainObject,
   isReasoningEffort,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
+import type { ToolCall } from "@ludens/core/protocol/message.ts";
 import type {
   ModelRequest,
   ReasoningRequest,
@@ -61,6 +63,73 @@ export function readReasoningRequest(
   };
 }
 
+export type ToolCallShapeRead =
+  | { valid: true; value: ToolCall }
+  | { valid: false; issue: string };
+
+/**
+ * Checks the provider-neutral ToolCall shape once so every boundary uses the
+ * same rules. Callers choose their own error type from the returned issue.
+ */
+export function readToolCallShape(
+  input: unknown,
+  label: string
+): ToolCallShapeRead {
+  if (!isRecord(input)) {
+    return { valid: false, issue: `${label} must be an object` };
+  }
+  if (!isNonEmptyString(input.id)) {
+    return {
+      valid: false,
+      issue: `${label}.id must be a non-empty string`,
+    };
+  }
+  if (!isNonEmptyString(input.name)) {
+    return {
+      valid: false,
+      issue: `${label}.name must be a non-empty string`,
+    };
+  }
+  if (!isPlainObject(input.arguments)) {
+    return {
+      valid: false,
+      issue: `${label}.arguments must be a plain object`,
+    };
+  }
+  if (
+    input.rawArguments !== undefined &&
+    typeof input.rawArguments !== "string"
+  ) {
+    return {
+      valid: false,
+      issue: `${label}.rawArguments must be a string`,
+    };
+  }
+  if (
+    input.argumentsError !== undefined &&
+    typeof input.argumentsError !== "string"
+  ) {
+    return {
+      valid: false,
+      issue: `${label}.argumentsError must be a string`,
+    };
+  }
+  return {
+    valid: true,
+    value: {
+      id: input.id,
+      name: input.name,
+      arguments: input.arguments,
+      ...(input.rawArguments === undefined
+        ? {}
+        : { rawArguments: input.rawArguments }),
+      ...(input.argumentsError === undefined
+        ? {}
+        : { argumentsError: input.argumentsError }),
+    },
+  };
+}
+
 function messageLabel(message: unknown, index: number): string {
   if (
     isRecord(message) &&
@@ -106,26 +175,21 @@ function validateToolCall(
   callIndex: number,
   state: ToolCallState
 ): void {
-  const callLabel = `${label}.toolCalls[${callIndex}]`;
-
-  if (!isRecord(call)) {
-    throw invalid(`${callLabel} must be an object`);
-  }
-  if (!isNonEmptyString(call.id)) {
-    throw invalid(`${callLabel}.id must be a non-empty string`);
-  }
-  if (state.seenIds.has(call.id)) {
-    throw invalid(`duplicate tool call id: ${call.id}`);
-  }
-  if (!isNonEmptyString(call.name)) {
-    throw invalid(`${callLabel}.name must be a non-empty string`);
-  }
-  if (!isRecord(call.arguments)) {
-    throw invalid(`${callLabel}.arguments must be an object`);
+  const parsed = readToolCallShape(
+    call,
+    `${label}.toolCalls[${callIndex}]`
+  );
+  if (!parsed.valid) {
+    throw invalid(parsed.issue);
   }
 
-  state.seenIds.add(call.id);
-  state.pending.add(call.id);
+  const callId = parsed.value.id;
+  if (state.seenIds.has(callId)) {
+    throw invalid(`duplicate tool call id: ${callId}`);
+  }
+
+  state.seenIds.add(callId);
+  state.pending.add(callId);
 }
 
 function validateMessage(
@@ -161,6 +225,10 @@ function validateMessage(
     }
   }
 
+  if (message.toolCalls !== undefined && role !== "assistant") {
+    throw invalid(`${label} (${role}) must not have toolCalls`);
+  }
+
   if (role === "tool") {
     if (!isNonEmptyString(message.toolCallId)) {
       throw invalid(`${label} (tool) must have a toolCallId`);
@@ -187,9 +255,6 @@ function validateMessage(
 
   if (message.toolCallId !== undefined) {
     throw invalid(`${label} (${role}) must not have a toolCallId`);
-  }
-  if (message.toolCalls !== undefined && role !== "assistant") {
-    throw invalid(`${label} (${role}) must not have toolCalls`);
   }
 
   if (role === "system" || role === "user") {

@@ -816,7 +816,9 @@ export function createAgentLoop(
                     })
                   : undefined;
               if (completion?.endRun === true) {
-                outcome = {
+                // Cancellation or timeout that landed while the batch was
+                // being persisted still takes precedence over completion.
+                outcome = abortOutcome() ?? {
                   status: "completed",
                   endReason: "task_report",
                 };

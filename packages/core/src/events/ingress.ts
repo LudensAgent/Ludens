@@ -144,6 +144,13 @@ export function createEventIngress(
       generation += 1;
       throw error;
     }
+    if (typeof remove !== "function") {
+      running = false;
+      generation += 1;
+      throw invalidEventInput(
+        "event source subscribe must return an unsubscribe function"
+      );
+    }
     unsubscribe = remove;
   };
 

@@ -11,6 +11,7 @@ import {
   type ToolResult,
 } from "@ludens/core/protocol/message.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { readToolCallShape } from "@ludens/core/protocol/validation.ts";
 import { ToolError } from "@ludens/core/tools/errors.ts";
 import type { ToolErrorCode } from "@ludens/core/tools/errors.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
@@ -92,32 +93,16 @@ function assertInvocation(
   if (!Array.isArray(calls)) {
     throw invalidInvocation("calls must be an array");
   }
+  const seenIds = new Set<string>();
   for (const [index, call] of calls.entries()) {
-    const label = `calls[${index}]`;
-    if (!isRecord(call)) {
-      throw invalidInvocation(`${label} must be an object`);
+    const parsed = readToolCallShape(call, `calls[${index}]`);
+    if (!parsed.valid) {
+      throw invalidInvocation(parsed.issue);
     }
-    if (!isNonEmptyString(call.id)) {
-      throw invalidInvocation(`${label}.id must be a non-empty string`);
+    if (seenIds.has(parsed.value.id)) {
+      throw invalidInvocation(`duplicate tool call id: ${parsed.value.id}`);
     }
-    if (!isNonEmptyString(call.name)) {
-      throw invalidInvocation(`${label}.name must be a non-empty string`);
-    }
-    if (!isPlainObject(call.arguments)) {
-      throw invalidInvocation(`${label}.arguments must be a plain object`);
-    }
-    if (
-      call.rawArguments !== undefined &&
-      typeof call.rawArguments !== "string"
-    ) {
-      throw invalidInvocation(`${label}.rawArguments must be a string`);
-    }
-    if (
-      call.argumentsError !== undefined &&
-      typeof call.argumentsError !== "string"
-    ) {
-      throw invalidInvocation(`${label}.argumentsError must be a string`);
-    }
+    seenIds.add(parsed.value.id);
   }
   if (!isRecord(context)) {
     throw invalidInvocation("context must be an object");

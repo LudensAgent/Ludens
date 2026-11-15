@@ -203,7 +203,9 @@ export function createFileSessionStorage(
           isRecord(value.checkpoint)
         ) {
           const raw = value.checkpoint;
-          if (
+          if (typeof raw.id === "string" && raw.id !== parsedName.id) {
+            file.error = "checkpoint id does not match its file name";
+          } else if (
             isNonNegativeInteger(raw.createdAt) &&
             typeof raw.id === "string"
           ) {

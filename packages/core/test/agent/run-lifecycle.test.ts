@@ -223,6 +223,83 @@ test("persists cancelled tool results when cancellation lands during tools", asy
   }
 });
 
+test("cancellation during tool batch commit wins over task_report", async () => {
+  const controller = new AbortController();
+  const harness = await createAgentHarness({
+    tools: [testTool()],
+    responses: [
+      toolResponse([{ id: "call_1", name: "test__noop" }]),
+      textResponse("never"),
+    ],
+    afterToolBatchCommitted: () => {
+      controller.abort();
+      return { endRun: true };
+    },
+  });
+
+  try {
+    const result = await harness.loop.run(
+      runInputOf(harness),
+      controller.signal
+    );
+
+    assert.equal(result.status, "interrupted");
+    assert.equal(result.endReason, "cancelled");
+    assert.equal(harness.provider.requests.length, 1);
+    assert.deepEqual(
+      harness.runUpdates.map((update) => update.status),
+      ["running", "interrupted"]
+    );
+
+    const transcript = await harness.manager.getTranscript(harness.session.id);
+    assert.deepEqual(
+      transcript.map((message) => message.role),
+      ["user", "assistant", "tool"]
+    );
+    assert.equal(
+      transcript[2]?.metadata?.toolResultStatus,
+      "completed",
+      "the tool result was committed before cancellation"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("tool batch completion ends the run as task_report", async () => {
+  const harness = await createAgentHarness({
+    tools: [testTool()],
+    responses: [
+      toolResponse([{ id: "call_1", name: "test__noop" }]),
+      textResponse("never"),
+    ],
+    afterToolBatchCommitted: () => ({ endRun: true }),
+  });
+
+  try {
+    const result = await harness.loop.run(
+      runInputOf(harness),
+      new AbortController().signal
+    );
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.endReason, "task_report");
+    assert.equal(harness.provider.requests.length, 1);
+    assert.deepEqual(
+      harness.runUpdates.map((update) => update.status),
+      ["running", "completed"]
+    );
+
+    const transcript = await harness.manager.getTranscript(harness.session.id);
+    assert.deepEqual(
+      transcript.map((message) => message.role),
+      ["user", "assistant", "tool"]
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("run deadline cancels tools and fails the run with timeout", async () => {
   const wait = createWaitTool();
   const harness = await createAgentHarness({

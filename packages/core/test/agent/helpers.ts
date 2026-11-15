@@ -19,6 +19,7 @@ import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-sto
 import { createSessionManager } from "@ludens/core/session/session-manager.ts";
 import type {
   AgentLoop,
+  AgentLoopDependencies,
   AgentRequestBuilder,
   AgentRunBudget,
 } from "@ludens/core/agent/types.ts";
@@ -170,6 +171,7 @@ export interface AgentHarnessOptions {
   maxOutputTokens?: number;
   maxHistoryMessages?: number;
   accessPolicy?: ToolAccessPolicy;
+  afterToolBatchCommitted?: AgentLoopDependencies["afterToolBatchCommitted"];
   wrapSessions?: (sessions: SessionManager) => SessionManager;
   dispatcher?: ToolDispatcher;
   requestBuilder?: AgentRequestBuilder;
@@ -286,6 +288,9 @@ export async function createAgentHarness(
     dispatcher,
     provider,
     requestBuilder,
+    ...(options.afterToolBatchCommitted === undefined
+      ? {}
+      : { afterToolBatchCommitted: options.afterToolBatchCommitted }),
     ...(options.defaultGenerators
       ? {}
       : {

@@ -662,15 +662,60 @@ test("maps finish reasons", () => {
 test("parses tool calls and preserves argument errors", () => {
   const cases: Array<{
     name: string;
-    arguments: string;
+    wireArguments: unknown;
+    rawArguments: string;
     expected: Record<string, unknown>;
     hasError: boolean;
   }> = [
-    { name: "empty", arguments: "", expected: {}, hasError: false },
-    { name: "object", arguments: "{\"a\":1}", expected: { a: 1 }, hasError: false },
-    { name: "invalid", arguments: "{bad", expected: {}, hasError: true },
-    { name: "array", arguments: "[]", expected: {}, hasError: true },
-    { name: "null", arguments: "null", expected: {}, hasError: true },
+    {
+      name: "empty",
+      wireArguments: "",
+      rawArguments: "",
+      expected: {},
+      hasError: false,
+    },
+    {
+      name: "object",
+      wireArguments: "{\"a\":1}",
+      rawArguments: "{\"a\":1}",
+      expected: { a: 1 },
+      hasError: false,
+    },
+    {
+      name: "invalid",
+      wireArguments: "{bad",
+      rawArguments: "{bad",
+      expected: {},
+      hasError: true,
+    },
+    {
+      name: "array",
+      wireArguments: "[]",
+      rawArguments: "[]",
+      expected: {},
+      hasError: true,
+    },
+    {
+      name: "null JSON",
+      wireArguments: "null",
+      rawArguments: "null",
+      expected: {},
+      hasError: true,
+    },
+    {
+      name: "missing",
+      wireArguments: undefined,
+      rawArguments: "",
+      expected: {},
+      hasError: false,
+    },
+    {
+      name: "null wire value",
+      wireArguments: null,
+      rawArguments: "",
+      expected: {},
+      hasError: false,
+    },
   ];
 
   for (const testCase of cases) {
@@ -684,7 +729,7 @@ test("parses tool calls and preserves argument errors", () => {
             type: "function",
             function: {
               name: "query_state",
-              arguments: testCase.arguments,
+              arguments: testCase.wireArguments,
             },
           },
         ],
@@ -694,7 +739,7 @@ test("parses tool calls and preserves argument errors", () => {
     );
     const call = toolCallsOf(response)[0];
     assert.deepEqual(call.arguments, testCase.expected, testCase.name);
-    assert.equal(call.rawArguments, testCase.arguments, testCase.name);
+    assert.equal(call.rawArguments, testCase.rawArguments, testCase.name);
     assert.equal(
       call.argumentsError === undefined,
       !testCase.hasError,
@@ -783,6 +828,25 @@ test("rejects malformed response bodies", () => {
               content: "ok",
               tool_calls: [
                 { id: "call_1", type: "function", function: null },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+    [
+      "non-string tool arguments",
+      {
+        choices: [
+          {
+            message: {
+              content: null,
+              tool_calls: [
+                {
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "a", arguments: { key: "value" } },
+                },
               ],
             },
           },

@@ -301,6 +301,26 @@ test("a bounded queue drops the lowest-priority oldest event and reports it", as
     (await criticalQueue.peekBatch("ses_1", 10)).map((item) => item.id),
     ["evt_critical_1"]
   );
+
+  const coalescedQueue = createQueue({ maxEventsPerSession: 2 });
+  await coalescedQueue.enqueue(
+    event({ id: "evt_old", urgency: "low", coalesceKey: "k" })
+  );
+  await coalescedQueue.enqueue(
+    event({ id: "evt_old_2", urgency: "low", coalesceKey: "k" })
+  );
+  await coalescedQueue.enqueue(
+    event({ id: "evt_fill", urgency: "normal" })
+  );
+  const coalescedReplaced = await coalescedQueue.enqueue(
+    event({ id: "evt_new_high", urgency: "high" })
+  );
+  assert.equal(coalescedReplaced.accepted, true);
+  assert.deepEqual(
+    coalescedReplaced.dropped,
+    ["evt_old_2", "evt_old"],
+    "dropping a coalesced entry reports its full absorbed history"
+  );
 });
 
 test("coalescing never crosses session partitions", async () => {

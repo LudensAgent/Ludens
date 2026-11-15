@@ -1683,7 +1683,10 @@ export function createSessionManager(
       try {
         await storage.read(async (stores) => {
           const session = await getSessionOrThrow(stores, sessionId);
-          if (inspection.transcriptSequenceValid) {
+          if (
+            inspection.transcriptSequenceValid &&
+            inspection.transcriptError === undefined
+          ) {
             const lastSequence = await stores.transcript.lastSequence(sessionId);
             if (lastSequence !== session.transcriptVersion) {
               addIssue(
@@ -1782,6 +1785,49 @@ export function createSessionManager(
               "session has open external executions",
               openExecutionIds
             );
+          }
+
+          for (const file of inspection.checkpointFiles) {
+            if (!file.valid || file.id === undefined) {
+              continue;
+            }
+            try {
+              const checkpoint = await stores.checkpoints.get(
+                sessionId,
+                file.id
+              );
+              // inspect and get are not atomic; the file may disappear
+              // between the inspection and this read.
+              if (checkpoint === null) {
+                addIssue(
+                  "checkpoint_invalid",
+                  "warning",
+                  `checkpoint ${file.id} is not readable`,
+                  [file.file]
+                );
+              } else if (checkpoint.snapshot.version !== file.version) {
+                addIssue(
+                  "checkpoint_invalid",
+                  "warning",
+                  `checkpoint ${file.id} does not match file ${file.file}`,
+                  [file.file]
+                );
+              }
+            } catch (error) {
+              if (
+                error instanceof SessionError &&
+                error.code === "checkpoint_invalid"
+              ) {
+                addIssue(
+                  "checkpoint_invalid",
+                  "warning",
+                  error.message,
+                  [file.file]
+                );
+              } else {
+                throw error;
+              }
+            }
           }
         });
       } catch (error) {

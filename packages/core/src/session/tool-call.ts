@@ -1,9 +1,5 @@
 import type { ToolCall } from "@ludens/core/protocol/message.ts";
-import {
-  isNonEmptyString,
-  isPlainObject,
-  isRecord,
-} from "@ludens/core/protocol/guards.ts";
+import { readToolCallShape } from "@ludens/core/protocol/validation.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
 
 export type ToolCallErrorCode =
@@ -21,55 +17,9 @@ export function parseToolCallShape(
   label: string,
   code: ToolCallErrorCode
 ): ToolCall {
-  if (!isRecord(raw)) {
-    throw new SessionError(code, `${label} must be an object`);
+  const parsed = readToolCallShape(raw, label);
+  if (!parsed.valid) {
+    throw new SessionError(code, parsed.issue);
   }
-  if (!isNonEmptyString(raw.id)) {
-    throw new SessionError(
-      code,
-      `${label}.id must be a non-empty string`
-    );
-  }
-  if (!isNonEmptyString(raw.name)) {
-    throw new SessionError(
-      code,
-      `${label}.name must be a non-empty string`
-    );
-  }
-  if (!isPlainObject(raw.arguments)) {
-    throw new SessionError(
-      code,
-      `${label}.arguments must be a plain object`
-    );
-  }
-  if (
-    raw.rawArguments !== undefined &&
-    typeof raw.rawArguments !== "string"
-  ) {
-    throw new SessionError(
-      code,
-      `${label}.rawArguments must be a string`
-    );
-  }
-  if (
-    raw.argumentsError !== undefined &&
-    typeof raw.argumentsError !== "string"
-  ) {
-    throw new SessionError(
-      code,
-      `${label}.argumentsError must be a string`
-    );
-  }
-
-  return {
-    id: raw.id,
-    name: raw.name,
-    arguments: raw.arguments,
-    ...(raw.rawArguments === undefined
-      ? {}
-      : { rawArguments: raw.rawArguments }),
-    ...(raw.argumentsError === undefined
-      ? {}
-      : { argumentsError: raw.argumentsError }),
-  };
+  return parsed.value;
 }

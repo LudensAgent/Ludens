@@ -687,6 +687,46 @@ test("pending requests are advisory newest-wins across sources", async () => {
   }
 });
 
+test("pending requests are lost across managers while the mode persists", async () => {
+  const h = await createHarness();
+  try {
+    await h.manager.switchMode(
+      h.session.id,
+      "deliberate",
+      "manual override",
+      { source: "manual" }
+    );
+    const request = await h.manager.requestMode({
+      sessionId: h.session.id,
+      mode: "fast",
+      reason: "try a faster pass",
+      source: "agent",
+    });
+    assert.equal(
+      (await h.manager.peekPendingRequest(h.session.id))?.id,
+      request.requestId
+    );
+
+    // A restarted manager constructs a fresh default in-memory store.
+    const restarted = createReasoningModeManager({
+      sessions: h.sessions,
+      profiles,
+    });
+    assert.equal(
+      await restarted.peekPendingRequest(h.session.id),
+      null,
+      "pending requests do not survive manager recreation with the default in-memory store"
+    );
+    assert.equal(
+      await restarted.getMode(h.session.id),
+      "deliberate",
+      "the session's current mode remains visible to a new manager"
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("a failed switch does not delete the pending request", async () => {
   const base = await createInMemoryHarness();
   try {

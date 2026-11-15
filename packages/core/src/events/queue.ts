@@ -321,7 +321,10 @@ export function createInMemoryEventQueue(
           eventId: pending.id,
           accepted: true,
           duplicate: false,
-          dropped: [candidate.id],
+          dropped: [
+            candidate.id,
+            ...(candidate.coalescedEventIds ?? []),
+          ],
           queueSize: next.length,
         };
       }
