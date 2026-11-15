@@ -434,6 +434,21 @@ export interface ExecutionControlRecord {
   lastIssue?: { code: string; message: string };
 }
 
+/**
+ * A control record is closed for further execution-state changes when the
+ * request was rejected or cancelled before dispatch, or a terminal snapshot
+ * is known. Independent delivery/ref-sync facts may still be pending.
+ */
+export function isExecutionClosed(
+  record: ExecutionControlRecord
+): boolean {
+  return (
+    record.phase === "rejected" ||
+    (record.lastKnown !== undefined &&
+      isExecutionTerminalStatus(record.lastKnown.status))
+  );
+}
+
 export type ReservationResult =
   | { kind: "created"; record: ExecutionControlRecord }
   | { kind: "existing"; record: ExecutionControlRecord }

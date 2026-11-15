@@ -20,7 +20,10 @@ import type {
   ExecutionValidity,
   ReservationResult,
 } from "@ludens/core/execution/types.ts";
-import { isExecutionTerminalStatus } from "@ludens/core/execution/types.ts";
+import {
+  isExecutionClosed,
+  isExecutionTerminalStatus,
+} from "@ludens/core/execution/types.ts";
 import {
   validateExecutionBinding,
   validateExecutionControlRecord,
@@ -217,28 +220,33 @@ function sameImmutableIdentity(
 }
 
 function holdsResources(record: ExecutionControlRecord): boolean {
-  if (record.phase === "rejected") {
-    return false;
-  }
-  return !(
-    record.lastKnown !== undefined &&
-    isExecutionTerminalStatus(record.lastKnown.status)
-  );
+  return !isExecutionClosed(record);
 }
 
 function isPending(record: ExecutionControlRecord): boolean {
+  if (record.phase === "rejected") {
+    // Rejection is terminal for the start handshake, but independent pending
+    // categories (unsettled notices, ref sync, cancel intent) still surface.
+    return (
+      record.refSync === "pending" ||
+      record.notifications.some((entry) => entry.stage !== "settled") ||
+      (record.cancelIntent !== undefined &&
+        (record.cancelIntent.state === "pending" ||
+          record.cancelIntent.state === "requested"))
+    );
+  }
+  const terminal =
+    record.lastKnown !== undefined &&
+    isExecutionTerminalStatus(record.lastKnown.status);
   if (
-    record.phase === "prepared" ||
-    record.phase === "dispatching" ||
-    record.phase === "uncertain"
+    !terminal &&
+    (record.phase === "prepared" ||
+      record.phase === "dispatching" ||
+      record.phase === "uncertain")
   ) {
     return true;
   }
-  if (
-    record.phase === "accepted" &&
-    (record.lastKnown === undefined ||
-      !isExecutionTerminalStatus(record.lastKnown.status))
-  ) {
+  if (record.phase === "accepted" && !terminal) {
     return true;
   }
   if (record.knowledge === "unknown") {

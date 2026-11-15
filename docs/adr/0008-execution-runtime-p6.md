@@ -35,8 +35,12 @@ P1 Session、P2 Agent Loop、P5 Event Manager 已就绪；P6 不得把执行生�
    Wakeup 使用稳定 deliveryKey。交付阶段持久化 attempts/nextAttemptAt/
    lastError。
 6. **控制边界**：`getStatus`/`list`/`cancel` 校验 Session 与 binding；
-   cancel 先持久化 intent、按 requestId 去重、锁外调用 Port；失败不改变
-   执行状态或释放资源。shutdown 停止新接纳但不删除 Journal/Refs。
+   `getStatus` 对非 prepared、未 shutdown 且未闭环的执行先查询 Port 并按
+   revision 走统一归并；已确认终态、rejected 和 prepared 记录直接从
+   Journal 返回。临时查询或归并失败保留最后确认事实并记录诊断，不把
+   已确认终态降级为 unknown。cancel 先持久化 intent、按 requestId
+   去重、锁外调用 Port；失败不改变执行状态或释放资源。shutdown 停止新
+   接纳但不删除 Journal/Refs。
 7. **恢复**：`recover` 只按 ExecutionId 查询 Port 对账，绝不重跑；覆盖
    prepared/dispatching/uncertain/非终态 accepted、refSync pending 和
    pending notice；P1 legacy open refs 按原 ID 查询并报告，但因缺少
@@ -93,3 +97,22 @@ P1 Session、P2 Agent Loop、P5 Event Manager 已就绪；P6 不得把执行生�
   重建后的恢复与未交付 notice 保留。
 - 负向测试验证：跨 Session/binding 控制被拒绝；取消失败不伪造终态；
   恢复不重启执行；关闭后无新提交入口；系统不选择目标或策略。
+
+## F1 Update (2026-11-15)
+
+- `getStatus` queries the Port only for non-prepared, non-shutdown, non-closed
+  executions; confirmed terminal, rejected and prepared records are served from
+  the Journal.
+- A failed/unknown status query writes `knowledge: "unknown"` and its
+  diagnostic only when the Journal version captured at query start is
+  unchanged. If any newer fact (snapshot, notification or ref-sync bookkeeping)
+  landed while the query was in flight, the newer fact is preserved and the
+  older diagnostic is not written. A confirmed terminal state is never
+  downgraded.
+- Local cancellation before dispatch records a cancelled snapshot; a replay of
+  that rejected logical request reports `cancelled`, while ordinary Port
+  rejection still reports `port_rejected`.
+- F1 closure full-suite coverage: `runtime.ts` 99.95% line / 96.64% branch /
+  100% functions. The only uncovered line is the pre-existing port-event
+  retry-exhaust fallback in `handlePortEvent`. Details:
+  `docs/tasks/mind-runtime-finalization.md`.

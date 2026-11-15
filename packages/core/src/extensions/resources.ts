@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 
 import { isCancelled } from "@ludens/core/context/abort.ts";
-import type { ContextEntry } from "@ludens/core/context/types.ts";
+import type {
+  ContextEntry,
+  DocumentReference,
+} from "@ludens/core/context/types.ts";
 import { ExtensionError, isExtensionError } from "@ludens/core/extensions/errors.ts";
 import type {
   CapabilityDescriptor,
@@ -895,19 +898,32 @@ export function createResourceService(
         acceptedChars += entry.content.length;
       }
 
-      const acceptedProviderIds = new Set(
-        accepted
-          .map((entry) => entryProviders.get(entry.id))
-          .filter((id): id is string => id !== undefined)
-      );
-      let references = dedupeById(
-        canonical
-          .filter((group) => acceptedProviderIds.has(group.provider.id))
-          .flatMap((group) => group.references)
-      );
-      if (accepted.length === 0) {
-        references = [];
-      }
+      // References are only evidence for accepted entries. The linkage rule
+      // mirrors P3/P7: a reference is retained when an accepted entry names
+      // the same document (source + sourceId) or explicitly lists the
+      // document identity in its references (associated documents).
+      const recomputeReferences = (): void => {
+        const retainedProviderIds = new Set(
+          accepted
+            .map((entry) => entryProviders.get(entry.id))
+            .filter((id): id is string => id !== undefined)
+        );
+        references = dedupeById(
+          canonical
+            .filter((group) => retainedProviderIds.has(group.provider.id))
+            .flatMap((group) => group.references)
+            .filter((reference) =>
+              accepted.some(
+                (entry) =>
+                  (entry.source === reference.source &&
+                    entry.sourceId === reference.documentId) ||
+                  entry.references?.includes(reference.documentId) === true
+              )
+            )
+        );
+      };
+      let references: DocumentReference[] = [];
+      recomputeReferences();
 
       const issues: ResourceIssue[] = [
         ...failed.map((item) => item.issue),
@@ -1003,17 +1019,11 @@ export function createResourceService(
         );
         while (
           responseBudget() > parsedCall.limits.maxResponseBytes &&
-          (accepted.length > 0 || references.length > 0)
+          accepted.length > 0
         ) {
-          if (accepted.length > 0) {
-            accepted.pop();
-            budgetTrimmed = true;
-          } else {
-            references.pop();
-          }
-        }
-        if (accepted.length === 0) {
-          references = [];
+          accepted.pop();
+          budgetTrimmed = true;
+          recomputeReferences();
         }
       }
       if (

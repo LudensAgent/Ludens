@@ -32,6 +32,7 @@ import type {
   ExecutionPort,
 } from "@ludens/core/execution/types.ts";
 import {
+  isExecutionClosed,
   isExecutionTerminalStatus,
   type ExecutionTerminalStatus,
   type NoticeDeliveryRecord,
@@ -134,6 +135,16 @@ function existingResult(
   deduplicated: boolean
 ): ExecutionStartResult {
   if (record.phase === "rejected") {
+    // A cancelled pre-dispatch snapshot is internal evidence; Port rejection
+    // codes are adapter-controlled and must not be used as this discriminator.
+    if (record.lastKnown?.status === "cancelled") {
+      throw new ExecutionError(
+        "cancelled",
+        record.lastIssue?.message ??
+          "execution was cancelled before dispatch",
+        { details: { executionId: record.executionId } }
+      );
+    }
     throw new ExecutionError(
       "port_rejected",
       record.lastIssue?.message ?? "execution was rejected",
@@ -446,7 +457,7 @@ export function createExecutionRuntime(
         await journal.compareAndSet(next, record.version);
         await remember(next);
         return {
-          snapshot: synthesizeSnapshot(next),
+          snapshot: next.lastKnown ?? synthesizeSnapshot(next),
           refSync: next.refSync === "synced" ? "synced" : "pending",
         };
       }
@@ -610,6 +621,20 @@ export function createExecutionRuntime(
           "binding_mismatch",
           `execution ${event.executionId} belongs to another binding`
         );
+      }
+      if (record.phase === "rejected") {
+        const next: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: clock(),
+          lastIssue: {
+            code: "rejected_after_start",
+            message: "event arrived after an explicit rejection",
+          },
+        };
+        await journal.compareAndSet(next, record.version);
+        await remember(next);
+        return;
       }
       const notice: ExecutionNotice = {
         id: noticeId(event.executionId, event.eventId),
@@ -911,6 +936,18 @@ export function createExecutionRuntime(
         version: 1,
         phase: "rejected",
         updatedAt: clock(),
+        lastKnown: {
+          executionId,
+          status: "cancelled",
+          observedAt: clock(),
+          summary:
+            "Execution start was cancelled before dispatch; " +
+            "no external execution was started.",
+        },
+        lastIssue: {
+          code: "cancelled_before_dispatch",
+          message: "start was cancelled before dispatch",
+        },
       };
       await journal.compareAndSet(rejected, 0);
       await remember(rejected);
@@ -1115,6 +1152,80 @@ export function createExecutionRuntime(
     }
   };
 
+  const markStatusUnknown = async (
+    executionId: string,
+    fallback: ExecutionControlRecord,
+    startedVersion: number,
+    code: string,
+    message: string,
+    observed?: ExecutionSnapshot
+  ): Promise<ExecutionSnapshot> => {
+    let snapshot: ExecutionSnapshot =
+      fallback.lastKnown ?? observed ?? synthesizeSnapshot(fallback);
+    await withExecutionLock(executionId, async () => {
+      const current = await journal.get(executionId);
+      if (current === null) {
+        return;
+      }
+      if (
+        current.lastKnown !== undefined &&
+        isExecutionTerminalStatus(current.lastKnown.status)
+      ) {
+        // A terminal fact that landed while the Port query was in flight must
+        // not be downgraded to unknown.
+        snapshot = current.lastKnown;
+        return;
+      }
+      if (current.version !== startedVersion) {
+        // A newer fact (including notification/ref-sync bookkeeping) landed
+        // while this query was in flight. Never replace it with an older
+        // failure diagnostic.
+        snapshot =
+          current.lastKnown ?? observed ?? synthesizeSnapshot(current);
+        return;
+      }
+      const next: ExecutionControlRecord = {
+        ...current,
+        version: current.version + 1,
+        updatedAt: clock(),
+        knowledge: "unknown",
+        lastIssue: { code, message },
+      };
+      try {
+        await journal.compareAndSet(next, current.version);
+      } catch (error) {
+        if (
+          error instanceof ExecutionError &&
+          error.code === "stale_snapshot"
+        ) {
+          // A concurrent writer changed the record after our read. Re-read
+          // once and preserve the newer fact instead of retrying the write.
+          try {
+            const latest = await journal.get(executionId);
+            if (latest !== null) {
+              snapshot =
+                latest.lastKnown ??
+                observed ??
+                synthesizeSnapshot(latest);
+            }
+          } catch {
+            // Keep the fallback evidence.
+          }
+          return;
+        }
+        snapshot = current.lastKnown ?? observed ?? snapshot;
+        return;
+      }
+      try {
+        await remember(next);
+      } catch {
+        // The diagnostic is persisted; the observation cache is best effort.
+      }
+      snapshot = next.lastKnown ?? observed ?? synthesizeSnapshot(next);
+    });
+    return snapshot;
+  };
+
   const getStatus = async (
     executionId: string,
     rawAccess: ExecutionAccessContext,
@@ -1144,7 +1255,78 @@ export function createExecutionRuntime(
         `execution ${executionId} belongs to another binding`
       );
     }
-    return record.lastKnown ?? synthesizeSnapshot(record);
+    if (
+      isExecutionClosed(record) ||
+      record.phase === "prepared" ||
+      shutDown
+    ) {
+      return record.lastKnown ?? synthesizeSnapshot(record);
+    }
+    if (isAborted(signal)) {
+      throw new ExecutionError(
+        "cancelled",
+        "status request was cancelled"
+      );
+    }
+
+    // Reconcile non-terminal executions with the Port. A transient query or
+    // merge failure keeps the last confirmed evidence and records diagnostics;
+    // it never downgrades a confirmed terminal state. The version captured
+    // here makes the downgrade conditional on no newer fact arriving.
+    const startedVersion = record.version;
+    let reply;
+    try {
+      reply = validateExternalStatusReply(
+        await port.getStatus(executionId, signal),
+        executionId
+      );
+    } catch (error) {
+      if (isAborted(signal)) {
+        throw new ExecutionError(
+          "cancelled",
+          "status request was cancelled",
+          { cause: error }
+        );
+      }
+      return markStatusUnknown(
+        executionId,
+        record,
+        startedVersion,
+        "status_query_failed",
+        errorMessage(error)
+      );
+    }
+
+    if (reply.kind === "unknown") {
+      return markStatusUnknown(
+        executionId,
+        record,
+        startedVersion,
+        "unknown_status",
+        reply.reason
+      );
+    }
+
+    try {
+      const applied = await applySnapshot(executionId, reply.snapshot);
+      return applied.snapshot;
+    } catch (error) {
+      if (isAborted(signal)) {
+        throw new ExecutionError(
+          "cancelled",
+          "status request was cancelled",
+          { cause: error }
+        );
+      }
+      return markStatusUnknown(
+        executionId,
+        record,
+        startedVersion,
+        "status_reconciliation_failed",
+        errorMessage(error),
+        reply.snapshot
+      );
+    }
   };
 
   const assertBinding = (record: ExecutionControlRecord): void => {
@@ -1250,17 +1432,48 @@ export function createExecutionRuntime(
         assertAccess(access, record.origin);
         assertBinding(record);
 
-        if (
-          record.phase === "rejected" ||
-          (record.lastKnown !== undefined &&
-            isExecutionTerminalStatus(record.lastKnown.status))
-        ) {
+        if (isExecutionClosed(record)) {
           return {
             kind: "done",
             result: {
               kind: "already_terminal",
               snapshot:
                 record.lastKnown ?? synthesizeSnapshot(record),
+            },
+          };
+        }
+
+        if (record.phase === "prepared") {
+          // Prepared means the request never crossed the Port boundary.
+          // Rejecting the record releases its resource reservation without
+          // pretending an external execution was cancelled.
+          const rejected = await updateRecord(executionId, {
+            phase: "rejected",
+            lastKnown: {
+              executionId,
+              status: "cancelled",
+              observedAt: clock(),
+              summary:
+                "Execution was cancelled before dispatch; " +
+                "no external execution was started.",
+            },
+            cancelIntent: {
+              requestId: request.requestId,
+              reason: request.reason,
+              actor: access.actor,
+              state: "confirmed",
+            },
+            lastIssue: {
+              code: "cancelled_before_dispatch",
+              message: request.reason,
+            },
+          });
+          return {
+            kind: "done",
+            result: {
+              kind: "already_terminal",
+              snapshot:
+                rejected.lastKnown ?? synthesizeSnapshot(rejected),
             },
           };
         }

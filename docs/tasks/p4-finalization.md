@@ -136,9 +136,10 @@ P4 核心模块已完成，但生产组合接线尚未真实验证；同时存�
   的 acknowledge 不会删除新请求。
 - 不引入优先级队列。
 
-### 待开始
+### 最终 Review 与提交
 
-- 最终 Review 与提交。
+- 已完成：`845661b`（`fix(reasoning): finalize p4 limits and audit
+  hooks`）。状态与审核表一致，无待办项。
 
 ## 5. 审核与测试记录
 

@@ -635,6 +635,9 @@ Review：
   - Port rejected 记录拒绝事实；start 超时/异常返回 uncertain + ID；
   - `getStatus` 从 Journal 读取；cancel/list/recover 在 T6/T7 前明确
     `unsupported`；`shutdown` 退订且不取消执行。
+  - F1 收尾更新：非 prepared、未 shutdown 且未闭环的 `getStatus` 会先
+    查询 Port 并走同一 `applySnapshot`；已确认终态、rejected 和 prepared
+    记录从 Journal 返回，临时查询/归并失败记录诊断且不降级终态。
 - 未实现 P2 handoff 完善、P5 通知交付、取消/查询权限、恢复、Handler。
 
 测试与检查：
@@ -659,7 +662,9 @@ Review：
   - 事件 snapshot 缺 revision 时使用 event.revision 参与排序。
   - 终态后迟到非终态事件记录 `stale_snapshot`；rejected 后事件记录
     `rejected_after_start`。
-  - 重放 uncertain 返回 uncertain；rejected 重放返回 port_rejected。
+  - 重放 uncertain 返回 uncertain；rejected 重放返回 port_rejected；
+    F1 收尾后，分发前/准备阶段本地取消且记录
+    `lastKnown.status: "cancelled"` 的 rejected 记录重放返回 cancelled。
   - reserve/dispatching/abort-rejected 后 remember 提交记录；校验
     registry 选项。
   - getStatus 在 shutdown 后仍可读，并校验 binding；shutdown 不调用

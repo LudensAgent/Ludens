@@ -71,6 +71,7 @@ function controlledView(
             entries: [
               knowledgeEntry({
                 id: "child_entry",
+                sourceId: "furnace_doc",
                 content: CHILD_EXCERPT,
               }),
             ],

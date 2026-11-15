@@ -117,6 +117,57 @@ test("the close guard allows a session with only terminal executions", async () 
   });
 });
 
+test("a rejected record with unsettled evidence still blocks close", async () => {
+  const journal = createInMemoryExecutionJournal();
+  await seed(
+    journal,
+    "exec_rejected_ref",
+    "rejected",
+    undefined,
+    "ses_3",
+    { refSync: "pending" }
+  );
+  const noticeOrigin = controlRecord(
+    "exec_rejected_notice",
+    "ses_3"
+  ).origin;
+  await seed(
+    journal,
+    "exec_rejected_notice",
+    "rejected",
+    undefined,
+    "ses_3",
+    {
+      notifications: [
+        {
+          notice: {
+            id: "notice_1",
+            executionId: "exec_rejected_notice",
+            origin: noticeOrigin,
+            revision: 1,
+            type: "completed",
+            occurredAt: 1_000,
+            summary: "done",
+            resultRefs: [],
+          },
+          stage: "pending_observation",
+          attempts: 0,
+        },
+      ],
+    }
+  );
+
+  const guard = createExecutionCloseGuard({ journal });
+  assert.deepEqual(await guard.inspect("ses_3"), {
+    canClose: false,
+    activeExecutionIds: [
+      "exec_rejected_notice",
+      "exec_rejected_ref",
+    ],
+    issues: [],
+  });
+});
+
 test("the close guard rejects invalid input", async () => {
   const guard = createExecutionCloseGuard({
     journal: createInMemoryExecutionJournal(),

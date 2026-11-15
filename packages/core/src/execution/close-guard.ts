@@ -1,7 +1,7 @@
 import { invalidExecutionInput } from "@ludens/core/execution/errors.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
 import type { ExecutionControlRecord } from "@ludens/core/execution/types.ts";
-import { isExecutionTerminalStatus } from "@ludens/core/execution/types.ts";
+import { isExecutionClosed } from "@ludens/core/execution/types.ts";
 import { isNonEmptyString, isRecord } from "@ludens/core/protocol/guards.ts";
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
 
@@ -25,21 +25,10 @@ export interface ExecutionCloseGuard {
 }
 
 function blocksClose(record: ExecutionControlRecord): boolean {
-  if (record.phase === "rejected") {
-    return false;
-  }
-  const terminal =
-    record.lastKnown !== undefined &&
-    isExecutionTerminalStatus(record.lastKnown.status);
-  if (!terminal) {
-    return true;
-  }
-  if (record.refSync === "pending") {
-    return true;
-  }
-  return record.notifications.some(
-    (entry) => entry.stage !== "settled"
-  );
+  const unsettled =
+    record.refSync === "pending" ||
+    record.notifications.some((entry) => entry.stage !== "settled");
+  return !isExecutionClosed(record) || unsettled;
 }
 
 export function createExecutionCloseGuard(deps: {
