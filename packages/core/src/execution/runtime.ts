@@ -68,6 +68,13 @@ export interface ExecutionRuntimeOptions {
   generateExecutionId?: () => string;
   clock?: () => number;
   onEventError?: (error: unknown, event: ExternalExecutionEvent) => void;
+
+  /**
+   * Notification-only hook invoked after a notice is persisted. It must not
+   * throw or change execution state; the composition uses it to trigger a
+   * delivery check.
+   */
+  onNotice?: (executionId: string) => void;
 }
 
 function isAborted(signal: AbortSignal | undefined): boolean {
@@ -302,6 +309,14 @@ export function createExecutionRuntime(
       "execution runtime onEventError must be a function"
     );
   }
+  if (
+    options.onNotice !== undefined &&
+    typeof options.onNotice !== "function"
+  ) {
+    throw invalidExecutionInput(
+      "execution runtime onNotice must be a function"
+    );
+  }
 
   const port = options.port;
   const journal = options.journal;
@@ -313,6 +328,14 @@ export function createExecutionRuntime(
   const generateExecutionId =
     options.generateExecutionId ?? (() => `exec_${randomUUID()}`);
   const onEventError = options.onEventError;
+  const onNotice = options.onNotice;
+  const notifyNotice = (executionId: string): void => {
+    try {
+      onNotice?.(executionId);
+    } catch {
+      // A notification callback never changes execution state.
+    }
+  };
   const binding = validateExecutionBinding(port.binding);
   const locks = new Map<string, Promise<unknown>>();
   let shutDown = false;
@@ -576,6 +599,11 @@ export function createExecutionRuntime(
       const terminalNotice = isExecutionTerminalStatus(snapshot.status)
         ? buildTerminalNotice(record, snapshot, snapshot.status)
         : undefined;
+      const addedNotice =
+        terminalNotice !== undefined &&
+        !record.notifications.some(
+          (entry) => entry.notice.id === terminalNotice.id
+        );
       const next: ExecutionControlRecord = {
         ...record,
         version: record.version + 1,
@@ -587,16 +615,15 @@ export function createExecutionRuntime(
             : record.phase,
         knowledge: "known",
         lastKnown: snapshot,
-        notifications:
-          terminalNotice === undefined ||
-          record.notifications.some(
-            (entry) => entry.notice.id === terminalNotice.id
-          )
-            ? record.notifications
-            : [...record.notifications, pendingNotice(terminalNotice)],
+        notifications: addedNotice
+          ? [...record.notifications, pendingNotice(terminalNotice)]
+          : record.notifications,
       };
       await journal.compareAndSet(next, record.version);
       await remember(next);
+      if (addedNotice) {
+        notifyNotice(next.executionId);
+      }
       const projected = await projectRef(next, snapshot);
       return {
         snapshot: projected.record.lastKnown ?? snapshot,
@@ -673,6 +700,7 @@ export function createExecutionRuntime(
       };
       await journal.compareAndSet(next, record.version);
       await remember(next);
+      notifyNotice(event.executionId);
     });
   };
 
@@ -2034,58 +2062,62 @@ export function createExecutionRuntime(
       ).length;
     }
 
-    const listOpenRefs = sessions.listOpenExecutionRefs;
-    if (listOpenRefs === undefined) {
-      if (rawInput.sessionId !== undefined) {
-        report.issues.push({
-          code: "legacy_ref_scan_unavailable",
-          message:
-            "listOpenExecutionRefs is not wired; legacy refs were not scanned",
-        });
-      }
-    } else {
-      if (rawInput.sessionId === undefined) {
-        report.issues.push({
-          code: "legacy_ref_scan_skipped",
-          message:
-            "legacy ref scanning requires a sessionId",
-        });
-      } else {
-        try {
-          const refs = await listOpenRefs(rawInput.sessionId);
-          for (const ref of refs) {
-            const existing = await journal.get(
-              ref.externalExecutionId
-            );
-            if (existing === null) {
-              let detail = "";
-              try {
-                const reply = validateExternalStatusReply(
-                  await port.getStatus(
-                    ref.externalExecutionId,
-                    signal
-                  ),
-                  ref.externalExecutionId
-                );
-                detail =
-                  reply.kind === "known"
-                    ? `Port reports ${reply.snapshot.status}`
-                    : "Port reports unknown";
-              } catch (error) {
-                detail = `Port query failed: ${errorMessage(error)}`;
-              }
-              report.issues.push({
-                executionId: ref.externalExecutionId,
-                code: "legacy_execution_ref",
-                message: `P1 open ref (${ref.status}) has no Journal record; ${detail}; no legacy identity is fabricated`,
-              });
-            }
-          }
-        } catch (error) {
+    // Legacy refs are session-wide, not paged; scan them once on the first
+    // page so later pages do not duplicate issues or repeat port queries.
+    if (rawInput.cursor === undefined) {
+      const listOpenRefs = sessions.listOpenExecutionRefs;
+      if (listOpenRefs === undefined) {
+        if (rawInput.sessionId !== undefined) {
           report.issues.push({
-            code: "legacy_ref_scan_failed",
-            message: errorMessage(error),
+            code: "legacy_ref_scan_unavailable",
+            message:
+              "listOpenExecutionRefs is not wired; legacy refs were not scanned",
           });
+        }
+      } else {
+        if (rawInput.sessionId === undefined) {
+          report.issues.push({
+            code: "legacy_ref_scan_skipped",
+            message:
+              "legacy ref scanning requires a sessionId",
+          });
+        } else {
+          try {
+            const refs = await listOpenRefs(rawInput.sessionId);
+            for (const ref of refs) {
+              const existing = await journal.get(
+                ref.externalExecutionId
+              );
+              if (existing === null) {
+                let detail = "";
+                try {
+                  const reply = validateExternalStatusReply(
+                    await port.getStatus(
+                      ref.externalExecutionId,
+                      signal
+                    ),
+                    ref.externalExecutionId
+                  );
+                  detail =
+                    reply.kind === "known"
+                      ? `Port reports ${reply.snapshot.status}`
+                      : "Port reports unknown";
+                } catch (error) {
+                  detail = `Port query failed: ${errorMessage(error)}`;
+                }
+                report.issues.push({
+                  executionId: ref.externalExecutionId,
+                  code: "legacy_execution_ref",
+                  message: `P1 open ref (${ref.status}) has no Journal record; ${detail}; no legacy identity is fabricated`,
+                });
+              }
+            }
+          } catch (error) {
+            report.issues.push({
+              code: "legacy_ref_scan_failed",
+              message: errorMessage(error),
+            });
+          }
         }
       }
     }
