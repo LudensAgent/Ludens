@@ -5,7 +5,7 @@
 | 阶段 | P8 — Hooks, Isolated Subagents & Runtime Observability |
 | 设计依据 | `ops/mind-runtime/ludens-mind-runtime-p8-hooks-subagents-final-implementation-zh.md` |
 | 当前分支 | `dev/mind-runtime` |
-| 状态 | T0–T7 Completed；T8–T9 Not Started |
+| 状态 | T0–T9 Completed（A/B）；C1/C2 未验证 |
 | 更新日期 | 2026-11-15 |
 
 > 本文是 P8 实施的唯一进度依据。每批开始前先读本文确认当前批次；完成实现、专项测试、
@@ -86,8 +86,8 @@ External Cognition。P8 需要补齐三类能力：
 | T5 | SubagentExecutionPort、结果保存与恢复 | P6 幂等、先存后终态 | Completed |
 | T6 | 主工具、P5/P6 回流与组合入口 | 异步交接、固定 binding | Completed |
 | T7 | 全链与故障验证 | 并发、取消、迟到、重启 | Completed |
-| T8 | 基准与诊断输出 | 可复现、无虚假收益 | Not Started |
-| T9 | ADR、运行手册、最终验收 | A/B 分开、限制明确 | Not Started |
+| T8 | 基准与诊断输出 | 可复现、无虚假收益 | Completed |
+| T9 | ADR、运行手册、最终验收 | A/B 分开、限制明确 | Completed（A/B） |
 
 ### T1 — Hook Manager
 
@@ -546,6 +546,111 @@ External Cognition。P8 需要补齐三类能力：
     属 C 级上线核验，未在本批声称完成。
   - P7 迟到查询验证覆盖“取消后不改变已提交 view/证据”；不验证跨进程热迁移。
 - 下一批：T8（基准与诊断）。
+
+### P8-T8 — 基准与诊断输出
+
+- 状态：Completed
+- 范围：`src/metrics/advisor.ts`、`src/metrics/index.ts`、
+  `examples/p8-diagnostics/run-diagnostics.ts` 与 package.json、
+  `test/metrics/{advisor,diagnostics-example}.test.ts`。
+- 实际修改：
+  - `diagnoseOptimization(snapshot, {minSamples})`：纯函数薄层，不修改 Profile/
+    工具/缓存/预算。输出 status、采样窗口、样本数、usage/duration/context/handler
+    覆盖率、dataGaps 与建议；每条建议含 hypothesis、证据指标、适用范围和验证方法。
+  - 规则覆盖 context build 占比、tool batch 高但缺少 handler 实测（返回数据缺口
+    而非“工具慢”结论）、cache 覆盖完整且命中比例低、research missing_report 占比。
+    样本不足或缺失字段返回 `insufficient_data`。
+  - `examples/p8-diagnostics/run-diagnostics.ts`：可复现机制基准，使用真实
+    HookManager（无 Hook 基线、无 handler 的 emit/flush、单 handler 的 emit/flush
+    三组耗时；handler 完成/丢弃/超时计数单独标注）、真实隔离 Runner 的 direct 调用与经 P6 compute Port/Runtime
+    的委派调用（按路径记录真实 outcome/usage，中位耗时与接纳耗时）、真实 P5
+    publish→process 主事件等待、P1 主会话请求字节与 child 请求字节、usage
+    覆盖率与 Metrics snapshot/Advisor 输出；输出稳定 JSON。
+  - 只报告机制数据，明确不声称模型质量、优化收益或因果关系。
+- Tests：
+  - 新增 13 个测试；`npm test` 1198 passed；`npm run typecheck` 通过。
+  - 覆盖率：`advisor.ts` 100% line / 95.45% branch / 100% funcs（未覆盖分支为
+    usage unsettled 分母的示例组合）；示例 `run-diagnostics.ts` 98.02% / 87.50% / 90.74%
+    （示例入口，CLI/防御分支不追求全部覆盖）。
+  - 测试断言固定计数、覆盖率、dataGaps 与 insufficient_data；时间字段只断言
+    有限数值，不断言快慢，不把环境波动当作性能结论。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 2 轮 + 增量复审，最终两轴 PASS）。
+  - 专项 skill：codebase-design（新增 Metrics Advisor 公共接口与依赖方向评估）。
+  - 修复发现：usage 覆盖率伪造/路径不区分、重言测试、Hook 基线不可比、
+    completedRuns/outcome 硬编码、主会话字节缺失、主事件等待仅测 evaluate、
+    toolHandler 覆盖率不真实、缺失字段仍返回 ok、命名与 unsettled 分母。
+  - 最终结果：标准/规格/设计三轴均 PASS，无阻塞发现。
+- 已知限制：
+  - 时间为本机机制测量，只用于同环境比较；不构成跨机器或模型能力结论。
+    Hook 的“无 Hook”基线是不调用 emit 的循环下界，不是 no-handler emit；
+    managerOnly/withHandler 另行给出，handler 计数只来自 withHandler 组。
+  - 委派耗时通过有界 getStatus 轮询完成等待，包含轮询粒度；direct/delegated
+    中位数不是严格的同构测量。
+  - cache 建议仅在全部调用报告 cache 字段时生成；任何 dataGap 都使 diagnosis
+    返回 insufficient_data，即使已有其他建议。
+  - 当前 Metrics 不提供资源游标/引用元数据的独立字节指标，因此不生成该类建议。
+  - 核心当前没有 `tool_handler`/`research` fact 的生产者；相关建议仅对显式记录
+    这些 fact 的组合生效，示例会记录 research fact。
+  - “主事件等待”测量 P5 publish→process（passive，无 wakeup 启动）；不是完整
+    wakeup 启动延迟。
+  - context 同时报告 P1 主会话请求字节与 child 请求样本/最大字节；主会话样本
+    仅为固定单条用户消息，不代表完整上下文。
+  - usage 覆盖率分母为 reported+missing+unsettled；缺失或未结算调用都不会被
+    当作完整覆盖。
+- 下一批：T9（ADR、运行手册、最终验收）。
+
+### P8-T9 — 文档与结项
+
+- 状态：Completed（A/B）；C1/C2 未验证
+- 范围：`docs/adr/0010-p8-hooks-subagents-observability.md`、
+  `docs/tasks/p8-operation-manual.md` 与本记录；不修改代码。
+- 实际文档：
+  - ADR 记录 P8 的 hooks 观测边界、Metrics 事实/Advisor 假设、隔离研究
+    委派、P5 回流、文件持久化与恢复决策，以及被拒绝的替代方案（hook
+    审批、复用父 Session、第二 workflow、自动调参、热迁移）。
+  - 运行手册记录权限/委派、预算/接纳、结果交付、恢复判定、保留与隐私、
+    运维查询、真实命令与 C1/C2 清单。
+- 真实命令结果（2026-11-15）：npm 命令在 `packages/core` 执行，示例命令
+  在仓库根目录执行。
+  - `npm run typecheck`：通过。
+  - `npm test`：1198 passed，0 failed。
+  - `runResearchSmoke()`：`status=completed, delivered=1, wakeups=1,
+    subsequentRun=true, released=true, resourceReleased=true, redelivered=0`。
+  - `runDiagnostics()` 默认：hooks 500/500 completed/0 dropped；
+    research 20 iterations/40 completed/usage 1；main 1 msg/125 bytes；
+    child 40 samples/max≈802 bytes；diagnosis `ok`, 80 samples, no gaps。
+  - 小样本诊断：`insufficient_data` + `sample_count_below_minimum`。
+- A 级验收（依据专项测试与 T7/T8）：
+  - [x] Hooks 不控制参数/权限/策略/结果，payload 不含默认正文（T1/T2）。
+  - [x] Hook 不在业务关键路径累计等待；队列/不合作 handler 有界（T1/T2）。
+  - [x] 错误、取消、流式结束与成功事件语义真实（T1/T2）。
+  - [x] 子任务独立 Session/Transcript/Context，固定 Profile，不复制父历史（T4）。
+  - [x] 工具重新绑定、权限交集、P3 自动检索不绕过委派限制（T3/T4）。
+  - [x] 证据由 Runtime 生成、模型不能自造已读来源、报告一次提交（T4）。
+  - [x] 共享名额与总预算强制生效，不依赖 Metrics/Hook（T3/T6/T7）。
+  - [x] 默认研究经 P6 异步交接，主 Run 不被研究等待占用（T6/T7）。
+  - [x] 结果先存后终态，unknown 不伪失败，不自动重跑（T5/T7）。
+  - [x] 指标无重复 token/批次耗时记账，缺失值与 coverage 可见（T2/T8）。
+- B 级验收：
+  - [x] 真实 P1–P7 + 脚本化模型跑通研究与回流（T7 e2e-handoff）。
+  - [x] 子任务读取不进入主 Transcript，只有有界结果与证据（T6/T7）。
+  - [x] 游戏/compute 固定 binding 并存且不串线（T6/T7）。
+  - [x] 共享接纳 helper 用于实际组合入口（T6/T7）。
+  - [x] 跨两个资源查询间隙的 generation 测试通过（T7 p7-window）。
+  - [x] 取消、预算、报告错误、持久化失败、Wakeup 重试均有专项证据
+    （T3–T5/T7）。
+  - [x] 文件状态重建后只补交付，不重新 start 旧任务（T7 restart）。
+  - [x] C 未验证处未写“生产可用/真实模型质量已验证”。
+- C1/C2：未验证。清单与证据要求见运行手册 §8；A/B 完成不等于 C 完成。
+- Review：
+  - Mandatory skill：mattpocock/skills / code-review（标准轴 + 规格轴，共 2 轮 + 增量复审）。
+  - 专项 skill：无（文档批次，无代码或接口变更）；differential-review 不适用。
+  - 修复发现：§19 Review 记录缺失、命令工作目录标注不精确、ADR 语言与既有
+    ADR 不一致、T9 表状态缺少 A/B 限定、运行手册命令块依赖连续执行。
+  - 最终结果：标准轴与规格轴（含增量复审）PASS；A/B 完成，C1/C2 保持
+    未验证。
+- 已知限制：汇总见本记录各批“已知限制”、运行手册 §9 与 ADR Consequences。
 
 ## 6. 风险与限制
 
