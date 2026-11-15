@@ -73,6 +73,12 @@ export interface AgentRunResolutionInput {
 
 export interface AgentBuildInput extends AgentRunResolutionInput {
   tools: ToolDefinition[];
+
+  /**
+   * Bounded usage guidance paired with `tools` by the exposure snapshot.
+   * It is not a goal, strategy, or world observation.
+   */
+  toolGuidance?: string;
 }
 
 /**
@@ -123,6 +129,13 @@ export interface AgentLoopDependencies {
   afterToolBatchCommitted?: (
     input: ToolBatchCompletionInput
   ) => ToolBatchCompletion | undefined;
+
+  /**
+   * Runs at the same safe boundary as `afterToolBatchCommitted`, but never
+   * ends the Run. Used to commit Run-scoped disclosure changes only after all
+   * tool results are persisted.
+   */
+  onToolBatchCommitted?: (input: ToolBatchCompletionInput) => void;
 
   /** Defaults to Date.now. Injectable for deterministic tests. */
   clock?: () => number;

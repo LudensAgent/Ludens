@@ -322,6 +322,9 @@ export function createContextAgentRequestBuilder(
         focus,
         signals,
         tools: input.tools,
+        ...(input.toolGuidance === undefined
+          ? {}
+          : { runtimeGuidance: input.toolGuidance }),
         ...(reasoning === undefined ? {} : { reasoning }),
         ...(retrievalPlan === undefined ? {} : { retrievalPlan }),
       });

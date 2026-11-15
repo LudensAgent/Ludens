@@ -215,16 +215,34 @@ export function createSimpleAgentRequestBuilder(
         );
       }
 
-      if (options.systemPrompt !== undefined) {
-        messages = [
-          {
-            id: `msg_system_${input.sessionId}`,
-            role: "system",
-            content: options.systemPrompt,
-            createdAt: clock(),
-          },
-          ...messages,
-        ];
+      // Transitional builder: guidance is a bounded runtime-context message
+      // after the stable prompt. It is not P3-budgeted; production reasoning
+      // wiring should use createContextAgentRequestBuilder.
+      const systemMessages: MindMessage[] = [
+        ...(options.systemPrompt === undefined
+          ? []
+          : [
+              {
+                id: `msg_system_${input.sessionId}`,
+                role: "system" as const,
+                content: options.systemPrompt,
+                createdAt: clock(),
+              },
+            ]),
+        ...(input.toolGuidance === undefined ||
+        input.toolGuidance.length === 0
+          ? []
+          : [
+              {
+                id: `msg_guidance_${input.sessionId}`,
+                role: "system" as const,
+                content: input.toolGuidance,
+                createdAt: clock(),
+              },
+            ]),
+      ];
+      if (systemMessages.length > 0) {
+        messages = [...systemMessages, ...messages];
       }
 
       const maxOutputTokens =
