@@ -1,0 +1,19 @@
+{
+  "name": "@ludens/capabilities",
+  "version": "0.1.0",
+  "description": "Game-agnostic capability contracts for the Ludens agent framework.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contracts": "./src/contracts/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3"
+  }
+}
