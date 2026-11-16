@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.0-F Final Review and Delivery |
+| 当前批次 | L6.1 Complete（next: L6.2 Discovery and Version Filtering） |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
-| 最后更新 | 2026-11-17 03:42，Asia/Shanghai |
+| 最后更新 | 2026-11-17 12:02，Asia/Shanghai |
 | 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据 |
 | 唯一进度入口 | 本文件 |
 
@@ -53,7 +53,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | 批次 | 状态 | 当前证据 |
 |---|---|---|
 | L6.0 Contract and Baseline | Complete | A1/A2 完成；A3 ADR（Proposed）Review PASS；A4 台账定稿；A5 一致性复核完成；A6 两轴 Review PASS；B workspace/包入口完成；C 根锁迁移完成；D 最小合同完成（`5a92b1f`、`ea02fbf`、`5a646b3`）；E 消费者验证完成（`1ceceb8`）；F 最终 Review 与关闭完成（提交记录以 git log 为准） |
-| L6.1 Registry, Identity and Lineage | Not Started | --- |
+| L6.1 Registry, Identity and Lineage | Complete | A--F Complete；E3 独立进程恢复、两轴 Review、codebase-design 与用户批准的覆盖率例外均记录；文档提交以 git log 为准 |
 | L6.2 Discovery and Version Filtering | Not Started | --- |
 | L6.3 Composition and Resolution | Not Started | --- |
 | L6.4 Execution and Bidirectional Feedback | Not Started | --- |
@@ -1194,6 +1194,314 @@ Not included:
 - Full end-to-end runtime/game integration: L6.6
 ```
 
+## L6.1 Registry, Identity and Lineage
+
+执行依据：`ops/cability-system/ludens-l6-1-registry-identity-lineage-implementation-guide-zh.md`
+（本地 `ops/` 被忽略，不作为仓内交付）。本小节是 L6.1 的唯一进度、
+设计与证据入口；其他文档不得维护另一套完成状态。
+
+### L6.1 Scope
+
+L6.1 负责 Skill 定义存储、精确身份、不可变内容身份、可信基础注册、
+派生候选修订、发布记录、默认发布指针、生命周期、多源血缘、证据引用、
+授权范围读取、`expectedRevision` 乐观并发、`mutationId` 幂等、单写入者
+原子提交、持久化与 fail-closed 恢复。
+
+L6.1 不负责发现/排序/P7 Provider（L6.2）、IR/Validator/Resolver 主体与
+依赖解析（L6.3）、L4 执行/P6 桥/Adapter（L6.4）、自动试用与学习
+（L6.5）、端到端真实游戏验收（L6.6）。Registry 不选择 Agent 应使用的
+Skill，不自动发布、不自动试用、不自动删除被引用内容。
+
+### L6.1 Baseline（2026-11-17，Asia/Shanghai）
+
+工作目录 `E:\LudensAgent\Ludens`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出（L6.1 开始时） |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `1b8924fe3380bd05c71dc36246b37d9180d7f05e` |
+| `git log -8 --oneline` | `1b8924f`、`1ceceb8`、`5a646b3`、`ea02fbf`、`5a92b1f`、`6353f34`、`f4ecb3d`、`06989df` |
+| `git diff --stat` | 无输出 |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `npm exec -- tsc --version` | `Version 5.9.3` |
+| `npm ls --workspaces --depth=0` | 两个 workspace link；Core 解析 capabilities `deduped` |
+| 根 lock | 仅 `package-lock.json` 被跟踪 |
+| L6.0 台账 | `Complete`，A--F 均有证据；F 提交 `1b8924f` |
+| ADR 0019 | `Proposed`，内容与 L6.0 实际状态一致 |
+| 现有 capabilities | `package.json`、`tsconfig.json`、`src/contracts/index.ts`、`src/index.ts`、`test/contracts.test.ts`、README |
+| 现有存储约定 | Core 使用“临时文件 + `writeFile` + `rename`”与 `open`/`handle.sync` 的原子文件写入模式；L6.1 不导入 Core，仅复用同一模式的最小实现 |
+
+### L6.1 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L6.1-A | 基线门禁、规范核对、设计固化、台账建立 | Complete |
+| L6.1-B | 领域模型、SkillRef 运行时校验、canonicalization 与 contentHash | Complete（R3 两轴 PASS；`d317e23`） |
+| L6.1-C | Store seam、内存/文件后端、schema、原子提交、恢复一致性 | Complete（R5 两轴 PASS；`4992aaf`） |
+| L6.1-D | Registry 精确读取、可信 base 注册、派生候选、证据引用、revision 与 mutation 幂等 | Complete（R3 两轴 PASS；`4c2d103`） |
+| L6.1-E | 发布、默认指针、生命周期（deprecate/disable/revoke）、多源 lineage、locked-closure 门禁 | Complete（R4 Standards / R3 Spec PASS；`e926df4`） |
+| L6.1-F | 独立进程 E3 恢复、损坏/未知 schema 验收、覆盖率、README、最终 Review 与文档提交 | Complete（R2 两轴 PASS；`47fcf13` + 文档提交） |
+
+每个批次：实现 → 定向测试 → `tdd` 核对 → `code-review` → 适用时
+`codebase-design` → 修复 → 重跑受影响测试与 Review → 显式路径提交。
+代码批次单独提交；`docs/` 与 README 按用户指示在 L6.1 完成后一次性提交。
+
+### L6.1 Design Record（实施前固定）
+
+**公开入口与文件落点**：`packages/capabilities/src/registry/**` 与
+`src/storage/**`。`package.json` 增加 `./registry` 公共入口与
+`./registry/*`、`./storage/*` 内部 seam；`./contracts` 的 L6.0 语义不变。
+Registry facade 是唯一公共业务入口；Store 是内部持久化 seam，不是公共
+Manager。
+
+**领域记录**：`SkillDefinition`、`BaseRegistration`、`CandidateRevision`、
+`SkillRelease`、`LifecycleRecord`、`LineageRecord`、`ValidationRecord`、
+`TrialRecord`、`UsageRecord`。候选状态、发布状态、证据状态、可用性分别
+表达；不合并成单一枚举。
+
+**contentHash（canonicalization v1）**：
+
+- 白名单 semantic projection：`canonicalizationVersion`、
+  `contentSchemaVersion`、`kind`、`namespace`、`skillId`、`version`、
+  `gameVersionRequirement`、`description`、`inputContract`、
+  `outputContract`、`execution`、`dependencyRefs`、`lineage`。
+- 定义输入拒绝未知字段；影响语义、兼容、执行、依赖或来源的字段变化必须
+  产生新 hash。
+- 对象 key 按 Unicode code point 排序；数组保留声明顺序；字符串按原样
+  UTF-8，不 trim、不改大小写、不做 Unicode 归一化；数字只接受有限
+  JSON number，并拒绝 `-0` 以避免与 `0` 静默折叠；拒绝 `undefined`、
+  函数、symbol、bigint、循环引用、非 plain object 与稀疏数组；base 定义
+  缺省 `lineage` 固定规范化为 `null`。
+- 定义按 `kind` 区分为可辨识联合：`base` 使用基础执行合同且不得带
+  lineage；`derived` 使用内嵌 artifact 且必须声明至少一个精确 lineage
+  来源。候选修订的 validation/trial 关联由 `CandidateView` 按
+  `contentHash` 精确派生，不写入不可变的 `CandidateRevision`。
+- 外部派生产物首期以内嵌 `execution.artifact.content` 字符串进入定义与
+  hash，不保存未经验证的路径；按路径读取外部文件不属于 L6.1。
+- SHA-256，输出 `sha256:<64 位小写 hex>`；摘要 envelope 含
+  `canonicalizationVersion`，规则升级可识别。
+
+**SkillRef**：四字段精确引用；`namespace`、`skillId`、`version` 为非空
+字符串且不得含控制字符，其中 `version` 不得为 `latest`；`contentHash`
+必须匹配 `sha256:<64 位小写 hex>`；任何依赖、来源、发布与证据绑定使用
+四字段完整匹配。
+
+**持久化**：单一版本化快照文件，envelope 含 `schemaVersion` 与
+`stateHash`；提交先校验完整新状态与按聚合的 `expectedAggregates`
+（全局 registryRevision 只做审计顺序，不制造无关冲突），再构造
+临时文件 → `handle.sync` → 原子 rename；覆盖失败返回
+`commitState:"unknown"`，其余 staging 失败为 `not_committed`；close 先
+排空在途提交再释放锁。启动时校验 schema、stateHash、
+定义 hash 与记录引用。进程级单写入者通过锁文件实现；任何已存在锁一律
+fail closed，不自动回收 stale lock（普通文件操作无法无竞态地删除指定
+锁），需人工确认无写入者后移除；同进程提交串行化；不支持多进程并发写入
+并在 README/台账声明。目录元数据 flush 因 Node/Windows 无可靠目录 fsync
+而未实现，已在 file-store 模块说明中记录。损坏、未知 schema、部分引用
+不一致一律 fail closed，不当作空 Registry，不自动清空。Store 同时提供
+同一快照内的 mutation receipt 读取；receipt result 必须指向已提交记录且
+ref/mutationId 一致；`parseRegistryState` 校验 lifecycle 顺序、各对象
+ref 一致性，并用 null-prototype map 防止 `__proto__` 键静默丢失。
+
+**Revision**：每个 `namespace + skillId` 聚合有单调 `aggregateRevision`，
+用于 `expectedRevision`；候选修订号、发布修订号、Skill version、package
+version 分开；另有全局 `registryRevision` 仅用于审计顺序，不参与冲突。
+
+**Mutation 幂等**：幂等键为 `actorId + mutationId`（可信 context 提供
+actor）；请求指纹为规范化 operation + payload 的 SHA-256；相同键同指纹
+返回原结果，不同指纹报 `mutation_conflict`；receipt、业务记录、revision、
+lifecycle 与默认指针同一快照原子提交；失败不产生可见 mutation。
+
+**权限**：可信 `RegistryContext` 提供 `actorId`、`source`、
+`permissions`、可选 `providerId` 与可读 namespace 范围；payload 自报的
+actor/provider/status 一律不作为授权事实。base 注册要求
+`registry.base.register` 且 `providerId` 存在；候选入口只接受
+`derived`；发布、生命周期、证据分别需要对应权限。精确读取对已发布
+release 或已登记 base 开放；没有 release/base 的 derived 定义只对
+`registry.candidate.read` 或创建者可见，`listAuthorized` 使用同一过滤。
+
+**发布门禁**：发布必须引用存在的精确候选/基础定义；validation 记录必须
+绑定相同 contentHash 且至少一条 `passed`；派生发布还要求 trial 记录；
+依赖非空时必须经注入的 locked-closure validation seam，seam 缺失、抛错
+或 unavailable 返回 `dependency_validation_unavailable`，invalid 返回
+`dependency_validation_failed`，不得绕过；空依赖集合视为闭包平凡有效，
+不调用 seam，但仍有 validation/trial 门禁。同一精确 ref 只允许一个
+release，重复发布返回 `release_conflict`。发布不重新解析依赖、不改写
+定义。L6.1 的发布策略就是可信 context 的 `registry.publish` 权限；
+`policyRef` 仅记录授权依据引用，不解析外部策略、不授予权限，细粒度
+策略留给 L6.3/L6.4。revoke 需要 lifecycle 权限；若 context 提供
+providerId，必须与 registration 的 provider 一致；无 providerId 的
+受信生命周期主体按管理员策略处理。deprecate/disable/revoke 只追加
+lifecycle，不删除 release 或定义；disable 在没有 release 时可停用
+registration。locked-closure seam 当前只携带精确 root/deps/version
+requirement，候选 artifact 内容校验留待 L6.3 扩展。
+
+**默认指针**：只用于显式根选择查询，不进入依赖锁；发布成功原子更新；
+deprecate/disable 时可从默认指针移除，但保留精确读取与历史。
+
+**错误模型**：稳定 `code` + 对象/字段定位 + `retryable` +
+`mutationId` + expected/actual revision + `commitState`
+（`not_committed` / `committed` / `unknown`）；未知提交状态必须保留原
+mutationId 供查询，不允许简单换 ID 重试。
+
+### L6.1 TDD and Review Skills
+
+`tdd` skill 在 L6.1 开始时加载；测试按 Registry 公共 API、Store 注入 seam
+与 contentHash 纯函数设计。B--F 的测试在实现后立即运行并记录真实退出码；
+部分批次未保留独立的 red 运行记录，因此不声称所有批次都有 red 证据。
+每批次实际执行 `code-review` 两轴；`codebase-design` 在 F 对最终
+Registry/Store 设计执行；`differential-review` 未安装，按规则记录为
+Not Run（见 L6.1 Issues）。
+
+### L6.1 Test Seams
+
+| Seam | 能发现 | 不能据此声称 |
+|---|---|---|
+| `Registry` 公共 API | 权限分权、候选不可变、发布门禁、幂等、冲突、原子语义 | 真实游戏执行、依赖解析、Adapter 可用性 |
+| 注入的 `RegistryStore`（内存/文件） | 提交边界、恢复校验、损坏 fail-closed | 多进程并发安全、分布式事务 |
+| `computeContentHash` 纯函数 | canonicalization 稳定性、语义字段覆盖、非法值拒绝 | 内容语义正确、IR 有效性 |
+| 独立进程重启脚本 | E3 持久化恢复 | E4/E5 真实游戏或模型行为 |
+
+### L6.1 Acceptance Mapping
+
+| 验收 | 覆盖批次 |
+|---|---|
+| V61-01 前置完成 | A（已完成） |
+| V61-02/03 不可变内容与 canonicalization | B |
+| V61-04 精确身份 | B（key 区分）+ D（冲突拒绝） |
+| V61-05/06 基础注册可信与 binding 分离 | D（结构）+ 记录 L6.1-002（无调用入口，运行时证据留 L6.4） |
+| V61-07/08 候选修订与 base/derived 分权 | D |
+| V61-09/10 lineage 与证据引用 | D（记录与精确绑定）+ E（发布绑定/多源发布路径） |
+| V61-11/12/13/14 发布、门禁、生命周期、原子发布 | E |
+| V61-15/16/17/18 幂等、冲突、stale revision、单写入者 | D/E |
+| V61-19/20 持久化恢复与损坏 fail-closed | C/F |
+| V61-21/22 无 MindRuntime/Core/游戏 SDK 依赖 | B--F（依赖扫描） |
+| V61-23 类型与覆盖率 | F（类型/覆盖率已记录；例外已于 2026-11-17 获用户批准，见 L6.1-003） |
+| V61-24 README/台账 | F |
+| V61-25 Review | 每批次 `code-review` + F `codebase-design`；differential Not Run |
+| V61-26 显式提交 | 每批次 |
+
+### L6.1 Progress Log
+
+| 批次 | 实际修改 | 测试/检查 | Review | 提交 |
+|---|---|---|---|---|
+| L6.1-A | 基线核对；台账建立 L6.1 范围、批次、设计与接缝 | 基线命令组见上表 | 随最终文档 Review | 文档随最终文档提交 |
+| L6.1-B | `src/registry/{types,errors,identity,content-hash,index}.ts`、`test/{helpers,registry-identity,content-hash}.test.ts`、`package.json` exports、台账 L6.1 设计 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 47 tests 全 pass；定向覆盖率行/分支/函数 100%；独立 Python 向量 `sha256:e2896...55b3`；无 Core/游戏 SDK 导入 | R1 两轴 CHANGES REQUESTED；R2 Standards CHANGES REQUESTED、Spec PASS；R3 两轴 PASS | `d317e23` |
+| L6.1-C | `src/storage/{store,validate-state,memory-store,file-store}.ts`、`test/registry-store.test.ts`、`package.json` `./storage/*` 导出、台账设计修正 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 69 tests 全 pass；真实临时目录的持久化/损坏/锁/并发/close 排空/原子失败用例；定向覆盖率：`validate-state.ts` 行 100% / 分支 99.13% / 函数 100%，`memory-store.ts` 100%，`store.ts` 100%，`file-store.ts` 行 94.40% / 分支 90.70%；整体行 99.35% / 分支 98.17%（锁初始化写失败与临时文件 staging 失败两条 OS 防御分支不可稳定注入） | R1/R2/R3/R4 均经 CHANGES REQUESTED → 修复；R5 两轴 PASS | `4992aaf` |
+| L6.1-D | `src/registry/{types,registry,index}.ts`、`test/registry.test.ts`、`src/storage/validate-state.ts`（候选记录不可变调整）、`test/registry-store.test.ts` | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 88 tests 全 pass；真实内存 Store 的注册/候选/证据/并发/幂等/可见性/close-drain 用例；`registry.ts` 行 98.99% / 分支 92.61% / 函数 94.94%，整体行 99.24% / 分支 96.77%（usage 成功路径待 E 的 release；candidate 缺失定义防御分支不可达） | R1/R2 CHANGES REQUESTED → 修复；R3 两轴 PASS | 提交见下 |
+| L6.1-E | `src/registry/{types,registry,index}.ts`、`test/registry.test.ts`、台账发布门禁/策略说明 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 95 tests 全 pass；base/candidate 发布、evidence/closure 门禁、默认指针、deprecate/disable/revoke、usage 成功与 mismatch、重复发布与回放、多版本 revoke 指针、base disable 用例；`registry.ts` 行 99.40% / 分支 94.63% / 函数 97.06%，整体行 99.38% / 分支 97.00%（candidate 缺失定义与已 revoke release 循环为防御分支） | R1 两轴 CHANGES REQUESTED；R2 Standards PASS、Spec CHANGES REQUESTED（证据测试）→ 修复；R3 Spec PASS、Standards CHANGES REQUESTED（requirement 断言）→ 修复；R4 Standards PASS | 提交见下 |
+| L6.1-F | `test/registry-recovery.test.ts`、`packages/capabilities/README.md`、台账最终校准 | `npm run typecheck`（根）exit 0；`npm test`（根）capabilities 96 pass + Core 1702 pass；`node scripts/verify-capabilities-package.mjs` exit 0；E3 两个独立 Node 进程（writer/reader）恢复定义 hash、base/candidate release、默认指针、lineage、validation/trial/usage、lifecycle 与 receipt；覆盖率整体行 99.38% / 分支 97.99% / 函数 95.73%（file-store 锁写入失败/staging 失败与 registry 3 条防御分支为不可稳定注入例外，已由用户批准） | R1 Standards PASS / Spec CHANGES REQUESTED；R2 两轴 PASS；codebase-design PASS | `47fcf13` + 文档提交 |
+
+### L6.1-B Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；B 代码、测试、manifest、台账 | CHANGES REQUESTED（1 项 hard：lineage 顺序测试基线错误；另 7 项判断项） | 修正 `multiSourceHash` 基线；移除 `./storage/*` 死导出；收紧 `registry/index.ts` 公共导出；拆分测试 helper 去重；记录 `-0` 规则；用 `DEFINITION_SEMANTIC_FIELDS` 消除字段列表三处重复 |
+| R1 | `code-review` | Spec；L6.1 L2、§4 canonicalization、V61-02/03/04 | CHANGES REQUESTED（V61-04 证据映射、derived lineage 类型、schema 校验、未要求限制） | 将 V61-04 映射拆为 B（key 区分）+ D（冲突拒绝）；`SkillDefinitionInput` 按 kind 使用可辨识联合；`contentHashOfDefinition` 校验 `contentSchemaVersion`；移除 256 字符限制并把 `latest` 限定到 `version`；`CandidateView` 增加按 contentHash 派生的证据引用 |
+| R2 | `code-review` | Standards；复核 R1 修复与完整 B diff | CHANGES REQUESTED（2 项测试变异不纯、1 项投影循环重复） | 修正 description whitespace 与 dependency-hash 变异；合并 `semanticProjection`/`definitionToInput` 为 `pickSemanticFields` |
+| R2 | `code-review` | Spec；复核 R1 修复 | PASS（2 项非阻塞：restore/delete 未实现、数组附加属性严格性） | 收紧 `readArray`：拒绝稀疏、非索引属性与 symbol；restore/enable 与物理删除按本批范围不提供并记录 |
+| R3 | `code-review` | Standards + Spec；复核 R2 修复与完整 B diff | 两轴 PASS（无阻塞发现；3 项非阻塞判断项） | 确认测试变异纯度、投影去重、`readArray` 严格性；记录 restore/delete 与 `definitionToInput` 判断项 |
+| R3 | `code-review` | Spec；复核 R2 修复与完整 B diff | PASS | 见上 |
+
+L6.1-B 提交：`d317e23 feat(capabilities): define registry identity and
+content hashing`（仅 9 个代码/测试/manifest 文件；台账随最终文档提交）。
+
+L2 的“记录之间引用一致性检查”不在 B 建立空实现，按设计归入 C 的
+store/recovery 校验与 D/E 的写入边界；此处只登记归属，不声称已完成。
+`LifecycleOperation` 只覆盖本阶段实际提供的 register / candidate /
+publish / deprecate / disable / revoke；restore/enable 与物理 delete
+不在 L6.1 公共操作范围（delete 首期明确不提供），不建立未使用的字面量。
+
+### L6.1-F Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；E3 恢复、README、台账 | PASS（2 项非阻塞：receipt 断言自引用、README 示例导入/close） | 修正 E3 receipt 断言为写入方 release + lifecycle id；README 移除未用导入并补 close |
+| R1 | `code-review` | Spec；§12 F、§14、§18、V61 | CHANGES REQUESTED（缺 codebase-design 记录、differential 未记录、V61-06、覆盖率例外审批、README 措辞） | 执行 codebase-design；记录 differential Not Run；记录 V61-06 结构化限制；台账明确覆盖率例外待批准；README 改为“已实现并通过批次验证” |
+| R1 | `codebase-design` | Registry facade、Store seam、依赖方向、抽象必要性 | PASS（1 项非阻塞建议：输入解析可拆出以降低 divergent change） | 保留单一 facade 与双 Store 适配器；输入解析拆分不在本阶段范围，记录为后续可选重构 |
+| R2 | `code-review` | Standards；复核 R1 修复与最终 F diff | PASS（2 项非阻塞：R2 行待填、记录顺序） | 确认 E3 receipt 断言独立、README 与台账无过度声明；填 R2 行 |
+| R2 | `code-review` | Spec；复核 R1 修复、§18/V61 | PASS（无阻塞发现） | 确认 codebase-design、differential Not Run、V61-06、覆盖率例外待批准均如实记录；用户随后批准例外 |
+
+### L6.1 Completion
+
+```text
+L6.1 Completion
+- A Baseline and Design: Complete
+- B Identity, Definition and Content Hash: Complete（d317e23）
+- C Store, Persistence and Recovery: Complete（4992aaf）
+- D Registry Read/Write, Candidate, Evidence, Idempotency: Complete（4c2d103）
+- E Publish, Default Pointer, Lifecycle and Closure Gate: Complete（e926df4）
+- F E3 Recovery, README and Final Acceptance: Complete（47fcf13 + 文档提交）
+
+Evidence:
+- Registry API、候选不可变、lineage、evidence、publish/lifecycle：E1
+- 真实文件 Store、原子提交、lock、corrupt/schema fail-closed：E1
+- 独立进程重启恢复（writer/reader）：E3
+- 根 typecheck、root tests（96 capabilities + 1702 Core）、消费者脚本：PASS
+- Coverage: lines 99.38%, branches 97.99%, functions 95.73%；
+  documented exceptions approved by the user on 2026-11-17
+- Reviews: code-review two axes per batch；codebase-design PASS in F；
+  differential-review Not Run（unavailable，L6.1-001）
+
+Not included:
+- L6.2 Discovery / P7 Provider
+- L6.3 IR / Validator / Resolver
+- L6.4 L4 / P6 / Adapter execution wiring
+- L6.5 Evolution / automatic trial and learning
+- L6.6 End-to-end real game acceptance
+```
+
+L6.2 交接：精确 `SkillRef` 读取、已发布版本目录、授权范围内候选/base
+列表、namespace/kind/version 元数据、deprecate/disable/revoke 状态、
+内容摘要与验证证据引用、仅用于根选择的默认发布指针。L6.2 不得重新
+实现 Registry、内容哈希、候选修订、发布或持久化。
+
+### L6.1-E Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；发布/生命周期/usage 实现 | CHANGES REQUESTED（revoke 过度清除默认指针、base 发布未查 registration 状态、closure 隐式 any、别名重复、failed trial 过门） | 默认指针仅在指向被撤销 release 时删除；base 发布要求 registration 为 registered；加 `LockedClosureValidation` 注解；移除 `RevokeRegistrationInput` 别名；要求 observed trial |
+| R1 | `code-review` | Spec；§9.1--9.4、§5.2、§12.2 D/E | CHANGES REQUESTED（policyRef 未评估、failed/inconclusive trial、base disable、failed validation 进入 release、lifecycle evidence 缺 trial） | 记录 L6.1 策略=可信 publish 权限、policyRef 仅审计引用；trial 要求 observed；disable 支持 registration fallback；release 只引用 passed validation；lifecycle evidenceRefs 含 trial；closure 未知状态 fail closed |
+| R2 | `code-review` | Standards；复核 R1 修复与完整 E diff | PASS（3 项非阻塞：validator 字段健壮性、冗余条件、closure requirement 断言） | 增加 validator 已知状态字段校验；补 closure 输入 requirement 断言；冗余条件保留用于类型收窄 |
+| R2 | `code-review` | Spec；复核 R1 修复与 §9 | CHANGES REQUESTED（证据：publish 权限拒绝、failed validation、lifecycle trial evidence 未测试） | 补三项负向/证据测试；validator 返回已知状态但缺字段时 fail closed 为 `dependency_validation_unavailable` |
+| R3 | `code-review` | Standards；复核 R2 修复与最终 E diff | CHANGES REQUESTED（closure 测试未断言 gameVersionRequirement） | 补独立字面量断言；表格超宽为格式项 |
+| R3 | `code-review` | Spec；复核 R2 证据测试与 §9 | PASS（2 项非阻塞：表格格式、空字符串 reason/diagnostics） | 证据测试齐全；空字符串仍由非空校验约束，reason/diagnostics 允许空串仅作诊断 |
+| R4 | `code-review` | Standards；复核 requirement 断言 | PASS（无阻塞发现） | 确认独立字面量断言且无新问题 |
+
+### L6.1-D Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；Registry facade、可信边界、幂等/并发、可见性 | CHANGES REQUESTED（候选身份未对齐、空候选 `Math.max`、getMutation 未查 durable receipt、注释、输入校验） | revise 增加 namespace/skillId 对齐；空候选不产生 candidateRevision；getMutation 回退 Store；更新注释；scope boolean 与 identifier 校验 |
+| R1 | `code-review` | Spec；§5.2--5.4、§6.1--6.3、§7.1--7.2、§12 | CHANGES REQUESTED（revise 身份校验、候选修订被原地改写、重复 create、候选存在性泄漏、lineage/evidence 测试缺口） | 候选记录移除可写 `status`，`CandidateView.status` 由聚合 head 派生；create 在已有 head 时要求 revise；越权候选读取统一 not_found；lineage 多源 deepEqual 与 evidence 重复引用测试；证据引用去重 |
+| R2 | `code-review` | Standards；复核 R1 修复与完整 D diff | CHANGES REQUESTED（`CandidateStatus` 未使用导入；close 未排空写队列） | 删除导入；close 进入同一串行队列并补 drain 测试；记录旧快照 status 字段 fail-closed 的 schema 说明 |
+| R2 | `code-review` | Spec；复核 R1 修复与 §5--§7 | PASS（1 项非阻塞：旧快照 status 字段） | 台账记录：移除 `CandidateRevision.status` 后，含该字段的旧快照按未知字段 fail closed；当前无已发布持久数据，schemaVersion 保持 1 |
+| R3 | `code-review` | Standards；复核 R2 修复与最终 D diff | PASS（无阻塞发现；台账计数待更新） | 确认导入清理、close 排空、旧快照 fail-closed 记录；更新台账 |
+| R3 | `code-review` | Spec；复核 R2 修复 | PASS（无阻塞发现） | 确认 close-drain 与不可变候选无回归；usage 成功路径仍待 E |
+
+### L6.1-C Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；Store、锁、原子提交、恢复 | CHANGES REQUESTED（锁写入失败泄漏、无同进程串行化、lifecycle ref/顺序、原型键、重复常量） | 锁创建后写入失败时关闭并删除；提交串行化；补 lifecycle ref/顺序检查；null-prototype map；共享 `CONTENT_HASH_PATTERN` |
+| R1 | `code-review` | Spec；L6.1 §7.3--7.4、§8、§10、§12 | CHANGES REQUESTED（锁 TOCTOU、commit 未校验状态/CAS、schema 检查顺序、父目录 flush 未记录） | stale lock 改为 fail closed 并记录人工清理；commit 校验完整状态、要求 `expectedRegistryRevision` 且 revision 必须前进；读取 mutation receipt；schema 优先于未知字段；目录 flush 限制写入模块说明与台账 |
+| R2 | `code-review` | Standards；复核 R1 修复与完整 C diff | CHANGES REQUESTED（memory/file 契约不一致、envelope schema 类型分类、少数非阻塞项） | memory store 补齐 options 校验、按聚合 CAS、revision 前进与 close 排空；移除未使用的 initialState；envelope 缺失/非数字 schema 归为 corrupt |
+| R2 | `code-review` | Spec；L6.1 §7.1/§7.4/§8.2/§8.4/§10 | CHANGES REQUESTED（CAS 粒度、close/commit 竞态、receipt 结果未对账、rename 未知状态） | Store CAS 改为 `expectedAggregates`；close 排空写队列；receipt result 结构化为 `ref + recordIds` 并校验记录/ref/mutationId；rename 失败返回 `commitState:"unknown"` |
+| R3 | `code-review` | Standards；复核 R2 修复与完整 C diff | CHANGES REQUESTED（仅 1 项阻塞：file-store 顶部契约注释仍写 expected registry revision）+ 非阻塞项 | 修正注释；移除未使用类型导入；补 per-aggregate 独立性、memory close 排空与 readMutation 校验测试 |
+| R3 | `code-review` | Spec；L6.1 §7.1/§7.4/§8.2/§8.4/§10 | PASS（3 项非阻塞：memory 校验、未声明聚合、unknown 后内存状态） | 提取共享 `assertCommitAllowed`；拒绝未声明/回退/移除的聚合变更；unknown rename 后关闭 store 并释放锁；memory 校验对齐 |
+| R4 | `code-review` | Standards；复核 R3 修复与完整 C diff | PASS | 注释、共享 commit 断言、memory 对齐、unknown rename 关闭、独立性/回退/移除测试均核实 |
+| R4 | `code-review` | Spec；复核 R3 修复与 §7.1 独立性 | CHANGES REQUESTED（独立性测试未真正推进聚合；lineage 空来源） | 测试改为 base 1→2 且仅声明 base；`parseLineage` 拒绝空 sources 并补用例 |
+| R5 | `code-review` | Standards + Spec；复核 R4 修复与最终 C diff | 两轴 PASS（无阻塞发现；台账状态待更新为已处理） | 确认独立性测试真实、空来源拒绝、无回归；R5 后提交 |
+
+L6.1-C 提交：`4992aaf feat(capabilities): persist registry state with
+fail-closed recovery`（仅 `package.json`、`identity.ts`、`src/storage/**`
+与 `test/registry-store.test.ts`；台账随最终文档提交）。
+
+L6.1-D 的候选记录调整：`CandidateRevision` 移除可写 `status`，
+`CandidateView.status` 由聚合 head 派生；因此含旧 `status` 字段的 C 期
+快照会按未知字段 fail closed。当前没有已发布的持久数据，
+`STORE_SCHEMA_VERSION` 保持 1，不声称存在需要迁移的生产快照。
+
 ## Decisions
 
 A3 已创建
@@ -1243,6 +1551,9 @@ B 阶段补充决定：根 workspace 包名使用 `ludens-agent`（用户
 | L6C-006 | 根全量测试可能耗时较长 | 失败/超时须保留原始结果 | L6.0-C | 已解决：1702 tests / 1702 pass |
 | L6C-007 | ADR 0019 第 580 行附近仍称运行指南命令依赖 `packages/core/node_modules`；第 664 行附近仍称其余批次 Not Run | ADR 未随 C 更新，陈述已过时 | 架构负责人 | 已由 F1 校准事实（Runtime guide 标为 C 已解决、批次状态更新）；ADR 状态仍 Proposed，接受决定归架构负责人 |
 | L6C-008 | `differential-review` 技能未安装 | 本批无法执行该独立审计 | 无 | Not Run；按指引 §8「不可用则如实记录」 |
+| L6.1-001 | `differential-review` 在 L6.1 仍不可用 | 持久化/原子提交/权限属于高风险变更，缺少该独立审计 | 架构负责人/后续 | Not Run；已用两轴 `code-review` 与 `codebase-design` 覆盖，不声称执行了 differential-review |
+| L6.1-002 | L6.1 没有调用/执行入口，无法运行证明“未安装 binding 不可调用” | V61-06 只能做结构化限制，不能产生运行时证据 | L6.4 | 已记录：`getExact` 只返回 registration/implementation 身份，不提供 available/execute API；真实可用性由 L6.4 在接纳时检查 |
+| L6.1-003 | 覆盖率未达行/函数 100%：整体行 99.38%、函数 95.73%，file-store 函数 72.73% | 剩余为锁写入失败、staging 失败、candidate 缺失定义、已 revoke release 跳过等防御/不可注入分支 | 架构负责人 | 2026-11-17 用户明确批准该组例外，并同意据此将 L6.1 标记 Complete；批准范围不扩展到未来新增未覆盖分支 |
 
 ## Accepted Limitations
 

@@ -424,3 +424,29 @@ export interface RegistryMutationView {
   readonly ref: SkillRef;
   readonly recordIds: readonly string[];
 }
+
+export type PublishTarget =
+  | {
+      readonly type: "candidate";
+      readonly namespace: string;
+      readonly skillId: string;
+      readonly candidateRevision: number;
+    }
+  | {
+      readonly type: "base";
+      readonly ref: SkillRef;
+    };
+
+export interface PublishInput {
+  readonly target: PublishTarget;
+  readonly policyRef?: string | null;
+  readonly mutationId: string;
+  readonly expectedRevision: number;
+}
+
+export interface ReleaseLifecycleInput {
+  readonly ref: SkillRef;
+  readonly reason: string;
+  readonly mutationId: string;
+  readonly expectedRevision: number;
+}
