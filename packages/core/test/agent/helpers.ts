@@ -172,6 +172,8 @@ export interface AgentHarnessOptions {
   maxHistoryMessages?: number;
   accessPolicy?: ToolAccessPolicy;
   afterToolBatchCommitted?: AgentLoopDependencies["afterToolBatchCommitted"];
+  acceptToolResults?: AgentLoopDependencies["acceptToolResults"];
+  onToolResultAcceptanceError?: AgentLoopDependencies["onToolResultAcceptanceError"];
   wrapSessions?: (sessions: SessionManager) => SessionManager;
   dispatcher?: ToolDispatcher;
   requestBuilder?: AgentRequestBuilder;
@@ -291,6 +293,15 @@ export async function createAgentHarness(
     ...(options.afterToolBatchCommitted === undefined
       ? {}
       : { afterToolBatchCommitted: options.afterToolBatchCommitted }),
+    ...(options.acceptToolResults === undefined
+      ? {}
+      : { acceptToolResults: options.acceptToolResults }),
+    ...(options.onToolResultAcceptanceError === undefined
+      ? {}
+      : {
+          onToolResultAcceptanceError:
+            options.onToolResultAcceptanceError,
+        }),
     ...(options.defaultGenerators
       ? {}
       : {

@@ -1,0 +1,42 @@
+export * from "@ludens/core/context-state/types.ts";
+export * from "@ludens/core/context-state/errors.ts";
+export {
+  createContextArtifactAccess,
+  type ContextArtifactAccessDeps,
+} from "@ludens/core/context-state/artifact-access.ts";
+export {
+  createContextStateTools,
+  type ContextStateToolsOptions,
+} from "@ludens/core/context-state/tools.ts";
+export * from "@ludens/core/context-state/workspace-types.ts";
+export * from "@ludens/core/context-state/workspace-errors.ts";
+export {
+  createWorkingContextStore,
+  createFencedWorkingContextStore,
+  createInMemoryWorkingContextPersistence,
+  createFileWorkingContextPersistence,
+  validateWorkingContextLimits,
+  type FileWorkingContextPersistenceOptions,
+  type StoredWorkingContextRecord,
+  type WorkingContextPersistence,
+  type WorkingContextStoreDeps,
+  type WorkspaceFence,
+} from "@ludens/core/context-state/workspace-store.ts";
+export {
+  createWorkspaceTools,
+  createContextManagementPackage,
+  type WorkspaceToolsOptions,
+} from "@ludens/core/context-state/workspace-tools.ts";
+export {
+  mergeWorkingContextFocus,
+  renderWorkingContextOverview,
+} from "@ludens/core/context-state/workspace-overview.ts";
+export {
+  createProjectionVerifier,
+  type ProjectionVerifierDeps,
+} from "@ludens/core/context-state/projection-verifier.ts";
+export * from "@ludens/core/context-state/distillation-types.ts";
+export {
+  createDistillationTool,
+  type DistillationToolOptions,
+} from "@ludens/core/context-state/distillation-tool.ts";

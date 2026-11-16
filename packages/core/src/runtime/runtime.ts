@@ -6,8 +6,14 @@ import { createContextAgentRequestBuilder } from "@ludens/core/agent/context-req
 import type {
   AgentRequestBuilder,
   AgentRunResult,
+  ToolResultPersistenceInput,
 } from "@ludens/core/agent/types.ts";
 import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import type {
+  ToolCall,
+  ToolResult,
+} from "@ludens/core/protocol/message.ts";
+import { MAX_PROJECTION_ENTRIES } from "@ludens/core/context/projection.ts";
 import type {
   ContextEngine,
   ContextFocus,
@@ -16,6 +22,36 @@ import type {
   ContextRetrievalPlan,
   ContextSignal,
 } from "@ludens/core/context/types.ts";
+import {
+  createContextArtifactAccess,
+  validateContextArtifactLimits,
+} from "@ludens/core/context-state/artifact-access.ts";
+import { createContextStateTools } from "@ludens/core/context-state/tools.ts";
+import {
+  CONTEXT_STATE_TOOL_NAMES,
+  DEFAULT_CONTEXT_ARTIFACT_LIMITS,
+  type ContextArtifactAccess,
+  type ContextArtifactLimits,
+} from "@ludens/core/context-state/types.ts";
+import { createDistillationTool } from "@ludens/core/context-state/distillation-tool.ts";
+import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
+import { buildProjectionPlan } from "@ludens/core/runtime/projection-plan.ts";
+import { mergeWorkingContextFocus } from "@ludens/core/context-state/workspace-overview.ts";
+import {
+  createFencedWorkingContextStore,
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+  validateWorkingContextLimits,
+} from "@ludens/core/context-state/workspace-store.ts";
+import {
+  createContextManagementPackage,
+  createWorkspaceTools,
+} from "@ludens/core/context-state/workspace-tools.ts";
+import {
+  DEFAULT_WORKING_CONTEXT_LIMITS,
+  type WorkingContextLimits,
+  type WorkingContextStore,
+} from "@ludens/core/context-state/workspace-types.ts";
 import {
   parseContextSignal,
   validateContextFocus,
@@ -119,6 +155,7 @@ import type {
   MindRun,
   MindSession,
   MindTrigger,
+  TranscriptEntry,
   MindTurn,
   ReasoningMode,
   RunId,
@@ -244,6 +281,11 @@ interface SessionComposition {
   /** Present only in progressive disclosure mode. */
   disclosure?: ToolDisclosureController;
 
+  /** Present only when task workspaces are enabled for this composition. */
+  workspace?: WorkspaceRuntimeConfig;
+  artifacts?: ArtifactRuntimeConfig;
+  projection?: ProjectionRuntimeConfig;
+
   /** Set only for the Run that currently owns this composition. */
   requestBuilder: AgentRequestBuilder | null;
 
@@ -304,6 +346,37 @@ function cleanupError(error: unknown): CleanupFailure["error"] {
   };
 }
 
+interface WorkspaceLimitsConfig {
+  limits: WorkingContextLimits;
+}
+
+interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
+  store?: WorkingContextStore;
+}
+
+interface ProjectionRuntimeConfig {
+  minProjectedChars: number;
+  maxEntries: number;
+}
+
+interface ResolvedContextState {
+  limits: ContextArtifactLimits;
+  access?: ContextArtifactAccess;
+  worldBindingKey?: string;
+  workspace?: ResolvedWorkspaceState;
+  projection?: ProjectionRuntimeConfig;
+}
+
+interface ArtifactRuntimeConfig {
+  access: ContextArtifactAccess;
+  limits: ContextArtifactLimits;
+  worldBindingKey?: string;
+}
+
+interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
+  store: WorkingContextStore;
+}
+
 interface CompositionContext {
   sessions: SessionManager;
   prompts: ContextPromptSource;
@@ -331,6 +404,13 @@ interface CompositionContext {
   defaultTimeoutMs?: number;
   ports?: ContextPorts;
   toolPackages?: ResolvedToolPackages;
+  artifacts?: ArtifactRuntimeConfig;
+  workspace?: WorkspaceRuntimeConfig;
+  projection?: ProjectionRuntimeConfig;
+  workspaceFence?: <T>(
+    sessionId: SessionId,
+    task: () => Promise<T>
+  ) => Promise<T>;
 }
 
 interface ActiveRun {
@@ -553,7 +633,8 @@ function errorMessageWithCause(error: unknown, depth = 0): string {
 }
 
 function resolveToolPackages(
-  value: unknown
+  value: unknown,
+  includeContextManagement: boolean
 ): ResolvedToolPackages | undefined {
   if (value === undefined) {
     return undefined;
@@ -611,6 +692,12 @@ function resolveToolPackages(
   if (!Array.isArray(packages)) {
     throw invalidConfiguration("toolPackages.packages must be an array");
   }
+  const composedPackages = [
+    ...packages,
+    ...(includeContextManagement
+      ? [createContextManagementPackage()]
+      : []),
+  ];
   let limits: ToolDisclosureLimits | undefined;
   if (value.limits !== undefined) {
     try {
@@ -624,7 +711,7 @@ function resolveToolPackages(
   }
   let catalog: ToolPackageCatalog;
   try {
-    catalog = createToolPackageCatalog(packages);
+    catalog = createToolPackageCatalog(composedPackages);
   } catch (error) {
     throw invalidConfiguration(
       "toolPackages configuration is invalid",
@@ -637,6 +724,263 @@ function resolveToolPackages(
     preloadedPackageIds: [...preloadedPackageIds],
     ...(limits === undefined ? {} : { limits }),
   };
+}
+
+function resolveContextState(
+  value: unknown
+): ResolvedContextState | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw invalidConfiguration("contextState must be an object");
+  }
+  if (typeof value.enabled !== "boolean") {
+    throw invalidConfiguration("contextState.enabled must be a boolean");
+  }
+  if (value.enabled === false) {
+    if (
+      value.minArtifactChars !== undefined ||
+      value.reader !== undefined ||
+      value.access !== undefined ||
+      value.worldBindingKey !== undefined ||
+      value.workspace !== undefined ||
+      value.projection !== undefined
+    ) {
+      throw invalidConfiguration(
+        "contextState configuration requires enabled true"
+      );
+    }
+    return undefined;
+  }
+  if (value.reader !== undefined && !isRecord(value.reader)) {
+    throw invalidConfiguration("contextState.reader must be an object");
+  }
+  const reader = isRecord(value.reader) ? value.reader : {};
+  const mergedLimits = {
+    ...DEFAULT_CONTEXT_ARTIFACT_LIMITS,
+    ...(value.minArtifactChars === undefined
+      ? {}
+      : { minArtifactChars: value.minArtifactChars }),
+    ...(reader.maxPageChars === undefined
+      ? {}
+      : { maxPageChars: reader.maxPageChars }),
+    ...(reader.maxResponseChars === undefined
+      ? {}
+      : { maxResponseChars: reader.maxResponseChars }),
+    ...(reader.maxResponseTokens === undefined
+      ? {}
+      : { maxResponseTokens: reader.maxResponseTokens }),
+  };
+  let limits: ContextArtifactLimits;
+  try {
+    limits = validateContextArtifactLimits(
+      mergedLimits as ContextArtifactLimits
+    );
+  } catch (error) {
+    throw invalidConfiguration("contextState limits are invalid", error);
+  }
+  if (value.access !== undefined) {
+    assertMethods(value.access, "contextState.access", [
+      "admit",
+      "describe",
+      "read",
+    ]);
+    if (
+      value.minArtifactChars !== undefined ||
+      value.reader !== undefined ||
+      value.worldBindingKey !== undefined
+    ) {
+      throw invalidConfiguration(
+        "contextState.reader, minArtifactChars, and worldBindingKey apply only to the default access"
+      );
+    }
+  }
+  if (
+    value.worldBindingKey !== undefined &&
+    !isNonEmptyString(value.worldBindingKey)
+  ) {
+    throw invalidConfiguration(
+      "contextState.worldBindingKey must be a non-empty string"
+    );
+  }
+  let projection: ProjectionRuntimeConfig | undefined;
+  if (value.projection !== undefined) {
+    if (!isRecord(value.projection)) {
+      throw invalidConfiguration("contextState.projection must be an object");
+    }
+    const minProjectedChars = value.projection.minProjectedChars ?? 1024;
+    const maxEntries = value.projection.maxEntries ?? 8;
+    if (
+      typeof minProjectedChars !== "number" ||
+      !Number.isInteger(minProjectedChars) ||
+      minProjectedChars < 1
+    ) {
+      throw invalidConfiguration(
+        "contextState.projection.minProjectedChars must be a positive integer"
+      );
+    }
+    if (
+      typeof maxEntries !== "number" ||
+      !Number.isInteger(maxEntries) ||
+      maxEntries < 1 ||
+      maxEntries > MAX_PROJECTION_ENTRIES
+    ) {
+      throw invalidConfiguration(
+        `contextState.projection.maxEntries must be between 1 and ${MAX_PROJECTION_ENTRIES}`
+      );
+    }
+    projection = { minProjectedChars, maxEntries };
+  }
+  let workspace: ResolvedWorkspaceState | undefined;
+  if (value.workspace !== undefined) {
+    if (!isRecord(value.workspace)) {
+      throw invalidConfiguration("contextState.workspace must be an object");
+    }
+    if (value.workspace.store !== undefined) {
+      assertMethods(value.workspace.store, "contextState.workspace.store", [
+        "create",
+        "get",
+        "list",
+        "update",
+        "setLifecycle",
+        "select",
+        "getActive",
+      ]);
+      if (value.workspace.limits !== undefined) {
+        throw invalidConfiguration(
+          "contextState.workspace.limits applies only to the default store"
+        );
+      }
+      workspace = {
+        store: value.workspace.store as unknown as WorkingContextStore,
+        limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+      };
+    } else {
+      if (
+        value.workspace.limits !== undefined &&
+        !isRecord(value.workspace.limits)
+      ) {
+        throw invalidConfiguration(
+          "contextState.workspace.limits must be an object"
+        );
+      }
+      let workspaceLimits: WorkingContextLimits;
+      try {
+        workspaceLimits = validateWorkingContextLimits({
+          ...DEFAULT_WORKING_CONTEXT_LIMITS,
+          ...(value.workspace.limits ?? {}),
+        } as WorkingContextLimits);
+      } catch (error) {
+        throw invalidConfiguration(
+          "contextState.workspace.limits is invalid",
+          error
+        );
+      }
+      workspace = { limits: workspaceLimits };
+    }
+  }
+  return {
+    limits,
+    ...(value.access === undefined
+      ? {}
+      : { access: value.access as unknown as ContextArtifactAccess }),
+    ...(value.worldBindingKey === undefined
+      ? {}
+      : { worldBindingKey: value.worldBindingKey }),
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(projection === undefined ? {} : { projection }),
+  };
+}
+
+function contextStateCounts(
+  calls: readonly ToolCall[],
+  results: readonly ToolResult[]
+): Record<string, number> {
+  const counts: Record<string, number> = {
+    contextReads: 0,
+    contextReadCompleted: 0,
+    contextReadFailed: 0,
+    contextReadChars: 0,
+    contextReadCacheHits: 0,
+    contextReadCacheMisses: 0,
+    contextReadTruncated: 0,
+    contextWorkspaceCalls: 0,
+    contextCommits: 0,
+    contextCommitCompleted: 0,
+    contextCommitFailed: 0,
+  };
+  for (const [index, result] of results.entries()) {
+    const call = calls[index];
+    if (call === undefined) {
+      continue;
+    }
+    if (call.name === CONTEXT_STATE_TOOL_NAMES.read) {
+      counts.contextReads += 1;
+      if (result.status === "completed") {
+        counts.contextReadCompleted += 1;
+      } else if (result.status === "failed") {
+        counts.contextReadFailed += 1;
+      }
+      const metadata = result.metadata as
+        | Record<string, unknown>
+        | undefined;
+      if (typeof metadata?.responseChars === "number") {
+        counts.contextReadChars += metadata.responseChars;
+      }
+      if (metadata?.cacheHit === true) {
+        counts.contextReadCacheHits += 1;
+      } else if (metadata?.cacheHit === false) {
+        counts.contextReadCacheMisses += 1;
+      }
+      if (metadata?.truncated === true) {
+        counts.contextReadTruncated += 1;
+      }
+    } else if (call.name === CONTEXT_STATE_TOOL_NAMES.workspace) {
+      counts.contextWorkspaceCalls += 1;
+    } else if (call.name === CONTEXT_STATE_TOOL_NAMES.commit) {
+      counts.contextCommits += 1;
+      if (result.status === "completed") {
+        counts.contextCommitCompleted += 1;
+      } else if (result.status === "failed") {
+        counts.contextCommitFailed += 1;
+      }
+    }
+  }
+  return counts;
+}
+
+function recordContextStateFact(
+  metrics: MetricsCollector | undefined,
+  input: ToolResultPersistenceInput,
+  admission: { accepted: number; skipped: number; issues: number },
+  published: number,
+  outcome: "success" | "error"
+): void {
+  if (metrics === undefined) {
+    return;
+  }
+  try {
+    metrics.record({
+      operationId: `context_state:${input.sessionId}:${input.runId}:${input.firstSequence}`,
+      attemptId: "attempt_1",
+      kind: "context_state",
+      scope: "main",
+      ownerSessionId: input.sessionId,
+      sessionId: input.sessionId,
+      runId: input.runId,
+      outcome,
+      counts: {
+        ...contextStateCounts(input.calls, input.results),
+        admitted: admission.accepted,
+        admissionSkipped: admission.skipped,
+        admissionIssues: admission.issues,
+        published,
+      },
+    });
+  } catch {
+    // Telemetry must never change the Run outcome.
+  }
 }
 
 function toRuntimeSessionError(error: SessionError): MindRuntimeError {
@@ -1286,6 +1630,69 @@ async function createSessionComposition(
   } = context;
   const tools = createToolRegistry();
   registerComposedTools(tools, systemTools, pinnedTools);
+  if (context.artifacts !== undefined) {
+    try {
+      for (const tool of createContextStateTools({
+        access: context.artifacts.access,
+        maxRefChars: context.artifacts.limits.maxRefChars,
+        maxPageChars: context.artifacts.limits.maxPageChars,
+        ...(context.artifacts.worldBindingKey === undefined
+          ? {}
+          : { worldBindingKey: context.artifacts.worldBindingKey }),
+      })) {
+        tools.register(tool);
+      }
+    } catch (error) {
+      throw invalidConfiguration(
+        "context state reader could not be registered",
+        error
+      );
+    }
+  }
+  let workspace: WorkspaceRuntimeConfig | undefined;
+  if (context.workspace !== undefined) {
+    const fence = context.workspaceFence;
+    if (fence === undefined) {
+      throw invalidConfiguration(
+        "context workspace requires a session ownership fence"
+      );
+    }
+    try {
+      const store = createFencedWorkingContextStore(
+        context.workspace.store,
+        session.id,
+        (task) => fence(session.id, task)
+      );
+      workspace = { store, limits: context.workspace.limits };
+      for (const tool of createWorkspaceTools({
+        store,
+        limits: context.workspace.limits,
+      })) {
+        tools.register(tool);
+      }
+      if (context.artifacts === undefined) {
+        throw invalidConfiguration(
+          "context workspace commits require artifact access"
+        );
+      }
+      for (const tool of createDistillationTool({
+        store,
+        access: context.artifacts.access,
+        sessions,
+        limits: context.workspace.limits,
+        ...(context.artifacts.worldBindingKey === undefined
+          ? {}
+          : { worldBindingKey: context.artifacts.worldBindingKey }),
+      })) {
+        tools.register(tool);
+      }
+    } catch (error) {
+      throw invalidConfiguration(
+        "context workspace could not be registered",
+        error
+      );
+    }
+  }
   const telemetry = {
     ...(hooks === undefined ? {} : { hooks }),
     ...(metrics === undefined ? {} : { metrics }),
@@ -1691,6 +2098,9 @@ async function createSessionComposition(
         const residentToolNames = [
           ...new Set([
             ...Object.values(TOOL_PACKAGE_TOOL_NAMES),
+            ...(context.artifacts === undefined
+              ? []
+              : [CONTEXT_STATE_TOOL_NAMES.read]),
             ...toolPackages.residentToolNames,
           ]),
         ];
@@ -1722,6 +2132,18 @@ async function createSessionComposition(
     }
 
     const mergedPorts = mergeContextPorts(ports, adapterPorts);
+    const projectionVerifier =
+      context.artifacts === undefined
+        ? undefined
+        : createProjectionVerifier({
+            access: context.artifacts.access,
+            ...(workspace === undefined
+              ? {}
+              : { workspace: { store: workspace.store } }),
+            ...(context.artifacts.worldBindingKey === undefined
+              ? {}
+              : { worldBindingKey: context.artifacts.worldBindingKey }),
+          });
     engine = wrapContextEngine(
       createContextEngine({
         sessions,
@@ -1730,6 +2152,9 @@ async function createSessionComposition(
         validateModelRequest,
         clock,
         generateMessageId: (prefix) => generateId(prefix),
+        ...(projectionVerifier === undefined
+          ? {}
+          : { projectionVerifier }),
       }),
       telemetry
     );
@@ -1882,6 +2307,13 @@ async function createSessionComposition(
     dispatcher,
     engine,
     ...(disclosure === undefined ? {} : { disclosure }),
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(context.artifacts === undefined
+      ? {}
+      : { artifacts: context.artifacts }),
+    ...(context.projection === undefined
+      ? {}
+      : { projection: context.projection }),
     extensions,
     ingresses,
     execution,
@@ -1974,6 +2406,8 @@ export function createMindRuntimeInst(
             ? {}
             : { admission: options.subagents.admission }),
         };
+
+  const resolvedContextState = resolveContextState(options.contextState);
 
   const profiles = validateProfiles(options.profiles);
   const pendingStoreOwned =
@@ -3011,8 +3445,49 @@ export function createMindRuntimeInst(
   };
 
   const resolvedToolPackages = resolveToolPackages(
-    options.toolPackages
+    options.toolPackages,
+    resolvedContextState?.workspace !== undefined
   );
+  const artifactWorldBindingKey =
+    resolvedContextState?.worldBindingKey ??
+    options.adapter?.binding.worldKey;
+  const artifacts: ArtifactRuntimeConfig | undefined =
+    resolvedContextState === undefined
+      ? undefined
+      : {
+          access:
+            resolvedContextState.access ??
+            createContextArtifactAccess({
+              sessions,
+              clock,
+              limits: resolvedContextState.limits,
+              ...(artifactWorldBindingKey === undefined
+                ? {}
+                : { worldBindingKey: artifactWorldBindingKey }),
+            }),
+          limits: resolvedContextState.limits,
+          ...(artifactWorldBindingKey === undefined
+            ? {}
+            : { worldBindingKey: artifactWorldBindingKey }),
+        };
+  const workspaceConfig: WorkspaceRuntimeConfig | undefined =
+    resolvedContextState?.workspace === undefined
+      ? undefined
+      : {
+          store:
+            resolvedContextState.workspace.store ??
+            createWorkingContextStore({
+              persistence: createInMemoryWorkingContextPersistence(),
+              limits: resolvedContextState.workspace.limits,
+              clock,
+              generateId: (prefix) => generateId(prefix),
+              ...(artifactWorldBindingKey === undefined
+                ? {}
+                : { worldBindingKey: artifactWorldBindingKey }),
+            }),
+          limits: resolvedContextState.workspace.limits,
+        };
+
   const compositionContext: CompositionContext = {
     sessions,
     prompts: pinnedPrompts,
@@ -3021,6 +3496,21 @@ export function createMindRuntimeInst(
     ...(resolvedToolPackages === undefined
       ? {}
       : { toolPackages: resolvedToolPackages }),
+    ...(artifacts === undefined ? {} : { artifacts }),
+    ...(workspaceConfig === undefined
+      ? {}
+      : { workspace: workspaceConfig }),
+    ...(resolvedContextState?.projection === undefined
+      ? {}
+      : { projection: resolvedContextState.projection }),
+    ...(workspaceConfig === undefined
+      ? {}
+      : {
+          workspaceFence: <T,>(
+            sessionId: SessionId,
+            task: () => Promise<T>
+          ): Promise<T> => withLeaseWrite(sessionId, task),
+        }),
     ...(options.adapter === undefined
       ? {}
       : { adapter: options.adapter }),
@@ -3174,6 +3664,82 @@ export function createMindRuntimeInst(
       await sessions
         .updateTurnStatus(sessionId, turn.id, "failed", failure)
         .catch(() => undefined);
+    }
+  };
+
+  const reconcilePendingCommits = async (
+    composition: SessionComposition,
+    sessionId: SessionId
+  ): Promise<void> => {
+    const store = composition.workspace?.store;
+    if (store === undefined) {
+      return;
+    }
+    let entries: TranscriptEntry[];
+    try {
+      entries = await sessions.getTranscriptEntries(sessionId);
+    } catch (error) {
+      try {
+        options.events?.onError?.(error, {
+          kind: "candidate_reconciliation",
+          sessionId,
+        });
+      } catch {
+        // Observers cannot block the Run.
+      }
+      return;
+    }
+    const seen = new Set<string>();
+    for (const entry of entries) {
+      const message = entry.message;
+      if (message.role !== "tool") {
+        continue;
+      }
+      const metadata = message.metadata as
+        | Record<string, unknown>
+        | undefined;
+      if (metadata?.toolName !== CONTEXT_STATE_TOOL_NAMES.commit) {
+        continue;
+      }
+      const workspaceId = metadata.workspaceId;
+      const toolCallId = message.toolCallId;
+      if (
+        typeof workspaceId !== "string" ||
+        typeof toolCallId !== "string"
+      ) {
+        continue;
+      }
+      const key = JSON.stringify([workspaceId, toolCallId]);
+      if (seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      try {
+        const candidate = await store.getCandidate(
+          sessionId,
+          workspaceId,
+          toolCallId
+        );
+        if (candidate === null) {
+          continue;
+        }
+        await store.publishCandidate(
+          sessionId,
+          workspaceId,
+          toolCallId
+        );
+      } catch (error) {
+        try {
+          options.events?.onError?.(error, {
+            kind: "candidate_reconciliation",
+            sessionId,
+            workspaceId,
+            toolCallId,
+          });
+        } catch {
+          // Observers cannot block the Run.
+        }
+      }
     }
   };
 
@@ -3439,6 +4005,101 @@ export function createMindRuntimeInst(
         });
       }
     },
+    ...(artifacts === undefined
+      ? {}
+      : {
+          acceptToolResults: async (input) => {
+            if (input.signal.aborted) {
+              return;
+            }
+            let admission = { accepted: 0, skipped: 0, issues: 0 };
+            let published = 0;
+            try {
+              const result = await artifacts.access.admit(input);
+              admission = {
+                accepted: result.accepted,
+                skipped: result.skipped,
+                issues: result.issues.length,
+              };
+              for (const issue of result.issues) {
+                try {
+                  options.events?.onError?.(new Error(issue.message), {
+                    kind: "tool_result_acceptance",
+                    sessionId: input.sessionId,
+                    runId: input.runId,
+                    code: issue.code,
+                    ...(issue.messageId === undefined
+                      ? {}
+                      : { messageId: issue.messageId }),
+                    ...(issue.toolCallId === undefined
+                      ? {}
+                      : { toolCallId: issue.toolCallId }),
+                  });
+                } catch {
+                  // Error observers must not change the Run outcome.
+                }
+              }
+              const workspaceStore =
+                active?.session.id === input.sessionId
+                  ? active.workspace?.store
+                  : undefined;
+              if (workspaceStore !== undefined) {
+                for (const call of input.calls) {
+                  if (
+                    call.name !== CONTEXT_STATE_TOOL_NAMES.commit
+                  ) {
+                    continue;
+                  }
+                  const toolResult = input.results.find(
+                    (candidate) => candidate.callId === call.id
+                  );
+                  if (toolResult?.status !== "completed") {
+                    continue;
+                  }
+                  const workspaceId = call.arguments.workspaceId;
+                  if (typeof workspaceId !== "string") {
+                    continue;
+                  }
+                  await workspaceStore.publishCandidate(
+                    input.sessionId,
+                    workspaceId,
+                    call.id
+                  );
+                  published += 1;
+                }
+              }
+              recordContextStateFact(
+                metrics,
+                input,
+                admission,
+                published,
+                "success"
+              );
+            } catch (error) {
+              // Record the failed admission/publication attempt before the
+              // AgentLoop observer sees it; never let metrics mask the error.
+              recordContextStateFact(
+                metrics,
+                input,
+                admission,
+                published,
+                "error"
+              );
+              throw error;
+            }
+          },
+          onToolResultAcceptanceError: (error, input) => {
+            try {
+              options.events?.onError?.(error, {
+                kind: "tool_result_acceptance",
+                sessionId: input.sessionId,
+                runId: input.runId,
+              });
+            } catch {
+              // Error observers must not change the Run outcome.
+            }
+          },
+        }),
     clock,
     generateMessageId: () => generateId("msg"),
   });
@@ -3842,6 +4503,7 @@ export function createMindRuntimeInst(
         } else {
           active.session = result.session;
         }
+        await reconcilePendingCommits(active, sessionId);
         let ingressFailure: string | undefined;
         try {
           await startIngresses(active);
@@ -4190,6 +4852,8 @@ export function createMindRuntimeInst(
           throw sessionNotActive(input.sessionId);
         }
 
+        await reconcilePendingCommits(composition, input.sessionId);
+
         const existingTurn = input.wakeup?.existingTurn;
         const suggestedMode = input.wakeup?.suggestedMode;
         const suggestionReason = input.wakeup?.suggestionReason;
@@ -4304,7 +4968,22 @@ export function createMindRuntimeInst(
           model: profile.model,
           profile: profile.context,
           trigger: input.trigger,
-          focus: input.focus,
+          focus: async () => {
+            const base = input.focus ?? {};
+            if (composition.workspace === undefined) {
+              return base;
+            }
+            const active = await composition.workspace.store.getActive(
+              input.sessionId
+            );
+            return active === null
+              ? base
+              : mergeWorkingContextFocus(
+                  base,
+                  active,
+                  composition.workspace.limits
+                );
+          },
           ...(signals.length === 0 ? {} : { signals }),
           ...(profile.reasoning === undefined
             ? {}
@@ -4312,6 +4991,22 @@ export function createMindRuntimeInst(
           ...(retrievalPlan === undefined
             ? {}
             : { retrievalPlan }),
+          ...(composition.projection === undefined ||
+          composition.artifacts === undefined
+            ? {}
+            : {
+                projection: () =>
+                  buildProjectionPlan(
+                    {
+                      sessions,
+                      ...(composition.workspace === undefined
+                        ? {}
+                        : { workspace: composition.workspace.store }),
+                      options: composition.projection!,
+                    },
+                    input.sessionId
+                  ),
+              }),
           generateModelCallId: () => generateId("mcall"),
         });
 

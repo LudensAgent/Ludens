@@ -18,6 +18,8 @@
     "./tool-packages/*": "./src/tool-packages/*",
     "./context": "./src/context/index.ts",
     "./context/*": "./src/context/*",
+    "./context-state": "./src/context-state/index.ts",
+    "./context-state/*": "./src/context-state/*",
     "./agent": "./src/agent/index.ts",
     "./agent/*": "./src/agent/*",
     "./reasoning": "./src/reasoning/index.ts",

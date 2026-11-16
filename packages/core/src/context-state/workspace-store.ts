@@ -1,0 +1,2260 @@
+import { randomUUID } from "node:crypto";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { dirname, join } from "node:path";
+
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import {
+  isNonEmptyString,
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isRecord,
+  isStringArray,
+} from "@ludens/core/protocol/guards.ts";
+import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import { CONTEXT_ARTIFACT_PREFIX } from "@ludens/core/context-state/types.ts";
+import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+import type {
+  DistillationConstraint,
+  DistillationCoverage,
+  DistillationDraft,
+  DistillationEvidenceRef,
+  DistillationFinding,
+  DistillationFreshness,
+  StoredDistillationCandidate,
+  SubmitDistillationInput,
+  SubmitDistillationResult,
+} from "@ludens/core/context-state/distillation-types.ts";
+import {
+  DEFAULT_WORKING_CONTEXT_LIMITS,
+  type CreateWorkingContextInput,
+  type ListWorkingContextsOptions,
+  type SetWorkingContextLifecycleInput,
+  type UpdateWorkingContextInput,
+  type WorkingContext,
+  type WorkingContextConstraint,
+  type WorkingContextConstraintInput,
+  type WorkingContextCoverage,
+  type WorkingContextFinding,
+  type WorkingContextFindingInput,
+  type WorkingContextLifecycle,
+  type WorkingContextLimits,
+  type WorkingContextStore,
+  type WorkingContextSummary,
+} from "@ludens/core/context-state/workspace-types.ts";
+
+const FORMAT_VERSION = 1;
+const HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const FRESHNESS_VALUES: ReadonlySet<string> = new Set([
+  "current",
+  "recent",
+  "historical",
+  "unknown",
+]);
+
+function isFreshness(value: unknown): value is DistillationFreshness {
+  return typeof value === "string" && FRESHNESS_VALUES.has(value);
+}
+const WORKSPACE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+
+export interface StoredWorkingContextRecord {
+  formatVersion: 1;
+  workspace: WorkingContext;
+  operations: Array<{ id: string; revision: number }>;
+
+  /** Pending distillation candidates, keyed by Tool Call operation id. */
+  candidates?: StoredDistillationCandidate[];
+}
+
+/**
+ * Storage-facing seam. Implementations return raw values; the core store
+ * validates them so a corrupt or unknown file fails closed.
+ */
+export interface WorkingContextPersistence {
+  load(sessionId: SessionId, workspaceId: string): Promise<unknown>;
+  save(
+    sessionId: SessionId,
+    record: StoredWorkingContextRecord
+  ): Promise<void>;
+  listWorkspaceIds(sessionId: SessionId): Promise<string[]>;
+  loadActive(sessionId: SessionId): Promise<string | null>;
+  saveActive(
+    sessionId: SessionId,
+    workspaceId: string | null
+  ): Promise<void>;
+}
+
+export interface WorkingContextStoreDeps {
+  persistence: WorkingContextPersistence;
+  limits?: Partial<WorkingContextLimits>;
+  clock?: () => number;
+  generateId?: (prefix: "ws" | "wf" | "wc" | "dc") => string;
+
+  /** Trusted binding recorded on created workspaces. */
+  worldBindingKey?: string;
+}
+
+export type WorkspaceFence = <T>(task: () => Promise<T>) => Promise<T>;
+
+function invalidRequest(message: string): WorkingContextError {
+  return new WorkingContextError("invalid_request", message);
+}
+
+function workspaceError(
+  code: WorkingContextError["code"],
+  message: string,
+  details?: Record<string, unknown>
+): WorkingContextError {
+  return new WorkingContextError(code, message, {
+    ...(details === undefined ? {} : { details }),
+  });
+}
+
+function corrupt(workspaceId: string): WorkingContextError {
+  return workspaceError(
+    "workspace_corrupt",
+    `workspace ${workspaceId} is corrupt or uses an unsupported format`,
+    { workspaceId }
+  );
+}
+
+function cloneWorkspace(workspace: WorkingContext): WorkingContext {
+  return structuredClone(workspace);
+}
+
+function cloneRecord(
+  record: StoredWorkingContextRecord
+): StoredWorkingContextRecord {
+  return structuredClone(record);
+}
+
+export function validateWorkingContextLimits(
+  limits: WorkingContextLimits
+): WorkingContextLimits {
+  for (const key of [
+    "maxWorkspacesPerSession",
+    "maxFindings",
+    "maxConstraints",
+    "maxUncertainties",
+    "maxConflicts",
+    "maxPendingQueries",
+    "maxDecisionRefs",
+    "maxEvidenceRefs",
+    "maxArtifactRefs",
+    "maxSummaryChars",
+    "maxStatementChars",
+    "maxConstraintChars",
+    "maxRefChars",
+    "maxTaskRefChars",
+    "maxOverviewChars",
+    "maxTotalChars",
+    "maxOperations",
+    "maxListItems",
+    "maxCandidates",
+  ] as const) {
+    if (!isPositiveInteger(limits[key])) {
+      throw invalidRequest(`${key} must be a positive integer`);
+    }
+  }
+  return limits;
+}
+
+function assertSessionId(value: unknown): asserts value is string {
+  if (
+    typeof value !== "string" ||
+    !SESSION_ID_PATTERN.test(value)
+  ) {
+    throw invalidRequest("sessionId is invalid");
+  }
+}
+
+function assertWorkspaceId(value: unknown): asserts value is string {
+  if (
+    typeof value !== "string" ||
+    !WORKSPACE_ID_PATTERN.test(value)
+  ) {
+    throw invalidRequest("workspaceId is invalid");
+  }
+}
+
+function assertOperationId(value: unknown): asserts value is string {
+  if (!isNonEmptyString(value) || value.length > 200) {
+    throw invalidRequest("operationId is invalid");
+  }
+}
+
+function parseStringArray(
+  value: unknown,
+  workspaceId: string
+): string[] {
+  if (!isStringArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  for (const item of value) {
+    if (!isNonEmptyString(item)) {
+      throw corrupt(workspaceId);
+    }
+  }
+  return [...value];
+}
+
+function parseFindings(
+  value: unknown,
+  workspaceId: string
+): WorkingContextFinding[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.statement) ||
+      (candidate.kind !== "extracted" && candidate.kind !== "inferred") ||
+      !isStringArray(candidate.evidenceRefs) ||
+      (candidate.assumptions !== undefined &&
+        !isStringArray(candidate.assumptions)) ||
+      (candidate.applicability !== undefined &&
+        !isStringArray(candidate.applicability)) ||
+      !isNonNegativeInteger(candidate.createdAt)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      statement: candidate.statement,
+      kind: candidate.kind,
+      evidenceRefs: [...candidate.evidenceRefs],
+      ...(candidate.assumptions === undefined
+        ? {}
+        : { assumptions: [...candidate.assumptions] }),
+      ...(candidate.applicability === undefined
+        ? {}
+        : { applicability: [...candidate.applicability] }),
+      createdAt: candidate.createdAt,
+    };
+  });
+}
+
+function parseConstraints(
+  value: unknown,
+  workspaceId: string
+): WorkingContextConstraint[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.text) ||
+      !isStringArray(candidate.evidenceRefs)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      text: candidate.text,
+      evidenceRefs: [...candidate.evidenceRefs],
+    };
+  });
+}
+
+function parseWorkspace(
+  value: unknown,
+  expectedSessionId: SessionId,
+  expectedWorkspaceId: string
+): WorkingContext {
+  if (!isRecord(value)) {
+    throw corrupt(expectedWorkspaceId);
+  }
+  if (
+    value.workspaceId !== expectedWorkspaceId ||
+    value.sessionId !== expectedSessionId ||
+    !isPositiveInteger(value.revision) ||
+    (value.taskRef !== undefined && !isNonEmptyString(value.taskRef)) ||
+    (value.lifecycle !== "open" &&
+      value.lifecycle !== "suspended" &&
+      value.lifecycle !== "closed") ||
+    typeof value.summary !== "string" ||
+    !isNonNegativeInteger(value.createdAt) ||
+    !isNonNegativeInteger(value.updatedAt) ||
+    (value.worldBindingKey !== undefined &&
+      !isNonEmptyString(value.worldBindingKey))
+  ) {
+    throw corrupt(expectedWorkspaceId);
+  }
+  return {
+    workspaceId: value.workspaceId,
+    sessionId: value.sessionId,
+    revision: value.revision,
+    ...(value.taskRef === undefined ? {} : { taskRef: value.taskRef }),
+    lifecycle: value.lifecycle,
+    summary: value.summary,
+    findings: parseFindings(value.findings, expectedWorkspaceId),
+    constraints: parseConstraints(value.constraints, expectedWorkspaceId),
+    uncertainties: parseStringArray(
+      value.uncertainties,
+      expectedWorkspaceId
+    ),
+    conflicts: parseStringArray(
+      value.conflicts,
+      expectedWorkspaceId
+    ),
+    pendingQueries: parseStringArray(
+      value.pendingQueries,
+      expectedWorkspaceId
+    ),
+    decisionRefs: parseStringArray(
+      value.decisionRefs,
+      expectedWorkspaceId
+    ),
+    evidenceRefs: parseStringArray(
+      value.evidenceRefs,
+      expectedWorkspaceId
+    ),
+    artifactRefs: parseStringArray(
+      value.artifactRefs,
+      expectedWorkspaceId
+    ),
+    ...(value.coverage === undefined
+      ? {}
+      : {
+          coverage: parseWorkspaceCoverage(
+            value.coverage,
+            expectedWorkspaceId
+          ),
+        }),
+    ...(value.releaseCandidates === undefined
+      ? {}
+      : {
+          releaseCandidates: parseStringArray(
+            value.releaseCandidates,
+            expectedWorkspaceId
+          ),
+        }),
+    ...(value.worldBindingKey === undefined
+      ? {}
+      : { worldBindingKey: value.worldBindingKey }),
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+  };
+}
+
+function parseWorkspaceCoverage(
+  value: unknown,
+  workspaceId: string
+): WorkingContextCoverage {
+  if (!isRecord(value)) {
+    throw corrupt(workspaceId);
+  }
+  return {
+    reviewedRefs: parseEvidenceRefs(value.reviewedRefs, workspaceId),
+    omittedRefs: parseStringArray(value.omittedRefs, workspaceId),
+    unresolved: parseStringArray(value.unresolved, workspaceId),
+    ...(value.partialRefs === undefined
+      ? {}
+      : {
+          partialRefs: parseStringArray(
+            value.partialRefs,
+            workspaceId
+          ),
+        }),
+    ...(value.unverifiedRefs === undefined
+      ? {}
+      : {
+          unverifiedRefs: parseStringArray(
+            value.unverifiedRefs,
+            workspaceId
+          ),
+        }),
+  };
+}
+
+function parseEvidenceRefs(
+  value: unknown,
+  workspaceId: string
+): DistillationEvidenceRef[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (!isRecord(candidate) || !isNonEmptyString(candidate.ref)) {
+      throw corrupt(workspaceId);
+    }
+    if (
+      candidate.contentHash !== undefined &&
+      (typeof candidate.contentHash !== "string" ||
+        !HASH_PATTERN.test(candidate.contentHash))
+    ) {
+      throw corrupt(workspaceId);
+    }
+    if (
+      candidate.freshness !== undefined &&
+      !isFreshness(candidate.freshness)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    let ranges: Array<{ offset: number; endOffset: number }> | undefined;
+    if (candidate.ranges !== undefined) {
+      if (!Array.isArray(candidate.ranges)) {
+        throw corrupt(workspaceId);
+      }
+      ranges = candidate.ranges.map((range) => {
+        if (
+          !isRecord(range) ||
+          !isNonNegativeInteger(range.offset) ||
+          !isNonNegativeInteger(range.endOffset) ||
+          range.offset > range.endOffset
+        ) {
+          throw corrupt(workspaceId);
+        }
+        return {
+          offset: range.offset,
+          endOffset: range.endOffset,
+        };
+      });
+    }
+    return {
+      ref: candidate.ref,
+      ...(candidate.contentHash === undefined
+        ? {}
+        : { contentHash: candidate.contentHash }),
+      ...(ranges === undefined ? {} : { ranges }),
+      ...(candidate.freshness === undefined
+        ? {}
+        : { freshness: candidate.freshness }),
+    };
+  });
+}
+
+function parseDraftCoverage(
+  value: unknown,
+  workspaceId: string
+): DistillationCoverage {
+  if (!isRecord(value)) {
+    throw corrupt(workspaceId);
+  }
+  return {
+    reviewedRefs: parseEvidenceRefs(value.reviewedRefs, workspaceId),
+    omittedRefs: parseStringArray(value.omittedRefs, workspaceId),
+    unresolved: parseStringArray(value.unresolved, workspaceId),
+    ...(value.partialRefs === undefined
+      ? {}
+      : {
+          partialRefs: parseStringArray(
+            value.partialRefs,
+            workspaceId
+          ),
+        }),
+    ...(value.unverifiedRefs === undefined
+      ? {}
+      : {
+          unverifiedRefs: parseStringArray(
+            value.unverifiedRefs,
+            workspaceId
+          ),
+        }),
+  };
+}
+
+function parseDraft(
+  value: unknown,
+  workspaceId: string
+): DistillationDraft {
+  if (
+    !isRecord(value) ||
+    value.workspaceId !== workspaceId ||
+    !isPositiveInteger(value.expectedRevision) ||
+    typeof value.summary !== "string"
+  ) {
+    throw corrupt(workspaceId);
+  }
+  if (!Array.isArray(value.findings) || !Array.isArray(value.constraints)) {
+    throw corrupt(workspaceId);
+  }
+  const findings: DistillationFinding[] = value.findings.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.statement) ||
+      (candidate.kind !== "extracted" && candidate.kind !== "inferred")
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      statement: candidate.statement,
+      kind: candidate.kind,
+      evidenceRefs: parseEvidenceRefs(candidate.evidenceRefs, workspaceId),
+      ...(candidate.assumptions === undefined
+        ? {}
+        : {
+            assumptions: parseStringArray(
+              candidate.assumptions,
+              workspaceId
+            ),
+          }),
+      ...(candidate.applicability === undefined
+        ? {}
+        : {
+            applicability: parseStringArray(
+              candidate.applicability,
+              workspaceId
+            ),
+          }),
+    };
+  });
+  const constraints: DistillationConstraint[] = value.constraints.map(
+    (candidate) => {
+      if (
+        !isRecord(candidate) ||
+        !isNonEmptyString(candidate.text)
+      ) {
+        throw corrupt(workspaceId);
+      }
+      return {
+        text: candidate.text,
+        evidenceRefs: parseEvidenceRefs(
+          candidate.evidenceRefs,
+          workspaceId
+        ),
+      };
+    }
+  );
+  return {
+    workspaceId,
+    expectedRevision: value.expectedRevision,
+    summary: value.summary,
+    findings,
+    constraints,
+    uncertainties: parseStringArray(
+      value.uncertainties,
+      workspaceId
+    ),
+    coverage: parseDraftCoverage(value.coverage, workspaceId),
+    ...(value.releaseCandidates === undefined
+      ? {}
+      : {
+          releaseCandidates: parseStringArray(
+            value.releaseCandidates,
+            workspaceId
+          ),
+        }),
+  };
+}
+
+function parseCandidate(
+  value: unknown,
+  expectedSessionId: SessionId,
+  expectedWorkspaceId: string
+): StoredDistillationCandidate {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.candidateId) ||
+    value.sessionId !== expectedSessionId ||
+    value.workspaceId !== expectedWorkspaceId ||
+    !isPositiveInteger(value.expectedRevision) ||
+    !isNonEmptyString(value.operationId) ||
+    !isNonNegativeInteger(value.createdAt)
+  ) {
+    throw corrupt(expectedWorkspaceId);
+  }
+  const draft = parseDraft(value.draft, expectedWorkspaceId);
+  if (draft.expectedRevision !== value.expectedRevision) {
+    throw corrupt(expectedWorkspaceId);
+  }
+  return {
+    candidateId: value.candidateId,
+    sessionId: value.sessionId,
+    workspaceId: value.workspaceId,
+    expectedRevision: value.expectedRevision,
+    operationId: value.operationId,
+    draft,
+    createdAt: value.createdAt,
+  };
+}
+
+function parseCandidates(
+  value: unknown,
+  sessionId: SessionId,
+  workspaceId: string
+): StoredDistillationCandidate[] {
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) =>
+    parseCandidate(candidate, sessionId, workspaceId)
+  );
+}
+
+function parseStoredRecord(
+  value: unknown,
+  sessionId: SessionId,
+  workspaceId: string
+): StoredWorkingContextRecord {
+  if (
+    !isRecord(value) ||
+    value.formatVersion !== FORMAT_VERSION
+  ) {
+    throw corrupt(workspaceId);
+  }
+  const workspace = parseWorkspace(
+    value.workspace,
+    sessionId,
+    workspaceId
+  );
+  if (!Array.isArray(value.operations)) {
+    throw corrupt(workspaceId);
+  }
+  const operations = value.operations.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isPositiveInteger(candidate.revision)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return { id: candidate.id, revision: candidate.revision };
+  });
+  return {
+    formatVersion: 1,
+    workspace,
+    operations,
+    candidates: parseCandidates(
+      value.candidates,
+      sessionId,
+      workspaceId
+    ),
+  };
+}
+
+function summaryOf(workspace: WorkingContext): WorkingContextSummary {
+  return {
+    workspaceId: workspace.workspaceId,
+    ...(workspace.taskRef === undefined
+      ? {}
+      : { taskRef: workspace.taskRef }),
+    lifecycle: workspace.lifecycle,
+    revision: workspace.revision,
+    summary: workspace.summary,
+    updatedAt: workspace.updatedAt,
+  };
+}
+
+function uniqueStrings(
+  existing: readonly string[],
+  additions: readonly string[],
+  label: string
+): string[] {
+  const next = [...existing];
+  const seen = new Set(next);
+  for (const item of additions) {
+    if (!isNonEmptyString(item)) {
+      throw invalidRequest(`${label} must contain non-empty strings`);
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      next.push(item);
+    }
+  }
+  return next;
+}
+
+function enforceStringBounds(
+  value: string,
+  label: string,
+  maxChars: number
+): void {
+  if (value.length > maxChars) {
+    throw workspaceError(
+      "budget_exceeded",
+      `${label} exceeds ${maxChars} characters`,
+      { label, maxChars, actual: value.length }
+    );
+  }
+}
+
+function enforceWorkspaceBounds(
+  workspace: WorkingContext,
+  limits: WorkingContextLimits
+): void {
+  enforceStringBounds(workspace.summary, "summary", limits.maxSummaryChars);
+  if (workspace.taskRef !== undefined) {
+    enforceStringBounds(
+      workspace.taskRef,
+      "taskRef",
+      limits.maxTaskRefChars
+    );
+  }
+  const counts: Array<[string, number, number]> = [
+    ["findings", workspace.findings.length, limits.maxFindings],
+    ["constraints", workspace.constraints.length, limits.maxConstraints],
+    ["uncertainties", workspace.uncertainties.length, limits.maxUncertainties],
+    ["conflicts", workspace.conflicts.length, limits.maxConflicts],
+    [
+      "pendingQueries",
+      workspace.pendingQueries.length,
+      limits.maxPendingQueries,
+    ],
+    ["decisionRefs", workspace.decisionRefs.length, limits.maxDecisionRefs],
+    ["evidenceRefs", workspace.evidenceRefs.length, limits.maxEvidenceRefs],
+    ["artifactRefs", workspace.artifactRefs.length, limits.maxArtifactRefs],
+  ];
+  for (const [field, actual, limit] of counts) {
+    if (actual > limit) {
+      throw workspaceError(
+        "budget_exceeded",
+        `${field} exceeds ${limit} entries`,
+        { field, limit, actual }
+      );
+    }
+  }
+  for (const finding of workspace.findings) {
+    enforceStringBounds(
+      finding.statement,
+      "finding.statement",
+      limits.maxStatementChars
+    );
+    for (const reference of finding.evidenceRefs) {
+      enforceStringBounds(reference, "finding.evidenceRef", limits.maxRefChars);
+    }
+    for (const assumption of finding.assumptions ?? []) {
+      enforceStringBounds(assumption, "finding.assumption", limits.maxStatementChars);
+    }
+    for (const item of finding.applicability ?? []) {
+      enforceStringBounds(item, "finding.applicability", limits.maxStatementChars);
+    }
+  }
+  for (const constraint of workspace.constraints) {
+    enforceStringBounds(
+      constraint.text,
+      "constraint.text",
+      limits.maxConstraintChars
+    );
+    for (const reference of constraint.evidenceRefs) {
+      enforceStringBounds(
+        reference,
+        "constraint.evidenceRef",
+        limits.maxRefChars
+      );
+    }
+  }
+  for (const field of [
+    workspace.uncertainties,
+    workspace.conflicts,
+    workspace.pendingQueries,
+  ]) {
+    for (const item of field) {
+      enforceStringBounds(item, "workspace text", limits.maxStatementChars);
+    }
+  }
+  for (const field of [
+    workspace.decisionRefs,
+    workspace.evidenceRefs,
+    workspace.artifactRefs,
+  ]) {
+    for (const reference of field) {
+      enforceStringBounds(reference, "workspace reference", limits.maxRefChars);
+    }
+  }
+  if (workspace.coverage !== undefined) {
+    const coverageCounts: Array<[string, number, number]> = [
+      [
+        "coverage.reviewedRefs",
+        workspace.coverage.reviewedRefs.length,
+        limits.maxEvidenceRefs,
+      ],
+      [
+        "coverage.omittedRefs",
+        workspace.coverage.omittedRefs.length,
+        limits.maxEvidenceRefs,
+      ],
+      [
+        "coverage.unresolved",
+        workspace.coverage.unresolved.length,
+        limits.maxPendingQueries,
+      ],
+    ];
+    for (const [field, actual, limit] of coverageCounts) {
+      if (actual > limit) {
+        throw workspaceError(
+          "budget_exceeded",
+          `${field} exceeds ${limit} entries`,
+          { field, limit, actual }
+        );
+      }
+    }
+    for (const reference of workspace.coverage.reviewedRefs) {
+      enforceStringBounds(
+        reference.ref,
+        "coverage.reviewedRef",
+        limits.maxRefChars
+      );
+    }
+    for (const reference of workspace.coverage.omittedRefs) {
+      enforceStringBounds(
+        reference,
+        "coverage.omittedRef",
+        limits.maxRefChars
+      );
+    }
+    for (const item of workspace.coverage.unresolved) {
+      enforceStringBounds(
+        item,
+        "coverage.unresolved",
+        limits.maxStatementChars
+      );
+    }
+    for (const field of ["partialRefs", "unverifiedRefs"] as const) {
+      const values = workspace.coverage[field];
+      if (values === undefined) {
+        continue;
+      }
+      if (values.length > limits.maxEvidenceRefs) {
+        throw workspaceError(
+          "budget_exceeded",
+          `coverage.${field} exceeds ${limits.maxEvidenceRefs} entries`,
+          {
+            field: `coverage.${field}`,
+            limit: limits.maxEvidenceRefs,
+            actual: values.length,
+          }
+        );
+      }
+      for (const reference of values) {
+        enforceStringBounds(
+          reference,
+          `coverage.${field}`,
+          limits.maxRefChars
+        );
+      }
+    }
+  }
+  if (workspace.releaseCandidates !== undefined) {
+    if (workspace.releaseCandidates.length > limits.maxArtifactRefs) {
+      throw workspaceError(
+        "budget_exceeded",
+        `releaseCandidates exceeds ${limits.maxArtifactRefs} entries`,
+        {
+          field: "releaseCandidates",
+          limit: limits.maxArtifactRefs,
+          actual: workspace.releaseCandidates.length,
+        }
+      );
+    }
+    for (const reference of workspace.releaseCandidates) {
+      enforceStringBounds(reference, "releaseCandidate", limits.maxRefChars);
+    }
+  }
+  const totalChars = JSON.stringify(workspace).length;
+  if (totalChars > limits.maxTotalChars) {
+    throw workspaceError(
+      "budget_exceeded",
+      `workspace exceeds ${limits.maxTotalChars} characters`,
+      { maxTotalChars: limits.maxTotalChars, actual: totalChars }
+    );
+  }
+}
+
+function normalizeFinding(
+  input: WorkingContextFindingInput,
+  id: string,
+  now: number
+): WorkingContextFinding {
+  if (
+    !isRecord(input) ||
+    !isNonEmptyString(input.statement) ||
+    (input.kind !== "extracted" && input.kind !== "inferred")
+  ) {
+    throw invalidRequest("finding input is invalid");
+  }
+  const evidenceRefs = input.evidenceRefs ?? [];
+  const assumptions = input.assumptions;
+  const applicability = input.applicability;
+  for (const [label, value] of [
+    ["finding.evidenceRefs", evidenceRefs],
+    ["finding.assumptions", assumptions],
+    ["finding.applicability", applicability],
+  ] as const) {
+    if (value !== undefined && !isStringArray(value)) {
+      throw invalidRequest(`${label} must be a string array`);
+    }
+  }
+  return {
+    id,
+    statement: input.statement,
+    kind: input.kind,
+    evidenceRefs: [...evidenceRefs],
+    ...(assumptions === undefined ? {} : { assumptions: [...assumptions] }),
+    ...(applicability === undefined
+      ? {}
+      : { applicability: [...applicability] }),
+    createdAt: now,
+  };
+}
+
+function normalizeConstraint(
+  input: WorkingContextConstraintInput,
+  id: string
+): WorkingContextConstraint {
+  if (!isRecord(input) || !isNonEmptyString(input.text)) {
+    throw invalidRequest("constraint input is invalid");
+  }
+  if (
+    input.evidenceRefs !== undefined &&
+    !isStringArray(input.evidenceRefs)
+  ) {
+    throw invalidRequest("constraint.evidenceRefs must be a string array");
+  }
+  return {
+    id,
+    text: input.text,
+    evidenceRefs: [...(input.evidenceRefs ?? [])],
+  };
+}
+
+function appendEvidenceRefs(
+  existing: readonly DistillationEvidenceRef[],
+  additions: readonly DistillationEvidenceRef[]
+): DistillationEvidenceRef[] {
+  const next = [...existing];
+  const seen = new Set(existing.map((ref) => JSON.stringify(ref)));
+  for (const reference of additions) {
+    const key = JSON.stringify(reference);
+    if (!seen.has(key)) {
+      seen.add(key);
+      next.push(structuredClone(reference));
+    }
+  }
+  return next;
+}
+
+function appendUniqueStrings(
+  existing: readonly string[],
+  additions: readonly string[] | undefined,
+  label: string
+): string[] {
+  return additions === undefined
+    ? [...existing]
+    : uniqueStrings(existing, additions, label);
+}
+
+function validateDraftEvidenceRefs(
+  value: unknown,
+  label: string,
+  limits: WorkingContextLimits,
+  requireNonEmpty: boolean
+): asserts value is DistillationEvidenceRef[] {
+  if (!Array.isArray(value)) {
+    throw invalidRequest(`${label} must be an array`);
+  }
+  if (requireNonEmpty && value.length === 0) {
+    throw invalidRequest(`${label} must contain at least one reference`);
+  }
+  if (value.length > limits.maxEvidenceRefs) {
+    throw workspaceError(
+      "budget_exceeded",
+      `${label} exceeds ${limits.maxEvidenceRefs} entries`,
+      { field: label, limit: limits.maxEvidenceRefs, actual: value.length }
+    );
+  }
+  for (const candidate of value) {
+    if (!isRecord(candidate) || !isNonEmptyString(candidate.ref)) {
+      throw invalidRequest(`${label} contains an invalid reference`);
+    }
+    enforceStringBounds(candidate.ref, `${label}.ref`, limits.maxRefChars);
+    if (
+      candidate.contentHash !== undefined &&
+      (typeof candidate.contentHash !== "string" ||
+        !HASH_PATTERN.test(candidate.contentHash))
+    ) {
+      throw invalidRequest(`${label}.contentHash is invalid`);
+    }
+    if (
+      candidate.freshness !== undefined &&
+      !isFreshness(candidate.freshness)
+    ) {
+      throw invalidRequest(`${label}.freshness is invalid`);
+    }
+    if (candidate.ranges !== undefined) {
+      if (!Array.isArray(candidate.ranges)) {
+        throw invalidRequest(`${label}.ranges must be an array`);
+      }
+      for (const range of candidate.ranges) {
+        if (
+          !isRecord(range) ||
+          !isNonNegativeInteger(range.offset) ||
+          !isNonNegativeInteger(range.endOffset) ||
+          range.offset > range.endOffset
+        ) {
+          throw invalidRequest(`${label}.ranges contains an invalid range`);
+        }
+      }
+    }
+  }
+}
+
+function validateDraft(
+  draft: unknown,
+  workspaceId: string,
+  limits: WorkingContextLimits
+): asserts draft is DistillationDraft {
+  if (
+    !isRecord(draft) ||
+    draft.workspaceId !== workspaceId ||
+    !isPositiveInteger(draft.expectedRevision) ||
+    typeof draft.summary !== "string"
+  ) {
+    throw invalidRequest("distillation draft is invalid");
+  }
+  enforceStringBounds(
+    draft.summary,
+    "draft.summary",
+    limits.maxSummaryChars
+  );
+  if (
+    !Array.isArray(draft.findings) ||
+    draft.findings.length > limits.maxFindings
+  ) {
+    throw workspaceError(
+      "budget_exceeded",
+      `draft.findings exceeds ${limits.maxFindings} entries`,
+      {
+        field: "draft.findings",
+        limit: limits.maxFindings,
+        actual: Array.isArray(draft.findings)
+          ? draft.findings.length
+          : 0,
+      }
+    );
+  }
+  const findingIds = new Set<string>();
+  for (const finding of draft.findings) {
+    if (
+      !isRecord(finding) ||
+      !isNonEmptyString(finding.id) ||
+      !isNonEmptyString(finding.statement) ||
+      (finding.kind !== "extracted" && finding.kind !== "inferred")
+    ) {
+      throw invalidRequest("distillation finding is invalid");
+    }
+    if (findingIds.has(finding.id)) {
+      throw invalidRequest(`duplicate finding id ${finding.id}`);
+    }
+    findingIds.add(finding.id);
+    enforceStringBounds(
+      finding.statement,
+      "draft.finding.statement",
+      limits.maxStatementChars
+    );
+    validateDraftEvidenceRefs(
+      finding.evidenceRefs,
+      "draft.finding.evidenceRefs",
+      limits,
+      true
+    );
+    for (const field of ["assumptions", "applicability"] as const) {
+      const values = finding[field];
+      if (values === undefined) {
+        continue;
+      }
+      if (!Array.isArray(values) || values.length > limits.maxFindings) {
+        throw invalidRequest(`draft.finding.${field} is invalid`);
+      }
+      for (const item of values) {
+        if (!isNonEmptyString(item)) {
+          throw invalidRequest(
+            `draft.finding.${field} must contain non-empty strings`
+          );
+        }
+        enforceStringBounds(
+          item,
+          `draft.finding.${field}`,
+          limits.maxStatementChars
+        );
+      }
+    }
+  }
+  if (
+    !Array.isArray(draft.constraints) ||
+    draft.constraints.length > limits.maxConstraints
+  ) {
+    throw workspaceError(
+      "budget_exceeded",
+      `draft.constraints exceeds ${limits.maxConstraints} entries`,
+      {
+        field: "draft.constraints",
+        limit: limits.maxConstraints,
+        actual: Array.isArray(draft.constraints)
+          ? draft.constraints.length
+          : 0,
+      }
+    );
+  }
+  for (const constraint of draft.constraints) {
+    if (!isRecord(constraint) || !isNonEmptyString(constraint.text)) {
+      throw invalidRequest("distillation constraint is invalid");
+    }
+    enforceStringBounds(
+      constraint.text,
+      "draft.constraint.text",
+      limits.maxConstraintChars
+    );
+    validateDraftEvidenceRefs(
+      constraint.evidenceRefs,
+      "draft.constraint.evidenceRefs",
+      limits,
+      true
+    );
+  }
+  if (
+    !Array.isArray(draft.uncertainties) ||
+    draft.uncertainties.length > limits.maxUncertainties
+  ) {
+    throw workspaceError(
+      "budget_exceeded",
+      `draft.uncertainties exceeds ${limits.maxUncertainties} entries`,
+      {
+        field: "draft.uncertainties",
+        limit: limits.maxUncertainties,
+        actual: Array.isArray(draft.uncertainties)
+          ? draft.uncertainties.length
+          : 0,
+      }
+    );
+  }
+  for (const item of draft.uncertainties) {
+    if (!isNonEmptyString(item)) {
+      throw invalidRequest("draft.uncertainties must be non-empty strings");
+    }
+    enforceStringBounds(
+      item,
+      "draft.uncertainties",
+      limits.maxStatementChars
+    );
+  }
+  if (!isRecord(draft.coverage)) {
+    throw invalidRequest("draft.coverage is invalid");
+  }
+  validateDraftEvidenceRefs(
+    draft.coverage.reviewedRefs,
+    "draft.coverage.reviewedRefs",
+    limits,
+    false
+  );
+  if (
+    !Array.isArray(draft.coverage.omittedRefs) ||
+    draft.coverage.omittedRefs.length > limits.maxEvidenceRefs
+  ) {
+    throw invalidRequest("draft.coverage.omittedRefs is invalid");
+  }
+  for (const reference of draft.coverage.omittedRefs) {
+    if (!isNonEmptyString(reference)) {
+      throw invalidRequest(
+        "draft.coverage.omittedRefs must contain non-empty strings"
+      );
+    }
+    enforceStringBounds(
+      reference,
+      "draft.coverage.omittedRefs",
+      limits.maxRefChars
+    );
+  }
+  if (
+    !Array.isArray(draft.coverage.unresolved) ||
+    draft.coverage.unresolved.length > limits.maxPendingQueries
+  ) {
+    throw invalidRequest("draft.coverage.unresolved is invalid");
+  }
+  for (const item of draft.coverage.unresolved) {
+    if (!isNonEmptyString(item)) {
+      throw invalidRequest(
+        "draft.coverage.unresolved must contain non-empty strings"
+      );
+    }
+    enforceStringBounds(
+      item,
+      "draft.coverage.unresolved",
+      limits.maxStatementChars
+    );
+  }
+  for (const field of ["partialRefs", "unverifiedRefs"] as const) {
+    const values = draft.coverage[field];
+    if (values === undefined) {
+      continue;
+    }
+    if (!Array.isArray(values) || values.length > limits.maxEvidenceRefs) {
+      throw invalidRequest(`draft.coverage.${field} is invalid`);
+    }
+    for (const item of values) {
+      if (!isNonEmptyString(item)) {
+        throw invalidRequest(
+          `draft.coverage.${field} must contain non-empty strings`
+        );
+      }
+      enforceStringBounds(
+        item,
+        `draft.coverage.${field}`,
+        limits.maxRefChars
+      );
+    }
+  }
+  if (draft.releaseCandidates !== undefined) {
+    if (
+      !Array.isArray(draft.releaseCandidates) ||
+      draft.releaseCandidates.length > limits.maxArtifactRefs
+    ) {
+      throw invalidRequest("draft.releaseCandidates is invalid");
+    }
+    for (const reference of draft.releaseCandidates) {
+      if (
+        !isNonEmptyString(reference) ||
+        !reference.startsWith(CONTEXT_ARTIFACT_PREFIX)
+      ) {
+        throw invalidRequest(
+          "draft.releaseCandidates must contain context artifact refs"
+        );
+      }
+      enforceStringBounds(
+        reference,
+        "draft.releaseCandidates",
+        limits.maxRefChars
+      );
+    }
+  }
+  if (JSON.stringify(draft).length > limits.maxTotalChars) {
+    throw workspaceError(
+      "budget_exceeded",
+      `distillation draft exceeds ${limits.maxTotalChars} characters`,
+      { maxTotalChars: limits.maxTotalChars }
+    );
+  }
+}
+
+/**
+ * Deep workspace module: lifecycle, CAS revisions, operation idempotency,
+ * bounded entries/references, selection, and persistence live behind seven
+ * methods. Storage adapters only load and save validated records.
+ */
+export function createWorkingContextStore(
+  deps: WorkingContextStoreDeps
+): WorkingContextStore {
+  if (
+    !isRecord(deps) ||
+    !isRecord(deps.persistence) ||
+    typeof deps.persistence.load !== "function" ||
+    typeof deps.persistence.save !== "function" ||
+    typeof deps.persistence.listWorkspaceIds !== "function" ||
+    typeof deps.persistence.loadActive !== "function" ||
+    typeof deps.persistence.saveActive !== "function"
+  ) {
+    throw invalidRequest("workspace persistence is invalid");
+  }
+  if (deps.clock !== undefined && typeof deps.clock !== "function") {
+    throw invalidRequest("clock must be a function");
+  }
+  if (
+    deps.generateId !== undefined &&
+    typeof deps.generateId !== "function"
+  ) {
+    throw invalidRequest("generateId must be a function");
+  }
+  if (
+    deps.worldBindingKey !== undefined &&
+    !isNonEmptyString(deps.worldBindingKey)
+  ) {
+    throw invalidRequest("worldBindingKey must be a non-empty string");
+  }
+  const limits = validateWorkingContextLimits({
+    ...DEFAULT_WORKING_CONTEXT_LIMITS,
+    ...deps.limits,
+  });
+  const clock = deps.clock ?? (() => Date.now());
+  const generateId =
+    deps.generateId ?? ((prefix) => `${prefix}_${randomUUID()}`);
+  const persistence = deps.persistence;
+  const worldBindingKey = deps.worldBindingKey;
+
+  const loadRecord = async (
+    sessionId: SessionId,
+    workspaceId: string
+  ): Promise<StoredWorkingContextRecord | null> => {
+    const raw = await persistence.load(sessionId, workspaceId);
+    return raw === null
+      ? null
+      : parseStoredRecord(raw, sessionId, workspaceId);
+  };
+
+  const clearActiveIf = async (
+    sessionId: SessionId,
+    workspaceId: string
+  ): Promise<void> => {
+    if ((await persistence.loadActive(sessionId)) === workspaceId) {
+      await persistence.saveActive(sessionId, null);
+    }
+  };
+
+  const create = async (
+    input: CreateWorkingContextInput
+  ): Promise<WorkingContext> => {
+    if (!isRecord(input)) {
+      throw invalidRequest("create input is invalid");
+    }
+    assertSessionId(input.sessionId);
+    if (
+      input.taskRef !== undefined &&
+      (!isNonEmptyString(input.taskRef) ||
+        input.taskRef.length > limits.maxTaskRefChars)
+    ) {
+      throw invalidRequest("taskRef is invalid");
+    }
+    if (input.summary !== undefined && typeof input.summary !== "string") {
+      throw invalidRequest("summary is invalid");
+    }
+    if (input.select !== undefined && typeof input.select !== "boolean") {
+      throw invalidRequest("select must be a boolean");
+    }
+    const summaries = await persistence.listWorkspaceIds(input.sessionId);
+    if (summaries.length >= limits.maxWorkspacesPerSession) {
+      throw workspaceError(
+        "budget_exceeded",
+        `workspace count exceeds ${limits.maxWorkspacesPerSession}`,
+        {
+          limit: limits.maxWorkspacesPerSession,
+          actual: summaries.length,
+        }
+      );
+    }
+    let workspaceId: string | undefined;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const candidate = generateId("ws");
+      assertWorkspaceId(candidate);
+      if ((await persistence.load(input.sessionId, candidate)) === null) {
+        workspaceId = candidate;
+        break;
+      }
+    }
+    if (workspaceId === undefined) {
+      throw workspaceError(
+        "storage_unavailable",
+        "could not allocate a workspace id"
+      );
+    }
+    const now = clock();
+    const workspace: WorkingContext = {
+      workspaceId,
+      sessionId: input.sessionId,
+      revision: 1,
+      ...(input.taskRef === undefined ? {} : { taskRef: input.taskRef }),
+      lifecycle: "open",
+      summary: input.summary ?? "",
+      findings: [],
+      constraints: [],
+      uncertainties: [],
+      conflicts: [],
+      pendingQueries: [],
+      decisionRefs: [],
+      evidenceRefs: [],
+      artifactRefs: [],
+      ...(worldBindingKey === undefined ? {} : { worldBindingKey }),
+      createdAt: now,
+      updatedAt: now,
+    };
+    enforceWorkspaceBounds(workspace, limits);
+    await persistence.save(input.sessionId, {
+      formatVersion: 1,
+      workspace,
+      operations: [],
+      candidates: [],
+    });
+    if (input.select !== false) {
+      await persistence.saveActive(input.sessionId, workspaceId);
+    }
+    return cloneWorkspace(workspace);
+  };
+
+  const get = async (
+    sessionId: SessionId,
+    workspaceId: string
+  ): Promise<WorkingContext | null> => {
+    assertSessionId(sessionId);
+    assertWorkspaceId(workspaceId);
+    const record = await loadRecord(sessionId, workspaceId);
+    return record === null ? null : cloneWorkspace(record.workspace);
+  };
+
+  const list = async (
+    sessionId: SessionId,
+    options?: ListWorkingContextsOptions
+  ): Promise<WorkingContextSummary[]> => {
+    assertSessionId(sessionId);
+    if (options !== undefined && !isRecord(options)) {
+      throw invalidRequest("list options are invalid");
+    }
+    if (
+      options?.limit !== undefined &&
+      !isPositiveInteger(options.limit)
+    ) {
+      throw invalidRequest("limit must be a positive integer");
+    }
+    const ids = await persistence.listWorkspaceIds(sessionId);
+    const summaries: WorkingContextSummary[] = [];
+    for (const workspaceId of ids) {
+      assertWorkspaceId(workspaceId);
+      const record = await loadRecord(sessionId, workspaceId);
+      if (record !== null) {
+        summaries.push(summaryOf(record.workspace));
+      }
+    }
+    summaries.sort(
+      (a, b) =>
+        b.updatedAt - a.updatedAt ||
+        a.workspaceId.localeCompare(b.workspaceId)
+    );
+    const limit = Math.min(
+      options?.limit ?? limits.maxListItems,
+      limits.maxListItems
+    );
+    return summaries.slice(0, limit);
+  };
+
+  /**
+   * Shared CAS mutation path for updates and lifecycle changes. It owns the
+   * not-found, idempotency-retry, closed, revision-conflict, operation-log,
+   * selection cleanup, and persistence sequence exactly once.
+   */
+  const mutateWorkspace = async (
+    input: {
+      sessionId: SessionId;
+      workspaceId: string;
+      expectedRevision: number;
+      operationId: string;
+    },
+    mutate: (workspace: WorkingContext, now: number) => void,
+    options: { enforceBounds?: boolean } = {}
+  ): Promise<WorkingContext> => {
+    const record = await loadRecord(input.sessionId, input.workspaceId);
+    if (record === null) {
+      throw workspaceError(
+        "workspace_not_found",
+        `workspace ${input.workspaceId} does not exist`
+      );
+    }
+    if (
+      record.operations.some(
+        (operation) => operation.id === input.operationId
+      )
+    ) {
+      return cloneWorkspace(record.workspace);
+    }
+    if (record.workspace.lifecycle === "closed") {
+      throw workspaceError(
+        "workspace_closed",
+        `workspace ${input.workspaceId} is closed`
+      );
+    }
+    if (record.workspace.revision !== input.expectedRevision) {
+      throw workspaceError(
+        "revision_conflict",
+        `expected revision ${input.expectedRevision}, found ${record.workspace.revision}`,
+        {
+          expectedRevision: input.expectedRevision,
+          currentRevision: record.workspace.revision,
+        }
+      );
+    }
+
+    const now = clock();
+    const workspace = cloneWorkspace(record.workspace);
+    mutate(workspace, now);
+    workspace.revision += 1;
+    workspace.updatedAt = now;
+    // Content updates must respect current budgets. Lifecycle changes may
+    // still suspend or close an over-budget workspace so it can leave the
+    // working set without deleting conclusions.
+    if (options.enforceBounds !== false) {
+      enforceWorkspaceBounds(workspace, limits);
+    }
+
+    const operations = [
+      ...record.operations,
+      { id: input.operationId, revision: workspace.revision },
+    ];
+    if (operations.length > limits.maxOperations) {
+      operations.splice(0, operations.length - limits.maxOperations);
+    }
+    if (
+      workspace.lifecycle === "suspended" ||
+      workspace.lifecycle === "closed"
+    ) {
+      await clearActiveIf(input.sessionId, input.workspaceId);
+    }
+    await persistence.save(input.sessionId, {
+      formatVersion: 1,
+      workspace,
+      operations,
+      candidates: record.candidates ?? [],
+    });
+    return cloneWorkspace(workspace);
+  };
+
+  const update = async (
+    input: UpdateWorkingContextInput
+  ): Promise<WorkingContext> => {
+    if (!isRecord(input)) {
+      throw invalidRequest("update input is invalid");
+    }
+    assertSessionId(input.sessionId);
+    assertWorkspaceId(input.workspaceId);
+    assertOperationId(input.operationId);
+    if (!isPositiveInteger(input.expectedRevision)) {
+      throw invalidRequest("expectedRevision must be a positive integer");
+    }
+    if (
+      input.lifecycle !== undefined &&
+      input.lifecycle !== "open" &&
+      input.lifecycle !== "suspended"
+    ) {
+      throw invalidRequest("lifecycle must be open or suspended");
+    }
+    return mutateWorkspace(input, (workspace, now) => {
+      if (input.summary !== undefined) {
+        if (typeof input.summary !== "string") {
+          throw invalidRequest("summary must be a string");
+        }
+        workspace.summary = input.summary;
+      }
+      if (input.addFindings !== undefined) {
+        if (!Array.isArray(input.addFindings)) {
+          throw invalidRequest("addFindings must be an array");
+        }
+        workspace.findings.push(
+          ...input.addFindings.map((finding) =>
+            normalizeFinding(finding, generateId("wf"), now)
+          )
+        );
+      }
+      if (input.addConstraints !== undefined) {
+        if (!Array.isArray(input.addConstraints)) {
+          throw invalidRequest("addConstraints must be an array");
+        }
+        workspace.constraints.push(
+          ...input.addConstraints.map((constraint) =>
+            normalizeConstraint(constraint, generateId("wc"))
+          )
+        );
+      }
+      workspace.uncertainties = appendUniqueStrings(
+        workspace.uncertainties,
+        input.addUncertainties,
+        "addUncertainties"
+      );
+      workspace.conflicts = appendUniqueStrings(
+        workspace.conflicts,
+        input.addConflicts,
+        "addConflicts"
+      );
+      workspace.pendingQueries = appendUniqueStrings(
+        workspace.pendingQueries,
+        input.addPendingQueries,
+        "addPendingQueries"
+      );
+      workspace.decisionRefs = appendUniqueStrings(
+        workspace.decisionRefs,
+        input.addDecisionRefs,
+        "addDecisionRefs"
+      );
+      workspace.evidenceRefs = appendUniqueStrings(
+        workspace.evidenceRefs,
+        input.addEvidenceRefs,
+        "addEvidenceRefs"
+      );
+      workspace.artifactRefs = appendUniqueStrings(
+        workspace.artifactRefs,
+        input.addArtifactRefs,
+        "addArtifactRefs"
+      );
+      if (input.lifecycle !== undefined) {
+        workspace.lifecycle = input.lifecycle;
+      }
+    });
+  };
+
+  const setLifecycle = async (
+    input: SetWorkingContextLifecycleInput
+  ): Promise<WorkingContext> => {
+    if (!isRecord(input)) {
+      throw invalidRequest("lifecycle input is invalid");
+    }
+    assertSessionId(input.sessionId);
+    assertWorkspaceId(input.workspaceId);
+    assertOperationId(input.operationId);
+    if (!isPositiveInteger(input.expectedRevision)) {
+      throw invalidRequest("expectedRevision must be a positive integer");
+    }
+    if (input.lifecycle !== "suspended" && input.lifecycle !== "closed") {
+      throw invalidRequest("lifecycle must be suspended or closed");
+    }
+    return mutateWorkspace(
+      input,
+      (workspace) => {
+        workspace.lifecycle = input.lifecycle;
+      },
+      { enforceBounds: false }
+    );
+  };
+
+  const select = async (
+    sessionId: SessionId,
+    workspaceId: string
+  ): Promise<WorkingContext> => {
+    assertSessionId(sessionId);
+    assertWorkspaceId(workspaceId);
+    const record = await loadRecord(sessionId, workspaceId);
+    if (record === null) {
+      throw workspaceError(
+        "workspace_not_found",
+        `workspace ${workspaceId} does not exist`
+      );
+    }
+    if (record.workspace.lifecycle === "closed") {
+      throw workspaceError(
+        "workspace_closed",
+        `workspace ${workspaceId} is closed`
+      );
+    }
+    await persistence.saveActive(sessionId, workspaceId);
+    return cloneWorkspace(record.workspace);
+  };
+
+  const getActive = async (
+    sessionId: SessionId
+  ): Promise<WorkingContext | null> => {
+    assertSessionId(sessionId);
+    const workspaceId = await persistence.loadActive(sessionId);
+    if (workspaceId === null) {
+      return null;
+    }
+    assertWorkspaceId(workspaceId);
+    const record = await loadRecord(sessionId, workspaceId);
+    if (record === null || record.workspace.lifecycle === "closed") {
+      return null;
+    }
+    return cloneWorkspace(record.workspace);
+  };
+
+  const submitCandidate = async (
+    input: SubmitDistillationInput
+  ): Promise<SubmitDistillationResult> => {
+    if (!isRecord(input) || !isRecord(input.draft)) {
+      throw invalidRequest("candidate input is invalid");
+    }
+    assertSessionId(input.sessionId);
+    assertWorkspaceId(input.workspaceId);
+    assertOperationId(input.operationId);
+    if (!isPositiveInteger(input.expectedRevision)) {
+      throw invalidRequest("expectedRevision must be a positive integer");
+    }
+    validateDraft(input.draft, input.workspaceId, limits);
+    const record = await loadRecord(input.sessionId, input.workspaceId);
+    if (record === null) {
+      throw workspaceError(
+        "workspace_not_found",
+        `workspace ${input.workspaceId} does not exist`
+      );
+    }
+    if (
+      record.operations.some(
+        (operation) => operation.id === input.operationId
+      )
+    ) {
+      return {
+        status: "already_published",
+        workspaceId: input.workspaceId,
+        revision: record.workspace.revision,
+      };
+    }
+    if (record.workspace.lifecycle === "closed") {
+      throw workspaceError(
+        "workspace_closed",
+        `workspace ${input.workspaceId} is closed`
+      );
+    }
+    if (record.workspace.revision !== input.expectedRevision) {
+      throw workspaceError(
+        "revision_conflict",
+        `expected revision ${input.expectedRevision}, found ${record.workspace.revision}`,
+        {
+          expectedRevision: input.expectedRevision,
+          currentRevision: record.workspace.revision,
+        }
+      );
+    }
+    const candidates = record.candidates ?? [];
+    const existing = candidates.find(
+      (candidate) => candidate.operationId === input.operationId
+    );
+    if (existing !== undefined) {
+      return {
+        status: "accepted_pending_commit",
+        candidateId: existing.candidateId,
+        workspaceId: input.workspaceId,
+        expectedRevision: existing.expectedRevision,
+        coverage: structuredClone(existing.draft.coverage),
+      };
+    }
+    if (candidates.length >= limits.maxCandidates) {
+      throw workspaceError(
+        "budget_exceeded",
+        `pending candidates exceed ${limits.maxCandidates}`,
+        {
+          limit: limits.maxCandidates,
+          actual: candidates.length,
+        }
+      );
+    }
+    const candidateId = generateId("dc");
+    if (!isNonEmptyString(candidateId) || candidateId.length > 128) {
+      throw invalidRequest("generated candidateId is invalid");
+    }
+    const candidate: StoredDistillationCandidate = {
+      candidateId,
+      sessionId: input.sessionId,
+      workspaceId: input.workspaceId,
+      expectedRevision: input.expectedRevision,
+      operationId: input.operationId,
+      draft: structuredClone(input.draft),
+      createdAt: clock(),
+    };
+    await persistence.save(input.sessionId, {
+      ...record,
+      candidates: [...candidates, candidate],
+    });
+    return {
+      status: "accepted_pending_commit",
+      candidateId,
+      workspaceId: input.workspaceId,
+      expectedRevision: input.expectedRevision,
+      coverage: structuredClone(input.draft.coverage),
+    };
+  };
+
+  const publishCandidate = async (
+    sessionId: SessionId,
+    workspaceId: string,
+    operationId: string
+  ): Promise<WorkingContext> => {
+    assertSessionId(sessionId);
+    assertWorkspaceId(workspaceId);
+    assertOperationId(operationId);
+    const record = await loadRecord(sessionId, workspaceId);
+    if (record === null) {
+      throw workspaceError(
+        "workspace_not_found",
+        `workspace ${workspaceId} does not exist`
+      );
+    }
+    if (
+      record.operations.some(
+        (operation) => operation.id === operationId
+      )
+    ) {
+      return cloneWorkspace(record.workspace);
+    }
+    const candidates = record.candidates ?? [];
+    const index = candidates.findIndex(
+      (candidate) => candidate.operationId === operationId
+    );
+    if (index < 0) {
+      throw workspaceError(
+        "candidate_not_found",
+        `no pending candidate for operation ${operationId}`
+      );
+    }
+    if (record.workspace.lifecycle === "closed") {
+      throw workspaceError(
+        "workspace_closed",
+        `workspace ${workspaceId} is closed`
+      );
+    }
+    const candidate = candidates[index];
+    if (record.workspace.revision !== candidate.expectedRevision) {
+      throw workspaceError(
+        "revision_conflict",
+        `candidate expected revision ${candidate.expectedRevision}, found ${record.workspace.revision}`,
+        {
+          expectedRevision: candidate.expectedRevision,
+          currentRevision: record.workspace.revision,
+        }
+      );
+    }
+
+    const now = clock();
+    const draft = candidate.draft;
+    const workspace = cloneWorkspace(record.workspace);
+    workspace.summary = draft.summary;
+    const findingIds = new Set(
+      workspace.findings.map((finding) => finding.id)
+    );
+    for (const finding of draft.findings) {
+      if (findingIds.has(finding.id)) {
+        throw invalidRequest(`duplicate finding id ${finding.id}`);
+      }
+      findingIds.add(finding.id);
+      workspace.findings.push({
+        id: finding.id,
+        statement: finding.statement,
+        kind: finding.kind,
+        evidenceRefs: finding.evidenceRefs.map((ref) => ref.ref),
+        ...(finding.assumptions === undefined
+          ? {}
+          : { assumptions: [...finding.assumptions] }),
+        ...(finding.applicability === undefined
+          ? {}
+          : { applicability: [...finding.applicability] }),
+        createdAt: now,
+      });
+    }
+    for (const constraint of draft.constraints) {
+      workspace.constraints.push({
+        id: generateId("wc"),
+        text: constraint.text,
+        evidenceRefs: constraint.evidenceRefs.map((ref) => ref.ref),
+      });
+    }
+    workspace.uncertainties = appendUniqueStrings(
+      workspace.uncertainties,
+      draft.uncertainties,
+      "uncertainties"
+    );
+    workspace.pendingQueries = appendUniqueStrings(
+      workspace.pendingQueries,
+      draft.coverage.unresolved,
+      "pendingQueries"
+    );
+    workspace.coverage = {
+      reviewedRefs: appendEvidenceRefs(
+        workspace.coverage?.reviewedRefs ?? [],
+        draft.coverage.reviewedRefs
+      ),
+      omittedRefs: appendUniqueStrings(
+        workspace.coverage?.omittedRefs ?? [],
+        draft.coverage.omittedRefs,
+        "coverage.omittedRefs"
+      ),
+      unresolved: appendUniqueStrings(
+        workspace.coverage?.unresolved ?? [],
+        draft.coverage.unresolved,
+        "coverage.unresolved"
+      ),
+      partialRefs: appendUniqueStrings(
+        workspace.coverage?.partialRefs ?? [],
+        draft.coverage.partialRefs ?? [],
+        "coverage.partialRefs"
+      ),
+      unverifiedRefs: appendUniqueStrings(
+        workspace.coverage?.unverifiedRefs ?? [],
+        draft.coverage.unverifiedRefs ?? [],
+        "coverage.unverifiedRefs"
+      ),
+    };
+    workspace.evidenceRefs = [
+      ...new Set([
+        ...workspace.evidenceRefs,
+        ...draft.findings.flatMap((finding) =>
+          finding.evidenceRefs.map((ref) => ref.ref)
+        ),
+        ...draft.constraints.flatMap((constraint) =>
+          constraint.evidenceRefs.map((ref) => ref.ref)
+        ),
+        ...draft.coverage.reviewedRefs.map((ref) => ref.ref),
+        ...draft.coverage.omittedRefs,
+      ]),
+    ];
+    workspace.artifactRefs = [
+      ...new Set([
+        ...workspace.artifactRefs,
+        ...draft.findings.flatMap((finding) =>
+          finding.evidenceRefs
+            .map((ref) => ref.ref)
+            .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
+        ),
+        ...draft.constraints.flatMap((constraint) =>
+          constraint.evidenceRefs
+            .map((ref) => ref.ref)
+            .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
+        ),
+        ...draft.coverage.reviewedRefs
+          .map((ref) => ref.ref)
+          .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX)),
+        ...(draft.releaseCandidates ?? []),
+      ]),
+    ];
+    workspace.releaseCandidates = appendUniqueStrings(
+      workspace.releaseCandidates ?? [],
+      draft.releaseCandidates ?? [],
+      "releaseCandidates"
+    );
+    workspace.revision += 1;
+    workspace.updatedAt = now;
+    enforceWorkspaceBounds(workspace, limits);
+
+    const operations = [
+      ...record.operations,
+      { id: operationId, revision: workspace.revision },
+    ];
+    if (operations.length > limits.maxOperations) {
+      operations.splice(0, operations.length - limits.maxOperations);
+    }
+    const remaining = candidates.filter(
+      (_candidate, candidateIndex) => candidateIndex !== index
+    );
+    await persistence.save(sessionId, {
+      ...record,
+      workspace,
+      operations,
+      candidates: remaining,
+    });
+    return cloneWorkspace(workspace);
+  };
+
+  const getCandidate = async (
+    sessionId: SessionId,
+    workspaceId: string,
+    operationId: string
+  ): Promise<StoredDistillationCandidate | null> => {
+    assertSessionId(sessionId);
+    assertWorkspaceId(workspaceId);
+    assertOperationId(operationId);
+    const record = await loadRecord(sessionId, workspaceId);
+    if (record === null) {
+      return null;
+    }
+    const candidate = (record.candidates ?? []).find(
+      (item) => item.operationId === operationId
+    );
+    return candidate === undefined ? null : structuredClone(candidate);
+  };
+
+  return {
+    create,
+    get,
+    list,
+    update,
+    setLifecycle,
+    select,
+    getActive,
+    submitCandidate,
+    publishCandidate,
+    getCandidate,
+  };
+}
+
+/**
+ * Binds workspace writes to one Session and the runtime's ownership fence.
+ * Reads remain direct. A caller cannot use the bound store for another
+ * Session.
+ */
+export function createFencedWorkingContextStore(
+  store: WorkingContextStore,
+  sessionId: SessionId,
+  fence: WorkspaceFence
+): WorkingContextStore {
+  if (!isRecord(store)) {
+    throw invalidRequest("workspace store is invalid");
+  }
+  for (const method of [
+    "create",
+    "get",
+    "list",
+    "update",
+    "setLifecycle",
+    "select",
+    "getActive",
+    "submitCandidate",
+    "publishCandidate",
+    "getCandidate",
+  ] as const) {
+    if (typeof store[method] !== "function") {
+      throw invalidRequest(`workspace store.${method} must be a function`);
+    }
+  }
+  assertSessionId(sessionId);
+  if (typeof fence !== "function") {
+    throw invalidRequest("workspace fence must be a function");
+  }
+  const assertOwned = (value: SessionId): void => {
+    if (value !== sessionId) {
+      throw invalidRequest(
+        "workspace store is bound to a different Session"
+      );
+    }
+  };
+  const sessionOf = (value: unknown): SessionId => {
+    if (!isRecord(value) || !isNonEmptyString(value.sessionId)) {
+      throw invalidRequest("workspace input is invalid");
+    }
+    return value.sessionId;
+  };
+  return {
+    async create(input) {
+      assertOwned(sessionOf(input));
+      return fence(() => store.create(input));
+    },
+    async get(requestedSessionId, workspaceId) {
+      assertOwned(requestedSessionId);
+      return store.get(requestedSessionId, workspaceId);
+    },
+    async list(requestedSessionId, options) {
+      assertOwned(requestedSessionId);
+      return store.list(requestedSessionId, options);
+    },
+    async update(input) {
+      assertOwned(sessionOf(input));
+      return fence(() => store.update(input));
+    },
+    async setLifecycle(input) {
+      assertOwned(sessionOf(input));
+      return fence(() => store.setLifecycle(input));
+    },
+    async select(requestedSessionId, workspaceId) {
+      assertOwned(requestedSessionId);
+      return fence(() => store.select(requestedSessionId, workspaceId));
+    },
+    async getActive(requestedSessionId) {
+      assertOwned(requestedSessionId);
+      return store.getActive(requestedSessionId);
+    },
+    async submitCandidate(input) {
+      assertOwned(sessionOf(input));
+      return fence(() => store.submitCandidate(input));
+    },
+    async publishCandidate(requestedSessionId, workspaceId, operationId) {
+      assertOwned(requestedSessionId);
+      return fence(() =>
+        store.publishCandidate(
+          requestedSessionId,
+          workspaceId,
+          operationId
+        )
+      );
+    },
+    async getCandidate(requestedSessionId, workspaceId, operationId) {
+      assertOwned(requestedSessionId);
+      return store.getCandidate(
+        requestedSessionId,
+        workspaceId,
+        operationId
+      );
+    },
+  };
+}
+
+export function createInMemoryWorkingContextPersistence(): WorkingContextPersistence {
+  const records = new Map<
+    string,
+    Map<string, StoredWorkingContextRecord>
+  >();
+  const active = new Map<string, string>();
+  return {
+    async load(sessionId, workspaceId) {
+      const record = records.get(sessionId)?.get(workspaceId);
+      return record === undefined ? null : cloneRecord(record);
+    },
+    async save(sessionId, record) {
+      let sessionRecords = records.get(sessionId);
+      if (sessionRecords === undefined) {
+        sessionRecords = new Map();
+        records.set(sessionId, sessionRecords);
+      }
+      sessionRecords.set(
+        record.workspace.workspaceId,
+        cloneRecord(record)
+      );
+    },
+    async listWorkspaceIds(sessionId) {
+      return [...(records.get(sessionId)?.keys() ?? [])].sort();
+    },
+    async loadActive(sessionId) {
+      return active.get(sessionId) ?? null;
+    },
+    async saveActive(sessionId, workspaceId) {
+      if (workspaceId === null) {
+        active.delete(sessionId);
+      } else {
+        active.set(sessionId, workspaceId);
+      }
+    },
+  };
+}
+
+export interface FileWorkingContextPersistenceOptions {
+  dataDir: string;
+}
+
+function safeSegment(
+  value: string,
+  label: string,
+  pattern: RegExp
+): string {
+  if (!pattern.test(value) || value.includes("..")) {
+    throw invalidRequest(`${label} is not a safe path segment`);
+  }
+  return value;
+}
+
+function isNotFound(error: unknown): boolean {
+  return (
+    isRecord(error) &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
+}
+
+export function createFileWorkingContextPersistence(
+  options: FileWorkingContextPersistenceOptions
+): WorkingContextPersistence {
+  if (!isRecord(options) || !isNonEmptyString(options.dataDir)) {
+    throw invalidRequest("file workspace persistence requires a dataDir");
+  }
+  const dataDir = options.dataDir;
+  const sessionDir = (sessionId: SessionId): string =>
+    join(
+      dataDir,
+      safeSegment(sessionId, "sessionId", SESSION_ID_PATTERN)
+    );
+  const workspacePath = (
+    sessionId: SessionId,
+    workspaceId: string
+  ): string =>
+    join(
+      sessionDir(sessionId),
+      `${safeSegment(workspaceId, "workspaceId", WORKSPACE_ID_PATTERN)}.json`
+    );
+  const activePath = (sessionId: SessionId): string =>
+    join(sessionDir(sessionId), "active.json");
+
+  const writeJson = async (
+    path: string,
+    value: unknown
+  ): Promise<void> => {
+    const temporary = `${path}.tmp-${randomUUID()}`;
+    try {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(temporary, JSON.stringify(value), "utf8");
+      await rename(temporary, path);
+    } catch (error) {
+      try {
+        await unlink(temporary);
+      } catch {
+        // The temporary file may not exist.
+      }
+      throw new WorkingContextError(
+        "storage_unavailable",
+        `workspace write failed: ${errorMessage(error)}`,
+        { cause: error }
+      );
+    }
+  };
+
+  const readJson = async (path: string): Promise<unknown | null> => {
+    try {
+      return JSON.parse(await readFile(path, "utf8"));
+    } catch (error) {
+      if (isNotFound(error)) {
+        return null;
+      }
+      if (error instanceof SyntaxError) {
+        throw workspaceError(
+          "workspace_corrupt",
+          `workspace file is not valid JSON: ${path}`
+        );
+      }
+      throw new WorkingContextError(
+        "storage_unavailable",
+        `workspace read failed: ${errorMessage(error)}`,
+        { cause: error }
+      );
+    }
+  };
+
+  return {
+    async load(sessionId, workspaceId) {
+      return readJson(workspacePath(sessionId, workspaceId));
+    },
+    async save(sessionId, record) {
+      await writeJson(
+        workspacePath(sessionId, record.workspace.workspaceId),
+        record
+      );
+    },
+    async listWorkspaceIds(sessionId) {
+      try {
+        const names = await readdir(sessionDir(sessionId));
+        return names
+          .filter(
+            (name) =>
+              name.endsWith(".json") && name !== "active.json"
+          )
+          .map((name) => name.slice(0, -".json".length))
+          .sort();
+      } catch (error) {
+        if (isNotFound(error)) {
+          return [];
+        }
+        throw new WorkingContextError(
+          "storage_unavailable",
+          `workspace list failed: ${errorMessage(error)}`,
+          { cause: error }
+        );
+      }
+    },
+    async loadActive(sessionId) {
+      const value = await readJson(activePath(sessionId));
+      if (value === null) {
+        return null;
+      }
+      if (
+        !isRecord(value) ||
+        value.formatVersion !== 1 ||
+        !isNonEmptyString(value.workspaceId)
+      ) {
+        throw workspaceError(
+          "workspace_corrupt",
+          "active workspace record is invalid"
+        );
+      }
+      return value.workspaceId;
+    },
+    async saveActive(sessionId, workspaceId) {
+      if (workspaceId === null) {
+        try {
+          await unlink(activePath(sessionId));
+        } catch (error) {
+          if (!isNotFound(error)) {
+            throw new WorkingContextError(
+              "storage_unavailable",
+              `active workspace clear failed: ${errorMessage(error)}`,
+              { cause: error }
+            );
+          }
+        }
+        return;
+      }
+      await writeJson(activePath(sessionId), {
+        formatVersion: 1,
+        workspaceId,
+      });
+    },
+  };
+}

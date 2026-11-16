@@ -51,7 +51,8 @@ export function sameMessageCopy(
     itemMeta?.toolResultStatus === transcriptMeta?.toolResultStatus &&
     itemMeta?.externalExecutionId === transcriptMeta?.externalExecutionId &&
     itemMeta?.synthetic === transcriptMeta?.synthetic &&
-    itemMeta?.kind === transcriptMeta?.kind
+    itemMeta?.kind === transcriptMeta?.kind &&
+    itemMeta?.contextArtifactPage === transcriptMeta?.contextArtifactPage
   );
 }
 

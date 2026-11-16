@@ -111,6 +111,28 @@ export interface ToolBatchCompletionInput {
 }
 
 /**
+ * Persisted tool results, including `running` and partial batches. The
+ * messages are the exact values appended to the Transcript and carry their
+ * assigned ids and sequences.
+ */
+export interface ToolResultPersistenceInput {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+
+  /** Sequence assigned to the first persisted tool message. */
+  firstSequence: number;
+
+  /** Run cancellation signal; admission remains best-effort under abort. */
+  signal: AbortSignal;
+
+  calls: readonly ToolCall[];
+  results: readonly ToolResult[];
+  messages: readonly MindMessage[];
+  deferred: number;
+}
+
+/**
  * Optional, default-absent completion seam. It runs only after a tool batch
  * has been fully persisted. Returning `{ endRun: true }` asks P2 to end the
  * current Run; the callback cannot execute tools, change history, or widen
@@ -136,6 +158,24 @@ export interface AgentLoopDependencies {
    * tool results are persisted.
    */
   onToolBatchCommitted?: (input: ToolBatchCompletionInput) => void;
+
+  /**
+   * Optional awaitable result-admission port. It runs after every persisted
+   * tool batch, including `running` and partial batches, and never executes a
+   * tool, calls a model, or changes the Run outcome. A rejection is reported
+   * through `onToolResultAcceptanceError` and does not rewrite persisted
+   * execution facts. Implementations must honor `input.signal` and remain
+   * bounded; the loop awaits them.
+   */
+  acceptToolResults?: (
+    input: ToolResultPersistenceInput
+  ) => Promise<void> | void;
+
+  /** Observes an admission failure without failing the Run. */
+  onToolResultAcceptanceError?: (
+    error: unknown,
+    input: ToolResultPersistenceInput
+  ) => void;
 
   /** Defaults to Date.now. Injectable for deterministic tests. */
   clock?: () => number;

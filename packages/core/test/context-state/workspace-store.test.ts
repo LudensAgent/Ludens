@@ -1,0 +1,1515 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  createFencedWorkingContextStore,
+  createFileWorkingContextPersistence,
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+  validateWorkingContextLimits,
+  type StoredWorkingContextRecord,
+} from "@ludens/core/context-state/workspace-store.ts";
+import { isWorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
+import {
+  DEFAULT_WORKING_CONTEXT_LIMITS,
+  type WorkingContextStore,
+} from "@ludens/core/context-state/workspace-types.ts";
+import { createClock } from "../session/helpers.ts";
+import {
+  SESSION,
+  createTestStore,
+  expectWorkspaceError,
+  updateOf,
+} from "./workspace-test-helpers.ts";
+
+test("creates, selects, reads, and lists a workspace", async () => {
+  const { store } = createTestStore();
+  const created = await store.create({
+    sessionId: SESSION,
+    taskRef: "task_1",
+    summary: "Find a safe site",
+  });
+  assert.equal(created.workspaceId, "ws_1");
+  assert.equal(created.revision, 1);
+  assert.equal(created.lifecycle, "open");
+  assert.equal(created.taskRef, "task_1");
+  assert.equal(created.worldBindingKey, "world:test");
+  assert.deepEqual(created.findings, []);
+
+  const active = await store.getActive(SESSION);
+  assert.equal(active?.workspaceId, "ws_1");
+
+  const loaded = await store.get(SESSION, "ws_1");
+  assert.deepEqual(loaded, created);
+  assert.equal(await store.get(SESSION, "ws_missing"), null);
+
+  const list = await store.list(SESSION);
+  assert.deepEqual(list, [
+    {
+      workspaceId: "ws_1",
+      taskRef: "task_1",
+      lifecycle: "open",
+      revision: 1,
+      summary: "Find a safe site",
+      updatedAt: created.updatedAt,
+    },
+  ]);
+
+  const second = await store.create({
+    sessionId: SESSION,
+    summary: "Second task",
+  });
+  assert.equal(second.workspaceId, "ws_2");
+  await store.select(SESSION, "ws_1");
+  assert.equal((await store.getActive(SESSION))?.workspaceId, "ws_1");
+  assert.equal((await store.list(SESSION)).length, 2);
+});
+
+test("updates with CAS, idempotency, and no partial writes", async () => {
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION, summary: "initial" });
+
+  const updated = await store.update(
+    updateOf(1, "call_1", {
+      summary: "revised",
+      addFindings: [
+        {
+          statement: "The site is flat",
+          kind: "extracted",
+          evidenceRefs: ["world:site"],
+        },
+      ],
+      addConstraints: [
+        { text: "Keep the base within 10 blocks", evidenceRefs: ["rule:1"] },
+      ],
+      addUncertainties: ["Water source unknown"],
+      addConflicts: ["Two maps disagree"],
+      addPendingQueries: ["Check the north side"],
+      addDecisionRefs: ["decision:1"],
+      addEvidenceRefs: ["evidence:1"],
+      addArtifactRefs: ["ctx-artifact:one"],
+    })
+  );
+  assert.equal(updated.revision, 2);
+  assert.equal(updated.summary, "revised");
+  assert.equal(updated.findings.length, 1);
+  assert.equal(updated.findings[0].statement, "The site is flat");
+  assert.equal(updated.findings[0].kind, "extracted");
+  assert.deepEqual(updated.findings[0].evidenceRefs, ["world:site"]);
+  assert.equal(updated.constraints.length, 1);
+  assert.deepEqual(updated.uncertainties, ["Water source unknown"]);
+  assert.deepEqual(updated.conflicts, ["Two maps disagree"]);
+  assert.deepEqual(updated.pendingQueries, ["Check the north side"]);
+  assert.deepEqual(updated.decisionRefs, ["decision:1"]);
+  assert.deepEqual(updated.evidenceRefs, ["evidence:1"]);
+  assert.deepEqual(updated.artifactRefs, ["ctx-artifact:one"]);
+
+  const retried = await store.update(
+    updateOf(1, "call_1", { summary: "should not apply" })
+  );
+  assert.equal(retried.revision, 2);
+  assert.equal(retried.summary, "revised");
+
+  await expectWorkspaceError(
+    store.update(updateOf(1, "call_2", { summary: "stale" })),
+    "revision_conflict"
+  );
+  const current = await store.get(SESSION, "ws_1");
+  assert.equal(current?.summary, "revised");
+  assert.equal(current?.revision, 2);
+
+  const reopened = await store.update(
+    updateOf(2, "call_3", { lifecycle: "suspended" })
+  );
+  assert.equal(reopened.lifecycle, "suspended");
+  assert.equal(await store.getActive(SESSION), null);
+  await store.select(SESSION, "ws_1");
+  assert.equal((await store.getActive(SESSION))?.lifecycle, "suspended");
+  await expectWorkspaceError(
+    store.update(
+      updateOf(3, "call_4", { summary: "x".repeat(2_001) })
+    ),
+    "budget_exceeded"
+  );
+});
+
+test("enforces counts, string limits, and total size without mutating", async () => {
+  const { store } = createTestStore({
+    limits: {
+      maxFindings: 1,
+      maxSummaryChars: 5,
+      maxTotalChars: 1_200,
+    },
+  });
+  await store.create({ sessionId: SESSION });
+  await expectWorkspaceError(
+    store.create({ sessionId: SESSION, summary: "too long" }),
+    "budget_exceeded"
+  );
+  await expectWorkspaceError(
+    store.update(
+      updateOf(1, "call_1", {
+        addFindings: [
+          { statement: "one", kind: "extracted" },
+          { statement: "two", kind: "inferred" },
+        ],
+      })
+    ),
+    "budget_exceeded"
+  );
+  const unchanged = await store.get(SESSION, "ws_1");
+  assert.equal(unchanged?.revision, 1);
+  assert.equal(unchanged?.findings.length, 0);
+
+  await expectWorkspaceError(
+    store.update(updateOf(1, "call_2", { summary: "123456" })),
+    "budget_exceeded"
+  );
+});
+
+test("suspends and closes with selection cleanup and read-only closure", async () => {
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION });
+  const suspended = await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_s",
+    lifecycle: "suspended",
+  });
+  assert.equal(suspended.lifecycle, "suspended");
+  assert.equal(await store.getActive(SESSION), null);
+
+  const retry = await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_s",
+    lifecycle: "suspended",
+  });
+  assert.equal(retry.revision, 2);
+
+  const closed = await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_c",
+    lifecycle: "closed",
+  });
+  assert.equal(closed.lifecycle, "closed");
+  assert.equal(await store.getActive(SESSION), null);
+  assert.equal((await store.get(SESSION, "ws_1"))?.lifecycle, "closed");
+  await expectWorkspaceError(
+    store.update(updateOf(3, "call_u", { summary: "late" })),
+    "workspace_closed"
+  );
+  await expectWorkspaceError(
+    store.select(SESSION, "ws_1"),
+    "workspace_closed"
+  );
+  await expectWorkspaceError(
+    store.setLifecycle({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 3,
+      operationId: "call_c2",
+      lifecycle: "closed",
+    }),
+    "workspace_closed"
+  );
+});
+
+test("isolates workspaces and enforces the workspace count", async () => {
+  const { store } = createTestStore({ limits: { maxWorkspacesPerSession: 2 } });
+  const first = await store.create({
+    sessionId: SESSION,
+    summary: "first",
+  });
+  const second = await store.create({
+    sessionId: SESSION,
+    summary: "second",
+  });
+  assert.notEqual(first.workspaceId, second.workspaceId);
+  await store.update(
+    updateOf(1, "call_1", {
+      workspaceId: first.workspaceId,
+      addConstraints: [{ text: "Only first" }],
+    })
+  );
+  const firstCurrent = await store.get(SESSION, first.workspaceId);
+  const secondCurrent = await store.get(SESSION, second.workspaceId);
+  assert.equal(firstCurrent?.constraints.length, 1);
+  assert.equal(secondCurrent?.constraints.length, 0);
+  await expectWorkspaceError(
+    store.create({ sessionId: SESSION, summary: "third" }),
+    "budget_exceeded"
+  );
+  assert.equal(
+    await store.get("ses_other", first.workspaceId),
+    null
+  );
+  await expectWorkspaceError(
+    store.select("ses_other", first.workspaceId),
+    "workspace_not_found"
+  );
+});
+
+test("fails closed on corrupt or unknown stored records", async () => {
+  const persistence = createInMemoryWorkingContextPersistence();
+  const { store } = createTestStore({ persistence });
+  await store.create({ sessionId: SESSION });
+  const record = (await persistence.load(
+    SESSION,
+    "ws_1"
+  )) as StoredWorkingContextRecord;
+  assert.ok(record !== undefined);
+  await persistence.save(SESSION, {
+    ...record,
+    formatVersion: 2 as never,
+  });
+  await expectWorkspaceError(
+    store.get(SESSION, "ws_1"),
+    "workspace_corrupt"
+  );
+  await expectWorkspaceError(
+    store.list(SESSION),
+    "workspace_corrupt"
+  );
+
+  const broken = createInMemoryWorkingContextPersistence();
+  const brokenStore = createTestStore({ persistence: broken }).store;
+  await brokenStore.create({ sessionId: SESSION });
+  const original = (await broken.load(
+    SESSION,
+    "ws_1"
+  )) as StoredWorkingContextRecord;
+  await broken.save(SESSION, {
+    ...original,
+    workspace: { ...original.workspace, revision: 0 },
+  });
+  await expectWorkspaceError(
+    brokenStore.get(SESSION, "ws_1"),
+    "workspace_corrupt"
+  );
+});
+
+test("persists records and selection through a file backend", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-workspace-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const firstPersistence = createFileWorkingContextPersistence({ dataDir });
+  const first = createTestStore({ persistence: firstPersistence });
+  const created = await first.store.create({
+    sessionId: SESSION,
+    taskRef: "task_file",
+    summary: "persisted",
+  });
+  await first.store.update(
+    updateOf(1, "call_1", {
+      addConstraints: [{ text: "Persisted constraint" }],
+    })
+  );
+  await first.store.create({
+    sessionId: SESSION,
+    summary: "second",
+  });
+  await first.store.select(SESSION, created.workspaceId);
+  assert.equal(
+    await firstPersistence.loadActive(SESSION),
+    created.workspaceId
+  );
+
+  const secondPersistence = createFileWorkingContextPersistence({ dataDir });
+  const second = createTestStore({ persistence: secondPersistence });
+  const active = await second.store.getActive(SESSION);
+  assert.equal(active?.workspaceId, "ws_1");
+  assert.equal(active?.revision, 2);
+  assert.equal(active?.constraints[0].text, "Persisted constraint");
+  assert.equal((await second.store.list(SESSION)).length, 2);
+
+  const submittedFileCandidate = await first.store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_file_commit",
+    draft: draftOf({ expectedRevision: 2 }) as never,
+  });
+  assert.equal(submittedFileCandidate.status, "accepted_pending_commit");
+  assert.notEqual(
+    await second.store.getCandidate(
+      SESSION,
+      "ws_1",
+      "call_file_commit"
+    ),
+    null
+  );
+  const filePublished = await second.store.publishCandidate(
+    SESSION,
+    "ws_1",
+    "call_file_commit"
+  );
+  assert.equal(filePublished.revision, 3);
+
+  const closed = await second.store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 3,
+    operationId: "call_close",
+    lifecycle: "closed",
+  });
+  assert.equal(closed.lifecycle, "closed");
+  const third = createTestStore({
+    persistence: createFileWorkingContextPersistence({ dataDir }),
+  });
+  assert.equal(await third.store.getActive(SESSION), null);
+  assert.equal((await third.store.get(SESSION, "ws_1"))?.lifecycle, "closed");
+});
+
+test("fails closed on invalid JSON and unsafe workspace ids", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-workspace-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const persistence = createFileWorkingContextPersistence({ dataDir });
+  const { store } = createTestStore({ persistence });
+  await store.create({ sessionId: SESSION });
+  await writeFile(join(dataDir, SESSION, "ws_1.json"), "{bad", "utf8");
+  await expectWorkspaceError(
+    store.get(SESSION, "ws_1"),
+    "workspace_corrupt"
+  );
+  await expectWorkspaceError(
+    store.get(SESSION, "../escape"),
+    "invalid_request"
+  );
+});
+
+test("binds fenced writes to one session and the ownership fence", async () => {
+  const { store } = createTestStore();
+  const fencedCalls: string[] = [];
+  const fenced = createFencedWorkingContextStore(
+    store,
+    SESSION,
+    async (task) => {
+      fencedCalls.push("fence");
+      return task();
+    }
+  );
+  const created = await fenced.create({
+    sessionId: SESSION,
+    summary: "fenced",
+  });
+  assert.equal(created.workspaceId, "ws_1");
+  assert.deepEqual(fencedCalls, ["fence"]);
+  assert.equal((await fenced.getActive(SESSION))?.workspaceId, "ws_1");
+  assert.deepEqual(fencedCalls, ["fence"]);
+  assert.equal((await fenced.get(SESSION, "ws_1"))?.workspaceId, "ws_1");
+  assert.equal((await fenced.list(SESSION)).length, 1);
+
+  const updated = await fenced.update(
+    updateOf(1, "call_update", { summary: "fenced update" })
+  );
+  assert.equal(updated.revision, 2);
+  const suspended = await fenced.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_suspend",
+    lifecycle: "suspended",
+  });
+  assert.equal(suspended.lifecycle, "suspended");
+  const selected = await fenced.select(SESSION, "ws_1");
+  assert.equal(selected.workspaceId, "ws_1");
+  assert.equal(fencedCalls.length, 4);
+  const submitted = await fenced.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 3,
+    operationId: "call_candidate",
+    draft: draftOf({ expectedRevision: 3 }) as never,
+  });
+  assert.equal(submitted.status, "accepted_pending_commit");
+  assert.notEqual(
+    await fenced.getCandidate(SESSION, "ws_1", "call_candidate"),
+    null
+  );
+  const published = await fenced.publishCandidate(
+    SESSION,
+    "ws_1",
+    "call_candidate"
+  );
+  assert.equal(published.revision, 4);
+
+  await expectWorkspaceError(
+    fenced.create({ sessionId: "ses_2" }),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    fenced.select("ses_2", "ws_1"),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    fenced.submitCandidate({
+      sessionId: "ses_2",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      operationId: "call_cross",
+      draft: draftOf() as never,
+    }),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    fenced.publishCandidate("ses_2", "ws_1", "call_cross"),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    fenced.getCandidate("ses_2", "ws_1", "call_cross"),
+    "invalid_request"
+  );
+
+  const rejecting = createFencedWorkingContextStore(
+    store,
+    SESSION,
+    async () => {
+      throw new Error("lease lost");
+    }
+  );
+  await assert.rejects(
+    rejecting.update(updateOf(1, "call_x", { summary: "no" })),
+    /lease lost/
+  );
+});
+
+test("allows lifecycle changes when current content limits are lower", async () => {
+  const persistence = createInMemoryWorkingContextPersistence();
+  const wide = createTestStore({
+    persistence,
+    limits: { maxSummaryChars: 2_000 },
+  });
+  const workspace = await wide.store.create({
+    sessionId: SESSION,
+    summary: "x".repeat(300),
+  });
+  const narrow = createTestStore({
+    persistence,
+    limits: { maxSummaryChars: 5 },
+  });
+  const suspended = await narrow.store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: workspace.workspaceId,
+    expectedRevision: 1,
+    operationId: "call_suspend",
+    lifecycle: "suspended",
+  });
+  assert.equal(suspended.lifecycle, "suspended");
+  const closed = await narrow.store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: workspace.workspaceId,
+    expectedRevision: 2,
+    operationId: "call_close",
+    lifecycle: "closed",
+  });
+  assert.equal(closed.lifecycle, "closed");
+});
+
+test("validates construction and limits", async () => {
+  assert.throws(
+    () =>
+      createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        limits: { maxFindings: 0 },
+      }),
+    (error: unknown) => {
+      assert.equal(isWorkingContextError(error), true);
+      assert.equal((error as { code: string }).code, "invalid_request");
+      return true;
+    }
+  );
+  assert.throws(
+    () => validateWorkingContextLimits({ ...DEFAULT_WORKING_CONTEXT_LIMITS, maxListItems: -1 }),
+    (error: unknown) => {
+      assert.equal(isWorkingContextError(error), true);
+      return true;
+    }
+  );
+  assert.throws(
+    () => createWorkingContextStore({ persistence: {} as never }),
+    (error: unknown) => {
+      assert.equal(isWorkingContextError(error), true);
+      return true;
+    }
+  );
+  assert.throws(
+    () => createFileWorkingContextPersistence({ dataDir: "" }),
+    (error: unknown) => {
+      assert.equal(isWorkingContextError(error), true);
+      return true;
+    }
+  );
+  assert.throws(
+    () =>
+      createFencedWorkingContextStore(
+        {} as unknown as WorkingContextStore,
+        SESSION,
+        async (task) => task()
+      ),
+    (error: unknown) => {
+      assert.equal(isWorkingContextError(error), true);
+      return true;
+    }
+  );
+});
+
+function draftOf(
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    summary: "Distilled summary",
+    findings: [
+      {
+        id: "f1",
+        statement: "The site is flat",
+        kind: "extracted",
+        evidenceRefs: [{ ref: "world:site" }],
+      },
+    ],
+    constraints: [{ text: "Stay inside", evidenceRefs: [{ ref: "rule:1" }] }],
+    uncertainties: ["Water unknown"],
+    coverage: {
+      reviewedRefs: [
+        { ref: "world:site", ranges: [{ offset: 0, endOffset: 4 }] },
+      ],
+      omittedRefs: ["world:other"],
+      unresolved: ["Check the north side"],
+    },
+    releaseCandidates: ["ctx-artifact:one"],
+    ...overrides,
+  };
+}
+
+test("stages and publishes a distillation candidate", async () => {
+  const { store, persistence } = createTestStore();
+  await store.create({ sessionId: SESSION });
+  const submitted = await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_commit",
+    draft: draftOf() as never,
+  });
+  assert.equal(submitted.status, "accepted_pending_commit");
+  if (submitted.status !== "accepted_pending_commit") {
+    return;
+  }
+  assert.equal(submitted.candidateId, "dc_1");
+  const pending = await store.getCandidate(
+    SESSION,
+    "ws_1",
+    "call_commit"
+  );
+  assert.equal(pending?.candidateId, "dc_1");
+  const before = await store.get(SESSION, "ws_1");
+  assert.equal(before?.revision, 1);
+  assert.equal(before?.findings.length, 0);
+
+  const published = await store.publishCandidate(
+    SESSION,
+    "ws_1",
+    "call_commit"
+  );
+  assert.equal(published.revision, 2);
+  assert.equal(published.summary, "Distilled summary");
+  assert.equal(published.findings.length, 1);
+  assert.equal(published.findings[0].id, "f1");
+  assert.equal(published.findings[0].kind, "extracted");
+  assert.deepEqual(published.findings[0].evidenceRefs, ["world:site"]);
+  assert.equal(published.constraints.length, 1);
+  assert.deepEqual(published.uncertainties, ["Water unknown"]);
+  assert.deepEqual(published.pendingQueries, ["Check the north side"]);
+  assert.deepEqual(published.coverage, {
+    reviewedRefs: [
+      {
+        ref: "world:site",
+        ranges: [{ offset: 0, endOffset: 4 }],
+      },
+    ],
+    omittedRefs: ["world:other"],
+    unresolved: ["Check the north side"],
+    partialRefs: [],
+    unverifiedRefs: [],
+  });
+  assert.deepEqual(published.releaseCandidates, ["ctx-artifact:one"]);
+  assert.equal(
+    published.evidenceRefs.includes("world:site"),
+    true
+  );
+  assert.equal(
+    published.artifactRefs.includes("ctx-artifact:one"),
+    true
+  );
+  assert.equal(
+    await store.getCandidate(SESSION, "ws_1", "call_commit"),
+    null
+  );
+
+  const retried = await store.publishCandidate(
+    SESSION,
+    "ws_1",
+    "call_commit"
+  );
+  assert.equal(retried.revision, 2);
+  const resubmitted = await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_commit",
+    draft: draftOf() as never,
+  });
+  assert.deepEqual(resubmitted, {
+    status: "already_published",
+    workspaceId: "ws_1",
+    revision: 2,
+  });
+  const record = (await persistence.load(
+    SESSION,
+    "ws_1"
+  )) as StoredWorkingContextRecord;
+  assert.deepEqual(record.candidates, []);
+});
+
+test("candidate CAS, idempotency, bounds, and closed workspaces", async () => {
+  const { store } = createTestStore({
+    limits: { maxCandidates: 1 },
+  });
+  await store.create({ sessionId: SESSION });
+  const first = await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_one",
+    draft: draftOf() as never,
+  });
+  assert.equal(first.status, "accepted_pending_commit");
+  const repeated = await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_one",
+    draft: draftOf() as never,
+  });
+  assert.equal(
+    repeated.status === "accepted_pending_commit" ? repeated.candidateId : "",
+    first.status === "accepted_pending_commit" ? first.candidateId : ""
+  );
+  await expectWorkspaceError(
+    store.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      operationId: "call_two",
+      draft: draftOf() as never,
+    }),
+    "budget_exceeded"
+  );
+  await store.update(updateOf(1, "call_update", { summary: "newer" }));
+  const conflicted = await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_stale",
+    draft: draftOf() as never,
+  }).catch((error: unknown) => error);
+  assert.equal(isWorkingContextError(conflicted), true);
+  assert.equal(
+    (conflicted as { code: string }).code,
+    "revision_conflict"
+  );
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_1", "call_one"),
+    "revision_conflict"
+  );
+  assert.notEqual(
+    await store.getCandidate(SESSION, "ws_1", "call_one"),
+    null
+  );
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_close",
+    lifecycle: "closed",
+  });
+  await expectWorkspaceError(
+    store.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 3,
+      operationId: "call_closed",
+      draft: draftOf({ expectedRevision: 3 }) as never,
+    }),
+    "workspace_closed"
+  );
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_1", "call_missing"),
+    "candidate_not_found"
+  );
+});
+
+test("fails closed on a malformed stored candidate", async () => {
+  const persistence = createInMemoryWorkingContextPersistence();
+  const { store } = createTestStore({ persistence });
+  await store.create({ sessionId: SESSION });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_commit",
+    draft: draftOf() as never,
+  });
+  const record = (await persistence.load(
+    SESSION,
+    "ws_1"
+  )) as StoredWorkingContextRecord;
+  await persistence.save(
+    SESSION,
+    {
+      ...record,
+      candidates: [{ ...record.candidates![0], draft: { bad: true } }],
+    } as unknown as StoredWorkingContextRecord
+  );
+  await expectWorkspaceError(
+    store.get(SESSION, "ws_1"),
+    "workspace_corrupt"
+  );
+});
+
+test("rejects malformed distillation drafts before staging", async () => {
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION });
+  const base = draftOf();
+  const variants: Array<Record<string, unknown>> = [
+    { summary: "x".repeat(2_001) },
+    { findings: "x" },
+    {
+      findings: [
+        { id: "f", statement: "x", kind: "extracted", evidenceRefs: [] },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "guess",
+          evidenceRefs: [{ ref: "r" }],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+        },
+        {
+          id: "f",
+          statement: "y",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: "x",
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r", contentHash: 1 }],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r", ranges: {} }],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [
+            { ref: "r", ranges: [{ offset: -1, endOffset: 1 }] },
+          ],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+          assumptions: "x",
+        },
+      ],
+    },
+    { constraints: "x" },
+    { constraints: [{ text: "", evidenceRefs: [{ ref: "r" }] }] },
+    { constraints: [{ text: "x", evidenceRefs: [] }] },
+    { uncertainties: "x" },
+    { uncertainties: [""] },
+    { coverage: {} },
+    { coverage: { reviewedRefs: "x", omittedRefs: [], unresolved: [] } },
+    { coverage: { reviewedRefs: [], omittedRefs: "x", unresolved: [] } },
+    { coverage: { reviewedRefs: [], omittedRefs: [], unresolved: "x" } },
+    { coverage: { reviewedRefs: [], omittedRefs: [], unresolved: [""] } },
+    {
+      coverage: {
+        reviewedRefs: [{ ref: "r", ranges: "x" }],
+        omittedRefs: [],
+        unresolved: [],
+      },
+    },
+    { releaseCandidates: "x" },
+    { releaseCandidates: ["not-an-artifact"] },
+    { workspaceId: "ws_other" },
+    { coverage: 1 },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [1],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r", freshness: "bad" }],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+          assumptions: [""],
+        },
+      ],
+    },
+    {
+      coverage: {
+        reviewedRefs: [],
+        omittedRefs: [],
+        unresolved: [],
+        partialRefs: "x",
+      },
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+          assumptions: ["a".repeat(1_001)],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+          applicability: [""],
+        },
+      ],
+    },
+    {
+      findings: [
+        {
+          id: "f",
+          statement: "x",
+          kind: "extracted",
+          evidenceRefs: Array.from({ length: 129 }, () => ({
+            ref: "r",
+          })),
+        },
+      ],
+    },
+  ];
+  for (const [index, variant] of variants.entries()) {
+    await assert.rejects(
+      store.submitCandidate({
+        sessionId: SESSION,
+        workspaceId: "ws_1",
+        expectedRevision: 1,
+        operationId: `call_bad_${index}`,
+        draft: { ...base, ...variant } as never,
+      }),
+      (error: unknown) => {
+        assert.equal(
+          isWorkingContextError(error),
+          true,
+          `variant ${index}`
+        );
+        const code = (error as { code: string }).code;
+        assert.equal(
+          code === "invalid_request" || code === "budget_exceeded",
+          true,
+          `variant ${index} code ${code}`
+        );
+        return true;
+      }
+    );
+  }
+  await expectWorkspaceError(
+    store.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      operationId: "call_total",
+      draft: {
+        ...base,
+        findings: Array.from({ length: 64 }, (_, index) => ({
+          id: `f${index}`,
+          statement: "x".repeat(1_000),
+          kind: "extracted",
+          evidenceRefs: [{ ref: "r" }],
+        })),
+      } as never,
+    }),
+    "budget_exceeded"
+  );
+  await expectWorkspaceError(
+    store.submitCandidate(null as never),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    store.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 0,
+      operationId: "call_rev_zero",
+      draft: draftOf() as never,
+    }),
+    "invalid_request"
+  );
+  await expectWorkspaceError(
+    store.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_missing",
+      expectedRevision: 1,
+      operationId: "call_missing",
+      draft: draftOf({ workspaceId: "ws_missing" }) as never,
+    }),
+    "workspace_not_found"
+  );
+});
+
+test("fails closed on malformed stored candidates", async () => {
+  const persistence = createInMemoryWorkingContextPersistence();
+  const { store } = createTestStore({ persistence });
+  await store.create({ sessionId: SESSION });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_base",
+    draft: draftOf() as never,
+  });
+  const base = (await persistence.load(
+    SESSION,
+    "ws_1"
+  )) as StoredWorkingContextRecord;
+  const candidate = base.candidates![0];
+  await persistence.save(SESSION, {
+    ...structuredClone(base),
+    candidates: undefined,
+  } as unknown as StoredWorkingContextRecord);
+  assert.notEqual(await store.get(SESSION, "ws_1"), null);
+  await persistence.save(SESSION, structuredClone(base));
+  const variants: Array<(record: StoredWorkingContextRecord) => unknown> = [
+    (record) => ({ ...record, candidates: [{}] }),
+    (record) => ({ ...record, candidates: {} }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, expectedRevision: 2 },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, draft: { ...candidate.draft, findings: [{}] } },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                ...candidate.draft.findings[0],
+                applicability: "x",
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, candidateId: "" },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, sessionId: "ses_other" },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, expectedRevision: 0 },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, createdAt: -1 },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, draft: { ...candidate.draft, summary: 1 } },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        { ...candidate, draft: { ...candidate.draft, findings: "x" } },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                id: "f",
+                statement: "x",
+                kind: "extracted",
+                evidenceRefs: "x",
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                id: "f",
+                statement: "x",
+                kind: "extracted",
+                evidenceRefs: [{ ref: "r", contentHash: "bad" }],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                id: "f",
+                statement: "x",
+                kind: "extracted",
+                evidenceRefs: [{ ref: "r", ranges: "x" }],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                id: "f",
+                statement: "x",
+                kind: "extracted",
+                evidenceRefs: [{ ref: "r" }],
+                assumptions: "x",
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: { ...candidate.draft, constraints: [{}] },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: { ...candidate.draft, uncertainties: "x" },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: { ...candidate.draft, coverage: {} },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            coverage: {
+              reviewedRefs: "x",
+              omittedRefs: [],
+              unresolved: [],
+            },
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: { ...candidate.draft, releaseCandidates: "x" },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      workspace: { ...record.workspace, coverage: 1 },
+    }),
+    (record) => ({
+      ...record,
+      workspace: {
+        ...record.workspace,
+        coverage: { reviewedRefs: "x", omittedRefs: [], unresolved: [] },
+      },
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                ...candidate.draft.findings[0],
+                evidenceRefs: [1],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                ...candidate.draft.findings[0],
+                evidenceRefs: [
+                  { ref: "r", freshness: "bad" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: {
+            ...candidate.draft,
+            findings: [
+              {
+                ...candidate.draft.findings[0],
+                evidenceRefs: [
+                  {
+                    ref: "r",
+                    ranges: [{ offset: 2, endOffset: 1 }],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      candidates: [
+        {
+          ...candidate,
+          draft: { ...candidate.draft, coverage: null },
+        },
+      ],
+    }),
+    (record) => ({
+      ...record,
+      workspace: { ...record.workspace, releaseCandidates: "x" },
+    }),
+  ];
+  for (const [index, mutate] of variants.entries()) {
+    await persistence.save(
+      SESSION,
+      mutate(structuredClone(base)) as StoredWorkingContextRecord
+    );
+    await expectWorkspaceError(
+      store.get(SESSION, "ws_1"),
+      "workspace_corrupt",
+      `candidate variant ${index}`
+    );
+  }
+});
+
+test("rejects duplicate findings and over-budget published coverage", async () => {
+  const { store } = createTestStore({
+    limits: { maxEvidenceRefs: 1 },
+  });
+  await store.create({ sessionId: SESSION });
+  const firstDraft = draftOf({
+    constraints: [
+      { text: "Stay inside", evidenceRefs: [{ ref: "world:site" }] },
+    ],
+    coverage: {
+      reviewedRefs: [{ ref: "world:site" }],
+      omittedRefs: [],
+      unresolved: [],
+    },
+    releaseCandidates: [],
+  });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_one",
+    draft: firstDraft as never,
+  });
+  await store.publishCandidate(SESSION, "ws_1", "call_one");
+
+  const duplicate = draftOf({
+    expectedRevision: 2,
+    findings: [
+      {
+        id: "f1",
+        statement: "Duplicate",
+        kind: "inferred",
+        evidenceRefs: [{ ref: "world:site" }],
+      },
+    ],
+    coverage: {
+      reviewedRefs: [{ ref: "world:site" }],
+      omittedRefs: [],
+      unresolved: [],
+    },
+    releaseCandidates: [],
+  });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_two",
+    draft: duplicate as never,
+  });
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_1", "call_two"),
+    "invalid_request"
+  );
+
+  const overBudget = draftOf({
+    expectedRevision: 2,
+    findings: [
+      {
+        id: "f2",
+        statement: "Another",
+        kind: "inferred",
+        evidenceRefs: [{ ref: "world:other" }],
+      },
+    ],
+    coverage: {
+      reviewedRefs: [{ ref: "world:other" }],
+      omittedRefs: [],
+      unresolved: [],
+    },
+    releaseCandidates: [],
+  });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_three",
+    draft: overBudget as never,
+  });
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_1", "call_three"),
+    "budget_exceeded"
+  );
+});
+
+
+test("rejects an invalid generated candidate id and missing publish targets", async () => {
+  const persistence = createInMemoryWorkingContextPersistence();
+  const invalidStore = createWorkingContextStore({
+    persistence,
+    clock: createClock(),
+    generateId: (prefix) => (prefix === "dc" ? "" : "ws_1"),
+  });
+  await invalidStore.create({ sessionId: SESSION });
+  await expectWorkspaceError(
+    invalidStore.submitCandidate({
+      sessionId: SESSION,
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      operationId: "call_bad_id",
+      draft: draftOf() as never,
+    }),
+    "invalid_request"
+  );
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION });
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_missing", "call_missing"),
+    "workspace_not_found"
+  );
+  assert.equal(
+    await store.getCandidate(SESSION, "ws_missing", "call_missing"),
+    null
+  );
+});
+
+test("rejects publication of a pending candidate after close", async () => {
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION });
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_pending",
+    draft: draftOf() as never,
+  });
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    operationId: "call_close",
+    lifecycle: "closed",
+  });
+  await expectWorkspaceError(
+    store.publishCandidate(SESSION, "ws_1", "call_pending"),
+    "workspace_closed"
+  );
+});
+
+test("trims the operation log when publishing a candidate", async () => {
+  const { store } = createTestStore({
+    limits: { maxOperations: 1 },
+  });
+  await store.create({ sessionId: SESSION });
+  await store.update(updateOf(1, "call_update", { summary: "x" }));
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: "ws_1",
+    expectedRevision: 2,
+    operationId: "call_publish",
+    draft: draftOf({ expectedRevision: 2 }) as never,
+  });
+  const published = await store.publishCandidate(
+    SESSION,
+    "ws_1",
+    "call_publish"
+  );
+  assert.equal(published.revision, 3);
+});

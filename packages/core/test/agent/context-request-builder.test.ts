@@ -27,6 +27,7 @@ import {
   textResponse,
   toolResponse,
 } from "./helpers.ts";
+import { testTool } from "../tools/helpers.ts";
 
 const profile: ContextProfile = {
   mode: "fast",
@@ -744,6 +745,55 @@ test("maps exposure guidance to P3 runtimeGuidance", async () => {
       request.messages.map((message) => message.content),
       ["SYSTEM PROMPT", "PACKAGE GUIDE", "hello"]
     );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("resolves an asynchronous focus before each Model Call", async () => {
+  const harness = await createAgentHarness({
+    responses: [
+      toolResponse([{ id: "call_echo", name: "test__echo" }]),
+      textResponse("done"),
+    ],
+    tools: [
+      testTool({
+        name: "test__echo",
+        async handler() {
+          return { status: "completed", content: "ok" };
+        },
+      }),
+    ],
+    requestBuilderFactory: ({ sessions, model }) => {
+      let revision = 0;
+      return createContextAgentRequestBuilder({
+        engine: engineFor(sessions),
+        model,
+        profile,
+        trigger: { type: "user_input", content: "hello" },
+        focus: async () => {
+          revision += 1;
+          return { stateSummary: `workspace revision ${revision}` };
+        },
+      });
+    },
+  });
+  try {
+    const result = await harness.loop.run(
+      runInputOf(harness),
+      new AbortController().signal
+    );
+    assert.equal(result.endReason, "final_response");
+    const contexts = harness.provider.requests.map(
+      (request) =>
+        request.messages.find(
+          (message) =>
+            message.role === "system" &&
+            (message.content ?? "").includes("Runtime context")
+        )?.content ?? ""
+    );
+    assert.match(contexts[0], /workspace revision 1/);
+    assert.match(contexts[1], /workspace revision 2/);
   } finally {
     await harness.cleanup();
   }

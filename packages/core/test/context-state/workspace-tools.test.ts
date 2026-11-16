@@ -1,0 +1,426 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  createContextManagementPackage,
+  createWorkspaceTools,
+} from "@ludens/core/context-state/workspace-tools.ts";
+import {
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state/workspace-store.ts";
+import {
+  CONTEXT_MANAGEMENT_PACKAGE_ID,
+  DEFAULT_WORKING_CONTEXT_LIMITS,
+  type WorkingContextLimits,
+} from "@ludens/core/context-state/workspace-types.ts";
+import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
+import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import { validateToolArguments } from "@ludens/core/tools/validation.ts";
+import { createClock } from "../session/helpers.ts";
+import { testContext } from "../tools/helpers.ts";
+
+const SESSION = "ses_1";
+
+function createIdFactory() {
+  const counts = new Map<string, number>();
+  return (prefix: "ws" | "wf" | "wc" | "dc"): string => {
+    const next = (counts.get(prefix) ?? 0) + 1;
+    counts.set(prefix, next);
+    return `${prefix}_${next}`;
+  };
+}
+
+function toolOf(
+  limits: Partial<WorkingContextLimits> = {}
+): { tool: RegisteredTool; store: ReturnType<typeof createWorkingContextStore> } {
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    limits: limits,
+    clock: createClock(),
+    generateId: createIdFactory(),
+  });
+  const [tool] = createWorkspaceTools({
+    store,
+    limits: { ...DEFAULT_WORKING_CONTEXT_LIMITS, ...limits },
+  });
+  return { tool, store };
+}
+
+function contextOf(toolCallId: string) {
+  return {
+    ...testContext(),
+    sessionId: SESSION,
+    toolCallId,
+  };
+}
+
+function parsed(result: { content: string }): Record<string, unknown> {
+  return JSON.parse(result.content) as Record<string, unknown>;
+}
+
+test("runs create, read, select, update, suspend, close, and list", async () => {
+  const { tool } = toolOf();
+  const created = await tool.handler(
+    { operation: "create", taskRef: "task_1", summary: "initial" },
+    contextOf("call_create")
+  );
+  assert.equal(created.status, "completed");
+  const workspace = parsed(created);
+  assert.equal(workspace.workspaceId, "ws_1");
+  assert.equal(workspace.revision, 1);
+  assert.equal(created.metadata?.operation, "create");
+  assert.equal(created.metadata?.revision, 1);
+
+  const active = await tool.handler(
+    { operation: "read" },
+    contextOf("call_read")
+  );
+  assert.equal(active.status, "completed");
+  assert.equal(parsed(active).workspaceId, "ws_1");
+
+  const listed = await tool.handler(
+    { operation: "list" },
+    contextOf("call_list")
+  );
+  assert.equal(listed.status, "completed");
+  const summaries = parsed(listed).workspaces as Array<Record<string, unknown>>;
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].workspaceId, "ws_1");
+
+  const updated = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: [
+        {
+          statement: "The ground is flat",
+          kind: "extracted",
+          evidenceRefs: ["world:site"],
+        },
+      ],
+      addConstraints: [{ text: "Stay inside the marked area" }],
+      addUncertainties: ["Water unknown"],
+    },
+    contextOf("call_update")
+  );
+  assert.equal(updated.status, "completed");
+  const updatedWorkspace = parsed(updated);
+  assert.equal(updatedWorkspace.revision, 2);
+  assert.equal(
+    (updatedWorkspace.findings as unknown[]).length,
+    1
+  );
+
+  const retried = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      summary: "must not apply",
+    },
+    contextOf("call_update")
+  );
+  assert.equal(retried.status, "completed");
+  assert.equal(parsed(retried).revision, 2);
+  assert.equal(parsed(retried).summary, "initial");
+
+  const stale = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      summary: "stale",
+    },
+    contextOf("call_stale")
+  );
+  assert.equal(stale.status, "failed");
+  assert.equal(stale.metadata?.errorCode, "revision_conflict");
+
+  const noChange = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 2,
+    },
+    contextOf("call_noop")
+  );
+  assert.equal(noChange.status, "failed");
+  assert.equal(noChange.metadata?.errorCode, "invalid_request");
+
+  const suspended = await tool.handler(
+    {
+      operation: "suspend",
+      workspaceId: "ws_1",
+      expectedRevision: 2,
+    },
+    contextOf("call_suspend")
+  );
+  assert.equal(suspended.status, "completed");
+  assert.equal(parsed(suspended).lifecycle, "suspended");
+  const noActive = await tool.handler(
+    { operation: "read" },
+    contextOf("call_read_none")
+  );
+  assert.equal(noActive.status, "failed");
+  assert.equal(noActive.metadata?.errorCode, "no_active_workspace");
+
+  const selected = await tool.handler(
+    { operation: "select", workspaceId: "ws_1" },
+    contextOf("call_select")
+  );
+  assert.equal(selected.status, "completed");
+
+  const closed = await tool.handler(
+    {
+      operation: "close",
+      workspaceId: "ws_1",
+      expectedRevision: 3,
+    },
+    contextOf("call_close")
+  );
+  assert.equal(closed.status, "completed");
+  assert.equal(parsed(closed).lifecycle, "closed");
+  const readClosed = await tool.handler(
+    { operation: "read", workspaceId: "ws_1" },
+    contextOf("call_read_closed")
+  );
+  assert.equal(readClosed.status, "completed");
+  const updateClosed = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 4,
+      summary: "late",
+    },
+    contextOf("call_late")
+  );
+  assert.equal(updateClosed.status, "failed");
+  assert.equal(updateClosed.metadata?.errorCode, "workspace_closed");
+});
+
+test("rejects invalid operations and arguments with bounded evidence", async () => {
+  const { tool } = toolOf({
+    maxSummaryChars: 5,
+    maxFindings: 1,
+  });
+  const unknown = await tool.handler(
+    { operation: "unknown" },
+    contextOf("call_unknown")
+  );
+  assert.equal(unknown.status, "failed");
+  assert.equal(unknown.metadata?.errorCode, "invalid_request");
+
+  const badSummary = await tool.handler(
+    { operation: "create", summary: 1 },
+    contextOf("call_bad_summary")
+  );
+  assert.equal(badSummary.status, "failed");
+  assert.equal(badSummary.metadata?.errorCode, "invalid_request");
+
+  const missingRevision = await tool.handler(
+    { operation: "update", workspaceId: "ws_1" },
+    contextOf("call_missing_revision")
+  );
+  assert.equal(missingRevision.status, "failed");
+  assert.equal(missingRevision.metadata?.errorCode, "invalid_request");
+
+  await tool.handler(
+    { operation: "create", summary: "ok" },
+    contextOf("call_create")
+  );
+  const badFinding = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: [{ statement: "x", kind: "guess" }],
+    },
+    contextOf("call_bad_finding")
+  );
+  assert.equal(badFinding.status, "failed");
+  assert.equal(badFinding.metadata?.errorCode, "invalid_request");
+
+  const tooLong = await tool.handler(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      summary: "too long",
+    },
+    contextOf("call_too_long")
+  );
+  assert.equal(tooLong.status, "failed");
+  assert.equal(tooLong.metadata?.errorCode, "budget_exceeded");
+  assert.ok(tooLong.content.length <= 1_200);
+  assert.ok(JSON.stringify(tooLong.metadata).length <= 1_200);
+
+  const missing = await tool.handler(
+    { operation: "read", workspaceId: "ws_missing" },
+    contextOf("call_missing")
+  );
+  assert.equal(missing.status, "failed");
+  assert.equal(missing.metadata?.errorCode, "workspace_not_found");
+
+  const invalidArgs = async (
+    args: Record<string, unknown>,
+    callId: string
+  ): Promise<void> => {
+    const result = await tool.handler(args, contextOf(callId));
+    assert.equal(result.status, "failed", callId);
+    assert.equal(
+      result.metadata?.errorCode,
+      "invalid_request",
+      callId
+    );
+  };
+  await invalidArgs({}, "call_no_operation");
+  await invalidArgs({ operation: "select" }, "call_no_workspace");
+  await invalidArgs(
+    { operation: "update", workspaceId: "ws_1", expectedRevision: "x" },
+    "call_bad_revision"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addUncertainties: "x",
+    },
+    "call_bad_uncertainties"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addUncertainties: [""],
+    },
+    "call_empty_uncertainty"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: {},
+    },
+    "call_findings_not_array"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: [1],
+    },
+    "call_finding_not_object"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: [{ kind: "extracted" }],
+    },
+    "call_finding_no_statement"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addFindings: [
+        { statement: "x", kind: "extracted", evidenceRefs: "x" },
+      ],
+    },
+    "call_finding_bad_refs"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addConstraints: {},
+    },
+    "call_constraints_not_array"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addConstraints: [1],
+    },
+    "call_constraint_not_object"
+  );
+  await invalidArgs(
+    {
+      operation: "update",
+      workspaceId: "ws_1",
+      expectedRevision: 1,
+      addConstraints: [{ text: "" }],
+    },
+    "call_constraint_no_text"
+  );
+  await invalidArgs(
+    { operation: "list", limit: 0 },
+    "call_bad_limit"
+  );
+});
+
+test("the management package describes the workspace tool", () => {
+  const catalog = createToolPackageCatalog([
+    createContextManagementPackage(),
+  ]);
+  const pkg = catalog.get(CONTEXT_MANAGEMENT_PACKAGE_ID);
+  assert.ok(pkg !== undefined);
+  assert.deepEqual(pkg.manifest.toolNames, [
+    "context__workspace",
+    "context__commit",
+  ]);
+  assert.equal(pkg.manifest.version, "1.0.0");
+  const discovered = catalog.discover({ query: "context" });
+  assert.equal(discovered.items[0].id, CONTEXT_MANAGEMENT_PACKAGE_ID);
+  assert.equal(discovered.items[0].toolCount, 2);
+  const index = catalog.read({
+    packageId: CONTEXT_MANAGEMENT_PACKAGE_ID,
+  });
+  assert.equal(index.kind, "index");
+  if (index.kind === "index") {
+    assert.match(index.quickGuide, /context__workspace/);
+    assert.deepEqual(index.toolNames, [
+      "context__workspace",
+      "context__commit",
+    ]);
+  }
+});
+
+test("the tool schema accepts a representative update", () => {
+  const { tool } = toolOf();
+  const issues = validateToolArguments(tool.parameters, {
+    operation: "update",
+    workspaceId: "ws_1",
+    expectedRevision: 1,
+    addFindings: [
+      {
+        statement: "x",
+        kind: "extracted",
+        evidenceRefs: ["world:site"],
+      },
+    ],
+    addConstraints: [{ text: "stay inside", evidenceRefs: [] }],
+    addUncertainties: ["water unknown"],
+    addArtifactRefs: ["ctx-artifact:one"],
+  });
+  assert.deepEqual(issues, []);
+});
+
+test("workspace tools declare session side effects and no permissions", () => {
+  const { tool } = toolOf();
+  assert.equal(tool.name, "context__workspace");
+  assert.equal(tool.sideEffect, "session");
+  assert.deepEqual(tool.permissions, []);
+  assert.equal(tool.availability, "available");
+});

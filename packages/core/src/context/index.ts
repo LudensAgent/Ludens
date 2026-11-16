@@ -4,6 +4,7 @@ export * from "@ludens/core/context/abort.ts";
 export * from "@ludens/core/context/token-estimator.ts";
 export * from "@ludens/core/context/tracker.ts";
 export * from "@ludens/core/context/groups.ts";
+export * from "@ludens/core/context/projection.ts";
 export * from "@ludens/core/context/pruner.ts";
 export * from "@ludens/core/context/extractor.ts";
 export * from "@ludens/core/context/truncate.ts";
