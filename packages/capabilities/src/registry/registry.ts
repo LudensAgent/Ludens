@@ -35,7 +35,10 @@ import type {
   LifecycleOperation,
   LifecycleRecord,
   LineageRecord,
+  LockedClosureValidation,
+  LockedClosureValidator,
   MutationOutcome,
+  PublishInput,
   RecordTrialInput,
   RecordUsageInput,
   RecordValidationInput,
@@ -45,6 +48,8 @@ import type {
   RegistryPermission,
   RegistryReadScope,
   RegistrySkillSummary,
+  ReleaseLifecycleInput,
+  ReleaseStatus,
   ReviseCandidateInput,
   SkillDefinition,
   SkillDefinitionInput,
@@ -87,6 +92,7 @@ export interface SkillRegistryOptions {
   readonly store: RegistryStore;
   readonly clock?: () => string;
   readonly idFactory?: () => string;
+  readonly lockedClosureValidator?: LockedClosureValidator;
 }
 
 export interface SkillRegistry {
@@ -127,6 +133,22 @@ export interface SkillRegistry {
     input: RecordUsageInput,
     context: RegistryContext,
   ): Promise<MutationOutcome>;
+  publish(
+    input: PublishInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  deprecate(
+    input: ReleaseLifecycleInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  disable(
+    input: ReleaseLifecycleInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  revokeRegistration(
+    input: ReleaseLifecycleInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
   getMutation(
     mutationId: string,
     context: RegistryContext,
@@ -156,7 +178,7 @@ interface MutationPlan {
 type MutationPlanner = (
   state: RegistryState,
   aggregate: AggregateState,
-) => MutationPlan;
+) => MutationPlan | Promise<MutationPlan>;
 
 function readRegistryContext(value: unknown): RegistryContext {
   const object = readPlainObject(value, "context");
@@ -648,6 +670,76 @@ function readRecordUsageInput(value: unknown): RecordUsageInput {
   });
 }
 
+function readPublishInput(value: unknown): PublishInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    ["target", "policyRef", "mutationId", "expectedRevision"],
+    "input",
+  );
+  const targetObject = readPlainObject(object.target, "input.target");
+
+  let target: PublishInput["target"];
+  if (targetObject.type === "candidate") {
+    assertKnownKeys(
+      targetObject,
+      ["type", "namespace", "skillId", "candidateRevision"],
+      "input.target",
+    );
+    target = deepFreeze({
+      type: "candidate" as const,
+      namespace: readIdentifier(
+        targetObject.namespace,
+        "input.target.namespace",
+      ),
+      skillId: readIdentifier(
+        targetObject.skillId,
+        "input.target.skillId",
+      ),
+      candidateRevision: readInteger(
+        targetObject.candidateRevision,
+        "input.target.candidateRevision",
+        1,
+      ),
+    });
+  } else if (targetObject.type === "base") {
+    assertKnownKeys(targetObject, ["type", "ref"], "input.target");
+    target = deepFreeze({
+      type: "base" as const,
+      ref: validateSkillRef(targetObject.ref, "input.target.ref"),
+    });
+  } else {
+    throw invalidInput("input.target.type", 'must be "candidate" or "base"');
+  }
+
+  return deepFreeze({
+    target,
+    policyRef:
+      object.policyRef === undefined || object.policyRef === null
+        ? null
+        : readNonEmptyString(object.policyRef, "input.policyRef"),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+  });
+}
+
+function readReleaseLifecycleInput(
+  value: unknown,
+): ReleaseLifecycleInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    ["ref", "reason", "mutationId", "expectedRevision"],
+    "input",
+  );
+  return deepFreeze({
+    ref: validateSkillRef(object.ref, "input.ref"),
+    reason: readNonEmptyString(object.reason, "input.reason"),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+  });
+}
+
 function readScope(value: unknown): RegistryReadScope {
   const object = readPlainObject(value, "scope");
   assertKnownKeys(object, ["namespaces", "includeCandidates"], "scope");
@@ -881,6 +973,7 @@ export function createSkillRegistry(
   const store = options.store;
   const clock = options.clock ?? (() => new Date().toISOString());
   const idFactory = options.idFactory ?? (() => randomUUID());
+  const lockedClosureValidator = options.lockedClosureValidator;
   let state: RegistryState | undefined;
   let opened = false;
   let mutationQueue: Promise<void> = Promise.resolve();
@@ -951,7 +1044,7 @@ export function createSkillRegistry(
         );
       }
 
-      const plan = planner(committed, aggregate);
+      const plan = await planner(committed, aggregate);
       const receipt: MutationReceipt = {
         key,
         actorId: context.actorId,
@@ -977,6 +1070,139 @@ export function createSkillRegistry(
       state = next;
       return outcomeFromReceipt(receipt);
     });
+  };
+
+  const transitionRelease = (
+    inputValue: unknown,
+    contextValue: unknown,
+    operation: "deprecate" | "disable",
+    allowedFrom: readonly ReleaseStatus[],
+    toStatus: "deprecated" | "disabled",
+    allowRegistrationFallback: boolean,
+  ): Promise<MutationOutcome> => {
+    const context = readRegistryContext(contextValue);
+    requirePermission(context, "registry.lifecycle");
+    const input = readReleaseLifecycleInput(inputValue);
+    const ref = input.ref;
+    const identity = skillIdentityKey(ref.namespace, ref.skillId);
+
+    return runMutation(
+      context,
+      operation,
+      input.mutationId,
+      input.expectedRevision,
+      ref.namespace,
+      ref.skillId,
+      { ref, reason: input.reason },
+      (committed, aggregate) => {
+        const key = skillRefKey(ref);
+        const releases = Object.values(committed.releases).filter(
+          (release) => skillRefKey(release.ref) === key,
+        );
+        if (releases.length === 0) {
+          if (!allowRegistrationFallback || toStatus !== "disabled") {
+            throw new RegistryError(
+              "not_found",
+              "release does not exist",
+              { objectType: "release", objectId: key },
+            );
+          }
+          const registration = Object.values(
+            committed.baseRegistrations,
+          ).find((entry) => skillRefKey(entry.ref) === key);
+          if (registration === undefined) {
+            throw new RegistryError(
+              "not_found",
+              "base registration does not exist",
+              { objectType: "base_registration", objectId: key },
+            );
+          }
+          if (registration.status !== "registered") {
+            throw new RegistryError(
+              "release_conflict",
+              "base registration status does not allow this operation",
+              {
+                objectType: "base_registration",
+                objectId: registration.registrationId,
+              },
+            );
+          }
+          const record = lifecycleRecord(committed, {
+            objectType: "base_registration",
+            objectId: registration.registrationId,
+            ref: registration.ref,
+            operation,
+            fromStatus: registration.status,
+            toStatus,
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+            reason: input.reason,
+          });
+          return {
+            ref: registration.ref,
+            recordIds: [record.lifecycleId],
+            changes: {
+              baseRegistrations: {
+                ...committed.baseRegistrations,
+                [registration.registrationId]: deepFreeze({
+                  ...registration,
+                  status: "disabled" as const,
+                }),
+              },
+              lifecycle: [...committed.lifecycle, record],
+            },
+          };
+        }
+        const release = releases.find((entry) =>
+          allowedFrom.includes(entry.status),
+        );
+        if (release === undefined) {
+          throw new RegistryError(
+            "release_conflict",
+            "release status does not allow this operation",
+            { objectType: "release", objectId: key },
+          );
+        }
+
+        const defaults = { ...committed.defaultReleases };
+        if (defaults[identity] === release.releaseId) {
+          delete defaults[identity];
+        }
+        const record = lifecycleRecord(committed, {
+          objectType: "release",
+          objectId: release.releaseId,
+          ref: release.ref,
+          operation,
+          fromStatus: release.status,
+          toStatus,
+          actorId: context.actorId,
+          source: context.source,
+          mutationId: input.mutationId,
+          recordedAt: clock(),
+          aggregate,
+          reason: input.reason,
+        });
+
+        return {
+          ref: release.ref,
+          recordIds: [record.lifecycleId],
+          changes: {
+            releases: {
+              ...committed.releases,
+              [release.releaseId]: deepFreeze({
+                ...release,
+                status: toStatus,
+              }),
+            },
+            defaultReleases: defaults,
+            lifecycle: [...committed.lifecycle, record],
+          },
+        };
+      },
+    );
   };
 
   return {
@@ -1650,6 +1876,448 @@ export function createSkillRegistry(
             recordIds: [usageId],
             changes: {
               usages: { ...committed.usages, [usageId]: record },
+            },
+          };
+        },
+      );
+    },
+
+    publish(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.publish");
+      const input = readPublishInput(inputValue);
+      const target = input.target;
+      const namespace =
+        target.type === "candidate"
+          ? target.namespace
+          : target.ref.namespace;
+      const skillId =
+        target.type === "candidate" ? target.skillId : target.ref.skillId;
+
+      return runMutation(
+        context,
+        "publish",
+        input.mutationId,
+        input.expectedRevision,
+        namespace,
+        skillId,
+        { target, policyRef: input.policyRef },
+        async (committed, aggregate) => {
+          let definition: SkillDefinition;
+          let origin: SkillRelease["origin"];
+
+          if (target.type === "candidate") {
+            const candidateId = candidateKey(
+              target.namespace,
+              target.skillId,
+              target.candidateRevision,
+            );
+            const candidate = committed.candidates[candidateId];
+            if (candidate === undefined) {
+              throw new RegistryError(
+                "not_found",
+                "candidate revision does not exist",
+                { objectType: "candidate", objectId: candidateId },
+              );
+            }
+            if (aggregate.candidateRevision !== target.candidateRevision) {
+              throw new RegistryError(
+                "candidate_state_conflict",
+                "candidate revision is not the current head",
+                { objectType: "candidate", objectId: candidateId },
+              );
+            }
+            const found =
+              committed.definitions[skillRefKey(candidate.ref)];
+            if (found === undefined) {
+              throw new RegistryError(
+                "storage_corrupt",
+                "candidate references a missing definition",
+                { objectType: "candidate", objectId: candidateId },
+              );
+            }
+            definition = found;
+            origin = deepFreeze({
+              type: "candidate" as const,
+              candidateRevision: target.candidateRevision,
+            });
+          } else {
+            const found = committed.definitions[skillRefKey(target.ref)];
+            if (found === undefined) {
+              throw notFoundDefinition(target.ref);
+            }
+            const registration = Object.values(
+              committed.baseRegistrations,
+            ).find(
+              (entry) =>
+                skillRefKey(entry.ref) === skillRefKey(target.ref),
+            );
+            if (registration === undefined) {
+              throw new RegistryError(
+                "not_found",
+                "base registration does not exist",
+                {
+                  objectType: "base_registration",
+                  objectId: skillRefKey(target.ref),
+                },
+              );
+            }
+            if (registration.status !== "registered") {
+              throw new RegistryError(
+                "release_conflict",
+                "base registration is not active",
+                {
+                  objectType: "base_registration",
+                  objectId: registration.registrationId,
+                },
+              );
+            }
+            definition = found;
+            origin = deepFreeze({
+              type: "base" as const,
+              registrationId: registration.registrationId,
+            });
+          }
+
+          const ref = definitionRef(definition);
+          const key = skillRefKey(ref);
+          if (
+            Object.values(committed.releases).some(
+              (release) => skillRefKey(release.ref) === key,
+            )
+          ) {
+            throw new RegistryError(
+              "release_conflict",
+              "exact content already has a release",
+              { objectType: "release", objectId: key },
+            );
+          }
+
+          const passedValidations = Object.values(
+            committed.validations,
+          ).filter(
+            (record) =>
+              record.status === "passed" &&
+              record.contentHash === ref.contentHash &&
+              skillRefKey(record.ref) === key,
+          );
+          if (passedValidations.length === 0) {
+            throw new RegistryError(
+              "evidence_missing",
+              "a passed validation record bound to this content is required",
+              { objectType: "definition", objectId: key },
+            );
+          }
+
+          let trialRecordIds: readonly string[] = [];
+          if (origin.type === "candidate") {
+            const observedTrials = Object.values(committed.trials).filter(
+              (record) =>
+                record.outcome === "observed" &&
+                record.contentHash === ref.contentHash &&
+                skillRefKey(record.ref) === key,
+            );
+            if (observedTrials.length === 0) {
+              throw new RegistryError(
+                "evidence_missing",
+                "an observed trial record bound to this content is required for a derived release",
+                { objectType: "definition", objectId: key },
+              );
+            }
+            trialRecordIds = observedTrials.map(
+              (record) => record.trialId,
+            );
+          }
+
+          if (definition.dependencyRefs.length > 0) {
+            if (lockedClosureValidator === undefined) {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                "locked-closure validation is not available",
+                { objectType: "definition", objectId: key },
+              );
+            }
+            let closure: LockedClosureValidation;
+            try {
+              closure = await lockedClosureValidator.validate({
+                root: ref,
+                dependencies: definition.dependencyRefs,
+                gameVersionRequirement:
+                  definition.gameVersionRequirement,
+              });
+            } catch (error) {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                `locked-closure validation failed: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (
+              closure === null ||
+              typeof closure !== "object" ||
+              typeof closure.status !== "string"
+            ) {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                "locked-closure validation returned an unsupported result",
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (
+              closure.status === "unavailable" &&
+              typeof closure.reason !== "string"
+            ) {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                "locked-closure validation returned an unsupported result",
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (
+              closure.status === "invalid" &&
+              (!Array.isArray(closure.diagnostics) ||
+                !closure.diagnostics.every(
+                  (entry) => typeof entry === "string",
+                ))
+            ) {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                "locked-closure validation returned an unsupported result",
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (closure.status === "unavailable") {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                `locked-closure validation is unavailable: ${closure.reason}`,
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (closure.status === "invalid") {
+              throw new RegistryError(
+                "dependency_validation_failed",
+                `locked-closure validation failed: ${closure.diagnostics.join(
+                  "; ",
+                )}`,
+                { objectType: "definition", objectId: key },
+              );
+            }
+            if (closure.status !== "valid") {
+              throw new RegistryError(
+                "dependency_validation_unavailable",
+                "locked-closure validation returned an unsupported result",
+                { objectType: "definition", objectId: key },
+              );
+            }
+          }
+
+          const identity = skillIdentityKey(ref.namespace, ref.skillId);
+          const releaseRevision = aggregate.releaseRevision + 1;
+          const releaseId = `release:${identity}:${releaseRevision}`;
+          const releaseAt = clock();
+          const release: SkillRelease = deepFreeze({
+            releaseId,
+            ref,
+            releaseRevision,
+            origin,
+            publishedBy: context.actorId,
+            source: context.source,
+            publishedAt: releaseAt,
+            validationRecordIds: passedValidations.map(
+              (record) => record.validationId,
+            ),
+            trialRecordIds,
+            dependencyLock: definition.dependencyRefs,
+            policyRef: input.policyRef ?? null,
+            status: "active",
+            mutationId: input.mutationId,
+            aggregateRevision: aggregate.revision + 1,
+          });
+          const record = lifecycleRecord(committed, {
+            objectType: "release",
+            objectId: releaseId,
+            ref,
+            operation: "publish",
+            fromStatus: null,
+            toStatus: "active",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: releaseAt,
+            aggregate,
+            evidenceRefs: [
+              ...release.validationRecordIds,
+              ...release.trialRecordIds,
+            ],
+          });
+
+          return {
+            ref,
+            recordIds: [releaseId, record.lifecycleId],
+            aggregateChanges: { releaseRevision },
+            changes: {
+              releases: {
+                ...committed.releases,
+                [releaseId]: release,
+              },
+              defaultReleases: {
+                ...committed.defaultReleases,
+                [identity]: releaseId,
+              },
+              lifecycle: [...committed.lifecycle, record],
+            },
+          };
+        },
+      );
+    },
+
+    deprecate(inputValue, contextValue) {
+      return transitionRelease(
+        inputValue,
+        contextValue,
+        "deprecate",
+        ["active"],
+        "deprecated",
+        false,
+      );
+    },
+
+    disable(inputValue, contextValue) {
+      return transitionRelease(
+        inputValue,
+        contextValue,
+        "disable",
+        ["active", "deprecated"],
+        "disabled",
+        true,
+      );
+    },
+
+    revokeRegistration(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.lifecycle");
+      const input = readReleaseLifecycleInput(inputValue);
+      const ref = input.ref;
+      const identity = skillIdentityKey(ref.namespace, ref.skillId);
+
+      return runMutation(
+        context,
+        "revoke",
+        input.mutationId,
+        input.expectedRevision,
+        ref.namespace,
+        ref.skillId,
+        { ref, reason: input.reason },
+        (committed, aggregate) => {
+          const key = skillRefKey(ref);
+          const registration = Object.values(
+            committed.baseRegistrations,
+          ).find((entry) => skillRefKey(entry.ref) === key);
+          if (registration === undefined) {
+            throw new RegistryError(
+              "not_found",
+              "base registration does not exist",
+              { objectType: "base_registration", objectId: key },
+            );
+          }
+          if (
+            context.providerId !== undefined &&
+            context.providerId !== registration.providerId
+          ) {
+            throw new RegistryError(
+              "permission_denied",
+              "provider does not own this registration",
+              { objectType: "base_registration", objectId: key },
+            );
+          }
+          if (registration.status === "revoked") {
+            throw new RegistryError(
+              "release_conflict",
+              "registration is already revoked",
+              { objectType: "base_registration", objectId: key },
+            );
+          }
+
+          const releases = Object.values(committed.releases).filter(
+            (release) => skillRefKey(release.ref) === key,
+          );
+          const nextReleases: Record<string, SkillRelease> = {
+            ...committed.releases,
+          };
+          const lifecycle: LifecycleRecord[] = [...committed.lifecycle];
+          const defaults = { ...committed.defaultReleases };
+          const defaultReleaseId = defaults[identity];
+          if (
+            defaultReleaseId !== undefined &&
+            releases.some(
+              (release) => release.releaseId === defaultReleaseId,
+            )
+          ) {
+            delete defaults[identity];
+          }
+
+          const registrationLifecycle = lifecycleRecord(committed, {
+            objectType: "base_registration",
+            objectId: registration.registrationId,
+            ref,
+            operation: "revoke",
+            fromStatus: registration.status,
+            toStatus: "revoked",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+            reason: input.reason,
+          });
+          lifecycle.push(registrationLifecycle);
+
+          const recordIds: string[] = [
+            registration.registrationId,
+            registrationLifecycle.lifecycleId,
+          ];
+          for (const release of releases) {
+            if (release.status === "revoked") {
+              continue;
+            }
+            nextReleases[release.releaseId] = deepFreeze({
+              ...release,
+              status: "revoked" as const,
+            });
+            const releaseLifecycle = lifecycleRecord(committed, {
+              objectType: "release",
+              objectId: release.releaseId,
+              ref,
+              operation: "revoke",
+              fromStatus: release.status,
+              toStatus: "revoked",
+              actorId: context.actorId,
+              source: context.source,
+              mutationId: input.mutationId,
+              recordedAt: clock(),
+              aggregate,
+              reason: input.reason,
+            });
+            lifecycle.push(releaseLifecycle);
+            recordIds.push(releaseLifecycle.lifecycleId);
+          }
+
+          return {
+            ref,
+            recordIds,
+            changes: {
+              baseRegistrations: {
+                ...committed.baseRegistrations,
+                [registration.registrationId]: deepFreeze({
+                  ...registration,
+                  status: "revoked" as const,
+                }),
+              },
+              releases: nextReleases,
+              defaultReleases: defaults,
+              lifecycle,
             },
           };
         },

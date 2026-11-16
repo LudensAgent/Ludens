@@ -5,6 +5,8 @@ import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   createSkillRegistry,
   RegistryError,
+  type LockedClosureInput,
+  type LockedClosureValidator,
   type RegistryContext,
   type SkillDefinitionInput,
   type SkillRegistryOptions,
@@ -50,8 +52,21 @@ const providerContext: RegistryContext = {
     "registry.read",
     "registry.base.register",
     "registry.evidence.validation",
+    "registry.lifecycle",
   ],
   providerId: "provider-1",
+};
+
+const publisherContext: RegistryContext = {
+  actorId: "publisher-1",
+  source: "fixture",
+  permissions: ["registry.read", "registry.publish"],
+};
+
+const lifecycleContext: RegistryContext = {
+  actorId: "admin-1",
+  source: "fixture",
+  permissions: ["registry.read", "registry.lifecycle"],
 };
 
 const agentContext: RegistryContext = {
@@ -78,12 +93,17 @@ const validatorContext: RegistryContext = {
   permissions: ["registry.read", "registry.evidence.validation"],
 };
 
-function createFixtureRegistry() {
+function createFixtureRegistry(options: {
+  lockedClosureValidator?: LockedClosureValidator;
+} = {}) {
   let id = 0;
   const registry = createSkillRegistry({
     store: createMemoryRegistryStore(),
     clock: () => "2026-11-17T00:00:00.000Z",
     idFactory: () => `id-${(id += 1)}`,
+    ...(options.lockedClosureValidator === undefined
+      ? {}
+      : { lockedClosureValidator: options.lockedClosureValidator }),
   });
   return registry;
 }
@@ -132,6 +152,7 @@ function registerBase(
   definition: SkillDefinitionInput = baseDefinition,
   context: RegistryContext = providerContext,
   mutationId = "m-register",
+  expectedRevision = 0,
 ) {
   return registry.registerBase(
     {
@@ -144,7 +165,7 @@ function registerBase(
         bindingKey: "binding:fixture.move",
       },
       mutationId,
-      expectedRevision: 0,
+      expectedRevision,
     },
     context,
   );
@@ -1131,6 +1152,886 @@ test("registry close drains an in-flight mutation", async () => {
   const outcome = await mutation;
   await closing;
   assert.equal(outcome.operation, "create_candidate");
+});
+
+async function baseSourceRef(
+  registry: ReturnType<typeof createFixtureRegistry>,
+): Promise<SkillRef> {
+  const view = await registry.getExact(baseRef, providerContext);
+  return {
+    namespace: view.definition.namespace,
+    skillId: view.definition.skillId,
+    version: view.definition.version,
+    contentHash: view.definition.contentHash,
+  };
+}
+
+async function recordPassedValidation(
+  registry: ReturnType<typeof createFixtureRegistry>,
+  ref: SkillRef,
+  expectedRevision: number,
+  mutationId = "m-validation",
+) {
+  return registry.recordValidation(
+    {
+      ref,
+      validatorId: "validator-1",
+      validatorVersion: "1",
+      status: "passed",
+      evidenceRefs: ["evidence:validation"],
+      mutationId,
+      expectedRevision,
+    },
+    validatorContext,
+  );
+}
+
+async function recordObservedTrial(
+  registry: ReturnType<typeof createFixtureRegistry>,
+  ref: SkillRef,
+  expectedRevision: number,
+  mutationId = "m-trial",
+) {
+  return registry.recordTrial(
+    {
+      ref,
+      outcome: "observed",
+      environment: {
+        gameVersion: { scheme: "fixture-build", value: "r1" },
+        environmentRevision: "env-1",
+      },
+      evidenceRefs: ["evidence:trial"],
+      mutationId,
+      expectedRevision,
+    },
+    agentContext,
+  );
+}
+
+test("publish base controls the default pointer and lifecycle", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+  await registerBase(registry);
+  await recordPassedValidation(registry, baseRef, 1);
+
+  const published = await registry.publish(
+    {
+      target: { type: "base", ref: baseRef },
+      policyRef: "policy:default",
+      mutationId: "m-publish",
+      expectedRevision: 2,
+    },
+    publisherContext,
+  );
+  assert.equal(published.operation, "publish");
+  const releaseId = published.recordIds[0]!;
+
+  let view = await registry.getExact(baseRef, readerContext);
+  assert.equal(view.releases.length, 1);
+  assert.equal(view.releases[0]?.status, "active");
+  assert.equal(view.defaultReleaseId, releaseId);
+  assert.deepEqual(view.releases[0]?.validationRecordIds, [
+    "validation:id-1",
+  ]);
+  assert.deepEqual(view.releases[0]?.trialRecordIds, []);
+
+  const replay = await registry.publish(
+    {
+      target: { type: "base", ref: baseRef },
+      policyRef: "policy:default",
+      mutationId: "m-publish",
+      expectedRevision: 2,
+    },
+    publisherContext,
+  );
+  assert.deepEqual(replay, published);
+
+  await registry.deprecate(
+    {
+      ref: baseRef,
+      reason: "superseded",
+      mutationId: "m-deprecate",
+      expectedRevision: 3,
+    },
+    lifecycleContext,
+  );
+  view = await registry.getExact(baseRef, readerContext);
+  assert.equal(view.releases[0]?.status, "deprecated");
+  assert.equal(view.defaultReleaseId, null);
+  assert.equal(view.lifecycle.at(-1)?.operation, "deprecate");
+  assert.equal(view.lifecycle.at(-1)?.reason, "superseded");
+
+  await registry.disable(
+    {
+      ref: baseRef,
+      reason: "temporary fault",
+      mutationId: "m-disable",
+      expectedRevision: 4,
+    },
+    lifecycleContext,
+  );
+  view = await registry.getExact(baseRef, readerContext);
+  assert.equal(view.releases[0]?.status, "disabled");
+
+  await assert.rejects(
+    registry.revokeRegistration(
+      {
+        ref: baseRef,
+        reason: "not my registration",
+        mutationId: "m-revoke-wrong",
+        expectedRevision: 5,
+      },
+      {
+        actorId: "other-provider",
+        source: "fixture",
+        permissions: ["registry.lifecycle"],
+        providerId: "other-provider",
+      },
+    ),
+    expectCode("permission_denied"),
+  );
+
+  await registry.revokeRegistration(
+    {
+      ref: baseRef,
+      reason: "withdrawn",
+      mutationId: "m-revoke",
+      expectedRevision: 5,
+    },
+    providerContext,
+  );
+  view = await registry.getExact(baseRef, readerContext);
+  assert.equal(view.baseRegistration?.status, "revoked");
+  assert.equal(view.releases[0]?.status, "revoked");
+  assert.equal(view.defaultReleaseId, null);
+
+  await assert.rejects(
+    registry.revokeRegistration(
+      {
+        ref: baseRef,
+        reason: "again",
+        mutationId: "m-revoke-2",
+        expectedRevision: 6,
+      },
+      providerContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  await assert.rejects(
+    registry.disable(
+      {
+        ref: baseRef,
+        reason: "already revoked",
+        mutationId: "m-disable-after-revoke",
+        expectedRevision: 6,
+      },
+      lifecycleContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  await registry.close();
+});
+
+test("revoking one version preserves another version's default pointer", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+  await registerBase(registry);
+  await recordPassedValidation(registry, baseRef, 1);
+  await registry.publish(
+    {
+      target: { type: "base", ref: baseRef },
+      mutationId: "m-publish-v1",
+      expectedRevision: 2,
+    },
+    publisherContext,
+  );
+
+  const v2Input: SkillDefinitionInput = {
+    ...baseDefinition,
+    version: "1.0.1",
+    description: "Move to a block, version two.",
+  };
+  const v2Ref: SkillRef = {
+    namespace: v2Input.namespace,
+    skillId: v2Input.skillId,
+    version: v2Input.version,
+    contentHash: withContentHash(v2Input).contentHash,
+  };
+  await registerBase(
+    registry,
+    v2Input,
+    providerContext,
+    "m-register-v2",
+    3,
+  );
+  await recordPassedValidation(registry, v2Ref, 4, "m-validation-v2");
+  const v2Publish = await registry.publish(
+    {
+      target: { type: "base", ref: v2Ref },
+      mutationId: "m-publish-v2",
+      expectedRevision: 5,
+    },
+    publisherContext,
+  );
+  const v2ReleaseId = v2Publish.recordIds[0]!;
+
+  await registry.revokeRegistration(
+    {
+      ref: baseRef,
+      reason: "withdraw version one",
+      mutationId: "m-revoke-v1",
+      expectedRevision: 6,
+    },
+    providerContext,
+  );
+
+  const v2View = await registry.getExact(v2Ref, readerContext);
+  assert.equal(v2View.defaultReleaseId, v2ReleaseId);
+  assert.equal(v2View.releases[0]?.status, "active");
+
+  const v1View = await registry.getExact(baseRef, readerContext);
+  assert.equal(v1View.baseRegistration?.status, "revoked");
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: { type: "base", ref: baseRef },
+        mutationId: "m-publish-revoked",
+        expectedRevision: 7,
+      },
+      publisherContext,
+    ),
+    expectCode("release_conflict"),
+    "a revoked registration cannot be published",
+  );
+
+  await registry.revokeRegistration(
+    {
+      ref: v2Ref,
+      reason: "withdraw version two",
+      mutationId: "m-revoke-v2",
+      expectedRevision: 7,
+    },
+    providerContext,
+  );
+  const revokedV2 = await registry.getExact(v2Ref, readerContext);
+  assert.equal(revokedV2.defaultReleaseId, null);
+  assert.equal(revokedV2.releases[0]?.status, "revoked");
+
+  await registry.close();
+});
+
+test("disable rejects a derived ref without a release or registration", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+  await registerBase(registry);
+  const source = await baseSourceRef(registry);
+  const created = await registry.createCandidate(
+    {
+      definition: derivedDefinition("no release", source),
+      changeSummary: "no release",
+      mutationId: "m-candidate",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+
+  await assert.rejects(
+    registry.disable(
+      {
+        ref: created.ref,
+        reason: "missing target",
+        mutationId: "m-disable",
+        expectedRevision: 1,
+      },
+      lifecycleContext,
+    ),
+    expectCode("not_found"),
+  );
+
+  await registry.close();
+});
+
+test("base registration can be disabled without a release", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+  await registerBase(registry);
+
+  await registry.disable(
+    {
+      ref: baseRef,
+      reason: "maintenance",
+      mutationId: "m-disable-registration",
+      expectedRevision: 1,
+    },
+    lifecycleContext,
+  );
+
+  const view = await registry.getExact(baseRef, readerContext);
+  assert.equal(view.baseRegistration?.status, "disabled");
+  assert.equal(view.releases.length, 0);
+
+  await assert.rejects(
+    registry.disable(
+      {
+        ref: baseRef,
+        reason: "again",
+        mutationId: "m-disable-again",
+        expectedRevision: 2,
+      },
+      lifecycleContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  await registry.close();
+});
+
+test("publish and lifecycle operations require existing targets", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+
+  assert.throws(
+    () =>
+      registry.publish(
+        {
+          target: { type: "unknown" } as never,
+          mutationId: "m-publish",
+          expectedRevision: 0,
+        },
+        publisherContext,
+      ),
+    expectCode("invalid_input"),
+  );
+
+  await assert.rejects(
+    registry.deprecate(
+      {
+        ref: baseRef,
+        reason: "missing",
+        mutationId: "m-deprecate",
+        expectedRevision: 0,
+      },
+      lifecycleContext,
+    ),
+    expectCode("not_found"),
+  );
+
+  await assert.rejects(
+    registry.revokeRegistration(
+      {
+        ref: baseRef,
+        reason: "missing",
+        mutationId: "m-revoke",
+        expectedRevision: 0,
+      },
+      providerContext,
+    ),
+    expectCode("not_found"),
+  );
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: { type: "base", ref: baseRef },
+        mutationId: "m-publish",
+        expectedRevision: 0,
+      },
+      publisherContext,
+    ),
+    expectCode("not_found"),
+  );
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: {
+          type: "candidate",
+          namespace: "fixture.game",
+          skillId: "harvest",
+          candidateRevision: 9,
+        },
+        mutationId: "m-publish-missing-candidate",
+        expectedRevision: 0,
+      },
+      publisherContext,
+    ),
+    expectCode("not_found"),
+  );
+
+  await registry.close();
+});
+
+test("derived publish enforces evidence and locked closure", async () => {
+  const captured: LockedClosureInput[] = [];
+  const registry = createFixtureRegistry({
+    lockedClosureValidator: {
+      validate(input) {
+        captured.push(input);
+        return { status: "valid" };
+      },
+    },
+  });
+  await registry.open();
+  await registerBase(registry);
+  const source = await baseSourceRef(registry);
+  const created = await registry.createCandidate(
+    {
+      definition: derivedDefinition("Harvest a block.", source),
+      changeSummary: "candidate",
+      mutationId: "m-candidate",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: { type: "base", ref: created.ref },
+        mutationId: "m-publish-derived-as-base",
+        expectedRevision: 1,
+      },
+      publisherContext,
+    ),
+    expectCode("not_found"),
+    "a derived definition has no base registration",
+  );
+
+  await recordPassedValidation(registry, created.ref, 1);
+  await recordObservedTrial(registry, created.ref, 2);
+
+  assert.throws(
+    () =>
+      registry.publish(
+        {
+          target: {
+            type: "candidate",
+            namespace: "fixture.game",
+            skillId: "harvest",
+            candidateRevision: 1,
+          },
+          mutationId: "m-publish-denied",
+          expectedRevision: 3,
+        },
+        lifecycleContext,
+      ),
+    expectCode("permission_denied"),
+    "publish requires the trusted publish permission",
+  );
+
+  const published = await registry.publish(
+    {
+      target: {
+        type: "candidate",
+        namespace: "fixture.game",
+        skillId: "harvest",
+        candidateRevision: 1,
+      },
+      policyRef: "policy:derived",
+      mutationId: "m-publish",
+      expectedRevision: 3,
+    },
+    publisherContext,
+  );
+  assert.equal(published.operation, "publish");
+  const releaseId = published.recordIds[0]!;
+
+  assert.equal(captured.length, 1);
+  assert.deepEqual(captured[0]?.root, created.ref);
+  assert.deepEqual(captured[0]?.dependencies, [source]);
+  assert.deepEqual(captured[0]?.gameVersionRequirement, {
+    type: "one_of",
+    scheme: "fixture-build",
+    values: ["r1", "r2"],
+  });
+
+  const view = await registry.getExact(created.ref, readerContext);
+  assert.equal(view.releases[0]?.origin.type, "candidate");
+  assert.equal(view.releases[0]?.policyRef, "policy:derived");
+  assert.deepEqual(view.releases[0]?.dependencyLock, [source]);
+  assert.equal(view.defaultReleaseId, releaseId);
+  const publishLifecycle = view.lifecycle.find(
+    (record) => record.operation === "publish",
+  );
+  assert.deepEqual(
+    publishLifecycle?.evidenceRefs,
+    [
+      ...(view.releases[0]?.validationRecordIds ?? []),
+      ...(view.releases[0]?.trialRecordIds ?? []),
+    ],
+    "publish lifecycle evidence includes validation and trial references",
+  );
+
+  const usage = await registry.recordUsage(
+    {
+      ref: created.ref,
+      releaseId,
+      executionId: "exec-1",
+      summary: "used",
+      mutationId: "m-usage",
+      expectedRevision: 4,
+    },
+    agentContext,
+  );
+  assert.equal(usage.operation, "record_usage");
+
+  await assert.rejects(
+    registry.recordUsage(
+      {
+        ref: baseRef,
+        releaseId,
+        summary: "wrong ref",
+        mutationId: "m-usage-mismatch",
+        expectedRevision: 1,
+      },
+      agentContext,
+    ),
+    expectCode("evidence_mismatch"),
+  );
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: { type: "base", ref: baseRef },
+        mutationId: "m-publish-base-without-evidence",
+        expectedRevision: 1,
+      },
+      publisherContext,
+    ),
+    expectCode("evidence_missing"),
+  );
+
+  await assert.rejects(
+    registry.publish(
+      {
+        target: {
+          type: "candidate",
+          namespace: "fixture.game",
+          skillId: "harvest",
+          candidateRevision: 1,
+        },
+        mutationId: "m-publish-duplicate",
+        expectedRevision: 5,
+      },
+      publisherContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  await registry.close();
+});
+
+test("publish gates distinguish missing, unavailable, and failed closure", async () => {
+  const publishCandidate = async (
+    registry: ReturnType<typeof createFixtureRegistry>,
+    expectedRevision: number,
+    mutationId: string,
+    skillId = "harvest",
+  ) =>
+    registry.publish(
+      {
+        target: {
+          type: "candidate",
+          namespace: "fixture.game",
+          skillId,
+          candidateRevision: 1,
+        },
+        mutationId,
+        expectedRevision,
+      },
+      publisherContext,
+    );
+
+  {
+    const registry = createFixtureRegistry();
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("no validator", source),
+        changeSummary: "no validator",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await recordObservedTrial(registry, created.ref, 2);
+    await assert.rejects(
+      publishCandidate(registry, 3, "m-publish"),
+      expectCode("dependency_validation_unavailable"),
+    );
+    await registry.close();
+  }
+
+  for (const [id, result, code] of [
+    ["unavailable", { status: "unavailable", reason: "resolver down" }, "dependency_validation_unavailable"],
+    ["invalid", { status: "invalid", diagnostics: ["cycle"] }, "dependency_validation_failed"],
+    ["malformed", undefined, "dependency_validation_unavailable"],
+    ["unexpected", { status: "weird" }, "dependency_validation_unavailable"],
+    ["invalid-malformed", { status: "invalid" }, "dependency_validation_unavailable"],
+    ["unavailable-malformed", { status: "unavailable" }, "dependency_validation_unavailable"],
+  ] as const) {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: { validate: () => result as never },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition(`closure ${id}`, source),
+        changeSummary: id,
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await recordObservedTrial(registry, created.ref, 2);
+    await assert.rejects(
+      publishCandidate(registry, 3, "m-publish"),
+      expectCode(code),
+      id,
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: {
+        validate() {
+          throw new Error("validator crashed");
+        },
+      },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("throwing validator", source),
+        changeSummary: "throwing",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await recordObservedTrial(registry, created.ref, 2);
+    await assert.rejects(
+      publishCandidate(registry, 3, "m-publish"),
+      expectCode("dependency_validation_unavailable"),
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: { validate: () => ({ status: "valid" }) },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("no validation", source),
+        changeSummary: "no validation",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordObservedTrial(registry, created.ref, 1);
+    await assert.rejects(
+      publishCandidate(registry, 2, "m-publish"),
+      expectCode("evidence_missing"),
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: { validate: () => ({ status: "valid" }) },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("no trial", source),
+        changeSummary: "no trial",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await assert.rejects(
+      publishCandidate(registry, 2, "m-publish"),
+      expectCode("evidence_missing"),
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: { validate: () => ({ status: "valid" }) },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("failed trial", source),
+        changeSummary: "failed trial",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await registry.recordTrial(
+      {
+        ref: created.ref,
+        outcome: "failed",
+        environment: {
+          gameVersion: { scheme: "fixture-build", value: "r1" },
+        },
+        mutationId: "m-trial-failed",
+        expectedRevision: 2,
+      },
+      agentContext,
+    );
+    await assert.rejects(
+      publishCandidate(registry, 3, "m-publish"),
+      expectCode("evidence_missing"),
+      "a failed trial must not authorize a derived release",
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: { validate: () => ({ status: "valid" }) },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const created = await registry.createCandidate(
+      {
+        definition: derivedDefinition("failed validation", source),
+        changeSummary: "failed validation",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await registry.recordValidation(
+      {
+        ref: created.ref,
+        validatorId: "validator-1",
+        validatorVersion: "1",
+        status: "failed",
+        evidenceRefs: ["evidence:failed"],
+        mutationId: "m-validation-failed",
+        expectedRevision: 1,
+      },
+      validatorContext,
+    );
+    await recordObservedTrial(registry, created.ref, 2);
+    await assert.rejects(
+      publishCandidate(registry, 3, "m-publish"),
+      expectCode("evidence_missing"),
+      "a failed validation must not authorize a release",
+    );
+    await registry.close();
+  }
+
+  {
+    let calls = 0;
+    const registry = createFixtureRegistry({
+      lockedClosureValidator: {
+        validate() {
+          calls += 1;
+          return { status: "valid" };
+        },
+      },
+    });
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    const noDependency = derivedDefinition("no dependency", source);
+    const created = await registry.createCandidate(
+      {
+        definition: { ...noDependency, dependencyRefs: [] },
+        changeSummary: "no dependency",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await recordPassedValidation(registry, created.ref, 1);
+    await recordObservedTrial(registry, created.ref, 2);
+    await publishCandidate(registry, 3, "m-publish");
+    assert.equal(calls, 0, "an empty dependency set needs no closure gate");
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry();
+    await registry.open();
+    await registerBase(registry);
+    await assert.rejects(
+      registry.publish(
+        {
+          target: { type: "base", ref: baseRef },
+          mutationId: "m-publish",
+          expectedRevision: 1,
+        },
+        publisherContext,
+      ),
+      expectCode("evidence_missing"),
+    );
+    await registry.close();
+  }
+
+  {
+    const registry = createFixtureRegistry();
+    await registry.open();
+    await registerBase(registry);
+    const source = await baseSourceRef(registry);
+    await registry.createCandidate(
+      {
+        definition: derivedDefinition("publish old head", source),
+        changeSummary: "one",
+        mutationId: "m-candidate",
+        expectedRevision: 0,
+      },
+      agentContext,
+    );
+    await registry.reviseCandidate(
+      {
+        namespace: "fixture.game",
+        skillId: "harvest",
+        candidateRevision: 1,
+        definition: derivedDefinition("publish new head", source, "1.0.1"),
+        changeSummary: "two",
+        mutationId: "m-revise",
+        expectedRevision: 1,
+      },
+      agentContext,
+    );
+    await assert.rejects(
+      publishCandidate(registry, 2, "m-publish"),
+      expectCode("candidate_state_conflict"),
+    );
+    await registry.close();
+  }
 });
 
 test("invalid input is rejected before any state change", async () => {
