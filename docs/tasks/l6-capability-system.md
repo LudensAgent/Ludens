@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.0 Contract and Baseline |
+| 当前批次 | L6.0-F Final Review and Delivery |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
-| 最后更新 | 2026-11-17 02:45，Asia/Shanghai |
-| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；无新业务行为测试 |
+| 最后更新 | 2026-11-17 03:42，Asia/Shanghai |
+| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据 |
 | 唯一进度入口 | 本文件 |
 
 本文件是 L6 的唯一进度、问题与证据入口。其他文档不得维护另一套完成
@@ -52,7 +52,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 
 | 批次 | 状态 | 当前证据 |
 |---|---|---|
-| L6.0 Contract and Baseline | In Progress | A1/A2 完成；A3 ADR（Proposed）Review PASS；A4 台账定稿；A5 一致性复核完成；A6 两轴 Review PASS；B workspace/包入口完成，两轴 Review PASS，记录以 git log 为准；C 根锁迁移 Complete（代码 `06989df`、`f4ecb3d`；文档提交记录以 git log 为准） |
+| L6.0 Contract and Baseline | Complete | A1/A2 完成；A3 ADR（Proposed）Review PASS；A4 台账定稿；A5 一致性复核完成；A6 两轴 Review PASS；B workspace/包入口完成；C 根锁迁移完成；D 最小合同完成（`5a92b1f`、`ea02fbf`、`5a646b3`）；E 消费者验证完成（`1ceceb8`）；F 最终 Review 与关闭完成（提交记录以 git log 为准） |
 | L6.1 Registry, Identity and Lineage | Not Started | --- |
 | L6.2 Discovery and Version Filtering | Not Started | --- |
 | L6.3 Composition and Resolution | Not Started | --- |
@@ -64,12 +64,12 @@ L6.0 子批次：
 
 | 子批次 | 状态 | 完成证据 |
 |---|---|---|
-| A Baseline and ADR | In Progress | A1/A2 记录见本文件；A3 ADR 已创建（Proposed）且本轮 Review PASS；A4 台账已建立并定稿；A5 一致性复核完成；A6 两轴 Review PASS，本批文档已提交（SHA 见 git log） |
+| A Baseline and ADR | Complete | A1/A2 记录见本文件；A3 ADR 已创建（Proposed）且 Review PASS；A4 台账已建立并定稿；A5 一致性复核完成；A6 两轴 Review PASS，本批文档已提交（SHA 见 git log） |
 | B Workspace and Package Entry | Complete | 结构与验证完成；R1 修复后 R2 两轴 PASS；详见下文 B 小节 |
 | C Root Lock Migration | Complete | C2--C5 完成，C6 文档与 Review 完成；C1（可选预演）跳过；代码 `06989df`、`f4ecb3d` |
-| D Minimal Contracts | Not Started | 见 Next Batch |
-| E Consumers and Regression | Not Started | 见 Next Batch |
-| F Review and Delivery | Not Started | 见 Next Batch |
+| D Minimal Contracts | Complete | 合同、纯函数、V01--V14 行为测试、覆盖率与两轴 Review 完成；代码 `5a92b1f`、复核补充 `5a646b3`；详见下文 D 小节 |
+| E Consumers and Regression | Complete | E1 外部隔离消费者、E2 同仓消费者、E3 回归与 Review 完成；代码 `1ceceb8`；见下文 E 小节 |
+| F Review and Delivery | Complete | F0 审计、F1 ADR 校准、F2 README/台账、F3 最终验证与 F4 R1/R2 Review 完成；最终提交记录以 git log 为准 |
 
 ## L6.0 Contract and Baseline
 
@@ -828,6 +828,372 @@ D 的第一组动作：读取专项手册 §5/§6 与总指南 §19.1；通过
 `npm run typecheck --workspace @ludens/capabilities`、定向行为测试
 与覆盖率；更新台账并 Review/提交。
 
+### D --- Minimal Contracts and Game Version Matching
+
+本批依据 `ops/cability-system/ludens-l6-0-d-minimal-contracts-final-implementation-guide-zh.md`；
+`ops/` 被忽略，本台账仍是唯一进度入口。
+
+#### D0 --- Baseline（2026-11-17，Asia/Shanghai）
+
+工作目录 `E:\LudensAgent\Ludens`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出 |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `6353f3464c40965505b7389e4f790c6371feee8a` |
+| `git log -3 --oneline` | `6353f34`、`f4ecb3d`、`06989df` |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| 根 `package-lock.json` / 根 `node_modules` | 均存在；根 lock 为唯一被跟踪安装权威 |
+| `packages/core/package-lock.json` | 不存在 |
+| `packages/capabilities` | manifest、tsconfig、`src/index.ts`、`src/contracts/index.ts`、README |
+| `src/contracts/index.ts` | 仅说明注释与 `export {}` |
+| `packages/capabilities/test/` | 不存在 |
+
+D0 结论：基线可复现；工作区干净；无他人未提交改动。D 从该基线开始。
+
+#### D1 --- 测试接缝与独立预期
+
+接缝（与实施指引 §6.2 一致）：
+
+| 接缝 | 能发现 | 不能据此声称 |
+|---|---|---|
+| `@ludens/capabilities/contracts` 公共导入 | 导出存在、类型可解析、运行时行为 | 独立环境消费（E）或 Core 接线 |
+| `matchGameVersion` 输入/输出 | 校验顺序、匹配、unknown、错误原因 | 真实游戏版本可信来源或执行结果 |
+| `Object.freeze` 输入 | 顶层与数组不被修改 | 任意深层结构的不可变性 |
+| `npm run typecheck` | 类型联合与导出契约 | JavaScript 运行时误用（由测试覆盖） |
+| 覆盖率命令 | 模块分支覆盖 | 未声明的业务语义或真实集成 |
+
+V01--V14 的独立预期来自实施指引 §7.2 的规格字面值，不由实现重算。
+
+#### D2--D4 --- 实施、覆盖率与检查（batch D-1）
+
+修改文件：`packages/capabilities/src/contracts/index.ts`（公共类型与
+`matchGameVersion`）、`packages/capabilities/test/contracts.test.ts`
+（V01--V14 表驱动行为测试，仅从 `@ludens/capabilities/contracts`
+导入）。未修改 manifest、tsconfig、入口、Core、lock 或 ADR。
+
+| 步骤 | 命令（工作目录） | Exit | 结果 |
+|---|---|---|---|
+| D1 red | `node --test test/contracts.test.ts`（`packages/capabilities`） | 1 | `does not provide an export named 'matchGameVersion'`；测试先失败 |
+| D2 green | 同上 | 0 | 30 tests，30 pass；R1 修复补入 4 个非法输入行后为 34 tests；D 复核补入 2 个缺字段行后为 36 tests |
+| D3 覆盖率 | `node --test --experimental-test-coverage test/contracts.test.ts`（`packages/capabilities`） | 0 | `contracts/index.ts` line 100.00% / branch 100.00% / funcs 100.00%；无例外 |
+| D4 根类型检查 | `npm run typecheck`（仓库根） | 0 | capabilities 与 Core 均通过（首次运行发现 TS2775，已修复断言函数声明方式后重跑） |
+| D4 包测试 | `npm test --workspace @ludens/capabilities`（仓库根） | 0 | 36 tests，36 pass |
+| D4 包类型检查 | `npm run typecheck --workspace @ludens/capabilities`（仓库根） | 0 | 无诊断 |
+| D3 依赖边界扫描 | `rg -n "@ludens/core\|require\(\|from \"\.\./\|from '\.\./" packages/capabilities/src packages/capabilities/test` | 1 | 无命中 |
+| D3 I/O/时钟/环境扫描 | `rg -n "fs\|node:fs\|http\|node:http\|fetch\(\|setTimeout\|Date\.now\|Math\.random\|process\.env" packages/capabilities/src/contracts packages/capabilities/test` | 1 | 无命中 |
+| D3 `any` 扫描 | `rg -n "\bany\b" packages/capabilities/src packages/capabilities/test` | 0 | 仅注释中英文单词 `any`，无 `any` 类型 |
+
+D1--D4 证明：五个公共类型与纯函数已导出；exact / one_of、非法
+输入、unknown 与不匹配的行为由 35 个表驱动行与 1 个独立 V13 冻结
+用例覆盖；覆盖率 100%
+（行/函数/分支）；类型检查通过；无跨包导入、I/O、时钟、随机或环境
+读取。仍未证明：消费者（E）、运行时接线（后续）。
+
+代码提交（D-1）：`5a92b1f feat(capabilities): define skill and game
+version contracts`，仅含 `src/contracts/index.ts` 与
+`test/contracts.test.ts`；文档（README 与本台账）在 D-2 单独提交。
+D 复核补充提交：`5a646b3 test(capabilities): cover missing actual
+version fields`（测试与台账计数）。
+
+#### D5 --- README 与 Review
+
+`packages/capabilities/README.md` 已更新为当前状态：五个公共类型、
+`matchGameVersion`、最小用法、`compatible` 的有限含义、边界（不含
+Registry/Resolver/Provider/消费者/真实游戏集成）与验证命令。
+
+Review 实际执行 `mattpocock/skills` / `code-review` 两轴（Standards +
+Spec）与 `codebase-design`：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；D-1 代码与测试 | Changes requested（1 项 minor：`Object.isFrozen` 同义断言） | 删除同义断言；保留 `deepEqual` 未修改证明 |
+| R1 | `code-review` | Spec；D-D01..D-D16、V01--V14 | PASS（3 项非阻塞） | 补入五类型导入、错误类型 `actual` 与函数输入行；移除 `String(type)` 插值风险 |
+| R1 | `codebase-design` | 公共导出、纯函数 seam、依赖方向 | PASS | 小接口 + 真实校验/匹配行为；测试走同一公共 seam；无投机抽象 |
+| R2 | `code-review` | Standards；复核 R1 修复 | PASS（1 项非阻塞：未消费的类型别名） | 删除该别名，仅保留类型导入作为导出面检查 |
+| R2 | `code-review` | Spec；复核 R1 修复 | PASS（1 项 minor：台账仍写 30 tests） | 台账改为 34 tests 并记录补入用例 |
+| R3 | `code-review` | Standards + Spec；最终完整 diff | 两轴 PASS（各 1 项非阻塞文档项） | 删除未消费别名；README 增补覆盖率命令的 cwd；台账改为 34 tests 并补记 R1/R2 |
+| R4 | `code-review` | Standards + Spec；文档收尾 diff | Standards PASS；Spec 1 项 Low（证据等级标题过时） | 修正台账证据等级行；补记 33 个表驱动行 + 1 个独立 V13 |
+| R5 | `code-review` | Standards + Spec；复核 R4 修复与最终文档 | 两轴 PASS（无阻塞发现） | 确认证据等级、计数、状态与交接一致；关闭 R4 发现 |
+| R6 | `code-review` | Standards + Spec；D 复核增量（V10s/V10t、计数） | 两轴 PASS（无阻塞发现） | 确认缺字段独立用例、V14 非修改由 V13 证明、计数一致 |
+
+有效修复：同义断言删除；非空字符串校验去重为私有
+`assertNonEmptyString`；不支持类型消息移除插值；补入 V10c2/V10p/
+V10q/V10r；测试 provenance 注释指向本台账。
+
+#### D6 --- 提交
+
+代码批次（D-1）已提交：`5a92b1f feat(capabilities): define skill and
+game version contracts`，仅含 `packages/capabilities/src/contracts/index.ts`
+与 `packages/capabilities/test/contracts.test.ts`。文档批次（D-2）只
+暂存 `packages/capabilities/README.md` 与本台账，提交信息为
+`docs(l6): record L6.0-D minimal contracts`；记录以 git log 为准。
+两批均按显式路径暂存，不添加署名或生成标记。
+
+#### D 补充复核（对照 D--F 连续指引）
+
+对照 `ops/cability-system/ludens-l6-0-d-to-f-complete-implementation-guide-zh.md`
+§3.5、§3.6、§8.1 重新检查 D：原有实现已满足类型、判定顺序、strict
+匹配、unknown 与 TypeError 要求；补充 V10s/V10t（`actual` 缺少
+`scheme`/`value` 仍抛带字段路径的 TypeError），测试总数 36，覆盖率
+仍为 100%（行/函数/分支）。V14 的重复成员语义由 V14a/V14b 覆盖，
+输入不被修改由 V13 的冻结输入 `deepEqual` 证明。补充提交：
+`5a646b3 test(capabilities): cover missing actual version fields`。
+
+#### D 完成汇总
+
+证据等级：类型、导出、边界扫描为 E0；V01--V14 行为测试与覆盖率为
+E1。D 不产生 E2a/E2b/E3/E4/E5 证据。
+
+D 证明：`@ludens/capabilities/contracts` 导出五个公共类型与
+`matchGameVersion`；exact / one_of 的匹配、严格字符串比较、scheme
+不同返回 unknown、actual 缺失返回 unknown、非法输入抛带字段路径的
+TypeError，均由 35 个表驱动行与 1 个独立 V13 冻结用例独立验证；
+根与包类型检查 exit 0；
+行/函数/分支覆盖率均 100%；无 Core 导入、运行时依赖、I/O、时钟、
+随机或环境读取。
+
+D 未证明：独立/同仓消费者真实调用（E）；Registry、Resolver、
+Provider、L4、Adapter、真实游戏版本来源与运行时接线（L6.1--L6.4）；
+`range`、`scopeRef`、内容哈希计算与 SkillRef 运行时校验（后续批次）。
+
+未运行项：`differential-review`（未安装，按指引如实记录）；
+真实游戏集成与消费者测试不属于 D。
+
+下一批入口：L6.0-E。
+
+### E --- Consumer Validation and Core Regression
+
+#### E0 --- 接缝与方案
+
+| 接缝 | 能证明 | 不能证明 |
+|---|---|---|
+| 仓库外公共包名导入 | 源码副本可独立解析与运行 | npm 发布、dist 产物 |
+| 外部 `realpath` | 解析目标位于仓库外副本 | 任意环境的安装等价性 |
+| 同仓 package exports 导入 | 两个 workspace 的公共入口可用 | 独立安装 |
+| `createMindRuntimeInst` 最小生命周期 | Core 公共入口未回归 | L6 已接入 Runtime |
+| 同一进程共同导入 | 两包可共存 | Registry / L4 / Adapter |
+
+外部消费者放在仓库外临时目录，不提交；同仓消费者为
+`scripts/verify-capabilities-package.mjs`。E-D01--E-D10 的编号与定义
+来自 `ops/cability-system/ludens-l6-0-d-to-f-complete-implementation-guide-zh.md`
+§4.2（本地实施资料，`ops/` 被忽略）。
+
+#### E1 --- 仓库外隔离消费者
+
+| 检查 | 实际结果 |
+|---|---|
+| 临时目录 / 工作目录 | `E:/LudensAgent/_l6e_external_consumer_o9Pbf8`（仓库外；下列 E1 命令均在此目录执行） |
+| 复制来源 | 仓库 HEAD `5a646b3a3ae041401591ec3509f44dbf9185ce8d` 的 `packages/capabilities` |
+| 复制时间 | 2026-11-17 03:25，Asia/Shanghai |
+| 复制内容 | `package.json`、`tsconfig.json`、`src/`；未复制任何 `node_modules`、lock 或指向原仓库的 symlink |
+| 隔离方式 | 独立 workspace；未使用 `npm link`、指向原仓库的 symlink、原仓库路径或 tsconfig `paths`；npm workspace 内部链接仅指向临时副本 |
+| `npm install --ignore-scripts --no-audit --no-fund` | exit 0；`added 5 packages` |
+| `npm ls --workspaces --depth=0` | exit 0；consumer 的 `@ludens/capabilities` 解析为 `.\packages\capabilities`（副本） |
+| `npm explain @ludens/capabilities --workspace l6e-external-consumer` | exit 0；解析到临时 workspace 副本 |
+| `npm exec -- tsc -p consumer/tsconfig.json --noEmit` | exit 0；类型导入通过 |
+| `node consumer/src/consumer.ts` | exit 0；输出摘要 `{"status":"ok","results":4}`（完整输出另含 `externalRoot` 与 `resolved`） |
+| 运行时覆盖 | exact 命中、one_of 命中、actual 缺失 unknown、scheme 不同 unknown、`range` 抛 TypeError |
+| `import.meta.resolve` | `file:///E:/LudensAgent/_l6e_external_consumer_o9Pbf8/packages/capabilities/src/contracts/index.ts` |
+| `realpath` | `E:\LudensAgent\_l6e_external_consumer_o9Pbf8\packages\capabilities\src\contracts\index.ts`；不以原仓库为目标 |
+
+证据等级：批次步骤 E1，证据等级 E2（真实公共入口调用链）；不证明
+npm publish 或 dist。临时目录不提交；未在仓库内生成第二 lock 或
+依赖树。
+
+#### E2 --- 同仓消费者与 Core 公共入口
+
+`scripts/verify-capabilities-package.mjs` 从公共入口导入：
+
+- `createMindRuntimeInst`、`buildReasoningProfiles`、
+  `createInMemorySessionStorage` ← `@ludens/core`；
+- `matchGameVersion` ← `@ludens/capabilities/contracts`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `node scripts/verify-capabilities-package.mjs`（仓库根） | exit 0 |
+| 输出 | `{"status":"ok","contracts":"...\\packages\\capabilities\\src\\contracts\\index.ts","core":"...\\packages\\core\\src\\index.ts"}` |
+| 版本合同调用 | exact 命中、one_of 命中、incompatible、actual 缺失 unknown、scheme 不同 unknown、`range` TypeError 均按预期 |
+| 根入口一致性 | `@ludens/capabilities` 根入口导出的 `matchGameVersion` 与 `./contracts` 为同一绑定 |
+| Core 生命周期 | `createSession` → `getSessionStatus` 为 `active` → `closeSession` → `closed` → `shutdown` |
+| 清理报告 | `shutdown` 返回 `status: "completed"`，`failed` 与 `pending` 均为空 |
+| 模型调用 | 未调用模型；stub `generate` 直接报错以防误用 |
+| 资源清理 | Runtime `shutdown` 与 storage `close` 均在 `finally` 执行 |
+
+边界：可实例化与最小 Session 生命周期只证明 Core 公共入口未回归，
+不表示 L6 已接入 MindRuntime，也不表示 L4/Adapter 行为。
+
+#### E3 --- Core 回归与根验证
+
+| 命令（仓库根） | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck` | 0 | capabilities 与 Core 均通过 |
+| `npm test --workspace @ludens/core` | 0 | 1702 tests，1702 pass |
+| `npm test --workspace @ludens/capabilities` | 0 | 36 tests，36 pass |
+| `npm test` | 0 | 根脚本覆盖两个 workspace：36 pass + 1702 pass |
+| `npm ls --workspaces --depth=0` | 0 | 两个 workspace link；Core 解析 capabilities `deduped` |
+| `import.meta.resolve('@ludens/core')` | 0 | `file:///E:/LudensAgent/Ludens/packages/core/src/index.ts` |
+| `import.meta.resolve('@ludens/capabilities/contracts')` | 0 | `file:///E:/LudensAgent/Ludens/packages/capabilities/src/contracts/index.ts` |
+| 根 lock / manifest / Core 源码 | --- | 未修改（`git status` 仅脚本与文档） |
+
+#### E4/E5 --- Review 与提交
+
+Review 与提交结果见下方 E Review Record；本批文件范围为
+`scripts/verify-capabilities-package.mjs`、
+`packages/capabilities/README.md` 与本台账。E 提交：
+`1ceceb8 test(capabilities): verify workspace consumers`。
+
+#### E Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| E0 | `tdd` | 消费者接缝、独立预期、最小验证 | PASS（接缝见 E0；断言使用独立字面预期） | 未新增第二套测试框架；验证脚本只走公共包入口 |
+| R1 | `code-review` | Standards；E 脚本、README、台账 | CHANGES REQUESTED（1 项 blocking 已修复；3 项 minor） | 删除重复 E 行；证据等级改为步骤 E1 / 证据 E2；补复制时间与输出摘要；解析断言改为精确子路径 |
+| R1 | `code-review` | Spec；E-D01..E-D10 | CHANGES REQUESTED（3 项文档） | 修正隔离措辞（workspace 内部链接仅指向临时副本）、删除重复 E 行、补复制时间 |
+| R1 | `codebase-design` | 消费者 seam、包边界、脚本职责 | PASS WITH RECOMMENDATIONS | 补根入口绑定、incompatible 与 shutdown 报告断言；根脚本 wiring 与外部消费者脚本化的处理见下 |
+| R2 | `code-review` | Standards；复核 R1 修复 | CHANGES REQUESTED（tdd 未记录、根 script 理由措辞、导入格式） | 补 E0 tdd 记录；理由改为 E/F 文件范围；合并导入为一行 |
+| R2 | `code-review` | Spec；复核 R1 修复 | PASS（2 项非阻塞：台账更新时间、E1 工作目录） | 更新时间戳；E1 增补工作目录 |
+| R2 | `codebase-design` | 复核 R1 建议处理 | PASS（1 项非阻塞：拒绝理由措辞） | 理由改为 E/F 文件范围 |
+| R3 | `code-review` | Standards + Spec；最终复核 | Standards CHANGES REQUESTED（2 项台账）；Spec PASS | 台账时间戳与 R2 结果已补；由 R4 复核最终状态 |
+| R4 | `code-review` | Standards；复核最终状态 | PASS（无阻塞发现） | 确认脚本、台账、范围与无署名 |
+
+R1 非阻塞判断项：
+
+- **根 `package.json` script wiring**：不采纳。E 的文件范围（指引
+  §4.6）与 F 的范围（§6.3）均不包含根 `package.json`；§6.4 还固定
+  根 `name`/`workspaces` 不被改变。脚本通过 README 与台账命令执行，
+  不进入根 `test` 脚本。
+- **外部消费者脚本化**：不采纳为仓库文件。指引 §4.6 明确允许外部
+  临时目录不提交；台账已记录完整命令、复制来源/时间、realpath 与
+  退出码，F 阶段会按最终源码重新生成并复验。
+- **E-D 编号来源**：E-D01--E-D10 定义在本地 D--F 指引 §4.2，已在
+  E0 标注来源。
+
+### F --- Final Review and L6.0 Delivery
+
+#### F0 --- 全阶段差异与证据审计
+
+| 检查 | 实际结果 |
+|---|---|
+| 提交链 | A/B/C 基线提交见历史；D `5a92b1f`、`ea02fbf`、`5a646b3`；E `1ceceb8`；F 最终提交记录以 git log 为准 |
+| 工作区 | F 开始前干净；F 修改仅 ADR、README、本台账 |
+| 根 workspace / 根 lock / 包 manifest | 自 `6353f34` 起未改变（`git diff --stat` 为空） |
+| 唯一 lock | `git ls-files '*package-lock.json'` 仅根 `package-lock.json` |
+| capabilities exports | 恰为 `.` 与 `./contracts` |
+| 临时消费者产物 | 仅仓库外临时目录；仓库内无第二 lock、无临时 `node_modules` |
+| 越界实现 | 无 Registry、Resolver、Provider、L4、Adapter 或事件源 |
+| README / 测试一致性 | 五个类型、`matchGameVersion`、V01--V14、消费者验证均与实现一致 |
+
+#### F1 --- ADR 0019 事实校准
+
+状态保持 `Proposed`，未擅自改为 `Accepted`（等待架构负责人接受）。
+只校准事实，不重开架构决策：
+
+- 基线段改为 B/C 已落地根 workspace、根 lock、`packages/capabilities`
+  与两个 exports；
+- `./contracts` 与 L6.0-D 合同由“计划”改为“已实现”，并保留
+  `compatible` 的有限含义；
+- Runtime guide 行改为 C 已解决的根安装 `npm exec -- tsc`；
+- Validation Plan 后的批次状态改为 D/E 完成、F 收尾、L6.1--L6.6
+  仍为 Not Run；
+- Status/Review/Evidence 段更新为 D/E 的 E1/E2 证据，并明确不表示
+  L6.1--L6.6 已实现。
+
+#### F2 --- README 与台账最终校准
+
+- README 当前状态更新为 L6.0-D/E，列出已验证的两类消费者，并明确
+  本包不包含消费者实现、不证明 npm 发布或 dist。
+- 台账最终状态：A--F 均为 Complete；L6.0 为 Complete；L6.1--L6.6
+  保持 Not Started。
+- D 的 V01--V14、类型检查、覆盖率，E 的外部 realpath/独立消费者/
+  同仓消费者/Core 回归，F 的 ADR 校准与最终复验均有真实命令与结果；
+  Review 结论见 F4（不在 F4 之前预写 PASS）。
+
+#### F3 --- 最终验证
+
+| 命令（仓库根） | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck` | 0 | capabilities 与 Core 均通过 |
+| `npm test` | 0 | 36 capabilities + 1702 Core，全部 pass |
+| `npm ls --workspaces --depth=0` | 0 | 两个 workspace link；Core 的 capabilities `deduped` |
+| `node scripts/verify-capabilities-package.mjs` | 0 | 同仓消费者：公开入口、版本合同、最小 Session 生命周期与清理 |
+| 外部隔离消费者复验 | 0 | 最终副本目录 `E:/LudensAgent/_l6e_external_consumer_final_8jMWVP`（仓库外），来源 `1ceceb8`，复制时间 2026-11-17 03:35；工作目录为该临时目录根；`npm install`、`npm exec -- tsc -p consumer/tsconfig.json --noEmit`、`node consumer/src/consumer.ts` 均 exit 0 |
+| 外部 realpath | --- | `E:\LudensAgent\_l6e_external_consumer_final_8jMWVP\packages\capabilities\src\contracts\index.ts`；不以原仓库为目标 |
+| `import.meta.resolve` | 0 | Core → `packages/core/src/index.ts`；capabilities → `packages/capabilities/src/contracts/index.ts` |
+
+#### F4 --- 最终 Review
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；ADR/README/台账最终 diff | CHANGES REQUESTED（F4 未填、L6C-007 过时、工作目录缺失） | 保持 F In Progress；填 F4 R1 结果；补 F Not Run 归属；补 tsc 工作目录；更新 L6C-007 |
+| R1 | `code-review` | Spec；F-D01..F-D08、§8.3 | CHANGES REQUESTED（完成声明早于 Review、缺 Not Run 清单） | 状态改回 In Progress；ADR 改为 F pending；补 Not Run 归属；PASS 后再写 Complete |
+| R1 | `codebase-design` | ADR 事实校准、消费者 seam、包边界 | CHANGES REQUESTED（ADR 提前声称 F 完成；Context 措辞过时） | 改为“F 结果以台账为准”；Context 改为 B--F 已遵循；F4 填实际结果后再声明完成 |
+| R2 | `code-review` | Standards + Spec；复核 R1 修复与最终关闭文本 | 两轴 PASS（无阻塞发现） | 关闭 R1 完成声明与 Not Run 归属；批准终态编辑 |
+| R2 | `codebase-design` | 复核 ADR 最终事实与关闭文本 | PASS（无阻塞发现） | 确认无提前完成声明、边界不变 |
+
+F Not Run 与未完成事项（含归属）：
+
+| 项 | 状态 | 归属 |
+|---|---|---|
+| `differential-review` | Not Run：工具未安装；不作为 L6.0 关闭门槛 | 仓库维护者（安装后按需执行） |
+| ADR 0019 状态接受 | Proposed，未擅自改为 Accepted | 架构负责人 |
+| npm 发布 / dist 产物 | Not Run：首期源码消费 | 后续独立发布阶段 |
+| 真实 Adapter / L4 / 游戏与模型行为 | Not Run：仓库尚无实现 | L6.4 / L6.6 |
+| C1 可选预演 | 跳过（C 已说明） | L6.0-C（历史） |
+| 远端同步核验 | Not Run | 仓库维护者（见 L6A-002/L04） |
+
+#### F5 --- 提交与关闭
+
+F 最终提交只包含 `docs/adr/0019-capabilities-package-and-execution-boundaries.md`、
+`packages/capabilities/README.md` 与本台账；提交信息
+`docs(l6): finalize L6.0 contract foundation`；记录以 git log 为准。
+只有 F Review 明确 PASS 后才提交并关闭 L6.0。
+
+#### L6.0 最终交付声明
+
+F4 两轴 Review 已明确 PASS；以下为最终交付结果，F 提交记录以
+git log 为准。
+
+```text
+L6.0 Completion
+- A Baseline & ADR: Complete
+- B Workspace & Package Entry: Complete
+- C Root Lock & Clean Install: Complete
+- D Minimal Public Contracts: Complete
+- E Consumer Validation & Core Regression: Complete
+- F Final Review & Delivery: Complete
+
+Public contracts:
+- SkillKind / SkillRef / GameVersion / GameVersionRequirement /
+  GameVersionMatch: PASS
+- matchGameVersion exact / one_of / unknown / invalid input: PASS
+- V01--V14: PASS
+- Coverage: lines 100%, functions 100%, branches 100%
+
+Consumers:
+- External isolated source-copy consumer: PASS
+- Same-repository consumer: PASS
+- Core public factory import and minimal lifecycle: PASS
+- Core regression: PASS (1702 tests)
+
+Delivery:
+- ADR 0019 consistency: PASS（状态保持 Proposed）
+- README and task ledger: PASS
+- code-review: 见 F4
+- codebase-design: 见 F4
+- D/E/F commits: 5a92b1f, ea02fbf, 5a646b3, 1ceceb8, F 提交见 git log
+- L6.0 overall: Complete
+
+Not included:
+- Registry / persistence / lifecycle: L6.1
+- Discovery / P7 Provider: L6.2
+- IR / Validator / Resolver: L6.3
+- L4 / P6 / Adapter execution wiring: L6.4
+- Derived Skill evolution: L6.5
+- Full end-to-end runtime/game integration: L6.6
+```
+
 ## Decisions
 
 A3 已创建
@@ -875,7 +1241,7 @@ B 阶段补充决定：根 workspace 包名使用 `ludens-agent`（用户
 | L6C-004 | 当前没有 CI 配置 | 安装复现只能靠本地命令与台账证据 | 后续 | 已记录 |
 | L6C-005 | B 的临时 tsc 命令依赖 Core 私有安装 | C 须替换为根安装命令 | L6.0-C | 已解决 |
 | L6C-006 | 根全量测试可能耗时较长 | 失败/超时须保留原始结果 | L6.0-C | 已解决：1702 tests / 1702 pass |
-| L6C-007 | ADR 0019 第 580 行附近仍称运行指南命令依赖 `packages/core/node_modules`；第 664 行附近仍称其余批次 Not Run | ADR 未随 C 更新，陈述已过时 | 架构负责人 | 已记录；指引 §4 明确本批不改 ADR，留给架构负责人刷新 |
+| L6C-007 | ADR 0019 第 580 行附近仍称运行指南命令依赖 `packages/core/node_modules`；第 664 行附近仍称其余批次 Not Run | ADR 未随 C 更新，陈述已过时 | 架构负责人 | 已由 F1 校准事实（Runtime guide 标为 C 已解决、批次状态更新）；ADR 状态仍 Proposed，接受决定归架构负责人 |
 | L6C-008 | `differential-review` 技能未安装 | 本批无法执行该独立审计 | 无 | Not Run；按指引 §8「不可用则如实记录」 |
 
 ## Accepted Limitations
@@ -1001,37 +1367,61 @@ C 已完成，证据见上文 C 小节。入口条件（根 `package.json`、
 capabilities manifest/tsconfig/入口、Core 显式依赖、B 的临时类型
 检查命令）均已转化为根 lock 与根安装命令；旧 Core lock 已删除。
 
-### L6.0-D --- Minimal Contracts
+### L6.0-D --- Minimal Contracts（Complete）
 
-D 的入口条件：C 的根 lock 与唯一安装权威；capabilities 两个 exports
-与独立 tsconfig；`npm run typecheck --workspace @ludens/capabilities`
-可用；`npm exec -- tsc ...` 文档命令可用；三项工具链解析值为
-TypeScript 5.9.3、`@types/node` 24.19.2、`undici-types` 7.24.6。
+D 已完成，证据见上文 D 小节；代码提交 `5a92b1f`、`5a646b3`，文档
+提交 `ea02fbf`。交给 E 的输入：`@ludens/capabilities/contracts` 的稳定
+公共导出与根入口重导出；`matchGameVersion` 的行为边界、TypeError
+与 unknown 语义；`npm run typecheck --workspace @ludens/capabilities`
+与 `npm test --workspace @ludens/capabilities` 的真实结果（36 tests）；
+覆盖率 100%（行/函数/分支）；已知限制（无 range、无 SkillRef 运行时
+校验、无内容哈希、无消费者）。
 
-D 必须完成：通过 `@ludens/capabilities/contracts` 实现 `SkillKind`、
-`SkillRef`、`GameVersion`、`GameVersionRequirement`、
-`GameVersionMatch` 与 `matchGameVersion`；语义以专项手册第 5 节和
-V01--V14 为准；实施前说明测试接缝（公共 `@ludens/capabilities/
-contracts` 导入、纯函数输入/输出、非法输入与 unknown 的边界）；
-记录行/函数 100%、分支至少 95% 的覆盖结果及例外；非法输入与
-`unknown` 分开；不引入 SemVer 范围库；不读取环境、不注册 Skill、
-不修改输入。
+E 的第一组动作：读取《专项手册》§6.2、§6.3、§6.5 与《总指南》
+§19.1、§20；在仓库外复制 capabilities 源码验证独立消费；在仓库根侧
+创建同仓消费者并加载 `createMindRuntimeInst` 与 `matchGameVersion`；
+说明两类消费者的测试接缝，运行并记录真实退出码；回归受影响 Core
+接缝；更新台账并 Review/提交。E 不得用 D 的模块测试代替隔离消费者
+验收，不得把 `import type` 成功当成真实调用成功。
 
-D 不得：在 C 的根 lock 之外另建安装入口；用 B/C 的结构证据代替 D 的
-行为测试；把 Core 或游戏 SDK 类型带入 capabilities。
+### L6.0-E --- Consumers and Regression（Complete）
+
+E 已完成，证据见上文 E 小节；提交 `1ceceb8 test(capabilities): verify
+workspace consumers`。仓库外隔离消费者使用最终源码副本
+（`1ceceb8`），`realpath` 位于仓库外临时目录；同仓消费者
+`scripts/verify-capabilities-package.mjs` 从公共入口调用
+`matchGameVersion` 与 `createMindRuntimeInst`；Core 回归 1702 pass，
+capabilities 36 pass，根 `npm test` exit 0。Review 结论见 E Review
+Record，最终 Standards R4 与 Spec R3 均 PASS。
+
+交给 F 的输入：D/E 的公共合同与消费者证据、两个 workspace 的真实
+命令与退出码、ADR 0019 中与 A--E 事实冲突的过时陈述、唯一台账的
+最终状态与未运行项。
+
+### L6.0-F --- Final Review and Delivery（Complete）
+
+F 的审计、ADR 事实校准、README/台账校准、最终验证与 Review 已完成，
+证据见上文 F 小节；F 提交记录以 git log 为准。ADR 0019 保持
+`Proposed`；L6.0 为 `Complete`；L6.1--L6.6 保持 `Not Started`。
+
+### 下一步：L6.1 Registry
+
+L6.1 直接使用已通过的五个公共类型、`matchGameVersion`、workspace
+包入口与已验证消费者路径，开始实现 SkillDefinition、Registry、
+内容身份、发布事务与恢复；不重新处理 workspace、lock、最小合同或
+消费者基础。
 
 ### 后续批次门禁（简要）
 
 - **L6.0-C Root Lock**：Complete。根 lock 已建立，三项工具链解析
   值保持，干净 `npm ci` 通过，旧 Core lock 已移除，运行指南已改为
   根安装命令；证据见上文 C 小节。
-- **L6.0-D Minimal Contracts**：范围与验收见上文 L6.0-D 小节，
-  不在此重复维护。
-- **L6.0-E Consumers and Regression**：独立消费者使用仓库外复制副本、
-  不链接回原仓库；同仓消费者从公共入口加载 `createMindRuntimeInst`。
-  说明两类消费者与相关 Core 回归的测试接缝，运行相关测试并记录真实
-  退出码与未运行项；不声称 E4/E5。
-- **L6.0-F Review and Delivery**：按 `AGENTS.md` 实际执行
-  `code-review`；ADR 涉及跨层架构，适用 `codebase-design`。审查后
-  修复、重跑受影响检查和审查；只暂存本批明确文件；提交信息使用
-  Conventional Commits，不添加任何署名。
+- **L6.0-D Minimal Contracts**：Complete。五个公共类型与
+  `matchGameVersion` 已实现，V01--V14 由 36 个行为用例覆盖，覆盖率
+  100%，两轴 Review PASS；证据见上文 D 小节。
+- **L6.0-E Consumers and Regression**：Complete。仓库外隔离消费者与
+  同仓消费者均通过，Core 回归 1702 pass，capabilities 36 pass，根
+  `npm test` exit 0；提交 `1ceceb8`；不声称 E4/E5。
+- **L6.0-F Review and Delivery**：Complete。ADR 事实校准、README 与
+  台账最终校准、最终验证与 Review 完成；L6.0 关闭，L6.1--L6.6 仍为
+  Not Started。

@@ -4,19 +4,20 @@
 |---|---|
 | 状态 | Proposed |
 | 日期 | 2026-11-17 |
-| 批次 | L6.0-A |
+| 批次 | L6.0-A（L6.0-F 仅做事实校准） |
 | 基线 | `dev/cability-system` @ `79d325561ebb5e242576814aa4aecced5d262b3e` |
 | 设计基线 | `Ludens L6 Capability System` 0.3；`Ludens L6.0 专项实施手册`（本地 `ops/` 参考，不作为仓内交付） |
 | 唯一台账 | `docs/tasks/l6-capability-system.md` |
 | 相关 ADR | 0008 P6、0009 P7、0011 组合、0012 生命周期、0013 F4、0018 F5 |
-| 证据等级 | E0（静态阅读与配置核对；未运行安装、测试或集成） |
+| 证据等级 | E0（本 ADR 的静态阅读与配置核对）；D/E 的合同与消费者证据见唯一台账（E1/E2）；真实 Adapter、游戏与模型行为仍为 Not Run |
 
-状态说明：本 ADR 状态为 `Proposed`；已经 A6 两轴 Review 通过，但仍
-等待接受/合入决定，也不表示 L6 已实现。A6 是 L6.0-A 的 Review 与
+状态说明：本 ADR 状态仍为 `Proposed`，等待架构负责人接受/合入决定；
+这不妨碍 L6.0-D/E 已实现公共合同与消费者验证。本 ADR 不表示
+L6.1--L6.6 已实现。A6 是 L6.0-A 的 Review 与
 提交门禁子批次；A1--A6 的完整定义见唯一台账
 `docs/tasks/l6-capability-system.md`。ADR 固定的是架构、职责和业务
-边界，不是运行行为证明；所有后续 API、类型、工具或工厂在本 ADR 中均
-标记为计划或待实现。
+边界，不是运行行为证明；后续批次已实现的合同与消费者验证以唯一台账
+为准，未实现部分仍标记为计划。
 
 ## Context
 
@@ -41,8 +42,8 @@ ToolPackage 是工具披露而非 Skill；P6 capability 与注册工具名绑定
 Journal 不是 IR 仓库；入口策略不持有具体 arguments；事件接入缺少
 `sourceEpoch` 和 per-Session 可信绑定工厂。
 
-本 ADR 将上述事实固定为后续 L6.0-B--F、L6.1--L6.6 必须遵守的边界，
-避免在实现过程中用临时策略替代职责划分。
+本 ADR 将上述事实固定为边界：L6.0-B--F 已遵循；L6.1--L6.6 必须
+继续遵守，避免在实现过程中用临时策略替代职责划分。
 
 ## Decision
 
@@ -58,14 +59,15 @@ Journal 不是 IR 仓库；入口策略不持有具体 arguments；事件接入�
   后置。
 - 包首期 `private: true`，只开放 `.` 和 `./contracts` 两个 exports。
   不提前导出尚不存在的 Registry、Resolver、Provider 或执行桥。
-- `./contracts` 计划承载真实类型和纯函数/验证行为（例如 L6.0-D 的
-  版本匹配），不是纯类型别名集合；若最终只剩类型，应并入根入口，
+- `./contracts` 承载真实类型和纯函数/验证行为；L6.0-D 已实现版本
+  匹配合同，它不是纯类型别名集合。若未来只剩类型，应并入根入口，
   避免形成接口与实现几乎相同的浅模块。
 - `@ludens/capabilities` package version 是框架代码与公共 API 版本；
   它不等于任何 Skill 版本或游戏版本。
 
-以上是 L6.0-B 的实施决定；当前仓库尚无根 `package.json`、根 lock 或
-`packages/capabilities`，本 ADR 不声称这些文件已经存在。
+以上是 L6.0-B 的实施决定。后续批次已落实：根 `package.json`、根
+`package-lock.json`（唯一安装权威）、`packages/capabilities` 与两个
+exports 均已存在（L6.0-B/C）；本段只校准事实，不改变决定。
 
 #### 1.2 依赖方向
 
@@ -187,9 +189,11 @@ execution binding。namespace 不能由模型参数改变以自动切换 Adapter
 - 不默认把游戏版本当 SemVer，不做 trim、大小写折叠、补齐版本或
   字符串排序比较。
 
-L6.0-D 计划实现 `SkillKind`、`SkillRef`、`GameVersion`、
-`GameVersionRequirement`、`GameVersionMatch` 和 `matchGameVersion`；
-这些类型和函数当前尚不存在，不能在实现前作为现有 API 引用。
+L6.0-D 已实现 `SkillKind`、`SkillRef`、`GameVersion`、
+`GameVersionRequirement`、`GameVersionMatch` 和 `matchGameVersion`
+（`packages/capabilities/src/contracts/index.ts`）；V01--V14 行为测试
+与覆盖率记录见唯一任务台账。它们只证明版本条件匹配，不证明 Skill
+可用、依赖齐全或目标完成。
 
 #### 2.4 内容身份、记录分离与发布
 
@@ -577,7 +581,7 @@ expectedEffects 与 Adapter 实际验证的 observedEffects 分开保存。
 | 事件源/队列 | 无 sourceEpoch；ingress generation 只是监听器代际；队列有界并可丢弃（`events/types.ts:207-217`、`ingress.ts:44-204`、`queue.ts:49`、`:248-348`） | 分开 generation/sourceEpoch；显式 gap；队列不是持久档案 | L6.4/L6.6 |
 | 事件组合 | 只有静态 `events.sources`；event source borrowed，ingress owned（`runtime/types.ts:226-243`、`:326-344`、`runtime.ts:2069-2095`、`:4178-4205`） | 在 Core composition 补最小 Session 绑定工厂；不伪造现有 API | L6.4 |
 | Adapter/L4 | 仓库只有 Core；无 L4/Adapter 包；`gameVersion` 是无 scheme 的字符串（`extensions/adapter-registry.ts:59-66`） | 可信 actualGameVersion 需 scheme；当前无 E4 | L6.4/L6.6 |
-| Runtime guide | 文档命令依赖 `packages/core/node_modules`（`docs/runtime/mind-runtime.md:492-510`） | C 阶段迁移根安装后定向更新 | L6.0-C |
+| Runtime guide | 已由 C 改为根安装 `npm exec -- tsc`，不再依赖 `packages/core/node_modules` | 保持根安装命令 | 已解决（L6.0-C） |
 
 ## Alternatives Considered
 
@@ -661,7 +665,8 @@ expectedEffects 与 Adapter 实际验证的 observedEffects 分开保存。
 
 每个批次的真实执行状态、命令、exit code 和证据位置以唯一台账
 `docs/tasks/l6-capability-system.md` 为准；本表不维护第二份状态。
-A6 两轴 Review 已通过；其余后续批次仍为 Not Run。
+A6 两轴 Review 已通过；D/E 已完成并 Review；F 最终 Review 已完成并
+PASS；L6.0 为 Complete；L6.1--L6.6 仍为 Not Run。
 
 阶段 A 只能产生 E0 证据。文档阅读、静态搜索或类型定义核对不能描述为
 运行行为已经通过；Fake Port 返回 running/completed 不能证明 L4/Adapter
@@ -720,14 +725,18 @@ A6 两轴 Review 已通过；其余后续批次仍为 Not Run。
 
 ## Status, Review and Evidence
 
-- 状态保持 `Proposed`，等待接受/合入决定。A6 已按 `AGENTS.md` 实际
-  执行 `code-review` 和适用的 `codebase-design`，并在唯一台账记录
-  轮次、发现、修复和结果；最终结果为 PASS。
-- 本 ADR 不声称任何 B--F 或 L6.1--L6.6 已实现；所有未执行检查保持
-  `Not Run`。
-- 本 ADR 不创建 workspace、`packages/capabilities`、根 lock、Registry、
-  Resolver、Provider、L4 或事件源。
-- 证据等级为 E0；真实 Adapter、真实游戏和真实模型行为仍为 Not Run。
+- 状态保持 `Proposed`，等待架构负责人接受/合入决定；F 不擅自改为
+  `Accepted`。
+- A6、D/E 与 F 已按 `AGENTS.md` 实际执行 `code-review`，适用的
+  `codebase-design` 已执行；结果以唯一台账为准。F 已完成，L6.0 为
+  Complete；ADR 状态仍为 `Proposed`，接受决定归架构负责人。
+- B/C 已建立 workspace、`packages/capabilities` 与根 lock；D 已实现
+  最小公共合同；E 已验证仓库外隔离消费者与同仓消费者。L6.1--L6.6
+  仍未实现。
+- 本 ADR 不创建 Registry、Resolver、Provider、L4 或事件源；这些仍
+  属于后续批次。
+- D/E 证据为 E1/E2；真实 Adapter、真实游戏和真实模型行为仍为
+  Not Run。
 
 ## References
 
@@ -747,6 +756,9 @@ A6 两轴 Review 已通过；其余后续批次仍为 Not Run。
 - `packages/core/src/tools/dispatcher.ts`
 - `packages/core/src/tool-packages/types.ts`
 - `packages/core/src/events/types.ts`
+- `packages/capabilities/src/contracts/index.ts`
+- `packages/capabilities/test/contracts.test.ts`
+- `scripts/verify-capabilities-package.mjs`
 - `packages/core/src/events/ingress.ts`
 - `packages/core/src/events/queue.ts`
 - `packages/core/src/events/observation.ts`
