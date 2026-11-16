@@ -1,0 +1,13 @@
+{
+  "name": "ludens-agent",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/capabilities",
+    "packages/core"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm run test --workspaces"
+  }
+}

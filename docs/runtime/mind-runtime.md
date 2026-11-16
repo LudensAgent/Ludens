@@ -501,10 +501,9 @@ node examples/mind-runtime/cognition.ts
 node examples/mind-runtime/cognition.ts --event
 node examples/mind-runtime/cognition.ts --deny-work
 # examples 不在 Core tsconfig 内，使用独立类型检查
-./packages/core/node_modules/.bin/tsc --noEmit --allowImportingTsExtensions \
+npm exec -- tsc --noEmit --allowImportingTsExtensions \
   --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022 \
   --strict --skipLibCheck --types node \
-  --typeRoots packages/core/node_modules/@types \
   examples/mind-runtime/run.ts examples/mind-runtime/tool-disclosure.ts \
   examples/mind-runtime/cognition.ts
 ```
