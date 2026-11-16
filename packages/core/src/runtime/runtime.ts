@@ -149,6 +149,10 @@ import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
 import { createToolPackageCatalog } from "@ludens/core/tool-packages/catalog.ts";
+import {
+  ToolPackageError,
+  isToolPackageError,
+} from "@ludens/core/tool-packages/errors.ts";
 import { createToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
 import { validateToolDisclosureLimits } from "@ludens/core/tool-packages/exposure.ts";
 import type { ToolDisclosureController } from "@ludens/core/tool-packages/controller.ts";
@@ -158,6 +162,7 @@ import {
   TOOL_PACKAGE_LIMITS,
   TOOL_PACKAGE_TOOL_NAMES,
   type ToolDisclosureLimits,
+  type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
 } from "@ludens/core/tool-packages/types.ts";
 import {
@@ -535,6 +540,16 @@ function invalidConfiguration(
 
 function invalidRuntimeInput(message: string): MindRuntimeError {
   return new MindRuntimeError("invalid_input", message);
+}
+
+/** Includes bounded cause messages so cleanup failures keep their origin. */
+function errorMessageWithCause(error: unknown, depth = 0): string {
+  const message = errorMessage(error);
+  const cause = isRecord(error) ? error.cause : undefined;
+  if (cause === undefined || depth >= 3) {
+    return message;
+  }
+  return `${message}: ${errorMessageWithCause(cause, depth + 1)}`;
 }
 
 function resolveToolPackages(
@@ -1653,61 +1668,123 @@ async function createSessionComposition(
       ingressEntries.push({ source, normalizer });
     }
   }
-  const ingresses = ingressEntries.map((entry) =>
-    createEventIngress({
-      source: entry.source,
-      normalizer: entry.normalizer,
-      publisher: context.ingressPublisher,
-      ...(context.onEventError === undefined
-        ? {}
-        : { onError: context.onEventError }),
-    })
-  );
 
+  let ingresses: EventIngress[] = [];
   let disclosure: ToolDisclosureController | undefined;
-  if (toolPackages !== undefined) {
-    try {
-      const residentToolNames = [
-        ...new Set([
-          ...Object.values(TOOL_PACKAGE_TOOL_NAMES),
-          ...toolPackages.residentToolNames,
-        ]),
-      ];
-      disclosure = createToolDisclosureController({
-        registry: tools,
-        catalog: toolPackages.catalog,
-        residentToolNames,
-        preloadedPackageIds: toolPackages.preloadedPackageIds,
-        ...(toolPackages.limits === undefined
-          ? {}
-          : { limits: toolPackages.limits }),
-      });
-      for (const tool of createToolPackageTools({
-        controller: disclosure,
-      })) {
-        registerComposedTool(tool);
+  let engine: ContextEngine;
+  try {
+    for (const entry of ingressEntries) {
+      ingresses.push(
+        createEventIngress({
+          source: entry.source,
+          normalizer: entry.normalizer,
+          publisher: context.ingressPublisher,
+          ...(context.onEventError === undefined
+            ? {}
+            : { onError: context.onEventError }),
+        })
+      );
+    }
+
+    if (toolPackages !== undefined) {
+      try {
+        const residentToolNames = [
+          ...new Set([
+            ...Object.values(TOOL_PACKAGE_TOOL_NAMES),
+            ...toolPackages.residentToolNames,
+          ]),
+        ];
+        const controller = createToolDisclosureController({
+          registry: tools,
+          catalog: toolPackages.catalog,
+          residentToolNames,
+          preloadedPackageIds: toolPackages.preloadedPackageIds,
+          ...(toolPackages.limits === undefined
+            ? {}
+            : { limits: toolPackages.limits }),
+        });
+        for (const tool of createToolPackageTools({
+          controller,
+        })) {
+          registerComposedTool(tool);
+        }
+        disclosure = controller;
+      } catch (error) {
+        if (isToolPackageError(error)) {
+          throw error;
+        }
+        throw new ToolPackageError(
+          "invalid_configuration",
+          errorMessage(error),
+          { cause: error }
+        );
       }
-    } catch (error) {
+    }
+
+    const mergedPorts = mergeContextPorts(ports, adapterPorts);
+    engine = wrapContextEngine(
+      createContextEngine({
+        sessions,
+        prompts,
+        ...(mergedPorts === undefined ? {} : { ports: mergedPorts }),
+        validateModelRequest,
+        clock,
+        generateMessageId: (prefix) => generateId(prefix),
+      }),
+      telemetry
+    );
+  } catch (error) {
+    let cleanupFailure: string | undefined;
+    for (const ingress of ingresses) {
+      try {
+        await ingress.dispose();
+      } catch (cleanupError) {
+        cleanupFailure ??= errorMessageWithCause(cleanupError);
+      }
+    }
+    for (const runtime of [execution, subagentExecution]) {
+      if (runtime === null) {
+        continue;
+      }
+      try {
+        await runtime.shutdown();
+      } catch (cleanupError) {
+        cleanupFailure ??= errorMessageWithCause(cleanupError);
+      }
+    }
+    if (extensions !== null) {
+      try {
+        await extensions.retryCleanup();
+      } catch (cleanupError) {
+        cleanupFailure ??= errorMessageWithCause(cleanupError);
+      }
+      try {
+        await extensions.shutdown();
+      } catch (cleanupError) {
+        cleanupFailure ??= errorMessageWithCause(cleanupError);
+      }
+    }
+    const suffix =
+      cleanupFailure === undefined
+        ? ""
+        : `; composition cleanup failed: ${cleanupFailure}`;
+    if (isToolPackageError(error)) {
       throw invalidConfiguration(
-        "tool disclosure configuration is invalid",
+        `tool disclosure configuration is invalid: ${error.message}${suffix}`,
         error
       );
     }
+    if (isMindRuntimeError(error)) {
+      throw new MindRuntimeError(error.code, error.message + suffix, {
+        cause: error,
+      });
+    }
+    throw invalidConfiguration(
+      `session composition failed: ${errorMessage(error)}${suffix}`,
+      error
+    );
   }
-
-  const mergedPorts = mergeContextPorts(ports, adapterPorts);
   const ownedExtensions = extensions;
-  const engine = wrapContextEngine(
-    createContextEngine({
-      sessions,
-      prompts,
-      ...(mergedPorts === undefined ? {} : { ports: mergedPorts }),
-      validateModelRequest,
-      clock,
-      generateMessageId: (prefix) => generateId(prefix),
-    }),
-    telemetry
-  );
 
   /**
    * Cleanup steps are long-lived across shutdown retries. A timed-out wait
@@ -4175,6 +4252,30 @@ export function createMindRuntimeInst(
           profile.retrievalPlan,
           eventRetrievalPlan
         );
+        // Align package admission with P3's fixed-token budget for this Run.
+        let disclosureRunLimits:
+          | ToolDisclosureRunLimits
+          | undefined;
+        if (composition.disclosure !== undefined) {
+          const focus = input.focus ?? {};
+          disclosureRunLimits = {
+            ...(profile.context.maxToolDefinitions === undefined
+              ? {}
+              : { maxVisibleTools: profile.context.maxToolDefinitions }),
+            fixedTokens: {
+              maxInputTokens: profile.context.budget.maxInputTokens,
+              systemPrompt: pinnedPrompts.systemPrompt({
+                profile: profile.context,
+                focus,
+              }),
+              baseRuntimeInstructions:
+                pinnedPrompts.runtimeInstructions({
+                  profile: profile.context,
+                  focus,
+                }),
+            },
+          };
+        }
         // P3 has no separate static-fact signal kind; adapter-declared context
         // is delivered as a bounded observation sourced from the adapter.
         const initialSignal: ContextSignal | undefined =
@@ -4261,6 +4362,9 @@ export function createMindRuntimeInst(
           composition.disclosure?.beginRun({
             sessionId: input.sessionId,
             runId: run.id,
+            ...(disclosureRunLimits === undefined
+              ? {}
+              : { limits: disclosureRunLimits }),
           });
         } catch (error) {
           await persistFailure(

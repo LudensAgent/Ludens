@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
 import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
+import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
+import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
@@ -18,6 +20,7 @@ import {
   isToolPackageError,
   type ToolDisclosureController,
   type ToolDisclosureLimits,
+  type ToolDisclosureRunLimits,
 } from "@ludens/core/tool-packages/index.ts";
 import {
   createAgentHarness,
@@ -99,6 +102,7 @@ function setup(options: {
   preloadedPackageIds?: string[];
   maxVisibleTools?: number;
   limits?: Partial<ToolDisclosureLimits>;
+  runLimits?: ToolDisclosureRunLimits;
 } = {}) {
   const registry = createToolRegistry();
   for (const name of [
@@ -154,7 +158,13 @@ function setup(options: {
           },
         }),
   });
-  controller.beginRun({ sessionId: SESSION, runId: RUN });
+  controller.beginRun({
+    sessionId: SESSION,
+    runId: RUN,
+    ...(options.runLimits === undefined
+      ? {}
+      : { limits: options.runLimits }),
+  });
   return { registry, catalog, controller };
 }
 
@@ -1352,4 +1362,245 @@ test("budget failures report increments for every disclosure dimension", () => {
       name
     );
   }
+});
+
+test("load admission uses the current Run profile limits", () => {
+  const cases: Array<{
+    name: string;
+    runLimits: ToolDisclosureRunLimits;
+    expected: "budget_exceeded" | "accepted";
+  }> = [
+    {
+      name: "tight visible limit",
+      runLimits: { maxVisibleTools: 2 },
+      expected: "budget_exceeded",
+    },
+    {
+      name: "sufficient visible limit",
+      runLimits: { maxVisibleTools: 3 },
+      expected: "accepted",
+    },
+    {
+      name: "tight fixed-token limit",
+      runLimits: {
+        fixedTokens: {
+          maxInputTokens: 200,
+          systemPrompt: "SYSTEM",
+          baseRuntimeInstructions: "",
+        },
+      },
+      expected: "budget_exceeded",
+    },
+  ];
+
+  for (const { name, runLimits, expected } of cases) {
+    const { controller } = setup({ runLimits });
+    if (expected === "accepted") {
+      const decision = controller.prepareLoad(context(), "alpha");
+      assert.equal(
+        decision.status,
+        "accepted_pending_commit",
+        name
+      );
+    } else {
+      assert.throws(
+        () => controller.prepareLoad(context(), "alpha"),
+        (error: unknown) => {
+          assert.ok(error instanceof ToolPackageError, name);
+          assert.equal(error.code, "budget_exceeded", name);
+          assert.equal(typeof error.details?.requiredIncrement, "number", name);
+          return true;
+        },
+        name
+      );
+      assert.deepEqual(
+        names(controller),
+        ["resident__tool"],
+        `${name}: old view remains usable`
+      );
+    }
+  }
+});
+
+test("Run limits are validated at beginRun", () => {
+  const registry = createToolRegistry();
+  const catalog = createToolPackageCatalog([]);
+  const controller = createToolDisclosureController({ registry, catalog });
+  const cases: unknown[] = [
+    "limits",
+    { maxVisibleTools: 0 },
+    { fixedTokens: "tokens" },
+    {
+      fixedTokens: {
+        maxInputTokens: 0,
+        systemPrompt: "SYSTEM",
+        baseRuntimeInstructions: "",
+      },
+    },
+    { maxVisibleTools: 1.5 },
+  ];
+  for (const limits of cases) {
+    assert.throws(
+      () =>
+        controller.beginRun({
+          sessionId: SESSION,
+          runId: RUN,
+          limits: limits as never,
+        }),
+      (error: unknown) =>
+        isToolPackageError(error) &&
+        error.code === "invalid_configuration"
+    );
+  }
+});
+
+test("fixed-token admission matches P3's merged runtime message", () => {
+  const registry = createToolRegistry();
+  for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
+    registry.register(testTool({ name }));
+  }
+  const catalog = createToolPackageCatalog([
+    packageInput("alpha", ["alpha__tool", "shared__tool"], "GG"),
+  ]);
+  const estimator = createTokenEstimator();
+  const systemPrompt = "SYSTEM";
+  const baseRuntimeInstructions = "R";
+  const guidance = "[alpha@1.0.0] GG";
+  const systemTokens = estimator.estimateMessage({
+    id: "probe_system",
+    role: "system",
+    content: systemPrompt,
+    createdAt: 0,
+  });
+  const splitRuntimeTokens =
+    estimator.estimateMessage({
+      id: "probe_base",
+      role: "system",
+      content: baseRuntimeInstructions,
+      createdAt: 0,
+    }) + estimator.estimateText(guidance);
+  const mergedRuntimeTokens = estimator.estimateMessage({
+    id: "probe_merged",
+    role: "system",
+    content: mergeRuntimeGuidance(
+      baseRuntimeInstructions,
+      guidance
+    ),
+    createdAt: 0,
+  });
+  const schemaTokens = 3 * 112;
+  const fixedTokens =
+    systemTokens + mergedRuntimeTokens + schemaTokens;
+  const splitTokens =
+    systemTokens + splitRuntimeTokens + schemaTokens;
+  assert.notEqual(
+    splitTokens,
+    fixedTokens,
+    "fixture distinguishes split from merged estimation"
+  );
+
+  const build = (maxInputTokens: number) => {
+    const controller = createToolDisclosureController({
+      registry,
+      catalog,
+      residentToolNames: ["resident__tool"],
+    });
+    controller.beginRun({
+      sessionId: SESSION,
+      runId: RUN,
+      limits: {
+        fixedTokens: {
+          maxInputTokens,
+          systemPrompt,
+          baseRuntimeInstructions,
+        },
+      },
+    });
+    return controller;
+  };
+
+  const accepted = build(fixedTokens);
+  const decision = accepted.prepareLoad(context(), "alpha");
+  assert.equal(decision.status, "accepted_pending_commit");
+
+  const rejected = build(fixedTokens - 1);
+  assert.throws(
+    () => rejected.prepareLoad(context(), "alpha"),
+    (error: unknown) => {
+      assert.ok(error instanceof ToolPackageError);
+      assert.equal(error.code, "budget_exceeded");
+      assert.equal(error.details?.fixedTokens, fixedTokens);
+      assert.equal(error.details?.maxInputTokens, fixedTokens - 1);
+      return true;
+    }
+  );
+});
+
+test("empty base runtime guidance has no synthetic separator", () => {
+  const registry = createToolRegistry();
+  for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
+    registry.register(testTool({ name }));
+  }
+  const catalog = createToolPackageCatalog([
+    packageInput("alpha", ["alpha__tool", "shared__tool"], "GGG"),
+  ]);
+  const estimator = createTokenEstimator();
+  const systemPrompt = "SYSTEM";
+  const baseRuntimeInstructions = "";
+  const guidance = "[alpha@1.0.0] GGG";
+  const systemTokens = estimator.estimateMessage({
+    id: "probe_system",
+    role: "system",
+    content: systemPrompt,
+    createdAt: 0,
+  });
+  const mergedTokens = estimator.estimateMessage({
+    id: "probe_merged",
+    role: "system",
+    content: mergeRuntimeGuidance(baseRuntimeInstructions, guidance),
+    createdAt: 0,
+  });
+  const prefixedTokens = estimator.estimateMessage({
+    id: "probe_prefixed",
+    role: "system",
+    content: `\n\n${guidance}`,
+    createdAt: 0,
+  });
+  assert.notEqual(
+    mergedTokens,
+    prefixedTokens,
+    "fixture distinguishes empty-base merging from a synthetic separator"
+  );
+  const fixedTokens = systemTokens + mergedTokens + 3 * 112;
+
+  const build = (maxInputTokens: number) => {
+    const controller = createToolDisclosureController({
+      registry,
+      catalog,
+      residentToolNames: ["resident__tool"],
+    });
+    controller.beginRun({
+      sessionId: SESSION,
+      runId: RUN,
+      limits: {
+        fixedTokens: {
+          maxInputTokens,
+          systemPrompt,
+          baseRuntimeInstructions,
+        },
+      },
+    });
+    return controller;
+  };
+
+  assert.equal(
+    build(fixedTokens).prepareLoad(context(), "alpha").status,
+    "accepted_pending_commit"
+  );
+  assert.throws(
+    () => build(fixedTokens - 1).prepareLoad(context(), "alpha"),
+    (error: unknown) =>
+      error instanceof ToolPackageError &&
+      error.code === "budget_exceeded"
+  );
 });

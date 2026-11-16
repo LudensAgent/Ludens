@@ -82,6 +82,26 @@ export const TOOL_PACKAGE_TOOL_NAMES = {
   unload: "system_tools__unload",
 } as const;
 
+/** Inputs P3 uses for its fixed prompt and tool token check. */
+export interface ToolDisclosureFixedBudget {
+  readonly maxInputTokens: number;
+  readonly systemPrompt: string;
+  readonly baseRuntimeInstructions: string;
+}
+
+/** Effective constraints derived from the current Run's ContextProfile. */
+export interface ToolDisclosureRunLimits {
+  /** `profile.maxToolDefinitions`, when configured. */
+  readonly maxVisibleTools?: number;
+
+  /**
+   * Exact P3 fixed-budget inputs. Admission merges guidance with the base
+   * runtime instructions using the same rule P3 uses, then estimates the
+   * complete message rather than summing two independent estimates.
+   */
+  readonly fixedTokens?: ToolDisclosureFixedBudget;
+}
+
 /** Disclosure projection bounds. Values are guards, not measured budgets. */
 export interface ToolDisclosureLimits {
   readonly maxVisibleTools: number;
@@ -118,6 +138,9 @@ export interface ToolPackageCatalogLimits {
 
   /** Maximum discover query length in characters. */
   readonly maxQueryChars: number;
+
+  /** Transport budget for one serialized discover result. */
+  readonly maxDiscoveryResponseChars: number;
 }
 
 export interface ToolPackageCatalogOptions {
@@ -155,7 +178,9 @@ export interface ToolPackageDiscoveryItem {
   readonly description: string;
   readonly tags: readonly string[];
   readonly guideOnly: boolean;
-  readonly toolNames: readonly string[];
+
+  /** Number of contributed tools; the full names live in read(packageId). */
+  readonly toolCount: number;
   readonly availability: ToolPackageAvailability;
   readonly active: boolean;
   readonly contentHash: string;
@@ -175,6 +200,9 @@ export interface ToolPackageDiscoveryResult {
 
   /** Bounded continuation hint when nothing matched. */
   readonly hint?: string;
+
+  /** True when the response budget, not the page limit, ended this page. */
+  readonly truncatedByBudget?: true;
 }
 
 export interface ToolPackageReadRequest {
@@ -198,6 +226,11 @@ export interface ToolPackageIndexResult {
   readonly contentHash: string;
   readonly active: boolean;
   readonly quickGuide: string;
+  readonly toolNames: readonly string[];
+
+  /** True when the read transport budget ended the tool-name list. */
+  readonly toolNamesTruncated?: true;
+
   readonly documents: readonly ToolPackageDocumentDescriptor[];
 }
 

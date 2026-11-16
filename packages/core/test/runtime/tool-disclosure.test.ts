@@ -70,6 +70,22 @@ function createReferenceAdapter(): GameAdapterPort {
   };
 }
 
+function gameAccessPackage() {
+  return {
+    manifest: {
+      id: "game-access",
+      version: "1.0.0",
+      title: "Game access",
+      description: "Reference package exposing the look tool.",
+      tags: ["game"],
+      toolNames: ["game__look"],
+      quickGuide: "game__look observes the current location.",
+      documents: [],
+    },
+    documents: [],
+  };
+}
+
 function toolNamesOf(requestIndex: number, requests: Array<{ tools: Array<{ name: string }> }>): string[] {
   return (requests[requestIndex]?.tools ?? []).map((tool) => tool.name);
 }
@@ -927,4 +943,175 @@ test("a new all-mode instance rolls back without rewriting history", async (t) =
       metadataOf(entry.message).toolName === "game__look"
   )?.message;
   assert.match(lookResult?.content ?? "", /reference room/);
+});
+
+test("load is rejected when the Run tool-definition limit is tighter", async (t) => {
+  const tightProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 2,
+      context: {
+        ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+        maxToolDefinitions: 4,
+      },
+    },
+  });
+  const model = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_load",
+        name: TOOL_PACKAGE_TOOL_NAMES.load,
+        arguments: { packageId: "game-access" },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const harness = await createRuntimeHarness(model, tightProfiles, {
+    adapter: {
+      adapter: createReferenceAdapter(),
+      binding: adapterBinding,
+      principalKey: "user_ref",
+    },
+    toolPackages: {
+      mode: "progressive",
+      packages: [gameAccessPackage()],
+    },
+  });
+  let runtime: ReturnType<typeof createMindRuntimeInst> | undefined;
+  t.after(async () => {
+    try {
+      await runtime?.shutdown();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+  runtime = createMindRuntimeInst(harness.options);
+  const session = await runtime.createSession({
+    worldSessionId: "world_ref",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "go" },
+  });
+
+  assert.equal(result.status, "completed");
+  assert.equal(model.requests.length, 2);
+  assert.equal(toolNamesOf(1, model.requests).length, 4);
+  const transcript = await harness.storage.read(async (stores) =>
+    stores.transcript.read(session.id)
+  );
+  const loadMessage = transcript.find(
+    (entry) =>
+      entry.message.role === "tool" &&
+      metadataOf(entry.message).toolName === TOOL_PACKAGE_TOOL_NAMES.load
+  )?.message;
+  assert.ok(loadMessage !== undefined);
+  assert.equal(metadataOf(loadMessage).errorCode, "budget_exceeded");
+});
+
+test("Run fixed-token derivation rejects an oversized package", async (t) => {
+  const probeTools = Array.from({ length: 8 }, (_, index) =>
+    testTool({ name: `probe__tool${index}` })
+  );
+  const tokenProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 2,
+      maxOutputTokens: 200,
+      context: {
+        ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+        budget: {
+          ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+          maxInputTokens: 4_000,
+          maxOutputTokens: 200,
+        },
+      },
+    },
+  });
+  const model = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_load",
+        name: TOOL_PACKAGE_TOOL_NAMES.load,
+        arguments: { packageId: "probe-access" },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const harness = await createRuntimeHarness(model, tokenProfiles, {
+    prompts: {
+      systemPrompt: () => "S".repeat(8_000),
+      runtimeInstructions: () => "",
+    },
+    adapter: {
+      adapter: {
+        manifest: {
+          adapterId: "adapter_probe",
+          gameId: "game_probe",
+          extensionVersion: "1.0.0",
+          capabilities: [],
+          eventTypes: [],
+        },
+        getToolProviders: () => [{ getTools: () => probeTools }],
+      },
+      binding: {
+        ...adapterBinding,
+        adapterId: "adapter_probe",
+      },
+      principalKey: "user_probe",
+    },
+    toolPackages: {
+      mode: "progressive",
+      packages: [
+        {
+          manifest: {
+            id: "probe-access",
+            version: "1.0.0",
+            title: "Probe access",
+            description: "Package with many tool schemas.",
+            tags: ["probe"],
+            toolNames: probeTools.map((tool) => tool.name),
+            quickGuide: "Use the probe tools.",
+            documents: [],
+          },
+          documents: [],
+        },
+      ],
+    },
+  });
+  let runtime: ReturnType<typeof createMindRuntimeInst> | undefined;
+  t.after(async () => {
+    try {
+      await runtime?.shutdown();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+  runtime = createMindRuntimeInst(harness.options);
+  const session = await runtime.createSession({
+    worldSessionId: "world_probe",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "go" },
+  });
+
+  assert.equal(result.status, "completed");
+  assert.equal(model.requests.length, 2);
+  const transcript = await harness.storage.read(async (stores) =>
+    stores.transcript.read(session.id)
+  );
+  const loadMessage = transcript.find(
+    (entry) =>
+      entry.message.role === "tool" &&
+      metadataOf(entry.message).toolName === TOOL_PACKAGE_TOOL_NAMES.load
+  )?.message;
+  assert.ok(loadMessage !== undefined);
+  const metadata = metadataOf(loadMessage);
+  assert.equal(metadata.errorCode, "budget_exceeded");
+  const details = metadata.details as Record<string, unknown>;
+  assert.equal(typeof details.fixedTokens, "number");
+  assert.equal(typeof details.maxInputTokens, "number");
 });

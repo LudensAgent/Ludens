@@ -173,6 +173,9 @@ export function createToolPackageTools(
               itemCount: result.items.length,
               total: result.total,
               truncated: result.nextCursor !== undefined,
+              truncatedByBudget:
+                result.truncatedByBudget === true,
+              responseChars: JSON.stringify(result).length,
             })
           );
         } catch (error) {
