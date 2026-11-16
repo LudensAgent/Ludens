@@ -3,7 +3,10 @@ import test from "node:test";
 
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
+import type {
+  CapabilityProvider,
+  ResourceBinding,
+} from "@ludens/core/extensions/types.ts";
 import {
   DEFAULT_FAST_REASONING_TEMPLATE,
   buildReasoningProfiles,
@@ -90,6 +93,175 @@ function toolNamesOf(requestIndex: number, requests: Array<{ tools: Array<{ name
   return (requests[requestIndex]?.tools ?? []).map((tool) => tool.name);
 }
 
+test("a capability descriptor leads discovery to its tool package", async (t) => {
+  const discoveryProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 7,
+    },
+  });
+  const capability: CapabilityProvider = {
+    id: "reference_capabilities",
+    kind: "capability",
+    scope: "general",
+    async search() {
+      return {
+        entries: [],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+    async list() {
+      return {
+        items: [
+          {
+            id: "look_skill",
+            ownerId: "reference_capabilities",
+            providerId: "reference_capabilities",
+            name: "Look",
+            description: "Observe the current location.",
+            kind: "tool",
+            availability: "available",
+            usage: { type: "tool", executionToolName: "game__look" },
+          },
+        ],
+        truncated: false,
+      };
+    },
+  };
+  const model = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_discover_capability",
+        name: TOOL_PACKAGE_TOOL_NAMES.discover,
+        arguments: { query: "capability" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_load_capability",
+        name: TOOL_PACKAGE_TOOL_NAMES.load,
+        arguments: { packageId: "capability-access" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_list",
+        name: "capability__list",
+        arguments: { query: "look" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_discover_tool",
+        name: TOOL_PACKAGE_TOOL_NAMES.discover,
+        arguments: { query: "game__look" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_load_work",
+        name: TOOL_PACKAGE_TOOL_NAMES.load,
+        arguments: { packageId: "game-access" },
+      },
+    ]),
+    toolResponse([
+      { id: "call_look", name: "game__look", arguments: {} },
+    ]),
+    textResponse("done"),
+  ]);
+  const harness = await createRuntimeHarness(model, discoveryProfiles, {
+    adapter: {
+      adapter: createReferenceAdapter(),
+      binding: adapterBinding,
+      principalKey: "user_ref",
+      generalProviders: [capability],
+    },
+    toolPackages: {
+      mode: "progressive",
+      packages: [
+        ...createReferenceToolPackages(),
+        gameAccessPackage(),
+      ],
+    },
+  });
+  let runtime: ReturnType<typeof createMindRuntimeInst> | undefined;
+  t.after(async () => {
+    try {
+      await runtime?.shutdown();
+    } finally {
+      await harness.cleanup();
+    }
+  });
+  runtime = createMindRuntimeInst(harness.options);
+  const session = await runtime.createSession({
+    worldSessionId: "world_ref",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "go" },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(model.requests.length, 7);
+  for (const index of [0, 1, 2, 3, 4]) {
+    assert.equal(
+      toolNamesOf(index, model.requests).includes("game__look"),
+      false,
+      `game__look must be undisclosed before its package loads (${index})`
+    );
+  }
+
+  const transcript = await harness.storage.read(async (stores) =>
+    stores.transcript.read(session.id)
+  );
+  const toolResult = (toolName: string) =>
+    transcript.find(
+      (entry) =>
+        entry.message.role === "tool" &&
+        metadataOf(entry.message).toolName === toolName
+    )?.message;
+  const capabilityList = JSON.parse(
+    toolResult("capability__list")?.content ?? ""
+  ) as {
+    items: Array<{
+      usage: { type: string; executionToolName?: string };
+    }>;
+  };
+  assert.equal(
+    capabilityList.items[0]?.usage.executionToolName,
+    "game__look"
+  );
+  // The last discover result is the tool-name lookup; the first found the
+  // capability package.
+  const toolDiscovery = (
+    transcript.filter(
+      (entry) =>
+        entry.message.role === "tool" &&
+        metadataOf(entry.message).toolName ===
+          TOOL_PACKAGE_TOOL_NAMES.discover
+    )
+  ).at(-1)?.message;
+  const parsedToolDiscovery = JSON.parse(
+    toolDiscovery?.content ?? ""
+  ) as {
+    items: Array<{ id: string; matchedBy: string }>;
+  };
+  assert.deepEqual(
+    parsedToolDiscovery.items.map((item) => item.id),
+    ["game-access"]
+  );
+  assert.equal(parsedToolDiscovery.items[0]?.matchedBy, "fields");
+
+  assert.ok(toolNamesOf(5, model.requests).includes("game__look"));
+  assert.match(
+    toolResult("game__look")?.content ?? "",
+    /reference room/
+  );
+});
+
 test("progressive disclosure discovers, loads, and uses P7 resources", async (t) => {
   const model = createFakeProvider([
     toolResponse([
@@ -175,7 +347,7 @@ test("progressive disclosure discovers, loads, and uses P7 resources", async (t)
   const guidance = (model.requests[2]?.messages ?? [])
     .map((message) => message.content ?? "")
     .join("\n");
-  assert.match(guidance, /\[resource-access@1\.0\.0\]/);
+  assert.match(guidance, /\[resource-access@1\.1\.0\]/);
   assert.match(guidance, /resource__query takes a source/);
 
   const transcript = await harness.storage.read(async (stores) =>
@@ -583,7 +755,7 @@ test("preloaded packages are visible on the first model call", async (t) => {
   const guidance = (model.requests[0]?.messages ?? [])
     .map((message) => message.content ?? "")
     .join("\n");
-  assert.match(guidance, /\[resource-access@1\.0\.0\]/);
+  assert.match(guidance, /\[resource-access@1\.1\.0\]/);
 });
 
 test("valid disclosure limits are applied by the controller", async (t) => {

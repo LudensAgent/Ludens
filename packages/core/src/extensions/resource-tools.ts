@@ -57,6 +57,12 @@ function serializedEntry(entry: ContextEntry): Record<string, unknown> {
     createdAt: entry.createdAt,
     freshness: entry.freshness,
     provenance: entry.provenance,
+    ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
+    ...(entry.references === undefined
+      ? {}
+      : { references: [...entry.references] }),
+    ...(entry.synthetic === undefined ? {} : { synthetic: entry.synthetic }),
+    ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
     ...(entry.sourceId === undefined
       ? {}
       : { sourceId: entry.sourceId }),
