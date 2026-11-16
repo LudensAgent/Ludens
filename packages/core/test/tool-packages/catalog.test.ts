@@ -155,6 +155,14 @@ test("catalog rejects invalid configuration", () => {
     "invalid_configuration",
     "registry without get"
   );
+  expectPackageError(
+    () =>
+      createToolPackageCatalog([packageInput("alpha")], {
+        limits: { maxDiscoveryResponseChars: 1_000 },
+      }),
+    "invalid_configuration",
+    "discovery budget below the single-item floor"
+  );
 });
 
 test("discover is deterministic, bounded, and paginates stably", () => {
@@ -382,6 +390,7 @@ test("read returns a bounded package index", () => {
   assert.equal(result.version, "1.0.0");
   assert.equal(result.active, true);
   assert.equal(result.quickGuide, "Guide for alpha.");
+  assert.deepEqual(result.toolNames, ["alpha__tool"]);
   assert.deepEqual(result.documents, [
     { id: "overview", title: "Overview" },
   ]);
@@ -614,6 +623,8 @@ test("large catalogs stay bounded on the default page", () => {
   for (const item of page.items) {
     assert.equal("quickGuide" in item, false);
     assert.equal("documents" in item, false);
+    assert.equal("toolNames" in item, false);
+    assert.equal(item.toolCount, 1);
   }
 
   const exact = catalog.discover({ query: "pkg099" });
@@ -688,4 +699,191 @@ test("catalog limits accept partial overrides", () => {
   }) as Extract<ToolPackageReadResult, { kind: "page" }>;
   assert.equal(page.content.length, 10);
   assert.equal(page.truncated, true);
+});
+
+test("wide catalogs respect the serialized discovery budget", () => {
+  const toolNames = Array.from({ length: 64 }, (_, index) =>
+    `t${index}_`.padEnd(64, "x")
+  );
+  const tags = Array.from({ length: 16 }, (_, index) =>
+    `tag_${index}`.padEnd(40, "y")
+  );
+  const inputs = Array.from({ length: 20 }, (_, index) =>
+    packageInput(`wide${String(index).padStart(2, "0")}`, {
+      title: `Wide ${index}`.padEnd(120, "t"),
+      description: `Description ${index}: `.padEnd(600, "d"),
+      tags,
+      toolNames,
+    })
+  );
+  const catalog = createToolPackageCatalog(inputs, {
+    limits: { maxDiscoveryResponseChars: 8_000 },
+  });
+
+  const pages = discoverPages(catalog, "", 20);
+  const items = pages.flatMap((page) => page.items);
+  assert.equal(items.length, 20);
+  assert.equal(new Set(items.map((item) => item.id)).size, 20);
+  for (const page of pages) {
+    assert.ok(
+      JSON.stringify(page).length <= 8_000,
+      "serialized page stays within budget"
+    );
+  }
+  assert.ok(pages.length > 1);
+  assert.equal(pages[0]?.truncatedByBudget, true);
+  for (const item of items) {
+    assert.equal(item.toolCount, 64);
+    assert.equal("toolNames" in item, false);
+  }
+});
+
+test("escaped queries still respect the discovery response budget", () => {
+  const marker = "\u0001".repeat(100);
+  const inputs = Array.from({ length: 10 }, (_, index) =>
+    packageInput(`escaped${index}`, {
+      title: `Escaped ${index}`,
+      description: `${marker}${"d".repeat(150)}`,
+      tags: [],
+    })
+  );
+  const catalog = createToolPackageCatalog(inputs, {
+    limits: { maxDiscoveryResponseChars: 4_096 },
+  });
+
+  const pages = discoverPages(catalog, marker, 20);
+  const items = pages.flatMap((page) => page.items);
+  assert.equal(items.length, 10);
+  assert.ok(pages.length > 1);
+  for (const page of pages) {
+    assert.ok(
+      JSON.stringify(page).length <= 4_096,
+      "escaped envelope stays within budget"
+    );
+  }
+});
+
+test("read index reports bounded tool names", () => {
+  const toolNames = Array.from({ length: 40 }, (_, index) =>
+    `tool_${index}_`.padEnd(64, "x")
+  );
+  const catalog = createToolPackageCatalog(
+    [
+      {
+        manifest: {
+          id: "indexed",
+          version: "1.0.0",
+          title: "Indexed",
+          description: "Index budget fixture.",
+          tags: ["index"],
+          toolNames,
+          quickGuide: "G".repeat(100),
+          documents: [],
+        },
+        documents: [],
+      },
+    ],
+    { limits: { maxReadChars: 600 } }
+  );
+
+  const index = catalog.read({ packageId: "indexed" }) as Extract<
+    ToolPackageReadResult,
+    { kind: "index" }
+  >;
+  assert.ok(index.toolNames.length > 0);
+  assert.ok(index.toolNames.length < toolNames.length);
+  assert.equal(index.toolNamesTruncated, true);
+});
+
+test("a single oversized entry fails honestly instead of overrunning", () => {
+  const control = "\u0001";
+  const catalog = createToolPackageCatalog(
+    [
+      packageInput("oversized", {
+        title: control.repeat(120),
+        description: control.repeat(150),
+        tags: Array.from(
+          { length: 16 },
+          (_, index) => `${control.repeat(39)}${index.toString(16)}`
+        ),
+        toolNames: ["tool_oversized"],
+      }),
+    ],
+    { limits: { maxDiscoveryResponseChars: 4_096 } }
+  );
+
+  assert.throws(
+    () => catalog.discover({}),
+    (error: unknown) => {
+      assert.ok(isToolPackageError(error));
+      assert.equal(error.code, "budget_exceeded");
+      assert.equal(error.details?.packageId, "oversized");
+      assert.ok(
+        typeof error.details?.requiredChars === "number" &&
+          (error.details.requiredChars as number) > 4_096
+      );
+      return true;
+    }
+  );
+});
+
+test("discovery configuration bounds the escaped query envelope", () => {
+  expectPackageError(
+    () =>
+      createToolPackageCatalog([packageInput("alpha")], {
+        limits: {
+          maxQueryChars: 5_000,
+          maxDiscoveryResponseChars: 4_096,
+        },
+      }),
+    "invalid_configuration",
+    "query cannot fit discovery budget"
+  );
+});
+
+test("empty discovery results stay within the response budget", () => {
+  const query = "\u0001".repeat(500);
+  const catalog = createToolPackageCatalog([packageInput("alpha")], {
+    limits: {
+      maxQueryChars: 500,
+      maxDiscoveryResponseChars: 4_096,
+    },
+  });
+
+  const result = catalog.discover({ query });
+  assert.deepEqual(result.items, []);
+  assert.equal(result.total, 0);
+  assert.ok(JSON.stringify(result).length <= 4_096);
+});
+
+test("a tool name that cannot fit leaves an explicit truncation flag", () => {
+  const toolNames = Array.from({ length: 40 }, (_, index) =>
+    `tool_${index}_`.padEnd(64, "x")
+  );
+  const catalog = createToolPackageCatalog(
+    [
+      {
+        manifest: {
+          id: "indexed",
+          version: "1.0.0",
+          title: "Indexed",
+          description: "Index budget fixture.",
+          tags: ["index"],
+          toolNames,
+          quickGuide: "G".repeat(100),
+          documents: [],
+        },
+        documents: [],
+      },
+    ],
+    { limits: { maxReadChars: 364 } }
+  );
+
+  const index = catalog.read({ packageId: "indexed" }) as Extract<
+    ToolPackageReadResult,
+    { kind: "index" }
+  >;
+  assert.deepEqual(index.toolNames, []);
+  assert.equal(index.toolNamesTruncated, true);
+  assert.ok(JSON.stringify(index).length <= 364);
 });

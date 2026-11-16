@@ -69,7 +69,7 @@ F4 需要在不改变底层 Tool Registry、Dispatcher、Adapter、P4 模式或 
      不能静默丢失。
    - load/unload 使用 `sideEffect: "session"`。调用方提供 accessPolicy 时
      完全由其决定。无调用方策略时，内置规则允许无副作用且无声明权限的
-     工具（与 Dispatcher 契约一致），仅对 `system_tools__*` 且绑定当前
+     工具（与 Dispatcher 契约一致），仅对四个确切管理工具名（`system_tools__discover/read/load/unload`）且绑定当前
      Session 额外允许；包内其他有副作用/权限要求的工具仍 fail closed。
      可见性不替代权限检查。
    - 模式在 Runtime 构造时固定。切换 all/progressive 需要在不存在活动

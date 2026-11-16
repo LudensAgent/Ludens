@@ -1,3 +1,4 @@
+import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import {
   isNonNegativeInteger,
@@ -17,6 +18,7 @@ import { ToolPackageError } from "@ludens/core/tool-packages/errors.ts";
 import {
   TOOL_PACKAGE_TOOL_NAMES,
   type ToolDisclosureLimits,
+  type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
 } from "@ludens/core/tool-packages/types.ts";
 
@@ -64,6 +66,9 @@ export interface ToolExposureInput {
 
   /** Caller-owned trace entries, such as preload skips. Never prompt text. */
   readonly diagnostics?: readonly string[];
+
+  /** Effective Run-profile constraints; tighter than the static limits. */
+  readonly runLimits?: ToolDisclosureRunLimits;
 
   readonly limits?: Partial<ToolDisclosureLimits>;
 }
@@ -185,6 +190,51 @@ export function createToolExposureSnapshot(
       "exposure input.diagnostics must be a string array"
     );
   }
+  let runLimits: ToolDisclosureRunLimits | undefined;
+  if (rawInput.runLimits !== undefined) {
+    const rawRunLimits = rawInput.runLimits;
+    if (!isRecord(rawRunLimits)) {
+      invalidConfiguration("exposure input.runLimits must be an object");
+    }
+    if (
+      rawRunLimits.maxVisibleTools !== undefined &&
+      !isPositiveInteger(rawRunLimits.maxVisibleTools)
+    ) {
+      invalidConfiguration(
+        "exposure input.runLimits.maxVisibleTools must be a positive integer"
+      );
+    }
+    if (
+      rawRunLimits.fixedTokens !== undefined &&
+      (!isRecord(rawRunLimits.fixedTokens) ||
+        !isPositiveInteger(rawRunLimits.fixedTokens.maxInputTokens) ||
+        typeof rawRunLimits.fixedTokens.systemPrompt !== "string" ||
+        typeof rawRunLimits.fixedTokens.baseRuntimeInstructions !==
+          "string")
+    ) {
+      invalidConfiguration(
+        "exposure input.runLimits.fixedTokens is invalid"
+      );
+    }
+    runLimits = {
+      ...(rawRunLimits.maxVisibleTools === undefined
+        ? {}
+        : { maxVisibleTools: rawRunLimits.maxVisibleTools }),
+      ...(rawRunLimits.fixedTokens === undefined
+        ? {}
+        : {
+            fixedTokens: {
+              maxInputTokens:
+                rawRunLimits.fixedTokens.maxInputTokens as number,
+              systemPrompt:
+                rawRunLimits.fixedTokens.systemPrompt as string,
+              baseRuntimeInstructions:
+                rawRunLimits.fixedTokens
+                  .baseRuntimeInstructions as string,
+            },
+          }),
+    };
+  }
   const limits = validateToolDisclosureLimits(rawInput.limits);
   const base = registry.snapshot();
   const diagnostics: string[] = [];
@@ -303,12 +353,16 @@ export function createToolExposureSnapshot(
     ...packageGuides,
   ].join("\n\n");
 
-  if (visible.size > limits.maxVisibleTools) {
+  const maxVisibleTools =
+    runLimits?.maxVisibleTools === undefined
+      ? limits.maxVisibleTools
+      : Math.min(limits.maxVisibleTools, runLimits.maxVisibleTools);
+  if (visible.size > maxVisibleTools) {
     budgetExceeded(
-      `exposure has ${visible.size} visible tools; limit is ${limits.maxVisibleTools}`,
+      `exposure has ${visible.size} visible tools; limit is ${maxVisibleTools}`,
       {
         visibleTools: visible.size,
-        maxVisibleTools: limits.maxVisibleTools,
+        maxVisibleTools,
         activePackageIds: activeIds,
       }
     );
@@ -357,6 +411,42 @@ export function createToolExposureSnapshot(
         activePackageIds: activeIds,
       }
     );
+  }
+  const fixedBudget = runLimits?.fixedTokens;
+  if (fixedBudget !== undefined) {
+    const systemTokens = tokenEstimator.estimateMessage({
+      id: "mcall_system_probe",
+      role: "system",
+      content: fixedBudget.systemPrompt,
+      createdAt: 0,
+    });
+    const mergedRuntimeInstructions = mergeRuntimeGuidance(
+      fixedBudget.baseRuntimeInstructions,
+      guidance
+    );
+    const runtimeTokens =
+      mergedRuntimeInstructions.length === 0
+        ? 0
+        : tokenEstimator.estimateMessage({
+            id: "mcall_runtime_probe",
+            role: "system",
+            content: mergedRuntimeInstructions,
+            createdAt: 0,
+          });
+    const fixedTokens = systemTokens + runtimeTokens + schemaTokens;
+    if (fixedTokens > fixedBudget.maxInputTokens) {
+      budgetExceeded(
+        `exposure fixed prompt and tools have ${fixedTokens} estimated tokens; Run limit is ${fixedBudget.maxInputTokens}`,
+        {
+          systemTokens,
+          runtimeTokens,
+          schemaTokens,
+          fixedTokens,
+          maxInputTokens: fixedBudget.maxInputTokens,
+          activePackageIds: activeIds,
+        }
+      );
+    }
   }
 
   const exposure: ToolExposureMetadata = {

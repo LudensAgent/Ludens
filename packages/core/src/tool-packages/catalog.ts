@@ -26,10 +26,18 @@ export const DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS = {
   maxPageSize: 20,
   maxReadChars: 4_000,
   maxQueryChars: 200,
+  maxDiscoveryResponseChars: 8_000,
 } as const satisfies ToolPackageCatalogLimits;
 
 const EMPTY_RESULT_HINT =
   "No matching tool packages. Try a package id, title, description, or tag query.";
+
+/**
+ * Keeps the configured budget large enough for ordinary entries. An escaped
+ * single entry may still exceed it; that case returns an explicit
+ * `budget_exceeded` instead of silently overrunning.
+ */
+const MIN_DISCOVERY_RESPONSE_CHARS = 4_096;
 
 function fail(code: ToolPackageError["code"], message: string): never {
   throw new ToolPackageError(code, message);
@@ -127,11 +135,15 @@ function resolveLimits(value: unknown): ToolPackageCatalogLimits {
     value.maxReadChars ?? DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS.maxReadChars;
   const maxQueryChars =
     value.maxQueryChars ?? DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS.maxQueryChars;
+  const maxDiscoveryResponseChars =
+    value.maxDiscoveryResponseChars ??
+    DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS.maxDiscoveryResponseChars;
   if (
     !isPositiveInteger(pageSize) ||
     !isPositiveInteger(maxPageSize) ||
     !isPositiveInteger(maxReadChars) ||
-    !isPositiveInteger(maxQueryChars)
+    !isPositiveInteger(maxQueryChars) ||
+    !isPositiveInteger(maxDiscoveryResponseChars)
   ) {
     fail(
       "invalid_configuration",
@@ -144,7 +156,27 @@ function resolveLimits(value: unknown): ToolPackageCatalogLimits {
       "catalog limits.pageSize must not exceed maxPageSize"
     );
   }
-  return { pageSize, maxPageSize, maxReadChars, maxQueryChars };
+  if (maxDiscoveryResponseChars < MIN_DISCOVERY_RESPONSE_CHARS) {
+    fail(
+      "invalid_configuration",
+      `catalog limits.maxDiscoveryResponseChars must be at least ${MIN_DISCOVERY_RESPONSE_CHARS}`
+    );
+  }
+  // JSON escaping can expand one query character to six. The empty-result
+  // envelope must fit even when every query character is escaped.
+  if (maxQueryChars * 6 + 512 > maxDiscoveryResponseChars) {
+    fail(
+      "invalid_configuration",
+      "catalog limits.maxQueryChars cannot fit maxDiscoveryResponseChars"
+    );
+  }
+  return {
+    pageSize,
+    maxPageSize,
+    maxReadChars,
+    maxQueryChars,
+    maxDiscoveryResponseChars,
+  };
 }
 
 function packageAvailability(
@@ -358,7 +390,7 @@ export function createToolPackageCatalog(
             description: pkg.manifest.description,
             tags: [...pkg.manifest.tags],
             guideOnly: pkg.manifest.guideOnly === true,
-            toolNames: [...pkg.manifest.toolNames],
+            toolCount: pkg.manifest.toolNames.length,
             availability: packageAvailability(pkg, effectiveView),
             active: active.has(pkg.manifest.id),
             contentHash: pkg.contentHash,
@@ -372,13 +404,55 @@ export function createToolPackageCatalog(
           : compareIds(left.item.id, right.item.id)
       );
       const offset = parseCursor(request.cursor, matches.length, "discover");
-      const end = Math.min(offset + limit, matches.length);
-      const items = matches.slice(offset, end).map((match) => match.item);
+      const pageEnd = Math.min(offset + limit, matches.length);
+      const items: ToolPackageDiscoveryItem[] = [];
+      let truncatedByBudget = false;
+      for (let index = offset; index < pageEnd; index += 1) {
+        const item = matches[index]!.item;
+        items.push(item);
+        const nextEnd = offset + items.length;
+        // Check the actual serialized envelope, including an escaped query
+        // and the truncation marker that may be added if a later item does
+        // not fit. A single oversized item fails explicitly below.
+        const candidate = {
+          query,
+          items,
+          total: matches.length,
+          ...(nextEnd < matches.length
+            ? {
+                nextCursor: String(nextEnd),
+                truncatedByBudget: true as const,
+              }
+            : {}),
+        };
+        const candidateChars = JSON.stringify(candidate).length;
+        if (candidateChars > limits.maxDiscoveryResponseChars) {
+          items.pop();
+          if (items.length === 0) {
+            throw new ToolPackageError(
+              "budget_exceeded",
+              `package ${item.id} exceeds the discovery response budget`,
+              {
+                details: {
+                  packageId: item.id,
+                  requiredChars: candidateChars,
+                  maxDiscoveryResponseChars:
+                    limits.maxDiscoveryResponseChars,
+                },
+              }
+            );
+          }
+          truncatedByBudget = true;
+          break;
+        }
+      }
+      const end = offset + items.length;
       return {
         query,
         items,
         total: matches.length,
         ...(end < matches.length ? { nextCursor: String(end) } : {}),
+        ...(truncatedByBudget ? { truncatedByBudget: true as const } : {}),
         ...(matches.length === 0 ? { hint: EMPTY_RESULT_HINT } : {}),
       } satisfies ToolPackageDiscoveryResult;
     },
@@ -423,8 +497,8 @@ export function createToolPackageCatalog(
             "read.section, read.cursor, and read.maxChars require read.documentId"
           );
         }
-        return {
-          kind: "index",
+        const indexBase = {
+          kind: "index" as const,
           packageId,
           version: pkg.manifest.version,
           contentHash: pkg.contentHash,
@@ -434,6 +508,27 @@ export function createToolPackageCatalog(
             id: document.id,
             title: document.title,
           })),
+        };
+        const toolNames: string[] = [];
+        for (const [index, name] of pkg.manifest.toolNames.entries()) {
+          const candidate = {
+            ...indexBase,
+            toolNames: [...toolNames, name],
+            ...(index < pkg.manifest.toolNames.length - 1
+              ? { toolNamesTruncated: true as const }
+              : {}),
+          };
+          if (JSON.stringify(candidate).length > limits.maxReadChars) {
+            break;
+          }
+          toolNames.push(name);
+        }
+        return {
+          ...indexBase,
+          toolNames,
+          ...(toolNames.length < pkg.manifest.toolNames.length
+            ? { toolNamesTruncated: true as const }
+            : {}),
         } satisfies ToolPackageReadResult;
       }
 

@@ -27,6 +27,7 @@ import {
 } from "@ludens/core/context/compactor.ts";
 import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
 import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
+import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { pruneEntries } from "@ludens/core/context/pruner.ts";
 import {
@@ -426,13 +427,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       // Tool disclosure guidance is caller-derived usage information, not an
       // observation. It shares the runtime message so it is budgeted and
       // remains subordinate to the stable system prompt.
-      const runtimeInstructions =
-        input.runtimeGuidance === undefined ||
-        input.runtimeGuidance.length === 0
-          ? baseRuntimeInstructions
-          : baseRuntimeInstructions.length === 0
-            ? input.runtimeGuidance
-            : `${baseRuntimeInstructions}\n\n${input.runtimeGuidance}`;
+      const runtimeInstructions = mergeRuntimeGuidance(
+        baseRuntimeInstructions,
+        input.runtimeGuidance ?? ""
+      );
 
       const tools = input.tools ?? deps.tools?.definitions() ?? [];
       if (

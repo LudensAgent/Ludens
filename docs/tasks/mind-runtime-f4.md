@@ -41,7 +41,7 @@ discover（有界目录）→ read（按需文档）→ load/unload（Run 内可
 | 公共契约 | 新增 `@ludens/core/tool-packages` 子路径；`AgentBuildInput.toolGuidance`；`ContextBuildRequest.runtimeGuidance` |
 | 指导片段 | 由 P3 作为 runtime instructions 的独立片段渲染，参与 `fixedTokens` 预算；不伪装为 observation |
 | 默认模式 | 默认 `all`（兼容现有行为）；`progressive` 必须显式配置 |
-| 授权 | load/unload 为 `sideEffect: "session"`；调用方 accessPolicy 完全优先；缺省策略允许无副作用/无权限工具，仅对 `system_tools__*` 且绑定当前 Session 额外允许 |
+| 授权 | load/unload 为 `sideEffect: "session"`；调用方 accessPolicy 完全优先；缺省策略允许无副作用/无权限工具，仅对四个确切管理工具名且绑定当前 Session 额外允许 |
 | 生命周期 | Run-scoped；不新增持久化 Journal；恢复不重放历史 load |
 | 激活生效点 | 工具结果持久化成功后的下一 Model Call；同批调用新工具必须失败 |
 | mixed batch 提交 | `deferred > 0` 或存在 `running` 结果时不提交候选；普通工具失败与成功的 load 同批时，结果已持久化即可提交；external handoff 结束 Run 并清除临时状态 |
@@ -304,8 +304,8 @@ F4.1--F4.6 均已完成代码、测试、专项审查与独立提交；文档与
   97.75% branch（新增 diagnostics 种子/预算分支）；tools 与 policy 为
   100/100/100。
 - 未提供 registry view 时，带工具的包 availability 为 `unknown` 而非
-  `unavailable`；F4.5 必须在组合时传入 live registry 才能满足“未注册工具
-  即不可用”的运行时语义。
+  `unavailable`。F4.5 的 Runtime 组合已传入 live registry；仅直接使用
+  catalog/controller 且未提供 registry 的组合会看到 `unknown`。
 - F4 未新增 Hooks/Metrics 的 disclosure 事实类型；加载/拒绝、visible
   count、预算与 diagnostics 目前只在 Snapshot/工具结果/trace 中可观察。
   §14.4 的事件化留给后续可观测性工作，不能宣称已完整交付。

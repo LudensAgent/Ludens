@@ -1,6 +1,7 @@
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import {
   isNonEmptyString,
+  isPositiveInteger,
   isRecord,
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
@@ -17,6 +18,7 @@ import {
 import {
   TOOL_PACKAGE_LIMITS,
   type ToolDisclosureLimits,
+  type ToolDisclosureRunLimits,
   type ToolPackageCatalog,
   type ToolPackageDiscoveryRequest,
   type ToolPackageDiscoveryResult,
@@ -42,6 +44,9 @@ export interface ToolDisclosureControllerOptions {
 export interface ToolDisclosureBeginRunInput {
   readonly sessionId: SessionId;
   readonly runId: string;
+
+  /** Effective ContextProfile constraints for this Run. */
+  readonly limits?: ToolDisclosureRunLimits;
 }
 
 export interface ToolDisclosureBatch {
@@ -113,6 +118,7 @@ interface RunDisclosureState {
   readonly pending: PendingChange[];
   revision: number;
   readonly diagnostics: string[];
+  readonly runLimits?: ToolDisclosureRunLimits;
 }
 
 function invalidConfiguration(message: string): never {
@@ -162,6 +168,49 @@ function requireVersion(value: unknown): string | undefined {
     );
   }
   return value;
+}
+
+function parseRunLimits(
+  value: unknown
+): ToolDisclosureRunLimits | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    invalidConfiguration("beginRun limits must be an object");
+  }
+  if (
+    value.maxVisibleTools !== undefined &&
+    !isPositiveInteger(value.maxVisibleTools)
+  ) {
+    invalidConfiguration(
+      "beginRun limits.maxVisibleTools must be a positive integer"
+    );
+  }
+  if (
+    value.fixedTokens !== undefined &&
+    (!isRecord(value.fixedTokens) ||
+      !isPositiveInteger(value.fixedTokens.maxInputTokens) ||
+      typeof value.fixedTokens.systemPrompt !== "string" ||
+      typeof value.fixedTokens.baseRuntimeInstructions !== "string")
+  ) {
+    invalidConfiguration("beginRun limits.fixedTokens is invalid");
+  }
+  return {
+    ...(value.maxVisibleTools === undefined
+      ? {}
+      : { maxVisibleTools: value.maxVisibleTools }),
+    ...(value.fixedTokens === undefined
+      ? {}
+      : {
+          fixedTokens: {
+            maxInputTokens: value.fixedTokens.maxInputTokens as number,
+            systemPrompt: value.fixedTokens.systemPrompt as string,
+            baseRuntimeInstructions:
+              value.fixedTokens.baseRuntimeInstructions as string,
+          },
+        }),
+  };
 }
 
 function visibleNames(snapshot: ToolExposureSnapshot): Set<string> {
@@ -235,6 +284,9 @@ export function createToolDisclosureController(
       activePackageIds: [...active.keys()].sort(),
       revision: state.revision,
       diagnostics: state.diagnostics,
+      ...(state.runLimits === undefined
+        ? {}
+        : { runLimits: state.runLimits }),
       limits,
     });
 
@@ -280,6 +332,7 @@ export function createToolDisclosureController(
         `run ${currentRunId} is still active in this controller`
       );
     }
+    const runLimits = parseRunLimits(input.limits);
     const state: RunDisclosureState = {
       sessionId: input.sessionId,
       runId: input.runId,
@@ -287,6 +340,7 @@ export function createToolDisclosureController(
       pending: [],
       revision: 0,
       diagnostics: [],
+      ...(runLimits === undefined ? {} : { runLimits }),
     };
     for (const packageId of preloadedPackageIds) {
       const pkg = catalog.get(packageId);
@@ -492,6 +546,7 @@ export function createToolDisclosureController(
             [details.schemaTokens, details.maxSchemaTokens],
             [details.guidanceTokens, details.maxGuidanceTokens],
             [details.guidanceChars, details.maxQuickGuideChars],
+            [details.fixedTokens, details.maxInputTokens],
           ];
           const exceeded = compared.find(
             ([attempted, limit]) =>

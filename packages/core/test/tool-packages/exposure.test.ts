@@ -439,6 +439,31 @@ test("exposure rejects malformed input at the boundary", () => {
     { name: "non-object limits", input: { ...valid, limits: [] } },
     { name: "zero limit", input: { ...valid, limits: { maxVisibleTools: 0 } } },
     { name: "invalid diagnostics", input: { ...valid, diagnostics: "trace" } },
+    { name: "invalid run limits", input: { ...valid, runLimits: "limits" } },
+    {
+      name: "invalid run visible limit",
+      input: { ...valid, runLimits: { maxVisibleTools: 0 } },
+    },
+    {
+      name: "invalid run fixed budget",
+      input: {
+        ...valid,
+        runLimits: { fixedTokens: "tokens" },
+      },
+    },
+    {
+      name: "invalid run fixed limit",
+      input: {
+        ...valid,
+        runLimits: {
+          fixedTokens: {
+            maxInputTokens: -1,
+            systemPrompt: "S",
+            baseRuntimeInstructions: "",
+          },
+        },
+      },
+    },
   ];
 
   for (const { name, input } of cases) {
