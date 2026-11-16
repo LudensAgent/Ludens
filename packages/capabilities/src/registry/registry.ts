@@ -1,0 +1,1683 @@
+/**
+ * Cohesive L6.1 Skill Registry facade.
+ *
+ * The Registry records Skill assets and lifecycle facts. It never chooses
+ * which Skill an Agent should use, resolves dependencies, grants execution
+ * permission, or runs a Skill. Trusted actors, sources, permissions, and
+ * provider identities come from the injected context, never from payloads.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+
+import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import { RegistryError, invalidInput } from "@ludens/capabilities/registry/errors";
+import {
+  CONTENT_HASH_PATTERN,
+  assertKnownKeys,
+  deepFreeze,
+  readArray,
+  readIdentifier,
+  readNonEmptyString,
+  readPlainObject,
+  skillIdentityKey,
+  skillRefKey,
+  validateSkillRef,
+} from "@ludens/capabilities/registry/identity";
+import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import type {
+  BaseRegistration,
+  CandidateRevision,
+  CandidateView,
+  ContractRef,
+  CreateCandidateInput,
+  ExactSkillView,
+  ImplementationBinding,
+  LifecycleOperation,
+  LifecycleRecord,
+  LineageRecord,
+  MutationOutcome,
+  RecordTrialInput,
+  RecordUsageInput,
+  RecordValidationInput,
+  RegisterBaseInput,
+  RegistryContext,
+  RegistryMutationView,
+  RegistryPermission,
+  RegistryReadScope,
+  RegistrySkillSummary,
+  ReviseCandidateInput,
+  SkillDefinition,
+  SkillDefinitionInput,
+  SkillRelease,
+  TrialRecord,
+  UsageRecord,
+  ValidationRecord,
+} from "@ludens/capabilities/registry/types";
+import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
+import {
+  candidateKey,
+  mutationKey,
+} from "@ludens/capabilities/storage/store";
+import type {
+  AggregateState,
+  MutationReceipt,
+  RegistryState,
+  RegistryStore,
+} from "@ludens/capabilities/storage/store";
+
+const PERMISSIONS: readonly RegistryPermission[] = [
+  "registry.read",
+  "registry.candidate.read",
+  "registry.candidate.write",
+  "registry.base.register",
+  "registry.publish",
+  "registry.lifecycle",
+  "registry.evidence.validation",
+  "registry.evidence.trial",
+  "registry.evidence.usage",
+];
+
+const EMPTY_AGGREGATE: AggregateState = deepFreeze({
+  revision: 0,
+  candidateRevision: 0,
+  releaseRevision: 0,
+});
+
+export interface SkillRegistryOptions {
+  readonly store: RegistryStore;
+  readonly clock?: () => string;
+  readonly idFactory?: () => string;
+}
+
+export interface SkillRegistry {
+  open(): Promise<void>;
+  close(): Promise<void>;
+  getExact(ref: SkillRef, context: RegistryContext): Promise<ExactSkillView>;
+  getCandidate(
+    namespace: string,
+    skillId: string,
+    candidateRevision: number,
+    context: RegistryContext,
+  ): Promise<CandidateView>;
+  listAuthorized(
+    scope: RegistryReadScope,
+    context: RegistryContext,
+  ): Promise<readonly RegistrySkillSummary[]>;
+  registerBase(
+    input: RegisterBaseInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  createCandidate(
+    input: CreateCandidateInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  reviseCandidate(
+    input: ReviseCandidateInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  recordValidation(
+    input: RecordValidationInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  recordTrial(
+    input: RecordTrialInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  recordUsage(
+    input: RecordUsageInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
+  getMutation(
+    mutationId: string,
+    context: RegistryContext,
+  ): Promise<RegistryMutationView | null>;
+}
+
+interface StateChanges {
+  readonly definitions?: RegistryState["definitions"];
+  readonly baseRegistrations?: RegistryState["baseRegistrations"];
+  readonly candidates?: RegistryState["candidates"];
+  readonly releases?: RegistryState["releases"];
+  readonly defaultReleases?: RegistryState["defaultReleases"];
+  readonly lifecycle?: readonly LifecycleRecord[];
+  readonly lineages?: RegistryState["lineages"];
+  readonly validations?: RegistryState["validations"];
+  readonly trials?: RegistryState["trials"];
+  readonly usages?: RegistryState["usages"];
+}
+
+interface MutationPlan {
+  readonly ref: SkillRef;
+  readonly recordIds: readonly string[];
+  readonly changes: StateChanges;
+  readonly aggregateChanges?: Partial<AggregateState>;
+}
+
+type MutationPlanner = (
+  state: RegistryState,
+  aggregate: AggregateState,
+) => MutationPlan;
+
+function readRegistryContext(value: unknown): RegistryContext {
+  const object = readPlainObject(value, "context");
+  assertKnownKeys(
+    object,
+    ["actorId", "source", "permissions", "providerId", "readableNamespaces"],
+    "context",
+  );
+
+  const permissions = readArray(
+    object.permissions,
+    "context.permissions",
+  ).map((entry: unknown, index: number) => {
+    if (
+      typeof entry !== "string" ||
+      !PERMISSIONS.includes(entry as RegistryPermission)
+    ) {
+      throw invalidInput(
+        `context.permissions[${index}]`,
+        "is not a supported permission",
+      );
+    }
+    return entry as RegistryPermission;
+  });
+
+  const readableNamespaces =
+    object.readableNamespaces === undefined
+      ? undefined
+      : readArray(
+          object.readableNamespaces,
+          "context.readableNamespaces",
+        ).map((entry: unknown, index: number) =>
+          readNonEmptyString(
+            entry,
+            `context.readableNamespaces[${index}]`,
+          ),
+        );
+
+  return deepFreeze({
+    actorId: readNonEmptyString(object.actorId, "context.actorId"),
+    source: readNonEmptyString(object.source, "context.source"),
+    permissions: [...new Set(permissions)],
+    ...(object.providerId === undefined
+      ? {}
+      : {
+          providerId: readNonEmptyString(
+            object.providerId,
+            "context.providerId",
+          ),
+        }),
+    ...(readableNamespaces === undefined ? {} : { readableNamespaces }),
+  });
+}
+
+function requirePermission(
+  context: RegistryContext,
+  permission: RegistryPermission,
+): void {
+  if (!context.permissions.includes(permission)) {
+    throw new RegistryError(
+      "permission_denied",
+      `context is missing ${permission}`,
+      { field: "context.permissions" },
+    );
+  }
+}
+
+function assertReadableNamespace(
+  context: RegistryContext,
+  namespace: string,
+): void {
+  if (
+    context.readableNamespaces !== undefined &&
+    !context.readableNamespaces.includes(namespace)
+  ) {
+    throw new RegistryError(
+      "not_found",
+      `namespace ${namespace} is not readable in this context`,
+      { objectType: "definition", objectId: namespace },
+    );
+  }
+}
+
+function readInteger(value: unknown, path: string, minimum: number): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < minimum
+  ) {
+    throw invalidInput(path, `must be an integer >= ${minimum}`);
+  }
+  return value;
+}
+
+function readMutationId(value: unknown): string {
+  return readNonEmptyString(value, "input.mutationId");
+}
+
+function readExpectedRevision(value: unknown): number {
+  return readInteger(value, "input.expectedRevision", 0);
+}
+
+function readStringArray(
+  value: unknown,
+  path: string,
+  defaultValue: readonly string[] = [],
+): readonly string[] {
+  if (value === undefined) {
+    return defaultValue;
+  }
+  return readArray(value, path).map((entry: unknown, index: number) =>
+    readNonEmptyString(entry, `${path}[${index}]`),
+  );
+}
+
+function readEvidenceRefs(
+  value: unknown,
+  path: string,
+): readonly string[] {
+  const refs = readStringArray(value, path);
+  if (new Set(refs).size !== refs.length) {
+    throw invalidInput(path, "must not contain duplicates");
+  }
+  return refs;
+}
+
+function readOptionalNullableString(
+  value: unknown,
+  path: string,
+): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return readNonEmptyString(value, path);
+}
+
+function readContractRef(value: unknown, path: string): ContractRef {
+  const object = readPlainObject(value, path);
+  assertKnownKeys(object, ["id", "version"], path);
+  return deepFreeze({
+    id: readNonEmptyString(object.id, `${path}.id`),
+    version: readNonEmptyString(object.version, `${path}.version`),
+  });
+}
+
+function readImplementation(
+  value: unknown,
+  path: string,
+): ImplementationBinding {
+  const object = readPlainObject(value, path);
+  assertKnownKeys(
+    object,
+    ["implementationId", "implementationVersion", "bindingKey"],
+    path,
+  );
+  return deepFreeze({
+    implementationId: readNonEmptyString(
+      object.implementationId,
+      `${path}.implementationId`,
+    ),
+    implementationVersion: readNonEmptyString(
+      object.implementationVersion,
+      `${path}.implementationVersion`,
+    ),
+    bindingKey: readNonEmptyString(
+      object.bindingKey,
+      `${path}.bindingKey`,
+    ),
+  });
+}
+
+function readGameVersion(value: unknown, path: string): GameVersion {
+  const object = readPlainObject(value, path);
+  assertKnownKeys(object, ["scheme", "value"], path);
+  return deepFreeze({
+    scheme: readNonEmptyString(object.scheme, `${path}.scheme`),
+    value: readNonEmptyString(object.value, `${path}.value`),
+  });
+}
+
+function readDeclaredContentHash(value: unknown): string {
+  const text = readNonEmptyString(value, "input.declaredContentHash");
+  if (!CONTENT_HASH_PATTERN.test(text)) {
+    throw invalidInput(
+      "input.declaredContentHash",
+      "must match sha256:<64 lowercase hex characters>",
+    );
+  }
+  return text;
+}
+
+function assertDeclaredHash(
+  definition: SkillDefinition,
+  declared: string | undefined,
+): void {
+  if (declared !== undefined && declared !== definition.contentHash) {
+    throw new RegistryError(
+      "content_hash_mismatch",
+      "declared content hash does not match the canonical definition",
+      {
+        objectType: "definition",
+        objectId: skillRefKey({
+          namespace: definition.namespace,
+          skillId: definition.skillId,
+          version: definition.version,
+          contentHash: definition.contentHash,
+        }),
+        field: "declaredContentHash",
+      },
+    );
+  }
+}
+
+function definitionRef(definition: SkillDefinition): SkillRef {
+  return deepFreeze({
+    namespace: definition.namespace,
+    skillId: definition.skillId,
+    version: definition.version,
+    contentHash: definition.contentHash,
+  });
+}
+
+type NormalizedRegisterBaseInput = Omit<RegisterBaseInput, "definition"> & {
+  readonly definition: SkillDefinition;
+};
+type NormalizedCreateCandidateInput = Omit<
+  CreateCandidateInput,
+  "definition"
+> & { readonly definition: SkillDefinition };
+type NormalizedReviseCandidateInput = Omit<
+  ReviseCandidateInput,
+  "definition"
+> & { readonly definition: SkillDefinition };
+
+function readRegisterBaseInput(
+  value: unknown,
+): NormalizedRegisterBaseInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "definition",
+      "providerRegistrationRevision",
+      "contract",
+      "implementation",
+      "mutationId",
+      "expectedRevision",
+      "declaredContentHash",
+    ],
+    "input",
+  );
+  const definition = withContentHash(
+    object.definition as SkillDefinitionInput,
+  );
+  if (definition.kind !== "base") {
+    throw invalidInput("input.definition.kind", 'must be "base"');
+  }
+  return deepFreeze({
+    definition,
+    providerRegistrationRevision: readNonEmptyString(
+      object.providerRegistrationRevision,
+      "input.providerRegistrationRevision",
+    ),
+    contract: readContractRef(object.contract, "input.contract"),
+    implementation: readImplementation(
+      object.implementation,
+      "input.implementation",
+    ),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+    ...(object.declaredContentHash === undefined
+      ? {}
+      : {
+          declaredContentHash: readDeclaredContentHash(
+            object.declaredContentHash,
+          ),
+        }),
+  });
+}
+
+function readCreateCandidateInput(
+  value: unknown,
+): NormalizedCreateCandidateInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "definition",
+      "changeSummary",
+      "mutationId",
+      "expectedRevision",
+      "declaredContentHash",
+    ],
+    "input",
+  );
+  const definition = withContentHash(
+    object.definition as SkillDefinitionInput,
+  );
+  if (definition.kind !== "derived") {
+    throw invalidInput("input.definition.kind", 'must be "derived"');
+  }
+  return deepFreeze({
+    definition,
+    changeSummary: readNonEmptyString(
+      object.changeSummary,
+      "input.changeSummary",
+    ),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+    ...(object.declaredContentHash === undefined
+      ? {}
+      : {
+          declaredContentHash: readDeclaredContentHash(
+            object.declaredContentHash,
+          ),
+        }),
+  });
+}
+
+function readReviseCandidateInput(
+  value: unknown,
+): NormalizedReviseCandidateInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "namespace",
+      "skillId",
+      "candidateRevision",
+      "definition",
+      "changeSummary",
+      "mutationId",
+      "expectedRevision",
+      "declaredContentHash",
+    ],
+    "input",
+  );
+  const definition = withContentHash(
+    object.definition as SkillDefinitionInput,
+  );
+  if (definition.kind !== "derived") {
+    throw invalidInput("input.definition.kind", 'must be "derived"');
+  }
+  const namespace = readIdentifier(object.namespace, "input.namespace");
+  const skillId = readIdentifier(object.skillId, "input.skillId");
+  if (
+    definition.namespace !== namespace ||
+    definition.skillId !== skillId
+  ) {
+    throw invalidInput(
+      "input.definition",
+      "namespace and skillId must match the candidate identity",
+    );
+  }
+  return deepFreeze({
+    namespace,
+    skillId,
+    candidateRevision: readInteger(
+      object.candidateRevision,
+      "input.candidateRevision",
+      1,
+    ),
+    definition,
+    changeSummary: readNonEmptyString(
+      object.changeSummary,
+      "input.changeSummary",
+    ),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+    ...(object.declaredContentHash === undefined
+      ? {}
+      : {
+          declaredContentHash: readDeclaredContentHash(
+            object.declaredContentHash,
+          ),
+        }),
+  });
+}
+
+function readRecordValidationInput(value: unknown): RecordValidationInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "ref",
+      "validatorId",
+      "validatorVersion",
+      "status",
+      "diagnostics",
+      "evidenceRefs",
+      "mutationId",
+      "expectedRevision",
+    ],
+    "input",
+  );
+  const status = object.status;
+  if (status !== "passed" && status !== "failed") {
+    throw invalidInput("input.status", 'must be "passed" or "failed"');
+  }
+  return deepFreeze({
+    ref: validateSkillRef(object.ref, "input.ref"),
+    validatorId: readNonEmptyString(object.validatorId, "input.validatorId"),
+    validatorVersion: readNonEmptyString(
+      object.validatorVersion,
+      "input.validatorVersion",
+    ),
+    status,
+    diagnostics: readStringArray(object.diagnostics, "input.diagnostics"),
+    evidenceRefs: readEvidenceRefs(object.evidenceRefs, "input.evidenceRefs"),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+  });
+}
+
+function readRecordTrialInput(value: unknown): RecordTrialInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "ref",
+      "outcome",
+      "environment",
+      "evidenceRefs",
+      "mutationId",
+      "expectedRevision",
+    ],
+    "input",
+  );
+  const outcome = object.outcome;
+  if (
+    outcome !== "observed" &&
+    outcome !== "inconclusive" &&
+    outcome !== "failed"
+  ) {
+    throw invalidInput(
+      "input.outcome",
+      'must be "observed", "inconclusive", or "failed"',
+    );
+  }
+  const environment = readPlainObject(object.environment, "input.environment");
+  assertKnownKeys(
+    environment,
+    ["gameVersion", "environmentRevision"],
+    "input.environment",
+  );
+  return deepFreeze({
+    ref: validateSkillRef(object.ref, "input.ref"),
+    outcome,
+    environment: deepFreeze({
+      gameVersion: readGameVersion(
+        environment.gameVersion,
+        "input.environment.gameVersion",
+      ),
+      environmentRevision: readOptionalNullableString(
+        environment.environmentRevision,
+        "input.environment.environmentRevision",
+      ),
+    }),
+    evidenceRefs: readEvidenceRefs(object.evidenceRefs, "input.evidenceRefs"),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+  });
+}
+
+function readRecordUsageInput(value: unknown): RecordUsageInput {
+  const object = readPlainObject(value, "input");
+  assertKnownKeys(
+    object,
+    [
+      "ref",
+      "releaseId",
+      "executionId",
+      "summary",
+      "mutationId",
+      "expectedRevision",
+    ],
+    "input",
+  );
+  return deepFreeze({
+    ref: validateSkillRef(object.ref, "input.ref"),
+    releaseId: readNonEmptyString(object.releaseId, "input.releaseId"),
+    executionId: readOptionalNullableString(
+      object.executionId,
+      "input.executionId",
+    ),
+    summary: readNonEmptyString(object.summary, "input.summary"),
+    mutationId: readMutationId(object.mutationId),
+    expectedRevision: readExpectedRevision(object.expectedRevision),
+  });
+}
+
+function readScope(value: unknown): RegistryReadScope {
+  const object = readPlainObject(value, "scope");
+  assertKnownKeys(object, ["namespaces", "includeCandidates"], "scope");
+  if (
+    object.includeCandidates !== undefined &&
+    typeof object.includeCandidates !== "boolean"
+  ) {
+    throw invalidInput("scope.includeCandidates", "must be a boolean");
+  }
+  return deepFreeze({
+    ...(object.namespaces === undefined
+      ? {}
+      : {
+          namespaces: readStringArray(
+            object.namespaces,
+            "scope.namespaces",
+          ),
+        }),
+    ...(object.includeCandidates === undefined
+      ? {}
+      : { includeCandidates: object.includeCandidates }),
+  });
+}
+
+function fingerprintOf(operation: string, payload: unknown): string {
+  const canonical = canonicalizeJson({ operation, payload }, "mutation");
+  const digest = createHash("sha256").update(canonical, "utf8").digest("hex");
+  return `sha256:${digest}`;
+}
+
+function outcomeFromReceipt(receipt: MutationReceipt): MutationOutcome {
+  return deepFreeze({
+    mutationId: receipt.mutationId,
+    operation: receipt.operation,
+    ref: receipt.result.ref,
+    recordIds: receipt.result.recordIds,
+  });
+}
+
+function nextState(
+  state: RegistryState,
+  identity: string,
+  aggregateChanges: Partial<AggregateState>,
+  changes: StateChanges,
+  receipt: MutationReceipt,
+): RegistryState {
+  const current = state.aggregates[identity] ?? EMPTY_AGGREGATE;
+  return deepFreeze({
+    ...state,
+    registryRevision: state.registryRevision + 1,
+    aggregates: {
+      ...state.aggregates,
+      [identity]: {
+        ...current,
+        ...aggregateChanges,
+        revision: current.revision + 1,
+      },
+    },
+    definitions: changes.definitions ?? state.definitions,
+    baseRegistrations:
+      changes.baseRegistrations ?? state.baseRegistrations,
+    candidates: changes.candidates ?? state.candidates,
+    releases: changes.releases ?? state.releases,
+    defaultReleases: changes.defaultReleases ?? state.defaultReleases,
+    lifecycle: changes.lifecycle ?? state.lifecycle,
+    lineages: changes.lineages ?? state.lineages,
+    validations: changes.validations ?? state.validations,
+    trials: changes.trials ?? state.trials,
+    usages: changes.usages ?? state.usages,
+    mutations: { ...state.mutations, [receipt.key]: receipt },
+  });
+}
+
+function assertNoVersionConflict(
+  state: RegistryState,
+  definition: SkillDefinition,
+): void {
+  for (const existing of Object.values(state.definitions)) {
+    if (
+      existing.namespace === definition.namespace &&
+      existing.skillId === definition.skillId &&
+      existing.version === definition.version &&
+      existing.contentHash !== definition.contentHash
+    ) {
+      throw new RegistryError(
+        "identity_conflict",
+        "the same Skill version already has different content",
+        {
+          objectType: "definition",
+          objectId: `${definition.namespace}/${definition.skillId}@${definition.version}`,
+        },
+      );
+    }
+  }
+}
+
+function assertRefsResolved(
+  state: RegistryState,
+  refs: readonly SkillRef[],
+  path: string,
+): void {
+  for (const ref of refs) {
+    if (state.definitions[skillRefKey(ref)] === undefined) {
+      throw new RegistryError(
+        "not_found",
+        `${path} references an unknown exact Skill definition`,
+        {
+          objectType: "definition",
+          objectId: skillRefKey(ref),
+          field: path,
+        },
+      );
+    }
+  }
+}
+
+function assertCandidateDefinitionResolved(
+  state: RegistryState,
+  definition: SkillDefinition,
+): void {
+  assertNoVersionConflict(state, definition);
+  assertRefsResolved(
+    state,
+    definition.dependencyRefs,
+    "definition.dependencyRefs",
+  );
+  assertRefsResolved(
+    state,
+    definition.lineage?.sources ?? [],
+    "definition.lineage.sources",
+  );
+}
+
+function buildCandidateRecords(
+  aggregateRevision: number,
+  context: RegistryContext,
+  definition: SkillDefinition,
+  ref: SkillRef,
+  candidateRevision: number,
+  changeSummary: string,
+  createdAt: string,
+): { readonly candidate: CandidateRevision; readonly lineage: LineageRecord } {
+  const candidateId = candidateKey(
+    definition.namespace,
+    definition.skillId,
+    candidateRevision,
+  );
+  const candidate: CandidateRevision = deepFreeze({
+    candidateId,
+    namespace: definition.namespace,
+    skillId: definition.skillId,
+    candidateRevision,
+    ref,
+    createdBy: context.actorId,
+    source: context.source,
+    createdAt,
+    changeSummary,
+    aggregateRevision,
+  });
+  const lineage: LineageRecord = deepFreeze({
+    lineageId: `lineage:${candidateId}`,
+    candidateId,
+    candidateRevision,
+    ref,
+    relation: definition.lineage!.relation,
+    sources: definition.lineage!.sources,
+    createdBy: context.actorId,
+    source: context.source,
+    createdAt,
+    aggregateRevision,
+  });
+  return { candidate, lineage };
+}
+
+function notFoundDefinition(ref: SkillRef): RegistryError {
+  return new RegistryError(
+    "not_found",
+    "exact Skill definition does not exist",
+    { objectType: "definition", objectId: skillRefKey(ref) },
+  );
+}
+
+function lifecycleRecord(
+  state: RegistryState,
+  values: {
+    readonly objectType: LifecycleRecord["objectType"];
+    readonly objectId: string;
+    readonly ref: SkillRef;
+    readonly operation: LifecycleOperation;
+    readonly fromStatus: string | null;
+    readonly toStatus: string;
+    readonly actorId: string;
+    readonly source: string;
+    readonly mutationId: string;
+    readonly recordedAt: string;
+    readonly aggregate: AggregateState;
+    readonly reason?: string | null;
+    readonly evidenceRefs?: readonly string[];
+  },
+): LifecycleRecord {
+  return deepFreeze({
+    lifecycleId: `lifecycle:${state.registryRevision + 1}:${values.operation}:${values.objectId}`,
+    objectType: values.objectType,
+    objectId: values.objectId,
+    ref: values.ref,
+    operation: values.operation,
+    fromStatus: values.fromStatus,
+    toStatus: values.toStatus,
+    actorId: values.actorId,
+    source: values.source,
+    mutationId: values.mutationId,
+    recordedAt: values.recordedAt,
+    aggregateRevision: values.aggregate.revision + 1,
+    reason: values.reason ?? null,
+    evidenceRefs: values.evidenceRefs ?? [],
+  });
+}
+
+export function createSkillRegistry(
+  options: SkillRegistryOptions,
+): SkillRegistry {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.store !== "object" ||
+    options.store === null
+  ) {
+    throw invalidInput("options", "requires an injected RegistryStore");
+  }
+
+  const store = options.store;
+  const clock = options.clock ?? (() => new Date().toISOString());
+  const idFactory = options.idFactory ?? (() => randomUUID());
+  let state: RegistryState | undefined;
+  let opened = false;
+  let mutationQueue: Promise<void> = Promise.resolve();
+
+  const serialize = <T>(task: () => Promise<T>): Promise<T> => {
+    const next = mutationQueue.then(task, task);
+    mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const currentState = (): RegistryState => {
+    if (!opened || state === undefined) {
+      throw new RegistryError(
+        "storage_io_error",
+        "registry is not open",
+        { retryable: true, commitState: "not_committed" },
+      );
+    }
+    return state;
+  };
+
+  const runMutation = (
+    context: RegistryContext,
+    operation: string,
+    mutationId: string,
+    expectedRevision: number,
+    namespace: string,
+    skillId: string,
+    payload: unknown,
+    planner: MutationPlanner,
+  ): Promise<MutationOutcome> => {
+    const identity = skillIdentityKey(namespace, skillId);
+    const key = mutationKey(context.actorId, mutationId);
+    const fingerprint = fingerprintOf(operation, payload);
+
+    return serialize(async () => {
+      const committed = currentState();
+      const existing = committed.mutations[key];
+      if (existing !== undefined) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new RegistryError(
+            "mutation_conflict",
+            "mutation id was reused with a different payload",
+            {
+              mutationId,
+              objectId: key,
+              commitState: "committed",
+            },
+          );
+        }
+        return outcomeFromReceipt(existing);
+      }
+
+      const aggregate = committed.aggregates[identity] ?? EMPTY_AGGREGATE;
+      if (aggregate.revision !== expectedRevision) {
+        throw new RegistryError(
+          "revision_conflict",
+          "expected revision is stale",
+          {
+            expectedRevision,
+            actualRevision: aggregate.revision,
+            objectId: identity,
+            commitState: "not_committed",
+          },
+        );
+      }
+
+      const plan = planner(committed, aggregate);
+      const receipt: MutationReceipt = {
+        key,
+        actorId: context.actorId,
+        mutationId,
+        operation,
+        fingerprint,
+        result: deepFreeze({
+          ref: plan.ref,
+          recordIds: plan.recordIds,
+        }),
+      };
+      const next = nextState(
+        committed,
+        identity,
+        plan.aggregateChanges ?? {},
+        plan.changes,
+        receipt,
+      );
+
+      await store.commit(next, {
+        expectedAggregates: { [identity]: expectedRevision },
+      });
+      state = next;
+      return outcomeFromReceipt(receipt);
+    });
+  };
+
+  return {
+    async open() {
+      if (opened) {
+        throw new RegistryError(
+          "storage_busy",
+          "registry is already open",
+        );
+      }
+      state = await store.open();
+      opened = true;
+    },
+
+    close() {
+      return serialize(async () => {
+        if (!opened) {
+          return;
+        }
+        await store.close();
+        opened = false;
+        state = undefined;
+      });
+    },
+
+    async getExact(ref, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.read");
+      const exactRef = validateSkillRef(ref, "ref");
+      assertReadableNamespace(context, exactRef.namespace);
+      const committed = currentState();
+      const key = skillRefKey(exactRef);
+      const definition = committed.definitions[key];
+      if (definition === undefined) {
+        throw notFoundDefinition(exactRef);
+      }
+
+      const releases = Object.values(committed.releases).filter(
+        (release) => skillRefKey(release.ref) === key,
+      );
+      const candidates = Object.values(committed.candidates).filter(
+        (candidate) => skillRefKey(candidate.ref) === key,
+      );
+      const baseRegistration =
+        Object.values(committed.baseRegistrations).find(
+          (registration) => skillRefKey(registration.ref) === key,
+        ) ?? null;
+      const canSeeDrafts =
+        context.permissions.includes("registry.candidate.read") ||
+        candidates.some(
+          (candidate) => candidate.createdBy === context.actorId,
+        );
+      if (
+        releases.length === 0 &&
+        baseRegistration === null &&
+        !canSeeDrafts
+      ) {
+        throw notFoundDefinition(exactRef);
+      }
+      const identity = skillIdentityKey(
+        exactRef.namespace,
+        exactRef.skillId,
+      );
+
+      return deepFreeze({
+        definition,
+        baseRegistration,
+        releases,
+        lifecycle: committed.lifecycle.filter(
+          (record) => skillRefKey(record.ref) === key,
+        ),
+        defaultReleaseId: committed.defaultReleases[identity] ?? null,
+        aggregateRevision:
+          committed.aggregates[identity]?.revision ?? 0,
+      });
+    },
+
+    async getCandidate(
+      namespaceValue,
+      skillIdValue,
+      candidateRevisionValue,
+      contextValue,
+    ) {
+      const context = readRegistryContext(contextValue);
+      const namespace = readIdentifier(namespaceValue, "namespace");
+      const skillId = readIdentifier(skillIdValue, "skillId");
+      const candidateRevision = readInteger(
+        candidateRevisionValue,
+        "candidateRevision",
+        1,
+      );
+      assertReadableNamespace(context, namespace);
+      const committed = currentState();
+      const candidateId = candidateKey(namespace, skillId, candidateRevision);
+      const candidate = committed.candidates[candidateId];
+      if (candidate === undefined) {
+        throw new RegistryError(
+          "not_found",
+          "candidate revision does not exist",
+          { objectType: "candidate", objectId: candidateId },
+        );
+      }
+      if (
+        !context.permissions.includes("registry.candidate.read") &&
+        candidate.createdBy !== context.actorId
+      ) {
+        throw new RegistryError(
+          "not_found",
+          "candidate revision does not exist",
+          { objectType: "candidate", objectId: candidateId },
+        );
+      }
+
+      const definition =
+        committed.definitions[skillRefKey(candidate.ref)];
+      if (definition === undefined) {
+        throw new RegistryError(
+          "storage_corrupt",
+          "candidate references a missing definition",
+          { objectType: "candidate", objectId: candidateId },
+        );
+      }
+
+      const lineage =
+        Object.values(committed.lineages).find(
+          (record) =>
+            record.candidateId === candidateId &&
+            record.candidateRevision === candidate.candidateRevision,
+        ) ?? null;
+      const validationRecordIds = Object.values(committed.validations)
+        .filter(
+          (record) =>
+            record.contentHash === candidate.ref.contentHash &&
+            skillRefKey(record.ref) === skillRefKey(candidate.ref),
+        )
+        .map((record) => record.validationId);
+      const trialRecordIds = Object.values(committed.trials)
+        .filter(
+          (record) =>
+            record.contentHash === candidate.ref.contentHash &&
+            skillRefKey(record.ref) === skillRefKey(candidate.ref),
+        )
+        .map((record) => record.trialId);
+
+      const aggregate =
+        committed.aggregates[skillIdentityKey(namespace, skillId)];
+      const status =
+        aggregate !== undefined &&
+        aggregate.candidateRevision === candidate.candidateRevision
+          ? "open"
+          : "superseded";
+
+      return deepFreeze({
+        candidate,
+        status,
+        definition,
+        lineage,
+        validationRecordIds,
+        trialRecordIds,
+      });
+    },
+
+    async listAuthorized(scopeValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.read");
+      const scope = readScope(scopeValue);
+      const committed = currentState();
+      const summaries: RegistrySkillSummary[] = [];
+
+      const namespaceAllowed = (namespace: string): boolean =>
+        (scope.namespaces === undefined ||
+          scope.namespaces.includes(namespace)) &&
+        (context.readableNamespaces === undefined ||
+          context.readableNamespaces.includes(namespace));
+
+      for (const definition of Object.values(committed.definitions)) {
+        if (!namespaceAllowed(definition.namespace)) {
+          continue;
+        }
+        const key = skillRefKey(definitionRef(definition));
+        const hasRelease = Object.values(committed.releases).some(
+          (release) => skillRefKey(release.ref) === key,
+        );
+        const hasBaseRegistration =
+          Object.values(committed.baseRegistrations).some(
+            (registration) => skillRefKey(registration.ref) === key,
+          );
+        const candidates = Object.values(committed.candidates).filter(
+          (candidate) => skillRefKey(candidate.ref) === key,
+        );
+        const candidateVisible =
+          scope.includeCandidates === true &&
+          candidates.length > 0 &&
+          (context.permissions.includes("registry.candidate.read") ||
+            candidates.some(
+              (candidate) => candidate.createdBy === context.actorId,
+            ));
+        if (!hasRelease && !hasBaseRegistration && !candidateVisible) {
+          continue;
+        }
+        const highestCandidate = candidateVisible
+          ? Math.max(
+              ...candidates.map(
+                (candidate) => candidate.candidateRevision,
+              ),
+            )
+          : undefined;
+        summaries.push(
+          deepFreeze({
+            kind: definition.kind,
+            namespace: definition.namespace,
+            skillId: definition.skillId,
+            version: definition.version,
+            contentHash: definition.contentHash,
+            ...(highestCandidate === undefined
+              ? {}
+              : { candidateRevision: highestCandidate }),
+          }),
+        );
+      }
+
+      return summaries;
+    },
+
+    registerBase(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.base.register");
+      if (context.providerId === undefined) {
+        throw new RegistryError(
+          "base_registration_forbidden",
+          "base registration requires a trusted provider identity",
+        );
+      }
+      const input = readRegisterBaseInput(inputValue);
+      assertDeclaredHash(input.definition, input.declaredContentHash);
+      const definition = input.definition;
+      const ref = definitionRef(definition);
+      const registrationId = `base:${skillRefKey(ref)}`;
+      const providerId = context.providerId;
+
+      return runMutation(
+        context,
+        "register_base",
+        input.mutationId,
+        input.expectedRevision,
+        definition.namespace,
+        definition.skillId,
+        {
+          definition,
+          providerRegistrationRevision:
+            input.providerRegistrationRevision,
+          contract: input.contract,
+          implementation: input.implementation,
+        },
+        (committed, aggregate) => {
+          assertNoVersionConflict(committed, definition);
+          if (
+            Object.values(committed.baseRegistrations).some(
+              (registration) =>
+                skillRefKey(registration.ref) === skillRefKey(ref),
+            )
+          ) {
+            throw new RegistryError(
+              "identity_conflict",
+              "base definition is already registered",
+              {
+                objectType: "base_registration",
+                objectId: registrationId,
+              },
+            );
+          }
+          const registration: BaseRegistration = deepFreeze({
+            registrationId,
+            ref,
+            providerId,
+            providerRegistrationRevision:
+              input.providerRegistrationRevision,
+            contract: input.contract,
+            implementation: input.implementation,
+            status: "registered",
+            registeredBy: context.actorId,
+            source: context.source,
+            registeredAt: clock(),
+            aggregateRevision: aggregate.revision + 1,
+          });
+          const record = lifecycleRecord(committed, {
+            objectType: "base_registration",
+            objectId: registrationId,
+            ref,
+            operation: "register",
+            fromStatus: null,
+            toStatus: "registered",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+          });
+          return {
+            ref,
+            recordIds: [skillRefKey(ref), registrationId],
+            changes: {
+              definitions: {
+                ...committed.definitions,
+                [skillRefKey(ref)]: definition,
+              },
+              baseRegistrations: {
+                ...committed.baseRegistrations,
+                [registrationId]: registration,
+              },
+              lifecycle: [...committed.lifecycle, record],
+            },
+          };
+        },
+      );
+    },
+
+    createCandidate(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.candidate.write");
+      const input = readCreateCandidateInput(inputValue);
+      assertDeclaredHash(input.definition, input.declaredContentHash);
+      const definition = input.definition;
+      const ref = definitionRef(definition);
+
+      return runMutation(
+        context,
+        "create_candidate",
+        input.mutationId,
+        input.expectedRevision,
+        definition.namespace,
+        definition.skillId,
+        {
+          definition,
+          changeSummary: input.changeSummary,
+        },
+        (committed, aggregate) => {
+          if (aggregate.candidateRevision > 0) {
+            throw new RegistryError(
+              "candidate_state_conflict",
+              "a candidate head already exists; use reviseCandidate",
+              {
+                objectType: "candidate",
+                objectId: candidateKey(
+                  definition.namespace,
+                  definition.skillId,
+                  aggregate.candidateRevision,
+                ),
+              },
+            );
+          }
+          assertCandidateDefinitionResolved(committed, definition);
+          const candidateRevision = aggregate.candidateRevision + 1;
+          const { candidate, lineage } = buildCandidateRecords(
+            aggregate.revision + 1,
+            context,
+            definition,
+            ref,
+            candidateRevision,
+            input.changeSummary,
+            clock(),
+          );
+          const candidateId = candidate.candidateId;
+          const record = lifecycleRecord(committed, {
+            objectType: "candidate",
+            objectId: candidateId,
+            ref,
+            operation: "create_candidate",
+            fromStatus: null,
+            toStatus: "open",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+          });
+          return {
+            ref,
+            recordIds: [
+              skillRefKey(ref),
+              candidateId,
+              lineage.lineageId,
+            ],
+            aggregateChanges: { candidateRevision },
+            changes: {
+              definitions: {
+                ...committed.definitions,
+                [skillRefKey(ref)]: definition,
+              },
+              candidates: {
+                ...committed.candidates,
+                [candidateId]: candidate,
+              },
+              lineages: {
+                ...committed.lineages,
+                [lineage.lineageId]: lineage,
+              },
+              lifecycle: [...committed.lifecycle, record],
+            },
+          };
+        },
+      );
+    },
+
+    reviseCandidate(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.candidate.write");
+      const input = readReviseCandidateInput(inputValue);
+      assertDeclaredHash(input.definition, input.declaredContentHash);
+      const definition = input.definition;
+      const ref = definitionRef(definition);
+
+      return runMutation(
+        context,
+        "revise_candidate",
+        input.mutationId,
+        input.expectedRevision,
+        input.namespace,
+        input.skillId,
+        {
+          namespace: input.namespace,
+          skillId: input.skillId,
+          candidateRevision: input.candidateRevision,
+          definition,
+          changeSummary: input.changeSummary,
+        },
+        (committed, aggregate) => {
+          const previousId = candidateKey(
+            input.namespace,
+            input.skillId,
+            input.candidateRevision,
+          );
+          const previous = committed.candidates[previousId];
+          if (previous === undefined) {
+            throw new RegistryError(
+              "not_found",
+              "candidate revision does not exist",
+              { objectType: "candidate", objectId: previousId },
+            );
+          }
+          if (aggregate.candidateRevision !== input.candidateRevision) {
+            throw new RegistryError(
+              "candidate_state_conflict",
+              "candidate revision is not the current head",
+              { objectType: "candidate", objectId: previousId },
+            );
+          }
+          assertCandidateDefinitionResolved(committed, definition);
+
+          const candidateRevision = aggregate.candidateRevision + 1;
+          const { candidate, lineage } = buildCandidateRecords(
+            aggregate.revision + 1,
+            context,
+            definition,
+            ref,
+            candidateRevision,
+            input.changeSummary,
+            clock(),
+          );
+          const candidateId = candidate.candidateId;
+          const superseded = lifecycleRecord(committed, {
+            objectType: "candidate",
+            objectId: previousId,
+            ref: previous.ref,
+            operation: "revise_candidate",
+            fromStatus: "open",
+            toStatus: "superseded",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+          });
+          const created = lifecycleRecord(committed, {
+            objectType: "candidate",
+            objectId: candidateId,
+            ref,
+            operation: "revise_candidate",
+            fromStatus: null,
+            toStatus: "open",
+            actorId: context.actorId,
+            source: context.source,
+            mutationId: input.mutationId,
+            recordedAt: clock(),
+            aggregate,
+          });
+
+          return {
+            ref,
+            recordIds: [
+              skillRefKey(ref),
+              candidateId,
+              lineage.lineageId,
+            ],
+            aggregateChanges: { candidateRevision },
+            changes: {
+              definitions: {
+                ...committed.definitions,
+                [skillRefKey(ref)]: definition,
+              },
+              candidates: {
+                ...committed.candidates,
+                [candidateId]: candidate,
+              },
+              lineages: {
+                ...committed.lineages,
+                [lineage.lineageId]: lineage,
+              },
+              lifecycle: [
+                ...committed.lifecycle,
+                superseded,
+                created,
+              ],
+            },
+          };
+        },
+      );
+    },
+
+    recordValidation(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.evidence.validation");
+      const input = readRecordValidationInput(inputValue);
+      const validationId = `validation:${idFactory()}`;
+
+      return runMutation(
+        context,
+        "record_validation",
+        input.mutationId,
+        input.expectedRevision,
+        input.ref.namespace,
+        input.ref.skillId,
+        {
+          ref: input.ref,
+          validatorId: input.validatorId,
+          validatorVersion: input.validatorVersion,
+          status: input.status,
+          diagnostics: input.diagnostics ?? [],
+          evidenceRefs: input.evidenceRefs ?? [],
+        },
+        (committed) => {
+          if (committed.definitions[skillRefKey(input.ref)] === undefined) {
+            throw notFoundDefinition(input.ref);
+          }
+          const record: ValidationRecord = deepFreeze({
+            validationId,
+            ref: input.ref,
+            contentHash: input.ref.contentHash,
+            validatorId: input.validatorId,
+            validatorVersion: input.validatorVersion,
+            status: input.status,
+            diagnostics: input.diagnostics ?? [],
+            evidenceRefs: input.evidenceRefs ?? [],
+            recordedBy: context.actorId,
+            source: context.source,
+            recordedAt: clock(),
+            mutationId: input.mutationId,
+          });
+          return {
+            ref: input.ref,
+            recordIds: [validationId],
+            changes: {
+              validations: {
+                ...committed.validations,
+                [validationId]: record,
+              },
+            },
+          };
+        },
+      );
+    },
+
+    recordTrial(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.evidence.trial");
+      const input = readRecordTrialInput(inputValue);
+      const trialId = `trial:${idFactory()}`;
+
+      return runMutation(
+        context,
+        "record_trial",
+        input.mutationId,
+        input.expectedRevision,
+        input.ref.namespace,
+        input.ref.skillId,
+        {
+          ref: input.ref,
+          outcome: input.outcome,
+          environment: input.environment,
+          evidenceRefs: input.evidenceRefs ?? [],
+        },
+        (committed) => {
+          if (committed.definitions[skillRefKey(input.ref)] === undefined) {
+            throw notFoundDefinition(input.ref);
+          }
+          const record: TrialRecord = deepFreeze({
+            trialId,
+            ref: input.ref,
+            contentHash: input.ref.contentHash,
+            outcome: input.outcome,
+            environment: {
+              gameVersion: input.environment.gameVersion,
+              environmentRevision:
+                input.environment.environmentRevision ?? null,
+            },
+            evidenceRefs: input.evidenceRefs ?? [],
+            recordedBy: context.actorId,
+            source: context.source,
+            recordedAt: clock(),
+            mutationId: input.mutationId,
+          });
+          return {
+            ref: input.ref,
+            recordIds: [trialId],
+            changes: {
+              trials: { ...committed.trials, [trialId]: record },
+            },
+          };
+        },
+      );
+    },
+
+    recordUsage(inputValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.evidence.usage");
+      const input = readRecordUsageInput(inputValue);
+      const usageId = `usage:${idFactory()}`;
+
+      return runMutation(
+        context,
+        "record_usage",
+        input.mutationId,
+        input.expectedRevision,
+        input.ref.namespace,
+        input.ref.skillId,
+        {
+          ref: input.ref,
+          releaseId: input.releaseId,
+          executionId: input.executionId ?? null,
+          summary: input.summary,
+        },
+        (committed) => {
+          const release = committed.releases[input.releaseId];
+          if (release === undefined) {
+            throw new RegistryError(
+              "not_found",
+              "release does not exist",
+              { objectType: "release", objectId: input.releaseId },
+            );
+          }
+          if (skillRefKey(release.ref) !== skillRefKey(input.ref)) {
+            throw new RegistryError(
+              "evidence_mismatch",
+              "usage ref does not match the release",
+              { objectType: "release", objectId: input.releaseId },
+            );
+          }
+          const record: UsageRecord = deepFreeze({
+            usageId,
+            ref: input.ref,
+            releaseId: input.releaseId,
+            executionId: input.executionId ?? null,
+            summary: input.summary,
+            recordedBy: context.actorId,
+            source: context.source,
+            recordedAt: clock(),
+            mutationId: input.mutationId,
+          });
+          return {
+            ref: input.ref,
+            recordIds: [usageId],
+            changes: {
+              usages: { ...committed.usages, [usageId]: record },
+            },
+          };
+        },
+      );
+    },
+
+    async getMutation(mutationIdValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.read");
+      const mutationId = readNonEmptyString(
+        mutationIdValue,
+        "mutationId",
+      );
+      const receipt =
+        currentState().mutations[
+          mutationKey(context.actorId, mutationId)
+        ] ??
+        (await store.readMutation(context.actorId, mutationId));
+      if (receipt === null) {
+        return null;
+      }
+      return deepFreeze({
+        mutationId: receipt.mutationId,
+        actorId: receipt.actorId,
+        operation: receipt.operation,
+        ref: receipt.result.ref,
+        recordIds: receipt.result.recordIds,
+      });
+    },
+  };
+}
