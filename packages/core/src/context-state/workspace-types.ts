@@ -1,6 +1,7 @@
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import type {
   DistillationEvidenceRef,
+  DistillationReceipt,
   StoredDistillationCandidate,
   SubmitDistillationInput,
   SubmitDistillationResult,
@@ -24,7 +25,12 @@ export interface WorkingContextFinding {
   id: string;
   statement: string;
   kind: "extracted" | "inferred";
+
+  /** Derived string index for filtering; `evidence` is authoritative. */
   evidenceRefs: string[];
+
+  /** Structured provenance (ranges/freshness) preserved from the commit. */
+  evidence?: DistillationEvidenceRef[];
   assumptions?: string[];
   applicability?: string[];
   createdAt: number;
@@ -33,7 +39,12 @@ export interface WorkingContextFinding {
 export interface WorkingContextConstraint {
   id: string;
   text: string;
+
+  /** Derived string index for filtering; `evidence` is authoritative. */
   evidenceRefs: string[];
+
+  /** Structured provenance (ranges/freshness) preserved from the commit. */
+  evidence?: DistillationEvidenceRef[];
 }
 
 /**
@@ -162,12 +173,23 @@ export interface WorkingContextStore {
     input: SubmitDistillationInput
   ): Promise<SubmitDistillationResult>;
 
-  /** Publishes the candidate for a Tool Call id with workspace CAS. */
+  /**
+   * Publishes the candidate for a Tool Call id with workspace CAS and a
+   * successful commit receipt that names the same candidate/revision.
+   */
   publishCandidate(
     sessionId: SessionId,
     workspaceId: string,
-    operationId: string
+    operationId: string,
+    receipt: DistillationReceipt
   ): Promise<WorkingContext>;
+
+  /** Read-only proof that a Tool Call publication reached the operation log. */
+  hasPublishedOperation(
+    sessionId: SessionId,
+    workspaceId: string,
+    operationId: string
+  ): Promise<boolean>;
 
   /** Reconciliation/read-only lookup of a pending candidate. */
   getCandidate(
@@ -175,6 +197,7 @@ export interface WorkingContextStore {
     workspaceId: string,
     operationId: string
   ): Promise<StoredDistillationCandidate | null>;
+
 }
 
 export interface WorkingContextLimits {

@@ -35,6 +35,7 @@ import {
 } from "@ludens/core/context-state/types.ts";
 import { createDistillationTool } from "@ludens/core/context-state/distillation-tool.ts";
 import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
+import { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
 import { buildProjectionPlan } from "@ludens/core/runtime/projection-plan.ts";
 import { mergeWorkingContextFocus } from "@ludens/core/context-state/workspace-overview.ts";
 import {
@@ -810,7 +811,7 @@ function resolveContextState(
       throw invalidConfiguration("contextState.projection must be an object");
     }
     const minProjectedChars = value.projection.minProjectedChars ?? 1024;
-    const maxEntries = value.projection.maxEntries ?? 8;
+    const maxEntries = value.projection.maxEntries ?? 64;
     if (
       typeof minProjectedChars !== "number" ||
       !Number.isInteger(minProjectedChars) ||
@@ -3690,6 +3691,17 @@ export function createMindRuntimeInst(
       return;
     }
     const seen = new Set<string>();
+    const commitCalls = new Set<string>();
+    for (const entry of entries) {
+      if (entry.message.role !== "assistant") {
+        continue;
+      }
+      for (const call of entry.message.toolCalls ?? []) {
+        if (call.name === CONTEXT_STATE_TOOL_NAMES.commit) {
+          commitCalls.add(call.id);
+        }
+      }
+    }
     for (const entry of entries) {
       const message = entry.message;
       if (message.role !== "tool") {
@@ -3698,42 +3710,40 @@ export function createMindRuntimeInst(
       const metadata = message.metadata as
         | Record<string, unknown>
         | undefined;
-      if (metadata?.toolName !== CONTEXT_STATE_TOOL_NAMES.commit) {
-        continue;
-      }
-      const workspaceId = metadata.workspaceId;
-      const toolCallId = message.toolCallId;
       if (
-        typeof workspaceId !== "string" ||
-        typeof toolCallId !== "string"
+        metadata?.toolName !== CONTEXT_STATE_TOOL_NAMES.commit ||
+        metadata.toolResultStatus !== "completed"
       ) {
         continue;
       }
-      const key = JSON.stringify([workspaceId, toolCallId]);
+      const receipt = parseDistillationReceipt(metadata);
+      const toolCallId = message.toolCallId;
+      if (
+        receipt === null ||
+        receipt.status !== "accepted_pending_commit" ||
+        typeof toolCallId !== "string" ||
+        !commitCalls.has(toolCallId)
+      ) {
+        continue;
+      }
+      const key = JSON.stringify([receipt.workspaceId, toolCallId]);
       if (seen.has(key)) {
         continue;
       }
       seen.add(key);
       try {
-        const candidate = await store.getCandidate(
-          sessionId,
-          workspaceId,
-          toolCallId
-        );
-        if (candidate === null) {
-          continue;
-        }
         await store.publishCandidate(
           sessionId,
-          workspaceId,
-          toolCallId
+          receipt.workspaceId!,
+          toolCallId,
+          receipt
         );
       } catch (error) {
         try {
           options.events?.onError?.(error, {
             kind: "candidate_reconciliation",
             sessionId,
-            workspaceId,
+            workspaceId: receipt.workspaceId,
             toolCallId,
           });
         } catch {
@@ -4056,14 +4066,20 @@ export function createMindRuntimeInst(
                   if (toolResult?.status !== "completed") {
                     continue;
                   }
-                  const workspaceId = call.arguments.workspaceId;
-                  if (typeof workspaceId !== "string") {
+                  const receipt = parseDistillationReceipt(
+                    toolResult.metadata
+                  );
+                  if (
+                    receipt === null ||
+                    receipt.status !== "accepted_pending_commit"
+                  ) {
                     continue;
                   }
                   await workspaceStore.publishCandidate(
                     input.sessionId,
-                    workspaceId,
-                    call.id
+                    receipt.workspaceId!,
+                    call.id,
+                    receipt
                   );
                   published += 1;
                 }
@@ -5003,6 +5019,12 @@ export function createMindRuntimeInst(
                         ? {}
                         : { workspace: composition.workspace.store }),
                       options: composition.projection!,
+                      window: {
+                        maxHistoryMessages:
+                          profile.context.maxHistoryMessages,
+                        requireUserMessage:
+                          input.trigger.type === "user_input",
+                      },
                     },
                     input.sessionId
                   ),

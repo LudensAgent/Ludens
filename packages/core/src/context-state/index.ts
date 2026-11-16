@@ -40,3 +40,4 @@ export {
   createDistillationTool,
   type DistillationToolOptions,
 } from "@ludens/core/context-state/distillation-tool.ts";
+export { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";

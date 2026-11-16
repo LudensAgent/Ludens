@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Accepted |
+| 状态 | Superseded by ADR 0018 (candidate settlement and receipt-gated publication) |
 | 日期 | 2026-11-16 |
 | 批次 | F5.3 |
 | 设计基线 | `ops/mind-runtime/ludens-mindruntime-f5-context-lifecycle-development-zh.md` |
@@ -28,8 +28,9 @@ F5.1 提供可恢复的 Tool Result 引用，F5.2 提供有界、版本化的工
    - AgentLoop 在 Tool Result 持久化后的可等待接纳端口发布候选。发布使用
      `expectedRevision` CAS，并以 Tool Call id 作为 operationId 幂等。
    - 发布前不得释放正文；发布失败保留旧 revision、原始结果和候选。
-   - CAS 冲突保留候选并返回明确冲突；工具结果已持久化，下一次工作区读取
-     显示当前 revision，由 Agent 决定重新分析或另存候选。
+   - ~~CAS 冲突保留候选并返回明确冲突~~（ADR 0018 取代：冲突候选先结算，
+     不会应用到新 revision；发布以成功回执为准）。工具结果已持久化，下一次
+     工作区读取显示当前 revision，由 Agent 决定重新分析或另存候选。
    - Run 开始与会话恢复时执行幂等对账：扫描 Transcript 中已持久化的
      `context__commit` 结果，通过 `getCandidate`/`publishCandidate` 发布
      仍待处理的候选；对账错误只报告，不丢候选。

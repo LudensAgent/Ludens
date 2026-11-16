@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  projectedContentHashOf,
   renderProjectedToolContent,
   validateProjectionPlan,
   validateProjectionReceipt,
@@ -144,6 +145,135 @@ test("projection plan validation rejects every malformed shape", () => {
       },
     },
     {
+      label: "finding evidence not array",
+      value: {
+        version: 1,
+        entries: [
+          { ...distilled, findings: [{ ...finding, evidence: "x" }] },
+        ],
+      },
+    },
+    {
+      label: "finding evidence ref",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              { ...finding, evidence: [{ ref: "" }] },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "finding evidence hash",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              {
+                ...finding,
+                evidence: [{ ref: "r", contentHash: "x" }],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "finding evidence freshness",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              {
+                ...finding,
+                evidence: [{ ref: "r", freshness: "bad" }],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "finding evidence ranges not array",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              { ...finding, evidence: [{ ref: "r", ranges: "x" }] },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "finding evidence range invalid",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              {
+                ...finding,
+                evidence: [
+                  {
+                    ref: "r",
+                    ranges: [{ offset: 5, endOffset: 1 }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "finding evidence too many",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            findings: [
+              {
+                ...finding,
+                evidence: new Array(33).fill({ ref: "r" }),
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "constraint evidence invalid",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...distilled,
+            constraints: [
+              {
+                id: "c1",
+                text: "x",
+                evidenceRefs: [],
+                evidence: [{ ref: "" }],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
       label: "finding assumptions",
       value: {
         version: 1,
@@ -238,6 +368,60 @@ test("projection plan validation rejects every malformed shape", () => {
         version: 1,
         workspaceRevision: 2,
         entries: [distilled],
+      },
+    },
+    {
+      label: "invalid page artifact hash",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...valid,
+            artifactContentHash: "not-a-hash",
+            pageRange: { offset: 0, endOffset: 10 },
+          },
+        ],
+      },
+    },
+    {
+      label: "page hash without range",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...valid,
+            artifactContentHash: `sha256:${"d".repeat(64)}`,
+            consumedAfterSequence: 4,
+          },
+        ],
+      },
+    },
+    {
+      label: "invalid page range",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...valid,
+            artifactContentHash: `sha256:${"d".repeat(64)}`,
+            pageRange: { offset: 10, endOffset: 5 },
+            consumedAfterSequence: 4,
+          },
+        ],
+      },
+    },
+    {
+      label: "page without later commit",
+      value: {
+        version: 1,
+        entries: [
+          {
+            ...valid,
+            artifactContentHash: `sha256:${"d".repeat(64)}`,
+            pageRange: { offset: 0, endOffset: 10 },
+            consumedAfterSequence: 3,
+          },
+        ],
       },
     },
     {
@@ -336,6 +520,155 @@ test("receipt validation binds the verifier to the exact plan", () => {
       item.label
     );
   }
+});
+
+test("renders a consumed Reader page without its body", () => {
+  const artifactHash = `sha256:${"d".repeat(64)}`;
+  const pageContent = JSON.stringify({
+    artifactRef: "ctx-artifact:page",
+    contentHash: artifactHash,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(500) },
+  });
+  const source: MindMessage = {
+    id: "msg_page",
+    role: "tool",
+    toolCallId: "call_read",
+    content: pageContent,
+    createdAt: 1,
+    metadata: {
+      toolResultStatus: "completed",
+      toolName: "context__read",
+      contextArtifactPage: true,
+      artifactId: "ctx-artifact:page",
+      contentHash: artifactHash,
+      pageOffset: 0,
+      pageEndOffset: 10,
+    },
+  };
+  const entry = {
+    sourceMessageId: "msg_page",
+    sourceSequence: 1,
+    sourceContentHash: projectedContentHashOf(pageContent),
+    presentation: "reference" as const,
+    artifactRef: "ctx-artifact:page",
+    artifactContentHash: artifactHash,
+    pageRange: { offset: 0, endOffset: 10 },
+    consumedAfterSequence: 2,
+    readTool: "context__read",
+  };
+  const parsed = JSON.parse(
+    renderProjectedToolContent(entry, source)
+  ) as Record<string, unknown>;
+  assert.equal(parsed.consumed, true);
+  assert.deepEqual(parsed.pageRange, { offset: 0, endOffset: 10 });
+  assert.equal(parsed.contentHash, artifactHash);
+  assert.equal(parsed.preview, undefined);
+  const distilled = JSON.parse(
+    renderProjectedToolContent(
+      {
+        ...entry,
+        presentation: "distilled",
+        workspaceId: "wsp_1",
+        workspaceRevision: 1,
+        findings: [
+          {
+            id: "f1",
+            statement: "Consumed conclusion",
+            kind: "extracted",
+            evidenceRefs: ["ctx-artifact:page"],
+          },
+        ],
+        constraints: [],
+      },
+      source
+    )
+  ) as Record<string, unknown>;
+  assert.equal(distilled.consumed, true);
+  assert.deepEqual(distilled.findings, [
+    {
+      id: "f1",
+      statement: "Consumed conclusion",
+      kind: "extracted",
+      evidenceRefs: ["ctx-artifact:page"],
+    },
+  ]);
+  for (const changed of [
+    { pageRange: { offset: 1, endOffset: 10 } },
+    { artifactRef: "ctx-artifact:other" },
+    { artifactContentHash: `sha256:${"f".repeat(64)}` },
+  ]) {
+    assert.throws(
+      () => renderProjectedToolContent({ ...entry, ...changed }, source),
+      (error: unknown) =>
+        error instanceof Error &&
+        (error as { code?: string }).code === "invalid_context"
+    );
+  }
+  assert.throws(
+    () =>
+      renderProjectedToolContent(entry, {
+        ...source,
+        metadata: { toolResultStatus: "completed" },
+      }),
+    (error: unknown) =>
+      error instanceof Error &&
+      (error as { code?: string }).code === "invalid_context"
+  );
+});
+
+test("receipt binds the consumed page sequence", () => {
+  const pageHash = `sha256:${"d".repeat(64)}`;
+  const pagePlan: ContextProjectionPlan = {
+    version: 1,
+    entries: [
+      {
+        sourceMessageId: "msg_page",
+        sourceSequence: 1,
+        sourceContentHash: LARGE_HASH,
+        presentation: "reference",
+        artifactRef: "ctx-artifact:page",
+        artifactContentHash: pageHash,
+        pageRange: { offset: 0, endOffset: 10 },
+        consumedAfterSequence: 5,
+        readTool: "context__read",
+        workspaceId: "wsp_1",
+        workspaceRevision: 1,
+      },
+    ],
+  };
+  const receipt = {
+    workspaces: [{ workspaceId: "wsp_1", revision: 1 }],
+    entries: [
+      {
+        sourceMessageId: "msg_page",
+        artifactRef: "ctx-artifact:page",
+        contentHash: LARGE_HASH,
+        sourceSequence: 1,
+        artifactContentHash: pageHash,
+        pageRange: { offset: 0, endOffset: 10 },
+        consumedAfterSequence: 5,
+      },
+    ],
+  };
+  validateProjectionReceipt(receipt, pagePlan);
+  assert.throws(
+    () =>
+      validateProjectionReceipt(
+        {
+          ...receipt,
+          entries: [
+            {
+              ...receipt.entries[0],
+              consumedAfterSequence: 6,
+            },
+          ],
+        },
+        pagePlan
+      ),
+    (error: unknown) =>
+      error instanceof Error &&
+      (error as { code?: string }).code === "invalid_context"
+  );
 });
 
 test("renders original and full-preview views deterministically", () => {

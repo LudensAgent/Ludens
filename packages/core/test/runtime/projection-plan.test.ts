@@ -5,6 +5,7 @@ import {
   contentHashOf,
   encodeArtifactId,
 } from "@ludens/core/context-state/artifact-access.ts";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import type {
   WorkingContext,
   WorkingContextStore,
@@ -16,7 +17,11 @@ import type {
   MindSession,
   TranscriptEntry,
 } from "@ludens/core/session/types.ts";
-import { buildProjectionPlan } from "@ludens/core/runtime/projection-plan.ts";
+import { renderProjectedToolContent } from "@ludens/core/context/projection.ts";
+import {
+  buildProjectionPlan,
+  ProjectionPlanLimitError,
+} from "@ludens/core/runtime/projection-plan.ts";
 
 const SESSION = "ses_plan" as SessionId;
 
@@ -37,13 +42,47 @@ function toolMessage(
   };
 }
 
+function commitMessage(
+  id: string,
+  workspaceId: string,
+  callId: string
+): MindMessage {
+  return {
+    id,
+    role: "tool",
+    toolCallId: callId,
+    content: "accepted",
+    createdAt: 1,
+    metadata: {
+      toolResultStatus: "completed",
+      toolName: "context__commit",
+      status: "accepted_pending_commit",
+      workspaceId,
+      revision: 1,
+      candidateId: "dc_1",
+    },
+  };
+}
+
+function commitAssistant(id: string, callId: string): MindMessage {
+  return {
+    id,
+    role: "assistant",
+    content: "",
+    createdAt: 1,
+    toolCalls: [
+      { id: callId, name: CONTEXT_STATE_TOOL_NAMES.commit, arguments: {} },
+    ],
+  };
+}
+
 function entry(sequence: number, message: MindMessage): TranscriptEntry {
   return { sequence, message, appendedAt: 1 };
 }
 
 function sessionsOf(entries: TranscriptEntry[]): Pick<
   SessionManager,
-  "get" | "getTranscriptEntries"
+  "get" | "getTranscriptEntries" | "getActiveContext"
 > {
   return {
     async get() {
@@ -51,6 +90,17 @@ function sessionsOf(entries: TranscriptEntry[]): Pick<
     },
     async getTranscriptEntries() {
       return entries;
+    },
+    async getActiveContext() {
+      return {
+        sessionId: SESSION,
+        version: 0,
+        transcriptAnchor: 0,
+        items: [],
+        documentRefs: [],
+        createdAt: 0,
+        updatedAt: 0,
+      };
     },
   };
 }
@@ -102,10 +152,13 @@ function workspaceOf(
 
 function workspaceStore(
   workspace: WorkingContext | null
-): Pick<WorkingContextStore, "getActive"> {
+): Pick<WorkingContextStore, "getActive" | "hasPublishedOperation"> {
   return {
     async getActive() {
       return workspace;
+    },
+    async hasPublishedOperation() {
+      return true;
     },
   };
 }
@@ -170,6 +223,17 @@ test("skips small, failed, page, and context-management results", async () => {
           async getTranscriptEntries() {
             return [];
           },
+          async getActiveContext() {
+            return {
+              sessionId: SESSION,
+              version: 0,
+              transcriptAnchor: 0,
+              items: [],
+              documentRefs: [],
+              createdAt: 0,
+              updatedAt: 0,
+            };
+          },
         },
         options: { minProjectedChars: 10, maxEntries: 8 },
       },
@@ -224,14 +288,101 @@ test("uses a distilled view for a release candidate with conclusions", async () 
       statement: "The source is large",
       kind: "extracted",
       evidenceRefs: [ref],
+      evidence: [{ ref }],
       assumptions: ["assumption"],
       applicability: ["applicability"],
     },
   ]);
   assert.deepEqual(projected.constraints, [
-    { id: "c1", text: "Stay inside", evidenceRefs: [ref] },
+    {
+      id: "c1",
+      text: "Stay inside",
+      evidenceRefs: [ref],
+      evidence: [{ ref }],
+    },
   ]);
   assert.deepEqual(projected.uncertainties, ["Water unknown"]);
+});
+
+test("projects per-conclusion evidence ranges and freshness", async () => {
+  const HASH = `sha256:${"a".repeat(64)}`;
+  const body = LARGE.repeat(3);
+  const message = toolMessage("msg_bulk", body);
+  const ref = refOf("msg_bulk", body);
+  const plan = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([entry(1, message)]),
+      workspace: workspaceStore(
+        workspaceOf(ref, {
+          findings: [
+            {
+              id: "f1",
+              statement: "First range",
+              kind: "extracted",
+              evidenceRefs: [ref],
+              evidence: [
+                {
+                  ref,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: 10 }],
+                  freshness: "current",
+                },
+              ],
+              createdAt: 1,
+            },
+            {
+              id: "f2",
+              statement: "Second range",
+              kind: "extracted",
+              evidenceRefs: [ref],
+              evidence: [
+                {
+                  ref,
+                  contentHash: HASH,
+                  ranges: [{ offset: 10, endOffset: 20 }],
+                },
+              ],
+              createdAt: 1,
+            },
+          ],
+          constraints: [],
+        })
+      ),
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(plan !== undefined);
+  assert.deepEqual(
+    plan.entries[0].findings?.[0].evidence,
+    [
+      {
+        ref,
+        contentHash: HASH,
+        ranges: [{ offset: 0, endOffset: 10 }],
+        freshness: "current",
+      },
+    ]
+  );
+  assert.deepEqual(
+    plan.entries[0].findings?.[1].evidence,
+    [
+      {
+        ref,
+        contentHash: HASH,
+        ranges: [{ offset: 10, endOffset: 20 }],
+      },
+    ]
+  );
+  const rendered = JSON.parse(
+    renderProjectedToolContent(plan.entries[0], message)
+  ) as {
+    findings: Array<{ evidence?: unknown }>;
+  };
+  assert.deepEqual(
+    rendered.findings[0].evidence,
+    plan.entries[0].findings?.[0].evidence
+  );
 });
 
 test("falls back to reference when a distilled view is not smaller", async () => {
@@ -274,7 +425,7 @@ test("skips a projection that would not shrink the body", async () => {
   assert.equal(plan, undefined);
 });
 
-test("caps entries and scans newest first", async () => {
+test("includes every eligible result and fails explicitly above the limit", async () => {
   const entries = [
     entry(1, toolMessage("msg_1", LARGE)),
     entry(2, toolMessage("msg_2", LARGE)),
@@ -283,13 +434,434 @@ test("caps entries and scans newest first", async () => {
   const plan = await buildProjectionPlan(
     {
       sessions: sessionsOf(entries),
-      options: { minProjectedChars: 10, maxEntries: 2 },
+      options: { minProjectedChars: 10, maxEntries: 3 },
     },
     SESSION
   );
   assert.ok(plan !== undefined);
   assert.deepEqual(
     plan.entries.map((item) => item.sourceMessageId),
-    ["msg_3", "msg_2"]
+    ["msg_3", "msg_2", "msg_1"]
   );
+  await assert.rejects(
+    buildProjectionPlan(
+      {
+        sessions: sessionsOf(entries),
+        options: { minProjectedChars: 10, maxEntries: 2 },
+      },
+      SESSION
+    ),
+    (error: unknown) =>
+      error instanceof ProjectionPlanLimitError &&
+      error.code === "projection_limit" &&
+      error.eligible === 3 &&
+      error.limit === 2
+  );
+});
+
+test("covers Active Context results outside the tail window", async () => {
+  const oldMessage = toolMessage("msg_old", LARGE);
+  const newMessage = toolMessage("msg_new", LARGE);
+  const sessions = {
+    async get() {
+      return { transcriptVersion: 2 } as MindSession;
+    },
+    async getTranscriptEntries() {
+      return [entry(2, newMessage)];
+    },
+    async getActiveContext() {
+      return {
+        sessionId: SESSION,
+        version: 1,
+        transcriptAnchor: 1,
+        items: [
+          { message: oldMessage, transcriptSequence: 1 },
+          {
+            message: toolMessage("msg_no_sequence", LARGE),
+            transcriptSequence: undefined,
+          },
+        ],
+        documentRefs: [],
+        createdAt: 0,
+        updatedAt: 0,
+      };
+    },
+  };
+  const plan = await buildProjectionPlan(
+    {
+      sessions,
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(plan !== undefined);
+  assert.deepEqual(
+    plan.entries.map((item) => item.sourceMessageId),
+    ["msg_new", "msg_old"]
+  );
+});
+
+test("projects a consumed Reader page only when published coverage covers it", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: {
+      offset: 0,
+      endOffset: 10,
+      content: "x".repeat(2_000),
+    },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+    pageReachedEnd: false,
+  });
+  const workspace = workspaceOf(REF, {
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  const covered = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([
+        entry(1, page),
+        entry(2, commitAssistant("msg_commit_call", "call_commit")),
+        entry(3, commitMessage("msg_commit", "wsp_1", "call_commit")),
+      ]),
+      workspace: workspaceStore(workspace),
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(covered !== undefined);
+  const projected = covered.entries[0];
+  assert.equal(projected.presentation, "distilled");
+  assert.equal(projected.artifactRef, REF);
+  assert.equal(projected.artifactContentHash, HASH);
+  assert.deepEqual(projected.pageRange, { offset: 0, endOffset: 10 });
+  assert.equal(projected.consumedAfterSequence, 2);
+  assert.equal(projected.workspaceId, "wsp_1");
+  assert.equal(
+    await buildProjectionPlan(
+      {
+        sessions: sessionsOf([
+          entry(1, page),
+          entry(2, commitAssistant("msg_commit_call", "call_commit")),
+          entry(3, commitMessage("msg_commit", "wsp_1", "call_commit")),
+        ]),
+        workspace: workspaceStore(
+          workspaceOf(REF, {
+            coverage: {
+              reviewedRefs: [],
+              omittedRefs: [],
+              unresolved: [],
+            },
+          })
+        ),
+        options: { minProjectedChars: 10, maxEntries: 8 },
+      },
+      SESSION
+    ),
+    undefined
+  );
+  const reference = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([
+        entry(1, page),
+        entry(2, commitAssistant("msg_commit_call", "call_commit")),
+        entry(3, commitMessage("msg_commit", "wsp_1", "call_commit")),
+      ]),
+      workspace: workspaceStore(
+        workspaceOf(REF, {
+          findings: [],
+          constraints: [],
+          coverage: {
+            reviewedRefs: [
+              {
+                ref: REF,
+                contentHash: HASH,
+                ranges: [{ offset: 0, endOffset: 10 }],
+              },
+            ],
+            omittedRefs: [],
+            unresolved: [],
+          },
+        })
+      ),
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(reference !== undefined);
+  assert.equal(reference.entries[0].presentation, "reference");
+  assert.equal(reference.entries[0].artifactContentHash, HASH);
+  assert.equal(reference.entries[0].consumedAfterSequence, 2);
+});
+
+test("a pending commit candidate does not consume a page", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+    pageReachedEnd: false,
+  });
+  const workspace = workspaceOf(REF, {
+    findings: [],
+    constraints: [],
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  const pendingStore: Pick<
+    WorkingContextStore,
+    "getActive" | "hasPublishedOperation"
+  > = {
+    async getActive() {
+      return workspace;
+    },
+    async hasPublishedOperation() {
+      return false;
+    },
+  };
+  assert.equal(
+    await buildProjectionPlan(
+      {
+        sessions: sessionsOf([
+          entry(1, page),
+          entry(2, commitAssistant("msg_commit_call", "call_commit")),
+          entry(3, commitMessage("msg_commit", "wsp_1", "call_commit")),
+        ]),
+        workspace: pendingStore,
+        options: { minProjectedChars: 10, maxEntries: 8 },
+      },
+      SESSION
+    ),
+    undefined
+  );
+});
+
+test("a commit result without its Assistant Tool Call does not consume a page", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+    pageReachedEnd: false,
+  });
+  const workspace = workspaceOf(REF, {
+    findings: [],
+    constraints: [],
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  assert.equal(
+    await buildProjectionPlan(
+      {
+        sessions: sessionsOf([
+          entry(1, page),
+          entry(2, commitMessage("msg_commit", "wsp_1", "call_commit")),
+        ]),
+        workspace: workspaceStore(workspace),
+        options: { minProjectedChars: 10, maxEntries: 8 },
+      },
+      SESSION
+    ),
+    undefined
+  );
+});
+
+test("a new read after the last commit stays full until a later commit", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+    pageReachedEnd: false,
+  });
+  const workspace = workspaceOf(REF, {
+    findings: [],
+    constraints: [],
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  assert.equal(
+    await buildProjectionPlan(
+      {
+        sessions: sessionsOf([
+          entry(1, commitAssistant("msg_commit_call_1", "call_1")),
+          entry(2, commitMessage("msg_commit_1", "wsp_1", "call_1")),
+          entry(3, page),
+        ]),
+        workspace: workspaceStore(workspace),
+        options: { minProjectedChars: 10, maxEntries: 8 },
+      },
+      SESSION
+    ),
+    undefined
+  );
+  const later = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([
+        entry(1, commitAssistant("msg_commit_call_1", "call_1")),
+        entry(2, commitMessage("msg_commit_1", "wsp_1", "call_1")),
+        entry(3, page),
+        entry(4, commitAssistant("msg_commit_call_2", "call_2")),
+        entry(5, commitMessage("msg_commit_2", "wsp_1", "call_2")),
+        entry(6, commitAssistant("msg_commit_call_3", "call_3")),
+        entry(7, commitMessage("msg_commit_3", "wsp_1", "call_3")),
+      ]),
+      workspace: workspaceStore(workspace),
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(later !== undefined);
+  assert.equal(later.entries[0].consumedAfterSequence, 6);
+});
+
+test("a same-batch read and commit does not consume the new page", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+    pageReachedEnd: false,
+  });
+  const workspace = workspaceOf(REF, {
+    findings: [],
+    constraints: [],
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  const batchCall: MindMessage = {
+    id: "msg_batch_call",
+    role: "assistant",
+    content: "",
+    createdAt: 1,
+    toolCalls: [
+      { id: "call_batch_read", name: "context__read", arguments: {} },
+      {
+        id: "call_batch_commit",
+        name: CONTEXT_STATE_TOOL_NAMES.commit,
+        arguments: {},
+      },
+    ],
+  };
+  assert.equal(
+    await buildProjectionPlan(
+      {
+        sessions: sessionsOf([
+          entry(1, batchCall),
+          entry(2, page),
+          entry(3, commitMessage("msg_commit", "wsp_1", "call_batch_commit")),
+        ]),
+        workspace: workspaceStore(workspace),
+        options: { minProjectedChars: 10, maxEntries: 8 },
+      },
+      SESSION
+    ),
+    undefined
+  );
+  const later = await buildProjectionPlan(
+    {
+      sessions: sessionsOf([
+        entry(1, batchCall),
+        entry(2, page),
+        entry(3, commitMessage("msg_commit", "wsp_1", "call_batch_commit")),
+        entry(4, commitAssistant("msg_later_call", "call_later")),
+        entry(5, commitMessage("msg_later_commit", "wsp_1", "call_later")),
+      ]),
+      workspace: workspaceStore(workspace),
+      options: { minProjectedChars: 10, maxEntries: 8 },
+    },
+    SESSION
+  );
+  assert.ok(later !== undefined);
+  assert.equal(later.entries[0].consumedAfterSequence, 4);
 });

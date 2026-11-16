@@ -16,7 +16,7 @@ import {
   type Harness,
 } from "../session/helpers.ts";
 import { testContext } from "../tools/helpers.ts";
-import { createTestStore } from "./workspace-test-helpers.ts";
+import { createTestStore, publishOf } from "./workspace-test-helpers.ts";
 
 async function seedArtifact(
   manager: Harness["manager"],
@@ -200,7 +200,7 @@ test("stages a verified distillation candidate", async (t) => {
     1
   );
 
-  const published = await store.publishCandidate(
+  const published = await publishOf(store, 
     seeded.session.id,
     "ws_1",
     "call_commit"
@@ -887,7 +887,7 @@ test("marks partial sources and preserves declared freshness", async (t) => {
     coverage: { partialRefs: string[]; unverifiedRefs: string[] };
   };
   assert.deepEqual(body.coverage.partialRefs, [truncated.artifactRef]);
-  const published = await store.publishCandidate(
+  const published = await publishOf(store, 
     truncated.session.id,
     workspace.workspaceId,
     "call_partial"

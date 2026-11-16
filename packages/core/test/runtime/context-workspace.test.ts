@@ -569,6 +569,93 @@ test("rejects invalid workspace configuration", async (t) => {
   }
 });
 
+test("does not reconcile a commit receipt without the matching assistant call", async (t) => {
+  const provider = createFakeProvider([textResponse("done")]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_reconcile_gate",
+  });
+  const workspace = await store.create({
+    sessionId: session.id,
+    summary: "Initial",
+  });
+  const submitted = await store.submitCandidate({
+    sessionId: session.id,
+    workspaceId: workspace.workspaceId,
+    expectedRevision: 1,
+    operationId: "call_fake",
+    draft: {
+      workspaceId: workspace.workspaceId,
+      expectedRevision: 1,
+      summary: "Fake",
+      findings: [],
+      constraints: [],
+      uncertainties: [],
+      coverage: {
+        reviewedRefs: [],
+        omittedRefs: [],
+        unresolved: [],
+      },
+    },
+  });
+  assert.equal(submitted.status, "accepted_pending_commit");
+  const candidateId =
+    submitted.status === "accepted_pending_commit"
+      ? submitted.candidateId
+      : "";
+  await harness.storage.read((stores) =>
+    stores.transcript.append(session.id, [
+      {
+        id: "msg_fake_assistant",
+        role: "assistant",
+        content: "",
+        createdAt: 1,
+        toolCalls: [
+          { id: "call_fake", name: "other_tool", arguments: {} },
+        ],
+        metadata: { sessionId: session.id },
+      },
+      {
+        id: "msg_fake_tool",
+        role: "tool",
+        toolCallId: "call_fake",
+        content: "accepted",
+        createdAt: 2,
+        metadata: {
+          sessionId: session.id,
+          toolResultStatus: "completed",
+          toolName: "context__commit",
+          status: "accepted_pending_commit",
+          workspaceId: workspace.workspaceId,
+          revision: 1,
+          candidateId,
+        },
+      },
+    ], 0)
+  );
+
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "go" },
+  });
+  assert.equal(result.endReason, "final_response");
+  assert.notEqual(
+    await store.getCandidate(session.id, workspace.workspaceId, "call_fake"),
+    null
+  );
+  assert.equal(
+    (await store.get(session.id, workspace.workspaceId))?.revision,
+    1
+  );
+  await runtime.closeSession(session.id);
+});
+
 test("reconciles a pending commit on the next Run", async (t) => {
   const REF = "ctx-artifact:reconcile";
   const HASH = `sha256:${"c".repeat(64)}`;
@@ -638,12 +725,17 @@ test("reconciles a pending commit on the next Run", async (t) => {
   let publishFailed = false;
   const store: WorkingContextStore = {
     ...baseStore,
-    async publishCandidate(sessionId, workspaceId, operationId) {
+    async publishCandidate(sessionId, workspaceId, operationId, receipt) {
       if (!publishFailed) {
         publishFailed = true;
         throw new Error("publish unavailable");
       }
-      return baseStore.publishCandidate(sessionId, workspaceId, operationId);
+      return baseStore.publishCandidate(
+        sessionId,
+        workspaceId,
+        operationId,
+        receipt
+      );
     },
   };
   const observed: unknown[] = [];

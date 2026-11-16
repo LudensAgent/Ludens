@@ -114,8 +114,9 @@ durable decision record is ADR 0014.
   returns `accepted_pending_commit`; it does not publish in the tool handler.
 - The AgentLoop post-persist acceptance hook publishes the candidate after the
   Tool Result is persisted. Publication uses the workspace revision CAS and is
-  idempotent by Tool Call id. A CAS conflict leaves the candidate pending and
-  reports the conflict; the original source remains readable.
+  idempotent by Tool Call id. F5-Final settles a stale candidate before
+  reporting `revision_conflict`; it is never applied to the newer revision.
+  The original source remains readable.
 - Evidence is verified against the persisted `context__read` pages
   (artifact id, content hash, code-point range, and whether the end was
   reached). Artifact evidence that was never read is rejected; claimed ranges
@@ -150,9 +151,10 @@ durable decision record is ADR 0014.
   workspace id/revision and only structured retained findings, constraints,
   and uncertainties.
 - L7 builds the plan once per Model Call (`runtime/projection-plan.ts`, a
-  narrow port over session transcript + active workspace). It scans a bounded
-  64-entry transcript tail, uses the derived artifact ref for completed
-  results, and only uses `distilled` when the active workspace's
+  narrow port over session transcript + active workspace). It uses P3's
+  shared `readTail` window (Active Context plus the post-anchor/trigger
+  window), uses the derived artifact ref for completed results, and only uses
+  `distilled` when the active workspace's
   `releaseCandidates` contains that ref and retained conclusions cite it. No
   model summarisation happens during the build. Results from
   `context__read`/`context__workspace`/`context__commit` are excluded so a
@@ -370,8 +372,9 @@ Coverage exceptions (justified, per AGENTS §7.1):
 - [x] apply after group legality and before selection; projected token counts
 - [x] Validator accepts only deterministic projected content and rejects any
       other field change
-- [x] L7 reference-first plan builder (64-entry bounded tail), distilled views
-      from active workspace release candidates, `contextState.projection` opt-in
+- [x] L7 reference-first plan builder (F5-Final aligns it with P3's shared
+      `readTail` window), distilled views from active workspace release
+      candidates, `contextState.projection` opt-in
 - [x] Request builder async projection resolution; build trace projection
       entries/applied/savedTokens
 - [x] Focused tests (P3 plan/renderer/validator, runtime reference view,
@@ -496,9 +499,9 @@ The plan's §22 matrix is a behavior set, not 21 files. Representative evidence:
   evidence is estimated tokens only and is labelled as such. A deployment
   must repeat the full-task baseline with provider-reported values before
   claiming real cost reduction.
-- The projection plan scans a bounded 64-entry transcript tail per build.
-  Results older than that remain readable but are not auto-projected; the
-  Agent can read them on demand.
+- The projection plan uses P3's shared `readTail` window per build. Results
+  outside the selected history remain readable but are not auto-projected;
+  the Agent can read them on demand.
 - Workspace revision/authorization verification is L7's trusted verifier.
   P3 binds the receipt and rejects mismatches, but a caller that bypasses the
   runtime verifier is rejected by the build rather than independently
@@ -547,8 +550,8 @@ The plan's §22 matrix is a behavior set, not 21 files. Representative evidence:
   research reports are added with their producers in later batches; no adapter
   is claimed now.
 - F5.4 injects bounded reference/distilled views; the original body remains
-  readable through `context__read`. Results outside the 64-entry projection
-  scan window are read on demand rather than auto-projected.
+  readable through `context__read`. Results outside the selected P3 history
+  window are read on demand rather than auto-projected.
 - Cross-subagent delegation is not a separate authorization dimension in F5.1;
   session ownership and the optional world binding are the enforced boundaries.
   Explicit delegation grants are revisited in F5.3.
@@ -579,10 +582,11 @@ The plan's §22 matrix is a behavior set, not 21 files. Representative evidence:
 - F5.3 verifies F5.1 artifact evidence against persisted read pages. P7/P8
   references are accepted as declared evidence, not verified reads; their
   adapters remain later work.
-- A publication CAS conflict leaves the candidate pending and is reported via
-  the runtime error observer. The Tool Result was already persisted, so the
-  next workspace read shows the current revision; the Agent must decide
-  whether to re-analyze or submit a new candidate.
+- A publication CAS conflict settles the stale candidate and is reported via
+  the runtime error observer (F5-Final; see ADR 0018). The Tool Result was
+  already persisted, so the next workspace read shows the current revision;
+  the Agent decides whether to re-analyze or submit a new candidate. ADR
+  0016's "CAS conflict retains the candidate" clause is superseded.
 - `context__workspace` update remains a lower-level task-state edit; only
   `context__commit` performs read-range/coverage verification. Findings added
   via the manual update are not claimed as verified reads.
@@ -597,10 +601,10 @@ The plan's §22 matrix is a behavior set, not 21 files. Representative evidence:
   Reader.
 - Reconciliation runs at Run start and restore and scans the Session
   transcript for persisted `context__commit` results. It publishes pending
-  candidates idempotently; a reconciliation error is reported and leaves the
-  candidate pending for a later attempt. There is no cross-process reconciler.
-  The scan is linear in transcript length; a bounded pending index is an
-  F5.5/F5.6 optimization.
+  candidates idempotently; a transient reconciliation error is reported and
+  leaves the candidate pending, while a stale-revision conflict settles it.
+  There is no cross-process reconciler. The scan is linear in transcript
+  length; a bounded pending index remains future work.
 - Non-artifact refs are marked `unverifiedRefs`, not rejected. P7/P8 native
   resolvers remain later work; the workspace shows the unverified marker.
 - Freshness is Agent-declared and preserved; the runtime does not verify world
@@ -616,6 +620,11 @@ The plan's §22 matrix is a behavior set, not 21 files. Representative evidence:
 | F5.4 | Standards: rounds 1-3 PASS. Spec: round 1 FAIL (unverified revision, unbound conclusions) → fixes → rounds 2-3 PASS. `codebase-design`: rounds 1-3 PASS. `tdd`: assessment recorded (implementation-first). | `8bf717f` |
 | F5.5 | Standards: 3 rounds PASS. Spec: round 1 FAIL (cost/observability/calibration/invalidation) → round 2 FAIL (cost mapping/final-selection scope) → final delta PASS. `codebase-design`: not applicable. | `bc3d262` |
 | F5.6 | Documentation/evidence audit PASS. No new production code; real-provider baseline and §22.2 full fixture explicitly deferred. | docs commit (this commit) |
+| F5-Final A | Candidate conflict/close settlement; store receipt-gated publication; recovery call gate (R1/R3). Standards/Spec/design PASS. | `f36d215` |
+| F5-Final B | Structured per-conclusion evidence retained through publish, workspace read, and request projection (R2). Standards/Spec/design PASS. | `f36d215` |
+| F5-Final C | P3 shared readTail coverage + explicit limit; consumed Reader pages (R4/R5). Standards/Spec/design PASS. | `f36d215` |
+| F5-Final D (R1/R5 tails) | Deterministic candidate pre-validation/publish settlement; publication-proof page consumption + every new read preserved. Standards/Spec/design PASS. | `9c7debf` |
+| F5-Final E (same-batch + final bound) | Assistant Tool Call sequence as the consumption boundary (same-batch read+commit cannot self-consume); final revision/updatedAt validated inside deterministic publish settlement and simulated at submission. Standards: round 1 PASS with non-blocking duplication findings → fixes → round 2 PASS on final diff. Spec: round 1 PASS with two test-strength findings → fixes → round 2 PASS. Findings fixed: 5. | `5dbedad` |
 
 Non-blocking residuals accepted for F5.1:
 
@@ -630,3 +639,177 @@ Non-blocking residuals accepted for F5.1:
 - Delegation is enforced by Session isolation in F5.1; explicit grants are
   F5.3. The primary plan's §16 “delegation” wording is reconciled by this
   recorded limitation.
+
+## 8. F5-Final: audit closure (R1-R5)
+
+Audit baseline: `9007625` on `dev/mind-runtime`. The audit found that the first
+F5 freeze was premature: candidate invalidation, per-conclusion evidence, and
+multi-round body lifecycle were not closed. F5 is not frozen until this section
+passes review.
+
+### 8.1 Batch A — candidate settlement and recovery gate (R1/R3)
+
+- `submitCandidate` now runs the same merge/validate function used by publish
+  before it stores a candidate. Deterministic failures (duplicate finding id,
+  merged budget/coverage bounds) are rejected before staging and never occupy
+  pending capacity. A transient storage save failure leaves no candidate and
+  can be retried.
+- `publishCandidate` re-runs the merge because the workspace may have changed;
+  a deterministic failure settles the candidate, a stale revision settles it
+  before reporting `revision_conflict`, and a closed workspace settles all
+  pending candidates. No draft is applied to the newer revision.
+- The store's `publishCandidate` now **requires** a successful commit receipt
+  that names the same workspace, operation, candidate id, and expected
+  revision; receipt identity is a store-interface invariant, not a caller
+  convention. The post-persist path and Run-start reconciliation both pass the
+  parsed receipt. Reconciliation additionally requires the matching Assistant
+  `context__commit` Tool Call. A failed/malformed receipt never publishes and
+  leaves a retryable candidate pending.
+- Tests: pre-staging deterministic rejection (duplicate id/budget) with
+  capacity intact, transient storage failure/retry, publish-time deterministic
+  settlement, publish-conflict retirement + fresh candidate acceptance, close
+  settlement, receipt identity matrix, malformed receipt, reconciliation
+  without the matching Assistant call.
+
+### 8.2 Batch B — structured evidence retention (R2)
+
+- Published findings and constraints now retain `evidence:
+  DistillationEvidenceRef[]` (ref, contentHash, ranges, freshness) alongside the
+  canonical string refs. The record parser validates that structured refs are a
+  subset of the string refs; manual workspace updates produce `{ ref }`
+  evidence. Publish, persistence reload, and the workspace read keep the
+  per-conclusion ranges. The request projection carries the same structured
+  evidence for each retained finding/constraint; the verifier checks every
+  claimed hash/range/freshness against the stored evidence, so two conclusions
+  on one artifact with different ranges remain distinguishable in the prompt.
+- Tests: two findings citing the same artifact with different ranges, plus a
+  constraint, survive publish/reload and appear with their ranges in the
+  projected view; a forged range/hash/freshness is rejected; corrupt stored
+  evidence fails closed.
+
+### 8.3 Batch C — projection coverage and consumed Reader pages (R4/R5)
+
+- The L7 plan builder now reads the same candidate set P3 groups via P3's
+  shared `readTail` window: all Active Context items plus post-anchor entries
+  when an Active Context exists, otherwise the profile/trigger window. Every
+  eligible large result is projected. `maxEntries` is an explicit hard bound: exceeding
+  it raises `ProjectionPlanLimitError` (code property `projection_limit`)
+  instead of silently restoring older bodies. Default is 64; the P3 plan hard
+  cap is 128. The AgentLoop records the failure message; automatic compaction
+  recovery is not wired for this error yet.
+- A Reader page is projected only after a **published commit whose operation
+  is present in the workspace operation log, whose Assistant Tool Call message
+  sequence is greater than the page's sequence, and whose coverage covers the
+  page range**. The Assistant sequence, not the commit Tool Result sequence,
+  is the boundary: a Tool Result is always persisted after the read result in
+  the same batch even though the model never saw that page before deciding to
+  commit. A pending or retired candidate's Tool Result is not proof of
+  publication, and a commit result whose Assistant call is outside the scanned
+  window is treated as unproven. This means every new read—even of a range
+  covered by an earlier commit—enters at least its next ModelRequest in full;
+  only a subsequent model step's commit can consume it. The plan carries
+  `consumedAfterSequence`, the receipt binds it, and the verifier requires it
+  to be later than the page.
+  The consumed view points at the **original** artifact with its hash/range
+  (`consumed: true`) and no page body; no new artifact is created. Consumed
+  pages are exempt from the normal `releaseCandidates` rule because published
+  coverage is the admission. Uncovered/new pages remain full; transcript pages
+  stay exact.
+- Tests: three large results remain reference views when a later result arrives;
+  Active Context items outside the tail window are covered; an over-limit plan
+  fails explicitly; a consumed page is distilled/reference only with covering
+  coverage and a later published commit; a pending commit does not consume; a
+  new read after the last commit stays full until a later commit; a multi-page
+  read is full before commit and all three pages are consumed after commit;
+  re-reading a covered range after the commit puts the new body into the next
+  request; the transcript still holds every page body and the original
+  artifact remains re-readable.
+
+### 8.4 Evidence and limitations
+
+- Full core: 1685 pass; typecheck clean. (RetireCandidate was removed; pre-staging rejection, conflict/close settlement, and receipt-gated publication tests cover the lifecycle.)
+- New/changed module coverage (final full-suite run):
+  - `distillation-receipt.ts` 100/100/100
+  - `projection-verifier.ts` 100/96.08/100
+  - `projection-plan.ts` 100/95.87/100
+  - `projection.ts` 100/97.87/100
+  - `workspace-store.ts` 99.75/97.20/100 (defensive/format branches documented)
+  - Remaining uncovered `projection-plan.ts` branches are defensive/early-return
+    paths; line and function coverage are complete.
+  - `WorkingContextStore.hasPublishedOperation` is a required read-only
+    contract addition; custom stores must implement it.
+- Accepted limitations:
+  - The configured projection bound is a hard stop. A request with more
+    eligible large results than the bound fails with `projection_limit`; it does
+    not silently restore bodies. Callers can compact, hand off, or raise the
+    bound.
+  - A page is consumable only when published coverage has explicit ranges
+    covering it; a commit without explicit range evidence leaves the page full.
+  - `context__workspace` detail results remain excluded from reduction; this
+    batch closes the Reader-page lifecycle first.
+  - Real-provider whole-task cost and the full §22.2 fixture remain deferred and
+    are not claimed.
+  - `ProjectionPlanLimitError` is not mapped to a typed Run failure or an
+    automatic compaction retry. The error is explicit; recovery is caller
+    policy (compact/handoff/raise the bound).
+  - The no-Active-Context path uses P3's shared `readTail` window
+    (`maxHistoryMessages` + trigger expansion); it is not a separate fixed
+    window.
+  - The page-coverage predicate is implemented in the plan builder and the
+    verifier; both require explicit published ranges. `evidenceRefs` is the
+    derived index and `evidence` is the structured provenance.
+
+### 8.5 Final audit tail — same-batch consumption and final-size settlement
+
+Two boundaries remained after 8.1–8.3:
+
+- **R5 same-batch `[read, commit]`.** A commit Tool Result is always newer than
+  the read result it follows, but the Assistant message that issued both calls
+  predates both results, so the model never saw the new page before the commit.
+  The plan builder now maps each published `context__commit` Tool Call id to
+  the sequence of the Assistant message that contains the call and requires
+  `assistantSequence > page.sequence`. Commit results whose Assistant call is
+  not in the scanned window are ignored (conservative full page). The plan
+  entry, receipt, verifier, and types use the same Assistant sequence. A
+  same-batch read therefore stays full in the next actual ModelRequest; a
+  subsequent model step's commit consumes it.
+- **R1 final-size settlement.** `mergeDraft` enforces bounds at the current
+  revision, but publish then increments `revision` and replaces `updatedAt`.
+  The final JSON can cross `maxTotalChars` (for example 9 -> 10 adds a digit)
+  after the merge check. `publishCandidate` now performs revision/`updatedAt`
+  assignment and the final `enforceWorkspaceBounds` inside the same
+  deterministic try/catch that settles the candidate, so a final-size failure
+  cannot leave a pending candidate. `submitCandidate` simulates the final
+  revision/`updatedAt` in its pre-validation and rejects a candidate that could
+  never survive publication before it occupies capacity.
+
+Tests added:
+
+- `test/runtime/projection-plan.test.ts`: same-batch read+commit is not
+  consumed; a later Assistant commit consumes; a commit result without its
+  Assistant call does not consume.
+- `test/runtime/context-projection.test.ts`: a real Run with a prior covering
+  commit returns a same-batch `[read, commit]`; the next actual ModelRequest
+  contains the new page body, and the following commit reduces it. Asserts the
+  published workspace revision/findings and `context_state` counters.
+- `test/context-state/workspace-store.test.ts`: an exact revision 9 -> 10
+  total-char boundary rejects submission with `budget_exceeded` and leaves no
+  candidate. With `maxCandidates: 1`, accepting a smaller candidate proves the
+  rejected one did not occupy the only slot. The test then tampers the stored
+  candidate after submission so publish's revision-10 object exceeds the
+  bound, asserts `budget_exceeded`, and asserts the candidate is removed —
+  directly exercising publish-side deterministic settlement.
+
+Review closure (final diff at base `8e65d42`):
+
+- Standards: round 1 PASS, no hard violation; three non-blocking findings
+  (duplicated finalization, magic tool-name literal, missing consumed-view
+  identity assertions) fixed. Round 2 explicitly PASS on the final diff.
+  Two remaining test-duplication smells are accepted as non-blocking to avoid
+  an unrelated test refactor (§9).
+- Spec: round 1 PASS on behavior with two test-strength findings (capacity
+  proof not load-bearing, publish final-bound settlement not exercised); both
+  fixed and round 2 explicitly PASS. No scope creep.
+- Full core 1685 pass; `tsc --noEmit` clean; coverage recorded in §8.4.
+
+Both review axes explicitly PASS on the final diff; F5's audit tail is closed.
