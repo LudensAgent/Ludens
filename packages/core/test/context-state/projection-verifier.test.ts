@@ -171,6 +171,288 @@ function expectRejection(
   );
 }
 
+test("verifies a consumed Reader page only when coverage covers it", async () => {
+  const pageEntry = {
+    sourceMessageId: "msg_page",
+    sourceSequence: 4,
+    sourceContentHash: `sha256:${"e".repeat(64)}`,
+    presentation: "reference" as const,
+    artifactRef: REF,
+    artifactContentHash: HASH,
+    pageRange: { offset: 0, endOffset: 10 },
+    consumedAfterSequence: 5,
+    readTool: "context__read",
+    workspaceId: "wsp_1",
+    workspaceRevision: 2,
+  };
+  const covered = await verifier({
+    ...workspace,
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  }).verify({
+    sessionId,
+    plan: { version: 1, entries: [pageEntry] },
+  });
+  assert.deepEqual(covered.workspaces, [
+    { workspaceId: "wsp_1", revision: 2 },
+  ]);
+  const distilledPage = {
+    ...pageEntry,
+    presentation: "distilled" as const,
+    findings: [
+      {
+        id: "f1",
+        statement: "The source is flat",
+        kind: "extracted" as const,
+        evidenceRefs: [REF],
+      },
+    ],
+  };
+  const distilledWithoutRelease = await verifier({
+    ...workspace,
+    releaseCandidates: [],
+    coverage: {
+      reviewedRefs: [
+        {
+          ref: REF,
+          contentHash: HASH,
+          ranges: [{ offset: 0, endOffset: 10 }],
+        },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  }).verify({
+    sessionId,
+    plan: { version: 1, entries: [distilledPage] },
+  });
+  assert.equal(distilledWithoutRelease.entries.length, 1);
+  const noCoverageWorkspace = {
+    ...workspace,
+    coverage: {
+      reviewedRefs: [],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  };
+  const otherWorkspace = {
+    ...workspace,
+    workspaceId: "wsp_2",
+  };
+  const cases: Array<{
+    label: string;
+    run: () => Promise<unknown>;
+    code: string;
+  }> = [
+    {
+      label: "partial page coverage",
+      run: () =>
+        verifier({
+          ...workspace,
+          coverage: {
+            reviewedRefs: [
+              {
+                ref: REF,
+                contentHash: HASH,
+                ranges: [{ offset: 0, endOffset: 5 }],
+              },
+            ],
+            omittedRefs: [],
+            unresolved: [],
+          },
+        }).verify({
+          sessionId,
+          plan: { version: 1, entries: [pageEntry] },
+        }),
+      code: "unread_evidence",
+    },
+    {
+      label: "no page coverage",
+      run: () =>
+        verifier(noCoverageWorkspace).verify({
+          sessionId,
+          plan: { version: 1, entries: [pageEntry] },
+        }),
+      code: "unread_evidence",
+    },
+    {
+      label: "page without workspace",
+      run: () =>
+        verifier().verify({
+          sessionId,
+          plan: {
+            version: 1,
+            entries: [
+              {
+                ...pageEntry,
+                workspaceId: undefined,
+                workspaceRevision: undefined,
+              },
+            ],
+          },
+        }),
+      code: "invalid_request",
+    },
+    {
+      label: "page workspace mismatch",
+      run: () =>
+        verifier(otherWorkspace).verify({
+          sessionId,
+          plan: { version: 1, entries: [pageEntry] },
+        }),
+      code: "workspace_not_found",
+    },
+    {
+      label: "page stale revision",
+      run: () =>
+        verifier().verify({
+          sessionId,
+          plan: {
+            version: 1,
+            entries: [{ ...pageEntry, workspaceRevision: 3 }],
+          },
+        }),
+      code: "revision_conflict",
+    },
+    {
+      label: "page without a later commit",
+      run: () =>
+        verifier().verify({
+          sessionId,
+          plan: {
+            version: 1,
+            entries: [{ ...pageEntry, consumedAfterSequence: 4 }],
+          },
+        }),
+      code: "invalid_request",
+    },
+    {
+      label: "page artifact hash mismatch",
+      run: () =>
+        verifier(workspace, access({
+          descriptor: {
+            ...descriptor,
+            contentHash: `sha256:${"f".repeat(64)}`,
+          },
+        })).verify({
+          sessionId,
+          plan: { version: 1, entries: [pageEntry] },
+        }),
+      code: "artifact_unavailable",
+    },
+    {
+      label: "page source failed",
+      run: () =>
+        verifier(workspace, access({
+          descriptor: {
+            ...descriptor,
+            source: { ...descriptor.source, status: "failed" },
+          },
+        })).verify({
+          sessionId,
+          plan: { version: 1, entries: [pageEntry] },
+        }),
+      code: "artifact_unavailable",
+    },
+  ];
+  for (const item of cases) {
+    await expectRejection(item.run(), item.code, item.label);
+  }
+});
+
+test("accepts exact structured per-conclusion evidence", async () => {
+  const receipt = await verifier({
+    ...workspace,
+    findings: [
+      {
+        ...workspace.findings[0],
+        evidence: [
+          {
+            ref: REF,
+            contentHash: HASH,
+            ranges: [{ offset: 0, endOffset: 10 }],
+            freshness: "current",
+          },
+        ],
+      },
+    ],
+    constraints: [
+      {
+        ...workspace.constraints[0],
+        evidence: [
+          {
+            ref: REF,
+            contentHash: HASH,
+            ranges: [{ offset: 0, endOffset: 10 }],
+          },
+        ],
+      },
+    ],
+  }).verify({
+    sessionId,
+    plan: plan({
+      findings: [
+        {
+          id: "f1",
+          statement: "The source is flat",
+          kind: "extracted",
+          evidenceRefs: [REF],
+          evidence: [
+            {
+              ref: REF,
+              contentHash: HASH,
+              ranges: [{ offset: 0, endOffset: 10 }],
+              freshness: "current",
+            },
+          ],
+        },
+      ],
+      constraints: [
+        {
+          id: "c1",
+          text: "Stay inside",
+          evidenceRefs: [REF],
+          evidence: [
+            {
+              ref: REF,
+              contentHash: HASH,
+              ranges: [{ offset: 0, endOffset: 10 }],
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  assert.equal(receipt.entries.length, 1);
+});
+
+test("accepts ref-only evidence against a legacy finding", async () => {
+  const receipt = await verifier().verify({
+    sessionId,
+    plan: plan({
+      findings: [
+        {
+          id: "f1",
+          statement: "The source is flat",
+          kind: "extracted",
+          evidenceRefs: [REF],
+          evidence: [{ ref: REF }],
+        },
+      ],
+    }),
+  });
+  assert.equal(receipt.entries.length, 1);
+});
+
 test("verifies a distilled plan against the live workspace and artifact", async () => {
   const receipt = await verifier().verify({
     sessionId,
@@ -317,6 +599,163 @@ test("rejects stale revisions, uncommitted conclusions, and foreign refs", async
           plan: plan(),
         }),
       code: "release_not_eligible",
+    },
+    {
+      label: "constraint evidence hash not committed",
+      run: () =>
+        verifier({
+          ...workspace,
+          constraints: [
+            {
+              ...workspace.constraints[0],
+              evidence: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: 10 }],
+                },
+              ],
+            },
+          ],
+        }).verify({
+          sessionId,
+          plan: plan({
+            constraints: [
+              {
+                id: "c1",
+                text: "Stay inside",
+                evidenceRefs: [REF],
+                evidence: [
+                  {
+                    ref: REF,
+                    contentHash: `sha256:${"b".repeat(64)}`,
+                    ranges: [{ offset: 0, endOffset: 10 }],
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      code: "unread_evidence",
+    },
+    {
+      label: "finding evidence hash not committed",
+      run: () =>
+        verifier({
+          ...workspace,
+          findings: [
+            {
+              ...workspace.findings[0],
+              evidence: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: 10 }],
+                },
+              ],
+            },
+          ],
+        }).verify({
+          sessionId,
+          plan: plan({
+            findings: [
+              {
+                id: "f1",
+                statement: "The source is flat",
+                kind: "extracted",
+                evidenceRefs: [REF],
+                evidence: [
+                  {
+                    ref: REF,
+                    contentHash: `sha256:${"b".repeat(64)}`,
+                    ranges: [{ offset: 0, endOffset: 10 }],
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      code: "unread_evidence",
+    },
+    {
+      label: "finding evidence freshness not committed",
+      run: () =>
+        verifier({
+          ...workspace,
+          findings: [
+            {
+              ...workspace.findings[0],
+              evidence: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: 10 }],
+                  freshness: "current",
+                },
+              ],
+            },
+          ],
+        }).verify({
+          sessionId,
+          plan: plan({
+            findings: [
+              {
+                id: "f1",
+                statement: "The source is flat",
+                kind: "extracted",
+                evidenceRefs: [REF],
+                evidence: [
+                  {
+                    ref: REF,
+                    contentHash: HASH,
+                    ranges: [{ offset: 0, endOffset: 10 }],
+                    freshness: "historical",
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      code: "unread_evidence",
+    },
+    {
+      label: "finding evidence range not committed",
+      run: () =>
+        verifier({
+          ...workspace,
+          findings: [
+            {
+              ...workspace.findings[0],
+              evidence: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: 10 }],
+                },
+              ],
+            },
+          ],
+        }).verify({
+          sessionId,
+          plan: plan({
+            findings: [
+              {
+                id: "f1",
+                statement: "The source is flat",
+                kind: "extracted",
+                evidenceRefs: [REF],
+                evidence: [
+                  {
+                    ref: REF,
+                    contentHash: HASH,
+                    ranges: [{ offset: 0, endOffset: 99 }],
+                  },
+                ],
+              },
+            ],
+          }),
+        }),
+      code: "unread_evidence",
     },
     {
       label: "altered finding",

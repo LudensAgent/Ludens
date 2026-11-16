@@ -36,6 +36,48 @@ function includesAll(
   return claimed.every((item) => stored.includes(item));
 }
 
+function evidenceMatches(
+  finding: {
+    evidenceRefs: string[];
+    evidence?: Array<{
+      ref: string;
+      contentHash?: string;
+      ranges?: Array<{ offset: number; endOffset: number }>;
+      freshness?: string;
+    }>;
+  },
+  claimed: Array<{
+    ref: string;
+    contentHash?: string;
+    ranges?: Array<{ offset: number; endOffset: number }>;
+    freshness?: string;
+  }>
+): boolean {
+  const stored: Array<{
+    ref: string;
+    contentHash?: string;
+    ranges?: Array<{ offset: number; endOffset: number }>;
+    freshness?: string;
+  }> = finding.evidence ?? finding.evidenceRefs.map((ref) => ({ ref }));
+  return claimed.every((claim) =>
+    stored.some(
+      (reference) =>
+        reference.ref === claim.ref &&
+        (claim.contentHash === undefined ||
+          reference.contentHash === claim.contentHash) &&
+        (claim.freshness === undefined ||
+          reference.freshness === claim.freshness) &&
+        (claim.ranges ?? []).every((range) =>
+          (reference.ranges ?? []).some(
+            (candidate) =>
+              candidate.offset <= range.offset &&
+              candidate.endOffset >= range.endOffset
+          )
+        )
+    )
+  );
+}
+
 /**
  * L7 verifier for a P3 projection plan. It resolves every artifact through the
  * same session/world-bound access used for reading, and checks each distilled
@@ -64,14 +106,76 @@ export function createProjectionVerifier(
       const workspaces = new Map<string, number>();
       const entries = [];
       for (const entry of input.plan.entries) {
+        const isPage = entry.pageRange !== undefined;
         const descriptor = await deps.access.describe(
           {
             artifactRef: entry.artifactRef,
-            contentHash: entry.sourceContentHash,
+            contentHash: isPage
+              ? entry.artifactContentHash
+              : entry.sourceContentHash,
           },
           context
         );
-        if (
+        if (isPage) {
+          if (
+            entry.consumedAfterSequence === undefined ||
+            entry.consumedAfterSequence <= entry.sourceSequence
+          ) {
+            throw new WorkingContextError(
+              "invalid_request",
+              "consumed page projection requires a later Assistant commit sequence"
+            );
+          }
+          if (
+            entry.artifactContentHash === undefined ||
+            descriptor.contentHash !== entry.artifactContentHash ||
+            descriptor.source.status !== "completed"
+          ) {
+            throw artifactError(
+              "artifact_unavailable",
+              "projection page does not match a completed artifact"
+            );
+          }
+          if (
+            entry.workspaceId === undefined ||
+            entry.workspaceRevision === undefined
+          ) {
+            throw new WorkingContextError(
+              "invalid_request",
+              "consumed page projection requires a workspace revision"
+            );
+          }
+          if (active === null || active.workspaceId !== entry.workspaceId) {
+            throw new WorkingContextError(
+              "workspace_not_found",
+              "projection page workspace is not active"
+            );
+          }
+          if (active.revision !== entry.workspaceRevision) {
+            throw new WorkingContextError(
+              "revision_conflict",
+              "projection page workspace revision is stale"
+            );
+          }
+          const covered = (active.coverage?.reviewedRefs ?? []).some(
+            (ref) =>
+              ref.ref === entry.artifactRef &&
+              (ref.contentHash === undefined ||
+                ref.contentHash === entry.artifactContentHash) &&
+              (ref.ranges ?? []).some(
+                (range) =>
+                  range.offset <= entry.pageRange!.offset &&
+                  range.endOffset >= entry.pageRange!.endOffset
+              )
+          );
+          if (!covered) {
+            throw new WorkingContextError(
+              "unread_evidence",
+              "projection page is not covered by published coverage"
+            );
+          }
+          workspaces.set(active.workspaceId, active.revision);
+        } else if (
           descriptor.contentHash !== entry.sourceContentHash ||
           descriptor.source.messageId !== entry.sourceMessageId ||
           descriptor.source.sequence !== entry.sourceSequence
@@ -82,6 +186,7 @@ export function createProjectionVerifier(
           );
         }
         if (
+          !isPage &&
           entry.presentation !== "original" &&
           descriptor.source.status !== "completed"
         ) {
@@ -118,7 +223,10 @@ export function createProjectionVerifier(
               }
             );
           }
-          if (active.releaseCandidates?.includes(entry.artifactRef) !== true) {
+          if (
+            !isPage &&
+            active.releaseCandidates?.includes(entry.artifactRef) !== true
+          ) {
             throw new WorkingContextError(
               "release_not_eligible",
               "projection source is not a release candidate"
@@ -134,6 +242,8 @@ export function createProjectionVerifier(
               stored.kind !== finding.kind ||
               !stored.evidenceRefs.includes(entry.artifactRef) ||
               !includesAll(stored.evidenceRefs, finding.evidenceRefs) ||
+              (finding.evidence !== undefined &&
+                !evidenceMatches(stored, finding.evidence)) ||
               (finding.assumptions !== undefined &&
                 !includesAll(
                   stored.assumptions ?? [],
@@ -160,7 +270,9 @@ export function createProjectionVerifier(
               stored === undefined ||
               stored.text !== constraint.text ||
               !stored.evidenceRefs.includes(entry.artifactRef) ||
-              !includesAll(stored.evidenceRefs, constraint.evidenceRefs)
+              !includesAll(stored.evidenceRefs, constraint.evidenceRefs) ||
+              (constraint.evidence !== undefined &&
+                !evidenceMatches(stored, constraint.evidence))
             ) {
               throw new WorkingContextError(
                 "unread_evidence",
@@ -184,6 +296,13 @@ export function createProjectionVerifier(
           artifactRef: entry.artifactRef,
           contentHash: entry.sourceContentHash,
           sourceSequence: entry.sourceSequence,
+          ...(isPage
+            ? {
+                artifactContentHash: entry.artifactContentHash,
+                pageRange: entry.pageRange,
+                consumedAfterSequence: entry.consumedAfterSequence,
+              }
+            : {}),
         });
       }
       return {

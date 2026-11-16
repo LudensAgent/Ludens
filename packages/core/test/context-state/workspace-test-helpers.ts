@@ -53,6 +53,25 @@ export function createTestStore(
   return { store, persistence, limits };
 }
 
+export async function publishOf(
+  store: WorkingContextStore,
+  sessionId: string,
+  workspaceId: string,
+  operationId: string
+) {
+  const candidate = await store.getCandidate(
+    sessionId,
+    workspaceId,
+    operationId
+  );
+  return store.publishCandidate(sessionId, workspaceId, operationId, {
+    status: "accepted_pending_commit",
+    candidateId: candidate?.candidateId ?? "dc_missing",
+    workspaceId,
+    revision: candidate?.expectedRevision ?? 1,
+  });
+}
+
 export async function expectWorkspaceError(
   promise: Promise<unknown>,
   code: string,

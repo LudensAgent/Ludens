@@ -27,6 +27,7 @@ import type {
   DistillationEvidenceRef,
   DistillationFinding,
   DistillationFreshness,
+  DistillationReceipt,
   StoredDistillationCandidate,
   SubmitDistillationInput,
   SubmitDistillationResult,
@@ -227,11 +228,23 @@ function parseFindings(
     ) {
       throw corrupt(workspaceId);
     }
+    const evidenceRefs = candidate.evidenceRefs as string[];
+    const evidence =
+      candidate.evidence === undefined
+        ? undefined
+        : parseEvidenceRefs(candidate.evidence, workspaceId);
+    if (
+      evidence !== undefined &&
+      evidence.some((ref) => !evidenceRefs.includes(ref.ref))
+    ) {
+      throw corrupt(workspaceId);
+    }
     return {
       id: candidate.id,
       statement: candidate.statement,
       kind: candidate.kind,
-      evidenceRefs: [...candidate.evidenceRefs],
+      evidenceRefs: [...evidenceRefs],
+      ...(evidence === undefined ? {} : { evidence }),
       ...(candidate.assumptions === undefined
         ? {}
         : { assumptions: [...candidate.assumptions] }),
@@ -259,10 +272,22 @@ function parseConstraints(
     ) {
       throw corrupt(workspaceId);
     }
+    const evidenceRefs = candidate.evidenceRefs as string[];
+    const evidence =
+      candidate.evidence === undefined
+        ? undefined
+        : parseEvidenceRefs(candidate.evidence, workspaceId);
+    if (
+      evidence !== undefined &&
+      evidence.some((ref) => !evidenceRefs.includes(ref.ref))
+    ) {
+      throw corrupt(workspaceId);
+    }
     return {
       id: candidate.id,
       text: candidate.text,
-      evidenceRefs: [...candidate.evidenceRefs],
+      evidenceRefs: [...evidenceRefs],
+      ...(evidence === undefined ? {} : { evidence }),
     };
   });
 }
@@ -685,6 +710,149 @@ function enforceStringBounds(
   }
 }
 
+function isDeterministicCandidateFailure(error: unknown): boolean {
+  return (
+    error instanceof WorkingContextError &&
+    (error.code === "invalid_request" || error.code === "budget_exceeded")
+  );
+}
+
+/**
+ * Advances a merged workspace to the exact object publish persists and
+ * validates it. Submission calls this on a preview so a candidate that cannot
+ * survive the revision/JSON growth is rejected before it occupies capacity;
+ * publish calls it on the real object inside the deterministic settlement.
+ */
+function advanceToPublishedRevision(
+  workspace: WorkingContext,
+  now: number,
+  limits: WorkingContextLimits
+): void {
+  workspace.revision += 1;
+  workspace.updatedAt = now;
+  enforceWorkspaceBounds(workspace, limits);
+}
+
+/**
+ * Applies one draft to a workspace copy. Submission uses the same function to
+ * reject deterministic merge failures before a candidate is stored; publish
+ * re-runs it because the workspace may have changed since submission.
+ */
+function mergeDraft(
+  workspace: WorkingContext,
+  draft: DistillationDraft,
+  now: number,
+  limits: WorkingContextLimits,
+  nextConstraintId: () => string
+): void {
+  workspace.summary = draft.summary;
+  const findingIds = new Set(
+    workspace.findings.map((finding) => finding.id)
+  );
+  for (const finding of draft.findings) {
+    if (findingIds.has(finding.id)) {
+      throw invalidRequest(`duplicate finding id ${finding.id}`);
+    }
+    findingIds.add(finding.id);
+    workspace.findings.push({
+      id: finding.id,
+      statement: finding.statement,
+      kind: finding.kind,
+      evidenceRefs: finding.evidenceRefs.map((ref) => ref.ref),
+      evidence: structuredClone(finding.evidenceRefs),
+      ...(finding.assumptions === undefined
+        ? {}
+        : { assumptions: [...finding.assumptions] }),
+      ...(finding.applicability === undefined
+        ? {}
+        : { applicability: [...finding.applicability] }),
+      createdAt: now,
+    });
+}
+for (const constraint of draft.constraints) {
+  workspace.constraints.push({
+    id: nextConstraintId(),
+    text: constraint.text,
+    evidenceRefs: constraint.evidenceRefs.map((ref) => ref.ref),
+    evidence: structuredClone(constraint.evidenceRefs),
+  });
+}
+workspace.uncertainties = appendUniqueStrings(
+  workspace.uncertainties,
+  draft.uncertainties,
+  "uncertainties"
+);
+workspace.pendingQueries = appendUniqueStrings(
+  workspace.pendingQueries,
+  draft.coverage.unresolved,
+  "pendingQueries"
+);
+workspace.coverage = {
+  reviewedRefs: appendEvidenceRefs(
+    workspace.coverage?.reviewedRefs ?? [],
+    draft.coverage.reviewedRefs
+  ),
+  omittedRefs: appendUniqueStrings(
+    workspace.coverage?.omittedRefs ?? [],
+    draft.coverage.omittedRefs,
+    "coverage.omittedRefs"
+  ),
+  unresolved: appendUniqueStrings(
+    workspace.coverage?.unresolved ?? [],
+    draft.coverage.unresolved,
+    "coverage.unresolved"
+  ),
+  partialRefs: appendUniqueStrings(
+    workspace.coverage?.partialRefs ?? [],
+    draft.coverage.partialRefs ?? [],
+    "coverage.partialRefs"
+  ),
+  unverifiedRefs: appendUniqueStrings(
+    workspace.coverage?.unverifiedRefs ?? [],
+    draft.coverage.unverifiedRefs ?? [],
+    "coverage.unverifiedRefs"
+  ),
+};
+workspace.evidenceRefs = [
+  ...new Set([
+    ...workspace.evidenceRefs,
+    ...draft.findings.flatMap((finding) =>
+      finding.evidenceRefs.map((ref) => ref.ref)
+    ),
+    ...draft.constraints.flatMap((constraint) =>
+      constraint.evidenceRefs.map((ref) => ref.ref)
+    ),
+    ...draft.coverage.reviewedRefs.map((ref) => ref.ref),
+    ...draft.coverage.omittedRefs,
+  ]),
+];
+workspace.artifactRefs = [
+  ...new Set([
+    ...workspace.artifactRefs,
+    ...draft.findings.flatMap((finding) =>
+      finding.evidenceRefs
+        .map((ref) => ref.ref)
+        .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
+    ),
+    ...draft.constraints.flatMap((constraint) =>
+      constraint.evidenceRefs
+        .map((ref) => ref.ref)
+        .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
+    ),
+    ...draft.coverage.reviewedRefs
+      .map((ref) => ref.ref)
+      .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX)),
+    ...(draft.releaseCandidates ?? []),
+  ]),
+];
+workspace.releaseCandidates = appendUniqueStrings(
+  workspace.releaseCandidates ?? [],
+  draft.releaseCandidates ?? [],
+  "releaseCandidates"
+);
+enforceWorkspaceBounds(workspace, limits);
+}
+
 function enforceWorkspaceBounds(
   workspace: WorkingContext,
   limits: WorkingContextLimits
@@ -896,6 +1064,7 @@ function normalizeFinding(
     statement: input.statement,
     kind: input.kind,
     evidenceRefs: [...evidenceRefs],
+    evidence: evidenceRefs.map((ref) => ({ ref })),
     ...(assumptions === undefined ? {} : { assumptions: [...assumptions] }),
     ...(applicability === undefined
       ? {}
@@ -921,6 +1090,7 @@ function normalizeConstraint(
     id,
     text: input.text,
     evidenceRefs: [...(input.evidenceRefs ?? [])],
+    evidence: (input.evidenceRefs ?? []).map((ref) => ({ ref })),
   };
 }
 
@@ -1442,7 +1612,7 @@ export function createWorkingContextStore(
       operationId: string;
     },
     mutate: (workspace: WorkingContext, now: number) => void,
-    options: { enforceBounds?: boolean } = {}
+    options: { enforceBounds?: boolean; clearCandidates?: boolean } = {}
   ): Promise<WorkingContext> => {
     const record = await loadRecord(input.sessionId, input.workspaceId);
     if (record === null) {
@@ -1504,7 +1674,7 @@ export function createWorkingContextStore(
       formatVersion: 1,
       workspace,
       operations,
-      candidates: record.candidates ?? [],
+      candidates: options.clearCandidates ? [] : (record.candidates ?? []),
     });
     return cloneWorkspace(workspace);
   };
@@ -1611,7 +1781,10 @@ export function createWorkingContextStore(
       (workspace) => {
         workspace.lifecycle = input.lifecycle;
       },
-      { enforceBounds: false }
+      {
+        enforceBounds: false,
+        clearCandidates: input.lifecycle === "closed",
+      }
     );
   };
 
@@ -1724,6 +1897,10 @@ export function createWorkingContextStore(
         }
       );
     }
+    const now = clock();
+    const preview = cloneWorkspace(record.workspace);
+    mergeDraft(preview, input.draft, now, limits, () => generateId("wc"));
+    advanceToPublishedRevision(preview, now, limits);
     const candidateId = generateId("dc");
     if (!isNonEmptyString(candidateId) || candidateId.length > 128) {
       throw invalidRequest("generated candidateId is invalid");
@@ -1753,11 +1930,21 @@ export function createWorkingContextStore(
   const publishCandidate = async (
     sessionId: SessionId,
     workspaceId: string,
-    operationId: string
+    operationId: string,
+    receipt: DistillationReceipt
   ): Promise<WorkingContext> => {
     assertSessionId(sessionId);
     assertWorkspaceId(workspaceId);
     assertOperationId(operationId);
+    if (
+      !isRecord(receipt) ||
+      receipt.status !== "accepted_pending_commit" ||
+      !isNonEmptyString(receipt.candidateId) ||
+      !isNonEmptyString(receipt.workspaceId) ||
+      !isPositiveInteger(receipt.revision)
+    ) {
+      throw invalidRequest("publication receipt is invalid");
+    }
     const record = await loadRecord(sessionId, workspaceId);
     if (record === null) {
       throw workspaceError(
@@ -1789,13 +1976,33 @@ export function createWorkingContextStore(
       );
     }
     const candidate = candidates[index];
+    if (
+      receipt.candidateId !== candidate.candidateId ||
+      receipt.workspaceId !== workspaceId ||
+      receipt.revision !== candidate.expectedRevision
+    ) {
+      throw invalidRequest(
+        "publication receipt does not match the pending candidate"
+      );
+    }
     if (record.workspace.revision !== candidate.expectedRevision) {
+      // The candidate can never apply to this revision. Settle it before
+      // reporting the conflict so it does not occupy pending capacity, but
+      // never apply its draft to the newer revision.
+      await persistence.save(sessionId, {
+        ...record,
+        candidates: candidates.filter(
+          (_candidate, candidateIndex) => candidateIndex !== index
+        ),
+      });
       throw workspaceError(
         "revision_conflict",
         `candidate expected revision ${candidate.expectedRevision}, found ${record.workspace.revision}`,
         {
           expectedRevision: candidate.expectedRevision,
           currentRevision: record.workspace.revision,
+          candidateId: candidate.candidateId,
+          candidateRetired: true,
         }
       );
     }
@@ -1803,112 +2010,22 @@ export function createWorkingContextStore(
     const now = clock();
     const draft = candidate.draft;
     const workspace = cloneWorkspace(record.workspace);
-    workspace.summary = draft.summary;
-    const findingIds = new Set(
-      workspace.findings.map((finding) => finding.id)
-    );
-    for (const finding of draft.findings) {
-      if (findingIds.has(finding.id)) {
-        throw invalidRequest(`duplicate finding id ${finding.id}`);
+    try {
+      mergeDraft(workspace, draft, now, limits, () => generateId("wc"));
+      advanceToPublishedRevision(workspace, now, limits);
+    } catch (error) {
+      if (isDeterministicCandidateFailure(error)) {
+        // A draft that cannot merge or fit at the current revision will never
+        // publish; settle it instead of leaking pending capacity.
+        await persistence.save(sessionId, {
+          ...record,
+          candidates: candidates.filter(
+            (_candidate, candidateIndex) => candidateIndex !== index
+          ),
+        });
       }
-      findingIds.add(finding.id);
-      workspace.findings.push({
-        id: finding.id,
-        statement: finding.statement,
-        kind: finding.kind,
-        evidenceRefs: finding.evidenceRefs.map((ref) => ref.ref),
-        ...(finding.assumptions === undefined
-          ? {}
-          : { assumptions: [...finding.assumptions] }),
-        ...(finding.applicability === undefined
-          ? {}
-          : { applicability: [...finding.applicability] }),
-        createdAt: now,
-      });
+      throw error;
     }
-    for (const constraint of draft.constraints) {
-      workspace.constraints.push({
-        id: generateId("wc"),
-        text: constraint.text,
-        evidenceRefs: constraint.evidenceRefs.map((ref) => ref.ref),
-      });
-    }
-    workspace.uncertainties = appendUniqueStrings(
-      workspace.uncertainties,
-      draft.uncertainties,
-      "uncertainties"
-    );
-    workspace.pendingQueries = appendUniqueStrings(
-      workspace.pendingQueries,
-      draft.coverage.unresolved,
-      "pendingQueries"
-    );
-    workspace.coverage = {
-      reviewedRefs: appendEvidenceRefs(
-        workspace.coverage?.reviewedRefs ?? [],
-        draft.coverage.reviewedRefs
-      ),
-      omittedRefs: appendUniqueStrings(
-        workspace.coverage?.omittedRefs ?? [],
-        draft.coverage.omittedRefs,
-        "coverage.omittedRefs"
-      ),
-      unresolved: appendUniqueStrings(
-        workspace.coverage?.unresolved ?? [],
-        draft.coverage.unresolved,
-        "coverage.unresolved"
-      ),
-      partialRefs: appendUniqueStrings(
-        workspace.coverage?.partialRefs ?? [],
-        draft.coverage.partialRefs ?? [],
-        "coverage.partialRefs"
-      ),
-      unverifiedRefs: appendUniqueStrings(
-        workspace.coverage?.unverifiedRefs ?? [],
-        draft.coverage.unverifiedRefs ?? [],
-        "coverage.unverifiedRefs"
-      ),
-    };
-    workspace.evidenceRefs = [
-      ...new Set([
-        ...workspace.evidenceRefs,
-        ...draft.findings.flatMap((finding) =>
-          finding.evidenceRefs.map((ref) => ref.ref)
-        ),
-        ...draft.constraints.flatMap((constraint) =>
-          constraint.evidenceRefs.map((ref) => ref.ref)
-        ),
-        ...draft.coverage.reviewedRefs.map((ref) => ref.ref),
-        ...draft.coverage.omittedRefs,
-      ]),
-    ];
-    workspace.artifactRefs = [
-      ...new Set([
-        ...workspace.artifactRefs,
-        ...draft.findings.flatMap((finding) =>
-          finding.evidenceRefs
-            .map((ref) => ref.ref)
-            .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
-        ),
-        ...draft.constraints.flatMap((constraint) =>
-          constraint.evidenceRefs
-            .map((ref) => ref.ref)
-            .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX))
-        ),
-        ...draft.coverage.reviewedRefs
-          .map((ref) => ref.ref)
-          .filter((ref) => ref.startsWith(CONTEXT_ARTIFACT_PREFIX)),
-        ...(draft.releaseCandidates ?? []),
-      ]),
-    ];
-    workspace.releaseCandidates = appendUniqueStrings(
-      workspace.releaseCandidates ?? [],
-      draft.releaseCandidates ?? [],
-      "releaseCandidates"
-    );
-    workspace.revision += 1;
-    workspace.updatedAt = now;
-    enforceWorkspaceBounds(workspace, limits);
 
     const operations = [
       ...record.operations,
@@ -1927,6 +2044,21 @@ export function createWorkingContextStore(
       candidates: remaining,
     });
     return cloneWorkspace(workspace);
+  };
+
+  const hasPublishedOperation = async (
+    sessionId: SessionId,
+    workspaceId: string,
+    operationId: string
+  ): Promise<boolean> => {
+    assertSessionId(sessionId);
+    assertWorkspaceId(workspaceId);
+    assertOperationId(operationId);
+    const record = await loadRecord(sessionId, workspaceId);
+    return (
+      record?.operations.some((operation) => operation.id === operationId) ??
+      false
+    );
   };
 
   const getCandidate = async (
@@ -1958,6 +2090,7 @@ export function createWorkingContextStore(
     submitCandidate,
     publishCandidate,
     getCandidate,
+    hasPublishedOperation,
   };
 }
 
@@ -1985,6 +2118,7 @@ export function createFencedWorkingContextStore(
     "submitCandidate",
     "publishCandidate",
     "getCandidate",
+    "hasPublishedOperation",
   ] as const) {
     if (typeof store[method] !== "function") {
       throw invalidRequest(`workspace store.${method} must be a function`);
@@ -2040,19 +2174,33 @@ export function createFencedWorkingContextStore(
       assertOwned(sessionOf(input));
       return fence(() => store.submitCandidate(input));
     },
-    async publishCandidate(requestedSessionId, workspaceId, operationId) {
+    async publishCandidate(
+      requestedSessionId,
+      workspaceId,
+      operationId,
+      receipt
+    ) {
       assertOwned(requestedSessionId);
       return fence(() =>
         store.publishCandidate(
           requestedSessionId,
           workspaceId,
-          operationId
+          operationId,
+          receipt
         )
       );
     },
     async getCandidate(requestedSessionId, workspaceId, operationId) {
       assertOwned(requestedSessionId);
       return store.getCandidate(
+        requestedSessionId,
+        workspaceId,
+        operationId
+      );
+    },
+    async hasPublishedOperation(requestedSessionId, workspaceId, operationId) {
+      assertOwned(requestedSessionId);
+      return store.hasPublishedOperation(
         requestedSessionId,
         workspaceId,
         operationId

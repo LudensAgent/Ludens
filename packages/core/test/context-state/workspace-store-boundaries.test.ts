@@ -79,6 +79,36 @@ test("rejects every malformed stored-record shape", async () => {
     (record) => ({ ...record, workspace: null }),
     (record) => ({
       ...record,
+      workspace: {
+        ...(record.workspace as unknown as Record<string, unknown>),
+        findings: [
+          {
+            id: "f",
+            statement: "x",
+            kind: "extracted",
+            evidenceRefs: [],
+            evidence: [{ ref: "other" }],
+            createdAt: 1,
+          },
+        ],
+      },
+    }),
+    (record) => ({
+      ...record,
+      workspace: {
+        ...(record.workspace as unknown as Record<string, unknown>),
+        constraints: [
+          {
+            id: "c",
+            text: "x",
+            evidenceRefs: [],
+            evidence: [{ ref: "other" }],
+          },
+        ],
+      },
+    }),
+    (record) => ({
+      ...record,
       workspace: { ...record.workspace, workspaceId: "ws_other" },
     }),
     (record) => ({

@@ -297,11 +297,25 @@ export type ContextProjectionPresentation =
   | "reference"
   | "distilled";
 
+export type ContextProjectedFreshness =
+  | "current"
+  | "recent"
+  | "historical"
+  | "unknown";
+
+export interface ContextProjectedEvidenceRef {
+  ref: string;
+  contentHash?: string;
+  ranges?: Array<{ offset: number; endOffset: number }>;
+  freshness?: ContextProjectedFreshness;
+}
+
 export interface ContextProjectedFinding {
   id: string;
   statement: string;
   kind: "extracted" | "inferred";
   evidenceRefs: string[];
+  evidence?: ContextProjectedEvidenceRef[];
   assumptions?: string[];
   applicability?: string[];
 }
@@ -310,6 +324,7 @@ export interface ContextProjectedConstraint {
   id: string;
   text: string;
   evidenceRefs: string[];
+  evidence?: ContextProjectedEvidenceRef[];
 }
 
 /**
@@ -326,6 +341,24 @@ export interface ContextProjectionEntry {
 
   /** Tool that re-reads the source body; required for reduced views. */
   readTool?: string;
+
+  /**
+   * Original artifact content hash when the projection source is a consumed
+   * Reader page rather than the artifact source message itself.
+   */
+  artifactContentHash?: string;
+
+  /** Consumed page range, expressed in the original artifact's code points. */
+  pageRange?: { offset: number; endOffset: number };
+
+  /**
+   * Sequence of the Assistant Tool Call message that issued a published
+   * commit, later than this page. The range is separately covered by
+   * published coverage; the commit proves the model made a publication
+   * decision after reading, not necessarily that it first covered this range.
+   */
+  consumedAfterSequence?: TranscriptSequence;
+
   workspaceId?: string;
   workspaceRevision?: number;
   findings?: ContextProjectedFinding[];
@@ -345,6 +378,9 @@ export interface ContextProjectionReceiptEntry {
   artifactRef: string;
   contentHash: string;
   sourceSequence: TranscriptSequence;
+  artifactContentHash?: string;
+  pageRange?: { offset: number; endOffset: number };
+  consumedAfterSequence?: TranscriptSequence;
 }
 
 /**

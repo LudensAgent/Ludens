@@ -75,6 +75,19 @@ export interface MessageMetadata {
 
   /** Tool that produced this result, when the producer recorded it. */
   toolName?: string;
+
+  /** Commit receipt fields written by a successful context-state result. */
+  status?: string;
+  workspaceId?: string;
+  revision?: number;
+  candidateId?: string;
+
+  /** Reader-page evidence recorded by the context-state Reader. */
+  artifactId?: string;
+  contentHash?: string;
+  pageOffset?: number;
+  pageEndOffset?: number;
+  pageReachedEnd?: boolean;
 }
 
 export interface MindMessage {

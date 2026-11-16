@@ -80,6 +80,14 @@ export interface StoredDistillationCandidate {
   createdAt: number;
 }
 
+/** Successful commit receipt persisted on the context__commit Tool Result. */
+export interface DistillationReceipt {
+  status: "accepted_pending_commit" | "already_published";
+  candidateId?: string;
+  workspaceId?: string;
+  revision?: number;
+}
+
 export type SubmitDistillationResult =
   | {
       status: "accepted_pending_commit";

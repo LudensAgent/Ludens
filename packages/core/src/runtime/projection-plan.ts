@@ -1,11 +1,17 @@
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
+import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import type { TranscriptEntry } from "@ludens/core/session/types.ts";
+import { readTail } from "@ludens/core/context/tail.ts";
 import {
   contentHashOf,
   encodeArtifactId,
 } from "@ludens/core/context-state/artifact-access.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
-import type { WorkingContextStore } from "@ludens/core/context-state/workspace-types.ts";
+import type {
+  WorkingContext,
+  WorkingContextStore,
+} from "@ludens/core/context-state/workspace-types.ts";
 import {
   projectedContentIsBounded,
   renderProjectedToolContent,
@@ -13,14 +19,14 @@ import {
   MAX_PROJECTION_FINDINGS,
   MAX_PROJECTION_NOTES,
   MAX_PROJECTION_REFS,
+  MAX_PROJECTION_RANGES,
   MAX_PROJECTION_UNCERTAINTIES,
 } from "@ludens/core/context/projection.ts";
 import type {
+  ContextProjectedFreshness,
   ContextProjectionEntry,
   ContextProjectionPlan,
 } from "@ludens/core/context/types.ts";
-
-const PROJECTION_SCAN_ENTRIES = 64;
 
 export interface ProjectionPlanOptions {
   minProjectedChars: number;
@@ -28,20 +34,204 @@ export interface ProjectionPlanOptions {
 }
 
 export interface ProjectionPlanDeps {
-  sessions: Pick<SessionManager, "get" | "getTranscriptEntries">;
-  workspace?: Pick<WorkingContextStore, "getActive">;
+  sessions: Pick<
+    SessionManager,
+    "get" | "getTranscriptEntries" | "getActiveContext"
+  >;
+  workspace?: Pick<
+    WorkingContextStore,
+    "getActive" | "hasPublishedOperation"
+  >;
   options: ProjectionPlanOptions;
+
+  /**
+   * Same tail window P3 uses when there is no Active Context. Defaults match
+   * the fast profile; the runtime always passes its resolved profile value.
+   */
+  window?: {
+    maxHistoryMessages?: number;
+    requireUserMessage?: boolean;
+  };
 }
 
 /**
- * Builds one bounded projection snapshot from persisted, completed Tool
- * Results. It never summarizes content with a model and never writes the
- * transcript. A release candidate with committed conclusions becomes a
- * distilled view; every other large result becomes a reference view.
+ * An explicit stop when the request's eligible projection set exceeds the
+ * configured bound. The build must not silently restore older bodies to
+ * compensate; the caller can compact, hand off, or raise the bound.
+ */
+export class ProjectionPlanLimitError extends Error {
+  readonly code = "projection_limit";
+  readonly eligible: number;
+  readonly limit: number;
+
+  constructor(eligible: number, limit: number) {
+    super(
+      `projection candidates exceed the configured limit (${eligible} > ${limit})`
+    );
+    this.name = "ProjectionPlanLimitError";
+    this.eligible = eligible;
+    this.limit = limit;
+  }
+}
+
+function coverageCovers(
+  workspace: WorkingContext | null,
+  artifactRef: string,
+  contentHash: string,
+  range: { offset: number; endOffset: number }
+): boolean {
+  return (workspace?.coverage?.reviewedRefs ?? []).some(
+    (ref) =>
+      ref.ref === artifactRef &&
+      (ref.contentHash === undefined || ref.contentHash === contentHash) &&
+      (ref.ranges ?? []).some(
+        (candidate) =>
+          candidate.offset <= range.offset &&
+          candidate.endOffset >= range.endOffset
+      )
+  );
+}
+
+function findingEntries(
+  workspace: WorkingContext,
+  artifactRef: string
+) {
+  return workspace.findings
+    .filter((finding) => finding.evidenceRefs.includes(artifactRef))
+    .slice(0, MAX_PROJECTION_FINDINGS)
+    .map((finding) => ({
+      id: finding.id,
+      statement: finding.statement,
+      kind: finding.kind,
+      evidenceRefs: finding.evidenceRefs.slice(0, MAX_PROJECTION_REFS),
+      evidence: (
+        (finding.evidence ??
+          finding.evidenceRefs.map((ref) => ({ ref }))) as Array<{
+          ref: string;
+          contentHash?: string;
+          ranges?: Array<{ offset: number; endOffset: number }>;
+          freshness?: ContextProjectedFreshness;
+        }>
+      )
+        .slice(0, MAX_PROJECTION_REFS)
+        .map((ref) => ({
+          ref: ref.ref,
+          ...(ref.contentHash === undefined
+            ? {}
+            : { contentHash: ref.contentHash }),
+          ...(ref.ranges === undefined
+            ? {}
+            : { ranges: ref.ranges.slice(0, MAX_PROJECTION_RANGES) }),
+          ...(ref.freshness === undefined
+            ? {}
+            : { freshness: ref.freshness }),
+        })),
+      ...(finding.assumptions === undefined
+        ? {}
+        : {
+            assumptions: finding.assumptions.slice(0, MAX_PROJECTION_NOTES),
+          }),
+      ...(finding.applicability === undefined
+        ? {}
+        : {
+            applicability: finding.applicability.slice(
+              0,
+              MAX_PROJECTION_NOTES
+            ),
+          }),
+    }));
+}
+
+function constraintEntries(
+  workspace: WorkingContext,
+  artifactRef: string
+) {
+  return workspace.constraints
+    .filter((constraint) => constraint.evidenceRefs.includes(artifactRef))
+    .slice(0, MAX_PROJECTION_CONSTRAINTS)
+    .map((constraint) => ({
+      id: constraint.id,
+      text: constraint.text,
+      evidenceRefs: constraint.evidenceRefs.slice(0, MAX_PROJECTION_REFS),
+      evidence: (
+        (constraint.evidence ??
+          constraint.evidenceRefs.map((ref) => ({ ref }))) as Array<{
+          ref: string;
+          contentHash?: string;
+          ranges?: Array<{ offset: number; endOffset: number }>;
+          freshness?: ContextProjectedFreshness;
+        }>
+      )
+        .slice(0, MAX_PROJECTION_REFS)
+        .map((ref) => ({
+          ref: ref.ref,
+          ...(ref.contentHash === undefined
+            ? {}
+            : { contentHash: ref.contentHash }),
+          ...(ref.ranges === undefined
+            ? {}
+            : { ranges: ref.ranges.slice(0, MAX_PROJECTION_RANGES) }),
+          ...(ref.freshness === undefined
+            ? {}
+            : { freshness: ref.freshness }),
+        })),
+    }));
+}
+
+function createDistilledEntry(
+  base: Omit<ContextProjectionEntry, "presentation">,
+  workspace: WorkingContext,
+  findings: ReturnType<typeof findingEntries>,
+  constraints: ReturnType<typeof constraintEntries>,
+  message: MindMessage,
+  contentLength: number
+): ContextProjectionEntry | undefined {
+  const candidate: ContextProjectionEntry = {
+    ...base,
+    presentation: "distilled",
+    workspaceId: workspace.workspaceId,
+    workspaceRevision: workspace.revision,
+    findings,
+    constraints,
+    uncertainties: workspace.uncertainties.slice(
+      0,
+      MAX_PROJECTION_UNCERTAINTIES
+    ),
+  };
+  const rendered = renderProjectedToolContent(candidate, message);
+  return projectedContentIsBounded(rendered) &&
+    rendered.length < contentLength
+    ? candidate
+    : undefined;
+}
+
+function createReferenceEntry(
+  base: Omit<ContextProjectionEntry, "presentation">,
+  message: MindMessage,
+  contentLength: number
+): ContextProjectionEntry | undefined {
+  const candidate: ContextProjectionEntry = {
+    ...base,
+    presentation: "reference",
+  };
+  return renderProjectedToolContent(candidate, message).length < contentLength
+    ? candidate
+    : undefined;
+}
+
+/**
+ * Builds one bounded projection snapshot from the same candidate messages P3
+ * groups: the Active Context plus P3's shared readTail window. Every eligible
+ * large result is projected; the configured bound is an explicit failure, not
+ * a silent reason to restore a previously reduced body.
  *
- * Context-management results are excluded: a workspace/read/commit result is
- * the direct answer to a model request, and projecting it would hide that
- * answer behind another reference loop.
+ * Context-management results are excluded except a Reader page whose range is
+ * already covered by published workspace coverage and whose read happened in
+ * an earlier Model Call than the Assistant Tool Call that issued a published
+ * commit. That page is consumed: its body was read, a later model step
+ * committed covering conclusions, and the projection can point back to the
+ * original artifact without creating a new artifact. A same-batch
+ * read-and-commit never consumes the page the batch itself produced.
  */
 export async function buildProjectionPlan(
   deps: ProjectionPlanDeps,
@@ -51,22 +241,82 @@ export async function buildProjectionPlan(
   if (session === null) {
     return undefined;
   }
-  const transcript = await deps.sessions.getTranscriptEntries(sessionId, {
-    fromSequence: Math.max(
-      1,
-      session.transcriptVersion - PROJECTION_SCAN_ENTRIES + 1
-    ),
-    toSequence: session.transcriptVersion,
-  });
+  const active = await deps.sessions.getActiveContext(sessionId);
+  const tailRead = await readTail(
+    deps.sessions,
+    sessionId,
+    session,
+    active,
+    deps.window?.maxHistoryMessages ?? 10,
+    deps.window?.requireUserMessage ?? false
+  );
+  const tail = tailRead.entries;
+  const byMessageId = new Map<string, TranscriptEntry>();
+  for (const item of active.items) {
+    if (item.transcriptSequence === undefined) {
+      continue;
+    }
+    byMessageId.set(item.message.id, {
+      sequence: item.transcriptSequence,
+      message: item.message,
+      appendedAt: 0,
+    });
+  }
+  for (const entry of tail) {
+    byMessageId.set(entry.message.id, entry);
+  }
+  const candidates = [...byMessageId.values()].sort(
+    (left, right) => right.sequence - left.sequence
+  );
   const workspace =
     deps.workspace === undefined
       ? null
       : await deps.workspace.getActive(sessionId);
-  const entries: ContextProjectionEntry[] = [];
-  for (const entry of [...transcript].reverse()) {
-    if (entries.length >= deps.options.maxEntries) {
-      break;
+  const commitCallSequences = new Map<string, number>();
+  for (const entry of candidates) {
+    if (entry.message.role !== "assistant") {
+      continue;
     }
+    for (const call of entry.message.toolCalls ?? []) {
+      if (call.name === CONTEXT_STATE_TOOL_NAMES.commit) {
+        commitCallSequences.set(call.id, entry.sequence);
+      }
+    }
+  }
+  const commitSequences: number[] = [];
+  if (workspace !== null) {
+    for (const entry of candidates) {
+      const message = entry.message;
+      const metadata = message.metadata;
+      if (
+        message.role !== "tool" ||
+        metadata?.toolName !== CONTEXT_STATE_TOOL_NAMES.commit ||
+        metadata.toolResultStatus !== "completed" ||
+        metadata.status !== "accepted_pending_commit" ||
+        metadata.workspaceId !== workspace.workspaceId ||
+        typeof message.toolCallId !== "string"
+      ) {
+        continue;
+      }
+      const callSequence = commitCallSequences.get(message.toolCallId);
+      if (callSequence === undefined) {
+        continue;
+      }
+      const published = await deps.workspace?.hasPublishedOperation(
+        sessionId,
+        workspace.workspaceId,
+        message.toolCallId
+      );
+      // Only a commit whose operation reached the workspace operation log and
+      // whose Assistant Tool Call was made in a later Model Call can consume a
+      // page; a pending/retired candidate or a same-batch commit cannot.
+      if (published === true) {
+        commitSequences.push(callSequence);
+      }
+    }
+  }
+  const entries: ContextProjectionEntry[] = [];
+  for (const entry of candidates) {
     const message = entry.message;
     if (message.role !== "tool") {
       continue;
@@ -74,19 +324,78 @@ export async function buildProjectionPlan(
     if (message.metadata?.toolResultStatus !== "completed") {
       continue;
     }
-    if (message.metadata?.contextArtifactPage === true) {
+    const content = message.content ?? "";
+    if (content.length < deps.options.minProjectedChars) {
       continue;
     }
-    const toolName = message.metadata?.toolName;
+    const metadata = message.metadata;
+    const isPage = metadata?.contextArtifactPage === true;
+    if (isPage) {
+      const artifactRef = metadata.artifactId;
+      const artifactContentHash = metadata.contentHash;
+      const pageOffset = metadata.pageOffset;
+      const pageEndOffset = metadata.pageEndOffset;
+      if (
+        typeof artifactRef !== "string" ||
+        typeof artifactContentHash !== "string" ||
+        typeof pageOffset !== "number" ||
+        typeof pageEndOffset !== "number" ||
+        workspace === null ||
+        !coverageCovers(workspace, artifactRef, artifactContentHash, {
+          offset: pageOffset,
+          endOffset: pageEndOffset,
+        })
+      ) {
+        // Not covered yet: this is still the page the Agent just read.
+        continue;
+      }
+      const consumedAfterSequence = commitSequences
+        .filter((sequence) => sequence > entry.sequence)
+        .sort((left, right) => right - left)[0];
+      if (consumedAfterSequence === undefined) {
+        // A new read after the last published commit must be presented in
+        // full at least once; a later commit may consume it.
+        continue;
+      }
+      const base: Omit<ContextProjectionEntry, "presentation"> = {
+        sourceMessageId: message.id,
+        sourceSequence: entry.sequence,
+        sourceContentHash: contentHashOf(content),
+        artifactRef,
+        artifactContentHash,
+        pageRange: { offset: pageOffset, endOffset: pageEndOffset },
+        consumedAfterSequence,
+        readTool: CONTEXT_STATE_TOOL_NAMES.read,
+        workspaceId: workspace.workspaceId,
+        workspaceRevision: workspace.revision,
+      };
+      const findings = findingEntries(workspace, artifactRef);
+      const constraints = constraintEntries(workspace, artifactRef);
+      const distilled =
+        findings.length > 0 || constraints.length > 0
+          ? createDistilledEntry(
+              base,
+              workspace,
+              findings,
+              constraints,
+              message,
+              content.length
+            )
+          : undefined;
+      const projected =
+        distilled ??
+        createReferenceEntry(base, message, content.length);
+      if (projected !== undefined) {
+        entries.push(projected);
+      }
+      continue;
+    }
+    const toolName = metadata?.toolName;
     if (
       toolName === CONTEXT_STATE_TOOL_NAMES.read ||
       toolName === CONTEXT_STATE_TOOL_NAMES.workspace ||
       toolName === CONTEXT_STATE_TOOL_NAMES.commit
     ) {
-      continue;
-    }
-    const content = message.content ?? "";
-    if (content.length < deps.options.minProjectedChars) {
       continue;
     }
     const contentHash = contentHashOf(content);
@@ -102,75 +411,37 @@ export async function buildProjectionPlan(
       workspace !== null &&
       workspace.releaseCandidates?.includes(artifactRef) === true
     ) {
-      const findings = workspace.findings
-        .filter((finding) => finding.evidenceRefs.includes(artifactRef))
-        .slice(0, MAX_PROJECTION_FINDINGS)
-        .map((finding) => ({
-          id: finding.id,
-          statement: finding.statement,
-          kind: finding.kind,
-          evidenceRefs: finding.evidenceRefs.slice(0, MAX_PROJECTION_REFS),
-          ...(finding.assumptions === undefined
-            ? {}
-            : {
-                assumptions: finding.assumptions.slice(
-                  0,
-                  MAX_PROJECTION_NOTES
-                ),
-              }),
-          ...(finding.applicability === undefined
-            ? {}
-            : {
-                applicability: finding.applicability.slice(
-                  0,
-                  MAX_PROJECTION_NOTES
-                ),
-              }),
-        }));
-      const constraints = workspace.constraints
-        .filter((constraint) => constraint.evidenceRefs.includes(artifactRef))
-        .slice(0, MAX_PROJECTION_CONSTRAINTS)
-        .map((constraint) => ({
-          id: constraint.id,
-          text: constraint.text,
-          evidenceRefs: constraint.evidenceRefs.slice(0, MAX_PROJECTION_REFS),
-        }));
+      const findings = findingEntries(workspace, artifactRef);
+      const constraints = constraintEntries(workspace, artifactRef);
       if (findings.length > 0 || constraints.length > 0) {
-        const candidate: ContextProjectionEntry = {
-          ...base,
-          presentation: "distilled",
-          workspaceId: workspace.workspaceId,
-          workspaceRevision: workspace.revision,
+        const candidate = createDistilledEntry(
+          base,
+          workspace,
           findings,
           constraints,
-          uncertainties: workspace.uncertainties.slice(
-            0,
-            MAX_PROJECTION_UNCERTAINTIES
-          ),
-        };
-        // A retained-conclusion view that exceeds the P3 view bound or is not
-        // smaller than the body falls back to the reference view.
-        const rendered = renderProjectedToolContent(candidate, message);
-        if (
-          projectedContentIsBounded(rendered) &&
-          rendered.length < content.length
-        ) {
+          message,
+          content.length
+        );
+        if (candidate !== undefined) {
           entries.push(candidate);
           continue;
         }
       }
     }
-    const reference: ContextProjectionEntry = {
-      ...base,
-      presentation: "reference",
-    };
-    // Do not grow the request: a small body plus a reference envelope would
-    // cost more than presenting the body unchanged.
-    if (
-      renderProjectedToolContent(reference, message).length < content.length
-    ) {
+    const reference = createReferenceEntry(
+      base,
+      message,
+      content.length
+    );
+    if (reference !== undefined) {
       entries.push(reference);
     }
+  }
+  if (entries.length > deps.options.maxEntries) {
+    throw new ProjectionPlanLimitError(
+      entries.length,
+      deps.options.maxEntries
+    );
   }
   if (entries.length === 0) {
     return undefined;

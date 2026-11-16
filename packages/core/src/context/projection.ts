@@ -16,8 +16,9 @@ const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
 
 /** Bounds for one trusted projection entry. */
-export const MAX_PROJECTION_ENTRIES = 16;
+export const MAX_PROJECTION_ENTRIES = 128;
 export const MAX_PROJECTION_REFS = 32;
+export const MAX_PROJECTION_RANGES = 16;
 export const MAX_PROJECTION_FINDINGS = 6;
 export const MAX_PROJECTION_CONSTRAINTS = 6;
 export const MAX_PROJECTION_UNCERTAINTIES = 4;
@@ -42,6 +43,58 @@ function invalidRequest(message: string): ContextError {
  */
 export function projectedContentHashOf(content: string): string {
   return `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+}
+
+function validateEvidenceArray(
+  value: unknown,
+  label: string
+): void {
+  if (!Array.isArray(value) || value.length > MAX_PROJECTION_REFS) {
+    throw invalidRequest(`${label} is invalid`);
+  }
+  for (const [index, raw] of value.entries()) {
+    const refLabel = `${label}[${index}]`;
+    if (!isRecord(raw) || !isNonEmptyString(raw.ref)) {
+      throw invalidRequest(`${refLabel} is invalid`);
+    }
+    if (
+      raw.contentHash !== undefined &&
+      (typeof raw.contentHash !== "string" ||
+        !CONTENT_HASH_PATTERN.test(raw.contentHash))
+    ) {
+      throw invalidRequest(`${refLabel}.contentHash is invalid`);
+    }
+    if (
+      raw.freshness !== undefined &&
+      raw.freshness !== "current" &&
+      raw.freshness !== "recent" &&
+      raw.freshness !== "historical" &&
+      raw.freshness !== "unknown"
+    ) {
+      throw invalidRequest(`${refLabel}.freshness is invalid`);
+    }
+    if (raw.ranges !== undefined) {
+      if (
+        !Array.isArray(raw.ranges) ||
+        raw.ranges.length > MAX_PROJECTION_RANGES
+      ) {
+        throw invalidRequest(`${refLabel}.ranges is invalid`);
+      }
+      for (const range of raw.ranges) {
+        if (
+          !isRecord(range) ||
+          typeof range.offset !== "number" ||
+          !Number.isInteger(range.offset) ||
+          range.offset < 0 ||
+          typeof range.endOffset !== "number" ||
+          !Number.isInteger(range.endOffset) ||
+          range.endOffset < range.offset
+        ) {
+          throw invalidRequest(`${refLabel}.ranges is invalid`);
+        }
+      }
+    }
+  }
 }
 
 function validateStringArray(
@@ -109,6 +162,42 @@ function validateEntry(
     }
   }
   if (
+    (raw.artifactContentHash === undefined) !==
+    (raw.pageRange === undefined)
+  ) {
+    throw invalidRequest(
+      `${label} artifactContentHash and pageRange must be provided together`
+    );
+  }
+  if (
+    raw.artifactContentHash !== undefined &&
+    (typeof raw.artifactContentHash !== "string" ||
+      !CONTENT_HASH_PATTERN.test(raw.artifactContentHash))
+  ) {
+    throw invalidRequest(`${label}.artifactContentHash is invalid`);
+  }
+  if (raw.pageRange !== undefined) {
+    if (
+      raw.consumedAfterSequence === undefined ||
+      typeof raw.consumedAfterSequence !== "number" ||
+      !Number.isInteger(raw.consumedAfterSequence) ||
+      raw.consumedAfterSequence <= raw.sourceSequence
+    ) {
+      throw invalidRequest(`${label}.consumedAfterSequence is invalid`);
+    }
+    if (
+      !isRecord(raw.pageRange) ||
+      typeof raw.pageRange.offset !== "number" ||
+      !Number.isInteger(raw.pageRange.offset) ||
+      raw.pageRange.offset < 0 ||
+      typeof raw.pageRange.endOffset !== "number" ||
+      !Number.isInteger(raw.pageRange.endOffset) ||
+      raw.pageRange.endOffset < raw.pageRange.offset
+    ) {
+      throw invalidRequest(`${label}.pageRange is invalid`);
+    }
+  }
+  if (
     raw.workspaceId !== undefined &&
     (!isNonEmptyString(raw.workspaceId) || raw.workspaceId.length > 128)
   ) {
@@ -158,6 +247,12 @@ function validateEntry(
         `${findingLabel}.evidenceRefs`,
         MAX_PROJECTION_REFS
       );
+      if (finding.evidence !== undefined) {
+        validateEvidenceArray(
+          finding.evidence,
+          `${findingLabel}.evidence`
+        );
+      }
       if (finding.assumptions !== undefined) {
         validateStringArray(
           finding.assumptions,
@@ -200,6 +295,12 @@ function validateEntry(
         `${constraintLabel}.evidenceRefs`,
         MAX_PROJECTION_REFS
       );
+      if (constraint.evidence !== undefined) {
+        validateEvidenceArray(
+          constraint.evidence,
+          `${constraintLabel}.evidence`
+        );
+      }
     }
   }
   if (raw.uncertainties !== undefined) {
@@ -304,7 +405,23 @@ export function validateProjectionReceipt(
         `projection receipt does not match entry ${entry.sourceMessageId}`
       );
     }
-    if (entry.presentation === "distilled") {
+    if (entry.pageRange !== undefined) {
+      if (
+        verified.artifactContentHash !== entry.artifactContentHash ||
+        verified.pageRange?.offset !== entry.pageRange.offset ||
+        verified.pageRange?.endOffset !== entry.pageRange.endOffset ||
+        verified.consumedAfterSequence !== entry.consumedAfterSequence
+      ) {
+        throw invalidContext(
+          `projection receipt does not bind the consumed page for ${entry.sourceMessageId}`
+        );
+      }
+    }
+    if (
+      (entry.presentation === "distilled" ||
+        entry.pageRange !== undefined) &&
+      entry.workspaceId !== undefined
+    ) {
       const workspace = receipt.workspaces.find(
         (candidate) => candidate.workspaceId === entry.workspaceId
       );
@@ -362,19 +479,45 @@ export function renderProjectedToolContent(
   }
   const status = source.metadata.toolResultStatus;
   const externalExecutionId = source.metadata.externalExecutionId;
+  const isPage = entry.pageRange !== undefined;
+  if (isPage) {
+    if (
+      source.metadata?.contextArtifactPage !== true ||
+      source.metadata.artifactId !== entry.artifactRef ||
+      source.metadata.contentHash !== entry.artifactContentHash ||
+      source.metadata.pageOffset !== entry.pageRange!.offset ||
+      source.metadata.pageEndOffset !== entry.pageRange!.endOffset
+    ) {
+      throw invalidContext(
+        `projection source ${source.id} is not the declared consumed page`
+      );
+    }
+  }
+  const artifactContentHash = isPage
+    ? entry.artifactContentHash!
+    : entry.sourceContentHash;
   if (entry.presentation === "reference") {
-    const { preview, truncated } = previewOf(source.content ?? "");
+    const preview = isPage
+      ? undefined
+      : previewOf(source.content ?? "");
     return JSON.stringify({
       status,
       ...(externalExecutionId === undefined ? {} : { externalExecutionId }),
       presentation: "reference",
       artifactRef: entry.artifactRef,
-      contentHash: entry.sourceContentHash,
-      bodyAvailable: true,
-      analysisState: "not_analyzed",
+      contentHash: artifactContentHash,
+      ...(isPage
+        ? {
+            pageRange: entry.pageRange,
+            consumed: true,
+          }
+        : {
+            bodyAvailable: true,
+            analysisState: "not_analyzed",
+            preview: preview!.preview,
+            previewTruncated: preview!.truncated,
+          }),
       coverage: { complete: false, reason: "body_not_presented" },
-      preview,
-      previewTruncated: truncated,
       readWith: entry.readTool,
     });
   }
@@ -383,7 +526,10 @@ export function renderProjectedToolContent(
     ...(externalExecutionId === undefined ? {} : { externalExecutionId }),
     presentation: "distilled",
     artifactRef: entry.artifactRef,
-    contentHash: entry.sourceContentHash,
+    contentHash: artifactContentHash,
+    ...(isPage
+      ? { pageRange: entry.pageRange, consumed: true }
+      : {}),
     workspaceId: entry.workspaceId,
     workspaceRevision: entry.workspaceRevision,
     findings: (entry.findings ?? []).map((finding) => ({
@@ -391,6 +537,9 @@ export function renderProjectedToolContent(
       statement: finding.statement,
       kind: finding.kind,
       evidenceRefs: finding.evidenceRefs,
+      ...(finding.evidence === undefined
+        ? {}
+        : { evidence: finding.evidence }),
       ...(finding.assumptions === undefined
         ? {}
         : { assumptions: finding.assumptions }),
@@ -402,6 +551,9 @@ export function renderProjectedToolContent(
       id: constraint.id,
       text: constraint.text,
       evidenceRefs: constraint.evidenceRefs,
+      ...(constraint.evidence === undefined
+        ? {}
+        : { evidence: constraint.evidence }),
     })),
     uncertainties: entry.uncertainties ?? [],
     coverage: { complete: false, reason: "body_not_presented" },
