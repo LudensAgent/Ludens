@@ -285,6 +285,27 @@ test("discover matches tokens that span different fields", () => {
   assert.equal(result.items[0]?.matchedBy, "fields");
 });
 
+test("discover finds a package by its registered tool name", () => {
+  const catalog = createToolPackageCatalog([
+    packageInput("work-access", {
+      title: "Work access",
+      description: "Bounded work operations.",
+      toolNames: ["fixture__perform_work"],
+    }),
+    packageInput("other-access", {
+      title: "Other access",
+      description: "Unrelated operations.",
+      toolNames: ["other__tool"],
+    }),
+  ]);
+  const result = catalog.discover({ query: "fixture__perform_work" });
+  assert.deepEqual(
+    result.items.map((item) => item.id),
+    ["work-access"]
+  );
+  assert.equal(result.items[0]?.matchedBy, "fields");
+});
+
 test("discover rejects malformed requests", () => {
   const catalog = createToolPackageCatalog([packageInput("alpha")]);
   const cases: Array<{ name: string; request: unknown; code: string }> = [

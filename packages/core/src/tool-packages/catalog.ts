@@ -30,7 +30,7 @@ export const DEFAULT_TOOL_PACKAGE_CATALOG_LIMITS = {
 } as const satisfies ToolPackageCatalogLimits;
 
 const EMPTY_RESULT_HINT =
-  "No matching tool packages. Try a package id, title, description, or tag query.";
+  "No matching tool packages. Try a package id, title, description, tag, or tool name query.";
 
 /**
  * Keeps the configured budget large enough for ordinary entries. An escaped
@@ -240,8 +240,18 @@ function matchRank(
   if (includesAll(normalizedTags)) {
     return { rank: 4, matchedBy: "tags" };
   }
-  const combined =
-    `${id} ${title} ${description} ${normalizedTags}`.toLowerCase();
+  // Tool names are searchable metadata, not schema disclosure: an Agent that
+  // learned an executionToolName from capability__list can find the package
+  // that exposes it without a separate reverse index.
+  const combined = [
+    id,
+    title,
+    description,
+    normalizedTags,
+    ...pkg.manifest.toolNames,
+  ]
+    .join(" ")
+    .toLowerCase();
   return includesAll(combined)
     ? { rank: 5, matchedBy: "fields" }
     : undefined;

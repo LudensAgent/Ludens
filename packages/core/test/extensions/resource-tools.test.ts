@@ -9,7 +9,10 @@ import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
 import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
 import type { ResourceView } from "@ludens/core/extensions/resources.ts";
-import type { ResourceProvider } from "@ludens/core/extensions/types.ts";
+import type {
+  CognitiveProvider,
+  ResourceProvider,
+} from "@ludens/core/extensions/types.ts";
 import type { ContextEntry } from "@ludens/core/context/types.ts";
 import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
 import { createToolRegistry } from "@ludens/core/tools/registry.ts";
@@ -113,6 +116,98 @@ test("resource__query returns bounded entries and a reusable ref", async () => {
     documentId: "rules",
     contentHash: "hash_1",
   });
+});
+
+test("resource__query preserves entry evidence and validity fields", async () => {
+  const cognitive: CognitiveProvider = {
+    id: "cognitive_1",
+    kind: "cognitive",
+    scope: "general",
+    async query() {
+      return completeResult({
+        entries: [
+          resourceEntry({
+            id: "estimate",
+            type: "state",
+            source: "cognitive",
+            content: "Estimated 20 minutes to gather the required stone.",
+            provenance: "inferred",
+            freshness: "recent",
+            expiresAt: 9_999,
+            references: ["observation:1"],
+            synthetic: true,
+            metadata: {
+              assumptions: ["stone pickaxe is available"],
+              confidence: 0.6,
+              resourceProviderId: "forged_provider",
+              resourceKind: "memory",
+            },
+          }),
+        ],
+      });
+    },
+  };
+  const { dispatcher } = setup([cognitive]);
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__query", {
+        source: "cognitive",
+        query: "estimate the gathering time",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(result.status, "completed");
+  const entry = entriesOf(json(result.content))[0];
+  assert.deepEqual(entry.metadata, {
+    assumptions: ["stone pickaxe is available"],
+    confidence: 0.6,
+    resourceKind: "cognitive",
+    resourceProviderId: "cognitive_1",
+  });
+  assert.deepEqual(entry.references, ["observation:1"]);
+  assert.equal(entry.expiresAt, 9_999);
+  assert.equal(entry.synthetic, true);
+});
+
+test("resource__read preserves entry evidence and validity fields", async () => {
+  const knowledge = knowledgeProvider({
+    async read() {
+      return {
+        ref: { providerId: "knowledge_1", documentId: "rules" },
+        entry: knowledgeEntry({
+          id: "rules",
+          sourceId: "rules",
+          content: "Rule text",
+          references: ["rule:1"],
+          expiresAt: 8_888,
+          metadata: { section: "overview" },
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const { dispatcher } = setup([knowledge]);
+  const [result] = await dispatcher.dispatch(
+    [
+      toolCall("call_1", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "rules",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(result.status, "completed");
+  const body = json(result.content);
+  const entry = body.entry as Record<string, unknown>;
+  assert.deepEqual(entry.metadata, {
+    section: "overview",
+    resourceKind: "knowledge",
+    resourceProviderId: "knowledge_1",
+  });
+  assert.deepEqual(entry.references, ["rule:1"]);
+  assert.equal(entry.expiresAt, 8_888);
 });
 
 test("resource__read follows an exact ref and reports null as not found", async () => {
