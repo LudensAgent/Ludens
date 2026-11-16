@@ -4,6 +4,15 @@ These examples are pure-local composition checks. They use fake models,
 fixture providers, and fixture execution ports. They do not measure
 real-model autonomy, game capability, or provider cost.
 
+The current run/configuration/extension contract is documented in
+`docs/runtime/mind-runtime.md`. `cognition.ts` is the recommended reference
+entry for the Final acceptance composition.
+
+These example files import the package source by relative path because this
+repository has no root workspace link. They are not the external-consumer
+check; that is recorded separately in the Final task document using a temporary
+`node_modules/@ludens/core` link and the documented public subpaths.
+
 | Example | Shows |
 |---|---|
 | `run.ts` | Minimal adapter-backed loop with a resident tool. |
@@ -14,7 +23,7 @@ Run with Node 24's type stripping:
 
 ```bash
 node examples/mind-runtime/cognition.ts            # direct user trigger
-node examples/mind-runtime/cognition.ts --event    # game_event trigger + signal
+node examples/mind-runtime/cognition.ts --event    # game_event trigger
 node examples/mind-runtime/cognition.ts --deny-work # inject a permission denial
 ```
 
@@ -61,3 +70,29 @@ Real cost / cache benefit: Not Measured
 A scripted model following this sequence does not prove that a model will
 choose cognition or behavior appropriately. That requires a recorded real-model
 evaluation with non-scripted tool choices.
+
+## Final acceptance check
+
+From the repository root, with Node 24:
+
+```bash
+node examples/mind-runtime/run.ts
+node examples/mind-runtime/tool-disclosure.ts
+node examples/mind-runtime/cognition.ts
+node examples/mind-runtime/cognition.ts --event
+node examples/mind-runtime/cognition.ts --deny-work
+```
+
+The scripts exit non-zero on an unexpected exception. Their structured output
+is the evidence: trigger, tool order, `endReason`/`runStatus`, permission
+denials/errors, `needsHuman`, execution ids/status/summary, workspace revision,
+projection/context-state counts, and configuration. `finalMessage` is the
+scripted model's statement, not execution evidence.
+
+`--deny-work` must report `permission_denied`, zero executions, and
+`needsHuman: true`. `--event` must use a game-event trigger.
+
+Final mechanism checks (2026-11-16, Node v24.14.1): Core typecheck exit 0;
+Core suite 1702 pass; `cognition.ts` direct/event/deny-work exit 0; file-backed
+sequential restart test 1 pass. Real model, real game, and cost remain Not Run /
+Not Measured.

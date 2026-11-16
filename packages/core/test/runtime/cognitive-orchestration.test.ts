@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import {
   createInMemoryWorkingContextPersistence,
@@ -42,7 +42,7 @@ import {
 } from "../agent/helpers.ts";
 import { createEconomicEstimateProvider } from "../extensions/fixtures/reference-providers.ts";
 import { testTool } from "../tools/helpers.ts";
-import { createRuntimeHarness } from "./helpers.ts";
+import { createRuntimeHarness, waitFor } from "./helpers.ts";
 
 const profiles = buildReasoningProfiles({
   provider: "fake",
@@ -104,6 +104,7 @@ function requestTextOf(provider: FakeProvider, index: number): string {
 function createFakePort(binding: ExecutionBinding): {
   port: ExecutionPort;
   starts: ExternalExecutionRequest[];
+  emit(event: ExternalExecutionEvent): void;
 } {
   const listeners = new Set<
     (event: ExternalExecutionEvent) => void
@@ -111,6 +112,11 @@ function createFakePort(binding: ExecutionBinding): {
   const starts: ExternalExecutionRequest[] = [];
   return {
     starts,
+    emit(event) {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    },
     port: {
       binding,
       async start(request) {
@@ -830,6 +836,259 @@ test("only an explicit authorized call starts bounded behavior", async (t) => {
         assert.equal(metadataOf(workResult).toolResultStatus, "failed");
         assert.equal(metadataOf(workResult).errorCode, "permission_denied");
       }
+    });
+  }
+});
+
+interface NoticeCase {
+  label: "failed" | "completed";
+  type: "failed" | "completed";
+  summary: string;
+  conflict?: (executionId: string) => string;
+  uncertainty: (executionId: string) => string;
+}
+
+async function runNoticeScenario(
+  t: TestContext,
+  item: NoticeCase
+): Promise<void> {
+  const notifyProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 6,
+      maxToolCalls: 12,
+    },
+  });
+  let workspaceId = "";
+  let executionId = "";
+  let nextId = 0;
+  const workspaceStore = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: () => 1_000,
+    generateId: (prefix) => `${prefix}_${++nextId}`,
+  });
+  const execution = createFakePort(executionBinding);
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_list",
+        name: "capability__list",
+        arguments: { query: "work" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_discover",
+        name: "system_tools__discover",
+        arguments: { query: "fixture__perform_work" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_load",
+        name: "system_tools__load",
+        arguments: { packageId: "work-access" },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_work",
+        name: "fixture__perform_work",
+        arguments: { value: "north" },
+      },
+    ]),
+    () =>
+      toolResponse([
+        {
+          id: "call_reflect",
+          name: "context__workspace",
+          arguments: {
+            operation: "update",
+            workspaceId,
+            expectedRevision: 1,
+            ...(item.conflict === undefined
+              ? {}
+              : { addConflicts: [item.conflict(executionId)] }),
+            addUncertainties: [item.uncertainty(executionId)],
+          },
+        },
+      ]),
+    textResponse("reflected"),
+  ]);
+  const harness = await createRuntimeHarness(provider, notifyProfiles, {
+    adapter: {
+      adapter: referenceAdapter([workCapability()]),
+      binding: adapterBinding,
+      principalKey: "user_f6",
+    },
+    tools: {
+      accessPolicy: {
+        async check() {
+          return { allowed: true as const };
+        },
+      },
+    },
+    toolPackages: {
+      mode: "progressive",
+      packages: [...createReferenceToolPackages(), workPackage()],
+      preloadedPackageIds: ["context-management", "capability-access"],
+      limits: { maxSchemaTokens: 24_000 },
+    },
+    contextState: {
+      enabled: true,
+      workspace: { store: workspaceStore },
+    },
+    execution: {
+      journal: createInMemoryExecutionJournal(),
+      port: execution.port,
+      tools: (runtime) => [workTool(runtime)],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_f6",
+  });
+  const workspace = await workspaceStore.create({
+    sessionId: session.id,
+    summary: "Work task",
+  });
+  workspaceId = workspace.workspaceId;
+
+  const first = await runtime.run({
+    trigger: { type: "user_input", content: "do the bounded work" },
+  });
+  assert.equal(first.status, "completed", item.label);
+  assert.equal(first.endReason, "external_handoff", item.label);
+  assert.equal(provider.requests.length, 4, item.label);
+  assert.equal(execution.starts.length, 1, item.label);
+  executionId = execution.starts[0]?.executionId ?? "";
+  assert.notEqual(executionId, "", item.label);
+
+  const terminal: ExternalExecutionEvent = {
+    eventId: `evt_${item.type}`,
+    executionId,
+    revision: 2,
+    occurredAt: 2_000,
+    type: item.type,
+    summary: item.summary,
+    snapshot: {
+      executionId,
+      status: item.type,
+      revision: 2,
+      observedAt: 2_000,
+      summary: item.summary,
+      ...(item.type === "failed"
+        ? {
+            error: {
+              code: "fixture_failure",
+              message: "the fixture work failed",
+            },
+          }
+        : {}),
+    },
+  };
+  execution.emit(terminal);
+  await waitFor(
+    () => provider.requests.length >= 6,
+    `${item.label} notice wakeup`
+  );
+  await waitFor(
+    async () =>
+      (await workspaceStore.get(session.id, workspaceId))?.revision === 2,
+    `${item.label} workspace reflection update`
+  );
+  await waitFor(
+    async () =>
+      (await runtime.getSessionStatus(session.id)).activeRun === undefined,
+    `${item.label} notice Run finalized`
+  );
+
+  const NOTICE_REQUEST = 4;
+  const noticeText =
+    provider.requests[NOTICE_REQUEST]?.messages
+      .map((message) => message.content ?? "")
+      .join("\n") ?? "";
+  assert.ok(noticeText.includes(executionId), item.label);
+  assert.ok(noticeText.includes(item.summary), item.label);
+  assert.equal(
+    toolNamesAt(provider, NOTICE_REQUEST).includes("fixture__perform_work"),
+    false,
+    item.label
+  );
+  for (const toolName of ["context__workspace", "capability__list"]) {
+    assert.equal(
+      toolNamesAt(provider, NOTICE_REQUEST).includes(toolName),
+      true,
+      `${item.label}: ${toolName}`
+    );
+  }
+
+  const active = await workspaceStore.get(session.id, workspaceId);
+  const expectedConflict = item.conflict?.(executionId);
+  assert.equal(active?.revision, 2, item.label);
+  assert.deepEqual(
+    active?.conflicts,
+    expectedConflict === undefined ? [] : [expectedConflict],
+    item.label
+  );
+  assert.equal(
+    active?.uncertainties.includes(item.uncertainty(executionId)),
+    true,
+    item.label
+  );
+
+  const runs = await harness.storage.read((stores) =>
+    stores.sessions.listRuns(session.id)
+  );
+  assert.equal(runs.length, 2, item.label);
+  assert.notEqual(runs[0]?.id, runs[1]?.id, item.label);
+
+  const requestsBeforeRedelivery = provider.requests.length;
+  execution.emit(terminal);
+  const redelivered = await runtime.deliverPendingNotices(session.id);
+  assert.equal(redelivered, 0, item.label);
+  assert.equal(execution.starts.length, 1, item.label);
+  assert.equal(
+    provider.requests.length,
+    requestsBeforeRedelivery,
+    item.label
+  );
+  const runsAfterRedelivery = await harness.storage.read((stores) =>
+    stores.sessions.listRuns(session.id)
+  );
+  assert.equal(runsAfterRedelivery.length, 2, item.label);
+  const afterRedelivery = await workspaceStore.get(
+    session.id,
+    workspaceId
+  );
+  assert.equal(afterRedelivery?.revision, 2, item.label);
+}
+
+test("terminal execution notices wake a new Run and update the workspace", async (t) => {
+  const cases: NoticeCase[] = [
+    {
+      label: "failed",
+      type: "failed",
+      summary: "fixture work failed",
+      conflict: (executionId) =>
+        `Execution ${executionId} failed: fixture work failed; the goal is not proven complete.`,
+      uncertainty: () => "The bounded work did not complete.",
+    },
+    {
+      label: "completed",
+      type: "completed",
+      summary: "fixture work completed",
+      uncertainty: (executionId) =>
+        `Execution ${executionId} completed, but no goal outcome was observed.`,
+    },
+  ];
+  for (const item of cases) {
+    await t.test(item.label, async (t2) => {
+      await runNoticeScenario(t2, item);
     });
   }
 });

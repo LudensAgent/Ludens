@@ -12,6 +12,7 @@ import type { ResourceView } from "@ludens/core/extensions/resources.ts";
 import type {
   CognitiveProvider,
   ResourceProvider,
+  ResourceQueryLimits,
 } from "@ludens/core/extensions/types.ts";
 import type { ContextEntry } from "@ludens/core/context/types.ts";
 import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
@@ -32,12 +33,15 @@ import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";
 
 const TOOL_ACCESS = { ...TEST_ACCESS, sessionId: "ses_test" };
 
-function serviceFor(providers: ResourceProvider[]) {
+function serviceFor(
+  providers: ResourceProvider[],
+  limits: ResourceQueryLimits = TEST_LIMITS
+) {
   const viewRef = { current: resourceView(providers) };
   return createResourceService({
     access: TOOL_ACCESS,
     view: () => viewRef.current,
-    limits: TEST_LIMITS,
+    limits,
     clock: () => 1_000,
     generateRequestId: () => "req_1",
   });
@@ -58,8 +62,11 @@ function entriesOf(value: Record<string, unknown>): Array<
   return entries as Array<Record<string, unknown>>;
 }
 
-function setup(providers: ResourceProvider[]) {
-  const service = serviceFor(providers);
+function setup(
+  providers: ResourceProvider[],
+  limits: ResourceQueryLimits = TEST_LIMITS
+) {
+  const service = serviceFor(providers, limits);
   const registry = createToolRegistry();
   for (const tool of createResourceTools({ service })) {
     registry.register(tool);
@@ -208,6 +215,106 @@ test("resource__read preserves entry evidence and validity fields", async () => 
   });
   assert.deepEqual(entry.references, ["rule:1"]);
   assert.equal(entry.expiresAt, 8_888);
+});
+
+test("final serialized responses obey the response byte budget", async () => {
+  const knowledge = knowledgeProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          knowledgeEntry({
+            id: "rules",
+            sourceId: "rules",
+            content: "Rule text",
+            metadata: { note: "假设与证据" },
+          }),
+        ],
+        references: [
+          documentReference({ id: "ref", documentId: "rules" }),
+        ],
+      });
+    },
+    async read() {
+      return {
+        ref: { providerId: "knowledge_1", documentId: "rules" },
+        entry: knowledgeEntry({
+          id: "rules",
+          sourceId: "rules",
+          content: "Rule text",
+          metadata: { note: "假设与证据" },
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const calls = [
+    {
+      label: "query",
+      // Pinned from the reviewed fixture; guards against silent payload drift.
+      expectedFinalBytes: 764,
+      call: toolCall("call_1", "resource__query", {
+        source: "knowledge",
+        query: "rules",
+      }),
+    },
+    {
+      label: "read",
+      expectedFinalBytes: 578,
+      call: toolCall("call_1", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "rules",
+      }),
+    },
+  ];
+  for (const item of calls) {
+    const wide = setup([knowledge]);
+    const [wideResult] = await wide.dispatcher.dispatch(
+      [item.call],
+      testContext()
+    );
+    assert.equal(wideResult.status, "completed", item.label);
+    const measuredBytes = Buffer.byteLength(wideResult.content ?? "", "utf8");
+    assert.equal(measuredBytes, item.expectedFinalBytes, item.label);
+
+    const exact = setup([knowledge], {
+      ...TEST_LIMITS,
+      maxResponseBytes: item.expectedFinalBytes,
+    });
+    const [exactResult] = await exact.dispatcher.dispatch(
+      [item.call],
+      testContext()
+    );
+    assert.equal(exactResult.status, "completed", `${item.label} at limit`);
+    assert.equal(
+      Buffer.byteLength(exactResult.content ?? "", "utf8"),
+      item.expectedFinalBytes,
+      `${item.label} at limit`
+    );
+
+    const tight = setup([knowledge], {
+      ...TEST_LIMITS,
+      maxResponseBytes: item.expectedFinalBytes - 1,
+    });
+    const [tightResult] = await tight.dispatcher.dispatch(
+      [item.call],
+      testContext()
+    );
+    assert.equal(tightResult.status, "failed", item.label);
+    const metadata = tightResult.metadata as Record<string, unknown>;
+    assert.equal(
+      metadata.errorCode,
+      "response_budget_exceeded",
+      item.label
+    );
+    assert.equal(metadata.maxBytes, item.expectedFinalBytes - 1, item.label);
+    assert.equal(metadata.actualBytes, item.expectedFinalBytes, item.label);
+    assert.equal(
+      tightResult.content?.includes("Rule text"),
+      false,
+      item.label
+    );
+  }
 });
 
 test("resource__read follows an exact ref and reports null as not found", async () => {

@@ -240,12 +240,24 @@ try {
   console.log(
     JSON.stringify({
       status: result.status,
+      endReason: result.endReason,
       modelCalls: result.modelCallCount,
       toolCalls: result.toolCallCount,
       lastTool: lastTool?.message.content,
     })
   );
 } finally {
-  await runtime.shutdown();
-  await storage.close();
+  const cleanup = await runtime.shutdown();
+  if (cleanup.status !== "completed" || cleanup.pending.length > 0) {
+    process.stderr.write(
+      `shutdown incomplete: ${JSON.stringify({
+        status: cleanup.status,
+        pending: cleanup.pending,
+        failed: cleanup.failed,
+      })}\n`
+    );
+    process.exitCode = 1;
+  } else {
+    await storage.close();
+  }
 }
