@@ -168,7 +168,7 @@ export interface MindRuntimeContextStateProjectionOptions {
   /** Results below this many UTF-16 code units keep their original body. */
   minProjectedChars?: number;
 
-  /** Maximum projected results per Model Call; defaults to 8. */
+  /** Maximum projected results per Model Call; defaults to 64. */
   maxEntries?: number;
 }
 

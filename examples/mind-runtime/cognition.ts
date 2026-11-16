@@ -552,6 +552,7 @@ try {
     JSON.stringify(
       {
         status: run.status,
+        endReason: run.endReason,
         modelCalls: run.modelCallCount,
         toolCalls: run.toolCallCount,
         trigger: eventTrigger ? "game_event" : "user_input",
@@ -615,6 +616,17 @@ try {
     )
   );
 } finally {
-  await runtime.shutdown();
-  await storage.close();
+  const cleanup = await runtime.shutdown();
+  if (cleanup.status !== "completed" || cleanup.pending.length > 0) {
+    process.stderr.write(
+      `shutdown incomplete: ${JSON.stringify({
+        status: cleanup.status,
+        pending: cleanup.pending,
+        failed: cleanup.failed,
+      })}\n`
+    );
+    process.exitCode = 1;
+  } else {
+    await storage.close();
+  }
 }

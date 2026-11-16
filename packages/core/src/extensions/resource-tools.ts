@@ -126,6 +126,31 @@ function serializedQueryResult(
   };
 }
 
+const RESPONSE_BUDGET_ERROR = "response_budget_exceeded";
+
+function finalBudgetFailure(
+  content: string,
+  limit: number,
+  toolName: string
+): ToolHandlerResult | undefined {
+  const actualBytes = Buffer.byteLength(content, "utf8");
+  if (actualBytes <= limit) {
+    return undefined;
+  }
+  return {
+    status: "failed",
+    content:
+      `Resource response exceeded the response byte budget ` +
+      `(${actualBytes} > ${limit}); narrow the query or request a smaller page.`,
+    metadata: {
+      toolName,
+      errorCode: RESPONSE_BUDGET_ERROR,
+      maxBytes: limit,
+      actualBytes,
+    },
+  };
+}
+
 function failureResult(
   error: unknown,
   toolName: string
@@ -215,9 +240,18 @@ async function handleQuery(
   const call = service.createCallContext(context.signal);
   try {
     const result = await service.query(queryArgs(args), call);
+    const content = JSON.stringify(serializedQueryResult(result));
+    const overBudget = finalBudgetFailure(
+      content,
+      call.limits.maxResponseBytes,
+      "resource__query"
+    );
+    if (overBudget !== undefined) {
+      return overBudget;
+    }
     return {
       status: "completed",
-      content: JSON.stringify(serializedQueryResult(result)),
+      content,
       metadata: {
         toolName: "resource__query",
         generation: call.generation,
@@ -274,9 +308,18 @@ async function handleRead(
         },
       };
     }
+    const content = JSON.stringify(serializedReadResult(result, ref));
+    const overBudget = finalBudgetFailure(
+      content,
+      call.limits.maxResponseBytes,
+      "resource__read"
+    );
+    if (overBudget !== undefined) {
+      return overBudget;
+    }
     return {
       status: "completed",
-      content: JSON.stringify(serializedReadResult(result, ref)),
+      content,
       metadata: {
         toolName: "resource__read",
         generation: call.generation,
@@ -328,9 +371,18 @@ async function handleCapabilityList(
       },
       call
     );
+    const content = JSON.stringify(page);
+    const overBudget = finalBudgetFailure(
+      content,
+      call.limits.maxResponseBytes,
+      "capability__list"
+    );
+    if (overBudget !== undefined) {
+      return overBudget;
+    }
     return {
       status: "completed",
-      content: JSON.stringify(page),
+      content,
       metadata: {
         toolName: "capability__list",
         generation: call.generation,

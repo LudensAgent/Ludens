@@ -1,6 +1,9 @@
 # F6 Task: Situation-driven Cognitive and Capability Orchestration
 
-- Status: In progress
+- Status: F6 Mechanism Implementation: Complete (R1/R2 closed)
+- Model Evaluation: Pending
+- Domain Integration: Pending
+- Real Cost Measurement: Not Measured
 - Source spec: `ops/mind-runtime/ludens-mindruntime-f6-cognitive-orchestration-development-zh.md`
 - Baseline: `422d1eb` on `dev/mind-runtime` (F5 audit tail closed)
 - Branch: `dev/mind-runtime`
@@ -88,11 +91,20 @@ No new `CognitiveOrchestrator`, `SituationManager`, `CognitiveJobManager`,
 ### 3.1 Public contract decision
 
 No new package subpath, public option, tool, provider kind, descriptor field,
-or `matchedBy` variant. The only production behavior change is G1: the
-existing catalog `fields` match includes `manifest.toolNames`. This uses the
-already-public discovery result shape and does not expose schemas or grant
-anything. The `resource-access` guide text is package documentation, not a
-public API.
+or `matchedBy` variant. Production behavior changes remain additive and
+scoped:
+
+1. G1 in F6.2: the existing catalog `fields` match includes
+   `manifest.toolNames`, using the already-public discovery result shape.
+2. F6.4: resource Tool Results preserve existing entry `metadata`,
+   `references`, `expiresAt`, and `synthetic`; no new field type.
+3. F6-Final R1: the resource tools reject a final serialized response that
+   exceeds the existing `maxResponseBytes` after derived `ref`/`requestedRef`
+   fields are added, returning `response_budget_exceeded` without partial
+   JSON.
+
+None exposes schemas, grants execution, or changes an existing default. The
+`resource-access` guide text is package documentation, not a public API.
 
 ### 3.2 Short vs long, cost, cancellation
 
@@ -135,12 +147,13 @@ public API.
 
 | Batch | Status | Review | Commit |
 |---|---|---|---|
-| F6.1 | Complete (audit/decisions) | Pending batch review with F6.2 docs | docs final |
+| F6.1 | Complete (audit/decisions) | Included in F6.2–F6.6 reviews | `56e6bde` |
 | F6.2 | Complete (code committed) | Standards 2 rounds PASS; Spec 2 rounds PASS | `75aad80` |
-| F6.3 | Complete (code commit pending) | Standards 2 rounds PASS; Spec 2 rounds PASS | — |
+| F6.3 | Complete | Standards 2 rounds PASS; Spec 2 rounds PASS | `8bbb95f` |
 | F6.4 | Complete (code committed) | Standards 3 rounds PASS; Spec 3 rounds PASS | `7aca584` |
 | F6.5 | Complete | Standards PASS; Spec PASS | `6d4f34b` |
 | F6.6 | Complete | Standards 3 rounds PASS; Spec 3 rounds PASS | `ed470b3` |
+| F6-Final R1/R2 | Complete | Standards 2 rounds PASS; Spec 2 rounds PASS | `293c235` |
 
 ### 6.1 F6.2 — Progressive discovery (record)
 
@@ -254,7 +267,7 @@ public API.
   notes; forged-identity and direct read tests added). Spec round 1 PASS with
   T18 partial and a weak transcript assertion; a bounded conflict scenario and
   exact page/transcript equality and T18 time/inference assertions were added.
-  Round 2 pending final confirmation.
+  Standards and Spec round 3 PASS on the final diff.
 - Deferred/cited: same-range re-read and same-batch read+commit remain covered
   by the F5 regression suites; F6.4 adds the P7-to-F5 closure, not a duplicate
   store test.
@@ -344,6 +357,40 @@ public API.
   integration, no memory writes or skill learning, no measured provider cost,
   no persistent restart store in the example.
 
+### 6.6 F6-Final — Final response budget and execution-feedback closure
+
+- F6-R1: `resource__query`, `resource__read`, and `capability__list` now
+  measure the exact serialized Tool Result body with `Buffer.byteLength` and
+  compare it to the existing `ResourceCallContext.limits.maxResponseBytes`.
+  If the service-level object fit but the tool-derived `ref`/`requestedRef`
+  pushed the final body over, the tool returns a bounded failed result with
+  `response_budget_exceeded`, `maxBytes`, and `actualBytes`; it never returns
+  half a JSON document or drops metadata/references/expiry to fit. The
+  regression table measures a wide run, then re-runs with
+  `maxResponseBytes = finalBytes - 1`; it covers query and read with
+  multibyte metadata and asserts a failed bounded result.
+- F6-R2: a table-driven cross-Run scenario starts one explicit P6 execution,
+  ends the Run on the running result, emits a failed terminal event through
+  the fake port, and lets the real ReceiptBarrier/NoticeBridge/P5 path wake a
+  new Run. The new actual ModelRequest carries the execution id and failure;
+  its F4 view does not inherit the previous Run's loaded work tool; the model
+  explicitly calls `context__workspace` to record the failure as a conflict
+  and uncertainty. A second branch emits a completed terminal event and the
+  new Run records an uncertainty that the execution completed but no goal
+  outcome was observed; conflicts stay empty, so completion is not promoted
+  to goal success. Both branches keep the same Session with two Runs and one
+  workspace at revision 2; starts remains 1, and re-emitting the terminal
+  event does not start another execution. No Memory write or Skill
+  publication is involved.
+- Tests: `resource-tools` 16/16; F6 suite 9/9; full core 1699/1699;
+  `tsc --noEmit` clean.
+- Review: Standards round 1 PASS; round 2 found the completed branch's test
+  duplicated the failed branch, fixed by one labeled case table with a shared
+  `runNoticeScenario` and `evt_${type}` ids; round 3 PASS. Spec PASS on both
+  branches and on the consolidated table.
+- This closes the audit's two F6 freeze blockers without adding a manager,
+  a new tool, or a new public option.
+
 ## 7. Completion status and deferred work
 
 - **Mechanism integration: Passed for the local reference composition and the
@@ -372,21 +419,21 @@ public API.
 
 ### 7.1 Final verification evidence
 
-- Full core: 1695 pass / 0 fail; `tsc --noEmit` clean.
+- Full core: 1699 pass / 0 fail; `tsc --noEmit` clean.
 - Coverage (full suite): `tool-packages/catalog.ts` 100/99.52/100;
   `tool-packages/reference.ts` 100/100/100; `extensions/resource-tools.ts`
   100/99.06/100.
 - Example: default, `--event`, and `--deny-work` run successfully; two default
   runs are byte-identical; strict ad-hoc `tsc --noEmit` clean.
 - Commit index: F6.2 `75aad80`, F6.3 `8bbb95f`, F6.4 `7aca584`, F6.5
-  `6d4f34b`, F6.6 `ed470b3`; documentation `56e6bde` plus this evidence
-  commit.
+  `6d4f34b`, F6.6 `ed470b3`, F6-Final `293c235`; documentation `56e6bde`,
+  `3892b20`, and the final docs commit.
 - Review summary: F6.2/F6.3/F6.5 each passed Standards+Spec after fixes;
   F6.4 and F6.6 needed three rounds (deterministic evidence, T18 time, denial
   message, exact transcript, report completeness). No blocking findings
   remain on the final diffs.
 
-### 7.1 Non-goals
+### 7.2 Non-goals
 
 - Real-model autonomous choice evaluation: Not Run; requires recorded model
   version and repeated trials, not scripted tool sequences.
