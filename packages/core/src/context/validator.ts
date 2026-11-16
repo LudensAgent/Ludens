@@ -17,11 +17,19 @@ import type {
 } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
 import {
+  projectedContentIsBounded,
+  renderProjectedToolContent,
+  validateProjectionPlan,
+  validateProjectionReceipt,
+} from "@ludens/core/context/projection.ts";
+import {
   parseDocumentReference,
   validateContextFocus,
 } from "@ludens/core/context/validation.ts";
 import type {
   ContextEntry,
+  ContextProjectionPlan,
+  ContextProjectionVerifier,
   ContextValidationInput,
   ContextValidationResult,
   ContextValidator,
@@ -33,6 +41,7 @@ export interface ContextValidatorDeps {
   sessions: SessionManager;
   tokenEstimator: TokenEstimator;
   validateModelRequest: (request: ModelRequest) => void;
+  projectionVerifier?: ContextProjectionVerifier;
 }
 
 function invalidRequest(message: string): ContextError {
@@ -207,10 +216,14 @@ function validateRequestShape(request: unknown): void {
 function validateRequestMessages(
   request: ModelRequest,
   transcript: TranscriptEntry[],
+  projection: ContextProjectionPlan | undefined,
   addIssue: (issue: string) => void
 ): void {
   const transcriptById = new Map(
     transcript.map((entry) => [entry.message.id, entry])
+  );
+  const projectedById = new Map(
+    (projection?.entries ?? []).map((entry) => [entry.sourceMessageId, entry])
   );
   const ids = new Set<string>();
   for (const [index, message] of request.messages.entries()) {
@@ -227,8 +240,35 @@ function validateRequestMessages(
       }
       continue;
     }
-    if (!sameMessageCopy(message, entry.message)) {
-      addIssue(`${label} content does not match the transcript`);
+    const projected = projectedById.get(message.id);
+    if (projected === undefined) {
+      if (!sameMessageCopy(message, entry.message)) {
+        addIssue(`${label} content does not match the transcript`);
+      }
+      continue;
+    }
+    if (projected.sourceSequence !== entry.sequence) {
+      addIssue(`${label} projection source sequence is invalid`);
+      continue;
+    }
+    let expected: string;
+    try {
+      expected = renderProjectedToolContent(projected, entry.message);
+    } catch (error) {
+      addIssue(`${label} projection is invalid: ${errorMessage(error)}`);
+      continue;
+    }
+    if (!projectedContentIsBounded(expected)) {
+      addIssue(`${label} projected content exceeds the bounded view size`);
+      continue;
+    }
+    if (
+      !sameMessageCopy(message, {
+        ...entry.message,
+        content: expected,
+      })
+    ) {
+      addIssue(`${label} does not match its deterministic projection`);
     }
   }
 }
@@ -255,6 +295,9 @@ export function createContextValidator(
         throw invalidRequest("validation input is invalid");
       }
       validateRequestShape(rawInput.request);
+      if (rawInput.projection !== undefined) {
+        validateProjectionPlan(rawInput.projection);
+      }
       if (rawInput.trigger !== undefined) {
         validateTrigger(rawInput.trigger);
       }
@@ -362,7 +405,30 @@ export function createContextValidator(
         return { valid: false, issues };
       }
 
-      validateRequestMessages(request, transcript, addIssue);
+      if (rawInput.projection !== undefined) {
+        if (deps.projectionVerifier === undefined) {
+          addIssue("projection verification is unavailable");
+        } else {
+          try {
+            const receipt = await deps.projectionVerifier.verify({
+              sessionId,
+              plan: rawInput.projection,
+            });
+            validateProjectionReceipt(receipt, rawInput.projection);
+          } catch (error) {
+            addIssue(
+              `projection verification failed: ${errorMessage(error)}`
+            );
+          }
+        }
+      }
+
+      validateRequestMessages(
+        request,
+        transcript,
+        rawInput.projection,
+        addIssue
+      );
 
       const text = requestText(request);
       const trigger = rawInput.trigger;

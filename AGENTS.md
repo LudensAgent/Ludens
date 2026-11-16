@@ -445,7 +445,7 @@ Never claim a review, test, or commit that did not happen.
     `@ludens/core/protocol`, `@ludens/core/providers`,
     `@ludens/core/session`, `@ludens/core/tools`,
     `@ludens/core/tool-packages`, `@ludens/core/context`,
-    `@ludens/core/agent`,
+    `@ludens/core/context-state`, `@ludens/core/agent`,
     `@ludens/core/reasoning`, `@ludens/core/events`,
     `@ludens/core/execution`, `@ludens/core/extensions`,
     `@ludens/core/hooks`, `@ludens/core/metrics`,

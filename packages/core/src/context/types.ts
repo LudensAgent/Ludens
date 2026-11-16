@@ -292,6 +292,115 @@ export interface SequenceCoverage {
   toSequence: TranscriptSequence;
 }
 
+export type ContextProjectionPresentation =
+  | "original"
+  | "reference"
+  | "distilled";
+
+export interface ContextProjectedFinding {
+  id: string;
+  statement: string;
+  kind: "extracted" | "inferred";
+  evidenceRefs: string[];
+  assumptions?: string[];
+  applicability?: string[];
+}
+
+export interface ContextProjectedConstraint {
+  id: string;
+  text: string;
+  evidenceRefs: string[];
+}
+
+/**
+ * Trusted, bounded description of how one persisted Tool Result enters this
+ * request. The plan is built by L7 from the Transcript/archive/workspace; P3
+ * verifies the source identity/hash and renders deterministically.
+ */
+export interface ContextProjectionEntry {
+  sourceMessageId: MessageId;
+  sourceSequence: TranscriptSequence;
+  sourceContentHash: string;
+  presentation: ContextProjectionPresentation;
+  artifactRef: string;
+
+  /** Tool that re-reads the source body; required for reduced views. */
+  readTool?: string;
+  workspaceId?: string;
+  workspaceRevision?: number;
+  findings?: ContextProjectedFinding[];
+  constraints?: ContextProjectedConstraint[];
+  uncertainties?: string[];
+}
+
+export interface ContextProjectionPlan {
+  version: 1;
+  workspaceId?: string;
+  workspaceRevision?: number;
+  entries: ContextProjectionEntry[];
+}
+
+export interface ContextProjectionReceiptEntry {
+  sourceMessageId: MessageId;
+  artifactRef: string;
+  contentHash: string;
+  sourceSequence: TranscriptSequence;
+}
+
+/**
+ * Evidence that a trusted L7 resolver verified the plan against the live
+ * artifact source, workspace revision, release candidates, and retained
+ * conclusions before the request was built.
+ */
+export interface ContextProjectionReceipt {
+  workspaces: Array<{ workspaceId: string; revision: number }>;
+  entries: ContextProjectionReceiptEntry[];
+}
+
+export interface ContextProjectionVerifier {
+  verify(input: {
+    sessionId: SessionId;
+    plan: ContextProjectionPlan;
+  }): Promise<ContextProjectionReceipt>;
+}
+
+export interface ContextProjectionCost {
+  referenceViews: number;
+  distilledViews: number;
+  sourceTokens: number;
+  projectedTokens: number;
+  savedTokens: number;
+}
+
+export interface ContextProjectionTrace extends ContextProjectionCost {
+  /** Plan entries; the remaining fields count only final-selected views. */
+  entries: number;
+  applied: number;
+  receipt?: ContextProjectionReceipt;
+}
+
+/**
+ * One consistent cost view over the final request. `fixed` is system, runtime
+ * guidance, and the current tool schemas; `protocol` is the selected
+ * role/call/status skeleton; `readBodies` covers selected tool results and
+ * projected views; `recent` is other selected conversation. `workspace` is
+ * the focus-origin share of the dynamic entry (workspace overview and caller
+ * focus); `otherDynamic` is the trigger/signal/retrieval share. `total` is
+ * the same estimator total used by budget preflight and assembly. Auxiliary
+ * model calls are measured by provider-reported model metric facts, not
+ * estimated here.
+ */
+export interface ContextCostBreakdown {
+  fixed: number;
+  protocol: number;
+  workspace: number;
+  readBodies: number;
+  recent: number;
+  otherDynamic: number;
+  projection: ContextProjectionCost;
+  total: number;
+}
+
 export interface ContextSelectionRequest {
   profile: ContextProfile;
   trigger: MindTrigger;
@@ -581,6 +690,10 @@ export interface ContextBuildTrace {
   /** Provider completeness evidence retained alongside per-source traces. */
   retrievalDiagnostics?: ContextRetrievalSourceDiagnostics[];
 
+  projection?: ContextProjectionTrace;
+
+  cost?: ContextCostBreakdown;
+
   builtAt: number;
   durationMs: number;
 }
@@ -615,6 +728,9 @@ export interface ContextBuildRequest {
   reasoning?: ReasoningRequest;
 
   retrievalPlan?: ContextRetrievalPlan;
+
+  /** Fixed per-build projection plan; omitted keeps original tool bodies. */
+  projection?: ContextProjectionPlan;
 }
 
 export interface ContextBuildResult {
@@ -745,6 +861,9 @@ export interface ContextValidationInput {
 
   /** Summary metadata, when validating a compacted context. */
   summary?: ContextSummaryValidationInput;
+
+  /** Projection plan used by the build, when present. */
+  projection?: ContextProjectionPlan;
 }
 
 export interface ContextValidationResult {
@@ -791,4 +910,10 @@ export interface ContextEngineDeps {
 
   clock?: () => number;
   generateMessageId?: (prefix: "ctx" | "sum") => string;
+
+  /**
+   * Trusted verification of a caller-supplied projection plan. Required when
+   * a build carries a plan; P3 cannot inspect the artifact/workspace stores.
+   */
+  projectionVerifier?: ContextProjectionVerifier;
 }

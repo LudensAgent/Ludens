@@ -685,6 +685,16 @@ export function wrapContextEngine(
             droppedEntries: result.droppedEntryIds.length,
             documentRefs: result.documentRefs.length,
             unavailableSources: result.unavailableSources.length,
+            ...(result.trace.projection === undefined
+              ? {}
+              : {
+                  projectionEntries: result.trace.projection.entries,
+                  projectedResults: result.trace.projection.applied,
+                  estimatedProjectionSavedTokens: Math.max(
+                    0,
+                    result.trace.projection.savedTokens
+                  ),
+                }),
           },
         });
         return result;

@@ -1,0 +1,771 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createMetricsCollector } from "@ludens/core/metrics/collector.ts";
+import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
+import {
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state/workspace-store.ts";
+import type {
+  ContextArtifactAccess,
+} from "@ludens/core/context-state/types.ts";
+import type { WorkingContextStore } from "@ludens/core/context-state/workspace-types.ts";
+import type { MindRuntimeRunResult } from "@ludens/core/runtime/types.ts";
+import type {
+  ToolAccessDecision,
+  ToolAccessRequest,
+} from "@ludens/core/tools/dispatcher.ts";
+import {
+  buildReasoningProfiles,
+  DEFAULT_FAST_REASONING_TEMPLATE,
+} from "@ludens/core/reasoning/profiles.ts";
+import {
+  createFakeProvider,
+  textResponse,
+  toolResponse,
+} from "../agent/helpers.ts";
+import { createClock } from "../session/helpers.ts";
+import { testTool } from "../tools/helpers.ts";
+import {
+  createRuntimeHarness,
+  expectRuntimeError,
+} from "./helpers.ts";
+
+const profiles = buildReasoningProfiles({
+  provider: "fake",
+  models: { fast: "fast-model", deliberate: "deliberate-model" },
+});
+
+function createWorkspaceStore(): WorkingContextStore {
+  let next = 0;
+  return createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: createClock(),
+    generateId: (prefix) => `${prefix}_${++next}`,
+  });
+}
+
+const allowWorkspace: {
+  check(request: ToolAccessRequest): Promise<ToolAccessDecision>;
+} = {
+  async check(request) {
+    return request.tool.name === "context__workspace"
+      ? { allowed: true }
+      : {
+          allowed: false,
+          code: "permission_denied",
+          reason: "only workspace management is authorized in this test",
+        };
+  },
+};
+
+function dynamicContext(
+  request: { messages: Array<{ role: string; content?: string }> }
+): string {
+  return request.messages
+    .filter(
+      (message) =>
+        message.role === "system" &&
+        (message.content ?? "").includes("Runtime context")
+    )
+    .map((message) => message.content ?? "")
+    .join("\n");
+}
+
+async function runOnce(
+  runtime: ReturnType<typeof createMindRuntimeInst>,
+  content = "go"
+): Promise<MindRuntimeRunResult> {
+  return runtime.run({ trigger: { type: "user_input", content } });
+}
+
+test("injects only the selected workspace and keeps it across Runs", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("first"),
+    textResponse("second"),
+    textResponse("third"),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_overview",
+  });
+  const alpha = await store.create({
+    sessionId: session.id,
+    taskRef: "task_alpha",
+    summary: "Alpha task",
+  });
+  await store.update({
+    sessionId: session.id,
+    workspaceId: alpha.workspaceId,
+    expectedRevision: 1,
+    operationId: "setup_alpha",
+    addConstraints: [{ text: "Alpha constraint" }],
+  });
+  const beta = await store.create({
+    sessionId: session.id,
+    taskRef: "task_beta",
+    summary: "Beta task",
+  });
+  await store.update({
+    sessionId: session.id,
+    workspaceId: beta.workspaceId,
+    expectedRevision: 1,
+    operationId: "setup_beta",
+    addConstraints: [{ text: "Beta constraint" }],
+  });
+  await store.select(session.id, alpha.workspaceId);
+
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  const alphaContext = dynamicContext(provider.requests[0]);
+  assert.match(alphaContext, /Alpha task/);
+  assert.match(alphaContext, /Alpha constraint/);
+  assert.match(alphaContext, /revision 2/);
+  assert.doesNotMatch(alphaContext, /Beta task|Beta constraint/);
+
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  assert.match(dynamicContext(provider.requests[1]), /Alpha task/);
+
+  await store.select(session.id, beta.workspaceId);
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  const betaContext = dynamicContext(provider.requests[2]);
+  assert.match(betaContext, /Beta task/);
+  assert.match(betaContext, /Beta constraint/);
+  assert.doesNotMatch(betaContext, /Alpha task|Alpha constraint/);
+
+  await runtime.closeSession(session.id);
+});
+
+test("the workspace tool creates a task visible on the next Model Call", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_ws",
+        name: "context__workspace",
+        arguments: {
+          operation: "create",
+          summary: "Runtime task",
+          taskRef: "task_rt",
+        },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: { accessPolicy: allowWorkspace },
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_tool",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "final_response");
+  const context = dynamicContext(provider.requests[1]);
+  assert.match(context, /Runtime task/);
+  assert.match(context, /Task: task_rt/);
+
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  const toolEntry = transcript.find(
+    (entry) => entry.message.role === "tool"
+  );
+  assert.equal(
+    toolEntry?.message.metadata?.toolResultStatus,
+    "completed"
+  );
+  const active = await store.getActive(session.id);
+  assert.equal(active?.taskRef, "task_rt");
+  await runtime.closeSession(session.id);
+});
+
+test("closing the active workspace removes its overview", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("before"),
+    textResponse("after"),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_close",
+  });
+  const workspace = await store.create({
+    sessionId: session.id,
+    summary: "Closing task",
+  });
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  assert.match(dynamicContext(provider.requests[0]), /Closing task/);
+
+  await store.setLifecycle({
+    sessionId: session.id,
+    workspaceId: workspace.workspaceId,
+    expectedRevision: 1,
+    operationId: "close_1",
+    lifecycle: "closed",
+  });
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  assert.equal(
+    dynamicContext(provider.requests[1]).includes("Closing task"),
+    false
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("an external handoff keeps the workspace", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([{ id: "call_ext", name: "test__external" }]),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: {
+      initial: [
+        testTool({
+          name: "test__external",
+          async handler() {
+            return {
+              status: "running",
+              content: "started",
+              externalExecutionId: "exec_ws",
+            };
+          },
+        }),
+      ],
+    },
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_handoff",
+  });
+  const workspace = await store.create({
+    sessionId: session.id,
+    summary: "Handoff task",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "external_handoff");
+  assert.equal(
+    (await store.getActive(session.id))?.workspaceId,
+    workspace.workspaceId
+  );
+});
+
+test("progressive mode exposes the context-management package for discovery", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_discover",
+        name: "system_tools__discover",
+        arguments: { query: "context" },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    toolPackages: { mode: "progressive", packages: [] },
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_package",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "final_response");
+
+  const firstTools = provider.requests[0].tools.map((tool) => tool.name);
+  assert.equal(firstTools.includes("context__workspace"), false);
+  assert.equal(firstTools.includes("context__read"), true);
+
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  const discoverEntry = transcript.find(
+    (entry) =>
+      (entry.message.metadata as Record<string, unknown> | undefined)
+        ?.toolName === "system_tools__discover"
+  );
+  assert.ok(discoverEntry !== undefined);
+  assert.match(discoverEntry.message.content ?? "", /context-management/);
+  await runtime.closeSession(session.id);
+});
+
+test("the workspace tool fails closed without caller authorization", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_ws",
+        name: "context__workspace",
+        arguments: { operation: "create", summary: "Denied" },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: { enabled: true, workspace: { store } },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_ws_denied",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "final_response");
+  const transcript = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  const toolEntry = transcript.find(
+    (entry) => entry.message.role === "tool"
+  );
+  assert.equal(
+    toolEntry?.message.metadata?.toolResultStatus,
+    "failed"
+  );
+  assert.equal(
+    (toolEntry?.message.metadata as Record<string, unknown> | undefined)
+      ?.errorCode,
+    "permission_denied"
+  );
+  assert.equal(await store.getActive(session.id), null);
+  await runtime.closeSession(session.id);
+});
+
+test("reads, commits, and publishes a revision visible on the next Model Call", async (t) => {
+  const REF = "ctx-artifact:test";
+  const HASH = `sha256:${"a".repeat(64)}`;
+  const CONTENT = "hello world";
+  const access: ContextArtifactAccess = {
+    async admit() {
+      return { accepted: 0, skipped: 0, issues: [] };
+    },
+    async describe(request, context) {
+      return {
+        id: request.artifactRef,
+        ownerSessionId: context.sessionId,
+        origin: "tool_result",
+        contentHash: request.contentHash ?? HASH,
+        mediaType: "text/plain",
+        byteLength: CONTENT.length,
+        estimatedTokens: 3,
+        completeness: "complete",
+        createdAt: 1,
+        source: {
+          messageId: "msg_fake",
+          sequence: 1,
+          status: "completed",
+        },
+      };
+    },
+    async read() {
+      return {
+        artifactRef: REF,
+        contentHash: HASH,
+        mediaType: "text/plain",
+        byteLength: CONTENT.length,
+        estimatedTokens: 3,
+        source: {
+          messageId: "msg_fake",
+          sequence: 1,
+          status: "completed",
+        },
+        object: { complete: true, completeness: "complete" },
+        page: {
+          offset: 0,
+          endOffset: CONTENT.length,
+          length: CONTENT.length,
+          content: CONTENT,
+          estimatedTokens: 3,
+          truncated: false,
+          truncatedByBudget: false,
+        },
+        coverage: { complete: true },
+      };
+    },
+  };
+  const policy = {
+    async check(request: ToolAccessRequest): Promise<ToolAccessDecision> {
+      return ["context__read", "context__workspace", "context__commit"].includes(
+        request.tool.name
+      )
+        ? { allowed: true }
+        : {
+            allowed: false,
+            code: "permission_denied",
+            reason: "context tools only",
+          };
+    },
+  };
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_read",
+        name: "context__read",
+        arguments: { artifactRef: REF },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_commit",
+        name: "context__commit",
+        arguments: {
+          workspaceId: "ws_1",
+          expectedRevision: 1,
+          summary: "Committed summary",
+          findings: [
+            {
+              id: "f1",
+              statement: "The site is flat",
+              kind: "extracted",
+              evidenceRefs: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: CONTENT.length }],
+                },
+              ],
+            },
+          ],
+          constraints: [
+            { text: "Stay inside", evidenceRefs: [{ ref: REF }] },
+          ],
+          uncertainties: ["Water unknown"],
+          coverage: {
+            reviewedRefs: [
+              {
+                ref: REF,
+                contentHash: HASH,
+                ranges: [{ offset: 0, endOffset: CONTENT.length }],
+              },
+            ],
+            omittedRefs: [],
+            unresolved: ["Check north"],
+          },
+          releaseCandidates: [REF],
+        },
+      },
+    ]),
+    textResponse("done"),
+  ]);
+  const distillationProfiles = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 4,
+      context: { ...DEFAULT_FAST_REASONING_TEMPLATE.context },
+    },
+  });
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(
+    provider,
+    distillationProfiles,
+    {
+      tools: { accessPolicy: policy },
+      contextState: { enabled: true, access, workspace: { store } },
+    }
+  );
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_distill",
+  });
+  const workspace = await store.create({
+    sessionId: session.id,
+    summary: "Initial",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "final_response");
+  const active = await store.get(session.id, workspace.workspaceId);
+  assert.equal(active?.revision, 2);
+  assert.equal(active?.summary, "Committed summary");
+  assert.equal(active?.findings.length, 1);
+  assert.deepEqual(active?.pendingQueries, ["Check north"]);
+  assert.deepEqual(active?.releaseCandidates, [REF]);
+  assert.equal(
+    await store.getCandidate(
+      session.id,
+      workspace.workspaceId,
+      "call_commit"
+    ),
+    null
+  );
+  const context = dynamicContext(provider.requests[2]);
+  assert.match(context, /Committed summary/);
+  assert.match(context, /Findings: 1/);
+  assert.match(context, /revision 2/);
+  await runtime.closeSession(session.id);
+});
+
+test("rejects invalid workspace configuration", async (t) => {
+  const provider = createFakeProvider([]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {});
+  t.after(harness.cleanup);
+  const cases: Array<{ label: string; contextState: unknown }> = [
+    {
+      label: "workspace without enable",
+      contextState: { enabled: false, workspace: {} },
+    },
+    {
+      label: "borrowed store with limits",
+      contextState: {
+        enabled: true,
+        workspace: { store, limits: { maxFindings: 1 } },
+      },
+    },
+    {
+      label: "invalid default limits",
+      contextState: {
+        enabled: true,
+        workspace: { limits: { maxFindings: 0 } },
+      },
+    },
+    {
+      label: "borrowed store missing methods",
+      contextState: {
+        enabled: true,
+        workspace: { store: { create: async () => ({}) } },
+      },
+    },
+  ];
+  for (const item of cases) {
+    assert.throws(
+      () =>
+        createMindRuntimeInst({
+          ...harness.options,
+          contextState: item.contextState as never,
+        }),
+      expectRuntimeError("invalid_configuration", item.label),
+      item.label
+    );
+  }
+});
+
+test("reconciles a pending commit on the next Run", async (t) => {
+  const REF = "ctx-artifact:reconcile";
+  const HASH = `sha256:${"c".repeat(64)}`;
+  const CONTENT = "reconcile body";
+  const access: ContextArtifactAccess = {
+    async admit() {
+      return { accepted: 0, skipped: 0, issues: [] };
+    },
+    async describe(request, context) {
+      return {
+        id: request.artifactRef,
+        ownerSessionId: context.sessionId,
+        origin: "tool_result",
+        contentHash: request.contentHash ?? HASH,
+        mediaType: "text/plain",
+        byteLength: CONTENT.length,
+        estimatedTokens: 3,
+        completeness: "complete",
+        createdAt: 1,
+        source: {
+          messageId: "msg_fake",
+          sequence: 1,
+          status: "completed",
+        },
+      };
+    },
+    async read() {
+      return {
+        artifactRef: REF,
+        contentHash: HASH,
+        mediaType: "text/plain",
+        byteLength: CONTENT.length,
+        estimatedTokens: 3,
+        source: {
+          messageId: "msg_fake",
+          sequence: 1,
+          status: "completed",
+        },
+        object: { complete: true, completeness: "complete" },
+        page: {
+          offset: 0,
+          endOffset: CONTENT.length,
+          length: CONTENT.length,
+          content: CONTENT,
+          estimatedTokens: 3,
+          truncated: false,
+          truncatedByBudget: false,
+        },
+        coverage: { complete: true },
+      };
+    },
+  };
+  const policy = {
+    async check(request: ToolAccessRequest): Promise<ToolAccessDecision> {
+      return ["context__read", "context__workspace", "context__commit"].includes(
+        request.tool.name
+      )
+        ? { allowed: true }
+        : {
+            allowed: false,
+            code: "permission_denied",
+            reason: "context tools only",
+          };
+    },
+  };
+  const baseStore = createWorkspaceStore();
+  let publishFailed = false;
+  const store: WorkingContextStore = {
+    ...baseStore,
+    async publishCandidate(sessionId, workspaceId, operationId) {
+      if (!publishFailed) {
+        publishFailed = true;
+        throw new Error("publish unavailable");
+      }
+      return baseStore.publishCandidate(sessionId, workspaceId, operationId);
+    },
+  };
+  const observed: unknown[] = [];
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_read",
+        name: "context__read",
+        arguments: { artifactRef: REF },
+      },
+    ]),
+    toolResponse([
+      {
+        id: "call_commit",
+        name: "context__commit",
+        arguments: {
+          workspaceId: "ws_1",
+          expectedRevision: 1,
+          summary: "Committed summary",
+          findings: [
+            {
+              id: "f1",
+              statement: "The site is flat",
+              kind: "extracted",
+              evidenceRefs: [
+                {
+                  ref: REF,
+                  contentHash: HASH,
+                  ranges: [{ offset: 0, endOffset: CONTENT.length }],
+                },
+              ],
+            },
+          ],
+          constraints: [
+            { text: "Stay inside", evidenceRefs: [{ ref: REF }] },
+          ],
+          uncertainties: [],
+          coverage: {
+            reviewedRefs: [
+              {
+                ref: REF,
+                contentHash: HASH,
+                ranges: [{ offset: 0, endOffset: CONTENT.length }],
+              },
+            ],
+            omittedRefs: [],
+            unresolved: [],
+          },
+          releaseCandidates: [],
+        },
+      },
+    ]),
+    textResponse("first"),
+    textResponse("second"),
+  ]);
+  const profilesFor = buildReasoningProfiles({
+    provider: "fake",
+    models: { fast: "fast-model", deliberate: "deliberate-model" },
+    fast: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE,
+      maxModelCalls: 4,
+      context: { ...DEFAULT_FAST_REASONING_TEMPLATE.context },
+    },
+  });
+  const metrics = createMetricsCollector({ clock: () => 1_000 });
+  const harness = await createRuntimeHarness(provider, profilesFor, {
+    tools: { accessPolicy: policy },
+    contextState: { enabled: true, access, workspace: { store } },
+    observability: { metrics },
+    events: {
+      onError: (error, raw) => {
+        observed.push({ error, raw });
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_reconcile",
+  });
+  const workspace = await store.create({
+    sessionId: session.id,
+    summary: "Initial",
+  });
+  const first = await runOnce(runtime);
+  assert.equal(first.endReason, "final_response");
+  assert.equal(
+    (await store.get(session.id, workspace.workspaceId))?.revision,
+    1
+  );
+  assert.notEqual(
+    await store.getCandidate(
+      session.id,
+      workspace.workspaceId,
+      "call_commit"
+    ),
+    null
+  );
+  assert.equal(observed.length >= 1, true);
+  assert.match(dynamicContext(provider.requests[2]), /Initial/);
+  const contextMetrics = metrics.snapshot().byKind.context_state;
+  assert.ok(contextMetrics.outcomes.error >= 1);
+  assert.ok(contextMetrics.outcomes.success >= 1);
+
+  const second = await runOnce(runtime);
+  assert.equal(second.endReason, "final_response");
+  const active = await store.get(session.id, workspace.workspaceId);
+  assert.equal(active?.revision, 2);
+  assert.equal(active?.summary, "Committed summary");
+  assert.equal(
+    await store.getCandidate(
+      session.id,
+      workspace.workspaceId,
+      "call_commit"
+    ),
+    null
+  );
+  assert.match(
+    dynamicContext(provider.requests[3]),
+    /Committed summary/
+  );
+  await runtime.closeSession(session.id);
+});

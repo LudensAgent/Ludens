@@ -31,6 +31,11 @@ import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { pruneEntries } from "@ludens/core/context/pruner.ts";
 import {
+  applyProjectionPlan,
+  validateProjectionPlan,
+  validateProjectionReceipt,
+} from "@ludens/core/context/projection.ts";
+import {
   createContextRetriever,
   type ContextRetriever,
 } from "@ludens/core/context/retriever.ts";
@@ -260,6 +265,9 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
   ) {
     throw invalidRequest("context build request.retrievalPlan is invalid");
   }
+  if (input.projection !== undefined) {
+    validateProjectionPlan(input.projection);
+  }
 }
 
 function sessionUnavailable(error: unknown, sessionId: string): ContextError {
@@ -318,6 +326,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     sessions: deps.sessions,
     tokenEstimator: estimator,
     validateModelRequest: deps.validateModelRequest,
+    ...(deps.projectionVerifier === undefined
+      ? {}
+      : { projectionVerifier: deps.projectionVerifier }),
   });
 
   return {
@@ -326,6 +337,14 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       signal?: AbortSignal
     ): Promise<ContextBuildResult> {
       validateBuildRequest(input);
+      if (
+        input.projection !== undefined &&
+        deps.projectionVerifier === undefined
+      ) {
+        throw invalidRequest(
+          "projection requires a trusted projection verifier"
+        );
+      }
       if (signal !== undefined && !isAbortSignal(signal)) {
         throw invalidRequest("signal must be an AbortSignal");
       }
@@ -514,13 +533,29 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         throw new ContextError("cancelled", "context build was cancelled");
       }
 
+      const receipt =
+        input.projection === undefined
+          ? undefined
+          : await deps.projectionVerifier!.verify({
+              sessionId,
+              plan: input.projection,
+            });
+      if (input.projection !== undefined && receipt !== undefined) {
+        validateProjectionReceipt(receipt, input.projection);
+      }
+      const projection =
+        input.projection === undefined
+          ? undefined
+          : applyProjectionPlan(groups, input.projection, estimator);
+      const effectiveGroups = projection?.groups ?? groups;
+
       const selection = selectContext({
         profile: input.profile,
         trigger: input.trigger,
         currentTurnId: input.turnId,
         focus: input.focus,
         signals: input.signals ?? [],
-        groups,
+        groups: effectiveGroups,
         activeExecutions: executionFacts(openRefs),
         retrievedEntries: extraction.entries,
         estimator,
@@ -551,6 +586,87 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         },
         signal
       );
+
+      const selectedIds = new Set(
+        selection.history.map((message) => message.id)
+      );
+      const finalProjected =
+        projection === undefined
+          ? []
+          : projection.projected.filter((item) =>
+              selectedIds.has(item.messageId)
+            );
+      const finalProjectionTrace =
+        projection === undefined
+          ? undefined
+          : {
+              entries: projection.trace.entries,
+              applied: finalProjected.length,
+              referenceViews: finalProjected.filter(
+                (item) => item.presentation === "reference"
+              ).length,
+              distilledViews: finalProjected.filter(
+                (item) => item.presentation === "distilled"
+              ).length,
+              sourceTokens: finalProjected.reduce(
+                (total, item) => total + item.sourceTokens,
+                0
+              ),
+              projectedTokens: finalProjected.reduce(
+                (total, item) => total + item.projectedTokens,
+                0
+              ),
+              savedTokens: finalProjected.reduce(
+                (total, item) =>
+                  total + item.sourceTokens - item.projectedTokens,
+                0
+              ),
+              ...(receipt === undefined ? {} : { receipt }),
+            };
+      let protocolTokens = 0;
+      let readBodyTokens = 0;
+      let recentTokens = 0;
+      for (const message of selection.history) {
+        const skeleton = estimator.estimateMessage({
+          ...message,
+          content: "",
+          reasoningContent: undefined,
+        });
+        const body = estimator.estimateMessage(message) - skeleton;
+        protocolTokens += skeleton;
+        if (message.role === "tool") {
+          readBodyTokens += body;
+        } else {
+          recentTokens += body;
+        }
+      }
+      const fixedCost =
+        assembled.breakdown.system +
+        assembled.breakdown.runtime +
+        assembled.breakdown.tools;
+      const focusDynamicTokens = selection.dynamicEntries
+        .filter((entry) => entry.origin === "focus")
+        .reduce(
+          (total, entry) => total + estimateEntryTokens(entry, estimator),
+          0
+        );
+      const otherDynamicEntryTokens = selection.dynamicEntries
+        .filter((entry) => entry.origin !== "focus")
+        .reduce(
+          (total, entry) => total + estimateEntryTokens(entry, estimator),
+          0
+        );
+      const dynamicEntryTokens =
+        focusDynamicTokens + otherDynamicEntryTokens;
+      const workspaceCost =
+        dynamicEntryTokens === 0
+          ? 0
+          : Math.round(
+              (assembled.breakdown.dynamic * focusDynamicTokens) /
+                dynamicEntryTokens
+            );
+      const otherDynamicCost =
+        assembled.breakdown.dynamic - workspaceCost;
 
       const tracker = createContextTracker();
       for (const entry of selection.dynamicEntries) {
@@ -621,6 +737,45 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             }),
         budget: input.profile.budget,
         breakdown: assembled.breakdown,
+        cost: {
+          fixed: fixedCost,
+          protocol: protocolTokens,
+          workspace: workspaceCost,
+          readBodies: readBodyTokens,
+          recent: recentTokens,
+          otherDynamic: otherDynamicCost,
+          projection: {
+            referenceViews: finalProjected.filter(
+              (item) => item.presentation === "reference"
+            ).length,
+            distilledViews: finalProjected.filter(
+              (item) => item.presentation === "distilled"
+            ).length,
+            sourceTokens: finalProjected.reduce(
+              (total, item) => total + item.sourceTokens,
+              0
+            ),
+            projectedTokens: finalProjected.reduce(
+              (total, item) => total + item.projectedTokens,
+              0
+            ),
+            savedTokens: finalProjected.reduce(
+              (total, item) =>
+                total + item.sourceTokens - item.projectedTokens,
+              0
+            ),
+          },
+          total:
+            fixedCost +
+            protocolTokens +
+            workspaceCost +
+            otherDynamicCost +
+            readBodyTokens +
+            recentTokens,
+        },
+        ...(finalProjectionTrace === undefined
+          ? {}
+          : { projection: finalProjectionTrace }),
         builtAt,
         durationMs: Math.max(0, builtAt - startedAt),
       };

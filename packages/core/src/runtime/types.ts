@@ -5,6 +5,11 @@ import type {
   ContextPromptSource,
   ContextSignal,
 } from "@ludens/core/context/types.ts";
+import type { ContextArtifactAccess } from "@ludens/core/context-state/types.ts";
+import type {
+  WorkingContextLimits,
+  WorkingContextStore,
+} from "@ludens/core/context-state/workspace-types.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
 import type {
   ExecutionOriginValidator,
@@ -112,6 +117,70 @@ export interface MindRuntimeContextOptions {
    * Adapter-provided ports take precedence for a source they define.
    */
   ports?: ContextPorts;
+}
+
+/**
+ * Explicit opt-in for the F5 context information lifecycle. When disabled,
+ * the runtime registers no artifact reader and admits no tool results.
+ */
+export interface MindRuntimeContextStateOptions {
+  /** Must be `true`; configuring other fields without it is rejected. */
+  enabled: boolean;
+
+  /** Results below this many UTF-16 code units are not indexed. */
+  minArtifactChars?: number;
+
+  /** Bounded Reader limits for the transcript-backed default access. */
+  reader?: {
+    maxPageChars?: number;
+    maxResponseChars?: number;
+    maxResponseTokens?: number;
+  };
+
+  /**
+   * Borrowed artifact access. When absent, the runtime creates a
+   * transcript-backed access that is owned by this runtime instance. A
+   * borrowed access owns its limits and binding; combining it with the
+   * default-access options is rejected. It must honor the admission signal
+   * and bound every read.
+   */
+  access?: ContextArtifactAccess;
+
+  /** Trusted world binding recorded on artifact descriptors. */
+  worldBindingKey?: string;
+
+  /**
+   * Task workspaces. Present means enabled. A borrowed store owns its limits;
+   * otherwise the runtime owns an in-memory store.
+   */
+  workspace?: MindRuntimeContextStateWorkspaceOptions;
+
+  /**
+   * Bounded request projection. Present means enabled. Large completed tool
+   * results are replaced by a deterministic reference view and, when a
+   * workspace has committed conclusions for the source, a distilled view.
+   * The original transcript is never rewritten.
+   */
+  projection?: MindRuntimeContextStateProjectionOptions;
+}
+
+export interface MindRuntimeContextStateProjectionOptions {
+  /** Results below this many UTF-16 code units keep their original body. */
+  minProjectedChars?: number;
+
+  /** Maximum projected results per Model Call; defaults to 8. */
+  maxEntries?: number;
+}
+
+export interface MindRuntimeContextStateWorkspaceOptions {
+  /**
+   * Borrowed workspace store. Combining it with `limits` is rejected because
+   * the borrowed store owns its bounds. Writes must be fenced by the runtime.
+   */
+  store?: WorkingContextStore;
+
+  /** Limits for the runtime-owned in-memory store and overview rendering. */
+  limits?: Partial<WorkingContextLimits>;
 }
 
 export interface MindRuntimeAdapterOptions {
@@ -315,6 +384,12 @@ export interface MindRuntimeInstOptions {
 
   /** Borrowed Context ports supplied by the composition layer. */
   context?: MindRuntimeContextOptions;
+
+  /**
+   * F5 context information lifecycle. Defaults to disabled; enabling it adds a
+   * resident bounded Reader and admits persisted tool results.
+   */
+  contextState?: MindRuntimeContextStateOptions;
 
   reasoning?: MindRuntimeReasoningOptions;
   observability?: MindRuntimeObservabilityOptions;

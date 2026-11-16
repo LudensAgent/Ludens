@@ -27,12 +27,19 @@ import type {
   ContextEngine,
   ContextFocus,
   ContextProfile,
+  ContextProjectionPlan,
   ContextRetrievalPlan,
   ContextSignal,
 } from "@ludens/core/context/types.ts";
 import type { MindTrigger } from "@ludens/core/session/types.ts";
 
 type Resolvable<T> = T | ((input: AgentRunResolutionInput) => T);
+
+/** Focus may be read from a versioned store before each build. */
+type AsyncResolvable<T> =
+  | T
+  | Promise<T>
+  | ((input: AgentRunResolutionInput) => T | Promise<T>);
 
 export type ContextBuildFailureStage = "build" | "compact" | "rebuild";
 
@@ -73,9 +80,20 @@ export interface ContextAgentRequestBuilderOptions {
    */
   trigger: Resolvable<MindTrigger>;
 
-  focus?: Resolvable<ContextFocus>;
+  /**
+   * Agent-selected focus. It may be resolved asynchronously so a caller can
+   * read a versioned workspace snapshot before each Model Call.
+   */
+  focus?: AsyncResolvable<ContextFocus>;
   signals?: Resolvable<ContextSignal[]>;
   retrievalPlan?: Resolvable<ContextRetrievalPlan>;
+
+  /**
+   * Trusted, bounded tool-result projection snapshot for this build. It may
+   * be resolved asynchronously from a workspace revision; omitted keeps
+   * original tool bodies. P3 verifies source identity/hash before rendering.
+   */
+  projection?: AsyncResolvable<ContextProjectionPlan | undefined>;
 
   /** Passed through from P2/P4; omitted means provider default. */
   reasoning?: Resolvable<ReasoningRequest>;
@@ -125,6 +143,19 @@ function resolve<T>(value: Resolvable<T>, input: AgentRunResolutionInput): T {
   return typeof value === "function"
     ? (value as (input: AgentRunResolutionInput) => T)(input)
     : value;
+}
+
+async function resolveAsync<T>(
+  value: AsyncResolvable<T>,
+  input: AgentRunResolutionInput
+): Promise<T> {
+  const resolved =
+    typeof value === "function"
+      ? (value as (
+          input: AgentRunResolutionInput
+        ) => T | Promise<T>)(input)
+      : value;
+  return await resolved;
 }
 
 /**
@@ -293,7 +324,14 @@ export function createContextAgentRequestBuilder(
         runId: input.runId,
       };
       const signals = resolve(options.signals ?? [], resolutionInput);
-      const focus = resolve(options.focus ?? {}, resolutionInput);
+      const focus = await resolveAsync(
+        options.focus ?? {},
+        resolutionInput
+      );
+      const projection =
+        options.projection === undefined
+          ? undefined
+          : await resolveAsync(options.projection, resolutionInput);
       const trigger = resolve(options.trigger, resolutionInput);
       const reasoning =
         options.reasoning === undefined
@@ -327,6 +365,7 @@ export function createContextAgentRequestBuilder(
           : { runtimeGuidance: input.toolGuidance }),
         ...(reasoning === undefined ? {} : { reasoning }),
         ...(retrievalPlan === undefined ? {} : { retrievalPlan }),
+        ...(projection === undefined ? {} : { projection }),
       });
 
       let modelCallId = nextModelCallId();

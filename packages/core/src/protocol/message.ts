@@ -69,6 +69,12 @@ export interface MessageMetadata {
 
   /** Tool outcome as reported by evidence, never inferred. */
   toolResultStatus?: ToolResultStatus | "unknown";
+
+  /** True when this Tool Result is a bounded read page, not a new body. */
+  contextArtifactPage?: boolean;
+
+  /** Tool that produced this result, when the producer recorded it. */
+  toolName?: string;
 }
 
 export interface MindMessage {

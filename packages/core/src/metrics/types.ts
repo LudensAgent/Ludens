@@ -10,6 +10,7 @@ export const METRIC_KINDS = [
   "tool_batch",
   "tool_handler",
   "context_build",
+  "context_state",
   "compaction",
   "research",
 ] as const;

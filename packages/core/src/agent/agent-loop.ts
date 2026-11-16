@@ -794,8 +794,38 @@ export function createAgentLoop(
               );
 
               try {
-                await deps.sessions.appendMessages(sessionId, toolMessages);
+                const appended = await deps.sessions.appendMessages(
+                  sessionId,
+                  toolMessages
+                );
                 unresolvedCalls = deferred > 0;
+                if (deps.acceptToolResults !== undefined) {
+                  const acceptanceInput = {
+                    sessionId,
+                    turnId,
+                    runId,
+                    firstSequence: appended.firstSequence,
+                    signal: runSignal,
+                    calls: [...toDispatch],
+                    results: results.map((result) => ({ ...result })),
+                    messages: toolMessages.map((message) => ({
+                      ...message,
+                    })),
+                    deferred,
+                  };
+                  try {
+                    await deps.acceptToolResults(acceptanceInput);
+                  } catch (error) {
+                    try {
+                      deps.onToolResultAcceptanceError?.(
+                        error,
+                        acceptanceInput
+                      );
+                    } catch {
+                      // An observer must not change the Run outcome.
+                    }
+                  }
+                }
                 await deps.sessions.incrementRunCounters(sessionId, runId, {
                   toolCalls: results.length,
                 });

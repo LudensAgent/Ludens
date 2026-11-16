@@ -384,6 +384,15 @@ function buildResult(): ContextBuildResult {
         total: 10,
         budget: 100,
       },
+      projection: {
+        entries: 2,
+        applied: 1,
+        referenceViews: 1,
+        distilledViews: 0,
+        sourceTokens: 100,
+        projectedTokens: 60,
+        savedTokens: 40,
+      },
       entries: [],
       droppedToolNames: [],
       builtAt: 1,
@@ -475,6 +484,12 @@ test("context wrapper reports build and compaction facts and errors", async () =
   assert.equal(snapshot.byKind.context_build.truncatedCount, 1);
   assert.equal(snapshot.byKind.context_build.partialCount, 1);
   assert.equal(snapshot.byKind.context_build.counts?.unavailableSources, 0);
+  assert.equal(snapshot.byKind.context_build.counts?.projectionEntries, 2);
+  assert.equal(snapshot.byKind.context_build.counts?.projectedResults, 1);
+  assert.equal(
+    snapshot.byKind.context_build.counts?.estimatedProjectionSavedTokens,
+    40
+  );
   assert.equal(snapshot.byKind.compaction.calls, 1);
   assert.deepEqual(snapshot.byKind.compaction.counts, {
     removedMessages: 2,
