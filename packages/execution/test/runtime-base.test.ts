@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -6,6 +7,7 @@ import {
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
   deriveMaterialRef,
+  serializeReport,
 } from "@ludens/execution";
 import type {
   AdapterEffectDeclaration,
@@ -170,6 +172,157 @@ test("base root executes through the Adapter Port and reports bounded facts", as
   }
   assert.ok(assembled.includes("\"root\""));
   assert.ok(assembled.includes("\"status\": \"completed\""));
+  await runtime.shutdown();
+});
+
+test("result pages keep UTF-8 boundaries and reassemble byte-identically", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter({
+    result: {
+      operationId: "op",
+      status: "completed",
+      summary: "completed",
+      observedAt: 1_000,
+      evidence: [],
+      consumedEffects: [],
+      effectsKnown: true,
+      output: { text: "执行结果：成功 🚀🌲 café" },
+    },
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  const stored = await store.findByExecutionId(executionId);
+  const expected = serializeReport(stored!);
+  const expectedBytes = Buffer.from(expected, "utf8");
+
+  const probe = await runtime.readResult({
+    executionId,
+    sessionId: SESSION_ID,
+    maxBytes: 64,
+  });
+  const executionKey = createHash("sha256")
+    .update(executionId, "utf8")
+    .digest("hex");
+  const forge = (value: unknown): string =>
+    Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  const forgeCursor = (offset: number) =>
+    forge({
+      version: 1,
+      executionKey,
+      reportHash: probe.sha256,
+      offset,
+    });
+  const midCharacter = expectedBytes.findIndex(
+    (byte) => (byte & 0xc0) === 0x80,
+  );
+  assert.ok(midCharacter > 0);
+  for (const offset of [midCharacter, expectedBytes.length]) {
+    await assert.rejects(
+      runtime.readResult({
+        executionId,
+        sessionId: SESSION_ID,
+        cursor: forgeCursor(offset),
+      }),
+      (error: unknown) =>
+        (error as { code?: string }).code === "invalid_input",
+      `forged offset ${offset}`,
+    );
+  }
+  const malformedCursors = [
+    { version: 1, executionKey, reportHash: probe.sha256, offset: "0" },
+    { version: 1, executionKey, reportHash: probe.sha256, offset: -1 },
+    { version: 1, executionKey, reportHash: probe.sha256, offset: 1.5 },
+    { version: 1, executionKey, reportHash: probe.sha256 },
+    { version: 1, executionKey, offset: 0 },
+    { version: 1, reportHash: probe.sha256, offset: 0 },
+  ];
+  for (const value of malformedCursors) {
+    await assert.rejects(
+      runtime.readResult({
+        executionId,
+        sessionId: SESSION_ID,
+        cursor: forge(value),
+      }),
+      (error: unknown) =>
+        (error as { code?: string }).code === "invalid_input",
+      JSON.stringify(value),
+    );
+  }
+
+  for (const maxBytes of [1, 2, 3, 5, 7, 64]) {
+    const first = await runtime.readResult({
+      executionId,
+      sessionId: SESSION_ID,
+      maxBytes,
+    });
+    let assembled = first.content;
+    let page = first;
+    let pages = 1;
+    assert.equal(page.content.includes("�"), false, `page 1 at ${maxBytes}`);
+    assert.equal(page.byteLength, Buffer.byteLength(page.content, "utf8"));
+    while (page.cursor !== undefined) {
+      page = await runtime.readResult({
+        executionId,
+        sessionId: SESSION_ID,
+        cursor: page.cursor,
+        maxBytes,
+      });
+      pages += 1;
+      assert.equal(
+        page.content.includes("�"),
+        false,
+        `page ${pages} at ${maxBytes}`,
+      );
+      assert.equal(page.byteLength, Buffer.byteLength(page.content, "utf8"));
+      assembled += page.content;
+    }
+    assert.equal(page.complete, true, `complete at ${maxBytes}`);
+    assert.equal(page.truncated, false, `truncated at ${maxBytes}`);
+    assert.equal(assembled, expected, `reassembly at ${maxBytes}`);
+    assert.deepEqual(
+      [...Buffer.from(assembled, "utf8")],
+      [...expectedBytes],
+      `bytes at ${maxBytes}`,
+    );
+    if (maxBytes < expectedBytes.length) {
+      assert.ok(pages > 1, `pagination at ${maxBytes}`);
+    }
+  }
+  await runtime.shutdown();
+});
+
+test("long execution ids keep cursors bounded and pages readable", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const executionId = `exec-${"x".repeat(300)}`;
+  await startExecution(runtime, store, {
+    executionId,
+    adapter: adapter.port,
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  const stored = await store.findByExecutionId(executionId);
+  const expected = serializeReport(stored!);
+  const first = await runtime.readResult({
+    executionId,
+    sessionId: SESSION_ID,
+    maxBytes: 64,
+  });
+  assert.ok(first.cursor !== undefined);
+  assert.ok(first.cursor.length <= 512);
+  let assembled = first.content;
+  let page = first;
+  while (page.cursor !== undefined) {
+    page = await runtime.readResult({
+      executionId,
+      sessionId: SESSION_ID,
+      cursor: page.cursor,
+      maxBytes: 64,
+    });
+    assembled += page.content;
+  }
+  assert.equal(assembled, expected);
   await runtime.shutdown();
 });
 

@@ -84,6 +84,94 @@ import {
 const ROOT_PATH = "root";
 const DEFAULT_RESULT_BYTES = 16_384;
 const MAX_RESULT_BYTES = 64_000;
+const RESULT_CURSOR_VERSION = 1;
+const MAX_RESULT_CURSOR_CHARS = 512;
+
+interface ResultCursor {
+  readonly executionKey: string;
+  readonly reportHash: string;
+  readonly offset: number;
+}
+
+/** Keep the cursor bounded regardless of execution-id length. */
+function executionKeyFor(executionId: string): string {
+  return createHash("sha256").update(executionId, "utf8").digest("hex");
+}
+
+/**
+ * Opaque page continuation bound to one execution and one report revision.
+ * A report update invalidates older cursors instead of letting a reader
+ * concatenate pages from different revisions.
+ */
+function encodeResultCursor(cursor: ResultCursor): string {
+  return Buffer.from(
+    JSON.stringify({
+      version: RESULT_CURSOR_VERSION,
+      executionKey: cursor.executionKey,
+      reportHash: cursor.reportHash,
+      offset: cursor.offset,
+    }),
+    "utf8",
+  ).toString("base64url");
+}
+
+function decodeResultCursor(raw: string): ResultCursor | null {
+  if (raw.length > MAX_RESULT_CURSOR_CHARS) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const value = parsed as Record<string, unknown>;
+  return value.version === RESULT_CURSOR_VERSION &&
+    typeof value.executionKey === "string" &&
+    typeof value.reportHash === "string" &&
+    typeof value.offset === "number" &&
+    Number.isInteger(value.offset) &&
+    value.offset >= 0
+    ? {
+        executionKey: value.executionKey,
+        reportHash: value.reportHash,
+        offset: value.offset,
+      }
+    : null;
+}
+
+/**
+ * Choose a page end that never splits a UTF-8 sequence. When the byte window
+ * is smaller than one code point, that whole code point is included so the
+ * cursor always advances.
+ */
+function resultPageEnd(
+  bytes: Buffer,
+  offset: number,
+  maxBytes: number,
+): number {
+  const limit = Math.min(bytes.length, offset + maxBytes);
+  if (limit >= bytes.length) {
+    return bytes.length;
+  }
+  let end = limit;
+  while (end > offset && (bytes[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > offset) {
+    return end;
+  }
+  // The window is smaller than one code point: extend to its final byte so
+  // the next cursor always moves forward.
+  end = limit;
+  while (end < bytes.length && (bytes[end]! & 0xc0) === 0x80) {
+    end += 1;
+  }
+  return end;
+}
 
 export interface SkillExecutionRuntimeOptions {
   readonly store: ExecutionMaterialStore;
@@ -1761,30 +1849,54 @@ export function createSkillExecutionRuntime(
     }
     const serialized = serializeReport(material);
     const bytes = Buffer.from(serialized, "utf8");
+    const reportHash = `sha256:${createHash("sha256")
+      .update(serialized, "utf8")
+      .digest("hex")}`;
     const maxBytes = Math.min(
       Math.max(1, input.maxBytes ?? DEFAULT_RESULT_BYTES),
       MAX_RESULT_BYTES,
     );
-    const offset =
-      input.cursor === undefined ? 0 : Number.parseInt(input.cursor, 10);
-    if (!Number.isInteger(offset) || offset < 0 || offset > bytes.length) {
-      throw executionFailure("invalid_input", "result cursor is invalid");
+    let offset = 0;
+    if (input.cursor !== undefined) {
+      const executionKey = executionKeyFor(input.executionId);
+      const cursor = decodeResultCursor(input.cursor);
+      if (cursor === null || cursor.executionKey !== executionKey) {
+        throw executionFailure("invalid_input", "result cursor is invalid");
+      }
+      if (cursor.reportHash !== reportHash) {
+        throw executionFailure(
+          "stale_cursor",
+          "the execution report changed since the cursor was issued",
+        );
+      }
+      if (
+        cursor.offset >= bytes.length ||
+        (bytes[cursor.offset]! & 0xc0) === 0x80
+      ) {
+        throw executionFailure("invalid_input", "result cursor is invalid");
+      }
+      offset = cursor.offset;
     }
-    const end = Math.min(bytes.length, offset + maxBytes);
+    const end = resultPageEnd(bytes, offset, maxBytes);
     const content = bytes.subarray(offset, end).toString("utf8");
-    const digest = createHash("sha256")
-      .update(serialized, "utf8")
-      .digest("hex");
     return {
       executionId: input.executionId,
       status: material.report.status,
       completeness: material.report.completeness,
       content,
-      ...(end < bytes.length ? { cursor: String(end) } : {}),
+      ...(end < bytes.length
+        ? {
+            cursor: encodeResultCursor({
+              executionKey: executionKeyFor(input.executionId),
+              reportHash,
+              offset: end,
+            }),
+          }
+        : {}),
       complete: end >= bytes.length,
       byteLength: Buffer.byteLength(content, "utf8"),
       totalBytes: bytes.length,
-      sha256: `sha256:${digest}`,
+      sha256: reportHash,
       truncated: end < bytes.length,
       resultRefs: resultRefsFor(material),
     };

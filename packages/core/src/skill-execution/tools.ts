@@ -335,7 +335,8 @@ export function createSkillExecutionTools(
         },
         cursor: {
           type: "string",
-          description: "Opaque cursor from a previous page.",
+          description:
+            "Opaque cursor from a previous page. It is bound to the report revision; a changed report returns stale_cursor.",
         },
         maxBytes: {
           type: "integer",

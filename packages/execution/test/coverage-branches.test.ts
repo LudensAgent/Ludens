@@ -724,28 +724,23 @@ test("a derived root executes IR calls through the Adapter and reports output", 
     sessionId: SESSION,
     maxBytes: 120,
   });
-  let cursor = page.cursor!;
-  while (true) {
+  let assembled = page.content;
+  let cursor = page.cursor;
+  let last = page;
+  while (cursor !== undefined) {
     const next = await runtime.readResult({
       executionId: "exec-derived",
       sessionId: SESSION,
       cursor,
       maxBytes: 120,
     });
-    if (next.cursor === undefined) {
-      cursor = String(next.totalBytes);
-      break;
-    }
+    assembled += next.content;
     cursor = next.cursor;
+    last = next;
   }
-  const tail = await runtime.readResult({
-    executionId: "exec-derived",
-    sessionId: SESSION,
-    cursor,
-  });
-  assert.equal(tail.content, "");
-  assert.equal(tail.complete, true);
-  assert.equal(tail.truncated, false);
+  assert.equal(last.complete, true);
+  assert.equal(last.truncated, false);
+  assert.equal(assembled, serializeReport(stored!));
   await runtime.shutdown();
 });
 
