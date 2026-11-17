@@ -56,7 +56,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.1 Registry, Identity and Lineage | Complete | A--F Complete；E3 独立进程恢复、两轴 Review、codebase-design 与用户批准的覆盖率例外均记录；文档提交以 git log 为准 |
 | L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
-| L6.4 Execution and Bidirectional Feedback | Complete | L4-A--G Complete；L4-H 按要求先提升覆盖率（execution 121 tests；runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.10%，剩余为双失败清理防御）；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
+| L6.4 Execution and Bidirectional Feedback | Complete | L4-A--I Complete；L4-I 完成结果读取一致性收尾（UTF-8 安全分页、cursor 绑定 report hash、`stale_cursor`；material-store 行/函数/分支 100%，仅余分支防御例外）；最终 execution 123 tests、Core 1755、capabilities 193；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`、L4-I `0ce529e`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
 | L6.5 Derivation and Evolution | Not Started | --- |
 | L6.6 Integration Acceptance and Delivery | Not Started | --- |
 
@@ -2394,6 +2394,8 @@ partial/blocked/budget 停止原因、unknown 副作用和验证结果放入 L4
 
 | L4-H | 按用户要求先提升覆盖率再声明完成（不申请批量化例外）：material-store 以固定字段顺序的 JSON envelope 取代重复 canonical JSON 实现，输出与旧版逐字节一致（以两条独立字面量 ref 回归固定，file store 记录与 P6 idempotency 键继续可寻址）；runtime 移除 admission 已保证的重复不变量 guard、把 root 校验放到 admission 之后；新增 derived root 成功/失败/取消/store 失败、base memo 无 output/无 error、start 无可信 grant authority、reconciliation rejected/已记录 call/保留 startedAt、terminal lifecycle observer 内的 cancel（覆盖 active-terminal 分支且不写 cancellationRequested）、file store 删除失败与序列化失败清理、default clock 区间、effect limit 拒绝与放行对照、effect 多键聚合、pending 并列时间排序、并发 start/shutdown 竞态、cancel 状态等用例；Core bridge 测试改以 admission 拒绝证明 effect limit 转发；Core options 收窄为实际使用面（tools 仅 `readResult`，P6 port 仅 `start`/`getStatus`/`cancel`/`subscribe`；handler 仅 `start`）；Core port catch 简化为 `errorMessage` | 根 `npm run typecheck` exit 0；根 `npm test`：capabilities 193、Core 1754、execution 121 pass；execution：runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.10%/函数 100%；interpreter 行/函数 100%、分支 99.30%；admission/contracts/errors/feedback/index/adapter 100/100/100；budget 100/100/100、description 分支 99.19%；Core：port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` 两轴 R3 PASS；`codebase-design` PASS（接口收窄经复核） | 已提交 `1a28454`；剩余不可达防御分支记录于 README |
 
+| L4-I | 远端审计收尾：`readResult` 按 UTF-8 码点边界分页（窗口小于单个码点时整码点返回，保证 cursor 前进）；cursor 改为 opaque v1，绑定 execution-id 哈希 + report SHA-256 + byte offset，报告更新返回 `stale_cursor`，跨执行 cursor 返回 `invalid_input`；`skill__result` 描述声明 cursor 绑定 revision；material-store 写入失败清理改为 `Promise.allSettled`，消除仅按写入顺序注入才能覆盖的次级清理分支；新增中文/emoji/混合文本在 maxBytes 1/2/3/5/7/64 下逐字节重组、stale/foreign/malformed cursor、桥接层 stale_cursor 用例 | 根 `npm run typecheck` exit 0；capabilities 193、Core 1755、execution 123 pass；execution：全部模块行/函数 100%，material-store 分支 100%，runtime 分支 96.84%、interpreter 99.30%、description 99.19%；无行覆盖率例外；Core skill-execution port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` R2 两轴 PASS；`codebase-design` PASS（清理顺序与 cursor 契约复核） | 已提交 `0ce529e` |
+
 L4-F 语义补充：`sourceEpoch` 是源重新编号的身份范围，`sourceEventId` 只在
 epoch 内唯一，`sequence` 只在同一 epoch 内有序；本地 `ingressGeneration`
 仍由 EventIngress 管理，二者不混用。binding 在每次 subscribe/reconnect
@@ -2485,6 +2487,18 @@ P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
 | R3 | `code-review` | Standards；R2 修复 delta | NOT PASS（`SkillExecutionToolOptions.runtime` 仍含未使用的 `start`）→ 复核 PASS | 收窄为 `Pick<SkillExecutionRuntime,"readResult">` 并修正注释；同一 reviewer 确认 `tools.ts` 仅调用 `readResult`、typecheck exit 0 |
 | R3 | `code-review` | Spec；R2 修复 delta | PASS（runtime 例外均映射到符号、无虚构提交、行数/百分比与实测一致；接口只暴露实际使用面、double 无 cast） | 无需修改 |
 
+### L6.4-I Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；L4-I 分页/cursor/清理 diff | PASS（判断项：cursor encode 未限长且 `512` 为魔法数、终页 `complete`/`truncated` 断言在合并中丢失） | cursor 改存 execution-id 哈希并命名 `MAX_RESULT_CURSOR_CHARS`；补 300 字符 executionId 分页测试；两处分页循环补终页断言；补 forged 字段类型用例 |
+| R1 | `code-review` | Spec；远端审计四项收尾 | FAIL（可伪造已知 hash 的 cursor 指向 UTF-8 续字节，仍会产生 U+FFFD；`offset >= length` 分支无测试；README 仍写 L4-G/L4-H） | `readResult` 拒绝非 lead-byte 边界与越界 offset；测试伪造该两类 cursor；README 统一为 L4-I |
+| R1 | `codebase-design` | cursor 深度/seam、清理顺序、依赖方向 | PASS（cursor 设计与绑定位置成立；required fix：`Promise.allSettled` 并发 close/rm 在 Windows 上可能泄漏临时文件） | 清理改为先 close 后 rm 的顺序 `allSettled`；`SkillResultReadInput.cursor` 记录错误模式与 maxBytes 软上限；复核 PASS |
+| R2 | `code-review` | Standards；R1 修复 delta | PASS（cursor 绑定的对称性、类型分支、终页断言、文档措辞均验证；仅 cosmetic README “execution id”） | README 正文改为 “execution identity” |
+| R2 | `code-review` | Spec；R1 修复 delta | PASS（identity-hash 仍满足绑定要求；越界/续字节 cursor 均拒绝；无伪造证据或范围蔓延） | 无需修改 |
+
+`codebase-design`：L4-I 涉及 result reader 公开契约与错误码变更，已执行；`differential-review` 仍未安装，Not Run。
+
 ### L6.4 Acceptance Evidence
 
 | 编号 | 状态 | 证据 |
@@ -2504,7 +2518,7 @@ P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
 | V64-13 | PASS | 复用 Core `ExecutionRuntime`/Journal/ExecutionPort/NoticeBridge；无第二 Journal |
 | V64-14 | PASS | accepted/running/terminal/unknown/cancel requested 语义 tests；P6 unknown 映射 |
 | V64-15 | PASS | L4 material store（内存+文件）持久化描述/program/budget/report；CAS |
-| V64-16 | PASS | executionId → resultRefs → `skill__result` session/binding/paging/hash/truncation |
+| V64-16 | PASS | executionId → resultRefs → `skill__result` session/binding/paging/hash/truncation；UTF-8 码点边界分页，cursor 绑定 executionId+report hash，revision 变化返回 `stale_cursor` |
 | V64-17 | PASS | request/program terminal/observed effect/goal/learning 分层；expected/observed 分离 |
 | V64-18 | PASS | sourceId/sourceEpoch/sourceEventId/binding 与 ingressGeneration 分离 + tests |
 | V64-19 | PASS | dropped/coalesced/gap/replay 诊断 + declared unavailable |
@@ -2515,10 +2529,10 @@ P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
 | V64-24 | PASS | borrowed Adapter/Port/Journal/source 不被 Runtime 关闭；Session close 只 dispose 自有 binding |
 | V64-25 | PASS | fake Adapter E2 经真实 Core P6 + L4 链路（bridge tests） |
 | V64-26 | Not Run | 仓库无真实 Adapter/游戏环境；E4 转交 L6.6 |
-| V64-27 | PASS | execution：admission/adapter/contracts/description/errors/feedback/index/interpreter/runtime 行与函数 100%，material-store 行 99.49%/函数 100%（仅双失败清理）；分支 runtime 96.58%、interpreter 99.30%、budget 100.00%、description 99.19%、material-store 99.10%；Core skill-execution port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100；capabilities fixed-description 100/100/100；剩余不可达防御分支逐条记录于 README |
-| V64-28 | PASS | root typecheck exit 0；capabilities 193、Core 1754、execution 121 tests 全 pass |
-| V64-29 | PASS | `code-review` 两轴 PASS（各批次；L4-H 经 R1→R3，Standards/Spec 最终 PASS）；`codebase-design` PASS（L4-H 接口收窄经复核）；`differential-review` Not Run（不可用） |
-| V64-30 | PASS | 代码提交 `c89edaa`（L4-G）与前述批次 SHA；L4-H 代码提交 `1a28454`；README/台账文档提交记录以 git log 为准；L6.5/L6.6 保持 Not Started |
+| V64-27 | PASS | execution：全部模块行/函数 100%（material-store 分支亦 100%）；分支 runtime 96.84%、interpreter 99.30%、budget 100.00%、description 99.19%；无行覆盖率例外；Core skill-execution port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100；capabilities fixed-description 100/100/100；剩余不可达分支逐条记录于 README |
+| V64-28 | PASS | root typecheck exit 0；capabilities 193、Core 1755、execution 123 tests 全 pass |
+| V64-29 | PASS | `code-review` 两轴 PASS（各批次；L4-H 经 R1→R3，L4-I 经 R1→R2，Standards/Spec 最终 PASS）；`codebase-design` PASS（L4-H 接口收窄、L4-I cursor 契约与清理顺序均经复核）；`differential-review` Not Run（不可用） |
+| V64-30 | PASS | 代码提交 `c89edaa`（L4-G）与前述批次 SHA；L4-H 代码提交 `1a28454`；L4-I 代码提交 `0ce529e`；README/台账文档提交记录以 git log 为准；L6.5/L6.6 保持 Not Started |
 
 ## Decisions
 

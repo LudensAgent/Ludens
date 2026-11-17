@@ -31,6 +31,7 @@ export const SKILL_EXECUTION_ERROR_CODES = [
   "limit_exceeded",
   "not_found",
   "result_unavailable",
+  "stale_cursor",
 ] as const;
 
 export type SkillExecutionErrorCode =

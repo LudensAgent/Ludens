@@ -747,18 +747,13 @@ export function createFileExecutionMaterialStore(
         handle = undefined;
         await rename(temporary, path);
       } catch (error) {
+        // Close before removal (Windows cannot unlink an open handle).
+        // Cleanup failures are secondary; the primary failure below already
+        // carries the diagnostic for this save.
         if (handle !== undefined) {
-          try {
-            await handle.close();
-          } catch {
-            // The primary failure already carries the diagnostic.
-          }
+          await Promise.allSettled([handle.close()]);
         }
-        try {
-          await rm(temporary, { force: true });
-        } catch {
-          // The primary failure already carries the diagnostic.
-        }
+        await Promise.allSettled([rm(temporary, { force: true })]);
         throw executionFailure(
           "persistence_failure",
           `material ${material.materialRef} could not be saved`,

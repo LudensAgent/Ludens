@@ -459,23 +459,68 @@ test("result reads reject bad cursors and foreign bindings", async () => {
     grantAuthority: allowAllGrants,
   });
   await waitForStatus(runtime, executionId, "completed");
+  for (const cursor of [
+    "not-a-number",
+    "999999",
+    "NDI",
+    "eyJ2ZXJzaW9uIjoyfQ",
+    "a".repeat(600),
+  ]) {
+    await assert.rejects(
+      runtime.readResult({ executionId, sessionId: SESSION, cursor }),
+      (error: unknown) =>
+        (error as { code?: string }).code === "invalid_input",
+      cursor,
+    );
+  }
+  const page = await runtime.readResult({
+    executionId,
+    sessionId: SESSION,
+    maxBytes: 60,
+  });
+  assert.ok(page.cursor !== undefined);
+  const other = await storeMaterial(store, {
+    executionId: "exec-other",
+    adapter: adapter.port,
+  });
+  await runtime.start({
+    executionId: other.executionId,
+    materialRef: other.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, other.executionId, "completed");
   await assert.rejects(
     runtime.readResult({
-      executionId,
+      executionId: other.executionId,
       sessionId: SESSION,
-      cursor: "not-a-number",
+      cursor: page.cursor,
     }),
     (error: unknown) =>
       (error as { code?: string }).code === "invalid_input",
+  );
+  const material = await store.findByExecutionId(executionId);
+  assert.ok(material !== null);
+  await store.update(
+    {
+      ...material,
+      version: material.version + 1,
+      updatedAt: material.updatedAt + 1,
+      report: {
+        ...material.report,
+        evidenceRefs: [...material.report.evidenceRefs, "evidence:updated"],
+      },
+    },
+    material.version,
   );
   await assert.rejects(
     runtime.readResult({
       executionId,
       sessionId: SESSION,
-      cursor: "999999",
+      cursor: page.cursor,
     }),
     (error: unknown) =>
-      (error as { code?: string }).code === "invalid_input",
+      (error as { code?: string }).code === "stale_cursor",
   );
   await assert.rejects(
     runtime.readResult({

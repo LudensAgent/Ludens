@@ -26,13 +26,20 @@ choosing goals, methods, or extra resource spending.
   operation-status lookup, and effect reserve/settle. It never selects a
   strategy.
 
-## Status: L4-G (L6.4 implementation complete)
+## Status: L4-I (L6.4 complete; coverage and result-read consistency closed)
 
 L4-G adds cross-layer recovery acceptance: completed and unknown executions
 are reconstructed from the shared L4 material store and P6 Journal, missing
 material/P6-record cases fail closed or remain auditable, terminal P6 Notices
 keep `resultRefs` and are deliverable through the existing Notice bridge, and
 Core runtime composition now owns a per-Session `sourcesForSession` binding.
+
+L4-H and L4-I close the execution-test coverage gate and harden authorized
+result reads: page boundaries never split a UTF-8 sequence, and cursors are
+opaque values bound to the execution identity and report hash. Reading after
+the report revision changes returns `stale_cursor` instead of concatenating
+pages from different revisions.
+
 A real game Adapter is not present in this repository; E4 remains Not Run and
 is handed to L6.6.
 
@@ -87,7 +94,7 @@ Earlier L4-B surface:
   bounded reports, and authorized result paging.
 - The narrow `SkillAdapterPort` and `SkillGrantAuthority` seams.
 
-L6.4 batches L4-A through L4-G are complete. Real Adapter E4, cross-process
+L6.4 batches L4-A through L4-I are complete. Real Adapter E4, cross-process
 durability, and long-running live recovery acceptance belong to L6.6
 integration acceptance. Notice delivery retry is the existing P6 bridge
 behaviour, exercised here against a terminal P6 Notice.
@@ -115,6 +122,10 @@ behaviour, exercised here against a terminal P6 Notice.
   effect boundary is known; otherwise the outcome is `unknown`.
 - Domain validation results are recorded only when the Adapter implements
   `validate`; schema-1 IR does not declare game-specific validators.
+- Authorized result reads page over UTF-8 code points, not raw bytes. A page
+  may exceed `maxBytes` only when one code point is wider than the window.
+  Cursors are opaque v1 values carrying the execution-id hash, report hash,
+  and byte offset; a changed report invalidates them with `stale_cursor`.
 
 ## Validation
 
@@ -124,7 +135,7 @@ npm test --workspace @ludens/execution
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage (L6.4 L4-G/L4-H, module scope):
+Coverage (L6.4 L4-G through L4-I, module scope):
 
 | Module | Line | Branch | Functions |
 |---|---|---|---|
@@ -137,14 +148,12 @@ Coverage (L6.4 L4-G/L4-H, module scope):
 | feedback.ts | 100% | 100% | 100% |
 | index.ts | 100% | 100% | 100% |
 | interpreter.ts | 100% | 99.30% | 100% |
-| material-store.ts | 99.49% | 99.10% | 100% |
-| runtime.ts | 100% | 96.58% | 100% |
+| material-store.ts | 100% | 100% | 100% |
+| runtime.ts | 100% | 96.84% | 100% |
 
-Justified uncovered lines and branches:
+All execution modules are at 100% line and function coverage. Remaining
+uncovered branch arms are:
 
-- `material-store.ts` 754-755/760-761: secondary handle-close and temporary
-  file removal failures while cleaning up after a primary write failure; the
-  primary failure is already reported and the cleanup failures add no fact.
 - `description.ts` (the `edges ?? []` fallback in fixed-description
   verification): trusted L6.3 sealing always supplies `edges`, and the
   fingerprint canonicalizer rejects an explicit `undefined`, so the fallback

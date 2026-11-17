@@ -468,6 +468,45 @@ test("stable tools resolve, persist material before P6, and report", async () =>
   await value.execution.shutdown();
 });
 
+test("result cursors go stale when the report revision changes", async () => {
+  const value = fixture();
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  const first = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+    { executionId, maxBytes: 120 },
+    context(),
+  );
+  const cursor = first.metadata?.cursor;
+  assert.equal(typeof cursor, "string");
+
+  const material = await value.store.findByExecutionId(executionId);
+  assert.ok(material !== null);
+  await value.store.update(
+    {
+      ...material,
+      version: material.version + 1,
+      updatedAt: material.updatedAt + 1,
+      report: {
+        ...material.report,
+        evidenceRefs: [...material.report.evidenceRefs, "evidence:updated"],
+      },
+    },
+    material.version,
+  );
+
+  const stale = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+    { executionId, cursor, maxBytes: 120 },
+    context(),
+  );
+  assert.equal(stale.status, "failed");
+  assert.equal(stale.metadata?.errorCode, "stale_cursor");
+  await value.execution.shutdown();
+});
+
 test("the P6 record keeps the stable capability and the material matches", async () => {
   const value = fixture();
   const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);

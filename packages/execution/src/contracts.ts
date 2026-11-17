@@ -466,7 +466,13 @@ export interface SkillResultReadInput {
   readonly executionId: string;
   readonly sessionId: string;
   readonly binding?: ExecutionBindingRef;
+  /**
+   * Opaque continuation from a previous page. It is bound to the execution
+   * identity and report revision: malformed, foreign, or out-of-range cursors
+   * fail with `invalid_input`, and a changed report fails with `stale_cursor`.
+   */
   readonly cursor?: string;
+  /** Soft byte cap; one wide UTF-8 code point may exceed it. */
   readonly maxBytes?: number;
 }
 
