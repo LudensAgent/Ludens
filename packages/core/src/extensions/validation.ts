@@ -1175,6 +1175,12 @@ export interface ResourceIdentity {
   key: string;
   version?: string;
   section?: string;
+
+  /** Optional exact content anchor; omitted for identities that cannot supply one. */
+  contentHash?: string;
+
+  /** Optional domain resource type encoded with the identity. */
+  resourceType?: string;
 }
 
 /**
@@ -1191,14 +1197,44 @@ export function encodeResourceIdentity(identity: ResourceIdentity): string {
       "resource identity requires a providerId and a non-empty key"
     );
   }
-  const payload = JSON.stringify([
+  if (
+    identity.contentHash !== undefined &&
+    !isNonEmptyString(identity.contentHash)
+  ) {
+    throw invalidExtensionInput(
+      "resource identity contentHash must be a non-empty string"
+    );
+  }
+  if (
+    identity.resourceType !== undefined &&
+    !isNonEmptyString(identity.resourceType)
+  ) {
+    throw invalidExtensionInput(
+      "resource identity resourceType must be a non-empty string"
+    );
+  }
+  // Emit the legacy 5-element form unless an optional anchor is present, so
+  // existing identities stay byte-identical; 6/7-element forms are additive.
+  const payload: string[] = [
     identity.kind,
     identity.providerId,
     identity.key,
     identity.version ?? "",
     identity.section ?? "",
-  ]);
-  return `${IDENTITY_PREFIX}${Buffer.from(payload, "utf8").toString("base64url")}`;
+  ];
+  if (
+    identity.contentHash !== undefined ||
+    identity.resourceType !== undefined
+  ) {
+    payload.push(identity.contentHash ?? "");
+  }
+  if (identity.resourceType !== undefined) {
+    payload.push(identity.resourceType);
+  }
+  return `${IDENTITY_PREFIX}${Buffer.from(
+    JSON.stringify(payload),
+    "utf8"
+  ).toString("base64url")}`;
 }
 
 export function decodeResourceIdentity(
@@ -1223,12 +1259,20 @@ export function decodeResourceIdentity(
   }
   if (
     !Array.isArray(parsed) ||
-    parsed.length !== 5 ||
+    (parsed.length !== 5 && parsed.length !== 6 && parsed.length !== 7) ||
     !parsed.every((item) => typeof item === "string")
   ) {
     return null;
   }
-  const [kind, providerId, key, version, section] = parsed as string[];
+  const [
+    kind,
+    providerId,
+    key,
+    version,
+    section,
+    contentHash = "",
+    resourceType = "",
+  ] = parsed as string[];
   if (
     (kind !== "entry" && kind !== "document" && kind !== "reference") ||
     providerId.length === 0 ||
@@ -1242,6 +1286,8 @@ export function decodeResourceIdentity(
     key,
     ...(version.length === 0 ? {} : { version }),
     ...(section.length === 0 ? {} : { section }),
+    ...(contentHash.length === 0 ? {} : { contentHash }),
+    ...(resourceType.length === 0 ? {} : { resourceType }),
   };
 }
 
