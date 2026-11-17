@@ -63,8 +63,12 @@ export interface MemoryRetriever {
 }
 
 export interface MemoryBackend {
+  /** Stable identity stamped on refs produced by this backend. */
+  readonly providerId: string;
   readonly store: MemoryStore;
   readonly retriever: MemoryRetriever;
   health(): Promise<ProviderHealth>;
+
+  /** Idempotent close of the composed backend. */
   close(): Promise<void>;
 }

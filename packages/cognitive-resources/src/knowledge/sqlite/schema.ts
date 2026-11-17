@@ -9,7 +9,7 @@
 
 import type { DatabaseSync } from "node:sqlite";
 
-export const KNOWLEDGE_STORE_SCHEMA_VERSION = 1;
+export const KNOWLEDGE_STORE_SCHEMA_VERSION = 2;
 
 const KNOWLEDGE_META_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS knowledge_meta (
@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS knowledge_domains (
   created_at INTEGER NOT NULL
 );
 
+-- Stable identity plus a current-revision denormalization. Exact reads always
+-- use the revision row; these columns serve identity/listing and are refreshed
+-- when the current revision changes.
 CREATE TABLE IF NOT EXISTS knowledge_documents (
   document_key TEXT PRIMARY KEY,
   canonical_id TEXT NOT NULL UNIQUE,
@@ -45,6 +48,10 @@ CREATE TABLE IF NOT EXISTS knowledge_document_revisions (
   document_key TEXT NOT NULL,
   revision TEXT NOT NULL,
   content_hash TEXT NOT NULL,
+  title TEXT NOT NULL,
+  source_provider_id TEXT,
+  canonical_url TEXT,
+  source_authority TEXT NOT NULL,
   source_revision TEXT,
   fetched_at INTEGER NOT NULL,
   ingested_at INTEGER NOT NULL,
@@ -135,6 +142,58 @@ CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
 export class KnowledgeSchemaVersionError extends Error {}
 
 /**
+ * v1 -> v2: move revision-shaping metadata (title, source provider/url/
+ * authority) onto the revision row so an old revision is read with the
+ * metadata it was ingested with. Existing rows are backfilled from the
+ * document row once; the version advances in the same transaction.
+ */
+function migrateVersion1ToVersion2(database: DatabaseSync): void {
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    database.exec(`
+      ALTER TABLE knowledge_document_revisions ADD COLUMN title TEXT;
+      ALTER TABLE knowledge_document_revisions ADD COLUMN source_provider_id TEXT;
+      ALTER TABLE knowledge_document_revisions ADD COLUMN canonical_url TEXT;
+      ALTER TABLE knowledge_document_revisions ADD COLUMN source_authority TEXT;
+    `);
+    database.exec(`
+      UPDATE knowledge_document_revisions
+      SET title = COALESCE(
+            (SELECT d.title FROM knowledge_documents d
+             WHERE d.document_key = knowledge_document_revisions.document_key),
+            ''
+          ),
+          source_provider_id = (
+            SELECT d.source_provider_id FROM knowledge_documents d
+            WHERE d.document_key = knowledge_document_revisions.document_key
+          ),
+          canonical_url = (
+            SELECT d.canonical_url FROM knowledge_documents d
+            WHERE d.document_key = knowledge_document_revisions.document_key
+          ),
+          -- v1 never stored revision-level authority; the current document
+          -- value may postdate the revision, so mark migrated rows unknown
+          -- instead of attributing a possibly newer trust label.
+          source_authority = 'unknown'
+      WHERE title IS NULL;
+    `);
+    database
+      .prepare(
+        "UPDATE knowledge_meta SET value = ? WHERE key = 'schema_version'",
+      )
+      .run(String(KNOWLEDGE_STORE_SCHEMA_VERSION));
+    database.exec("COMMIT");
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // The original migration failure is the useful one.
+    }
+    throw error;
+  }
+}
+
+/**
  * Applies the schema and validates the stored version. The meta table is
  * checked before record tables are created, so an unsupported newer database
  * is not modified.
@@ -153,7 +212,9 @@ export function applyKnowledgeStoreSchema(database: DatabaseSync): void {
       .run(String(KNOWLEDGE_STORE_SCHEMA_VERSION));
   } else {
     const value = row.value;
-    if (
+    if (value === "1") {
+      migrateVersion1ToVersion2(database);
+    } else if (
       typeof value !== "string" ||
       value !== String(KNOWLEDGE_STORE_SCHEMA_VERSION)
     ) {

@@ -380,7 +380,7 @@ function rowToRecord(
   ) {
     throw corrupt("content_media_type");
   }
-  return {
+  const record: MemoryRecord = {
     ref,
     scope,
     kind: parseKind(row.kind),
@@ -400,6 +400,52 @@ function rowToRecord(
     ...(supersedes === undefined ? {} : { supersedes }),
     derivedFrom,
   };
+  verifyRecordPayload(record, readStoredString(row, "content_hash"));
+  return record;
+}
+
+/**
+ * Stored content must still produce the payload hash that names the record.
+ * A caller-supplied recordedAt participates in the canonical payload while a
+ * provider-assigned one does not, so both accepted forms are checked.
+ */
+function verifyRecordPayload(record: MemoryRecord, storedHash: string): void {
+  const input: MemoryWriteInput = {
+    kind: record.kind,
+    claim: record.claim,
+    category: record.category,
+    content: record.content,
+    ...(record.contentMediaType === undefined
+      ? {}
+      : { contentMediaType: record.contentMediaType }),
+    scope: record.scope,
+    provenance: record.provenance,
+    evidenceRefs: record.evidenceRefs,
+    occurredAt: record.occurredAt,
+    ...(record.applicability === undefined
+      ? {}
+      : { applicability: record.applicability }),
+    relatedEntityIds: record.relatedEntityIds,
+    relatedGoalIds: record.relatedGoalIds,
+    ...(record.confidence === undefined
+      ? {}
+      : { confidence: record.confidence }),
+    ...(record.freshness === undefined ? {} : { freshness: record.freshness }),
+    ...(record.supersedes === undefined
+      ? {}
+      : { supersedes: record.supersedes }),
+    derivedFrom: record.derivedFrom,
+  };
+  const withoutRecordedAt = hashPayload(canonicalMemoryWritePayload(input));
+  const withRecordedAt = hashPayload(
+    canonicalMemoryWritePayload({
+      ...input,
+      recordedAt: record.recordedAt,
+    }),
+  );
+  if (storedHash !== withoutRecordedAt && storedHash !== withRecordedAt) {
+    throw corrupt("content_hash");
+  }
 }
 
 function toSummary(record: MemoryRecord): MemoryRecordSummary {
@@ -829,6 +875,7 @@ export async function createSqliteMemoryBackend(
   };
 
   const backend: MemoryBackend = {
+    providerId,
     store,
     retriever,
 

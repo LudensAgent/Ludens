@@ -498,33 +498,55 @@ function parseQuery(
   };
 }
 
+export interface MemoryProviderCompositionOptions {
+  /** Already-created backend; the provider does not construct or register it. */
+  readonly backend: MemoryBackend;
+  /** Must match `backend.providerId` when supplied. */
+  readonly providerId?: string;
+  /**
+   * Who closes the backend. `provider` (default) closes it from
+   * `provider.close()`; `caller` leaves it open for a shared owner.
+   */
+  readonly ownership?: "provider" | "caller";
+}
+
 /**
- * Opens a persistent SQLite-backed Memory provider. This factory is the
- * composition boundary: it validates public inputs and delegates storage and
- * retrieval to a `MemoryBackend`, so the public contract does not depend on
- * SQLite. The caller owns the provider lifecycle and closes it through
- * `provider.close()`.
+ * Composes the public Memory provider over an existing `MemoryBackend`. Use
+ * this when a caller supplies its own backend or replaces SQLite; the SQLite
+ * factory is only a convenience that constructs the default backend.
  */
-export async function createSqliteMemoryProvider(
-  options: SqliteMemoryProviderOptions,
-): Promise<MemoryProvider> {
+export function createMemoryProvider(
+  options: MemoryProviderCompositionOptions,
+): MemoryProvider {
   if (
     typeof options !== "object" ||
     options === null ||
-    typeof options.filePath !== "string" ||
-    options.filePath.length === 0
+    typeof options.backend !== "object" ||
+    options.backend === null
   ) {
-    throw invalidInput("filePath", "must be a non-empty string");
+    throw invalidInput("backend", "is required");
   }
-  const providerId = options.providerId ?? "memory:sqlite";
+  const backend: MemoryBackend = options.backend;
+  if (
+    typeof backend.providerId !== "string" ||
+    backend.providerId.length === 0
+  ) {
+    throw invalidInput("backend.providerId", "must be a non-empty string");
+  }
+  const providerId = options.providerId ?? backend.providerId;
   if (providerId.length === 0) {
     throw invalidInput("providerId", "must be a non-empty string");
   }
-
-  const backend: MemoryBackend = await createSqliteMemoryBackend({
-    filePath: options.filePath,
-    providerId,
-  });
+  if (providerId !== backend.providerId) {
+    throw invalidInput(
+      "providerId",
+      "must match the backend providerId",
+    );
+  }
+  const ownership = options.ownership ?? "provider";
+  if (ownership !== "provider" && ownership !== "caller") {
+    throw invalidInput("ownership", "must be provider or caller");
+  }
 
   return {
     identity: {
@@ -539,7 +561,9 @@ export async function createSqliteMemoryProvider(
       throwIfAborted(context.signal);
       const input = validateWriteInput(rawInput, providerId, context.scope);
       throwIfAborted(context.signal);
-      return backend.store.write(input, context.scope);
+      const result = await backend.store.write(input, context.scope);
+      throwIfAborted(context.signal);
+      return result;
     },
 
     async read(rawInput, rawContext): Promise<MemoryReadResult | null> {
@@ -570,6 +594,7 @@ export async function createSqliteMemoryProvider(
         ref as MemoryExactRef,
         context.scope,
       );
+      throwIfAborted(context.signal);
       if (lookup.status === "not_found") {
         return null;
       }
@@ -586,11 +611,40 @@ export async function createSqliteMemoryProvider(
       const context = readContext(rawContext);
       throwIfAborted(context.signal);
       const query = parseQuery(rawQuery, context.scope);
-      return backend.retriever.retrieve(query, context.scope);
+      const result = await backend.retriever.retrieve(query, context.scope);
+      throwIfAborted(context.signal);
+      return result;
     },
 
     health: () => backend.health(),
-    close: () => backend.close(),
+    close: () =>
+      ownership === "provider" ? backend.close() : Promise.resolve(),
   };
+}
+
+/**
+ * Opens a persistent SQLite-backed Memory provider. This factory constructs
+ * the default `MemoryBackend` and composes the provider over it.
+ */
+export async function createSqliteMemoryProvider(
+  options: SqliteMemoryProviderOptions,
+): Promise<MemoryProvider> {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.filePath !== "string" ||
+    options.filePath.length === 0
+  ) {
+    throw invalidInput("filePath", "must be a non-empty string");
+  }
+  const providerId = options.providerId ?? "memory:sqlite";
+  if (providerId.length === 0) {
+    throw invalidInput("providerId", "must be a non-empty string");
+  }
+  const backend = await createSqliteMemoryBackend({
+    filePath: options.filePath,
+    providerId,
+  });
+  return createMemoryProvider({ backend, providerId });
 }
 

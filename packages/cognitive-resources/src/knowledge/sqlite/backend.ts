@@ -13,6 +13,7 @@
  * in the task ledger.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
@@ -53,6 +54,7 @@ import type {
   KnowledgeSourceSnapshotStore,
   KnowledgeStoreTransaction,
 } from "@ludens/cognitive-resources/knowledge/ports";
+import { knowledgeHash } from "@ludens/cognitive-resources/knowledge/hash";
 import {
   KnowledgeSchemaVersionError,
   applyKnowledgeStoreSchema,
@@ -83,6 +85,14 @@ function storageError(
     retryable,
     ...(cause === undefined ? {} : { cause }),
   });
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function cancelled(): DomainProviderError {
+  return new DomainProviderError("cancelled", "knowledge operation cancelled");
 }
 
 function unavailable(message: string): DomainProviderError {
@@ -271,6 +281,22 @@ function matchesAnchors(
   );
 }
 
+/**
+ * Stored content must hash to the anchor that names it. This catches damage
+ * where a content column is replaced but its hash column is not.
+ */
+function verifiedContent(
+  row: Record<string, unknown>,
+  expectedHash: string,
+  field: string,
+): string {
+  const content = readStoredString(row, "content");
+  if (knowledgeHash(content) !== expectedHash) {
+    throw corrupt(field);
+  }
+  return content;
+}
+
 function boundSnippet(value: string): string {
   const characters = Array.from(value);
   if (characters.length <= SNIPPET_MAX_CHARS) {
@@ -431,13 +457,43 @@ export async function createSqliteKnowledgeBackend(
   }
 
   const database = openDatabase(filePath);
+  // File-backed databases get a second, read-only connection so public reads
+  // observe committed state only. A transaction in progress on the writer
+  // cannot leak uncommitted rows to search/read/discover, and a rollback
+  // cannot retract a value already returned through the shared connection.
+  // `:memory:` cannot be shared by a second connection; it keeps the single
+  // connection (test-only option path) and therefore lacks this isolation.
+  let readDatabase: DatabaseSync;
+  if (filePath === ":memory:") {
+    readDatabase = database;
+  } else {
+    try {
+      readDatabase = new DatabaseSync(filePath, { readOnly: true });
+      readDatabase.exec("PRAGMA busy_timeout = 5000");
+    } catch (error) {
+      try {
+        database.close();
+      } catch {
+        // The read-connection failure is the useful one.
+      }
+      throw storageError(
+        `knowledge read connection could not be opened: ${errorMessage(error)}`,
+        error,
+      );
+    }
+  }
   let closed = false;
+  let closing = false;
+  let closePromise: Promise<void> | undefined;
   let transactionSequence = 0;
   let queue: Promise<void> = Promise.resolve();
+  const transactionScope = new AsyncLocalStorage<boolean>();
 
   const ensureOpen = (): void => {
-    if (closed) {
-      throw unavailable(`knowledge provider ${providerId} is closed`);
+    if (closed || (closing && transactionScope.getStore() !== true)) {
+      throw unavailable(
+        `knowledge provider ${providerId} is ${closed ? "closed" : "closing"}`,
+      );
     }
   };
 
@@ -450,52 +506,59 @@ export async function createSqliteKnowledgeBackend(
     return next;
   };
 
-  const selectDocumentByCanonical = database.prepare(
+  const selectDocumentByCanonicalRead = readDatabase.prepare(
     "SELECT * FROM knowledge_documents WHERE canonical_id = ?",
   );
-  const selectDomain = database.prepare(
+  const selectDomainRead = readDatabase.prepare(
     "SELECT * FROM knowledge_domains WHERE domain_id = ?",
   );
-  const selectDocument = database.prepare(
-    "SELECT * FROM knowledge_documents WHERE document_key = ?",
-  );
+  const SELECT_DOCUMENT_SQL =
+    "SELECT * FROM knowledge_documents WHERE document_key = ?";
+  const selectDocument = database.prepare(SELECT_DOCUMENT_SQL);
+  const selectDocumentRead = readDatabase.prepare(SELECT_DOCUMENT_SQL);
+  const SELECT_CURRENT_REVISION_SQL =
+    "SELECT * FROM knowledge_document_revisions WHERE document_key = ? AND is_current = 1";
   const selectCurrentRevision = database.prepare(
-    "SELECT * FROM knowledge_document_revisions WHERE document_key = ? AND is_current = 1",
+    SELECT_CURRENT_REVISION_SQL,
   );
-  const selectRevision = database.prepare(
-    "SELECT * FROM knowledge_document_revisions WHERE document_key = ? AND revision = ?",
+  const selectCurrentRevisionRead = readDatabase.prepare(
+    SELECT_CURRENT_REVISION_SQL,
   );
-  const selectRevisionByHash = database.prepare(
+  const SELECT_REVISION_SQL =
+    "SELECT * FROM knowledge_document_revisions WHERE document_key = ? AND revision = ?";
+  const selectRevision = database.prepare(SELECT_REVISION_SQL);
+  const selectRevisionRead = readDatabase.prepare(SELECT_REVISION_SQL);
+  const selectRevisionByHash = readDatabase.prepare(
     "SELECT * FROM knowledge_document_revisions WHERE document_key = ? AND content_hash = ? ORDER BY is_current DESC, ingested_at DESC LIMIT 1",
   );
-  const selectAllCurrentRevisions = database.prepare(
+  const selectAllCurrentRevisions = readDatabase.prepare(
     "SELECT * FROM knowledge_document_revisions WHERE is_current = 1 ORDER BY document_key",
   );
-  const selectSection = database.prepare(
+  const selectSection = readDatabase.prepare(
     "SELECT * FROM knowledge_sections WHERE section_id = ? AND revision = ?",
   );
-  const selectSectionByHash = database.prepare(
+  const selectSectionByHash = readDatabase.prepare(
     "SELECT * FROM knowledge_sections WHERE section_id = ? AND section_hash = ? ORDER BY revision DESC LIMIT 1",
   );
-  const selectSections = database.prepare(
+  const selectSections = readDatabase.prepare(
     "SELECT * FROM knowledge_sections WHERE document_key = ? AND revision = ? ORDER BY order_index",
   );
-  const selectChunk = database.prepare(
+  const selectChunk = readDatabase.prepare(
     "SELECT * FROM knowledge_chunks WHERE chunk_id = ? AND revision = ?",
   );
-  const selectChunkByHash = database.prepare(
+  const selectChunkByHash = readDatabase.prepare(
     "SELECT * FROM knowledge_chunks WHERE chunk_id = ? AND chunk_hash = ? ORDER BY revision DESC LIMIT 1",
   );
-  const selectChunks = database.prepare(
+  const selectChunks = readDatabase.prepare(
     "SELECT * FROM knowledge_chunks WHERE document_key = ? AND revision = ? ORDER BY section_id, order_index",
   );
-  const selectSectionContent = database.prepare(
+  const selectSectionContent = readDatabase.prepare(
     "SELECT content FROM knowledge_section_contents WHERE section_hash = ?",
   );
-  const selectChunkContent = database.prepare(
+  const selectChunkContent = readDatabase.prepare(
     "SELECT content FROM knowledge_chunk_contents WHERE chunk_hash = ?",
   );
-  const selectResourceIndex = database.prepare(
+  const selectResourceIndex = readDatabase.prepare(
     "SELECT * FROM knowledge_resource_ids WHERE resource_id = ? LIMIT 1",
   );
   const selectSectionIds = database.prepare(
@@ -523,7 +586,7 @@ export async function createSqliteKnowledgeBackend(
   const deleteFtsByHash = database.prepare(
     "DELETE FROM knowledge_chunk_fts WHERE chunk_hash = ?",
   );
-  const upsertDomain = database.prepare(`
+  const upsertDomainStatement = database.prepare(`
     INSERT INTO knowledge_domains (
       domain_id, title, description, applicability_json,
       source_provider_ids_json, authority, update_policy, created_at
@@ -553,11 +616,15 @@ export async function createSqliteKnowledgeBackend(
   );
   const insertRevision = database.prepare(`
     INSERT INTO knowledge_document_revisions (
-      document_key, revision, content_hash, source_revision, fetched_at,
+      document_key, revision, content_hash, title, source_provider_id,
+      canonical_url, source_authority, source_revision, fetched_at,
       ingested_at, parser_version, applicability_json, verification,
       is_current, content
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  const restoreCurrentRevision = database.prepare(
+    "UPDATE knowledge_document_revisions SET is_current = 1 WHERE document_key = ? AND revision = ?",
+  );
   const insertSectionContent = database.prepare(
     "INSERT OR IGNORE INTO knowledge_section_contents(section_hash, content) VALUES (?, ?)",
   );
@@ -592,15 +659,17 @@ export async function createSqliteKnowledgeBackend(
       fetched_at = excluded.fetched_at,
       content = excluded.content
   `);
-  const selectSnapshot = database.prepare(
+  const selectSnapshot = readDatabase.prepare(
     "SELECT * FROM knowledge_source_snapshots WHERE canonical_id = ? AND content_hash = ?",
   );
-  const healthCheck = database.prepare("SELECT 1 AS ok");
+  const SELECT_ONE_SQL = "SELECT 1 AS ok";
+  const healthCheck = database.prepare(SELECT_ONE_SQL);
+  const readHealthCheck = readDatabase.prepare(SELECT_ONE_SQL);
 
   const documentStore: KnowledgeDocumentStore = {
     findCanonicalSource(canonicalId) {
       ensureOpen();
-      const row = selectDocumentByCanonical.get(canonicalId) as
+      const row = selectDocumentByCanonicalRead.get(canonicalId) as
         | Record<string, unknown>
         | undefined;
       return Promise.resolve(row === undefined ? null : identityFromRow(row));
@@ -608,7 +677,7 @@ export async function createSqliteKnowledgeBackend(
 
     getDomain(domainId) {
       ensureOpen();
-      const row = selectDomain.get(domainId) as
+      const row = selectDomainRead.get(domainId) as
         | Record<string, unknown>
         | undefined;
       if (row === undefined) {
@@ -645,7 +714,7 @@ export async function createSqliteKnowledgeBackend(
 
     getCurrentRevision(documentKey) {
       ensureOpen();
-      const revision = selectCurrentRevision.get(documentKey) as
+      const revision = selectCurrentRevisionRead.get(documentKey) as
         | Record<string, unknown>
         | undefined;
       return Promise.resolve(
@@ -653,6 +722,25 @@ export async function createSqliteKnowledgeBackend(
           ? null
           : buildRevisionRecord(documentKey, revision),
       );
+    },
+
+    upsertDomain(domain, _transaction) {
+      ensureOpen();
+      upsertDomainStatement.run(
+        domain.domainId,
+        domain.title ?? null,
+        domain.description ?? null,
+        domain.applicability === undefined
+          ? null
+          : JSON.stringify(domain.applicability),
+        domain.sourceProviderIds === undefined
+          ? null
+          : JSON.stringify(domain.sourceProviderIds),
+        domain.authority,
+        domain.updatePolicy ?? null,
+        Date.now(),
+      );
+      return Promise.resolve();
     },
 
     getResource(ref) {
@@ -685,35 +773,50 @@ export async function createSqliteKnowledgeBackend(
 
     transaction<T>(
       run: (transaction: KnowledgeStoreTransaction) => Promise<T>,
+      signal?: AbortSignal,
     ): Promise<T> {
       ensureOpen();
-      return serialize(async () => {
-        database.exec("BEGIN IMMEDIATE");
-        transactionSequence += 1;
-        const token: KnowledgeStoreTransaction = {
-          id: `${providerId}:${transactionSequence}`,
-        };
-        try {
-          const result = await run(token);
-          database.exec("COMMIT");
-          return result;
-        } catch (error) {
-          try {
-            database.exec("ROLLBACK");
-          } catch {
-            // The original failure is the useful one.
+      return serialize(() =>
+        transactionScope.run(true, async () => {
+          if (isAborted(signal)) {
+            throw cancelled();
           }
-          throw error;
-        }
-      });
+          database.exec("BEGIN IMMEDIATE");
+          transactionSequence += 1;
+          const token: KnowledgeStoreTransaction = {
+            id: `${providerId}:${transactionSequence}`,
+          };
+          try {
+            const result = await run(token);
+            // Aborting before COMMIT rolls back; once COMMIT returns the
+            // write is durable and cancellation no longer applies.
+            if (isAborted(signal)) {
+              throw cancelled();
+            }
+            database.exec("COMMIT");
+            return result;
+          } catch (error) {
+            try {
+              database.exec("ROLLBACK");
+            } catch {
+              // The original failure is the useful one.
+            }
+            throw error;
+          }
+        }),
+      );
     },
 
     async health() {
-      if (closed) {
-        return { status: "unavailable", reason: "provider is closed" };
+      if (closed || closing) {
+        return {
+          status: "unavailable",
+          reason: closed ? "provider is closed" : "provider is closing",
+        };
       }
       try {
         healthCheck.get();
+        readHealthCheck.get();
         return { status: "healthy" };
       } catch {
         return {
@@ -723,19 +826,41 @@ export async function createSqliteKnowledgeBackend(
       }
     },
 
-    async close() {
-      if (closed) {
-        return;
+    close() {
+      // Enter `closing` immediately so new operations are rejected, then
+      // queue behind accepted writes and wait for commit/rollback.
+      if (closePromise !== undefined) {
+        return closePromise;
       }
-      closed = true;
-      try {
-        database.close();
-      } catch (error) {
-        throw storageError(
-          `knowledge database could not be closed: ${errorMessage(error)}`,
-          error,
-        );
-      }
+      closing = true;
+      const pending = serialize(async () => {
+        closed = true;
+        try {
+          if (readDatabase !== database) {
+            readDatabase.close();
+          }
+        } catch (error) {
+          try {
+            database.close();
+          } catch {
+            // The read-close failure is the useful one.
+          }
+          throw storageError(
+            `knowledge read connection could not be closed: ${errorMessage(error)}`,
+            error,
+          );
+        }
+        try {
+          database.close();
+        } catch (error) {
+          throw storageError(
+            `knowledge database could not be closed: ${errorMessage(error)}`,
+            error,
+          );
+        }
+      });
+      closePromise = pending;
+      return pending;
     },
   };
 
@@ -876,7 +1001,7 @@ export async function createSqliteKnowledgeBackend(
     documentKey: string,
     revision: Record<string, unknown>,
   ): KnowledgeDocumentRevisionRecord {
-    const documentRow = selectDocument.get(documentKey) as
+    const documentRow = selectDocumentRead.get(documentKey) as
       | Record<string, unknown>
       | undefined;
     if (documentRow === undefined) {
@@ -909,7 +1034,7 @@ export async function createSqliteKnowledgeBackend(
       },
       documentKey,
       domainId: readStoredString(documentRow, "domain_id"),
-      title: readStoredString(documentRow, "title"),
+      title: readStoredString(revision, "title"),
       source,
       contentHash,
       revision: revisionId,
@@ -924,7 +1049,7 @@ export async function createSqliteKnowledgeBackend(
     };
     return {
       document,
-      content: readStoredString(revision, "content"),
+      content: verifiedContent(revision, contentHash, "content_hash"),
       sections,
       chunks,
       source,
@@ -940,12 +1065,9 @@ export async function createSqliteKnowledgeBackend(
     document: Record<string, unknown>,
     revision: Record<string, unknown>,
   ): KnowledgeSourceIdentity {
-    const canonicalUrl = readStoredNullableString(
-      document,
-      "canonical_url",
-    );
+    const canonicalUrl = readStoredNullableString(revision, "canonical_url");
     const sourceProviderId = readStoredNullableString(
-      document,
+      revision,
       "source_provider_id",
     );
     const sourceRevision = readStoredNullableString(
@@ -959,7 +1081,7 @@ export async function createSqliteKnowledgeBackend(
       ...(sourceRevision === undefined ? {} : { sourceRevision }),
       fetchedAt: readStoredNumber(revision, "fetched_at"),
       authority: parseStoredAuthority(
-        document.source_authority,
+        revision.source_authority,
         "source_authority",
       ),
     };
@@ -985,6 +1107,11 @@ export async function createSqliteKnowledgeBackend(
     if (contentRow === undefined) {
       throw corrupt("section_content");
     }
+    const content = verifiedContent(
+      contentRow,
+      contentHash,
+      "section_content",
+    );
     const parentSectionId = readStoredNullableString(
       row,
       "parent_section_id",
@@ -1004,7 +1131,7 @@ export async function createSqliteKnowledgeBackend(
       headingPath,
       orderIndex: readStoredNumber(row, "order_index"),
       contentHash,
-      content: readStoredString(contentRow, "content"),
+      content,
     };
   }
 
@@ -1029,6 +1156,7 @@ export async function createSqliteKnowledgeBackend(
     if (contentRow === undefined) {
       throw corrupt("chunk_content");
     }
+    const content = verifiedContent(contentRow, contentHash, "chunk_content");
     return {
       ref: {
         providerId,
@@ -1043,7 +1171,7 @@ export async function createSqliteKnowledgeBackend(
       revision,
       headingPath,
       orderIndex: readStoredNumber(row, "order_index"),
-      content: readStoredString(contentRow, "content"),
+      content,
       contentHash,
       charCount: readStoredNumber(row, "char_count"),
     };
@@ -1058,7 +1186,7 @@ export async function createSqliteKnowledgeBackend(
       );
     }
     if (ref.resourceType === "document") {
-      const documentRow = selectDocument.get(ref.resourceId) as
+      const documentRow = selectDocumentRead.get(ref.resourceId) as
         | Record<string, unknown>
         | undefined;
       if (documentRow === undefined) {
@@ -1066,7 +1194,7 @@ export async function createSqliteKnowledgeBackend(
       }
       const revision = selectAnchoredRow(
         ref,
-        selectRevision,
+        selectRevisionRead,
         selectRevisionByHash,
       );
       if (revision === undefined) {
@@ -1155,8 +1283,8 @@ export async function createSqliteKnowledgeBackend(
         revision: revisionId,
         contentHash,
       },
-      title: readStoredString(documentRow, "title"),
-      content: readStoredString(revision, "content"),
+      title: readStoredString(revision, "title"),
+      content: verifiedContent(revision, contentHash, "content_hash"),
       contentMediaType: "text/markdown",
       ...readableMetadata(documentRow, revision),
     };
@@ -1166,14 +1294,14 @@ export async function createSqliteKnowledgeBackend(
     row: Record<string, unknown>,
     content: Record<string, unknown>,
   ): KnowledgeReadableResource {
-    const documentRow = selectDocument.get(
+    const documentRow = selectDocumentRead.get(
       readStoredString(row, "document_key"),
     ) as Record<string, unknown> | undefined;
     if (documentRow === undefined) {
       throw corrupt("document");
     }
     const revision = readStoredString(row, "revision");
-    const revisionRow = selectRevision.get(
+    const revisionRow = selectRevisionRead.get(
       readStoredString(row, "document_key"),
       revision,
     ) as Record<string, unknown> | undefined;
@@ -1199,11 +1327,14 @@ export async function createSqliteKnowledgeBackend(
         revision,
         contentHash: readStoredString(row, "section_hash"),
       },
-      title:
-        headingPath.at(-1) ?? readStoredString(documentRow, "title"),
+      title: headingPath.at(-1) ?? readStoredString(revisionRow, "title"),
       headingPath,
       ...(parentSectionId === undefined ? {} : { parentSectionId }),
-      content: readStoredString(content, "content"),
+      content: verifiedContent(
+        content,
+        readStoredString(row, "section_hash"),
+        "section_content",
+      ),
       contentMediaType: "text/markdown",
       ...readableMetadata(documentRow, revisionRow),
     };
@@ -1213,14 +1344,14 @@ export async function createSqliteKnowledgeBackend(
     row: Record<string, unknown>,
     content: Record<string, unknown>,
   ): KnowledgeReadableResource {
-    const documentRow = selectDocument.get(
+    const documentRow = selectDocumentRead.get(
       readStoredString(row, "document_key"),
     ) as Record<string, unknown> | undefined;
     if (documentRow === undefined) {
       throw corrupt("document");
     }
     const revision = readStoredString(row, "revision");
-    const revisionRow = selectRevision.get(
+    const revisionRow = selectRevisionRead.get(
       readStoredString(row, "document_key"),
       revision,
     ) as Record<string, unknown> | undefined;
@@ -1242,10 +1373,14 @@ export async function createSqliteKnowledgeBackend(
         revision,
         contentHash: readStoredString(row, "chunk_hash"),
       },
-      title: readStoredString(documentRow, "title"),
+      title: readStoredString(revisionRow, "title"),
       headingPath,
       parentSectionId: readStoredString(row, "section_id"),
-      content: readStoredString(content, "content"),
+      content: verifiedContent(
+        content,
+        readStoredString(row, "chunk_hash"),
+        "chunk_content",
+      ),
       contentMediaType: "text/markdown",
       ...readableMetadata(documentRow, revisionRow),
     };
@@ -1268,12 +1403,15 @@ export async function createSqliteKnowledgeBackend(
     );
     return {
       provenance: sourceProvenance({
-        ...documentRow,
-        fetched_at: revisionRow.fetched_at,
+        canonical_id: documentRow.canonical_id,
+        source_provider_id: revisionRow.source_provider_id,
+        canonical_url: revisionRow.canonical_url,
+        source_authority: revisionRow.source_authority,
         source_revision: revisionRow.source_revision,
+        fetched_at: revisionRow.fetched_at,
       }),
       sourceAuthority: parseStoredAuthority(
-        documentRow.source_authority,
+        revisionRow.source_authority,
         "source_authority",
       ),
       ...(verification === undefined ? {} : { verification }),
@@ -1335,7 +1473,7 @@ export async function createSqliteKnowledgeBackend(
         parameters.push(query.domainId);
       }
       if (query.sourceProviderId !== undefined) {
-        documentClauses.push("d.source_provider_id = ?");
+        documentClauses.push("r.source_provider_id = ?");
         parameters.push(query.sourceProviderId);
       }
       if (query.query !== undefined) {
@@ -1352,12 +1490,12 @@ export async function createSqliteKnowledgeBackend(
         parameters,
       );
       parts.push(`
-        SELECT 'document' AS kind, d.document_key AS id, d.title AS title,
+        SELECT 'document' AS kind, d.document_key AS id, r.title AS title,
                d.canonical_id AS canonical_id,
-               d.source_provider_id AS source_provider_id,
+               r.source_provider_id AS source_provider_id,
                r.fetched_at AS fetched_at,
                r.source_revision AS source_revision,
-               d.source_authority AS source_authority
+               r.source_authority AS source_authority
         FROM knowledge_documents d
         JOIN knowledge_document_revisions r
           ON r.document_key = d.document_key
@@ -1366,7 +1504,7 @@ export async function createSqliteKnowledgeBackend(
     }
 
     const sql = `SELECT * FROM (${parts.join(" UNION ALL ")}) ORDER BY kind, id LIMIT ? OFFSET ?`;
-    const rows = database
+    const rows = readDatabase
       .prepare(sql)
       .all(
         ...parameters,
@@ -1453,7 +1591,7 @@ export async function createSqliteKnowledgeBackend(
     const changedChunkCount = input.chunks.filter(
       (chunk) => !oldChunkIds.has(chunk.chunkId),
     ).length;
-    upsertDomain.run(
+    upsertDomainStatement.run(
       input.domain.domainId,
       input.domain.title ?? null,
       input.domain.description ?? null,
@@ -1491,11 +1629,33 @@ export async function createSqliteKnowledgeBackend(
         documentKey,
       );
     }
+    const historical = selectRevision.get(documentKey, revision) as
+      | Record<string, unknown>
+      | undefined;
     clearCurrent.run(documentKey);
+    if (historical !== undefined) {
+      // A -> B -> A: the content-addressed revision already exists. Reuse it
+      // instead of inserting a duplicate primary key; reads keep its own
+      // revision-level metadata and the index is repaired by index().
+      const historicalHash = readStoredString(historical, "content_hash");
+      if (historicalHash !== input.document.contentHash) {
+        throw corrupt("revision");
+      }
+      restoreCurrentRevision.run(documentKey, revision);
+      return {
+        persisted: true,
+        changedSectionCount: 0,
+        changedChunkCount: 0,
+      };
+    }
     insertRevision.run(
       documentKey,
       revision,
       input.document.contentHash,
+      input.document.title,
+      input.source.sourceProviderId ?? null,
+      input.source.canonicalUrl ?? null,
+      input.source.authority,
       input.source.sourceRevision ?? null,
       input.fetchedAt,
       input.ingestedAt,
@@ -1567,7 +1727,7 @@ export async function createSqliteKnowledgeBackend(
       parameters.push(query.domainId);
     }
     if (query.sourceProviderId !== undefined) {
-      clauses.push("d.source_provider_id = ?");
+      clauses.push("r.source_provider_id = ?");
       parameters.push(query.sourceProviderId);
     }
     if (query.documentId !== undefined) {
@@ -1591,8 +1751,8 @@ export async function createSqliteKnowledgeBackend(
     const sql = `
       SELECT c.chunk_id, c.document_key, c.revision, c.section_id,
              c.chunk_hash, c.heading_path_json, c.order_index,
-             d.title AS document_title, d.canonical_id,
-             d.source_authority, d.source_provider_id,
+             r.title AS document_title, d.canonical_id,
+             r.source_authority, r.source_provider_id,
              r.fetched_at, r.source_revision, r.applicability_json,
              r.verification,
              cc.content AS content,
@@ -1614,7 +1774,7 @@ export async function createSqliteKnowledgeBackend(
                c.order_index, c.chunk_id
       LIMIT ?
     `;
-    const rows = database
+    const rows = readDatabase
       .prepare(sql)
       .all(
         ...parameters,
@@ -1685,15 +1845,22 @@ export async function createSqliteKnowledgeBackend(
     };
   }
 
+  let backendClose: Promise<void> | undefined;
   const backend: KnowledgeBackend = {
+    providerId,
     documentStore,
     searchIndex,
     snapshotStore,
     health: () => documentStore.health(),
-    async close() {
-      await documentStore.close();
-      await searchIndex.close();
-      await snapshotStore.close();
+    close() {
+      if (backendClose === undefined) {
+        backendClose = (async () => {
+          await documentStore.close();
+          await searchIndex.close();
+          await snapshotStore.close();
+        })();
+      }
+      return backendClose;
     },
   };
   return backend;

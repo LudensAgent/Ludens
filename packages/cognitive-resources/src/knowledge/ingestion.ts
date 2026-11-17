@@ -150,9 +150,13 @@ export interface KnowledgeIngestionInput {
 export interface KnowledgeIngestionResult {
   readonly document: KnowledgeDocumentDescriptor;
 
-  /** Whether this call created a document, replaced its revision, or was a no-op. */
+  /**
+   * `unchanged` means no new/replaced document revision was needed. Domain
+   * metadata may still have been merged; inspect `persisted`.
+   */
   readonly status: "created" | "updated" | "unchanged";
   readonly accepted: boolean;
+  /** True when a revision or a domain-metadata change was persisted. */
   readonly persisted: boolean;
   readonly indexed: boolean;
 
@@ -193,14 +197,59 @@ export function knowledgeDocumentKey(canonicalId: string): string {
 }
 
 /**
- * Document revision changes with source content or parser version, so an old
- * ref cannot silently resolve to content rebuilt by a different parser.
+ * Revision-level metadata. These fields change how a revision is interpreted
+ * (title, source identity, applicability, verification) without changing its
+ * text, so they participate in revision identity. `fetchedAt` is deliberately
+ * excluded: a re-fetch with identical content/metadata is an event, not a new
+ * revision.
+ */
+export interface KnowledgeRevisionMetadata {
+  readonly title: string;
+  readonly source: KnowledgeSourceIdentity;
+  readonly applicability?: KnowledgeApplicability;
+  readonly verification?: KnowledgeVerification;
+}
+
+/** Canonical, stable fingerprint of the metadata that shapes a revision. */
+export function knowledgeRevisionMetadataFingerprint(
+  metadata: KnowledgeRevisionMetadata,
+): string {
+  const applicability = metadata.applicability;
+  return JSON.stringify({
+    title: metadata.title,
+    authority: metadata.source.authority,
+    canonicalUrl: metadata.source.canonicalUrl ?? null,
+    sourceProviderId: metadata.source.sourceProviderId ?? null,
+    sourceRevision: metadata.source.sourceRevision ?? null,
+    applicability:
+      applicability === undefined
+        ? null
+        : [
+            applicability.gameVersion ?? null,
+            applicability.edition ?? null,
+            applicability.modVersion ?? null,
+            applicability.loader ?? null,
+            applicability.environmentRevision ?? null,
+          ],
+    verification: metadata.verification ?? null,
+  });
+}
+
+/**
+ * Document revision changes with source content, parser version or
+ * revision-level metadata, so an old ref cannot silently resolve to content or
+ * metadata rebuilt by a different parser or interpretation. There is exactly
+ * one formula; v1 databases may still contain content-only revision IDs, which
+ * remain readable by their stored refs but are never regenerated.
  */
 export function knowledgeDocumentRevision(
   contentHash: string,
   parserVersion: number,
+  metadata: KnowledgeRevisionMetadata,
 ): string {
-  return knowledgeHash(`document:${parserVersion}:${contentHash}`);
+  return knowledgeHash(
+    `document:${parserVersion}:${contentHash}:${knowledgeRevisionMetadataFingerprint(metadata)}`,
+  );
 }
 
 /**

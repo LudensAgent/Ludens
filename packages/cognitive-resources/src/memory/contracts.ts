@@ -308,6 +308,14 @@ export interface MemoryQueryResult {
 
 /** Required core interface; optional extensions stay outside this shape. */
 export interface MemoryProvider extends DomainProvider<"memory"> {
+  /**
+   * Explicit memory-formation write.
+   *
+   * If cancellation arrives after the backend has accepted the write, the
+   * call may fail with `cancelled` even though the record was persisted.
+   * Callers that need a safe retry must supply `idempotencyKey`; without one,
+   * a retry can create a second record.
+   */
   store(
     input: MemoryWriteInput,
     context: MemoryCallContext,
