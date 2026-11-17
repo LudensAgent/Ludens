@@ -22,7 +22,7 @@ import type {
   SkillGrantAuthority,
 } from "@ludens/execution/contracts";
 import {
-  sameBinding,
+  bindingFailure,
   sameEnvironment,
   sameImplementationIdentity,
 } from "@ludens/execution/adapter";
@@ -95,11 +95,12 @@ export async function admitExecution(input: {
       "execution material is already linked to another execution id",
     );
   }
-  if (!sameBinding(input.material.binding, input.adapter.binding)) {
-    throw executionFailure(
-      "binding_mismatch",
-      "the Adapter Port does not match the material binding",
-    );
+  const bindingError = bindingFailure(
+    input.material.binding,
+    input.adapter.binding,
+  );
+  if (bindingError !== null) {
+    throw executionFailure(bindingError.code, bindingError.reason);
   }
   if (
     input.material.descriptionFingerprint !==

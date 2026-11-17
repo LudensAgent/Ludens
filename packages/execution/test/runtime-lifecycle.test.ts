@@ -14,6 +14,7 @@ import type {
   SkillGrantAuthority,
 } from "@ludens/execution";
 import {
+  IMPLEMENTATION,
   allowAllGrants,
   completedResult,
   createFakeAdapter,
@@ -130,6 +131,118 @@ test("material linked to another execution is rejected before dispatch", async (
   assert.equal(outcome.kind, "rejected");
   if (outcome.kind === "rejected") {
     assert.equal(outcome.code, "material_conflict");
+  }
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("start rejects a foreign binding before reconciling persisted material", async () => {
+  const { store, runtime } = fixture();
+  const owner = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:foreign-binding",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description: fixedDescription(),
+    binding: owner.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(base);
+  await store.update(
+    {
+      ...base,
+      executionId: "exec-foreign-binding",
+      version: 1,
+      updatedAt: 1_000,
+      program: {
+        ...base.program,
+        phase: "dispatching",
+        pendingOperation: {
+          path: "root",
+          operationId: "op-existing",
+          implementation: IMPLEMENTATION,
+          status: "dispatching",
+          preparedAt: 1_000,
+        },
+      },
+      report: {
+        ...base.report,
+        executionId: "exec-foreign-binding",
+        status: "running",
+      },
+    },
+    0,
+  );
+  let lookups = 0;
+  const foreign = createFakeAdapter({
+    binding: { portId: "port.other", scopeId: "s9" },
+    getOperationStatus: async () => {
+      lookups += 1;
+      return { status: "known", result: completedResult("op-existing") };
+    },
+  });
+
+  const outcome = await runtime.start({
+    executionId: "exec-foreign-binding",
+    materialRef,
+    adapter: foreign.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "rejected");
+  if (outcome.kind === "rejected") {
+    assert.equal(outcome.code, "binding_mismatch");
+  }
+  assert.equal(lookups, 0);
+  const stored = await store.findByExecutionId("exec-foreign-binding");
+  assert.equal(stored?.report.status, "running");
+  assert.equal(stored?.program.pendingOperation?.operationId, "op-existing");
+  await runtime.shutdown();
+});
+
+test("start reports a malformed adapter binding as invalid input", async () => {
+  const { store, runtime } = fixture();
+  const adapter = createFakeAdapter();
+  const { executionId, materialRef } = await storeMaterial(store, {
+    adapter: adapter.port,
+  });
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly binding: unknown;
+  }> = [
+    {
+      label: "empty port id",
+      binding: { portId: "", scopeId: "s1" },
+    },
+    {
+      label: "empty scope id",
+      binding: { portId: "port.test", scopeId: "" },
+    },
+    {
+      label: "non-string port id",
+      binding: { portId: 1, scopeId: "s1" },
+    },
+    { label: "missing binding", binding: null },
+  ];
+  for (const entry of cases) {
+    const malformed = {
+      ...adapter.port,
+      binding: entry.binding,
+    } as unknown as SkillAdapterPort;
+    const outcome = await runtime.start({
+      executionId,
+      materialRef,
+      adapter: malformed,
+      grantAuthority: allowAllGrants,
+    });
+    assert.equal(outcome.kind, "rejected", entry.label);
+    if (outcome.kind === "rejected") {
+      assert.equal(outcome.code, "invalid_input", entry.label);
+    }
   }
   assert.equal(adapter.invocations.length, 0);
   await runtime.shutdown();
@@ -317,6 +430,90 @@ test("an Adapter exception after dispatch yields unknown and retains the operati
   assert.equal(status?.error?.code, "operation_unknown");
   const material = await store.findByExecutionId(executionId);
   assert.equal(material?.program.pendingOperation?.status, "dispatching");
+  await runtime.shutdown();
+});
+
+test("a dispatched exception is reconciled by operation id without replay", async () => {
+  const { store, runtime } = fixture();
+  const lookups: string[] = [];
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 2 }],
+    invoke: async () => {
+      throw new Error("transport closed");
+    },
+    getOperationStatus: async (operationId) => {
+      lookups.push(operationId);
+      return {
+        status: "known",
+        result: {
+          ...completedResult(operationId),
+          consumedEffects: [{ effectKey: "item.wood", amount: 2 }],
+          effectsKnown: true,
+        },
+      };
+    },
+    settleEffect: async () => undefined,
+  });
+  const { executionId, materialRef } = await storeMaterial(store, {
+    adapter: adapter.port,
+  });
+  await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  assert.equal(adapter.invocations.length, 1);
+  assert.deepEqual(lookups, adapter.invocations);
+  assert.deepEqual(adapter.settlements, adapter.invocations);
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.program.pendingOperation, undefined);
+  assert.equal(material?.report.calls.length, 1);
+  assert.equal(material?.report.calls[0]?.status, "completed");
+  assert.equal(material?.report.calls[0]?.evidence.length, 1);
+  assert.deepEqual(material?.report.observedEffects, [
+    { effectKey: "item.wood", amount: 2 },
+  ]);
+  assert.deepEqual(material?.budget.effects["item.wood"], {
+    reserved: 0,
+    consumed: 2,
+  });
+  await runtime.shutdown();
+});
+
+test("a lookup for a different operation keeps the dispatched call unknown", async () => {
+  const { store, runtime } = fixture();
+  const lookups: string[] = [];
+  const adapter = createFakeAdapter({
+    invoke: async () => {
+      throw new Error("transport closed");
+    },
+    getOperationStatus: async (operationId) => {
+      lookups.push(operationId);
+      return {
+        status: "known",
+        result: completedResult("op-other"),
+      };
+    },
+  });
+  const { executionId, materialRef } = await storeMaterial(store, {
+    adapter: adapter.port,
+  });
+  await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(runtime, executionId, "unknown");
+  assert.equal(status?.error?.code, "operation_unknown");
+  assert.equal(adapter.invocations.length, 1);
+  assert.equal(lookups.length, 1);
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.program.pendingOperation?.status, "dispatching");
+  assert.equal(material?.report.calls[0]?.status, "unknown");
   await runtime.shutdown();
 });
 

@@ -43,6 +43,20 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
+function assertBudgetInteger(value: unknown, path: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0
+  ) {
+    throw executionFailure(
+      "invalid_description",
+      `${path} must be a non-negative safe integer`,
+    );
+  }
+  return value;
+}
+
 function assertRef(ref: unknown, path: string): asserts ref is SkillRef {
   if (typeof ref !== "object" || ref === null) {
     throw executionFailure(
@@ -359,8 +373,48 @@ export function verifyFixedDescription(
       "fixed budget request and grant are required",
     );
   }
+  // Validate the numeric shape before comparing: a NaN or non-integer bound
+  // would silently disable every later comparison.
+  const requestedClosureNodes = assertBudgetInteger(
+    request.closureNodes,
+    "description.budget.request.closureNodes",
+  );
+  assertBudgetInteger(
+    request.maxDepth,
+    "description.budget.request.maxDepth",
+  );
+  assertBudgetInteger(
+    request.maxCalls,
+    "description.budget.request.maxCalls",
+  );
+  assertBudgetInteger(
+    request.maxLoopIterations,
+    "description.budget.request.maxLoopIterations",
+  );
+  const grantedClosureNodes = assertBudgetInteger(
+    granted.maxClosureNodes,
+    "description.budget.granted.maxClosureNodes",
+  );
+  assertBudgetInteger(
+    granted.maxDepth,
+    "description.budget.granted.maxDepth",
+  );
+  assertBudgetInteger(
+    granted.maxCalls,
+    "description.budget.granted.maxCalls",
+  );
+  assertBudgetInteger(
+    granted.maxLoopIterations,
+    "description.budget.granted.maxLoopIterations",
+  );
+  if (requestedClosureNodes !== description.nodes.length) {
+    throw executionFailure(
+      "invalid_description",
+      "the requested closure size does not match the fixed node count",
+    );
+  }
   if (
-    request.closureNodes > granted.maxClosureNodes ||
+    requestedClosureNodes > grantedClosureNodes ||
     request.maxDepth > granted.maxDepth ||
     request.maxCalls > granted.maxCalls ||
     request.maxLoopIterations > granted.maxLoopIterations

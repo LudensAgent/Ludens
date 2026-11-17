@@ -444,13 +444,42 @@ function createStoreWithPersistence(
     return run;
   };
 
+  const materialBoundElsewhere = (
+    executionId: string,
+    exceptRef: string,
+  ): ExecutionMaterial | undefined =>
+    [...materials.values()].find(
+      (candidate) =>
+        candidate.materialRef !== exceptRef &&
+        candidate.executionId === executionId,
+    );
+
   const ensureLoaded = async (): Promise<void> => {
     if (loaded) {
       return;
     }
     const stored = await persistence.load();
     materials.clear();
+    // Durable records created before this invariant existed must not leave
+    // execution lookups ambiguous; fail closed instead of picking one.
+    const executionIds = new Map<string, string>();
     for (const material of stored) {
+      if (material.executionId !== null) {
+        const boundRef = executionIds.get(material.executionId);
+        if (boundRef !== undefined) {
+          throw executionFailure(
+            "persistence_failure",
+            "execution id is already bound to another material",
+            {
+              details: {
+                executionId: material.executionId,
+                materialRefs: [boundRef, material.materialRef],
+              },
+            },
+          );
+        }
+        executionIds.set(material.executionId, material.materialRef);
+      }
       materials.set(material.materialRef, material);
     }
     loaded = true;
@@ -479,6 +508,23 @@ function createStoreWithPersistence(
               executionIds:
                 existing.executionId === null ? [] : [existing.executionId],
             };
+      }
+      // create() is part of the store contract, not only the runtime path:
+      // a recovered or directly composed material may already carry an
+      // execution id, so it must uphold the same binding rule as update.
+      if (material.executionId !== null) {
+        const bound = materialBoundElsewhere(
+          material.executionId,
+          material.materialRef,
+        );
+        if (bound !== undefined) {
+          return {
+            kind: "conflict",
+            reason:
+              "execution id is already bound to another material",
+            executionIds: [material.executionId],
+          };
+        }
       }
       await persistence.save(material);
       materials.set(material.materialRef, cloneMaterial(material));
@@ -559,6 +605,19 @@ function createStoreWithPersistence(
           "invalid_input",
           "execution material updatedAt must not move backwards",
         );
+      }
+      if (material.executionId !== null) {
+        const bound = materialBoundElsewhere(
+          material.executionId,
+          material.materialRef,
+        );
+        if (bound !== undefined) {
+          throw executionFailure(
+            "material_conflict",
+            "execution id is already bound to another material",
+            { details: { executionId: material.executionId } },
+          );
+        }
       }
       await persistence.save(material);
       materials.set(material.materialRef, cloneMaterial(material));

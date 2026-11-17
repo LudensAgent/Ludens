@@ -25,6 +25,7 @@ import {
   settleEffects,
   totalConsumed,
 } from "@ludens/execution/budget";
+import { verifyFixedDescription } from "@ludens/execution/description";
 import {
   BASE_REF,
   IMPLEMENTATION,
@@ -181,6 +182,39 @@ test("fixed-description admission rejects unsupported or inconsistent input", ()
       code: "budget_exhausted",
     },
     {
+      label: "non-integer requested call budget",
+      description: {
+        ...base,
+        budget: {
+          request: { ...base.budget.request, maxCalls: 1.5 },
+          granted: base.budget.granted,
+        },
+      },
+      code: "invalid_description",
+    },
+    {
+      label: "negative granted depth budget",
+      description: {
+        ...base,
+        budget: {
+          request: { ...base.budget.request, maxDepth: 0 },
+          granted: { ...base.budget.granted, maxDepth: -1 },
+        },
+      },
+      code: "invalid_description",
+    },
+    {
+      label: "requested closure size mismatch",
+      description: {
+        ...base,
+        budget: {
+          request: { ...base.budget.request, closureNodes: 2 },
+          granted: base.budget.granted,
+        },
+      },
+      code: "invalid_description",
+    },
+    {
       label: "empty environment revision",
       description: {
         ...base,
@@ -322,6 +356,31 @@ test("fixed-description admission rejects unsupported or inconsistent input", ()
       entry.seal ?? true,
     );
   }
+
+  // NaN cannot be sealed by the JSON canonicalizer, so feed it directly to
+  // the structural verifier with a well-formed fingerprint.
+  const nanBudget = {
+    ...base,
+    fingerprint: `sha256:${"a".repeat(64)}`,
+    budget: {
+      request: base.budget.request,
+      granted: {
+        ...base.budget.granted,
+        maxLoopIterations: Number.NaN,
+      },
+    },
+  } as FixedExecutionDescription;
+  assert.throws(
+    () => verifyFixedDescription(nanBudget),
+    (error: unknown) =>
+      typeof error === "object" &&
+      error !== null &&
+      (error as { code?: string }).code === "invalid_description" &&
+      String((error as { message?: unknown }).message).includes(
+        "maxLoopIterations must be a non-negative safe integer",
+      ),
+    "NaN granted loop budget",
+  );
 });
 
 test("budget helpers account cumulative calls, loops, depth, and effects", () => {
@@ -551,6 +610,62 @@ test("corrupt material records fail closed with a persistence error", async () =
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("material store keeps one execution id bound to one material", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const adapter = createFakeAdapter();
+  const build = (idempotencyKey: string) => {
+    const materialRef = deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey,
+    });
+    return createExecutionMaterial({
+      materialRef,
+      sessionId: SESSION,
+      origin: ORIGIN,
+      description: fixedDescription(),
+      binding: adapter.port.binding,
+      environment: environment(),
+      clock: () => 1_000,
+    });
+  };
+  const first = build("origin:bind-a");
+  const second = build("origin:bind-b");
+  await store.create(first);
+  await store.create(second);
+
+  const link = (material: typeof first) => ({
+    ...material,
+    executionId: "exec-bound",
+    version: 1,
+    updatedAt: 1_100,
+  });
+  await store.update(link(first), 0);
+  await assert.rejects(
+    store.update(link(second), 0),
+    (error: unknown) =>
+      (error as { code?: string }).code === "material_conflict",
+  );
+
+  const conflict = await store.create({
+    ...build("origin:bind-c"),
+    executionId: "exec-bound",
+  });
+  assert.equal(conflict.kind, "conflict");
+
+  const found = await store.findByExecutionId("exec-bound");
+  assert.equal(
+    found?.materialRef,
+    first.materialRef,
+    "the original owner remains addressable",
+  );
+  const unbound = await store.get(second.materialRef);
+  assert.equal(
+    unbound?.executionId,
+    null,
+    "the rejected material stays unbound",
+  );
 });
 
 test("in-memory material store rejects cross-invocation reuse and unknown updates", async () => {

@@ -2535,6 +2535,41 @@ P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
 | V64-29 | PASS | `code-review` 两轴 PASS（各批次；L4-H 经 R1→R3，L4-I 经 R1→R2，Standards/Spec 最终 PASS）；`codebase-design` PASS（L4-H 接口收窄、L4-I cursor 契约与清理顺序均经复核）；`differential-review` Not Run（不可用） |
 | V64-30 | PASS | 代码提交 `c89edaa`（L4-G）与前述批次 SHA；L4-H 代码提交 `1a28454`；L4-I 代码提交 `0ce529e`；README/台账文档提交记录以 git log 为准；L6.5/L6.6 保持 Not Started |
 
+### L4 A--F Finalization（2026-11-17）
+
+- **范围**：按 `ops/execution/ludens-l4-execution-architecture-and-step-by-step-guide-zh.md`
+  复核并修复 L4-A 至 L4-F；不重做 L4-G/H/I，不包含真实 Adapter/E4、
+  跨进程长时间恢复或 MindRuntimeInst 正式接线（仍归 L6.6）。
+- **基线**：分支 `dev/execution`，起始 HEAD `176fc81`。
+- **代码提交**：AF-B1 `5527db6`、AF-B2 `35c7c70`、AF-B3 `55fb492`；
+  详细记录见 `docs/tasks/l4-execution-a-f-finalization.md`，文档随本次
+  提交一并收口。
+- **修复摘要**：
+  - AF-B1：固定描述预算数值/闭包一致性校验；一个 executionId 只能绑定
+    一份 material（create/update 与 durable load fail closed）；malformed/
+    foreign binding 在 reconcile 前结构化拒绝。
+  - AF-B2：dispatch 后 `invoke` 抛错时按原 operationId 查询一次；只有
+    known 且 id 完全一致才结算，否则保持 unknown、不重放；恢复只对账
+    `dispatching`；`prepared` 重试复用并重新验证预留、保留 call charge，
+    失败时对称释放，身份不匹配 fail closed。
+  - AF-B3：统一失败/unknown/cancelled 的 completeness；effect 边界已知且
+    已有完成调用时标记 `partial`；repeat body 失败/until unknown 记录
+    剩余迭代路径；预算异常不伪造未尝试路径。
+  - AF-B4：仅验证 L4-E/F；四个稳定工具、P6 顶层身份、material 先于 P6、
+    Session/binding 隔离、feedback 类型/binding 过滤均有现有测试证据。
+- **验证**：execution 137 pass、typecheck exit 0；coverage 全部模块行/
+  函数 100%，branch interpreter 99.33%、runtime 97.03%、description
+  99.23%，README 表与实测一致。Core 回归：bridge 28 pass、P6 197 pass、
+  event source-binding 12 pass、feedback 4 pass。L4 无 `@ludens/core`
+  导入。
+- **Review**：每批 `code-review` 两轴；AF-B1 6 轮、AF-B2 7 轮（另 1 轮
+  test-only 窄复核）、AF-B3 3 轮，最终均 PASS；AF-B4 为无代码验证。
+  所有 valid findings 已修复；
+  剩余仅记录为非阻塞判断项（详见 finalization 文档）。
+- **未声称**：真实 Adapter、真实游戏 E4/E5、跨进程恢复、真实
+  MindRuntime composition 注册仍未执行；不得把本批 Fake Adapter 证据
+  标为 E4。L6.6 状态不因本批改变。
+
 ## L6.5 Derivation, Conflict Resolution and Evolution
 
 ### L6.5 Scope

@@ -106,6 +106,34 @@ test("file store skips unrelated names and rejects malformed records", async () 
   }
 });
 
+test("file store rejects two durable records bound to one execution id", async () => {
+  const dir = await tempDir();
+  try {
+    const first = material();
+    const second = {
+      ...first,
+      materialRef: deriveMaterialRef({
+        sessionId: SESSION,
+        idempotencyKey: "origin:file-edge-2",
+      }),
+    };
+    for (const value of [first, second]) {
+      await writeFile(
+        join(dir, `${value.materialRef}.json`),
+        JSON.stringify({
+          formatVersion: 1,
+          material: { ...value, executionId: "exec-loaded" },
+        }),
+        "utf8",
+      );
+    }
+    const store = createFileExecutionMaterialStore({ dataDir: dir });
+    await assert.rejects(store.get(first.materialRef), isPersistenceFailure);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("file store reports save and remove failures instead of silently losing state", async () => {
   const dir = await tempDir();
   try {

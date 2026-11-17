@@ -177,6 +177,12 @@ export interface SkillAdapterPort {
     signal?: AbortSignal,
   ): Promise<AdapterOperationLookup>;
 
+  /**
+   * Reserve before dispatch. The same operationId may be reserved again after
+   * a prepared-checkpoint retry with the same implementation identity, so
+   * implementations must be idempotent per operationId. Omitting this method
+   * records `estimated` when effects are declared, otherwise `none`.
+   */
   reserveEffect?(
     request: AdapterEffectReserveRequest,
   ): Promise<AdapterEffectReserveReply>;

@@ -160,6 +160,31 @@ test("admission separates identity, environment, availability, and grant facts",
       code: "permission_denied",
     },
     {
+      label: "adapter binding mismatch",
+      input: {
+        executionId: "exec-1",
+        material,
+        adapter: createFakeAdapter({
+          binding: { portId: "port.other", scopeId: "s1" },
+        }).port,
+        grantAuthority: allowAllGrants,
+      },
+      code: "binding_mismatch",
+    },
+    {
+      label: "malformed adapter binding",
+      input: {
+        executionId: "exec-1",
+        material,
+        adapter: {
+          ...adapter.port,
+          binding: null,
+        } as unknown as SkillAdapterPort,
+        grantAuthority: allowAllGrants,
+      },
+      code: "invalid_input",
+    },
+    {
       label: "implementation identity mismatch",
       input: {
         executionId: "exec-1",

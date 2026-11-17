@@ -19,11 +19,13 @@ import type {
   AdapterEffectDeclaration,
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
+  AdapterOperationResult,
   AdapterOperationStatus,
   BaseSkillImplementation,
   CallOutput,
   ExecutionBudgetState,
   ExecutionCallReport,
+  ExecutionCompleteness,
   ExecutionMaterial,
   ExecutionMaterialStore,
   ExecutionOriginRef,
@@ -51,6 +53,10 @@ import {
   admitExecution,
   mergeEffectLimits,
 } from "@ludens/execution/admission";
+import {
+  bindingFailure,
+  sameImplementationIdentity,
+} from "@ludens/execution/adapter";
 import {
   accountCall,
   accountLoopIteration,
@@ -299,6 +305,37 @@ async function settleAdapterEffects(
   }
 }
 
+/**
+ * Ask the Adapter for a dispatched operation's definitive outcome. Only a
+ * known result for the exact requested operation id is accepted; anything
+ * else leaves the operation unknown and it is never replayed.
+ */
+async function lookupDispatchedOperation(
+  adapter: SkillAdapterPort,
+  operationId: string,
+  signal: AbortSignal,
+): Promise<AdapterOperationResult | null> {
+  const getOperationStatus = adapter.getOperationStatus;
+  if (getOperationStatus === undefined) {
+    return null;
+  }
+  try {
+    const lookup = await getOperationStatus.call(
+      adapter,
+      operationId,
+      signal,
+    );
+    if (lookup.status !== "known" || lookup.result === undefined) {
+      return null;
+    }
+    return lookup.result.operationId === operationId
+      ? lookup.result
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function outcomeStatus(result: {
   readonly status: AdapterOperationStatus;
   readonly effectsKnown: boolean;
@@ -363,6 +400,21 @@ function effectBoundaryUnknown(material: ExecutionMaterial): boolean {
   return Object.values(material.program.calls).some(
     (call) => call.effectsKnown === false,
   );
+}
+
+/**
+ * One completeness rule for failed, unknown, and cancelled outcomes. An
+ * unknown boundary or no recorded result cannot claim partial progress.
+ */
+function failureCompleteness(
+  material: ExecutionMaterial,
+  status: Exclude<OutcomeStatus, "completed">,
+): ExecutionCompleteness {
+  return status === "unknown" ||
+    effectBoundaryUnknown(material) ||
+    material.report.calls.length === 0
+    ? "unknown"
+    : "partial";
 }
 
 function outcomeFromCallOutput(memo: CallOutput): NodeOutcome {
@@ -514,25 +566,19 @@ export function createSkillExecutionRuntime(
     signal: AbortSignal,
   ): Promise<SkillExecutionStartOutcome | null> => {
     const pending = material.program.pendingOperation;
-    if (
-      pending === undefined ||
-      input.adapter.getOperationStatus === undefined
-    ) {
+    if (pending === undefined || pending.status !== "dispatching") {
+      // A prepared operation was never dispatched, so the Adapter has no
+      // authoritative result for it; it is retried, not reconciled.
       return null;
     }
-    let lookup;
-    try {
-      lookup = await input.adapter.getOperationStatus(
-        pending.operationId,
-        signal,
-      );
-    } catch {
+    const result = await lookupDispatchedOperation(
+      input.adapter,
+      pending.operationId,
+      signal,
+    );
+    if (result === null) {
       return null;
     }
-    if (lookup.status !== "known" || lookup.result === undefined) {
-      return null;
-    }
-    const result = lookup.result;
     const { status, unknownOutcome } = outcomeStatus(result);
     const needsReconciliation = unknownOutcome || !result.effectsKnown;
     const rootNode = material.description.nodes.find((node) =>
@@ -799,6 +845,51 @@ export function createSkillExecutionRuntime(
       implementation.declareEffects === undefined
         ? []
         : implementation.declareEffects(inputs);
+    const operationId = operationIdFor(record.executionId, path);
+    // A persisted `prepared` checkpoint means the operation was reserved and
+    // counted but never invoked. The retry keeps its persisted call charge
+    // and revalidates the reservation under the current grants.
+    const pendingBefore = record.material.program.pendingOperation;
+    if (
+      pendingBefore !== undefined &&
+      pendingBefore.status === "prepared" &&
+      (pendingBefore.operationId !== operationId ||
+        !sameImplementationIdentity(
+          pendingBefore.implementation,
+          implementation.identity,
+        ))
+    ) {
+      // Keep the persisted reservation: the mismatch is an audit signal, not
+      // a confirmed no-side-effect retry.
+      return {
+        outcome: {
+          status: "failed",
+          code: "material_conflict",
+          message: "the prepared operation identity does not match the retry",
+        },
+        budget: record.material.budget,
+      };
+    }
+    const resumesPrepared =
+      pendingBefore !== undefined &&
+      pendingBefore.status === "prepared" &&
+      pendingBefore.operationId === operationId;
+    /** Release the Adapter side of a never-invoked prepared operation. */
+    const settlePreparedAdapterReservation = async (): Promise<void> => {
+      if (
+        !resumesPrepared ||
+        record.material.report.effectEnforcement !== "strict"
+      ) {
+        return;
+      }
+      await settleAdapterEffects(input.adapter, {
+        operationId,
+        reserved: declaredEffects,
+        consumed: [],
+        outcome: "failed",
+      });
+    };
+
     const grantAuthority = admission.grantAuthority;
     let effectiveLimits = admission.effectLimits;
     const decision = await grantAuthority.check(
@@ -817,23 +908,29 @@ export function createSkillExecutionRuntime(
       signal,
     );
     if (!decision.allowed) {
+      await settlePreparedAdapterReservation();
       return {
         outcome: {
           status: "failed",
           code: "permission_denied",
           message: decision.reason,
         },
-        budget: record.material.budget,
+        budget: resumesPrepared
+          ? releaseEffects(record.material.budget, declaredEffects)
+          : record.material.budget,
       };
     }
     if (!decision.allowedNamespaces.includes(node.ref.namespace)) {
+      await settlePreparedAdapterReservation();
       return {
         outcome: {
           status: "failed",
           code: "permission_denied",
           message: `the action namespace ${node.ref.namespace} is no longer granted`,
         },
-        budget: record.material.budget,
+        budget: resumesPrepared
+          ? releaseEffects(record.material.budget, declaredEffects)
+          : record.material.budget,
       };
     }
     if (decision.effectLimits !== undefined) {
@@ -844,10 +941,16 @@ export function createSkillExecutionRuntime(
     }
 
     let budget = record.material.budget;
+    if (resumesPrepared) {
+      // Reuse the persisted reservation but revalidate it under the current
+      // grant limits: a narrowed cap must still block the retry.
+      budget = releaseEffects(budget, declaredEffects);
+    }
     try {
       budget = reserveEffects(budget, declaredEffects, effectiveLimits);
     } catch (error) {
       const failure = errorFor(error);
+      await settlePreparedAdapterReservation();
       return {
         outcome: {
           status: "failed",
@@ -860,7 +963,6 @@ export function createSkillExecutionRuntime(
 
     let effectEnforcement: EffectEnforcement =
       declaredEffects.length === 0 ? "none" : "estimated";
-    const operationId = operationIdFor(record.executionId, path);
     if (
       input.adapter.reserveEffect !== undefined &&
       declaredEffects.length > 0
@@ -874,6 +976,7 @@ export function createSkillExecutionRuntime(
           signal,
         });
       } catch {
+        await settlePreparedAdapterReservation();
         return {
           outcome: {
             status: "failed",
@@ -884,6 +987,7 @@ export function createSkillExecutionRuntime(
         };
       }
       if (reply.kind === "rejected") {
+        await settlePreparedAdapterReservation();
         return {
           outcome: {
             status: "failed",
@@ -915,34 +1019,37 @@ export function createSkillExecutionRuntime(
     }
     // Count the call only once dispatch is certain: a denied, unreserved, or
     // cancelled operation must not appear as an executed call. A base root is
-    // recorded but not charged against the zero IR call-site budget.
-    try {
-      budget = chargeCallBudget
-        ? observeDepth(
-            accountCall(
-              budget,
+    // recorded but not charged against the zero IR call-site budget. A
+    // prepared retry already carries its persisted call charge.
+    if (!resumesPrepared) {
+      try {
+        budget = chargeCallBudget
+          ? observeDepth(
+              accountCall(
+                budget,
+                record.material.description.budget.granted,
+              ),
+              depth,
               record.material.description.budget.granted,
-            ),
-            depth,
-            record.material.description.budget.granted,
-          )
-        : { ...budget, calls: budget.calls + 1 };
-    } catch (error) {
-      const failure = errorFor(error);
-      await settleAdapterEffects(input.adapter, {
-        operationId,
-        reserved: declaredEffects,
-        consumed: [],
-        outcome: "failed",
-      });
-      return {
-        outcome: {
-          status: "failed",
-          code: failure.code,
-          message: failure.message,
-        },
-        budget: releaseEffects(budget, declaredEffects),
-      };
+            )
+          : { ...budget, calls: budget.calls + 1 };
+      } catch (error) {
+        const failure = errorFor(error);
+        await settleAdapterEffects(input.adapter, {
+          operationId,
+          reserved: declaredEffects,
+          consumed: [],
+          outcome: "failed",
+        });
+        return {
+          outcome: {
+            status: "failed",
+            code: failure.code,
+            message: failure.message,
+          },
+          budget: releaseEffects(budget, declaredEffects),
+        };
+      }
     }
 
     await mutate(record, (current) => ({
@@ -974,7 +1081,7 @@ export function createSkillExecutionRuntime(
       },
     }));
 
-    let result;
+    let result: AdapterOperationResult;
     try {
       result = await implementation.invoke({
         operationId,
@@ -984,53 +1091,64 @@ export function createSkillExecutionRuntime(
         signal,
       });
     } catch (error) {
-      const failure = errorFor(error);
-      const observedAt = clock();
-      const callOutput: CallOutput = {
-        path,
-        callId,
-        ref: node.ref,
-        status: "unknown",
-        summary: failure.message,
-        observedAt,
-        evidence: [],
-        consumedEffects: [],
-        effectsKnown: false,
-        error: { code: "operation_unknown", message: failure.message },
-      };
-      const callReport: ExecutionCallReport = {
-        path,
-        callId,
-        ref: node.ref,
-        kind: "base",
-        status: "unknown",
+      // The operation is already marked dispatching, so it may have happened.
+      // Ask the Adapter once for the exact operation id; a definitive result
+      // settles through the normal path, anything else stays unknown.
+      const reconciled = await lookupDispatchedOperation(
+        input.adapter,
         operationId,
-        summary: failure.message,
-        observedAt,
-        evidence: [],
-        consumedEffects: [],
-      };
-      const pending = record.material.program.pendingOperation;
-      await recordCallEvidence(
-        record,
-        callOutput,
-        callReport,
-        [],
-        record.material.report.domainValidations,
-        budget,
-        effectEnforcement,
-        pending,
+        signal,
       );
-      return {
-        outcome: {
+      if (reconciled === null) {
+        const failure = errorFor(error);
+        const observedAt = clock();
+        const callOutput: CallOutput = {
+          path,
+          callId,
+          ref: node.ref,
           status: "unknown",
-          code: "operation_unknown",
-          message: failure.message,
-        },
-        callOutput,
-        budget,
-        ...(pending === undefined ? {} : { pendingOperation: pending }),
-      };
+          summary: failure.message,
+          observedAt,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: false,
+          error: { code: "operation_unknown", message: failure.message },
+        };
+        const callReport: ExecutionCallReport = {
+          path,
+          callId,
+          ref: node.ref,
+          kind: "base",
+          status: "unknown",
+          operationId,
+          summary: failure.message,
+          observedAt,
+          evidence: [],
+          consumedEffects: [],
+        };
+        const pending = record.material.program.pendingOperation;
+        await recordCallEvidence(
+          record,
+          callOutput,
+          callReport,
+          [],
+          record.material.report.domainValidations,
+          budget,
+          effectEnforcement,
+          pending,
+        );
+        return {
+          outcome: {
+            status: "unknown",
+            code: "operation_unknown",
+            message: failure.message,
+          },
+          callOutput,
+          budget,
+          ...(pending === undefined ? {} : { pendingOperation: pending }),
+        };
+      }
+      result = reconciled;
     }
 
     const observedAt = result.observedAt;
@@ -1245,18 +1363,13 @@ export function createSkillExecutionRuntime(
     result: BaseOperationResult,
   ): Promise<void> => {
     const outcome = result.outcome;
-    const calls = record.material.report.calls;
     const boundary = effectBoundaryUnknown(record.material);
     const completeness =
       outcome.status === "completed"
         ? boundary
           ? "unknown"
           : "complete"
-        : outcome.status === "unknown" || boundary
-          ? "unknown"
-          : calls.length > 0
-            ? "partial"
-            : "unknown";
+        : failureCompleteness(record.material, outcome.status);
     await finish(record, {
       status: outcome.status,
       summary:
@@ -1434,12 +1547,7 @@ export function createSkillExecutionRuntime(
       return;
     }
     const status = outcome.status;
-    const completeness =
-      status === "unknown" || boundary
-        ? "unknown"
-        : record.material.report.calls.length > 0
-          ? "partial"
-          : "unknown";
+    const completeness = failureCompleteness(record.material, status);
     await finish(record, {
       status,
       summary: outcome.message,
@@ -1509,11 +1617,10 @@ export function createSkillExecutionRuntime(
             summary: "Skill execution was cancelled.",
             stopReason: "cancelled",
             budget: record.material.budget,
-            completeness:
-              effectBoundaryUnknown(record.material) ||
-              record.material.report.calls.length === 0
-                ? "unknown"
-                : "partial",
+            completeness: failureCompleteness(
+              record.material,
+              "cancelled",
+            ),
             ...(record.material.program.pendingOperation === undefined
               ? {}
               : {
@@ -1536,7 +1643,7 @@ export function createSkillExecutionRuntime(
           error: failure,
           stopReason: boundary ? "effect_boundary_unknown" : failure.code,
           budget: record.material.budget,
-          completeness: "unknown",
+          completeness: failureCompleteness(record.material, "failed"),
           ...(pending === undefined
             ? {}
             : { pendingOperation: pending }),
@@ -1582,6 +1689,21 @@ export function createSkillExecutionRuntime(
         executionId: input.executionId,
         code: "material_conflict",
         reason: "execution material identity does not match the request",
+      };
+    }
+    // Admission re-checks this later, but reconciliation writes an Adapter
+    // fact into the material. A foreign binding must never settle another
+    // environment's pending operation, even before admission runs.
+    const bindingError = bindingFailure(
+      material.binding,
+      input.adapter.binding,
+    );
+    if (bindingError !== null) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: bindingError.code,
+        reason: bindingError.reason,
       };
     }
     const reconciled = await reconcilePending(
