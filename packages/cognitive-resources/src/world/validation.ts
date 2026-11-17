@@ -8,9 +8,11 @@
 
 import {
   DomainProviderError,
+  PROVENANCE_KINDS,
   parseConfidence,
   parseDomainProviderIdentityFor,
   parseEvidenceRef,
+  parseFreshness,
   parseProvenance,
   parseResourceRef,
   parseResourceScope,
@@ -63,9 +65,14 @@ import {
   WORLD_CHANGE_KINDS,
   WORLD_KNOWLEDGE_STATUSES,
   worldRevisionNumber,
+  type WorldChangeEvent,
   type WorldChangeKind,
+  type WorldFactAssertionRef,
+  type WorldKnowledgeState,
   type WorldKnowledgeStatus,
+  type WorldStateRevision,
 } from "@ludens/cognitive-resources/world/state";
+import type { WorldProjectionRecord } from "@ludens/cognitive-resources/world/ports";
 import {
   WORLD_FRESHNESS_STATUSES,
   WORLD_QUERY_LIMITS,
@@ -1536,4 +1543,426 @@ export function parseWorldProviderIdentity(
     WORLD_PROVIDER_DOMAIN,
     path,
   );
+}
+
+// One conflict assertion is retained per active source, so this is a
+// corruption guard rather than a domain limit; it must not reject a
+// legitimately large conflict set.
+const MAX_STORED_ASSERTIONS = 100_000;
+
+const WORLD_PROJECTION_KEYS = [
+  "scope",
+  "worldId",
+  "generation",
+  "subject",
+  "property",
+  "state",
+] as const;
+
+const WORLD_CHANGE_EVENT_KEYS = [
+  "eventId",
+  "worldId",
+  "generation",
+  "scope",
+  "revision",
+  "kind",
+  "subject",
+  "property",
+  "before",
+  "after",
+  "evidenceRefs",
+  "recordedAt",
+] as const;
+
+const WORLD_STATE_REVISION_KEYS = [
+  "worldId",
+  "generation",
+  "scope",
+  "revision",
+  "recordedAt",
+  "sourceCursor",
+  "changedRefs",
+] as const;
+
+const WORLD_FACT_ASSERTION_KEYS = [
+  "observationId",
+  "sourceKind",
+  "sourceId",
+  "sourceRevision",
+  "sourceSequence",
+  "origin",
+  "observedAt",
+  "assertedAt",
+  "recordedAt",
+  "applicability",
+  "confidence",
+  "evidenceRefs",
+  "value",
+] as const;
+
+function parseStoredAssertionRef(
+  value: unknown,
+  path: string,
+): WorldFactAssertionRef {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, WORLD_FACT_ASSERTION_KEYS, path);
+  const sourceId = readOptionalString(
+    object,
+    "sourceId",
+    path,
+    WORLD_PROPERTY_LIMITS.maxStringChars,
+  );
+  const sourceRevision = readOptionalString(
+    object,
+    "sourceRevision",
+    path,
+    WORLD_BATCH_LIMITS.maxSourceRevisionChars,
+  );
+  const sourceSequence = readOptionalNonNegativeInteger(
+    object,
+    "sourceSequence",
+    path,
+  );
+  const observedAt = readOptionalNonNegativeInteger(object, "observedAt", path);
+  const assertedAt = readOptionalNonNegativeInteger(object, "assertedAt", path);
+  return {
+    observationId: readBoundedString(
+      object.observationId,
+      `${path}.observationId`,
+      WORLD_BATCH_LIMITS.maxObservationIdChars,
+    ),
+    sourceKind: readOneOf(
+      object.sourceKind,
+      PROVENANCE_KINDS,
+      `${path}.sourceKind`,
+    ),
+    ...(sourceId === undefined ? {} : { sourceId }),
+    ...(sourceRevision === undefined ? {} : { sourceRevision }),
+    ...(sourceSequence === undefined ? {} : { sourceSequence }),
+    origin: readOneOf(object.origin, WORLD_FACT_ORIGINS, `${path}.origin`),
+    ...(observedAt === undefined ? {} : { observedAt }),
+    ...(assertedAt === undefined ? {} : { assertedAt }),
+    recordedAt: readNonNegativeInteger(object.recordedAt, `${path}.recordedAt`),
+    ...(object.applicability === undefined
+      ? {}
+      : {
+          applicability: parseWorldApplicability(
+            object.applicability,
+            `${path}.applicability`,
+          ),
+        }),
+    ...(object.confidence === undefined
+      ? {}
+      : {
+          confidence: parseConfidence(
+            object.confidence,
+            `${path}.confidence`,
+          ),
+        }),
+    evidenceRefs: parseEvidenceRefs(
+      object.evidenceRefs,
+      `${path}.evidenceRefs`,
+    ),
+    value: parseWorldPropertyValue(object.value, `${path}.value`),
+  };
+}
+
+function parseStoredAssertionRefs(
+  value: unknown,
+  path: string,
+  minimum: number,
+): readonly WorldFactAssertionRef[] {
+  return readArray(value, path, minimum, MAX_STORED_ASSERTIONS).map(
+    (item, index) => parseStoredAssertionRef(item, `${path}[${index}]`),
+  );
+}
+
+/**
+ * Parses a persisted knowledge state. Stored projections are derived records;
+ * a row that no longer matches this contract is corruption, not new input.
+ */
+export function parseStoredWorldKnowledgeState(
+  value: unknown,
+  path = "state",
+): WorldKnowledgeState<WorldPropertyValue> {
+  const object = readRecord(value, path);
+  const status = readOneOf(
+    object.status,
+    WORLD_KNOWLEDGE_STATUSES,
+    `${path}.status`,
+  );
+  if (status === "known") {
+    assertKnownKeys(
+      object,
+      [
+        "status",
+        "value",
+        "origin",
+        "freshness",
+        "confidence",
+        "evidenceRefs",
+        "assertions",
+      ],
+      path,
+    );
+    return {
+      status,
+      value: parseWorldPropertyValue(object.value, `${path}.value`),
+      origin: readOneOf(object.origin, WORLD_FACT_ORIGINS, `${path}.origin`),
+      freshness: parseFreshness(object.freshness, `${path}.freshness`),
+      confidence: parseConfidence(object.confidence, `${path}.confidence`),
+      evidenceRefs: parseEvidenceRefs(
+        object.evidenceRefs,
+        `${path}.evidenceRefs`,
+      ),
+      assertions: parseStoredAssertionRefs(
+        object.assertions,
+        `${path}.assertions`,
+        1,
+      ),
+    };
+  }
+  if (status === "unknown") {
+    assertKnownKeys(object, ["status", "reason", "lastKnown"], path);
+    const reason = readOptionalString(
+      object,
+      "reason",
+      path,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    );
+    return {
+      status,
+      ...(reason === undefined ? {} : { reason }),
+      ...(object.lastKnown === undefined
+        ? {}
+        : {
+            lastKnown: parseWorldPropertyValue(
+              object.lastKnown,
+              `${path}.lastKnown`,
+            ),
+          }),
+    };
+  }
+  if (status === "stale") {
+    assertKnownKeys(
+      object,
+      [
+        "status",
+        "lastKnown",
+        "lastVerifiedAt",
+        "reason",
+        "origin",
+        "evidenceRefs",
+      ],
+      path,
+    );
+    const lastVerifiedAt = readOptionalNonNegativeInteger(
+      object,
+      "lastVerifiedAt",
+      path,
+    );
+    const reason = readOptionalString(
+      object,
+      "reason",
+      path,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    );
+    return {
+      status,
+      lastKnown: parseWorldPropertyValue(
+        object.lastKnown,
+        `${path}.lastKnown`,
+      ),
+      ...(lastVerifiedAt === undefined ? {} : { lastVerifiedAt }),
+      ...(reason === undefined ? {} : { reason }),
+      ...(object.origin === undefined
+        ? {}
+        : {
+            origin: readOneOf(
+              object.origin,
+              WORLD_FACT_ORIGINS,
+              `${path}.origin`,
+            ),
+          }),
+      ...(object.evidenceRefs === undefined
+        ? {}
+        : {
+            evidenceRefs: parseEvidenceRefs(
+              object.evidenceRefs,
+              `${path}.evidenceRefs`,
+            ),
+          }),
+    };
+  }
+  if (status === "conflict") {
+    assertKnownKeys(object, ["status", "assertions"], path);
+    return {
+      status,
+      assertions: parseStoredAssertionRefs(
+        object.assertions,
+        `${path}.assertions`,
+        2,
+      ),
+    };
+  }
+  assertKnownKeys(object, ["status", "reason", "lastKnown"], path);
+  return {
+    status,
+    reason: readBoundedString(
+      object.reason,
+      `${path}.reason`,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    ),
+    ...(object.lastKnown === undefined
+      ? {}
+      : {
+          lastKnown: parseWorldPropertyValue(
+            object.lastKnown,
+            `${path}.lastKnown`,
+          ),
+        }),
+  };
+}
+
+export function parseStoredWorldProjection(
+  value: unknown,
+  path = "projection",
+): WorldProjectionRecord {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, WORLD_PROJECTION_KEYS, path);
+  const worldId = readBoundedString(
+    object.worldId,
+    `${path}.worldId`,
+    WORLD_PROPERTY_LIMITS.maxStringChars,
+  );
+  const generation = readBoundedString(
+    object.generation,
+    `${path}.generation`,
+    WORLD_PROPERTY_LIMITS.maxStringChars,
+  );
+  const subject = parseWorldSubjectRef(object.subject, `${path}.subject`);
+  if (subject.worldId !== worldId || subject.generation !== generation) {
+    throw invalid(`${path}.subject`, "must match the projection world");
+  }
+  return {
+    scope: normalizeWorldFactScope(
+      parseResourceScope(object.scope, `${path}.scope`),
+    ),
+    worldId,
+    generation,
+    subject,
+    property: parseWorldPropertyKey(object.property, `${path}.property`),
+    state: parseStoredWorldKnowledgeState(object.state, `${path}.state`),
+  };
+}
+
+function readStoredRevision(value: unknown, path: string): string {
+  const revision = readBoundedString(value, path, 32);
+  if (worldRevisionNumber(revision) === null) {
+    throw invalid(path, "must be a well-formed world revision token");
+  }
+  return revision;
+}
+
+function parseOptionalStoredState(
+  value: unknown,
+  path: string,
+): WorldKnowledgeState<WorldPropertyValue> | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  return parseStoredWorldKnowledgeState(value, path);
+}
+
+export function parseStoredWorldChange(
+  value: unknown,
+  path = "change",
+): WorldChangeEvent {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, WORLD_CHANGE_EVENT_KEYS, path);
+  const worldId = readBoundedString(
+    object.worldId,
+    `${path}.worldId`,
+    WORLD_PROPERTY_LIMITS.maxStringChars,
+  );
+  const generation = readBoundedString(
+    object.generation,
+    `${path}.generation`,
+    WORLD_PROPERTY_LIMITS.maxStringChars,
+  );
+  const subject = parseWorldSubjectRef(object.subject, `${path}.subject`);
+  if (subject.worldId !== worldId || subject.generation !== generation) {
+    throw invalid(`${path}.subject`, "must match the change world");
+  }
+  const before = parseOptionalStoredState(object.before, `${path}.before`);
+  const after = parseOptionalStoredState(object.after, `${path}.after`);
+  return {
+    eventId: readBoundedString(
+      object.eventId,
+      `${path}.eventId`,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    ),
+    worldId,
+    generation,
+    scope: parseResourceScope(object.scope, `${path}.scope`),
+    revision: readStoredRevision(object.revision, `${path}.revision`),
+    kind: readOneOf(object.kind, WORLD_CHANGE_KINDS, `${path}.kind`),
+    subject,
+    ...(object.property === undefined
+      ? {}
+      : {
+          property: parseWorldPropertyKey(
+            object.property,
+            `${path}.property`,
+          ),
+        }),
+    ...(before === undefined ? {} : { before }),
+    ...(after === undefined ? {} : { after }),
+    evidenceRefs: parseEvidenceRefs(
+      object.evidenceRefs,
+      `${path}.evidenceRefs`,
+    ),
+    recordedAt: readNonNegativeInteger(object.recordedAt, `${path}.recordedAt`),
+  };
+}
+
+export function parseStoredWorldRevision(
+  value: unknown,
+  path = "revision",
+): WorldStateRevision {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, WORLD_STATE_REVISION_KEYS, path);
+  const sourceCursor = readOptionalString(
+    object,
+    "sourceCursor",
+    path,
+    WORLD_BATCH_LIMITS.maxSourceRevisionChars,
+  );
+  return {
+    worldId: readBoundedString(
+      object.worldId,
+      `${path}.worldId`,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    ),
+    generation: readBoundedString(
+      object.generation,
+      `${path}.generation`,
+      WORLD_PROPERTY_LIMITS.maxStringChars,
+    ),
+    scope: parseResourceScope(object.scope, `${path}.scope`),
+    revision: readStoredRevision(object.revision, `${path}.revision`),
+    recordedAt: readNonNegativeInteger(object.recordedAt, `${path}.recordedAt`),
+    ...(sourceCursor === undefined ? {} : { sourceCursor }),
+    changedRefs: readArray(
+      object.changedRefs,
+      `${path}.changedRefs`,
+      0,
+      MAX_STORED_ASSERTIONS,
+    ).map((item, index) =>
+      parseResourceRef(item, `${path}.changedRefs[${index}]`),
+    ),
+  };
 }

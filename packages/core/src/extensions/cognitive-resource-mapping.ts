@@ -28,12 +28,24 @@ import {
   type ProvenanceKind,
   type ResourceDiagnostics,
   type ResourceRef,
+  type ResourceScope,
 } from "@ludens/cognitive-resources/contracts";
 import type {
   KnowledgeAnchoredRef,
   KnowledgeResourceType,
 } from "@ludens/cognitive-resources/knowledge";
 import type { MemoryRecordSummary } from "@ludens/cognitive-resources/memory";
+import {
+  normalizeWorldFactScope,
+  worldSubjectId,
+  worldPropertyKeyText,
+  type WorldFactOrigin,
+  type WorldFactScope,
+  type WorldIdentity,
+  type WorldKnowledgeState,
+  type WorldPropertyValue,
+  type WorldStateItem,
+} from "@ludens/cognitive-resources/world";
 
 const DOMAIN_ERROR_TO_EXTENSION: Readonly<
   Record<DomainProviderErrorCode, ExtensionErrorCode>
@@ -318,5 +330,226 @@ export function contextResultFromDomain(input: {
     ...(needsDiagnostics(input.diagnostics)
       ? { diagnostics: toContextDiagnostics(input.diagnostics) }
       : {}),
+  };
+}
+
+const MAX_WORLD_TITLE_CHARS = 200;
+const MAX_WORLD_SUMMARY_CHARS = 512;
+const MAX_WORLD_EVIDENCE_REFS = 16;
+
+function boundedWorldText(text: string, maxChars: number): string {
+  return text.length <= maxChars
+    ? text
+    : `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * Trusted composition helper: the adapter scope must be a World fact scope,
+ * and a world scope must name the same world as the provider binding. It is
+ * never derived from a model/tool payload.
+ */
+export function worldFactScopeForAdapter(
+  scope: ResourceScope,
+  world: WorldIdentity,
+): WorldFactScope {
+  let factScope: WorldFactScope;
+  try {
+    factScope = normalizeWorldFactScope(scope);
+  } catch {
+    throw new ExtensionError(
+      "invalid_input",
+      "world state adapter requires a world, agent or session scope",
+    );
+  }
+  if (factScope.type === "world" && factScope.worldId !== world.worldId) {
+    throw new ExtensionError(
+      "invalid_input",
+      "world state adapter scope does not match the bound world",
+    );
+  }
+  return factScope;
+}
+
+function worldValueText(value: WorldPropertyValue): string {
+  if (value.type === "null") {
+    return "null";
+  }
+  if (value.type === "boolean") {
+    return value.value ? "true" : "false";
+  }
+  if (value.type === "number") {
+    return value.unit === undefined
+      ? String(value.value)
+      : `${value.value} ${value.unit}`;
+  }
+  if (value.type === "string") {
+    return value.value;
+  }
+  if (value.type === "enum") {
+    return value.namespace === undefined
+      ? value.value
+      : `${value.value} (${value.namespace})`;
+  }
+  if (value.type === "reference") {
+    return `reference ${value.value.resourceId}`;
+  }
+  return `json ${value.schemaId}`;
+}
+
+function worldStateSummary(
+  state: WorldKnowledgeState<WorldPropertyValue>,
+): string {
+  if (state.status === "known") {
+    return worldValueText(state.value);
+  }
+  if (state.status === "unknown") {
+    return state.reason === undefined
+      ? "unknown"
+      : `unknown (${state.reason})`;
+  }
+  if (state.status === "stale") {
+    return `stale; last known ${worldValueText(state.lastKnown)}`;
+  }
+  if (state.status === "conflict") {
+    return `conflict among ${state.assertions.length} assertions`;
+  }
+  return `unavailable: ${state.reason}`;
+}
+
+function worldStateOrigin(
+  state: WorldKnowledgeState<WorldPropertyValue>,
+): WorldFactOrigin | undefined {
+  if (state.status === "known" || state.status === "stale") {
+    return state.origin;
+  }
+  if (state.status === "conflict") {
+    const origins = new Set(state.assertions.map((item) => item.origin));
+    // A mixed-origin conflict must not claim one source.
+    return origins.size === 1 ? [...origins][0] : undefined;
+  }
+  return undefined;
+}
+
+function worldStateEvidenceRefs(
+  state: WorldKnowledgeState<WorldPropertyValue>,
+): readonly EvidenceRef[] {
+  if (state.status === "known") {
+    return state.evidenceRefs;
+  }
+  if (state.status === "stale") {
+    return state.evidenceRefs ?? [];
+  }
+  if (state.status === "conflict") {
+    return state.assertions
+      .flatMap((assertion) => assertion.evidenceRefs)
+      .slice(0, MAX_WORLD_EVIDENCE_REFS);
+  }
+  return [];
+}
+
+function worldOriginProvenance(
+  origin: WorldFactOrigin,
+  hasEvidence: boolean,
+): ContextProvenance {
+  if (origin === "derived") {
+    return hasEvidence ? "extracted" : "inferred";
+  }
+  if (origin === "inferred") {
+    return "inferred";
+  }
+  return "source";
+}
+
+function worldStateMetadata(
+  item: WorldStateItem,
+  origin: WorldFactOrigin | undefined,
+): Record<string, unknown> {
+  const state = item.state;
+  return {
+    resourceRef: item.ref,
+    subject: item.subject,
+    property: item.property,
+    stateStatus: state.status,
+    ...(origin === undefined ? {} : { origin }),
+    ...(state.status === "known"
+      ? {
+          confidence: state.confidence,
+          freshness: state.freshness,
+        }
+      : {}),
+    ...(state.status === "unknown" && state.lastKnown !== undefined
+      ? { lastKnown: state.lastKnown }
+      : {}),
+    ...(state.status === "unknown" && state.reason !== undefined
+      ? { reason: state.reason }
+      : {}),
+    ...(state.status === "stale"
+      ? {
+          lastKnown: state.lastKnown,
+          ...(state.lastVerifiedAt === undefined
+            ? {}
+            : { lastVerifiedAt: state.lastVerifiedAt }),
+          ...(state.reason === undefined ? {} : { reason: state.reason }),
+        }
+      : {}),
+    ...(state.status === "conflict"
+      ? { assertionCount: state.assertions.length }
+      : {}),
+    ...(state.status === "unavailable"
+      ? {
+          reason: state.reason,
+          ...(state.lastKnown === undefined
+            ? {}
+            : { lastKnown: state.lastKnown }),
+        }
+      : {}),
+  };
+}
+
+/**
+ * Bounded P3/P7 projection of one world-state item. The exact `ref` stays in
+ * metadata so the Agent can read the same record; content is a short summary,
+ * never the full state, conflict assertions, or a copied world.
+ */
+export function worldStateEntryFromDomain(
+  item: WorldStateItem,
+  createdAt: number,
+): ContextEntry {
+  const state = item.state;
+  const origin = worldStateOrigin(state);
+  const evidenceRefs = worldStateEvidenceRefs(state);
+  const references = evidenceReferenceIds(evidenceRefs);
+  const subject = `${item.subject.kind} ${worldSubjectId(item.subject)}`;
+  const property = worldPropertyKeyText(item.property);
+  const title = boundedWorldText(
+    `${subject} · ${property}`,
+    MAX_WORLD_TITLE_CHARS,
+  );
+  const content = boundedWorldText(
+    `${title}: ${worldStateSummary(state)}`,
+    MAX_WORLD_SUMMARY_CHARS,
+  );
+  return {
+    id: encodeRefIdentity(item.ref, "entry"),
+    type: "state",
+    source: "world",
+    sourceId: item.ref.providerId,
+    ...(item.ref.revision === undefined
+      ? {}
+      : { sourceVersion: item.ref.revision }),
+    title,
+    content,
+    createdAt,
+    ...(references.length === 0 ? {} : { references }),
+    provenance:
+      origin === undefined
+        ? "inferred"
+        : worldOriginProvenance(origin, evidenceRefs.length > 0),
+    // P3 has no `stale`; a stale or unknown world fact must not look current.
+    freshness:
+      state.status === "known"
+        ? toContextFreshness(state.freshness)
+        : "unknown",
+    metadata: worldStateMetadata(item, origin),
   };
 }

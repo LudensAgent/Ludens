@@ -13,6 +13,8 @@ import type {
 import {
   canonicalJson,
   canonicalWorldPropertyValue,
+  worldPropertyKeyText,
+  type WorldPropertyValue,
 } from "@ludens/cognitive-resources/world/property";
 import type {
   WorldFactAddress,
@@ -22,6 +24,7 @@ import type {
 import {
   WORLD_BATCH_LIMITS,
   type WorldAssertionObservation,
+  type WorldFactOrigin,
   type WorldObservationInput,
 } from "@ludens/cognitive-resources/world/observation";
 import type {
@@ -29,7 +32,7 @@ import type {
   WorldFactAssertionRef,
   WorldKnowledgeState,
 } from "@ludens/cognitive-resources/world/state";
-import type { WorldPropertyValue } from "@ludens/cognitive-resources/world/property";
+import { worldSubjectId } from "@ludens/cognitive-resources/world/identity";
 
 export type WorldProjectionCause =
   | "assertion"
@@ -298,4 +301,48 @@ export function projectionChangeKind(
     return "assertion_superseded";
   }
   return "property_changed";
+}
+
+/**
+ * Lower-cased searchable projection text. The in-memory and SQLite stores
+ * derive `text` filtering from this one function so a backend change cannot
+ * silently change which records match.
+ */
+export function worldProjectionSearchText(
+  record: WorldProjectionRecord,
+): string {
+  return [
+    worldSubjectId(record.subject),
+    worldPropertyKeyText(record.property),
+    record.subject.nativeRef?.resourceId ?? "",
+    record.subject.locationRef?.resourceId ?? "",
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+export function worldProjectionTextMatches(
+  record: WorldProjectionRecord,
+  text: string | undefined,
+): boolean {
+  return (
+    text === undefined ||
+    worldProjectionSearchText(record).includes(text.toLowerCase())
+  );
+}
+
+/** Origins that may be used as a query filter for this state, without rank. */
+export function worldProjectionOrigins(
+  state: WorldKnowledgeState<WorldPropertyValue>,
+): readonly WorldFactOrigin[] {
+  if (state.status === "known") {
+    return [state.origin];
+  }
+  if (state.status === "conflict") {
+    return [...new Set(state.assertions.map((item) => item.origin))];
+  }
+  if (state.status === "stale" && state.origin !== undefined) {
+    return [state.origin];
+  }
+  return [];
 }

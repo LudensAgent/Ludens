@@ -15,6 +15,7 @@
     "./knowledge-local-source": "./src/knowledge/source-reader.ts",
     "./knowledge/*": "./src/knowledge/*.ts",
     "./world": "./src/world/index.ts",
+    "./world-sqlite": "./src/world/sqlite/index.ts",
     "./world/*": "./src/world/*.ts"
   },
   "scripts": {

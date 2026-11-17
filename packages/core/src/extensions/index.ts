@@ -5,6 +5,8 @@ export * from "@ludens/core/extensions/resources.ts";
 export * from "@ludens/core/extensions/context-router.ts";
 export * from "@ludens/core/extensions/memory-context-adapter.ts";
 export * from "@ludens/core/extensions/knowledge-context-adapter.ts";
+export * from "@ludens/core/extensions/world-state-context-adapter.ts";
+export * from "@ludens/core/extensions/world-state-resource-provider.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";
 export * from "@ludens/core/extensions/adapter-registry.ts";

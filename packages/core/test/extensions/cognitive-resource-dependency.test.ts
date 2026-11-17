@@ -25,6 +25,8 @@ const L5_PUBLIC_SUBPATHS = new Set([
   "@ludens/cognitive-resources/knowledge",
   "@ludens/cognitive-resources/knowledge-sqlite",
   "@ludens/cognitive-resources/knowledge-local-source",
+  "@ludens/cognitive-resources/world",
+  "@ludens/cognitive-resources/world-sqlite",
 ]);
 
 const L5_EXPORT_KEYS = [
@@ -37,6 +39,9 @@ const L5_EXPORT_KEYS = [
   "./memory",
   "./memory-sqlite",
   "./memory/*",
+  "./world",
+  "./world-sqlite",
+  "./world/*",
 ];
 
 function readManifest(path: string): PackageManifest {
