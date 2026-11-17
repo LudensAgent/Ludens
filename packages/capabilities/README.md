@@ -4,23 +4,21 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
 发布、生命周期、证据引用和持久化恢复。首期以同仓源码方式消费，不发布
 构建产物。
 
-## 当前状态（L6.1）
+## 当前状态（L6.2）
 
 - `./contracts` 提供最小公共合同：`SkillKind`、`SkillRef`、
   `GameVersion`、`GameVersionRequirement`、`GameVersionMatch` 与
   纯函数 `matchGameVersion`。
 - `./registry` 提供内聚的 `SkillRegistry` facade、领域类型、稳定错误与
-  canonical content hash。
+  canonical content hash；另提供只读 `getCatalogRevision` 一致性 seam。
+- `./discovery` 提供内聚的 `SkillDiscovery` facade：授权范围内
+  search/list、精确 read、稳定排序、有界分页、兼容性三态与游标。
 - `./storage/*` 是内部持久化 seam：内存 Store 与单文件 Store；Store
   不是公共业务管理器。
-- L6.1 已实现并通过 A--F 批次验证；最终完成状态与覆盖率例外以唯一
-  台账为准。已实现精确读取、可信 base 注册、派生候选修订、发布、默认指针、
-  deprecate/disable/revoke、多源血缘、验证/试用/使用证据引用、
-  `expectedRevision` 并发控制、`mutationId` 幂等、原子提交和
-  fail-closed 恢复。
-- 本包仍不包含发现/排序/P7 Provider（L6.2）、IR/Validator/Resolver
-  （L6.3）、L4 执行/P6 桥/Adapter（L6.4）、自动试用与学习（L6.5）
-  或真实游戏集成（L6.6）。
+- L6.1 已实现并通过 A--F 批次验证；L6.2 已实现 Discovery、版本过滤与
+  Core P7 Provider。最终完成状态与覆盖率例外以唯一台账为准。
+- 本包不包含 IR/Validator/Resolver（L6.3）、L4 执行/P6 桥/Adapter
+  （L6.4）、自动试用与学习（L6.5）或真实游戏集成（L6.6）。
 
 ## 公共合同
 
@@ -72,12 +70,80 @@ await registry.close();
   `registry.lifecycle`；只追加 lifecycle，不物理删除。
 - `getMutation(mutationId, context)`：按 actor + mutationId 读取幂等
   receipt。
+- `getCatalogRevision(context)`：要求 `registry.read`，返回已提交状态的
+  单调 revision；每次成功 mutation 前进。调用方用它比较多次读取前后是否
+  发生了目录变化；它不是事务句柄，也不授予权限。
 - `open()` / `close()`：close 先排空在途 mutation，再释放 Store。
 
 可信 `RegistryContext` 提供 `actorId`、`source`、`permissions`、可选
 `providerId` 与可读 namespace 范围。payload 不能自报 actor、provider
 或权限。未发布候选只对 `registry.candidate.read` 或创建者可见；已登记
 base 与已发布 release 对普通读者可见。
+
+## Discovery
+
+```ts
+import { createSkillDiscovery } from "@ludens/capabilities/discovery";
+
+const discovery = createSkillDiscovery({
+  registry,
+  context: {
+    registryContext: {
+      actorId: "agent-1",
+      source: "composition",
+      permissions: ["registry.read"],
+    },
+    // 可信 Adapter/组合注入；查询参数不能提供或覆盖。
+    actualGameVersion: { scheme: "fixture-build", value: "r1" },
+    namespaceScope: ["fixture.game"],
+  },
+});
+
+const page = await discovery.list({
+  compatibility: "compatible_or_unknown",
+  limit: 20,
+});
+const exact = await discovery.read(page.items[0].ref);
+```
+
+- `search({ query })`：对 skillId、namespace、description 做确定性匹配，
+  先按精确身份/namespace/完整 token 分级，再按四字段稳定排序。
+- `list(input)`：授权范围内的目录页；不做推荐排名。
+- `read(ref)`：四字段精确读取；不接受 `latest`，缺少精确锚点不回退默认
+  release。返回 definition 摘要、compatibility、release/candidate 状态、
+  lineage/evidence、owner/provenance 与稳定 document identity。
+- 可见性：active release 与 registered base 默认可见；未发布 derived
+  候选仅在 `includeCandidates` 且 Registry 授权时可见；superseded
+  候选不冒充当前 head；deprecated/disabled/revoked 默认排除，
+  `includeInactive` 可诊断查看。
+- 兼容性：`compatible_only`、`compatible_or_unknown`（默认）、`all`。
+  `unknown` 不会当作 compatible；`incompatible` 不会进入默认结果；
+  compatible 不代表实现已安装或可执行。
+- 分页：`nextCursor` 绑定 schema、过滤条件、访问范围、可信游戏版本、
+  目录 fingerprint 与 offset；目录/版本变化返回 `stale_cursor`。partial
+  页不发放 cursor。
+- `decodeSkillDocumentId` / `encodeSkillDocumentId`：公开的
+  provider-local document identity codec，供可信 P7 Adapter 将 P7 回传的
+  document id 映射回精确 `SkillRef`。
+- Discovery 只提供候选与事实，不选择目标、方法或资源投入，不自动调用、
+  发布或修订 Skill。
+
+## Core P7 Provider
+
+Core 侧 `@ludens/core/extensions/capability-provider` 的
+`createSkillCapabilityProvider` 将 Discovery 适配为现有
+`CapabilityProvider`：
+
+- `kind: "skill"`；`base`/`derived` 只出现在详情内容/metadata。
+- `ownerId` 与 `providerId` 均为 P7 Provider 身份（ADR 0019）；真实
+  Registry owner（`BaseRegistration.providerId` /
+  `CandidateRevision.createdBy`）在 metadata 中表达。
+- `usage.type: "tool"` 的 `executionToolName` 只来自可信注入；缺失时跳过
+  descriptor 并返回 partial，不发明工具名。
+- incompatible → `unavailable`；compatible/unknown → `unknown`，直到
+  L6.4 提供可信 binding/安装证明。列出或读取 Skill 不授予执行权限。
+- P7 的 fan-out、cursor、timeout、cancel 与 response budget 仍由现有
+  `ResourceService` 管理。
 
 ## 发布门禁
 
@@ -115,7 +181,27 @@ base 与已发布 release 对普通读者可见。
 
 - 无 IR/Validator/Resolver；发布只校验已锁定精确依赖集合，不解析
   `latest`、不生成调用绑定。
-- 无 CapabilityProvider/P7 投影、无 L7 管理工具、无 P6/L4 执行桥。
+- 无 L7 管理工具、无 P6/L4 执行桥；Discovery/P7 投影不授予执行权限。
+- **目录一致性不是原子快照**：Discovery 在 hydration 前后比较
+  `getCatalogRevision`，变化时返回 partial + `catalog_changed` 且不发
+  cursor；revision 是全局值，无关 namespace 的 mutation 也可能使一个
+  受限页保守地变为 partial。精确 `read` 不在多次读取之间做 revision
+  检查，release/candidate 状态可能来自相邻读取；每次调用仍重新执行
+  Registry 权限与精确身份检查。
+- 每次 search/list 会为授权摘要做有界 hydration（默认最多 1000 条、
+  并发 8）；不是只读取当前页。超限返回 `catalog_limit_exceeded`。
+- cursor 的 normalized filters 含调用方过滤与可信 `namespaceScope` 交集
+  后的 namespace 名称；不含 actorId、权限列表、凭证或私有候选内容。
+  cursor 超出 `maxCursorChars` 时本页 `truncated` 且不发放 cursor。
+- 默认 `compatible_or_unknown` 会过滤 incompatible，`completeness:
+  "complete"` 表示本页所有授权摘要已成功读取，不表示目录已穷尽；需要
+  诊断时用 `all`。`partial` 页或 cursor 被限长/目录变化时不发放
+  cursor。
+- `SkillDiscoveryItem.description` / document description 是完整事实，
+  不在 Discovery 内截断；prompt-facing 的 descriptor description 与
+  summary 由 Core P7 Provider 按配置上限截断。
+- 定义没有 tags 字段，Discovery/P7 不伪造 tags；P7 tags 过滤只对真实
+  tags 生效。
 - `disable` 在没有 release 时可停用 base registration；物理 delete
   不提供。
 - 派生产物以内嵌字符串进入定义；不读取外部 artifact 路径。
@@ -129,13 +215,18 @@ base 与已发布 release 对普通读者可见。
 
 ```bash
 # 在仓库根执行：
-npm run typecheck --workspace @ludens/capabilities
-npm test --workspace @ludens/capabilities
+npm run typecheck
+npm test
 
 # 在 packages/capabilities 目录执行：
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-测试覆盖合同、canonicalization、Store 恢复/损坏/锁/并发、Registry
-读写边界、发布与生命周期，以及独立进程 E3 恢复
-（`test/registry-recovery.test.ts`）。
+L6.2 的定向证据：capabilities 136 tests、Core 1713 tests 全 pass；
+新 discovery 模块行/函数 100%、分支 ≥95.71%；Core P7 provider
+行/分支/函数 100%。测试覆盖合同、canonicalization、Store 恢复/损坏/
+锁/并发、Registry 读写与候选 head 授权、发布与生命周期、Discovery
+可见性/版本三态/分页/cursor/精确读取，以及 Core P7 Provider 的
+descriptor/entry/reference 映射与 ResourceService 路径。修改后的
+`registry.ts` 仍有 L6.1 已批准的既有存储损坏防御分支覆盖率例外，
+L6.2 未新增未覆盖分支；详见唯一台账。

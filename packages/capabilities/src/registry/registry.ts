@@ -24,6 +24,7 @@ import {
   validateSkillRef,
 } from "@ludens/capabilities/registry/identity";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import { REGISTRY_PERMISSIONS } from "@ludens/capabilities/registry/types";
 import type {
   BaseRegistration,
   CandidateRevision,
@@ -70,18 +71,6 @@ import type {
   RegistryStore,
 } from "@ludens/capabilities/storage/store";
 
-const PERMISSIONS: readonly RegistryPermission[] = [
-  "registry.read",
-  "registry.candidate.read",
-  "registry.candidate.write",
-  "registry.base.register",
-  "registry.publish",
-  "registry.lifecycle",
-  "registry.evidence.validation",
-  "registry.evidence.trial",
-  "registry.evidence.usage",
-];
-
 const EMPTY_AGGREGATE: AggregateState = deepFreeze({
   revision: 0,
   candidateRevision: 0,
@@ -109,6 +98,13 @@ export interface SkillRegistry {
     scope: RegistryReadScope,
     context: RegistryContext,
   ): Promise<readonly RegistrySkillSummary[]>;
+  /**
+   * Monotonic committed catalog revision. Every successful mutation advances
+   * it. Consumers use equal before/after values as bounded evidence that their
+   * multi-read projection did not interleave with a Registry mutation; it is
+   * not a transaction handle and does not grant any permission by itself.
+   */
+  getCatalogRevision(context: RegistryContext): Promise<number>;
   registerBase(
     input: RegisterBaseInput,
     context: RegistryContext,
@@ -194,7 +190,7 @@ function readRegistryContext(value: unknown): RegistryContext {
   ).map((entry: unknown, index: number) => {
     if (
       typeof entry !== "string" ||
-      !PERMISSIONS.includes(entry as RegistryPermission)
+      !REGISTRY_PERMISSIONS.includes(entry as RegistryPermission)
     ) {
       throw invalidInput(
         `context.permissions[${index}]`,
@@ -1393,19 +1389,24 @@ export function createSkillRegistry(
         const candidates = Object.values(committed.candidates).filter(
           (candidate) => skillRefKey(candidate.ref) === key,
         );
-        const candidateVisible =
-          scope.includeCandidates === true &&
-          candidates.length > 0 &&
-          (context.permissions.includes("registry.candidate.read") ||
-            candidates.some(
+        // Only report a candidate head the caller may read. Reporting the
+        // global highest revision would leak another actor's private revision
+        // and hand callers a revision their own getCandidate call must reject.
+        const visibleCandidates = context.permissions.includes(
+          "registry.candidate.read",
+        )
+          ? candidates
+          : candidates.filter(
               (candidate) => candidate.createdBy === context.actorId,
-            ));
+            );
+        const candidateVisible =
+          scope.includeCandidates === true && visibleCandidates.length > 0;
         if (!hasRelease && !hasBaseRegistration && !candidateVisible) {
           continue;
         }
         const highestCandidate = candidateVisible
           ? Math.max(
-              ...candidates.map(
+              ...visibleCandidates.map(
                 (candidate) => candidate.candidateRevision,
               ),
             )
@@ -1425,6 +1426,12 @@ export function createSkillRegistry(
       }
 
       return summaries;
+    },
+
+    async getCatalogRevision(contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.read");
+      return currentState().registryRevision;
     },
 
     registerBase(inputValue, contextValue) {
