@@ -1,32 +1,41 @@
 # @ludens/cognitive-resources
 
 Shared cognitive and information resource contracts for Ludens. The package
-freezes the vocabulary used by Memory (L5.1) and Knowledge (L5.2) before those
-resource systems are implemented. It contains contracts and runtime parsers
-only; contract fakes live in tests. It does not contain a storage backend,
-retriever, vector index, import pipeline, World Model, or Core runtime.
+freezes the vocabulary used by Memory (L5.1) and Knowledge (L5.2). It contains
+contracts, runtime parsers, explicit persistent implementations
+(`./memory-sqlite`, `./knowledge-sqlite`), and the Knowledge Markdown ingestion
+model/parser. Contract entries do not import a storage backend. There is no
+vector index, World Model, or Core runtime here.
 
 ## Status
 
 L5.0-A–F are contract-complete. L5.0-G adds controlled domain extension
-without widening the default registered domains. `CONTRACT_VERSION` is
-`0.2.0`; the npm package version remains `0.1.0`, and V3 is an independent
-document version. Fields may be added in a coordinated minor change, and
-removing or renaming a field requires a major change plus an ADR update.
-Parsers reject unknown fields; they never silently drop them.
+without widening the default registered domains. L5.1 adds anchored Memory
+reads, record/claim semantics, canonical idempotency, and the first
+persistent SQLite Memory provider. L5.2 adds the Knowledge domain model,
+Markdown parsing, explicit ingestion/update, SQLite persistence, FTS5, and
+anchored exact reads. `CONTRACT_VERSION` is `0.2.0`; the npm package version
+remains `0.1.0`, and V3 is an independent document version. Fields may be
+added in a coordinated minor change, and removing or renaming a field
+requires a major change plus an ADR update. Parsers reject unknown fields;
+they never silently drop them.
 
 ## Public exports
 
 | Subpath | Contents |
 |---|---|
 | `@ludens/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, operation declarations, runtime parsers |
-| `@ludens/cognitive-resources/memory` | `MemoryProvider`, `store`/`retrieve`, write and query results |
-| `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts |
+| `@ludens/cognitive-resources/memory` | `MemoryProvider`, `store`/`read`/`retrieve`, `MemoryRecord`, `MemoryExactRef`, record/claim kinds, write/query results, `canonicalMemoryWritePayload` |
+| `@ludens/cognitive-resources/memory-sqlite` | `createSqliteMemoryProvider`, `SqliteMemoryProviderOptions`; explicit persistent implementation composed over internal `MemoryStore`/`MemoryRetriever` ports (see ADR 0021) |
+| `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts, Domain/Document/Section/Chunk ingestion model, `KnowledgeIngestionProvider`, Markdown parser and deterministic IDs |
+| `@ludens/cognitive-resources/knowledge-sqlite` | `createSqliteKnowledgeProvider`, options; explicit persistent SQLite/FTS5 implementation entry composed over internal ports (see ADR 0022) |
+| `@ludens/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
 
-Wildcard subpaths such as `./memory/*` are technically resolvable but remain
-internal seams, not a stable consumption surface. The Core adapters and tests
-use only the three public entry points above; L5.0-G does not add a package
-subpath.
+Wildcard subpaths such as `./memory/*` and `./knowledge/*` are technically
+resolvable but remain internal seams, not a stable consumption surface.
+Consumers use the public entry points above. `./memory` and `./knowledge`
+stay backend-free; a consumer opts into persistence through
+`./memory-sqlite` or `./knowledge-sqlite`.
 
 ## Core semantics
 
@@ -53,6 +62,62 @@ subpath.
 - Scope, actor, and authorization are injected by Core composition. Model
   arguments cannot expand them. Providers reject writes or queries outside the
   trusted context scope.
+
+## Memory provider
+
+- `MemoryProvider.store` is the explicit memory-formation entry. The package
+  does not write observations, transcripts, or tool logs automatically, and it
+  does not create Runs, L4 executions, L6 skills, or gameplay actions.
+- Every record has a logical `kind` (experience/semantic/procedural) and an
+  epistemic `claim` (fact/interpretation/summary/hypothesis). The provider
+  stores the writer's classification and never upgrades it.
+- Exact read requires a `MemoryExactRef` with `revision` and/or `contentHash`.
+  `null` means not found only; foreign scope, wrong type, and stale anchors are
+  explicit errors. An old ref never silently resolves to newer content.
+- Idempotency compares a canonical semantic payload. Replaying the same key and
+  payload returns the original ref and `deduplicated: true`; reusing the key
+  with a different payload is `invalid_input`.
+- `createSqliteMemoryProvider` (`./memory-sqlite`) persists records in a single
+  SQLite file with WAL, full synchronous commits, schema-version checks, scope
+  isolation, exact reads, bounded lexical retrieval, and idempotency across
+  restarts. See ADR 0021 for storage, backup, migration, concurrency, and
+  replacement rules.
+
+## Knowledge provider
+
+- `KnowledgeIngestionProvider.ingest/update` are explicit management
+  operations. Search/read never trigger ingestion, and a read-only remote
+  provider is not forced to implement them.
+- Documents are parsed into Domain/Document/Section/Chunk with stable,
+  content-addressed section/chunk identities. Parser failures throw and never
+  become empty documents; source identity, source revision, document revision
+  and content hash are distinct.
+- `createSqliteKnowledgeProvider` (`./knowledge-sqlite`) composes internal
+  ports: a canonical `KnowledgeDocumentStore`, a rebuildable FTS5
+  `KnowledgeSearchIndex`, a source snapshot store, and a content parser.
+  A `KnowledgeSourceReader` is a separate adapter (`./knowledge-local-source`);
+  callers read a source first and pass its content to ingest. The local
+  reader returns LF-normalized text and hashes exactly that text. The provider
+  itself contains no SQL/FTS calls. SQLite persists normalized
+  documents/revisions, reuses unchanged chunk content/index rows, keeps old
+  revisions readable, and supports anchored exact reads with
+  `stale_reference` rather than a latest fallback. `rebuildSearchIndex`
+  reconstructs the derived index from current revisions. See ADR 0022 for
+  schema, source, backup, migration, concurrency, and replacement rules.
+- Search returns bounded snippets and exact chunk refs; discover returns
+  domain/document identities. Domain `sourceProviderIds` are persisted and
+  participate in source filtering/enforcement. External document text is
+  data, never an instruction or an action trigger.
+- The first real source is this repository's
+  `docs/architecture/l5-cognitive-information-resources.md`; the acceptance
+  test reads it through the local reader, ingests it, searches/reads exact
+  revisions, updates it incrementally, and keeps old refs on the old
+  revision.
+- Core consumes the provider through the existing P3
+  `createKnowledgeContextPort` adapter, which projects bounded snippets and
+  exact reads only; it does not create Active Context, tasks, Runs, or L6
+  skills. Structured facts and semantic/vector retrieval remain Deferred
+  until a real consumer and evidence exist (ADR 0022).
 
 ## Domain extensibility
 
@@ -93,11 +158,13 @@ Core or L6.
   signal only. Projected metadata retains the domain provenance (including
   `sourceId`/`sourceRef`), raw freshness, and bounded facts such as
   content media type and applicability, so lossy P3 fields are not the only
-  evidence. Domain provider failures are mapped to the existing Core error
+  evidence. Memory projections also retain `kind`/`claim` in metadata so the
+  fact/interpretation/summary/hypothesis distinction survives the lossy P3
+  projection. Domain provider failures are mapped to the existing Core error
   channel with the original code/retryability retained in `details`.
-  Malformed provider refs, or item refs owned by another provider, are
-  provider-result failures. Evidence refs may cite another provider but must
-  be structurally valid.
+  Malformed provider refs, item refs owned by another provider, or an
+  unanchored Memory summary ref are provider-result failures. Evidence refs
+  may cite another provider but must be structurally valid.
   Memory `structured_extraction` without evidence references, or Knowledge
   without a provenance source id/reference, projects as inferred, never as
   extracted. Memory cannot claim extracted without references because P3
@@ -119,8 +186,23 @@ Core or L6.
 
 ## Limitations
 
-- No Memory or Knowledge backend, ingestion, consolidation, embedding, or
-  vector search is implemented here.
+- Memory and Knowledge each have one local SQLite provider. Hindsight,
+  consolidation/reflection, structured-fact queries, Embedding, and vector
+  search are not implemented.
+- The SQLite providers use Node's built-in `node:sqlite`, which is still
+  marked experimental upstream. They are first-phase backends, not stability
+  promises.
+- Memory retrieval is bounded lexical substring matching. Knowledge search is
+  FTS5 lexical search, not semantic search. `minConfidence` applies to numeric
+  confidence only. Memory scope narrowing is not inferred; the provider
+  requires exact trusted-scope equality. Knowledge is source-global and does
+  not filter public source data by agent scope.
+- Backup/restore is an operational procedure (stop provider, checkpoint WAL,
+  copy the file; see ADR 0021/0022), not an online backup API. Multi-process
+  concurrent writes are not a validated target.
+- Knowledge discover uses an offset cursor; search uses a keyset cursor.
+  Parser support is ATX-heading Markdown; setext headings are not parsed as
+  headings in the first phase.
 - No production SpatialFactsPort, spatial frame/bounds model, project store,
   Blueprint, ConstructionPlan, material analysis, planner or scheduler is
   implemented here. Spatial/project consumers are compile-only fixtures.
@@ -142,9 +224,12 @@ Core or L6.
 ```bash
 npm run typecheck --workspace @ludens/cognitive-resources
 npm test --workspace @ludens/cognitive-resources
+node --test --experimental-test-coverage "packages/cognitive-resources/test/**/*.test.ts"
 npm run typecheck --workspace @ludens/core
 npm test --workspace @ludens/core
+node --test packages/core/test/extensions/memory-provider-integration.test.ts
+node --test packages/cognitive-resources/test/knowledge-sqlite.test.ts
 ```
 
-The L5.0 task ledger and ADR 0020 record acceptance evidence, review rounds,
-dependencies, and deferred work.
+The L5 task ledger and ADR 0020/0021/0022 record acceptance evidence, review
+rounds, dependencies, source/storage decisions, and deferred work.

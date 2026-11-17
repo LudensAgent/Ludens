@@ -2,10 +2,15 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Proposed |
-| 日期 | 2026-11-17 |
+| 状态 | Accepted |
+| 日期 | 2026-11-17（提出）；2026-11-17（接受） |
+| Accepted by | 架构负责人（用户于 2026-11-17 任务指令确认按 L5.1/L5.2 串行指引推进 ADR 收尾） |
+| Accepted baseline | `dev/cognitive-resources` @ `938d123864031334da9e12a52008ff14822c36e8` |
+| Accepted scope | L5.0-A--G（包组织、Shared Contracts、Provider 合同、Core P3 映射、受控领域扩展） |
+| Related architecture | `docs/architecture/l5-cognitive-information-resources.md`（V3 3.0）；`docs/architecture/l5-spatial-cognition.md`（V3 附录 A） |
+| Compatibility baseline | Shared `CONTRACT_VERSION = 0.2.0`；npm package version `0.1.0` |
+| Implementation evidence | L5.0-G code `7d3bea4add7da0c339ae24eb57d7a57dad1f1dd1`；L5.0-F code `3a6da7babd0cbb64e3946e5526873f3d8791b025` |
 | 批次 | L5.0 --- Shared Architecture & Provider Contracts |
-| 基线 | `dev/cognitive-resources` @ `92f5b204a42e14dccfa92b1d2f8b3efd69d630ae`（L6.1 Complete） |
 | 唯一台账 | `docs/tasks/l5-cognitive-resources.md` |
 | 相关 ADR | 0003 P0/P2、0008 P6、0009 P7、0011 组合、0012 生命周期、0014/0015/0018 P3、0019 L6 |
 
@@ -48,6 +53,13 @@ Memory 与 L5.2 Knowledge 并行开发前冻结共享资源语义、Provider 接
   `./memory/*`、`./knowledge/*` 是测试/自引用与 Core adapter 使用的
   internal seam，不承诺稳定；消费者只导入 `./contracts`、`./memory`、
   `./knowledge`。
+- L5.1-C 追加 `./memory-sqlite` 作为显式实现入口：`./memory` 保持纯
+  合同与 parser，不导入 `node:sqlite`；持久化后端由消费者主动选择。
+  该增量只新增实现入口，不改变 Shared Contracts 或 `./memory` 类型
+  （见 ADR 0021）。
+- L5.2-C 同理追加 `./knowledge-sqlite`：`./knowledge` 保持合同、领域
+  模型与纯 parser，不导入 SQLite/FTS；持久化后端由消费者主动选择。
+  该增量不改变 Shared Contracts（见 ADR 0022）。
 - 领域包不得导入 `@ludens/core`、L6 capabilities、Session、Run、
   AgentLoop、模型客户端、具体游戏 SDK 或任何 Memory/Knowledge 后端
   类型。
@@ -395,10 +407,17 @@ exact revision），必须通过 metadata/诊断显式保留；当前没有后�
 
 ## Status, Review and Evidence
 
-- 状态保持 `Proposed`，等待架构负责人接受/合入决定。
+- 状态：**Accepted**（2026-11-17）。接受范围仅覆盖 L5.0-A--G 已实现并
+  审查的架构决定；L5.1--L5.6 仍按 `Deferred Decisions` 处理。
+- Accepted baseline `938d123864031334da9e12a52008ff14822c36e8` 包含
+  L5.0-G 文档收尾；L5.0-G 代码证据为 `7d3bea4`，L5.0-F 代码证据为
+  `3a6da7b`。
 - 2026-11-17：架构负责人确认 L5.0-F 的 `ResourceIdentity` 扩展保留
   可选 `resourceType`（7-element），并要求在 ADR 与台账中记录；该确认
-  只覆盖 L5.0-F mapping seam，不代表本 ADR 整体 Accepted。
+  已包含在本次接受范围内。
+- Accepted 不表示 Hindsight、Knowledge ingestion/FTS、
+  SpatialFactsPort、Blueprint/Project/ConstructionPlan 或 L5.3--L5.6
+  已实现；这些仍为 Deferred。
 - 审计事实、批次进度、测试、Review 与提交以唯一台账
   `docs/tasks/l5-cognitive-resources.md` 为准；本 ADR 不维护第二份状态。
 - L5.0 不实现 L5.1--L5.6，不修改 L6 分支或 capabilities 包。

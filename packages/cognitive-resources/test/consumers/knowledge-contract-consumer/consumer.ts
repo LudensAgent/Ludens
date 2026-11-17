@@ -7,7 +7,19 @@
 import type {
   DomainProviderIdentity,
 } from "@ludens/cognitive-resources/contracts";
-import type { KnowledgeProvider } from "@ludens/cognitive-resources/knowledge";
+import type {
+  KnowledgeIngestionProvider,
+  KnowledgeIngestionResult,
+  KnowledgeProvider,
+} from "@ludens/cognitive-resources/knowledge";
+
+const EMPTY_DIAGNOSTICS = {
+  completeness: "complete" as const,
+  failedProviderIds: [],
+  notQueriedProviderIds: [],
+  truncated: false,
+  issues: [],
+};
 
 export const knowledgeConsumerIdentity: DomainProviderIdentity<"knowledge"> = {
   providerId: "knowledge:consumer-fixture",
@@ -48,6 +60,51 @@ export function createKnowledgeConsumerProvider(): KnowledgeProvider {
     },
     async read() {
       return null;
+    },
+  };
+}
+
+export function createKnowledgeIngestionConsumer(): KnowledgeIngestionProvider {
+  const result = (status: "created" | "unchanged"): KnowledgeIngestionResult => ({
+    document: {
+      ref: {
+        providerId: knowledgeConsumerIdentity.providerId,
+        resourceType: "document",
+        resourceId: "fixture-document",
+        revision: "r1",
+        contentHash: "sha256:fixture",
+      },
+      documentKey: "fixture-document",
+      domainId: "fixture",
+      title: "Fixture",
+      source: {
+        canonicalId: "repo:fixture",
+        fetchedAt: 0,
+        authority: "unknown",
+      },
+      contentHash: "sha256:fixture",
+      revision: "r1",
+      parserVersion: 1,
+      structureSummary: { sectionCount: 0, chunkCount: 0 },
+      updatedAt: 0,
+    },
+    status,
+    accepted: true,
+    persisted: status === "created",
+    indexed: status === "created",
+    sectionCount: 0,
+    chunkCount: 0,
+    changedSectionCount: 0,
+    changedChunkCount: 0,
+    diagnostics: EMPTY_DIAGNOSTICS,
+  });
+
+  return {
+    async ingest() {
+      return result("created");
+    },
+    async update() {
+      return result("unchanged");
     },
   };
 }

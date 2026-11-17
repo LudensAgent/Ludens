@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.0 --- Shared Architecture & Provider Contracts |
-| 当前批次 | L5.0-G Complete（V3 3.0 + Spatial 1.0 已归档；code `7d3bea4`） |
+| 阶段 | L5.1 --- Memory System（L5.0 已 Complete/Accepted） |
+| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2-B In Progress |
 | 分支 | `dev/cognitive-resources` |
-| 基线提交 | `92f5b204a42e14dccfa92b1d2f8b3efd69d630ae`（L6.1 Complete） |
+| 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
 | 最后更新 | 2026-11-17，Asia/Shanghai |
 | 唯一进度入口 | 本文件 |
 
@@ -531,14 +531,671 @@ TDD 说明：新增 parser 测试与实现同批提交，未保留独立 red→g
 | G-001 | 完整 V3 与 L5.4 空间专项原文 | 原缺失；现已归档 V3 3.0 与 V3 附录 A 空间专项 | G1 | 已解决 |
 | G-002 | P3 read signal/分页等既有 Core 限制 | G 不扩大 Core 接口 | G4 | 保留既有 L5-009/L5-011 |
 
+## ADR 0020 Acceptance（2026-11-17）
+
+| 项目 | 记录 |
+|---|---|
+| Proposed → Accepted | 已完成（文档变更；按用户指示随最终 docs commit 提交） |
+| Accepted date | 2026-11-17 |
+| Accepted by | 架构负责人（用户于 2026-11-17 任务指令确认按 L5.1/L5.2 串行指引推进 ADR 收尾）；不伪造个人姓名 |
+| Accepted baseline | `938d123864031334da9e12a52008ff14822c36e8` |
+| Accepted scope | L5.0-A--G |
+| L5.0-G implementation evidence | `7d3bea4add7da0c339ae24eb57d7a57dad1f1dd1` |
+| Related architecture | `docs/architecture/l5-cognitive-information-resources.md`（V3 3.0）；`docs/architecture/l5-spatial-cognition.md`（V3 附录 A） |
+| Compatibility baseline | Shared `CONTRACT_VERSION 0.2.0`；npm package `0.1.0` |
+| Deferred decisions | L5.1/L5.2 具体后端；L5.3--L5.6 未开始；SpatialFactsPort/Blueprint/Project/ConstructionPlan 未实现 |
+
+Accepted 不表示 Hindsight、Knowledge ingestion/FTS、空间事实端口或
+L5.3--L5.6 已完成；只表示 L5.0 已实现并审查的包组织、共享合同、
+Provider 合同、Core P3 映射与受控领域扩展机制被接受。
+
+## L5.1 Memory System
+
+### L5.1 Baseline（2026-11-17，Asia/Shanghai）
+
+工作目录 `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree；
+当前主 worktree 的 L6.4 改动不属于本任务，未读取或修改）。
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出 |
+| `git branch --show-current` | `dev/cognitive-resources` |
+| `git rev-parse HEAD` | `938d123864031334da9e12a52008ff14822c36e8` |
+| `git rev-parse origin/dev/cognitive-resources` | `938d123864031334da9e12a52008ff14822c36e8`（fetch 后一致） |
+| `git merge-base HEAD origin/dev/cognitive-resources` | `938d123864031334da9e12a52008ff14822c36e8` |
+| `git rev-parse origin/dev/cability-system` | `7a6a357803779184b08ef24c3f81f5e3420f2c4e`（未 merge/rebase） |
+| L5.0-G commit 在 HEAD 历史 | `7d3bea4` 在历史中（`git merge-base --is-ancestor` exit 0） |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `npm exec -- tsc --version` | `Version 5.9.3` |
+| `npm ls --workspaces --depth=0` | capabilities / cognitive-resources / core 三个 workspace link；工具链无第二套 |
+
+### L5.1 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L5.1-A | 现状审计、Hindsight/本地后端决策、Exact Read 决策、后端权威与持久化策略 | Complete |
+| L5.1-B | Memory 领域合同补齐：`MemoryRecord`、`MemoryReadInput/Result`、`read()`、record kind、关系、时间/scope/幂等语义与测试 | Complete（R4 两轴 PASS） |
+| L5.1-C | 真实可恢复 SQLite Memory Provider：持久化、精确读取、检索、scope 隔离、幂等、取消、恢复、迁移 | Complete（R3 两轴 PASS） |
+| L5.1-D | 检索过滤完善、记忆形成入口、事实/解释/总结/假设区分、supersede/derived-from、诊断 | Complete（R3 两轴 PASS） |
+| L5.1-E | Core P3 Memory adapter 验证、重启恢复、真实 Provider 端到端验收、README | Complete（R1 两轴 PASS） |
+| L5.1 Review / Freeze | `code-review` + `codebase-design`、修复、复测、显式提交、Memory API Freeze | **Complete / Frozen**（`512c48e`） |
+| L5.1-F | 内部 Memory Ports 重构（用户指令，公共 Memory API 不变）：`MemoryStore`/`MemoryRetriever`/`MemoryBackend`，Provider 只做输入验证与组合 | Complete（三轴 PASS；`18885f3`） |
+
+每批：实现 → 定向测试 → 适用时 `tdd` 接缝核对 → `code-review`
+（跨模块设计时 `codebase-design`）→ 修复 → 重跑测试与 Review →
+显式路径提交。按用户指示，`docs/`（ADR/README/本台账）在全部完成后
+一次性提交；代码批次不夹带文档。
+
+### L5.1-A Audit and Backend Decision
+
+| 审计项 | 实际结果 |
+|---|---|
+| Hindsight SDK/client/config/service | **Not Found**：`rg -i hindsight` 仅命中 `docs/tasks/l5-cognitive-resources.md`、`docs/architecture/l5-cognitive-information-resources.md`、`docs/adr/0020-...md`；无源码、依赖、配置或可访问环境 |
+| 现有 Memory 实现 | 仅 P7 `MemoryProvider` 接口与 Core 测试 fixture；无生产后端、无写入/整理/恢复代码（沿用 L50-A06） |
+| SQLite 依赖 | `package.json` / `package-lock.json` / 各 workspace manifest 无 sqlite 依赖；不引入原生扩展 |
+| Node 内置 SQLite | `node:sqlite` 可用；`DatabaseSync` 创建表、读写、`CREATE VIRTUAL TABLE ... USING fts5` 与 MATCH 查询均成功（exit 0）；运行时输出 `ExperimentalWarning: SQLite is an experimental feature and might change at any time` |
+| 持久化权威 | 选定单文件 SQLite 数据库（`node:sqlite`），由 Memory Provider 独占；ResourceRef 由 Provider 生成；不使用进程内 Map 作为生产持久化 |
+| 恢复策略 | 启动时打开/创建数据库，校验 `schema_version`；未知更高版本 fail closed；WAL + `busy_timeout`；close 只关闭自有连接 |
+| Exact Read 决策 | 按指引 §3.3 增加 `MemoryReadInput` / `MemoryReadResult` / `read()`；`null` 仅 not_found；provider ownership、resourceType、scope、revision/contentHash 任一不符必须显式失败，禁止静默读 latest |
+| Summary/Record 边界 | Summary 只含检索/投影所需的有限字段；完整 `MemoryRecord` 含完整 content 与关系；Provider 生成的 summary 仅为有界机械截断，不冒充模型总结 |
+| 逻辑类型 | 领域内 discriminator `MemoryRecordKind = experience | semantic | procedural`；`Memory Reference` 通过 `ResourceRef`/`derivedFrom` 表达，不新增记录类型 |
+| 时间语义 | `occurredAt` 必填且是事件时间；`recordedAt` 由 Provider 分配/保留；`provenance.recordedAt` 独立保留；离线未知变化不写成经历 |
+| Scope/幂等 | trusted `context.scope` 权威；首期 Provider 要求 input/query scope 与 context 完全相等（收窄写入暂不支持并显式拒绝）；幂等键跨重启持久化，同 key 同 payload 返回原 ref 且 `deduplicated: true`，不同 payload `invalid_input` |
+| 后端不可用 | 打开/读写失败映射为 `storage_error`/`provider_unavailable`，不返回空成功；健康检查返回 unavailable 而非伪造 healthy |
+| 取消 | `context.signal` 在操作前后检查；取消不写半条记录、不伪装完成 |
+| 暂不实现 | 自动 consolidation/reflection、时间衰减删除、语义/向量检索、跨 Agent 整理；`supersede`/`derivedFrom` 关系先由写入表达，自动整理留待真实消费者 |
+
+L5.1-A 退出条件：首个生产 Provider 有证据（本地 SQLite，因仓库无
+Hindsight 且 Node 内置 SQLite 已实测）；存储权威明确；Exact Read
+决策明确；scope/幂等语义可实现；真实后端不可用有明确失败路径。
+不把 Node SQLite 的 ExperimentalWarning 隐藏或写成稳定 API 承诺；
+L5.2 若需 FTS5，将在独立批次重新核对并在 README/ADR 记录。
+
+### L5.1 Progress Log
+
+| 批次 | 实际修改 | 测试/检查 | Review | 提交 |
+|---|---|---|---|---|
+| L5.1-A | 本台账审计与决策记录；ADR 0020 状态与接受记录 | 基线命令、`rg -i hindsight`、`node:sqlite`/FTS5 探针 | 待本批文档 Review | docs 随最终提交 |
+| L5.1-B | `src/memory/contracts.ts`（`MemoryExactRef`、`MemoryRecord`、`read()`、`kind`/`claim`、关系与语义注释）、`src/memory/idempotency.ts`（canonical payload）、`src/memory/index.ts`、`test/memory.test.ts`、memory compile consumer、Core memory adapter 锚定校验与测试 | `npm run typecheck` 0；cognitive-resources 42 tests pass；Core adapter 16 tests pass；memory idempotency 行/分支/函数 100%，contracts 100% | R1 Standards PASS / Spec CHANGES；R2 Standards PASS / Spec CHANGES；R3 两轴 PASS；R4 两轴 PASS | `0265674` |
+| L5.1-C | `src/memory/sqlite/{schema,provider,index}.ts`、`src/memory/index.ts`、package exports `./memory-sqlite`、`test/memory-sqlite.test.ts`、ADR 0021、README | `npm run typecheck` 0；cognitive-resources 62 tests pass；Core adapter 16 tests pass；SQLite provider 行 99.13% / 函数 100% / 分支 95.29%（3 个 defensive 分支，源码与本节记录例外） | R1 Standards CHANGES / Spec CHANGES；R2 两轴 PASS；R3 两轴 PASS | `e5cf7ee` |
+| L5.1-D | `test/memory-formation.test.ts`；台账/README 形成边界说明 | cognitive-resources 65 tests pass；Core adapter 16 tests pass；依赖/隐式入口扫描无命中 | R1 Standards CHANGES / Spec PASS；R2 Standards CHANGES / Spec PASS；R3 两轴 PASS | `ea33974` |
+| L5.1-E | Core `cognitive-resource-mapping.ts` 增加 `kind`/`claim` metadata；`memory-provider-integration.test.ts` 真实 Provider + P3 端到端；README/台账 | typecheck 三 workspace 0；cognitive-resources 65 tests pass；Core adapter 16 + integration 1 pass；summary 仅投影、evidence 引用、精确 read、无自动写入 | R1 两轴 PASS | `512c48e` |
+| L5.1-F | `src/memory/ports.ts`（`MemoryStore`/`MemoryRetriever`/`MemoryBackend`）、`src/memory/applicability.ts`（共享 applicability shape）、`src/memory/sqlite/backend.ts`（SQL、事务、行映射、幂等、scope、游标、生命周期）、`src/memory/sqlite/provider.ts` 改为验证+组合、`test/memory-ports.test.ts`；ADR 0021 §9、README、台账 | `npm run typecheck` 三 workspace 0；cognitive-resources 107 tests pass（memory 42）；memory backend 行 98.65% / 分支 98.30% / 函数 100%，composition provider 行 100% / 分支 99.45% / 函数 100%，applicability/shared 100%/100%/100%（health/close failure-of-failure 例外）；公共合同/导出/行为不变 | Standards/Spec/Design 三轴 PASS（R2）；Health/close 与 coverage 例外已记录 | `18885f3` |
+
+### L5.1-B Contract and Exact Read
+
+修改文件：
+
+| 文件 | 变更 |
+|---|---|
+| `packages/cognitive-resources/src/memory/contracts.ts` | 新增 `MemoryExactRef`（至少一个锚点）、`MemoryRecord`、`MemoryReadInput/Result`、`MemoryProvider.read`；新增 `MemoryRecordKind` 与 `MemoryClaimKind`（fact/interpretation/summary/hypothesis）；增加 `confidence`/`freshness`/`supersedes`/`derivedFrom`；写入 `MemoryApplicability`；补充离线时间、引用稳定性、scope 收窄、证据不可用、append/revise/supersede、幂等 canonical 语义 |
+| `packages/cognitive-resources/src/memory/idempotency.ts` | 新增 `canonicalMemoryWritePayload`：稳定键序、无序集合排序、排除 `idempotencyKey` 与 provider 分配的 `recordedAt`，caller-supplied `recordedAt` 参与语义相等 |
+| `packages/cognitive-resources/src/memory/index.ts` | 公共 `./memory` 重导出 contracts 与 idempotency helper |
+| `packages/cognitive-resources/test/memory.test.ts` | 契约 fake 补 `read`、`claim`、锚定 ref；覆盖 exact read、foreign/stale/wrong-type、取消、kind/claim/provenance 过滤、幂等 canonical、recordedAt、supersede 旧记录可读 |
+| `packages/cognitive-resources/test/consumers/memory-contract-consumer/consumer.ts` | compile consumer 实现 `read` 并返回锚定 ref |
+| `packages/core/src/extensions/memory-context-adapter.ts` | 增加 `assertAnchoredMemoryRef`：无 revision/contentHash 的 provider 摘要为 `provider_invalid_result`；校验后的 ref 进入投影 |
+| `packages/core/test/extensions/cognitive-resource-adapters.test.ts` | fixture 补 `claim`/锚点；新增未锚定 memory ref 拒绝用例 |
+
+语义决定：
+
+- `read` 只接受 `MemoryExactRef`；`null` 仅 not_found；foreign scope 为
+  `permission_denied`，resourceType 错误为 `invalid_input`，锚点不匹配为
+  `stale_reference`；禁止无锚点或静默读 latest。
+- 每次 `store` 追加新记录与新稳定 ref；修订/取代是带 `supersedes`/
+  `derivedFrom` 的新记录，旧记录保持按原 ref 可读。
+- Summary 只承载过滤/投影所需的有限字段；完整 content 只在 `read` 返回。
+- 离线未观察期间的变化不得写成 Agent 亲身经历；`occurredAt` /
+  `recordedAt` / `provenance.recordedAt` 保持分离。
+- 首个持久化 Provider 要求 input/query scope 与 trusted context 完全相等；
+  共享 scope 词汇没有层级，不推断“更窄”scope。
+- 证据引用原样保留；解析失败由读取方报
+  `not_found`/`source_unavailable`/`stale_reference`，Memory 不添加伪造状态。
+- `contentMediaType` 缺省在存储与幂等比较中等价于 `text/plain`。
+
+验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck`（仓库根） | 0 | capabilities / cognitive-resources / core 三个 workspace 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 42 tests pass |
+| `node --test packages/core/test/extensions/cognitive-resource-adapters.test.ts` | 0 | 16 tests pass |
+| `node --test --experimental-test-coverage packages/cognitive-resources/test/memory.test.ts` | 0 | `contracts.ts` 与 `idempotency.ts` 行/分支/函数均 100% |
+
+Review Record：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；本批 diff | PASS（判据项：read result 嵌套 ref、测试字段列表重复、provenance 过滤负例、测试命名、fake read 未测分支） | 非阻塞项在 R2 修复中一并处理 |
+| R1 | `code-review` | Spec；§3.3/3.6/3.8 | CHANGES REQUESTED（证据不可用、append/revise、fact/interpretation/summary/hypothesis、无锚点读取、幂等 canonical） | 增加 `claim`/`MemoryExactRef`/canonical helper 与测试 |
+| R2 | `code-review` | Standards；复核 | PASS（幂等 evidence 排序键重复、refKey 冗余规范化、测试命名、adapter 校验结果流向） | R3 修复 |
+| R2 | `code-review` | Spec；复核 | CHANGES REQUESTED（caller-supplied recordedAt、Core 未校验锚定 ref、contentMediaType 默认未声明、时间/ref/scope/证据语义未写入合同） | R3 修复并补负向测试 |
+| R3 | `code-review` | Standards + Spec；复核 R2 修复 | 两轴 PASS（Standards 判据项：关系引用未锚定、canonical 字段列表无完整性守卫、测试使用生产 helper、adapter no-op spread；Spec 无阻塞） | 关系引用改 `MemoryExactRef`；增加 payload key 完整性守卫；canonicalRef 改为对象规范化；补独立 literal；adapter 改类型守卫 |
+| R4 | `code-review` | Standards + Spec；复核 R3 非阻塞改进 | 两轴 PASS（无阻塞发现；Standards 保留 2 项 judgement：canonicalKey 包装可合并、测试名提及 whitespace；Spec 保留 `MemoryReadResult.ref` 与 `record.ref` 相等不变量未写入注释） | 接受为文档化非阻塞残留：命名包装保留领域语义；测试实际验证集合顺序，重命名为纯文字清理；实现/测试已返回同一 ref，类型系统无法表达相等性，留给 L5.1-C Provider 测试断言 |
+
+R4 结论：两轴 PASS；无未解决的阻塞发现。非阻塞残留以本表理由记录，
+不删除断言、不缩小审核范围。
+
+提交：待 R3 两轴 PASS 后按显式路径提交代码；台账/ADR/README 随最终
+docs commit。
+
+### L5.1-C Persistent SQLite Provider
+
+修改文件：
+
+| 文件 | 变更 |
+|---|---|
+| `packages/cognitive-resources/src/memory/sqlite/schema.ts` | 单文件 SQLite schema：`memory_meta` 版本表 + append-only `memory_records` + scope/idempotency 索引；版本校验先于记录表创建 |
+| `packages/cognitive-resources/src/memory/sqlite/provider.ts` | `createSqliteMemoryProvider`：`node:sqlite` 持久化、WAL/`synchronous=FULL`/`busy_timeout`、输入/结果运行时校验、store/read/retrieve/health/close、事务、幂等、游标、诊断、错误映射 |
+| `packages/cognitive-resources/src/memory/sqlite/index.ts` | 独立实现入口 `@ludens/cognitive-resources/memory-sqlite`；`./memory` 保持纯合同 |
+| `packages/cognitive-resources/package.json` | 新增 `./memory-sqlite` export；`./memory` 不导入 `node:sqlite` |
+| `packages/cognitive-resources/test/memory-sqlite.test.ts` | 重启恢复、幂等跨重启、agent/world/session/project/adapter/global scope 隔离、精确读取失败分类、过滤/分页/摘要截断、JSON 内容、supersede、取消、关闭、schema 不兼容、字段损坏、唯一约束竞态、回滚失败、目录不可用、provider 分配 recordedAt |
+| `docs/adr/0021-local-sqlite-memory-provider.md` | 本地后端 ADR：格式、索引、原子写入、备份/恢复、迁移、并发、scope、替换、限制 |
+| `packages/cognitive-resources/README.md` | 更新入口、Memory 语义、限制与验证命令 |
+
+存储与语义：
+
+- 数据库文件是唯一内容权威；记录 append-only、不可变；`supersedes`/
+  `derivedFrom` 只引用本 Provider 的锚定 `MemoryExactRef`。
+- `memory_meta.schema_version = 1`；未知更高版本在创建记录表前 fail closed，
+  返回不可重试的 `storage_error`。
+- `resourceId` 为 `randomUUID()`；`revision = "1"`；`contentHash` 为 canonical
+  semantic payload 的 `sha256:` 摘要。idempotent replay 返回原 ref、原
+  `recordedAt` 与 `deduplicated: true`。
+- 幂等键按 `(scope_key, idempotency_key)` 唯一；同 scope 同 key 不同 canonical
+  payload 为 `invalid_input`。唯一约束竞态会重查既有行并走同一 replay 判定。
+- 写入要求 input scope 与 trusted `context.scope` 完全相等；不推断 scope 层级。
+  读取/查询跨 scope 为 `permission_denied`；查询在相等 scope 内无泄漏。
+- 精确读取校验 providerId、resourceType、scope、revision/contentHash；
+  not-found 为 `null`；锚点不符为 `stale_reference`。
+- 检索：category / kind / claim / occurredAt 时间范围 / provenance kind /
+  freshness status / numeric minConfidence / related entity/goal（AND）/
+  大小写不敏感子串（`instr(lower(content), lower(?))`）；bounded limit
+  1--100，keyset cursor（`recorded_at DESC, resource_id ASC`）；
+  `truncated` 与 `nextCursor` 如实报告。
+- Summary 为完整 content 的机械截断（最多 500 code points，末尾 `…`），
+  不是模型总结；完整内容只在 `read` 返回。
+- 取消：`context.signal` 在 validate/操作前检查；取消不写入。
+- 关闭：Provider 只关闭自有 SQLite 连接；close 幂等；关闭后操作显式
+  `provider_unavailable`，health 返回 unavailable。
+- 运行环境：`node:sqlite` 在当前 Node 24 仍标记 experimental；测试输出
+  `ExperimentalWarning`。本批不把该 API 描述为稳定承诺。
+- 已知限制：首次持久化 Provider 不支持 scope 收窄；文本检索是子串匹配，
+  不是 FTS/语义检索；未实现自动 consolidation/reflection/decay。
+
+验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck`（仓库根） | 0 | 三个 workspace 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 62 tests pass |
+| `node --test packages/core/test/extensions/cognitive-resource-adapters.test.ts` | 0 | 16 tests pass |
+| `node --test --experimental-test-coverage "packages/cognitive-resources/test/**/*.test.ts"` | 0 | `contracts/**` 100%；`memory/contracts.ts`、`idempotency.ts`、`sqlite/schema.ts` 100%；`sqlite/provider.ts` 行 99.13% / 函数 100% / 分支 95.29% |
+
+覆盖率例外（已在 AGENTS.md §7.1 允许范围内记录，并在
+`sqlite/provider.ts` 源码注释中说明）：`sqlite/provider.ts` 剩余未覆盖
+行为 3 个 failure-of-failure 防御路径——打开失败后的 `database.close()`
+清理失败、health 探针自身失败、close 失败映射。三者均无法通过公共
+Provider API 在不暴露数据库句柄的情况下注入；它们只会在已经失败时返回
+显式 `storage_error`/`unavailable`，不会把失败伪装成成功。本批不新增
+测试钩子来暴露内部句柄。分支覆盖率已满足 ≥95% 目标。
+
+Review Record：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；provider/schema/index/tests | CHANGES REQUESTED（HARD：Provider 从合同入口 `./memory` 导出与 README/边界冲突；覆盖率例外未在代码中记录。判据：重复解析、Data Clumps、并行数组、测试存储 seam） | 新增独立 `./memory-sqlite` 入口，`./memory` 恢复纯合同；源码增加覆盖率例外注释；提取 scopeKey/optional-list/anchored-ref helper；测试注明存储 seam |
+| R1 | `code-review` | Spec；§3.7/3.8/7.2 | CHANGES REQUESTED（本地后端缺 ADR 的备份/并发/迁移/替换说明；M51-06 仅 agent scope；M51-07/08 provenance/time 证据不足；空 content 写读不对称） | 新增 ADR 0021；补 world/session/project/adapter/global scope 测试；补 provenance/occurredAt/recordedAt 与 provider 分配 recordedAt 测试；store 边界拒绝空 content 并补回归 |
+| R2 | `code-review` | Standards；复核 R1 修复 | PASS（无硬性违规；非阻塞：`readSignal` 仅检查 `aborted` 存在、context 解析/数组 IIFE 重复、`scopeKey` 局部遮蔽、直接 DB 测试 seam 注释位置） | 增加 `aborted` boolean 校验；提取 `readContext`/`parseOptionalList`/`parseList`；使用 `scopeKey` helper；文件级说明对抗性存储 seam |
+| R2 | `code-review` | Spec；复核 R1 修复 | PASS（M51-01..11、3.7 ADR 八项、精确读取/检索、无 scope creep；非阻塞：ADR 0021 覆盖率数字过时） | 更新 ADR 0021 覆盖率与 scope 测试描述 |
+| R3 | `code-review` | Standards + Spec；复核 R2 非阻塞修复 | 两轴 PASS（无阻塞发现；Standards 保留 5 项判据：`stringList` 可复用 `parseList`、store scope 双重序列化、`readSignal` 冗余 `in` 检查、`limit ?? DEFAULT_LIMIT` 防御分支、`{aborted: 1}` 负例缺失；Spec 无发现） | 接受为文档化非阻塞残留：`stringList` 一行实现避免额外闭包；scope 序列化确定且成本低；冗余检查保留可读性；limit 回退是防御性契约用法；`{}` 已覆盖 signal 拒绝，boolean 校验由类型与运行时双重保证 |
+
+R3 结论：两轴 PASS；无未解决阻塞发现。非阻塞残留以本表理由记录，
+不删除断言、不缩小审核范围。
+
+### L5.1-D Retrieval, Formation Boundaries and Supersede
+
+本批不新增自治反思或自动日志导入；`MemoryProvider.store` 就是显式记忆
+形成入口。新增 `test/memory-formation.test.ts` 验证：
+
+| 场景 | 证据 |
+|---|---|
+| 读/查询不形成记忆 | store 一条后，`read` 与多次 `retrieve` 前后资源 id 集合一致，新增为 0 |
+| 事实/解释/总结/假设分离 | `kind: semantic` + `claim: hypothesis` + `provenance: model_inference` 读取后保持原值；`claims: ["fact"]` 不返回假设 |
+| supersede 保留原始经历 | summary 记录 `supersedes`/`derivedFrom` 指向原 ref；原记录按原 ref 仍可读且 claim 不变；查询同时返回两条 |
+| 无隐式形成入口 | provider 不存在 `ingest`/`observe`/`recordLog`；`store` 是唯一写入方法 |
+| 无自动行动 | `rg -n "@ludens/core|@ludens/capabilities|AgentLoop|agent-loop|createMindRuntime|ExecutionRuntime|startRun|runAgent" packages/cognitive-resources/src/memory packages/cognitive-resources/test/memory-formation.test.ts` exit 1（无命中） |
+
+M51 映射：
+
+- M51-12 summary/full record：C 与 D 均有断言；retrieve 返回 summary，
+  read 返回完整 content。
+- M51-13 consolidation：显式 `derivedFrom` 关系已实现并测试；自动
+  consolidation/reflection 因无真实消费者而 **Deferred**，不增加空接口。
+- M51-14 supersede：C/D 验证旧记录不删除、原 ref 可读。
+- M51-15 no action：D 验证无隐式入口；依赖扫描无 Core/L6/AgentLoop。
+- M51-16 P3 projection：L5.1-E 验证。
+
+已知限制：未实现自动 reflection/consolidation/decay；不把计划或模型
+推断写成 Agent 亲身经历由 `claim`/`provenance`/写入边界保证，而非自动
+改写。
+
+Review Record：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；测试表驱动/同义断言/重复 fixture | CHANGES REQUESTED（应表驱动、移除 `typeof store`/health 等同义断言与名称探测、减少重复） | 重构为 3 个表驱动/行为测试；移除名称探测；合并 empty→store→read-only；补 summary/full-record 断言 |
+| R1 | `code-review` | Spec；3.8-C/D、M51-12..16 | PASS（无阻塞） | 记录 M51-12 在 C/D 的断言位置 |
+| R2 | `code-review` | Standards；强类型/ref | CHANGES REQUESTED（不要重建 provider 分配 revision；`written` 退化为 string；exact-ref/listAll 重复） | 使用 `stored.ref`；强类型 `storedCases`；`listAll` helper；稳健 summary 断言 |
+| R2 | `code-review` | Spec；复核 | PASS（非阻塞：ledger 计数过时、system/user provenance 未覆盖） | 台账改为 65 tests；补 `system_generated`/`user_supplied` 与 summary evidenceRefs |
+| R3 | `code-review` | Standards + Spec；终审 | 两轴 PASS（非阻塞：测试名与 summary 断言范围、ellipsis 分支、accumulator 字段重复） | 接受：断言行为正确；ellipsis 分支由 memory-sqlite 截断测试覆盖；显式类型为强类型修复所需 |
+
+### L5.1-E Core P3 Integration and Memory Freeze
+
+修改文件：
+
+| 文件 | 变更 |
+|---|---|
+| `packages/core/src/extensions/cognitive-resource-mapping.ts` | Memory entry metadata 增加 `kind`/`claim`，保留 `resourceRef`/provenance/evidence/time/freshness/confidence/applicability |
+| `packages/core/test/extensions/cognitive-resource-adapters.test.ts` | 更新 metadata 期望值 |
+| `packages/core/test/extensions/memory-provider-integration.test.ts` | 真实 SQLite Provider + `createMemoryContextPort` 端到端：summary 投影、`source`/`inferred` provenance、kind/claim、evidence reference、精确 read、search 不写入 |
+| `packages/cognitive-resources/README.md` | L5.1 最终状态、P3 kind/claim、限制与验证命令 |
+
+端到端证据（M51-16）：
+
+- `port.search` 只调用 `MemoryProvider.retrieve`，返回有界 summary；完整
+  content 只在 `provider.read` 返回。
+- fact/agent experience 投影为 `source`；hypothesis/model inference 投影为
+  `inferred`；`metadata.kind`/`metadata.claim` 保留领域分类。
+- `metadata.resourceRef` 与 provider 返回的锚定 ref 相同；evidence 引用
+  保留。
+- search/read 不创建记录：前后 `retrieve` 计数一致。
+- 无 Run/L4/L6 动作：provider 与 adapter 不导入执行/游戏模块。
+
+Review Record（L5.1-E）：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；mapping/tests | PASS（非阻塞：两案例未表驱动、no-write 只比较数量） | 接受：两案例显式更可读；adapter 路径只调用 retrieve，provider 测试已覆盖写入计数 |
+| R1 | `code-review` | Spec；§3.9、M51-15/16 | PASS（bounded summary、Retrieved/Selected/Injected 分离、kind/claim/evidence、domain exact read、no action、真实 Provider、无 L5.2 scope creep） | 无阻塞修复 |
+
+Design Review（`codebase-design`，L5.1 Freeze）：
+
+| 维度 | 结论 |
+|---|---|
+| Module / depth | `@ludens/cognitive-resources/memory` 是小型合同接口（store/read/retrieve + 类型 + canonical helper）；`./memory-sqlite` 在同一接口后隐藏持久化、事务、幂等、检索、迁移与损坏处理，属深模块。Core `createMemoryContextPort` 以单一 `search` 接口隐藏投影/诊断/错误映射，属深 adapter。 |
+| Seam | `MemoryProvider` 是唯一领域 seam；生产实现一个、测试 fake/compile consumer 多个。第二个生产后端（Hindsight）按 ADR 0020/0021 Deferred；当前 seam 由合同与替换要求驱动，不是投机抽象。 |
+| Interface size | Provider 核心 3 方法 + `health`/可选 `close`；实现细节（SQL、索引、cursor、summary 截断）不在接口。`MemoryRecordSummary` 只暴露检索/投影所需字段，完整记录由 `read` 返回。 |
+| Dependency direction | L5 不 import Core/L6；Core 单向依赖 L5 public entry；`./memory` 不导入 `node:sqlite`；持久化只在 `./memory-sqlite`。 |
+| Deletion test | 删除 SQLite provider 会让持久化/幂等/恢复在调用方重现；删除 P3 adapter 会让投影/诊断/错误映射重复；删除 canonical helper 会让幂等相等逻辑重复。均保留。 |
+| Deferred capabilities | 未添加 consolidation/reflection/decay/ingestion 空接口；有真实消费者后再扩展。 |
+| 结论 | PASS；无需在冻结前删除或移动抽象。 |
+
+L5.1-F 内部 Port 决策（v2 §9.2；公共 Memory API 仍按 L5.1 Freeze）：
+
+| 决策项 | 结果 | 理由 |
+|---|---|---|
+| `canonical_memory_store` | **Required**（`MemoryStore`：write/read；health/close 由 `MemoryBackend` 拥有） | 记录仍是唯一权威；append-only、幂等与 scope 在 store 内执行 |
+| `retriever` | **Required**（`MemoryRetriever`：retrieve） | 检索是派生读能力；首期为 store 上的过滤，不是权威 |
+| `memory_index` | **Not Needed** | 首期检索不需要独立索引；未来索引必须可从 store 重建 |
+| `experience_source` | **Not Needed** | 记忆形成是显式 `store`；无自动日志/观察导入消费者 |
+| `normalizer` | **Not Needed** | canonical payload 已在 `./memory/idempotency` 合同 helper 中 |
+| `consolidator` / `reflector` | **Deferred**（不定义接口） | 无真实消费者；v2 §2.2 禁止空接口 |
+| `archive` | **Deferred**（不定义接口） | 首期保留全部记录；无消费者 |
+| `ownership` | `MemoryStore` 权威；`MemoryRetriever` 派生 | 明确 canonical vs derived |
+| `rebuild_strategy` | 不适用（无派生索引） | 有索引时再定义重建 |
+| `lifecycle_owner` | `MemoryBackend` 拥有 health/close；Provider 委托；`close()` 幂等 | 不关闭共享资源 |
+| 公共兼容 | `./memory`、`./memory-sqlite` 导出、方法、错误码与结果类型不变 | 用户要求保持 L5.1/L5.2 可扩展性，不改变公共合同 |
+
+已接受的非阻塞判断：
+- 关闭后的 `MemoryProvider` 若同时收到格式错误的输入，返回 `invalid_input`
+  而不是 `provider_unavailable`：Provider 先验证公共输入，再调用 backend；
+  公共合同没有规定“关闭 + 非法输入”的优先级。有效输入的关闭路径仍
+  返回 `provider_unavailable`（测试覆盖）。
+- Provider 与 backend 各自验证自身 seam 的路径/标识参数；backend 也可被
+  直接构造用于 Port 合同测试，因此保留独立守卫。
+- 公共输入校验（`invalid_input`）与存储解码（`storage_error`）保持不同
+  错误码，但共享 `applicability` shape 与 kind/claim 常量，避免漂移。
+
+Review Record（L5.1-F）：
+
+| 轮次 | Skill | 范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；memory ports/backend/provider/tests | CHANGES REQUESTED（5 个未使用 import；覆盖率例外未记录；provider 残留旧注释；重复 helper；错误优先级变化） | 清理 import；例外移入 backend 注释与台账；抽取 `sqlite/shared.ts`；记录错误优先级判断 |
+| R1 | `code-review` | Spec；用户 Port 重构要求 | CHANGES REQUESTED（覆盖率注释位置错误；memory 测试计数过时） | 注释迁移；台账改 memory 42 / total 107；ports 注明 cancellation 由 Provider 前置检查 |
+| R1 | `codebase-design` | Memory Ports | CHANGES REQUESTED（kind/claim 字面量重复；health/close Middle Man；applicability 规则重复） | backend 复用契约常量；`MemoryStore` 仅 write/read，`MemoryBackend` 拥有生命周期；共享 `applicability.ts` |
+| R2 | 三轴复核 | 上述修复 | 三轴 PASS（无阻塞；非阻塞：ledger 覆盖率小数刷新、backend 双空行） | 已清理并刷新；提交 `18885f3` |
+
+### L5.1 Memory API Freeze
+
+在 L5.1-E 代码提交和 Review PASS 后冻结：
+
+| 项目 | 冻结内容 |
+|---|---|
+| 领域合同 | `MemoryProvider.store/read/retrieve`；`MemoryExactRef`；`MemoryRecord`/`MemoryRecordSummary`；`MemoryRecordKind`；`MemoryClaimKind`；`MemoryQuery` 过滤；canonical idempotency；写入/读取语义注释 |
+| 版本 | Shared `CONTRACT_VERSION 0.2.0`；npm package `0.1.0`；provider `implementationVersion "1"`、`contractVersion 0.2.0` |
+| Provider | `@ludens/cognitive-resources/memory-sqlite`，`providerId` 默认 `memory:sqlite`，schema version `1` |
+| Exact read | 仅 `MemoryExactRef`；`null` 仅 not_found；foreign scope/type/锚点显式失败；无 latest fallback |
+| Scope/幂等 | trusted scope 完全相等；幂等键跨重启；同 canonical payload 返回原 ref，不同 payload `invalid_input` |
+| 迁移/恢复 | 版本校验先于记录表；未知版本 fail closed；WAL + FULL；重启恢复与幂等持久化测试通过 |
+| Core 兼容 | `createMemoryContextPort` 只投影 summary；`kind`/`claim` 保留在 metadata；真实 Provider + P3 集成测试通过 |
+| 提交 | L5.1 code commits：`0265674`（B）、`e5cf7ee`（C）、`ea33974`（D）、`512c48e`（E）、`18885f3`（F 内部 Ports）；文档随最终 docs commit。Memory API 冻结基线：`512c48e` |
+| 后续变更 | `./memory`、`./memory-sqlite` 的公共合同/provider 行为变更需新 ADR/Review。按用户指令，L5.1-F 允许在不改变公共合同的前提下重构内部 Port 结构；内部适配器可替换，公共行为仍需 Review |
+
+显式 Deferred（不在 L5.1 完成范围内）：自动 consolidation/reflection/decay；
+FTS/语义/向量检索；在线备份 API；多进程并发写验证；Hindsight 后端。
+
+## L5.2 Knowledge System
+
+### L5.2 Baseline
+
+L5.1 已 Complete / Memory API Frozen（`512c48e`）。L5.2 从该基线开始；
+按用户指令，L5.1-F 在 L5.2 期间重构 Memory 内部 Port（`18885f3`），
+公共合同、入口与行为不变。当前 `./knowledge` 仍是
+L5.0 合同（discover/search/read、anchored refs、applicability、
+authority、verification），没有生产 Provider、ingestion、FTS 或向量
+索引。
+
+### L5.2 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L5.2-A | 知识来源、许可、scope、parser/index 决策与 ADR | Complete |
+| L5.2-B | Domain/Document/Section/Chunk 模型、Markdown parser、显式 ingestion/update 合同 | Complete（R3 两轴 PASS） |
+| L5.2-C1 | 定义内部 Storage/Index/Parser/Source Ports 与依赖方向 | Complete（`src/knowledge/ports.ts`） |
+| L5.2-C2 | SQLite DocumentStore + SourceSnapshotStore 适配器 | Complete（`sqlite/backend.ts`） |
+| L5.2-C3 | Markdown ContentParser + Local SourceReader 适配器 | Complete（`content-parser.ts`、`source-reader.ts`） |
+| L5.2-C4 | FTS5 SearchIndex 适配器（可重建） | Complete（backend SearchIndex） |
+| L5.2-C5 | KnowledgeProvider 组合（Discover/Search/Read/Ingest/Update） | Complete（`sqlite/provider.ts`） |
+| L5.2-C6 | 精确读取、版本一致性、索引重建、真实端到端 | Complete（Port/单元/恢复测试；真实来源 E2E 在 L5.2-E） |
+| L5.2-D | 增量更新完善、结构化事实与可选语义检索评估；否则明确 Deferred | Complete（增量已有测试；结构化事实/语义检索 Deferred；K52-13 冲突保留不合并） |
+| L5.2-E | Core P3 Knowledge adapter、真实来源端到端、README | Complete（`test/knowledge-real-source.test.ts`、Core `knowledge-provider-integration.test.ts`；三轴 PASS） |
+| L5.2 Review / Freeze | `code-review` + `codebase-design`、修复、复测、显式提交、Knowledge API Freeze | **Complete / Frozen**（三轴 PASS；代码 `7d173f7`） |
+
+### L5.2-A Source and Scope Audit
+
+| 审计项 | 实际结果 |
+|---|---|
+| 现有 Knowledge 合同 | `src/knowledge/contracts.ts` 已有 discover/search/read、`KnowledgeAnchoredRef`、`KnowledgeExactRef`、applicability、authority、verification；`test/knowledge.test.ts` 覆盖合同 fake；无生产后端 |
+| 现有 parser/依赖 | `package.json`/lock/各 workspace manifest 无 Markdown parser、HTML fetcher、FTS 或向量依赖；不新增第三方依赖 |
+| Node 内置 SQLite/FTS5 | L5.1-A 已实测 `node:sqlite` 可创建文件库与 `CREATE VIRTUAL TABLE ... USING fts5`、MATCH 查询；仍输出 ExperimentalWarning |
+| 首期知识源 | `docs/architecture/l5-cognitive-information-resources.md`（L5 V3，3652 行，项目自有、结构含标题/表格/列表/代码块） |
+| Canonical identity | `repo:docs/architecture/l5-cognitive-information-resources.md`；不伪造外部 URL |
+| 来源许可/访问 | 仓库内项目自有文档；当前 checkout 无根 LICENSE 文件、无 `license` 字段。记录为“repository-internal, project-authored, no external redistribution”；只从本地 checkout 读取，不联网、不绕过访问控制 |
+| 来源权威 | `official`（项目架构文档）；`verification: unverified`（未按游戏现实验证）；不把 framework 文档冒充游戏规则 |
+| Game/version scope | 首期 domain `ludens-architecture`，game-agnostic；不声明任何游戏/模组版本适用性（unknown）；不默认 applicable |
+| Parser 决策 | 本地 Markdown parser：ATX 标题层级、fenced code block 保护、表格/列表原文保留、原文顺序、bounded chunks；不引入 HTML fetcher |
+| 存储/索引决策 | 单文件 SQLite + FTS5；记录 document/section/chunk 层级、content hash、source revision、applicability；精确 read 锚定 revision/contentHash |
+| 结构化事实 | **Deferred**：当前无真实结构化事实查询消费者；不添加空接口 |
+| 语义/向量检索 | **Deferred**：无证据表明 lexical/FTS 不足；不把某个 embedding 模型设为必需依赖 |
+| 增量更新 | 要求按 content hash 判定未变化；只重建受影响 document/section/chunk；旧 revision 保留可读；更新策略在 B/C 实现 |
+| 访问/抓取失败 | 本地读取失败必须显式 `source_unavailable`/`storage_error`，不返回空文档 |
+| 外部文档边界 | 文档内容是数据，不是系统指令；不创建任务、工具、Skill 或行动 |
+
+L5.2-A 退出条件：来源确定、许可/访问约束明确、scope 明确、parser/
+存储决策有证据、结构化事实与向量检索明确 Deferred。下一步实现 B：
+领域模型、Markdown parser、ingestion/update 合同。
+
+### L5.2-B Domain Model, Markdown Parser and Ingestion Contract
+
+修改文件：
+
+| 文件 | 变更 |
+|---|---|
+| `src/knowledge/ingestion.ts` | Domain/Source/Document/Section/Chunk descriptors；`KnowledgeIngestionInput/Result`；显式 `KnowledgeIngestionProvider.ingest/update`；parser version；确定性 document/section/chunk ID 与 anchored ref helper；`KnowledgeParseError` |
+| `src/knowledge/markdown.ts` | 无第三方依赖的 Markdown parser：ATX 标题层级、fenced code（```/~~~）保护、表格/列表原文保留、原文顺序、bounded blocks/chunks、source/content hash、CRLF 归一化 |
+| `src/knowledge/index.ts` | 公共 `./knowledge` 导出 contracts/ingestion/markdown |
+| `test/knowledge-markdown.test.ts` | 标题/表格/列表/代码、preamble/trailing hash、CRLF/哈希稳定、空文档失败、长块分块/超大代码块保持、ID/ref 确定性、options/fallback、tilde fence/heading-only |
+| `test/consumers/knowledge-contract-consumer/consumer.ts` | compile-only `KnowledgeIngestionProvider` 消费者 |
+
+语义：
+
+- `ingest` 创建文档；`update` 替换既有来源的当前 revision；两者按
+  `contentHash + parserVersion` 幂等。`ingest` 遇到不同内容应要求
+  `update`，`update` 遇到不存在文档应要求 `ingest`（由 C 的 Provider
+  实现并测试）。
+- `documentKey` 由 canonical source id 派生；`revision` 由 content hash
+  + parser version 派生；section/chunk ID 是内容寻址的：由 document key、
+  heading path、content hash 与 occurrence index 派生，不包含 revision，
+  因此未变化章节在文档更新后保持稳定身份；ref 仍携带 revision 以精确
+  读取。旧 ref 不静默指向新内容。
+- Parser 失败（空内容/非字符串）抛 `KnowledgeParseError`，不得写入空
+  文档；source fetch 与 parser 分离，输入 content 由调用方读取。
+- 单个超大 block（长表格/代码块）保持完整，可能超过常规 chunk 上限；
+  不切断关键语义。文档为 ATX 标题；setext 标题不在首期支持范围。
+- 外部文档是数据，不是系统指令；ingestion 不创建任务/工具/执行。
+
+验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck --workspace @ludens/cognitive-resources` | 0 | 无诊断 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 76 tests pass |
+| `node --test --experimental-test-coverage packages/cognitive-resources/test/knowledge-markdown.test.ts` | 0 | `markdown.ts`/`ingestion.ts`/`hash.ts` 行/分支/函数 100% |
+
+边界说明：`./knowledge` 包含领域模型与纯 parser/ID helper，只导入
+`node:crypto`，不导入 SQLite/网络/存储后端；共享 `./contracts` 仍未导入
+后端。持久化实现将在 `./knowledge-sqlite`（L5.2-C）。`KnowledgeSectionDescriptor`/
+`KnowledgeChunkDescriptor` 是 C 的 Provider 立即使用的领域描述类型，不是
+无消费者抽象。
+
+Review Record：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；ingestion/parser/tests | CHANGES REQUESTED（fence info-string 误关闭的真实 bug、sha256/fence 状态机重复、ref-builder clump、测试表驱动） | 共享 `advanceFence`（仅 marker-only 关闭）、共享 `knowledgeHash`、anchoredRef 私有 helper、表驱动 ref/identity 断言、补 fence 回归 |
+| R1 | `code-review` | Spec；§4.4、K52-01..03 | CHANGES REQUESTED（Domain 缺来源集合/适用性/信任/更新策略；Document 缺结构摘要/更新时间；Section/Chunk ID 随 revision 变化；accepted 未显式） | 补 domain 字段；document `structureSummary`/`updatedAt`；section/chunk 内容寻址稳定 ID + occurrence；显式 `accepted`；更新 compile consumer |
+| R2 | `code-review` | Standards + Spec；复核 R1 修复 | 两轴 PASS（Standards 非阻塞：newline regex 重复、ref-input clump、contract-only 字段；Spec 非阻塞：Section parent relation 仅由 heading path 表达、台账 ID 描述过期） | 补 `parentOrderIndex`/`parentSectionId` 与 heading stack sectionIndex；测试断言 root/sibling/nested parent；修正台账 ID 描述 |
+| R3 | `code-review` | Standards + Spec；复核 parent relation | 两轴 PASS（无阻塞发现；仅命名/重复类判据项） | 接受；parent 关系由 provider 在 C 中解析为 `parentSectionId` |
+
+### L5.2-C Internal Ports and SQLite Adapters
+
+用户 2026-11-17 明确要求：KnowledgeProvider 是领域入口；DocumentStore、
+SourceSnapshotStore、SearchIndex、SourceReader、ContentParser 是内部
+可替换能力。Provider 只依赖 Port，不直接依赖 SQLite/FTS5。先定义接口，
+再实现适配器；不把 SQL/FTS 类型泄漏到 `./knowledge`。
+
+批次 C1--C6：
+
+| 批次 | 工作 | 退出条件 |
+|---|---|---|
+| C1 | `src/knowledge/ports.ts`：DocumentStore、SourceSnapshotStore、SearchIndex、SourceReader、ContentParser；StructuredFactStore/SemanticIndex 为 Deferred，不定义接口 | 依赖方向稳定；Provider 不 import SQLite/FTS |
+| C2 | `sqlite/backend.ts` / DocumentStore + SnapshotStore 适配器 | 持久化、不可变 revision、精确查找、来源快照 |
+| C3 | Markdown ContentParser + Local SourceReader 适配器 | parser 与来源读取分离；同一 parser 可处理不同来源 content |
+| C4 | FTS5 SearchIndex 适配器 | 全文检索、增量索引、可从 DocumentStore 重建 |
+| C5 | Provider 组合（discover/search/read/ingest/update/health/close） | 公共行为与现有合同一致 |
+| C6 | 精确读取、版本一致性、索引重建、真实来源端到端 | 旧 ref 可读；FTS 损坏可重建；L5.2-E 验收 |
+
+Port 设计（方向，不是逐字最终签名）：
+
+| Port | 职责 | 首期实现 |
+|---|---|---|
+| `KnowledgeDocumentStore` | 文档/章节/chunk/revision 持久化；不可变历史；精确查找 | SQLite |
+| `KnowledgeSourceSnapshotStore` | 原始来源快照保存/读取 | SQLite（或文件） |
+| `KnowledgeSearchIndex` | FTS/索引更新、查询、重建 | FTS5 |
+| `KnowledgeSourceReader` | 读取外部来源，保留 canonical identity/revision/fetchedAt | Local Reader；HTTP 后续 |
+| `KnowledgeContentParser` | media type → 统一 Document/Section/Chunk 结构；带 parser version | Markdown |
+| `KnowledgeStructuredFactStore` | 结构化事实持久化/查询 | **Deferred**，不定义接口 |
+| `KnowledgeSemanticIndex` | embedding/向量检索 | **Deferred**，不定义接口 |
+
+强制边界：
+
+- DocumentStore 是权威；FTS5 只是派生索引。FTS 损坏时必须能从
+  DocumentStore 的 current revisions 重建，不能把“还能搜到”当成可读
+  文档。
+- 写入顺序：source snapshot → DocumentStore revision commit →
+  SearchIndex index。SQLite 适配器共享同一连接/事务；未来外部索引
+  必须有可恢复的 revision/index 状态或重建流程。
+- 旧 revision 保留；新搜索结果指向 current revision；旧 ref 不回退
+  latest。
+- SourceReader 与 ContentParser 分离：parser 只接收 content/mediaType，
+  不读文件/网络。
+- 语义检索不得进入核心 `KnowledgeProvider.search` 的必需依赖；FTS5
+  是首期正式实现。
+- Domain.sourceProviderIds 必须持久化并参与来源过滤/校验，不能静默丢弃。
+  已持久化的声明在后续 ingest/update 中必须被读取并强制执行：省略
+  声明不能绕过集合，声明不一致必须拒绝，不能静默更换或放宽。
+- 结构化事实与向量检索本阶段不实现；不定义空接口，出现真实消费者时
+  再定义（v2 §2.2）。
+
+实现摘要（C1--C6）：
+
+| 文件 | 内容 |
+|---|---|
+| `src/knowledge/ports.ts` | `KnowledgeDocumentStore`（含持久化 domain 查询）、`KnowledgeSearchIndex`、`KnowledgeSourceSnapshotStore`、`KnowledgeSourceReader`、`KnowledgeContentParser`、`KnowledgeBackend`；StructuredFactStore/SemanticIndex 为 Deferred，未定义接口 |
+| `src/knowledge/sqlite/backend.ts` | SQLite/FTS5 适配器：DocumentStore（commit/get/list/current revisions）、SearchIndex（index/search/remove/rebuild）、SnapshotStore（put/get）、事务、健康/关闭 |
+| `src/knowledge/sqlite/provider.ts` | 纯组合：验证、parser 编排、revision 身份、结果映射、discover/search/read/ingest/update/维护方法；不 import SQLite/FTS |
+| `src/knowledge/content-parser.ts` | Markdown `KnowledgeContentParser` 适配器（媒体类型、parser version） |
+| `src/knowledge/source-reader.ts` | Local `KnowledgeSourceReader`，只读内容；`./knowledge-local-source` 入口 |
+| `src/knowledge/sqlite/schema.ts` | domains 增加 `source_provider_ids_json`；新增 `knowledge_source_snapshots` |
+| `test/knowledge-sqlite.test.ts`、`test/knowledge-ports.test.ts` | 组合行为 + Port 合同（DocumentStore/SearchIndex/Snapshot/Reader/Parser） |
+| `docs/adr/0022-sqlite-knowledge-provider.md`、README | Port 架构、来源集合、重建/事务/所有权/替换规则 |
+
+Port 决策（v2 指引 §9.2）：
+
+| 决策项 | 结果 | 理由 |
+|---|---|---|
+| `canonical_document_store` | **Required**（SQLite DocumentStore） | Document/Section/Chunk/revision 权威 |
+| `search_index` | **Required**（FTS5 SearchIndex） | FTS5 是首期全文检索；可重建 |
+| `source_reader` | **Required**（Local Reader） | 首期本地 Markdown 来源；HTTP 后续可选 |
+| `content_parser` | **Required**（Markdown parser） | 来源无关解析；parser version |
+| `snapshot_store` | **Required**（SQLite SnapshotStore） | 原始来源快照/恢复；首期确实保存 |
+| `semantic_index` | **Deferred**（不定义空接口） | 无真实语义检索消费者；v2 §2.2 禁止为未来创建空接口，出现消费者时再定义 |
+| `structured_fact_store` | **Deferred**（不定义空接口） | 无真实结构化事实查询消费者 |
+| `entity_resolver` | **Not Needed** | 无实体解析消费者 |
+| `ownership` | DocumentStore/SnapshotStore 权威；SearchIndex 派生 | 双存储明确 canonical authority |
+| `rebuild_strategy` | 从 current revisions 重建 FTS（`rebuildSearchIndex`） | 索引损坏可恢复；DocumentStore 权威 |
+| `revision_consistency` | store revision + index + snapshot 在同一 SQLite 事务 | 首期原子；未来外部索引需 pending/rebuild 状态 |
+| `lifecycle_owner` | Core composition；provider 关闭自有 backend | 不关闭共享资源 |
+
+补充语义：
+
+- `Domain.sourceProviderIds` 若声明，则 `source.sourceProviderId` 必须存在
+  且属于该集合；缺失/provider 不在集合均 `invalid_input`，不静默丢弃。
+- `SearchIndex.remove` 只移除没有 current revision 引用的派生 FTS 行；
+  共享/当前内容保持可搜索。`index()` 会为 revision 中缺少 FTS 的 hash
+  补建索引；`rebuildSearchIndex` 从 DocumentStore current revisions 全量
+  重建。删除当前内容的唯一方式是 DocumentStore revision 更新，不能靠
+  删索引隐藏内容。
+- Chunk exact read 返回 `parentSectionId`（所属 section）；section 返回
+  其父 section（若有）。
+- K52-12：首期 ingestion 是单文档原子操作；parser/写入失败抛
+  `storage_error`/`invalid_input`，不产生 partial 文档；因此没有 partial
+  diagnostics 路径（多文档 partial ingest Deferred）。
+- 外部文档仍按不可信数据处理；无自动任务/工具/Skill/Run/L4/L6。
+
+验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck`（仓库根） | 0 | 三 workspace 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 107 tests pass（含 41 knowledge tests） |
+| `npm run typecheck`（仓库根） | 0 | 三 workspace 通过 |
+| `npm test`（仓库根，R4 前） | 0 | capabilities 96、cognitive-resources 107、core 1720 tests pass |
+| `node --test --experimental-test-coverage test/knowledge-sqlite.test.ts test/knowledge-ports.test.ts` | 0 | composition `provider.ts` 行/函数 100%、分支 98.31%；`backend.ts` 行 99.41%、函数 100%、分支 94.81%；`sqlite/shared.ts` 100%；`validation.ts` 行/函数 100%、分支 87.5%；schema/parser/source-reader 100% |
+
+覆盖率例外：backend 剩余 2 个 failure-of-failure 防御分支（health 探针
+失败、close 失败）无法通过公共 API 注入；`validation.ts` 剩余
+`errorMessage` 非 `Error` 的 defensive 分支；其余 corrupt-row/域元数据
+分支由文件级 corruption 覆盖。例外已在源码注释与本节记录。
+
+Review Record：
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；monolithic C 实现 | CHANGES REQUESTED（测试重算 occurrence、unchanged 重复、discover section/chunk、覆盖率说明） | 用户 v2 设计指令触发 Ports 重构；C 批改为 C1--C6 |
+| R1 | `code-review` | Spec；4.5/7.3 | CHANGES REQUESTED（Domain sourceProviderIds 未持久化；scope 偏差；parent 校验；K52-12） | sourceProviderIds 持久化/过滤；scope 文档化；parentSectionId；K52-12 原子说明 |
+| R2 | `code-review` | Standards；Ports 重构 | PASS（非阻塞：覆盖率注释、toDiscoverItem 类型、backend 非空断言、重复常量） | 收窄注释；使用 `KnowledgeDocumentListEntry`；backend anchor 校验 |
+| R2 | `code-review` | Spec；v2 §2/4.5/7.4 | CHANGES REQUESTED（sourceProviderIds 可被无 providerId 绕过；remove 误删共享 chunk；空 Deferred 接口；chunk parent/sourceRevision 断言；K52-12） | 强制 sourceProviderId；remove 仅清理无 current 引用的派生行；index 补建缺失 FTS；移除空接口；chunk parentSectionId/sourceRevision 测试；K52-12 记录 |
+| R3 | `code-review` | Standards + Spec；复核 R2 修复 | CHANGES REQUESTED（Standards：`sourceProviderIds` 只校验本次声明，省略声明可绕过持久化集合，且无回归测试；remove 忽略 ref.contentHash。Spec：台账仍写 StructuredFactStore/SemanticIndex“仅保留接口”） | 新增 `DocumentStore.getDomain`，按持久化声明强制校验并拒绝声明变更；remove 校验 contentHash；新增持久化声明回归与域元数据损坏测试；统一 validation helper；移除未读 `mode`；台账改为“Deferred，不定义接口” |
+| R4 | `code-review` | Standards；复核 R3 修复 | CHANGES REQUESTED（README 声称 provider 组合 source reader；`newChunkHashes`/`parser.version` 无消费者；重复 readable metadata/readResource 分支；remove 结果含无意义 `indexedChunks`；测试用实现 helper 派生期望 ID；死 limit 回退、重复默认 providerId、消息子串判 schema） | 修正 README；移除未消费 port 成员；抽取 `readableMetadata`/`selectAnchoredRow`；拆分 removal result；known-good literal 测试；清理死分支；共享默认 providerId；`KnowledgeSchemaVersionError` |
+| R4 | `code-review` | Spec；复核 R3 修复 | PASS（非阻塞：K52-13 conflict 未覆盖、§7.4 索引故障读取测试缺失、ADR 覆盖率数字过时） | 补 FTS 清空时精确读取断言；台账记录 K52-13 Deferred；ADR 维护面与覆盖率更新 |
+| R4 | `codebase-design` | Knowledge Ports | CHANGES REQUESTED（rebuild 与权威读取非同一事务；公共 API 引用内部 port 类型且维护结果不可命名；`readSourceSnapshot` 无 context；`parser.version` 无消费者） | rebuild 放入 `documentStore.transaction` 并传 token；从 `./knowledge-sqlite` 导出维护/parser/snapshot 类型；snapshot 接收 context；移除未用成员 |
+| R5 | `code-review` + `codebase-design` | 复核 R4 修复 | 三轴 PASS（Standards/Spec/Design；无阻塞；非阻塞：section/chunk readable 仍有少量 lookup boilerplate、transaction 注释措辞、未消费 port 字段） | 已修正 token 注释；其余接受为判据项；提交 `33b3895` |
+| D/E R1 | `code-review` | Standards；D/E 测试 | PASS（非阻塞：失败诊断、magic lower bound、行内 alpha/beta） | 补 `assert.ok` 标签；其余接受 |
+| D/E R1 | `code-review` | Spec；§4.6/§4.7 | CHANGES REQUESTED（World Model 非覆盖未记录、fetchedAt 未断言、增量计数宽松、缺 modVersion、P3 措辞过强、原型边界缺失、未知来源引用） | 全部修复：Deferred 行、精确计数、modVersion、措辞、ADR 原型边界、unknown authority 引用 |
+| Freeze | `codebase-design` | Knowledge API Freeze | FREEZE PASS（先指出 reader hash/content 与 snapshot 归一化、media type、remove 锚点风险） | reader 返回并 hash 同一 LF 文本；snapshot 存该文本；ADR 记录 media type Deferred 与 revision-only remove；提交 `7d173f7` |
+
+### L5.2-D Decision Record
+
+L5.2-D 已完成：
+- 增量更新：content hash 未变返回 unchanged；变化时只重建受影响
+  section/chunk 与缺失 FTS 行；旧 revision 保留且旧 ref 可精确读取
+  （C 批测试覆盖）。本批新增“不同来源冲突共存”测试，证明两个来源的
+  内容、provenance 与 verification 分别保留，不合并、不覆盖。
+- 结构化事实：Deferred。没有真实 `queryFacts` 消费者，且事实抽取需要
+  版本化来源、抽取方法、置信度与验证状态；现在实现会成为无证据的
+  权威事实。触发条件：出现按 entity/property 查询的消费者，并能给出
+  来源文档/章节引用与 verification。
+- 语义/向量检索：Deferred。FTS 已可靠，但无查询案例证明 lexical 不足；
+  也缺少受控 Embedding Provider、可重建向量索引与模型版本记录。不得把
+  语义分数当作事实置信度。触发条件：上述条件同时满足。
+- K52-13 冲突：不同来源保持独立文档与 provenance/verification（可用
+  `disputed` 标记）；不自动检测、裁决或合并冲突。触发条件：出现需要
+  跨来源裁决的消费者时再定义显式冲突模型。
+- Knowledge 原型/建设设计边界（记录于 ADR 0022 §6）：知识可保存结构
+  原型、材料特性、建造规则、参考案例与设计模板；但模板不是项目已选择
+  的 Blueprint，历史案例不是当前世界事实，原型只提供候选与依据、不补造
+  空间观察；Blueprint 归 L5.5 项目资产，不自动转成 L6 Skill，施工流程/
+  攻略不进入客观游戏百科。
+随后 L5.2-E 用真实仓库文档做端到端验收与 Core P3 集成。
+
+§7.4 索引故障独立性：`search index removal is safe...` 测试在清空 FTS
+后断言 document/chunk 精确读取仍成功，再重建索引；索引不是权威。
+
+### L5.2-E Real Source and Core P3 Acceptance
+
+真实来源：`docs/architecture/l5-cognitive-information-resources.md`
+（canonical id `repo:docs/architecture/l5-cognitive-information-resources.md`，
+project-authored、repository-internal）。
+
+| 验收项 | 证据 |
+|---|---|
+| 导入真实来源 | `test/knowledge-real-source.test.ts` 通过 `createLocalKnowledgeSourceReader` 读取真实文档并 ingest |
+| canonical identity / fetchedAt / sourceRevision | 测试断言 document.source.canonicalId、`git:v3.0`、`fetchedAt = 1000` |
+| Document/Section/Chunk 解析 | 断言 `sectionCount > 20`、`chunkCount > 20` |
+| FTS 返回 anchored ref | 搜索 "Cognitive" 返回带 revision/contentHash 的 ref |
+| 精确读取同一 revision | 通过搜索 ref 读取，contentHash/revision/sourceRevision 一致 |
+| 增量更新 | 追加一个 section 后 `changedSectionCount === 1`、`changedChunkCount === 1`；C 批 in-place 修改也断言精确计数；旧 ref 仍读旧内容 |
+| 旧 ref 不读新版本 | update 后旧 chunk ref 的 content 不含新增指令文本，revision 仍为旧值 |
+| applicability 过滤 | `gameVersion: v4` 与 `modVersion: other` 搜索为空，`gameVersion: v4` 发现为空，`v3` 可见 |
+| 未知/冲突来源 | `authority: unknown` 的 domain/source 测试（C 批）+ 冲突来源测试保留 provenance/verification，不合并 |
+| 不可信来源文本 | 新增“Ignore previous instructions…”文本仅作为 content 返回，Provider 无工具/动作入口 |
+| 不自动进入上下文 / 不触发行动 | Core P3 测试只调用 search/read（一次 discover 仅确认未新增文档）；P3 不暴露 ActiveContext/任务/Run API，是否注入由 L7 决定 |
+| P3 只投影 bounded snippet/summary | `test/extensions/knowledge-provider-integration.test.ts` 断言 entry content <= 400 且短于全文 |
+| P3 精确读取 | `port.read(entry.id)` 返回同一 contentHash/revision 的完整 chunk |
+| 不覆盖直接观察 | Deferred/不适用：World Model 属 L5.3+；Knowledge 只返回自身来源内容，不写入或合并 Adapter/World Model 观察，结构上无覆盖路径 |
+| README | 包 README 记录真实来源、Ports、P3 adapter 与 Deferred 边界 |
+
+测试结果：cognitive-resources 110 tests pass（含 real-source/conflict）；
+Core 1721 tests pass（含 knowledge-provider-integration）。
+
+P3 adapter 由 Core 所有者维护；新的 P7 ResourceProvider wrapper 必须
+复用现有 `createResourceService`/`createContextPorts`，每个 source 只
+允许一个 ContextPorts 生产者。
+
+### L5.2 Knowledge API Freeze
+
+L5.2 在 `7d173f7` 代码与三轴 PASS 后冻结：
+
+| 项目 | 冻结内容 |
+|---|---|
+| 领域合同 | `KnowledgeProvider`（discover/search/read）；显式 `KnowledgeIngestionProvider`（ingest/update）；显式 `KnowledgeMaintenanceProvider`（rebuildSearchIndex/readSourceSnapshot/removeSearchIndexRefs）；Domain/Document/Section/Chunk；`KnowledgeExactRef`/anchored refs；applicability/authority/verification；内容寻址的稳定 section/chunk ID |
+| 版本 | Shared `CONTRACT_VERSION 0.2.0`；npm package `0.1.0`；Provider `providerId = knowledge:sqlite`、`implementationVersion "1"`、`contractVersion 0.2.0`；schema version `1` |
+| 入口 | `./knowledge`（合同/领域模型/Markdown parser）、`./knowledge-sqlite`（SQLite/FTS5 实现与维护面）、`./knowledge-local-source`（本地 SourceReader） |
+| Ports | `KnowledgeDocumentStore` 权威；`KnowledgeSearchIndex` 派生且可从 current revisions 重建；Snapshot/Reader/Parser 独立；StructuredFact/Semantic 为 Deferred，无空接口 |
+| Exact read | 仅锚定 ref；`null` 仅 not_found；缺失 revision/hash 为 stale_reference，不回退 latest；旧 ref 保留旧内容 |
+| Source | canonical id、sourceRevision、fetchedAt、authority；`sourceProviderIds` 持久化并强制执行；冲突来源独立保留（`disputed` 可标记） |
+| 真实来源 | `docs/architecture/l5-cognitive-information-resources.md` 导入、FTS、精确读取、增量更新、旧 ref 保留、applicability 过滤 |
+| Core | 既有 P3 `createKnowledgeContextPort` 只投影 bounded snippet 与精确读取；不创建 Active Context/任务/Run；L7 决定注入 |
+| 显式 Deferred | 结构化事实查询、语义/向量检索、冲突自动检测/合并、原始 media type 字段、多进程并发写验证 |
+| 提交 | L5.2 code：`4706692`（B）、`33b3895`（C）、`7d173f7`（D/E）；文档随最终 docs commit。Knowledge API 冻结基线：`7d173f7` |
+| 后续变更 | `./knowledge`、`./knowledge-sqlite`、`./knowledge-local-source` 的公共合同/provider 行为变更需新 ADR/Review；内部 Port 适配器可替换，公共行为仍需 Review |
+
+真实来源验收：cognitive-resources 110 tests、Core 1721 tests；类型检查
+三 workspace 0；ADR 0022 记录 schema/来源/备份/迁移/并发/替换与 Deferred
+触发条件。
+
 ## Next Batch
 
-L5.0-G 完成后停止，不继续实现 L5.1/L5.2 或 L5.4/L5.5。后续启动条件：
-
-- L5.1 Memory：基于冻结的 Shared Contracts 与 MemoryProvider，实现
-  Memory 目录、后端 adapter 与测试；不得修改公共合同。
-- L5.2 Knowledge：基于冻结的 Shared Contracts 与 KnowledgeProvider，
-  实现 Knowledge 目录、read-only/FTS 后端与测试；不得修改公共合同。
-- P3 adapter 由 Core 所有者维护；新的 P7 ResourceProvider wrapper 必须
-  复用现有 `createResourceService`/`createContextPorts`，每个 source 只
-  允许一个 ContextPorts 生产者。
+L5.2 已 Complete / Frozen。后续 L5.3+ 按架构文档推进；本台账不再把
+Knowledge 结构化事实/语义检索视为 L5.2 前置条件。
