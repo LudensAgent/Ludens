@@ -1544,3 +1544,427 @@ backend 98.72% / 98.39% / 100%，composition 100% / 99.50% / 100%。
 | Deferred | W53-28 source gap、W53-30 migration（v2 时）、W53-40 real Adapter E2E、跨 batch 聚合/压缩、P7/P3 新增 read；W53-35 仅接线约束 |
 | codebase-design | PASS（W1 公共合同面 + W5 Core 边界）；唯一 blocking 为未使用的 `listTrackedSubjects`，已在 `9f4009b` 移除并 delta PASS；barrel 收窄与 read-cost 文档完成 |
 | Docs commit | 最终 docs commit（ADR 0023、README、本台账） |
+
+## L5.4 Spatial Cognition
+
+> 本文件是 L5.4 的唯一进度入口。实施依据：
+> `ops/cognitive-resources/ludens-l5-4-spatial-cognition-complete-implementation-guide-zh.md`（本地执行参考，gitignore）、
+> `docs/architecture/l5-cognitive-information-resources.md` 第 11 章、
+> `docs/architecture/l5-spatial-cognition.md`（V3 附录 A）、L3 合同与 ADR 0024。
+
+### L5.4 Baseline（2026-11-18，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| `git status --short` | 无输出（主 worktree `E:\LudensAgent\Ludens` 的 `packages/execution` 未提交修改属于其他任务，本任务不读取、不修改、不提交） |
+| `git branch --show-current` | `dev/cognitive-resources` |
+| `git rev-parse HEAD` | `00ab589d4542de82f442817e026b9b981f58df1a` |
+| `git rev-parse origin/dev/cognitive-resources` | `00ab589d4542de82f442817e026b9b981f58df1a`（一致） |
+| L5.1/L5.2/L5.3 冻结提交 | 均在历史中（`18885f3`、`4bbf653`、`9f4009b` 等） |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `@ludens/cognitive-resources` 依赖 | 无 Core / L6 / Adapter SDK 依赖；`CONTRACT_VERSION` 0.2.0 |
+| `curio-minecraft-3d-memory` | 用户提供路径 `D:\Repos\curio-minecraft-3d-memory`；实际 `HEAD = 2fab1c7ee98191a2f81a7a19a138ddec7f9681f3`，`git status --short` 无输出，与实施指引静态核对基线一致。已核对 `VoxelMap.sectionAt` 返回副本、`sectionRef` 禁止跨 await/写入持有、`subscribeChanges` 同步投递、`beginSession()` 注释与函数体差异。S1 未运行真实 Adapter E2E；证据等级为 Contract / Fake / Core sectioned-voxel fixture。 |
+
+### L5.4 Problem / Root Cause / Plan
+
+- **问题**：L5 已具备 Memory/Knowledge/World Model，但缺少跨游戏空间认知：无法统一消费 2D、
+  分层、高度场、3D 体素、原生几何与纯拓扑事实，也无法区分已知空、未知、未驻留、读取失败与预算截断。
+- **根因**：不存在只读 `SpatialFactsPort` 合同、空间作用域/Frame 身份、局部几何/拓扑内核、
+  多尺度组织、增量失效、空间身份与领域解释；直接新增游戏特化逻辑会违反 L5.4 跨游戏边界。
+- **方案**：按 S1→S4 串行交付；Adapter/原生后端保留原始空间事实，L5.4 只做有界读取与组织；
+  Core 负责可信 L3 身份映射；不建立第二张地图、不执行动作、不新增 Context Engine/Event Bus。
+
+### L5.4 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| S1 | Contracts / SpatialFactsPort / Facts Bridge / Fake Providers（2D、分层、纯拓扑） | Complete（R3 Standards/Spec PASS；commit 见 S1 Record） |
+| S2 | Local Geometry / Topology / Projection / Sparse Interface Graph | Not Started |
+| S3 | Multi-scale Organization / Incremental Invalidation / Identity / History | Not Started |
+| S4 | Knowledge Interpretation / Optional Visual Evidence / Core / L7 / E2E | Not Started |
+| Final | Benchmark / Review / API Freeze | Not Started |
+
+### L5.4 Acceptance (target)
+
+对应实施指引 §6.8、§7.9、§8.9、§9.10 与 §16。每批记录实际测试命令、exit code、
+测试计数、覆盖率、Review 轮次、修复项、commit SHA、Deferred 与证据等级。
+
+#### S1 Exit Criteria
+
+- [x] 2D / 分层 / 3D / 纯拓扑合同不依赖 Vec3；
+- [x] World / Space / Frame / generation 隔离正确；
+- [x] `SpatialFactsPort` 有界、只读、可验证版本；
+- [x] 区分已观察空、未知、未驻留、读取失败、预算未扫描、能力不支持；
+- [x] Bridge 不泄漏 Adapter 内部类型；
+- [x] L5 不依赖 Core / Adapter SDK；
+- [x] Lease、取消、关闭能释放资源（bridge 无长期句柄；subscription close、Lease finally 释放）；
+- [x] 至少三个 Fake Provider 通过同一合同测试；
+- [x] 建立快照字节、元素、延迟和版本冲突基线；
+- [x] ADR、README、唯一台账更新（docs 随最终提交）；
+- [x] S1 Review PASS 并提交。
+
+### S1 Implementation Record
+
+| 文件 | 变更 |
+|---|---|
+| `packages/cognitive-resources/src/spatial/contracts/identity.ts` | `SpatialScope`/`SpatialWorldBinding`/`SpatialFrame`/representation/coverage/dependency/read target/work limits；可信绑定严格比较；`sourceEpoch ≠ generation` |
+| `.../contracts/facts.ts` | 只读 `SpatialFactsPort`、能力描述、有界 read/validate/subscribe、元素/分区/接口/快照状态、固定上限 |
+| `.../contracts/projection.ts` | `SpatialProjection`/`SpatialEntity`/`SpatialAssessment`、几何/拓扑/组织/解释视图、关系与信息需求 |
+| `.../contracts/query.ts` | `overview`/`inspect`/`relate`/`compare`/`interpret` 判别联合、结果/工作统计、Provider 身份 |
+| `.../validation.ts` | 作用域/Frame/边界/预算/查询/输出快照/能力/诊断的运行时 parser；未知字段拒绝；上限校验 |
+| `.../facts/bridge.ts` | 可信作用域复核、元素/分区/字节/期限/并发准入、取消映射、输出校验、变更批次隔离、`deriveSpatialReadLimits` |
+| `packages/core/src/extensions/spatial-facts-bridge.ts` | L3 身份映射（显式 generation fail closed）；`SectionedVoxelSource` 通用体素桥接：有界 Section+halo、Lease 内同步复制、释放后分析、未驻留/不可读/缺失分离、版本校验与变更映射 |
+| `packages/cognitive-resources/test/spatial-*` | 2D、分层、纯拓扑 Fake Provider；合同/边界/取消/并发/订阅/覆盖率测试 |
+| `packages/core/test/extensions/spatial-facts-bridge.test.ts` | 身份映射、快照复制与 Lease 释放、状态区分、预算截断、版本校验、L5 组合 |
+| `packages/core/test/extensions/cognitive-resource-dependency.test.ts` | 允许新增 `./spatial` 公共导出并继续执行 L5→Core 依赖 fence |
+
+语义决定：
+
+- `SpatialWorkLimits` / `SPATIAL_FACTS_LIMITS` 对元素、分区、图、字节、模型调用、期限、
+  并发与队列设定上限；token 为不透明字符串。
+- `SpatialCoverage` 分别计数 `empty`、`occupied`、`present`、`unknown`、`not-resident`、
+  `unreadable`、`unscanned`；缺口带原因。`present` 用于纯拓扑节点，不伪造 occupancy。
+- Bridge 的超时通过 `Promise.race` 强制执行；取消为协作式，非协作后端仍受期限约束，
+  不声称硬取消。队列满返回 `provider_degraded`。
+- 严格比较可选身份字段：scope 不得省略 binding 声明的 `adapterId`/`packageId`/
+  `environmentBindingId`/`environmentRevision`，也不得自行添加。
+- L5 spatial 只 import 共享合同与自身公共入口；Core 单向依赖 L5 public API。
+
+验证（S1，R1 返修后）：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck`（四个 workspace） | 0 | capabilities/cognitive-resources/core/execution |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 286 tests pass |
+| `npm test --workspace @ludens/core` | 0 | 1823 tests pass |
+| `node --test --experimental-test-coverage spatial-facts + spatial-validation` | 0 | contracts 100/100/100；identity 100/100/100；validation 100/97.59/100；facts bridge 100/98.04/100 |
+| `node --test --experimental-test-coverage core spatial-facts-bridge` | 0 | 100/96.53/100 |
+
+覆盖率记录：新增 spatial 模块无未覆盖行/函数；未覆盖分支为防御性错误映射
+（`reclassifyProviderError` 的非域错误边、可选 identity/字段分支）与错误分类的
+互斥边；均只返回显式 `provider_invalid_result`/`unverifiable`，不会静默成功。
+Core `parseSectionId` 的非安全整数/空段边已由测试覆盖。分支覆盖率满足
+AGENTS §7.1 的 ≥95% 目标。
+
+S1-G 基线（本机实测，测试诊断记录，不是性能承诺）：固定网格窗口 16×16、
+`maxElements=256`、`maxPartitions=16`，单次读取 `elements=256`、
+`snapshot bytes=17071`、`elapsed≈0.74 ms`；同分区内容变更后 `validateRefs`
+返回 `changed`。元素/字节上限、图/队列/期限与版本冲突均在测试中验证。
+
+#### S1 Review Record（R1）
+
+| 轮次 | Skill/轴 | 结果 | 处理 |
+|---|---|---|---|
+| R1 | `code-review` Standards | CHANGES REQUESTED | 重复契约常量改为导入共享 keys；provider 输出中的共享 parser 错误重分类为 `provider_invalid_result`；异步 listener rejection 由 `onListenerError` 捕获；取消立即拒绝调用方并释放准入；`maxHops`/范围/条件/诊断上限；Core 版本证据比较；移除 Minecraft 默认值措辞；收紧 `parseSectionId`；curate `./spatial` barrel；移除 no-op 限时逻辑 |
+| R1 | `code-review` Spec | CHANGES REQUESTED | 增加 ADR S1-A 映射表；Frame transform 引用；`worldKey`/`gameId`/`sourceId` 映射与后端身份核对；`maxSectionWindow` 裁剪为 partial；coverage `complete/readExtent` 对未观察/未驻留/不可读不再声称完整；validateRefs 绑定 epoch/依赖身份；变更批次校验 sourceEpoch；`fields` 能力缺口；三后端共享 conformance 测试；S1 基线测量；生命周期 fixture；ADR 路径/证据等级修正 |
+
+非阻塞判断：S1 冻结了 S2–S4 的输出/查询形状（Projection/Entity/Assessment、
+五类 operation），但未实现任何几何、拓扑、组织、解释算法或身份合并行为。
+保留原因是 `SpatialCognitionProvider` 与结果 envelope 必须在 S1 形成稳定边界，
+否则 S2–S4 会反复破坏公共合同；该决定已在此记录，若架构负责人要求，可在 S2
+前拆分。
+
+Deferred：具体 Minecraft Adapter 的 `SectionedVoxelSource` 实现、真实后端
+E2E、`beginSession`/restore/TTL/pending-effect 的后端语义锁定（需真实适配器；
+S1 仅用 fixture 覆盖 load/unload、版本变化、迟到 epoch 与身份不匹配）、VLM、
+S2–S4 能力。证据等级：Contract / Fake / Core sectioned-voxel fixture。
+
+| R2 | `code-review` Standards | CHANGES REQUESTED | 仍存 dependency-kind 字面量重复；`parseSpatialOperationCapability` 经 `readUniqueOneOf` 抛 `invalid_input`；`parseDiagnostics` 未拒绝未知字段/未限 issues；Core change 映射忽略 `batch.spaceId`；bounds `frameRef` 未与 scope 校验。已全部修复并补测试 |
+| R2 | `code-review` Spec | CHANGES REQUESTED | Core voxel 分区/Section 窗口截断未写 `budget-truncated` gap；`unknown` 单元格与 `complete` 语义需说明；注释误称 bridge 自动校验依赖。已修复/改写 |
+| R3 | `code-review` Standards + Spec | PASS | R2 blocking 全部 RESOLVED；无新增阻塞；记录 1 项非阻塞观察（嵌套 diagnostics issue 字段复用）留作后续清理 |
+
+S1 提交：`4014ca46dfbacc22e5a3ce2473af6f83491a64c9`
+`feat(spatial): add cross-game spatial contracts and facts bridge`（16 code files；
+docs 按用户指示留待最终 docs commit）。
+
+## L5.4 V2 — General Spatial Cognition（修正推进）
+
+> 依据：`ops/cognitive-resources/ludens-l5-4-general-spatial-cognition-v2-implementation-guide-zh.md`（本地参考）。
+> V1 S1 提交 `4014ca4` 不改写历史；V1 S2 工作区实现先审计、再最小迁移。
+> 本文件继续作为唯一进度入口；docs 按用户指示在全部代码批次完成后一次性提交。
+
+### V2.0 现场基线（2026-11-18，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| 分支 / HEAD | `dev/cognitive-resources` / `4014ca46dfbacc22e5a3ce2473af6f83491a64c9` |
+| V1 S1 | 已提交且已 Review PASS；历史不改写 |
+| V1 S2 | 工作区未提交：`analysis/{types,grid,topology,select}.ts`、`projection/build.ts`、`cache/projection-cache.ts`、`provider.ts`、两个测试文件；`contracts/projection.ts`、`index.ts`、`validation.ts`、fake providers、README、本台账有未提交修改 |
+| 主 worktree | `E:\LudensAgent\Ludens` 在 `dev/cability-system`，`packages/execution` 的未提交内容属于其他任务；本任务不读取、不修改、不提交 |
+| 依赖 / 测试 | 根 `node_modules` 已安装；`spatial-*` 现有 27 个 S2 测试通过；typecheck 通过 |
+
+### V2.1 V1→V2 迁移矩阵
+
+| 文件/模块 | 当前职责 | V2 目标职责 | 决定 | 理由 | 测试影响 |
+|---|---|---|---|---|---|
+| `spatial/contracts/identity.ts` | Scope/Frame/representation/coverage/dependency/limits/read target | 同上，对象读取改为显式 objects + geometryDetail；方向规范化常量 | **ADAPT** | 原合同已是判别式读取、无强制 AABB/分区；仅对象读取与方向需要表达原生语义 | 校验测试更新 |
+| `spatial/contracts/facts.ts` | 只读 Port、能力、快照、元素、接口 | 增加表示相关可选事实（height/bounds/nativeRef/nativeKind）、`geometry` 字段、`geometryPredicates`、显式 `connectionDirection` | **ADAPT** | 不引入通用体素模型；可选字段只由对应后端声明 | 合同测试更新 |
+| `spatial/contracts/projection.ts` | Projection/Entity/Assessment、四类视图、关系 | 增加 surface/object 摘要与 measurement 种类；连接方向允许 unknown | **ADAPT** | 公共结果按表示保留差异，不强迫统一存储布局 | 分析/投影测试更新 |
+| `spatial/contracts/query.ts` | 五个语义操作与结果 envelope | 保持 | **KEEP** | 已是少量语义入口，不暴露后端分区或动作 | 不变 |
+| `spatial/validation.ts` | 输入/输出运行时解析 | 覆盖新增字段与对象读取 | **ADAPT** | 保持未知字段拒绝与上限 | 新增用例 |
+| `spatial/facts/bridge.ts` | 有界读取/准入/版本验证/变更批次 | 保持；S3 接 dirty 与 close | **KEEP** | 不依赖具体游戏；读目标已判别式 | 不变 |
+| `core/extensions/spatial-facts-bridge.ts` | L3 身份 + 通用 sectioned-voxel 桥接样例 | 保持为 Core composition/Adapter 案例 | **KEEP** | 具体后端语义留在 Core/Adapter，不进入 L5 通用域 | 不变 |
+| `spatial/analysis/types.ts` | 分析输入/输出 | 增加算法选择结果与表示相关输出 | **ADAPT** | 分析器输出公共结果，不共享输入数组 | 分析测试 |
+| `spatial/analysis/grid.ts` | 2D/3D/分层共用网格内核 | 拆为 Grid2D / Voxel3D / Layered 专用 Analyzer，共用内部内核 | **ADAPT/REPLACE** | 不是所有表示都应经过同一入口；分层不得按平面坐标自动连接 | 分析测试重写/扩充 |
+| `spatial/analysis/topology.ts` | 纯拓扑直通 | 保持无坐标；方向仅取显式值，否则 unknown | **ADAPT** | 不得从条件文本猜测方向或把几何邻接当拓扑证明 | 测试更新 |
+| `spatial/analysis/select.ts` | 按 representation 选择，layered→grid，heightfield/native 拒绝 | 按 representation + capability + query + budget 选择；六种表示各有路径 | **REPLACE** | 消除 Grid-first fallback 与 unsupported 伪装 | 选择测试重写 |
+| `spatial/projection/build.ts` | 从分析结果构建 projection | 保持；S3 叠加 organization，S4 叠加 interpretation | **KEEP/ADAPT** | 只保存派生认知结果，不复制原始地图 | 测试更新 |
+| `spatial/cache/projection-cache.ts` | 有界 LRU + 依赖倒排 | 保持；接 dirty ticket/粗粒度代际 | **KEEP/ADAPT** | 缓存只缓存认知结果；复用前必须验证 | S3 测试 |
+| `spatial/provider.ts` | 语义查询/缓存/验证 | 能力驱动读取字段与选择器；增加 compare/interpret/organization | **ADAPT** | 不暴露后端分区；不产生动作 | 测试扩充 |
+| `test/spatial-fake-providers.ts` | 2D/分层/拓扑 Fake | 增加 heightfield / native geometry / voxel 场景；保留现有 | **ADAPT** | 四种以上真正不同的表示，避免同一网格模型换数据 | 新增/更新 |
+| `README.md` / `ADR 0025` / 本台账 | V1 描述 | V2 所有权、表示、迁移、证据等级 | **ADAPT** | 文档必须反映真实实现与限制 | — |
+
+### V2.2 关键决定
+
+- **D1** 保留 `readWindow` 方法名；读取形态由 `SpatialReadTarget` 判别（metric-window / topology-neighborhood / object）。纯拓扑与对象读取不需要 bounds，未强制 AABB。
+- **D2** 后端分区 ID 始终是不透明字符串；只有 `partition` 依赖与版本校验使用，不提升为语义空间实体。
+- **D3** `SpatialElementFact` 的 `height` / `bounds` / `nativeRef` / `nativeKind` 是表示相关可选事实，不是通用几何模型；对应 Analyzer 外不得解释它们。
+- **D4** 连接方向只接受后端显式 `connectionDirection`；不再从 `direction` 文本或 conditions 猜测。缺省为 `unknown`，不是 `bidirectional`。
+- **D5** `layered` 是多个独立 Space + 显式 transition；单次分析只读取一个层，绝不因平面坐标相同而跨层连接。
+- **D6** `heightfield` 只分析观测到的表面样本；不推断表面下方没有空间。
+- **D7** `native-geometry` 使用对象元素与可选 bounds；不栅格化、不转换体素。
+- **D8** Grid2D / Voxel3D 共用内部网格内核，但保持各自入口与算法版本；不存在通用 Voxel-first 转换入口。
+- **D9** Organization 只按证据与任务物化；不建立固定地图金字塔，不把后端分区当事务单元。
+- **D10** Semantic Entity 仅由显式注册行为创建；Projection/连通片不自动获得永久身份。
+- **D11** `interpret` 才允许 Knowledge-backed 解释；普通查询 0 模型调用；VLM 仅保留可选端口，未实现即明确 Deferred。
+- **D12** P3/P7 新增 `spatial` 来源时保持每来源单一生产者；不新建 Context Engine / ResourceService / Tool Registry。
+
+### V2.3 批次计划
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| V2-A | S1 合同迁移：表示相关事实、对象读取、方向语义、解析与校验 | Complete（R1 修复；代码与 B 合并提交） |
+| V2-B | S2 表示相关 Analyzer：Grid2D / Layered / Heightfield / Voxel3D / NativeGeometry / Topology、选择器、Provider 接线、跨表示合同测试 | Complete（R1/R2 修复；代码与 A 合并提交） |
+| V2-C | S3 多尺度 Organization、语义身份注册表、合并/拆分、Dirty Ticket/增量失效、compare/history | Complete（含 R2 修复） |
+| V2-D | S4 Knowledge-backed Interpretation、可选视觉端口、Core P3/P7、L7 渐进披露、跨表示验收 | Complete（确定性路径；VLM/真实 Adapter Deferred） |
+| V2-Final | Benchmark/重复稳定性、README/ADR/台账、API Freeze、最终 Review 与 docs commit | In Progress |
+
+### V2-A 实施记录（合同迁移）
+
+- `SpatialObjectTarget` 改为 `objects: ResourceRef[] + geometryDetail`，对象读取不再借用任意单 ref。
+- `SpatialElementFact` 新增 `height`、`bounds`、`nativeRef`、`nativeKind` 可选事实；`SPATIAL_FACT_FIELDS` 新增 `geometry`。
+- `SpatialOperationCapability` 新增可选 `geometryPredicates`，用于声明后端原生几何谓词。
+- `SpatialObservedInterface` 新增 `connectionDirection`；`SpatialConnectionDirection` 新增 `unknown`。
+- `SpatialGeometryView` 新增 `surfaces` / `objects` 与对应摘要类型；`SpatialMeasurementKind` 新增 `height` / `slope`。
+- 解析器拒绝空对象读取、未知 geometryDetail、超限对象数与未知 direction；新增字段均走有限值/上限校验。
+
+#### V2-A Review Record（R1）
+
+| 轴 | 结果 | 发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | `parseSpatialElementFact` 对 `nativeRef`/`bounds` 使用 caller parser，后端坏数据被标成 `invalid_input`；新增分支缺少失败测试 | 增加 `parseProviderResourceRef` 与 `parseProviderBounds` 重分类；补 malformed height/nativeRef/bounds、非法 direction、超限 objects/geometryPredicates、`fixed`、上界测试 |
+| Spec | CHANGES REQUESTED | 同上的错误分类；元素 `bounds.frameRef` 未与 snapshot scope frame 比较；新增分支测试与覆盖率不足；`fixed` 与 `index.ts` 导出属于未记录的 V1 S2 迁移内容 | snapshot parser 增加 element bounds frame 一致性校验并测试；补失败测试；在台账记录 `fixed`/provider/cache 导出为 V1 S2 工作区迁移，不声称属于 V2-A 新设计 |
+
+非阻塞观察：`SpatialElementSpan.fixed` 是 V1 S2 网格压缩所需字段；`index.ts` 对
+provider/cache 的导出来自 V1 S2 工作区，本批保留以保持包入口可编译，归属记入 V2-B。
+
+### V2-B 实施记录（表示相关分析）
+
+- `analysis/grid-kernel.ts`：保留 V1 S2 的有界网格遍历，仅作为 Grid2D/Voxel3D/Layered 的内部内核；不再作为通用入口。
+- `analysis/grid.ts` / `voxel-3d.ts` / `layered.ts`：表示专用入口；Layered 仅接受显式 `transition-link` 跨层，跨层 `opening` 转为 `unsupported` unknown seam 并使结果 partial。
+- `analysis/heightfield.ts`：只输出 surface 摘要、高度范围、坡度与显式接口；不产生 free region/wall，不推断表面下方空间。
+- `analysis/native-geometry.ts`：按对象引用与后端 bounds 输出 object 摘要；不栅格化；未知目标形成 unknown seam。
+- `analysis/topology.ts`：只接受显式 `connectionDirection`（或 `direction` 恰为规范化 token）；条件文本不再推断方向；opening 在纯拓扑中标记 candidate。
+- `analysis/select.ts`：按 representation + query 选择；六种表示各有路径，无 Grid-first/Voxel-first fallback；不兼容 query 返回 unsupported。
+- `analysis/common.ts` / `direction.ts`：共享依赖、完成状态与方向规范化。
+- `provider.ts`：按表示选择 operationId/fields 与 analyzer；缓存键包含算法 id 与实现版本；移除了重复的 space 检查。
+- `contracts/facts.ts` / `validation.ts`：能力 `geometryPredicates`、`geometry` 字段；解析器拒绝空对象列表、未知 detail、超限对象/谓词与 scope frame 不一致的元素 bounds。
+- `test/spatial-fake-representations.ts`：heightfield 与 native geometry 两种不同 Fake；配合既有 2D/Layered/Topology Fake 与 Core sectioned-voxel fixture。
+
+验证（V2-A+B 合并批次）：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck --workspace @ludens/cognitive-resources` | 0 | 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 316 tests pass |
+| 针对 spatial 定向覆盖率 | 0 | 新 analysis 模块行/函数均为 100%；layered/grid2d/voxel/select/direction 分支 100%；grid-kernel 94.08%、topology 93.02%、heightfield 93.62%、native-geometry 92.96%、common 92.31% 分支为防御性/可选字段边，均返回显式状态，未静默成功 |
+| `chat` / `spatial-representations` | 0 | heightfield 与 native geometry 端到端通过 |
+
+覆盖率例外说明：未覆盖分支集中在：
+- grid-kernel 的 `compareCoords` 全序兜底（相同 key 已被 Map 合并，正常输入不可达）；
+- topology/heightfield/native 的可选 evidence/conditions/target 组合与防御性 `to === from`；
+- provider 的取消/关闭与 compare/interpret 未实现路径（后者由 unsupported 测试覆盖主分支）；
+- common 的 `truncated` 与 `coverage.complete` 短路边。
+这些分支不产生静默成功；本批不增加猜测性测试。V2-C/D 引入 compare/interpret 时补对应行为测试。
+
+批次依赖说明：V2-A 与 V2-B 合并为同一代码提交。原因是包入口 `index.ts`（V1 S2 工作区）
+已导出 provider/cache，若只提交合同而不提交 provider，则包入口无法通过 typecheck；
+两者共同构成“事实合同 + 表示相关分析”的完整可审核单元。
+
+### V2-C 计划（S3：组织、身份、增量失效、历史）
+
+| 模块 | 计划 | 边界 |
+|---|---|---|
+| `spatial/organization/build.ts` | 按已声明的 Space 与显式 transition 物化 unit/structure/overview 组；输出 `part_of` 关系；预算超出返回 partial | 不按距离/相邻自动合并；不建立固定金字塔；不把后端分区当语义单元 |
+| `spatial/identity/registry.ts` | 显式创建/查询/合并/拆分/归档 Semantic Entity；有界别名；旧 ID 不静默指向子对象 | 不自动为 Projection/连通片创建实体；不复制原始几何 |
+| `spatial/invalidation/tracker.ts` | 合并 dirty ticket；队列溢出提升粗粒度 generation；按不透明依赖键标记失效 | 不在回调中做分析；不要求 Section/Cell 版本；不丢弃事实 |
+| `provider.ts` | `overview` 支持 organization；`relate` 输出组织关系；`compare` 仅在两个可访问缓存版本存在时给出变化摘要，否则 `unavailable` | 不用当前投影替代历史；不虚构变化 |
+| 测试 | 组织层级/预算、身份生命周期/有界别名、dirty 合并/溢出、compare 可用与缺失 | 只测本批行为与回归 |
+
+#### V2-A/B Review Record（R1）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | 方向仍从 `direction` 文本回退；边/关系候选/节点/结果字节预算未完整执行；缓存键缺 limits；relate 初始 supported 忽略投影 assessment；新模块分支覆盖率低于 95% | 方向只取 `connectionDirection`；所有分析器增加节点/边/关系候选预算与 partial；provider 增加 scratch/result/wall-time 预算；缓存键加入 limits；relate 继承 projection assessment；补覆盖测试 |
+| Spec | CHANGES REQUESTED | 缓存键缺预算；grid 把未知当隔离并在同分区内不报 unknown seam；方向仍推断；S3 文件混入 A/B 范围；空窗口被误报 capability；未解析 target 的接口被静默丢弃；G54-20 证据粒度 | 同上；grid 只为 blocked 邻接产生 boundary，同分区 unknown 产生 seam 并使 assessment undetermined；buildProjection 用 `supportedViews` 区分“支持但为空”和“不支持”；grid/heightfield 未解析 target 产生 unknown seam；证据回溯由 projection scope/dependencies/provenance + interface evidence 承担，逐元素 evidence 不在事实合同内（记录为限制） |
+
+补充修复：
+- `SpatialAnalysisOutput.supportedViews`：空 geometry/surface/object 不再被误判为 capability 缺失；topology 请求 geometry 仍显式 capability gap。
+- `layered` 支持 2D/3D 与 topology 子空间；跨层 opening 仍被拒绝。
+- `native-geometry` 对同时存在 targetPartitionId/targetSpaceId 的未观察目标记录 unknown seam，不再伪造 space 节点。
+- provider 在重试后返回重试读取的 diagnostics；inspect/read 的 diagnostics 反映 partial projection；description cache 有界。
+- `projectionRequestKey` 使用 sha256 且包含 work limits；identity registry 同样使用 sha256。
+- 解析器校验 `fixed` 长度/轴与元素坐标维度；元素 bounds frame 必须等于 snapshot scope frame。
+- 新增直接 compare 单元测试、预算/缓存键/失效/组织/身份测试。
+
+R1 返修后定向验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck --workspace @ludens/cognitive-resources` | 0 | 通过 |
+| `node --test test/spatial-*.test.ts` | 0 | 87 tests pass |
+| workspace typecheck | 0 | capabilities/cognitive-resources/core/execution |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 387 tests pass |
+| `npm test --workspace @ludens/core` | 0 | 1827 tests pass |
+| spatial 定向覆盖率 | 0 | 行覆盖 96.10%；分支覆盖 95.10%；函数 93.77%。common 95.83、topology 96.15、native 94.74、layered 94.74、compare 93.20、grid-kernel 93.44、heightfield 91.60、organization 92.21、interpretation 93.55、projection/build 94.87、provider 91.20、registry 97.37、tracker 97.78 |
+
+覆盖率例外（均为显式失败/保守路径，不静默成功）：
+- `grid-kernel` 的 `compareCoords` 全序兜底在 Map 合并后不可达；`resolveRegion` 多候选防御边；
+- `heightfield` 的可选 span/fixed/conditions 组合与提前返回边；
+- `provider` 末端的类型穷尽 fallback 不可达；取消/关闭/错误映射的防御边；
+- `projection/build` 的可选 freshness/source 组合；
+- `organization` 的单空间/无 transition 组合与提前返回；
+- `compare` 在达到变更上限后的提前返回；
+- `interpretation` 的可选 feature-view/verification 组合。
+所有未覆盖分支只产生显式 partial/unknown/unsupported 或不可达的防御性错误，不会静默把未知当成已知。
+
+G54-20 证据说明：Projection 的 scope、dependencies、provenance、coverage 与 interface evidence 共同构成结论来源；逐 cell/object evidence 不在 `SpatialFactsPort` 合同中，L5.4 不伪造。真实 Adapter 若提供逐元素证据，可在后续版本扩展事实合同。
+
+### V2-D 计划（S4：解释、可选视觉、Core/L7）
+
+| 模块 | 计划 | 边界 |
+|---|---|---|
+| `spatial/interpretation/` | 定义 `SpatialArchetype`/`SpatialArchetypeSource`，确定性特征匹配，输出 supported/hypothesis/contradicted/undetermined；保留未观察特征、反证位、Knowledge 依赖与信息需求 | 原型不补造未观察组件；普通查询 0 模型调用；`interpret` 才读取 Knowledge |
+| 视觉 | 只定义可选 `SpatialVisualEvidencePort`；无真实 Provider 时明确 Deferred，不影响几何/拓扑 | 无可靠 Frame 时不生成世界坐标；OCR 不作为指令 |
+| Core P3 | 新增 `spatial` ContextPort，只投影有界摘要、未知、assessment、精确 ref；不重复已有来源 | 一个来源一个生产者；不修改 Session 历史；不建立第二 Context Engine |
+| Core P7 | 新增 `spatial` ResourceProvider，复用 ResourceService；详细结果按 ref 读取 | 不注册 LLM Tool；不产生动作或目标 |
+| Provider | 实现 `interpret`：要求显式 archetype source；返回 assessments/interpretation/信息需求 | 不改写原始几何/拓扑；不把 hypothesis 当 fact |
+| 验收 | 跨六种表示 + mixed transition 的表驱动测试；Knowledge 版本不匹配/反证/未知；重复稳定性 1,000 次有界 | Fake/离线证据与真实 Adapter E2E 分级记录 |
+
+S4 入口只在显式 `interpret` 且组合提供 archetype source 时可用；没有 Knowledge source 时保持 `unsupported`，不偷偷分类。
+
+#### V2-B/C/D Review Record（R2）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | native geometry 把 empty/not-resident/unscanned 都归为 read-failed；layered 混合维度会被静默丢弃；organization 的 limit=0 被钳到 1；interface 驱动的 seam/work 未受 relation 预算约束；wall-time 分支无测试 | 增加 `absent` 对象状态并用 `coverageGapReason` 保留 not-resident/read-failed/budget-truncated；validator 拒绝 layered/native 混合维度；organization 使用 0 上限并返回 partial；所有 analyzer 先检查 relation 预算并计数每个 interface；provider 增加 `now` 测试 seam 与 wall-time 测试；补 cache overwrite/compare truncation/layered graphEdges/fixed 上限修复 |
+| Spec | CHANGES REQUESTED | Layered 3D 在 snapshot validator 中被拒；grid/heightfield 外部 space 节点未计入 node budget；partition→首个 region 归属可能产生假边；G54-21/23 未断言；别名链无压平/回收路径；台账状态滞后 | validator 允许 layered 0/2/3 坐标；外部节点加入 budget；按 interface spans 消歧，歧义/未解析转 unknown seam；新增跨分区单元与重复稳定性测试；registry 增加 compactAliases；台账状态更新 |
+
+R2 返修语义：
+- **跨空间 transition 端点**：当 `targetPartitionId` 不在当前读取范围而 `targetSpaceId` 明确指向另一空间时，使用 `space:<id>` 节点；只有既无目标空间也无法解析目标分区时才记 unknown seam。不会把未观察分区 ID 伪装成 space 节点。
+- **分区歧义**：同一后端分区含多个 region/surface 时，用 interface `spans` 匹配成员；匹配唯一才建边，匹配零个或多个都记 unknown seam。无 spans 的多候选分区不再取“第一个”。
+- **预算**：节点（含外部 space 节点）、边、关系候选、成员、结果字节、临时字节、wall time 均进入对应上限；超限返回 partial `budget`，不静默截断。
+- **别名回收**：`compactAliases(ref, keepRecent)` 保留最近 N 个别名，`0` 清空；历史 ID 不会被静默重绑到子实体。
+
+### V2-C 实施记录（Organization / Identity / Invalidation / History）
+
+| 文件 | 变更 |
+|---|---|
+| `spatial/organization/build.ts` | 按声明 space 与显式 transition 物化 unit/structure/overview；`part_of` 关系；成员/关系/组预算；歧义不合并 |
+| `spatial/identity/registry.ts` | 显式创建/查询/分页；merge/split/archive/unobserved；锚点/投影/证据去重；配额与别名上限；`compactAliases` |
+| `spatial/invalidation/tracker.ts` | 依赖键合并、边界队列、溢出粗粒度 generation、change batch 映射；只标脏不分析 |
+| `spatial/projection/compare.ts` | 表示/计数/摘要/节点边身份/assessment/completion/validity 变化；有界并标注达到上限 |
+| `spatial/provider.ts` | `overview` organization、`relate` part_of、`compare` 历史缓存、dirty/overflow 失效、history 有界 |
+
+验证：organization/identity/invalidation/compare 定向测试通过；compare 只读缓存/历史，不验证“当前”也不替换当前内容。
+
+### V2-D 实施记录（Interpretation / Core P3/P7）
+
+| 文件 | 变更 |
+|---|---|
+| `spatial/interpretation/types.ts` | `SpatialArchetype`/feature/applicability/source；可选 `SpatialVisualEvidencePort` |
+| `spatial/interpretation/analyze.ts` | 9 类结构特征确定性匹配；supported/hypothesis/contradicted/undetermined；未观察特征、信息需求、Knowledge 依赖、0 模型调用 |
+| `spatial/provider.ts` | 显式 `interpret`；无 archetype source 时 unsupported；返回 assessments/interpretation；不伪造观察 |
+| Core `spatial-context-adapter.ts` | P3 `spatial` 摘要 + 精确 ref；绑定 scope/target/limits；不接受模型扩大范围 |
+| Core `spatial-resource-provider.ts` | P7 `spatial` kind，复用 ResourceService；一个来源一个生产者 |
+| Core context/extensions/runtime | 新增 `spatial` source kind、port、provider method 与校验；其他行为不变 |
+| `gameVersion` | 可选可信身份字段，用于 Knowledge 原型适用性；未知版本降低为 hypothesis，不伪造匹配 |
+
+验证：interpretation 单元/Provider 测试；P3/P7 adapter 测试；六种表示 + mixed transition 表驱动测试；重复 200 次观察缓存有界测试。
+
+### V2-Final 验收记录（当前）
+
+| 检查 | 结果 |
+|---|---|
+| workspace typecheck | 四个 workspace 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 通过（见最终运行计数） |
+| `npm test --workspace @ludens/core` | 通过（见最终运行计数） |
+| 跨表示 | 2D / Layered(2D/3D/topology) / Heightfield / Voxel3D / NativeGeometry / Topology / explicit transition 均有测试 |
+| 预算 | 元素/分区/节点/边/关系候选/成员/快照/结果/临时/时间/并发/队列有上限；超限 partial |
+| 缓存/失效 | 缓存键含 representation/query/algorithm/limits；通知丢失仍主动验证；溢出粗粒度失效；历史缺失 unavailable |
+| 身份 | 显式创建；merge/split 保留历史；旧 ID 不静默指向子对象；别名有界且可压平 |
+| 解释 | 原型不补造观察；supported/hypothesis/contradicted/undetermined；普通查询 0 模型调用 |
+| P3/P7 | 复用既有体系；摘要 + 精确 ref；每来源一个生产者；不产生动作/目标 |
+| 证据等级 | Contract/Fake、离线 fixture、Core sectioned-voxel fixture；真实 Adapter E2E、VLM、在线游戏、性能基准 Deferred |
+
+最终技术门禁在提交前重新运行；实际测试计数、Review 结论与 commit SHA 以提交后的记录为准。
+
+### codebase-design Review（L5.4 V2）
+
+结果：**PASS**（无阻塞）。
+
+评估要点：
+- `SpatialFactsPort`（describe/read/validate/optional subscribe）是只读窄接口；Bridge 在其后承担准入、期限、输出校验和取消，删除该桥接会让这些职责扩散到每个 Adapter。
+- 表示差异藏在 `selectSpatialAnalysis` + 各 Analyzer 后；Provider 只暴露五个语义操作和 `read`。Grid2D/Voxel3D/Layered 共用内部 kernel，但不是公共转换入口；Heightfield/NativeGeometry/Topology 不经过网格。
+- Organization、Identity Registry、Invalidation Tracker、Compare 和 Interpretation 各自只有一个主函数/显式生命周期接口；Provider 只编排，不复制其算法。
+- 依赖方向正确：`packages/cognitive-resources/src/spatial` 不 import Core/Execution/Adapter SDK；Core 只 import L5 公共入口。
+- P3 `SpatialPort.overview` 与 P7 `SpatialProvider.query` 都是一方法接口；摘要投影提取为 `spatialOverviewEntry`，没有第二套 ResourceService/Context Engine。
+- 无不必要的分层：`analysis/common.ts` 只承载共享依赖/完成状态/间距/缺口原因；`projection/compare.ts` 是纯函数；`projection-cache` 不成为事实权威。
+
+非阻塞观察（记录，不阻塞冻结）：
+1. `SpatialElementFact` 用可选字段承载表示相关事实（height/bounds/nativeRef），而不是判别联合，以保持一次有界 snapshot 复制；各 Analyzer 只解释自己表示的字段。该取舍记录在 D3。
+2. `SpatialArchetypeSource` 当前只有测试 Fake 与组合注入点，真实 L5.2 Knowledge 适配器与 `SpatialVisualEvidencePort` 实现均 Deferred；它们不影响确定性内核，也不是配置开关。
+3. Provider options 较宽（cache/invalidation/archetypes/clock/now/limits），但每项都有真实调用路径；`now` 仅作为 wall-time 预算测试 seam。
+4. P3 与 P7 不可同时为同一 spatial source 注册两个生产者；由组合层选择一个。
+
+#### V2-B/C/D Review Record（R3 delta，返修后）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | `absent` 对象在下游被当作 present 计数/分组；compare/interpretation 仍把 0 预算钳到 1 | interpretation 的 object-count/object-kind 只计 `present`；organization 跳过非 present 对象；P3 摘要分别报告 `objects`/`absentObjects`；compare/interpretation 使用 0 上限并返回 budget partial |
+| Spec | CHANGES REQUESTED | 2D span 仅给 `offset` 时被忽略，可能解析到错误 region/surface | grid/heightfield 的 span 匹配在无 `fixed` 时从 2D `offset` 重建固定轴；补 offset-only 正/负回归测试 |
+
+R3 返修验证：
+- 2D offset-only span：匹配到正确 region/surface；不匹配时产生 unknown seam，不产生 false edge。
+- `absent` 对象：不满足 object-count/object-kind，不成为 organization 成员，P3 摘要 `objects=0`/`absentObjects=1`。
+- 0 预算：compare 返回空 change + limit note；interpretation 返回空 candidate + `budget` partial。
+- 全量：cognitive-resources 387 tests、core 1827 tests、workspace typecheck 通过。
+
+#### V2-B/C/D Review Record（R4 final delta）
+
+| 轴 | 结果 | 验证 |
+|---|---|---|
+| Standards | PASS | absent 下游、0 预算、offset-only span 三项修复通过；无新增阻塞 |
+| Spec | PASS | offset-only 2D span、absent 语义、零预算 partial 全部通过；无新增阻塞 |
+
+R4 复核期间额外收紧：NativeGeometry 的 absent 对象不再成为 topology node，也不产生 extent measurement（仍保留在 `geometry.objects` 中作为 observed absence）。该微变更由 R5 专项 Standards delta 复核后记录。
+
+R5 微评审：**PASS**（absent 对象保留在 geometry.objects，但排除 topology node 与 extent measurement；35 个 analysis 测试通过）。
+
+### Final Gate
+
+- Mandatory review: `code-review` Standards/Spec，R1→R5 全部闭环；最终 PASS。
+- Design review: `codebase-design` PASS（无阻塞，4 项已记录的非阻塞观察）。
+- Typecheck: capabilities / cognitive-resources / core / execution 全部通过。
+- Tests: cognitive-resources 387 pass；core 1827 pass；spatial 定向 127 pass。
+- Coverage: 96.10% lines / 95.10% branches / 93.77% functions（例外见上）。
+- Evidence: Contract/Fake、离线 fixture、Core sectioned-voxel fixture；真实 Adapter E2E / VLM / 在线游戏 / 性能基准 Deferred。
+- Status target: `L5.4 Complete / API Frozen / General Spatial Cognition V2`。
+
+### Commit Record
+
+- `76b01db` — `feat(spatial): add general spatial cognition v2`（L5.4 spatial contracts/analyzers/provider/organization/identity/invalidation/compare/interpretation + tests）
+- `0c71b2a` — `feat(core): expose spatial cognition through p3 and p7`（Core source kind、P3/P7 adapters、runtime/context wiring + tests）
+- 本文档、README 与 ADR 0025 随后以最终 docs commit 提交。

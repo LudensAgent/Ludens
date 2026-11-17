@@ -11,6 +11,7 @@ export const RESOURCE_KINDS = [
   "knowledge",
   "cognitive",
   "worldState",
+  "spatial",
   "capability",
 ] as const;
 
@@ -25,6 +26,7 @@ export const RESOURCE_ENTRY_SOURCES = {
   knowledge: "knowledge",
   cognitive: "cognitive",
   worldState: "world",
+  spatial: "spatial",
   capability: "skill",
 } as const satisfies Record<ResourceKind, ContextEntry["source"]>;
 
@@ -199,6 +201,19 @@ export interface WorldModelProvider
   ): Promise<ResourceQueryResult>;
 }
 
+export interface SpatialProvider
+  extends ResourceProviderIdentity<"spatial"> {
+  query(
+    request: ResourceSearchRequest,
+    call: ResourceCallContext
+  ): Promise<ResourceQueryResult>;
+
+  read?(
+    request: ResourceReadRequest,
+    call: ResourceCallContext
+  ): Promise<ResourceReadResult | null>;
+}
+
 export interface CapabilityProvider
   extends ResourceProviderIdentity<"capability"> {
   search(
@@ -222,6 +237,7 @@ export type ResourceProvider =
   | KnowledgeProvider
   | CognitiveProvider
   | WorldModelProvider
+  | SpatialProvider
   | CapabilityProvider;
 
 export interface ResourceQueryInput {

@@ -705,6 +705,10 @@ const PORT_HANDLERS: Record<
       ? undefined
       : (request) => port.getCurrentState(request);
   },
+  spatial: (ports) => {
+    const port = ports?.spatial;
+    return port === undefined ? undefined : (request) => port.overview(request);
+  },
   cognitive: (ports) => {
     const port = ports?.cognitive;
     return port === undefined ? undefined : (request) => port.query(request);

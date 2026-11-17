@@ -136,6 +136,9 @@ export function createContextPorts(
   definePort("worldState", () => ({
     getCurrentState: (request) => query("worldState", request),
   }));
+  definePort("spatial", () => ({
+    overview: (request) => query("spatial", request),
+  }));
   definePort("cognitive", () => ({
     query: (request) => query("cognitive", request),
   }));
