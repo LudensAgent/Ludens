@@ -1,0 +1,99 @@
+/**
+ * Public L4 entry.
+ *
+ * Exposes the narrow Adapter Port vocabulary, the execution-material store,
+ * the runtime factory, and budget helpers. Internal interpreter/admission
+ * modules remain available through explicit subpath seams for tests and
+ * Core composition but are not the package's main surface.
+ */
+
+export type {
+  AdapterEffectDeclaration,
+  AdapterEffectReserveReply,
+  AdapterEffectReserveRequest,
+  AdapterEffectSettleRequest,
+  AdapterEnvironmentSnapshot,
+  AdapterObservationRequest,
+  AdapterOperationEvidence,
+  AdapterOperationLookup,
+  AdapterOperationRequest,
+  AdapterOperationResult,
+  AdapterOperationStatus,
+  AdapterValidationRequest,
+  AdapterValidationResult,
+  BaseImplementationIdentity,
+  BaseSkillImplementation,
+  CallOutput,
+  EffectEnforcement,
+  EffectLedgerEntry,
+  ExecutionBindingRef,
+  ExecutionBudgetState,
+  ExecutionCallReport,
+  ExecutionCompleteness,
+  ExecutionMaterial,
+  ExecutionMaterialStore,
+  ExecutionOriginRef,
+  ExecutionProgramPhase,
+  ExecutionProgramState,
+  ExecutionReport,
+  MaterialCreateResult,
+  PendingOperation,
+  SkillAdapterPort,
+  SkillExecutionCancelOutcome,
+  SkillExecutionLifecycleEvent,
+  SkillExecutionLifecycleEventType,
+  SkillExecutionRuntime,
+  SkillExecutionStartInput,
+  SkillExecutionStartOutcome,
+  SkillExecutionStatus,
+  SkillExecutionStatusRecord,
+  SkillExecutionTerminalStatus,
+  SkillGrantAuthority,
+  SkillGrantCheck,
+  SkillGrantDecision,
+  SkillGrantOperation,
+  SkillResultPage,
+  SkillResultReadInput,
+} from "@ludens/execution/contracts";
+
+export {
+  EXECUTION_MATERIAL_FORMAT,
+  EXECUTION_MATERIAL_SCHEMA_VERSION,
+  INTERPRETER_VERSION,
+  SUPPORTED_FIXED_EXECUTION_SCHEMA_VERSION,
+} from "@ludens/execution/contracts";
+
+export {
+  isSkillAdapterPort,
+  sameBinding,
+  sameEnvironment,
+  sameImplementationIdentity,
+} from "@ludens/execution/adapter";
+
+export {
+  createFileExecutionMaterialStore,
+  createInMemoryExecutionMaterialStore,
+  deriveMaterialRef,
+  resultRefFor,
+  serializeReport,
+} from "@ludens/execution/material-store";
+
+export {
+  createExecutionMaterial,
+  createSkillExecutionRuntime,
+} from "@ludens/execution/runtime";
+export type {
+  ExecutionMaterialDraft,
+  SkillExecutionRuntimeOptions,
+} from "@ludens/execution/runtime";
+
+export {
+  SKILL_EXECUTION_ERROR_CODES,
+  SkillExecutionError,
+  executionFailure,
+  isSkillExecutionError,
+} from "@ludens/execution/errors";
+export type {
+  SkillExecutionErrorCode,
+  SkillExecutionErrorDetails,
+} from "@ludens/execution/errors";

@@ -18,6 +18,11 @@ export type {
 export type {
   SkillClosureLimits,
 } from "@ludens/capabilities/resolution/dependency-graph";
+export {
+  FIXED_EXECUTION_FORMAT,
+  FIXED_EXECUTION_SCHEMA_VERSION,
+  computeFixedDescriptionFingerprint,
+} from "@ludens/capabilities/resolution/fixed-description";
 export type {
   FixedBaseExecution,
   FixedDerivedExecution,

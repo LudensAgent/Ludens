@@ -4,7 +4,8 @@
   "type": "module",
   "workspaces": [
     "packages/capabilities",
-    "packages/core"
+    "packages/core",
+    "packages/execution"
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",

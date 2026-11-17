@@ -1,0 +1,1256 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type {
+  SkillCondition,
+  SkillIrDocument,
+  SkillIrNode,
+  SkillValueExpression,
+} from "@ludens/capabilities/ir/types";
+import type {
+  FixedExecutionDescription,
+  FixedExecutionNode,
+} from "@ludens/capabilities/resolution/fixed-description";
+import {
+  createExecutionMaterial,
+  createInMemoryExecutionMaterialStore,
+  createSkillExecutionRuntime,
+  deriveMaterialRef,
+} from "@ludens/execution";
+import type {
+  CallOutput,
+  SkillExecutionRuntime,
+  SkillExecutionStartOutcome,
+} from "@ludens/execution";
+import {
+  BASE_REF,
+  DERIVED_REF,
+  allowAllGrants,
+  completedResult,
+  createFakeAdapter,
+  environment,
+  fixedDescription,
+  irFixedDescription,
+  sealDescription,
+  waitForStatus,
+} from "./helpers.ts";
+import type { FakeAdapterOptions } from "./helpers.ts";
+
+const SESSION = "session-1";
+const ORIGIN = {
+  sessionId: SESSION,
+  turnId: "turn-1",
+  runId: "run-1",
+  toolCallId: "call-1",
+} as const;
+
+function literal(value: string | number | boolean | null): SkillValueExpression {
+  return { type: "literal", value };
+}
+
+function inputRef(...path: string[]): SkillValueExpression {
+  return { type: "ref", source: "input", path };
+}
+
+function itemRef(...path: string[]): SkillValueExpression {
+  return { type: "ref", source: "item", path };
+}
+
+function callRef(callId: string, ...path: string[]): SkillValueExpression {
+  return { type: "ref", source: "call", callId, path };
+}
+
+function call(
+  callId: string,
+  inputs: Readonly<Record<string, SkillValueExpression>> = {},
+): SkillIrNode {
+  return { type: "call", callId, target: BASE_REF, inputs };
+}
+
+function sequence(...steps: SkillIrNode[]): SkillIrNode {
+  return { type: "sequence", steps };
+}
+
+function document(
+  root: SkillIrNode,
+  outputs: Readonly<Record<string, SkillValueExpression>> = {},
+): SkillIrDocument {
+  return { format: "ludens.skill-ir", schemaVersion: 1, root, outputs };
+}
+
+interface ExecuteOptions {
+  readonly adapterOptions?: FakeAdapterOptions;
+  readonly inputs?: unknown;
+  readonly maxCalls?: number;
+  readonly maxLoopIterations?: number;
+  readonly signal?: AbortSignal;
+  readonly description?: FixedExecutionDescription;
+}
+
+async function executeDerived(
+  ir: SkillIrDocument,
+  options: ExecuteOptions = {},
+): Promise<{
+  readonly runtime: SkillExecutionRuntime;
+  readonly store: ReturnType<typeof createInMemoryExecutionMaterialStore>;
+  readonly executionId: string;
+  readonly outcome: SkillExecutionStartOutcome;
+  readonly adapter: ReturnType<typeof createFakeAdapter>;
+}> {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter(options.adapterOptions);
+  const description =
+    options.description ??
+    irFixedDescription(ir, [BASE_REF], {
+      ...(options.maxCalls === undefined
+        ? {}
+        : { maxCalls: options.maxCalls }),
+      ...(options.maxLoopIterations === undefined
+        ? {}
+        : { maxLoopIterations: options.maxLoopIterations }),
+      ...(options.inputs === undefined ? {} : { inputs: options.inputs }),
+    });
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:interpreter",
+  });
+  const material = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(material);
+  const executionId = "exec-interpreter";
+  const outcome = await runtime.start(
+    {
+      executionId,
+      materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    },
+    options.signal,
+  );
+  return { runtime, store, executionId, outcome, adapter };
+}
+
+test("sequence executes pinned calls in order and assembles root outputs", async () => {
+  const ir = document(
+    sequence(call("c1"), call("c2")),
+    {
+      value: callRef("c1", "gathered"),
+      nested: {
+        type: "object",
+        fields: { count: callRef("c2", "gathered") },
+      },
+      list: { type: "array", items: [literal(1), literal("two")] },
+    },
+  );
+  const { runtime, store, executionId } = await executeDerived(ir, {
+    adapterOptions: {
+      result: {
+        ...completedResult("op"),
+        output: { gathered: 2 },
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.deepEqual(material?.report.output, {
+    value: 2,
+    nested: { count: 2 },
+    list: [1, "two"],
+  });
+  assert.equal(material?.report.calls.length, 2);
+  assert.deepEqual(
+    material?.report.calls.map((entry) => entry.path),
+    ["root/steps[0]", "root/steps[1]"],
+  );
+  await runtime.shutdown();
+});
+
+test("an unsupported IR node is rejected at admission", () => {
+  const forged = {
+    format: "ludens.skill-ir",
+    schemaVersion: 1,
+    root: { type: "eval", code: "doSomething" },
+    outputs: {},
+  } as unknown as SkillIrDocument;
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:forged-node",
+  });
+  const adapter = createFakeAdapter();
+  assert.throws(
+    () =>
+      createExecutionMaterial({
+        materialRef,
+        sessionId: SESSION,
+        origin: ORIGIN,
+        description: irFixedDescription(forged),
+        binding: adapter.port.binding,
+        environment: environment(),
+        clock: () => 1_000,
+      }),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_schema",
+  );
+});
+
+test("a failed step stops later steps and reports untried paths", async () => {
+  let calls = 0;
+  const ir = document(sequence(call("c1"), call("c2")));
+  const { runtime, store, executionId } = await executeDerived(ir, {
+    adapterOptions: {
+      invoke: async (request) => {
+        calls += 1;
+        return calls === 1
+          ? {
+              operationId: request.operationId,
+              status: "failed",
+              summary: "first failed",
+              observedAt: 1_000,
+              evidence: [],
+              consumedEffects: [],
+              effectsKnown: true,
+              error: { code: "boom", message: "first failed" },
+            }
+          : completedResult(request.operationId);
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.error?.code, "boom");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.calls.length, 1);
+  assert.deepEqual(material?.report.untriedPaths, ["root/steps[1]"]);
+  assert.equal(calls, 1);
+  await runtime.shutdown();
+});
+
+test("if executes then/else/unknown branches without leaking values", async () => {
+  const condition = {
+    op: "compare" as const,
+    cmp: "eq" as const,
+    left: inputRef("mode"),
+    right: literal("go"),
+  };
+  const ir = document({
+    type: "if",
+    condition,
+    then: call("thenCall"),
+    else: call("elseCall"),
+    unknown: call("unknownCall"),
+  });
+
+  const trueRun = await executeDerived(ir, { inputs: { mode: "go" } });
+  await waitForStatus(trueRun.runtime, trueRun.executionId, "completed");
+  let material = await trueRun.store.findByExecutionId(trueRun.executionId);
+  assert.equal(material?.report.calls.length, 1);
+  assert.ok(material?.report.calls[0]?.path.endsWith("then"));
+  await trueRun.runtime.shutdown();
+
+  const falseRun = await executeDerived(ir, { inputs: { mode: "stop" } });
+  await waitForStatus(falseRun.runtime, falseRun.executionId, "completed");
+  material = await falseRun.store.findByExecutionId(falseRun.executionId);
+  assert.equal(material?.report.calls.length, 1);
+  assert.ok(material?.report.calls[0]?.path.endsWith("else"));
+  await falseRun.runtime.shutdown();
+
+  const unknownRun = await executeDerived(ir, { inputs: {} });
+  const unknownStatus = await waitForStatus(
+    unknownRun.runtime,
+    unknownRun.executionId,
+    "completed",
+  );
+  assert.equal(unknownStatus?.status, "completed");
+  material = await unknownRun.store.findByExecutionId(
+    unknownRun.executionId,
+  );
+  assert.ok(material?.report.calls[0]?.path.endsWith("unknown"));
+  await unknownRun.runtime.shutdown();
+
+  const missingUnknownBranch = document({
+    type: "if",
+    condition,
+    then: call("thenCall"),
+    else: call("elseCall"),
+  });
+  const failRun = await executeDerived(missingUnknownBranch, {
+    inputs: {},
+  });
+  const failed = await waitForStatus(
+    failRun.runtime,
+    failRun.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "unresolved_condition");
+  assert.equal(failRun.adapter.invocations.length, 0);
+  const failedMaterial = await failRun.store.findByExecutionId(
+    failRun.executionId,
+  );
+  assert.deepEqual(failedMaterial?.report.untriedPaths, [
+    "root/then",
+    "root/else",
+  ]);
+  await failRun.runtime.shutdown();
+});
+
+test("foreach preserves stable order and enforces maxItems and call budget", async () => {
+  const ir = document({
+    type: "foreach",
+    over: inputRef("items"),
+    itemAs: "item",
+    maxItems: 3,
+    body: call("loopCall", { value: itemRef("id") }),
+  });
+  const run = await executeDerived(ir, {
+    inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+  });
+  await waitForStatus(run.runtime, run.executionId, "completed");
+  let material = await run.store.findByExecutionId(run.executionId);
+  assert.equal(material?.report.calls.length, 3);
+  assert.deepEqual(material?.program.calls["root/body[i=1]"]?.output, {
+    gathered: 1,
+  });
+  assert.equal(material?.budget.loopIterations, 3);
+  assert.ok(
+    material?.program.trace?.some((entry) => entry.node === "foreach"),
+  );
+  await run.runtime.shutdown();
+
+  const tooMany = await executeDerived(
+    document({
+      type: "foreach",
+      over: inputRef("items"),
+      itemAs: "item",
+      maxItems: 2,
+      body: call("loopCall"),
+    }),
+    { inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] } },
+  );
+  const failed = await waitForStatus(
+    tooMany.runtime,
+    tooMany.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "limit_exceeded");
+  assert.equal(tooMany.adapter.invocations.length, 0);
+  await tooMany.runtime.shutdown();
+
+  const budget = await executeDerived(ir, {
+    inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+    maxCalls: 2,
+  });
+  const exhausted = await waitForStatus(
+    budget.runtime,
+    budget.executionId,
+    "failed",
+  );
+  assert.equal(exhausted?.error?.code, "budget_exhausted");
+  assert.equal(budget.adapter.invocations.length, 2);
+  await budget.runtime.shutdown();
+});
+
+test("a foreach body failure reports the remaining item paths", async () => {
+  let iteration = 0;
+  const run = await executeDerived(
+    document({
+      type: "foreach",
+      over: inputRef("items"),
+      itemAs: "item",
+      maxItems: 3,
+      body: call("loopCall"),
+    }),
+    {
+      inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+      adapterOptions: {
+        invoke: async (request) => {
+          iteration += 1;
+          return iteration === 2
+            ? {
+                operationId: request.operationId,
+                status: "failed",
+                summary: "second item failed",
+                observedAt: 1_000,
+                evidence: [],
+                consumedEffects: [],
+                effectsKnown: true,
+                error: { code: "item_failed", message: "second item failed" },
+              }
+            : completedResult(request.operationId);
+        },
+      },
+    },
+  );
+  const status = await waitForStatus(run.runtime, run.executionId, "failed");
+  assert.equal(status?.error?.code, "item_failed");
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.equal(material?.report.calls.length, 2);
+  assert.deepEqual(material?.report.untriedPaths, ["root/body[i=2]"]);
+  await run.runtime.shutdown();
+});
+
+test("repeat honors maxIterations and until conditions", async () => {
+  const ir = document({
+    type: "repeat",
+    maxIterations: 3,
+    body: call("repeatCall"),
+    until: {
+      op: "compare",
+      cmp: "eq",
+      left: inputRef("stop"),
+      right: literal(true),
+    },
+  });
+  const stop = await executeDerived(ir, { inputs: { stop: true } });
+  await waitForStatus(stop.runtime, stop.executionId, "completed");
+  let material = await stop.store.findByExecutionId(stop.executionId);
+  assert.equal(material?.report.calls.length, 1);
+  await stop.runtime.shutdown();
+
+  assert.equal(material?.report.stopReason, "until_satisfied");
+  assert.ok(
+    material?.program.trace?.some((entry) => entry.node === "repeat"),
+  );
+
+  const runAll = await executeDerived(ir, { inputs: { stop: false } });
+  await waitForStatus(runAll.runtime, runAll.executionId, "completed");
+  material = await runAll.store.findByExecutionId(runAll.executionId);
+  assert.equal(material?.report.calls.length, 3);
+  assert.equal(material?.budget.loopIterations, 3);
+  assert.equal(material?.report.stopReason, "max_iterations_reached");
+  await runAll.runtime.shutdown();
+
+  const nestedBound = await executeDerived(
+    document(
+      sequence({
+        type: "repeat",
+        maxIterations: 2,
+        body: call("boundedCall"),
+      }),
+    ),
+    { inputs: {} },
+  );
+  await waitForStatus(
+    nestedBound.runtime,
+    nestedBound.executionId,
+    "completed",
+  );
+  const nestedMaterial = await nestedBound.store.findByExecutionId(
+    nestedBound.executionId,
+  );
+  assert.equal(
+    nestedMaterial?.report.stopReason,
+    "max_iterations_reached",
+  );
+  await nestedBound.runtime.shutdown();
+
+  const unknownUntil = await executeDerived(
+    document({
+      type: "repeat",
+      maxIterations: 2,
+      body: call("repeatCall"),
+      until: {
+        op: "compare",
+        cmp: "eq",
+        left: inputRef("missing"),
+        right: literal(true),
+      },
+    }),
+    { inputs: {} },
+  );
+  const failed = await waitForStatus(
+    unknownUntil.runtime,
+    unknownUntil.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "unresolved_condition");
+  assert.equal(unknownUntil.adapter.invocations.length, 1);
+  await unknownUntil.runtime.shutdown();
+});
+
+test("a resumed derived execution reuses completed base call outputs", async () => {
+  const ir = document(
+    sequence(call("c1"), call("c2")),
+    { value: callRef("c1", "gathered") },
+  );
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:resume",
+  });
+  const description = irFixedDescription(ir, [BASE_REF], {
+    inputs: {},
+  });
+  const adapter = createFakeAdapter();
+  const store = createInMemoryExecutionMaterialStore();
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  const resumed: typeof base = {
+    ...base,
+    program: {
+      ...base.program,
+      calls: {
+        "root/steps[0]": {
+          path: "root/steps[0]",
+          callId: "c1",
+          ref: BASE_REF,
+          status: "completed",
+          output: { gathered: 9 },
+          summary: "already completed",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      },
+    },
+  };
+  await store.create(resumed);
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-resume",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-resume", "completed");
+  const material = await store.findByExecutionId("exec-resume");
+  assert.equal(adapter.invocations.length, 1);
+  assert.deepEqual(material?.report.output, { value: 9 });
+  await runtime.shutdown();
+});
+
+function resumedMaterial(
+  ir: SkillIrDocument,
+): ReturnType<typeof createExecutionMaterial> {
+  const description = irFixedDescription(ir, [BASE_REF], { inputs: {} });
+  return createExecutionMaterial({
+    materialRef: deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey: "origin:resumed-derived",
+    }),
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: createFakeAdapter().port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+}
+
+test("a memoized failed base call stops without replay", async () => {
+  const ir = document(sequence(call("c1"), call("c2")));
+  const base = resumedMaterial(ir);
+  const material = {
+    ...base,
+    program: {
+      ...base.program,
+      calls: {
+        "root/steps[0]": {
+          path: "root/steps[0]",
+          callId: "c1",
+          ref: BASE_REF,
+          status: "failed" as const,
+          summary: "previously failed",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: { code: "boom", message: "previously failed" },
+        },
+      },
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const adapter = createFakeAdapter();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-memo-failed",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(
+    runtime,
+    "exec-memo-failed",
+    "failed",
+  );
+  assert.equal(status?.error?.code, "boom");
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("memoized unknown and cancelled calls stop without dispatch", async () => {
+  const cases: ReadonlyArray<{
+    readonly status: "unknown" | "cancelled";
+    readonly expected: "unknown" | "cancelled";
+  }> = [
+    { status: "unknown", expected: "unknown" },
+    { status: "cancelled", expected: "cancelled" },
+  ];
+  for (const entry of cases) {
+    const ir = document(sequence(call("c1"), call("c2")));
+    const base = resumedMaterial(ir);
+    const material = {
+      ...base,
+      program: {
+        ...base.program,
+        calls: {
+          "root/steps[0]": {
+            path: "root/steps[0]",
+            callId: "c1",
+            ref: BASE_REF,
+            status: entry.status,
+            summary: `previously ${entry.status}`,
+            observedAt: 1_000,
+            evidence: [],
+            consumedEffects: [],
+            effectsKnown: false,
+            error: { code: "previous", message: `previously ${entry.status}` },
+          },
+        },
+      },
+    };
+    const store = createInMemoryExecutionMaterialStore();
+    await store.create(material);
+    const adapter = createFakeAdapter();
+    const runtime = createSkillExecutionRuntime({
+      store,
+      clock: () => 2_000,
+    });
+    const executionId = `exec-memo-${entry.status}`;
+    await runtime.start({
+      executionId,
+      materialRef: material.materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    });
+    await waitForStatus(runtime, executionId, entry.expected);
+    assert.equal(adapter.invocations.length, 0);
+    await runtime.shutdown();
+  }
+});
+
+test("a dispatching operation at a nested call path stays unknown", async () => {
+  const ir = document(sequence(call("c1"), call("c2")));
+  const base = resumedMaterial(ir);
+  const material = {
+    ...base,
+    program: {
+      ...base.program,
+      pendingOperation: {
+        path: "root/steps[0]",
+        operationId: "op-pending",
+        implementation: {
+          registrationId: "reg-1",
+          providerRegistrationRevision: "rev-1",
+          bindingKey: "binding.gather",
+          implementationId: "impl.gather",
+          implementationVersion: "1.0.0",
+        },
+        status: "dispatching" as const,
+        preparedAt: 1_000,
+      },
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const adapter = createFakeAdapter();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-pending-derived",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(
+    runtime,
+    "exec-pending-derived",
+    "unknown",
+  );
+  assert.equal(status?.error?.code, "operation_unknown");
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("resumed base calls are not charged or dispatched again", async () => {
+  const ir = document(sequence(call("c1"), call("c2")));
+  const description = irFixedDescription(ir, [BASE_REF], {
+    inputs: {},
+    maxCalls: 2,
+  });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:resume-budget",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  const completedCall = (path: string, callId: string) => ({
+    path,
+    callId,
+    ref: BASE_REF,
+    status: "completed" as const,
+    output: { gathered: 1 },
+    summary: "completed",
+    observedAt: 1_000,
+    evidence: [],
+    consumedEffects: [],
+    effectsKnown: true,
+  });
+  const material = {
+    ...base,
+    budget: { ...base.budget, calls: 2 },
+    program: {
+      ...base.program,
+      calls: {
+        "root/steps[0]": completedCall("root/steps[0]", "c1"),
+        "root/steps[1]": completedCall("root/steps[1]", "c2"),
+      },
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-resume-budget",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-resume-budget", "completed");
+  const stored = await store.findByExecutionId("exec-resume-budget");
+  assert.equal(stored?.budget.calls, 2);
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("resumed loop iterations are not charged again", async () => {
+  const ir = document({
+    type: "foreach",
+    over: inputRef("items"),
+    itemAs: "item",
+    maxItems: 3,
+    body: call("loopCall"),
+  });
+  const description = irFixedDescription(ir, [BASE_REF], {
+    inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+    maxLoopIterations: 2,
+  });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:resume-loop",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  const calls: Record<string, CallOutput> = {};
+  const iterations: string[] = [];
+  for (let index = 0; index < 3; index += 1) {
+    const path = `root/body[i=${index}]`;
+    iterations.push(path);
+    calls[path] = {
+      path,
+      callId: "loopCall",
+      ref: BASE_REF,
+      status: "completed",
+      output: { gathered: 1 },
+      summary: "completed",
+      observedAt: 1_000,
+      evidence: [],
+      consumedEffects: [],
+      effectsKnown: true,
+    };
+  }
+  const material = {
+    ...base,
+    program: {
+      ...base.program,
+      calls,
+      completedLoopIterations: iterations,
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-resume-loop",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-resume-loop", "completed");
+  const stored = await store.findByExecutionId("exec-resume-loop");
+  assert.equal(stored?.budget.loopIterations, 0);
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("nested untried paths propagate to the parent report", async () => {
+  const childIr = document(
+    sequence(
+      call("childFails", { missing: inputRef("absent") }),
+      call("childLater"),
+    ),
+  );
+  const rootIr = document(
+    sequence(callTo(CHILD_REF, "rootCall")),
+  );
+  const run = await executeDerived(rootIr, {
+    description: nestedDescription(childIr, rootIr),
+  });
+  const failed = await waitForStatus(
+    run.runtime,
+    run.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "unresolved_value");
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.deepEqual(material?.report.untriedPaths, [
+    "root/steps[0]/call/steps[1]",
+  ]);
+  assert.equal(run.adapter.invocations.length, 0);
+  await run.runtime.shutdown();
+});
+
+test("a derived completion with an unknown effect boundary stays reconcilable", async () => {
+  const run = await executeDerived(document(sequence(call("c1"))), {
+    adapterOptions: {
+      effects: [{ effectKey: "item.wood", amount: 1 }],
+      result: {
+        ...completedResult("op"),
+        consumedEffects: [{ effectKey: "item.wood", amount: 1 }],
+        effectsKnown: false,
+      },
+    },
+  });
+  const status = await waitForStatus(run.runtime, run.executionId, "completed");
+  assert.equal(status?.completeness, "unknown");
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.equal(material?.report.stopReason, "effect_boundary_unknown");
+  assert.equal(material?.program.pendingOperation?.status, "dispatching");
+  assert.equal(
+    material?.budget.effects["item.wood"]?.reserved,
+    1,
+  );
+  await run.runtime.shutdown();
+});
+
+test("a dispatched unknown base call stops the interpreter and is not replayed", async () => {
+  const ir = document(sequence(call("c1"), call("c2")));
+  const run = await executeDerived(ir, {
+    adapterOptions: {
+      result: {
+        ...completedResult("op"),
+        status: "unknown",
+        summary: "no receipt",
+        consumedEffects: [],
+        effectsKnown: false,
+      },
+    },
+  });
+  await waitForStatus(run.runtime, run.executionId, "unknown");
+  assert.equal(run.adapter.invocations.length, 1);
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.equal(material?.report.calls.length, 1);
+  assert.equal(material?.program.pendingOperation?.status, "dispatching");
+  await run.runtime.shutdown();
+});
+
+const CHILD_REF = {
+  namespace: "example.game",
+  skillId: "child_report",
+  version: "1.0.0",
+  contentHash: "hash-child-report-1",
+} as const;
+
+function nestedDescription(
+  childIr: SkillIrDocument,
+  rootIr: SkillIrDocument,
+): FixedExecutionDescription {
+  const base = fixedDescription();
+  const baseNode = base.nodes[0]!;
+  const derivedNode = (
+    ref: FixedExecutionDescription["root"],
+    ir: SkillIrDocument,
+  ): FixedExecutionNode => ({
+    ref,
+    kind: "derived",
+    gameVersionRequirement: {
+      type: "exact",
+      scheme: "example.semver",
+      value: "1.0.0",
+    },
+    versionMatch: { status: "compatible" },
+    derived: {
+      artifactId: `artifact.${ref.skillId}`,
+      artifactVersion: "1.0.0",
+      irSchemaVersion: 1,
+      ir,
+      maxDepth: 3,
+      callSites: 1,
+    },
+  });
+  const childNode = derivedNode(CHILD_REF, childIr);
+  const rootNode = derivedNode(DERIVED_REF, rootIr);
+  const nodes = [baseNode, childNode, rootNode];
+  const { fingerprint: _fingerprint, ...body } = base;
+  return sealDescription({
+    ...body,
+    root: DERIVED_REF,
+    closureFingerprint: `sha256:${"f".repeat(64)}`,
+    order: nodes.map((node) => node.ref),
+    nodes,
+    edges: [
+      { from: DERIVED_REF, to: CHILD_REF },
+      { from: CHILD_REF, to: BASE_REF },
+    ],
+    inputs: { value: 5 },
+    budget: {
+      request: {
+        closureNodes: 3,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 8,
+        runtimeEnforcementRequired: true,
+      },
+      granted: {
+        budgetRef: "budget-1",
+        maxClosureNodes: 8,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 8,
+      },
+    },
+  });
+}
+
+function ifNode(
+  condition: SkillCondition,
+  callId: string,
+): SkillIrNode {
+  return {
+    type: "if",
+    condition,
+    then: call(`${callId}Then`),
+    else: call(`${callId}Else`),
+    unknown: call(`${callId}Unknown`),
+  };
+}
+
+test("condition evaluator handles all comparison and boolean branches", async () => {
+  const missingCompare: SkillCondition = {
+    op: "compare",
+    cmp: "eq",
+    left: inputRef("absent"),
+    right: literal(1),
+  };
+  const present: SkillCondition = {
+    op: "exists",
+    value: inputRef("mode"),
+  };
+  const condition = (): SkillIrNode[] => [
+    ifNode(
+      {
+        op: "and",
+        values: [
+          { op: "compare", cmp: "eq", left: literal(1), right: literal(1) },
+          {
+            op: "not",
+            value: {
+              op: "compare",
+              cmp: "neq",
+              left: literal(1),
+              right: literal(1),
+            },
+          },
+          { op: "compare", cmp: "lt", left: literal(1), right: literal(2) },
+          { op: "compare", cmp: "lte", left: literal(2), right: literal(2) },
+          { op: "compare", cmp: "gt", left: literal(2), right: literal(1) },
+          { op: "compare", cmp: "gte", left: literal(2), right: literal(2) },
+          present,
+          { op: "not", value: { op: "exists", value: inputRef("absent") } },
+          {
+            op: "or",
+            values: [
+              { op: "compare", cmp: "eq", left: literal(1), right: literal(2) },
+              {
+                op: "compare",
+                cmp: "lt",
+                left: inputRef("mode"),
+                right: literal("x"),
+              },
+              { op: "compare", cmp: "eq", left: literal(1), right: literal(1) },
+            ],
+          },
+        ],
+      },
+      "all",
+    ),
+    ifNode(
+      {
+        op: "and",
+        values: [
+          { op: "compare", cmp: "eq", left: literal(1), right: literal(2) },
+          { op: "compare", cmp: "eq", left: literal(1), right: literal(1) },
+        ],
+      },
+      "andFalse",
+    ),
+    ifNode(
+      {
+        op: "or",
+        values: [
+          { op: "compare", cmp: "eq", left: literal(1), right: literal(2) },
+          { op: "compare", cmp: "neq", left: literal(1), right: literal(1) },
+        ],
+      },
+      "orFalse",
+    ),
+    ifNode(
+      { op: "and", values: [missingCompare, present] },
+      "andUnknown",
+    ),
+    ifNode(
+      { op: "or", values: [missingCompare] },
+      "orUnknown",
+    ),
+    ifNode({ op: "not", value: missingCompare }, "notUnknown"),
+    ifNode(missingCompare, "missingCompare"),
+  ];
+  const run = await executeDerived(
+    document(sequence(...condition())),
+    { inputs: { mode: "go" } },
+  );
+  await waitForStatus(run.runtime, run.executionId, "completed");
+  const material = await run.store.findByExecutionId(run.executionId);
+  const paths = material?.report.calls.map((entry) => entry.path) ?? [];
+  assert.deepEqual(paths, [
+    "root/steps[0]/then",
+    "root/steps[1]/else",
+    "root/steps[2]/else",
+    "root/steps[3]/unknown",
+    "root/steps[4]/unknown",
+    "root/steps[5]/unknown",
+    "root/steps[6]/unknown",
+  ]);
+  await run.runtime.shutdown();
+});
+
+test("array paths resolve and missing call inputs fail before dispatch", async () => {
+  const received: unknown[] = [];
+  const ir = document(
+    sequence(call("c1", { first: inputRef("items", "0", "id") })),
+  );
+  const run = await executeDerived(ir, {
+    inputs: { items: [{ id: 7 }] },
+    adapterOptions: {
+      invoke: async (request) => {
+        received.push(request.inputs.first);
+        return completedResult(request.operationId);
+      },
+    },
+  });
+  await waitForStatus(run.runtime, run.executionId, "completed");
+  assert.deepEqual(received, [7]);
+  await run.runtime.shutdown();
+
+  const missing = await executeDerived(
+    document(sequence(call("c1", { first: inputRef("items", "9") }))),
+    { inputs: { items: [{ id: 7 }] } },
+  );
+  const failed = await waitForStatus(
+    missing.runtime,
+    missing.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "unresolved_value");
+  assert.equal(missing.adapter.invocations.length, 0);
+  await missing.runtime.shutdown();
+});
+
+test("a root output that cannot be resolved fails explicitly", async () => {
+  const run = await executeDerived(
+    document(sequence(call("c1")), { bad: inputRef("absent") }),
+  );
+  const failed = await waitForStatus(
+    run.runtime,
+    run.executionId,
+    "failed",
+  );
+  assert.equal(failed?.error?.code, "unresolved_value");
+  await run.runtime.shutdown();
+});
+
+test("a derived call runs the pinned child IR and records child identity", async () => {
+  const childIr = document(
+    callTo(BASE_REF, "childCall", { value: inputRef("value") }),
+    { childOut: callRef("childCall", "gathered") },
+  );
+  const rootIr = document(
+    sequence(
+      callTo(CHILD_REF, "rootCall", { value: inputRef("value") }),
+    ),
+    { value: callRef("rootCall", "childOut") },
+  );
+  const run = await executeDerived(rootIr, {
+    description: nestedDescription(childIr, rootIr),
+  });
+  await waitForStatus(run.runtime, run.executionId, "completed");
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.deepEqual(material?.report.output, { value: 1 });
+  assert.equal(run.adapter.invocations.length, 1);
+  assert.ok(
+    material?.report.calls.some(
+      (entry) => entry.kind === "derived" && entry.status === "derived",
+    ),
+  );
+  assert.ok(
+    material?.program.calls[`root/steps[0]`] !== undefined,
+  );
+  await run.runtime.shutdown();
+});
+
+test("an already recorded derived call is not duplicated on re-walk", async () => {
+  const childIr = document(
+    callTo(BASE_REF, "childCall", { value: inputRef("value") }),
+    { childOut: callRef("childCall", "gathered") },
+  );
+  const rootIr = document(
+    sequence(
+      callTo(CHILD_REF, "rootCall", { value: inputRef("value") }),
+    ),
+    { value: callRef("rootCall", "childOut") },
+  );
+  const description = nestedDescription(childIr, rootIr);
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:derived-dedupe",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  const material = {
+    ...base,
+    report: {
+      ...base.report,
+      calls: [
+        {
+          path: "root/steps[0]",
+          callId: "rootCall",
+          ref: CHILD_REF,
+          kind: "derived" as const,
+          status: "derived" as const,
+          summary: "already recorded",
+          evidence: [],
+          consumedEffects: [],
+        },
+      ],
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  await runtime.start({
+    executionId: "exec-derived-dedupe",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-derived-dedupe", "completed");
+  const stored = await store.findByExecutionId("exec-derived-dedupe");
+  const derivedEntries = stored?.report.calls.filter(
+    (entry) => entry.path === "root/steps[0]",
+  );
+  assert.equal(derivedEntries?.length, 1);
+  assert.equal(derivedEntries?.[0]?.summary, "already recorded");
+  assert.equal(stored?.report.calls.length, 2);
+  assert.equal(adapter.invocations.length, 1);
+  await runtime.shutdown();
+});
+
+function callTo(
+  target: FixedExecutionDescription["root"],
+  callId: string,
+  inputs: Readonly<Record<string, SkillValueExpression>> = {},
+): SkillIrNode {
+  return { type: "call", callId, target, inputs };
+}
+
+test("cancellation stops the interpreter before or during a call", async () => {
+  const pending = document(sequence(call("c1"), call("c2")));
+  const aborted = await executeDerived(pending, {
+    signal: AbortSignal.abort(),
+  });
+  const cancelled = await waitForStatus(
+    aborted.runtime,
+    aborted.executionId,
+    "cancelled",
+  );
+  assert.equal(cancelled?.status, "cancelled");
+  assert.equal(aborted.adapter.invocations.length, 0);
+  await aborted.runtime.shutdown();
+
+  const running = await executeDerived(pending, {
+    adapterOptions: {
+      invoke: async (request) =>
+        new Promise((resolve) => {
+          const finish = (): void =>
+            resolve({
+              ...completedResult(request.operationId),
+              status: "cancelled",
+              summary: "cancelled by adapter",
+              effectsKnown: true,
+            });
+          if (request.signal?.aborted === true) {
+            finish();
+            return;
+          }
+          request.signal?.addEventListener("abort", finish, { once: true });
+        }),
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const cancelResult = await running.runtime.cancel(
+    running.executionId,
+    { requestId: "r1", reason: "stop" },
+  );
+  assert.equal(cancelResult.kind, "requested");
+  await waitForStatus(running.runtime, running.executionId, "cancelled");
+  await running.runtime.shutdown();
+});

@@ -1,0 +1,30 @@
+{
+  "name": "@ludens/execution",
+  "version": "0.1.0",
+  "description": "Game-agnostic Skill execution runtime (L4) for Ludens.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contracts": "./src/contracts.ts",
+    "./adapter": "./src/adapter.ts",
+    "./material-store": "./src/material-store.ts",
+    "./runtime": "./src/runtime.ts",
+    "./budget": "./src/budget.ts",
+    "./interpreter": "./src/interpreter.ts",
+    "./admission": "./src/admission.ts",
+    "./description": "./src/description.ts",
+    "./errors": "./src/errors.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@ludens/capabilities": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3"
+  }
+}

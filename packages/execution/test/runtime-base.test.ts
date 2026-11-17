@@ -1,0 +1,514 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  createExecutionMaterial,
+  createInMemoryExecutionMaterialStore,
+  createSkillExecutionRuntime,
+  deriveMaterialRef,
+} from "@ludens/execution";
+import type {
+  AdapterEffectDeclaration,
+  ExecutionMaterialStore,
+  SkillAdapterPort,
+  SkillGrantAuthority,
+} from "@ludens/execution";
+import {
+  BASE_REF,
+  allowAllGrants,
+  createFakeAdapter,
+  denyAllGrants,
+  derivedFixedDescription,
+  environment,
+  fixedDescription,
+  sealDescription,
+  waitForStatus,
+} from "./helpers.ts";
+
+const ORIGIN = {
+  sessionId: "session-1",
+  turnId: "turn-1",
+  runId: "run-1",
+  toolCallId: "call-1",
+} as const;
+
+const SESSION_ID = ORIGIN.sessionId;
+
+interface StartOptions {
+  readonly executionId?: string;
+  readonly description?: ReturnType<typeof fixedDescription>;
+  readonly adapter?: SkillAdapterPort;
+  readonly grantAuthority?: SkillGrantAuthority;
+  readonly effectLimits?: readonly AdapterEffectDeclaration[];
+  readonly environmentOverride?: ReturnType<typeof environment>;
+  readonly materialBinding?: { readonly portId: string; readonly scopeId: string };
+}
+
+async function startExecution(
+  runtime: ReturnType<typeof createSkillExecutionRuntime>,
+  store: ExecutionMaterialStore,
+  options: StartOptions = {},
+) {
+  const executionId = options.executionId ?? "exec-1";
+  const adapter = options.adapter ?? createFakeAdapter().port;
+  const description = options.description ?? fixedDescription();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION_ID,
+    idempotencyKey: `origin:${executionId}`,
+  });
+  const material = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION_ID,
+    origin: { ...ORIGIN, toolCallId: `${ORIGIN.toolCallId}-${executionId}` },
+    description,
+    binding: options.materialBinding ?? adapter.binding,
+    environment: options.environmentOverride ?? environment(),
+    clock: () => 1_000,
+  });
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId,
+    materialRef,
+    adapter,
+    ...(options.grantAuthority === undefined
+      ? { grantAuthority: allowAllGrants }
+      : { grantAuthority: options.grantAuthority }),
+    ...(options.effectLimits === undefined
+      ? {}
+      : { effectLimits: options.effectLimits }),
+  });
+  return { executionId, materialRef, material, outcome };
+}
+
+function runtimeFixture() {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({
+    store,
+    clock: () => 2_000,
+  });
+  return { store, runtime };
+}
+
+test("base root executes through the Adapter Port and reports bounded facts", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const { executionId, outcome } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+  });
+
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  assert.deepEqual(status?.resultRefs.length, 1);
+  assert.equal(adapter.invocations.length, 1);
+
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.status, "completed");
+  assert.equal(material?.report.startedAt, 2_000);
+  assert.equal(material?.report.calls.length, 1);
+  assert.equal(material?.report.calls[0]?.ref.skillId, BASE_REF.skillId);
+  assert.equal(material?.report.expectedEffects.length, 0);
+  assert.equal(material?.program.calls.root?.status, "completed");
+  assert.equal(material?.program.pendingOperation, undefined);
+
+  const page = await runtime.readResult({
+    executionId,
+    sessionId: SESSION_ID,
+    maxBytes: 120,
+  });
+  assert.equal(page.complete, false);
+  assert.ok(page.cursor !== undefined);
+  assert.equal(page.truncated, true);
+  assert.match(page.sha256, /^sha256:[0-9a-f]{64}$/);
+
+  let assembled = page.content;
+  let cursor: string | undefined = page.cursor;
+  while (cursor !== undefined) {
+    const next = await runtime.readResult({
+      executionId,
+      sessionId: SESSION_ID,
+      cursor,
+      maxBytes: 120,
+    });
+    assembled += next.content;
+    cursor = next.cursor;
+  }
+  assert.ok(assembled.includes("\"root\""));
+  assert.ok(assembled.includes("\"status\": \"completed\""));
+  await runtime.shutdown();
+});
+
+test("a rejected Adapter operation fails the execution without inventing effects", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter({
+    result: {
+      operationId: "op",
+      status: "rejected",
+      summary: "the target is not reachable",
+      observedAt: 1_000,
+      evidence: [],
+      consumedEffects: [],
+      effectsKnown: true,
+      error: { code: "unreachable", message: "the target is not reachable" },
+    },
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.error?.code, "unreachable");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.calls[0]?.status, "rejected");
+  assert.deepEqual(material?.report.observedEffects, []);
+  await runtime.shutdown();
+});
+
+test("an unknown operation is not replayed on a later start", async () => {
+  const { store, runtime } = runtimeFixture();
+  const unknown = createFakeAdapter({
+    result: {
+      operationId: "op",
+      status: "unknown",
+      summary: "no receipt",
+      observedAt: 1_000,
+      evidence: [],
+      consumedEffects: [{ effectKey: "item.wood", amount: 1 }],
+      effectsKnown: false,
+    },
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: unknown.port,
+  });
+  await waitForStatus(runtime, executionId, "unknown");
+  assert.equal(unknown.invocations.length, 1);
+
+  const replay = createFakeAdapter();
+  const material = await store.findByExecutionId(executionId);
+  assert.ok(material !== null);
+  const outcome = await runtime.start({
+    executionId,
+    materialRef: material.materialRef,
+    adapter: replay.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  if (outcome.kind === "accepted") {
+    assert.equal(outcome.status, "unknown");
+  }
+  assert.equal(replay.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("admission rejects binding, environment, implementation, and grant mismatches", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly description?: ReturnType<typeof fixedDescription>;
+    readonly adapter: SkillAdapterPort;
+    readonly grantAuthority?: SkillGrantAuthority;
+    readonly materialBinding?: {
+      readonly portId: string;
+      readonly scopeId: string;
+    };
+    readonly expectedCode: string;
+  }> = [
+    {
+      label: "binding mismatch",
+      adapter: createFakeAdapter({
+        binding: { portId: "other-port", scopeId: "other-scope" },
+      }).port,
+      materialBinding: { portId: "port.test", scopeId: "s1" },
+      expectedCode: "binding_mismatch",
+    },
+    {
+      label: "stale environment",
+      adapter: createFakeAdapter({
+        environment: environment({ environmentRevision: "env-r2" }),
+      }).port,
+      expectedCode: "stale_environment",
+    },
+    {
+      label: "missing implementation",
+      adapter: createFakeAdapter({ implementation: null }).port,
+      expectedCode: "binding_unavailable",
+    },
+    {
+      label: "denied grant",
+      adapter: createFakeAdapter().port,
+      grantAuthority: denyAllGrants,
+      expectedCode: "permission_denied",
+    },
+  ];
+
+  for (const entry of cases) {
+    const { store, runtime } = runtimeFixture();
+    const { outcome } = await startExecution(runtime, store, {
+      adapter: entry.adapter,
+      ...(entry.grantAuthority === undefined
+        ? {}
+        : { grantAuthority: entry.grantAuthority }),
+      ...(entry.description === undefined
+        ? {}
+        : { description: entry.description }),
+      ...(entry.materialBinding === undefined
+        ? {}
+        : { materialBinding: entry.materialBinding }),
+    });
+    assert.equal(outcome.kind, "rejected", entry.label);
+    if (outcome.kind === "rejected") {
+      assert.equal(outcome.code, entry.expectedCode, entry.label);
+    }
+    await runtime.shutdown();
+  }
+});
+
+test("a base root records its Adapter action outside the IR call-site budget", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+    description: fixedDescription({
+      budget: { maxCalls: 0, maxLoopIterations: 0, maxDepth: 1 },
+    }),
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  assert.equal(adapter.invocations.length, 1);
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.budget.calls, 1);
+  assert.equal(material?.report.calls.length, 1);
+  await runtime.shutdown();
+});
+
+test("a resumed base root reuses its completed call evidence", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const executionId = "exec-base-resume";
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION_ID,
+    idempotencyKey: `origin:${executionId}`,
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION_ID,
+    origin: { ...ORIGIN, toolCallId: `${ORIGIN.toolCallId}-${executionId}` },
+    description: fixedDescription(),
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create({
+    ...base,
+    program: {
+      ...base.program,
+      calls: {
+        root: {
+          path: "root",
+          callId: "root",
+          ref: BASE_REF,
+          status: "completed",
+          output: { gathered: 9 },
+          summary: "already completed",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      },
+    },
+  });
+  await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  assert.equal(adapter.invocations.length, 0);
+  const stored = await store.findByExecutionId(executionId);
+  assert.deepEqual(stored?.report.output, { gathered: 9 });
+  await runtime.shutdown();
+});
+
+test("a resumed base root respects terminal memo outcomes", async () => {
+  const cases: ReadonlyArray<{
+    readonly status: "unknown" | "cancelled" | "failed";
+    readonly expected: "unknown" | "cancelled" | "failed";
+  }> = [
+    { status: "unknown", expected: "unknown" },
+    { status: "cancelled", expected: "cancelled" },
+    { status: "failed", expected: "failed" },
+  ];
+  for (const entry of cases) {
+    const { store, runtime } = runtimeFixture();
+    const adapter = createFakeAdapter();
+    const executionId = `exec-base-memo-${entry.status}`;
+    const materialRef = deriveMaterialRef({
+      sessionId: SESSION_ID,
+      idempotencyKey: `origin:${executionId}`,
+    });
+    const base = createExecutionMaterial({
+      materialRef,
+      sessionId: SESSION_ID,
+      origin: ORIGIN,
+      description: fixedDescription(),
+      binding: adapter.port.binding,
+      environment: environment(),
+      clock: () => 1_000,
+    });
+    await store.create({
+      ...base,
+      program: {
+        ...base.program,
+        calls: {
+          root: {
+            path: "root",
+            callId: "root",
+            ref: BASE_REF,
+            status: entry.status,
+            summary: `previously ${entry.status}`,
+            observedAt: 1_000,
+            evidence: [],
+            consumedEffects: [],
+            effectsKnown: false,
+            error: { code: "previous", message: "previous" },
+          },
+        },
+      },
+    });
+    await runtime.start({
+      executionId,
+      materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    });
+    await waitForStatus(runtime, executionId, entry.expected);
+    assert.equal(adapter.invocations.length, 0, entry.status);
+    await runtime.shutdown();
+  }
+});
+
+test("IR call budget rejection happens before any Adapter invocation", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const base = derivedFixedDescription();
+  const { fingerprint: _fingerprint, ...body } = base;
+  const description = sealDescription({
+    ...body,
+    budget: {
+      request: { ...base.budget.request, maxCalls: 0 },
+      granted: { ...base.budget.granted, maxCalls: 0 },
+    },
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+    description,
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.error?.code, "budget_exhausted");
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("budget exhaustion after Adapter reservation settles the reservation", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 1 }],
+    reserveEffect: async () => ({ kind: "reserved" }),
+    settleEffect: async () => undefined,
+  });
+  const base = derivedFixedDescription();
+  const { fingerprint: _fingerprint, ...body } = base;
+  const description = sealDescription({
+    ...body,
+    budget: {
+      request: { ...base.budget.request, maxCalls: 0 },
+      granted: { ...base.budget.granted, maxCalls: 0 },
+    },
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+    description,
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.error?.code, "budget_exhausted");
+  assert.equal(adapter.invocations.length, 0);
+  assert.equal(adapter.reservations.length, 1);
+  assert.equal(adapter.settlements.length, 1);
+  const material = await store.findByExecutionId(executionId);
+  assert.deepEqual(material?.budget.effects, {});
+  assert.equal(material?.budget.calls, 0);
+  await runtime.shutdown();
+});
+
+test("effect reservation rejects over-limit effects before dispatch", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 2 }],
+  });
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+    effectLimits: [{ effectKey: "item.wood", amount: 1 }],
+  });
+  const status = await waitForStatus(runtime, executionId, "failed");
+  assert.equal(status?.error?.code, "effect_budget_exhausted");
+  assert.equal(adapter.invocations.length, 0);
+  const material = await store.findByExecutionId(executionId);
+  assert.deepEqual(material?.budget.effects, {});
+  assert.equal(material?.budget.calls, 0);
+  await runtime.shutdown();
+});
+
+test("result reads require the owning session", async () => {
+  const { store, runtime } = runtimeFixture();
+  const adapter = createFakeAdapter();
+  const { executionId } = await startExecution(runtime, store, {
+    adapter: adapter.port,
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  await assert.rejects(
+    runtime.readResult({ executionId, sessionId: "session-2" }),
+    (error: unknown) =>
+      typeof error === "object" &&
+      error !== null &&
+      (error as { code?: string }).code === "not_found",
+  );
+  await runtime.shutdown();
+});
+
+test("material store enforces immutable identity and version advance", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const adapter = createFakeAdapter();
+  const description = fixedDescription();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION_ID,
+    idempotencyKey: "origin:store",
+  });
+  const material = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION_ID,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  const created = await store.create(material);
+  assert.equal(created.kind, "created");
+  const repeated = await store.create(material);
+  assert.equal(repeated.kind, "existing");
+
+  const wrongVersion: typeof material = {
+    ...material,
+    updatedAt: 1_100,
+  };
+  await assert.rejects(store.update(wrongVersion, 0));
+
+  const next: typeof material = {
+    ...material,
+    version: 1,
+    updatedAt: 1_100,
+    program: { ...material.program, phase: "running" },
+  };
+  await store.update(next, 0);
+  const stored = await store.get(materialRef);
+  assert.equal(stored?.program.phase, "running");
+});
