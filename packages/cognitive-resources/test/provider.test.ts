@@ -5,9 +5,14 @@ import {
   DomainProviderError,
   isDomainProviderError,
   parseDomainProviderIdentity,
+  parseDomainProviderIdentityFor,
   parseProviderHealth,
   parseProviderLifecycleState,
+  parseProviderLifecycleStateFor,
+  type DomainProvider,
+  type DomainProviderIdentity,
   type ProviderDomain,
+  type ProviderLifecycleState,
 } from "@ludens/cognitive-resources/contracts";
 
 function identity(domain: ProviderDomain = "memory") {
@@ -49,6 +54,86 @@ test("provider identity is stable and domain-scoped", () => {
   assert.equal(memory.domain, "memory");
   assert.equal(knowledge.domain, "knowledge");
   assert.ok(Object.isFrozen(memory));
+});
+
+test("explicit expected-domain parsers bind future domains without widening defaults", () => {
+  const expectedDomain = "fixture.spatial" as const;
+  const rawIdentity = {
+    providerId: "fixture.spatial:facts",
+    domain: expectedDomain,
+    implementationVersion: "0.1.0",
+    contractVersion: "0.1.0",
+  };
+  const parsed: DomainProviderIdentity<typeof expectedDomain> =
+    parseDomainProviderIdentityFor(rawIdentity, expectedDomain);
+  assert.deepEqual(parsed, rawIdentity);
+  assert.ok(Object.isFrozen(parsed));
+
+  const provider: DomainProvider<typeof expectedDomain> = {
+    identity: parsed,
+    async health() {
+      return { status: "healthy" };
+    },
+  };
+  assert.equal(provider.identity.domain, expectedDomain);
+  assert.equal(provider.close, undefined);
+
+  const rawLifecycle = {
+    providerId: "fixture.spatial:facts",
+    domain: expectedDomain,
+    status: "active",
+  };
+  const lifecycle: ProviderLifecycleState<typeof expectedDomain> =
+    parseProviderLifecycleStateFor(rawLifecycle, expectedDomain);
+  assert.deepEqual(lifecycle, rawLifecycle);
+
+  expectInvalid(
+    () => parseDomainProviderIdentity(rawIdentity),
+    "identity.domain",
+    "default identity parser rejects future domain",
+  );
+  expectInvalid(
+    () => parseProviderLifecycleState(rawLifecycle),
+    "lifecycle.domain",
+    "default lifecycle parser rejects future domain",
+  );
+  expectInvalid(
+    () =>
+      parseDomainProviderIdentityFor(
+        rawIdentity,
+        "fixture.construction",
+      ),
+    "identity.domain",
+    "expected domain mismatch",
+  );
+  expectInvalid(
+    () =>
+      parseProviderLifecycleStateFor(
+        rawLifecycle,
+        "fixture.construction",
+      ),
+    "lifecycle.domain",
+    "expected lifecycle domain mismatch",
+  );
+  expectInvalid(
+    () => parseDomainProviderIdentityFor(rawIdentity, ""),
+    "expectedDomain",
+    "empty expected domain",
+  );
+  expectInvalid(
+    () => parseDomainProviderIdentityFor(rawIdentity, " fixture.spatial"),
+    "identity.domain",
+    "expected domain is compared exactly",
+  );
+  expectInvalid(
+    () =>
+      parseDomainProviderIdentityFor(
+        { ...rawIdentity, extra: true },
+        expectedDomain,
+      ),
+    "identity.extra",
+    "expected-domain parser still rejects unknown fields",
+  );
 });
 
 test("composition-owned lifecycle states cover every stage", () => {
@@ -158,6 +243,16 @@ test("invalid provider identity and health values fail with field paths", () => 
         parseDomainProviderIdentity({ ...identity(), extra: true }),
     },
     {
+      id: "identity provider precedence over domain",
+      path: "identity.providerId",
+      run: () =>
+        parseDomainProviderIdentity({
+          ...identity(),
+          providerId: "",
+          domain: "world",
+        }),
+    },
+    {
       id: "lifecycle unknown status",
       path: "lifecycle.status",
       run: () =>
@@ -176,6 +271,16 @@ test("invalid provider identity and health values fail with field paths", () => 
           domain: "memory",
           status: "active",
           identity: true,
+        }),
+    },
+    {
+      id: "lifecycle provider precedence over domain",
+      path: "lifecycle.providerId",
+      run: () =>
+        parseProviderLifecycleState({
+          providerId: "",
+          domain: "world",
+          status: "running",
         }),
     },
     {

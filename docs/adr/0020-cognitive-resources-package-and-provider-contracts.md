@@ -300,6 +300,45 @@ Memory 与 L5.2 Knowledge 并行开发前冻结共享资源语义、Provider 接
   adapter/mapping 文件，修改 `extensions/index.ts` barrel 导出，并扩展
   `ResourceIdentity` codec；不改变 P3/P7 的查询、选择、权限或路由行为。
 
+### 9. L5.0-G V3 Alignment Addendum
+
+> 状态：G 批次的增量修订，不重写 A–F 历史。V3 总体架构 3.0 与 L5.4
+> 空间专项 1.0 已作为正式架构文档入库；本 ADR 固定 G 指引对应的边界与
+> 兼容策略，不把设计文档冒充为已实现功能。
+
+- **默认域不扩张**：`PROVIDER_DOMAINS` 仍为 `memory`、`knowledge`。未知
+  domain 不会被旧 parser 或注册流程自动接受。
+- **受控泛型**：`DomainProviderIdentity<D extends string>`、
+  `ProviderLifecycleState<D extends string>`、`DomainProvider<D extends
+  string>` 默认仍为 `ProviderDomain`。泛型只表达可组合的类型能力，不代表
+  注册、授权、健康或生命周期。
+- **显式领域校验**：新增
+  `parseDomainProviderIdentityFor(value, expectedDomain)` 与
+  `parseProviderLifecycleStateFor(value, expectedDomain)`。expected domain
+  必须由可信调用代码/配置提供，payload.domain 严格相等；禁止把同一不可信
+  payload.domain 回传作为 expected domain。旧 parser 签名/行为保持。
+- **最小操作声明**：新增 `OperationSchemaRef` 与
+  `DomainOperationDeclaration`。schemaId/revision 是锚点，不是 URL；
+  contractVersion 是操作合同版本，不是 npm/游戏/资产版本。声明不加载 schema、
+  不授予调用权、不执行 invoke、不生成 Tool/Registry。
+- **版本分离**：`CONTRACT_VERSION` 0.1.0 → 0.2.0；npm package version 保持
+  0.1.0；V3 文档版本独立。identity.contractVersion 是不透明字符串，旧 0.1.0
+  fixture 继续合法。
+- **领域所有权**：空间、项目、Blueprint、ConstructionPlan、施工规划器、
+  L4 调度、L6 建造 Skill 均不在本批实现。L5.4 拥有现有空间事实，L5.5 拥有
+  项目设计/施工规划，L7 做选择授权，L6 提供可复用做法，L4 调度已授权执行，
+  Adapter 报告实际效果。
+- **证据与状态分层**：complete/partial、unknown/undetermined、引用有效性、
+  目标/事实角色分开；Blueprint 存在不证明施工完成，场地证据不自动满足设计
+  目标。revision/epoch 保持不透明，世界重置后旧依赖不得静默复用。无
+  revision/contentHash 的 ResourceRef 只能用于发现身份，不能当作已绑定设计
+  版本；旧版本不可读时返回明确 unavailable，不回退 latest。
+- **非目标**：不新增生产 SpatialFactsPort/Blueprint/Project 类型，不建立
+  项目 Store、操作分派器、Schema Registry、插件市场、事件总线或 Worker 池；
+  不改 Core P3/P7/P2/P5/P6、L6 或真实空间库。
+- **验证**：新增 parser 以行/函数 100%、分支 ≥95% 为目标；test-only consumers
+  证明类型组合，不冒充后端或 L5.4/L5.5 完成。
+
 ## Alternatives Considered
 
 - **先在 Core 内模块化**：接线直接，但 Memory/Knowledge 容易依赖 Core

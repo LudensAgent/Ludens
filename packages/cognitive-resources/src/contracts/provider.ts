@@ -46,9 +46,13 @@ export const PROVIDER_HEALTH_STATUSES = [
  * Stable provider identity. Lifecycle status is deliberately not part of it:
  * it is a composition-owned current fact that can change without changing
  * identity.
+ *
+ * `D` may name a future domain for type composition, but the default runtime
+ * parsers still accept only `PROVIDER_DOMAINS`. A trusted composition must use
+ * the explicit expected-domain parser before treating a new domain as bound.
  */
 export interface DomainProviderIdentity<
-  D extends ProviderDomain = ProviderDomain,
+  D extends string = ProviderDomain,
 > {
   /** Stable and unique inside one Registry/Composition scope. */
   readonly providerId: string;
@@ -73,9 +77,11 @@ const _identityKeysComplete: Exclude<
 void _identityKeysComplete;
 
 /** Composition-owned lifecycle state paired with a stable identity. */
-export interface ProviderLifecycleState {
+export interface ProviderLifecycleState<
+  D extends string = ProviderDomain,
+> {
   readonly providerId: string;
-  readonly domain: ProviderDomain;
+  readonly domain: D;
   readonly status: ProviderLifecycleStatus;
 }
 
@@ -129,7 +135,7 @@ void _healthStatusesComplete;
  * universal resource operation set here.
  */
 export interface DomainProvider<
-  D extends ProviderDomain = ProviderDomain,
+  D extends string = ProviderDomain,
 > {
   readonly identity: DomainProviderIdentity<D>;
   health(): Promise<ProviderHealth>;

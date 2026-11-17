@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L5.0 --- Shared Architecture & Provider Contracts |
-| 当前批次 | L5.0 Complete（code `3a6da7b`；docs commit 收尾） |
+| 当前批次 | L5.0-G Complete（V3 3.0 + Spatial 1.0 已归档；code `7d3bea4`） |
 | 分支 | `dev/cognitive-resources` |
 | 基线提交 | `92f5b204a42e14dccfa92b1d2f8b3efd69d630ae`（L6.1 Complete） |
 | 最后更新 | 2026-11-17，Asia/Shanghai |
@@ -60,6 +60,7 @@ L4 执行或 Adapter 游戏动作。
 | L5.0-D | MemoryProvider 合同、可选扩展原则、Memory consumer | Complete（三轴 PASS；`290c215`） |
 | L5.0-E | KnowledgeProvider 合同、领域模型边界、Knowledge consumer | Complete（三轴 PASS；`4f81b18`） |
 | L5.0-F | Core P3 Memory/Knowledge adapter、映射测试、依赖检查、README、最终验收 | Complete（R8 三轴 PASS） |
+| L5.0-G | V3 对齐：受控领域泛型、expected-domain parser、最小操作声明、未来域 test-only 消费者 | Complete（V3/Spatial 已归档；R4 PASS） |
 
 每个代码批次：实现 → 定向测试 → `tdd` 核对 → `code-review` 两轴 →
 适用时 `codebase-design` → 修复 → 重跑测试与 Review → 显式路径提交。
@@ -392,10 +393,11 @@ L4 执行或 Adapter 游戏动作。
 |---|---|
 | `packages/core/src/context/**` | Core/P3 主线（L5.0 不修改内部行为） |
 | `packages/core/src/extensions/**` | Core/P7 主线；L5.0-F 新增 Memory/Knowledge adapter 与 mapping 文件，修改 `extensions/index.ts` barrel 导出，并对 `extensions/validation.ts` 的 `ResourceIdentity` codec 做向后兼容 contentHash/resourceType 扩展（5/6/7-element，legacy 字节不变）。上述为 mapping-required 变更，已经架构负责人确认；其他 Core 内部行为不修改 |
-| `packages/cognitive-resources/src/contracts/**` | L5.0 冻结；后续变更需 ADR/Review |
+| `packages/cognitive-resources/src/contracts/**` | L5.0 冻结；L5.0-G 在 ADR §9 下增量扩展泛型/For parser/操作声明，之后再次冻结；后续变更需 ADR/Review |
+| `packages/cognitive-resources/test/consumers/**` | L5.0-G 新增 spatial/project test-only fixtures；不公开为 package API |
 | `packages/cognitive-resources/src/memory/**` | L5.1 |
 | `packages/cognitive-resources/src/knowledge/**` | L5.2 |
-| World Model / Spatial / Cognitive Core | L5.3--L5.5（未开始） |
+| World Model / Spatial / Cognitive Core | L5.3--L5.5（未开始；G fixture 不改变状态） |
 | 跨模块学习与反思 | L5.6（未开始） |
 
 ## L5.0 Completion
@@ -416,9 +418,122 @@ L4 执行或 Adapter 游戏动作。
 - 未实现且明确排除：真实 Memory/Knowledge 后端、ingestion/FTS/
   Vector DB、World Model、P7 wrapper、L5.1/L5.2 领域实现。
 
+## L5.0-G — V3 Alignment
+
+> A–F 历史保留 Complete；G 是兼容增量，不重开原阶段。
+
+| 项目 | 内容 |
+|---|---|
+| Status | **Complete**；Review R4 PASS；V3/Spatial 原文已归档 |
+| Branch / worktree | `dev/cognitive-resources` / `E:\LudensAgent\Ludens-cognitive-resources` |
+| Start HEAD | `f4aa9b1394737c752da7dca3f73fd134e207cd57` |
+| Original L5.0 code | `3a6da7babd0cbb64e3946e5526873f3d8791b025` |
+| Original L5.0 docs | `f4aa9b1394737c752da7dca3f73fd134e207cd57` |
+| G guide source | `ops/cognitive-resources/ludens-l5-0-g-v3-alignment-incremental-implementation-guide-zh.md` |
+| G guide SHA-256 | `a04186b5dbcb1ac4683919ef21094a18c31c2d4820db232371e61381e49e54d7` |
+| V3 source | `docs/architecture/l5-cognitive-information-resources.md`，V3 3.0 / 2026-11-17，SHA-256 `ebeca3d2763b448b843122f658350735d820a8e675dcf6007e99f0e030e88bbc` |
+| Spatial source | `docs/architecture/l5-spatial-cognition.md`，V3 附录 A（原文件 v1.0 / 2026-11-17），SHA-256 `7ed9b8e1baf512c8de431ff4e7289d2786f125f2ec8703a53eeafd2dc34b0b52` |
+| Node / npm / TypeScript | `v24.14.1` / `10.9.0` / `5.9.3`（根 lock） |
+
+### Decisions
+
+- Known domains retained: `PROVIDER_DOMAINS = ["memory","knowledge"]`。
+- Generic extension: identity/lifecycle/provider 泛型为 `D extends string`，
+  默认仍为 `ProviderDomain`。
+- Explicit-domain parsers: `parseDomainProviderIdentityFor` /
+  `parseProviderLifecycleStateFor`；可信 expected domain 严格匹配。
+- Operation declaration: `OperationSchemaRef` / `DomainOperationDeclaration`；
+  只有界声明，无 invoke/Registry/Tool 生成。Limits: operationId 200、
+  contractVersion 100、schemaId 500、schema revision 200 chars。
+- `CONTRACT_VERSION`: `0.1.0 -> 0.2.0`；npm package 仍 `0.1.0`。
+- ResourceRef/Scope/Provenance/Evidence/Freshness/Diagnostics 形状不变。
+- No production spatial/project/construction API。
+- ADR 0020 追加 §9 G addendum；状态仍 `Proposed`，不伪造 Accepted。
+
+### Progress
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| G1 | 基线、V3/Spatial 正式归档、ADR/台账 G 小节 | Complete |
+| G2 | 泛型、For parser、操作声明、CONTRACT_VERSION 0.2.0 | Complete（R4 PASS） |
+| G3 | 四个消费者、domain-extensibility 测试 | Complete（R4 PASS） |
+| G4 | 全量回归、Review、docs/commit 收尾 | Complete（R4 PASS；code `7d3bea4`；docs commit 见最终回复） |
+
+### G Validation (current)
+
+Workdir `E:\LudensAgent\Ludens-cognitive-resources`；Baseline 已执行
+`git status --short`（clean）、`git branch --show-current`、
+`git rev-parse HEAD`、`git log -8 --oneline`、`git diff --stat`（empty）、
+`git merge-base HEAD origin/dev/cability-system`、`node/npm/npm ls`。
+
+- `npm run typecheck --workspace @ludens/cognitive-resources`：exit 0。
+- `npm test --workspace @ludens/cognitive-resources`：34 tests pass。
+- `npm run typecheck --workspace @ludens/core`：exit 0。
+- Core adapter/fence 定向：16 pass。
+- `node --test --experimental-test-coverage "packages/cognitive-resources/test/**/*.test.ts"`：
+  all files 100% line/branch/function（validation/provider/operations 均 100%）。
+- Root `npm run typecheck` / `npm test`：exit 0；Core 1718 tests pass。
+- 真实空间/项目/施工后端：Not Run / Not Implemented（明确非目标）。
+
+### G Review Record
+
+| 轮次 | Skill | 范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；G diff/docs/tests | PASS（judgement：错误优先级、记录命令、近 tautological fixture tests） | 恢复 providerId-before-domain 顺序并加测试；补 exact commands；加强借用/精确引用测试 |
+| R1 | `code-review` | Spec；G-V01..18 | PASS（G-V02 原文缺失为 partial-honest；G-V07/G-T07 弱覆盖） | 增加 missing-anchor/no-latest 测试与文档；借用测试加入真实 subscription/service |
+| R1 | `codebase-design` | 泛型/解析器/操作声明/消费者 | PASS（非阻塞：记录不同步、fixture tautology、优先级隐式、未用类型/README 措辞） | 同步 34 tests/root；fixture resolver；显式优先级；使用 FixtureProgressEvidence；README domain parameter |
+| R2 | `code-review` | Standards；复核 | PASS（非阻塞：TDD 记录、operations.ts 描述） | 修正 operations 描述；补 TDD 说明 |
+| R2 | `code-review` | Spec；复核 | PASS（G-V02 仍 partial-honest） | 保留诚实缺口记录；其余 G-V03–V15、V17 通过 |
+| R2 | `codebase-design` | 复核 | CHANGES REQUESTED（Requirements/Blueprint 角色混用、progress 来源错误、fixture 测试 seam、精确比较、docs 重复） | Requirements@r1 独立；progress 用 execution provenance；测试注明 fixture 层；slim implementation doc |
+| R3 | `code-review` | Standards；复核 | PASS（非阻塞：test-local 复用、TDD 过程说明） | 保留 fixture 隔离；TDD 限制已记录 |
+| R3 | `code-review` | Spec；复核 | PASS（V02 partial-honest；ledger 路径笔误） | 修正 architecture 文件路径 |
+| R3 | `codebase-design` | 复核 | PASS（非阻塞：fixture 逻辑重复、contentHash 比较缺失、test seam 头、docs 重复） | 增加 contentHash 比较与 fixture 头；slim implementation doc；重复 helper 作为 test-local 隔离接受 |
+| R4 | `code-review` | Standards；终审 | PASS | 无阻塞；test-local duplication保持隔离 |
+| R4 | `code-review` | Spec；终审 | PASS（V02 partial-honest accepted） | V01、V03–V16 pass；V02 原文缺失；V17/V18 收尾 |
+| R4 | `codebase-design` | 终审 | PASS | 非阻塞：test-local resolver 语义已注明；无设计阻塞 |
+
+| R5 | `code-review` | Standards；V3/Spatial 归档文档 | PASS | 哈希/来源一致；无实现冒充 |
+| R5 | `code-review` | Spec；G-V02 关闭 | PASS | V3 3.0 全文字节一致；Spatial 为 V3 附录 A 原文；G-V01–V18 状态准确 |
+| R5 | 文档复核 | G Review Record/ADR | PASS | 历史 R1–R4 的 partial-honest 行保留为历史，R5 明确关闭 V02 |
+
+TDD 说明：新增 parser 测试与实现同批提交，未保留独立 red→green 日志，也
+不声称单独运行了 `tdd` skill；以定向测试、覆盖率与 R1–R5 Review 作为本批
+证据。V3 3.0 与空间专项已归档，G-V02 关闭。
+
+### G Acceptance
+
+| ID | 证据/状态 |
+|---|---|
+| G-V01 | 基线命令与 A–F 历史保留：见上表与 Baseline。 |
+| G-V02 | **Pass**：V3 3.0 全文与 L5.4 空间专项（V3 附录 A，原始 v1.0）已正式归档；设计文档不冒充实现。 |
+| G-V03 | 旧 parser 闭集、Memory/Knowledge 无新增必需方法；tests 覆盖。 |
+| G-V04/V05 | 泛型默认 ProviderDomain；For parser 信任 expectedDomain、严格匹配；负向 tests。 |
+| G-V06 | 操作声明结构/边界/只读输出；无 invoke/Registry/Tool。 |
+| G-V07 | opaque revision/hash；缺锚点 discovery-only；无 latest fallback（test-local wrapper）。 |
+| G-V08/V09 | project/world scope、epoch、complete vs undetermined、role 分离测试。 |
+| G-V10/V11 | Blueprint/Plan/Fact/Evidence 仅 fixture；借用端口不 close。 |
+| G-V12–V14 | 四消费者编译；Core 回归/fence；L5 无 Core/L6/SDK。 |
+| G-V15/V16 | 命令/计数/覆盖率记录；CONTRACT_VERSION 0.2.0 vs package 0.1.0。 |
+| G-V17 | A–F 保留；G Complete；V3/Spatial 来源与后续边界已交接。 |
+| G-V18 | 显式暂存与真实 SHA 见 Progress Log；docs commit SHA 在最终回复报告。 |
+
+### G Delivery
+
+- Code: `7d3bea4` `feat(cognitive-resources): support controlled domain contract extensions`。
+- Docs: 同一最终 docs commit；其 SHA 在最终回复报告，不在本文件自引用。
+- 结论：G1–G4 Complete；V3/Spatial 已归档；G-V01–V18 通过。后续
+  L5.1/L5.2 可并行启动；L5.4/L5.5 仍 Not Started。
+
+### G Issues
+
+| ID | 问题 | 影响 | 归属 | 状态 |
+|---|---|---|---|---|
+| G-001 | 完整 V3 与 L5.4 空间专项原文 | 原缺失；现已归档 V3 3.0 与 V3 附录 A 空间专项 | G1 | 已解决 |
+| G-002 | P3 read signal/分页等既有 Core 限制 | G 不扩大 Core 接口 | G4 | 保留既有 L5-009/L5-011 |
+
 ## Next Batch
 
-L5.0-F 最终验收完成后停止，不继续实现 L5.1/L5.2。后续启动条件：
+L5.0-G 完成后停止，不继续实现 L5.1/L5.2 或 L5.4/L5.5。后续启动条件：
 
 - L5.1 Memory：基于冻结的 Shared Contracts 与 MemoryProvider，实现
   Memory 目录、后端 adapter 与测试；不得修改公共合同。

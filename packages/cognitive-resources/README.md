@@ -8,8 +8,10 @@ retriever, vector index, import pipeline, World Model, or Core runtime.
 
 ## Status
 
-L5.0 is contract-complete. `CONTRACT_VERSION` is `0.1.0`: fields may be added
-in a coordinated minor change while both domain packages are developed, and
+L5.0-A–F are contract-complete. L5.0-G adds controlled domain extension
+without widening the default registered domains. `CONTRACT_VERSION` is
+`0.2.0`; the npm package version remains `0.1.0`, and V3 is an independent
+document version. Fields may be added in a coordinated minor change, and
 removing or renaming a field requires a major change plus an ADR update.
 Parsers reject unknown fields; they never silently drop them.
 
@@ -17,20 +19,24 @@ Parsers reject unknown fields; they never silently drop them.
 
 | Subpath | Contents |
 |---|---|
-| `@ludens/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, runtime parsers |
+| `@ludens/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, operation declarations, runtime parsers |
 | `@ludens/cognitive-resources/memory` | `MemoryProvider`, `store`/`retrieve`, write and query results |
 | `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts |
 
-Wildcard subpaths such as `./memory/*` are internal seams used by the
-package's own source modules, not a second public API. The Core adapters and
-tests import only the three public entry points above.
+Wildcard subpaths such as `./memory/*` are technically resolvable but remain
+internal seams, not a stable consumption surface. The Core adapters and tests
+use only the three public entry points above; L5.0-G does not add a package
+subpath.
 
 ## Core semantics
 
 - `ResourceRef` is an exact domain identity (`providerId`, `resourceType`,
   `resourceId`, optional opaque `revision`, optional `contentHash`). Scope is
   supplied by the trusted call context, not encoded in the ref. Revision and
-  content hash are not interchangeable.
+  content hash are not interchangeable. A ref without either anchor is
+  discovery-only: it is not a pinned design version, and an unreadable old
+  version must be reported unavailable rather than silently resolved to
+  latest.
 - `ResourceScope` describes ownership (`global`, `agent`, `world`, `session`,
   `project`, `adapter`). It is not a permission grant.
 - `Provenance` records how a resource was obtained. It is not a trust or
@@ -47,6 +53,30 @@ tests import only the three public entry points above.
 - Scope, actor, and authorization are injected by Core composition. Model
   arguments cannot expand them. Providers reject writes or queries outside the
   trusted context scope.
+
+## Domain extensibility
+
+- Default known provider domains remain `memory` and `knowledge`.
+  `PROVIDER_DOMAINS` is unchanged; future domains are not registered,
+  authorized, health-checked or implemented by this package.
+- Identity, lifecycle and provider types accept a domain parameter
+  `D extends string` for type composition. This is not a registry or a
+  permission grant.
+- The existing identity/lifecycle parsers remain closed to the default
+  domains. Trusted composition can use
+  `parseDomainProviderIdentityFor(value, expectedDomain)` and
+  `parseProviderLifecycleStateFor(value, expectedDomain)`. The expected
+  domain must come from trusted code/configuration and must equal
+  `payload.domain` exactly; never reuse an untrusted payload field as the
+  expected domain.
+- `OperationSchemaRef` and `DomainOperationDeclaration` describe a claimed
+  operation contract and its schema anchors only. Declarations are bounded
+  (operation id 200 chars, contract version 100, schema id 500, schema
+  revision 200). They do not load schemas, grant invocation permission,
+  generate tools, or provide a registry/invoke mechanism.
+- Spatial and project-design consumers under `test/consumers/` are
+  compile-only fixtures. They are not production SDKs and do not make
+  L5.4/L5.5 complete.
 
 ## P3 adapters
 
@@ -91,6 +121,9 @@ Core or L6.
 
 - No Memory or Knowledge backend, ingestion, consolidation, embedding, or
   vector search is implemented here.
+- No production SpatialFactsPort, spatial frame/bounds model, project store,
+  Blueprint, ConstructionPlan, material analysis, planner or scheduler is
+  implemented here. Spatial/project consumers are compile-only fixtures.
 - No L5 resource tools, Extension Host, Tool Registry, Context Engine, or
   World Model are introduced.
 - P3 search requests cannot carry domain cursor, category, or time-window
