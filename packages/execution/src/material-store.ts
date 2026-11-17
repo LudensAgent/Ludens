@@ -1,0 +1,803 @@
+/**
+ * L4 execution material store.
+ *
+ * The store is the authority for the fixed description, program state,
+ * budget ledger, and execution report. P6 Journal remains the authority for
+ * external handoff and Notice delivery. The two are linked by the stable
+ * executionId; neither overwrites the other's facts.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import { join } from "node:path";
+
+import type {
+  ExecutionMaterial,
+  ExecutionMaterialStore,
+  MaterialCreateResult,
+} from "@ludens/execution/contracts";
+import {
+  EXECUTION_MATERIAL_FORMAT,
+  EXECUTION_MATERIAL_SCHEMA_VERSION,
+} from "@ludens/execution/contracts";
+import { executionFailure } from "@ludens/execution/errors";
+
+const MATERIAL_FORMAT_VERSION = 1;
+const MAX_PENDING_PAGE = 100;
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : 1))
+      .map(
+        ([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`,
+      );
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Deterministic L4 material identity. Both the trusted start handler and the
+ * P6 ExecutionPort mapping compute the same reference from the origin-bound
+ * idempotency key, so material is persisted before P6 dispatch without
+ * mixing unstable values into the P6 request fingerprint.
+ */
+export function deriveMaterialRef(input: {
+  readonly sessionId: string;
+  readonly idempotencyKey: string;
+}): string {
+  return `mat_${sha256(
+    canonicalJson({
+      sessionId: input.sessionId,
+      idempotencyKey: input.idempotencyKey,
+    }),
+  )}`;
+}
+
+export function resultRefFor(materialRef: string): string {
+  return `execution:${materialRef}`;
+}
+
+function cloneMaterial(material: ExecutionMaterial): ExecutionMaterial {
+  return structuredClone(material);
+}
+
+function sameMaterialIdentity(
+  left: ExecutionMaterial,
+  right: ExecutionMaterial,
+): boolean {
+  return (
+    left.materialRef === right.materialRef &&
+    left.sessionId === right.sessionId &&
+    left.descriptionFingerprint === right.descriptionFingerprint &&
+    left.binding.portId === right.binding.portId &&
+    left.binding.scopeId === right.binding.scopeId &&
+    left.executionId === right.executionId
+  );
+}
+
+function isTerminalMaterial(material: ExecutionMaterial): boolean {
+  return (
+    material.report.status === "completed" ||
+    material.report.status === "failed" ||
+    material.report.status === "cancelled"
+  );
+}
+
+function shapeFailure(message: string): Error {
+  return executionFailure("persistence_failure", message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function assertNonEmptyString(value: unknown, path: string): void {
+  if (!isNonEmptyString(value)) {
+    throw shapeFailure(`${path} must be a non-empty string`);
+  }
+}
+
+function assertStringArray(value: unknown, path: string): void {
+  if (!Array.isArray(value) || !value.every(isNonEmptyString)) {
+    throw shapeFailure(`${path} must be an array of strings`);
+  }
+}
+
+function assertBindingShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be a binding object`);
+  }
+  assertNonEmptyString(value.portId, `${path}.portId`);
+  assertNonEmptyString(value.scopeId, `${path}.scopeId`);
+}
+
+function assertRefShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be a SkillRef object`);
+  }
+  for (const field of [
+    "namespace",
+    "skillId",
+    "version",
+    "contentHash",
+  ] as const) {
+    assertNonEmptyString(value[field], `${path}.${field}`);
+  }
+}
+
+function assertEnvironmentShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be an environment snapshot`);
+  }
+  assertNonEmptyString(value.adapterId, `${path}.adapterId`);
+  assertNonEmptyString(
+    value.environmentRevision,
+    `${path}.environmentRevision`,
+  );
+  if (!isRecord(value.gameVersion)) {
+    throw shapeFailure(`${path}.gameVersion must be an object`);
+  }
+  assertNonEmptyString(value.gameVersion.scheme, `${path}.gameVersion.scheme`);
+  assertNonEmptyString(value.gameVersion.value, `${path}.gameVersion.value`);
+}
+
+function assertEffects(
+  value: unknown,
+  path: string,
+): asserts value is readonly { effectKey: string; amount: number }[] {
+  if (
+    !Array.isArray(value) ||
+    value.some(
+      (entry) =>
+        !isRecord(entry) ||
+        !isNonEmptyString(entry.effectKey) ||
+        typeof entry.amount !== "number" ||
+        !Number.isFinite(entry.amount) ||
+        entry.amount < 0,
+    )
+  ) {
+    throw shapeFailure(`${path} must be effect declarations`);
+  }
+}
+
+function assertDescriptionShape(
+  value: unknown,
+  path: string,
+): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be a fixed description`);
+  }
+  if (value.format !== "ludens.fixed-execution") {
+    throw shapeFailure(`${path}.format is unsupported`);
+  }
+  if (value.schemaVersion !== 1) {
+    throw executionFailure(
+      "unsupported_schema",
+      `${path}.schemaVersion is unsupported`,
+    );
+  }
+  assertNonEmptyString(value.fingerprint, `${path}.fingerprint`);
+  assertNonEmptyString(
+    value.closureFingerprint,
+    `${path}.closureFingerprint`,
+  );
+  assertRefShape(value.root, `${path}.root`);
+  if (!Array.isArray(value.nodes) || value.nodes.length === 0) {
+    throw shapeFailure(`${path}.nodes must be a non-empty array`);
+  }
+  if (!Array.isArray(value.order)) {
+    throw shapeFailure(`${path}.order must be an array`);
+  }
+  if (!isRecord(value.environment)) {
+    throw shapeFailure(`${path}.environment must be an object`);
+  }
+  if (!isRecord(value.authorization)) {
+    throw shapeFailure(`${path}.authorization must be an object`);
+  }
+  if (!isRecord(value.budget)) {
+    throw shapeFailure(`${path}.budget must be an object`);
+  }
+  if (!isRecord(value.validator)) {
+    throw shapeFailure(`${path}.validator must be an object`);
+  }
+}
+
+const PROGRAM_PHASES = new Set([
+  "admitted",
+  "dispatching",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+]);
+
+const REPORT_STATUSES = new Set([
+  "queued",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "unknown",
+]);
+
+const COMPLETENESS = new Set(["complete", "partial", "unknown"]);
+const EFFECT_ENFORCEMENT = new Set(["none", "estimated", "strict"]);
+
+function assertProgramShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be a program state`);
+  }
+  if (typeof value.phase !== "string" || !PROGRAM_PHASES.has(value.phase)) {
+    throw shapeFailure(`${path}.phase is invalid`);
+  }
+  assertStringArray(value.programCounter, `${path}.programCounter`);
+  if (!isRecord(value.calls)) {
+    throw shapeFailure(`${path}.calls must be an object`);
+  }
+  if (typeof value.cancellationRequested !== "boolean") {
+    throw shapeFailure(`${path}.cancellationRequested must be a boolean`);
+  }
+  if (value.completedLoopIterations !== undefined) {
+    assertStringArray(
+      value.completedLoopIterations,
+      `${path}.completedLoopIterations`,
+    );
+  }
+  if (value.trace !== undefined) {
+    if (
+      !Array.isArray(value.trace) ||
+      value.trace.length > 512 ||
+      value.trace.some(
+        (entry) =>
+          !isRecord(entry) ||
+          !isNonEmptyString(entry.path) ||
+          !isNonEmptyString(entry.node),
+      )
+    ) {
+      throw shapeFailure(`${path}.trace must be bounded trace entries`);
+    }
+  }
+  if (value.pendingOperation !== undefined) {
+    const pending = value.pendingOperation;
+    if (!isRecord(pending)) {
+      throw shapeFailure(`${path}.pendingOperation must be an object`);
+    }
+    assertNonEmptyString(pending.path, `${path}.pendingOperation.path`);
+    assertNonEmptyString(
+      pending.operationId,
+      `${path}.pendingOperation.operationId`,
+    );
+    if (pending.status !== "prepared" && pending.status !== "dispatching") {
+      throw shapeFailure(`${path}.pendingOperation.status is invalid`);
+    }
+    if (!isRecord(pending.implementation)) {
+      throw shapeFailure(
+        `${path}.pendingOperation.implementation must be an object`,
+      );
+    }
+  }
+}
+
+function assertBudgetShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be a budget state`);
+  }
+  for (const field of [
+    "calls",
+    "loopIterations",
+    "maxDepthObserved",
+  ] as const) {
+    if (
+      typeof value[field] !== "number" ||
+      !Number.isInteger(value[field]) ||
+      (value[field] as number) < 0
+    ) {
+      throw shapeFailure(`${path}.${field} must be a non-negative integer`);
+    }
+  }
+  if (!isRecord(value.effects)) {
+    throw shapeFailure(`${path}.effects must be an object`);
+  }
+  for (const [effectKey, entry] of Object.entries(value.effects)) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.reserved !== "number" ||
+      typeof entry.consumed !== "number" ||
+      !Number.isFinite(entry.reserved) ||
+      !Number.isFinite(entry.consumed) ||
+      entry.reserved < 0 ||
+      entry.consumed < 0
+    ) {
+      throw shapeFailure(
+        `${path}.effects.${effectKey} must contain non-negative totals`,
+      );
+    }
+  }
+}
+
+function assertReportShape(value: unknown, path: string): void {
+  if (!isRecord(value)) {
+    throw shapeFailure(`${path} must be an execution report`);
+  }
+  assertNonEmptyString(value.materialRef, `${path}.materialRef`);
+  assertRefShape(value.root, `${path}.root`);
+  assertNonEmptyString(
+    value.descriptionFingerprint,
+    `${path}.descriptionFingerprint`,
+  );
+  assertNonEmptyString(
+    value.interpreterVersion,
+    `${path}.interpreterVersion`,
+  );
+  if (typeof value.startedAt !== "number") {
+    throw shapeFailure(`${path}.startedAt must be a number`);
+  }
+  if (typeof value.status !== "string" || !REPORT_STATUSES.has(value.status)) {
+    throw shapeFailure(`${path}.status is invalid`);
+  }
+  if (!Array.isArray(value.calls)) {
+    throw shapeFailure(`${path}.calls must be an array`);
+  }
+  assertEffects(value.observedEffects, `${path}.observedEffects`);
+  assertEffects(value.expectedEffects, `${path}.expectedEffects`);
+  if (!Array.isArray(value.domainValidations)) {
+    throw shapeFailure(`${path}.domainValidations must be an array`);
+  }
+  if (!isRecord(value.budgetRequested)) {
+    throw shapeFailure(`${path}.budgetRequested must be an object`);
+  }
+  if (!isRecord(value.budgetGranted)) {
+    throw shapeFailure(`${path}.budgetGranted must be an object`);
+  }
+  assertBudgetShape(value.budgetConsumed, `${path}.budgetConsumed`);
+  if (!isRecord(value.validator)) {
+    throw shapeFailure(`${path}.validator must be an object`);
+  }
+  assertNonEmptyString(
+    value.validator.validatorId,
+    `${path}.validator.validatorId`,
+  );
+  assertNonEmptyString(
+    value.validator.validatorVersion,
+    `${path}.validator.validatorVersion`,
+  );
+  if (
+    typeof value.effectEnforcement !== "string" ||
+    !EFFECT_ENFORCEMENT.has(value.effectEnforcement)
+  ) {
+    throw shapeFailure(`${path}.effectEnforcement is invalid`);
+  }
+  if (
+    typeof value.completeness !== "string" ||
+    !COMPLETENESS.has(value.completeness)
+  ) {
+    throw shapeFailure(`${path}.completeness is invalid`);
+  }
+  assertStringArray(value.evidenceRefs, `${path}.evidenceRefs`);
+  assertStringArray(value.untriedPaths, `${path}.untriedPaths`);
+  assertEnvironmentShape(value.environment, `${path}.environment`);
+  assertBindingShape(value.binding, `${path}.binding`);
+}
+
+function assertMaterialShape(value: unknown): ExecutionMaterial {
+  if (!isRecord(value)) {
+    throw shapeFailure("execution material is not an object");
+  }
+  if (value.format !== EXECUTION_MATERIAL_FORMAT) {
+    throw shapeFailure("execution material format is unsupported");
+  }
+  if (value.schemaVersion !== EXECUTION_MATERIAL_SCHEMA_VERSION) {
+    throw executionFailure(
+      "unsupported_schema",
+      "execution material schema version is unsupported",
+    );
+  }
+  assertNonEmptyString(value.materialRef, "material.materialRef");
+  assertNonEmptyString(value.sessionId, "material.sessionId");
+  assertNonEmptyString(
+    value.descriptionFingerprint,
+    "material.descriptionFingerprint",
+  );
+  for (const field of ["version", "createdAt", "updatedAt"] as const) {
+    if (
+      typeof value[field] !== "number" ||
+      !Number.isInteger(value[field]) ||
+      (value[field] as number) < 0
+    ) {
+      throw shapeFailure(`material.${field} must be a non-negative integer`);
+    }
+  }
+  if (value.executionId !== null && !isNonEmptyString(value.executionId)) {
+    throw shapeFailure("material.executionId must be null or a string");
+  }
+  if (value.origin !== null && !isRecord(value.origin)) {
+    throw shapeFailure("material.origin must be null or an object");
+  }
+  assertDescriptionShape(value.description, "material.description");
+  assertBindingShape(value.binding, "material.binding");
+  assertEnvironmentShape(value.environment, "material.environment");
+  assertProgramShape(value.program, "material.program");
+  assertBudgetShape(value.budget, "material.budget");
+  assertReportShape(value.report, "material.report");
+  return value as unknown as ExecutionMaterial;
+}
+
+interface MaterialPersistence {
+  load(): Promise<ExecutionMaterial[]>;
+  save(material: ExecutionMaterial): Promise<void>;
+  remove(materialRef: string): Promise<void>;
+}
+
+function createStoreWithPersistence(
+  persistence: MaterialPersistence,
+): ExecutionMaterialStore {
+  const materials = new Map<string, ExecutionMaterial>();
+  let loaded = false;
+  let lifecycle: Promise<void> = Promise.resolve();
+
+  const withLock = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = lifecycle.then(task, task);
+    lifecycle = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  const ensureLoaded = async (): Promise<void> => {
+    if (loaded) {
+      return;
+    }
+    const stored = await persistence.load();
+    materials.clear();
+    for (const material of stored) {
+      materials.set(material.materialRef, material);
+    }
+    loaded = true;
+  };
+
+  const create = (
+    input: ExecutionMaterial,
+  ): Promise<MaterialCreateResult> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const material = assertMaterialShape(input);
+      if (material.version !== 0) {
+        throw executionFailure(
+          "invalid_input",
+          "new execution material must start at version 0",
+        );
+      }
+      const existing = materials.get(material.materialRef);
+      if (existing !== undefined) {
+        return sameMaterialIdentity(existing, material)
+          ? { kind: "existing", material: cloneMaterial(existing) }
+          : {
+              kind: "conflict",
+              reason:
+                "material reference already exists for a different invocation",
+              executionIds:
+                existing.executionId === null ? [] : [existing.executionId],
+            };
+      }
+      await persistence.save(material);
+      materials.set(material.materialRef, cloneMaterial(material));
+      return { kind: "created", material: cloneMaterial(material) };
+    });
+
+  const get = (materialRef: string): Promise<ExecutionMaterial | null> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const material = materials.get(materialRef);
+      return material === undefined ? null : cloneMaterial(material);
+    });
+
+  const findByExecutionId = (
+    executionId: string,
+  ): Promise<ExecutionMaterial | null> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const material = [...materials.values()].find(
+        (candidate) => candidate.executionId === executionId,
+      );
+      return material === undefined ? null : cloneMaterial(material);
+    });
+
+  const update = (
+    input: ExecutionMaterial,
+    expectedVersion: number,
+  ): Promise<void> =>
+    withLock(async () => {
+      await ensureLoaded();
+      const material = assertMaterialShape(input);
+      if (
+        !Number.isInteger(expectedVersion) ||
+        expectedVersion < 0 ||
+        material.version !== expectedVersion + 1
+      ) {
+        throw executionFailure(
+          "invalid_input",
+          "execution material version must advance by exactly one",
+        );
+      }
+      const existing = materials.get(material.materialRef);
+      if (existing === undefined) {
+        throw executionFailure(
+          "material_missing",
+          `execution material ${material.materialRef} does not exist`,
+        );
+      }
+      if (existing.version !== expectedVersion) {
+        throw executionFailure(
+          "material_conflict",
+          `execution material ${material.materialRef} is at version ${existing.version}`,
+        );
+      }
+      if (
+        existing.executionId !== null &&
+        material.executionId !== existing.executionId
+      ) {
+        throw executionFailure(
+          "material_conflict",
+          "execution id linkage is immutable once established",
+        );
+      }
+      if (
+        existing.sessionId !== material.sessionId ||
+        existing.descriptionFingerprint !== material.descriptionFingerprint ||
+        existing.createdAt !== material.createdAt ||
+        existing.binding.portId !== material.binding.portId ||
+        existing.binding.scopeId !== material.binding.scopeId
+      ) {
+        throw executionFailure(
+          "material_conflict",
+          "execution material identity fields are immutable",
+        );
+      }
+      if (material.updatedAt < existing.updatedAt) {
+        throw executionFailure(
+          "invalid_input",
+          "execution material updatedAt must not move backwards",
+        );
+      }
+      await persistence.save(material);
+      materials.set(material.materialRef, cloneMaterial(material));
+    });
+
+  const listPending = (limit: number): Promise<ExecutionMaterial[]> =>
+    withLock(async () => {
+      await ensureLoaded();
+      if (
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > MAX_PENDING_PAGE
+      ) {
+        throw executionFailure(
+          "invalid_input",
+          `pending material limit must be between 1 and ${MAX_PENDING_PAGE}`,
+        );
+      }
+      return [...materials.values()]
+        .filter((material) => !isTerminalMaterial(material))
+        .sort((left, right) => {
+          if (left.createdAt !== right.createdAt) {
+            return left.createdAt - right.createdAt;
+          }
+          return left.materialRef < right.materialRef ? -1 : 1;
+        })
+        .slice(0, limit)
+        .map(cloneMaterial);
+    });
+
+  const remove = (materialRef: string): Promise<void> =>
+    withLock(async () => {
+      await ensureLoaded();
+      await persistence.remove(materialRef);
+      materials.delete(materialRef);
+    });
+
+  return {
+    create,
+    get,
+    findByExecutionId,
+    update,
+    listPending,
+    delete: remove,
+  };
+}
+
+export function createInMemoryExecutionMaterialStore(): ExecutionMaterialStore {
+  return createStoreWithPersistence({
+    async load() {
+      return [];
+    },
+    async save() {
+      return undefined;
+    },
+    async remove() {
+      return undefined;
+    },
+  });
+}
+
+export interface FileExecutionMaterialStoreOptions {
+  readonly dataDir: string;
+}
+
+function fileNameFor(materialRef: string): string {
+  return `${encodeURIComponent(materialRef)}.json`;
+}
+
+function materialRefFromFileName(fileName: string): string | null {
+  if (!fileName.endsWith(".json")) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(fileName.slice(0, -5));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Durable material store. Writes use a temporary file, fsync, and rename so a
+ * crash cannot leave a partially written material as authoritative.
+ */
+export function createFileExecutionMaterialStore(
+  options: FileExecutionMaterialStoreOptions,
+): ExecutionMaterialStore {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.dataDir !== "string" ||
+    options.dataDir.length === 0
+  ) {
+    throw executionFailure(
+      "invalid_input",
+      "file material store dataDir must be a non-empty string",
+    );
+  }
+  const dataDir = options.dataDir;
+  let prepared: Promise<void> | undefined;
+
+  const ensureDir = async (): Promise<void> => {
+    if (prepared === undefined) {
+      prepared = mkdir(dataDir, { recursive: true }).then(
+        () => undefined,
+      );
+    }
+    try {
+      await prepared;
+    } catch (error) {
+      prepared = undefined;
+      throw executionFailure(
+        "persistence_failure",
+        "material store directory could not be created",
+        { cause: error },
+      );
+    }
+  };
+
+  return createStoreWithPersistence({
+    async load() {
+      let names: string[];
+      try {
+        await ensureDir();
+        names = await readdir(dataDir);
+      } catch (error) {
+        throw executionFailure(
+          "persistence_failure",
+          "material store directory is unreadable",
+          { cause: error },
+        );
+      }
+      const materials: ExecutionMaterial[] = [];
+      for (const name of names) {
+        const materialRef = materialRefFromFileName(name);
+        if (materialRef === null) {
+          continue;
+        }
+        try {
+          const raw = await readFile(join(dataDir, name), "utf8");
+          const envelope = JSON.parse(raw) as unknown;
+          if (
+            typeof envelope !== "object" ||
+            envelope === null ||
+            (envelope as { formatVersion?: unknown }).formatVersion !==
+              MATERIAL_FORMAT_VERSION
+          ) {
+            throw new Error("unsupported material record format");
+          }
+          const material = assertMaterialShape(
+            (envelope as { material?: unknown }).material,
+          );
+          if (material.materialRef !== materialRef) {
+            throw new Error(
+              "material record reference does not match its file name",
+            );
+          }
+          materials.push(material);
+        } catch (error) {
+          throw executionFailure(
+            "persistence_failure",
+            `material record ${name} is unreadable`,
+            { cause: error },
+          );
+        }
+      }
+      return materials;
+    },
+
+    async save(material) {
+      const path = join(dataDir, fileNameFor(material.materialRef));
+      const temporary = `${path}.tmp-${randomUUID()}`;
+      let handle: Awaited<ReturnType<typeof open>> | undefined;
+      try {
+        await ensureDir();
+        handle = await open(temporary, "w");
+        await handle.writeFile(
+          JSON.stringify({
+            formatVersion: MATERIAL_FORMAT_VERSION,
+            material,
+          }),
+          "utf8",
+        );
+        await handle.sync();
+        await handle.close();
+        handle = undefined;
+        await rename(temporary, path);
+      } catch (error) {
+        if (handle !== undefined) {
+          try {
+            await handle.close();
+          } catch {
+            // The primary failure already carries the diagnostic.
+          }
+        }
+        try {
+          await rm(temporary, { force: true });
+        } catch {
+          // The primary failure already carries the diagnostic.
+        }
+        throw executionFailure(
+          "persistence_failure",
+          `material ${material.materialRef} could not be saved`,
+          { cause: error, details: { materialRef: material.materialRef } },
+        );
+      }
+    },
+
+    async remove(materialRef) {
+      try {
+        await ensureDir();
+        await rm(join(dataDir, fileNameFor(materialRef)), { force: true });
+      } catch (error) {
+        throw executionFailure(
+          "persistence_failure",
+          `material ${materialRef} could not be removed`,
+          { cause: error, details: { materialRef } },
+        );
+      }
+    },
+  });
+}
+
+/** The report is the authoritative executable result artifact. */
+export function serializeReport(material: ExecutionMaterial): string {
+  return JSON.stringify(material.report, null, 2);
+}

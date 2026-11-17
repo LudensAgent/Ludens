@@ -1,0 +1,1844 @@
+/**
+ * L4 execution runtime.
+ *
+ * It admits a fixed description against the current trusted Adapter and
+ * grant, persists program/budget/report material, performs bounded base
+ * operations, and reports facts through its lifecycle subscription. It does
+ * not start L7 Runs, create P6 records, or choose goals/strategies.
+ *
+ * Batch L4-B implements the base-root path. Derived IR interpretation is
+ * added by L4-C; the admission and state model are shared.
+ */
+
+import { createHash } from "node:crypto";
+
+import type {
+  FixedExecutionNode,
+} from "@ludens/capabilities/resolution/fixed-description";
+import type {
+  AdapterEffectDeclaration,
+  AdapterEffectSettleRequest,
+  AdapterEnvironmentSnapshot,
+  AdapterOperationStatus,
+  BaseSkillImplementation,
+  CallOutput,
+  ExecutionBudgetState,
+  ExecutionCallReport,
+  ExecutionMaterial,
+  ExecutionMaterialStore,
+  ExecutionOriginRef,
+  ExecutionReport,
+  PendingOperation,
+  EffectEnforcement,
+  SkillAdapterPort,
+  SkillExecutionCancelOutcome,
+  SkillExecutionLifecycleEvent,
+  SkillExecutionLifecycleEventType,
+  SkillExecutionRuntime,
+  SkillExecutionStartInput,
+  SkillExecutionStartOutcome,
+  SkillExecutionStatus,
+  SkillExecutionStatusRecord,
+  SkillResultPage,
+} from "@ludens/execution/contracts";
+import {
+  EXECUTION_MATERIAL_FORMAT,
+  EXECUTION_MATERIAL_SCHEMA_VERSION,
+  INTERPRETER_VERSION,
+} from "@ludens/execution/contracts";
+import type { AdmissionResult } from "@ludens/execution/admission";
+import {
+  admitExecution,
+  mergeEffectLimits,
+} from "@ludens/execution/admission";
+import {
+  accountCall,
+  accountLoopIteration,
+  createBudgetState,
+  observeDepth,
+  releaseEffects,
+  reservedDeclarations,
+  reserveEffects,
+  settleEffects,
+} from "@ludens/execution/budget";
+import {
+  sameSkillRef,
+  skillRefKey,
+  verifyFixedDescription,
+} from "@ludens/execution/description";
+import {
+  interpretSkillIr,
+  type CallRequest,
+  type InterpreterHooks,
+  type NodeOutcome,
+} from "@ludens/execution/interpreter";
+import {
+  executionFailure,
+  isSkillExecutionError,
+} from "@ludens/execution/errors";
+import {
+  resultRefFor,
+  serializeReport,
+} from "@ludens/execution/material-store";
+
+const ROOT_PATH = "root";
+const DEFAULT_RESULT_BYTES = 16_384;
+const MAX_RESULT_BYTES = 64_000;
+
+export interface SkillExecutionRuntimeOptions {
+  readonly store: ExecutionMaterialStore;
+  readonly clock?: () => number;
+}
+
+export interface ExecutionMaterialDraft {
+  readonly materialRef: string;
+  readonly sessionId: string;
+  readonly origin: ExecutionOriginRef;
+  readonly description: ExecutionMaterial["description"];
+  readonly binding: ExecutionMaterial["binding"];
+  readonly environment: AdapterEnvironmentSnapshot;
+  readonly expectedEffects?: readonly AdapterEffectDeclaration[];
+  readonly interpreterVersion?: string;
+  readonly clock?: () => number;
+}
+
+/**
+ * Build the immutable invocation material that must be persisted before P6
+ * dispatch. The description is structurally verified here; full admission
+ * against the live Adapter happens again in `start`.
+ */
+export function createExecutionMaterial(
+  input: ExecutionMaterialDraft,
+): ExecutionMaterial {
+  verifyFixedDescription(input.description);
+  const now = input.clock?.() ?? Date.now();
+  const report: ExecutionReport = {
+    executionId: "",
+    materialRef: input.materialRef,
+    root: input.description.root,
+    descriptionFingerprint: input.description.fingerprint,
+    interpreterVersion: input.interpreterVersion ?? INTERPRETER_VERSION,
+    startedAt: now,
+    status: "queued",
+    calls: [],
+    observedEffects: [],
+    expectedEffects: [...(input.expectedEffects ?? [])],
+    domainValidations: [],
+    budgetRequested: input.description.budget.request,
+    budgetGranted: input.description.budget.granted,
+    budgetConsumed: createBudgetState(),
+    validator: input.description.validator,
+    effectEnforcement: "none",
+    completeness: "unknown",
+    evidenceRefs: [resultRefFor(input.materialRef)],
+    untriedPaths: [],
+    environment: input.environment,
+    binding: input.binding,
+  };
+  return {
+    format: EXECUTION_MATERIAL_FORMAT,
+    schemaVersion: EXECUTION_MATERIAL_SCHEMA_VERSION,
+    materialRef: input.materialRef,
+    executionId: null,
+    sessionId: input.sessionId,
+    origin: input.origin,
+    description: input.description,
+    descriptionFingerprint: input.description.fingerprint,
+    binding: input.binding,
+    environment: input.environment,
+    interpreterVersion: input.interpreterVersion ?? INTERPRETER_VERSION,
+    expectedEffects: [...(input.expectedEffects ?? [])],
+    program: {
+      phase: "admitted",
+      programCounter: [],
+      calls: {},
+      cancellationRequested: false,
+      completedLoopIterations: [],
+      trace: [],
+    },
+    budget: createBudgetState(),
+    report,
+    version: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function operationIdFor(executionId: string, path: string): string {
+  return `op_${createHash("sha256")
+    .update(`${executionId}|${path}`)
+    .digest("hex")}`;
+}
+
+function isTerminalStatus(
+  status: SkillExecutionStatus,
+): status is "completed" | "failed" | "cancelled" {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled"
+  );
+}
+
+/**
+ * One Adapter-to-Skill status mapping. An unconfirmed cancellation or an
+ * unknown operation is never terminal; a confirmed one keeps its own status.
+ */
+type OutcomeStatus = "completed" | "failed" | "cancelled" | "unknown";
+
+interface BaseOperationResult {
+  readonly outcome: NodeOutcome;
+  readonly callOutput?: CallOutput;
+  readonly budget: ExecutionBudgetState;
+  readonly pendingOperation?: PendingOperation;
+}
+
+/**
+ * Best-effort Adapter settlement. The operation fact and the L4 ledger are
+ * already authoritative, so settlement failure cannot rewrite them.
+ */
+async function settleAdapterEffects(
+  adapter: SkillAdapterPort,
+  request: AdapterEffectSettleRequest,
+): Promise<void> {
+  if (adapter.settleEffect === undefined) {
+    return;
+  }
+  try {
+    await adapter.settleEffect(request);
+  } catch {
+    // Intentionally ignored; execution facts remain authoritative.
+  }
+}
+
+function outcomeStatus(result: {
+  readonly status: AdapterOperationStatus;
+  readonly effectsKnown: boolean;
+}): {
+  readonly status: OutcomeStatus;
+  readonly unknownOutcome: boolean;
+} {
+  const unknownOutcome =
+    result.status === "unknown" ||
+    (result.status === "cancelled" && !result.effectsKnown);
+  const status: OutcomeStatus = unknownOutcome
+    ? "unknown"
+    : result.status === "completed"
+      ? "completed"
+      : result.status === "cancelled"
+        ? "cancelled"
+        : "failed";
+  return { status, unknownOutcome };
+}
+
+function summaryFor(material: ExecutionMaterial): string {
+  const report = material.report;
+  if (report.status === "completed") {
+    return `Skill execution ${material.executionId ?? ""} completed.`;
+  }
+  if (report.status === "failed") {
+    return report.error === undefined
+      ? `Skill execution ${material.executionId ?? ""} failed.`
+      : `Skill execution ${material.executionId ?? ""} failed: ${report.error.code}.`;
+  }
+  if (report.status === "cancelled") {
+    return `Skill execution ${material.executionId ?? ""} was cancelled.`;
+  }
+  if (report.status === "unknown") {
+    return `Skill execution ${material.executionId ?? ""} outcome is unknown.`;
+  }
+  return `Skill execution ${material.executionId ?? ""} is ${report.status}.`;
+}
+
+function eventTypeFor(
+  status: SkillExecutionStatus,
+): SkillExecutionLifecycleEventType {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+    case "unknown":
+    case "running":
+    case "queued":
+      return status === "unknown" ? "important_event" : "progress";
+  }
+}
+
+function resultRefsFor(material: ExecutionMaterial): readonly string[] {
+  return [resultRefFor(material.materialRef)];
+}
+
+function effectBoundaryUnknown(material: ExecutionMaterial): boolean {
+  return Object.values(material.program.calls).some(
+    (call) => call.effectsKnown === false,
+  );
+}
+
+function outcomeFromCallOutput(memo: CallOutput): NodeOutcome {
+  if (memo.status === "completed" || memo.status === "derived") {
+    return {
+      status: "completed",
+      ...(memo.output === undefined ? {} : { output: memo.output }),
+    };
+  }
+  return {
+    status:
+      memo.status === "cancelled"
+        ? "cancelled"
+        : memo.status === "unknown"
+          ? "unknown"
+          : "failed",
+    code: memo.error?.code ?? "operation_recovered",
+    message: memo.error?.message ?? memo.summary,
+  };
+}
+
+function errorFor(
+  error: unknown,
+): { code: string; message: string } {
+  if (isSkillExecutionError(error)) {
+    return { code: error.code, message: error.message };
+  }
+  return {
+    code: "interpreter_failure",
+    message: error instanceof Error ? error.message : "unknown failure",
+  };
+}
+
+function statusRecord(
+  material: ExecutionMaterial,
+): SkillExecutionStatusRecord {
+  const report = material.report;
+  return {
+    executionId: material.executionId ?? "",
+    status: report.status,
+    summary: summaryFor(material),
+    updatedAt: material.updatedAt,
+    resultRefs: resultRefsFor(material),
+    completeness: report.completeness,
+    ...(report.error === undefined ? {} : { error: report.error }),
+  };
+}
+
+interface ActiveExecution {
+  readonly executionId: string;
+  readonly materialRef: string;
+  material: ExecutionMaterial;
+  readonly controller: AbortController;
+  task?: Promise<void>;
+  lock: Promise<void>;
+}
+
+export function createSkillExecutionRuntime(
+  options: SkillExecutionRuntimeOptions,
+): SkillExecutionRuntime {
+  const store = options.store;
+  const clock = options.clock ?? (() => Date.now());
+  const active = new Map<string, ActiveExecution>();
+  const starting = new Map<
+    string,
+    Promise<SkillExecutionStartOutcome>
+  >();
+  const listeners = new Set<
+    (event: SkillExecutionLifecycleEvent) => void
+  >();
+  let shutDown = false;
+
+  const emit = (material: ExecutionMaterial): void => {
+    const event: SkillExecutionLifecycleEvent = {
+      eventId: `${material.executionId ?? material.materialRef}:${material.version}:${material.report.status}`,
+      executionId: material.executionId ?? "",
+      revision: material.version,
+      occurredAt: material.updatedAt,
+      type: eventTypeFor(material.report.status),
+      summary: summaryFor(material),
+      status: material.report.status,
+      resultRefs: resultRefsFor(material),
+    };
+    for (const listener of listeners) {
+      try {
+        listener(event);
+      } catch {
+        // A lifecycle observer must not break execution.
+      }
+    }
+  };
+
+  const withRecordLock = <T>(
+    record: ActiveExecution,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    const run = record.lock.then(task, task);
+    record.lock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  /**
+   * Persist a derived material snapshot. The projection must leave identity
+   * fields untouched; this function owns version and updatedAt.
+   */
+  const mutate = (
+    record: ActiveExecution,
+    project: (material: ExecutionMaterial) => ExecutionMaterial,
+  ): Promise<void> =>
+    withRecordLock(record, async () => {
+      const next = project(record.material);
+      if (next === record.material) {
+        return;
+      }
+      const persisted: ExecutionMaterial = {
+        ...next,
+        version: record.material.version + 1,
+        updatedAt: clock(),
+      };
+      await store.update(persisted, record.material.version);
+      record.material = persisted;
+      emit(persisted);
+    });
+
+  const loadMaterial = async (
+    executionId: string,
+    materialRef?: string,
+  ): Promise<ExecutionMaterial | null> => {
+    if (materialRef !== undefined) {
+      const byRef = await store.get(materialRef);
+      if (byRef !== null) {
+        return byRef;
+      }
+    }
+    return store.findByExecutionId(executionId);
+  };
+
+  /**
+   * Query the Adapter for a previously dispatched operation and fold the
+   * confirmed fact into the material. Returning null means the outcome cannot
+   * be confirmed and the operation must stay unknown rather than replay.
+   */
+  const reconcilePending = async (
+    material: ExecutionMaterial,
+    input: SkillExecutionStartInput,
+    signal: AbortSignal,
+  ): Promise<SkillExecutionStartOutcome | null> => {
+    const pending = material.program.pendingOperation;
+    if (
+      pending === undefined ||
+      input.adapter.getOperationStatus === undefined
+    ) {
+      return null;
+    }
+    let lookup;
+    try {
+      lookup = await input.adapter.getOperationStatus(
+        pending.operationId,
+        signal,
+      );
+    } catch {
+      return null;
+    }
+    if (lookup.status !== "known" || lookup.result === undefined) {
+      return null;
+    }
+    const result = lookup.result;
+    const { status, unknownOutcome } = outcomeStatus(result);
+    const needsReconciliation = unknownOutcome || !result.effectsKnown;
+    const rootNode = material.description.nodes.find((node) =>
+      sameSkillRef(node.ref, material.description.root),
+    );
+    const ref = rootNode?.ref ?? material.description.root;
+    const reserved = reservedDeclarations(material.budget);
+    let budget = material.budget;
+    if (!unknownOutcome && result.effectsKnown) {
+      budget =
+        result.status === "rejected"
+          ? releaseEffects(budget, reserved)
+          : settleEffects(budget, reserved, result.consumedEffects);
+      if (result.status !== "rejected") {
+        await settleAdapterEffects(input.adapter, {
+          operationId: pending.operationId,
+          reserved,
+          consumed: result.consumedEffects,
+          outcome: result.status,
+        });
+      }
+    }
+    const callOutput: CallOutput = {
+      path: pending.path,
+      callId: pending.path,
+      ref,
+      status: result.status,
+      ...(result.output === undefined ? {} : { output: result.output }),
+      summary: result.summary,
+      observedAt: result.observedAt,
+      evidence: [...result.evidence],
+      consumedEffects: [...result.consumedEffects],
+    };
+    const alreadyReported = material.report.calls.some(
+      (call) => call.path === pending.path,
+    );
+    const calls = alreadyReported
+      ? material.report.calls
+      : [
+          ...material.report.calls,
+          {
+            path: pending.path,
+            callId: pending.path,
+            ref,
+            kind: rootNode?.kind ?? ("base" as const),
+            status: result.status,
+            operationId: pending.operationId,
+            summary: result.summary,
+            observedAt: result.observedAt,
+            evidence: [...result.evidence],
+            consumedEffects: [...result.consumedEffects],
+          },
+        ];
+    const observedEffects = alreadyReported
+      ? material.report.observedEffects
+      : [
+          ...material.report.observedEffects,
+          ...result.consumedEffects,
+        ];
+    const next: ExecutionMaterial = {
+      ...material,
+      executionId: input.executionId,
+      program: {
+        ...material.program,
+        phase: status,
+        calls: {
+          ...material.program.calls,
+          [pending.path]: callOutput,
+        },
+        ...(needsReconciliation
+          ? { pendingOperation: pending }
+          : { pendingOperation: undefined }),
+      },
+      budget,
+      report: {
+        ...material.report,
+        executionId: input.executionId,
+        status,
+        ...(unknownOutcome
+          ? {
+              error: {
+                code: "operation_unknown",
+                message: result.summary,
+              },
+              stopReason: "unknown_side_effect_pending_reconciliation",
+            }
+          : status === "completed"
+            ? { error: undefined, stopReason: undefined }
+            : {
+                error: {
+                  code: result.error?.code ?? "operation_failed",
+                  message: result.error?.message ?? result.summary,
+                },
+                stopReason: "adapter_reconciled",
+              }),
+        ...(unknownOutcome
+          ? {}
+          : { endedAt: clock() }),
+        calls,
+        observedEffects,
+        budgetConsumed: budget,
+        completeness: unknownOutcome
+          ? "unknown"
+          : status === "completed"
+            ? "complete"
+            : "partial",
+      },
+      version: material.version + 1,
+      updatedAt: clock(),
+    };
+    try {
+      await store.update(next, material.version);
+    } catch {
+      return null;
+    }
+    return {
+      kind: "accepted",
+      executionId: input.executionId,
+      status,
+      summary: summaryFor(next),
+    };
+  };
+
+  const finish = async (
+    record: ActiveExecution,
+    outcome: {
+      readonly status: OutcomeStatus;
+      readonly summary: string;
+      readonly error?: { code: string; message: string };
+      readonly stopReason?: string;
+      readonly output?: unknown;
+      readonly budget: ExecutionMaterial["budget"];
+      readonly completeness: ExecutionMaterial["report"]["completeness"];
+      readonly untriedPaths?: readonly string[];
+      readonly pendingOperation?: ExecutionMaterial["program"]["pendingOperation"];
+    },
+  ): Promise<void> => {
+    await mutate(record, (material) => ({
+      ...material,
+      program: {
+        ...material.program,
+        phase: outcome.status,
+        ...(outcome.pendingOperation === undefined
+          ? { pendingOperation: undefined }
+          : { pendingOperation: outcome.pendingOperation }),
+      },
+      budget: outcome.budget,
+      report: {
+        ...material.report,
+        endedAt: clock(),
+        status: outcome.status,
+        ...(outcome.stopReason === undefined
+          ? {}
+          : { stopReason: outcome.stopReason }),
+        ...(outcome.error === undefined
+          ? { error: undefined }
+          : { error: outcome.error }),
+        ...(outcome.output === undefined
+          ? {}
+          : { output: outcome.output }),
+        budgetConsumed: outcome.budget,
+        completeness: outcome.completeness,
+        untriedPaths:
+          outcome.untriedPaths ?? material.report.untriedPaths,
+      },
+    }));
+  };
+
+  const descriptionInputs = (
+    record: ActiveExecution,
+  ): Readonly<Record<string, unknown>> => {
+    const raw = record.material.description.inputs;
+    return typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Readonly<Record<string, unknown>>)
+      : {};
+  };
+
+  const recordCallEvidence = async (
+    record: ActiveExecution,
+    callOutput: CallOutput,
+    callReport: ExecutionCallReport,
+    observedEffects: readonly AdapterEffectDeclaration[],
+    domainValidations: ExecutionReport["domainValidations"],
+    budget: ExecutionBudgetState,
+    effectEnforcement: EffectEnforcement,
+    pendingOperation: PendingOperation | undefined,
+  ): Promise<void> => {
+    await mutate(record, (current) => {
+      const alreadyReported = current.report.calls.some(
+        (call) => call.path === callReport.path,
+      );
+      return {
+        ...current,
+        budget,
+        program: {
+          ...current.program,
+          calls: {
+            ...current.program.calls,
+            [callOutput.path]: callOutput,
+          },
+          ...(pendingOperation === undefined
+            ? { pendingOperation: undefined }
+            : { pendingOperation }),
+        },
+        report: {
+          ...current.report,
+          effectEnforcement,
+          budgetConsumed: budget,
+          calls: alreadyReported
+            ? current.report.calls
+            : [...current.report.calls, callReport],
+          observedEffects: alreadyReported
+            ? current.report.observedEffects
+            : [...current.report.observedEffects, ...observedEffects],
+          domainValidations,
+        },
+      };
+    });
+  };
+
+  /**
+   * Execute exactly one base operation. The caller owns IR-level call and
+   * depth accounting; this function owns authorization, effect reservation,
+   * dispatch evidence, settlement, and memoizable call output.
+   */
+  const runBaseOperation = async (
+    record: ActiveExecution,
+    node: Extract<FixedExecutionNode, { kind: "base" }>,
+    inputs: Readonly<Record<string, unknown>>,
+    path: string,
+    callId: string,
+    depth: number,
+    chargeCallBudget: boolean,
+    admission: AdmissionResult,
+    input: SkillExecutionStartInput,
+    signal: AbortSignal,
+  ): Promise<BaseOperationResult> => {
+    const implementation = admission.implementations.get(
+      skillRefKey(node.ref),
+    );
+    if (implementation === undefined) {
+      return {
+        outcome: {
+          status: "failed",
+          code: "binding_unavailable",
+          message: "base implementation is unavailable",
+        },
+        budget: record.material.budget,
+      };
+    }
+
+    await mutate(record, (current) => ({
+      ...current,
+      program: {
+        ...current.program,
+        phase: "running",
+        programCounter: [path],
+      },
+      report: { ...current.report, status: "running" },
+    }));
+    if (signal.aborted || record.material.program.cancellationRequested) {
+      return {
+        outcome: {
+          status: "cancelled",
+          code: "cancelled",
+          message: "execution was cancelled before dispatch",
+        },
+        budget: record.material.budget,
+      };
+    }
+
+    const declaredEffects =
+      implementation.declareEffects === undefined
+        ? []
+        : implementation.declareEffects(inputs);
+    const grantAuthority = input.grantAuthority;
+    if (grantAuthority === undefined) {
+      return {
+        outcome: {
+          status: "failed",
+          code: "permission_denied",
+          message: "no trusted grant authority is available",
+        },
+        budget: record.material.budget,
+      };
+    }
+    let effectiveLimits = admission.effectLimits;
+    const decision = await grantAuthority.check(
+      {
+        sessionId: record.material.sessionId,
+        grantRef: record.material.description.authorization.grantRef,
+        root: record.material.description.root,
+        requiredNamespaces:
+          record.material.description.authorization.requiredNamespaces,
+        operation: {
+          implementation: implementation.identity,
+          namespace: node.ref.namespace,
+          inputs,
+        },
+      },
+      signal,
+    );
+    if (!decision.allowed) {
+      return {
+        outcome: {
+          status: "failed",
+          code: "permission_denied",
+          message: decision.reason,
+        },
+        budget: record.material.budget,
+      };
+    }
+    if (!decision.allowedNamespaces.includes(node.ref.namespace)) {
+      return {
+        outcome: {
+          status: "failed",
+          code: "permission_denied",
+          message: `the action namespace ${node.ref.namespace} is no longer granted`,
+        },
+        budget: record.material.budget,
+      };
+    }
+    if (decision.effectLimits !== undefined) {
+      effectiveLimits = mergeEffectLimits(
+        decision.effectLimits,
+        effectiveLimits,
+      );
+    }
+
+    let budget = record.material.budget;
+    try {
+      budget = reserveEffects(budget, declaredEffects, effectiveLimits);
+    } catch (error) {
+      const failure = errorFor(error);
+      return {
+        outcome: {
+          status: "failed",
+          code: failure.code,
+          message: failure.message,
+        },
+        budget,
+      };
+    }
+
+    let effectEnforcement: EffectEnforcement =
+      declaredEffects.length === 0 ? "none" : "estimated";
+    const operationId = operationIdFor(record.executionId, path);
+    if (
+      input.adapter.reserveEffect !== undefined &&
+      declaredEffects.length > 0
+    ) {
+      let reply;
+      try {
+        reply = await input.adapter.reserveEffect({
+          operationId,
+          implementation: implementation.identity,
+          effects: declaredEffects,
+          signal,
+        });
+      } catch {
+        return {
+          outcome: {
+            status: "failed",
+            code: "adapter_unavailable",
+            message: "the Adapter effect reservation is unavailable",
+          },
+          budget: releaseEffects(budget, declaredEffects),
+        };
+      }
+      if (reply.kind === "rejected") {
+        return {
+          outcome: {
+            status: "failed",
+            code: "effect_budget_exhausted",
+            message: reply.reason,
+          },
+          budget: releaseEffects(budget, declaredEffects),
+        };
+      }
+      effectEnforcement =
+        reply.kind === "reserved" ? "strict" : "estimated";
+    }
+
+    if (signal.aborted || record.material.program.cancellationRequested) {
+      await settleAdapterEffects(input.adapter, {
+        operationId,
+        reserved: declaredEffects,
+        consumed: [],
+        outcome: "cancelled",
+      });
+      return {
+        outcome: {
+          status: "cancelled",
+          code: "cancelled",
+          message: "execution was cancelled before dispatch",
+        },
+        budget: releaseEffects(budget, declaredEffects),
+      };
+    }
+    // Count the call only once dispatch is certain: a denied, unreserved, or
+    // cancelled operation must not appear as an executed call. A base root is
+    // recorded but not charged against the zero IR call-site budget.
+    try {
+      budget = chargeCallBudget
+        ? observeDepth(
+            accountCall(
+              budget,
+              record.material.description.budget.granted,
+            ),
+            depth,
+            record.material.description.budget.granted,
+          )
+        : { ...budget, calls: budget.calls + 1 };
+    } catch (error) {
+      const failure = errorFor(error);
+      await settleAdapterEffects(input.adapter, {
+        operationId,
+        reserved: declaredEffects,
+        consumed: [],
+        outcome: "failed",
+      });
+      return {
+        outcome: {
+          status: "failed",
+          code: failure.code,
+          message: failure.message,
+        },
+        budget: releaseEffects(budget, declaredEffects),
+      };
+    }
+
+    await mutate(record, (current) => ({
+      ...current,
+      budget,
+      report: { ...current.report, effectEnforcement },
+      program: {
+        ...current.program,
+        pendingOperation: {
+          path,
+          operationId,
+          implementation: implementation.identity,
+          status: "prepared",
+          preparedAt: clock(),
+        },
+      },
+    }));
+    await mutate(record, (current) => ({
+      ...current,
+      program: {
+        ...current.program,
+        pendingOperation: {
+          path,
+          operationId,
+          implementation: implementation.identity,
+          status: "dispatching",
+          preparedAt: current.program.pendingOperation?.preparedAt ?? clock(),
+        },
+      },
+    }));
+
+    let result;
+    try {
+      result = await implementation.invoke({
+        operationId,
+        implementation: implementation.identity,
+        inputs,
+        reservedEffects: declaredEffects,
+        signal,
+      });
+    } catch (error) {
+      const failure = errorFor(error);
+      const observedAt = clock();
+      const callOutput: CallOutput = {
+        path,
+        callId,
+        ref: node.ref,
+        status: "unknown",
+        summary: failure.message,
+        observedAt,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: false,
+        error: { code: "operation_unknown", message: failure.message },
+      };
+      const callReport: ExecutionCallReport = {
+        path,
+        callId,
+        ref: node.ref,
+        kind: "base",
+        status: "unknown",
+        operationId,
+        summary: failure.message,
+        observedAt,
+        evidence: [],
+        consumedEffects: [],
+      };
+      const pending = record.material.program.pendingOperation;
+      await recordCallEvidence(
+        record,
+        callOutput,
+        callReport,
+        [],
+        record.material.report.domainValidations,
+        budget,
+        effectEnforcement,
+        pending,
+      );
+      return {
+        outcome: {
+          status: "unknown",
+          code: "operation_unknown",
+          message: failure.message,
+        },
+        callOutput,
+        budget,
+        ...(pending === undefined ? {} : { pendingOperation: pending }),
+      };
+    }
+
+    const observedAt = result.observedAt;
+    const callOutput: CallOutput = {
+      path,
+      callId,
+      ref: node.ref,
+      status: result.status,
+      ...(result.output === undefined ? {} : { output: result.output }),
+      summary: result.summary,
+      observedAt,
+      evidence: [...result.evidence],
+      consumedEffects: [...result.consumedEffects],
+      effectsKnown: result.effectsKnown,
+      ...(result.error === undefined ? {} : { error: result.error }),
+    };
+    const callReport: ExecutionCallReport = {
+      path,
+      callId,
+      ref: node.ref,
+      kind: "base",
+      status: result.status,
+      operationId,
+      summary: result.summary,
+      observedAt,
+      evidence: [...result.evidence],
+      consumedEffects: [...result.consumedEffects],
+    };
+    let domainValidations = record.material.report.domainValidations;
+    if (input.adapter.validate !== undefined) {
+      try {
+        const validation = await input.adapter.validate({
+          operationId,
+          expected: { ref: node.ref, inputs },
+          observed: {
+            status: result.status,
+            output: result.output ?? null,
+          },
+          signal,
+        });
+        domainValidations = [...domainValidations, validation];
+      } catch {
+        // Adapter validation unavailability does not rewrite execution facts.
+      }
+    }
+
+    if (result.status === "unknown" || !result.effectsKnown) {
+      const { status, unknownOutcome } = outcomeStatus(result);
+      const pending = record.material.program.pendingOperation;
+      await recordCallEvidence(
+        record,
+        callOutput,
+        callReport,
+        result.consumedEffects,
+        domainValidations,
+        budget,
+        effectEnforcement,
+        pending,
+      );
+      const outcome: NodeOutcome =
+        status === "completed"
+          ? { status: "completed", output: result.output }
+          : {
+              status:
+                status === "cancelled"
+                  ? "cancelled"
+                  : status === "unknown"
+                    ? "unknown"
+                    : "failed",
+              code: unknownOutcome
+                ? "operation_unknown"
+                : (result.error?.code ?? "operation_failed"),
+              message: result.error?.message ?? result.summary,
+            };
+      return {
+        outcome,
+        callOutput,
+        budget,
+        ...(pending === undefined ? {} : { pendingOperation: pending }),
+      };
+    }
+
+    if (result.status === "rejected") {
+      const released = releaseEffects(budget, declaredEffects);
+      await settleAdapterEffects(input.adapter, {
+        operationId,
+        reserved: declaredEffects,
+        consumed: [],
+        outcome: result.status,
+      });
+      await recordCallEvidence(
+        record,
+        callOutput,
+        callReport,
+        result.consumedEffects,
+        domainValidations,
+        released,
+        effectEnforcement,
+        undefined,
+      );
+      return {
+        outcome: {
+          status: "failed",
+          code: result.error?.code ?? "operation_rejected",
+          message: result.error?.message ?? result.summary,
+        },
+        callOutput,
+        budget: released,
+      };
+    }
+
+    const settled = settleEffects(
+      budget,
+      declaredEffects,
+      result.consumedEffects,
+    );
+    await settleAdapterEffects(input.adapter, {
+      operationId,
+      reserved: declaredEffects,
+      consumed: result.consumedEffects,
+      outcome: result.status,
+    });
+    await recordCallEvidence(
+      record,
+      callOutput,
+      callReport,
+      result.consumedEffects,
+      domainValidations,
+      settled,
+      effectEnforcement,
+      undefined,
+    );
+    const { status } = outcomeStatus(result);
+    const outcome: NodeOutcome =
+      status === "completed"
+        ? { status: "completed", output: result.output }
+        : {
+            status:
+              status === "cancelled"
+                ? "cancelled"
+                : status === "unknown"
+                  ? "unknown"
+                  : "failed",
+            code: result.error?.code ?? "operation_failed",
+            message: result.error?.message ?? result.summary,
+          };
+    return { outcome, callOutput, budget: settled };
+  };
+
+  const recordDerivedCall = async (
+    record: ActiveExecution,
+    request: CallRequest,
+    outcome: NodeOutcome,
+  ): Promise<void> => {
+    const callReport: ExecutionCallReport = {
+      path: request.path,
+      callId: request.callId,
+      ref: request.ref,
+      kind: "derived",
+      status: outcome.status === "completed" ? "derived" : outcome.status,
+      summary:
+        outcome.status === "completed"
+          ? "derived Skill completed"
+          : outcome.message,
+      evidence: [],
+      consumedEffects: [],
+    };
+    const callOutput: CallOutput | undefined =
+      outcome.status === "completed"
+        ? {
+            path: request.path,
+            callId: request.callId,
+            ref: request.ref,
+            status: "derived",
+            ...(outcome.output === undefined
+              ? {}
+              : { output: outcome.output }),
+            summary: "derived Skill completed",
+            observedAt: clock(),
+            evidence: [],
+            consumedEffects: [],
+          }
+        : undefined;
+    await mutate(record, (current) => {
+      if (
+        current.report.calls.some((call) => call.path === request.path)
+      ) {
+        return current;
+      }
+      return {
+        ...current,
+        program:
+          callOutput === undefined
+            ? current.program
+            : {
+                ...current.program,
+                calls: {
+                  ...current.program.calls,
+                  [request.path]: callOutput,
+                },
+              },
+        report: {
+          ...current.report,
+          calls: [...current.report.calls, callReport],
+        },
+      };
+    });
+  };
+
+  const finishBaseOutcome = async (
+    record: ActiveExecution,
+    result: BaseOperationResult,
+  ): Promise<void> => {
+    const outcome = result.outcome;
+    const calls = record.material.report.calls;
+    const boundary = effectBoundaryUnknown(record.material);
+    const completeness =
+      outcome.status === "completed"
+        ? boundary
+          ? "unknown"
+          : "complete"
+        : outcome.status === "unknown" || boundary
+          ? "unknown"
+          : calls.length > 0
+            ? "partial"
+            : "unknown";
+    await finish(record, {
+      status: outcome.status,
+      summary:
+        outcome.status === "completed"
+          ? "base Skill execution completed."
+          : outcome.message,
+      ...(outcome.status === "completed"
+        ? { output: outcome.output }
+        : outcome.status === "cancelled"
+          ? {}
+          : {
+              error: {
+                code: outcome.code,
+                message: outcome.message,
+              },
+            }),
+      ...(outcome.status === "completed"
+        ? boundary
+          ? { stopReason: "effect_boundary_unknown" }
+          : {}
+        : { stopReason: outcome.status }),
+      budget: result.budget,
+      completeness,
+      ...(result.pendingOperation === undefined
+        ? {}
+        : { pendingOperation: result.pendingOperation }),
+    });
+  };
+
+  const runDerivedRoot = async (
+    record: ActiveExecution,
+    rootNode: Extract<FixedExecutionNode, { kind: "derived" }>,
+    admission: AdmissionResult,
+    input: SkillExecutionStartInput,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    const granted = record.material.description.budget.granted;
+    const accountCallAndDepth = async (depth: number): Promise<void> => {
+      const next = observeDepth(
+        accountCall(record.material.budget, granted),
+        depth,
+        granted,
+      );
+      await mutate(record, (current) => ({
+        ...current,
+        budget: next,
+        report: { ...current.report, budgetConsumed: next },
+      }));
+    };
+    const hooks: InterpreterHooks = {
+      accountCall: accountCallAndDepth,
+      async accountLoopIteration() {
+        const next = accountLoopIteration(
+          record.material.budget,
+          granted,
+        );
+        await mutate(record, (current) => ({
+          ...current,
+          budget: next,
+          report: { ...current.report, budgetConsumed: next },
+        }));
+      },
+      memoized(path) {
+        return record.material.program.calls[path];
+      },
+      loopIterationCompleted(path) {
+        return (
+          record.material.program.completedLoopIterations ?? []
+        ).includes(path);
+      },
+      async recordLoopIteration(path) {
+        await mutate(record, (current) => {
+          const completed = current.program.completedLoopIterations ?? [];
+          return completed.includes(path)
+            ? current
+            : {
+                ...current,
+                program: {
+                  ...current.program,
+                  completedLoopIterations: [...completed, path],
+                },
+              };
+        });
+      },
+      async nodeEntered(path, nodeType) {
+        await mutate(record, (current) => {
+          const trace = current.program.trace ?? [];
+          if (trace.length >= 512) {
+            return current;
+          }
+          return {
+            ...current,
+            program: {
+              ...current.program,
+              trace: [...trace, { path, node: nodeType }],
+            },
+          };
+        });
+      },
+      async checkpoint(path) {
+        await mutate(record, (current) =>
+          current.program.programCounter[0] === path
+            ? current
+            : {
+                ...current,
+                program: {
+                  ...current.program,
+                  programCounter: [path],
+                },
+              },
+        );
+      },
+      checkCancelled() {
+        if (
+          signal.aborted ||
+          record.material.program.cancellationRequested
+        ) {
+          throw executionFailure(
+            "cancelled",
+            "execution was cancelled",
+          );
+        }
+      },
+      async callBase(request, node) {
+        // The interpreter checks completed/terminal memo first. Accounting
+        // happens inside runBaseOperation once dispatch is certain.
+        const result = await runBaseOperation(
+          record,
+          node,
+          request.inputs,
+          request.path,
+          request.callId,
+          request.depth,
+          true,
+          admission,
+          input,
+          signal,
+        );
+        return result.outcome;
+      },
+      async recordDerivedCall(request, outcome) {
+        await recordDerivedCall(record, request, outcome);
+      },
+    };
+
+    const result = await interpretSkillIr(
+      { nodes: admission.nodes, hooks },
+      rootNode.derived.ir,
+      descriptionInputs(record),
+      "root",
+      0,
+    );
+    const outcome = result.outcome;
+    const boundary = effectBoundaryUnknown(record.material);
+    if (outcome.status === "completed") {
+      await finish(record, {
+        status: "completed",
+        summary: "derived Skill execution completed.",
+        output: outcome.output,
+        ...(boundary
+          ? { stopReason: "effect_boundary_unknown" }
+          : outcome.stopReason === undefined
+            ? {}
+            : { stopReason: outcome.stopReason }),
+        budget: record.material.budget,
+        completeness: boundary ? "unknown" : "complete",
+        untriedPaths: result.untriedPaths,
+        ...(record.material.program.pendingOperation === undefined
+          ? {}
+          : {
+              pendingOperation:
+                record.material.program.pendingOperation,
+            }),
+      });
+      return;
+    }
+    const status = outcome.status;
+    const completeness =
+      status === "unknown" || boundary
+        ? "unknown"
+        : record.material.report.calls.length > 0
+          ? "partial"
+          : "unknown";
+    await finish(record, {
+      status,
+      summary: outcome.message,
+      error: { code: outcome.code, message: outcome.message },
+      stopReason: status,
+      budget: record.material.budget,
+      completeness,
+      untriedPaths: result.untriedPaths,
+      ...(record.material.program.pendingOperation === undefined
+        ? {}
+        : {
+            pendingOperation: record.material.program.pendingOperation,
+          }),
+    });
+  };
+
+  const runRecord = async (
+    record: ActiveExecution,
+    admission: AdmissionResult,
+    rootNode: FixedExecutionNode,
+    input: SkillExecutionStartInput,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    try {
+      if (rootNode.kind === "base") {
+        const memo = record.material.program.calls[ROOT_PATH];
+        if (memo !== undefined) {
+          await finishBaseOutcome(record, {
+            outcome: outcomeFromCallOutput(memo),
+            budget: record.material.budget,
+            ...(record.material.program.pendingOperation === undefined
+              ? {}
+              : {
+                  pendingOperation:
+                    record.material.program.pendingOperation,
+                }),
+          });
+          return;
+        }
+        // The root base operation's call is recorded at dispatch. The IR
+        // call-site budget excludes it because L6.3 reports zero call sites
+        // for a base definition.
+        const result = await runBaseOperation(
+          record,
+          rootNode,
+          descriptionInputs(record),
+          ROOT_PATH,
+          ROOT_PATH,
+          0,
+          false,
+          admission,
+          input,
+          signal,
+        );
+        await finishBaseOutcome(record, result);
+        return;
+      }
+      await runDerivedRoot(record, rootNode, admission, input, signal);
+    } catch (error) {
+      if (
+        isSkillExecutionError(error) &&
+        error.code === "cancelled"
+      ) {
+        try {
+          await finish(record, {
+            status: "cancelled",
+            summary: "Skill execution was cancelled.",
+            stopReason: "cancelled",
+            budget: record.material.budget,
+            completeness:
+              effectBoundaryUnknown(record.material) ||
+              record.material.report.calls.length === 0
+                ? "unknown"
+                : "partial",
+            ...(record.material.program.pendingOperation === undefined
+              ? {}
+              : {
+                  pendingOperation:
+                    record.material.program.pendingOperation,
+                }),
+          });
+        } catch {
+          // The store failure is already reflected in the in-memory record.
+        }
+        return;
+      }
+      const failure = errorFor(error);
+      const pending = record.material.program.pendingOperation;
+      const boundary = effectBoundaryUnknown(record.material);
+      try {
+        await finish(record, {
+          status: "failed",
+          summary: failure.message,
+          error: failure,
+          stopReason: boundary ? "effect_boundary_unknown" : failure.code,
+          budget: record.material.budget,
+          completeness: "unknown",
+          ...(pending === undefined
+            ? {}
+            : { pendingOperation: pending }),
+        });
+      } catch {
+        // The store failure is already reflected in the in-memory record.
+      }
+    }
+  };
+
+  const startInternal = async (
+    input: SkillExecutionStartInput,
+    signal?: AbortSignal,
+  ): Promise<SkillExecutionStartOutcome> => {
+    const controller = new AbortController();
+    const forwardAbort = (): void => controller.abort(signal?.reason);
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+    const material = await loadMaterial(
+      input.executionId,
+      input.materialRef,
+    );
+    if (material === null) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: "material_missing",
+        reason: "execution material is missing",
+      };
+    }
+    if (
+      material.materialRef !== input.materialRef ||
+      (material.executionId !== null &&
+        material.executionId !== input.executionId)
+    ) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: "material_conflict",
+        reason: "execution material identity does not match the request",
+      };
+    }
+    const reconciled = await reconcilePending(
+      material,
+      input,
+      controller.signal,
+    );
+    if (reconciled !== null) {
+      return reconciled;
+    }
+    if (isTerminalStatus(material.report.status)) {
+      return {
+        kind: "accepted",
+        executionId: input.executionId,
+        status: material.report.status,
+        summary: summaryFor(material),
+      };
+    }
+    if (
+      material.report.status === "unknown" ||
+      material.program.pendingOperation?.status === "dispatching"
+    ) {
+      // A dispatched operation with an unconfirmed result must not be
+      // replayed. Keep it unknown until an Adapter reconciliation exists.
+      const unknownMaterial: ExecutionMaterial = {
+        ...material,
+        executionId: input.executionId,
+        program: { ...material.program, phase: "unknown" },
+        report: {
+          ...material.report,
+          executionId: input.executionId,
+          status: "unknown",
+          error: {
+            code: "operation_unknown",
+            message:
+              "a dispatched Adapter operation has an unconfirmed outcome",
+          },
+          stopReason: "unknown_side_effect_pending_reconciliation",
+          completeness: "unknown",
+          endedAt: clock(),
+        },
+        version: material.version + 1,
+        updatedAt: clock(),
+      };
+      try {
+        await store.update(unknownMaterial, material.version);
+      } catch {
+        // The execution still must not be replayed.
+      }
+      return {
+        kind: "accepted",
+        executionId: input.executionId,
+        status: "unknown",
+        summary: summaryFor(unknownMaterial),
+      };
+    }
+
+    if (material.interpreterVersion !== INTERPRETER_VERSION) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: "unsupported_schema",
+        reason: `interpreter version ${material.interpreterVersion} is not supported`,
+      };
+    }
+    const rootNode = material.description.nodes.find((node) =>
+      sameSkillRef(node.ref, material.description.root),
+    );
+    if (rootNode === undefined) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: "invalid_description",
+        reason: "the fixed root node is missing from the closure",
+      };
+    }
+
+    let admission: AdmissionResult;
+    try {
+      admission = await admitExecution({
+        executionId: input.executionId,
+        material,
+        adapter: input.adapter,
+        ...(input.grantAuthority === undefined
+          ? {}
+          : { grantAuthority: input.grantAuthority }),
+        ...(input.effectLimits === undefined
+          ? {}
+          : { effectLimits: input.effectLimits }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const failure = errorFor(error);
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: failure.code,
+        reason: failure.message,
+      };
+    }
+
+    const record: ActiveExecution = {
+      executionId: input.executionId,
+      materialRef: input.materialRef,
+      material,
+      controller,
+      lock: Promise.resolve(),
+    };
+    active.set(input.executionId, record);
+
+    try {
+      await mutate(record, (current) => ({
+        ...current,
+        executionId: input.executionId,
+        program: {
+          ...current.program,
+          phase: "running",
+        },
+        report: {
+          ...current.report,
+          executionId: input.executionId,
+          status: "running",
+          startedAt:
+            current.program.phase === "admitted"
+              ? clock()
+              : current.report.startedAt,
+          environment: admission.environment,
+        },
+      }));
+    } catch (error) {
+      active.delete(input.executionId);
+      const failure = errorFor(error);
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: failure.code,
+        reason: failure.message,
+      };
+    }
+
+    record.task = runRecord(record, admission, rootNode, input, controller.signal)
+      .finally(() => {
+        if (signal !== undefined) {
+          signal.removeEventListener("abort", forwardAbort);
+        }
+        active.delete(input.executionId);
+      });
+
+    return {
+      kind: "accepted",
+      executionId: input.executionId,
+      status: "running",
+      summary: `Skill execution ${input.executionId} was accepted and is running.`,
+    };
+  };
+
+  const start = async (
+    input: SkillExecutionStartInput,
+    signal?: AbortSignal,
+  ): Promise<SkillExecutionStartOutcome> => {
+    if (shutDown) {
+      return {
+        kind: "rejected",
+        executionId: input.executionId,
+        code: "cancelled",
+        reason: "execution runtime is shut down",
+      };
+    }
+    const inFlight = starting.get(input.executionId);
+    if (inFlight !== undefined) {
+      return inFlight;
+    }
+    if (active.has(input.executionId)) {
+      return {
+        kind: "accepted",
+        executionId: input.executionId,
+        status: "running",
+        summary: `Skill execution ${input.executionId} is already running.`,
+      };
+    }
+    const run = startInternal(input, signal);
+    starting.set(input.executionId, run);
+    try {
+      return await run;
+    } finally {
+      if (starting.get(input.executionId) === run) {
+        starting.delete(input.executionId);
+      }
+    }
+  };
+
+  const getStatus = async (
+    executionId: string,
+  ): Promise<SkillExecutionStatusRecord | null> => {
+    const record = active.get(executionId);
+    if (record !== undefined) {
+      return statusRecord(record.material);
+    }
+    const material = await store.findByExecutionId(executionId);
+    return material === null ? null : statusRecord(material);
+  };
+
+  const cancel = async (
+    executionId: string,
+    _request: { readonly requestId: string; readonly reason: string },
+  ): Promise<SkillExecutionCancelOutcome> => {
+    const record = active.get(executionId);
+    if (record === undefined) {
+      const material = await store.findByExecutionId(executionId);
+      if (material === null) {
+        return { kind: "not_found", executionId };
+      }
+      if (isTerminalStatus(material.report.status)) {
+        return {
+          kind: "terminal",
+          executionId,
+          status: material.report.status,
+        };
+      }
+      return {
+        kind: "unconfirmed",
+        reason: "execution is not active in this runtime instance",
+      };
+    }
+    if (isTerminalStatus(record.material.report.status)) {
+      return {
+        kind: "terminal",
+        executionId,
+        status: record.material.report.status,
+      };
+    }
+    record.controller.abort("cancellation requested");
+    try {
+      await mutate(record, (current) =>
+        current.program.cancellationRequested
+          ? current
+          : {
+              ...current,
+              program: {
+                ...current.program,
+                cancellationRequested: true,
+              },
+            },
+      );
+    } catch {
+      // The cancellation request still reaches the in-flight execution.
+    }
+    return { kind: "requested", executionId };
+  };
+
+  const readResult = async (
+    input: Parameters<SkillExecutionRuntime["readResult"]>[0],
+  ): Promise<SkillResultPage> => {
+    const material = await store.findByExecutionId(input.executionId);
+    if (material === null || material.sessionId !== input.sessionId) {
+      throw executionFailure(
+        "not_found",
+        "execution result is unavailable for this session",
+      );
+    }
+    if (
+      input.binding !== undefined &&
+      (material.binding.portId !== input.binding.portId ||
+        material.binding.scopeId !== input.binding.scopeId)
+    ) {
+      throw executionFailure(
+        "not_found",
+        "execution result is unavailable for this binding",
+      );
+    }
+    const serialized = serializeReport(material);
+    const bytes = Buffer.from(serialized, "utf8");
+    const maxBytes = Math.min(
+      Math.max(1, input.maxBytes ?? DEFAULT_RESULT_BYTES),
+      MAX_RESULT_BYTES,
+    );
+    const offset =
+      input.cursor === undefined ? 0 : Number.parseInt(input.cursor, 10);
+    if (!Number.isInteger(offset) || offset < 0 || offset > bytes.length) {
+      throw executionFailure("invalid_input", "result cursor is invalid");
+    }
+    const end = Math.min(bytes.length, offset + maxBytes);
+    const content = bytes.subarray(offset, end).toString("utf8");
+    const digest = createHash("sha256")
+      .update(serialized, "utf8")
+      .digest("hex");
+    return {
+      executionId: input.executionId,
+      status: material.report.status,
+      completeness: material.report.completeness,
+      content,
+      ...(end < bytes.length ? { cursor: String(end) } : {}),
+      complete: end >= bytes.length,
+      byteLength: Buffer.byteLength(content, "utf8"),
+      totalBytes: bytes.length,
+      sha256: `sha256:${digest}`,
+      truncated: end < bytes.length,
+      resultRefs: resultRefsFor(material),
+    };
+  };
+
+  return {
+    start,
+    getStatus,
+    cancel,
+    readResult,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    async shutdown() {
+      if (shutDown) {
+        return;
+      }
+      shutDown = true;
+      const records = [...active.values()];
+      for (const record of records) {
+        record.controller.abort("runtime shutdown");
+      }
+      await Promise.allSettled(
+        records.map((record) => record.task ?? Promise.resolve()),
+      );
+      active.clear();
+      listeners.clear();
+    },
+  };
+}

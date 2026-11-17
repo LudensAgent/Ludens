@@ -232,6 +232,20 @@ function fixedNode(node: SkillClosureNode): FixedExecutionNode {
 }
 
 /**
+ * Recompute the stable description fingerprint from a body the caller reads
+ * back from durable material. It lets a consumer verify that no field was
+ * altered after resolution without depending on Resolver internals.
+ */
+export function computeFixedDescriptionFingerprint(
+  body: Omit<FixedExecutionDescription, "fingerprint">,
+): string {
+  const digest = createHash("sha256")
+    .update(canonicalizeJson(body, "fixed-execution"), "utf8")
+    .digest("hex");
+  return `sha256:${digest}`;
+}
+
+/**
  * Build and freeze the fixed description. The fingerprint covers the whole
  * description except itself; inputs/environment/grant/budget are invocation
  * data and never enter a SkillDefinition or content hash.
@@ -264,11 +278,8 @@ export function buildFixedDescription(
     },
     validator: input.closure.validator,
   };
-  const digest = createHash("sha256")
-    .update(canonicalizeJson(body, "fixed-execution"), "utf8")
-    .digest("hex");
   return deepFreeze({
     ...body,
-    fingerprint: `sha256:${digest}`,
+    fingerprint: computeFixedDescriptionFingerprint(body),
   });
 }
