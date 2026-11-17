@@ -11,6 +11,10 @@
     "./registry/*": "./src/registry/*.ts",
     "./discovery": "./src/discovery/index.ts",
     "./discovery/*": "./src/discovery/*.ts",
+    "./ir/*": "./src/ir/*.ts",
+    "./validation/*": "./src/validation/*.ts",
+    "./resolution": "./src/resolution/index.ts",
+    "./resolution/*": "./src/resolution/*.ts",
     "./storage/*": "./src/storage/*.ts"
   },
   "scripts": {

@@ -1,0 +1,717 @@
+/**
+ * L6.3 invocation resolver.
+ *
+ * One deep operation binds an exact Skill, its validated transitive closure,
+ * the invocation inputs, trusted environment, authorization requirements, and
+ * budget request/grant into an immutable FixedExecutionDescription. It never
+ * executes a Skill, creates an execution id, or holds runtime state.
+ */
+
+import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
+import { matchGameVersion } from "@ludens/capabilities/contracts";
+import type { RegistryContext, SkillRegistry } from "@ludens/capabilities/registry";
+import {
+  deepFreeze,
+  skillRefKey,
+  validateSkillRef,
+} from "@ludens/capabilities/registry/identity";
+import type { ContractResolver } from "@ludens/capabilities/validation/contracts";
+import { validateDataValue } from "@ludens/capabilities/validation/contracts";
+import {
+  SkillValidationFailure,
+  failure,
+} from "@ludens/capabilities/validation/diagnostics";
+import type { SkillValidationDiagnostic } from "@ludens/capabilities/validation/diagnostics";
+import { SKILL_VALIDATION_LIMIT_KEYS } from "@ludens/capabilities/validation/validator";
+import {
+  buildSkillClosure,
+  SKILL_CLOSURE_LIMIT_KEYS,
+  type SkillClosureLimits,
+} from "@ludens/capabilities/resolution/dependency-graph";
+import {
+  buildFixedDescription,
+  computeStaticBudgetRequest,
+  type FixedExecutionDescription,
+  type StaticBudgetGrant,
+} from "@ludens/capabilities/resolution/fixed-description";
+
+const DEFAULT_MAX_INPUT_BYTES = 64_000;
+const MAX_INPUT_NODES = 256;
+const MAX_INPUT_DEPTH = 16;
+
+export interface TrustedBindingView {
+  readonly bindingKey: string;
+  readonly implementationId: string;
+  readonly implementationVersion: string;
+  readonly available: boolean;
+}
+
+/**
+ * Invocation environment supplied by trusted composition. Query/IR/model text
+ * can never populate these fields.
+ */
+export interface TrustedResolveEnvironment {
+  readonly actualGameVersion?: GameVersion;
+  readonly environmentRevision: string;
+  readonly allowedNamespaces: readonly string[];
+  readonly bindings: readonly TrustedBindingView[];
+  readonly authorization: {
+    readonly grantRef: string;
+    readonly allowedNamespaces: readonly string[];
+  };
+  readonly budget: StaticBudgetGrant;
+}
+
+export interface SkillResolutionLimits extends SkillClosureLimits {
+  readonly maxInputBytes?: number;
+}
+
+export interface SkillResolverOptions {
+  readonly registry: SkillRegistry;
+  readonly context: RegistryContext;
+  readonly contractResolver: ContractResolver;
+  readonly limits?: SkillResolutionLimits;
+}
+
+export type ResolveStatus =
+  | "resolved"
+  | "invalid"
+  | "unknown"
+  | "unavailable"
+  | "denied"
+  | "not_found"
+  | "stale";
+
+export type SkillResolutionErrorCode = SkillValidationDiagnostic["code"];
+
+export interface ResolveFailure {
+  readonly status: Exclude<ResolveStatus, "resolved">;
+  readonly code: SkillResolutionErrorCode;
+  readonly root: SkillRef | null;
+  readonly diagnostics: readonly SkillValidationDiagnostic[];
+}
+
+export type ResolveResult =
+  | {
+      readonly status: "resolved";
+      readonly description: FixedExecutionDescription;
+    }
+  | ResolveFailure;
+
+export interface SkillResolver {
+  resolve(
+    ref: SkillRef,
+    inputs: unknown,
+    env: TrustedResolveEnvironment,
+  ): Promise<ResolveResult>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readRecord(
+  value: unknown,
+  path: string,
+): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw failure("invalid_input", path, "must be an object");
+  }
+  return value;
+}
+
+function assertKnownKeys(
+  object: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+): void {
+  const allowedSet = new Set(allowed);
+  const unknown = Object.keys(object).find((key) => !allowedSet.has(key));
+  if (unknown !== undefined) {
+    throw failure(
+      "invalid_input",
+      `${path}.${unknown}`,
+      "is not a supported field",
+    );
+  }
+}
+
+function readString(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw failure("invalid_input", path, "must be a non-empty string");
+  }
+  return value;
+}
+
+function readStringArray(value: unknown, path: string): string[] {
+  if (
+    !Array.isArray(value) ||
+    !value.every((entry) => typeof entry === "string" && entry.length > 0)
+  ) {
+    throw failure(
+      "invalid_input",
+      path,
+      "must be an array of non-empty strings",
+    );
+  }
+  return [...new Set(value as string[])].sort();
+}
+
+function readPositiveInteger(value: unknown, path: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw failure("invalid_input", path, "must be a positive integer");
+  }
+  return value;
+}
+
+function readGameVersion(value: unknown, path: string): GameVersion {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, ["scheme", "value"], path);
+  return {
+    scheme: readString(object.scheme, `${path}.scheme`),
+    value: readString(object.value, `${path}.value`),
+  };
+}
+
+function readBindings(value: unknown): TrustedBindingView[] {
+  if (!Array.isArray(value)) {
+    throw failure("invalid_input", "environment.bindings", "must be an array");
+  }
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    const path = `environment.bindings[${index}]`;
+    const object = readRecord(entry, path);
+    assertKnownKeys(
+      object,
+      ["bindingKey", "implementationId", "implementationVersion", "available"],
+      path,
+    );
+    const bindingKey = readString(object.bindingKey, `${path}.bindingKey`);
+    if (seen.has(bindingKey)) {
+      throw failure("invalid_input", `${path}.bindingKey`, "must be unique");
+    }
+    seen.add(bindingKey);
+    if (typeof object.available !== "boolean") {
+      throw failure("invalid_input", `${path}.available`, "must be a boolean");
+    }
+    return {
+      bindingKey,
+      implementationId: readString(
+        object.implementationId,
+        `${path}.implementationId`,
+      ),
+      implementationVersion: readString(
+        object.implementationVersion,
+        `${path}.implementationVersion`,
+      ),
+      available: object.available,
+    };
+  });
+}
+
+function readEnvironment(value: unknown): TrustedResolveEnvironment {
+  const object = readRecord(value, "environment");
+  assertKnownKeys(
+    object,
+    [
+      "actualGameVersion",
+      "environmentRevision",
+      "allowedNamespaces",
+      "bindings",
+      "authorization",
+      "budget",
+    ],
+    "environment",
+  );
+  const actualGameVersion =
+    object.actualGameVersion === undefined
+      ? undefined
+      : readGameVersion(object.actualGameVersion, "environment.actualGameVersion");
+  const authorization = readRecord(
+    object.authorization,
+    "environment.authorization",
+  );
+  assertKnownKeys(
+    authorization,
+    ["grantRef", "allowedNamespaces"],
+    "environment.authorization",
+  );
+  const budget = readRecord(object.budget, "environment.budget");
+  assertKnownKeys(
+    budget,
+    [
+      "budgetRef",
+      "maxClosureNodes",
+      "maxDepth",
+      "maxCalls",
+      "maxLoopIterations",
+    ],
+    "environment.budget",
+  );
+  return deepFreeze({
+    ...(actualGameVersion === undefined ? {} : { actualGameVersion }),
+    environmentRevision: readString(
+      object.environmentRevision,
+      "environment.environmentRevision",
+    ),
+    allowedNamespaces: readStringArray(
+      object.allowedNamespaces,
+      "environment.allowedNamespaces",
+    ),
+    bindings: readBindings(object.bindings),
+    authorization: {
+      grantRef: readString(
+        authorization.grantRef,
+        "environment.authorization.grantRef",
+      ),
+      allowedNamespaces: readStringArray(
+        authorization.allowedNamespaces,
+        "environment.authorization.allowedNamespaces",
+      ),
+    },
+    budget: {
+      budgetRef: readString(budget.budgetRef, "environment.budget.budgetRef"),
+      maxClosureNodes: readPositiveInteger(
+        budget.maxClosureNodes,
+        "environment.budget.maxClosureNodes",
+      ),
+      maxDepth: readPositiveInteger(
+        budget.maxDepth,
+        "environment.budget.maxDepth",
+      ),
+      maxCalls: readPositiveInteger(
+        budget.maxCalls,
+        "environment.budget.maxCalls",
+      ),
+      maxLoopIterations: readPositiveInteger(
+        budget.maxLoopIterations,
+        "environment.budget.maxLoopIterations",
+      ),
+    },
+  });
+}
+
+function cloneJsonValue(
+  value: unknown,
+  path: string,
+  depth: number,
+  state: { nodes: number },
+  stack: Set<object>,
+): unknown {
+  if (depth > MAX_INPUT_DEPTH) {
+    throw failure("resolver_limit_exceeded", path, "input is too deep");
+  }
+  state.nodes += 1;
+  if (state.nodes > MAX_INPUT_NODES) {
+    throw failure(
+      "resolver_limit_exceeded",
+      path,
+      "input has too many values",
+    );
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw failure("contract_mismatch", path, "must be a finite number");
+    }
+    if (Object.is(value, -0)) {
+      throw failure("contract_mismatch", path, "must not be -0");
+    }
+    return value;
+  }
+  if (typeof value !== "object") {
+    throw failure("contract_mismatch", path, "must be a JSON value");
+  }
+  if (stack.has(value)) {
+    throw failure("contract_mismatch", path, "must not contain a cycle");
+  }
+  stack.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const clone: unknown[] = [];
+      for (let index = 0; index < value.length; index += 1) {
+        if (!Object.hasOwn(value, index)) {
+          throw failure("contract_mismatch", path, "must not be sparse");
+        }
+        clone.push(
+          cloneJsonValue(
+            value[index],
+            `${path}[${index}]`,
+            depth + 1,
+            state,
+            stack,
+          ),
+        );
+      }
+      return clone;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw failure("contract_mismatch", path, "must be a plain object");
+    }
+    const clone: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(value)) {
+      clone[key] = cloneJsonValue(
+        (value as Record<string, unknown>)[key],
+        `${path}.${key}`,
+        depth + 1,
+        state,
+        stack,
+      );
+    }
+    return clone;
+  } finally {
+    stack.delete(value);
+  }
+}
+
+function failureResult(
+  status: Exclude<ResolveStatus, "resolved">,
+  code: SkillResolutionErrorCode,
+  root: SkillRef | null,
+  path: string,
+  message: string,
+  relatedRefs?: readonly SkillRef[],
+): ResolveResult {
+  return {
+    status,
+    code,
+    root,
+    diagnostics: [
+      {
+        code,
+        severity: "error",
+        path,
+        message,
+        ...(relatedRefs === undefined ? {} : { relatedRefs }),
+      },
+    ],
+  };
+}
+
+function splitResolutionLimits(limits: SkillResolutionLimits | undefined): {
+  readonly closureLimits: SkillClosureLimits;
+  readonly maxInputBytes: number;
+} {
+  if (
+    limits !== undefined &&
+    (typeof limits !== "object" || limits === null || Array.isArray(limits))
+  ) {
+    throw failure("invalid_input", "limits", "must be an object");
+  }
+  const allowed = new Set<string>([
+    ...SKILL_VALIDATION_LIMIT_KEYS,
+    ...SKILL_CLOSURE_LIMIT_KEYS,
+    "maxInputBytes",
+  ]);
+  const closureLimits: Record<string, number> = {};
+  let maxInputBytes = DEFAULT_MAX_INPUT_BYTES;
+  for (const [key, value] of Object.entries(limits ?? {})) {
+    if (!allowed.has(key)) {
+      throw failure(
+        "invalid_input",
+        `limits.${key}`,
+        "is not a supported field",
+      );
+    }
+    if (value === undefined) {
+      continue;
+    }
+    const positive = readPositiveInteger(value, `limits.${key}`);
+    if (key === "maxInputBytes") {
+      maxInputBytes = positive;
+    } else {
+      closureLimits[key] = positive;
+    }
+  }
+  return {
+    closureLimits: closureLimits as SkillClosureLimits,
+    maxInputBytes,
+  };
+}
+
+export function createSkillResolver(
+  options: SkillResolverOptions,
+): SkillResolver {
+  if (typeof options !== "object" || options === null) {
+    throw failure("invalid_input", "options", "must be an object");
+  }
+  if (
+    typeof options.registry !== "object" ||
+    options.registry === null ||
+    typeof options.registry.getExact !== "function"
+  ) {
+    throw failure("invalid_input", "options.registry", "must provide getExact");
+  }
+  if (typeof options.context !== "object" || options.context === null) {
+    throw failure("invalid_input", "options.context", "must be an object");
+  }
+  if (
+    typeof options.contractResolver !== "object" ||
+    options.contractResolver === null ||
+    typeof options.contractResolver.resolve !== "function"
+  ) {
+    throw failure(
+      "invalid_input",
+      "options.contractResolver",
+      "must provide resolve",
+    );
+  }
+  const { closureLimits, maxInputBytes } = splitResolutionLimits(
+    options.limits,
+  );
+  const reader = {
+    getExact: (ref: SkillRef) =>
+      options.registry.getExact(ref, options.context),
+  };
+
+  return {
+    async resolve(refValue, inputsValue, envValue): Promise<ResolveResult> {
+      let root: SkillRef;
+      try {
+        root = validateSkillRef(refValue, "ref");
+      } catch (error) {
+        return failureResult(
+          "invalid",
+          "invalid_skill_ref",
+          null,
+          "ref",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+
+      let env: TrustedResolveEnvironment;
+      try {
+        env = readEnvironment(envValue);
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "invalid_input",
+                "environment",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      const closure = await buildSkillClosure(root, {
+        reader,
+        contractResolver: options.contractResolver,
+        limits: closureLimits,
+      });
+      if (closure.status !== "valid") {
+        const first = closure.diagnostics[0]!;
+        const failingRef = first.relatedRefs?.[0];
+        // Only the root itself missing is `not_found`; a missing dependency is
+        // a closure validity failure, even though both use `skill_not_found`.
+        const rootMissing =
+          closure.status === "invalid" &&
+          first.code === "skill_not_found" &&
+          first.path === "definition" &&
+          failingRef !== undefined &&
+          skillRefKey(failingRef) === skillRefKey(root);
+        const status =
+          first.code === "permission_denied"
+            ? "denied"
+            : rootMissing
+              ? "not_found"
+              : closure.status;
+        return {
+          status,
+          code: first.code,
+          root,
+          diagnostics: closure.diagnostics,
+        };
+      }
+
+      // A fixed description always pins the trusted actual game version.
+      if (env.actualGameVersion === undefined) {
+        return failureResult(
+          "unknown",
+          "version_unknown",
+          root,
+          "environment.actualGameVersion",
+          "game-version compatibility is unknown (no trusted actual game version)",
+        );
+      }
+
+      for (const node of closure.nodes) {
+        if (!env.allowedNamespaces.includes(node.ref.namespace)) {
+          return failureResult(
+            "denied",
+            "namespace_denied",
+            root,
+            "definition.namespace",
+            `namespace ${node.ref.namespace} is not in the trusted environment scope`,
+            [node.ref],
+          );
+        }
+        if (!env.authorization.allowedNamespaces.includes(node.ref.namespace)) {
+          return failureResult(
+            "denied",
+            "permission_denied",
+            root,
+            "definition.namespace",
+            `namespace ${node.ref.namespace} is not covered by the invocation grant`,
+            [node.ref],
+          );
+        }
+        const match = matchGameVersion(
+          node.gameVersionRequirement,
+          env.actualGameVersion,
+        );
+        if (match.status === "incompatible") {
+          return failureResult(
+            "invalid",
+            "version_incompatible",
+            root,
+            "definition.gameVersionRequirement",
+            "the Skill game-version requirement does not match the trusted actual game version",
+            [node.ref],
+          );
+        }
+        if (match.status === "unknown") {
+          return failureResult(
+            "unknown",
+            "version_unknown",
+            root,
+            "definition.gameVersionRequirement",
+            `game-version compatibility is unknown (${match.reason})`,
+            [node.ref],
+          );
+        }
+        if (node.kind === "base") {
+          const registration = node.analysis.view.baseRegistration!;
+          const binding = env.bindings.find(
+            (entry) =>
+              entry.bindingKey ===
+              registration.implementation.bindingKey,
+          );
+          if (binding === undefined) {
+            return failureResult(
+              "unknown",
+              "binding_unknown",
+              root,
+              "baseRegistration.implementation",
+              "no trusted binding view confirms this base implementation",
+              [node.ref],
+            );
+          }
+          if (
+            binding.implementationId !==
+              registration.implementation.implementationId ||
+            binding.implementationVersion !==
+              registration.implementation.implementationVersion
+          ) {
+            return failureResult(
+              "unavailable",
+              "binding_unknown",
+              root,
+              "baseRegistration.implementation",
+              "the trusted binding identity does not match the registration",
+              [node.ref],
+            );
+          }
+          if (!binding.available) {
+            return failureResult(
+              "unavailable",
+              "binding_unknown",
+              root,
+              "baseRegistration.implementation",
+              "the trusted binding view reports this implementation as unavailable",
+              [node.ref],
+            );
+          }
+        }
+      }
+
+      let inputs: unknown;
+      try {
+        const state = { nodes: 0 };
+        const clone = cloneJsonValue(
+          inputsValue,
+          "inputs",
+          0,
+          state,
+          new Set<object>(),
+        );
+        if (
+          Buffer.byteLength(JSON.stringify(clone), "utf8") > maxInputBytes
+        ) {
+          throw failure(
+            "resolver_limit_exceeded",
+            "inputs",
+            "input exceeds the byte limit",
+          );
+        }
+        const rootNode = closure.nodes.find(
+          (node) => skillRefKey(node.ref) === skillRefKey(root),
+        )!;
+        validateDataValue(
+          rootNode.analysis.inputContract.input,
+          clone,
+          "inputs",
+        );
+        inputs = deepFreeze(clone);
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "contract_mismatch",
+                "inputs",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      const budgetRequest = computeStaticBudgetRequest(closure.nodes);
+      if (
+        budgetRequest.closureNodes > env.budget.maxClosureNodes ||
+        budgetRequest.maxDepth > env.budget.maxDepth ||
+        budgetRequest.maxCalls > env.budget.maxCalls ||
+        budgetRequest.maxLoopIterations > env.budget.maxLoopIterations
+      ) {
+        return failureResult(
+          "denied",
+          "budget_exceeded",
+          root,
+          "budget",
+          "the static execution request exceeds the granted budget",
+        );
+      }
+
+      return {
+        status: "resolved",
+        description: buildFixedDescription({
+          closure,
+          inputs,
+          environment: {
+            actualGameVersion: env.actualGameVersion,
+            environmentRevision: env.environmentRevision,
+            allowedNamespaces: env.allowedNamespaces,
+          },
+          authorization: env.authorization,
+          budgetRequest,
+          budgetGrant: env.budget,
+        }),
+      };
+    },
+  };
+}
