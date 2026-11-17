@@ -23,10 +23,11 @@ import {
   type WorldPropertyKey,
   type WorldPropertyValue,
 } from "@ludens/cognitive-resources/world/property";
-import type { WorldFactOrigin } from "@ludens/cognitive-resources/world/observation";
 import {
   compareWorldObservationOrder,
   worldObservationSourceKey,
+  worldProjectionOrigins,
+  worldProjectionTextMatches,
 } from "@ludens/cognitive-resources/world/projection";
 import {
   worldRevisionNumber,
@@ -195,42 +196,6 @@ function subjectSortKey(subject: WorldSubjectRef): string {
   return worldSubjectResourceId(subject);
 }
 
-function stateOrigins(
-  state: WorldKnowledgeState<WorldPropertyValue>,
-): readonly WorldFactOrigin[] {
-  if (state.status === "known") {
-    return [state.origin];
-  }
-  if (state.status === "conflict") {
-    return [...new Set(state.assertions.map((item) => item.origin))];
-  }
-  if (state.status === "stale" && state.origin !== undefined) {
-    return [state.origin];
-  }
-  return [];
-}
-
-function textMatches(
-  record: WorldProjectionRecord,
-  text: string | undefined,
-): boolean {
-  if (text === undefined) {
-    return true;
-  }
-  const needle = text.toLowerCase();
-  const subjectId = worldSubjectId(record.subject).toLowerCase();
-  const property = worldPropertyKeyText(record.property).toLowerCase();
-  const native = record.subject.nativeRef?.resourceId.toLowerCase() ?? "";
-  const location =
-    record.subject.locationRef?.resourceId.toLowerCase() ?? "";
-  return (
-    subjectId.includes(needle) ||
-    property.includes(needle) ||
-    native.includes(needle) ||
-    location.includes(needle)
-  );
-}
-
 function projectionMatchesFilters(
   record: WorldProjectionRecord,
   query: WorldProjectionListQuery,
@@ -251,13 +216,13 @@ function projectionMatchesFilters(
   ) {
     return false;
   }
-  if (!textMatches(record, query.text)) {
+  if (!worldProjectionTextMatches(record, query.text)) {
     return false;
   }
   const origins = query.origins;
   if (
     origins !== undefined &&
-    !stateOrigins(record.state).some((origin) =>
+    !worldProjectionOrigins(record.state).some((origin) =>
       origins.includes(origin),
     )
   ) {
