@@ -99,6 +99,8 @@ const MEMORY_SUMMARY = {
     contentHash: "sha256:memory",
   },
   scope: SCOPE,
+  kind: "experience" as const,
+  claim: "fact" as const,
   category: "observation",
   summary: "The agent saw a furnace.",
   contentMediaType: "text/plain" as const,
@@ -162,8 +164,12 @@ function memorySummary(
       providerId: "memory:fixture",
       resourceType: "episode",
       resourceId: id,
+      revision: "1",
+      contentHash: `hash-${id}`,
     },
     scope: SCOPE,
+    kind: "experience",
+    claim: "fact",
     category: "observation",
     summary: `summary ${id}`,
     provenance: { kind: "direct_observation", recordedAt: 100 },
@@ -185,6 +191,9 @@ function memoryProvider(result: MemoryQueryResult): {
       identity: MEMORY_IDENTITY,
       async store() {
         throw new Error("store must not be called by the P3 adapter");
+      },
+      async read() {
+        throw new Error("read must not be called by the P3 adapter");
       },
       async retrieve(input, context) {
         calls.push({ input, context });
@@ -319,6 +328,8 @@ test("memory projection preserves scope-bound query, evidence, and diagnostics",
   assert.equal(evidence?.key, "furnace");
   assert.deepEqual(entry.metadata, {
     resourceRef: MEMORY_SUMMARY.ref,
+    kind: "experience",
+    claim: "fact",
     category: "observation",
     occurredAt: 1_200,
     recordedAt: 1_500,
@@ -792,6 +803,9 @@ test("domain provider failures map to Core error channels", async () => {
       async store() {
         throw new Error("store must not be called");
       },
+      async read() {
+        throw new Error("read must not be called");
+      },
       async retrieve() {
         throw new DomainProviderError(testCase.code, "provider failure", {
           retryable: true,
@@ -859,6 +873,9 @@ test("domain provider failures map to Core error channels", async () => {
     identity: MEMORY_IDENTITY,
     async store() {
       throw new Error("store must not be called");
+    },
+    async read() {
+      throw new Error("read must not be called");
     },
     async retrieve() {
       throw thrown;
@@ -960,6 +977,28 @@ test("memory search rejects provider refs outside the bound provider", async () 
       testCase.name,
     );
   }
+});
+
+test("memory search rejects unanchored provider refs", async () => {
+  const unanchored = {
+    ...MEMORY_SUMMARY,
+    ref: {
+      providerId: "memory:fixture",
+      resourceType: "episode",
+      resourceId: "memory-1",
+    },
+  } as unknown as MemoryRecordSummary;
+  const { provider } = memoryProvider({
+    items: [unanchored],
+    diagnostics: EMPTY_DIAGNOSTICS,
+  });
+  const port = createMemoryContextPort({ provider, scope: SCOPE });
+  await assert.rejects(
+    port.search({ query: "furnace" }),
+    (error: unknown) =>
+      error instanceof ExtensionError &&
+      error.code === "provider_invalid_result",
+  );
 });
 
 test("memory search validates evidence references", async () => {

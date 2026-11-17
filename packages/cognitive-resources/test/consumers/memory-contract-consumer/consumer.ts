@@ -28,9 +28,14 @@ export function createMemoryConsumerProvider(): MemoryProvider {
           providerId: memoryConsumerIdentity.providerId,
           resourceType: "memory",
           resourceId: "fixture",
+          revision: "1",
+          contentHash: "hash-fixture",
         },
         recordedAt: 0,
       };
+    },
+    async read() {
+      return null;
     },
     async retrieve() {
       return {

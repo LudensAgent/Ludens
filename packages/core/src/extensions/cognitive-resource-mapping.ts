@@ -226,6 +226,8 @@ export function memoryEntryFromDomain(
     ...(references.length === 0 ? {} : { references }),
     metadata: {
       resourceRef: item.ref,
+      kind: item.kind,
+      claim: item.claim,
       category: item.category,
       occurredAt: item.occurredAt,
       recordedAt: item.recordedAt,
