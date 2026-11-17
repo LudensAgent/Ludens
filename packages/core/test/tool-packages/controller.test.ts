@@ -6,6 +6,7 @@ import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
 import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
+import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
 import type { ToolCall, ToolResult } from "@ludens/core/protocol/message.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 import { createToolRegistry } from "@ludens/core/tools/registry.ts";
@@ -1602,5 +1603,45 @@ test("empty base runtime guidance has no synthetic separator", () => {
     (error: unknown) =>
       error instanceof ToolPackageError &&
       error.code === "budget_exceeded"
+  );
+});
+
+test("read tool metadata cannot masquerade as reserved message metadata", async () => {
+  const { controller } = setup();
+  const read = createToolPackageTools({ controller }).find(
+    (tool) => tool.name === TOOL_PACKAGE_TOOL_NAMES.read
+  );
+  assert.ok(read);
+  const result = await read.handler(
+    { packageId: "docs" },
+    context({ toolCallId: "call_read" })
+  );
+  assert.equal(result.status, "completed");
+  assert.equal(result.metadata?.kind, undefined);
+  assert.equal(result.metadata?.readKind, "index");
+
+  // The Core AgentLoop merges handler metadata into the persisted tool
+  // message. A `kind` entry would collide with reserved message kinds, so
+  // the read shape must round-trip through message validation.
+  const message = {
+    id: "msg_read_result",
+    role: "tool" as const,
+    content: result.content,
+    toolCallId: "call_read",
+    createdAt: 1,
+    metadata: {
+      ...(result.metadata ?? {}),
+      sessionId: SESSION,
+      turnId: "turn_disclosure",
+      runId: RUN,
+    },
+  };
+  assert.doesNotThrow(() =>
+    validateMessageBatch([message], {
+      sessionId: SESSION as never,
+      seenMessageIds: new Set(),
+      pendingToolCalls: new Set(["call_read"] as never),
+      knownToolCallIds: new Set(["call_read"] as never),
+    })
   );
 });

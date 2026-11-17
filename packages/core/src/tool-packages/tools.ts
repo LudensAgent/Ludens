@@ -218,7 +218,9 @@ export function createToolPackageTools(
           });
           return Promise.resolve(
             completed(TOOL_PACKAGE_TOOL_NAMES.read, result, {
-              kind: result.kind,
+              // `kind` is reserved for persisted message metadata; keep the
+              // read shape under a distinct diagnostic key.
+              readKind: result.kind,
               truncated: result.kind === "page" && result.truncated,
             })
           );
