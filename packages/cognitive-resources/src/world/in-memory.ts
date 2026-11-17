@@ -41,7 +41,6 @@ import {
   worldFactAddressKey,
   worldPartitionKey,
   worldStateResourceId,
-  worldSubjectResourceId,
   type WorldChangeListQuery,
   type WorldChangePage,
   type WorldFactAddress,
@@ -192,10 +191,6 @@ function projectionSortKey(record: WorldProjectionRecord): string {
   return worldStateResourceId(projectionAddress(record));
 }
 
-function subjectSortKey(subject: WorldSubjectRef): string {
-  return worldSubjectResourceId(subject);
-}
-
 function projectionMatchesFilters(
   record: WorldProjectionRecord,
   query: WorldProjectionListQuery,
@@ -330,39 +325,6 @@ function createTransaction(
         records: page,
         ...(nextCursor === undefined ? {} : { nextCursor }),
       } satisfies WorldProjectionPage;
-    },
-
-    listTrackedSubjects(partition, after, limit) {
-      const subjects = new Map<string, WorldSubjectRef>();
-      for (const record of state.observations.values()) {
-        if (recordMatchesPartition(record, partition)) {
-          subjects.set(
-            subjectSortKey(record.observation.subject),
-            record.observation.subject,
-          );
-        }
-      }
-      for (const record of state.projections.values()) {
-        if (projectionMatchesPartition(record, partition)) {
-          subjects.set(subjectSortKey(record.subject), record.subject);
-        }
-      }
-      const sorted = [...subjects.entries()].sort(([left], [right]) =>
-        compareWorldText(left, right),
-      );
-      const filtered =
-        after === undefined
-          ? sorted
-          : sorted.filter(([key]) => key > after);
-      const page = filtered.slice(0, limit);
-      const nextCursor =
-        filtered.length > page.length && page.length > 0
-          ? page[page.length - 1][0]
-          : undefined;
-      return {
-        subjects: page.map(([, subject]) => subject),
-        ...(nextCursor === undefined ? {} : { nextCursor }),
-      };
     },
 
     listTrackedProperties(partition, subject) {

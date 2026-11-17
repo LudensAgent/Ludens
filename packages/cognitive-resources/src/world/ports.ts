@@ -115,6 +115,13 @@ export interface WorldChangePage {
   readonly nextCursor?: string;
 }
 
+/**
+ * Read primitives used by the bounded query layer. Reads run inside
+ * `WorldStore.transaction` so revision and projection/change snapshots are
+ * consistent. The cost is part of the interface: the in-memory adapter clones
+ * its full state per transaction, while SQLite issues bounded SQL queries.
+ * Callers must not turn store reads into unbounded scans.
+ */
 export interface WorldStoreReadView {
   findObservation(observationId: string): WorldStoredObservation | null;
 
@@ -144,15 +151,6 @@ export interface WorldStoreReadView {
   listProjections(
     query: WorldProjectionListQuery,
   ): WorldProjectionPage;
-
-  listTrackedSubjects(
-    partition: WorldPartition,
-    after: string | undefined,
-    limit: number,
-  ): {
-    readonly subjects: readonly WorldSubjectRef[];
-    readonly nextCursor?: string;
-  };
 
   listTrackedProperties(
     partition: WorldPartition,

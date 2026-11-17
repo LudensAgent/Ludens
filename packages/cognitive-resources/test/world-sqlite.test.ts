@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
 import {
   createWorldModelProvider,
+  worldSubjectId,
   type WorldChangeEvent,
   type WorldModelProvider,
 } from "@ludens/cognitive-resources/world";
@@ -311,23 +312,14 @@ test("SQLite list filters, pagination and tracked identities", async () => {
       WORLD_CONTEXT,
     );
 
-    const tracked = await store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 10),
+    const subjects = await store.transaction((tx) =>
+      tx.listProjections({ partition: PARTITION, limit: 10 }),
     );
-    assert.equal(tracked.subjects.length, 2);
-    const firstSubject = await store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 1),
+    assert.equal(
+      new Set(subjects.records.map((record) => worldSubjectId(record.subject)))
+        .size,
+      2,
     );
-    assert.equal(firstSubject.subjects.length, 1);
-    assert.notEqual(firstSubject.nextCursor, undefined);
-    const secondSubject = await store.transaction((tx) =>
-      tx.listTrackedSubjects(
-        PARTITION,
-        firstSubject.nextCursor,
-        1,
-      ),
-    );
-    assert.equal(secondSubject.subjects.length, 1);
 
     const filtered = await store.transaction((tx) =>
       tx.listProjections({
@@ -440,11 +432,13 @@ test("SQLite tracks object subjects and storage errors fail closed", async () =>
       ]),
       WORLD_CONTEXT,
     );
-    const tracked = await store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 10),
+    const projections = await store.transaction((tx) =>
+      tx.listProjections({ partition: PARTITION, limit: 10 }),
     );
     assert.equal(
-      tracked.subjects.some((subject) => subject.kind === "object"),
+      projections.records.some(
+        (record) => record.subject.kind === "object",
+      ),
       true,
     );
     const missingChanges = await store.transaction((tx) =>
@@ -1087,15 +1081,11 @@ test("SQLite revalidates every stored state variant", async () => {
       ),
     );
     assert.deepEqual(loaded, records);
-    const tracked = await store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 10),
-    );
-    assert.deepEqual(tracked.subjects, [SUBJECT]);
     await store.close?.();
   });
 });
 
-test("SQLite tracked subjects preserve native and location references", async () => {
+test("SQLite projections preserve native and location references", async () => {
   await withDatabase(async (file) => {
     const { store, provider } = setupSqlite(file);
     const subject = {
@@ -1115,10 +1105,10 @@ test("SQLite tracked subjects preserve native and location references", async ()
       batch([assertion({ subject })]),
       WORLD_CONTEXT,
     );
-    const tracked = await store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 10),
+    const stored = await store.transaction((tx) =>
+      tx.getProjection(ADDRESS),
     );
-    assert.deepEqual(tracked.subjects, [subject]);
+    assert.deepEqual(stored?.subject, subject);
     await provider.close?.();
   });
 });
@@ -1139,9 +1129,9 @@ test("SQLite fails closed on corrupt or inconsistent stored records", async () =
     );
   const readObservation: Read = (store) =>
     store.transaction((tx) => tx.findObservation("obs-1"));
-  const readTrackedSubjects: Read = (store) =>
+  const readProjections: Read = (store) =>
     store.transaction((tx) =>
-      tx.listTrackedSubjects(PARTITION, undefined, 10),
+      tx.listProjections({ partition: PARTITION, limit: 10 }),
     );
 
   const corruptions: readonly {
@@ -1295,9 +1285,9 @@ test("SQLite fails closed on corrupt or inconsistent stored records", async () =
       read: readCurrent,
     },
     {
-      name: "tracked subject kind",
+      name: "projection subject kind",
       sql: "UPDATE world_projection SET subject_kind = 'other'",
-      read: readTrackedSubjects,
+      read: readProjections,
     },
   ];
 

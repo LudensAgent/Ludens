@@ -17,4 +17,24 @@ export * from "@ludens/cognitive-resources/world/freshness";
 export * from "@ludens/cognitive-resources/world/query";
 export * from "@ludens/cognitive-resources/world/provider";
 export * from "@ludens/cognitive-resources/world/execution-evidence";
-export * from "@ludens/cognitive-resources/world/validation";
+// Public input parsers only. Persistence-integrity parsers
+// (`parseStoredWorld*`) stay behind the internal `world/validation` subpath and
+// are consumed by the SQLite adapter, not by API consumers.
+export {
+  parseWorldCallContext,
+  parseWorldChangeQuery,
+  parseWorldEntityReadInput,
+  parseWorldEntityRef,
+  parseWorldFreshnessPolicy,
+  parseWorldIdentity,
+  parseWorldObjectRef,
+  parseWorldObservation,
+  parseWorldObservationBatch,
+  parseWorldPropertyKey,
+  parseWorldPropertyValue,
+  parseWorldProviderIdentity,
+  parseWorldRevisionQuery,
+  parseWorldStateQuery,
+  parseWorldSubjectRef,
+  parseWorldUnknownQuery,
+} from "@ludens/cognitive-resources/world/validation";

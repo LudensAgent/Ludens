@@ -1,11 +1,14 @@
 # @ludens/cognitive-resources
 
 Shared cognitive and information resource contracts for Ludens. The package
-freezes the vocabulary used by Memory (L5.1) and Knowledge (L5.2). It contains
-contracts, runtime parsers, explicit persistent implementations
-(`./memory-sqlite`, `./knowledge-sqlite`), and the Knowledge Markdown ingestion
-model/parser. Contract entries do not import a storage backend. There is no
-vector index, World Model, or Core runtime here.
+freezes the vocabulary used by Memory (L5.1), Knowledge (L5.2) and World Model
+(L5.3). It contains contracts, runtime parsers, explicit persistent
+implementations (`./memory-sqlite`, `./knowledge-sqlite`,
+`./world-sqlite`), and the Knowledge Markdown ingestion model/parser. Contract
+entries do not import a storage backend. There is no vector index or Core
+runtime here. L5.3 adds World Model domain contracts, the provider surface and
+an explicit SQLite implementation; the Core P3/P7 adapters live in Core and
+are not part of the L5.1/L5.2 frozen API.
 
 ## Status
 
@@ -14,11 +17,15 @@ without widening the default registered domains. L5.1 adds anchored Memory
 reads, record/claim semantics, canonical idempotency, and the first
 persistent SQLite Memory provider. L5.2 adds the Knowledge domain model,
 Markdown parsing, explicit ingestion/update, SQLite persistence, FTS5, and
-anchored exact reads. `CONTRACT_VERSION` is `0.2.0`; the npm package version
-remains `0.1.0`, and V3 is an independent document version. Fields may be
-added in a coordinated minor change, and removing or renaming a field
-requires a major change plus an ADR update. Parsers reject unknown fields;
-they never silently drop them.
+anchored exact reads. L5.3 adds World Model identity, observation/assertion,
+origin/knowledge-state, revision/change, bounded-query and provider contracts,
+plus an explicit SQLite store adapter (`./world-sqlite`) composed via
+`createWorldModelProvider`, with restart recovery, source cursors and a
+defined close/transaction-duration lifecycle.
+`CONTRACT_VERSION` is `0.2.0`; the npm package version remains `0.1.0`, and V3
+is an independent document version. Fields may be added in a coordinated
+minor change, and removing or renaming a field requires a major change plus an
+ADR update. Parsers reject unknown fields; they never silently drop them.
 
 ## Public exports
 
@@ -30,12 +37,14 @@ they never silently drop them.
 | `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts, Domain/Document/Section/Chunk ingestion model, `KnowledgeIngestionProvider`, Markdown parser and deterministic IDs |
 | `@ludens/cognitive-resources/knowledge-sqlite` | `createKnowledgeProvider({backend})` composition, `createSqliteKnowledgeProvider` convenience factory, backend/port types; explicit SQLite/FTS5 implementation entry (see ADR 0022) |
 | `@ludens/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
+| `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
+| `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
 
-Wildcard subpaths such as `./memory/*` and `./knowledge/*` are technically
-resolvable but remain internal seams, not a stable consumption surface.
-Consumers use the public entry points above. `./memory` and `./knowledge`
-stay backend-free; a consumer opts into persistence through
-`./memory-sqlite` or `./knowledge-sqlite`.
+Wildcard subpaths such as `./memory/*`, `./knowledge/*` and `./world/*` are
+technically resolvable but remain internal seams, not a stable consumption
+surface. Consumers use the public entry points above. `./memory`,
+`./knowledge` and `./world` stay backend-free; a consumer opts into persistence
+through `./memory-sqlite`, `./knowledge-sqlite` or `./world-sqlite`.
 
 ## Core semantics
 
@@ -119,6 +128,27 @@ stay backend-free; a consumer opts into persistence through
   skills. Structured facts and semantic/vector retrieval remain Deferred
   until a real consumer and evidence exist (ADR 0022).
 
+## World Model provider
+
+- `WorldModelProvider.getCurrent` returns bounded current projections with
+  exact `world-state` refs, provenance, freshness, conflict/unknown
+  diagnostics and a partition revision. `getEntity`, `getChanges`,
+  `getUnknowns` and `getAtRevision` are the other bounded reads.
+- `createSqliteWorldStore` (`./world-sqlite`) is the explicit persistence
+  backend: accepted observations, current projection, changes, revisions and
+  source cursors. It recovers necessary state after restart, fails closed on
+  unknown schema/provider identity and corrupt stored rows, serializes write
+  transactions with a commit-checkpoint duration cap, and makes `close()`
+  idempotent while waiting for accepted work (see ADR 0023).
+- The provider stores accepted assertions and exact references only. It never
+  persists raw Adapter payloads, a VoxelMap/geometry copy or a second world.
+  `unknown` is not false, `stale` keeps `lastKnown`, and conflicts keep every
+  assertion without auto-resolution.
+- Core binds world identity, fact scope and actor in trusted composition. The
+  P3 `createWorldStateContextPort` and P7 `createWorldStateResourceProvider`
+  project bounded summaries plus exact refs, never ingest, and never start an
+  action, task, Run, Skill or L4 execution.
+
 ## Domain extensibility
 
 - Default known provider domains remain `memory` and `knowledge`.
@@ -152,6 +182,13 @@ Core or L6.
   `MemoryPort.search`.
 - `createKnowledgeContextPort` maps `KnowledgeProvider.search/read` to
   `KnowledgePort.search/read`.
+- `createWorldStateContextPort` maps `WorldModelProvider.getCurrent` to
+  `WorldStatePort.getCurrentState`; `createWorldStateResourceProvider` exposes
+  the same provider through the existing P7 `ResourceService`/`worldState`
+  kind. Both bind world/scope/actor in composition, project ≤512-character
+  summaries plus exact refs, and never ingest or act. P3 has no cursor field;
+  P7 forwards its provider cursor. Register only one of the two for the same
+  world/provider so one fact is not a duplicate P3 source.
 - Adapters project entries and document references, map provenance/freshness
   lossily where P3 has no equivalent (`stale` becomes `unknown`), preserve
   diagnostics, and inject trusted scope/actor while forwarding query/limit/
@@ -206,8 +243,9 @@ Core or L6.
 - No production SpatialFactsPort, spatial frame/bounds model, project store,
   Blueprint, ConstructionPlan, material analysis, planner or scheduler is
   implemented here. Spatial/project consumers are compile-only fixtures.
-- No L5 resource tools, Extension Host, Tool Registry, Context Engine, or
-  World Model are introduced.
+- No L5 resource tools, Extension Host, Tool Registry or Context Engine are
+  introduced here. The World Model domain and provider live in this package;
+  its P3/P7 adapters live in `@ludens/core/extensions`.
 - P3 search requests cannot carry domain cursor, category, or time-window
   filters. Those remain domain/P7 capabilities; `nextCursor` is reported in
   diagnostics but is not round-tripped through P3.
@@ -215,7 +253,8 @@ Core or L6.
   cancellation; read timeout/cancellation remains the P3/P7 caller's job.
 - The P7 ResourceProvider wrapper for Memory/Knowledge is not part of L5.0.
   When added, it must reuse `createResourceService`/`createContextPorts`
-  instead of introducing a parallel resource service.
+  instead of introducing a parallel resource service. The World Model P7
+  wrapper (`createWorldStateResourceProvider`) follows that existing path.
 - Search snippets are provider-bounded; Core adapters do not expand a snippet
   into a full document.
 

@@ -87,7 +87,6 @@ import type {
 import {
   compareWorldText,
   worldStateResourceId,
-  worldSubjectResourceId,
 } from "@ludens/cognitive-resources/world/ports";
 import {
   parseStoredWorldChange,
@@ -675,47 +674,6 @@ function createTransaction(
         records: page,
         ...(nextCursor === undefined ? {} : { nextCursor }),
       } satisfies WorldProjectionPage;
-    },
-
-    listTrackedSubjects(partition, after, limit) {
-      const key = sqlPartitionKey(partition);
-      const observationRows = database
-        .prepare(
-          "SELECT * FROM world_observations WHERE partition_key = ?",
-        )
-        .all(key) as Row[];
-      const projectionRows = database
-        .prepare(
-          "SELECT * FROM world_projection WHERE partition_key = ?",
-        )
-        .all(key) as Row[];
-      const subjects = new Map<string, WorldSubjectRef>();
-      for (const row of observationRows) {
-        const subject = parseObservation(row, providerId).observation.subject;
-        subjects.set(worldSubjectResourceId(subject), subject);
-      }
-      for (const row of projectionRows) {
-        // Projection wins over the observation copy, matching the in-memory
-        // store's last-write precedence.
-        const subject = parseProjection(row).subject;
-        subjects.set(worldSubjectResourceId(subject), subject);
-      }
-      const sorted = [...subjects.entries()].sort(([left], [right]) =>
-        compareWorldText(left, right),
-      );
-      const filtered =
-        after === undefined
-          ? sorted
-          : sorted.filter(([key]) => key > after);
-      const page = filtered.slice(0, limit);
-      const nextCursor =
-        filtered.length > page.length && page.length > 0
-          ? page[page.length - 1][0]
-          : undefined;
-      return {
-        subjects: page.map(([, subject]) => subject),
-        ...(nextCursor === undefined ? {} : { nextCursor }),
-      };
     },
 
     listTrackedProperties(partition, subject) {
