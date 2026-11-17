@@ -439,6 +439,7 @@ test("foreach preserves stable order and enforces maxItems and call budget", asy
     "failed",
   );
   assert.equal(exhausted?.error?.code, "budget_exhausted");
+  assert.equal(exhausted?.completeness, "partial");
   assert.equal(budget.adapter.invocations.length, 2);
   await budget.runtime.shutdown();
 });
@@ -558,7 +559,66 @@ test("repeat honors maxIterations and until conditions", async () => {
   );
   assert.equal(failed?.error?.code, "unresolved_condition");
   assert.equal(unknownUntil.adapter.invocations.length, 1);
+  const unknownMaterial = await unknownUntil.store.findByExecutionId(
+    unknownUntil.executionId,
+  );
+  assert.deepEqual(unknownMaterial?.report.untriedPaths, [
+    "root/body[i=1]",
+  ]);
   await unknownUntil.runtime.shutdown();
+});
+
+test("a failed repeat body reports the remaining iteration paths", async () => {
+  const run = await executeDerived(
+    document({
+      type: "repeat",
+      maxIterations: 3,
+      body: call("repeatCall"),
+    }),
+    {
+      adapterOptions: {
+        invoke: async (request) => ({
+          ...completedResult(request.operationId),
+          status: "failed",
+          summary: "body failed",
+        }),
+      },
+    },
+  );
+  const failed = await waitForStatus(run.runtime, run.executionId, "failed");
+  assert.equal(failed?.error?.code, "operation_failed");
+  assert.equal(run.adapter.invocations.length, 1);
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.deepEqual(material?.report.untriedPaths, [
+    "root/body[i=1]",
+    "root/body[i=2]",
+  ]);
+  await run.runtime.shutdown();
+});
+
+test("a loop budget stop preserves completed calls as partial", async () => {
+  const run = await executeDerived(
+    document({
+      type: "foreach",
+      over: inputRef("items"),
+      itemAs: "item",
+      maxItems: 2,
+      body: call("loopCall"),
+    }),
+    {
+      inputs: { items: [{ id: 1 }, { id: 2 }] },
+      maxLoopIterations: 1,
+    },
+  );
+  const failed = await waitForStatus(run.runtime, run.executionId, "failed");
+  assert.equal(failed?.error?.code, "budget_exhausted");
+  assert.equal(failed?.completeness, "partial");
+  assert.equal(run.adapter.invocations.length, 1);
+  const material = await run.store.findByExecutionId(run.executionId);
+  assert.equal(material?.report.calls.length, 1);
+  assert.equal(material?.budget.loopIterations, 1);
+  assert.deepEqual(material?.report.untriedPaths, []);
+  await run.runtime.shutdown();
 });
 
 test("a resumed derived execution reuses completed base call outputs", async () => {

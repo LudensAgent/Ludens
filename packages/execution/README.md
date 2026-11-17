@@ -104,9 +104,25 @@ behaviour, exercised here against a terminal P6 Notice.
 - `createExecutionMaterial` is called by trusted composition before P6
   dispatch. `ExecutionPort.start` later links the material to the P6
   execution id and re-runs admission against the live Adapter.
-- A dispatched operation whose result is unknown is never replayed. If the
-  Adapter can answer `getOperationStatus`, L4 reconciles and settles; otherwise
-  the material stays `unknown`.
+- Within one store instance, that store's loaded set of materials enforces
+  one `executionId` to exactly one material. It rejects a second binding on
+  create/update and fails closed when a durable load contains duplicates.
+  The file backend remains a single-owner local store for one data
+  directory; it is not a cross-process transaction store.
+- Fixed-description admission requires non-negative safe-integer budget
+  bounds, `request.closureNodes` equal to the fixed node count, and a grant
+  at least as large as the request.
+- `start` rejects a binding mismatch (or a malformed Adapter binding) before
+  it reconciles a pending operation, so a foreign environment cannot settle
+  another environment's unknown operation.
+- A dispatched operation whose result is unknown is never replayed. If a
+  dispatched `invoke` throws, L4 asks `getOperationStatus` once for that exact
+  operation id: a known matching result settles through the normal path,
+  otherwise the material stays `unknown`. Resume reconciliation applies the
+  same exact-id rule and only queries a `dispatching` operation. A `prepared`
+  operation was never dispatched: resume reuses its persisted reservation and
+  call charge, revalidates the reuse under the current grant limits, then
+  retries the same stable operation id.
 - The IR call-site budget counts actual `call` dispatches, recorded only once
   authorization and effect reservation have passed and dispatch is certain.
   A base root's own Adapter action is recorded in `budget.calls` and the call
@@ -120,6 +136,11 @@ behaviour, exercised here against a terminal P6 Notice.
   as `estimated`, never as a strict guarantee.
 - `cancelled` is terminal only when the Adapter confirms the stop and the
   effect boundary is known; otherwise the outcome is `unknown`.
+- A budget or interpreter stop after completed calls keeps
+  `completeness: partial` when the effect boundary is known; it never claims
+  goal completion. A `repeat` body failure or unknown `until` lists its
+  remaining iteration paths in `untriedPaths`; a budget stop thrown before
+  the interpreter can report paths does not.
 - Domain validation results are recorded only when the Adapter implements
   `validate`; schema-1 IR does not declare game-specific validators.
 - Authorized result reads page over UTF-8 code points, not raw bytes. A page
@@ -135,7 +156,7 @@ npm test --workspace @ludens/execution
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-Coverage (L6.4 L4-G through L4-I, module scope):
+Coverage (module scope, current HEAD):
 
 | Module | Line | Branch | Functions |
 |---|---|---|---|
@@ -143,13 +164,13 @@ Coverage (L6.4 L4-G through L4-I, module scope):
 | adapter.ts | 100% | 100% | 100% |
 | budget.ts | 100% | 100% | 100% |
 | contracts.ts | 100% | 100% | 100% |
-| description.ts | 100% | 99.19% | 100% |
+| description.ts | 100% | 99.23% | 100% |
 | errors.ts | 100% | 100% | 100% |
 | feedback.ts | 100% | 100% | 100% |
 | index.ts | 100% | 100% | 100% |
-| interpreter.ts | 100% | 99.30% | 100% |
+| interpreter.ts | 100% | 99.33% | 100% |
 | material-store.ts | 100% | 100% | 100% |
-| runtime.ts | 100% | 96.84% | 100% |
+| runtime.ts | 100% | 97.03% | 100% |
 
 All execution modules are at 100% line and function coverage. Remaining
 uncovered branch arms are:
@@ -165,9 +186,10 @@ uncovered branch arms are:
   produced through `start`/`cancel`/`readResult`: null-`executionId` render
   fallbacks in `summaryFor`, `statusRecord`, and lifecycle event projection; a
   non-`Error` throw fallback in `errorFor`; post-admission root and input
-  lookups in `reconcilePending` and `descriptionInputs`; a pending operation
-  without `preparedAt`; optional legacy `completedLoopIterations`/`trace`
-  fields; and a repeated identical `checkpoint` path. The concurrent
+  lookups in `reconcilePending` and `descriptionInputs`; a known
+  operation-status reply with no result; a pending operation without
+  `preparedAt`; optional legacy `completedLoopIterations`/`trace` fields; and
+  a repeated identical `checkpoint` path. The concurrent
   start/shutdown window where a record has no task yet is covered by a
   deterministic test.
 
@@ -177,7 +199,11 @@ uncovered branch arms are:
   `interpreterVersion` before dispatch.
 - Resume re-walks the fixed IR but reuses completed base-call outputs; a
   dispatching operation with an unconfirmed result is parked as `unknown` and
-  is never replayed.
+  is never replayed. A `prepared` operation is retried by revalidating and
+  reusing its persisted reservation and call charge; a prepared checkpoint
+  whose stable operation id does not match the next dispatch fails closed and
+  keeps its reservation as an audit signal. The Adapter must treat effect
+  reservation for the same stable operation id idempotently.
 - A crash inside a loop iteration before its completion is recorded can
   re-charge that partial iteration once on resume; completed iterations and
   dispatched calls are not re-charged. Full mid-loop checkpointing belongs to

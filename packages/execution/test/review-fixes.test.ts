@@ -9,6 +9,7 @@ import {
 } from "@ludens/execution";
 import type {
   AdapterEffectDeclaration,
+  AdapterEffectReserveReply,
   ExecutionMaterial,
   ExecutionMaterialStore,
   SkillGrantAuthority,
@@ -109,6 +110,38 @@ function fixture() {
   const store = createInMemoryExecutionMaterialStore();
   const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
   return { store, runtime };
+}
+
+/** A persisted `prepared` root checkpoint with its reservation and call charge. */
+function preparedMaterial(input: {
+  readonly executionId: string;
+  readonly operationId: string;
+  readonly implementation?: typeof IMPLEMENTATION;
+  readonly effectEnforcement?: ExecutionMaterial["report"]["effectEnforcement"];
+}): ExecutionMaterial {
+  const base = makeMaterial({
+    executionId: input.executionId,
+    reservedEffects: { "item.wood": { reserved: 2, consumed: 0 } },
+  });
+  return {
+    ...base,
+    report: {
+      ...base.report,
+      effectEnforcement: input.effectEnforcement ?? "strict",
+    },
+    budget: { ...base.budget, calls: 1 },
+    program: {
+      ...base.program,
+      phase: "running",
+      pendingOperation: {
+        path: "root",
+        operationId: input.operationId,
+        implementation: input.implementation ?? IMPLEMENTATION,
+        status: "prepared",
+        preparedAt: 1_000,
+      },
+    },
+  };
 }
 
 test("Adapter unavailability is reported distinctly during admission", async () => {
@@ -397,6 +430,356 @@ test("an unknown Adapter reconciliation keeps the operation parked as unknown", 
   assert.equal(adapter.invocations.length, 0);
   const stored = await store.findByExecutionId("exec-reconcile-unknown");
   assert.equal(stored?.program.pendingOperation?.status, "dispatching");
+  await runtime.shutdown();
+});
+
+test("a reconciliation lookup for another operation id stays unknown", async () => {
+  const { store, runtime } = fixture();
+  const adapter = createFakeAdapter({
+    getOperationStatus: async () => ({
+      status: "known",
+      result: completedResult("op-other"),
+    }),
+  });
+  const material = makeMaterial({
+    executionId: "exec-reconcile-mismatch",
+    pendingOperation: true,
+  });
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-reconcile-mismatch",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  if (outcome.kind === "accepted") {
+    assert.equal(outcome.status, "unknown");
+  }
+  assert.equal(adapter.invocations.length, 0);
+  const stored = await store.findByExecutionId("exec-reconcile-mismatch");
+  assert.equal(stored?.program.pendingOperation?.status, "dispatching");
+  assert.equal(stored?.report.calls.length, 0);
+  await runtime.shutdown();
+});
+
+test("a prepared operation retries without lookup or double reservation", async () => {
+  const { store, runtime } = fixture();
+  let lookups = 0;
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 2 }],
+    invoke: async (request) => ({
+      ...completedResult(request.operationId),
+      consumedEffects: [{ effectKey: "item.wood", amount: 2 }],
+      effectsKnown: true,
+    }),
+    reserveEffect: async () => ({ kind: "reserved" }),
+    getOperationStatus: async () => {
+      lookups += 1;
+      return { status: "unknown", reason: "prepared is not dispatched" };
+    },
+  });
+  const material = preparedMaterial({
+    executionId: "exec-prepared-retry",
+    // op_sha256("exec-prepared-retry|root"), the stable root identity.
+    operationId:
+      "op_d2ab27c117e042360e3af3dec6d6b584fd21b50cdb4e0b858c8cb9fba7f26d21",
+  });
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-prepared-retry",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(
+    runtime,
+    "exec-prepared-retry",
+    "completed",
+  );
+  assert.equal(status?.completeness, "complete");
+  assert.equal(lookups, 0);
+  assert.equal(adapter.invocations.length, 1);
+  assert.equal(
+    adapter.invocations[0],
+    "op_d2ab27c117e042360e3af3dec6d6b584fd21b50cdb4e0b858c8cb9fba7f26d21",
+  );
+  assert.deepEqual(adapter.reservations, adapter.invocations);
+  const stored = await store.findByExecutionId("exec-prepared-retry");
+  assert.equal(stored?.program.pendingOperation, undefined);
+  assert.equal(stored?.budget.calls, 1);
+  assert.deepEqual(stored?.budget.effects["item.wood"], {
+    reserved: 0,
+    consumed: 2,
+  });
+  await runtime.shutdown();
+});
+
+test("a prepared retry revalidates a narrowed effect limit", async () => {
+  const operationId =
+    "op_6b205c00ab16bb43a976ef53d491aa77253644d2e5cec16d092bd4cdb214f0a6";
+  const scenarios: ReadonlyArray<{
+    readonly label: string;
+    readonly effectEnforcement: ExecutionMaterial["report"]["effectEnforcement"];
+    readonly settlements: readonly string[];
+  }> = [
+    {
+      label: "strict reservation",
+      effectEnforcement: "strict",
+      settlements: [operationId],
+    },
+    {
+      label: "estimated reservation",
+      effectEnforcement: "estimated",
+      settlements: [],
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { store, runtime } = fixture();
+    let lookups = 0;
+    const adapter = createFakeAdapter({
+      effects: [{ effectKey: "item.wood", amount: 2 }],
+      getOperationStatus: async () => {
+        lookups += 1;
+        return { status: "unknown", reason: "prepared is not dispatched" };
+      },
+      settleEffect: async () => undefined,
+    });
+    const material = preparedMaterial({
+      executionId: "exec-prepared-narrow",
+      operationId,
+      effectEnforcement: scenario.effectEnforcement,
+    });
+    await store.create(material);
+    const narrowGrant: SkillGrantAuthority = {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+          effectLimits: [{ effectKey: "item.wood", amount: 1 }],
+        };
+      },
+    };
+
+    const outcome = await runtime.start({
+      executionId: "exec-prepared-narrow",
+      materialRef: material.materialRef,
+      adapter: adapter.port,
+      grantAuthority: narrowGrant,
+    });
+    assert.equal(outcome.kind, "accepted", scenario.label);
+    const status = await waitForStatus(
+      runtime,
+      "exec-prepared-narrow",
+      "failed",
+    );
+    assert.equal(
+      status?.error?.code,
+      "effect_budget_exhausted",
+      scenario.label,
+    );
+    assert.equal(lookups, 0, scenario.label);
+    assert.equal(adapter.invocations.length, 0, scenario.label);
+    assert.deepEqual(adapter.settlements, scenario.settlements, scenario.label);
+    const stored = await store.findByExecutionId("exec-prepared-narrow");
+    assert.equal(stored?.program.pendingOperation, undefined, scenario.label);
+    assert.equal(stored?.budget.calls, 1, scenario.label);
+    assert.deepEqual(
+      stored?.budget.effects["item.wood"],
+      { reserved: 0, consumed: 0 },
+      scenario.label,
+    );
+    await runtime.shutdown();
+  }
+});
+
+test("a mismatched prepared operation fails closed without dispatch", async () => {
+  const scenarios: ReadonlyArray<{
+    readonly label: string;
+    readonly operationId: string;
+    readonly implementation: typeof IMPLEMENTATION;
+  }> = [
+    {
+      label: "different operation id",
+      operationId: "op-from-another-path",
+      implementation: IMPLEMENTATION,
+    },
+    {
+      label: "different implementation identity",
+      // op_sha256("exec-prepared-mismatch|root"): only the identity differs.
+      operationId:
+        "op_1de0c94605f90fe298ff20a4a5fdae44658908a8cd3fd0507bff0216ecf3c875",
+      implementation: {
+        ...IMPLEMENTATION,
+        implementationVersion: "9.9.9",
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const { store, runtime } = fixture();
+    const settlements: string[] = [];
+    const adapter = createFakeAdapter({
+      effects: [{ effectKey: "item.wood", amount: 2 }],
+      settleEffect: async (request) => {
+        settlements.push(request.operationId);
+      },
+    });
+    const material = preparedMaterial({
+      executionId: "exec-prepared-mismatch",
+      operationId: scenario.operationId,
+      implementation: scenario.implementation,
+    });
+    await store.create(material);
+    const outcome = await runtime.start({
+      executionId: "exec-prepared-mismatch",
+      materialRef: material.materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    });
+    assert.equal(outcome.kind, "accepted", scenario.label);
+    const status = await waitForStatus(
+      runtime,
+      "exec-prepared-mismatch",
+      "failed",
+    );
+    assert.equal(status?.error?.code, "material_conflict", scenario.label);
+    assert.equal(adapter.invocations.length, 0, scenario.label);
+    assert.deepEqual(settlements, [], scenario.label);
+    const stored = await store.findByExecutionId("exec-prepared-mismatch");
+    assert.equal(stored?.program.pendingOperation, undefined, scenario.label);
+    assert.deepEqual(
+      stored?.budget.effects["item.wood"],
+      { reserved: 2, consumed: 0 },
+      scenario.label,
+    );
+    await runtime.shutdown();
+  }
+});
+
+test("a prepared retry settles its prior Adapter reservation when re-reservation fails", async () => {
+  const operationId =
+    "op_cfa167aa21b2cfd2f7c41e08d6554ef1adfa14b2a73748cf0ea9c6801326c3dc";
+  const scenarios: ReadonlyArray<{
+    readonly label: string;
+    readonly reserveEffect: () => Promise<AdapterEffectReserveReply>;
+    readonly code: string;
+  }> = [
+    {
+      label: "reservation unavailable",
+      reserveEffect: async () => {
+        throw new Error("reserve endpoint down");
+      },
+      code: "adapter_unavailable",
+    },
+    {
+      label: "reservation rejected",
+      reserveEffect: async () => ({
+        kind: "rejected",
+        reason: "quota",
+      }),
+      code: "effect_budget_exhausted",
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { store, runtime } = fixture();
+    const settlements: string[] = [];
+    const adapter = createFakeAdapter({
+      effects: [{ effectKey: "item.wood", amount: 2 }],
+      reserveEffect: scenario.reserveEffect,
+      settleEffect: async (request) => {
+        settlements.push(request.operationId);
+      },
+    });
+    const material = preparedMaterial({
+      executionId: "exec-prepared-reserve",
+      // op_sha256("exec-prepared-reserve|root").
+      operationId,
+    });
+    await store.create(material);
+    const outcome = await runtime.start({
+      executionId: "exec-prepared-reserve",
+      materialRef: material.materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    });
+    assert.equal(outcome.kind, "accepted", scenario.label);
+    const status = await waitForStatus(
+      runtime,
+      "exec-prepared-reserve",
+      "failed",
+    );
+    assert.equal(status?.error?.code, scenario.code, scenario.label);
+    assert.equal(adapter.invocations.length, 0, scenario.label);
+    assert.deepEqual(settlements, [operationId], scenario.label);
+    const stored = await store.findByExecutionId("exec-prepared-reserve");
+    assert.deepEqual(
+      stored?.budget.effects["item.wood"],
+      { reserved: 0, consumed: 0 },
+      scenario.label,
+    );
+    await runtime.shutdown();
+  }
+});
+
+test("a prepared retry denied by the action grant releases both reservations", async () => {
+  const { store, runtime } = fixture();
+  const settlements: string[] = [];
+  const operationId =
+    "op_1e89672afdd8a1fe15c7f43a3757b8a02d54c0c1c9d8bc2360c04f7978f6f217";
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 2 }],
+    settleEffect: async (request) => {
+      settlements.push(request.operationId);
+    },
+  });
+  const material = preparedMaterial({
+    executionId: "exec-prepared-grant",
+    // op_sha256("exec-prepared-grant|root").
+    operationId,
+  });
+  await store.create(material);
+  const actionDenied: SkillGrantAuthority = {
+    async check(request) {
+      if (request.operation !== undefined) {
+        return {
+          allowed: false,
+          code: "revoked",
+          reason: "action revoked",
+        };
+      }
+      return {
+        allowed: true,
+        grantRef: request.grantRef,
+        allowedNamespaces: [...request.requiredNamespaces],
+      };
+    },
+  };
+
+  const outcome = await runtime.start({
+    executionId: "exec-prepared-grant",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: actionDenied,
+  });
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(
+    runtime,
+    "exec-prepared-grant",
+    "failed",
+  );
+  assert.equal(status?.error?.code, "permission_denied");
+  assert.equal(adapter.invocations.length, 0);
+  assert.deepEqual(settlements, [operationId]);
+  const stored = await store.findByExecutionId("exec-prepared-grant");
+  assert.equal(stored?.budget.calls, 1);
+  assert.deepEqual(stored?.budget.effects["item.wood"], {
+    reserved: 0,
+    consumed: 0,
+  });
   await runtime.shutdown();
 });
 

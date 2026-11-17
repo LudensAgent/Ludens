@@ -88,6 +88,22 @@ function childPath(base: string, segment: string): string {
   return `${base}/${segment}`;
 }
 
+function remainingChildPaths(
+  path: string,
+  start: number,
+  total: number,
+  segment: (index: number) => string,
+): string[] {
+  return Array.from(
+    { length: total - start },
+    (_, offset) => childPath(path, segment(start + offset)),
+  );
+}
+
+function iterationSegment(index: number): string {
+  return `body[i=${index}]`;
+}
+
 function readPath(value: unknown, path: readonly string[]): Evaluated {
   let current = value;
   for (const segment of path) {
@@ -382,11 +398,12 @@ async function interpretNode(
             scope: current,
             untriedPaths: [
               ...step.untriedPaths,
-              ...node.steps
-                .slice(index + 1)
-                .map((_, offset) =>
-                  childPath(path, `steps[${index + 1 + offset}]`),
-                ),
+              ...remainingChildPaths(
+                path,
+                index + 1,
+                node.steps.length,
+                (stepIndex) => `steps[${stepIndex}]`,
+              ),
             ],
           };
         }
@@ -548,11 +565,12 @@ async function interpretNode(
             scope,
             untriedPaths: [
               ...body.untriedPaths,
-              ...over.value
-                .slice(index + 1)
-                .map((_, offset) =>
-                  childPath(path, `body[i=${index + 1 + offset}]`),
-                ),
+              ...remainingChildPaths(
+                path,
+                index + 1,
+                over.value.length,
+                iterationSegment,
+              ),
             ],
           };
         }
@@ -575,7 +593,19 @@ async function interpretNode(
           depth,
         );
         if (body.outcome.status !== "completed") {
-          return { ...body, scope };
+          return {
+            ...body,
+            scope,
+            untriedPaths: [
+              ...body.untriedPaths,
+              ...remainingChildPaths(
+                path,
+                index + 1,
+                node.maxIterations,
+                iterationSegment,
+              ),
+            ],
+          };
         }
         await hooks.recordLoopIteration(iterationPath);
         if (node.until !== undefined) {
@@ -588,6 +618,12 @@ async function interpretNode(
               "failed",
               "unresolved_condition",
               "repeat until condition is unknown",
+              remainingChildPaths(
+                path,
+                index + 1,
+                node.maxIterations,
+                iterationSegment,
+              ),
             );
           }
         }
