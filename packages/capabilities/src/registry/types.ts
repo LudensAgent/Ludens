@@ -377,6 +377,8 @@ export interface RegisterBaseInput {
 export interface CreateCandidateInput {
   readonly definition: SkillDefinitionInput;
   readonly changeSummary: string;
+  /** Exact evidence references, e.g. the conflict report used for derivation. */
+  readonly evidenceRefs?: readonly string[];
   readonly mutationId: string;
   readonly expectedRevision: number;
   readonly declaredContentHash?: string;
@@ -388,6 +390,8 @@ export interface ReviseCandidateInput {
   readonly candidateRevision: number;
   readonly definition: SkillDefinitionInput;
   readonly changeSummary: string;
+  /** Exact evidence references, e.g. the conflict report used for derivation. */
+  readonly evidenceRefs?: readonly string[];
   readonly mutationId: string;
   readonly expectedRevision: number;
   readonly declaredContentHash?: string;

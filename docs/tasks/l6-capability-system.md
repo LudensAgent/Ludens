@@ -3,11 +3,12 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.5 Implementation Complete（R2 PASS；L6.6 carry-over）；L6.6 Not Started |
+| 当前批次 | L6.6-A Audit/Freeze Done — Exit Blocked；A Review PASS；L6.6-B Blocked（需批准与真实游戏环境） |
 | 分支 | `dev/cability-system` |
-| 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
-| 最后更新 | 2026-11-17 21:41，Asia/Shanghai |
-| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据 |
+| 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e`（L6 阶段基线） |
+| 当前 L6.6 基线 | `72aadecd79f2f17affc787cdec16d4542945cb94` |
+| 最后更新 | 2026-11-17 22:40，Asia/Shanghai |
+| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据；L6.6-A 的静态/设计结论为 E0，另执行既有 E1 回归作为基线，B--G 未执行 |
 | 唯一进度入口 | 本文件 |
 
 本文件是 L6 的唯一进度、问题与证据入口。其他文档不得维护另一套完成
@@ -57,8 +58,8 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
 | L6.4 Execution and Bidirectional Feedback | Complete | L4-A--I Complete；L4-I 完成结果读取一致性收尾（UTF-8 安全分页、cursor 绑定 report hash、`stale_cursor`；material-store 行/函数/分支 100%，仅余分支防御例外）；最终 execution 123 tests、Core 1755、capabilities 193；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`、L4-I `0ce529e`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
-| L6.5 Derivation and Evolution | In Progress（H review PASS；E4/真实 P6 与覆盖率例外 carry-over） | A--H 实现与三轴 R2 PASS；V65-10/11 Partial、V65-26 待批准，L6.6 承接真实游戏证据 |
-| L6.6 Integration Acceptance and Delivery | Not Started | --- |
+| L6.5 Derivation and Evolution | Implementation Complete — Pending L6.6 Integration Acceptance | A--H + F1/F2 完成并三轴 PASS；V65-10/11 Partial、V65-26 待批准，L6.6 承接真实游戏证据 |
+| L6.6 Integration Acceptance and Delivery | In Progress — A Audit/Freeze Done；Exit Blocked；A Review PASS；B Blocked | L6.6-A 完成基线、真实 Adapter 盘点、MindRuntime/P1-P2-P6-P7 接缝审计、Adapter Port/环境/授权/事件/恢复/证据计划冻结（E0 + 既有 E1 基线）；A 范围 code-review 两轴 R2 PASS；真实 `SkillAdapterPort` 实现、可信环境身份与真实效果证据缺失，A 退出条件 Blocked，B 需批准；详见 `docs/tasks/l6-6-a-baseline-and-integration-freeze.md` 与本文件 L6.6 小节 |
 
 L6.0 子批次：
 
@@ -2630,6 +2631,7 @@ Registry、Journal、Executor、EventBus 或 AgentLoop。
 | L6.5-F Usage/Comparison/Merge | Complete | Registry `getEvidenceRecord`；`evolution/comparison.ts`：可比性、差异、无排名；usage 仅真实 release/execution |
 | L6.5-G Publish/Lifecycle | Complete | `evolution/lifecycle.ts` + Core `skill__manage`：发布事实、退役评估、显式 op 管理入口 |
 | L6.5-H Acceptance | Complete（带 L6.6 carry-over） | 端到端/文件恢复/负向测试完成；R1→R2 三轴 PASS；V65-10/11 Partial 与 V65-26 例外待批准明确记录 |
+| L6.5 Post-Audit F1/F2 | Complete | ConflictReport 身份/上下文完整性；reportId 哈希 contexts+evidenceRefs；report 与候选 lifecycle evidence 持久关联；Standards/Spec/Design delta review PASS |
 
 ### L6.5 Test Seams（用户已批准）
 
@@ -2649,11 +2651,12 @@ Registry、Journal、Executor、EventBus 或 AgentLoop。
   Registry 新增只读 `getEvidenceRecord`；Core 新增
   `./skill-management`（trusted evidence recorder + 单一
   `skill__manage`）。所有写入仍经 Registry。
-- 测试：capabilities 245 pass、Core 1783 pass、execution 123 pass；
+- 测试：capabilities 251 pass、Core 1783 pass、execution 123 pass；
   根 `npm run typecheck` exit 0。L6.5 evolution 模块行/函数 100%，
-  分支 comparison 98.25%、conflict 96.27%、derivation 96.23%、
+  分支 comparison 98.25%、conflict 98.55%、derivation 96.61%、
   evidence 97.85%、lifecycle 100%、profile 99.12%、
-  limits/subjects/ir-facts/types 100%；Core skill-management 行/函数
+  limits/subjects/ir-facts/types 100%；evolution 模块函数 100%；
+  Core skill-management 行/函数
   100%，分支 evidence 93.22%、tools 92.73%（不可达防御/可选 spread
   分支，记录为例外申请）。
 - 验收：`evolution-acceptance.test.ts` 覆盖 create/revise/history/
@@ -2691,10 +2694,10 @@ Registry、Journal、Executor、EventBus 或 AgentLoop。
 | V65-23 | PASS | Discovery 轻量索引；profile/conflict/evidence 按需读取 |
 | V65-24 | PASS | 无自动触发、试用、合并、发布或淘汰；负向 tests |
 | V65-25 | PASS | capabilities 不导入 Core/L4；Core 只做证据接线与工具 |
-| V65-26 | PASS（例外待批准） | evolution 行/函数 100%，分支全部 ≥95%（comparison 98.25、conflict 96.27、derivation 96.23、evidence 97.85、lifecycle 100、profile 99.12、limits/subjects/ir-facts/types 100）；Core skill-management 行/函数 100%，分支 evidence 93.22%、tools 92.73%（不可达防御路径与可选 spread）；整体 capabilities 行 99.80/分支 98.70/函数 98.91 |
-| V65-27 | PASS | capabilities 245、Core 1783、execution 123 tests pass；根 typecheck exit 0 |
+| V65-26 | PASS（例外待批准） | evolution 行 100%，分支全部 ≥95%（comparison 98.25、conflict 98.55、derivation 96.61、evidence 97.85、lifecycle 100、profile 99.12、limits/subjects/ir-facts/types 100）；evolution 模块函数覆盖均为 100%；Core skill-management 行/函数 100%，分支 evidence 93.22%、tools 92.73%（不可达防御路径与可选 spread）；整体 capabilities 行 99.77/分支 98.76/函数 98.94 |
+| V65-27 | PASS | capabilities 251、Core 1783、execution 123 tests pass；根 typecheck exit 0 |
 | V65-28 | PASS | code-review Standards/Spec R2 PASS；codebase-design R2b PASS；differential-review Not Run（不可用） |
-| V65-29 | PASS | capabilities 代码提交 `1945198`；Core 代码提交 `0c7c6fc`；README/台账文档提交以 git log 为准 |
+| V65-29 | PASS | capabilities 代码提交 `1945198`；Core 代码提交 `0c7c6fc`；post-audit F1/F2 代码提交 `657f861`；second-audit 代码提交 `0682e98`；README/台账文档提交以 git log 为准 |
 
 E4 真实 Adapter/游戏环境与真实模型冲突选择仍转交 L6.6；本阶段只声称
 受控 Adapter/真实 L4 material 与文件恢复证据，不声称真实 P6→L4→Adapter
@@ -2749,10 +2752,53 @@ M6 真实 P6 端到端）以文档限制或 L6.6 交接处理，不声称已实�
   剩余为不可达防御路径、可选字段 spread 与 L4 schema 保证输入，作为
   明确例外申请记录，等待负责人批准。
 - 真实 Adapter/游戏环境与真实模型冲突选择属于 L6.6；本阶段不声称 E4/E5。
-- `@ludens/core/skill-management` 是新增公共 subpath；AGENTS §8 的公共
-  subpath 清单未在本次修改（需负责人批准后同步）。
+- `@ludens/core/skill-management` 公共 subpath 已同步到 AGENTS §8
+  清单（用户在本轮审计中要求处理）。
 - `skill__manage` 超限输出使用 `{truncated:true, preview}` envelope；
   preview 不是完整结果。
+
+### L6.5 Post-Audit Closure（F1/F2）
+
+针对提交后审计（远端 HEAD `07bf7b7`）新增的小型收尾批次，不重开整个 L6.5：
+
+- **F1 ConflictReport 身份完整性**：`SkillConflictReport` 新增规范化
+  `contexts`，保留每个 observation 的 signal/subjects/goalRef/scenarioRef/
+  gameVersion/environmentRevision/executionIds/sequence/evidenceRefs；
+  `reportId` 一并哈希 contexts 与 evidenceRefs。同一 report 内不同
+  goal/scenario/环境/版本的 observation 不再混在一起：分析直接 fail
+  closed，要求调用方分开分析。某维度既有已知值又有缺失值时，若无显式
+  顶层 scope 可继承也 fail closed；`goalRef` 无继承路径。sequence 的每个
+  ref 必须属于该 observation 的 subjects。新增 reportId 环境/evidence
+  差异、混合与部分缺失上下文、无关 sequence ref 的负向测试，以及显式
+  scope 继承正向测试。
+- **F2 ConflictReport → Candidate 持久关联**：`CreateCandidateInput` /
+  `ReviseCandidateInput` 新增可选 `evidenceRefs`（去重、≤32），写入既有
+  `LifecycleRecord.evidenceRefs`；`createDerivedCandidate` /
+  `reviseDerivedCandidate` / `createMergeCandidate` 自动把
+  `conflictReportId` 作为候选 lifecycle evidence 持久化。候选 ref 可通过
+  `getExact` 恢复 `create_candidate`/`revise_candidate` 的 evidenceRefs，
+  与 exact source lineage 和 mutationId 一起回答“为什么这样派生”。
+  report 本身仍是临时 DTO，不修改 Registry 身份/存储 schema。
+  `conflictReportId` 是 caller-supplied evidence reference：lifecycle
+  evidence 证明调用方提交过该引用，不证明对应报告真实存在；可信报告
+  存储/来源验证留给 L6.6。
+- **保持不变**：Trial `observed` 仍只表示 exact definition 的结构化
+  output schema + 字面 root outputs 匹配，不表示世界效果或目标完成；
+  真实 P6/L4/Adapter 与语义 verifier 仍归 L6.6。
+- 测试：capabilities 251 pass；目标回归覆盖 reportId 环境分离、
+  execution/sequence provenance、evidenceRefs 身份、gameVersion key
+  碰撞、候选 create/revise/merge evidence 持久化、mutation replay 冲突。
+  F1/F2 delta review：Standards PASS、Spec PASS、Design PASS（R1 的
+  comment/export/gameVersion-key 三项已修复并复核）。
+  Coverage：conflict 行/函数 100%、分支 98.55%；derivation 行/函数
+  100%、分支 96.61%；整体 capabilities 行 99.77 / 分支 98.76 /
+  函数 98.94。
+- Comparison 的 trial environment signature 已改为结构化 JSON tuple，
+  并增加同型碰撞负向测试；不再保留已知识别的字符串碰撞。
+- Second-audit delta review：Standards PASS、Spec PASS、Design PASS
+  （F1-001/F1-002/F2-001/3.1/3.3/3.4 复核通过）。
+- 状态统一为 **Implementation Complete — Pending L6.6 Integration
+  Acceptance**；AGENTS §8 已同步 `@ludens/core/skill-management`。
 
 ## Decisions
 
@@ -2988,3 +3034,253 @@ L6.1 直接使用已通过的五个公共类型、`matchGameVersion`、workspace
 - **L6.0-F Review and Delivery**：Complete。ADR 事实校准、README 与
   台账最终校准、最终验证与 Review 完成；L6.0 关闭，L6.1--L6.6 仍为
   Not Started。
+
+## L6.6 Integration Acceptance and Delivery
+
+执行依据：
+`ops/cability-system/ludens-l6-6-integration-acceptance-and-delivery-zh.md`
+（本地 `ops/` 被忽略，不作为仓内交付）。详细审计与冻结记录见
+`docs/tasks/l6-6-a-baseline-and-integration-freeze.md`；本小节是 L6.6
+的唯一进度、状态与证据入口。
+
+### L6.6 Scope
+
+L6.6 把 L6.0--L6.5 的 Registry/Discovery/Resolver/Validation/Evolution、
+L4 执行、P6 交接和 Core 稳定桥接入真实 MindRuntime 与至少一个真实游戏
+Adapter，完成恢复、事件、证据和演进闭环验收。L6.6 不是重新设计
+L6.0--L6.5；不新建第二 Registry/Journal/Interpreter/Executor/EventBus/
+AgentLoop，不把游戏专属语义放进通用包。
+
+### L6.6 Baseline（2026-11-17 22:40，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 开始前无输出（工作树干净） |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `72aadecd79f2f17affc787cdec16d4542945cb94` |
+| `git log -5 --oneline` | `72aadec`、`4f7dbe3`、`0682e98`、`4fde7d0`、`657f861` |
+| `git log -20 --oneline` | 最近 20 条均为 L6.4/L6.5 记录、审计修复和小范围补测；未发现未解释改动 |
+| `git diff --stat` | 开始前无输出（工作树干净）；当前差异仅为本批文档 |
+| `node` / `npm` / `tsc` | `v24.14.1` / `10.9.0` / `5.9.3` |
+| workspaces | `@ludens/capabilities`、`@ludens/core`、`@ludens/execution` 三个本地包 |
+| `npm run typecheck` | exit 0 |
+| `npm test` | exit 0；实测 capabilities 251 pass、Core 1783 pass、execution 123 pass |
+| L6.0--L6.3 | 均 `Complete` |
+| L6.4 | `Complete`；E4/跨进程/长时间恢复转交 L6.6 |
+| L6.5 | `Implementation Complete — Pending L6.6 Integration Acceptance` |
+| ADR 0019 | `Proposed`，未改为 `Accepted` |
+| 真实 Adapter | 无 `SkillAdapterPort` 实现；Curio-Observer 仅只读遥测 |
+| 真实游戏环境 | 未发现 1.20.1 服务端/测试世界/op 权限；B/E4 阻塞 |
+
+说明：L6.4/L6.5 行中的 `1755`/`193` 是历史提交时的测试快照；当前 HEAD
+实测 `1783`/`251`/`123`。本批只记录当前基线，不追溯改写历史批次。
+
+### L6.6 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L6.6-A | Baseline、真实 Adapter 盘点、集成冻结、证据矩阵 | Audit/Freeze Done；Exit Blocked（真实 Adapter/环境未满足） |
+| L6.6-B | Real Adapter Port & Environment | Blocked：无 Adapter 实现、无可运行环境、需批准 |
+| L6.6-C | Live MindRuntime / P1-P2-P6-P7 | Not Started（依赖 B） |
+| L6.6-D | Semantic Verification & Bidirectional Events | Not Started（依赖 C；A-G01 前置） |
+| L6.6-E | E3 Recovery / Long-Running / Fault Injection | Not Started（依赖 B/C） |
+| L6.6-F | Skill Conflict / Evolution / Real Game Acceptance | Not Started（依赖 D/E；A-G02 前置） |
+| L6.6-G | Final Acceptance / Review / Delivery | Not Started |
+
+### L6.6-A 审计与冻结摘要
+
+**唯一入口与所有权**
+
+- `createMindRuntimeInst`（`packages/core/src/runtime/runtime.ts:2433`）是
+  唯一 Runtime 工厂；借用/自有资源边界见
+  `packages/core/src/runtime/types.ts:353-435`。
+- Session 工具注册：`packages/core/src/runtime/runtime.ts:1647-1648`
+  每 Session 新建 ToolRegistry 并注册系统工具与 `tools.initial`。
+- P2：每 Session ToolRegistry/Dispatcher；`ToolAccessPolicy`
+  （`packages/core/src/tools/dispatcher.ts:32-54`）只允许/拒绝，无 policy
+  时副作用工具 fail closed。
+- P7：`createSkillCapabilityProvider`
+  （`packages/core/src/extensions/capability-provider.ts:536`）映射
+  `SkillDiscovery`；工具为 `capability__list`/`resource__query`/
+  `resource__read`（`extensions/resource-tools.ts:462/475/488`）。
+- Management：`createSkillManagementTools`
+  （`packages/core/src/skill-management/tools.ts:293`）注册
+  `skill__manage`。
+- Execution：`createSkillExecutionTools`
+  （`packages/core/src/skill-execution/tools.ts:105`）注册
+  `skill__execute/status/cancel/result`；
+  `createSkillExecutionPort`（`packages/core/src/skill-execution/port.ts:84`）
+  把 P6 ExecutionPort 映射到 L4。
+- P6：Core `ExecutionRuntime` 仍是唯一外部交接/Journal/Notice 权威
+  （`packages/core/src/runtime/runtime.ts:1854-1891`）。
+- 事件：`createSessionEventBinding`
+  （`packages/core/src/events/source-binding.ts:154`）负责 per-Session
+  epoch/sequence/gap/drop 诊断；`events.sourcesForSession`
+  （`packages/core/src/runtime/types.ts:241-270`）是可信 source 工厂。
+- L4：`SkillAdapterPort`（`packages/execution/src/contracts.ts:161`）、
+  `createSkillExecutionRuntime`（`packages/execution/src/runtime.ts:423`）
+  是唯一通用执行接缝。
+
+**真实 Adapter 盘点**
+
+- Curio-Observer：`https://github.com/LudensAgent/Curio-Observer.git`，
+  `main`，`v0.4.0-1-g716b638`，HEAD
+  `716b638af15b9430d66206569ba76145186cb62e`；Minecraft 1.20.1/Fabric；
+  Mineflayer SSE 桥只读，不接受控制命令。
+- 验收 bot：`@curio-observer/acceptance-bot@0.1.0`，`mineflayer@4.39.0`、
+  `mineflayer-pathfinder@2.4.5`，Node 22+，真实 22 场景，默认
+  `127.0.0.1:25565`、离线 `Alex`。
+- 没有 `SkillAdapterPort` 实现；Curio 桥/验收 bot 不能替代 Adapter。
+- 未发现 1.20.1 服务端、`server.properties`、测试世界或 25565 监听；
+  本地 `.minecraft` 仅有 `runtime/`；真实游戏环境不可运行。
+
+**冻结结论**
+
+- 真实 Adapter 建议新增私有 workspace 包
+  `packages/adapter-minecraft`，仅依赖游戏客户端库与
+  `@ludens/execution` 公开合同；不导入 MindRuntime/AgentLoop/Session/
+  Run/LLM；根 workspace/lock 变更需批准。
+- Adapter 映射：`SkillAdapterPort` 是 L4 唯一接缝；
+  `GameAdapterPort.getExecutionPort`/`getEventSource` 是可选方法，在
+  Minecraft 组合中**不实现**；由组合层通过 `execution.port` 与
+  `events.sourcesForSession` 单路接线。
+- 环境身份：`adapterId="minecraft-mineflayer"`、`gameId="minecraft"`、
+  `gameVersion` 由 `bot.version` 派生（测试环境预期 `1.20.1`，不得
+  硬编码覆盖观察值）；`environmentRevision` 由 Adapter 本地 ledger
+  按世界身份维护，不能伪造全局唯一性。
+- Base 操作最小集：`observe`、`move_to`、`interact_block`；具体
+  implementationId/version 是候选约定，B 注册时冻结；后两者及后续
+  dig/place/attack 需要真实 grant/effect budget。
+- Grant：组合层/操作者私有配置，按 Session 绑定；每次 base call 重新
+  检查；父子共享预算；revoke 优先于版本固定。
+- 事件：Mineflayer 事件源，Adapter 生成 sourceEpoch/sequence/
+  sourceEventId；`supportsReplay=false`；上游事件丢失不可观察，必须
+  记录；Curio SSE 只作可选人工/视觉证据。
+- 恢复：file Registry/Journal/material store + Adapter operation
+  ledger + 独立进程故障注入；覆盖阶段指引 §6.2 的 20 个边界；不重放
+  unknown 副作用。
+- Long-running 阈值：A 只冻结验收形状（wall-clock ≥ 120 秒且 ≥ 90 秒
+  跨度内至少 2 个 progress/Notice，并包含一次真实取消）；具体数值为
+  provisional，B 必须按真实 Adapter 限制重新冻结。
+
+**ADR 0019 Decision 1--8 核对**
+
+本批已逐项读取 Decision 1--8：独立包/单向依赖、Skill 分类/版本身份、
+单一 Registry/生命周期、IR/Validator/Resolver/L4、三层授权/预算/P6 身份、
+执行与事件双回流、事件身份/重连/缺口、状态所有权/恢复。当前代码与
+冻结方案保持一致；ADR 仍为 `Proposed`，本批未修改 ADR 状态。
+
+**E2/E3/E4/E5 证据计划**
+
+| 等级 | 要证明什么 | 计划证据 | 当前 |
+|---|---|---|---|
+| E2 | live MindRuntime 组合与受控执行接线 | 真实 `createMindRuntimeInst` + 受控 Adapter + 真实 Registry/L4/P6；工具注册、P2/P7、execute/status/cancel/result、cross-session、fail closed；不证明真实游戏 | Not Run；C |
+| E3 | 独立进程、持久化、重启与原 executionId 对账 | file Registry/Journal/material store + operation ledger + 独立进程故障注入；20 个边界；不重放；unknown 保持 unknown | Not Run；B/C/E |
+| E4 | 真实 Adapter 与真实游戏世界 | 真实 Base/Derived、Adapter operation/status/evidence、领域验证、真实事件、grant revoke、环境变化、恢复、冲突 | Blocked；B/D/E/F |
+| E5 | 真实 L7 模型自主行为 | 真实模型 Session + 真实 Adapter；单独记录，不能用 E4 代替 | Not Run；无样本，不在 A 声称 |
+
+E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
+
+**B 前置批准（未批准不得开始 B）**
+
+1. 新增 `packages/adapter-minecraft` 私有 workspace 包，或批准等价
+   Adapter 位置；不得把 Minecraft 逻辑放入通用包。
+2. 加入 Mineflayer 依赖并确认 Node 22+。
+3. 提供真实 Minecraft 1.20.1 服务端、测试世界、账号、op/命令权限。
+4. 确认 grant 配置/revocation 方式与本地信任边界。
+5. 确认最小 Base 操作集合。
+6. 若 D/F 需要修改 `TrialExecutionFact`、`skill__manage` trusted input、
+   conflict report reader 或新增 evidence store 接口，先提交最小变更、
+   迁移/兼容和回归范围；不得把模型自报 interactions 接回工具。
+7. 若需修改 L4 material schema/version，先提交迁移与向后兼容方案。
+8. P6 status/schema 不变；任何变更需要独立 ADR 批准。
+
+**阻塞与缺口**
+
+| ID | 内容 | 归属 |
+|---|---|---|
+| A-B01 | 无 `SkillAdapterPort` 实现 | L6.6-B |
+| A-B02 | 无可运行 Minecraft 1.20.1 服务端/测试世界/op 权限 | 操作者/B |
+| A-B03 | 无真实事件 epoch/sequence 证据 | B/D |
+| A-B04 | 无 live MindRuntime L6 工具注册 | C |
+| A-G01 | Trial `observed` 仍只按 output contract/literal root outputs；缺 domain validation 门控 | D |
+| A-G02 | ConflictReport 正文未持久化；`conflictReportId` caller-supplied；`skill__manage conflict` 已拒绝 payload `interactions`（`tools.ts:197-201`），但缺少 trusted composition 注入真实 observations 的路径和按 reportId 读取/校验正文的入口 | F |
+| A-G03 | `GameAdapterManifest.gameVersion` 不是可信 L4 环境 | 组合层 |
+| A-G04 | `GameAdapterPort` 与 `SkillAdapterPort` 无内置桥；双事件入口可能重复 | 组合层 |
+| A-G05 | Curio SSE 无 epoch/sequence；上游丢失不可观察 | B/D |
+| A-G06 | 无 block/entity 因果 provenance；不得声称 effect undo | F |
+| A-G07 | 台账历史测试计数与当前 HEAD 不同 | 本文件记录 |
+| A-G08 | 真实 P6→L4→Adapter trial 尚未执行 | D/F |
+
+### L6.6-A Acceptance Matrix
+
+| ID | 验收项 | A 结论 | 证据/说明 |
+|---|---|---|---|
+| V66-01 | 前置阶段 | PASS（E0） | L6.0--L6.5 状态一致；计数差异见 Baseline |
+| V66-02 | Real Adapter | BLOCKED | 无 `SkillAdapterPort` 实现 |
+| V66-03 | Environment Identity | BLOCKED | 设计冻结；无运行环境 |
+| V66-04 | Base Binding | BLOCKED | 设计冻结；无实现 |
+| V66-05 | Real Operation | BLOCKED | 无真实 operation |
+| V66-06 | MindRuntime Registration | NOT RUN | 无 live 注册 |
+| V66-07 | P1/P2/P6/P7 | PARTIAL | 接缝审计；无 live 链 |
+| V66-08 | Base Skill E4 | BLOCKED | 无真实游戏 |
+| V66-09 | Derived Skill E4 | BLOCKED | 无真实游戏 |
+| V66-10 | Semantic Verify | NOT RUN | A-G01 |
+| V66-11 | Trial | PARTIAL | exact-hash/材料证据；无真实 trial |
+| V66-12 | Continuous Events | BLOCKED | 无真实 source |
+| V66-13 | Bidirectional Feedback | PARTIAL | 接缝 E1；无真实双向 |
+| V66-14 | Event Identity | PARTIAL | Core binding E1；无真实 epoch |
+| V66-15 | Event Ownership | PARTIAL | borrowed source 单测 |
+| V66-16 | E3 Recovery | NOT RUN | 无独立进程真实恢复 |
+| V66-17 | No Replay | PARTIAL | L4 受控测试 |
+| V66-18 | Long Running | NOT RUN | 无真实长时间运行 |
+| V66-19 | Environment/Grant Change | PARTIAL | 单测；无真实 Adapter |
+| V66-20 | Conflict Evidence | NOT RUN | A-G02 |
+| V66-21 | Conflict Regression | NOT RUN | 无真实冲突 |
+| V66-22 | Conflict Counterexample | NOT RUN | 无真实反例 |
+| V66-23 | Evolution Workflow | PARTIAL | E1 流程 |
+| V66-24 | Evidence Retrieval | PARTIAL | conflict body 不可读 |
+| V66-25 | Lifecycle | PARTIAL | E1；无真实 usage |
+| V66-26 | Isolation | PARTIAL | 单测；无 live 多 Session |
+| V66-27 | Persistence | PARTIAL | FileStore E1/E2；无真实跨进程 |
+| V66-28 | Architecture | PASS（E0） | 静态扫描无重复实现 |
+| V66-29 | Tests/Types/Coverage | PARTIAL | 本批 baseline 通过；最终门禁未跑 |
+| V66-30 | Review | PARTIAL | A 范围 `code-review` Standards/Spec R2 PASS；L6.6 最终 Review 未开始；`codebase-design` 对 A 文档冻结不适用，B/C 实现时必须 |
+| V66-31 | Delivery | PARTIAL | A 文档/台账；完整交付未完成 |
+
+不得把 PARTIAL 解释为已完成；E4/E5 均未执行。
+
+### L6.6-A Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；L6.6-A 两文件、AGENTS 标准、台账惯例 | Changes requested（3 项 hard + 7 项 judgement）：提前声明 A Complete；A-G02 误称 `skill__manage conflict` 接受 `interactions`；`invoke` 被列为 `SkillAdapterPort` 成员；外部 Curio 路径未标明；恢复边界 19/20；独立文档复制台账状态；E0/E1 标注；行号 nit；V66-30 指向空 Review；世界身份与账号混淆 | A 状态改为 Audit/Freeze Done + Exit Blocked；修正 A-G02；`invoke` 移到 `BaseSkillImplementation`；标明同级仓库；补足 20 个边界；删除重复矩阵/批次状态；E0+E1 分离；修正行号；拆分世界身份与账号；填写本 Review Record |
+| R1 | `code-review` | Spec；L6.6-A 任务/退出条件/证据等级 | Changes requested（10 项）：E5 证据计划缺失；L5 未进入所有权图；ADR Decision 1--8 未记录；baseline 缺 `git log -20`/`git diff --stat`；批准项缺 L4 material 迁移与 P6 status；A Complete 过早；A-G02 错误；long-running 阈值无真实依据；`getExecutionPort`/`getEventSource` 措辞；E0 未计既有 E1 回归 | 补 E5/E2-E5 计划；补 L5 所有权；补 ADR 决策表；补 baseline 行；补批准项；A 改为 Exit Blocked；修正 A-G02；阈值标 provisional；改为“不实现”可选方法；E0+E1 分离 |
+| R2 | `code-review` | Standards；复核 R1 修复 | PASS（非阻塞 nit：`reserveEffect`/`settleEffect` 引用范围、`capability__list` 引用范围、baseline 措辞、独立文档 §8 状态、E2-E5 表重复、Completion 标题、Review 占位） | 修正引用范围；baseline 加“开始前”；独立文档移除重复证据表；B 行改为“需 §9 批准”；标题改为 Result；填写 Review Record |
+| R2 | `code-review` | Spec；复核 R1 修复与 §8-A/§10.3/§0.2 | PASS（非阻塞：Completion 标题、Review 占位、V66-30 仍 PARTIAL） | 标题改为 Result；Review Record 填写；V66-30 保留 PARTIAL 并注明 A 范围 PASS、最终 L6.6 Review 未开始 |
+| R3 | `code-review` | Standards；复核 R2 nit 修复、引用、去重与最终状态 | PASS（无阻塞；1 项 nit：R2 nit 计数 6/7） | 计数改为 7；确认 `reserveEffect`/`settleEffect` 与 `resource-tools` 引用、E2-E5 去重、Review Record、状态一致 |
+| R3 | `code-review` | Spec；复核最终文档与 §8-A/§10.3/§0.2 | PASS（无实质问题；同一 nit） | 计数改为 7；确认 A 非 Complete、E2-E5 计划、L5/ADR/baseline/批准项、A-G02 与 V66-30 诚实 |
+
+```text
+Code Review (L6.6-A)
+- Mandatory skill: mattpocock/skills / code-review（实际调用两轴 Review）
+- Specialized skills: none
+- Reason for specialized review: 本批为文档审计/冻结，无模块边界、公共接口或
+  执行代码变更；codebase-design 不适用，B/C 真正实现 Adapter/组合时必须执行；
+  diagnosing-bugs 不适用；differential-review 未安装，Not Run
+- Review rounds: 3（R1 Standards/Spec changes requested；R2/R3 两轴 PASS）
+- Findings fixed: R1 20 项（Standards 10、Spec 10）；R2 非阻塞 nit 7 项；
+  R3 1 项 nit
+- Remaining findings: none blocking；V66-30 保持 PARTIAL（L6.6 最终 Review
+  未开始）
+- Final result: PASS（L6.6-A 范围）
+```
+
+### L6.6-A Result（Audit/Freeze Done；Exit Blocked）
+
+L6.6-A 的审计、盘点和冻结工作已完成，A 范围 `code-review` 两轴
+R2 PASS：基线、真实 Adapter/环境盘点、集成调用图、资源所有权、
+Adapter Port/环境/授权/事件/恢复/证据计划均已记录。但 A 的阶段退出
+条件因缺少真实 `SkillAdapterPort` 实现、可信环境身份和真实效果证据
+而 **Blocked**；真实游戏环境亦不可运行。L6.6-B 在获得批准和真实环境
+前不得开始。L6.6 整体 Not Complete；E4/E5 未执行。

@@ -1567,6 +1567,7 @@ test("conflict regression plans are bounded and skip subject-less findings", () 
     evidenceRefs: [],
     completeness: "complete" as const,
     signals: ["selection_overlap" as const],
+    contexts: [],
   };
   const scenarios = buildConflictRegressionScenarios(report);
   assert.equal(scenarios.length, 64);

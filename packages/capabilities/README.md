@@ -220,8 +220,13 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
   `static` / `inferred` / `observed`；拉锯要求同一目标、环境与至少两轮
   A/B 交替。observed 要求 observation 与 analysis scope 的 gameVersion /
   environmentRevision / scenarioRef 一致，且 execution identity 与 sequence
-  一致；缺少这些事实时只能报告 unknown/partial。`reportId` 由规范化内容
-  计算，report 本身是临时 DTO，不建立第二套冲突数据库。`suggestions` 只
+  一致；缺少这些事实时只能报告 unknown/partial。`reportId` 由 subjects、
+  scope、findings、signals、规范化 observation contexts 和 evidenceRefs
+  共同计算；report.contexts 保留每个 observation 的 goal/scenario、环境、
+  execution ids 与 sequence。不同 goal/scenario/环境/版本的 observation
+  必须分开分析，混合时 fail closed；若某维度部分 observation 缺失且没有
+  显式顶层 scope 可继承，也 fail closed。sequence 中的每个 ref 必须属于
+  该 observation.subjects。report 本身是临时 DTO，不建立第二套冲突数据库。`suggestions` 只
   列出可考虑的 resolution 类别。L7 `skill__manage` 只接受静态/声明信息，
   不接受 Agent 直接提交的 interactions；observed interaction 必须由可信
   composition 从真实 L4 报告派生。工具输出超过 8 KB 时，`content` 是合法
@@ -231,7 +236,12 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
 - `createDerivedCandidate` / `reviseDerivedCandidate` / `createMergeCandidate`：
   在 Registry 写入前拒绝 base 伪造、错误 lineage 基数、无效 IR 和
   dependency/lineage 混淆。merge 必须 `combined-from`；只有 IR 实际 call
-  targets 才能进入 dependencyRefs。
+  targets 才能进入 dependencyRefs。提供的 `conflictReportId` 会作为候选
+  `create_candidate` / `revise_candidate` lifecycle record 的
+  `evidenceRefs` 持久化，可从精确候选 ref 恢复派生依据。该引用是
+  caller-supplied evidence reference：lifecycle 记录证明调用方提交过此
+  id，不证明对应 conflict report 真实存在；可信报告存储/来源验证属于
+  L6.6。report 本身仍是临时 DTO，不建立第二套冲突数据库。
 - `recordCandidateValidation` / `mapTrialEvidence`：验证结果只有在
   valid/invalid 且绑定同一 contentHash 时登记；unknown/unavailable 只返回
   诊断。Trial 的 verify 合同来自 exact definition：output contract schema
@@ -339,14 +349,16 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-L6.5 的定向证据：capabilities 245 tests、Core 1783 tests、execution
+L6.5 状态：Implementation Complete — Pending L6.6 Integration Acceptance。
+
+L6.5 的定向证据：capabilities 251 tests、Core 1783 tests、execution
 123 tests 全 pass；根 typecheck exit 0；capabilities 仍不导入 Core、
-L4、P6 或游戏 SDK。evolution 模块行/函数覆盖均为 100%；分支覆盖：
-comparison 98.25%、conflict 96.27%、derivation 96.23%、evidence
+L4、P6 或游戏 SDK。evolution 模块行覆盖均为 100%；分支覆盖：
+comparison 98.25%、conflict 98.55%、derivation 96.61%、evidence
 97.85%、lifecycle 100%、limits/subjects/ir-facts/types 100%、profile
-99.12%，全部 ≥95%。Core `skill-management` 行/函数 100%，分支
+99.12%，全部 ≥95%；evolution 模块函数覆盖均为 100%。Core `skill-management` 行/函数 100%，分支
 evidence 93.22%、tools 92.73%；剩余分支为不可达的防御路径、可选字段
 spread 与 L4 schema 保证的输入（例外申请，待负责人批准）。整体
-capabilities 行 99.80%、分支 98.70%、函数 98.91%。L6.1 已批准的
+capabilities 行 99.77%、分支 98.76%、函数 98.94%。L6.1 已批准的
 `file-store` 锁/暂存防御分支与 `registry.ts` 存储/生命周期防御分支
 例外仍存在。

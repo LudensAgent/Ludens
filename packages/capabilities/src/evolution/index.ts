@@ -100,6 +100,7 @@ export type {
   SkillConflictReport,
   SkillEvolutionLimits,
   SkillEvidenceSummary,
+  SkillInteractionContext,
   SkillInteractionObservation,
   SkillInteractionSignal,
   SkillIrSummary,

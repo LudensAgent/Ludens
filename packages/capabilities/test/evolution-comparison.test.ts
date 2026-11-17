@@ -504,3 +504,58 @@ test("usage records bind the exact release and remain readable by id", async () 
     );
   }
 });
+
+test("trial environment identity does not collide on concatenated strings", async () => {
+  const fixture = await comparisonFixture();
+  const firstRef = fixture.firstRef;
+  const secondRef = fixture.secondRef;
+  const reader = fixture.reader;
+  const firstTrial = {
+    trialId: "trial:env-1",
+    ref: firstRef,
+    contentHash: firstRef.contentHash,
+    outcome: "observed" as const,
+    environment: {
+      gameVersion: { scheme: "a", value: "b@c" },
+      environmentRevision: "d",
+    },
+    evidenceRefs: [],
+    recordedBy: "actor",
+    source: "fixture",
+    recordedAt: "2026-11-17T00:00:00.000Z",
+    mutationId: "m-env-1",
+  };
+  const secondTrial = {
+    trialId: "trial:env-2",
+    ref: secondRef,
+    contentHash: secondRef.contentHash,
+    outcome: "observed" as const,
+    environment: {
+      gameVersion: { scheme: "a", value: "b" },
+      environmentRevision: "c@d",
+    },
+    evidenceRefs: [],
+    recordedBy: "actor",
+    source: "fixture",
+    recordedAt: "2026-11-17T00:00:00.000Z",
+    mutationId: "m-env-2",
+  };
+  const records: Record<string, unknown> = {
+    "trial:env-1": firstTrial,
+    "trial:env-2": secondTrial,
+  };
+  const comparison = await compareSkills(
+    reader,
+    {
+      getEvidenceRecord: async (id) =>
+        (records[id] ?? null) as never,
+    },
+    {
+      subjects: [
+        { ref: firstRef, trialRecordIds: ["trial:env-1"] },
+        { ref: secondRef, trialRecordIds: ["trial:env-2"] },
+      ],
+    },
+  );
+  assert.ok(comparison.reasons.includes("trial_environments_differ"));
+});

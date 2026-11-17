@@ -476,6 +476,7 @@ function readCreateCandidateInput(
     [
       "definition",
       "changeSummary",
+      "evidenceRefs",
       "mutationId",
       "expectedRevision",
       "declaredContentHash",
@@ -488,12 +489,20 @@ function readCreateCandidateInput(
   if (definition.kind !== "derived") {
     throw invalidInput("input.definition.kind", 'must be "derived"');
   }
+  const evidenceRefs =
+    object.evidenceRefs === undefined
+      ? undefined
+      : readEvidenceRefs(object.evidenceRefs, "input.evidenceRefs");
+  if (evidenceRefs !== undefined && evidenceRefs.length > 32) {
+    throw invalidInput("input.evidenceRefs", "has too many entries");
+  }
   return deepFreeze({
     definition,
     changeSummary: readNonEmptyString(
       object.changeSummary,
       "input.changeSummary",
     ),
+    ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
     mutationId: readMutationId(object.mutationId),
     expectedRevision: readExpectedRevision(object.expectedRevision),
     ...(object.declaredContentHash === undefined
@@ -518,6 +527,7 @@ function readReviseCandidateInput(
       "candidateRevision",
       "definition",
       "changeSummary",
+      "evidenceRefs",
       "mutationId",
       "expectedRevision",
       "declaredContentHash",
@@ -529,6 +539,13 @@ function readReviseCandidateInput(
   );
   if (definition.kind !== "derived") {
     throw invalidInput("input.definition.kind", 'must be "derived"');
+  }
+  const evidenceRefs =
+    object.evidenceRefs === undefined
+      ? undefined
+      : readEvidenceRefs(object.evidenceRefs, "input.evidenceRefs");
+  if (evidenceRefs !== undefined && evidenceRefs.length > 32) {
+    throw invalidInput("input.evidenceRefs", "has too many entries");
   }
   const namespace = readIdentifier(object.namespace, "input.namespace");
   const skillId = readIdentifier(object.skillId, "input.skillId");
@@ -554,6 +571,7 @@ function readReviseCandidateInput(
       object.changeSummary,
       "input.changeSummary",
     ),
+    ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
     mutationId: readMutationId(object.mutationId),
     expectedRevision: readExpectedRevision(object.expectedRevision),
     ...(object.declaredContentHash === undefined
@@ -1609,6 +1627,7 @@ export function createSkillRegistry(
         {
           definition,
           changeSummary: input.changeSummary,
+          evidenceRefs: input.evidenceRefs ?? [],
         },
         (committed, aggregate) => {
           if (aggregate.candidateRevision > 0) {
@@ -1649,6 +1668,7 @@ export function createSkillRegistry(
             mutationId: input.mutationId,
             recordedAt: clock(),
             aggregate,
+            evidenceRefs: input.evidenceRefs,
           });
           return {
             ref,
@@ -1699,6 +1719,7 @@ export function createSkillRegistry(
           candidateRevision: input.candidateRevision,
           definition,
           changeSummary: input.changeSummary,
+          evidenceRefs: input.evidenceRefs ?? [],
         },
         (committed, aggregate) => {
           const previousId = candidateKey(
@@ -1759,6 +1780,7 @@ export function createSkillRegistry(
             mutationId: input.mutationId,
             recordedAt: clock(),
             aggregate,
+            evidenceRefs: input.evidenceRefs,
           });
 
           return {
