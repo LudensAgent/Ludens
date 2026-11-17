@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.1 --- Memory System（L5.0 已 Complete/Accepted） |
-| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2-B In Progress |
+| 阶段 | L5.1 / L5.2 --- Memory & Knowledge Resources（L5.0 已 Complete/Accepted） |
+| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen |
 | 分支 | `dev/cognitive-resources` |
 | 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
 | 最后更新 | 2026-11-17，Asia/Shanghai |
@@ -909,7 +909,7 @@ authority、verification），没有生产 Provider、ingestion、FTS 或向量
 | L5.2-C6 | 精确读取、版本一致性、索引重建、真实端到端 | Complete（Port/单元/恢复测试；真实来源 E2E 在 L5.2-E） |
 | L5.2-D | 增量更新完善、结构化事实与可选语义检索评估；否则明确 Deferred | Complete（增量已有测试；结构化事实/语义检索 Deferred；K52-13 冲突保留不合并） |
 | L5.2-E | Core P3 Knowledge adapter、真实来源端到端、README | Complete（`test/knowledge-real-source.test.ts`、Core `knowledge-provider-integration.test.ts`；三轴 PASS） |
-| L5.2 Review / Freeze | `code-review` + `codebase-design`、修复、复测、显式提交、Knowledge API Freeze | **Complete / Frozen**（三轴 PASS；代码 `7d173f7`） |
+| L5.2 Review / Freeze | `code-review` + `codebase-design`、修复、复测、显式提交、Knowledge API Freeze | 历史 Freeze：`7d173f7`；审计修复 `96cfc50`；R1--R3 `63b8214`；Final Cleanup 后最终冻结于 `4bbf653`（三轴 PASS） |
 
 ### L5.2-A Source and Scope Audit
 
@@ -1180,7 +1180,7 @@ L5.2 在 `7d173f7` 代码与三轴 PASS 后冻结：
 | 项目 | 冻结内容 |
 |---|---|
 | 领域合同 | `KnowledgeProvider`（discover/search/read）；显式 `KnowledgeIngestionProvider`（ingest/update）；显式 `KnowledgeMaintenanceProvider`（rebuildSearchIndex/readSourceSnapshot/removeSearchIndexRefs）；Domain/Document/Section/Chunk；`KnowledgeExactRef`/anchored refs；applicability/authority/verification；内容寻址的稳定 section/chunk ID |
-| 版本 | Shared `CONTRACT_VERSION 0.2.0`；npm package `0.1.0`；Provider `providerId = knowledge:sqlite`、`implementationVersion "1"`、`contractVersion 0.2.0`；schema version `1` |
+| 版本 | Shared `CONTRACT_VERSION 0.2.0`；npm package `0.1.0`；Provider `providerId = knowledge:sqlite`、`implementationVersion "1"`、`contractVersion 0.2.0`；schema version `2`（v1 自动迁移） |
 | 入口 | `./knowledge`（合同/领域模型/Markdown parser）、`./knowledge-sqlite`（SQLite/FTS5 实现与维护面）、`./knowledge-local-source`（本地 SourceReader） |
 | Ports | `KnowledgeDocumentStore` 权威；`KnowledgeSearchIndex` 派生且可从 current revisions 重建；Snapshot/Reader/Parser 独立；StructuredFact/Semantic 为 Deferred，无空接口 |
 | Exact read | 仅锚定 ref；`null` 仅 not_found；缺失 revision/hash 为 stale_reference，不回退 latest；旧 ref 保留旧内容 |
@@ -1188,12 +1188,60 @@ L5.2 在 `7d173f7` 代码与三轴 PASS 后冻结：
 | 真实来源 | `docs/architecture/l5-cognitive-information-resources.md` 导入、FTS、精确读取、增量更新、旧 ref 保留、applicability 过滤 |
 | Core | 既有 P3 `createKnowledgeContextPort` 只投影 bounded snippet 与精确读取；不创建 Active Context/任务/Run；L7 决定注入 |
 | 显式 Deferred | 结构化事实查询、语义/向量检索、冲突自动检测/合并、原始 media type 字段、多进程并发写验证 |
-| 提交 | L5.2 code：`4706692`（B）、`33b3895`（C）、`7d173f7`（D/E）；文档随最终 docs commit。Knowledge API 冻结基线：`7d173f7` |
+| 提交 | L5.2 code：`4706692`（B）、`33b3895`（C）、`7d173f7`（D/E）、`96cfc50`（审计修复）、`63b8214`（R1--R3）、`4bbf653`（Final Cleanup）；文档随最终 docs commit。Knowledge API 冻结基线：`4bbf653` |
 | 后续变更 | `./knowledge`、`./knowledge-sqlite`、`./knowledge-local-source` 的公共合同/provider 行为变更需新 ADR/Review；内部 Port 适配器可替换，公共行为仍需 Review |
 
 真实来源验收：cognitive-resources 110 tests、Core 1721 tests；类型检查
 三 workspace 0；ADR 0022 记录 schema/来源/备份/迁移/并发/替换与 Deferred
 触发条件。
+
+### L5.2 Audit Corrections（`Downloads/audit-zh.md`，2026-11-17）
+
+历史 Freeze `7d173f7` 保留；以下修正实现后需重新 Review 并更新冻结基线。
+
+| 审计项 | 修复 | 回归测试 |
+|---|---|---|
+| K-01 元数据更新被忽略 | revision 身份加入 title/source/authority/sourceRevision/applicability/verification 指纹（fetchedAt 除外）；正文相同但元数据变化的 update 创建新 revision | `metadata-only update creates a revision and updates filters` |
+| K-02 旧 revision 混入当前标题/来源 | title/source_provider_id/canonical_url/source_authority 存入 revision 行；document/section/chunk 读取统一使用历史 revision 元数据 | `old revision reads keep their original title and source metadata` |
+| K-03 A→B→A 主键冲突 | 事务内检测已存在的历史 revision，复用并切换 current，不重复 INSERT；存在性/幂等判断在 serialized transaction 内；索引由 index() 修复 | `A -> B -> A ...`、`repeated A/B toggles and concurrent identical ingest stay consistent`（并发 ingest/update） |
+| K-04 未提交读可见 | 文件数据库增加只读连接；search/discover/read/snapshot（含按 revision 读取 document）只读已提交视图；事务内写路径仍走主连接；`close()` 排入写队列；transaction 接受 signal，排队中断取消、COMMIT 前 abort 回滚 | create/update 可见性、`queued and in-flight transactions can be cancelled before commit`、`close waits for an in-flight transaction before closing`、`provider maintenance observes cancellation while queued` |
+| E-01 组合入口写死 SQLite | 新增 `createKnowledgeProvider/createMemoryProvider({backend, ownership})`；身份取自 `backend.providerId`，显式不一致拒绝，允许 caller-owned；SQLite 工厂只构造默认 backend；SQLite 入口导出 Port 类型 | 注入 SQLite backend、fake（非 SQLite）backend、identity mismatch、caller ownership 测试 |
+| E-02 取消未贯穿 Port | 文档明确 Port 不接收 signal，Provider 在调用前后检查；同步 SQLite 语句不可中途 abort，取消在操作之间生效 | Port 注释与 ADR |
+| E-03 内容 hash 未重算 | Knowledge 精确读取重算 document/section/chunk 内容哈希；Memory 重算 canonical payload hash（兼容两种 recordedAt） | `chunk/document content tampered`、`tampered content is rejected against its stored payload hash`；v1→v2 迁移与迁移失败回滚测试 |
+
+schema v2 迁移：`schema version 1 migrates revision metadata before serving reads`；
+失败回滚：`a failed version-1 migration rolls back and keeps the version`；
+迁移后幂等：unchanged 比较 content hash + parser version + 元数据指纹，
+`a migrated legacy revision stays idempotent on the first update`。
+审计后测试：cognitive-resources 132 tests，Core 1721；typecheck 三 workspace 0。
+审计修复 Review（2026-11-17）：Standards/Spec/Design 三轴 PASS；修复项为
+K-01～04（revision 元数据身份、历史元数据、A→B→A/并发、只读连接与
+取消/关闭）、schema v2 迁移与 legacy 幂等、E-01～03（组合工厂/ownership、
+取消边界、内容 hash 校验）。审计修复代码：`96cfc50`。
+覆盖率：knowledge backend 行 98.36% / 分支 94.97% / 函数 100%，composition
+provider 100% / 99.39% / 100%，schema 99.12% / 90.91% / 100%；memory
+backend 98.72% / 98.39% / 100%，composition provider 100% / 99.50% / 100%。
+剩余为 read/health/close/migration-rollback failure-of-failure 与
+errorMessage defensive 分支（源码注释记录，均为无法通过公共 API 注入的
+二次失败路径）。
+
+### L5.2 Residual Audit Fixes（R1--R3，2026-11-17）
+
+| 项 | 修复 | 回归测试 |
+|---|---|---|
+| R1 Domain 元数据 unchanged 时丢失 | 新增 `KnowledgeDocumentStore.upsertDomain`；unchanged 分支在同一事务内合并 Domain 元数据，不创建 revision/不重建 FTS；`status: unchanged` 时 `persisted` 反映是否发生 domain 写入；显式 source 集合替换，省略保留，当前来源必须属于生效集合；`created_at` 仅首次插入 | `domain metadata changes persist on an unchanged document`、`domain source declarations persist across updates`、`omitting updatePolicy keeps the stored value without a write` |
+| R2 close 与排队事务竞态 | `closing` 在 close 请求时立即置位并拒绝新操作；已接受事务通过 AsyncLocalStorage 放行内部读写，close 排入同一队列等待；重复 close 返回同一 promise；health 报告 `provider is closing` | `operations issued after the close request are rejected cleanly`、`an accepted transaction still commits after close is requested`、`close waits for an in-flight transaction before closing` |
+| Final Cleanup 索引删除事务一致性 | `KnowledgeSearchIndex.remove` 要求 transaction token；`removeSearchIndexRefs` 在 `documentStore.transaction` 内执行，与 index/rebuild 共用串行队列；并发回滚不再吞掉已返回成功的删除 | `provider queues index removal behind a concurrent rollback` |
+| R3 异步返回后未检查取消 | Knowledge discover/search/read/readSourceSnapshot/removeSearchIndexRefs 与 Memory store/read/retrieve 在 backend 返回后再次 `throwIfAborted`；已取消调用不报告成功；`MemoryProvider.store` 合同注明可能已持久化，安全重试需 idempotencyKey；remove 为派生幂等操作，可用 rebuild 恢复 | knowledge/memory `... aborted after the backend returns ...`（表驱动覆盖各方法） |
+
+R1--R3 Review：Standards/Spec/Design 三轴 PASS（修复 updatePolicy 省略误报、
+close 合同与测试、ADR 语义声明）。R1--R3 代码：`63b8214`。
+Final Cleanup Review：三轴 PASS（SearchIndex.remove 事务队列 + provider 级并发回滚
+回归 + 台账顶部状态）。Final Cleanup 代码：`4bbf653`。
+R1--R3 + Final Cleanup 后测试：cognitive-resources 139 tests，Core 1721；typecheck 三 workspace 0。
+覆盖率：knowledge backend 行 98.39% / 分支 95.37% / 函数 100%，composition
+provider 100% / 99.38% / 100%，schema 99.12% / 90.91% / 100%；memory
+backend 98.72% / 98.39% / 100%，composition 100% / 99.50% / 100%。
 
 ## Next Batch
 

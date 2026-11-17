@@ -128,7 +128,7 @@ interface DerivedSection {
 
 function deriveDocument(
   content: string,
-  canonicalId = SOURCE.canonicalId,
+  overrides: Partial<KnowledgeIngestionInput> = {},
   providerId = "knowledge:sqlite",
 ): {
   readonly documentKey: string;
@@ -136,11 +136,32 @@ function deriveDocument(
   readonly contentHash: string;
   readonly sections: readonly DerivedSection[];
 } {
-  const parsed = parseMarkdownDocument(content);
-  const documentKey = knowledgeDocumentKey(canonicalId);
+  const input = {
+    domain: DOMAIN,
+    source: SOURCE,
+    content,
+    applicability: APPLICABILITY,
+    verification: "unverified" as const,
+    ...overrides,
+  };
+  const parsed = parseMarkdownDocument(
+    content,
+    input.title === undefined ? {} : { title: input.title },
+  );
+  const documentKey = knowledgeDocumentKey(input.source.canonicalId);
   const revision = knowledgeDocumentRevision(
     parsed.contentHash,
     parsed.parserVersion,
+    {
+      title: parsed.title,
+      source: input.source,
+      ...(input.applicability === undefined
+        ? {}
+        : { applicability: input.applicability }),
+      ...(input.verification === undefined
+        ? {}
+        : { verification: input.verification }),
+    },
   );
   // The fixture deliberately has unique heading paths and unique chunk
   // contents per section, so occurrence indexes are 0. This avoids mirroring
@@ -212,7 +233,7 @@ test("content-addressed identities match known-good literals", () => {
   );
   assert.equal(
     derived.revision,
-    "sha256:01775263d04fb8ca9bd2646598ec97b935db177bc2599850dc84090502be6c8f",
+    "sha256:0eadce0ab6d53dd757d3cf56522b047777060b446ba8be1e1659bab468884854",
   );
   assert.deepEqual(
     derived.sections.map((section) => section.sectionId),
@@ -1037,13 +1058,10 @@ test("ingest rejects malformed metadata and content", async () => {
   });
 });
 
-test("persisted domain source set blocks omitted or conflicting declarations", async () => {
-  await withProvider(async (provider) => {
+test("domain source declarations persist across updates", async () => {
+  await withProvider(async (provider, filePath) => {
     const domain = { ...DOMAIN, sourceProviderIds: ["repo"] };
-    await provider.ingest(
-      ingestionInput(CONTENT, { domain }),
-      CONTEXT,
-    );
+    await provider.ingest(ingestionInput(CONTENT, { domain }), CONTEXT);
     const withoutSet = {
       domainId: DOMAIN.domainId,
       authority: DOMAIN.authority,
@@ -1063,7 +1081,7 @@ test("persisted domain source set blocks omitted or conflicting declarations", a
         CONTEXT,
       ),
       expectCode("invalid_input"),
-      "update omitting the persisted set cannot use a foreign provider",
+      "omitting the stored set cannot use a foreign provider",
     );
     await assert.rejects(
       provider.ingest(
@@ -1074,31 +1092,68 @@ test("persisted domain source set blocks omitted or conflicting declarations", a
         CONTEXT,
       ),
       expectCode("invalid_input"),
-      "a new document cannot bypass the persisted domain set",
+      "a new document cannot bypass the omitted stored set",
     );
     await assert.rejects(
       provider.update(
         ingestionInput(UPDATED, {
           domain: { ...domain, sourceProviderIds: ["other"] },
+          source: SOURCE,
         }),
         CONTEXT,
       ),
       expectCode("invalid_input"),
-      "the persisted source set cannot be silently replaced",
+      "an explicit set must contain the current source provider",
     );
 
-    const updated = await provider.update(
-      ingestionInput(UPDATED, {
-        domain: withoutSet,
+    // The document revision is unchanged; only domain metadata is merged, so
+    // no revision or FTS rebuild occurs.
+    const widened = await provider.update(
+      ingestionInput(CONTENT, {
+        domain: { ...domain, sourceProviderIds: ["repo", "other"] },
         source: SOURCE,
       }),
       CONTEXT,
     );
-    assert.equal(updated.status, "updated");
-    assert.equal(updated.persisted, true);
+    assert.equal(widened.status, "unchanged");
+    assert.equal(widened.persisted, true);
+    assert.equal(widened.indexed, false);
+    const database = new DatabaseSync(filePath);
+    const stored = database
+      .prepare(
+        "SELECT source_provider_ids_json FROM knowledge_domains WHERE domain_id = ?",
+      )
+      .get(DOMAIN.domainId) as { source_provider_ids_json: string };
+    database.close();
+    assert.deepEqual(JSON.parse(stored.source_provider_ids_json), [
+      "repo",
+      "other",
+    ]);
+
+    const foreign = await provider.ingest(
+      ingestionInput(CONTENT, {
+        domain: withoutSet,
+        source: foreignSource,
+      }),
+      CONTEXT,
+    );
+    assert.equal(foreign.status, "created");
+    await assert.rejects(
+      provider.ingest(
+        ingestionInput(CONTENT, {
+          domain: withoutSet,
+          source: {
+            ...foreignSource,
+            canonicalId: "repo:third.md",
+            sourceProviderId: "third",
+          },
+        }),
+        CONTEXT,
+      ),
+      expectCode("invalid_input"),
+    );
   });
 });
-
 test("search, discover and read reject malformed inputs", async () => {
   await withProvider(async (provider) => {
     const invalidCursor = Buffer.from("not json", "utf8").toString(
@@ -1396,6 +1451,35 @@ test("corrupt stored rows fail closed", async () => {
           derived.sections[1]?.ref as KnowledgeExactRef,
       },
       {
+        name: "chunk content tampered",
+        mutate: (database, _created, derived) => {
+          database
+            .prepare(
+              "UPDATE knowledge_chunk_contents SET content = 'tampered' WHERE chunk_hash = ?",
+            )
+            .run(derived.sections[1]?.chunks[0]?.contentHash as string);
+        },
+        ref: (_created, derived) =>
+          derived.sections[1]?.chunks[0]?.ref as KnowledgeExactRef,
+      },
+      {
+        name: "document content tampered",
+        mutate: (database, _created, derived) => {
+          database
+            .prepare(
+              "UPDATE knowledge_document_revisions SET content = 'tampered' WHERE revision = ?",
+            )
+            .run(derived.revision);
+        },
+        ref: (_created, derived) => ({
+          providerId: "knowledge:sqlite",
+          resourceType: "document",
+          resourceId: derived.documentKey,
+          revision: derived.revision,
+          contentHash: derived.contentHash,
+        }),
+      },
+      {
         name: "chunk content missing",
         mutate: (database, _created, derived) => {
           database
@@ -1427,9 +1511,9 @@ test("corrupt stored rows fail closed", async () => {
         mutate: (database, created) => {
           database
             .prepare(
-              "UPDATE knowledge_documents SET source_authority = 'bogus' WHERE document_key = ?",
+              "UPDATE knowledge_document_revisions SET source_authority = 'bogus' WHERE document_key = ? AND revision = ?",
             )
-            .run(created.document.documentKey);
+            .run(created.document.documentKey, created.document.revision);
         },
         ref: (created) => created.document.ref as KnowledgeExactRef,
       },
@@ -1892,4 +1976,304 @@ test("source snapshots store the normalized text their hash describes", async ()
     await provider.close?.();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("metadata-only update creates a revision and updates filters", async () => {
+  await withProvider(async (provider) => {
+    const first = await provider.ingest(ingestionInput(CONTENT), CONTEXT);
+    const second = await provider.update(
+      ingestionInput(CONTENT, {
+        title: "Renamed Rules",
+        source: { ...SOURCE, sourceRevision: "git:def" },
+        applicability: { gameVersion: "2.0", loader: "fabric" },
+        verification: "disputed",
+      }),
+      CONTEXT,
+    );
+    assert.equal(second.status, "updated");
+    assert.equal(second.persisted, true);
+    assert.equal(second.changedSectionCount, 0);
+    assert.equal(second.changedChunkCount, 0);
+    assert.notEqual(second.document.revision, first.document.revision);
+
+    assert.equal(
+      (await provider.search(
+        { query: "torch", applicability: { gameVersion: "1.0" } },
+        CONTEXT,
+      )).items.length,
+      0,
+    );
+    const current = await provider.search(
+      { query: "torch", applicability: { gameVersion: "2.0" } },
+      CONTEXT,
+    );
+    assert.equal(current.items.length, 1);
+    assert.equal(current.items[0]?.ref.revision, second.document.revision);
+    assert.equal(current.items[0]?.verification, "disputed");
+    assert.equal(current.items[0]?.title, "Renamed Rules");
+
+    const oldRead = await provider.read(
+      { ref: first.document.ref },
+      CONTEXT,
+    );
+    assert.equal(oldRead?.title, "Game Rules");
+    assert.equal(oldRead?.verification, "unverified");
+    assert.deepEqual(oldRead?.applicability, APPLICABILITY);
+    const newRead = await provider.read(
+      { ref: second.document.ref },
+      CONTEXT,
+    );
+    assert.equal(newRead?.title, "Renamed Rules");
+    assert.equal(newRead?.verification, "disputed");
+  });
+});
+
+test("old revision reads keep their original title and source metadata", async () => {
+  await withProvider(async (provider) => {
+    const oldSource = {
+      ...SOURCE,
+      sourceProviderId: "legacy",
+      canonicalUrl: "https://example.invalid/old",
+      authority: "community",
+      sourceRevision: "git:old",
+    } as const;
+    const newSource = {
+      ...SOURCE,
+      sourceProviderId: "modern",
+      canonicalUrl: "https://example.invalid/new",
+      authority: "official",
+      sourceRevision: "git:new",
+    } as const;
+    const oldInput = {
+      title: "Old Title",
+      source: oldSource,
+      verification: "unverified",
+    } as const;
+    const newInput = {
+      title: "New Title",
+      source: newSource,
+      verification: "verified",
+    } as const;
+
+    const first = await provider.ingest(
+      ingestionInput(CONTENT, oldInput),
+      CONTEXT,
+    );
+    const second = await provider.update(
+      ingestionInput(UPDATED, newInput),
+      CONTEXT,
+    );
+    const oldDerived = deriveDocument(CONTENT, oldInput);
+    const newDerived = deriveDocument(UPDATED, newInput);
+
+    const oldDocument = await provider.read(
+      { ref: { ...first.document.ref, revision: oldDerived.revision } },
+      CONTEXT,
+    );
+    assert.equal(oldDocument?.title, "Old Title");
+    assert.equal(oldDocument?.sourceAuthority, "community");
+    assert.equal(
+      oldDocument?.provenance.sourceRef?.providerId,
+      "legacy",
+    );
+    assert.equal(
+      oldDocument?.provenance.sourceRef?.revision,
+      "git:old",
+    );
+
+    const oldSection = await provider.read(
+      { ref: oldDerived.sections[1]?.ref as KnowledgeExactRef },
+      CONTEXT,
+    );
+    assert.equal(oldSection?.sourceAuthority, "community");
+    assert.equal(oldSection?.provenance.sourceRef?.providerId, "legacy");
+    assert.equal(oldSection?.provenance.sourceRef?.revision, "git:old");
+
+    const oldChunk = await provider.read(
+      { ref: oldDerived.sections[1]?.chunks[0]?.ref as KnowledgeExactRef },
+      CONTEXT,
+    );
+    assert.equal(oldChunk?.title, "Old Title");
+    assert.equal(oldChunk?.sourceAuthority, "community");
+    assert.equal(oldChunk?.provenance.sourceRef?.providerId, "legacy");
+
+    const newChunk = await provider.read(
+      { ref: newDerived.sections[1]?.chunks[0]?.ref as KnowledgeExactRef },
+      CONTEXT,
+    );
+    assert.equal(newChunk?.title, "New Title");
+    assert.equal(newChunk?.sourceAuthority, "official");
+    assert.equal(newChunk?.provenance.sourceRef?.providerId, "modern");
+    assert.equal(second.document.title, "New Title");
+  });
+});
+
+test("A -> B -> A republishes the existing revision without a key conflict", async () => {
+  await withProvider(async (provider) => {
+    const first = await provider.ingest(ingestionInput(CONTENT), CONTEXT);
+    const middle = await provider.update(
+      ingestionInput(UPDATED),
+      CONTEXT,
+    );
+    const returned = await provider.update(
+      ingestionInput(CONTENT),
+      CONTEXT,
+    );
+    assert.equal(returned.status, "updated");
+    assert.equal(returned.persisted, true);
+    assert.equal(returned.document.revision, first.document.revision);
+    assert.equal(returned.changedSectionCount, 0);
+    assert.equal(returned.changedChunkCount, 0);
+
+    const current = await provider.search({ query: "Furnaces" }, CONTEXT);
+    assert.equal(current.items.length, 1);
+    assert.equal(current.items[0]?.ref.revision, first.document.revision);
+    const currentRead = await provider.read(
+      { ref: current.items[0]?.ref as KnowledgeExactRef },
+      CONTEXT,
+    );
+    assert.equal(currentRead?.content.includes("Furnaces"), true);
+
+    const middleRead = await provider.read(
+      { ref: middle.document.ref },
+      CONTEXT,
+    );
+    assert.equal(middleRead?.content.includes("depth twenty"), true);
+    assert.equal(middleRead?.ref.revision, middle.document.revision);
+  });
+});
+
+test("repeated A/B toggles and concurrent identical ingest stay consistent", async () => {
+  await withProvider(async (provider) => {
+    const first = await provider.ingest(ingestionInput(CONTENT), CONTEXT);
+    const middle = await provider.update(ingestionInput(UPDATED), CONTEXT);
+    await provider.update(ingestionInput(CONTENT), CONTEXT);
+    const backToMiddle = await provider.update(
+      ingestionInput(UPDATED),
+      CONTEXT,
+    );
+    assert.equal(backToMiddle.status, "updated");
+    assert.equal(backToMiddle.document.revision, middle.document.revision);
+    assert.equal(
+      (await provider.read({ ref: first.document.ref }, CONTEXT))?.ref
+        .revision,
+      first.document.revision,
+    );
+
+    const concurrentProviderDirectory = await mkdtemp(
+      join(tmpdir(), "ludens-knowledge-concurrent-"),
+    );
+    const concurrent = await createSqliteKnowledgeProvider({
+      filePath: join(concurrentProviderDirectory, "knowledge.db"),
+    });
+    try {
+      const input = ingestionInput(CONTENT, {
+        source: { ...SOURCE, canonicalId: "repo:concurrent.md" },
+      });
+      const results = await Promise.all([
+        concurrent.ingest(input, CONTEXT),
+        concurrent.ingest(input, CONTEXT),
+      ]);
+      assert.deepEqual(
+        results.map((result) => result.status).sort(),
+        ["created", "unchanged"],
+      );
+      const documents = await concurrent.discover(
+        { documentTypes: ["document"] },
+        CONTEXT,
+      );
+      assert.equal(documents.items.length, 1);
+
+      const updateResults = await Promise.all([
+        concurrent.update(input, CONTEXT),
+        concurrent.update(input, CONTEXT),
+      ]);
+      assert.deepEqual(
+        updateResults.map((result) => result.status),
+        ["unchanged", "unchanged"],
+      );
+    } finally {
+      await concurrent.close?.();
+      await rm(concurrentProviderDirectory, {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+});
+
+test("domain metadata changes persist on an unchanged document", async () => {
+  await withProvider(async (provider, filePath) => {
+    await provider.ingest(ingestionInput(CONTENT), CONTEXT);
+    const result = await provider.update(
+      ingestionInput(CONTENT, {
+        domain: {
+          domainId: DOMAIN.domainId,
+          title: "Updated Domain",
+          description: "Updated description",
+          authority: "official",
+          sourceProviderIds: ["repo"],
+          applicability: { gameVersion: "2.0" },
+          updatePolicy: "on_source_change",
+        },
+      }),
+      CONTEXT,
+    );
+    assert.equal(result.status, "unchanged");
+    assert.equal(result.persisted, true);
+    assert.equal(result.indexed, false);
+    assert.equal(result.changedSectionCount, 0);
+
+    const database = new DatabaseSync(filePath);
+    const stored = database
+      .prepare("SELECT * FROM knowledge_domains WHERE domain_id = ?")
+      .get(DOMAIN.domainId) as Record<string, unknown>;
+    database.close();
+    assert.equal(stored.title, "Updated Domain");
+    assert.equal(stored.description, "Updated description");
+    assert.equal(stored.authority, "official");
+    assert.deepEqual(JSON.parse(stored.source_provider_ids_json as string), [
+      "repo",
+    ]);
+    assert.deepEqual(JSON.parse(stored.applicability_json as string), {
+      gameVersion: "2.0",
+    });
+    assert.equal(stored.update_policy, "on_source_change");
+
+    // The newly persisted source constraint is active.
+    await assert.rejects(
+      provider.ingest(
+        ingestionInput(CONTENT, {
+          domain: { domainId: DOMAIN.domainId, authority: "official" },
+          source: {
+            ...SOURCE,
+            canonicalId: "repo:other.md",
+            sourceProviderId: "other",
+          },
+        }),
+        CONTEXT,
+      ),
+      expectCode("invalid_input"),
+    );
+  });
+});
+
+test("omitting updatePolicy keeps the stored value without a write", async () => {
+  await withProvider(async (provider) => {
+    await provider.ingest(
+      ingestionInput(CONTENT, {
+        domain: { ...DOMAIN, updatePolicy: "manual" },
+      }),
+      CONTEXT,
+    );
+    const result = await provider.update(
+      ingestionInput(CONTENT, {
+        domain: { domainId: DOMAIN.domainId, authority: DOMAIN.authority },
+      }),
+      CONTEXT,
+    );
+    assert.equal(result.status, "unchanged");
+    assert.equal(result.persisted, false);
+    assert.equal(result.indexed, false);
+  });
 });

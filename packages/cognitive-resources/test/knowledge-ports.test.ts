@@ -7,15 +7,31 @@ import { test } from "node:test";
 
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
 
-import type { KnowledgeExactRef } from "@ludens/cognitive-resources/knowledge";
+import type {
+  KnowledgeExactRef,
+  KnowledgeSearchItem,
+} from "@ludens/cognitive-resources/knowledge";
 import {
   createMarkdownContentParser,
+  knowledgeChunkId,
+  knowledgeDocumentKey,
+  knowledgeDocumentRevision,
+  knowledgeSectionId,
+  parseMarkdownDocument,
 } from "@ludens/cognitive-resources/knowledge";
+import type {
+  KnowledgeRevisionCommitInput,
+} from "@ludens/cognitive-resources/knowledge/ports";
 import {
   createLocalKnowledgeSourceReader,
 } from "@ludens/cognitive-resources/knowledge-local-source";
 import {
+  createKnowledgeProvider,
   createSqliteKnowledgeProvider,
+} from "@ludens/cognitive-resources/knowledge-sqlite";
+import type {
+  KnowledgeBackend,
+  KnowledgeReadableResource,
 } from "@ludens/cognitive-resources/knowledge-sqlite";
 import {
   createSqliteKnowledgeBackend,
@@ -216,7 +232,9 @@ test("SQLite backend satisfies document, snapshot and index ports", async () => 
         limit: 10,
       });
       assert.equal(search.items.length, 2);
-      const removed = await backend.searchIndex.remove([chunkRef]);
+      const removed = await backend.documentStore.transaction((tx) =>
+        backend.searchIndex.remove([chunkRef], tx),
+      );
       assert.equal(removed.removedChunkCount, 0);
       assert.equal(
         (await backend.searchIndex.search({ query: "torch", limit: 10 }))
@@ -374,18 +392,29 @@ test("backend and index ports reject malformed inputs and empty kinds", async ()
       const documentRef = revisions[0]?.document.ref as KnowledgeExactRef;
       const chunkRef = revisions[0]?.chunks[0]?.ref as KnowledgeExactRef;
       assert.equal(
-        (await backend.searchIndex.remove([])).removedChunkCount,
-        0,
-      );
-      assert.equal(
-        (await backend.searchIndex.remove([documentRef])).removedChunkCount,
+        (
+          await backend.documentStore.transaction((tx) =>
+            backend.searchIndex.remove([], tx),
+          )
+        ).removedChunkCount,
         0,
       );
       assert.equal(
         (
-          await backend.searchIndex.remove([
-            { ...chunkRef, resourceId: "missing-chunk" },
-          ])
+          await backend.documentStore.transaction((tx) =>
+            backend.searchIndex.remove([documentRef], tx),
+          )
+        ).removedChunkCount,
+        0,
+      );
+      assert.equal(
+        (
+          await backend.documentStore.transaction((tx) =>
+            backend.searchIndex.remove(
+              [{ ...chunkRef, resourceId: "missing-chunk" }],
+              tx,
+            ),
+          )
         ).removedChunkCount,
         0,
       );
@@ -519,6 +548,1089 @@ test("persisted domain metadata corruption fails closed", async () => {
       }
     }
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("update transactions do not expose uncommitted revisions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  try {
+    const base = commitInputFor(CONTENT);
+    await backend.documentStore.transaction(async (token) =>
+      backend.documentStore.commitRevision(base, token),
+    );
+    const updated = commitInputFor(
+      CONTENT.replace("Torch text.", "Lantern text."),
+      "Updated Ports",
+    );
+
+    let committed!: () => void;
+    const committedSignal = new Promise<void>((resolve) => {
+      committed = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const transaction = backend.documentStore.transaction(async (token) => {
+      await backend.documentStore.commitRevision(updated, token);
+      committed();
+      await gate;
+      throw new Error("forced rollback");
+    });
+    await awaitSignal(committedSignal, transaction);
+
+    const duringRead = await backend.documentStore.getResource(
+      updated.document.ref,
+    );
+    assert.equal(duringRead.status, "stale");
+    const duringList = await backend.documentStore.listDocuments({
+      kinds: ["document"],
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(duringList.entries[0]?.title, "Ports");
+
+    release();
+    await assert.rejects(transaction, /forced rollback/);
+    assert.equal(
+      (await backend.documentStore.getResource(updated.document.ref)).status,
+      "stale",
+    );
+    const baseRead = await backend.documentStore.getResource(
+      base.document.ref,
+    );
+    assert.equal(baseRead.status, "found");
+  } finally {
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("schema version 1 migrates revision metadata before serving reads", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  try {
+    const legacy = new DatabaseSync(filePath);
+    legacy.exec(`
+      CREATE TABLE knowledge_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      INSERT INTO knowledge_meta(key, value) VALUES('schema_version', '1');
+      CREATE TABLE knowledge_documents (
+        document_key TEXT PRIMARY KEY,
+        canonical_id TEXT NOT NULL UNIQUE,
+        domain_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        source_provider_id TEXT,
+        canonical_url TEXT,
+        source_authority TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE knowledge_document_revisions (
+        document_key TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        source_revision TEXT,
+        fetched_at INTEGER NOT NULL,
+        ingested_at INTEGER NOT NULL,
+        parser_version INTEGER NOT NULL,
+        applicability_json TEXT,
+        verification TEXT,
+        is_current INTEGER NOT NULL CHECK (is_current IN (0, 1)),
+        content TEXT NOT NULL,
+        PRIMARY KEY (document_key, revision)
+      );
+      INSERT INTO knowledge_documents VALUES (
+        'doc-1', 'repo:legacy.md', 'legacy-domain', 'Legacy Title',
+        'legacy', 'https://example.invalid/legacy', 'community', 10
+      );
+      INSERT INTO knowledge_document_revisions VALUES (
+        'doc-1', 'sha256:rev-1', 'sha256:content-1', 'git:old',
+        10, 11, 1, NULL, NULL, 1, '# Legacy\n'
+      );
+    `);
+    legacy.close();
+
+    const backend = await createSqliteKnowledgeBackend({ filePath });
+    let migratedVersion: unknown;
+    try {
+      const documents = await backend.documentStore.listDocuments({
+        kinds: ["document"],
+        limit: 10,
+        offset: 0,
+      });
+      assert.equal(documents.entries.length, 1);
+      assert.equal(documents.entries[0]?.title, "Legacy Title");
+      assert.equal(documents.entries[0]?.sourceProviderId, "legacy");
+      assert.equal(documents.entries[0]?.sourceRevision, "git:old");
+      assert.equal(documents.entries[0]?.sourceAuthority, "unknown");
+    } finally {
+      await backend.close();
+    }
+
+    const database = new DatabaseSync(filePath);
+    migratedVersion = (
+      database
+        .prepare("SELECT value FROM knowledge_meta WHERE key = 'schema_version'")
+        .get() as { value: unknown }
+    ).value;
+    const revision = database
+      .prepare(
+        "SELECT title, source_provider_id, canonical_url, source_authority FROM knowledge_document_revisions",
+      )
+      .get() as Record<string, unknown>;
+    database.close();
+    assert.equal(migratedVersion, "2");
+    assert.equal(revision.title, "Legacy Title");
+    assert.equal(revision.source_provider_id, "legacy");
+    assert.equal(revision.canonical_url, "https://example.invalid/legacy");
+    assert.equal(revision.source_authority, "unknown");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function awaitSignal(
+  signal: Promise<void>,
+  transaction: Promise<unknown>,
+): Promise<void> {
+  await Promise.race([
+    signal,
+    transaction.then(() => {
+      throw new Error("transaction ended before the signal");
+    }),
+  ]);
+}
+
+function commitInputFor(
+  content: string,
+  title?: string,
+): KnowledgeRevisionCommitInput {
+  const parsed = parseMarkdownDocument(
+    content,
+    title === undefined ? {} : { title },
+  );
+  const documentKey = knowledgeDocumentKey(SOURCE.canonicalId);
+  const revision = knowledgeDocumentRevision(
+    parsed.contentHash,
+    parsed.parserVersion,
+    { title: parsed.title, source: SOURCE },
+  );
+  const sections = parsed.sections.map((section, orderIndex) => {
+    const sectionId = knowledgeSectionId(
+      documentKey,
+      section.headingPath,
+      section.contentHash,
+      0,
+    );
+    return {
+      ref: {
+        providerId: "knowledge:sqlite",
+        resourceType: "section" as const,
+        resourceId: sectionId,
+        revision,
+        contentHash: section.contentHash,
+      },
+      sectionId,
+      documentKey,
+      revision,
+      headingPath: section.headingPath,
+      orderIndex,
+      contentHash: section.contentHash,
+      content: section.content,
+    };
+  });
+  const chunks = parsed.sections.flatMap((section) => {
+    const sectionId = knowledgeSectionId(
+      documentKey,
+      section.headingPath,
+      section.contentHash,
+      0,
+    );
+    return section.chunks.map((chunk) => {
+      const chunkId = knowledgeChunkId(sectionId, chunk.contentHash, 0);
+      return {
+        ref: {
+          providerId: "knowledge:sqlite",
+          resourceType: "chunk" as const,
+          resourceId: chunkId,
+          revision,
+          contentHash: chunk.contentHash,
+        },
+        chunkId,
+        sectionId,
+        documentKey,
+        revision,
+        headingPath: section.headingPath,
+        orderIndex: chunk.orderIndex,
+        content: chunk.content,
+        contentHash: chunk.contentHash,
+        charCount: chunk.charCount,
+      };
+    });
+  });
+  return {
+    domain: DOMAIN,
+    document: {
+      ref: {
+        providerId: "knowledge:sqlite",
+        resourceType: "document",
+        resourceId: documentKey,
+        revision,
+        contentHash: parsed.contentHash,
+      },
+      documentKey,
+      domainId: DOMAIN.domainId,
+      title: parsed.title,
+      source: SOURCE,
+      contentHash: parsed.contentHash,
+      revision,
+      parserVersion: parsed.parserVersion,
+      structureSummary: {
+        sectionCount: sections.length,
+        chunkCount: chunks.length,
+      },
+      updatedAt: 10,
+    },
+    content,
+    sections,
+    chunks,
+    source: SOURCE,
+    fetchedAt: SOURCE.fetchedAt,
+    ingestedAt: 10,
+    parserVersion: parsed.parserVersion,
+  };
+}
+
+test("public reads observe committed state while a transaction is open", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  try {
+    const input = commitInputFor(CONTENT);
+    let committed!: () => void;
+    const committedSignal = new Promise<void>((resolve) => {
+      committed = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const transaction = backend.documentStore.transaction(async (token) => {
+      await backend.documentStore.commitRevision(input, token);
+      committed();
+      await gate;
+      throw new Error("forced rollback");
+    });
+    await awaitSignal(committedSignal, transaction);
+
+    const during = await backend.documentStore.listDocuments({
+      kinds: ["document"],
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(during.entries.length, 0);
+    const duringRead = await backend.documentStore.getResource(
+      input.document.ref,
+    );
+    assert.equal(duringRead.status, "not_found");
+
+    release();
+    await assert.rejects(transaction, /forced rollback/);
+    const after = await backend.documentStore.listDocuments({
+      kinds: ["document"],
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(after.entries.length, 0);
+  } finally {
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the provider composes over an injected Knowledge backend", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  const provider = createKnowledgeProvider({ backend });
+  try {
+    const created = await provider.ingest(
+      { domain: DOMAIN, source: SOURCE, content: CONTENT },
+      CONTEXT,
+    );
+    assert.equal(created.status, "created");
+    const found = await provider.search({ query: "torch" }, CONTEXT);
+    assert.equal(found.items.length, 2);
+    const read = await provider.read(
+      { ref: found.items[0]?.ref as KnowledgeExactRef },
+      CONTEXT,
+    );
+    assert.notEqual(read, null);
+    assert.equal((await provider.health()).status, "healthy");
+  } finally {
+    await provider.close?.();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failed version-1 migration rolls back and keeps the version", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  try {
+    const legacy = new DatabaseSync(filePath);
+    legacy.exec(`
+      CREATE TABLE knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO knowledge_meta(key, value) VALUES('schema_version', '1');
+    `);
+    legacy.close();
+
+    await assert.rejects(
+      async () => createSqliteKnowledgeBackend({ filePath }),
+      (error: unknown) =>
+        error instanceof DomainProviderError && error.code === "storage_error",
+    );
+
+    const database = new DatabaseSync(filePath);
+    const version = (
+      database
+        .prepare("SELECT value FROM knowledge_meta WHERE key = 'schema_version'")
+        .get() as { value: unknown }
+    ).value;
+    database.close();
+    assert.equal(version, "1");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("composition rejects a missing backend", () => {
+  assert.throws(
+    () => createKnowledgeProvider(null as never),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () => createKnowledgeProvider({ backend: null as never }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () =>
+      createKnowledgeProvider({
+        backend: {} as never,
+        providerId: "",
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () =>
+      createKnowledgeProvider({
+        backend: createFakeKnowledgeBackend(),
+        ownership: "nobody" as never,
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+});
+
+const FAKE_PROVENANCE = {
+  kind: "external_source",
+  recordedAt: 10,
+  sourceId: "repo:fake.md",
+  sourceRef: {
+    providerId: "repo",
+    resourceType: "source",
+    resourceId: "repo:fake.md",
+  },
+} as const;
+
+const FAKE_RESOURCE: KnowledgeReadableResource = {
+  ref: {
+    providerId: "knowledge:fake",
+    resourceType: "chunk",
+    resourceId: "fake-chunk",
+    revision: "sha256:fake-revision",
+    contentHash: "sha256:fake-chunk",
+  },
+  title: "Fake Document",
+  headingPath: ["Fake"],
+  parentSectionId: "fake-section",
+  content: "Fake searchable content.",
+  contentMediaType: "text/markdown",
+  provenance: FAKE_PROVENANCE,
+  sourceAuthority: "unknown",
+  freshness: { status: "historical", recordedAt: 10 },
+};
+
+const FAKE_ITEM: KnowledgeSearchItem = {
+  ref: FAKE_RESOURCE.ref,
+  title: FAKE_RESOURCE.title,
+  headingPath: FAKE_RESOURCE.headingPath,
+  snippet: FAKE_RESOURCE.content,
+  contentMediaType: "text/markdown",
+  provenance: FAKE_PROVENANCE,
+  sourceAuthority: "unknown",
+  freshness: { status: "historical", recordedAt: 10 },
+};
+
+function createFakeKnowledgeBackend(): KnowledgeBackend {
+  return {
+    providerId: "knowledge:fake",
+    documentStore: {
+      async findCanonicalSource() {
+        return null;
+      },
+      async getDomain() {
+        return null;
+      },
+      async upsertDomain() {},
+      async getCurrentRevision() {
+        return null;
+      },
+      async getResource(ref) {
+        if (
+          ref.resourceType === "chunk" &&
+          ref.resourceId === FAKE_RESOURCE.ref.resourceId &&
+          (ref.revision === undefined ||
+            ref.revision === FAKE_RESOURCE.ref.revision) &&
+          (ref.contentHash === undefined ||
+            ref.contentHash === FAKE_RESOURCE.ref.contentHash)
+        ) {
+          return { status: "found", resource: FAKE_RESOURCE };
+        }
+        return { status: "not_found" };
+      },
+      async listDocuments() {
+        return {
+          entries: [
+            {
+              kind: "document",
+              id: "fake-document",
+              title: "Fake Document",
+              canonicalId: "repo:fake.md",
+              sourceProviderId: "repo",
+              fetchedAt: 10,
+              sourceRevision: "git:fake",
+              sourceAuthority: "unknown",
+            },
+          ],
+          truncated: false,
+        };
+      },
+      async listCurrentRevisions() {
+        return [];
+      },
+      async commitRevision() {
+        throw new Error("fake backend does not ingest");
+      },
+      async transaction(run) {
+        return run({ id: "fake-transaction" });
+      },
+      async health() {
+        return { status: "healthy" };
+      },
+      async close() {},
+    },
+    searchIndex: {
+      async index() {
+        return { indexedChunkCount: 0 };
+      },
+      async search() {
+        return { items: [FAKE_ITEM], truncated: false };
+      },
+      async rebuild() {
+        return { indexedChunkCount: 0 };
+      },
+      async remove() {
+        return { removedChunkCount: 0 };
+      },
+      async close() {},
+    },
+    snapshotStore: {
+      async put() {},
+      async get() {
+        return null;
+      },
+      async close() {},
+    },
+    async health() {
+      return { status: "healthy" };
+    },
+    async close() {},
+  };
+}
+
+test("the provider composes with a non-SQLite fake Knowledge backend", async () => {
+  const provider = createKnowledgeProvider({
+    backend: createFakeKnowledgeBackend(),
+  });
+  const found = await provider.search({ query: "fake" }, CONTEXT);
+  assert.equal(found.items.length, 1);
+  assert.equal(found.items[0]?.ref.resourceId, "fake-chunk");
+
+  const discovered = await provider.discover({}, CONTEXT);
+  assert.equal(discovered.items.length, 1);
+  assert.equal(discovered.items[0]?.ref.resourceId, "fake-document");
+
+  const read = await provider.read(
+    { ref: found.items[0]?.ref as KnowledgeExactRef },
+    CONTEXT,
+  );
+  assert.equal(read?.content, FAKE_RESOURCE.content);
+  await provider.close?.();
+});
+
+test("composition binds identity to the backend and can leave it open", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  try {
+    assert.throws(
+      () =>
+        createKnowledgeProvider({
+          backend,
+          providerId: "knowledge:other",
+        }),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "invalid_input",
+    );
+    const provider = createKnowledgeProvider({
+      backend,
+      ownership: "caller",
+    });
+    await provider.ingest(
+      { domain: DOMAIN, source: SOURCE, content: CONTENT },
+      CONTEXT,
+    );
+    await provider.close?.();
+    // Caller-owned backend remains usable after provider.close().
+    assert.equal((await backend.health()).status, "healthy");
+    const documents = await backend.documentStore.listDocuments({
+      kinds: ["document"],
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(documents.entries.length, 1);
+  } finally {
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a migrated legacy revision stays idempotent on the first update", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  try {
+    const parsed = parseMarkdownDocument("# Legacy\n");
+    const legacy = new DatabaseSync(filePath);
+    legacy.exec(`
+      CREATE TABLE knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO knowledge_meta(key, value) VALUES('schema_version', '1');
+      CREATE TABLE knowledge_documents (
+        document_key TEXT PRIMARY KEY,
+        canonical_id TEXT NOT NULL UNIQUE,
+        domain_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        source_provider_id TEXT,
+        canonical_url TEXT,
+        source_authority TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE knowledge_document_revisions (
+        document_key TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        source_revision TEXT,
+        fetched_at INTEGER NOT NULL,
+        ingested_at INTEGER NOT NULL,
+        parser_version INTEGER NOT NULL,
+        applicability_json TEXT,
+        verification TEXT,
+        is_current INTEGER NOT NULL CHECK (is_current IN (0, 1)),
+        content TEXT NOT NULL,
+        PRIMARY KEY (document_key, revision)
+      );
+    `);
+    const documentKey = knowledgeDocumentKey("repo:legacy.md");
+    legacy
+      .prepare("INSERT INTO knowledge_documents VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        documentKey,
+        "repo:legacy.md",
+        "legacy-domain",
+        "Legacy Title",
+        "legacy",
+        "https://example.invalid/legacy",
+        "official",
+        10,
+      );
+    legacy
+      .prepare(
+        "INSERT INTO knowledge_document_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        documentKey,
+        "sha256:legacy-revision",
+        parsed.contentHash,
+        "git:old",
+        10,
+        11,
+        1,
+        null,
+        null,
+        1,
+        "# Legacy\n",
+      );
+    legacy.close();
+
+    const backend = await createSqliteKnowledgeBackend({ filePath });
+    let legacyRevision: string;
+    try {
+      const current = await backend.documentStore.getCurrentRevision(
+        documentKey,
+      );
+      legacyRevision = current?.document.revision as string;
+      assert.equal(legacyRevision, "sha256:legacy-revision");
+    } finally {
+      await backend.close();
+    }
+
+    const provider = await createSqliteKnowledgeProvider({ filePath });
+    try {
+      const updated = await provider.update(
+        {
+          domain: {
+            domainId: "legacy-domain",
+            authority: "official",
+          },
+          source: {
+            canonicalId: "repo:legacy.md",
+            sourceProviderId: "legacy",
+            canonicalUrl: "https://example.invalid/legacy",
+            sourceRevision: "git:old",
+            fetchedAt: 10,
+            authority: "unknown",
+          },
+          content: "# Legacy\n",
+          title: "Legacy Title",
+        },
+        CONTEXT,
+      );
+      assert.equal(updated.status, "unchanged");
+      assert.equal(updated.document.revision, legacyRevision);
+      // The legacy fixture has no domain row; merging metadata creates one,
+      // so the call persisted metadata while keeping the document revision.
+      assert.equal(updated.persisted, true);
+    } finally {
+      await provider.close?.();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("queued and in-flight transactions can be cancelled before commit", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  try {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const first = backend.documentStore.transaction(async () => {
+      await firstGate;
+    });
+
+    let queuedRan = false;
+    const queuedController = new AbortController();
+    const queued = backend.documentStore.transaction(async () => {
+      queuedRan = true;
+    }, queuedController.signal);
+    queuedController.abort();
+    releaseFirst();
+    await first;
+    await assert.rejects(queued, /cancelled/);
+    assert.equal(queuedRan, false);
+
+    const controller = new AbortController();
+    const input = commitInputFor(CONTENT);
+    let committed!: () => void;
+    const committedSignal = new Promise<void>((resolve) => {
+      committed = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const inFlight = backend.documentStore.transaction(async (token) => {
+      await backend.documentStore.commitRevision(input, token);
+      committed();
+      await gate;
+    }, controller.signal);
+    await awaitSignal(committedSignal, inFlight);
+    controller.abort();
+    release();
+    await assert.rejects(inFlight, /cancelled/);
+    assert.equal(
+      (await backend.documentStore.getResource(input.document.ref)).status,
+      "not_found",
+    );
+  } finally {
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("close waits for an in-flight transaction before closing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const startedSignal = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const transaction = backend.documentStore.transaction(async () => {
+    started();
+    await gate;
+  });
+  await startedSignal;
+  let closedResolved = false;
+  const closing = backend.close().then(() => {
+    closedResolved = true;
+  });
+  await Promise.resolve();
+  assert.equal(closedResolved, false);
+  release();
+  await transaction;
+  await closing;
+  assert.deepEqual(await backend.health(), {
+    status: "unavailable",
+    reason: "provider is closed",
+  });
+  await rm(directory, { recursive: true, force: true });
+});
+
+test("the SQLite backend supports an in-memory test database", async () => {
+  const provider = await createSqliteKnowledgeProvider({
+    filePath: ":memory:",
+  });
+  try {
+    const created = await provider.ingest(
+      { domain: DOMAIN, source: SOURCE, content: CONTENT },
+      CONTEXT,
+    );
+    assert.equal(created.status, "created");
+    const found = await provider.search({ query: "torch" }, CONTEXT);
+    assert.equal(found.items.length, 2);
+  } finally {
+    await provider.close?.();
+  }
+});
+
+test("provider maintenance observes cancellation while queued", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  const provider = createKnowledgeProvider({
+    backend,
+    ownership: "caller",
+  });
+  try {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const startedSignal = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const transaction = backend.documentStore.transaction(async () => {
+      started();
+      await gate;
+    });
+    await startedSignal;
+
+    const controller = new AbortController();
+    const rebuild = provider.rebuildSearchIndex({
+      scope: SCOPE,
+      signal: controller.signal,
+    });
+    controller.abort();
+    release();
+    await transaction;
+    await assert.rejects(rebuild, /cancelled/);
+  } finally {
+    await provider.close?.();
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("operations issued after the close request are rejected cleanly", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  const closing = backend.close();
+  try {
+    await assert.rejects(
+      async () => backend.documentStore.transaction(async () => {}),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "provider_unavailable",
+    );
+    await assert.rejects(
+      async () =>
+        backend.documentStore.listDocuments({
+          kinds: ["document"],
+          limit: 10,
+          offset: 0,
+        }),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "provider_unavailable",
+    );
+    const health = await backend.health();
+    assert.equal(health.status, "unavailable");
+    assert.match(health.reason ?? "", /clos/);
+  } finally {
+    await closing;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a call aborted after the backend returns is not reported as success", async () => {
+  const base = createFakeKnowledgeBackend();
+  let controller: AbortController | undefined;
+  const aborting: KnowledgeBackend = {
+    ...base,
+    documentStore: {
+      ...base.documentStore,
+      async listDocuments(query) {
+        const result = await base.documentStore.listDocuments(query);
+        controller?.abort();
+        return result;
+      },
+      async getResource(ref) {
+        const result = await base.documentStore.getResource(ref);
+        controller?.abort();
+        return result;
+      },
+    },
+    searchIndex: {
+      ...base.searchIndex,
+      async search(query) {
+        const result = await base.searchIndex.search(query);
+        controller?.abort();
+        return result;
+      },
+      async remove(refs, transaction) {
+        const result = await base.searchIndex.remove(refs, transaction);
+        controller?.abort();
+        return result;
+      },
+    },
+    snapshotStore: {
+      ...base.snapshotStore,
+      async get(canonicalId, contentHash) {
+        const result = await base.snapshotStore.get(
+          canonicalId,
+          contentHash,
+        );
+        controller?.abort();
+        return result;
+      },
+    },
+  };
+  const provider = createKnowledgeProvider({
+    backend: aborting,
+    ownership: "caller",
+  });
+  const chunkRef = FAKE_RESOURCE.ref as KnowledgeExactRef;
+
+  const cases: readonly {
+    readonly name: string;
+    readonly run: (context: { scope: typeof SCOPE; signal: AbortSignal }) => Promise<unknown>;
+  }[] = [
+    {
+      name: "discover",
+      run: (context) => provider.discover({}, context),
+    },
+    {
+      name: "search",
+      run: (context) => provider.search({ query: "fake" }, context),
+    },
+    {
+      name: "read",
+      run: (context) => provider.read({ ref: chunkRef }, context),
+    },
+    {
+      name: "readSourceSnapshot",
+      run: (context) =>
+        provider.readSourceSnapshot(
+          "repo:fake.md",
+          "sha256:fake",
+          context,
+        ),
+    },
+    {
+      name: "removeSearchIndexRefs",
+      run: (context) =>
+        provider.removeSearchIndexRefs([chunkRef], context),
+    },
+  ];
+  for (const testCase of cases) {
+    controller = new AbortController();
+    await assert.rejects(
+      testCase.run({ scope: SCOPE, signal: controller.signal }),
+      (error: unknown) =>
+        error instanceof DomainProviderError && error.code === "cancelled",
+      testCase.name,
+    );
+  }
+});
+
+test("an accepted transaction still commits after close is requested", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  const input = commitInputFor(CONTENT);
+  let started!: () => void;
+  const startedSignal = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const transaction = backend.documentStore.transaction(async (token) => {
+    started();
+    await gate;
+    // Internal reads and writes stay admitted while closing; close is queued.
+    assert.equal(await backend.documentStore.getDomain("anything"), null);
+    await backend.documentStore.commitRevision(input, token);
+  });
+  await startedSignal;
+  const closing = backend.close();
+  assert.equal(backend.close(), closing);
+  await assert.rejects(
+    async () =>
+      backend.documentStore.listDocuments({
+        kinds: ["document"],
+        limit: 10,
+        offset: 0,
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError &&
+      error.code === "provider_unavailable",
+  );
+  assert.deepEqual(await backend.health(), {
+    status: "unavailable",
+    reason: "provider is closing",
+  });
+  release();
+  await transaction;
+  await closing;
+
+  const reopened = await createSqliteKnowledgeBackend({ filePath });
+  try {
+    const read = await reopened.documentStore.getResource(
+      input.document.ref,
+    );
+    assert.equal(read.status, "found");
+  } finally {
+    await reopened.close();
+  }
+  await rm(directory, { recursive: true, force: true });
+});
+
+test("provider queues index removal behind a concurrent rollback", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-ports-"));
+  const filePath = join(directory, "knowledge.db");
+  const backend = await createSqliteKnowledgeBackend({ filePath });
+  let removeCalls = 0;
+  const wrapped: KnowledgeBackend = {
+    ...backend,
+    searchIndex: {
+      ...backend.searchIndex,
+      async remove(refs, transaction) {
+        removeCalls += 1;
+        return backend.searchIndex.remove(refs, transaction);
+      },
+    },
+  };
+  const provider = createKnowledgeProvider({
+    backend: wrapped,
+    ownership: "caller",
+  });
+  try {
+    await provider.ingest(
+      { domain: DOMAIN, source: SOURCE, content: CONTENT },
+      CONTEXT,
+    );
+    await provider.update(
+      {
+        domain: DOMAIN,
+        source: SOURCE,
+        content: CONTENT.replace("Torch text.", "Lantern text."),
+      },
+      CONTEXT,
+    );
+    const oldChunk = commitInputFor(CONTENT).chunks.find((chunk) =>
+      chunk.content.includes("Torch text."),
+    );
+    assert.ok(oldChunk, "expected the old-only chunk");
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const startedSignal = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const holding = backend.documentStore.transaction(async () => {
+      started();
+      await gate;
+      throw new Error("concurrent rollback");
+    });
+    await startedSignal;
+
+    const removal = provider.removeSearchIndexRefs(
+      [oldChunk.ref as KnowledgeExactRef],
+      CONTEXT,
+    );
+    // The provider must queue behind the store transaction, not call remove
+    // directly on the writer connection.
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(removeCalls, 0);
+
+    release();
+    await assert.rejects(holding, /concurrent rollback/);
+    const removed = await removal;
+    assert.equal(removeCalls, 1);
+    assert.equal(removed.removedChunks, 1);
+    // A second removal finds nothing: the derived row stayed deleted after
+    // the concurrent holder rolled back.
+    const again = await backend.documentStore.transaction((tx) =>
+      backend.searchIndex.remove([oldChunk.ref as KnowledgeExactRef], tx),
+    );
+    assert.equal(again.removedChunkCount, 0);
+  } finally {
+    await provider.close?.();
+    await backend.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

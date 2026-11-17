@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Accepted |
+| 状态 | Accepted（审计修复 `96cfc50`；R1--R3 复核 `63b8214`） |
 | 日期 | 2026-11-17 |
 | 批次 | L5.1-C --- Persistent SQLite Provider |
 | 基线 | `dev/cognitive-resources` @ `0265674`（L5.1-B Complete） |
@@ -143,6 +143,17 @@ memory_records(
 - `MemoryIndex`、`ExperienceSource`、`Normalizer` 为 Not Needed；
   consolidation/reflection/archive 为 Deferred，不定义空接口
   （v2 §2.2）。出现真实消费者时再定义。
+- `createMemoryProvider({ backend, providerId?, ownership? })` 把公共
+  Provider 组合在已有 backend 上；身份取自 `backend.providerId`，显式值
+  必须一致，`ownership: "caller"` 时 Provider 不关闭 backend；`createSqliteMemoryProvider` 只是构造默认 SQLite
+  backend 的便捷入口。替换 backend 不改变公共方法或错误码。
+- 读取（精确读取与 summary 检索）在解码记录时都会重算 canonical payload
+  hash（兼容 provider 分配与 caller 提供的 `recordedAt`）并与存储
+  `content_hash` 比较；内容列被篡改但 hash 未改时 fail closed 为
+  `storage_error`。
+- `store`/`read`/`retrieve` 在异步 backend 返回后再次检查取消；已取消
+  的调用不向上层报告成功。`store` 若在 backend 已提交后才被取消仍返回
+  `cancelled`，调用方可使用幂等键安全重试。
 - 公共合同、入口、错误码和结果类型不变；替换后端不得改变旧 ref 的
   语义。
 

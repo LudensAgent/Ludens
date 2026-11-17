@@ -8,6 +8,23 @@
  * derived index and must be rebuildable from current revisions. Optional
  * structured-fact/semantic ports are reserved for a later stage with a real
  * consumer; this package does not implement them.
+ *
+ * Ports generally do not accept an `AbortSignal`: the composing provider
+ * checks cancellation before calls and after each asynchronous port call, so
+ * a late abort is never reported as success. `KnowledgeDocumentStore.
+ * transaction` is the exception: its optional signal cancels queued work and
+ * aborts before COMMIT. The SQLite adapter executes `DatabaseSync` statements
+ * synchronously, so a statement already running cannot be interrupted by the
+ * outer abort; cancellation applies between operations, and callers must
+ * bound inputs.
+ *
+ * Public reads observe committed data. The SQLite adapter uses a second
+ * read-only connection for search/discover/read/snapshot so an open
+ * transaction cannot leak uncommitted rows. This applies to file-backed
+ * databases; `:memory:` shares one connection (test-only) and does not
+ * provide the guarantee. A different backend must state its own visibility
+ * and atomicity guarantees; a remote index does not inherit the SQLite
+ * store/index transaction.
  */
 
 import type { ProviderHealth } from "@ludens/cognitive-resources/contracts/provider";
@@ -143,6 +160,18 @@ export interface KnowledgeDocumentStore {
    */
   getDomain(domainId: string): Promise<KnowledgeDomainDescriptor | null>;
 
+  /**
+   * Merges domain metadata independently of a document revision.
+   * `title`/`description`/`applicability`/`updatePolicy` keep their stored
+   * value when omitted; `authority` is written; a declared
+   * `sourceProviderIds` replaces the stored set while omission keeps it.
+   * `created_at` is set only on first insert and preserved afterwards.
+   */
+  upsertDomain(
+    domain: KnowledgeDomainDescriptor,
+    transaction: KnowledgeStoreTransaction,
+  ): Promise<void>;
+
   getCurrentRevision(
     documentKey: string,
   ): Promise<KnowledgeDocumentRevisionRecord | null>;
@@ -162,11 +191,28 @@ export interface KnowledgeDocumentStore {
     transaction: KnowledgeStoreTransaction,
   ): Promise<KnowledgeRevisionCommitResult>;
 
+  /**
+   * Runs `run` in one serialized transaction. An already-aborted signal
+   * rejects before BEGIN (queued work can be cancelled); aborting during the
+   * callback rolls back before COMMIT. A committed transaction cannot be
+   * cancelled retroactively. Reads through public store methods inside the
+   * callback observe the committed snapshot on file databases, not the
+   * transaction's own uncommitted writes. Only work awaited by the callback is
+   * supported; detached work that outlives the callback inherits the
+   * transaction admission scope and is unsupported.
+   */
   transaction<T>(
     run: (transaction: KnowledgeStoreTransaction) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T>;
 
   health(): Promise<ProviderHealth>;
+
+  /**
+   * Idempotent close: new operations are rejected as soon as close is
+   * requested, accepted transactions finish first, and repeated calls return
+   * the same promise.
+   */
   close(): Promise<void>;
 }
 
@@ -208,9 +254,15 @@ export interface KnowledgeSearchIndex {
     transaction: KnowledgeStoreTransaction,
   ): Promise<{ readonly indexedChunkCount: number }>;
 
-  /** Removes derived index entries; exact reads remain on the store. */
+  /**
+   * Removes derived index entries; exact reads remain on the store. Callers
+   * must run this inside the store transaction queue (like `index`/`rebuild`)
+   * so a concurrent rollback cannot swallow a removal after success is
+   * reported.
+   */
   remove(
     refs: readonly KnowledgeExactRef[],
+    transaction: KnowledgeStoreTransaction,
   ): Promise<{ readonly removedChunkCount: number }>;
 
   close(): Promise<void>;
@@ -267,10 +319,18 @@ export interface KnowledgeContentParser {
 
 /** A composed backend: the only object the provider composition depends on. */
 export interface KnowledgeBackend {
+  /** Stable identity stamped on refs produced by this backend. */
+  readonly providerId: string;
   readonly documentStore: KnowledgeDocumentStore;
   readonly searchIndex: KnowledgeSearchIndex;
   readonly snapshotStore: KnowledgeSourceSnapshotStore;
   health(): Promise<ProviderHealth>;
+
+  /**
+   * Closes the composed backend. New operations reject once close is
+   * requested; accepted transactions finish; repeated calls return the same
+   * promise.
+   */
   close(): Promise<void>;
 }
 

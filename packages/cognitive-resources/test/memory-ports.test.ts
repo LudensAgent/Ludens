@@ -10,11 +10,18 @@ import {
 } from "@ludens/cognitive-resources/contracts";
 import type {
   MemoryExactRef,
+  MemoryRecord,
   MemoryWriteInput,
 } from "@ludens/cognitive-resources/memory";
 import {
   createSqliteMemoryBackend,
 } from "@ludens/cognitive-resources/memory/sqlite/backend";
+import {
+  createMemoryProvider,
+} from "@ludens/cognitive-resources/memory-sqlite";
+import type {
+  MemoryBackend,
+} from "@ludens/cognitive-resources/memory-sqlite";
 
 // These tests cross the internal Memory ports directly. They exercise
 // contract guarantees (authority, scope, anchors, cursor validation) that the
@@ -241,6 +248,22 @@ test("corrupt stored applicability fails the exact read closed", async () => {
   }
 });
 
+test("tampered content is rejected against its stored payload hash", async () => {
+  await withBackend(async (filePath, backend) => {
+    const written = await backend.store.write(INPUT, SCOPE);
+    const database = new DatabaseSync(filePath);
+    database
+      .prepare("UPDATE memory_records SET content = ? WHERE resource_id = ?")
+      .run("Tampered content.", written.ref.resourceId);
+    database.close();
+
+    await assert.rejects(
+      async () => backend.store.read(written.ref, SCOPE),
+      expectCode("storage_error"),
+    );
+  });
+});
+
 test("health and close report lifecycle without leaking storage handles", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ludens-memory-ports-"));
   const filePath = join(directory, "memory.db");
@@ -261,4 +284,268 @@ test("health and close report lifecycle without leaking storage handles", async 
       backend.retriever.retrieve({ query: "", scope: SCOPE }, SCOPE),
     expectCode("provider_unavailable"),
   );
+});
+
+test("the provider composes over an injected Memory backend", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-memory-ports-"));
+  const filePath = join(directory, "memory.db");
+  const backend = await createSqliteMemoryBackend({ filePath });
+  const provider = createMemoryProvider({ backend });
+  try {
+    const written = await provider.store(INPUT, { scope: SCOPE });
+    const read = await provider.read({ ref: written.ref }, { scope: SCOPE });
+    assert.equal(read?.record.content, INPUT.content);
+    assert.equal((await provider.health()).status, "healthy");
+  } finally {
+    await provider.close?.();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("memory composition rejects a missing backend", () => {
+  assert.throws(
+    () => createMemoryProvider(null as never),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () => createMemoryProvider({ backend: null as never }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () =>
+      createMemoryProvider({
+        backend: createFakeMemoryBackend(),
+        ownership: "nobody" as never,
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () =>
+      createMemoryProvider({
+        backend: {
+          providerId: "",
+          store: {} as never,
+          retriever: {} as never,
+          health: async () => ({ status: "healthy" as const }),
+          close: async () => {},
+        },
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+  assert.throws(
+    () =>
+      createMemoryProvider({
+        backend: {
+          providerId: "memory:fake",
+          store: {} as never,
+          retriever: {} as never,
+          health: async () => ({ status: "healthy" as const }),
+          close: async () => {},
+        },
+        providerId: "",
+      }),
+    (error: unknown) =>
+      error instanceof DomainProviderError && error.code === "invalid_input",
+  );
+});
+
+function createFakeMemoryBackend(): MemoryBackend {
+  const records = new Map<string, MemoryRecord>();
+  let sequence = 0;
+  return {
+    providerId: "memory:fake",
+    store: {
+      async write(input) {
+        sequence += 1;
+        const ref: MemoryExactRef = {
+          providerId: "memory:fake",
+          resourceType: "memory",
+          resourceId: `fake-${sequence}`,
+          revision: "1",
+          contentHash: `sha256:fake-${sequence}`,
+        };
+        const record: MemoryRecord = {
+          ref,
+          scope: input.scope,
+          kind: input.kind,
+          claim: input.claim,
+          category: input.category,
+          content: input.content,
+          ...(input.contentMediaType === undefined
+            ? {}
+            : { contentMediaType: input.contentMediaType }),
+          provenance: input.provenance,
+          evidenceRefs: input.evidenceRefs ?? [],
+          occurredAt: input.occurredAt,
+          recordedAt: input.recordedAt ?? 1_000,
+          ...(input.applicability === undefined
+            ? {}
+            : { applicability: input.applicability }),
+          relatedEntityIds: input.relatedEntityIds ?? [],
+          relatedGoalIds: input.relatedGoalIds ?? [],
+          ...(input.confidence === undefined
+            ? {}
+            : { confidence: input.confidence }),
+          ...(input.freshness === undefined
+            ? {}
+            : { freshness: input.freshness }),
+          ...(input.supersedes === undefined
+            ? {}
+            : { supersedes: input.supersedes }),
+          derivedFrom: input.derivedFrom ?? [],
+        };
+        records.set(ref.resourceId, record);
+        return { ref, recordedAt: record.recordedAt };
+      },
+      async read(ref) {
+        const record = records.get(ref.resourceId);
+        if (record === undefined) {
+          return { status: "not_found" };
+        }
+        if (
+          ref.contentHash !== undefined &&
+          ref.contentHash !== record.ref.contentHash
+        ) {
+          return { status: "stale" };
+        }
+        return { status: "found", record };
+      },
+    },
+    retriever: {
+      async retrieve(query) {
+        return {
+          items: [...records.values()].map((record) => ({
+            ref: record.ref,
+            scope: record.scope,
+            kind: record.kind,
+            claim: record.claim,
+            category: record.category,
+            summary: record.content,
+            ...(record.contentMediaType === undefined
+              ? {}
+              : { contentMediaType: record.contentMediaType }),
+            provenance: record.provenance,
+            evidenceRefs: record.evidenceRefs,
+            occurredAt: record.occurredAt,
+            recordedAt: record.recordedAt,
+          })),
+          diagnostics: {
+            completeness: "complete",
+            failedProviderIds: [],
+            notQueriedProviderIds: [],
+            truncated: false,
+            issues: [],
+          },
+        };
+      },
+    },
+    health: async () => ({ status: "healthy" }),
+    close: async () => {},
+  };
+}
+
+test("the provider composes with a non-SQLite fake Memory backend", async () => {
+  const provider = createMemoryProvider({
+    backend: createFakeMemoryBackend(),
+  });
+  const written = await provider.store(INPUT, { scope: SCOPE });
+  assert.equal(written.ref.providerId, "memory:fake");
+  const read = await provider.read({ ref: written.ref }, { scope: SCOPE });
+  assert.equal(read?.record.content, INPUT.content);
+  const retrieved = await provider.retrieve(
+    { query: "torch", scope: SCOPE },
+    { scope: SCOPE },
+  );
+  assert.equal(retrieved.items.length, 1);
+  await provider.close?.();
+});
+
+test("memory composition binds identity and can leave the backend open", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-memory-ports-"));
+  const filePath = join(directory, "memory.db");
+  const backend = await createSqliteMemoryBackend({ filePath });
+  try {
+    assert.throws(
+      () =>
+        createMemoryProvider({
+          backend,
+          providerId: "memory:other",
+        }),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "invalid_input",
+    );
+    const provider = createMemoryProvider({
+      backend,
+      ownership: "caller",
+    });
+    await provider.store(INPUT, { scope: SCOPE });
+    await provider.close?.();
+    assert.equal((await backend.health()).status, "healthy");
+  } finally {
+    await backend.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("memory calls aborted after the backend returns do not report success", async () => {
+  const base = createFakeMemoryBackend();
+  const seeded = await base.store.write(INPUT, SCOPE);
+  let controller: AbortController | undefined;
+  const aborting: MemoryBackend = {
+    ...base,
+    store: {
+      async write(input, scope) {
+        const result = await base.store.write(input, scope);
+        controller?.abort();
+        return result;
+      },
+      async read(ref, scope) {
+        const result = await base.store.read(ref, scope);
+        controller?.abort();
+        return result;
+      },
+    },
+    retriever: {
+      async retrieve(query, scope) {
+        const result = await base.retriever.retrieve(query, scope);
+        controller?.abort();
+        return result;
+      },
+    },
+  };
+  const provider = createMemoryProvider({ backend: aborting });
+
+  const cases: readonly {
+    readonly name: string;
+    readonly run: (context: { scope: typeof SCOPE; signal: AbortSignal }) => Promise<unknown>;
+  }[] = [
+    {
+      name: "store",
+      run: (context) => provider.store(INPUT, context),
+    },
+    {
+      name: "read",
+      run: (context) =>
+        provider.read({ ref: seeded.ref }, context),
+    },
+    {
+      name: "retrieve",
+      run: (context) =>
+        provider.retrieve({ query: "torch", scope: SCOPE }, context),
+    },
+  ];
+  for (const testCase of cases) {
+    controller = new AbortController();
+    await assert.rejects(
+      testCase.run({ scope: SCOPE, signal: controller.signal }),
+      (error: unknown) =>
+        error instanceof DomainProviderError && error.code === "cancelled",
+      testCase.name,
+    );
+  }
 });

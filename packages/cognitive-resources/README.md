@@ -26,9 +26,9 @@ they never silently drop them.
 |---|---|
 | `@ludens/cognitive-resources/contracts` | `ResourceRef`, `ResourceScope`, `Provenance`, `EvidenceRef`, `Freshness`, `Confidence`, diagnostics, provider identity/lifecycle/health/error, operation declarations, runtime parsers |
 | `@ludens/cognitive-resources/memory` | `MemoryProvider`, `store`/`read`/`retrieve`, `MemoryRecord`, `MemoryExactRef`, record/claim kinds, write/query results, `canonicalMemoryWritePayload` |
-| `@ludens/cognitive-resources/memory-sqlite` | `createSqliteMemoryProvider`, `SqliteMemoryProviderOptions`; explicit persistent implementation composed over internal `MemoryStore`/`MemoryRetriever` ports (see ADR 0021) |
+| `@ludens/cognitive-resources/memory-sqlite` | `createMemoryProvider({backend})` composition, `createSqliteMemoryProvider` convenience factory, backend/port types; explicit persistent implementation over `MemoryStore`/`MemoryRetriever` (see ADR 0021) |
 | `@ludens/cognitive-resources/knowledge` | `KnowledgeProvider`, `discover`/`search`/`read`, anchored refs, applicability and verification facts, Domain/Document/Section/Chunk ingestion model, `KnowledgeIngestionProvider`, Markdown parser and deterministic IDs |
-| `@ludens/cognitive-resources/knowledge-sqlite` | `createSqliteKnowledgeProvider`, options; explicit persistent SQLite/FTS5 implementation entry composed over internal ports (see ADR 0022) |
+| `@ludens/cognitive-resources/knowledge-sqlite` | `createKnowledgeProvider({backend})` composition, `createSqliteKnowledgeProvider` convenience factory, backend/port types; explicit SQLite/FTS5 implementation entry (see ADR 0022) |
 | `@ludens/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
 
 Wildcard subpaths such as `./memory/*` and `./knowledge/*` are technically
@@ -93,7 +93,7 @@ stay backend-free; a consumer opts into persistence through
   become empty documents; source identity, source revision, document revision
   and content hash are distinct.
 - `createSqliteKnowledgeProvider` (`./knowledge-sqlite`) composes internal
-  ports: a canonical `KnowledgeDocumentStore`, a rebuildable FTS5
+  ports (and `createKnowledgeProvider` accepts an already-created backend): a canonical `KnowledgeDocumentStore`, a rebuildable FTS5
   `KnowledgeSearchIndex`, a source snapshot store, and a content parser.
   A `KnowledgeSourceReader` is a separate adapter (`./knowledge-local-source`);
   callers read a source first and pass its content to ingest. The local

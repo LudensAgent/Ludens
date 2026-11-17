@@ -32,6 +32,7 @@ import {
   KnowledgeParseError,
   knowledgeDocumentKey,
   knowledgeDocumentRevision,
+  knowledgeRevisionMetadataFingerprint,
   knowledgeSectionId,
   knowledgeChunkId,
 } from "@ludens/cognitive-resources/knowledge/ingestion";
@@ -46,6 +47,7 @@ import type {
   ParsedKnowledgeDocument,
 } from "@ludens/cognitive-resources/knowledge/ingestion";
 import type {
+  KnowledgeBackend,
   KnowledgeContentParser,
   KnowledgeDocumentListEntry,
   KnowledgeDocumentRevisionRecord,
@@ -108,6 +110,10 @@ export interface KnowledgeMaintenanceProvider {
   /**
    * Removes derived index rows named by anchored refs. Authoritative
    * revisions stay readable; current/shared content remains searchable.
+   * The operation is derived and idempotent. Cancellation before COMMIT rolls
+   * the removal transaction back (nothing removed); cancellation after the
+   * backend and COMMIT finished may report `cancelled` although rows were
+   * removed. `rebuildSearchIndex` is the safe recovery path either way.
    */
   removeSearchIndexRefs(
     refs: readonly KnowledgeExactRef[],
@@ -125,14 +131,37 @@ function invalidInput(field: string, message: string): DomainProviderError {
   });
 }
 
-/** Source provider declarations are sets; order and duplicates are noise. */
-function sameStringSet(
-  left: readonly string[],
-  right: readonly string[],
+function sameStringSets(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
 ): boolean {
+  if (left === undefined || right === undefined) {
+    return left === right;
+  }
   const a = [...new Set(left)].sort();
   const b = [...new Set(right)].sort();
   return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function domainMetadataChanged(
+  persisted: KnowledgeDomainDescriptor | null,
+  input: KnowledgeDomainDescriptor,
+): boolean {
+  if (persisted === null) {
+    return true;
+  }
+  return (
+    (input.title === undefined || input.title === persisted.title) === false ||
+    (input.description === undefined ||
+      input.description === persisted.description) === false ||
+    input.authority !== persisted.authority ||
+    (input.updatePolicy !== undefined &&
+      input.updatePolicy !== persisted.updatePolicy) ||
+    JSON.stringify(input.applicability ?? persisted.applicability ?? null) !==
+      JSON.stringify(persisted.applicability ?? null) ||
+    (input.sourceProviderIds !== undefined &&
+      !sameStringSets(input.sourceProviderIds, persisted.sourceProviderIds))
+  );
 }
 
 function emptyDiagnostics(): ResourceDiagnostics {
@@ -658,24 +687,53 @@ function toDiscoverItem(
 /**
  * Opens a Knowledge provider composed over replaceable internal ports.
  */
-export async function createSqliteKnowledgeProvider(
-  options: SqliteKnowledgeProviderOptions,
-): Promise<SqliteKnowledgeProvider> {
+export interface KnowledgeProviderCompositionOptions {
+  /** Already-created backend; the provider does not construct or register it. */
+  readonly backend: KnowledgeBackend;
+  /** Defaults to the Markdown parser adapter. */
+  readonly parser?: KnowledgeContentParser;
+  /** Must match `backend.providerId` when supplied. */
+  readonly providerId?: string;
+  /**
+   * Who closes the backend. `provider` (default) closes it from
+   * `provider.close()`; `caller` leaves it open for a shared owner.
+   */
+  readonly ownership?: "provider" | "caller";
+}
+
+/**
+ * Composes domain behavior over an existing `KnowledgeBackend`. Use this when
+ * a caller supplies its own backend or replaces SQLite; the SQLite factory is
+ * only a convenience that constructs the default backend.
+ */
+export function createKnowledgeProvider(
+  options: KnowledgeProviderCompositionOptions,
+): SqliteKnowledgeProvider {
   if (
     typeof options !== "object" ||
     options === null ||
-    typeof options.filePath !== "string" ||
-    options.filePath.length === 0
+    typeof options.backend !== "object" ||
+    options.backend === null
   ) {
-    throw invalidInput("filePath", "must be a non-empty string");
+    throw invalidInput("backend", "is required");
   }
-  const providerId = options.providerId ?? DEFAULT_KNOWLEDGE_PROVIDER_ID;
-  nonEmptyString(providerId, "providerId");
   const parser = options.parser ?? createMarkdownContentParser();
-  const backend = await createSqliteKnowledgeBackend({
-    filePath: options.filePath,
-    providerId,
-  });
+  const backend = options.backend;
+  if (
+    typeof backend.providerId !== "string" ||
+    backend.providerId.length === 0
+  ) {
+    throw invalidInput("backend.providerId", "must be a non-empty string");
+  }
+  const providerId = options.providerId ?? backend.providerId;
+  nonEmptyString(providerId, "providerId");
+  if (providerId !== backend.providerId) {
+    throw invalidInput("providerId", "must match the backend providerId");
+  }
+  const ownership = options.ownership ?? "provider";
+  if (ownership !== "provider" && ownership !== "caller") {
+    throw invalidInput("ownership", "must be provider or caller");
+  }
 
   const provider: SqliteKnowledgeProvider = {
     identity: {
@@ -713,6 +771,7 @@ export async function createSqliteKnowledgeProvider(
         limit: input.limit,
         offset,
       });
+      throwIfAborted(context.signal);
       return {
         items: result.entries.map((entry) => toDiscoverItem(entry, providerId)),
         diagnostics: {
@@ -744,6 +803,7 @@ export async function createSqliteKnowledgeProvider(
         limit: input.limit,
         ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
       });
+      throwIfAborted(context.signal);
       return {
         items: result.items,
         diagnostics: {
@@ -765,6 +825,7 @@ export async function createSqliteKnowledgeProvider(
       }
       const ref = validateReadRef(input.ref, providerId);
       const lookup = await backend.documentStore.getResource(ref);
+      throwIfAborted(context.signal);
       if (lookup.status === "not_found") {
         return null;
       }
@@ -788,10 +849,14 @@ export async function createSqliteKnowledgeProvider(
     async rebuildSearchIndex(rawContext): Promise<KnowledgeMaintenanceResult> {
       const context = readContext(rawContext);
       throwIfAborted(context.signal);
-      const result = await backend.documentStore.transaction(async (tx) => {
-        const revisions = await backend.documentStore.listCurrentRevisions();
-        return backend.searchIndex.rebuild(revisions, tx);
-      });
+      const result = await backend.documentStore.transaction(
+        async (tx) => {
+          const revisions =
+            await backend.documentStore.listCurrentRevisions();
+          return backend.searchIndex.rebuild(revisions, tx);
+        },
+        context.signal,
+      );
       throwIfAborted(context.signal);
       return {
         indexedChunks: result.indexedChunkCount,
@@ -804,7 +869,12 @@ export async function createSqliteKnowledgeProvider(
       throwIfAborted(context.signal);
       nonEmptyString(canonicalId, "canonicalId");
       nonEmptyString(contentHash, "contentHash");
-      return backend.snapshotStore.get(canonicalId, contentHash);
+      const snapshot = await backend.snapshotStore.get(
+        canonicalId,
+        contentHash,
+      );
+      throwIfAborted(context.signal);
+      return snapshot;
     },
 
     async removeSearchIndexRefs(refs, rawContext) {
@@ -814,7 +884,11 @@ export async function createSqliteKnowledgeProvider(
         throw invalidInput("refs", "must be an array");
       }
       const validated = refs.map((ref) => validateReadRef(ref, providerId));
-      const result = await backend.searchIndex.remove(validated);
+      const result = await backend.documentStore.transaction(
+        async (tx) => backend.searchIndex.remove(validated, tx),
+        context.signal,
+      );
+      throwIfAborted(context.signal);
       return {
         removedChunks: result.removedChunkCount,
         diagnostics: emptyDiagnostics(),
@@ -826,7 +900,9 @@ export async function createSqliteKnowledgeProvider(
     },
 
     async close() {
-      await backend.close();
+      if (ownership === "provider") {
+        await backend.close();
+      }
     },
   };
 
@@ -843,35 +919,6 @@ export async function createSqliteKnowledgeProvider(
         "contentMediaType",
         "the configured parser does not support this media type",
       );
-    }
-    const persistedDomain = await backend.documentStore.getDomain(
-      input.domain.domainId,
-    );
-    if (
-      persistedDomain?.sourceProviderIds !== undefined &&
-      input.domain.sourceProviderIds !== undefined &&
-      !sameStringSet(
-        persistedDomain.sourceProviderIds,
-        input.domain.sourceProviderIds,
-      )
-    ) {
-      throw invalidInput(
-        "domain.sourceProviderIds",
-        "cannot change the persisted source provider set",
-      );
-    }
-    const allowedSourceProviderIds =
-      persistedDomain?.sourceProviderIds ?? input.domain.sourceProviderIds;
-    if (allowedSourceProviderIds !== undefined) {
-      if (
-        input.source.sourceProviderId === undefined ||
-        !allowedSourceProviderIds.includes(input.source.sourceProviderId)
-      ) {
-        throw invalidInput(
-          "source.sourceProviderId",
-          "is required and must be in the domain's declared source set",
-        );
-      }
     }
     const normalizedContent = input.content.replace(/\r\n?/g, "\n");
     let parsed: ParsedKnowledgeDocument;
@@ -890,48 +937,23 @@ export async function createSqliteKnowledgeProvider(
     throwIfAborted(context.signal);
 
     const documentKey = knowledgeDocumentKey(input.source.canonicalId);
+    const revisionMetadata = {
+      title: parsed.title,
+      source: input.source,
+      ...(input.applicability === undefined
+        ? {}
+        : { applicability: input.applicability }),
+      ...(input.verification === undefined
+        ? {}
+        : { verification: input.verification }),
+    };
     const revision = knowledgeDocumentRevision(
       parsed.contentHash,
       parsed.parserVersion,
+      revisionMetadata,
     );
-    const existing =
-      await backend.documentStore.findCanonicalSource(input.source.canonicalId);
-    const current =
-      existing === null
-        ? null
-        : await backend.documentStore.getCurrentRevision(
-            existing.documentKey,
-          );
-
-    if (existing !== null && existing.domainId !== input.domain.domainId) {
-      throw invalidInput(
-        "domain.domainId",
-        "source already belongs to a different domain",
-      );
-    }
-    if (mode === "ingest" && existing !== null) {
-      if (current !== null && current.document.revision === revision) {
-        return unchangedResult(current);
-      }
-      throw invalidInput(
-        "source.canonicalId",
-        "document already exists; use update",
-      );
-    }
-    if (mode === "update" && existing === null) {
-      throw invalidInput(
-        "source.canonicalId",
-        "document does not exist; use ingest",
-      );
-    }
-    if (
-      mode === "update" &&
-      current !== null &&
-      current.document.revision === revision
-    ) {
-      return unchangedResult(current);
-    }
-
+    const revisionFingerprint =
+      knowledgeRevisionMetadataFingerprint(revisionMetadata);
     const descriptors = buildSectionDescriptors(
       documentKey,
       revision,
@@ -967,14 +989,116 @@ export async function createSqliteKnowledgeProvider(
         : { verification: input.verification }),
     };
 
-    let commit: {
-      readonly persisted: boolean;
-      readonly changedSectionCount: number;
-      readonly changedChunkCount: number;
-    };
-    let indexedChunks = 0;
+    type IngestOutcome =
+      | {
+          readonly kind: "unchanged";
+          readonly current: KnowledgeDocumentRevisionRecord;
+          readonly domainChanged: boolean;
+        }
+      | {
+          readonly kind: "written";
+          readonly committed: {
+            readonly persisted: boolean;
+            readonly changedSectionCount: number;
+            readonly changedChunkCount: number;
+          };
+          readonly indexedChunks: number;
+        };
+    let outcome: IngestOutcome;
     try {
-      const result = await backend.documentStore.transaction(async (tx) => {
+      outcome = await backend.documentStore.transaction(async (tx) => {
+        // Existence, idempotency and domain-declaration checks run inside the
+        // serialized transaction so concurrent identical imports cannot both
+        // report `created`.
+        const persistedDomain = await backend.documentStore.getDomain(
+          input.domain.domainId,
+        );
+        const domainChanged = domainMetadataChanged(
+          persistedDomain,
+          input.domain,
+        );
+        const unchangedOutcome = async (
+          current: KnowledgeDocumentRevisionRecord,
+        ) => {
+          if (domainChanged) {
+            await backend.documentStore.upsertDomain(input.domain, tx);
+          }
+          return { kind: "unchanged" as const, current, domainChanged };
+        };
+        // An explicit declaration replaces the stored set; omitting it keeps
+        // the stored set, so omission can never bypass the constraint.
+        const allowedSourceProviderIds =
+          input.domain.sourceProviderIds ??
+          persistedDomain?.sourceProviderIds;
+        if (allowedSourceProviderIds !== undefined) {
+          if (
+            input.source.sourceProviderId === undefined ||
+            !allowedSourceProviderIds.includes(
+              input.source.sourceProviderId,
+            )
+          ) {
+            throw invalidInput(
+              "source.sourceProviderId",
+              "is required and must be in the domain's declared source set",
+            );
+          }
+        }
+        const existing = await backend.documentStore.findCanonicalSource(
+          input.source.canonicalId,
+        );
+        const current =
+          existing === null
+            ? null
+            : await backend.documentStore.getCurrentRevision(
+                existing.documentKey,
+              );
+        // Legacy v1 revisions use the old content-only ID. Compare content
+        // and metadata rather than the ID so they stay idempotent after
+        // migration; the old ref remains readable.
+        const sameContentAndMetadata =
+          current !== null &&
+          current.document.contentHash === parsed.contentHash &&
+          current.document.parserVersion === parsed.parserVersion &&
+          knowledgeRevisionMetadataFingerprint({
+            title: current.document.title,
+            source: current.source,
+            ...(current.applicability === undefined
+              ? {}
+              : { applicability: current.applicability }),
+            ...(current.verification === undefined
+              ? {}
+              : { verification: current.verification }),
+          }) === revisionFingerprint;
+        if (
+          existing !== null &&
+          existing.domainId !== input.domain.domainId
+        ) {
+          throw invalidInput(
+            "domain.domainId",
+            "source already belongs to a different domain",
+          );
+        }
+        if (mode === "ingest" && existing !== null) {
+          if (sameContentAndMetadata) {
+            return unchangedOutcome(current);
+          }
+          throw invalidInput(
+            "source.canonicalId",
+            "document already exists; use update",
+          );
+        }
+        if (mode === "update" && existing === null) {
+          throw invalidInput(
+            "source.canonicalId",
+            "document does not exist; use ingest",
+          );
+        }
+        if (mode === "update" && sameContentAndMetadata) {
+          // Domain metadata is updated independently of the document
+          // revision: no new revision/FTS rebuild, but no silent drop either.
+          return unchangedOutcome(current);
+        }
+
         const committed = await backend.documentStore.commitRevision(
           {
             domain: input.domain,
@@ -1014,10 +1138,12 @@ export async function createSqliteKnowledgeProvider(
           // CRLF text under this hash would make snapshot verification fail.
           content: normalizedContent,
         });
-        return { committed, indexed };
-      });
-      commit = result.committed;
-      indexedChunks = result.indexed.indexedChunkCount;
+        return {
+          kind: "written",
+          committed,
+          indexedChunks: indexed.indexedChunkCount,
+        };
+      }, context.signal);
     } catch (error) {
       if (error instanceof DomainProviderError) {
         throw error;
@@ -1029,28 +1155,32 @@ export async function createSqliteKnowledgeProvider(
       );
     }
 
+    if (outcome.kind === "unchanged") {
+      return unchangedResult(outcome.current, outcome.domainChanged);
+    }
     return {
       document,
       status: mode === "ingest" ? "created" : "updated",
       accepted: true,
-      persisted: commit.persisted,
-      indexed: indexedChunks > 0,
+      persisted: outcome.committed.persisted,
+      indexed: outcome.indexedChunks > 0,
       sectionCount: descriptors.sections.length,
       chunkCount: descriptors.chunks.length,
-      changedSectionCount: commit.changedSectionCount,
-      changedChunkCount: commit.changedChunkCount,
+      changedSectionCount: outcome.committed.changedSectionCount,
+      changedChunkCount: outcome.committed.changedChunkCount,
       diagnostics: emptyDiagnostics(),
     };
   }
 
   function unchangedResult(
     current: KnowledgeDocumentRevisionRecord,
+    domainChanged: boolean,
   ): KnowledgeIngestionResult {
     return {
       document: current.document,
       status: "unchanged",
       accepted: true,
-      persisted: false,
+      persisted: domainChanged,
       indexed: false,
       sectionCount: current.sections.length,
       chunkCount: current.chunks.length,
@@ -1062,3 +1192,28 @@ export async function createSqliteKnowledgeProvider(
 
   return provider;
 }
+
+/**
+ * Opens the default SQLite/FTS5 Knowledge backend and composes the provider.
+ */
+export async function createSqliteKnowledgeProvider(
+  options: SqliteKnowledgeProviderOptions,
+): Promise<SqliteKnowledgeProvider> {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.filePath !== "string" ||
+    options.filePath.length === 0
+  ) {
+    throw invalidInput("filePath", "must be a non-empty string");
+  }
+  const providerId = options.providerId ?? DEFAULT_KNOWLEDGE_PROVIDER_ID;
+  nonEmptyString(providerId, "providerId");
+  const parser = options.parser ?? createMarkdownContentParser();
+  const backend = await createSqliteKnowledgeBackend({
+    filePath: options.filePath,
+    providerId,
+  });
+  return createKnowledgeProvider({ backend, parser, providerId });
+}
+

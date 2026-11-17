@@ -255,7 +255,15 @@ test("anchored ref helpers preserve provider, type and anchors", () => {
 test("document, section and chunk identities are stable and input-sensitive", () => {
   const key = knowledgeDocumentKey("repo:doc.md");
   const contentHash = "sha256:content";
-  const revision = knowledgeDocumentRevision(contentHash, 1);
+  const metadata = {
+    title: "Title",
+    source: {
+      canonicalId: "repo:doc.md",
+      fetchedAt: 0,
+      authority: "official",
+    },
+  } as const;
+  const revision = knowledgeDocumentRevision(contentHash, 1, metadata);
   const section = knowledgeSectionId(
     key,
     ["Title", "Child"],
@@ -274,7 +282,7 @@ test("document, section and chunk identities are stable and input-sensitive", ()
     {
       name: "document revision",
       left: revision,
-      right: knowledgeDocumentRevision(contentHash, 1),
+      right: knowledgeDocumentRevision(contentHash, 1, metadata),
     },
     {
       name: "section",
@@ -307,7 +315,7 @@ test("document, section and chunk identities are stable and input-sensitive", ()
     {
       name: "parser version",
       left: revision,
-      right: knowledgeDocumentRevision(contentHash, 2),
+      right: knowledgeDocumentRevision(contentHash, 2, metadata),
     },
     {
       name: "section path",
