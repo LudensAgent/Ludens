@@ -33,6 +33,7 @@ export type {
   RecordValidationInput,
   RegisterBaseInput,
   RegistryContext,
+  RegistryEvidenceRecord,
   RegistryMutationView,
   RegistryPermission,
   RegistryReadScope,
@@ -42,6 +43,10 @@ export type {
   SkillDefinition,
   SkillDefinitionInput,
   SkillExecution,
+  TrialOutcome,
+  TrialRecord,
+  UsageRecord,
+  ValidationRecord,
 } from "@ludens/capabilities/registry/types";
 export { createSkillRegistry } from "@ludens/capabilities/registry/registry";
 export type {

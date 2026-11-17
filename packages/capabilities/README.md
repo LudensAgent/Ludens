@@ -4,7 +4,7 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
 发布、生命周期、证据引用和持久化恢复。首期以同仓源码方式消费，不发布
 构建产物。
 
-## 当前状态（L6.3）
+## 当前状态（L6.5）
 
 - `./contracts` 提供最小公共合同：`SkillKind`、`SkillRef`、
   `GameVersion`、`GameVersionRequirement`、`GameVersionMatch` 与
@@ -21,9 +21,12 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
   不是公共业务管理器。
 - L6.1 已实现并通过 A--F 批次验证；L6.2 已实现 Discovery、版本过滤与
   Core P7 Provider；L6.3 已实现 IR/Validator/闭包/Resolver 与固定
-  描述。最终完成状态与覆盖率例外以唯一台账为准。
-- 本包不包含 L4 执行/P6 桥/Adapter（L6.4）、自动试用与学习（L6.5）或
-  真实游戏集成（L6.6）。
+  描述；L6.4 已实现 L4 执行与 P6 反馈桥；L6.5 新增 `./evolution`
+  派生、冲突分析、证据映射、比较、生命周期事实与 Registry 证据读取。
+  最终完成状态与覆盖率例外以唯一台账为准。
+- 本包不包含 L4 执行/P6 桥/Adapter（L6.4 在独立包与 Core 接线）、
+  自动试用与学习或真实游戏集成（L6.6）。`./evolution` 不创建后台
+  模型循环、自动仲裁器或第二套 Registry。
 
 ## 公共合同
 
@@ -201,6 +204,75 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
 - 同一精确 ref 只允许一个 release；默认指针与 release、lifecycle、
   mutation receipt、revision 在同一快照原子提交。
 
+## Evolution（L6.5）
+
+`./evolution` 是 L7 主导的 Skill 演进 seam。它只提供事实、候选和门禁前
+检查，不选择目标、策略、优先级，不自动试用、合并、发布或淘汰。
+
+- `buildSkillBehaviorProfile` / `readSkillBehaviorProfiles`：从精确
+  definition、IR、input/output contract、dependencyRefs、lineage 和
+  Registry evidence 生成有界 `SkillBehaviorProfile`。verify 由 IR root
+  outputs + exact output contract 表达。调用方可提供 applicability /
+  trigger / constraints 等 declared hints；这些 hint **不属于内容身份**，
+  相关 finding 标为 `inferred`，永不升级为 `observed`。
+- `analyzeSkillConflicts`：对 Agent 显式选定的精确 SkillRefs 做静态比较
+  与交互证据分析。静态重叠、declared hint 重叠、observed 交互分别标为
+  `static` / `inferred` / `observed`；拉锯要求同一目标、环境与至少两轮
+  A/B 交替。observed 要求 observation 与 analysis scope 的 gameVersion /
+  environmentRevision / scenarioRef 一致，且 execution identity 与 sequence
+  一致；缺少这些事实时只能报告 unknown/partial。`reportId` 由规范化内容
+  计算，report 本身是临时 DTO，不建立第二套冲突数据库。`suggestions` 只
+  列出可考虑的 resolution 类别。L7 `skill__manage` 只接受静态/声明信息，
+  不接受 Agent 直接提交的 interactions；observed interaction 必须由可信
+  composition 从真实 L4 报告派生。工具输出超过 8 KB 时，`content` 是合法
+  JSON envelope `{truncated:true, preview}`；`metadata.truncated` 为准，
+  preview 不是完整结果。`inspect`/`conflict`/`compare` 不自动加载候选
+  evidence 或完整 history，调用方需提供精确 ref 与已验证 evidence ids。
+- `createDerivedCandidate` / `reviseDerivedCandidate` / `createMergeCandidate`：
+  在 Registry 写入前拒绝 base 伪造、错误 lineage 基数、无效 IR 和
+  dependency/lineage 混淆。merge 必须 `combined-from`；只有 IR 实际 call
+  targets 才能进入 dependencyRefs。
+- `recordCandidateValidation` / `mapTrialEvidence`：验证结果只有在
+  valid/invalid 且绑定同一 contentHash 时登记；unknown/unavailable 只返回
+  诊断。Trial 的 verify 合同来自 exact definition：output contract schema
+  加 IR 中字面 root outputs；没有 identity-bound 字面期望时只能是
+  `inconclusive`。`completed`/accepted、类型正确但值不符、调用被拒绝都
+  不会成为 `observed`。
+- `compareSkills`：按 identity/scope/contracts/procedure/dependencies/
+  lineage/verify/validation/trial 输出差异；只有游戏版本 scheme、环境
+  revision 与 trial 证据存在性一致时才 `comparable`。trial goal、输入
+  难度、预算和样本时间窗没有持久表示，比较不声称这些条件等价；usage
+  比较因缺少按 ref 的读取索引而始终声明 unavailable。没有综合评分、
+  自动排名或最佳候选选择。
+- `assessPublishFacts` / `assessSourceRetirement`：只报告 Registry 门禁与
+  来源退役条件；不执行 publish、deprecate、disable 或 revoke。
+  `suppliedGatesSatisfied` 仅表示评估输入中的门禁满足，Registry 仍是最终
+  权威。来源退役把仍存在的依赖、独立用途和 replacement lineage 缺失
+  来源视为 blocker。
+- Registry 新增只读 `getEvidenceRecord(recordId, context)`：要求
+  `registry.read` 与 namespace 可读范围；未知 id 返回 null；草稿证据在
+  缺少 `registry.candidate.read` 时返回 null，但候选创建者或证据记录者
+  仍可读取；不可读 namespace 抛 `not_found`。`ReleaseLifecycleInput` 增加可选 `evidenceRefs`，写入既有
+  `LifecycleRecord.evidenceRefs`，不改变存储 schema。
+
+已知限制：L6.1 的 `TrialRecord` 没有独立 `executionId` 字段；Core
+recorder 通过精确 material/execution 校验后，把可读取的 L4 result ref
+与 report evidenceRefs 写入 `TrialRecord.evidenceRefs`，不修改既有
+Registry schema。trial 的 `observed` 需要 exact definition 中至少一个
+字面 root output；没有字面期望的 Skill 只能得到 `inconclusive`，这是
+L6.5 的保守限制，L6.6 可增加真实语义 verifier。`observed` 基于
+exact IR 字面输出与 output contract，不把 L4 `observedEffects` 当作目标
+完成证明；effect 证据仍通过 report evidenceRefs 保留。Core recorder 需要
+`registry.read` 来读取 exact definition 的 output contract 与 IR 字面
+输出；对未发布候选还需 `registry.candidate.read`。可信 composition 必须
+按此授予 evidence context。conflict 分析中的
+observed interaction 只应来自可信 composition 派生的 L4 报告；
+`skill__manage` 不接受 Agent 直接提交的 interactions。behavior contract 是分析期投影，applicability/trigger 等声明
+文本不会进入 contentHash；若未来需要将它们作为持久身份或静态验证输入，
+必须按 AGENTS §6.1 单独批准 schema/content-schema 变更。usage 比较数据
+没有按 ref 的索引，比较结果声明 `usage_comparison_unavailable`，不伪造
+用量事实。
+
 ## 持久化
 
 - 单文件版本化快照：envelope 含 `schemaVersion`、`stateHash`、`state`；
@@ -267,13 +339,14 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-L6.3 的定向证据：capabilities 193 tests、Core 1714 tests 全 pass；
-根 typecheck exit 0；capabilities 未导入 Core、L4、P6 或游戏 SDK。
-IR/Validator、依赖闭包、locked-closure、Resolver 与固定描述的行/函数
-覆盖均为 100%（`validation/contracts.ts` 分支 99.45%，其余相关模块
-分支 100%）；整体行 99.70%、分支 98.97%、函数 98.57%。测试覆盖合同、
-canonicalization、Store 恢复/损坏/锁/并发、Registry 读写与发布/
-生命周期、Discovery、Core P7 Provider，以及 L6.3 的 IR/合同校验、
-typed data flow、闭包/循环/冲突、发布门禁、调用绑定、固定描述稳定性
-与真实撤销。L6.1 已批准的 `file-store` 锁/暂存防御分支与 `registry.ts`
-三条存储/生命周期防御分支例外仍存在，L6.3 未新增未覆盖分支；详见唯一台账。
+L6.5 的定向证据：capabilities 245 tests、Core 1783 tests、execution
+123 tests 全 pass；根 typecheck exit 0；capabilities 仍不导入 Core、
+L4、P6 或游戏 SDK。evolution 模块行/函数覆盖均为 100%；分支覆盖：
+comparison 98.25%、conflict 96.27%、derivation 96.23%、evidence
+97.85%、lifecycle 100%、limits/subjects/ir-facts/types 100%、profile
+99.12%，全部 ≥95%。Core `skill-management` 行/函数 100%，分支
+evidence 93.22%、tools 92.73%；剩余分支为不可达的防御路径、可选字段
+spread 与 L4 schema 保证的输入（例外申请，待负责人批准）。整体
+capabilities 行 99.80%、分支 98.70%、函数 98.91%。L6.1 已批准的
+`file-store` 锁/暂存防御分支与 `registry.ts` 存储/生命周期防御分支
+例外仍存在。

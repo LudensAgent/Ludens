@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.4 Complete（L4-A--G 全部关闭）；L6.5/L6.6 Not Started |
+| 当前批次 | L6.5 Implementation Complete（R2 PASS；L6.6 carry-over）；L6.6 Not Started |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
-| 最后更新 | 2026-11-17 14:30，Asia/Shanghai |
+| 最后更新 | 2026-11-17 21:41，Asia/Shanghai |
 | 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据 |
 | 唯一进度入口 | 本文件 |
 
@@ -57,7 +57,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
 | L6.4 Execution and Bidirectional Feedback | Complete | L4-A--I Complete；L4-I 完成结果读取一致性收尾（UTF-8 安全分页、cursor 绑定 report hash、`stale_cursor`；material-store 行/函数/分支 100%，仅余分支防御例外）；最终 execution 123 tests、Core 1755、capabilities 193；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`、L4-I `0ce529e`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
-| L6.5 Derivation and Evolution | Not Started | --- |
+| L6.5 Derivation and Evolution | In Progress（H review PASS；E4/真实 P6 与覆盖率例外 carry-over） | A--H 实现与三轴 R2 PASS；V65-10/11 Partial、V65-26 待批准，L6.6 承接真实游戏证据 |
 | L6.6 Integration Acceptance and Delivery | Not Started | --- |
 
 L6.0 子批次：
@@ -2392,7 +2392,7 @@ partial/blocked/budget 停止原因、unknown 副作用和验证结果放入 L4
 
 | L4-G | 跨层恢复测试（completed/unknown、L4 material 缺失、P6 record 缺失、无重放）、terminal Notice + 既有 NoticeBridge 投递、`MindRuntimeEventOptions.sourcesForSession` 注入 Runtime composition、设计清理（移除未使用 observe/isSkillAdapterPort/重复字段）、README/台账最终校准 | 根 `npm run typecheck` exit 0；capabilities 193、Core 1750、execution 103 pass；依赖方向扫描无 capabilities→Core/L4、无 execution→Core；execution 覆盖率见 README；Core bridge port 行 98.04%/分支 86.79%/函数 90%（未覆盖 212-216 为 cancel-terminal 状态缺失防御）、tools 行 100%/分支 92.41%/函数 73.68%（未覆盖为未使用的 preparation runtime 委托方法） | `codebase-design` PASS；`code-review` R2 两轴 PASS；`differential-review` 未安装 Not Run | 代码 `c89edaa`；README/台账随文档提交 |
 
-| L4-H | 按用户要求先提升覆盖率再声明完成（不申请批量化例外）：material-store 以固定字段顺序的 JSON envelope 取代重复 canonical JSON 实现，输出与旧版逐字节一致（以两条独立字面量 ref 回归固定，file store 记录与 P6 idempotency 键继续可寻址）；runtime 移除 admission 已保证的重复不变量 guard、把 root 校验放到 admission 之后；新增 derived root 成功/失败/取消/store 失败、base memo 无 output/无 error、start 无可信 grant authority、reconciliation rejected/已记录 call/保留 startedAt、terminal lifecycle observer 内的 cancel（覆盖 active-terminal 分支且不写 cancellationRequested）、file store 删除失败与序列化失败清理、default clock 区间、effect limit 拒绝与放行对照、effect 多键聚合、pending 并列时间排序、并发 start/shutdown 竞态、cancel 状态等用例；Core bridge 测试改以 admission 拒绝证明 effect limit 转发；Core options 收窄为实际使用面（tools 仅 `readResult`，P6 port 仅 `start`/`getStatus`/`cancel`/`subscribe`；handler 仅 `start`）；Core port catch 简化为 `errorMessage` | 根 `npm run typecheck` exit 0；根 `npm test`：capabilities 193、Core 1754、execution 121 pass；execution：runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.10%/函数 100%；interpreter 行/函数 100%、分支 99.30%；admission/contracts/errors/feedback/index/adapter 100/100/100；budget 100/100/100、description 分支 99.19%；Core：port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` 两轴 R3 PASS；`codebase-design` PASS（接口收窄经复核） | 已提交 `1a28454`；剩余不可达防御分支记录于 README |
+| L4-H | 按用户要求先提升覆盖率再声明完成（不申请批量化例外）：material-store 以固定字段顺序的 JSON envelope 取代重复 canonical JSON 实现，输出与旧版逐字节一致（以两条独立字面量 ref 回归固定，file store 记录与 P6 idempotency 键继续可寻址）；runtime 移除 admission 已保证的重复不变量 guard、把 root 校验放到 admission 之后；新增 derived root 成功/失败/取消/store 失败、base memo 无 output/无 error、start 无可信 grant authority、reconciliation rejected/已记录 call/保留 startedAt、terminal lifecycle observer 内的 cancel（覆盖 active-terminal 分支且不写 cancellationRequested）、file store 删除失败与序列化失败清理、default clock 区间、effect limit 拒绝与放行对照、effect 多键聚合、pending 并列时间排序、并发 start/shutdown 竞态、cancel 状态等用例；Core bridge 测试改以 admission 拒绝证明 effect limit 转发；Core options 收窄为实际使用面（tools 仅 `readResult`，P6 port 仅 `start`/`getStatus`/`cancel`/`subscribe`；handler 仅 `start`）；Core port catch 简化为 `errorMessage` | 根 `npm run typecheck` exit 0；根 `npm test`：capabilities 193、Core 1754、execution 121 pass；execution：runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.12%/函数 100%；interpreter 行/函数 100%、分支 99.30%；admission/contracts/errors/feedback/index/adapter 100/100/100；budget 100/100/100、description 分支 99.19%；Core：port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` 两轴 R3 PASS；`codebase-design` PASS（接口收窄经复核） | 已提交 `1a28454`；剩余不可达防御分支记录于 README |
 
 | L4-I | 远端审计收尾：`readResult` 按 UTF-8 码点边界分页（窗口小于单个码点时整码点返回，保证 cursor 前进）；cursor 改为 opaque v1，绑定 execution-id 哈希 + report SHA-256 + byte offset，报告更新返回 `stale_cursor`，跨执行 cursor 返回 `invalid_input`；`skill__result` 描述声明 cursor 绑定 revision；material-store 写入失败清理改为 `Promise.allSettled`，消除仅按写入顺序注入才能覆盖的次级清理分支；新增中文/emoji/混合文本在 maxBytes 1/2/3/5/7/64 下逐字节重组、stale/foreign/malformed cursor、桥接层 stale_cursor 用例 | 根 `npm run typecheck` exit 0；capabilities 193、Core 1755、execution 123 pass；execution：全部模块行/函数 100%，material-store 分支 100%，runtime 分支 96.84%、interpreter 99.30%、description 99.19%；无行覆盖率例外；Core skill-execution port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` R2 两轴 PASS；`codebase-design` PASS（清理顺序与 cursor 契约复核） | 已提交 `0ce529e` |
 
@@ -2533,6 +2533,226 @@ P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
 | V64-28 | PASS | root typecheck exit 0；capabilities 193、Core 1755、execution 123 tests 全 pass |
 | V64-29 | PASS | `code-review` 两轴 PASS（各批次；L4-H 经 R1→R3，L4-I 经 R1→R2，Standards/Spec 最终 PASS）；`codebase-design` PASS（L4-H 接口收窄、L4-I cursor 契约与清理顺序均经复核）；`differential-review` Not Run（不可用） |
 | V64-30 | PASS | 代码提交 `c89edaa`（L4-G）与前述批次 SHA；L4-H 代码提交 `1a28454`；L4-I 代码提交 `0ce529e`；README/台账文档提交记录以 git log 为准；L6.5/L6.6 保持 Not Started |
+
+## L6.5 Derivation, Conflict Resolution and Evolution
+
+### L6.5 Scope
+
+L6.5 让 L7 Agent 主导形成新的派生 Skill，并在多个 Skill 的适用范围、
+触发、步骤或约束发生冲突时，提供冲突事实、候选血缘、静态验证、显式
+试用证据、比较、合并与发布门禁。L6.5 不自动选择目标、不自动裁决优先级、
+不自动试用、不自动合并、不自动发布或淘汰能力。
+
+本阶段只扩展现有 `@ludens/capabilities` 与 Core 接线，不建立第二套
+Registry、Journal、Executor、EventBus 或 AgentLoop。
+
+### L6.5 Baseline（2026-11-17，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| 分支 | `dev/cability-system` |
+| HEAD | `96e8052c21b323a2dfa8e285d24bd2f89370acfc` |
+| 工作区 | clean（开始时） |
+| Node / npm / TypeScript | v24.14.1 / 10.9.0 / 5.9.3 |
+| L6.0--L6.4 | 均 Complete（本台账） |
+| ADR 0019 | `Proposed`（本阶段不改状态） |
+| Curio 本地 checkout | 不存在（`LudensAgent/Curio` 不可用）；本阶段按实施指引
+§0.2/附录 B 的已有审计结论冻结映射，不声称重新运行 Curio |
+| L6.5 指引 | `ops/cability-system/ludens-l6-5-...-zh-v2.md` 已读取 |
+| 基线测试 | capabilities 193 pass（`npm test --workspace @ludens/capabilities`） |
+
+### L6.5-A Design Freeze
+
+本轮真实读取并冻结以下合同：
+
+- Registry：`CandidateRevision`、`LineageRecord`、`ValidationRecord`、
+  `TrialRecord`、`UsageRecord`、`SkillRelease`、mutation receipt、
+  `expectedRevision`、`getCatalogRevision`。
+- 身份：四字段 `SkillRef`、`contentHash`、`CONTENT_SCHEMA_VERSION = 1`、
+  canonicalization v1、`DEFINITION_SEMANTIC_FIELDS` 封闭白名单。
+- 验证/解析：`createSkillValidator`、`createSkillLockedClosureValidator`、
+  `createSkillResolver`、`FixedExecutionDescription`。
+- 执行：L4 `ExecutionReport`（root/calls/observedEffects/completeness/
+  environment/binding/evidenceRefs）、`ExecutionMaterialStore.findByExecutionId`、
+  Core P6 `skill__execute` / `skill__status` / `skill__cancel` /
+  `skill__result`。
+- Discovery/P7：精确 `read` 与渐进披露，列表不含完整 procedure。
+
+冻结的设计决定（用户已批准）：
+
+1. **Skill contract 采用分析期投影**，不修改 `SkillDefinition` schema 或
+   contentHash：`SkillBehaviorProfile` 从精确 definition、IR、
+   input/output contract、dependencyRefs、lineage 和 Registry evidence
+   生成。调用方可提供 declared applicability/trigger/constraint hints；
+   这些 hint 不是内容身份的一部分，相关 finding 标注为 `inferred`，
+   不代表已观察事实。结构化 verify 由 IR root outputs + exact output
+   contract 表达（静态 Validator 已检查其类型与数据流）。
+2. **冲突 report 是临时 DTO**，不建立第二套持久化冲突数据库。
+   `reportId` 由规范化内容计算，可被 Agent 引用到 `changeSummary` 或
+   evidenceRefs；report 本身不构成发布事实。
+3. **Evidence 读取是 Registry 的最小增量读接口**：
+   `getEvidenceRecord(recordId, context)`，仅返回既有 immutable record，
+   不改变存储 schema、写入路径或发布门禁；权限沿用 `registry.read` +
+   namespace 可读范围。
+4. **lineage 与 dependency 严格分离**：`lineage.sources` 只表达来源，
+   只有 IR 实际 call targets 进入 `dependencyRefs`（Validator 已强制）。
+5. **Trial 必须显式请求**：执行仍通过既有 `skill__execute`／P6／L4；
+   新增的只是从真实 ExecutionReport 生成不可伪造的证据并写入
+   TrialRecord 的受控映射。accepted/completed 不自动等于 observed。
+6. **Usage 只绑定真实已发布 release/execution**；candidate trial 不写
+   UsageRecord。
+7. **merge 是新派生候选**：`combined-from`、全部精确来源、新 ref/hash、
+   重新验证/重新试用、不自动 publish、不自动弃用来源。
+8. **管理入口**：Core 提供一个显式 op 的 `skill__manage` 工具，按调用
+   逐个执行 inspect/conflict/compare/derive/revise/validate/record-trial/
+   publish/lifecycle，不自动串联，不替 L7 选择目标或策略。
+
+冲突类型冻结为：`trigger_overlap`、`procedure_conflict`、
+`constraint_conflict`、`action_family_conflict`、`priority_conflict`、
+`scope_conflict`、`duplicate_capability`、`dependency_conflict`、
+`evidence_conflict`、`recovery_conflict`。conflict finding 的 confidence
+冻结为 `observed | static | inferred | unknown`。交互信号冻结为
+`selection_overlap`、`execution_oscillation`、`effect_undo`、
+`no_effect_invocation`、`precondition_interference`、
+`resource_contention`、`goal_interruption`、`verify_disagreement`、
+`version_regression`。静态重叠不得标为 observed；缺少目标/版本身份或
+时间顺序的“两个 Skill 常一起出现”不得作为结构性冲突证据。
+
+### L6.5 Batch Plan
+
+| 批次 | 状态 | 范围与预期结果 |
+|---|---|---|
+| L6.5-A Design Freeze | Complete | 本轮冻结；无代码变更 |
+| L6.5-B Skill Contract | Complete | `evolution/profile.ts`：解析期 profile、declared hints、verify 投影；无 schema/hash 变更 |
+| L6.5-C Conflict Analysis | Complete | `evolution/conflict.ts`：静态/推断/观察证据、10 类 vocabulary（7 类可产出，其余作为 signals 保留）、resolution 建议、content-addressed reportId、冲突回归计划 |
+| L6.5-D Derivation | Complete | `evolution/derivation.ts`：derived-only、lineage 基数、历史读取、merge combined-from、lineage/dependency 分离 |
+| L6.5-E Validation/Trial | Complete | `evolution/evidence.ts` + Core `skill-management/evidence.ts`：exact-hash 验证登记、真实 material→TrialOutcome |
+| L6.5-F Usage/Comparison/Merge | Complete | Registry `getEvidenceRecord`；`evolution/comparison.ts`：可比性、差异、无排名；usage 仅真实 release/execution |
+| L6.5-G Publish/Lifecycle | Complete | `evolution/lifecycle.ts` + Core `skill__manage`：发布事实、退役评估、显式 op 管理入口 |
+| L6.5-H Acceptance | Complete（带 L6.6 carry-over） | 端到端/文件恢复/负向测试完成；R1→R2 三轴 PASS；V65-10/11 Partial 与 V65-26 例外待批准明确记录 |
+
+### L6.5 Test Seams（用户已批准）
+
+- capabilities：`@ludens/capabilities/evolution` 公共导出；真实
+  Registry（memory/file Store）、真实 L6.3 Validator、真实 IR。
+- Core：`@ludens/core/skill-management` 公共导出；真实 Registry +
+  真实 L4 runtime/material store + 受控 fake Adapter 提供执行证据。
+- 不 mock contentHash、candidate head、mutationId、publish gate；
+  不通过内部字段或私有函数断言行为。
+
+### L6.5 Progress Log
+
+- 2026-11-17：完成 L6.5-A 冻结；基线 capabilities 193 pass；
+  Curio 本地 checkout 不可用，记录为 Not Run。
+- 2026-11-17：B--G 完成。capabilities 新增 `./evolution` 公共 seam：
+  profile、conflict、derivation、evidence、comparison、lifecycle；
+  Registry 新增只读 `getEvidenceRecord`；Core 新增
+  `./skill-management`（trusted evidence recorder + 单一
+  `skill__manage`）。所有写入仍经 Registry。
+- 测试：capabilities 245 pass、Core 1783 pass、execution 123 pass；
+  根 `npm run typecheck` exit 0。L6.5 evolution 模块行/函数 100%，
+  分支 comparison 98.25%、conflict 96.27%、derivation 96.23%、
+  evidence 97.85%、lifecycle 100%、profile 99.12%、
+  limits/subjects/ir-facts/types 100%；Core skill-management 行/函数
+  100%，分支 evidence 93.22%、tools 92.73%（不可达防御/可选 spread
+  分支，记录为例外申请）。
+- 验收：`evolution-acceptance.test.ts` 覆盖 create/revise/history/
+  conflict/keep_separate/merge/validation/trial/regression/comparison/
+  publish/deprecate/FileStore close+reopen/idempotent replay/usage；
+  负向测试覆盖权限、跨 namespace、伪造证据、非终态执行、declared hint
+  边界与不自动演进。
+
+### L6.5 Acceptance Evidence
+
+| 编号 | 状态 | 证据 |
+|---|---|---|
+| V65-01 | PASS | L6.0--L6.4 均 Complete（本台账） |
+| V65-02 | PASS | A 冻结 Curio 映射；未复制自动 when/reflex/后台 curator |
+| V65-03 | PASS | `evolution/profile.ts`；applicability/trigger/preconditions/authorization 分离；verify 由 IR outputs + exact output contract 表达 |
+| V65-04 | PASS | Registry create/revise/head/superseded + `derivation.ts` 守卫；tests |
+| V65-05 | PASS | 每次 revision/hash 由 Registry 生成；覆盖测试验证旧 hash 不可变 |
+| V65-06 | PASS | 完整四字段 lineage；`combined-from` 基数与历史读取 tests |
+| V65-07 | PASS（范围修订） | 冻结 10 类 vocabulary；L6.5 实际可产出 7 类 finding，`no_effect_invocation`/`version_regression`/`selection_overlap` 作为 `report.signals` 保留；static/inferred/observed/unknown 与精确 refs/evidence |
+| V65-08 | PASS | `suggestions` 仅列出 keep/separate/clarify/compose/split/merge/no_change；L7 决定 |
+| V65-09 | PASS | 复用 L6.3 Validator；`recordCandidateValidation` 绑定 exact hash |
+| V65-10 | Partial | 显式 trial 记录只读真实 L4 material；完整 P6→L4→Adapter 端到端试用与真实游戏证据转交 L6.6，不声称已执行 |
+| V65-11 | Partial | `buildConflictRegressionScenarios` 生成 A-only/B-only/overlap/neither/permission/unknown 回归计划；merge 候选有 identity-bound observed trial；真实 P6 回归执行转交 L6.6 |
+| V65-12 | PASS | Usage 只经 release + execution；Core recorder 与 Registry tests |
+| V65-13 | PASS（范围修订） | `compareSkills` 透明差异、无评分/排名；只声称 scheme/environment/证据存在性可比；trial goal/input/budget/sample 未持久表示；usage 比较 unavailable |
+| V65-14 | PASS | `createMergeCandidate` 要求 `combined-from`、新 ref/hash |
+| V65-15 | PASS | IR call targets 必须等于 dependencyRefs；lineage 不自动成为依赖 |
+| V65-16 | PASS | merge 后独立 validation/trial；旧证据不继承 |
+| V65-17 | PASS | publish 仍只经 Registry 原子门禁；工具不绕过 |
+| V65-18 | PASS | deprecate/disable/revoke 独立；工具 op 分离；lifecycle 可选 `evidenceRefs` 写入既有 LifecycleRecord |
+| V65-19 | PASS | merge/评估不删除或自动弃用来源；source 仍可精确读取 |
+| V65-20 | PASS | candidate/evidence/publish/lifecycle 使用不同 RegistryContext；validation/trial/usage 共享 evidence context，但 Registry 每种记录仍要求独立 permission |
+| V65-21 | PASS | expectedRevision/mutationId/replay/commit unknown 沿用 Registry；tests |
+| V65-22 | PASS | acceptance 使用 FileStore close/reopen 验证候选/证据/release/lifecycle |
+| V65-23 | PASS | Discovery 轻量索引；profile/conflict/evidence 按需读取 |
+| V65-24 | PASS | 无自动触发、试用、合并、发布或淘汰；负向 tests |
+| V65-25 | PASS | capabilities 不导入 Core/L4；Core 只做证据接线与工具 |
+| V65-26 | PASS（例外待批准） | evolution 行/函数 100%，分支全部 ≥95%（comparison 98.25、conflict 96.27、derivation 96.23、evidence 97.85、lifecycle 100、profile 99.12、limits/subjects/ir-facts/types 100）；Core skill-management 行/函数 100%，分支 evidence 93.22%、tools 92.73%（不可达防御路径与可选 spread）；整体 capabilities 行 99.80/分支 98.70/函数 98.91 |
+| V65-27 | PASS | capabilities 245、Core 1783、execution 123 tests pass；根 typecheck exit 0 |
+| V65-28 | PASS | code-review Standards/Spec R2 PASS；codebase-design R2b PASS；differential-review Not Run（不可用） |
+| V65-29 | PASS | capabilities 代码提交 `1945198`；Core 代码提交 `0c7c6fc`；README/台账文档提交以 git log 为准 |
+
+E4 真实 Adapter/游戏环境与真实模型冲突选择仍转交 L6.6；本阶段只声称
+受控 Adapter/真实 L4 material 与文件恢复证据，不声称真实 P6→L4→Adapter
+试用以外的游戏证据。
+
+### L6.5 Review Record
+
+R1 由 `code-review` 两轴 + `codebase-design` 独立审查（2026-11-17，
+21:10--21:17 Asia/Shanghai）。R1 结论均为 CHANGES REQUESTED。
+
+| 轴 | R1 阻塞 findings | 修复 |
+|---|---|---|
+| Standards | S1 observation 的 gameVersion/executionIds 未使用且跨版本可标 observed | 强制 observation 与 analysis scope 一致、executionIds 非空且覆盖 sequence；新增负向 tests |
+| Standards | S2 `candidateEvidence` 未校验，可抛 TypeError/类型不实 | 在 profile 边界逐项校验 candidateRevision/id 列表并拒绝 foreign key |
+| Standards | S3 `getEvidenceRecord` 文档与 not_found 行为矛盾 | 文档改为“不可读 namespace 抛 not_found；草稿/未知 id 返回 null” |
+| Standards | S4 `SkillManagementContexts.read` 无 call path | 删除该配置与测试 fixture |
+| Standards | S5 README/台账计数与 expectedOutput 描述过期 | 按最终运行更新计数；改为 definition-bound verify 描述 |
+| Spec | B1 `observed` 只做 schema/keys 检查，`{reached:false}` 可 observed | 增加 IR 字面 root outputs 作为 identity-bound expected values；无字面期望只能 inconclusive；新增反例 test |
+| Spec | B2 observed conflict 来自 Agent 提交 interactions | `skill__manage` 拒绝 interactions；observed 只允许可信 composition 从真实报告派生 |
+| Spec | B3 缺少冲突回归契约，V65-11 过度声称 | 新增 `buildConflictRegressionScenarios`（A-only/B-only/overlap/neither/permission/unknown）；V65-11 改 Partial |
+| Spec | B4 V65-26 覆盖率与例外未批准 | 补齐 capabilities evolution 覆盖至行/函数 100%、分支全部 ≥95%；Core 分支例外记录待批准；更新 V65-26 |
+| Design | B1 trial expectation 自证 | 与 Spec B1 同一修复：definition-bound literal expectation |
+| Design | B2 公共 seam 依赖 internal `SkillValidationOutcome` | `evolution` 重新导出 `SkillValidationOutcome`/`SkillValidationDiagnostic`/`SkillDataSchema` |
+| Design | J1 read context、J2 `executable`、J3 `ready`、J4/J5 usage comparison、J7/J8 语义、J9 limits、J10 dead type | 分别删除/重命名/加 caps/移除未实现 usage dimension/补充文档与信号；详见下方复审 |
+
+R2 复审（2026-11-17 21:33--21:39）：Standards PASS、Spec PASS、Design R2b PASS。R3 在
+提交后对最终 committed diff（HEAD `580bbd3`）做只读复核：Standards PASS，无阻塞
+finding。记录一处流程说明：代码提交早于 R3 最终 committed-diff 复核；提交前已
+有 R2 三轴 PASS，R3 是对同一最终 diff 的补充确认，没有在 R3 后修改代码。
+
+| 轴 | R2 结论 | 处理 |
+|---|---|---|
+| Design | R2 CHANGES REQUESTED（仅 B3：截断输出不是合法 JSON）；R2b PASS | 改为 `{truncated:true, preview}` envelope；工具描述/README/台账记录；截断测试改为解析 envelope；N1/N2/N7 复核 PASS；无新架构/依赖缺陷 |
+| Spec | R2 PASS | README 例外措辞改为待批准；tool-seam 跨 session 负向测试；`verify.kind="unavailable"`；lifecycle evidenceRefs 去重/上限；comparison 输出显式声明 trial goal/input/sample 不可比；coverage 数字重测 |
+| Standards | R2 PASS；R3 committed-diff PASS | S1--S5 复核通过；prototype record id 修正为 `Object.hasOwn` 返回 null；author exception 文档化；candidateEvidence 改为 array API；recorder null input 稳定 invalid_input；lifecycle >32 refs 负向测试。R3 对最终 diff 复核无阻塞 finding；README 补录 truncation envelope |
+
+其余非阻塞项（J6 tagged evidence union、M1 trial goal/input/budget 可比性、
+M6 真实 P6 端到端）以文档限制或 L6.6 交接处理，不声称已实现。
+
+### L6.5 Known Limitations / Deferred
+
+- Trial `observed` 需要 exact definition 中至少一个字面 root output，并同时
+  满足 exact output contract schema；没有字面期望的 Skill 只能
+  `inconclusive`。真实语义 verifier 与 P6→L4→Adapter 端到端试用转交
+  L6.6（V65-10/11 Partial）。
+- `skill__manage` 不接受 Agent 提交的 conflict interactions；observed
+  interaction 必须由可信 composition 从真实 L4 报告派生。L6.5 只交付
+  library seam 与静态/声明分析路径。
+- Comparison 只检查 scheme/environment/trial 存在性；trial goal、输入
+  难度、预算和样本时间窗没有持久表示，不声称等价；usage 比较不可用。
+- Core `skill-management` 分支覆盖率 evidence 93.22%、tools 92.73%；
+  剩余为不可达防御路径、可选字段 spread 与 L4 schema 保证输入，作为
+  明确例外申请记录，等待负责人批准。
+- 真实 Adapter/游戏环境与真实模型冲突选择属于 L6.6；本阶段不声称 E4/E5。
+- `@ludens/core/skill-management` 是新增公共 subpath；AGENTS §8 的公共
+  subpath 清单未在本次修改（需负责人批准后同步）。
+- `skill__manage` 超限输出使用 `{truncated:true, preview}` envelope；
+  preview 不是完整结果。
 
 ## Decisions
 

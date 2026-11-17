@@ -45,6 +45,7 @@ import type {
   RecordValidationInput,
   RegisterBaseInput,
   RegistryContext,
+  RegistryEvidenceRecord,
   RegistryMutationView,
   RegistryPermission,
   RegistryReadScope,
@@ -94,6 +95,17 @@ export interface SkillRegistry {
     candidateRevision: number,
     context: RegistryContext,
   ): Promise<CandidateView>;
+  /**
+   * Read one immutable validation/trial/usage record by its exact id. Unknown
+   * ids return null. Draft evidence returns null without candidate-read
+   * permission, unless the caller created the candidate or recorded the
+   * evidence. A record in an unreadable namespace throws `not_found`, the same
+   * as other namespace-scoped reads.
+   */
+  getEvidenceRecord(
+    recordId: string,
+    context: RegistryContext,
+  ): Promise<RegistryEvidenceRecord | null>;
   listAuthorized(
     scope: RegistryReadScope,
     context: RegistryContext,
@@ -725,12 +737,20 @@ function readReleaseLifecycleInput(
   const object = readPlainObject(value, "input");
   assertKnownKeys(
     object,
-    ["ref", "reason", "mutationId", "expectedRevision"],
+    ["ref", "reason", "evidenceRefs", "mutationId", "expectedRevision"],
     "input",
   );
+  const evidenceRefs =
+    object.evidenceRefs === undefined
+      ? undefined
+      : readEvidenceRefs(object.evidenceRefs, "input.evidenceRefs");
+  if (evidenceRefs !== undefined && evidenceRefs.length > 32) {
+    throw invalidInput("input.evidenceRefs", "has too many entries");
+  }
   return deepFreeze({
     ref: validateSkillRef(object.ref, "input.ref"),
     reason: readNonEmptyString(object.reason, "input.reason"),
+    ...(evidenceRefs === undefined ? {} : { evidenceRefs }),
     mutationId: readMutationId(object.mutationId),
     expectedRevision: readExpectedRevision(object.expectedRevision),
   });
@@ -1089,7 +1109,7 @@ export function createSkillRegistry(
       input.expectedRevision,
       ref.namespace,
       ref.skillId,
-      { ref, reason: input.reason },
+      { ref, reason: input.reason, evidenceRefs: input.evidenceRefs ?? [] },
       (committed, aggregate) => {
         const key = skillRefKey(ref);
         const releases = Object.values(committed.releases).filter(
@@ -1136,6 +1156,7 @@ export function createSkillRegistry(
             recordedAt: clock(),
             aggregate,
             reason: input.reason,
+            evidenceRefs: input.evidenceRefs,
           });
           return {
             ref: registration.ref,
@@ -1180,6 +1201,7 @@ export function createSkillRegistry(
           recordedAt: clock(),
           aggregate,
           reason: input.reason,
+          evidenceRefs: input.evidenceRefs,
         });
 
         return {
@@ -1359,6 +1381,48 @@ export function createSkillRegistry(
         validationRecordIds,
         trialRecordIds,
       });
+    },
+
+    async getEvidenceRecord(recordIdValue, contextValue) {
+      const context = readRegistryContext(contextValue);
+      requirePermission(context, "registry.read");
+      const recordId = readNonEmptyString(recordIdValue, "recordId");
+      const committed = currentState();
+      const record: RegistryEvidenceRecord | undefined = Object.hasOwn(
+        committed.validations,
+        recordId,
+      )
+        ? committed.validations[recordId]
+        : Object.hasOwn(committed.trials, recordId)
+          ? committed.trials[recordId]
+          : Object.hasOwn(committed.usages, recordId)
+            ? committed.usages[recordId]
+            : undefined;
+      if (record === undefined) {
+        return null;
+      }
+      assertReadableNamespace(context, record.ref.namespace);
+      const key = skillRefKey(record.ref);
+      const hasPublicIdentity =
+        Object.values(committed.releases).some(
+          (release) => skillRefKey(release.ref) === key,
+        ) ||
+        Object.values(committed.baseRegistrations).some(
+          (registration) => skillRefKey(registration.ref) === key,
+        );
+      if (!hasPublicIdentity) {
+        const candidate = Object.values(committed.candidates).find(
+          (entry) => skillRefKey(entry.ref) === key,
+        );
+        const canSeeDraft =
+          context.permissions.includes("registry.candidate.read") ||
+          candidate?.createdBy === context.actorId ||
+          record.recordedBy === context.actorId;
+        if (!canSeeDraft) {
+          return null;
+        }
+      }
+      return deepFreeze(record);
     },
 
     async listAuthorized(scopeValue, contextValue) {
@@ -2216,7 +2280,7 @@ export function createSkillRegistry(
         input.expectedRevision,
         ref.namespace,
         ref.skillId,
-        { ref, reason: input.reason },
+        { ref, reason: input.reason, evidenceRefs: input.evidenceRefs ?? [] },
         (committed, aggregate) => {
           const key = skillRefKey(ref);
           const registration = Object.values(
@@ -2278,6 +2342,7 @@ export function createSkillRegistry(
             recordedAt: clock(),
             aggregate,
             reason: input.reason,
+            evidenceRefs: input.evidenceRefs,
           });
           lifecycle.push(registrationLifecycle);
 
@@ -2306,6 +2371,7 @@ export function createSkillRegistry(
               recordedAt: clock(),
               aggregate,
               reason: input.reason,
+              evidenceRefs: input.evidenceRefs,
             });
             lifecycle.push(releaseLifecycle);
             recordIds.push(releaseLifecycle.lifecycleId);
