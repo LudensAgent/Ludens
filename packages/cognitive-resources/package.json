@@ -13,7 +13,9 @@
     "./knowledge": "./src/knowledge/index.ts",
     "./knowledge-sqlite": "./src/knowledge/sqlite/index.ts",
     "./knowledge-local-source": "./src/knowledge/source-reader.ts",
-    "./knowledge/*": "./src/knowledge/*.ts"
+    "./knowledge/*": "./src/knowledge/*.ts",
+    "./world": "./src/world/index.ts",
+    "./world/*": "./src/world/*.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

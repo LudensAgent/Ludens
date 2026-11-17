@@ -1,0 +1,105 @@
+/**
+ * Property/origin freshness policy.
+ *
+ * Freshness is evaluated at query time. A policy never deletes a fact and
+ * never turns `unknown` or `stale` into a value; it only marks a known state
+ * as stale after its declared revalidation window. Without a matching rule a
+ * known state stays `current` with its verification time, because an arbitrary
+ * global TTL cannot prove a fact false.
+ */
+
+import type { Freshness } from "@ludens/cognitive-resources/contracts";
+import type {
+  WorldFactAssertionRef,
+  WorldKnowledgeState,
+} from "@ludens/cognitive-resources/world/state";
+import type { WorldFactOrigin } from "@ludens/cognitive-resources/world/observation";
+import type {
+  WorldPropertyKey,
+  WorldPropertyValue,
+} from "@ludens/cognitive-resources/world/property";
+
+export interface WorldFreshnessRule {
+  /** Optional exact property filter. */
+  readonly property?: WorldPropertyKey;
+  readonly origin?: WorldFactOrigin;
+  readonly sourceId?: string;
+
+  /** Age after which a known state is reported stale. */
+  readonly maxAgeMs: number;
+}
+
+/**
+ * Rules are evaluated in order; the first matching rule wins. Compose them
+ * from most specific (property + origin/source) to least specific.
+ */
+export interface WorldFreshnessPolicy {
+  readonly rules: readonly WorldFreshnessRule[];
+}
+
+function ruleMatches(
+  rule: WorldFreshnessRule,
+  property: WorldPropertyKey,
+  assertion: WorldFactAssertionRef | undefined,
+): boolean {
+  if (
+    rule.property !== undefined &&
+    (rule.property.namespace !== property.namespace ||
+      rule.property.name !== property.name)
+  ) {
+    return false;
+  }
+  if (rule.origin !== undefined && assertion?.origin !== rule.origin) {
+    return false;
+  }
+  if (rule.sourceId !== undefined && assertion?.sourceId !== rule.sourceId) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns `null` for states that have no freshness dimension (conflict,
+ * unknown, unavailable). `known` becomes `current` or `stale`; an already
+ * stale projection remains stale.
+ */
+export function evaluateWorldFreshness(
+  state: WorldKnowledgeState<WorldPropertyValue>,
+  property: WorldPropertyKey,
+  policy: WorldFreshnessPolicy,
+  now: number,
+): Freshness | null {
+  if (state.status === "stale") {
+    return {
+      status: "stale",
+      ...(state.lastVerifiedAt === undefined
+        ? {}
+        : { lastVerifiedAt: state.lastVerifiedAt }),
+    };
+  }
+  if (state.status !== "known") {
+    return null;
+  }
+
+  const latest = state.assertions[state.assertions.length - 1];
+  const verifiedAt =
+    latest?.observedAt ?? latest?.assertedAt ?? latest?.recordedAt;
+  if (verifiedAt === undefined) {
+    return { status: "unknown" };
+  }
+
+  const rule = policy.rules.find((candidate) =>
+    ruleMatches(candidate, property, latest),
+  );
+  if (rule === undefined) {
+    return { status: "current", verifiedAt };
+  }
+  const age = Math.max(0, now - verifiedAt);
+  return age <= rule.maxAgeMs
+    ? { status: "current", verifiedAt }
+    : { status: "stale", lastVerifiedAt: verifiedAt };
+}
+
+export function emptyWorldFreshnessPolicy(): WorldFreshnessPolicy {
+  return { rules: [] };
+}
