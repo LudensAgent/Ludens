@@ -17,6 +17,11 @@ import {
   sameSkillRef,
 } from "@ludens/execution/description";
 import {
+  createBudgetState,
+  reserveEffects,
+  totalConsumed,
+} from "@ludens/execution/budget";
+import {
   BASE_REF,
   allowAllGrants,
   createFakeAdapter,
@@ -293,6 +298,57 @@ async function materialFor(
   });
 }
 
+test("effect totals aggregate declarations and include unreserved keys", () => {
+  const empty = createBudgetState();
+  assert.deepEqual(
+    totalConsumed(empty, [
+      { effectKey: "item.wood", amount: 1 },
+      { effectKey: "item.stone", amount: 2 },
+      { effectKey: "item.wood", amount: 2 },
+    ]),
+    [
+      { effectKey: "item.wood", amount: 3 },
+      { effectKey: "item.stone", amount: 2 },
+    ],
+  );
+  const reserved = reserveEffects(
+    empty,
+    [{ effectKey: "item.wood", amount: 2 }],
+    [],
+  );
+  assert.deepEqual(
+    totalConsumed(reserved, [{ effectKey: "item.wood", amount: 1 }]),
+    [{ effectKey: "item.wood", amount: 1 }],
+  );
+});
+
+test("material references stay compatible with the canonical-JSON encoding", () => {
+  const cases = [
+    {
+      sessionId: "session-1",
+      idempotencyKey: "origin:exec-1",
+      expected:
+        "mat_faec4aea77602ce20dd8846abb290bd5eb82d622270563d0c5c2ec794e3c85fc",
+    },
+    {
+      sessionId: 's"1',
+      idempotencyKey: "key:with\\slash",
+      expected:
+        "mat_897af9351521d8af355b834641ec7a83e69a8ad8d09966b37e1bfd4f0e971e7c",
+    },
+  ];
+  for (const entry of cases) {
+    assert.equal(
+      deriveMaterialRef({
+        sessionId: entry.sessionId,
+        idempotencyKey: entry.idempotencyKey,
+      }),
+      entry.expected,
+      entry.idempotencyKey,
+    );
+  }
+});
+
 test("material store validation rejects malformed create and update inputs", async () => {
   const store = createInMemoryExecutionMaterialStore();
   const material = await materialFor("origin:validation");
@@ -432,6 +488,23 @@ test("material store lists non-terminal material in stable order", async () => {
   );
 });
 
+test("pending ordering breaks creation-time ties by material reference", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const first = await materialFor("origin:tie-a", 7_000);
+  const second = await materialFor("origin:tie-b", 7_000);
+  const [larger, smaller] =
+    first.materialRef > second.materialRef
+      ? [first, second]
+      : [second, first];
+  await store.create(larger);
+  await store.create(smaller);
+  const pending = await store.listPending(10);
+  assert.deepEqual(
+    pending.map((material) => material.materialRef),
+    [smaller.materialRef, larger.materialRef],
+  );
+});
+
 test("material updates with a stale expected version are rejected", async () => {
   const store = createInMemoryExecutionMaterialStore();
   const material = await materialFor("origin:stale");
@@ -522,6 +595,7 @@ test("cancel reports unconfirmed for material not active in this runtime", async
     reason: "none",
   });
   assert.equal(result.kind, "unconfirmed");
+  assert.equal(await runtime.getStatus("absent"), null);
   await runtime.shutdown();
 });
 
@@ -603,6 +677,191 @@ test("a cancellation request survives a store failure while marking the intent",
     reason: "stop",
   });
   assert.equal(result.kind, "requested");
+  await runtime.shutdown();
+});
+
+async function derivedMaterial(
+  adapter: ReturnType<typeof createFakeAdapter>,
+  idempotencyKey: string,
+): Promise<ExecutionMaterial> {
+  return createExecutionMaterial({
+    materialRef: deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey,
+    }),
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description: derivedFixedDescription(),
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+}
+
+test("a derived root executes IR calls through the Adapter and reports output", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter();
+  const material = await derivedMaterial(adapter, "origin:derived");
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-derived",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(runtime, "exec-derived", "completed");
+  assert.equal(status?.completeness, "complete");
+  assert.equal(adapter.invocations.length, 1);
+  const stored = await store.findByExecutionId("exec-derived");
+  assert.equal(stored?.report.status, "completed");
+  assert.equal(stored?.report.calls[0]?.path, "root");
+  assert.equal(stored?.report.stopReason, undefined);
+
+  const page = await runtime.readResult({
+    executionId: "exec-derived",
+    sessionId: SESSION,
+    maxBytes: 120,
+  });
+  let cursor = page.cursor!;
+  while (true) {
+    const next = await runtime.readResult({
+      executionId: "exec-derived",
+      sessionId: SESSION,
+      cursor,
+      maxBytes: 120,
+    });
+    if (next.cursor === undefined) {
+      cursor = String(next.totalBytes);
+      break;
+    }
+    cursor = next.cursor;
+  }
+  const tail = await runtime.readResult({
+    executionId: "exec-derived",
+    sessionId: SESSION,
+    cursor,
+  });
+  assert.equal(tail.content, "");
+  assert.equal(tail.complete, true);
+  assert.equal(tail.truncated, false);
+  await runtime.shutdown();
+});
+
+test("cancelling a derived root between IR steps records partial evidence", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter({ invokeDelayMs: 20 });
+  const description = derivedFixedDescription();
+  const derivedNode = description.nodes[1]! as Extract<
+    FixedExecutionDescription["nodes"][number],
+    { kind: "derived" }
+  >;
+  const { fingerprint: _fingerprint, ...body } = description;
+  const sequenced = sealDescription({
+    ...body,
+    nodes: [
+      description.nodes[0]!,
+      {
+        ...derivedNode,
+        derived: {
+          ...derivedNode.derived,
+          ir: {
+            ...derivedNode.derived.ir,
+            root: {
+              type: "sequence",
+              steps: [
+                {
+                  type: "call" as const,
+                  callId: "call-1",
+                  target: BASE_REF,
+                  inputs: {
+                    target: { type: "literal" as const, value: "tree" },
+                  },
+                },
+                {
+                  type: "call" as const,
+                  callId: "call-2",
+                  target: BASE_REF,
+                  inputs: {
+                    target: { type: "literal" as const, value: "tree" },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    ],
+  });
+  const material = createExecutionMaterial({
+    materialRef: deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey: "origin:derived-cancel",
+    }),
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description: sequenced,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(material);
+  await runtime.start({
+    executionId: "exec-derived-cancel",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const deadline = Date.now() + 1_000;
+  while (adapter.invocations.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(adapter.invocations.length, 1);
+  const requested = await runtime.cancel("exec-derived-cancel", {
+    requestId: "r1",
+    reason: "agent requested",
+  });
+  assert.equal(requested.kind, "requested");
+  const status = await waitForStatus(runtime, "exec-derived-cancel", "cancelled");
+  assert.equal(status?.completeness, "partial");
+  const stored = await store.findByExecutionId("exec-derived-cancel");
+  assert.equal(stored?.report.stopReason, "cancelled");
+  assert.equal(stored?.report.calls.length, 1);
+  await runtime.shutdown();
+});
+
+test("a store failure while a derived root runs finishes as a failed execution", async () => {
+  const base = createInMemoryExecutionMaterialStore();
+  let failed = false;
+  const flaky: ExecutionMaterialStore = {
+    ...base,
+    async update(material, expectedVersion) {
+      if (!failed && material.report.calls.length > 0) {
+        failed = true;
+        throw new Error("store down");
+      }
+      return base.update(material, expectedVersion);
+    },
+  };
+  const runtime = createSkillExecutionRuntime({
+    store: flaky,
+    clock: () => 2_000,
+  });
+  const adapter = createFakeAdapter();
+  const material = await derivedMaterial(adapter, "origin:derived-store");
+  await base.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-derived-store",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(runtime, "exec-derived-store", "failed");
+  assert.equal(status?.error?.code, "interpreter_failure");
+  assert.equal(adapter.invocations.length, 1);
   await runtime.shutdown();
 });
 

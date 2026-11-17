@@ -13,7 +13,6 @@ export type {
   AdapterEffectReserveRequest,
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
-  AdapterObservationRequest,
   AdapterOperationEvidence,
   AdapterOperationLookup,
   AdapterOperationRequest,
@@ -64,7 +63,6 @@ export {
 } from "@ludens/execution/contracts";
 
 export {
-  isSkillAdapterPort,
   sameBinding,
   sameEnvironment,
   sameImplementationIdentity,
@@ -86,6 +84,16 @@ export type {
   ExecutionMaterialDraft,
   SkillExecutionRuntimeOptions,
 } from "@ludens/execution/runtime";
+
+export {
+  createSkillFeedbackConsumer,
+} from "@ludens/execution/feedback";
+export type {
+  SkillFeedbackConsumer,
+  SkillFeedbackConsumerOptions,
+  SkillFeedbackEvent,
+  SkillFeedbackSubscription,
+} from "@ludens/execution/feedback";
 
 export {
   SKILL_EXECUTION_ERROR_CODES,

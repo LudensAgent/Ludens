@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -116,6 +116,34 @@ test("file store reports save and remove failures instead of silently losing sta
     await writeFile(dataDir, "blocked", "utf8");
 
     await assert.rejects(store.create(material()), isPersistenceFailure);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("file store reports a removal failure instead of silently losing state", async () => {
+  const dir = await tempDir();
+  try {
+    const store = createFileExecutionMaterialStore({ dataDir: dir });
+    assert.equal(await store.get("mat_x"), null);
+    await mkdir(join(dir, "mat_x.json"));
+    await assert.rejects(store.delete("mat_x"), isPersistenceFailure);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("file store cleans its temporary file when a record cannot be serialized", async () => {
+  const dir = await tempDir();
+  try {
+    const store = createFileExecutionMaterialStore({ dataDir: dir });
+    const value = material();
+    const unserializable = {
+      ...value,
+      report: { ...value.report, pollution: 1n },
+    } as unknown as ExecutionMaterial;
+    await assert.rejects(store.create(unserializable), isPersistenceFailure);
+    assert.deepEqual(await readdir(dir), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

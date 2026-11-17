@@ -155,6 +155,70 @@ async function createGatedStorage(): Promise<{
   return { storage, gate, cleanup: () => base.close() };
 }
 
+test("sourcesForSession binds and detaches a trusted per-Session source", async (t) => {
+  const provider = createFakeProvider([textResponse("never")]);
+  const created: Array<ReturnType<typeof createFakeSource>> = [];
+  let boundSessionId: string | undefined;
+  const diagnostics: string[] = [];
+  const harness = await createRuntimeHarness(provider, profiles, {
+    events: {
+      onEventDiagnostic: (diagnostic) => diagnostics.push(diagnostic.kind),
+      sourcesForSession: async (context) => {
+        boundSessionId = context.sessionId;
+        const fake = createFakeSource("bound_source");
+        created.push(fake);
+        return [
+          {
+            source: fake.source,
+            normalizer: fake.normalizer,
+            environmentBindingId: "binding_1",
+          },
+        ];
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_bound",
+  });
+  assert.equal(boundSessionId, session.id);
+  assert.equal(created.length, 1);
+  assert.equal(created[0]?.listenerCount(), 1);
+
+  await created[0]!.emit(
+    signal(session.id, {
+      id: "evt_bound",
+      source: "bound_source",
+      urgency: "low",
+      handlingHint: "passive",
+      environmentBindingId: "binding_1",
+      sourceEpoch: "epoch-1",
+      sourceEventId: "evt-bound-1",
+      sequence: 1,
+    })
+  );
+
+  await created[0]!.emit(
+    signal(session.id, {
+      id: "evt_wrong_binding",
+      source: "bound_source",
+      urgency: "low",
+      handlingHint: "passive",
+      environmentBindingId: "binding_other",
+      sourceEpoch: "epoch-1",
+      sourceEventId: "evt-bound-2",
+      sequence: 2,
+    })
+  );
+  assert.ok(diagnostics.includes("stale_binding"));
+
+  await runtime.closeSession(session.id);
+  assert.equal(created[0]?.listenerCount(), 0);
+});
+
 test("a passive event creates no Run", async (t) => {
   const provider = createFakeProvider([textResponse("never")]);
   const harness = await createRuntimeHarness(provider, profiles);

@@ -1,0 +1,470 @@
+import type {
+  ResolveResult,
+} from "@ludens/capabilities/resolution";
+import {
+  createExecutionMaterial,
+  deriveMaterialRef,
+  SkillExecutionError,
+} from "@ludens/execution";
+import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
+import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
+import type {
+  ExecutionRuntime,
+  ExecutionSnapshot,
+} from "@ludens/core/execution/types.ts";
+import type {
+  RegisteredTool,
+  ToolHandlerResult,
+} from "@ludens/core/tools/types.ts";
+import {
+  readSkillStartArguments,
+} from "@ludens/core/skill-execution/arguments.ts";
+import {
+  SKILL_CANCEL_TOOL_NAME,
+  SKILL_EXECUTE_TOOL_NAME,
+  SKILL_RESULT_TOOL_NAME,
+  SKILL_STATUS_TOOL_NAME,
+  type SkillExecutionToolOptions,
+} from "@ludens/core/skill-execution/types.ts";
+
+function bounded(content: string): string {
+  return content.length <= 2_000 ? content : `${content.slice(0, 1_997)}...`;
+}
+
+function resolutionError(result: Exclude<ResolveResult, { status: "resolved" }>): ExecutionError {
+  const code =
+    result.status === "denied"
+      ? "permission_denied"
+      : result.status === "stale"
+        ? "stale_decision"
+        : "invalid_input";
+  return new ExecutionError(
+    code,
+    `skill resolution ${result.status}: ${result.code}`,
+    {
+      details: {
+        resolutionStatus: result.status,
+        resolutionCode: result.code,
+        diagnostics: result.diagnostics.slice(0, 8),
+      },
+    },
+  );
+}
+
+/**
+ * A status query completed successfully. The execution's own status is only
+ * metadata; reporting it as the tool result status would create a second P1
+ * execution ref for a P6-owned execution.
+ */
+function snapshotContent(snapshot: ExecutionSnapshot): ToolHandlerResult {
+  const refs =
+    snapshot.resultRefs === undefined || snapshot.resultRefs.length === 0
+      ? ""
+      : ` resultRefs: ${snapshot.resultRefs.join(", ")}`;
+  return {
+    status: "completed",
+    content: bounded(
+      `Execution ${snapshot.executionId} is ${snapshot.status}. ${snapshot.summary}${refs}`,
+    ),
+    externalExecutionId: snapshot.executionId,
+    metadata: {
+      executionStatus: snapshot.status,
+      ...(snapshot.resultRefs === undefined
+        ? {}
+        : { resultRefs: [...snapshot.resultRefs] }),
+      ...(snapshot.error === undefined
+        ? {}
+        : { errorCode: snapshot.error.code }),
+    },
+  };
+}
+
+function failedTool(error: unknown, executionId?: string): ToolHandlerResult {
+  const code =
+    error instanceof ExecutionError
+      ? error.code
+      : error instanceof SkillExecutionError
+        ? error.code
+        : "internal_error";
+  const message =
+    error instanceof Error ? error.message : "skill bridge failed";
+  return {
+    status: "failed",
+    content: bounded(message),
+    ...(executionId === undefined ? {} : { externalExecutionId: executionId }),
+    metadata: { errorCode: code },
+  };
+}
+
+/**
+ * Create the small stable Skill bridge tool set. The execute tool resolves the
+ * exact Skill, persists L4 material, then hands off to P6; status/cancel use
+ * P6; result reads the authorized L4 report.
+ */
+export function createSkillExecutionTools(
+  options: SkillExecutionToolOptions,
+): RegisteredTool[] {
+  const clock = options.clock ?? (() => Date.now());
+  const actor = options.actor ?? "agent";
+
+  const prepareMaterial = async (
+    request: Parameters<ExecutionRuntime["start"]>[0],
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const args = readSkillStartArguments(request.arguments);
+    const env = await options.environmentFor({
+      sessionId: request.sessionId,
+      turnId: request.turnId,
+      runId: request.runId,
+      toolCallId: request.toolCallId,
+      ref: args.skill,
+    });
+    const resolved = await options.resolve.resolve(
+      args.skill,
+      args.inputs,
+      env,
+    );
+    if (resolved.status !== "resolved") {
+      throw resolutionError(resolved);
+    }
+    let environment;
+    try {
+      environment = await options.adapter.getEnvironment(signal);
+    } catch (error) {
+      throw new ExecutionError(
+        "binding_mismatch",
+        "the Adapter environment is unavailable",
+        { cause: error },
+      );
+    }
+    const idempotencyKey = deriveIdempotencyKey(request);
+    const materialRef = deriveMaterialRef({
+      sessionId: request.sessionId,
+      idempotencyKey,
+    });
+    const existing = await options.materialStore.get(materialRef);
+    if (existing !== null) {
+      if (
+        existing.description.fingerprint !==
+          resolved.description.fingerprint ||
+        existing.sessionId !== request.sessionId ||
+        existing.binding.portId !== options.adapter.binding.portId ||
+        existing.binding.scopeId !== options.adapter.binding.scopeId
+      ) {
+        throw new ExecutionError(
+          "duplicate_execution",
+          "the idempotency key was used with different execution material",
+        );
+      }
+      return idempotencyKey;
+    }
+    const material = createExecutionMaterial({
+      materialRef,
+      sessionId: request.sessionId,
+      origin: {
+        sessionId: request.sessionId,
+        turnId: request.turnId,
+        runId: request.runId,
+        toolCallId: request.toolCallId,
+      },
+      description: resolved.description,
+      binding: options.adapter.binding,
+      environment,
+      ...(options.expectedEffects === undefined
+        ? {}
+        : { expectedEffects: options.expectedEffects }),
+      clock,
+    });
+    let created;
+    try {
+      created = await options.materialStore.create(material);
+    } catch (error) {
+      throw new ExecutionError(
+        "journal_write_failed",
+        "the execution material could not be persisted",
+        { cause: error },
+      );
+    }
+    if (created.kind === "conflict") {
+      throw new ExecutionError(
+        "duplicate_execution",
+        "execution material already exists for a different invocation",
+      );
+    }
+    return idempotencyKey;
+  };
+
+  const preparingRuntime: Pick<ExecutionRuntime, "start"> = {
+    async start(request, access, signal) {
+      const idempotencyKey = await prepareMaterial(request, signal);
+      return options.execution.start(
+        {
+          ...request,
+          capability: SKILL_EXECUTE_TOOL_NAME,
+          idempotencyKey,
+        },
+        access,
+        signal,
+      );
+    },
+  };
+
+  const execute = createLongRunningToolHandler({
+    runtime: preparingRuntime,
+    toolName: SKILL_EXECUTE_TOOL_NAME,
+    actor,
+  });
+
+  const statusTool: RegisteredTool = {
+    name: SKILL_STATUS_TOOL_NAME,
+    description:
+      "Read the current lifecycle status and result references of one Skill execution started by this Agent.",
+    parameters: {
+      type: "object",
+      properties: {
+        executionId: {
+          type: "string",
+          description: "External execution id returned by skill__execute.",
+        },
+      },
+      required: ["executionId"],
+      additionalProperties: false,
+    },
+    category: "capability",
+    executionMode: "immediate",
+    // Reconciliation can update the Journal and persist a terminal Notice.
+    sideEffect: "session",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    timeoutMs: 10_000,
+    handler: async (args, context) => {
+      try {
+        const executionId = readExecutionId(args);
+        const snapshot = await options.execution.getStatus(
+          executionId,
+          { sessionId: context.sessionId, actor },
+          context.signal,
+        );
+        return snapshotContent(snapshot);
+      } catch (error) {
+        return failedTool(error, optionalExecutionId(args));
+      }
+    },
+  };
+
+  const cancelTool: RegisteredTool = {
+    name: SKILL_CANCEL_TOOL_NAME,
+    description:
+      "Request cancellation of one Skill execution started by this Agent. A requested cancellation is not a confirmed stop.",
+    parameters: {
+      type: "object",
+      properties: {
+        executionId: {
+          type: "string",
+          description: "External execution id returned by skill__execute.",
+        },
+      },
+      required: ["executionId"],
+      additionalProperties: false,
+    },
+    category: "capability",
+    executionMode: "immediate",
+    sideEffect: "external",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    timeoutMs: 10_000,
+    handler: async (args, context) => {
+      try {
+        const executionId = readExecutionId(args);
+        const outcome = await options.execution.cancel(
+          executionId,
+          { requestId: context.toolCallId, reason: "agent requested" },
+          { sessionId: context.sessionId, actor },
+          context.signal,
+        );
+        if (outcome.kind === "requested") {
+          return {
+            status: "completed",
+            content: bounded(
+              `Cancellation of ${executionId} was requested, but the stop is not confirmed.`,
+            ),
+            externalExecutionId: executionId,
+            metadata: { cancelState: "requested" },
+          };
+        }
+        if (outcome.kind === "already_terminal") {
+          return snapshotContent(outcome.snapshot);
+        }
+        if (outcome.kind === "unconfirmed") {
+          return {
+            status: "failed",
+            content: bounded(
+              `Cancellation of ${executionId} was not confirmed: ${outcome.reason}`,
+            ),
+            externalExecutionId: executionId,
+            metadata: { cancelState: "unconfirmed" },
+          };
+        }
+        return {
+          status: "failed",
+          content: bounded(
+            `Cancellation is unsupported: ${outcome.reason}`,
+          ),
+          externalExecutionId: executionId,
+          metadata: { cancelState: "unsupported" },
+        };
+      } catch (error) {
+        return failedTool(error, optionalExecutionId(args));
+      }
+    },
+  };
+
+  const resultTool: RegisteredTool = {
+    name: SKILL_RESULT_TOOL_NAME,
+    description:
+      "Read a bounded page of the stored execution report for one Skill execution, with provenance and truncation information.",
+    parameters: {
+      type: "object",
+      properties: {
+        executionId: {
+          type: "string",
+          description: "External execution id returned by skill__execute.",
+        },
+        cursor: {
+          type: "string",
+          description: "Opaque cursor from a previous page.",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Maximum bytes to return (bounded by the reader).",
+        },
+      },
+      required: ["executionId"],
+      additionalProperties: false,
+    },
+    category: "capability",
+    executionMode: "immediate",
+    sideEffect: "none",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    timeoutMs: 10_000,
+    handler: async (args, context) => {
+      try {
+        const executionId = readExecutionId(args);
+        const cursor =
+          args.cursor === undefined ? undefined : String(args.cursor);
+        const maxBytes =
+          typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+        const page = await options.runtime.readResult({
+          executionId,
+          sessionId: context.sessionId,
+          binding: options.adapter.binding,
+          ...(cursor === undefined ? {} : { cursor }),
+          ...(maxBytes === undefined ? {} : { maxBytes }),
+        });
+        return {
+          status: "completed",
+          content: page.content,
+          externalExecutionId: executionId,
+          metadata: {
+            executionStatus: page.status,
+            completeness: page.completeness,
+            complete: page.complete,
+            totalBytes: page.totalBytes,
+            byteLength: page.byteLength,
+            sha256: page.sha256,
+            truncated: page.truncated,
+            resultRefs: [...page.resultRefs],
+            ...(page.cursor === undefined ? {} : { cursor: page.cursor }),
+          },
+        };
+      } catch (error) {
+        return failedTool(error, optionalExecutionId(args));
+      }
+    },
+  };
+
+  return [
+    {
+      name: SKILL_EXECUTE_TOOL_NAME,
+      description:
+        "Start exactly one pinned Skill execution through the trusted bridge. The payload carries the exact SkillRef and inputs only.",
+      parameters: {
+        type: "object",
+        properties: {
+          skill: {
+            type: "object",
+            description:
+              "Exact SkillRef: namespace, skillId, version, contentHash.",
+            properties: {
+              namespace: { type: "string" },
+              skillId: { type: "string" },
+              version: { type: "string" },
+              contentHash: { type: "string" },
+            },
+            required: ["namespace", "skillId", "version", "contentHash"],
+            additionalProperties: false,
+          },
+          inputs: {
+            type: "object",
+            description: "Validated invocation inputs for this Skill.",
+          },
+        },
+        required: ["skill", "inputs"],
+        additionalProperties: false,
+      },
+      category: "capability",
+      executionMode: "long_running",
+      sideEffect: "external",
+      availability: "available",
+      version: "1.0.0",
+      permissions: [],
+      externalExecutionOwner: "p6",
+      timeoutMs: 30_000,
+      validateArguments: (args) => {
+        try {
+          readSkillStartArguments(args);
+          return [];
+        } catch (error) {
+          return [
+            {
+              path: "/",
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "arguments are invalid",
+            },
+          ];
+        }
+      },
+      handler: execute,
+    },
+    statusTool,
+    cancelTool,
+    resultTool,
+  ];
+}
+
+function optionalExecutionId(
+  args: Record<string, unknown>,
+): string | undefined {
+  return typeof args.executionId === "string" &&
+    args.executionId.length > 0
+    ? args.executionId
+    : undefined;
+}
+
+function readExecutionId(args: Record<string, unknown>): string {
+  const executionId = args.executionId;
+  if (typeof executionId !== "string" || executionId.length === 0) {
+    throw new ExecutionError(
+      "invalid_input",
+      "executionId must be a non-empty string",
+    );
+  }
+  return executionId;
+}

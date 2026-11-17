@@ -631,12 +631,102 @@ test("reconciliation does not duplicate an already recorded call report", async 
   await runtime.shutdown();
 });
 
+test("a rejected reconciliation releases reserved effects without settlement", async () => {
+  const { store, runtime } = fixture();
+  const settlements: string[] = [];
+  const adapter = createFakeAdapter({
+    getOperationStatus: async (operationId) => ({
+      status: "known",
+      result: {
+        ...completedResult(operationId),
+        status: "rejected",
+        summary: "the target rejected the operation",
+        consumedEffects: [],
+        effectsKnown: true,
+        error: { code: "rejected", message: "the target rejected it" },
+      },
+    }),
+    settleEffect: async (request) => {
+      settlements.push(request.operationId);
+    },
+  });
+  const material = makeMaterial({
+    executionId: "exec-reconcile-rejected",
+    pendingOperation: true,
+    reservedEffects: { "item.wood": { reserved: 2, consumed: 0 } },
+  });
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-reconcile-rejected",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  if (outcome.kind === "accepted") {
+    assert.equal(outcome.status, "failed");
+  }
+  assert.deepEqual(settlements, []);
+  const stored = await store.findByExecutionId("exec-reconcile-rejected");
+  assert.equal(stored?.program.pendingOperation, undefined);
+  assert.equal(stored?.report.calls[0]?.status, "rejected");
+  assert.equal(stored?.budget.effects["item.wood"]?.reserved, 0);
+  assert.equal(stored?.budget.effects["item.wood"]?.consumed, 0);
+  await runtime.shutdown();
+});
+
+test("base evidence is not duplicated when the report already recorded the call", async () => {
+  const { store, runtime } = fixture();
+  const adapter = createFakeAdapter();
+  const material = makeMaterial({
+    executionId: "exec-recorded-call",
+    existingCallReport: true,
+  });
+  await store.create(material);
+  await runtime.start({
+    executionId: "exec-recorded-call",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-recorded-call", "completed");
+  assert.equal(adapter.invocations.length, 1);
+  const stored = await store.findByExecutionId("exec-recorded-call");
+  assert.equal(stored?.report.calls.length, 1);
+  assert.equal(stored?.report.calls[0]?.summary, "already recorded");
+  assert.equal(stored?.report.observedEffects.length, 0);
+  await runtime.shutdown();
+});
+
+test("a resumed running material keeps its original startedAt", async () => {
+  const { store, runtime } = fixture();
+  const adapter = createFakeAdapter();
+  const base = makeMaterial({ executionId: "exec-started-at" });
+  const resumed: ExecutionMaterial = {
+    ...base,
+    program: { ...base.program, phase: "running" },
+    report: { ...base.report, status: "running", startedAt: 500 },
+  };
+  await store.create(resumed);
+  await runtime.start({
+    executionId: "exec-started-at",
+    materialRef: resumed.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-started-at", "completed");
+  const stored = await store.findByExecutionId("exec-started-at");
+  assert.equal(stored?.report.startedAt, 500);
+  await runtime.shutdown();
+});
+
 test("the runtime uses its default clock when none is injected", async () => {
   const store = createInMemoryExecutionMaterialStore();
   const runtime = createSkillExecutionRuntime({ store });
   const adapter = createFakeAdapter();
   const material = makeMaterial();
   await store.create(material);
+  const startedBefore = Date.now();
   await runtime.start({
     executionId: "exec-default-clock",
     materialRef: material.materialRef,
@@ -644,7 +734,10 @@ test("the runtime uses its default clock when none is injected", async () => {
     grantAuthority: allowAllGrants,
   });
   const status = await waitForStatus(runtime, "exec-default-clock", "completed");
+  const finishedAfter = Date.now();
   assert.equal(status?.status, "completed");
+  assert.ok((status?.updatedAt ?? 0) >= startedBefore);
+  assert.ok((status?.updatedAt ?? 0) <= finishedAfter);
   await runtime.shutdown();
 });
 

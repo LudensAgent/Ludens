@@ -32,11 +32,18 @@ import {
 } from "@ludens/execution/description";
 import { executionFailure } from "@ludens/execution/errors";
 
+/**
+ * Facts proven by a successful admission. `nodes` is total over the fixed
+ * closure and `implementations` is total over its base nodes, so execution
+ * may rely on both lookups without repeating fail-closed guards.
+ */
 export interface AdmissionResult {
   readonly nodes: ReadonlyMap<string, FixedExecutionNode>;
   readonly implementations: ReadonlyMap<string, BaseSkillImplementation>;
   readonly environment: AdapterEnvironmentSnapshot;
   readonly effectLimits: readonly AdapterEffectDeclaration[];
+  /** The trusted authority that granted this admission. */
+  readonly grantAuthority: SkillGrantAuthority;
 }
 
 function containsAll(
@@ -246,5 +253,6 @@ export async function admitExecution(input: {
       grant.effectLimits,
       input.effectLimits,
     ),
+    grantAuthority: input.grantAuthority,
   };
 }

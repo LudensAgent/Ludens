@@ -27,6 +27,9 @@ import type {
   GameSignal,
   MindEvent,
 } from "@ludens/core/events/types.ts";
+import type {
+  SessionEventDiagnostic,
+} from "@ludens/core/events/source-binding.ts";
 import type { WakeupDeliveryStore } from "@ludens/core/events/wakeup.ts";
 import type {
   AdapterInitialContext,
@@ -223,9 +226,33 @@ export interface MindRuntimeEventSourceOptions {
   normalizer: GameEventNormalizer;
 }
 
+export interface MindRuntimeSessionEventContext {
+  readonly sessionId: SessionId;
+  /** Trusted adapter binding when an adapter is active. */
+  readonly binding?: ResourceBinding;
+}
+
+export interface MindRuntimeSessionEventSource {
+  readonly source: GameEventSource;
+  readonly normalizer: GameEventNormalizer;
+  readonly environmentBindingId?: string;
+}
+
 export interface MindRuntimeEventOptions {
+  /** Reports stale/duplicate/gap/queue diagnostics from bound sources. */
+  onEventDiagnostic?: (diagnostic: SessionEventDiagnostic) => void;
   /** Borrowed explicit sources in addition to the active adapter's source. */
   sources?: readonly MindRuntimeEventSourceOptions[];
+
+  /**
+   * Trusted per-Session source factory. The runtime owns the resulting
+   * subscription binding; the source remains borrowed.
+   */
+  sourcesForSession?: (
+    context: MindRuntimeSessionEventContext
+  ) =>
+    | readonly MindRuntimeSessionEventSource[]
+    | Promise<readonly MindRuntimeSessionEventSource[]>;
 
   /**
    * Borrowed Wakeup delivery store. Without it the runtime owns an in-memory

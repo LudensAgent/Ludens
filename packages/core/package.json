@@ -37,14 +37,17 @@
     "./subagents": "./src/subagents/index.ts",
     "./subagents/*": "./src/subagents/*",
     "./runtime": "./src/runtime/index.ts",
-    "./runtime/*": "./src/runtime/*"
+    "./runtime/*": "./src/runtime/*",
+    "./skill-execution": "./src/skill-execution/index.ts",
+    "./skill-execution/*": "./src/skill-execution/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "@ludens/capabilities": "0.1.0"
+    "@ludens/capabilities": "0.1.0",
+    "@ludens/execution": "0.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",

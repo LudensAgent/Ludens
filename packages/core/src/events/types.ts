@@ -88,6 +88,16 @@ export interface GameSignal {
   /** Retained for diagnostics only; never enters Prompt / Observation. */
   payload: unknown;
 
+  /** Traceable source identity. Distinct from any local subscription epoch. */
+  sourceEpoch?: string;
+  sourceEventId?: string;
+
+  /** Source sequence, ordered only within one sourceEpoch. */
+  sequence?: number;
+
+  /** Trusted environment binding that produced this fact. */
+  environmentBindingId?: string;
+
   handlingHint?: EventHandling;
   evidence?: EventEvidence;
   contextRequirements?: ContextRequirements;
@@ -107,6 +117,12 @@ export interface MindEvent {
 
   summary: string;
   payload: unknown;
+
+  /** Traceable source identity; not a local subscription generation. */
+  sourceEpoch?: string;
+  sourceEventId?: string;
+  sequence?: number;
+  environmentBindingId?: string;
 
   /** Event occurrence time from source. */
   createdAt: number;
@@ -204,12 +220,28 @@ export interface WakeupResult {
   reason?: string;
 }
 
+export interface SourceReplayCursor {
+  readonly sourceEpoch: string;
+  readonly sequence: number;
+}
+
+export interface GameEventSourceCapabilities {
+  /** Current source epoch; identity scope for sourceEventId/sequence. */
+  readonly sourceEpoch?: string;
+  /** Whether the source can replay from a declared cursor. */
+  readonly supportsReplay?: boolean;
+}
+
 export interface GameEventSource {
   readonly id: string;
+  readonly capabilities?: GameEventSourceCapabilities;
 
   subscribe(
     listener: (raw: unknown) => void | Promise<void>
   ): Promise<() => void>;
+
+  /** Optional bounded replay; unavailable history must be declared. */
+  replay?(cursor: SourceReplayCursor): AsyncIterable<unknown>;
 }
 
 export interface GameEventNormalizer {

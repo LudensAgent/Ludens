@@ -110,7 +110,12 @@ function isKnownSnapshot(
 function synthesizeSnapshot(
   record: ExecutionControlRecord
 ): ExecutionSnapshot {
-  const status = phaseStatus(record);
+  // An unconfirmed execution must surface as unknown; a previous running
+  // snapshot is not evidence that the current state is still running.
+  const status =
+    record.knowledge === "unknown" && record.phase === "accepted"
+      ? "unknown"
+      : phaseStatus(record);
   return {
     executionId: record.executionId,
     status,
@@ -119,8 +124,10 @@ function synthesizeSnapshot(
       : { revision: record.lastKnown.revision }),
     observedAt: record.updatedAt,
     summary:
-      record.lastKnown?.summary ??
-      `Execution ${record.executionId} is ${status}.`,
+      status === "unknown"
+        ? `Execution ${record.executionId} is unknown; the last confirmed state was ${record.lastKnown?.status ?? "unavailable"}.`
+        : (record.lastKnown?.summary ??
+          `Execution ${record.executionId} is ${status}.`),
   };
 }
 

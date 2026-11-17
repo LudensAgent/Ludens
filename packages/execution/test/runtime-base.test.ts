@@ -89,6 +89,41 @@ function runtimeFixture() {
   return { store, runtime };
 }
 
+test("material creation and the runtime use default clocks", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION_ID,
+    idempotencyKey: "origin:default-clock",
+  });
+  const createdBefore = Date.now();
+  const material = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION_ID,
+    origin: ORIGIN,
+    description: fixedDescription(),
+    binding: adapter.port.binding,
+    environment: environment(),
+  });
+  const createdAfter = Date.now();
+  assert.ok(material.createdAt >= createdBefore);
+  assert.ok(material.createdAt <= createdAfter);
+  await store.create(material);
+  const startedBefore = Date.now();
+  await runtime.start({
+    executionId: "exec-default-clock",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(runtime, "exec-default-clock", "completed");
+  const finishedAfter = Date.now();
+  assert.ok((status?.updatedAt ?? 0) >= startedBefore);
+  assert.ok((status?.updatedAt ?? 0) <= finishedAfter);
+  await runtime.shutdown();
+});
+
 test("base root executes through the Adapter Port and reports bounded facts", async () => {
   const { store, runtime } = runtimeFixture();
   const adapter = createFakeAdapter();
@@ -196,6 +231,38 @@ test("an unknown operation is not replayed on a later start", async () => {
     assert.equal(outcome.status, "unknown");
   }
   assert.equal(replay.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("start without a trusted grant authority is rejected before dispatch", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION_ID,
+    idempotencyKey: "origin:no-grant-authority",
+  });
+  await store.create(
+    createExecutionMaterial({
+      materialRef,
+      sessionId: SESSION_ID,
+      origin: ORIGIN,
+      description: fixedDescription(),
+      binding: adapter.port.binding,
+      environment: environment(),
+      clock: () => 1_000,
+    }),
+  );
+  const outcome = await runtime.start({
+    executionId: "exec-no-grant-authority",
+    materialRef,
+    adapter: adapter.port,
+  });
+  assert.equal(outcome.kind, "rejected");
+  if (outcome.kind === "rejected") {
+    assert.equal(outcome.code, "permission_denied");
+  }
+  assert.equal(adapter.invocations.length, 0);
   await runtime.shutdown();
 });
 
@@ -330,17 +397,30 @@ test("a resumed base root reuses its completed call evidence", async () => {
 
 test("a resumed base root respects terminal memo outcomes", async () => {
   const cases: ReadonlyArray<{
-    readonly status: "unknown" | "cancelled" | "failed";
-    readonly expected: "unknown" | "cancelled" | "failed";
+    readonly label: string;
+    readonly status: "completed" | "unknown" | "cancelled" | "failed";
+    readonly expected: "completed" | "unknown" | "cancelled" | "failed";
+    readonly withError?: boolean;
   }> = [
-    { status: "unknown", expected: "unknown" },
-    { status: "cancelled", expected: "cancelled" },
-    { status: "failed", expected: "failed" },
+    { label: "unknown memo", status: "unknown", expected: "unknown" },
+    { label: "cancelled memo", status: "cancelled", expected: "cancelled" },
+    { label: "failed memo", status: "failed", expected: "failed" },
+    {
+      label: "failed memo without error detail",
+      status: "failed",
+      expected: "failed",
+      withError: false,
+    },
+    {
+      label: "completed memo without output",
+      status: "completed",
+      expected: "completed",
+    },
   ];
-  for (const entry of cases) {
+  for (const [index, entry] of cases.entries()) {
     const { store, runtime } = runtimeFixture();
     const adapter = createFakeAdapter();
-    const executionId = `exec-base-memo-${entry.status}`;
+    const executionId = `exec-base-memo-${index}`;
     const materialRef = deriveMaterialRef({
       sessionId: SESSION_ID,
       idempotencyKey: `origin:${executionId}`,
@@ -369,7 +449,9 @@ test("a resumed base root respects terminal memo outcomes", async () => {
             evidence: [],
             consumedEffects: [],
             effectsKnown: false,
-            error: { code: "previous", message: "previous" },
+            ...(entry.withError === false
+              ? {}
+              : { error: { code: "previous", message: "previous" } }),
           },
         },
       },
@@ -380,8 +462,15 @@ test("a resumed base root respects terminal memo outcomes", async () => {
       adapter: adapter.port,
       grantAuthority: allowAllGrants,
     });
-    await waitForStatus(runtime, executionId, entry.expected);
-    assert.equal(adapter.invocations.length, 0, entry.status);
+    const status = await waitForStatus(runtime, executionId, entry.expected);
+    assert.equal(adapter.invocations.length, 0, entry.label);
+    if (entry.status === "failed" && entry.withError === false) {
+      assert.equal(status?.error?.code, "operation_recovered", entry.label);
+    }
+    if (entry.status === "completed") {
+      const stored = await store.findByExecutionId(executionId);
+      assert.equal(stored?.report.output, undefined, entry.label);
+    }
     await runtime.shutdown();
   }
 });
@@ -469,7 +558,7 @@ test("result reads require the owning session", async () => {
     (error: unknown) =>
       typeof error === "object" &&
       error !== null &&
-      (error as { code?: string }).code === "not_found",
+      (error as { code?: string }).code === "result_unavailable",
   );
   await runtime.shutdown();
 });

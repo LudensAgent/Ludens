@@ -1,0 +1,252 @@
+import type {
+  ExecutionPort,
+  ExternalCancelReply,
+  ExternalExecutionEvent,
+  ExternalExecutionRequest,
+  ExternalStartReply,
+  ExternalStatusReply,
+  ExecutionSnapshot,
+  ExecutionStatus,
+} from "@ludens/core/execution/types.ts";
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import {
+  deriveMaterialRef,
+  resultRefFor,
+  type SkillExecutionLifecycleEvent,
+  type SkillExecutionStatus,
+} from "@ludens/execution";
+import { canonicalJson, readSkillStartArguments } from "@ludens/core/skill-execution/arguments.ts";
+import {
+  SKILL_EXECUTE_TOOL_NAME,
+  type SkillExecutionPortOptions,
+} from "@ludens/core/skill-execution/types.ts";
+
+function skillStatus(value: SkillExecutionStatus): ExecutionStatus {
+  switch (value) {
+    case "queued":
+    case "running":
+    case "completed":
+    case "failed":
+    case "cancelled":
+    case "unknown":
+      return value;
+  }
+}
+
+function snapshotFor(input: {
+  readonly executionId: string;
+  readonly status: SkillExecutionStatus;
+  readonly summary: string;
+  readonly updatedAt: number;
+  readonly resultRefs: readonly string[];
+  readonly error?: { readonly code: string; readonly message: string };
+}): ExecutionSnapshot {
+  return {
+    executionId: input.executionId,
+    status: skillStatus(input.status),
+    observedAt: input.updatedAt,
+    summary: input.summary,
+    resultRefs: [...input.resultRefs],
+    ...(input.error === undefined
+      ? {}
+      : { error: { code: input.error.code, message: input.error.message } }),
+  };
+}
+
+function eventFor(
+  event: SkillExecutionLifecycleEvent,
+): ExternalExecutionEvent {
+  return {
+    eventId: event.eventId,
+    executionId: event.executionId,
+    revision: event.revision,
+    occurredAt: event.occurredAt,
+    type:
+      event.type === "progress"
+        ? "progress"
+        : event.type === "completed"
+          ? "completed"
+          : event.type === "failed"
+            ? "failed"
+            : event.type === "cancelled"
+              ? "cancelled"
+              : "important_event",
+    summary: event.summary,
+    resultRefs: [...event.resultRefs],
+  };
+}
+
+/**
+ * Maps the Core P6 external-execution Port onto the L4 runtime. P6 remains the
+ * Journal/Notice authority; this port only translates start/status/cancel/
+ * subscribe and verifies that the P6 request matches the persisted material.
+ */
+export function createSkillExecutionPort(
+  options: SkillExecutionPortOptions,
+): ExecutionPort {
+  const clock = options.clock ?? (() => Date.now());
+
+  const start = async (
+    request: ExternalExecutionRequest,
+    signal?: AbortSignal,
+  ): Promise<ExternalStartReply> => {
+    if (request.capability !== SKILL_EXECUTE_TOOL_NAME) {
+      return {
+        kind: "rejected",
+        code: "binding_mismatch",
+        reason: `unexpected capability ${request.capability}`,
+      };
+    }
+    let argumentsValue;
+    try {
+      argumentsValue = readSkillStartArguments(request.arguments);
+    } catch (error) {
+      return {
+        kind: "rejected",
+        code: "binding_mismatch",
+        reason: errorMessage(error),
+      };
+    }
+    const materialRef = deriveMaterialRef({
+      sessionId: request.sessionId,
+      idempotencyKey: request.idempotencyKey,
+    });
+    const material = await options.materialStore.get(materialRef);
+    if (material === null) {
+      return {
+        kind: "rejected",
+        code: "material_missing",
+        reason: "the execution material is missing",
+      };
+    }
+    if (
+      canonicalJson(argumentsValue.skill) !==
+        canonicalJson(material.description.root) ||
+      canonicalJson(argumentsValue.inputs) !==
+        canonicalJson(material.description.inputs)
+    ) {
+      return {
+        kind: "rejected",
+        code: "binding_mismatch",
+        reason: "the start request does not match the persisted material",
+      };
+    }
+
+    const outcome = await options.runtime.start(
+      {
+        executionId: request.executionId,
+        materialRef,
+        adapter: options.adapter,
+        grantAuthority: options.grantAuthority,
+        ...(options.effectLimits === undefined
+          ? {}
+          : { effectLimits: options.effectLimits }),
+      },
+      signal,
+    );
+    if (outcome.kind === "rejected") {
+      return {
+        kind: "rejected",
+        code: outcome.code,
+        reason: outcome.reason,
+      };
+    }
+    return {
+      kind: "accepted",
+      snapshot: snapshotFor({
+        executionId: request.executionId,
+        status: outcome.status,
+        summary: outcome.summary,
+        updatedAt: clock(),
+        resultRefs: [resultRefFor(materialRef)],
+      }),
+    };
+  };
+
+  const getStatus = async (
+    executionId: string,
+  ): Promise<ExternalStatusReply> => {
+    const status = await options.runtime.getStatus(executionId);
+    if (status === null) {
+      // A known execution record with no L4 material is an unconfirmed
+      // outcome, not a transient query failure. Surface it as an unknown
+      // snapshot so P6 records unknown rather than reusing "running".
+      return {
+        kind: "known",
+        snapshot: snapshotFor({
+          executionId,
+          status: "unknown",
+          summary: "execution material is unavailable in L4",
+          updatedAt: clock(),
+          resultRefs: [],
+        }),
+      };
+    }
+    return {
+      kind: "known",
+      snapshot: snapshotFor({
+        executionId,
+        status: status.status,
+        summary: status.summary,
+        updatedAt: status.updatedAt,
+        resultRefs: status.resultRefs,
+        ...(status.error === undefined ? {} : { error: status.error }),
+      }),
+    };
+  };
+
+  const cancel = async (
+    executionId: string,
+    request: { requestId: string; reason: string },
+  ): Promise<ExternalCancelReply> => {
+    const outcome = await options.runtime.cancel(executionId, request);
+    switch (outcome.kind) {
+      case "requested":
+        return { kind: "requested" };
+      case "terminal": {
+        const status = await options.runtime.getStatus(executionId);
+        if (status === null) {
+          return {
+            kind: "unsupported",
+            reason: "terminal status is unavailable",
+          };
+        }
+        return {
+          kind: "terminal",
+          snapshot: snapshotFor({
+            executionId,
+            status: status.status,
+            summary: status.summary,
+            updatedAt: status.updatedAt,
+            resultRefs: status.resultRefs,
+            ...(status.error === undefined
+              ? {}
+              : { error: status.error }),
+          }),
+        };
+      }
+      case "unsupported":
+      case "unconfirmed":
+      case "not_found":
+        return {
+          kind: "unsupported",
+          reason:
+            outcome.kind === "not_found"
+              ? "execution is not known to L4"
+              : outcome.reason,
+        };
+    }
+  };
+
+  return {
+    binding: options.adapter.binding,
+    start,
+    getStatus,
+    cancel,
+    subscribe(listener) {
+      return options.runtime.subscribe((event) =>
+        listener(eventFor(event)),
+      );
+    },
+  };
+}
