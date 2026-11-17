@@ -1,0 +1,600 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import type { SkillCondition, SkillValueExpression } from "@ludens/capabilities/ir/types";
+import {
+  assertSchemaAssignable,
+  dataSchemaAtPath,
+  expressionSchema,
+  readContractDefinition,
+  validateCondition,
+  validateDataValue,
+  validateExpressionRecord,
+  type ContractDefinition,
+  type DataFlowScope,
+  type SkillDataSchema,
+} from "@ludens/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
+
+const stringSchema: SkillDataSchema = { type: "string" };
+const numberSchema: SkillDataSchema = { type: "number" };
+const booleanSchema: SkillDataSchema = { type: "boolean" };
+const objectSchema: SkillDataSchema = {
+  type: "object",
+  fields: {
+    name: stringSchema,
+    count: numberSchema,
+    tags: { type: "array", items: stringSchema, maxItems: 3 },
+    optional: { type: "object", fields: { flag: booleanSchema } },
+  },
+  optional: ["optional"],
+};
+
+function expectFailure(
+  action: () => unknown,
+  code: string,
+  label: string,
+): void {
+  assert.throws(
+    action,
+    (error: unknown) => {
+      assert.ok(error instanceof SkillValidationFailure, `${label}: type`);
+      assert.equal(error.code, code, `${label}: code`);
+      return true;
+    },
+  );
+}
+
+function ref(
+  source: "input" | "item" | "call",
+  path: readonly string[],
+  callId?: string,
+): SkillValueExpression {
+  return source === "call"
+    ? { type: "ref", source, callId: callId!, path }
+    : { type: "ref", source, path } as SkillValueExpression;
+}
+
+function scope(overrides: Partial<DataFlowScope> = {}): DataFlowScope {
+  return {
+    input: objectSchema,
+    item: null,
+    calls: new Map(),
+    ...overrides,
+  };
+}
+
+test("diagnostics bound long messages", () => {
+  const diagnosed = new SkillValidationFailure(
+    "invalid_ir",
+    "ir.root",
+    "x".repeat(500),
+  );
+  assert.equal(diagnosed.diagnostic().message.length, 400);
+  assert.equal(diagnosed.diagnostic().severity, "error");
+});
+
+test("contract definitions validate exact refs and schemas", () => {
+  const ref = { id: "fixture.contract", version: "1" };
+  const valid = readContractDefinition(
+    {
+      ref,
+      input: objectSchema,
+      output: stringSchema,
+    },
+    ref,
+  );
+  assert.equal(valid.ref.id, "fixture.contract");
+  assert.equal(valid.input.type, "object");
+
+  const cases: Array<[string, unknown, string]> = [
+    ["non-object", [], "validation_unavailable"],
+    ["unknown field", { ref, input: stringSchema, output: stringSchema, extra: 1 }, "validation_unavailable"],
+    ["ref mismatch", { ref: { id: "other", version: "1" }, input: stringSchema, output: stringSchema }, "validation_unavailable"],
+    ["bad schema type", { ref, input: { type: "date" }, output: stringSchema }, "validation_unavailable"],
+    ["array without items", { ref, input: { type: "array" }, output: stringSchema }, "validation_unavailable"],
+    ["bad optional", { ref, input: { type: "object", fields: { a: stringSchema }, optional: ["b"] }, output: stringSchema }, "validation_unavailable"],
+    ["bad additional", { ref, input: { type: "object", fields: {}, additional: 1 }, output: stringSchema }, "validation_unavailable"],
+    ["bad maxItems", { ref, input: { type: "array", items: stringSchema, maxItems: 0 }, output: stringSchema }, "validation_unavailable"],
+  ];
+  for (const [label, value, code] of cases) {
+    expectFailure(
+      () => readContractDefinition(value, ref),
+      code,
+      label,
+    );
+  }
+
+  expectFailure(
+    () =>
+      readContractDefinition(
+        { ref, input: null, output: stringSchema },
+        ref,
+      ),
+    "validation_unavailable",
+    "non-object schema",
+  );
+  expectFailure(
+    () =>
+      readContractDefinition(
+        {
+          ref,
+          input: JSON.parse(
+            '{"type":"object","fields":{"__proto__":{"type":"string"}}}',
+          ),
+          output: stringSchema,
+        },
+        ref,
+      ),
+    "validation_unavailable",
+    "dangerous schema key",
+  );
+  let nested: Record<string, unknown> = { type: "string" };
+  for (let index = 0; index < 17; index += 1) {
+    nested = { type: "array", items: nested };
+  }
+  expectFailure(
+    () =>
+      readContractDefinition(
+        { ref, input: nested, output: stringSchema },
+        ref,
+      ),
+    "validation_unavailable",
+    "deep schema",
+  );
+  const wideFields = Object.fromEntries(
+    Array.from({ length: 129 }, (_, index) => [`f${index}`, stringSchema]),
+  );
+  expectFailure(
+    () =>
+      readContractDefinition(
+        {
+          ref,
+          input: { type: "object", fields: wideFields },
+          output: stringSchema,
+        },
+        ref,
+      ),
+    "validation_unavailable",
+    "wide schema",
+  );
+});
+
+test("schema paths traverse object fields but never array indices", () => {
+  assert.equal(dataSchemaAtPath(objectSchema, []), objectSchema);
+  assert.equal(dataSchemaAtPath(objectSchema, ["count"]), numberSchema);
+  assert.equal(
+    dataSchemaAtPath(objectSchema, ["tags"]),
+    objectSchema.type === "object" ? objectSchema.fields.tags : undefined,
+  );
+  assert.equal(dataSchemaAtPath(objectSchema, ["tags", "0"]), undefined);
+  assert.equal(dataSchemaAtPath(objectSchema, ["missing"]), undefined);
+  assert.equal(dataSchemaAtPath(stringSchema, ["x"]), undefined);
+});
+
+test("concrete input values are validated without coercion", () => {
+  const value = { name: "a", count: 1, tags: ["x"] };
+  validateDataValue(objectSchema, value, "input");
+  validateDataValue(objectSchema, { ...value, optional: { flag: true } }, "input");
+
+  const cases: Array<[string, unknown, string]> = [
+    ["missing required", { name: "a", count: 1 }, "contract_mismatch"],
+    ["unknown field", { ...value, extra: 1 }, "contract_mismatch"],
+    ["wrong primitive", { ...value, count: "1" }, "contract_mismatch"],
+    ["not finite", { ...value, count: Number.POSITIVE_INFINITY }, "contract_mismatch"],
+    ["too many array items", { ...value, tags: ["a", "b", "c", "d"] }, "contract_mismatch"],
+    ["wrong array item", { ...value, tags: [1] }, "contract_mismatch"],
+    ["wrong optional", { ...value, optional: { flag: "yes" } }, "contract_mismatch"],
+    ["array for object", [], "contract_mismatch"],
+    ["null for object", null, "contract_mismatch"],
+  ];
+  for (const [label, input, code] of cases) {
+    expectFailure(
+      () => validateDataValue(objectSchema, input, "input"),
+      code,
+      label,
+    );
+  }
+
+  validateDataValue({ type: "null" }, null, "value");
+  expectFailure(() => validateDataValue({ type: "null" }, 0, "value"), "contract_mismatch", "null");
+  validateDataValue({ type: "string" }, "x", "value");
+  expectFailure(() => validateDataValue({ type: "string" }, 1, "value"), "contract_mismatch", "string");
+  validateDataValue({ type: "number" }, 1, "value");
+  expectFailure(() => validateDataValue({ type: "number" }, "1", "value"), "contract_mismatch", "number");
+  validateDataValue({ type: "boolean" }, true, "value");
+  expectFailure(() => validateDataValue({ type: "boolean" }, 0, "value"), "contract_mismatch", "boolean");
+  expectFailure(
+    () => validateDataValue({ type: "array", items: stringSchema }, {}, "value"),
+    "contract_mismatch",
+    "array value not array",
+  );
+  expectFailure(
+    () => validateDataValue(objectSchema, new Date(), "value"),
+    "contract_mismatch",
+    "non-plain object value",
+  );
+  expectFailure(
+    () =>
+      validateDataValue(
+        { type: "object", fields: {}, additional: true },
+        JSON.parse('{"__proto__":1}'),
+        "value",
+      ),
+    "contract_mismatch",
+    "dangerous value key",
+  );
+});
+
+test("schema assignability checks arrays, objects, and extras", () => {
+  assertSchemaAssignable(stringSchema, stringSchema, "s");
+  assertSchemaAssignable(
+    { type: "array", items: stringSchema, maxItems: 2 },
+    { type: "array", items: stringSchema, maxItems: 3 },
+    "a",
+  );
+  expectFailure(
+    () => assertSchemaAssignable(numberSchema, stringSchema, "s"),
+    "contract_mismatch",
+    "type mismatch",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "array", items: numberSchema },
+        { type: "array", items: stringSchema },
+        "a",
+      ),
+    "contract_mismatch",
+    "array items",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "array", items: stringSchema, maxItems: 4 },
+        { type: "array", items: stringSchema, maxItems: 3 },
+        "a",
+      ),
+    "contract_mismatch",
+    "array maxItems",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "object", fields: {} },
+        objectSchema,
+        "o",
+      ),
+    "contract_mismatch",
+    "missing required object field",
+  );
+  assertSchemaAssignable(
+    { type: "object", fields: { name: stringSchema } },
+    {
+      type: "object",
+      fields: { name: stringSchema, count: numberSchema },
+      optional: ["count"],
+    },
+    "o",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "object", fields: { extra: stringSchema } },
+        { type: "object", fields: {} },
+        "o",
+      ),
+    "contract_mismatch",
+    "extra object field",
+  );
+  assertSchemaAssignable(
+    { type: "object", fields: { extra: stringSchema } },
+    { type: "object", fields: {}, additional: true },
+    "o",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        {
+          type: "object",
+          fields: { name: stringSchema },
+          optional: ["name"],
+        },
+        { type: "object", fields: { name: stringSchema } },
+        "o",
+      ),
+    "contract_mismatch",
+    "optional actual field against required expected field",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "object", fields: {}, additional: true },
+        { type: "object", fields: {} },
+        "o",
+      ),
+    "contract_mismatch",
+    "open actual object against closed expected object",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "array", items: stringSchema },
+        { type: "array", items: stringSchema, maxItems: 3 },
+        "a",
+      ),
+    "contract_mismatch",
+    "unbounded actual array against bounded expected array",
+  );
+});
+
+test("expression types resolve input, item, call, object, and array values", () => {
+  const calls = new Map<string, SkillDataSchema>([
+    ["move", { type: "object", fields: { result: stringSchema } }],
+  ]);
+  const flow = scope({ calls, item: stringSchema });
+
+  assert.deepEqual(expressionSchema(ref("input", ["count"]), flow, "e"), numberSchema);
+  assert.deepEqual(expressionSchema(ref("item", []), flow, "e"), stringSchema);
+  assert.deepEqual(
+    expressionSchema(ref("call", ["result"], "move"), flow, "e"),
+    stringSchema,
+  );
+  assert.deepEqual(
+    expressionSchema({ type: "literal", value: null }, flow, "e"),
+    { type: "null" },
+  );
+  assert.deepEqual(
+    expressionSchema({ type: "literal", value: 1 }, flow, "e"),
+    numberSchema,
+  );
+  assert.deepEqual(
+    expressionSchema({ type: "literal", value: "x" }, flow, "e"),
+    stringSchema,
+  );
+  assert.deepEqual(
+    expressionSchema({ type: "literal", value: true }, flow, "e"),
+    booleanSchema,
+  );
+  const objectExpression = expressionSchema(
+    {
+      type: "object",
+      fields: { name: ref("input", ["name"]) },
+    },
+    flow,
+    "e",
+  );
+  assert.equal(objectExpression.type, "object");
+  if (objectExpression.type === "object") {
+    assert.deepEqual(objectExpression.fields.name, stringSchema);
+  }
+  assert.deepEqual(
+    expressionSchema(
+      {
+        type: "array",
+        items: [ref("item", []), ref("item", [])],
+      },
+      flow,
+      "e",
+    ),
+    { type: "array", items: stringSchema, maxItems: 2 },
+  );
+
+  const failures: Array<[string, SkillValueExpression, DataFlowScope, string]> = [
+    ["missing input", ref("input", ["missing"]), scope(), "dataflow_invalid"],
+    ["item outside foreach", ref("item", []), scope(), "dataflow_invalid"],
+    ["item path missing", ref("item", ["x"]), flow, "dataflow_invalid"],
+    ["future call", ref("call", ["result"], "later"), flow, "dataflow_invalid"],
+    ["call path missing", ref("call", ["x"], "move"), flow, "dataflow_invalid"],
+    [
+      "mixed array",
+      { type: "array", items: [ref("item", []), { type: "literal", value: 1 }] },
+      flow,
+      "contract_mismatch",
+    ],
+    [
+      "non-finite literal",
+      { type: "literal", value: Number.POSITIVE_INFINITY },
+      flow,
+      "dataflow_invalid",
+    ],
+  ];
+  for (const [label, expression, flowScope, code] of failures) {
+    expectFailure(
+      () => expressionSchema(expression, flowScope, "e"),
+      code,
+      label,
+    );
+  }
+});
+
+test("expression records enforce required, optional, and additional fields", () => {
+  const expected: SkillDataSchema = {
+    type: "object",
+    fields: { name: stringSchema, count: numberSchema },
+    optional: ["count"],
+  };
+  validateExpressionRecord(
+    { name: ref("input", ["name"]) },
+    expected,
+    scope(),
+    "map",
+  );
+  validateExpressionRecord(
+    {
+      name: ref("input", ["name"]),
+      count: ref("input", ["count"]),
+    },
+    expected,
+    scope(),
+    "map",
+  );
+  expectFailure(
+    () => validateExpressionRecord({}, expected, scope(), "map"),
+    "contract_mismatch",
+    "missing required",
+  );
+  expectFailure(
+    () =>
+      validateExpressionRecord(
+        {
+          name: ref("input", ["name"]),
+          extra: ref("input", ["name"]),
+        },
+        expected,
+        scope(),
+        "map",
+      ),
+    "contract_mismatch",
+    "extra field",
+  );
+  expectFailure(
+    () =>
+      validateExpressionRecord(
+        { name: { type: "literal", value: 1 } },
+        expected,
+        scope(),
+        "map",
+      ),
+    "contract_mismatch",
+    "wrong type",
+  );
+  expectFailure(
+    () =>
+      validateExpressionRecord(
+        { name: ref("input", ["name"]) },
+        stringSchema,
+        scope(),
+        "map",
+      ),
+    "contract_mismatch",
+    "non-object contract",
+  );
+  validateExpressionRecord(
+    {
+      name: ref("input", ["name"]),
+      extra: ref("input", ["name"]),
+    },
+    { ...expected, additional: true },
+    scope(),
+    "map",
+  );
+  expectFailure(
+    () =>
+      validateExpressionRecord(
+        {
+          name: ref("input", ["name"]),
+          extra: ref("input", ["missing"]),
+        },
+        { ...expected, additional: true },
+        scope(),
+        "map",
+      ),
+    "dataflow_invalid",
+    "additional field ref must still be reachable",
+  );
+});
+
+test("conditions are typed and reject unknown shapes", () => {
+  const flow = scope({ item: stringSchema });
+  const conditions: SkillCondition[] = [
+    {
+      op: "compare",
+      cmp: "eq",
+      left: ref("input", ["name"]),
+      right: { type: "literal", value: "x" },
+    },
+    {
+      op: "compare",
+      cmp: "neq",
+      left: ref("input", ["count"]),
+      right: { type: "literal", value: 1 },
+    },
+    {
+      op: "compare",
+      cmp: "lt",
+      left: ref("input", ["count"]),
+      right: { type: "literal", value: 2 },
+    },
+    { op: "exists", value: ref("input", ["name"]) },
+    { op: "not", value: { op: "exists", value: ref("item", []) } },
+    {
+      op: "and",
+      values: [
+        { op: "exists", value: ref("input", ["name"]) },
+        { op: "exists", value: ref("item", []) },
+      ],
+    },
+    {
+      op: "or",
+      values: [
+        { op: "exists", value: ref("input", ["name"]) },
+        { op: "exists", value: ref("item", []) },
+      ],
+    },
+  ];
+  conditions.forEach((condition, index) =>
+    validateCondition(condition, flow, `c${index}`),
+  );
+
+  expectFailure(
+    () =>
+      validateCondition(
+        {
+          op: "compare",
+          cmp: "lt",
+          left: ref("input", ["name"]),
+          right: { type: "literal", value: 1 },
+        },
+        flow,
+        "c",
+      ),
+    "dataflow_invalid",
+    "ordering on strings",
+  );
+  expectFailure(
+    () =>
+      validateCondition(
+        {
+          op: "compare",
+          cmp: "eq",
+          left: ref("input", ["name"]),
+          right: { type: "literal", value: 1 },
+        },
+        flow,
+        "c",
+      ),
+    "dataflow_invalid",
+    "type mismatch",
+  );
+  expectFailure(
+    () =>
+      validateCondition(
+        {
+          op: "eq",
+          cmp: "eq",
+          left: ref("input", ["name"]),
+          right: { type: "literal", value: "x" },
+        } as never,
+        flow,
+        "c",
+      ),
+    "dataflow_invalid",
+    "unsupported condition",
+  );
+  expectFailure(
+    () =>
+      validateCondition(
+        {
+          op: "compare",
+          cmp: "eq",
+          left: { type: "object", fields: {} },
+          right: { type: "object", fields: {} },
+        },
+        flow,
+        "c",
+      ),
+    "dataflow_invalid",
+    "object comparison",
+  );
+});

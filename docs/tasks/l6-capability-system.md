@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.2 Complete（next: L6.3 Composition and Resolution） |
+| 当前批次 | L6.3 Complete（L3-A--F 全部关闭） |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
 | 最后更新 | 2026-11-17 14:30，Asia/Shanghai |
@@ -55,7 +55,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.0 Contract and Baseline | Complete | A1/A2 完成；A3 ADR（Proposed）Review PASS；A4 台账定稿；A5 一致性复核完成；A6 两轴 Review PASS；B workspace/包入口完成；C 根锁迁移完成；D 最小合同完成（`5a92b1f`、`ea02fbf`、`5a646b3`）；E 消费者验证完成（`1ceceb8`）；F 最终 Review 与关闭完成（提交记录以 git log 为准） |
 | L6.1 Registry, Identity and Lineage | Complete | A--F Complete；E3 独立进程恢复、两轴 Review、codebase-design 与用户批准的覆盖率例外均记录；文档提交以 git log 为准 |
 | L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
-| L6.3 Composition and Resolution | Not Started | --- |
+| L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
 | L6.4 Execution and Bidirectional Feedback | Not Started | --- |
 | L6.5 Derivation and Evolution | Not Started | --- |
 | L6.6 Integration Acceptance and Delivery | Not Started | --- |
@@ -1834,6 +1834,457 @@ Not included:
 - L6.5 Evolution / automatic trial and learning
 - L6.6 End-to-end real game acceptance
 ```
+
+## L6.3 Composition and Resolution
+
+执行依据：
+`ops/cability-system/ludens-l6-3-composition-resolution-implementation-guide-zh.md`
+（本地 `ops/` 被忽略，不作为仓内交付）。本小节是 L6.3 的唯一进度、
+设计与证据入口。
+
+### L6.3 Scope
+
+L6.3 把一个精确 `SkillRef` 解析成不可漂移、可检查、依赖完全固定的
+调用级 `FixedExecutionDescription`：版本化 IR、严格 parse/静态验证、
+合同与数据流、精确依赖闭包、循环检测、版本/namespace/实现身份校验、
+输入/可信环境/grant/budget 绑定，以及 L6.1 预留的
+`LockedClosureValidator` 实现。L6.3 不执行 IR、不创建 executionId、
+不持有运行态或实际预算计数；L4 是唯一执行器。
+
+### L6.3 Baseline（2026-11-17，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出 |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `6ca4b686726d9349c48d633d96629d269335ff42` |
+| `git log -6 --oneline` | `6ca4b68`、`ee73616`、`44190c8`、`034632e`、`784d51f`、`92f5b20` |
+| `node` / `npm` / `tsc` | `v24.14.1` / `10.9.0` / `5.9.3` |
+| L6.0 / L6.1 / L6.2 | 均 `Complete` |
+| `LockedClosureValidator` seam | 存在：`packages/capabilities/src/registry/types.ts`，Registry publish 已调用 |
+| L6.2 Discovery exact read | 存在：`SkillDiscovery.read(ref)` 与 `Registry.getExact` |
+| 本地 L6 总指南 / L6.0 playbook / L6.3 专项补充 | 总指南与 playbook 可读；无独立 L6.3 专项补充（`Not Available`，以实施指引为准） |
+| ADR 0019 | `Proposed`；Decision 2/4/5 与当前代码一致 |
+
+前置门禁成立；L6.3 开始时工作树干净，未发现其他贡献者的未提交
+改动。L3-B 执行期间并行工作新增提交
+`30d2b22 fix(tool-packages): avoid reserved message metadata in read results`；
+该提交与本阶段无关，本阶段未修改、未重置、未回退它，L6.3 提交只暂存
+显式路径。
+
+### L6.3 Design Record（L3-A 冻结）
+
+**公共入口与文件落点**：`@ludens/capabilities/resolution` 暴露组合层所需的
+窄接口：`createSkillResolver`、`SkillResolver`、`TrustedResolveEnvironment`、
+`ResolveResult`/`ResolveFailure`、`FixedExecutionDescription`、
+`ContractResolver`/`ContractDefinition`/`SkillDataSchema`、
+`createSkillLockedClosureValidator` 与诊断类型。内部
+`src/ir/**`、`src/validation/**`、`src/resolution/**` 不作为公共 Manager
+逐个导出；graph/node/validator 内部类型不全部 re-export。
+
+**IR format/schema**：`format: "ludens.skill-ir"`，`schemaVersion: 1`。
+Derived `execution.artifact.content` 必须是该 JSON；`artifact.id/version`
+只作声明身份进入闭包记录，解析以 IR `format/schemaVersion` 为准。
+节点白名单：`sequence`、`call`、`if`、`foreach`、`repeat`；根
+`outputs` 是 local result，每个值是 typed value expression（含
+object/array 映射；literal 只作常量，不代表执行证据），必须通过根
+output contract 类型检查。拒绝未知节点/字段、脚本、`eval`、动态
+target、`latest`、递归和无限循环。
+
+**Value expression（schema 1）**：类型化、无字符串表达式：
+
+```ts
+type SkillValueExpression =
+  | { type: "literal"; value: string | number | boolean | null }
+  | { type: "ref"; source: "input"; path: readonly string[] }
+  | { type: "ref"; source: "item"; path: readonly string[] }
+  | { type: "ref"; source: "call"; callId: string; path: readonly string[] }
+  | { type: "object"; fields: Readonly<Record<string, SkillValueExpression>> }
+  | { type: "array"; items: readonly SkillValueExpression[] };
+```
+
+Schema 1 不提供通用 local store、循环结果收集或跨分支合流值：
+loop body 的 call outputs 只在该 body 内可用；`if` 分支内的新增值不
+逃逸到分支之后；根 `outputs` 只能引用输入、根顺序路径上已完成的 call
+输出。该选择是保守的静态数据流规则，避免未定义/非确定值；循环结果
+收集留给后续 schema 版本（ADR amendment）。每个引用必须有可推导静态
+类型，路径必须存在于对应合同；禁止未来步骤、越 loop scope、任意
+property/eval/环境访问。
+
+**Condition（schema 1）**：
+
+```ts
+type SkillCondition =
+  | { op: "compare"; cmp: "eq"|"neq"|"lt"|"lte"|"gt"|"gte";
+      left: SkillValueExpression; right: SkillValueExpression }
+  | { op: "exists"; value: SkillValueExpression }
+  | { op: "not"; value: SkillCondition }
+  | { op: "and" | "or"; values: readonly SkillCondition[] };
+```
+
+`lt/lte/gt/gte` 只接受 number 操作数；`eq/neq` 要求类型兼容的原始值；
+`exists` 只接受 ref；`and/or` 至少 2 项。条件只验证并固定，由 L4 执行；
+`if` 的 `then` 必需，`else`/`unknown` 可选；unknown 不默认进入 else，
+未声明 unknown 时该路径停止并反馈 unresolved-condition。
+
+**Bounds（默认，构造时可配置）**：IR 节点数 256、深度 16、artifact
+64000 bytes、call sites 128、foreach `maxItems` 1..100、repeat
+`maxIterations` 1..100、value expression 深度 8、根 outputs 64、
+诊断 64、根输入 64000 bytes；闭包节点 256、边 512（L3-C）。超限为
+`resolver_limit_exceeded` / `dependency_limit_exceeded`，不得静默截断后
+返回 valid。
+
+**ContractRef 解析**：新增注入式 `ContractResolver`：
+
+```ts
+interface SkillDataSchema =
+  | { type: "string" | "number" | "boolean" | "null" }
+  | { type: "array"; items: SkillDataSchema; maxItems?: number }
+  | { type: "object"; fields: Readonly<Record<string, SkillDataSchema>>;
+      optional?: readonly string[]; additional?: boolean };
+
+interface ContractDefinition {
+  readonly ref: ContractRef;
+  readonly input: SkillDataSchema;
+  readonly output: SkillDataSchema;
+}
+
+interface ContractResolver {
+  resolve(ref: ContractRef): Promise<ContractDefinition | null>;
+}
+```
+
+Resolver 返回 `null` → `contract_not_found`（invalid）；抛错/不可用 →
+`validation_unavailable`。不把 schema 复制进每个 Skill 或硬编码在
+Resolver 中；测试使用受控 ContractResolver fixture。
+
+**Dependency graph / closure**：节点 key 是完整四字段 `SkillRef`。运行依赖
+来自 `SkillDefinition.dependencyRefs`；derived 还要来自 IR
+`call.target`，两者集合必须完全一致；lineage 只是来源，不进入运行闭包。
+base 的 `dependencyRefs`（如有）进入闭包。DFS 三色检测自循环、间接循环、
+跨版本循环，诊断含 cycle path。闭包按 namespace、skillId、version、
+contentHash code point 排序；fingerprint 覆盖节点/边/kind/hash/合同/
+implementation/IR schema，不覆盖 invocation 数据。
+
+**版本 / namespace / base identity**：root 与每个传递节点逐项调用
+`matchGameVersion(requirement, env.actualGameVersion)`；incompatible →
+invalid/version_incompatible；unknown → unknown/version_unknown，均不生成
+完整可执行 handoff。每个节点 namespace 必须同时在
+`env.allowedNamespaces` 与 `env.authorization.allowedNamespaces` 中；
+环境范围不满足 → denied/namespace_denied，调用 grant 不覆盖 →
+denied/permission_denied（两层均拒绝，code 区分来源）。Base 节点固定
+registrationId、providerId、providerRegistrationRevision、ContractRef、
+implementationId/version、bindingKey；`env.bindings` 中匹配 bindingKey
+且 identity 一致且 `available: true` 才视为可用，否则
+binding_unknown/unavailable，不伪造已安装或可执行。
+
+**调用级绑定**：`TrustedResolveEnvironment` 由可信组合层构造，包含
+`actualGameVersion?`、`environmentRevision`、`allowedNamespaces`、
+`bindings`（可信 binding view）、`authorization: { grantRef,
+allowedNamespaces }`、`budget: { budgetRef, maxClosureNodes, maxDepth,
+maxCalls, maxLoopIterations }`。模型查询/IR/manifest 不能提供这些字段。
+Root inputs 经根 `inputContract` 逐字段验证（拒绝未知字段、不转换、
+不补默认值）。静态预算请求由闭包节点数、IR 深度、call site 数、
+foreach/repeat 上限导出；与 granted budget 比较，超出为
+denied/budget_exceeded；L6.3 不持有实际消耗。
+
+**FixedExecutionDescription（schema 1）**：
+
+```ts
+interface FixedExecutionDescription {
+  readonly format: "ludens.fixed-execution";
+  readonly schemaVersion: 1;
+  readonly root: SkillRef;
+  readonly closureFingerprint: string;
+  readonly order: readonly SkillRef[];          // 稳定拓扑序
+  readonly nodes: readonly FixedExecutionNode[];
+  readonly edges: readonly { from: SkillRef; to: SkillRef }[];
+  readonly inputs: unknown;                     // 已验证、冻结
+  readonly environment: { actualGameVersion: GameVersion;
+    environmentRevision: string; allowedNamespaces: readonly string[] };
+  readonly authorization: { grantRef: string;
+    requiredNamespaces: readonly string[];
+    allowedNamespaces: readonly string[] };
+  readonly budget: { request: StaticBudgetRequest;
+    granted: StaticBudgetGrant };
+  readonly validator: { validatorId: string; validatorVersion: string };
+  readonly fingerprint: string;                 // 稳定 SHA-256
+}
+```
+
+每个节点固定精确 ref/kind/version match；base 固定合同与 implementation
+身份；derived 固定 artifact id/version、IR schema 与完整 parsed IR。
+描述不含 executionId、程序计数、运行时局部值、取消状态、实际预算消耗、
+`latest`、函数/SDK handle 或任意脚本。
+
+**错误模型**：`invalid_skill_ref`、`skill_not_found`、
+`content_identity_mismatch`、`unsupported_ir_format`、`invalid_ir`、
+`unsupported_ir_node`、`contract_not_found`、`contract_mismatch`、
+`dataflow_invalid`、`dependency_missing`、`dependency_mismatch`、
+`dependency_cycle`、`dependency_limit_exceeded`、`version_incompatible`、
+`version_unknown`、`namespace_denied`、`binding_unknown`、
+`permission_denied`、`budget_exceeded`、`environment_stale`、
+`validation_unavailable`、`resolver_limit_exceeded`、`invalid_input`。
+失败语义区分 invalid / unknown / unavailable / denied / not_found / stale；
+unknown 不压成 invalid，失败不返回部分可执行描述。
+
+**LockedClosureValidator**：实现 L6.1 接口，接收 root + 已锁定精确
+dependencies + root requirement。校验每个 ref 结构/hash、精确存在、
+给定集合恰好覆盖完整传递闭包、无额外/缺失节点、IR/合同/数据流、循环、
+IR 边界；不解析 `latest`、不选替代版本、不绑定 inputs/env/grant/budget、
+不生成 executionId/invocation binding、不改变 Registry。空依赖由 Registry
+沿用 L6.1 平凡闭包，不调用 seam。该 validator 通过惰性
+`registry: () => SkillRegistry` 注入，以便 Registry 构造时持有它。
+
+**发布门禁兼容**：Registry 既有映射保持不变：seam 缺失/抛错/
+unavailable/畸形 → `dependency_validation_unavailable`；invalid →
+`dependency_validation_failed`；valid 继续原发布流程。
+
+### L6.3 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L3-A | 基线门禁、规范核对、IR/Contract/Environment/Fixed Description 设计冻结、台账建立 | Complete |
+| L3-B | 版本化 IR types、严格 parser、合同解析、静态 Validator（schema/合同/数据流/三态/有界控制流） | Complete（R2 两轴 PASS；`33c1cf8`） |
+| L3-C | Dependency Graph、传递闭包、cycle detection、`LockedClosureValidator` 与 Registry 发布集成 | Complete（R2 两轴 PASS；`abfe471`） |
+| L3-D | Invocation binding、内部 `SkillResolver`、`FixedExecutionDescription` | Complete（R5 两轴 PASS；`7c8ab6d`） |
+| L3-E | 发布/指针/候选/撤销/环境/预算稳定性测试 | Complete（R3/R4 PASS；`bfc5e7b`） |
+| L3-F | 回归、README、台账、code-review、codebase-design、最终交付 | Complete（R3 两轴 PASS + codebase-design R2 PASS；文档提交见 git log） |
+
+每批次：实现 → 定向测试 → `tdd` 核对 → `code-review` → 适用时
+`codebase-design` → 修复 → 重跑受影响测试与 Review → 显式路径提交。
+代码批次单独提交；`docs/`、README 与台账按用户指示在 L6.3 完成后一次性
+提交。
+
+### L6.3 Test Seams
+
+| Seam | 能发现 | 不能据此声称 |
+|---|---|---|
+| `parseSkillIr` 纯函数（真实 JSON fixture） | format/schema/节点/字段/边界/未知值拒绝 | 合同类型正确、依赖闭包完整 |
+| `SkillValidator` + 注入 `ContractResolver` | 合同映射、typed data flow、分支/循环作用域、诊断 | 真实 Registry 发布门禁 |
+| `SkillRegistry.getExact` + 真实内存 Store | 精确读取、contentHash/registration/生命周期事实 | 实际游戏执行或 Adapter 安装 |
+| `createSkillLockedClosureValidator` + 真实 Registry publish | 发布门禁 valid/invalid/unavailable 映射、空依赖行为 | Resolver 调用绑定 |
+| `createSkillResolver` + 真实 Registry + ContractResolver | decide 级固定描述、inputs/env/grant/budget 分离、稳定性 | L4 执行、实际预算消耗 |
+| `resolution-stability` + 真实 Registry 生命周期 | 发布/指针/supersede、base 撤销、provider 升级、env/grant/budget 变化不漂移 | L4 接纳时 stale 复核、真实游戏执行 |
+| 依赖方向扫描 | capabilities 无 Core/L4/SDK import | 运行期无环（需构建验证） |
+
+### L6.3 Progress Log
+
+| 批次 | 实际修改 | 测试/检查 | Review | 提交 |
+|---|---|---|---|---|
+| L3-A | 基线核对；台账 L6.3 范围、设计冻结、批次与接缝 | 基线命令组见上表 | 随批次 R1 | 文档随最终文档提交 |
+| L3-B | 新增 `src/ir/{types,parser}.ts`、`src/validation/{diagnostics,contracts,validator}.ts`、`test/{ir-validation,contract-dataflow}.test.ts`、`package.json` `./ir/*`/`./validation/*` 内部 seam；R1 后收紧 schema subtype 规则、共享 IR limit key 列表、非域解析错误标为 `validation_unavailable` | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 154 tests 全 pass；contracts/validator 行/函数 100%、分支 98.91%/98.36%；parser 行 98.87%（唯一未覆盖为防御性非域异常 fallback 608-614）、函数 100%、分支 98.15%；其余未覆盖分支为类型/防御分支，均记录 | R1 Standards FAIL → 修复；R2 两轴 PASS | `33c1cf8` |
+| L3-C | 新增 `src/resolution/{dependency-graph,locked-closure-validator,index}.ts`、`test/{dependency-closure,locked-closure-publish,closure-helpers}.test.ts`、`package.json` `./resolution`/`./resolution/*`；实现 DFS 闭包、完整 ref 循环检测、逻辑版本冲突、稳定顺序/fingerprint、限制与 Registry 发布门禁；R1 后 null 边界、unknown→unavailable、malformed-reader 防御、validator identity 暴露 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 175 tests 全 pass；dependency-graph 与 locked validator 行/分支/函数均 100% | R1 Standards PASS / Spec FAIL → 修复；R2 两轴 PASS | `abfe471` |
+| L3-D | 新增 `src/resolution/{resolver,fixed-description}.ts`、`resolution/index.ts` 公共类型/工厂、`test/resolver.test.ts`；实现 inputs clone/bound、trusted env 校验、逐节点 namespace/version/binding、静态预算、FixedExecutionDescription/fingerprint；R1 后 eager 校验全部 resolution limits、`permission_denied`→denied、拒绝 `-0` 输入；R2 后修复 undefined 键绕过、root/依赖缺失区分、grant 层映射对齐、`actualGameVersion` 显式收窄、导出 `ResolveFailure`、共享 validation limit key 列表，并补多 namespace 成功解析、缺失依赖、loop iteration 预算与嵌套冻结用例；R3 后统一 closure limits 键校验顺序、拒绝 sparse 输入、复用测试合同、收紧预算字面量与错误码类型、导出诊断类型 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 187 tests 全 pass；resolver 行/函数 100%、分支 97.93%；fixed-description 与 dependency-graph 行/分支/函数 100% | R1 两轴 FAIL；R2 Standards FAIL / Spec PASS；R3 两轴 PASS（判断项）→ 修复；R4 两轴 PASS → sparse 证据修复；R5 两轴 PASS | `7c8ab6d` |
+| L3-E | 新增 `test/resolution-stability.test.ts`；将 `trustedEnv`/`trustedBudget`/`expectFailure`/`assertResolved` 收敛到 `test/closure-helpers.ts`，`resolverFor` 更名 `contractResolverFor`，`createClosureFixture` 增加可选 locked-closure 复用；用真实 Registry + LockedClosureValidator + Resolver 覆盖新版本发布/default 指针/候选 supersede、base 依赖 disable/revoke、root 与依赖 derived release deprecate/disable、provider implementation 升级、environment/gameVersion/grant/budget/permission 变化、错误 contentHash 与 Registry 不变性；R1 后补指针精确指向、非空洞不可变性证据、依赖 release 场景与环境用例表 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 193 tests 全 pass；resolver 行/分支/函数 100/100/100；整体行 99.70%、分支 98.96%、函数 98.56% | R1 Standards CHANGES REQUESTED（1 项 hard 死导入）/ Spec CHANGES REQUESTED → 修复；R2 Standards PASS / Spec CHANGES REQUESTED → 修复；R3/R4 PASS | `bfc5e7b` |
+| L3-F | 更新 `packages/capabilities/README.md`（L6.3 状态、IR/Validator/Resolver、稳定性/撤销语义、schema-1 限制、覆盖率证据与已知限制）；台账补齐 L3-F 回归/验收证据；codebase-design R1 后移除 resolution→discovery 的内部依赖（本地纯比较器），无其他生产代码变更 | 根 `npm run typecheck` exit 0；根 `npm test`：capabilities 193 pass、Core 1714 pass；依赖方向扫描无 `@ludens/core`/L4/P6/SDK 导入；capabilities 整体行 99.70%、分支 98.97%、函数 98.57%；dependency-graph 100/100/100 | R1 Standards PASS / Spec CHANGES REQUESTED / codebase-design CHANGES REQUESTED → 修复；R2 Standards/Spec CHANGES REQUESTED → 修复，codebase-design PASS；R3 两轴 PASS | 比较器重构提交 + 文档提交见 git log |
+
+L3-D 设计补充：`resolve(ref, inputs, env)` 是唯一深操作；env 由可信组合提供
+并做严格 shape 校验（未知字段拒绝），模型/IR/manifest 不能提供
+actualGameVersion、namespace scope、grant 或 budget。inputs 先做
+JSON clone/bound（深度 16、值 256、默认 64000 bytes），再按 root input
+contract 验证并 deep-freeze，不修改调用方对象。逐节点检查 namespace
+（env 与 grant 两层）、`matchGameVersion`（incompatible→invalid，
+unknown→unknown）和 base binding（缺失/不一致/不可用→binding_unknown）。
+静态预算请求为闭包节点数、IR 深度、call site 数与声明 loop bound 之和，
+标记 `runtimeEnforcementRequired`；实际执行计数与嵌套展开由 L4 执行。
+所有 resolution/closure/validator limits 在 `createSkillResolver` 构造时
+eager 校验（正整数字段、拒绝未知字段——包括值为 `undefined` 的未知
+字段），`resolve` 不因配置错误 reject；键列表来自共享的
+`SKILL_VALIDATION_LIMIT_KEYS`/`SKILL_CLOSURE_LIMIT_KEYS`。closure 的
+`skill_not_found` 只有失败节点就是 root 且路径为 `definition` 时才映射
+`not_found`；缺失依赖保持 invalid（同样保留 `skill_not_found` code）。
+可信 RegistryContext 无 read 权限的 `permission_denied` 映射 `denied`，
+其余 closure 状态原样保留。resolved 路径在节点循环前显式要求
+`actualGameVersion` 存在，描述中的 `GameVersion` 因而非空；缺失时返回
+unknown/version_unknown，不抛错。`environment_stale` 由 L4 接纳时检查，
+L3-D 不产生 stale。FixedExecutionDescription 固定 exact closure、IR、
+base 合同/实现身份、inputs、env、grant、budget request/grant、validator
+和 fingerprint；不含 executionId/程序计数/取消/实际消耗。
+`./resolution` 是组合层入口，导出工厂、`ResolveResult`/`ResolveFailure`
+与描述类型（含描述所需的 `SkillIrDocument`）；`SkillResolver` 是 L4
+取向的深操作接口，不注册为 provider tool，也不暴露给 IR/模型文本。
+
+### L6.3-D Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；Resolver、limits 边界、错误映射、测试与台账 | FAIL（blocking：`splitResolutionLimits` 仅校验 `maxInputBytes`，其余 limits 在 `resolve` 内抛出；`permission_denied` 映射与台账不一致） | 构造时 eager 校验全部 limits（含未知字段）；`permission_denied`→`denied`；补 restricted context、依赖节点 namespace/version、零/拼写错误 limits、`-0` 输入用例 |
+| R1 | `code-review` | Spec；§7--§9、§11、§12 L3-D、§13.2 D/G、V63-12/14/17 | FAIL（blocking：closure `permission_denied` 返回 `unavailable` 而非 `denied`；partial：缺依赖节点独立 namespace/version 证据） | 修正映射；新增 foreign namespace/r2 dependency 两种 env 下的 `namespace_denied`/`version_incompatible` 测试；补 `-0` 拒绝记录 |
+| R2 | `code-review` | Standards；复核 R1 修复、limits 边界、状态映射、导出面、测试 | FAIL（2 项 hard：`{bogus: undefined}` 绕过 allowed 校验；`not_found` 依赖 `path === "definition"` 字符串，无法区分 root 与依赖缺失。判断项：maxDiagnostics 键重复、index 头注释与导出不符、测试重复/死导入/同义断言） | allowed 校验先于 undefined 跳过；`not_found` 改为要求 failed ref 等于 root；导出共享 `SKILL_VALIDATION_LIMIT_KEYS`；更新 index 头注释、移除 `SkillIrNode` 再导出；测试改表驱动、删死导入与同义断言 |
+| R2 | `code-review` | Spec；§7、§8.2、§9.2、§11、§12 L3-D、ledger | PASS（无阻塞；4 项非阻塞：grant 层 code 与台账措辞、env/grant 分离证据、`actualGameVersion` 可空与描述必需、`ResolveFailure` 未导出） | 台账区分 namespace_denied/permission_denied；新增多 namespace 成功解析与完整 granted 断言；resolver 显式收窄 actualGameVersion；导出 `ResolveFailure`；补 loop iteration 预算与嵌套冻结证据 |
+| R3 | `code-review` | Standards；复核 R2 修复、limits 边界一致性、输入克隆、测试可读性 | PASS（0 hard；4 judgement：closure limits 的 undefined 键顺序仍与 resolver 不一致、sparse array 可绕过元素校验、`loopOutput` 重复、残余预算字面量/`code: string`） | 键校验顺序统一；clone 拒绝 sparse 数组并补用例；复用 `baseOutput`；剩余预算改用 `trustedBudget`；`expectFailure`/用例表使用 `SkillResolutionErrorCode` |
+| R3 | `code-review` | Spec；§7、§8.2、§9.2、§11、§12 L3-D、ledger | PASS（无阻塞；2 项非阻塞：冻结接口 `actualGameVersion?` 与实现不符、台账称导出诊断类型但实际只导出错误码） | 冻结块改为必需；`resolution/index.ts` 导出 `SkillValidationDiagnostic`；R4 复核 |
+| R4 | `code-review` | Standards；复核 R3 判断项修复 | PASS（无 hard；1 judgement：sparse 用例仅断言 code，移除 guard 后仍会因合同拒绝而通过） | 将 sparse 用例移出通用表，单独断言诊断含 "sparse"，固定新增 guard |
+| R4 | `code-review` | Spec；复核 R3 文档/导出修复、行为回归 | PASS（无发现） | 确认冻结 schema、诊断类型导出与 valid 解析行为未变 |
+| R5 | `code-review` | 两轴；复核 sparse 证据修复、最终 L3-D diff | Standards PASS（无 hard；无新判断项）；Spec PASS（无发现） | R4 判断项关闭；L3-D diff 通过两轴终审 |
+
+R2 判断项处理：`ResolveStatus` 保留 `stale`，因指引 §11（失败语义）明确要求
+Resolver 失败语义区分 stale（L3-D 不产生，由 L4 接纳检查，已在设计
+补充记录）；`buildFixedDescription` 保留内部 seam 与
+`versionMatch`/`bindingAvailability` 事实字段，builder 仅供
+`resolve` 在全部逐节点检查通过后调用，模块注释已写明前置条件；
+每个测试重建 Registry fixture 属隔离需要，仅合并同测试内的重复调用与
+预算字面量。
+
+### L6.3-E Design Supplement
+
+稳定性测试确认的语义边界：
+
+- 新版本发布、default release 指针移动、candidate revise/supersede
+  **不改变**已生成的描述；旧 exact ref 再次 resolve 得到同一
+  fingerprint。新 ref 走新事实。
+- default release 是 namespace/skillId 级指针；exact ref 始终按完整
+  contentHash 读取，不解析 pointer 或 `latest`。
+- base registration 的 disable/revoke 改变 `baseRegistration.status`，
+  导致新 resolve 为 unknown/binding_unknown；已生成描述保留原
+  implementation identity，不热换。provider 升级必须以新 content
+  （新版本/定义）注册，旧描述不受影响。
+- derived release 的 deprecate/disable 只影响发布指针与 discovery；
+  Registry 的 exact-read 契约仍返回该 contentHash 的定义，因此固定
+  exact ref 仍可 resolve，root 自身或作为依赖的 derived release 都是
+  如此，描述与 fingerprint 不变。L6.1 没有 derived-release revoke：
+  `revokeRegistration` 只作用于 base registration（并撤销其 release），
+  已由 base 依赖测试覆盖；真实权限撤销（grant/registry.read）另由
+  denied/permission_denied 覆盖。描述不复制 release status；L4 接纳时
+  依据当前 Registry/授权事实重新核验（stale 检查在 L4，不在 L3-E
+  伪造）。描述携带 environmentRevision、bindingKey/implementation
+  identity 与 grantRef，足以让 L4 做该复核。
+- gameVersion/environmentRevision/budget/grant 变化不修改旧描述，新
+  resolve 分别得到 invalid/denied 或新 fingerprint；grant 撤销以
+  可信 `authorization.allowedNamespaces` 清空表达（scope 撤销），
+  Registry read 权限撤销使新 resolve 为
+  denied/permission_denied。
+- exact contentHash 错误 → not_found；resolve 全部路径不推进
+  `getCatalogRevision`。
+
+### L6.3-E Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；稳定性测试、helper 收敛、测试规范 | CHANGES REQUESTED（1 项 hard：`resolver.test.ts` 遗留未使用的 `ResolveResult` 导入；judgement：fixture 重复、解析收窄样板、失败矩阵非表驱动、`resolverFor` 同名不同义、指针断言偏弱） | 删除死导入；`createClosureFixture` 增加 locked-closure 复用并缩减 fixture；新增 `assertResolved`；环境失败改表驱动；`resolverFor`→`contractResolverFor`；断言 default 指针精确指向 v2 release |
+| R1 | `code-review` | Spec；§9.4、§12 L3-E、§13.2 F、V63-20/21 | CHANGES REQUESTED（2 项空洞断言；缺依赖 release deprecate/disable；release revoke 未裁决；stale 证据未点明；supersede 后未重解析（实际已覆盖）） | 旧描述证据改为冻结+事实断言并重解析稳定；新增依赖 release deprecate/disable 测试；记录 Registry 无 derived-release revoke、revoke 仅作用于 base registration 并已测试；补充描述中的 environmentRevision/grant/binding identity 断言 |
+| R2 | `code-review` | Standards；复核 R1 修复、helper 变更回归 | PASS（无 hard；judgement：`ir-validation.test.ts` 另有同名本地 helper（diff 外既有）、部分 `assert.equal(bool,true)` 风格、`await expectFailure` 为 no-op await） | 记录不改：既有/风格与 L3-D 一致；其余 R1 项确认关闭 |
+| R2 | `code-review` | Spec；§9.4、§12 L3-E、§13.2 F、V63-20/21 | CHANGES REQUESTED（2 项证据：`kind` 断言前置于 if；deprecate 腿未断言 release status；grant 撤销措辞；指南章节号应为 §13.2） | 补 `kind` 断言与 deprecated status 断言；台账改用 grant scope 撤销措辞；L6.3 章节引用改为 §13.2 |
+| R3 | `code-review` | Standards；复核 R2 证据修复 | PASS（无 hard；无弱化） | 确认 `kind`/deprecated status 断言有效 |
+| R3 | `code-review` | Spec；§9.4、§12 L3-E、§13.2 F | PASS（1 项文档 nit：章节引用应指向 §13.2，且 L3-E 为 §12） | 修正 L3-B/C/D/E 范围引用；R4 文档复核 |
+| R4 | `code-review` | Spec；L6.3 章节引用一致性 | PASS（1 项 nit：stale 语义出自 §11 而非 §8.2） | 修正 stale 引用；L3-E 终审通过 |
+
+### L6.3-F Acceptance Evidence
+
+| 编号 | 状态 | 证据 |
+|---|---|---|
+| V63-01 | PASS | L6.0/L6.1/L6.2 以本台账与 `47fcf13`、L6.2 提交为准 |
+| V63-02 | PASS | `ir/types.ts` schema 1 envelope、节点白名单、严格 `parseSkillIr` |
+| V63-03 | PASS（记录限制） | sequence/call/if/foreach/repeat、input/item/call value refs；schema 1 无通用 local store，loop body 内 call result 可用（L3-B 设计补充） |
+| V63-04 | PASS | 无 eval/动态 target/`latest`/递归/无界循环；parser 与 validator 拒绝 |
+| V63-05 | PASS | 精确 ContractRef 解析；输入/输出映射在 validator 中校验 |
+| V63-06 | PASS | typed data flow：引用可达、分支/循环作用域；分支不导出新值（记录限制） |
+| V63-07 | PASS | `if` 的 then/else/unknown 独立；unknown 不折叠为 false |
+| V63-08 | PASS | `maxItems`/`maxIterations` 必填且有界 |
+| V63-09 | PASS | dependencyRefs 与 IR call targets 对账；lineage 不进入运行图 |
+| V63-10 | PASS | closure 以完整四字段 ref 为节点，fingerprint 固定 |
+| V63-11 | PASS | 自循环、间接循环、跨版本循环测试 |
+| V63-12 | PASS | root 与全部依赖逐节点 `matchGameVersion` |
+| V63-13 | PASS | base contract/implementation identity 固定；无绑定不伪造可执行 |
+| V63-14 | PASS | env 与 grant 两层逐节点 namespace 校验 |
+| V63-15 | PASS | `createSkillLockedClosureValidator` 注入 Registry publish |
+| V63-16 | PASS | invalid→`dependency_validation_failed`，unavailable→`dependency_validation_unavailable` |
+| V63-17 | PASS | 单一 `resolve(ref, inputs, env)` |
+| V63-18 | PASS | FixedExecutionDescription 固定 root/closure/IR/inputs/env/grant/budget |
+| V63-19 | PASS | 调用数据不进入定义/contentHash；描述 fingerprint 含 invocation 数据 |
+| V63-20 | PASS | `resolution-stability`：新版本/指针/supersede/provider 升级不改变旧描述 |
+| V63-21 | PASS | 描述携带 environmentRevision/binding identity/grantRef；env/权限变化需新 resolve；stale 复核归 L4 |
+| V63-22 | PASS | 无 L4/P6/Adapter 调用、无 executionId/运行态 |
+| V63-23 | PASS | 依赖方向扫描无 Core/L4/SDK 导入 |
+| V63-24 | PASS | IR/闭包/诊断/inputs 均有界并有超限测试 |
+| V63-25 | PASS | 根 typecheck exit 0；新模块行/函数 100%，分支 ≥99.45%（无新增例外） |
+| V63-26 | PASS | capabilities 193、Core 1714、根 typecheck 全通过 |
+| V63-27 | PASS | code-review R3 两轴 PASS；codebase-design R2 PASS；differential-review Not Run（未安装，已记录） |
+| V63-28 | PASS | README 与唯一台账已更新；最终文档提交以 git log 为准 |
+
+L3-F checklist 对应：Discovery exact-read 回归由
+`test/discovery.test.ts` 的 search/list/read/可见性/游标用例与 193
+tests 全通过共同覆盖；`differential-review` 未安装，按 AGENTS.md
+记录 Not Run，不冒充已执行。
+
+### L6.3-F Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；README/台账 L3-F 事实与验收证据 | PASS（无 hard；judgement：64KB 措辞、README 缺 schema-1 限制、L3-E R1 "PASS with hard" 措辞） | 64000 bytes 措辞；README 补 schema-1 限制；L3-E R1 改为 CHANGES REQUESTED |
+| R1 | `code-review` | Spec；L3-F checklist、V63 证据表、范围 | CHANGES REQUESTED（docs：缺 differential-review Not Run 记录；README 缺 stale、未列 registry.ts 例外；Discovery 回归证据未点名；无虚假 PASS） | 补 differential-review Not Run；README 状态与例外修正；台账点名 discovery 回归用例 |
+| R1 | `differential-review` | 安全敏感/跨层高风险差异 | Not Run（skill 未安装/不可用） | 以 `code-review` + `codebase-design` 覆盖；不声称已执行 |
+| R1 | `codebase-design` | IR/validation/resolution 模块深度、seam、依赖方向 | CHANGES REQUESTED（resolution 从 `discovery/matching` 导入比较器，形成 L6.3→L6.2 内部依赖，违反目标架构） | 比较器改为 resolution 本地纯函数；不改 L6.1/L6.2；补注释说明有序性是本地确定性问题 |
+| R2 | `code-review` | Standards；复核 Spec 文档修复与 README 事实 | CHANGES REQUESTED（进度行仍写 L3-E R1 PASS；64KB 残留；README 将 revoked-release 防御称为存储损坏） | 进度行改 CHANGES REQUESTED；两处 64KB 改 64000 bytes；README 改存储/生命周期防御；R3 复核 |
+| R2 | `code-review` | Spec；复核 R1 文档修复、L3-F checklist | CHANGES REQUESTED（两处进度行措辞与记录不一致） | 已修正；R3 复核并确认 codebase-design R2 PASS |
+| R2 | `codebase-design` | 复核依赖方向与比较器归属 | PASS（resolution 不再导入 discovery/matching；无方向回退；本地比较器 100% 覆盖；共享模块需改 L6.1/L6.2，未获批准，故保留第三份私有比较器） | 记录为后续可选重构（需 L6.1/L6.2 批准） |
+| R3 | `code-review` | 两轴；复核最终文档措辞与证据一致性 | Standards PASS / Spec PASS（无阻塞；仅修正确认项为记录性文字） | L3-F 关闭；V63-27/28 标记 PASS；L6.3 Complete |
+
+L6.3 完成记录：L3-A--F 全部关闭。最终回归：根 `npm run typecheck`
+exit 0；capabilities 193 tests、Core 1714 tests 全 pass；capabilities
+整体行 99.70%、分支 98.97%、函数 98.57%，新增 IR/Validator/闭包/
+Resolver 模块行/函数 100%、分支 ≥99.45%。依赖方向扫描无
+Core/L4/P6/SDK 导入。Review：`code-review` 各批次修复后终审 PASS，
+L3-F R3 两轴 PASS；`codebase-design` R1 CHANGES REQUESTED（比较器
+归属）→ 修复后 R2 PASS；`differential-review` 未安装，记录 Not Run。
+代码提交 `33c1cf8`、`abfe471`、`7c8ab6d`、`bfc5e7b` 与比较器重构
+提交；README/台账最终文档提交以 git log 为准。
+
+L3-C 设计补充：`buildSkillClosure` 以完整四字段 ref 为节点，边只来自
+`definition.dependencyRefs`（derived 已与 IR targets 对账），lineage
+不进入运行图；DFS 三色等价检测自循环、间接循环与跨版本循环；同一
+`namespace/skillId/version` 下不同 contentHash 触发
+`content_identity_mismatch`（Registry 已在写入端拒绝，closure 对任意
+exact-read seam 再检测）；依赖按完整 ref 排序、结果为依赖优先拓扑序与
+稳定 fingerprint。闭包默认上限：节点 256、边 512、遍历深度 32、总
+artifact bytes 256000（另有 L3-B 的 IR/诊断上限）。fingerprint 通过
+节点 ref/contentHash、ContractRef、base implementation 身份和 derived
+artifact id/version/schema 固定合同身份；不嵌入 contract schema 内容。
+`createSkillLockedClosureValidator` 通过惰性
+`registry: () => SkillRegistry` 注入，校验给定 **direct** dependency
+集合（Registry publish 传入 definition.dependencyRefs，validator 再
+展开完整传递闭包）与 root requirement，不解析 latest、不产生
+invocation binding；空依赖仍由 Registry 走 L6.1 平凡闭包，不调用 seam。
+L6.1 `LockedClosureValidation` 没有 `unknown` 状态：closure 的 unknown
+（例如 base registration inactive）映射为 `unavailable`，保留诊断，
+不压成 invalid；invalid 仍映射 `dependency_validation_failed`。
+`actualGameVersion` 逐节点匹配与 namespace allow-list 属 L3-D；L3-C
+只校验 requirement 结构/与 root 定义一致，V63-12/V63-14 的证据在
+L3-D。§6.5 的 per-node match result 与 §6.3 的来源路径由 L3-D
+env 和 closure edges 重建，L3-C 不单独物化。closure result 暴露
+validator identity/version；缺失依赖节点以 `skill_not_found` 精确诊断
+表达，Registry seam 只区分 invalid/unavailable。
+
+### L6.3-C Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；closure、cycle、fingerprint、seam、测试 | PASS（无阻塞；null 边界检查、unknown 折叠未记录、默认上限未记录、fingerprint 合同身份、测试缺口等判断项） | null 边界修复；unknown→unavailable 记录；补默认上限/fingerprint/V63-12/14 说明；补 same-version/different-hash、跨版本非循环、base-with-deps、fingerprint 差异、malformed-reader 测试 |
+| R1 | `code-review` | Spec；§6、§10、§11、§12 L3-C、§13.2 D/G、V63-09--16 | FAIL（blocking：unknown 被折叠为 invalid；partial：同逻辑版本不同 hash 冲突未检测） | unknown→unavailable；closure 增加 logical version/contentHash 冲突检测；记录 V63-12/14 属 L3-D 与 §6.5 延迟项 |
+| R2 | `code-review` | Standards；复核 R1 修复、null 边界、覆盖率与文档 | PASS（无阻塞；台账 header/残余分支列举为判断项） | 台账更新；补 null/array limits 与三节点循环测试；dependency-graph 达 100/100/100 |
+| R2 | `code-review` | Spec；复核 unknown→unavailable、逻辑版本冲突、V63-12/14 分工 | PASS（无阻塞；closure result 未暴露 validator identity、dependency_missing 代码、三节点循环标签为判断项） | closure result 增加 validator identity/version；补 A→B→C→A 测试；dependency_missing 语义记录为 skill_not_found 等价诊断 |
+
+L3-B 设计补充：schema 1 不提供通用 local store、loop result collection、
+跨分支合流值或数组索引引用；loop body 的 call outputs 只在该 body 内
+可用，`if` 分支新增值不逃逸。`foreach.itemAs` 是 L4 诊断标签；schema-1
+item 引用始终指最内层 foreach，嵌套循环遮蔽外层 item。该保守规则记录
+为 schema 1 限制，循环结果收集留给后续 IR schema/ADR amendment。
+Validator 的内部 outcome 将 `skill_not_found` 归为 invalid、
+`permission_denied` 归为 unavailable；稳定 diagnostic code 保留细分
+语义，L3-D Resolver 再映射为 `not_found`/`denied`；stale 不属 L3-D，
+由 L4 接纳时检查。
+`validateDataValue` 是 L3-D root input binding 的纯 helper，L3-B 只以
+单元测试覆盖，不声称它已在调用链使用。
+
+### L6.3-B Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；IR/parser/contracts/validator、测试、台账 | FAIL（blocking：`assertSchemaAssignable` 接受非子类型——actual optional/ additional、无界数组对有界 expected；另 7 项判断项） | 收紧 object/array subtype 规则并补负向测试；共享 `SKILL_IR_LIMIT_KEYS`；validator limits 拒绝未知/非正数；parser 非域错误改 `validation_unavailable`；`probe` 改名；invalid ref 的 root 改 null；补状态断言/精确 nodeCount；台账 bounds/覆盖率表述修正 |
+| R1 | `code-review` | Spec；§4、§5、§11、§12 L3-B、§13.2 A/B/C、V63-02--08 | PASS（无阻塞；4 项非阻塞：bounds 记录、无界数组 assignability、failure status 区分、itemAs 语义） | bounds/覆盖率记录修正；array assignability 收紧；failure status 由 L3-D 映射并记录；itemAs 注释与台账说明 |
+| R2 | `code-review` | Standards；复核 subtype 修复、limit keys、fallback、测试 | PASS（无阻塞；invalid-ref root null 断言、台账滞后、残余分支列举为判断项） | 增加 root null 断言；台账 header/batch 更新；残余分支记录 |
+| R2 | `code-review` | Spec；复核 R1 修复与 V63-02--08 | PASS（无阻塞；outputs 表达式形状、台账滞后、`validateDataValue` 提前、诊断 path 为判断项） | 冻结记录明确 outputs 为 typed expression mapping；诊断 path 改 `call.target`；记录 `validateDataValue` 属 L3-D |
 
 ## Decisions
 

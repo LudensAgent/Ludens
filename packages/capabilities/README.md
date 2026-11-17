@@ -4,7 +4,7 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
 发布、生命周期、证据引用和持久化恢复。首期以同仓源码方式消费，不发布
 构建产物。
 
-## 当前状态（L6.2）
+## 当前状态（L6.3）
 
 - `./contracts` 提供最小公共合同：`SkillKind`、`SkillRef`、
   `GameVersion`、`GameVersionRequirement`、`GameVersionMatch` 与
@@ -13,12 +13,17 @@ Ludens 的能力域包，负责 Skill 定义、精确身份、不可变内容、
   canonical content hash；另提供只读 `getCatalogRevision` 一致性 seam。
 - `./discovery` 提供内聚的 `SkillDiscovery` facade：授权范围内
   search/list、精确 read、稳定排序、有界分页、兼容性三态与游标。
+- `./ir/*` / `./validation/*` 是内部 seam：版本化 Skill IR parser、
+  合同解析与静态 Validator。
+- `./resolution` 是可信组合入口：locked-closure 发布门禁、依赖闭包、
+  调用级 Resolver 与不可变 FixedExecutionDescription。
 - `./storage/*` 是内部持久化 seam：内存 Store 与单文件 Store；Store
   不是公共业务管理器。
 - L6.1 已实现并通过 A--F 批次验证；L6.2 已实现 Discovery、版本过滤与
-  Core P7 Provider。最终完成状态与覆盖率例外以唯一台账为准。
-- 本包不包含 IR/Validator/Resolver（L6.3）、L4 执行/P6 桥/Adapter
-  （L6.4）、自动试用与学习（L6.5）或真实游戏集成（L6.6）。
+  Core P7 Provider；L6.3 已实现 IR/Validator/闭包/Resolver 与固定
+  描述。最终完成状态与覆盖率例外以唯一台账为准。
+- 本包不包含 L4 执行/P6 桥/Adapter（L6.4）、自动试用与学习（L6.5）或
+  真实游戏集成（L6.6）。
 
 ## 公共合同
 
@@ -145,6 +150,42 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
 - P7 的 fan-out、cursor、timeout、cancel 与 response budget 仍由现有
   `ResourceService` 管理。
 
+## IR 与静态验证
+
+- `./ir/*` 严格解析 schema 1：sequence/call/if/foreach/repeat、typed
+  value/condition 与 root outputs；拒绝未知 format/schema/节点/字段、
+  `latest`、重复 callId、危险 key 与超限。解析不执行 IR。
+- `./validation/*` 的 `createSkillValidator({ reader, contractResolver,
+  limits })` 校验 kind/execution 表示、合同映射、typed data flow、
+  分支/循环作用域；合同由注入的 `ContractResolver` 解析，schema 不复制
+  进 Skill 定义。
+- 失败返回有界诊断（code/path/relatedRefs）；读取/合同/比较不可用与
+  明确规则违反分开表达。
+
+## 依赖闭包与 Resolver
+
+- `createSkillLockedClosureValidator({ registry, context,
+  contractResolver })` 供 Registry publish 注入：校验给定精确依赖、展开
+  完整传递闭包、检测循环与同逻辑版本不同 contentHash 冲突；返回
+  valid/invalid/unavailable，unknown（如 base registration 不可用）映射
+  unavailable，不压成 invalid。
+- `createSkillResolver({ registry, context, contractResolver, limits? })`
+  的 `resolve(ref, inputs, env)` 是唯一深操作：校验 root inputs、可信
+  `TrustedResolveEnvironment`（actualGameVersion、environmentRevision、
+  namespace scope、binding view、grant、budget）、逐节点
+  namespace/version/binding 与静态预算；失败返回
+  invalid/unknown/unavailable/denied/not_found/stale（`stale` 保留给 L4
+  接纳检查，L6.3 不产生），不产生部分描述。
+- 成功返回不可变 `FixedExecutionDescription`：exact closure/order/
+  edges、IR、base contract/implementation identity、已验证 inputs、env
+  快照、grant、budget request/grant、validator identity 与稳定
+  fingerprint；不含 executionId、程序计数、取消或实际预算消耗。
+- Resolver 不执行 IR、不调用 L4/P6/Adapter、不修改 Registry；
+  `latest`/default pointer 不进入解析路径。derived release 的
+  deprecate/disable 只影响指针与 discovery，exact content 仍可解析；
+  base registration disable/revoke、grant 或 Registry read 权限撤销会
+  阻断新的 resolve。
+
 ## 发布门禁
 
 - 目标必须是存在的精确 base registration（状态 `registered`）或当前
@@ -179,8 +220,11 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
 
 ## 已知限制
 
-- 无 IR/Validator/Resolver；发布只校验已锁定精确依赖集合，不解析
-  `latest`、不生成调用绑定。
+- Resolver 只做 decide 级调用绑定，不执行 IR、不持有运行态；环境/
+  binding/授权是否仍有效的接纳期复核（stale）属于 L4。
+- IR schema 1 不提供通用 local store、循环结果收集、跨分支合流值或
+  数组索引引用；`foreach.itemAs` 只是 L4 诊断标签，循环内 call 结果
+  仅在该 body 内可用。该限制待后续 IR schema/ADR amendment。
 - 无 L7 管理工具、无 P6/L4 执行桥；Discovery/P7 投影不授予执行权限。
 - **目录一致性不是原子快照**：Discovery 在 hydration 前后比较
   `getCatalogRevision`，变化时返回 partial + `catalog_changed` 且不发
@@ -205,8 +249,9 @@ Core 侧 `@ludens/core/extensions/capability-provider` 的
 - `disable` 在没有 release 时可停用 base registration；物理 delete
   不提供。
 - 派生产物以内嵌字符串进入定义；不读取外部 artifact 路径。
-- `lockedClosureValidator` 当前只接收 root、精确依赖和游戏版本要求；
-  artifact 内容校验留给 L6.3。
+- `lockedClosureValidator` 接收 root、精确依赖和游戏版本要求；L6.3 的
+  `createSkillLockedClosureValidator` 会校验 artifact、合同、typed data
+  flow 与闭包，但发布门禁仍不执行 IR，也不生成调用绑定。
 - 无分布式锁、多主复制或跨存储事务。
 - 旧 C 期候选记录含已移除的 `status` 字段时按未知字段 fail closed；
   当前没有已发布持久数据。
@@ -222,11 +267,13 @@ npm test
 node --test --experimental-test-coverage "test/**/*.test.ts"
 ```
 
-L6.2 的定向证据：capabilities 136 tests、Core 1713 tests 全 pass；
-新 discovery 模块行/函数 100%、分支 ≥95.71%；Core P7 provider
-行/分支/函数 100%。测试覆盖合同、canonicalization、Store 恢复/损坏/
-锁/并发、Registry 读写与候选 head 授权、发布与生命周期、Discovery
-可见性/版本三态/分页/cursor/精确读取，以及 Core P7 Provider 的
-descriptor/entry/reference 映射与 ResourceService 路径。修改后的
-`registry.ts` 仍有 L6.1 已批准的既有存储损坏防御分支覆盖率例外，
-L6.2 未新增未覆盖分支；详见唯一台账。
+L6.3 的定向证据：capabilities 193 tests、Core 1714 tests 全 pass；
+根 typecheck exit 0；capabilities 未导入 Core、L4、P6 或游戏 SDK。
+IR/Validator、依赖闭包、locked-closure、Resolver 与固定描述的行/函数
+覆盖均为 100%（`validation/contracts.ts` 分支 99.45%，其余相关模块
+分支 100%）；整体行 99.70%、分支 98.97%、函数 98.57%。测试覆盖合同、
+canonicalization、Store 恢复/损坏/锁/并发、Registry 读写与发布/
+生命周期、Discovery、Core P7 Provider，以及 L6.3 的 IR/合同校验、
+typed data flow、闭包/循环/冲突、发布门禁、调用绑定、固定描述稳定性
+与真实撤销。L6.1 已批准的 `file-store` 锁/暂存防御分支与 `registry.ts`
+三条存储/生命周期防御分支例外仍存在，L6.3 未新增未覆盖分支；详见唯一台账。
