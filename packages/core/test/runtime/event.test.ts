@@ -1152,7 +1152,10 @@ test("an adapter event source is subscribed through the same ingress", async (t)
   assert.equal(fake.listenerCount(), 1);
 
   await fake.emit(
-    signal(session.id, { id: "evt_adapter_source" })
+    signal(session.id, {
+      id: "evt_adapter_source",
+      source: "adapter_source",
+    })
   );
   await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
   assert.equal(provider.requests.length, 1);
@@ -1164,5 +1167,169 @@ test("an adapter event source is subscribed through the same ingress", async (t)
   assert.equal(records.turns[0].trigger.type, "game_event");
 
   await runtime.closeSession(session.id);
+  assert.equal(fake.listenerCount(), 0);
+});
+
+test("an adapter event source enforces per-Session binding identity", async (t) => {
+  const provider = createFakeProvider([textResponse("adapter event")]);
+  const fake = createFakeSource("adapter_source");
+  const diagnostics: string[] = [];
+  const adapter: GameAdapterPort = {
+    manifest: {
+      adapterId: "adapter_a",
+      gameId: "game_1",
+      extensionVersion: "1.0.0",
+      capabilities: [],
+      eventTypes: ["entity_spotted"],
+    },
+    getResourceProviders: () => [],
+    getEventSource: () => fake.source,
+    getEventNormalizer: () => fake.normalizer,
+  };
+  const harness = await createRuntimeHarness(provider, profiles, {
+    adapter: {
+      adapter,
+      binding,
+      principalKey: "user_1",
+    },
+    events: {
+      onEventDiagnostic: (diagnostic) => diagnostics.push(diagnostic.kind),
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_adapter_binding",
+  });
+
+  await fake.emit(
+    signal("session_foreign", {
+      id: "evt_foreign",
+      source: "adapter_source",
+      sourceEpoch: "epoch-1",
+      sourceEventId: "event-1",
+      sequence: 1,
+    })
+  );
+  assert.equal(diagnostics.includes("stale_session"), true);
+  assert.equal(provider.requests.length, 0);
+
+  const accepted = signal(session.id, {
+    id: "evt_bound",
+    source: "adapter_source",
+    sourceEpoch: "epoch-1",
+    sourceEventId: "event-1",
+    sequence: 1,
+  });
+  await fake.emit(accepted);
+  await fake.emit(accepted);
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 1);
+  assert.equal(diagnostics.includes("duplicate_event"), true);
+
+  await fake.emit(
+    signal(session.id, {
+      id: "evt_stale_epoch",
+      source: "adapter_source",
+      sourceEpoch: "epoch-0",
+      sourceEventId: "event-0",
+      sequence: 0,
+    })
+  );
+  assert.equal(diagnostics.includes("stale_epoch"), true);
+
+  await runtime.closeSession(session.id);
+});
+
+test("a shared adapter event source is bound and released per Session", async (t) => {
+  const fake = createFakeSource("shared_adapter_source");
+  const providerA = createFakeProvider([textResponse("a")]);
+  const providerB = createFakeProvider([textResponse("b")]);
+  const diagnosticsB: string[] = [];
+  const adapterFor = (adapterId: string): GameAdapterPort => ({
+    manifest: {
+      adapterId,
+      gameId: "game_1",
+      extensionVersion: "1.0.0",
+      capabilities: [],
+      eventTypes: ["entity_spotted"],
+    },
+    getResourceProviders: () => [],
+    getEventSource: () => fake.source,
+    getEventNormalizer: () => fake.normalizer,
+  });
+  const harnessA = await createRuntimeHarness(providerA, profiles, {
+    adapter: {
+      adapter: adapterFor("adapter_a"),
+      binding,
+      principalKey: "user_1",
+    },
+  });
+  const harnessB = await createRuntimeHarness(providerB, profiles, {
+    adapter: {
+      adapter: adapterFor("adapter_b"),
+      binding: { ...binding, adapterId: "adapter_b" },
+      principalKey: "user_1",
+    },
+    events: {
+      onEventDiagnostic: (diagnostic) => diagnosticsB.push(diagnostic.kind),
+    },
+  });
+  t.after(harnessA.cleanup);
+  t.after(harnessB.cleanup);
+  const runtimeA = createMindRuntimeInst(harnessA.options);
+  const runtimeB = createMindRuntimeInst(harnessB.options);
+  t.after(() => runtimeA.shutdown());
+  t.after(() => runtimeB.shutdown());
+
+  const sessionA = await runtimeA.createSession({
+    worldSessionId: "world_shared_a",
+  });
+  const sessionB = await runtimeB.createSession({
+    worldSessionId: "world_shared_b",
+  });
+  assert.equal(fake.listenerCount(), 2);
+
+  await fake.emit(
+    signal(sessionA.id, {
+      id: "evt_shared_a",
+      source: "shared_adapter_source",
+      sourceEpoch: "epoch-1",
+      sourceEventId: "shared-a-1",
+      sequence: 1,
+    })
+  );
+  await waitForWakeupRun(
+    runtimeA,
+    providerA,
+    harnessA.storage,
+    sessionA.id,
+    1
+  );
+  assert.equal(providerB.requests.length, 0);
+  assert.equal(diagnosticsB.includes("stale_session"), true);
+
+  await runtimeA.closeSession(sessionA.id);
+  assert.equal(fake.listenerCount(), 1);
+
+  await fake.emit(
+    signal(sessionB.id, {
+      id: "evt_shared_b",
+      source: "shared_adapter_source",
+      sourceEpoch: "epoch-1",
+      sourceEventId: "shared-b-1",
+      sequence: 1,
+    })
+  );
+  await waitForWakeupRun(
+    runtimeB,
+    providerB,
+    harnessB.storage,
+    sessionB.id,
+    1
+  );
+
+  await runtimeB.closeSession(sessionB.id);
   assert.equal(fake.listenerCount(), 0);
 });

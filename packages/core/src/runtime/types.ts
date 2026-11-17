@@ -241,7 +241,12 @@ export interface MindRuntimeSessionEventSource {
 export interface MindRuntimeEventOptions {
   /** Reports stale/duplicate/gap/queue diagnostics from bound sources. */
   onEventDiagnostic?: (diagnostic: SessionEventDiagnostic) => void;
-  /** Borrowed explicit sources in addition to the active adapter's source. */
+  /**
+   * Borrowed explicit ingresses in addition to the active adapter's source.
+   * The caller owns their Session routing and isolation contract; the runtime
+   * subscribes them without a per-Session binding. Use `sourcesForSession` or
+   * the adapter source when Core must own the binding identity.
+   */
   sources?: readonly MindRuntimeEventSourceOptions[];
 
   /**
