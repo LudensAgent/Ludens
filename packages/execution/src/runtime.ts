@@ -306,6 +306,36 @@ async function settleAdapterEffects(
 }
 
 /**
+ * Replace a recovered operation's previously recorded consumed effects with
+ * its confirmed effects. The prior call output at the same path is the exact
+ * provenance for what that operation contributed to the flat report list.
+ */
+function replaceObservedEffects(
+  observed: readonly AdapterEffectDeclaration[],
+  previous: readonly AdapterEffectDeclaration[],
+  next: readonly AdapterEffectDeclaration[],
+): AdapterEffectDeclaration[] {
+  const amounts = new Map<string, number>();
+  const accumulate = (
+    effects: readonly AdapterEffectDeclaration[],
+    sign: 1 | -1,
+  ): void => {
+    for (const effect of effects) {
+      amounts.set(
+        effect.effectKey,
+        (amounts.get(effect.effectKey) ?? 0) + sign * effect.amount,
+      );
+    }
+  };
+  accumulate(observed, 1);
+  accumulate(previous, -1);
+  accumulate(next, 1);
+  return [...amounts].flatMap(([effectKey, amount]) =>
+    amount === 0 ? [] : [{ effectKey, amount }],
+  );
+}
+
+/**
  * Ask the Adapter for a dispatched operation's definitive outcome. Only a
  * known result for the exact requested operation id is accepted; anything
  * else leaves the operation unknown and it is never replayed.
@@ -559,12 +589,19 @@ export function createSkillExecutionRuntime(
    * Query the Adapter for a previously dispatched operation and fold the
    * confirmed fact into the material. Returning null means the outcome cannot
    * be confirmed and the operation must stay unknown rather than replay.
+   * A confirmed nested result is folded into the program and the IR walk is
+   * resumed; only a confirmed base root, or an unconfirmable operation, ends
+   * the execution here.
    */
   const reconcilePending = async (
     material: ExecutionMaterial,
     input: SkillExecutionStartInput,
     signal: AbortSignal,
-  ): Promise<SkillExecutionStartOutcome | null> => {
+  ): Promise<
+    | { readonly kind: "outcome"; readonly outcome: SkillExecutionStartOutcome }
+    | { readonly kind: "resume"; readonly material: ExecutionMaterial }
+    | null
+  > => {
     const pending = material.program.pendingOperation;
     if (pending === undefined || pending.status !== "dispatching") {
       // A prepared operation was never dispatched, so the Adapter has no
@@ -584,7 +621,26 @@ export function createSkillExecutionRuntime(
     const rootNode = material.description.nodes.find((node) =>
       sameSkillRef(node.ref, material.description.root),
     );
-    const ref = rootNode?.ref ?? material.description.root;
+    const root = rootNode?.ref ?? material.description.root;
+    const priorReport = material.report.calls.find(
+      (call) => call.path === pending.path,
+    );
+    const alreadyReported = priorReport !== undefined;
+    // An older checkpoint may lack the persisted identity, but a call report
+    // recorded during the original run still carries it.
+    const ref = pending.ref ?? priorReport?.ref ?? root;
+    const callId = pending.callId ?? priorReport?.callId ?? pending.path;
+    // A derived root must continue walking its IR after the pending nested
+    // call is reconciled. Only a base root is finished by this operation.
+    const resumesIr = !needsReconciliation && rootNode?.kind === "derived";
+    // An unconfirmed boundary leaves the derived execution unfinished: the
+    // remaining IR cannot run and the call cannot be confirmed complete. Park
+    // it as unknown even when the Adapter reports the operation completed.
+    const parksDerivedExecution =
+      !unknownOutcome &&
+      needsReconciliation &&
+      rootNode?.kind === "derived";
+    const reportStatus = parksDerivedExecution ? "unknown" : status;
     const reserved = reservedDeclarations(material.budget);
     let budget = material.budget;
     if (!unknownOutcome && result.effectsKnown) {
@@ -603,7 +659,7 @@ export function createSkillExecutionRuntime(
     }
     const callOutput: CallOutput = {
       path: pending.path,
-      callId: pending.path,
+      callId,
       ref,
       status: result.status,
       ...(result.output === undefined ? {} : { output: result.output }),
@@ -611,43 +667,97 @@ export function createSkillExecutionRuntime(
       observedAt: result.observedAt,
       evidence: [...result.evidence],
       consumedEffects: [...result.consumedEffects],
+      effectsKnown: result.effectsKnown,
+      ...(result.error === undefined ? {} : { error: result.error }),
     };
-    const alreadyReported = material.report.calls.some(
-      (call) => call.path === pending.path,
+    const callReport: ExecutionCallReport = {
+      path: pending.path,
+      callId,
+      ref,
+      kind: "base",
+      status: result.status,
+      operationId: pending.operationId,
+      summary: result.summary,
+      observedAt: result.observedAt,
+      evidence: [...result.evidence],
+      consumedEffects: [...result.consumedEffects],
+    };
+    const confirmed = !needsReconciliation;
+    // A confirmed lookup supersedes an earlier unknown record for the same
+    // call; an unconfirmed one must not rewrite the recorded evidence.
+    const calls = !alreadyReported
+      ? [...material.report.calls, callReport]
+      : confirmed
+        ? material.report.calls.map((call) =>
+            call.path === pending.path ? callReport : call,
+          )
+        : material.report.calls;
+    const priorConsumedEffects =
+      material.program.calls[pending.path]?.consumedEffects ?? [];
+    const observedEffects = !alreadyReported
+      ? [...material.report.observedEffects, ...result.consumedEffects]
+      : confirmed
+        ? replaceObservedEffects(
+            material.report.observedEffects,
+            priorConsumedEffects,
+            result.consumedEffects,
+          )
+        : material.report.observedEffects;
+    // An unconfirmed lookup must not rewrite the call output that the report
+    // already reflects; only a confirmed result supersedes it.
+    const reconciledCalls =
+      alreadyReported && !confirmed
+        ? material.program.calls
+        : {
+            ...material.program.calls,
+            [pending.path]: callOutput,
+          };
+    const boundaryUnknown = Object.values(reconciledCalls).some(
+      (call) => call.effectsKnown === false,
     );
-    const calls = alreadyReported
-      ? material.report.calls
-      : [
-          ...material.report.calls,
-          {
-            path: pending.path,
-            callId: pending.path,
-            ref,
-            kind: rootNode?.kind ?? ("base" as const),
-            status: result.status,
-            operationId: pending.operationId,
-            summary: result.summary,
-            observedAt: result.observedAt,
-            evidence: [...result.evidence],
-            consumedEffects: [...result.consumedEffects],
-          },
-        ];
-    const observedEffects = alreadyReported
-      ? material.report.observedEffects
-      : [
-          ...material.report.observedEffects,
-          ...result.consumedEffects,
-        ];
+    if (resumesIr) {
+      const resumed: ExecutionMaterial = {
+        ...material,
+        executionId: input.executionId,
+        program: {
+          ...material.program,
+          phase: "running",
+          calls: reconciledCalls,
+          pendingOperation: undefined,
+        },
+        budget,
+        report: {
+          ...material.report,
+          executionId: input.executionId,
+          // A previously parked unknown report must not keep its terminal
+          // error, stop reason, or end time once the operation is confirmed
+          // and the IR walk resumes.
+          status: "running",
+          error: undefined,
+          stopReason: undefined,
+          endedAt: undefined,
+          calls,
+          observedEffects,
+          budgetConsumed: budget,
+          completeness: "unknown",
+        },
+        version: material.version + 1,
+        updatedAt: clock(),
+      };
+      try {
+        await store.update(resumed, material.version);
+      } catch {
+        return null;
+      }
+      return { kind: "resume", material: resumed };
+    }
     const next: ExecutionMaterial = {
       ...material,
       executionId: input.executionId,
       program: {
         ...material.program,
-        phase: status,
-        calls: {
-          ...material.program.calls,
-          [pending.path]: callOutput,
-        },
+        phase: reportStatus,
+        calls: reconciledCalls,
         ...(needsReconciliation
           ? { pendingOperation: pending }
           : { pendingOperation: undefined }),
@@ -656,17 +766,24 @@ export function createSkillExecutionRuntime(
       report: {
         ...material.report,
         executionId: input.executionId,
-        status,
-        ...(unknownOutcome
+        status: reportStatus,
+        ...(unknownOutcome || parksDerivedExecution
           ? {
               error: {
                 code: "operation_unknown",
-                message: result.summary,
+                message: parksDerivedExecution
+                  ? "the Adapter operation's effect boundary is unconfirmed"
+                  : result.summary,
               },
               stopReason: "unknown_side_effect_pending_reconciliation",
             }
           : status === "completed"
-            ? { error: undefined, stopReason: undefined }
+            ? {
+                error: undefined,
+                ...(boundaryUnknown || !result.effectsKnown
+                  ? { stopReason: "effect_boundary_unknown" }
+                  : { stopReason: undefined }),
+              }
             : {
                 error: {
                   code: result.error?.code ?? "operation_failed",
@@ -674,17 +791,18 @@ export function createSkillExecutionRuntime(
                 },
                 stopReason: "adapter_reconciled",
               }),
-        ...(unknownOutcome
-          ? {}
+        ...(unknownOutcome || parksDerivedExecution
+          ? { endedAt: undefined }
           : { endedAt: clock() }),
         calls,
         observedEffects,
         budgetConsumed: budget,
-        completeness: unknownOutcome
-          ? "unknown"
-          : status === "completed"
-            ? "complete"
-            : "partial",
+        completeness:
+          needsReconciliation || boundaryUnknown
+            ? "unknown"
+            : status === "completed"
+              ? "complete"
+              : "partial",
       },
       version: material.version + 1,
       updatedAt: clock(),
@@ -695,10 +813,13 @@ export function createSkillExecutionRuntime(
       return null;
     }
     return {
-      kind: "accepted",
-      executionId: input.executionId,
-      status,
-      summary: summaryFor(next),
+      kind: "outcome",
+      outcome: {
+        kind: "accepted",
+        executionId: input.executionId,
+        status: reportStatus,
+        summary: summaryFor(next),
+      },
     };
   };
 
@@ -1060,8 +1181,10 @@ export function createSkillExecutionRuntime(
         ...current.program,
         pendingOperation: {
           path,
+          callId,
           operationId,
           implementation: implementation.identity,
+          ref: node.ref,
           status: "prepared",
           preparedAt: clock(),
         },
@@ -1073,8 +1196,10 @@ export function createSkillExecutionRuntime(
         ...current.program,
         pendingOperation: {
           path,
+          callId,
           operationId,
           implementation: implementation.identity,
+          ref: node.ref,
           status: "dispatching",
           preparedAt: current.program.pendingOperation?.preparedAt ?? clock(),
         },
@@ -1667,7 +1792,7 @@ export function createSkillExecutionRuntime(
         signal.addEventListener("abort", forwardAbort, { once: true });
       }
     }
-    const material = await loadMaterial(
+    let material = await loadMaterial(
       input.executionId,
       input.materialRef,
     );
@@ -1712,7 +1837,10 @@ export function createSkillExecutionRuntime(
       controller.signal,
     );
     if (reconciled !== null) {
-      return reconciled;
+      if (reconciled.kind === "outcome") {
+        return reconciled.outcome;
+      }
+      material = reconciled.material;
     }
     if (isTerminalStatus(material.report.status)) {
       return {

@@ -275,6 +275,15 @@ function assertProgramShape(value: unknown, path: string): void {
         `${path}.pendingOperation.implementation must be an object`,
       );
     }
+    if (pending.callId !== undefined) {
+      assertNonEmptyString(
+        pending.callId,
+        `${path}.pendingOperation.callId`,
+      );
+    }
+    if (pending.ref !== undefined) {
+      assertRefShape(pending.ref, `${path}.pendingOperation.ref`);
+    }
   }
 }
 

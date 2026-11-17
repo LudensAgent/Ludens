@@ -19,6 +19,8 @@ import {
 } from "@ludens/execution";
 import type {
   CallOutput,
+  ExecutionMaterial,
+  ExecutionMaterialStore,
   SkillExecutionRuntime,
   SkillExecutionStartOutcome,
 } from "@ludens/execution";
@@ -26,6 +28,7 @@ import { interpretSkillIr } from "@ludens/execution/interpreter";
 import {
   BASE_REF,
   DERIVED_REF,
+  IMPLEMENTATION,
   allowAllGrants,
   completedResult,
   createFakeAdapter,
@@ -958,6 +961,463 @@ test("resumed loop iterations are not charged again", async () => {
   assert.equal(stored?.budget.loopIterations, 0);
   assert.equal(adapter.invocations.length, 0);
   await runtime.shutdown();
+});
+
+interface CrashHarness {
+  readonly store: ExecutionMaterialStore;
+  readonly crashed: Promise<void>;
+  crashWhen(predicate: (material: ExecutionMaterial) => boolean): void;
+  /** Simulate a fresh process over the last successfully persisted state. */
+  recover(): void;
+}
+
+/**
+ * Wrap a material store and make persistence fail from a chosen snapshot on,
+ * exactly like a process that dies between two durable writes. The snapshot
+ * that would have been written is never stored, so the restart reads the
+ * preceding state.
+ */
+function createCrashHarness(inner: ExecutionMaterialStore): CrashHarness {
+  let predicate: ((material: ExecutionMaterial) => boolean) | undefined;
+  let dead = false;
+  let signalCrash: () => void = () => undefined;
+  const crashed = new Promise<void>((resolve) => {
+    signalCrash = resolve;
+  });
+  const store: ExecutionMaterialStore = {
+    create: (material) => inner.create(material),
+    get: (materialRef) => inner.get(materialRef),
+    findByExecutionId: (executionId) => inner.findByExecutionId(executionId),
+    listPending: (limit) => inner.listPending(limit),
+    delete: (materialRef) => inner.delete(materialRef),
+    async update(material, expectedVersion) {
+      if (dead) {
+        throw new Error("simulated crash: persistence is unavailable");
+      }
+      if (predicate?.(material) === true) {
+        dead = true;
+        signalCrash();
+        throw new Error("simulated crash: write did not reach the store");
+      }
+      await inner.update(material, expectedVersion);
+    },
+  };
+  return {
+    store,
+    crashed,
+    crashWhen(next) {
+      predicate = next;
+    },
+    recover() {
+      dead = false;
+      predicate = undefined;
+    },
+  };
+}
+
+function createHarnessMaterial(
+  description: FixedExecutionDescription,
+  materialRef: string,
+): ExecutionMaterial {
+  return createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: { portId: "port.test", scopeId: "s1" },
+    environment: environment(),
+    clock: () => 1_000,
+  });
+}
+
+test("a crash after a nested dispatch reconciles by operation id and resumes", async () => {
+  const ir = document(sequence(call("c1"), call("c2")), {
+    value: callRef("c1", "gathered"),
+  });
+  const description = irFixedDescription(ir, [BASE_REF], { inputs: {} });
+  const adapter = createFakeAdapter({
+    getOperationStatus: async (operationId) => ({
+      status: "known",
+      result: completedResult(operationId, { gathered: 7 }),
+    }),
+  });
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:crash-nested",
+  });
+  const material = createHarnessMaterial(description, materialRef);
+  const inner = createInMemoryExecutionMaterialStore();
+  const harness = createCrashHarness(inner);
+  await harness.store.create(material);
+  // The call result is recorded only after `invoke` returned; failing this
+  // write leaves the persisted checkpoint at `dispatching`.
+  harness.crashWhen(
+    (state) =>
+      state.program.pendingOperation === undefined &&
+      state.program.calls["root/steps[0]"] !== undefined,
+  );
+  const first = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 2_000,
+  });
+  await first.start({
+    executionId: "exec-crash-nested",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await harness.crashed;
+  await first.shutdown();
+  const crashedState = await inner.findByExecutionId("exec-crash-nested");
+  assert.equal(crashedState?.program.pendingOperation?.status, "dispatching");
+  assert.equal(adapter.invocations.length, 1);
+  const dispatchedId = adapter.invocations[0]!;
+
+  harness.recover();
+  const second = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 3_000,
+  });
+  await second.start({
+    executionId: "exec-crash-nested",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(
+    second,
+    "exec-crash-nested",
+    "completed",
+  );
+  assert.equal(status?.completeness, "complete");
+  assert.equal(adapter.invocations[0], dispatchedId);
+  assert.equal(
+    adapter.invocations.filter((operationId) => operationId === dispatchedId)
+      .length,
+    1,
+  );
+  assert.equal(adapter.invocations.length, 2);
+  const stored = await inner.findByExecutionId("exec-crash-nested");
+  assert.equal(stored?.program.pendingOperation, undefined);
+  assert.deepEqual(
+    stored?.report.calls.map((entry) => entry.path),
+    ["root/steps[0]", "root/steps[1]"],
+  );
+  assert.equal(stored?.report.calls[0]?.kind, "base");
+  assert.equal(stored?.report.calls[0]?.ref.skillId, BASE_REF.skillId);
+  assert.equal(stored?.report.calls[0]?.callId, "c1");
+  assert.deepEqual(stored?.report.output, { value: 7 });
+  await second.shutdown();
+});
+
+test("a parked unknown nested operation resumes without stale terminal facts", async () => {
+  const ir = document(sequence(call("c1"), call("c2")), {
+    value: callRef("c1", "gathered"),
+  });
+  const description = irFixedDescription(ir, [BASE_REF], { inputs: {} });
+  const unconfirmed = createFakeAdapter({
+    getOperationStatus: async (operationId) => ({
+      status: "known",
+      result: {
+        ...completedResult(operationId, { gathered: 5 }),
+        consumedEffects: [{ effectKey: "item.wood", amount: 5 }],
+        effectsKnown: false,
+      },
+    }),
+  });
+  const adapter = createFakeAdapter({
+    getOperationStatus: async (operationId) => ({
+      status: "known",
+      result: completedResult(operationId, { gathered: 7 }),
+    }),
+  });
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:parked-nested",
+  });
+  const base = createHarnessMaterial(description, materialRef);
+  const priorCall = {
+    path: "root/steps[0]",
+    callId: "c1",
+    ref: BASE_REF,
+    status: "unknown" as const,
+    summary: "pending lookup",
+    observedAt: 1_200,
+    evidence: [],
+    consumedEffects: [{ effectKey: "item.wood", amount: 2 }],
+    // The prior call was status-unknown but its effects were known; the new
+    // lookup reports completed with an unconfirmed boundary. The parked
+    // execution must still report completeness unknown.
+    effectsKnown: true,
+    error: { code: "operation_unknown", message: "pending lookup" },
+  };
+  const parked: ExecutionMaterial = {
+    ...base,
+    executionId: "exec-parked-nested",
+    program: {
+      ...base.program,
+      phase: "unknown",
+      calls: { "root/steps[0]": priorCall },
+      // An older checkpoint carries no callId/ref; the prior call report is
+      // the exact identity source during reconciliation.
+      pendingOperation: {
+        path: "root/steps[0]",
+        operationId: "op-parked-nested",
+        implementation: IMPLEMENTATION,
+        status: "dispatching",
+        preparedAt: 1_000,
+      },
+    },
+    report: {
+      ...base.report,
+      executionId: "exec-parked-nested",
+      status: "unknown",
+      calls: [
+        {
+          path: "root/steps[0]",
+          callId: "c1",
+          ref: BASE_REF,
+          kind: "base",
+          status: "unknown",
+          operationId: "op-parked-nested",
+          summary: "pending lookup",
+          observedAt: 1_200,
+          evidence: [],
+          consumedEffects: [{ effectKey: "item.wood", amount: 2 }],
+        },
+      ],
+      observedEffects: [{ effectKey: "item.wood", amount: 2 }],
+      error: { code: "operation_unknown", message: "pending lookup" },
+      stopReason: "unknown_side_effect_pending_reconciliation",
+      endedAt: 1_500,
+      completeness: "unknown",
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(parked);
+  // A first lookup cannot confirm the effect boundary: it must stay parked
+  // and must not rewrite the recorded call or observed effects.
+  const first = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const firstOutcome = await first.start({
+    executionId: "exec-parked-nested",
+    materialRef,
+    adapter: unconfirmed.port,
+    grantAuthority: allowAllGrants,
+  });
+  const stillParked = await store.findByExecutionId("exec-parked-nested");
+  // The Adapter confirmed its operation, but the effect boundary and the
+  // remaining IR are unresolved: the derived execution must stay unknown.
+  assert.equal(firstOutcome.kind, "accepted");
+  if (firstOutcome.kind === "accepted") {
+    assert.equal(firstOutcome.status, "unknown");
+    assert.equal(firstOutcome.status, stillParked?.report.status);
+  }
+  assert.equal(stillParked?.report.status, "unknown");
+  assert.equal(stillParked?.report.completeness, "unknown");
+  assert.equal(
+    stillParked?.report.stopReason,
+    "unknown_side_effect_pending_reconciliation",
+  );
+  assert.equal(stillParked?.report.error?.code, "operation_unknown");
+  assert.equal(stillParked?.report.endedAt, undefined);
+  assert.equal(stillParked?.program.phase, "unknown");
+  assert.equal(
+    stillParked?.program.pendingOperation?.status,
+    "dispatching",
+  );
+  assert.deepEqual(
+    stillParked?.program.calls["root/steps[0]"]?.consumedEffects,
+    [{ effectKey: "item.wood", amount: 2 }],
+  );
+  assert.deepEqual(stillParked?.report.observedEffects, [
+    { effectKey: "item.wood", amount: 2 },
+  ]);
+  assert.equal(unconfirmed.invocations.length, 0);
+  await first.shutdown();
+
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 3_000 });
+  await runtime.start({
+    executionId: "exec-parked-nested",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(
+    runtime,
+    "exec-parked-nested",
+    "completed",
+  );
+  assert.equal(status?.completeness, "complete");
+  assert.equal(status?.error, undefined);
+  assert.equal(adapter.invocations.length, 1);
+  assert.notEqual(adapter.invocations[0], "op-parked-nested");
+  const stored = await store.findByExecutionId("exec-parked-nested");
+  assert.equal(stored?.report.stopReason, undefined);
+  assert.deepEqual(stored?.report.output, { value: 7 });
+  assert.deepEqual(
+    stored?.report.calls.map((entry) => entry.path),
+    ["root/steps[0]", "root/steps[1]"],
+  );
+  assert.equal(stored?.report.calls[0]?.status, "completed");
+  assert.equal(stored?.report.calls[0]?.callId, "c1");
+  assert.deepEqual(stored?.report.calls[0]?.consumedEffects, []);
+  // The confirmed lookup supersedes the prior unknown effect observation.
+  assert.deepEqual(stored?.report.observedEffects, []);
+  assert.equal(stored?.program.calls["root/steps[0]"]?.status, "completed");
+  await runtime.shutdown();
+});
+
+test("a crash before an iteration completion reuses the saved call and re-charges once", async () => {
+  const ir = document({
+    type: "foreach",
+    over: inputRef("items"),
+    itemAs: "item",
+    maxItems: 3,
+    body: call("loopCall"),
+  });
+  const description = irFixedDescription(ir, [BASE_REF], {
+    inputs: { items: [{ id: 1 }, { id: 2 }, { id: 3 }] },
+    maxLoopIterations: 8,
+  });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:crash-loop",
+  });
+  const material = createHarnessMaterial(description, materialRef);
+  const inner = createInMemoryExecutionMaterialStore();
+  const harness = createCrashHarness(inner);
+  await harness.store.create(material);
+  // Fail the write that would have marked iteration 0 complete.
+  harness.crashWhen(
+    (state) => state.program.completedLoopIterations?.length === 1,
+  );
+  const first = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 2_000,
+  });
+  await first.start({
+    executionId: "exec-crash-loop",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await harness.crashed;
+  await first.shutdown();
+  const crashedState = await inner.findByExecutionId("exec-crash-loop");
+  assert.deepEqual(crashedState?.program.completedLoopIterations, []);
+  assert.equal(crashedState?.budget.loopIterations, 1);
+  assert.notEqual(
+    crashedState?.program.calls["root/body[i=0]"],
+    undefined,
+  );
+  assert.equal(adapter.invocations.length, 1);
+  const firstId = adapter.invocations[0]!;
+
+  harness.recover();
+  const second = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 3_000,
+  });
+  await second.start({
+    executionId: "exec-crash-loop",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  const status = await waitForStatus(second, "exec-crash-loop", "completed");
+  assert.equal(status?.completeness, "complete");
+  assert.equal(
+    adapter.invocations.filter((operationId) => operationId === firstId)
+      .length,
+    1,
+  );
+  assert.equal(adapter.invocations.length, 3);
+  const stored = await inner.findByExecutionId("exec-crash-loop");
+  assert.equal(stored?.report.calls.length, 3);
+  const replayedIteration = stored?.program.calls["root/body[i=0]"];
+  assert.equal(replayedIteration?.status, "completed");
+  assert.deepEqual(replayedIteration?.output, { gathered: 1 });
+  assert.equal(replayedIteration?.evidence.length, 1);
+  // The interrupted iteration 0 is charged again on resume; completed
+  // iterations are not. This is the documented mid-loop budget window.
+  assert.equal(stored?.budget.loopIterations, 4);
+  await second.shutdown();
+});
+
+test("a crash after prepare retries the same operation id without replay", async () => {
+  const description = fixedDescription();
+  let lookups = 0;
+  const adapter = createFakeAdapter({
+    effects: [{ effectKey: "item.wood", amount: 2 }],
+    invoke: async (request) => ({
+      ...completedResult(request.operationId),
+      consumedEffects: [{ effectKey: "item.wood", amount: 2 }],
+    }),
+    reserveEffect: async () => ({ kind: "reserved" }),
+    settleEffect: async () => undefined,
+    getOperationStatus: async () => {
+      lookups += 1;
+      return { status: "unknown", reason: "prepared was never dispatched" };
+    },
+  });
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:crash-prepared",
+  });
+  const material = createHarnessMaterial(description, materialRef);
+  const inner = createInMemoryExecutionMaterialStore();
+  const harness = createCrashHarness(inner);
+  await harness.store.create(material);
+  // Fail the write that would have marked the operation `dispatching`, so the
+  // persisted checkpoint stays `prepared` and the Adapter was never invoked.
+  harness.crashWhen(
+    (state) => state.program.pendingOperation?.status === "dispatching",
+  );
+  const first = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 2_000,
+  });
+  await first.start({
+    executionId: "exec-crash-prepared",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await harness.crashed;
+  await first.shutdown();
+  const crashedState = await inner.findByExecutionId("exec-crash-prepared");
+  assert.equal(crashedState?.program.pendingOperation?.status, "prepared");
+  assert.equal(crashedState?.budget.calls, 1);
+  assert.equal(adapter.invocations.length, 0);
+  assert.equal(adapter.reservations.length, 1);
+  const operationId = crashedState?.program.pendingOperation?.operationId;
+  assert.equal(typeof operationId, "string");
+
+  harness.recover();
+  const second = createSkillExecutionRuntime({
+    store: harness.store,
+    clock: () => 3_000,
+  });
+  const resumed = await second.start({
+    executionId: "exec-crash-prepared",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(resumed.kind, "accepted", JSON.stringify(resumed));
+  await waitForStatus(second, "exec-crash-prepared", "completed");
+  assert.equal(lookups, 0);
+  assert.deepEqual(adapter.invocations, [operationId]);
+  assert.deepEqual(adapter.reservations, [operationId, operationId]);
+  assert.deepEqual(adapter.settlements, [operationId]);
+  const stored = await inner.findByExecutionId("exec-crash-prepared");
+  assert.equal(stored?.budget.calls, 1);
+  assert.deepEqual(stored?.budget.effects["item.wood"], {
+    reserved: 0,
+    consumed: 2,
+  });
+  await second.shutdown();
 });
 
 test("nested untried paths propagate to the parent report", async () => {

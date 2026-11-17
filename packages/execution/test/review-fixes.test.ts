@@ -988,7 +988,7 @@ test("an action whose namespace is withdrawn is denied before dispatch", async (
   await runtime.shutdown();
 });
 
-test("reconciliation does not duplicate an already recorded call report", async () => {
+test("reconciliation replaces an already recorded call report without duplicating it", async () => {
   const { store, runtime } = fixture();
   const adapter = createFakeAdapter({
     getOperationStatus: async (operationId) => ({
@@ -1010,7 +1010,10 @@ test("reconciliation does not duplicate an already recorded call report", async 
   });
   const stored = await store.findByExecutionId("exec-reconcile-recorded");
   assert.equal(stored?.report.calls.length, 1);
-  assert.equal(stored?.report.calls[0]?.summary, "already recorded");
+  // The confirmed lookup supersedes the earlier record instead of leaving a
+  // stale summary beside the reconciled operation.
+  assert.equal(stored?.report.calls[0]?.summary, "operation completed");
+  assert.equal(stored?.report.calls[0]?.status, "completed");
   await runtime.shutdown();
 });
 
