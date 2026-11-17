@@ -12,13 +12,18 @@
  * additive and no Memory/Knowledge consumer exists yet; L5.1/L5.2 compile
  * consumers validate the seam before it is declared stable at 1.0.
  *
+ * 0.2.0 adds controlled domain generics, trusted expected-domain parsers and
+ * minimal operation declarations. The default known provider domains remain
+ * memory/knowledge; identity `contractVersion` values are opaque strings, so
+ * existing 0.1.0 fixtures stay valid.
+ *
  * Compatibility policy: parsers reject unknown fields deliberately, so
  * adding a field is a coordinated minor-version change that updates all L5
  * producers/consumers in the same workspace change; removing or renaming a
  * field requires a major-version change and an ADR update. A parser never
  * silently drops an unknown field to fake backward compatibility.
  */
-export const CONTRACT_VERSION = "0.1.0" as const;
+export const CONTRACT_VERSION = "0.2.0" as const;
 
 export const RESOURCE_SCOPE_TYPES = [
   "global",

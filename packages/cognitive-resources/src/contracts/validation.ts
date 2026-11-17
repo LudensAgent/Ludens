@@ -5,6 +5,12 @@
 
 import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
 import {
+  DOMAIN_OPERATION_DECLARATION_KEYS,
+  OPERATION_SCHEMA_REF_KEYS,
+  type DomainOperationDeclaration,
+  type OperationSchemaRef,
+} from "@ludens/cognitive-resources/contracts/operations";
+import {
   DOMAIN_PROVIDER_IDENTITY_KEYS,
   PROVIDER_DOMAINS,
   PROVIDER_HEALTH_STATUSES,
@@ -39,6 +45,10 @@ import {
 
 const MAX_EXCERPT_CHARS = 512;
 const MAX_ISSUE_MESSAGE_CHARS = 1_000;
+const MAX_OPERATION_ID_CHARS = 200;
+const MAX_OPERATION_CONTRACT_VERSION_CHARS = 100;
+const MAX_SCHEMA_ID_CHARS = 500;
+const MAX_SCHEMA_REVISION_CHARS = 200;
 
 function invalid(path: string, message: string): DomainProviderError {
   return new DomainProviderError(
@@ -86,6 +96,18 @@ function readNonEmptyString(value: unknown, path: string): string {
     throw invalid(path, "must be a non-empty string");
   }
   return value;
+}
+
+function readBoundedString(
+  value: unknown,
+  path: string,
+  maxChars: number,
+): string {
+  const text = readNonEmptyString(value, path);
+  if (text.length > maxChars) {
+    throw invalid(path, `must be at most ${maxChars} characters`);
+  }
+  return text;
 }
 
 function readOptionalString(
@@ -388,19 +410,48 @@ export function parseConfidence(
   );
 }
 
-export function parseDomainProviderIdentity(
-  value: unknown,
-  path = "identity",
-): DomainProviderIdentity {
-  const object = readRecord(value, path);
-  assertKnownKeys(object, DOMAIN_PROVIDER_IDENTITY_KEYS, path);
-  return deepFreeze({
-    providerId: readNonEmptyString(object.providerId, `${path}.providerId`),
-    domain: readOneOf<ProviderDomain>(
-      object.domain,
-      PROVIDER_DOMAINS,
+function readKnownProviderDomain(
+  object: Record<string, unknown>,
+  path: string,
+): ProviderDomain {
+  return readOneOf<ProviderDomain>(
+    object.domain,
+    PROVIDER_DOMAINS,
+    `${path}.domain`,
+  );
+}
+
+function readExpectedProviderDomain<D extends string>(
+  object: Record<string, unknown>,
+  expectedDomain: D,
+  path: string,
+): D {
+  if (typeof expectedDomain !== "string" || expectedDomain.length === 0) {
+    throw invalid("expectedDomain", "must be a non-empty string");
+  }
+  if (object.domain !== expectedDomain) {
+    throw invalid(
       `${path}.domain`,
-    ),
+      `must equal expected domain ${expectedDomain}`,
+    );
+  }
+  return expectedDomain;
+}
+
+function identityFromObject<D extends string>(
+  object: Record<string, unknown>,
+  resolveDomain: () => D,
+  path: string,
+): DomainProviderIdentity<D> {
+  // Preserve the historical error order: providerId before domain.
+  const providerId = readNonEmptyString(
+    object.providerId,
+    `${path}.providerId`,
+  );
+  const domain = resolveDomain();
+  return deepFreeze({
+    providerId,
+    domain,
     implementationVersion: readNonEmptyString(
       object.implementationVersion,
       `${path}.implementationVersion`,
@@ -412,23 +463,126 @@ export function parseDomainProviderIdentity(
   });
 }
 
+function lifecycleFromObject<D extends string>(
+  object: Record<string, unknown>,
+  resolveDomain: () => D,
+  path: string,
+): ProviderLifecycleState<D> {
+  // Preserve the historical error order: providerId before domain.
+  const providerId = readNonEmptyString(
+    object.providerId,
+    `${path}.providerId`,
+  );
+  const domain = resolveDomain();
+  return deepFreeze({
+    providerId,
+    domain,
+    status: readOneOf<ProviderLifecycleStatus>(
+      object.status,
+      PROVIDER_LIFECYCLE_STATUSES,
+      `${path}.status`,
+    ),
+  });
+}
+
+export function parseDomainProviderIdentity(
+  value: unknown,
+  path = "identity",
+): DomainProviderIdentity {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, DOMAIN_PROVIDER_IDENTITY_KEYS, path);
+  return identityFromObject(
+    object,
+    () => readKnownProviderDomain(object, path),
+    path,
+  );
+}
+
+export function parseDomainProviderIdentityFor<D extends string>(
+  value: unknown,
+  expectedDomain: D,
+  path = "identity",
+): DomainProviderIdentity<D> {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, DOMAIN_PROVIDER_IDENTITY_KEYS, path);
+  return identityFromObject(
+    object,
+    () => readExpectedProviderDomain(object, expectedDomain, path),
+    path,
+  );
+}
+
 export function parseProviderLifecycleState(
   value: unknown,
   path = "lifecycle",
 ): ProviderLifecycleState {
   const object = readRecord(value, path);
   assertKnownKeys(object, PROVIDER_LIFECYCLE_STATE_KEYS, path);
+  return lifecycleFromObject(
+    object,
+    () => readKnownProviderDomain(object, path),
+    path,
+  );
+}
+
+export function parseProviderLifecycleStateFor<D extends string>(
+  value: unknown,
+  expectedDomain: D,
+  path = "lifecycle",
+): ProviderLifecycleState<D> {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, PROVIDER_LIFECYCLE_STATE_KEYS, path);
+  return lifecycleFromObject(
+    object,
+    () => readExpectedProviderDomain(object, expectedDomain, path),
+    path,
+  );
+}
+
+function parseOperationSchemaRef(
+  value: unknown,
+  path: string,
+): OperationSchemaRef {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, OPERATION_SCHEMA_REF_KEYS, path);
   return deepFreeze({
-    providerId: readNonEmptyString(object.providerId, `${path}.providerId`),
-    domain: readOneOf<ProviderDomain>(
-      object.domain,
-      PROVIDER_DOMAINS,
-      `${path}.domain`,
+    schemaId: readBoundedString(
+      object.schemaId,
+      `${path}.schemaId`,
+      MAX_SCHEMA_ID_CHARS,
     ),
-    status: readOneOf<ProviderLifecycleStatus>(
-      object.status,
-      PROVIDER_LIFECYCLE_STATUSES,
-      `${path}.status`,
+    revision: readBoundedString(
+      object.revision,
+      `${path}.revision`,
+      MAX_SCHEMA_REVISION_CHARS,
+    ),
+  });
+}
+
+export function parseDomainOperationDeclaration(
+  value: unknown,
+  path = "operation",
+): DomainOperationDeclaration {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, DOMAIN_OPERATION_DECLARATION_KEYS, path);
+  return deepFreeze({
+    operationId: readBoundedString(
+      object.operationId,
+      `${path}.operationId`,
+      MAX_OPERATION_ID_CHARS,
+    ),
+    contractVersion: readBoundedString(
+      object.contractVersion,
+      `${path}.contractVersion`,
+      MAX_OPERATION_CONTRACT_VERSION_CHARS,
+    ),
+    inputSchema: parseOperationSchemaRef(
+      object.inputSchema,
+      `${path}.inputSchema`,
+    ),
+    outputSchema: parseOperationSchemaRef(
+      object.outputSchema,
+      `${path}.outputSchema`,
     ),
   });
 }

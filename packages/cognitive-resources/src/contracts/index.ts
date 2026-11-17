@@ -7,5 +7,6 @@
 
 export * from "@ludens/cognitive-resources/contracts/types";
 export * from "@ludens/cognitive-resources/contracts/provider";
+export * from "@ludens/cognitive-resources/contracts/operations";
 export * from "@ludens/cognitive-resources/contracts/errors";
 export * from "@ludens/cognitive-resources/contracts/validation";

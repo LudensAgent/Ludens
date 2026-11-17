@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  CONTRACT_VERSION,
   DomainProviderError,
   isDomainProviderError,
   parseConfidence,
+  parseDomainOperationDeclaration,
   parseEvidenceRef,
   parseFreshness,
   parseProvenance,
@@ -44,6 +46,117 @@ function expectInvalid(
   }
   assert.fail(`${caseId}: expected invalid_input`);
 }
+
+test("contract version advances without reinterpreting opaque identity versions", () => {
+  assert.equal(CONTRACT_VERSION, "0.2.0");
+});
+
+test("domain operation declarations preserve schema anchors without executing them", () => {
+  const declaration = {
+    operationId: "fixture.spatial.readWindow",
+    contractVersion: "1.0.0",
+    inputSchema: {
+      schemaId: "fixture.spatial.windowInput",
+      revision: "schema-r3",
+    },
+    outputSchema: {
+      schemaId: "fixture.spatial.windowOutput",
+      revision: "schema-r4",
+    },
+  };
+  const parsed = parseDomainOperationDeclaration(declaration);
+  assert.deepEqual(parsed, declaration);
+  assert.ok(Object.isFrozen(parsed));
+  assert.ok(Object.isFrozen(parsed.inputSchema));
+  assert.ok(Object.isFrozen(parsed.outputSchema));
+
+  const cases: readonly {
+    id: string;
+    path: string;
+    value: unknown;
+  }[] = [
+    { id: "not object", path: "operation", value: null },
+    {
+      id: "unknown field",
+      path: "operation.constraints",
+      value: { ...declaration, constraints: {} },
+    },
+    {
+      id: "empty operation id",
+      path: "operation.operationId",
+      value: { ...declaration, operationId: "" },
+    },
+    {
+      id: "operation id too long",
+      path: "operation.operationId",
+      value: { ...declaration, operationId: "x".repeat(201) },
+    },
+    {
+      id: "empty contract version",
+      path: "operation.contractVersion",
+      value: { ...declaration, contractVersion: "" },
+    },
+    {
+      id: "contract version too long",
+      path: "operation.contractVersion",
+      value: { ...declaration, contractVersion: "x".repeat(101) },
+    },
+    {
+      id: "missing input schema",
+      path: "operation.inputSchema",
+      value: {
+        operationId: declaration.operationId,
+        contractVersion: declaration.contractVersion,
+        outputSchema: declaration.outputSchema,
+      },
+    },
+    {
+      id: "schema unknown field",
+      path: "operation.inputSchema.extra",
+      value: {
+        ...declaration,
+        inputSchema: { ...declaration.inputSchema, extra: true },
+      },
+    },
+    {
+      id: "empty schema id",
+      path: "operation.inputSchema.schemaId",
+      value: {
+        ...declaration,
+        inputSchema: { ...declaration.inputSchema, schemaId: "" },
+      },
+    },
+    {
+      id: "schema id too long",
+      path: "operation.outputSchema.schemaId",
+      value: {
+        ...declaration,
+        outputSchema: {
+          ...declaration.outputSchema,
+          schemaId: "x".repeat(501),
+        },
+      },
+    },
+    {
+      id: "schema revision too long",
+      path: "operation.outputSchema.revision",
+      value: {
+        ...declaration,
+        outputSchema: {
+          ...declaration.outputSchema,
+          revision: "x".repeat(201),
+        },
+      },
+    },
+  ];
+  for (const entry of cases) {
+    expectInvalid(
+      () => parseDomainOperationDeclaration(entry.value),
+      entry.path,
+      entry.id,
+    );
+  }
+});
 
 test("resource refs preserve exact identity and optional coordinates", () => {
   assert.deepEqual(parseResourceRef(sourceRef), sourceRef);
