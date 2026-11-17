@@ -9,6 +9,8 @@
     "./contracts": "./src/contracts/index.ts",
     "./registry": "./src/registry/index.ts",
     "./registry/*": "./src/registry/*.ts",
+    "./discovery": "./src/discovery/index.ts",
+    "./discovery/*": "./src/discovery/*.ts",
     "./storage/*": "./src/storage/*.ts"
   },
   "scripts": {

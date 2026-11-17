@@ -3,10 +3,10 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.1 Complete（next: L6.2 Discovery and Version Filtering） |
+| 当前批次 | L6.2 Complete（next: L6.3 Composition and Resolution） |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
-| 最后更新 | 2026-11-17 12:02，Asia/Shanghai |
+| 最后更新 | 2026-11-17 14:30，Asia/Shanghai |
 | 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据 |
 | 唯一进度入口 | 本文件 |
 
@@ -54,7 +54,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 |---|---|---|
 | L6.0 Contract and Baseline | Complete | A1/A2 完成；A3 ADR（Proposed）Review PASS；A4 台账定稿；A5 一致性复核完成；A6 两轴 Review PASS；B workspace/包入口完成；C 根锁迁移完成；D 最小合同完成（`5a92b1f`、`ea02fbf`、`5a646b3`）；E 消费者验证完成（`1ceceb8`）；F 最终 Review 与关闭完成（提交记录以 git log 为准） |
 | L6.1 Registry, Identity and Lineage | Complete | A--F Complete；E3 独立进程恢复、两轴 Review、codebase-design 与用户批准的覆盖率例外均记录；文档提交以 git log 为准 |
-| L6.2 Discovery and Version Filtering | Not Started | --- |
+| L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
 | L6.3 Composition and Resolution | Not Started | --- |
 | L6.4 Execution and Bidirectional Feedback | Not Started | --- |
 | L6.5 Derivation and Evolution | Not Started | --- |
@@ -1501,6 +1501,339 @@ L6.1-D 的候选记录调整：`CandidateRevision` 移除可写 `status`，
 `CandidateView.status` 由聚合 head 派生；因此含旧 `status` 字段的 C 期
 快照会按未知字段 fail closed。当前没有已发布的持久数据，
 `STORE_SCHEMA_VERSION` 保持 1，不声称存在需要迁移的生产快照。
+
+## L6.2 Discovery and Version Filtering
+
+执行依据：
+`ops/cability-system/ludens-l6-2-discovery-version-filtering-implementation-guide-zh.md`
+（本地 `ops/` 被忽略，不作为仓内交付）。本小节是 L6.2 的唯一进度、
+设计与证据入口；其他文档不得维护另一套完成状态。
+
+### L6.2 Scope
+
+L6.2 在 `@ludens/capabilities` 内提供唯一内聚 `SkillDiscovery` facade：
+按授权范围发现、搜索、分页列出和精确读取已登记 base 与已发布/授权
+visible derived Skill；使用可信 `actualGameVersion` 与 L6.0
+`matchGameVersion` 给出 compatible/incompatible/unknown 事实；通过
+Core 侧 P7 `CapabilityProvider` 包装投影为现有 `search`/`list`/`read`
+接缝。
+
+L6.2 不负责注册/发布/持久化（L6.1）、IR/Validator/Resolver（L6.3）、
+P6/L4/Adapter 执行桥与真实游戏版本来源（L6.4）、自动试用/演进
+（L6.5）、端到端真实游戏验收（L6.6）。Discovery 不选择目标、方法或
+资源投入，不自动调用、发布或修订任何 Skill。
+
+### L6.2 Baseline（2026-11-17，Asia/Shanghai）
+
+工作目录 `E:\LudensAgent\Ludens`。
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出（L6.2 开始时） |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `92f5b204a42e14dccfa92b1d2f8b3efd69d630ae` |
+| `git log -10 --oneline` | `92f5b20`、`47fcf13`、`e926df4`、`4c2d103`、`4992aaf`、`d317e23`、`1b8924f`、`1ceceb8`、`5a646b3`、`ea02fbf` |
+| `git diff --stat` | 无输出 |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `npm exec -- tsc --version` | `Version 5.9.3` |
+| `npm ls --workspaces --depth=0` | 两个 workspace link；Core 解析 capabilities `deduped` |
+| L6.0 状态 | `Complete` |
+| L6.1 状态 | `Complete`（`47fcf13` + 文档提交） |
+| ADR 0019 状态 | `Proposed`；Decision 2.2/2.3、Existing L7 Constraints 与当前代码一致 |
+| 本地 L6 总指南 | 可读：`ops/cability-system/ludens-l6-capability-system-development-zh.md`（§19.3、§20） |
+| 本地 L6.2 专项手册 | 可读：`ops/cability-system/ludens-l6-2-discovery-version-filtering-implementation-guide-zh.md` |
+| 本地 L6.0 playbook | 可读：`ops/cability-system/ludens-l6-0-implementation-playbook-zh.md` |
+
+前置门禁成立：L6.0 与 L6.1 均为 `Complete`，工作树干净，未发现其他
+贡献者的未提交改动。
+
+### L6.2 Design Record（实施前固定）
+
+**公开入口**：`@ludens/capabilities/discovery` 暴露
+`createSkillDiscovery`、`SkillDiscovery`、`SkillDiscoveryContext`、
+`SkillDiscoveryQuery`、`SkillDiscoveryListInput`、`SkillDiscoveryPage`、
+`SkillDiscoveryItem`、`SkillDiscoveryDocument`、`SkillDiscoveryIssue`、
+`SkillDiscoveryError`。`./discovery/*` 与 `./registry/*` 一样仅作为内部
+seam。不新建第二个 package，不拆分多个公共 Manager。
+
+**可信上下文**：`SkillDiscoveryContext` 由 Core composition 构造，包含
+`registryContext: RegistryContext`、可选 `actualGameVersion: GameVersion`、
+可选 `namespaceScope: readonly string[]`。查询/列表/读取输入不得提供
+actorId、permissions、providerId、actualGameVersion 或 adapter identity。
+`actualGameVersion` 缺失时全部匹配结果为
+`unknown / actual_version_unavailable`；不从 `gameId` 推断 scheme。
+
+**目录投影**：每次调用从 Registry 公共 API 重建，不使用 RegistryStore/
+RegistryState，不持久化、不缓存为事实源。步骤：`listAuthorized`
+（授权摘要）→ 有界并发 `getExact` hydration（release/base/lifecycle/
+默认指针/owner）→ 可选 `getCandidate`（候选 head、status、createdBy、
+lineage/evidence）。hydration 并发与摘要数量有界；超限返回
+`catalog_limit_exceeded`，读取失败记录 issue 并 partial，不伪装空目录。
+
+**默认可见性**：已登记 base 与 active release 进入普通结果；未发布
+derived 仅在 `includeCandidates` 且 Registry 授权（
+`registry.candidate.read` 或创建者）时可见；superseded candidate 不作为
+当前候选投影；deprecated/disabled/revoked 默认排除；管理/诊断通过
+`includeInactive` 显式查看。精确读取仍遵循 Registry 历史可追溯权限。
+
+**排序**：list 按 namespace、skillId、version、contentHash 的 Unicode
+code point 稳定排序。search 先按匹配等级（skillId 精确、namespace
+精确、description 完整 token、其他稳定字段），同分按同一稳定键排序。
+不引入 embedding、向量检索、LLM rerank 或使用次数推荐。定义没有 tags
+时不伪造 tags。
+
+**版本过滤**：复用 L6.0 `matchGameVersion`；compatible/incompatible/
+unknown 分别保留。`compatible_only`、`compatible_or_unknown`、`all`
+三种模式；Agent-facing 默认 `compatible_or_unknown`。compatible 不代表
+实现已安装或可执行；L6.2 无可信 binding/工具证明时 availability 保持
+`unknown`，incompatible 强制 `unavailable`。
+
+**游标**：`sdcur_` + base64url JSON，绑定 schema version（L2-C 起为
+`v: 2`，filters 增加 compatibility）、search/list kind、normalized
+filters、access scope digest、actualGameVersion digest、catalog
+fingerprint、排序版本与 offset。续页重新构造目录并比较 fingerprint；
+查询/过滤/访问范围不匹配为 `invalid_input`，目录或可信版本变化为
+`stale_cursor`。游标不授予权限、不包含 actorId/权限原文或私有候选
+内容，长度有界；partial 页不发放 nextCursor。编码侧同样比较
+`maxCursorChars`：超限时不发放 cursor 并标记 `truncated`，不会产生自身
+解码器拒绝的游标。
+
+**兼容性过滤**：`compatible_only` 仅保留 compatible；
+`compatible_or_unknown` 保留 compatible 与 unknown（默认）；
+`all` 保留三态供诊断。过滤在目录投影之后、搜索排序与分页之前执行；
+incompatible 永远不进入默认结果，unknown 永远不被当作 compatible。
+模式与可信版本均绑定 cursor：模式变化为 `invalid_input`，版本变化为
+`stale_cursor`。查询参数不能提供 `actualGameVersion`（未知键拒绝）。
+
+**精确读取**：`read(ref)` 四字段精确读取，不接受 `latest`，缺少
+version/contentHash 不回退默认 release。返回 definition 摘要、kind、
+gameVersionRequirement、当前 compatibility、release/candidate 状态、
+lineage/evidence 引用、owner/provenance 与稳定 document identity；长
+说明在 content 中有界截断，但身份、状态与证据字段完整保留。可信
+`namespaceScope` 同样约束读取：范围外 namespace 返回 `null`，不暴露
+定义是否存在。`createdAt` 在无 release/candidate 记录或时间戳非法时
+省略，不伪造 1970。若 `listAuthorized` 已报告某候选修订可见、随后
+`getCandidate` 返回 `not_found`，视为读取代际变化并按
+`record_changed_during_read` fail closed，不解释为“无候选”。
+
+**目录一致性修订**（L2-B R1 后经用户批准的最小 Registry 只读 seam）：
+`SkillRegistry` 增加 `getCatalogRevision(context)`。它要求
+`registry.read`，返回已提交状态的单调 `registryRevision`；每次成功
+mutation 前进。Discovery 在 hydration 前后各读取一次，值不同即
+`catalog_changed` + partial，且不发放 cursor。revision 是全局值：
+无关 namespace 的 mutation 也可能使一个受限页保守地变为 partial，
+但不泄露 mutation 内容或凭证。该 seam 不是事务句柄，也不改变任何写入
+语义；跨包 API 变更由 L2-E `codebase-design` 审查。`catalog_changed`
+放在 issue 列表首位，避免被 16 条上限丢弃；空目录只有
+`catalog_changed` 时返回 partial 空页，不误报为读取失败。
+
+**候选 head 授权修正**：`listAuthorized` 原先在任一候选可见时报告
+全局最高 candidateRevision，可能把其他主体的私有修订暴露给调用方，
+并导致其后续 `getCandidate` 必然 `not_found`。现改为只报告调用方
+可读的最高修订（`registry.candidate.read` 或无该权限时仅
+`createdBy === actorId`）；发现层对真正的 `getCandidate` `not_found`
+仍按 `record_changed_during_read` fail closed。
+
+**Owner/provenance**：`SkillDiscoveryOwner` 分为 `registration`
+（`registrationId`、`providerId`、`providerRegistrationRevision`、
+`registeredBy`、`source`、`status`、声明式 `implementation` 身份）与
+候选 `candidateOwnerId`/`candidateSource`。`status` 覆盖无 release 的
+disabled/revoked base registration；`includeInactive` 时才进入普通
+目录。implementation 身份只是 Registry 事实，不证明已安装、已授权或
+可执行。
+
+**边界校验**：Discovery 对可信 context、limits 与 query/list 输入拒绝
+未知字段，避免拼写错误静默放宽范围；Registry context 复用 Registry
+的 plain-object/array/权限词汇校验。游标 JSON 同样拒绝未知字段。
+
+**P7 Provider（L2-D）**：`createSkillCapabilityProvider` 位于
+`packages/core/src/extensions/capability-provider.ts`，只消费
+`@ludens/capabilities/discovery` 公共入口。`search`/`list`/`read`
+分别映射 Discovery 同名方法；默认 compatibility 为
+`compatible_or_unknown`，可由可信组合显式改为 `all` 作诊断。
+descriptor `kind` 固定 `"skill"`，`ownerId`/`providerId` 均为 P7
+Provider 身份（ADR），真实 Registry owner 放在详情 metadata；
+`usage.type="tool"` 的 `executionToolName` 只来自构造时可信注入的
+字符串或 resolver，缺失时跳过该 descriptor 并返回
+`execution_tool_unmapped` partial，不发明工具名。availability：
+incompatible → `unavailable`；compatible/unknown → `unknown`（L6.2
+无可信 binding/安装证明，不自动升级）。provider-local descriptor id
+为 ref 的 SHA-256 前缀，documentRef 携带完整四字段身份的
+`documentId`；为让 Core 解码 P7 回传的 document identity，
+`@ludens/capabilities/discovery` 公开 `encodeSkillDocumentId` /
+`decodeSkillDocumentId`。Provider 解码 namespaced document/reference
+identity，拒绝 entry identity 与跨 provider identity；`latest` 读取
+返回 `unsupported_operation`，锚点不匹配返回 `null`，不回退最新。
+Discovery errors 映射到现有 `ExtensionError`/`ResourceIssue`；
+cancellation 在调用前后检查并保留 `cancelled`。
+
+**P7 映射**：Provider wrapper 位于
+`packages/core/src/extensions/capability-provider.ts`。`kind: "skill"`；
+base/derived 只进入详情内容/metadata，不写入 P7 kind；`usage.type:
+"tool"` 的 `executionToolName` 只来自可信注入配置（字符串或映射函数），
+不猜测；P7 `ownerId` 必须等于 Provider 身份（ADR Decision 2.2），Skill
+真实 owner（BaseRegistration.providerId / CandidateRevision.createdBy）
+只在详情 metadata 中表达，二者不混用；`documentRef` 锚定 version +
+contentHash；`providerId` 由 Provider 身份提供。
+
+**错误模型**：`SkillDiscoveryError` 使用 `invalid_input`、`not_found`、
+`permission_denied`、`stale_cursor`、`catalog_changed`、
+`catalog_limit_exceeded`、`record_changed_during_read`、
+`read_unavailable`。Registry API 错误按语义映射并保留 cause；Core
+wrapper 映射为现有 `ResourceIssue`/`ExtensionError`，不创建跨包统一
+错误体系。
+
+### L6.2 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L2-A | 基线门禁、规范核对、设计固化、台账建立 | Complete |
+| L2-B | Discovery facade、目录投影、search/list/read、可见性、稳定排序、分页、目录 cursor、compatibility 事实与 version/access/catalog 绑定、`getCatalogRevision` 一致性检测、候选 head 授权修正 | Complete（R3 两轴 PASS；`784d51f`） |
+| L2-C | 三种 compatibility 过滤模式（`compatible_only` / `compatible_or_unknown` / `all`）与默认策略；`actualGameVersion` 可信注入与三态过滤测试 | Complete（R1 两轴 PASS；`034632e`） |
+| L2-D | Core P7 CapabilityProvider wrapper、descriptor/entry/reference 映射与定向测试；公开 document identity codec | Complete（R2 两轴 PASS；`44190c8`） |
+| L2-E | 回归、README、操作手册、台账、code-review、codebase-design、L2-B/L2-C 非阻塞清理与交付 | Complete（final 两轴 PASS + R2 两轴 PASS；codebase-design PASS） |
+
+每批次：实现 → 定向测试 → `tdd` 核对 → `code-review` → 适用时
+`codebase-design` → 修复 → 重跑受影响测试与 Review → 显式路径提交。
+代码批次单独提交；`docs/`、README 与台账按用户指示在 L6.2 完成后一次性
+提交。
+
+### L6.2 Test Seams
+
+| Seam | 能发现 | 不能据此声称 |
+|---|---|---|
+| `SkillDiscovery` 公共 API + 真实 Registry 公共 API（内存 Store） | 授权可见性、排序、分页、cursor、精确读取、三态版本事实、目录一致性 | 真实工具已注册、执行可用、依赖闭包有效 |
+| `matchGameVersion` 纯函数（L6.0） | 版本条件匹配与 unknown 语义 | 实际 Adapter 版本 scheme 来源 |
+| `discovery/matching` 纯函数（`compareCodePoints` / `compareSkillRefs` / `searchRank`） | 稳定排序、精确匹配等级、空 token 查询 | 语义相关性或推荐质量 |
+| `discovery/cursor` 编码/解码与 digest | 游标形状、过滤/访问/版本/目录绑定、长度上限 | 游标不可伪造（base64 可解码，安全性来自重校验） |
+| `discovery/projection` document identity 编解码 | provider-local id 与四字段 SkillRef 的双向映射与非法值拒绝 | P7 namespaced identity（L2-D 覆盖） |
+| `SkillRegistry.getCatalogRevision`（真实 Registry） | 多次读取之间是否发生目录 mutation；权限拒绝 | 原子快照或 mutation 内容 |
+| Core `createSkillCapabilityProvider` 工厂 + 真实 `CapabilityProvider` 接口 | descriptor/entry/reference 映射、identity、availability、错误/取消 | 真实 Session composition 或 L6.4 执行桥 |
+| Core `parseCapabilityPage` / `ResourceService` 真实路径 | descriptor 合法性、provider 聚合、cursor 包装、budget/timeout | 真实 Session composition 或 L6.4 执行桥 |
+| 依赖方向扫描 | capabilities 无 Core import | 运行期无环（需构建/运行验证） |
+
+### L6.2 Progress Log
+
+| 批次 | 实际修改 | 测试/检查 | Review | 提交 |
+|---|---|---|---|---|
+| L2-A | 基线核对；台账建立 L6.2 范围、设计、批次与接缝 | 基线命令组见上表；L6.0/L6.1 Complete | 随批次 R1 | 文档随最终文档提交 |
+| L2-B | 新增 `src/discovery/{types,errors,matching,cursor,projection,discovery,index}.ts`、`test/{discovery,discovery-cursor}.test.ts`、`test/discovery-helpers.ts`、`package.json` `./discovery` exports；Registry 增加 `getCatalogRevision` 只读 seam、候选 head 授权修正与定向测试 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 131 tests 全 pass；新 discovery 模块行/函数 100%、分支 ≥95.52%；R2 修复后复跑通过 | R1/R2 CHANGES REQUESTED → R3 两轴 PASS | `784d51f` |
+| L2-C | `types.ts` 增加 `SkillCompatibilityMode`/三种模式与 query 字段；`cursor.ts` v2 filters 与校验；`discovery.ts` 默认 `compatible_or_unknown`、`filterByCompatibility`、模式校验；新增 `test/discovery-version-filter.test.ts`；更新既有测试默认语义 | `npm run typecheck --workspace @ludens/capabilities` exit 0；`npm test --workspace @ludens/capabilities` 134 tests 全 pass；discovery 行/函数 100%、分支 ≥95.71% | R1 两轴 PASS | `034632e` |
+| L2-D | 新增 `packages/core/src/extensions/capability-provider.ts` 与 `test/extensions/capability-provider.test.ts`；`extensions/index.ts` 导出；capabilities `discovery/index.ts` 公开 document identity codec；R1 后增加 projection-time provenance、严格 options、document identity echo 校验、artifact body metadata、skip issue 保留 | `npm run typecheck --workspace @ludens/core` exit 0；`npm test --workspace @ludens/core` 1713 tests 全 pass；provider 行/分支/函数 100% | R1/R2 两轴 PASS | `44190c8` |
+| L2-E | discovery `input.ts` 收敛查询验证；`createSkillDiscovery`/actual version/namespace scope/namespace 长度拒绝未知或超限输入；cursor 编码侧限长；hydration 并发上限测试；README、操作手册与台账更新；L2-B/L2-C 非阻塞关键项处理，其余记录在“L2-E 待处理清理项” | 根 `npm run typecheck` exit 0；根 `npm test` capabilities 136 + Core 1713 全 pass；capabilities discovery 行/函数 100%、分支 ≥95.71%；provider 100/100/100；`node scripts/verify-capabilities-package.mjs` exit 0；依赖扫描 capabilities 无 Core import | codebase-design PASS；final + R2 两轴 PASS | `ee73616` + 文档提交 |
+
+Coverage exception（V62-20）：本次修改的 `src/registry/registry.ts` 仍为
+99.41% 行 / 95.81% 分支 / 99.03% 函数；未覆盖的 1318-1323、1940-1945、
+2290-2291 是 L6.1 已记录的防御性存储损坏分支，其例外已于 2026-11-17
+经用户批准，L6.2 未新增未覆盖分支。L2-D 的 `capability-provider.ts` 与
+L6.2 discovery 模块均为行/函数 100%。
+
+### L6.2-B Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；discovery 代码、tests、package.json、台账 | CHANGES REQUESTED（1 项 fail-open：context 未拒绝未知字段导致 typo 静默放宽可见性；1 项 speculative export；2 项测试 seam/重复 setup；另 8 项判断项） | `readRegistryContext` 增加 `assertKnownKeys` 并映射为 discovery 错误；移除未接线的 compatibility 导出；把 matching/cursor/projection 内部 seam 登记到本表；`discoveryWith`/`expectDiscoveryCode`/`findSummary` 收敛到 helpers；bundle `pageOf` 参数、Omit 复用 ListInput、`createdAt` 改可选、`discoveryIssue` 改 options、移除重复 `boundIssues`/冗余 partial、测试死分支 |
+| R1 | `code-review` | Spec；§6--§7、§4.3、§7.5、L2-B 退出条件 | CHANGES REQUESTED（3 项：同页目录代际未检测；owner/provenance 不完整；`read` 未遵守 namespaceScope；另 candidate not_found 被当作缺失、createdAt 伪造 0、台账 pending） | 经用户批准增加 `getCatalogRevision` 只读 seam，hydration 前后比较并在变化时 partial/no cursor；owner 拆为 registration/candidate provenance 含声明式 implementation 身份；`read` 对范围外 namespace 返回 null；候选 `not_found`/身份漂移 fail closed 为 `record_changed_during_read`；`createdAt` 无记录时省略；更新台账批次范围 |
+| R2 | `code-review` | Standards；复核 R1 修复与 L2-B diff | CHANGES REQUESTED（1 项 fail-open：外层 `options.context` 未拒绝未知字段；1 项测试名与断言矛盾；另 4 项判断项：context 校验重复、cursor 常量重复、全局 revision 未说明、`catalogChanged` 未使用、cursor 未知键） | 外层 context/limits/query 输入拒绝未知字段；Registry permission 词汇共享；cursor schema 常量导出复用；`getCatalogRevision` 记录全局语义；移除未用 `catalogChanged`；游标拒绝未知键；测试 helper `refKey` 收敛 |
+| R2 | `code-review` | Spec；复核 R1 修复与 §6--§10、L2-B | CHANGES REQUESTED（3 项：base registration status 未投影；缺自主性负向测试；`listAuthorized` 报告不可见候选 head 导致泄漏与永久 partial；另空目录 + `catalog_changed` 误报失败） | owner 增加 registration `status` 并覆盖 disabled-without-release；新增 discovery 不改变 registry revision 的负向测试；将 `listAuthorized` 修为只报告调用方可读 head 并加 Registry 测试；`catalog_changed` 置顶且空目录只返回 partial 空页 |
+| R3 | `code-review` | Standards；复核 R2 修复与最终 L2-B diff | PASS（无阻塞项；6 项非阻塞：顶层 options 未知键、两处校验重复、validator 落在 projection、测试 refs helper 重复、注释措辞、台账 header 滞后） | 记录为 L2-E 清理项；台账 header 在 L2-E 修正 |
+| R3 | `code-review` | Spec；复核 R2 修复与 §7.5、§11 L2-B、§18 | PASS（无阻塞项；4 项非阻塞：read 无 revision 一致性检查、actualGameVersion 嵌套未知键、hydration 并发上限未断言、cursor 明文 namespaces） | 记录为 L2-E 加固项 |
+
+L2-B 提交：`784d51f feat(capabilities): add skill discovery catalog and exact reads`（14 个代码/测试/manifest 文件；台账随最终文档提交）。
+
+### L2-E 待处理清理项（来自 L2-B R3 非阻塞发现）
+
+| 项 | 状态 |
+|---|---|
+| 1. `createSkillDiscovery` 顶层 options 拒绝未知键 | 完成 |
+| 2. `actualGameVersion` 嵌套未知键；`readStringArray` 对齐 `readArray` | 完成 |
+| 3. `cursor.ts` 复用 registry identity helper | 未做；记录为可接受重复（游标需要 discovery 错误语义，复用会引入错误翻译层） |
+| 4. query/list/cursor 输入验证器移出 `projection.ts` | 完成：`discovery/input.ts` |
+| 5. `itemKeys`/`refsOf` 复用一个 helper | 完成 |
+| 6. `read` 的 revision 一致性检查 | 未做；在 README“已知限制”记录为非原子读取，未新增推测性并发处理 |
+| 7. 断言 `maxHydrationConcurrency` 上限 | 完成：计数探针测试 |
+| 8. cursor `filters.namespaces` 明文策略 | 确认只含调用方过滤与可信 scope 的交集，不含凭证/私有候选；README 记录 |
+| 9. 修正 `read` 注释措辞 | 完成 |
+| 10. 更新台账 header 与批次状态 | 完成（本 L2-E 更新） |
+| 11. L2-C 非阻塞：模式 guard 共享/避免重复计算/公开常量/`completeness` 文档 | 公开常量已由 L2-D 消费；`completeness` 已记录。模式 guard 与 repeated compatibility 计算保留为可接受重复，不移除现有单点行为 |
+
+L2-D 非阻塞（错误脱敏、操作手册、`maxSummaryChars` 注释）：错误消息来源为可信
+in-repo Discovery 错误并在操作手册说明；README/操作手册/注释已更新。
+
+### L6.2-C Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；L2-C 模式、默认策略、cursor v2、测试 | PASS（无阻塞项；4 项非阻塞：模式 guard 重复、compatibility 计算两次、公开常量无外部消费者、默认过滤无计数信号） | 记录为 L2-E 清理项 |
+| R1 | `code-review` | Spec；§4.2、§5.1--5.4、§7.5、§11 L2-C、§12.2 C | PASS（无阻塞项；无 scope creep；三模式逐行核对通过） | 确认默认 `compatible_or_unknown`、unknown 不兼容、模型不能提供 actual version、cursor 模式/版本绑定 |
+
+L2-C 提交：`034632e feat(capabilities): filter discovery by trusted game compatibility`（7 个代码/测试文件；台账随最终文档提交）。
+
+### L6.2-D Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；Core P7 Provider、映射、availability、测试 | PASS（无阻塞项；7 项非阻塞：createdAt 投影时间与测试名矛盾、部分格式化/常量重复、options 未拒绝未知键且重复 provider identity 校验、index 注释、测试内部 seam、死 fixture refs、skip issue 可能被截断） | 增加 `createdAtProjected` metadata 并改名测试；options 拒绝未知键并复用 `parseResourceProviderIdentity`；修正注释；移除死 fixture refs；unmapped skip issue 置顶并去重；artifact body 进入 metadata |
+| R1 | `code-review` | Spec；§2.3、§3.1、§6.3、§7.3--7.4、§8.1--8.6、§12.2 E | PASS（无阻塞项；3 项非阻塞：read 未防御性校验返回 ref、artifact body 未进入 P7 metadata、手动 ownerId 与 ADR 冲突已记录） | 增加返回 ref 四字段一致性校验并测试；metadata 加入有界 artifact body；ownerId 继续遵循 ADR 2.2 并记录冲突 |
+| R2 | `code-review` | Standards；复核 R1 非阻塞修复与最终 L2-D diff | PASS（无阻塞项；错误脱敏、台账滞后、操作手册、边界常量/测试形状等判断项） | 台账/操作手册在 L2-E 更新；错误消息来源为可信 in-repo Discovery 错误并在手册记录；其余记录为后续清理 |
+| R2 | `code-review` | Spec；复核 R1 非阻塞修复与最终 L2-D diff | PASS（无阻塞项；台账 header、maxSummaryChars 注释、artifact 边界由 Discovery 保证） | 台账/注释在 L2-E 修正；artifact 边界由 Discovery 的 maxArtifactChars 契约保证 |
+
+L2-D 提交：`44190c8 feat(core): expose skill discovery through the P7 capability provider`（4 个代码/测试/manifest 文件；台账随最终文档提交）。
+
+### L6.2 Codebase Design Record
+
+| 范围 | 结论 |
+|---|---|
+| `SkillDiscovery` facade | Deep module：三个方法（search/list/read）隐藏授权目录投影、hydration、三态过滤、稳定排序、cursor 与文档读取；调用方与测试跨同一 interface。不拆分多个 Manager。 |
+| `getCatalogRevision` | 最小只读 seam（一个方法、context 入、number 出），由用户批准；解决同页目录代际一致性，权限受限，不泄露内容。全局 revision 的保守 partial 语义已记录。 |
+| document identity codec | 两个纯函数；Core 用它解码 P7 回传的 document identity，避免 Core 复制编码或依赖 capabilities 内部 seam。facade 保持三个方法。 |
+| Core P7 provider | Adapter 位于 Core，接口仍是现有 `CapabilityProvider`；只依赖 capabilities 公共 discovery/contracts，不复制 ResourceService 的 fan-out/cursor/budget。 |
+| 依赖方向 | capabilities → contracts/registry；Core → capabilities public；无环。 |
+| 改进 | 将 query/list 输入验证从 `projection.ts` 移到 `discovery/input.ts`，消除 projection 的 Divergent Change。 |
+
+结论：PASS。剩余非阻塞项（格式化/常量重复、`ProviderOptions` 原始字段、cursor helper 重复）记录为后续清理，不影响模块边界或依赖方向。
+
+### L6.2-E Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| Final | `code-review` | Standards；完整 L6.2 diff（代码 + README + 手册 + 台账） | PASS（无阻塞项；cursor 编码侧限长、helper 重复、台账措辞等判断项） | cursor 编码侧 `maxCursorChars` 检查 + namespace 长度上限 + 测试；台账措辞/README/手册修正 |
+| Final | `code-review` | Spec；完整 L6.2 diff 与 V62-01--24 | PASS（无阻塞项；V62-22 文档滞后、V62-20 覆盖率例外待记录） | 更新台账状态、记录 registry.ts 覆盖率例外、修正 cursor/描述边界文档 |
+| R2 | `code-review` | Standards；复核 cursor 限长与文档 delta | PASS（无阻塞项；`cursorDropped` 冗余、边界测试等非阻塞） | 保留显式 `cursorDropped` 以表达意图；其余记录 |
+| R2 | `code-review` | Spec；复核 V62-10/20/22 与文档 delta | PASS（无阻塞项；覆盖率行号引用需修正） | 已修正 registry.ts 行号为 1318-1323、1940-1945、2290-2291 |
+| — | `codebase-design` | Discovery facade、Registry revision seam、codec、Core P7 seam、依赖方向 | PASS（无阻塞；helpers 重复与 ProviderOptions 原始字段为非阻塞） | query/list 验证器移入 `discovery/input.ts` |
+
+### L6.2 Completion
+
+```text
+L6.2 Completion
+- L2-A Baseline and Design: Complete
+- L2-B Discovery, Projection, Search/List/Read, Cursor: Complete（784d51f）
+- L2-C Compatibility Modes and Trusted Version Filtering: Complete（034632e）
+- L2-D Core P7 CapabilityProvider: Complete（44190c8）
+- L2-E Regression, Docs, Reviews: Complete（ee73616 + 文档提交以 git log 为准）
+
+Evidence:
+- Root typecheck: PASS
+- Root tests: capabilities 136 PASS; Core 1713 PASS
+- Discovery modules: lines/functions 100%, branches >=95.71%
+- Core capability-provider: lines/branches/functions 100%
+- Registry revision/candidate-head tests: PASS
+- verify-capabilities-package.mjs: status ok
+- Dependency scan: capabilities has no @ludens/core import
+- Negative autonomy test: discovery reads do not change registry revision
+- Reviews: code-review two axes R1--R3 (L2-B), R1 (L2-C), R1--R2 (L2-D),
+  final + R2 (L6.2); codebase-design PASS
+- Remaining non-blocking: cursor helper duplication, ProviderOptions
+  primitives, read has no inter-read revision check, cursor namespace
+  names, Registry storage-corruption coverage exception (L6.1-approved)
+
+Not included:
+- L6.3 IR / Validator / Resolver / dependency closure
+- L6.4 L4/P6/Adapter execution bridge and trusted availability
+- L6.5 Evolution / automatic trial and learning
+- L6.6 End-to-end real game acceptance
+```
 
 ## Decisions
 

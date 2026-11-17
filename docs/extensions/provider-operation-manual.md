@@ -112,11 +112,48 @@ interface CapabilityDescriptor {
 ```
 
 - `ownerId`/`providerId` 由注册/Provider 身份派生；descriptor 不能改写。
+  对 L6.2 Skill Provider，二者都是 P7 Provider 身份（ADR 0019）；真实
+  Registry owner 与声明式 implementation 身份在详情 metadata 中。
 - guide Skill 不需要 `executionToolName`；它可以指导组合多个工具。
 - tool Skill 必须指向当前 P2 工具视图；工具缺失/不可用时 P7 降级为
   `unavailable` 并保留原因。可用性仍受 P2 AccessPolicy 约束。
 - `capability__list` 只返回轻量元数据；正文通过 `resource__read` 读取。
 - 读到 Skill 不等于自动执行；执行由 Agent 选择 P2/P6 工具。
+
+### L6.2 Skill Discovery Provider
+
+`@ludens/core/extensions` 的 `createSkillCapabilityProvider` 把
+`@ludens/capabilities/discovery` 接到上述 `CapabilityProvider` 接缝：
+
+```ts
+const provider = createSkillCapabilityProvider({
+  id: "skills",
+  discovery,                         // 已绑定可信 RegistryContext
+  executionToolName: "skill__execute", // 可信组合配置，不能从 skillId 猜测
+  // compatibility: "compatible_or_unknown"（默认）或 "all"（诊断）
+});
+```
+
+- `search`/`list`/`read` 分别映射 Discovery 同名方法；P7 的 fan-out、
+  cursor、timeout、cancel、response budget 仍由 `ResourceService` 管理。
+- descriptor `kind` 固定 `"skill"`；`base`/`derived` 只在详情
+  metadata，不能写入 P7 kind 或伪造 descriptor 字段。
+- `usage.type: "tool"` 的 `executionToolName` 只来自构造时的可信
+  string/resolver。映射缺失时该 Skill 被跳过，页面返回 partial +
+  `execution_tool_unmapped`，不发明名称；工具未注册/未授权时仍由 P7
+  resolver 降级为 `unavailable`。
+- availability：incompatible → `unavailable`；compatible/unknown →
+  `unknown`，直到 L6.4 证明可信 binding/安装可用。compatible 不代表
+  可执行，descriptor 出现不代表授权。
+- 精确读取只接受 `exact`；`latest` 返回 `unsupported_operation`，锚点
+  不匹配返回 `null`。provider-local document id 通过公开的
+  `decodeSkillDocumentId` 映射回四字段 `SkillRef`；P7 回传的 namespaced
+  document/reference identity 会被解包，entry identity 与跨 provider
+  identity 被拒绝。
+- 默认 `compatible_or_unknown` 过滤 incompatible；`all` 用于诊断。
+  `completeness: "complete"` 只表示本页读取成功，不表示目录已穷尽。
+- 诊断消息有界，来源为可信的 in-repo Discovery 错误；不包含凭证、原始
+  provider payload 或私有候选内容。
 - 工具闭包绑定一个 `ResourceAccessContext`；Handler 校验
   `ToolCallContext.sessionId` 与绑定一致，跨 Session 安装/调用返回
   `resource_access_denied`。参数不暴露 sessionId，不能替代这项检查。

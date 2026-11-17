@@ -2065,3 +2065,108 @@ test("invalid input is rejected before any state change", async () => {
 
   await registry.close();
 });
+
+test("catalog revision requires read and advances with committed mutations", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+
+  assert.equal(await registry.getCatalogRevision(readerContext), 0);
+  await registerBase(registry);
+  assert.equal(await registry.getCatalogRevision(readerContext), 1);
+
+  await assert.rejects(
+    registry.getCatalogRevision({
+      actorId: "reader-2",
+      source: "fixture",
+      permissions: [],
+    }),
+    expectCode("permission_denied"),
+  );
+
+  await registry.close();
+});
+
+test("candidate summaries report only a caller-visible head", async () => {
+  const registry = createFixtureRegistry();
+  await registry.open();
+  await registerBase(registry);
+
+  const creatorA: RegistryContext = {
+    actorId: "creator-a",
+    source: "fixture",
+    permissions: ["registry.read", "registry.candidate.write"],
+  };
+  const creatorB: RegistryContext = {
+    actorId: "creator-b",
+    source: "fixture",
+    permissions: ["registry.read", "registry.candidate.write"],
+  };
+  const definition = derivedDefinition("same content", baseRef);
+  const ref = {
+    namespace: definition.namespace,
+    skillId: definition.skillId,
+    version: definition.version,
+    contentHash: withContentHash(definition).contentHash,
+  };
+
+  await registry.createCandidate(
+    {
+      definition,
+      changeSummary: "creator A draft",
+      mutationId: "m-shared-1",
+      expectedRevision: 0,
+    },
+    creatorA,
+  );
+  await registry.reviseCandidate(
+    {
+      namespace: ref.namespace,
+      skillId: ref.skillId,
+      candidateRevision: 1,
+      definition,
+      changeSummary: "creator B revision",
+      mutationId: "m-shared-2",
+      expectedRevision: 1,
+    },
+    creatorB,
+  );
+
+  const summariesA = await registry.listAuthorized(
+    { includeCandidates: true },
+    creatorA,
+  );
+  assert.equal(
+    summariesA.find((summary) => summary.skillId === "harvest")
+      ?.candidateRevision,
+    1,
+    "creator A sees their own revision, not another actor's head",
+  );
+
+  const summariesB = await registry.listAuthorized(
+    { includeCandidates: true },
+    creatorB,
+  );
+  assert.equal(
+    summariesB.find((summary) => summary.skillId === "harvest")
+      ?.candidateRevision,
+    2,
+  );
+
+  const summariesReader = await registry.listAuthorized(
+    { includeCandidates: true },
+    agentContext,
+  );
+  assert.equal(
+    summariesReader.find((summary) => summary.skillId === "harvest")
+      ?.candidateRevision,
+    2,
+    "candidate.read sees the true head",
+  );
+
+  await assert.rejects(
+    registry.getCandidate(ref.namespace, ref.skillId, 2, creatorA),
+    expectCode("not_found"),
+  );
+
+  await registry.close();
+});

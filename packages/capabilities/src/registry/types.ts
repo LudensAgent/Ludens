@@ -311,6 +311,19 @@ export type RegistryPermission =
   | "registry.evidence.trial"
   | "registry.evidence.usage";
 
+/** Closed permission vocabulary shared by Registry and trusted consumers. */
+export const REGISTRY_PERMISSIONS: readonly RegistryPermission[] = [
+  "registry.read",
+  "registry.candidate.read",
+  "registry.candidate.write",
+  "registry.base.register",
+  "registry.publish",
+  "registry.lifecycle",
+  "registry.evidence.validation",
+  "registry.evidence.trial",
+  "registry.evidence.usage",
+];
+
 /**
  * Trusted caller context supplied by the composition layer. Payload fields can
  * never grant permissions or provide a provider identity.
