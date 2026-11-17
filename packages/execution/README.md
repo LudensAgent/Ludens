@@ -119,10 +119,18 @@ behaviour, exercised here against a terminal P6 Notice.
   dispatched `invoke` throws, L4 asks `getOperationStatus` once for that exact
   operation id: a known matching result settles through the normal path,
   otherwise the material stays `unknown`. Resume reconciliation applies the
-  same exact-id rule and only queries a `dispatching` operation. A `prepared`
-  operation was never dispatched: resume reuses its persisted reservation and
-  call charge, revalidates the reuse under the current grant limits, then
-  retries the same stable operation id.
+  same exact-id rule and only queries a `dispatching` operation. A confirmed
+  nested result is persisted under its exact call path and the derived IR walk
+  resumes, so remaining steps still run; only a confirmed base root ends the
+  execution at reconciliation. During resume reconciliation, a derived
+  execution whose effect boundary remains unconfirmed stays `unknown` with
+  its pending operation retained; it resumes the IR only after a confirmed
+  lookup. A confirmed lookup supersedes
+  an earlier unknown call report and its observed effects, and a resumed
+  unknown execution clears its prior error, stop reason, and end time. A
+  `prepared` operation was never dispatched: resume reuses its persisted
+  reservation and call charge, revalidates the reuse under the current grant
+  limits, then retries the same stable operation id.
 - The IR call-site budget counts actual `call` dispatches, recorded only once
   authorization and effect reservation have passed and dispatch is certain.
   A base root's own Adapter action is recorded in `budget.calls` and the call
@@ -168,9 +176,9 @@ Coverage (module scope, current HEAD):
 | errors.ts | 100% | 100% | 100% |
 | feedback.ts | 100% | 100% | 100% |
 | index.ts | 100% | 100% | 100% |
-| interpreter.ts | 100% | 99.33% | 100% |
+| interpreter.ts | 100% | 99.34% | 100% |
 | material-store.ts | 100% | 100% | 100% |
-| runtime.ts | 100% | 97.03% | 100% |
+| runtime.ts | 100% | 96.92% | 100% |
 
 All execution modules are at 100% line and function coverage. Remaining
 uncovered branch arms are:
@@ -188,8 +196,10 @@ uncovered branch arms are:
   non-`Error` throw fallback in `errorFor`; post-admission root and input
   lookups in `reconcilePending` and `descriptionInputs`; a known
   operation-status reply with no result; a pending operation without
-  `preparedAt`; optional legacy `completedLoopIterations`/`trace` fields; and
-  a repeated identical `checkpoint` path. The concurrent
+  `preparedAt`; optional legacy `completedLoopIterations`/`trace` fields; a
+  repeated identical `checkpoint` path; and legacy identity fallbacks when
+  neither the persisted `ref`/`callId` nor a prior call report exists. The
+  concurrent
   start/shutdown window where a record has no task yet is covered by a
   deterministic test.
 
@@ -208,6 +218,14 @@ uncovered branch arms are:
   re-charge that partial iteration once on resume; completed iterations and
   dispatched calls are not re-charged. Full mid-loop checkpointing belongs to
   L6.6 integration acceptance.
+- A checkpoint written before `PendingOperation.ref`/`callId` existed does not
+  carry a nested call's own ref or IR call id. Reconciliation reuses the
+  identity already recorded for that call in the report when present;
+  otherwise it falls back to the root ref and call path, which cannot name the
+  exact nested identity. New checkpoints always persist both.
+- Recovery may retry effect settlement for the same operation id after a
+  failed material write. Adapters must treat `settleEffect` as idempotent per
+  operation id.
 - The result reader checks the owning session and optional binding and is
   exposed through the Core `skill__result` tool.
 - Registering the bridge tools into the live MindRuntime composition is part
