@@ -21,15 +21,21 @@ const coreRoot = join(workspaceRoot, "packages/core");
 const L5_PUBLIC_SUBPATHS = new Set([
   "@ludens/cognitive-resources/contracts",
   "@ludens/cognitive-resources/memory",
+  "@ludens/cognitive-resources/memory-sqlite",
   "@ludens/cognitive-resources/knowledge",
+  "@ludens/cognitive-resources/knowledge-sqlite",
+  "@ludens/cognitive-resources/knowledge-local-source",
 ]);
 
 const L5_EXPORT_KEYS = [
   "./contracts",
   "./contracts/*",
   "./knowledge",
+  "./knowledge-local-source",
+  "./knowledge-sqlite",
   "./knowledge/*",
   "./memory",
+  "./memory-sqlite",
   "./memory/*",
 ];
 
@@ -90,7 +96,7 @@ test("L5 stays independent while Core depends on it one way", () => {
   assert.deepEqual(
     Object.keys(resourcesManifest.exports ?? {}).sort(),
     [...L5_EXPORT_KEYS].sort(),
-    "L5 exposes only the three public subpaths and internal wildcards",
+    "L5 exposes only the declared public subpaths and internal wildcards",
   );
   assert.deepEqual(
     Object.keys(resourcesManifest.dependencies ?? {}),

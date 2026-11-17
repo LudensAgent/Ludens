@@ -149,6 +149,8 @@ export interface KnowledgeReadResult {
   readonly ref: KnowledgeAnchoredRef;
   readonly title: string;
   readonly headingPath?: readonly string[];
+  /** Exact parent section identity for a section read, when one exists. */
+  readonly parentSectionId?: string;
   readonly content: string;
   readonly contentMediaType?: "text/plain" | "text/markdown";
   readonly provenance: Provenance;
