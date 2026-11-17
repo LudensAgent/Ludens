@@ -37,6 +37,7 @@ const SOURCE_KINDS: ReadonlySet<string> = new Set<ContextSourceKind>([
   "knowledge",
   "skill",
   "world",
+  "spatial",
   "cognitive",
   "event",
   "execution",

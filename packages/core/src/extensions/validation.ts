@@ -365,6 +365,7 @@ const PROVIDER_METHODS: Record<
   knowledge: { required: ["search"], optional: ["read"] },
   cognitive: { required: ["query"], optional: [] },
   worldState: { required: ["getCurrentState"], optional: [] },
+  spatial: { required: ["query"], optional: ["read"] },
   capability: {
     required: ["search"],
     optional: ["read", "list"],

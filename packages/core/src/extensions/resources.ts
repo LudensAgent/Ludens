@@ -411,6 +411,8 @@ function searchProvider(
       return provider.query(request, call);
     case "worldState":
       return provider.getCurrentState(request, call);
+    case "spatial":
+      return provider.query(request, call);
     case "capability":
       return provider.search(request, call);
   }
@@ -1069,7 +1071,8 @@ export function createResourceService(
       }
       if (
         (provider.kind !== "knowledge" &&
-          provider.kind !== "capability") ||
+          provider.kind !== "capability" &&
+          provider.kind !== "spatial") ||
         typeof provider.read !== "function"
       ) {
         throw new ExtensionError(

@@ -356,7 +356,14 @@ test("the facade exposes authorized sources and routes every method", async () =
   const ports = createContextPorts({ service });
   assert.deepEqual(
     Object.keys(ports).sort(),
-    ["capability", "cognitive", "knowledge", "memory", "worldState"]
+    [
+      "capability",
+      "cognitive",
+      "knowledge",
+      "memory",
+      "spatial",
+      "worldState",
+    ]
   );
 
   const memoryResult = await ports.memory!.search({ query: "m" });
@@ -387,6 +394,7 @@ test("the facade exposes authorized sources and routes every method", async () =
   assert.equal(hidden.memory, undefined);
   assert.equal(hidden.knowledge, undefined);
   assert.equal(hidden.worldState, undefined);
+  assert.equal(hidden.spatial, undefined);
   assert.equal(hidden.cognitive, undefined);
   assert.equal(hidden.capability, undefined);
 });

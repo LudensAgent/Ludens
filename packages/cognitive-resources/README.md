@@ -1,14 +1,17 @@
 # @ludens/cognitive-resources
 
 Shared cognitive and information resource contracts for Ludens. The package
-freezes the vocabulary used by Memory (L5.1), Knowledge (L5.2) and World Model
-(L5.3). It contains contracts, runtime parsers, explicit persistent
-implementations (`./memory-sqlite`, `./knowledge-sqlite`,
-`./world-sqlite`), and the Knowledge Markdown ingestion model/parser. Contract
-entries do not import a storage backend. There is no vector index or Core
-runtime here. L5.3 adds World Model domain contracts, the provider surface and
-an explicit SQLite implementation; the Core P3/P7 adapters live in Core and
-are not part of the L5.1/L5.2 frozen API.
+freezes the vocabulary used by Memory (L5.1), Knowledge (L5.2), World Model
+(L5.3) and Spatial Cognition (L5.4). It contains contracts, runtime parsers,
+explicit persistent implementations (`./memory-sqlite`,
+`./knowledge-sqlite`, `./world-sqlite`), the Knowledge Markdown ingestion
+model/parser, and general spatial cognition. Contract entries do not import a
+storage backend. There is no vector index or Core runtime here. L5.4 V2 adds
+cross-game spatial facts contracts, representation-aware geometry/topology
+analysis, task-driven organization, explicit semantic identity, bounded
+invalidation, historical comparison and Knowledge-backed interpretation. The
+Core P3/P7 adapters and the generic sectioned-voxel bridge live in Core and are
+not part of the frozen L5.1–L5.3 APIs.
 
 ## Status
 
@@ -21,7 +24,15 @@ anchored exact reads. L5.3 adds World Model identity, observation/assertion,
 origin/knowledge-state, revision/change, bounded-query and provider contracts,
 plus an explicit SQLite store adapter (`./world-sqlite`) composed via
 `createWorldModelProvider`, with restart recovery, source cursors and a
-defined close/transaction-duration lifecycle.
+defined close/transaction-duration lifecycle. L5.4 V2 (General Spatial
+Cognition) adds `./spatial`: representation-aware scope/frame/capability
+contracts, a read-only `SpatialFactsPort`, bounded read/validation/change
+contracts, runtime parsers, `createSpatialFactsBridge`, six analyzer paths
+(Grid2D, Layered, Heightfield, Voxel3D, NativeGeometry, Topology),
+task-driven organization, an explicit entity registry, bounded invalidation,
+historical comparison and Knowledge-backed interpretation. L5.4 is a
+cognition layer, not a map store: raw maps, voxels, tiles, object geometry,
+partitions and checkpoints remain owned by the Adapter/native backend.
 `CONTRACT_VERSION` is `0.2.0`; the npm package version remains `0.1.0`, and V3
 is an independent document version. Fields may be added in a coordinated
 minor change, and removing or renaming a field requires a major change plus an
@@ -39,6 +50,7 @@ ADR update. Parsers reject unknown fields; they never silently drop them.
 | `@ludens/cognitive-resources/knowledge-local-source` | `createLocalKnowledgeSourceReader`; local `KnowledgeSourceReader` adapter |
 | `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
 | `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
+| `@ludens/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
 
 Wildcard subpaths such as `./memory/*`, `./knowledge/*` and `./world/*` are
 technically resolvable but remain internal seams, not a stable consumption
@@ -149,6 +161,80 @@ through `./memory-sqlite`, `./knowledge-sqlite` or `./world-sqlite`.
   project bounded summaries plus exact refs, never ingest, and never start an
   action, task, Run, Skill or L4 execution.
 
+## Spatial cognition (L5.4 V2 — General Spatial Cognition)
+
+L5.4 is general spatial cognition, not a spatial memory store. Native maps,
+voxels/tiles, object geometry, partitions, residency, checkpoints and their
+persistence stay with the Adapter/native backend. L5.4 keeps bounded analysis
+snapshots, reconstructable projections, explicit semantic entities and
+evidence-backed assessments only.
+
+- `SpatialScope` distinguishes `worldId`, `generation`, `spaceId`,
+  representation, frame, provider, `sourceEpoch`, `gameId`, `gameVersion` and
+  L3 environment identity. It is verified against a trusted
+  `SpatialWorldBinding`; a production binding requires an explicit generation,
+  and `sourceEpoch` is never treated as a world generation.
+- Frames declare `metric-2d`, `metric-3d` or `topology`. 2D does not invent a
+  third axis; topology has no coordinates and cannot answer distance, area or
+  heading. Layered spaces are independent 2D/3D/topology spaces joined only by
+  explicit `transition-link` facts; equal planar coordinates never connect
+  layers.
+- `SpatialFactsPort.describe` declares capabilities and limits;
+  `readWindow` returns a bounded immutable snapshot; `validateRefs` reports
+  unchanged/changed/unavailable/unverifiable; `subscribeChanges` is optional
+  and only marks dependencies dirty.
+- `createSpatialFactsBridge` re-verifies the trusted scope, enforces element/
+  partition/byte/time/concurrency budgets, maps cancellation and deadlines,
+  validates provider output, and never returns a live backend object. Without
+  change subscription, dependencies must be validated before reuse.
+- Read states stay distinct: observed `empty`, observed `occupied`, observed
+  topology `present`, never-observed `unknown`, `not-resident`, `unreadable`,
+  `unscanned` and incomplete `partial`. Coverage gaps carry a reason; a
+  boundary is not a wall.
+- `SpatialProjection` (reconstructable view), `SpatialEntity` (long-lived
+  identity) and `SpatialAssessment` (version-bound judgement) are separate
+  records. Query operations are `overview`/`inspect`/`relate`/`compare`/
+  `interpret`; they are not individually registered tools or L6 skills.
+- Core `mapL3SpatialWorldBinding` / `mapL3SpatialScope` map trusted L3 identity.
+  `createSectionedVoxelSpatialFactsPort` copies sections inside a short lease,
+  releases it before analysis, and reports unobserved/not-resident/unreadable
+  sections explicitly. It is a generic seam for a Minecraft adapter, not a
+  second map.
+- Representation-aware analyzers: Grid2D, Layered, Heightfield, Voxel3D,
+  NativeGeometry and Topology. Selection uses representation + query
+  compatibility; there is no Grid-first/Voxel-first fallback. Heightfield
+  reports observed surfaces, heights and slopes only and never infers empty
+  space below a surface. NativeGeometry keeps object references and optional
+  backend bounds, distinguishes `present`/`absent`/`unknown`/`unavailable`, and
+  is never rasterised. Voxel3D is one analyzer, not the universal basis.
+- Geometry, topology and reachability are separate. An `opening` is geometric
+  contact; only a transition-link is a declared topology connection;
+  `reachable_under` requires an actor/motion model and is otherwise
+  undetermined. Connection direction comes only from an explicit
+  `connectionDirection`; free-form direction text is never reinterpreted.
+  Unknown cells and unresolved/ambiguous partition interfaces become unknown
+  seams, never walls or false edges.
+- Task-driven organization materialises unit/structure/overview groups from
+  declared spaces and explicit transitions. It does not merge by distance,
+  build a fixed map pyramid, or promote backend partitions to semantic units.
+  `createSpatialEntityRegistry` creates semantic identities only on explicit
+  request, with merge/split history, bounded aliases and compaction.
+- `createSpatialInvalidationTracker` coalesces dirty tickets, bounds the queue
+  and raises a coarse generation on overflow. Cached projections are still
+  revalidated against backend dependencies; notifications never prove current
+  validity. `compare` compares stored projections and returns `unavailable`
+  rather than substituting current content.
+- `interpret` requires an explicit `SpatialArchetypeSource` (L5.2 Knowledge).
+  Deterministic feature checks return supported/hypothesis/contradicted/
+  undetermined, preserve unobserved features and information needs, and make
+  zero model calls. The optional `SpatialVisualEvidencePort` is a seam; without
+  a real provider, visual evidence is deferred and cannot produce world
+  coordinates or connectivity proofs.
+- Core `createSpatialContextPort` exposes a bounded P3 summary with an exact
+  projection ref; `createSpatialResourceProvider` exposes the same through the
+  P7 `ResourceService`/`spatial` kind. Register one producer per source.
+  Neither adapter chooses goals, reads raw maps, or starts an action.
+
 ## Domain extensibility
 
 - Default known provider domains remain `memory` and `knowledge`.
@@ -189,6 +275,11 @@ Core or L6.
   summaries plus exact refs, and never ingest or act. P3 has no cursor field;
   P7 forwards its provider cursor. Register only one of the two for the same
   world/provider so one fact is not a duplicate P3 source.
+- `createSpatialContextPort` maps the trusted spatial scope/target to
+  `SpatialPort.overview`; `createSpatialResourceProvider` exposes the same
+  bounded overview through P7 `spatial`. Both project one summary entry plus an
+  exact projection ref and diagnostics; detailed geometry/topology/evidence
+  stays behind the domain `read` or P7. Register one producer per source.
 - Adapters project entries and document references, map provenance/freshness
   lossily where P3 has no equivalent (`stale` becomes `unknown`), preserve
   diagnostics, and inject trusted scope/actor while forwarding query/limit/
@@ -240,9 +331,19 @@ Core or L6.
 - Knowledge discover uses an offset cursor; search uses a keyset cursor.
   Parser support is ATX-heading Markdown; setext headings are not parsed as
   headings in the first phase.
-- No production SpatialFactsPort, spatial frame/bounds model, project store,
-  Blueprint, ConstructionPlan, material analysis, planner or scheduler is
-  implemented here. Spatial/project consumers are compile-only fixtures.
+- L5.4 V2 provides the SpatialFactsPort contract, bounded bridge,
+  representation-aware analysis, organization, explicit identity,
+  invalidation, historical comparison and deterministic interpretation seams.
+  A concrete Minecraft/real-game Adapter, real Adapter E2E, a real VLM/vision
+  provider and online-game validation remain Deferred. Evidence levels are
+  recorded separately: contract/Fake, offline fixture, native backend, real
+  Adapter, online game, and performance. Project store, Blueprint,
+  ConstructionPlan, material analysis, planner and scheduler are still absent.
+- A spatial read is bounded by elements, partitions, snapshot/result bytes,
+  time and concurrency. `unknown`, `empty`, `not-resident`, `unreadable`,
+  `unscanned` and `partial` are distinct; the bridge never converts one into
+  another. A window boundary is not a wall, and change callbacks only mark
+  dependencies dirty.
 - No L5 resource tools, Extension Host, Tool Registry or Context Engine are
   introduced here. The World Model domain and provider live in this package;
   its P3/P7 adapters live in `@ludens/core/extensions`.
@@ -268,7 +369,18 @@ npm run typecheck --workspace @ludens/core
 npm test --workspace @ludens/core
 node --test packages/core/test/extensions/memory-provider-integration.test.ts
 node --test packages/cognitive-resources/test/knowledge-sqlite.test.ts
+node --test packages/cognitive-resources/test/spatial-facts.test.ts
+node --test packages/cognitive-resources/test/spatial-validation.test.ts
+node --test packages/cognitive-resources/test/spatial-analysis.test.ts
+node --test packages/cognitive-resources/test/spatial-representations.test.ts
+node --test packages/cognitive-resources/test/spatial-organization.test.ts
+node --test packages/cognitive-resources/test/spatial-identity.test.ts
+node --test packages/cognitive-resources/test/spatial-invalidation.test.ts
+node --test packages/cognitive-resources/test/spatial-compare.test.ts
+node --test packages/cognitive-resources/test/spatial-interpretation.test.ts
+node --test packages/core/test/extensions/spatial-facts-bridge.test.ts
+node --test packages/core/test/extensions/spatial-cognition-adapters.test.ts
 ```
 
-The L5 task ledger and ADR 0020/0021/0022 record acceptance evidence, review
-rounds, dependencies, source/storage decisions, and deferred work.
+The L5 task ledger and ADR 0020/0021/0022/0025 record acceptance evidence,
+review rounds, dependencies, source/storage decisions, and deferred work.

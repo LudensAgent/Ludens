@@ -16,7 +16,10 @@
     "./knowledge/*": "./src/knowledge/*.ts",
     "./world": "./src/world/index.ts",
     "./world-sqlite": "./src/world/sqlite/index.ts",
-    "./world/*": "./src/world/*.ts"
+    "./world/*": "./src/world/*.ts",
+    "./spatial": "./src/spatial/index.ts",
+    "./spatial/contracts": "./src/spatial/contracts/index.ts",
+    "./spatial/*": "./src/spatial/*.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
