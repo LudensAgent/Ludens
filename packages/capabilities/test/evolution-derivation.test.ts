@@ -246,6 +246,13 @@ test("merge creates a new candidate with combined-from lineage while sources rem
   );
 
   assert.equal(created.conflictReportId, `sha256:${"a".repeat(64)}`);
+  const mergedView = await registry.getExact(created.outcome.ref, agentContext);
+  const mergeLifecycle = mergedView.lifecycle.find(
+    (record) => record.operation === "create_candidate",
+  );
+  assert.deepEqual(mergeLifecycle?.evidenceRefs, [
+    `sha256:${"a".repeat(64)}`,
+  ]);
   const view = await registry.getCandidate(
     "fixture.game",
     "integrated-travel",
@@ -260,6 +267,22 @@ test("merge creates a new candidate with combined-from lineage while sources rem
   const scanSource = await reader.getExact(scanRef);
   assert.equal(travelSource.definition.version, "1.0.0");
   assert.equal(scanSource.definition.contentHash, scanRef.contentHash);
+
+  const withoutReport = await createMergeCandidate(
+    registry,
+    candidateRequest(
+      derivedDefinition({
+        skillId: "integrated-travel-no-report",
+        description: "Travel with continuous local scanning, no report citation.",
+        dependencyRefs: [baseRef],
+        content: irDocument(),
+        lineage: { relation: "combined-from", sources: [baseRef, scanRef] },
+      }),
+      { mutationId: "m-merge-no-report", expectedRevision: 0 },
+    ),
+    agentContext,
+  );
+  assert.equal(withoutReport.conflictReportId, null);
 
   await assert.rejects(
     () =>
@@ -412,6 +435,78 @@ test("historical definitions are read exactly and never rewritten", async () => 
     (error: unknown) => {
       assert.ok(error instanceof RegistryError);
       assert.equal(error.code, "not_found");
+      return true;
+    },
+  );
+});
+
+test("conflict report ids persist as candidate lifecycle evidence", async () => {
+  const { registry } = await fixture();
+  const reportId = `sha256:${"c".repeat(64)}`;
+  const created = await createDerivedCandidate(
+    registry,
+    candidateRequest(derivedDefinition(), {
+      mutationId: "m-evidence-create",
+      conflictReportId: reportId,
+    }),
+    agentContext,
+  );
+  const createdView = await registry.getExact(created.outcome.ref, agentContext);
+  const createdLifecycle = createdView.lifecycle.find(
+    (record) => record.operation === "create_candidate",
+  );
+  assert.deepEqual(createdLifecycle?.evidenceRefs, [reportId]);
+  assert.equal(createdLifecycle?.mutationId, "m-evidence-create");
+
+  const revisedReport = `sha256:${"d".repeat(64)}`;
+  const revised = await reviseDerivedCandidate(
+    registry,
+    {
+      ...candidateRequest(
+        derivedDefinition({ version: "1.0.2", description: "Revised." }),
+        {
+          mutationId: "m-evidence-revise",
+          conflictReportId: revisedReport,
+          expectedRevision: 1,
+        },
+      ),
+      namespace: "fixture.game",
+      skillId: "travel",
+      candidateRevision: 1,
+    },
+    agentContext,
+  );
+  const revisedView = await registry.getExact(revised.outcome.ref, agentContext);
+  const revisedLifecycle = revisedView.lifecycle.find(
+    (record) =>
+      record.operation === "revise_candidate" &&
+      record.toStatus === "open",
+  );
+  assert.deepEqual(revisedLifecycle?.evidenceRefs, [revisedReport]);
+
+  await assert.rejects(
+    () =>
+      createDerivedCandidate(
+        registry,
+        candidateRequest(derivedDefinition({ skillId: "evidence-replay" }), {
+          mutationId: "m-evidence-replay",
+          conflictReportId: reportId,
+        }),
+        agentContext,
+      )
+      .then(() =>
+        createDerivedCandidate(
+          registry,
+          candidateRequest(derivedDefinition({ skillId: "evidence-replay" }), {
+            mutationId: "m-evidence-replay",
+            conflictReportId: revisedReport,
+          }),
+          agentContext,
+        ),
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof RegistryError);
+      assert.equal(error.code, "mutation_conflict");
       return true;
     },
   );

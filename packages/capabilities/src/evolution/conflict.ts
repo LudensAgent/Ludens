@@ -20,6 +20,7 @@ import type {
   SkillConflictFinding,
   SkillConflictReport,
   SkillConflictFinding as Finding,
+  SkillInteractionContext,
   SkillInteractionObservation,
   SkillInteractionSignal,
   SkillResolutionSuggestion,
@@ -562,10 +563,20 @@ function reportIdOf(
   scope: SkillConflictReport["scope"],
   findings: readonly Finding[],
   signals: readonly SkillInteractionSignal[],
+  contexts: readonly SkillInteractionContext[],
+  evidenceRefs: readonly string[],
   completeness: SkillConflictReport["completeness"],
 ): string {
   const canonical = canonicalizeJson(
-    { subjects, scope, findings, signals, completeness },
+    {
+      subjects,
+      scope,
+      findings,
+      signals,
+      contexts,
+      evidenceRefs,
+      completeness,
+    },
     "conflictReport",
   );
   return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
@@ -669,6 +680,9 @@ export async function analyzeSkillConflicts(
       );
     }
     const executionIds = new Set(observation.executionIds);
+    const observationSubjectKeys = new Set(
+      observation.subjects.map(skillRefKey),
+    );
     for (const entry of observation.sequence) {
       if (!executionIds.has(entry.executionId)) {
         throw invalidInput(
@@ -676,8 +690,113 @@ export async function analyzeSkillConflicts(
           "sequence references an execution id outside observation.executionIds",
         );
       }
+      if (!observationSubjectKeys.has(skillRefKey(entry.ref))) {
+        throw invalidInput(
+          "interactions",
+          "sequence references a SkillRef outside observation.subjects",
+        );
+      }
     }
   }
+
+  const distinct = <T>(
+    values: readonly (T | undefined)[],
+    keyOf: (value: T) => string,
+  ): readonly T[] => {
+    const seen = new Set<string>();
+    const result: T[] = [];
+    for (const value of values) {
+      if (value === undefined) {
+        continue;
+      }
+      const key = keyOf(value);
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(value);
+      }
+    }
+    return result;
+  };
+  const rawGoalRefs = observations.map((observation) => observation.goalRef);
+  const rawScenarioRefs = observations.map(
+    (observation) => observation.scenarioRef,
+  );
+  const rawGameVersions = observations.map(
+    (observation) => observation.gameVersion,
+  );
+  const rawEnvironmentRevisions = observations.map(
+    (observation) => observation.environmentRevision,
+  );
+  const goalRefs = distinct(rawGoalRefs, (value) => value);
+  const scenarioRefs = distinct(rawScenarioRefs, (value) => value);
+  const gameVersions = distinct(rawGameVersions, (value) =>
+    JSON.stringify([value.scheme, value.value]),
+  );
+  const environmentRevisions = distinct(
+    rawEnvironmentRevisions,
+    (value) => value,
+  );
+  if (
+    goalRefs.length > 1 ||
+    scenarioRefs.length > 1 ||
+    gameVersions.length > 1 ||
+    environmentRevisions.length > 1
+  ) {
+    throw invalidInput(
+      "interactions",
+      "observations span different goals or environments; analyze each context separately",
+    );
+  }
+  const assertNoPartialContext = (
+    name: string,
+    values: readonly unknown[],
+    globalValue: unknown,
+  ): void => {
+    if (
+      values.length > 0 &&
+      values.some((value) => value === undefined) &&
+      values.some((value) => value !== undefined) &&
+      globalValue === undefined
+    ) {
+      throw invalidInput(
+        "interactions",
+        `observations mix known and unknown ${name}; provide an explicit analysis scope or complete context`,
+      );
+    }
+  };
+  assertNoPartialContext("goalRef", rawGoalRefs, undefined);
+  assertNoPartialContext("scenarioRef", rawScenarioRefs, scenarioRef);
+  assertNoPartialContext("gameVersion", rawGameVersions, gameVersion);
+  assertNoPartialContext(
+    "environmentRevision",
+    rawEnvironmentRevisions,
+    environmentRevision,
+  );
+  const derivedGameVersion = gameVersions[0] ?? gameVersion;
+  const derivedEnvironmentRevision =
+    environmentRevisions[0] ?? environmentRevision;
+  const derivedScenarioRef = scenarioRefs[0] ?? scenarioRef;
+  const contexts: SkillInteractionContext[] = observations.map(
+    (observation) => ({
+      signal: observation.signal,
+      subjects: [...observation.subjects],
+      ...(observation.goalRef === undefined
+        ? {}
+        : { goalRef: observation.goalRef }),
+      ...(observation.scenarioRef === undefined
+        ? {}
+        : { scenarioRef: observation.scenarioRef }),
+      ...(observation.environmentRevision === undefined
+        ? {}
+        : { environmentRevision: observation.environmentRevision }),
+      ...(observation.gameVersion === undefined
+        ? {}
+        : { gameVersion: observation.gameVersion }),
+      executionIds: [...observation.executionIds],
+      sequence: observation.sequence.map((entry) => ({ ...entry })),
+      evidenceRefs: [...observation.evidenceRefs],
+    }),
+  );
 
   const findings: Finding[] = [...staticFindings(profiles)];
   let incomplete = profiles.some((profile) => profile.completeness === "partial");
@@ -692,9 +811,15 @@ export async function analyzeSkillConflicts(
 
   const scope = {
     namespace,
-    ...(gameVersion === undefined ? {} : { gameVersion }),
-    ...(environmentRevision === undefined ? {} : { environmentRevision }),
-    ...(scenarioRef === undefined ? {} : { scenarioRef }),
+    ...(derivedGameVersion === undefined
+      ? {}
+      : { gameVersion: derivedGameVersion }),
+    ...(derivedEnvironmentRevision === undefined
+      ? {}
+      : { environmentRevision: derivedEnvironmentRevision }),
+    ...(derivedScenarioRef === undefined
+      ? {}
+      : { scenarioRef: derivedScenarioRef }),
   };
   const evidenceRefs = [
     ...new Set(observations.flatMap((observation) => observation.evidenceRefs)),
@@ -709,13 +834,22 @@ export async function analyzeSkillConflicts(
     ...new Set(observations.map((observation) => observation.signal)),
   ];
   const report: SkillConflictReport = {
-    reportId: reportIdOf(subjects, scope, findings, signals, completeness),
+    reportId: reportIdOf(
+      subjects,
+      scope,
+      findings,
+      signals,
+      contexts,
+      evidenceRefs,
+      completeness,
+    ),
     subjects,
     scope,
     findings,
     evidenceRefs,
     completeness,
     signals,
+    contexts,
   };
 
   return deepFreeze({

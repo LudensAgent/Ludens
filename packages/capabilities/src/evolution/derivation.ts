@@ -169,6 +169,9 @@ export async function createDerivedCandidate(
     {
       definition: request.definition,
       changeSummary: request.changeSummary,
+      ...(request.conflictReportId === undefined
+        ? {}
+        : { evidenceRefs: [request.conflictReportId] }),
       mutationId: request.mutationId,
       expectedRevision: request.expectedRevision,
       ...(request.declaredContentHash === undefined
@@ -193,6 +196,9 @@ export async function reviseDerivedCandidate(
       candidateRevision: request.candidateRevision,
       definition: request.definition,
       changeSummary: request.changeSummary,
+      ...(request.conflictReportId === undefined
+        ? {}
+        : { evidenceRefs: [request.conflictReportId] }),
       mutationId: request.mutationId,
       expectedRevision: request.expectedRevision,
       ...(request.declaredContentHash === undefined
@@ -214,6 +220,9 @@ export async function createMergeCandidate(
     {
       definition: request.definition,
       changeSummary: request.changeSummary,
+      ...(request.conflictReportId === undefined
+        ? {}
+        : { evidenceRefs: [request.conflictReportId] }),
       mutationId: request.mutationId,
       expectedRevision: request.expectedRevision,
       ...(request.declaredContentHash === undefined

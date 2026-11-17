@@ -375,3 +375,256 @@ test("report identity is content-derived and analysis is bounded", async () => {
     );
   }
 });
+
+test("report identity includes observation context and splits different environments", async () => {
+  const first = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    interactions: [
+      oscillation({
+        environmentRevision: "env-1",
+        executionIds: ["e1", "e2", "e3", "e4"],
+      }),
+    ],
+  });
+  const second = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    interactions: [
+      oscillation({
+        environmentRevision: "env-2",
+        executionIds: ["e1", "e2", "e3", "e4"],
+      }),
+    ],
+  });
+  assert.notEqual(first.report.reportId, second.report.reportId);
+  assert.equal(first.report.scope.environmentRevision, "env-1");
+  assert.equal(second.report.scope.environmentRevision, "env-2");
+  assert.equal(first.report.contexts[0]?.environmentRevision, "env-1");
+  assert.deepEqual(first.report.contexts[0]?.executionIds, [
+    "e1",
+    "e2",
+    "e3",
+    "e4",
+  ]);
+  assert.equal(first.report.contexts[0]?.sequence.length, 4);
+
+  const withScenario = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    scenarioRef: "scenario-1",
+    interactions: [
+      oscillation({
+        scenarioRef: "scenario-1",
+        environmentRevision: "env-1",
+      }),
+    ],
+  });
+  assert.equal(withScenario.report.scope.scenarioRef, "scenario-1");
+  assert.equal(
+    withScenario.report.contexts[0]?.scenarioRef,
+    "scenario-1",
+  );
+
+  const differentEvidence = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    interactions: [
+      oscillation({
+        environmentRevision: "env-1",
+        executionIds: ["e1", "e2", "e3", "e4"],
+        evidenceRefs: ["a1", "a2", "a3", "a4"],
+      }),
+    ],
+  });
+  assert.notEqual(first.report.reportId, differentEvidence.report.reportId);
+
+  const differentExecutions = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    interactions: [
+      oscillation({
+        environmentRevision: "env-1",
+        executionIds: ["x1", "x2", "x3", "x4"],
+        sequence: [
+          { ref: travelRef, executionId: "x1", observedAt: 1 },
+          { ref: evacuateRef, executionId: "x2", observedAt: 2 },
+          { ref: travelRef, executionId: "x3", observedAt: 3 },
+          { ref: evacuateRef, executionId: "x4", observedAt: 4 },
+        ],
+      }),
+    ],
+  });
+  assert.notEqual(first.report.reportId, differentExecutions.report.reportId);
+  assert.deepEqual(
+    differentExecutions.report.contexts[0]?.sequence.map(
+      (entry) => entry.executionId,
+    ),
+    ["x1", "x2", "x3", "x4"],
+  );
+});
+
+test("one report refuses observations from different environments or goals", async () => {
+  const cases: readonly {
+    readonly caseId: string;
+    readonly interactions: readonly SkillInteractionObservation[];
+  }[] = [
+    {
+      caseId: "different environments",
+      interactions: [
+        oscillation({ environmentRevision: "env-1" }),
+        oscillation({
+          signal: "selection_overlap",
+          environmentRevision: "env-2",
+          executionIds: ["x1"],
+          evidenceRefs: ["report:x1"],
+          sequence: [],
+        }),
+      ],
+    },
+    {
+      caseId: "different game versions",
+      interactions: [
+        oscillation({ gameVersion: { scheme: "fixture-build", value: "r1" } }),
+        oscillation({
+          signal: "selection_overlap",
+          gameVersion: { scheme: "fixture-build", value: "r2" },
+          executionIds: ["x1"],
+          evidenceRefs: ["report:x1"],
+          sequence: [],
+        }),
+      ],
+    },
+    {
+      caseId: "colliding game version keys",
+      interactions: [
+        oscillation({ gameVersion: { scheme: "x", value: "y=z" } }),
+        oscillation({
+          signal: "selection_overlap",
+          gameVersion: { scheme: "x=y", value: "z" },
+          executionIds: ["x1"],
+          evidenceRefs: ["report:x1"],
+          sequence: [],
+        }),
+      ],
+    },
+    {
+      caseId: "different goals",
+      interactions: [
+        oscillation({ goalRef: "goal-1" }),
+        oscillation({
+          signal: "selection_overlap",
+          goalRef: "goal-2",
+          executionIds: ["x1"],
+          evidenceRefs: ["report:x1"],
+          sequence: [],
+        }),
+      ],
+    },
+  ];
+  for (const { caseId, interactions } of cases) {
+    await assert.rejects(
+      () =>
+        analyzeSkillConflicts(reader, {
+          subjects: [travelRef, evacuateRef],
+          interactions,
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof RegistryError, `${caseId}: RegistryError`);
+        assert.equal(error.code, "invalid_input", `${caseId}: code`);
+        return true;
+      },
+      caseId,
+    );
+  }
+});
+
+test("partial observation context is rejected unless an explicit global scope inherits it", async () => {
+  const partialCases: readonly {
+    readonly caseId: string;
+    readonly first: Partial<SkillInteractionObservation>;
+    readonly second: Partial<SkillInteractionObservation>;
+  }[] = [
+    {
+      caseId: "goal",
+      first: { goalRef: "goal-1" },
+      second: { goalRef: undefined, signal: "selection_overlap" },
+    },
+    {
+      caseId: "scenario",
+      first: { scenarioRef: "scenario-1" },
+      second: { scenarioRef: undefined, signal: "selection_overlap" },
+    },
+    {
+      caseId: "environment",
+      first: { environmentRevision: "env-1" },
+      second: { environmentRevision: undefined, signal: "selection_overlap" },
+    },
+    {
+      caseId: "game version",
+      first: { gameVersion: { scheme: "fixture-build", value: "r1" } },
+      second: {
+        gameVersion: undefined,
+        signal: "selection_overlap",
+      },
+    },
+  ];
+  for (const { caseId, first, second } of partialCases) {
+    await assert.rejects(
+      () =>
+        analyzeSkillConflicts(reader, {
+          subjects: [travelRef, evacuateRef],
+          interactions: [
+            oscillation({ ...first, sequence: [] }),
+            oscillation({
+              ...second,
+              executionIds: ["x1"],
+              evidenceRefs: ["report:x1"],
+              sequence: [],
+            }),
+          ],
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof RegistryError, `${caseId}: RegistryError`);
+        assert.equal(error.code, "invalid_input", `${caseId}: code`);
+        return true;
+      },
+      caseId,
+    );
+  }
+
+  const inherited = await analyzeSkillConflicts(reader, {
+    subjects: [travelRef, evacuateRef],
+    environmentRevision: "env-1",
+    interactions: [
+      oscillation({ environmentRevision: "env-1", sequence: [] }),
+      oscillation({
+        environmentRevision: undefined,
+        signal: "selection_overlap",
+        executionIds: ["x1"],
+        evidenceRefs: ["report:x1"],
+        sequence: [],
+      }),
+    ],
+  });
+  assert.equal(inherited.report.scope.environmentRevision, "env-1");
+});
+
+test("sequence entries must reference observation subjects", async () => {
+  await assert.rejects(
+    () =>
+      analyzeSkillConflicts(reader, {
+        subjects: [travelRef, evacuateRef],
+        interactions: [
+          oscillation({
+            sequence: [
+              { ref: travelRef, executionId: "e1", observedAt: 1 },
+              { ref: baseRef, executionId: "e2", observedAt: 2 },
+              { ref: travelRef, executionId: "e3", observedAt: 3 },
+              { ref: evacuateRef, executionId: "e4", observedAt: 4 },
+            ],
+          }),
+        ],
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof RegistryError);
+      assert.equal(error.code, "invalid_input");
+      return true;
+    },
+  );
+});

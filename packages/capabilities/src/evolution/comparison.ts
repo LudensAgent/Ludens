@@ -209,9 +209,12 @@ function evidenceSummary(
     environments: loaded.map((entry) =>
       [
         ...new Set(
-          entry.trials.map(
-            (record) =>
-              `${record.environment.gameVersion.scheme}=${record.environment.gameVersion.value}@${record.environment.environmentRevision ?? "unknown"}`,
+          entry.trials.map((record) =>
+            JSON.stringify([
+              record.environment.gameVersion.scheme,
+              record.environment.gameVersion.value,
+              record.environment.environmentRevision,
+            ]),
           ),
         ),
       ]

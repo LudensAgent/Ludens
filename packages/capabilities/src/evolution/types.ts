@@ -173,6 +173,22 @@ export interface SkillConflictFinding {
   readonly confidence: ConflictConfidence;
 }
 
+export interface SkillInteractionContext {
+  readonly signal: SkillInteractionSignal;
+  readonly subjects: readonly SkillRef[];
+  readonly goalRef?: string;
+  readonly scenarioRef?: string;
+  readonly environmentRevision?: string;
+  readonly gameVersion?: GameVersion;
+  readonly executionIds: readonly string[];
+  readonly sequence: readonly {
+    readonly ref: SkillRef;
+    readonly executionId: string;
+    readonly observedAt: number;
+  }[];
+  readonly evidenceRefs: readonly string[];
+}
+
 export interface SkillConflictReport {
   readonly reportId: string;
   readonly subjects: readonly SkillRef[];
@@ -186,6 +202,8 @@ export interface SkillConflictReport {
   readonly evidenceRefs: readonly string[];
   readonly completeness: "complete" | "partial";
   readonly signals: readonly SkillInteractionSignal[];
+  /** Normalized per-observation context folded into the report identity. */
+  readonly contexts: readonly SkillInteractionContext[];
 }
 
 export type ConflictResolutionKind =
@@ -278,8 +296,9 @@ export interface DerivationRequest {
   readonly expectedRevision: number;
   readonly declaredContentHash?: string;
   /**
-   * Opaque caller note citing a content-addressed conflict report. It is
-   * echoed for traceability only; it is not persisted or verified as evidence.
+   * Content-addressed conflict report id. Derivation persists it as candidate
+   * lifecycle evidence; it remains caller-supplied and is not verified against
+   * the report content.
    */
   readonly conflictReportId?: string;
 }
