@@ -69,6 +69,16 @@ Journal 不是 IR 仓库；入口策略不持有具体 arguments；事件接入�
 `package-lock.json`（唯一安装权威）、`packages/capabilities` 与两个
 exports 均已存在（L6.0-B/C）；本段只校准事实，不改变决定。
 
+> **Update 2026-11-18（platform consolidation）**：L6.1--L6.5 已实现，
+> `packages/capabilities/package.json` 当前开放根入口、`contracts`、
+> `registry`、`discovery`、`resolution`、`evolution`，以及
+> `registry/*`、`discovery/*`、`ir/*`、`validation/*`、`resolution/*`、
+> `evolution/*`、`storage/*` 的 wildcard 子路径。稳定公共入口为非
+> wildcard 子路径；wildcard 子路径按 L6 唯一台账属 internal seam，不构成
+> 额外公共合同。Resolver 通过 `@ludens/capabilities/resolution` 暴露
+> `createSkillResolver` 供可信 composition 使用，不从包根入口导出；
+> 本节此前的“Resolver 不是独立公共 export”仅指根入口。
+
 #### 1.2 依赖方向
 
 - Core 显式依赖 capabilities；capabilities 不依赖 Core。

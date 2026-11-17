@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L5.1 / L5.2 / L5.3 --- Memory、Knowledge、World Model（L5.0 已 Complete/Accepted） |
-| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen；L5.3 W0--W5 Complete / Final Review |
+| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen；L5.3 Complete / World API Frozen |
 | 分支 | `dev/cognitive-resources` |
 | 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
 | 最后更新 | 2026-11-17，Asia/Shanghai |
@@ -1280,7 +1280,7 @@ backend 98.72% / 98.39% / 100%，composition 100% / 99.50% / 100%。
 | L5.3-W3 | Current State、Revision、Freshness、Change、History、有界 Query | Complete（R1/R2/R3 CHANGES fixed；R3 Standards/Spec PASS；`78474f6`） |
 | L5.3-W4 | SQLite 持久化、重启恢复、source cursor、close/closing、事务时长 | Complete（R1/R2 CHANGES fixed；R2 delta Standards/Spec PASS；`c9b2b06`） |
 | L5.3-W5 | Core P3 adapter、P7 显式资源通路、bounded summary、integration E2E | Complete（Standards/Spec PASS；`2e8785a`） |
-| L5.3-Final | 全量验收、README/ADR/台账同步、Final Review、Freeze | In Progress |
+| L5.3-Final | 全量验收、README/ADR/台账同步、Final Review、Freeze | Complete（Final Acceptance / Freeze；Standards/Spec 与 codebase-design PASS；evidence `bcddf04`、cleanup `9f4009b`；API Freeze 见 L5.3 Final Acceptance） |
 
 每批：实现 -> 定向测试 -> typecheck -> `code-review` -> 适用时
 `codebase-design` -> 修复 -> 复测/复审 -> 显式路径提交。按用户指示，
