@@ -39,7 +39,9 @@
     "./runtime": "./src/runtime/index.ts",
     "./runtime/*": "./src/runtime/*",
     "./skill-execution": "./src/skill-execution/index.ts",
-    "./skill-execution/*": "./src/skill-execution/*"
+    "./skill-execution/*": "./src/skill-execution/*",
+    "./skill-management": "./src/skill-management/index.ts",
+    "./skill-management/*": "./src/skill-management/*"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

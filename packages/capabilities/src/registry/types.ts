@@ -1,9 +1,10 @@
 /**
  * Internal domain records for the L6.1 Skill Registry.
  *
- * These records are stored behind the Registry facade. They are not a second
- * public API surface and do not contain runtime objects, SDK handles,
- * Sessions, Runs, or execution state.
+ * These records are stored behind the Registry facade. Selected immutable
+ * validation/trial/usage records are exposed read-only for evidence
+ * inspection and comparison; this is not a second management API and does not
+ * contain runtime objects, SDK handles, Sessions, Runs, or execution state.
  */
 
 import type {
@@ -286,6 +287,11 @@ export interface CandidateView {
   readonly trialRecordIds: readonly string[];
 }
 
+export type RegistryEvidenceRecord =
+  | ValidationRecord
+  | TrialRecord
+  | UsageRecord;
+
 export interface RegistryReadScope {
   readonly namespaces?: readonly string[];
   readonly includeCandidates?: boolean;
@@ -460,6 +466,7 @@ export interface PublishInput {
 export interface ReleaseLifecycleInput {
   readonly ref: SkillRef;
   readonly reason: string;
+  readonly evidenceRefs?: readonly string[];
   readonly mutationId: string;
   readonly expectedRevision: number;
 }
