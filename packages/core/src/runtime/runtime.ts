@@ -2084,13 +2084,6 @@ async function createSessionComposition(
   const ingressEntries: MindRuntimeEventSourceOptions[] = [
     ...context.eventSources,
   ];
-  if (extensions !== null) {
-    const source = extensions.getEventSource();
-    const normalizer = extensions.getEventNormalizer();
-    if (source !== null && normalizer !== null) {
-      ingressEntries.push({ source, normalizer });
-    }
-  }
 
   let ingresses: EventIngress[] = [];
   let disclosure: ToolDisclosureController | undefined;
@@ -2107,6 +2100,32 @@ async function createSessionComposition(
             : { onError: context.onEventError }),
         })
       );
+    }
+
+    if (extensions !== null) {
+      const source = extensions.getEventSource();
+      const normalizer = extensions.getEventNormalizer();
+      if (source !== null && normalizer !== null) {
+        const binding = createSessionEventBinding({
+          sessionId: session.id,
+          source,
+          normalizer,
+          publisher: context.ingressPublisher,
+          ...(context.onEventDiagnostic === undefined
+            ? {}
+            : { onDiagnostic: context.onEventDiagnostic }),
+          ...(context.onEventError === undefined
+            ? {}
+            : { onError: context.onEventError }),
+        });
+        ingresses.push({
+          start: () => binding.start(),
+          stop: () => binding.stop(),
+          reconnect: () => binding.reconnect(),
+          dispose: () => binding.dispose(),
+          isRunning: () => binding.isRunning(),
+        });
+      }
     }
 
     if (context.sourcesForSession !== undefined) {

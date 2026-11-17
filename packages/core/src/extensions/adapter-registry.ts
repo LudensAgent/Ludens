@@ -80,6 +80,11 @@ export interface GameAdapterPort {
 
   getToolProviders?(): ToolProviderPort[];
   getResourceProviders?(): ResourceProvider[];
+  /**
+   * Adapter-owned event source. The runtime creates a per-Session binding
+   * around it; normalized signals must carry this Session and use the source
+   * id as `GameSignal.source`.
+   */
   getEventSource?(): GameEventSource;
   getEventNormalizer?(): GameEventNormalizer;
   getExecutionPort?(): ExecutionPort;
