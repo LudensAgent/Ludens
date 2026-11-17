@@ -25,6 +25,14 @@ export function createFakeEventSource(options?: {
   retainListener?: boolean;
   /** Raw events delivered synchronously inside subscribe. */
   backlog?: unknown[];
+  capabilities?: {
+    sourceEpoch?: string;
+    supportsReplay?: boolean;
+  };
+  replay?: (cursor: {
+    sourceEpoch: string;
+    sequence: number;
+  }) => AsyncIterable<unknown>;
 }): FakeEventSource {
   const id = options?.id ?? "fake-source";
   const retainListener = options?.retainListener ?? false;
@@ -40,6 +48,9 @@ export function createFakeEventSource(options?: {
   return {
     source: {
       id,
+      ...(options?.capabilities === undefined
+        ? {}
+        : { capabilities: options.capabilities }),
       async subscribe(listener) {
         state.subscribeCount += 1;
         listeners.add(listener);
@@ -53,6 +64,9 @@ export function createFakeEventSource(options?: {
           }
         };
       },
+      ...(options?.replay === undefined
+        ? {}
+        : { replay: options.replay }),
     },
     async emit(raw) {
       for (const listener of [...listeners]) {
@@ -96,7 +110,10 @@ function fakeSignal(
   }
   return {
     id: raw.id,
-    sessionId: binding.sessionId,
+    sessionId:
+      typeof raw.sessionId === "string"
+        ? raw.sessionId
+        : binding.sessionId,
     gameId:
       typeof raw.gameId === "string" ? raw.gameId : binding.gameId,
     source:
@@ -112,6 +129,18 @@ function fakeSignal(
     timestamp:
       typeof raw.timestamp === "number" ? raw.timestamp : 1_000,
     payload: raw.payload,
+    ...(typeof raw.sourceEpoch === "string"
+      ? { sourceEpoch: raw.sourceEpoch }
+      : {}),
+    ...(typeof raw.sourceEventId === "string"
+      ? { sourceEventId: raw.sourceEventId }
+      : {}),
+    ...(typeof raw.sequence === "number"
+      ? { sequence: raw.sequence }
+      : {}),
+    ...(typeof raw.environmentBindingId === "string"
+      ? { environmentBindingId: raw.environmentBindingId }
+      : {}),
     ...(typeof raw.coalesceKey === "string"
       ? { coalesceKey: raw.coalesceKey }
       : {}),

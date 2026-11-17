@@ -10,7 +10,6 @@ import type {
   AdapterEnvironmentSnapshot,
   BaseImplementationIdentity,
   ExecutionBindingRef,
-  SkillAdapterPort,
 } from "@ludens/execution/contracts";
 
 export function sameBinding(
@@ -47,19 +46,3 @@ export function sameEnvironment(
   );
 }
 
-/** Structural Port check used by composition before handing an Adapter to L4. */
-export function isSkillAdapterPort(value: unknown): value is SkillAdapterPort {
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-  const candidate = value as Record<string, unknown>;
-  const binding = candidate.binding;
-  return (
-    typeof candidate.getEnvironment === "function" &&
-    typeof candidate.getBaseImplementation === "function" &&
-    typeof binding === "object" &&
-    binding !== null &&
-    typeof (binding as Record<string, unknown>).portId === "string" &&
-    typeof (binding as Record<string, unknown>).scopeId === "string"
-  );
-}

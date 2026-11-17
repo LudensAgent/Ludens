@@ -21,7 +21,8 @@ import type {
 const MAX_SUMMARY_CHARS = 500;
 
 export interface LongRunningToolHandlerOptions {
-  runtime: ExecutionRuntime;
+  /** Only the start handoff is used; the handler never polls or cancels. */
+  runtime: Pick<ExecutionRuntime, "start">;
 
   /**
    * Registered tool name. It is also the execution capability so P1 cold

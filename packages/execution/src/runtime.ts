@@ -682,19 +682,10 @@ export function createSkillExecutionRuntime(
     input: SkillExecutionStartInput,
     signal: AbortSignal,
   ): Promise<BaseOperationResult> => {
+    // Admission fails closed unless every base node has an exact binding.
     const implementation = admission.implementations.get(
       skillRefKey(node.ref),
-    );
-    if (implementation === undefined) {
-      return {
-        outcome: {
-          status: "failed",
-          code: "binding_unavailable",
-          message: "base implementation is unavailable",
-        },
-        budget: record.material.budget,
-      };
-    }
+    ) as BaseSkillImplementation;
 
     await mutate(record, (current) => ({
       ...current,
@@ -720,17 +711,7 @@ export function createSkillExecutionRuntime(
       implementation.declareEffects === undefined
         ? []
         : implementation.declareEffects(inputs);
-    const grantAuthority = input.grantAuthority;
-    if (grantAuthority === undefined) {
-      return {
-        outcome: {
-          status: "failed",
-          code: "permission_denied",
-          message: "no trusted grant authority is available",
-        },
-        budget: record.material.budget,
-      };
-    }
+    const grantAuthority = admission.grantAuthority;
     let effectiveLimits = admission.effectLimits;
     const decision = await grantAuthority.check(
       {
@@ -1578,18 +1559,6 @@ export function createSkillExecutionRuntime(
         reason: `interpreter version ${material.interpreterVersion} is not supported`,
       };
     }
-    const rootNode = material.description.nodes.find((node) =>
-      sameSkillRef(node.ref, material.description.root),
-    );
-    if (rootNode === undefined) {
-      return {
-        kind: "rejected",
-        executionId: input.executionId,
-        code: "invalid_description",
-        reason: "the fixed root node is missing from the closure",
-      };
-    }
-
     let admission: AdmissionResult;
     try {
       admission = await admitExecution({
@@ -1613,6 +1582,11 @@ export function createSkillExecutionRuntime(
         reason: failure.message,
       };
     }
+
+    // Admission verified the root is present in the fixed closure.
+    const rootNode = admission.nodes.get(
+      skillRefKey(material.description.root),
+    ) as FixedExecutionNode;
 
     const record: ActiveExecution = {
       executionId: input.executionId,
@@ -1737,6 +1711,8 @@ export function createSkillExecutionRuntime(
         reason: "execution is not active in this runtime instance",
       };
     }
+    // A lifecycle observer may request cancellation while the terminal
+    // mutation is being emitted, before the active record is removed.
     if (isTerminalStatus(record.material.report.status)) {
       return {
         kind: "terminal",
@@ -1769,7 +1745,7 @@ export function createSkillExecutionRuntime(
     const material = await store.findByExecutionId(input.executionId);
     if (material === null || material.sessionId !== input.sessionId) {
       throw executionFailure(
-        "not_found",
+        "result_unavailable",
         "execution result is unavailable for this session",
       );
     }
@@ -1779,7 +1755,7 @@ export function createSkillExecutionRuntime(
         material.binding.scopeId !== input.binding.scopeId)
     ) {
       throw executionFailure(
-        "not_found",
+        "result_unavailable",
         "execution result is unavailable for this binding",
       );
     }

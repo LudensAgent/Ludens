@@ -22,6 +22,7 @@ import type {
   SkillExecutionRuntime,
   SkillExecutionStartOutcome,
 } from "@ludens/execution";
+import { interpretSkillIr } from "@ludens/execution/interpreter";
 import {
   BASE_REF,
   DERIVED_REF,
@@ -172,6 +173,91 @@ test("sequence executes pinned calls in order and assembles root outputs", async
     ["root/steps[0]", "root/steps[1]"],
   );
   await runtime.shutdown();
+});
+
+test("a completed call without an output value still completes the node", async () => {
+  const { runtime, store, executionId } = await executeDerived(document(call("c1")), {
+    adapterOptions: {
+      result: {
+        operationId: "op",
+        status: "completed",
+        summary: "completed without output",
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.deepEqual(material?.report.output, {});
+  assert.equal(material?.report.calls.length, 1);
+  await runtime.shutdown();
+});
+
+test("the interpreter itself rejects forged nodes and missing call targets", async () => {
+  const hooks = {
+    async accountCall() {
+      return undefined;
+    },
+    async accountLoopIteration() {
+      return undefined;
+    },
+    loopIterationCompleted() {
+      return false;
+    },
+    async recordLoopIteration() {
+      return undefined;
+    },
+    async checkpoint() {
+      return undefined;
+    },
+    async nodeEntered() {
+      return undefined;
+    },
+    checkCancelled() {
+      return undefined;
+    },
+    memoized() {
+      return undefined;
+    },
+    async callBase() {
+      throw new Error("callBase must not be reached");
+    },
+    async recordDerivedCall() {
+      return undefined;
+    },
+  };
+  const forged = await interpretSkillIr(
+    { nodes: new Map(), hooks },
+    {
+      format: "ludens.skill-ir",
+      schemaVersion: 1,
+      root: { type: "eval" },
+      outputs: {},
+    } as unknown as SkillIrDocument,
+    {},
+    "root",
+    0,
+  );
+  assert.equal(forged.outcome.status, "failed");
+  if (forged.outcome.status === "failed") {
+    assert.equal(forged.outcome.code, "unsupported_schema");
+  }
+
+  const missingTarget = await interpretSkillIr(
+    { nodes: new Map(), hooks },
+    document(call("c1")),
+    {},
+    "root",
+    0,
+  );
+  assert.equal(missingTarget.outcome.status, "failed");
+  if (missingTarget.outcome.status === "failed") {
+    assert.equal(missingTarget.outcome.code, "invalid_description");
+  }
 });
 
 test("an unsupported IR node is rejected at admission", () => {
@@ -839,6 +925,35 @@ test("nested untried paths propagate to the parent report", async () => {
   ]);
   assert.equal(run.adapter.invocations.length, 0);
   await run.runtime.shutdown();
+});
+
+test("the node trace cap stops appending without failing execution", async () => {
+  const ir = document(sequence(call("c1")));
+  const base = resumedMaterial(ir);
+  const material = {
+    ...base,
+    program: {
+      ...base.program,
+      trace: Array.from({ length: 512 }, (_, index) => ({
+        path: `p${index}`,
+        node: "call",
+      })),
+    },
+  };
+  const store = createInMemoryExecutionMaterialStore();
+  await store.create(material);
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter();
+  await runtime.start({
+    executionId: "exec-trace-cap",
+    materialRef: material.materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, "exec-trace-cap", "completed");
+  const stored = await store.findByExecutionId("exec-trace-cap");
+  assert.equal(stored?.program.trace?.length, 512);
+  await runtime.shutdown();
 });
 
 test("a derived completion with an unknown effect boundary stays reconcilable", async () => {

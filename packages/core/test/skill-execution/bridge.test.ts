@@ -1,0 +1,1674 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  computeFixedDescriptionFingerprint,
+  type FixedExecutionDescription,
+} from "@ludens/capabilities/resolution/fixed-description";
+import type { ResolveResult } from "@ludens/capabilities/resolution";
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type {
+  AdapterOperationRequest,
+  AdapterOperationResult,
+  BaseImplementationIdentity,
+  SkillAdapterPort,
+  SkillGrantAuthority,
+} from "@ludens/execution";
+import {
+  createExecutionMaterial,
+  createInMemoryExecutionMaterialStore,
+  createSkillExecutionRuntime,
+  deriveMaterialRef,
+} from "@ludens/execution";
+import {
+  createExecutionNoticeBridge,
+  createExecutionRuntime,
+  createInMemoryExecutionJournal,
+} from "@ludens/core/execution";
+import type { MindEvent } from "@ludens/core/events/types.ts";
+import type {
+  ExecutionControlRecord,
+  ExecutionRuntime,
+  ExecutionStatus,
+} from "@ludens/core/execution";
+import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
+import {
+  SKILL_CANCEL_TOOL_NAME,
+  SKILL_EXECUTE_TOOL_NAME,
+  SKILL_RESULT_TOOL_NAME,
+  SKILL_STATUS_TOOL_NAME,
+  canonicalJson,
+  createSkillExecutionPort,
+  createSkillExecutionTools,
+  readSkillStartArguments,
+} from "@ludens/core/skill-execution";
+import type { SkillExecutionRuntimePort } from "@ludens/core/skill-execution";
+import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+
+const SESSION = "session-1";
+const REF: SkillRef = {
+  namespace: "example.game",
+  skillId: "gather",
+  version: "1.0.0",
+  contentHash: "hash-gather-1",
+};
+const IMPLEMENTATION: BaseImplementationIdentity = {
+  registrationId: "reg-1",
+  providerRegistrationRevision: "rev-1",
+  bindingKey: "binding.gather",
+  implementationId: "impl.gather",
+  implementationVersion: "1.0.0",
+};
+
+function fixedDescription(): FixedExecutionDescription {
+  const node = {
+    ref: REF,
+    kind: "base" as const,
+    gameVersionRequirement: {
+      type: "exact" as const,
+      scheme: "example.semver",
+      value: "1.0.0",
+    },
+    versionMatch: { status: "compatible" as const },
+    base: {
+      registrationId: "reg-1",
+      providerId: "provider.example",
+      providerRegistrationRevision: "rev-1",
+      contract: { id: "example.contract", version: "1" },
+      implementation: {
+        bindingKey: "binding.gather",
+        implementationId: "impl.gather",
+        implementationVersion: "1.0.0",
+      },
+      bindingAvailability: "available" as const,
+    },
+  };
+  const body = {
+    format: "ludens.fixed-execution" as const,
+    schemaVersion: 1 as const,
+    root: REF,
+    closureFingerprint: `sha256:${"b".repeat(64)}`,
+    order: [REF],
+    nodes: [node],
+    edges: [],
+    inputs: { target: "tree" },
+    environment: {
+      actualGameVersion: { scheme: "example.semver", value: "1.0.0" },
+      environmentRevision: "env-r1",
+      allowedNamespaces: ["example.game"],
+    },
+    authorization: {
+      grantRef: "grant-1",
+      requiredNamespaces: ["example.game"],
+      allowedNamespaces: ["example.game"],
+    },
+    budget: {
+      request: {
+        closureNodes: 1,
+        maxDepth: 0,
+        maxCalls: 0,
+        maxLoopIterations: 0,
+        runtimeEnforcementRequired: false,
+      },
+      granted: {
+        budgetRef: "budget-1",
+        maxClosureNodes: 10,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 8,
+      },
+    },
+    validator: { validatorId: "validator.test", validatorVersion: "1" },
+  };
+  return {
+    ...body,
+    fingerprint: computeFixedDescriptionFingerprint(body),
+  };
+}
+
+function completedResult(
+  request: AdapterOperationRequest,
+): AdapterOperationResult {
+  return {
+    operationId: request.operationId,
+    status: "completed",
+    summary: "gathered",
+    observedAt: 1_000,
+    evidence: [
+      { ref: "evidence:1", kind: "observation", observedAt: 1_000 },
+    ],
+    consumedEffects: [],
+    effectsKnown: true,
+    output: { gathered: 1 },
+  };
+}
+
+interface Fixture {
+  readonly tools: ReturnType<typeof createSkillExecutionTools>;
+  readonly execution: ExecutionRuntime;
+  readonly port: ReturnType<typeof createSkillExecutionPort>;
+  readonly adapter: SkillAdapterPort;
+  readonly invocations: string[];
+  readonly journal: ReturnType<typeof createInMemoryExecutionJournal>;
+  readonly store: ReturnType<typeof createInMemoryExecutionMaterialStore>;
+  readonly refs: unknown[];
+  readonly access: { sessionId: string; actor: "agent" };
+}
+
+function fixture(
+  options: {
+    readonly invoke?: (
+      request: AdapterOperationRequest,
+    ) => Promise<AdapterOperationResult>;
+    readonly resolve?: () => Promise<ResolveResult>;
+    readonly environmentError?: Error;
+    readonly grantAuthority?: SkillGrantAuthority;
+    readonly storeCreateError?: Error;
+    readonly materialConflict?: boolean;
+    readonly cancelOutcome?: "unconfirmed" | "unsupported";
+    readonly cancelError?: Error;
+    readonly noClock?: boolean;
+    readonly expectedEffects?: readonly {
+      readonly effectKey: string;
+      readonly amount: number;
+    }[];
+    readonly portEffectLimits?: readonly {
+      readonly effectKey: string;
+      readonly amount: number;
+    }[];
+    readonly adapterEffects?: readonly {
+      readonly effectKey: string;
+      readonly amount: number;
+    }[];
+  } = {},
+): Fixture {
+  const baseStore = createInMemoryExecutionMaterialStore();
+  const store = options.storeCreateError !== undefined
+    ? {
+        ...baseStore,
+        async create(): Promise<never> {
+          throw options.storeCreateError;
+        },
+      }
+    : options.materialConflict === true
+      ? {
+          ...baseStore,
+          async create() {
+            return {
+              kind: "conflict" as const,
+              reason: "conflict",
+              executionIds: [],
+            };
+          },
+        }
+      : baseStore;
+  const l4 = createSkillExecutionRuntime({
+    store,
+    clock: options.noClock === true ? () => Date.now() : () => 4_000,
+  });
+  const invocations: string[] = [];
+  const adapterEffects = options.adapterEffects;
+  const adapter: SkillAdapterPort = {
+    binding: { portId: "port.test", scopeId: "scope.test" },
+    async getEnvironment() {
+      if (options.environmentError !== undefined) {
+        throw options.environmentError;
+      }
+      return {
+        adapterId: "adapter.test",
+        gameId: "example",
+        gameVersion: { scheme: "example.semver", value: "1.0.0" },
+        environmentRevision: "env-r1",
+      };
+    },
+    async getBaseImplementation() {
+      return {
+        identity: IMPLEMENTATION,
+        ...(adapterEffects === undefined
+          ? {}
+          : { declareEffects: () => [...adapterEffects] }),
+        invoke: async (request) => {
+          invocations.push(request.operationId);
+          return (options.invoke ?? completedResult)(request);
+        },
+      };
+    },
+  };
+  const grantAuthority: SkillGrantAuthority =
+    options.grantAuthority ?? {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    };
+  const description = fixedDescription();
+  const journal = createInMemoryExecutionJournal();
+  const refs: unknown[] = [];
+  let counter = 0;
+  const port = createSkillExecutionPort({
+    runtime: l4,
+    materialStore: store,
+    adapter,
+    grantAuthority,
+    ...(options.portEffectLimits === undefined
+      ? {}
+      : { effectLimits: options.portEffectLimits }),
+    clock: () => 3_000,
+  });
+  const execution = createExecutionRuntime({
+    port,
+    journal,
+    originValidator: {
+      async validate() {
+        return { valid: true };
+      },
+    },
+    sessions: {
+      async recordExecutionRef(ref) {
+        refs.push(ref);
+      },
+    },
+    clock: options.noClock === true ? () => Date.now() : () => 3_000,
+    generateExecutionId: () => `exec-${(counter += 1)}`,
+  });
+  const toolExecution: ExecutionRuntime =
+    options.cancelError !== undefined
+      ? {
+          ...execution,
+          async cancel() {
+            throw options.cancelError;
+          },
+        }
+      : options.cancelOutcome === undefined
+        ? execution
+        : {
+            ...execution,
+            async cancel() {
+              return options.cancelOutcome === "unconfirmed"
+                ? {
+                    kind: "unconfirmed",
+                    executionId: "exec-x",
+                    reason: "stub",
+                  }
+                : { kind: "unsupported", reason: "stub" };
+            },
+          };
+  const tools = createSkillExecutionTools({
+    execution: toolExecution,
+    runtime: l4,
+    materialStore: store,
+    adapter,
+    resolve: {
+      resolve:
+        options.resolve ??
+        (async () => ({ status: "resolved", description })),
+    },
+    environmentFor: async () => ({
+      actualGameVersion: { scheme: "example.semver", value: "1.0.0" },
+      environmentRevision: "env-r1",
+      allowedNamespaces: ["example.game"],
+      bindings: [
+        {
+          bindingKey: "binding.gather",
+          implementationId: "impl.gather",
+          implementationVersion: "1.0.0",
+          available: true,
+        },
+      ],
+      authorization: {
+        grantRef: "grant-1",
+        allowedNamespaces: ["example.game"],
+      },
+      budget: {
+        budgetRef: "budget-1",
+        maxClosureNodes: 10,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 8,
+      },
+    }),
+    ...(options.expectedEffects === undefined
+      ? {}
+      : { expectedEffects: options.expectedEffects }),
+    ...(options.noClock === true ? {} : { clock: () => 3_000 }),
+  });
+  return {
+    tools,
+    execution,
+    port,
+    adapter,
+    invocations,
+    journal,
+    store,
+    refs,
+    access: { sessionId: SESSION, actor: "agent" },
+  };
+}
+
+function context(sessionId = SESSION): ToolCallContext {
+  return {
+    sessionId,
+    turnId: "turn-1",
+    runId: "run-1",
+    toolCallId: "call-1",
+    signal: new AbortController().signal,
+  };
+}
+
+function tool(
+  tools: Fixture["tools"],
+  name: string,
+) {
+  const found = tools.find((entry) => entry.name === name);
+  assert.ok(found !== undefined, `tool ${name} is missing`);
+  return found;
+}
+
+async function waitForStatus(
+  fixtureValue: Fixture,
+  executionId: string,
+  expected: ExecutionStatus,
+): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    const snapshot = await fixtureValue.execution.getStatus(
+      executionId,
+      fixtureValue.access,
+    );
+    if (snapshot.status === expected) {
+      return;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `timed out waiting for ${expected}; last ${snapshot.status}`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("stable tools resolve, persist material before P6, and report", async () => {
+  const value = fixture();
+  const names = value.tools.map((entry) => entry.name);
+  assert.deepEqual(names, [
+    SKILL_EXECUTE_TOOL_NAME,
+    SKILL_STATUS_TOOL_NAME,
+    SKILL_CANCEL_TOOL_NAME,
+    SKILL_RESULT_TOOL_NAME,
+  ]);
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  assert.equal(execute.executionMode, "long_running");
+  assert.equal(execute.externalExecutionOwner, "p6");
+
+  const result = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  assert.equal(
+    result.status,
+    "running",
+    `${JSON.stringify(result.metadata)} ${result.content}`,
+  );
+  assert.ok(result.externalExecutionId !== undefined);
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+
+  const status = await tool(
+    value.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(status.status, "completed");
+  const refs = status.metadata?.resultRefs as string[] | undefined;
+  assert.equal(refs?.length, 1);
+  assert.ok(refs?.[0]?.startsWith("execution:mat_"));
+  const material = await value.store.findByExecutionId(executionId);
+  assert.equal(material?.report.status, "completed");
+
+  const resultPage = await tool(
+    value.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler({ executionId, maxBytes: 120 }, context());
+  assert.equal(resultPage.status, "completed");
+  assert.equal(resultPage.metadata?.complete, false);
+  assert.equal(resultPage.metadata?.truncated, true);
+  assert.equal(resultPage.metadata?.completeness, "complete");
+  assert.match(String(resultPage.metadata?.sha256), /^sha256:[0-9a-f]{64}$/);
+  assert.ok(
+    Number(resultPage.metadata?.totalBytes) >
+      Number(resultPage.metadata?.byteLength),
+  );
+  assert.ok(resultPage.metadata?.cursor !== undefined);
+
+  let cursor = resultPage.metadata?.cursor as string | undefined;
+  let assembled = resultPage.content;
+  while (cursor !== undefined) {
+    const page = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+      { executionId, cursor, maxBytes: 120 },
+      context(),
+    );
+    assembled += page.content;
+    cursor = page.metadata?.cursor as string | undefined;
+  }
+  assert.ok(assembled.includes("\"status\": \"completed\""));
+
+  const record = await value.journal.get(executionId);
+  const notices = record?.notifications ?? [];
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]?.notice.type, "completed");
+  assert.ok(
+    notices[0]?.notice.resultRefs[0]?.startsWith("execution:mat_"),
+  );
+  await value.execution.getStatus(executionId, value.access);
+  const repeated = await value.journal.get(executionId);
+  assert.equal(repeated?.notifications.length, 1);
+  await value.execution.shutdown();
+});
+
+test("the P6 record keeps the stable capability and the material matches", async () => {
+  const value = fixture();
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const result = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  assert.ok(value.refs.length >= 1);
+  for (const ref of value.refs as Array<{ capability: string }>) {
+    assert.equal(ref.capability, SKILL_EXECUTE_TOOL_NAME);
+  }
+  const material = await value.store.findByExecutionId(executionId);
+  assert.equal(material?.executionId, executionId);
+  await value.execution.shutdown();
+});
+
+test("invalid bridge payloads fail before P6 starts", async () => {
+  const value = fixture();
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const extra = await execute.handler(
+    {
+      skill: REF,
+      inputs: { target: "tree" },
+      environmentRevision: "forged",
+    },
+    context(),
+  );
+  assert.equal(extra.status, "failed");
+  assert.equal(extra.externalExecutionId, undefined);
+  assert.equal(extra.metadata?.errorCode, "invalid_input");
+
+  const list = await value.execution.list({
+    access: value.access,
+  });
+  assert.deepEqual(list.items, []);
+  await value.execution.shutdown();
+});
+
+test("result reads are scoped to the owning session", async () => {
+  const value = fixture();
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const result = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  const denied = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+    { executionId },
+    context("other-session"),
+  );
+  assert.equal(denied.status, "failed");
+  assert.equal(denied.metadata?.errorCode, "result_unavailable");
+  await value.execution.shutdown();
+});
+
+test("cancel is reported as requested until the Adapter confirms", async () => {
+  const value = fixture({
+    invoke: async (request) =>
+      new Promise((resolve) => {
+        const finish = (): void =>
+          resolve({
+            ...completedResult(request),
+            status: "cancelled",
+            summary: "cancelled by adapter",
+          });
+        if (request.signal?.aborted === true) {
+          finish();
+          return;
+        }
+        request.signal?.addEventListener("abort", finish, { once: true });
+      }),
+  });
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const result = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const executionId = result.externalExecutionId!;
+  const cancelled = await tool(
+    value.tools,
+    SKILL_CANCEL_TOOL_NAME,
+  ).handler({ executionId }, context());
+  // The cancel request itself completed; the execution is not claimed as
+  // cancelled and must not create a second P1 execution ref.
+  assert.equal(cancelled.status, "completed");
+  assert.equal(cancelled.metadata?.cancelState, "requested");
+  await waitForStatus(value, executionId, "cancelled");
+  await value.execution.shutdown();
+});
+
+test("missing L4 material fails closed while missing P6 record leaves the report readable", async () => {
+  const value = fixture({
+    invoke: async () => {
+      throw new Error("transport closed");
+    },
+  });
+  const started = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = started.externalExecutionId!;
+  await waitForStatus(value, executionId, "unknown");
+
+  const emptyStore = createInMemoryExecutionMaterialStore();
+  const l4Missing = createSkillExecutionRuntime({
+    store: emptyStore,
+    clock: () => 5_000,
+  });
+  const portMissing = createSkillExecutionPort({
+    runtime: l4Missing,
+    materialStore: emptyStore,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+    clock: () => 5_000,
+  });
+  const runningJournal = createInMemoryExecutionJournal();
+  const origin = {
+    sessionId: SESSION,
+    turnId: "turn-1",
+    runId: "run-1",
+    toolCallId: "call-1",
+  };
+  const baseRecord: ExecutionControlRecord = {
+    executionId,
+    origin,
+    binding: value.adapter.binding,
+    capability: SKILL_EXECUTE_TOOL_NAME,
+    idempotencyKey: "recovery-key",
+    requestFingerprint: "recovery-fingerprint",
+    resourceKeys: [],
+    version: 0,
+    phase: "prepared",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    knowledge: "known",
+    refSync: "none",
+    notifications: [],
+  };
+  await runningJournal.reserve(baseRecord);
+  await runningJournal.compareAndSet(
+    {
+      ...baseRecord,
+      version: 1,
+      phase: "accepted",
+      updatedAt: 1_100,
+      lastKnown: {
+        executionId,
+        status: "running",
+        observedAt: 1_100,
+        summary: "running",
+      },
+    },
+    0,
+  );
+  const p6WithRecord = createExecutionRuntime({
+    port: portMissing,
+    journal: runningJournal,
+    originValidator: {
+      async validate() {
+        return { valid: true };
+      },
+    },
+    sessions: {
+      async recordExecutionRef() {
+        return undefined;
+      },
+    },
+    clock: () => 5_000,
+    generateExecutionId: () => "exec-missing-material",
+  });
+  const status = await p6WithRecord.getStatus(executionId, value.access);
+  assert.equal(status.status, "unknown");
+  assert.equal(
+    (await runningJournal.get(executionId))?.knowledge,
+    "unknown",
+  );
+  await p6WithRecord.shutdown();
+  await l4Missing.shutdown();
+
+  const recovered = recoveredHarness(value);
+  const emptyJournal = createInMemoryExecutionJournal();
+  const p6Empty = createExecutionRuntime({
+    port: recovered.port,
+    journal: emptyJournal,
+    originValidator: {
+      async validate() {
+        return { valid: true };
+      },
+    },
+    sessions: {
+      async recordExecutionRef() {
+        return undefined;
+      },
+    },
+    clock: () => 5_000,
+    generateExecutionId: () => "exec-empty-journal",
+  });
+  await assert.rejects(
+    p6Empty.getStatus(executionId, value.access),
+    (error: unknown) =>
+      typeof error === "object" &&
+      error !== null &&
+      (error as { code?: string }).code === "execution_not_found",
+  );
+  const page = await recovered.l4.readResult({
+    executionId,
+    sessionId: SESSION,
+    binding: value.adapter.binding,
+  });
+  assert.equal(page.status, "unknown");
+  await p6Empty.shutdown();
+  await recovered.execution.shutdown();
+  await recovered.l4.shutdown();
+  await value.execution.shutdown();
+});
+
+test("a terminal P6 Notice keeps resultRefs and is deliverable by the bridge", async () => {
+  const value = fixture();
+  const started = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = started.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  const record = await value.journal.get(executionId);
+  const delivery = record?.notifications[0];
+  assert.ok(delivery !== undefined);
+  assert.ok(
+    delivery.notice.resultRefs[0]?.startsWith("execution:mat_"),
+  );
+
+  let published: MindEvent | undefined;
+  const bridge = createExecutionNoticeBridge({
+    journal: value.journal,
+    barrier: {
+      async inspect() {
+        return { state: "settled", receiptMessageId: "receipt-1" };
+      },
+    },
+    events: {
+      async publish(event) {
+        published = event;
+        return {
+          eventId: event.id,
+          accepted: true,
+          duplicate: false,
+          queueSize: 1,
+        };
+      },
+      async process() {
+        const event = published!;
+        return {
+          sessionId: SESSION,
+          events: [event],
+          decision: {
+            wakeup: false,
+            handling: "passive",
+            urgency: "normal",
+            interruptCurrentRun: false,
+            deferred: false,
+            eventIds: [event.id],
+            reason: "passive notice",
+          },
+          observations: [],
+          consumed: true,
+          deferred: false,
+        };
+      },
+      async evaluate() {
+        throw new Error("evaluate is not used for a passive decision");
+      },
+      async wakeup() {
+        throw new Error("wakeup is not used for a passive decision");
+      },
+    },
+    context: (sessionId, now) => ({
+      sessionId,
+      now,
+      sessionStatus: "active",
+    }),
+  });
+  const result = await bridge.deliver(delivery.notice);
+  assert.equal(result.stage, "observed");
+  const payload = published?.payload as
+    | { resultRefs?: string[] }
+    | undefined;
+  assert.ok(payload?.resultRefs?.[0]?.startsWith("execution:mat_"));
+  if (result.stage === "observed") {
+    assert.deepEqual(result.wakeup, {
+      state: "not_required",
+      reason: "passive notice",
+    });
+  }
+  const settled = await bridge.deliver(delivery.notice);
+  assert.equal(settled.stage, "observed");
+  await value.execution.shutdown();
+});
+
+test("declared expected effects are recorded separately from observations", async () => {
+  const value = fixture({
+    expectedEffects: [{ effectKey: "item.wood", amount: 1 }],
+  });
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  await waitForStatus(value, result.externalExecutionId!, "completed");
+  const material = await value.store.findByExecutionId(
+    result.externalExecutionId!,
+  );
+  assert.deepEqual(material?.report.expectedEffects, [
+    { effectKey: "item.wood", amount: 1 },
+  ]);
+  assert.deepEqual(material?.report.observedEffects, []);
+  await value.execution.shutdown();
+});
+
+test("the stable start payload rejects model-supplied environment fields", () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly value: Record<string, unknown>;
+  }> = [
+    { label: "skill missing", value: { inputs: {} } },
+    { label: "skill not object", value: { skill: 1, inputs: {} } },
+    {
+      label: "skill extra field",
+      value: { skill: { ...REF, latest: "yes" }, inputs: {} },
+    },
+    {
+      label: "skill empty field",
+      value: { skill: { ...REF, skillId: "" }, inputs: {} },
+    },
+    {
+      label: "skill latest version",
+      value: { skill: { ...REF, version: "latest" }, inputs: {} },
+    },
+    {
+      label: "top-level environment",
+      value: {
+        skill: REF,
+        inputs: {},
+        environmentRevision: "forged",
+      },
+    },
+    { label: "inputs array", value: { skill: REF, inputs: [] } },
+    { label: "inputs missing", value: { skill: REF } },
+  ];
+  for (const entry of cases) {
+    assert.throws(
+      () => readSkillStartArguments(entry.value),
+      (error: unknown) =>
+        error instanceof ExecutionError && error.code === "invalid_input",
+      entry.label,
+    );
+  }
+});
+
+test("the L4 port verifies capability, material, and request identity", async () => {
+  const value = fixture();
+  assert.deepEqual(value.port.binding, value.adapter.binding);
+
+  const wrongCapability = await value.port.start({
+    ...portRequest(),
+    capability: "other__tool",
+  });
+  assert.equal(wrongCapability.kind, "rejected");
+  if (wrongCapability.kind === "rejected") {
+    assert.equal(wrongCapability.code, "binding_mismatch");
+  }
+
+  const missingMaterial = await value.port.start(portRequest());
+  assert.equal(missingMaterial.kind, "rejected");
+  if (missingMaterial.kind === "rejected") {
+    assert.equal(missingMaterial.code, "material_missing");
+  }
+
+  const invalidArguments = await value.port.start({
+    ...portRequest(),
+    arguments: {
+      skill: REF,
+      inputs: { target: "tree" },
+      executionId: "forged",
+    },
+  });
+  assert.equal(invalidArguments.kind, "rejected");
+  if (invalidArguments.kind === "rejected") {
+    assert.equal(invalidArguments.code, "binding_mismatch");
+  }
+
+  const policy = await value.port.getStatus("missing");
+  assert.equal(policy.kind, "known");
+  if (policy.kind === "known") {
+    assert.equal(policy.snapshot.status, "unknown");
+  }
+  const cancelMissing = await value.port.cancel("missing", {
+    requestId: "r1",
+    reason: "x",
+  });
+  assert.equal(cancelMissing.kind, "unsupported");
+
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const started = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  await waitForStatus(value, started.externalExecutionId!, "completed");
+  const mismatch = await value.port.start({
+    ...portRequest(),
+    arguments: { skill: REF, inputs: { target: "other" } },
+  });
+  assert.equal(mismatch.kind, "rejected");
+  if (mismatch.kind === "rejected") {
+    assert.equal(mismatch.code, "binding_mismatch");
+  }
+  await value.execution.shutdown();
+});
+
+test("a terminal cancel without a readable status is reported unsupported", async () => {
+  const value = fixture();
+  const runtime: SkillExecutionRuntimePort = {
+    async start() {
+      throw new Error("start is not part of this scenario");
+    },
+    async getStatus() {
+      return null;
+    },
+    async cancel() {
+      return { kind: "terminal", executionId: "e", status: "cancelled" };
+    },
+    subscribe() {
+      return () => undefined;
+    },
+  };
+  const port = createSkillExecutionPort({
+    runtime,
+    materialStore: value.store,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  const reply = await port.cancel("e", { requestId: "r", reason: "x" });
+  assert.equal(reply.kind, "unsupported");
+
+  const unsupportedRuntime: SkillExecutionRuntimePort = {
+    async start() {
+      throw new Error("start is not part of this scenario");
+    },
+    async getStatus() {
+      return null;
+    },
+    async cancel() {
+      return { kind: "unsupported", reason: "not implemented" };
+    },
+    subscribe() {
+      return () => undefined;
+    },
+  };
+  const unsupportedPort = createSkillExecutionPort({
+    runtime: unsupportedRuntime,
+    materialStore: value.store,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  const unsupported = await unsupportedPort.cancel("e", {
+    requestId: "r",
+    reason: "x",
+  });
+  assert.equal(unsupported.kind, "unsupported");
+  await value.execution.shutdown();
+});
+
+test("the port forwards declared effect limits into L4 admission", async () => {
+  const declared = [{ effectKey: "item.wood", amount: 2 }];
+  const restricted = fixture({
+    portEffectLimits: [{ effectKey: "item.wood", amount: 1 }],
+    adapterEffects: declared,
+  });
+  const rejected = await tool(
+    restricted.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  await waitForStatus(restricted, rejected.externalExecutionId!, "failed");
+  const blocked = await restricted.store.findByExecutionId(
+    rejected.externalExecutionId!,
+  );
+  assert.equal(blocked?.report.error?.code, "effect_budget_exhausted");
+  assert.equal(blocked?.report.calls.length, 0);
+  assert.deepEqual(blocked?.budget.effects, {});
+  await restricted.execution.shutdown();
+
+  const allowed = fixture({
+    portEffectLimits: declared,
+    adapterEffects: declared,
+  });
+  const completed = await tool(
+    allowed.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  await waitForStatus(allowed, completed.externalExecutionId!, "completed");
+  await allowed.execution.shutdown();
+});
+
+test("resolution failures map to distinct bridge error codes", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly result: ResolveResult;
+    readonly expected: string;
+  }> = [
+    {
+      label: "denied",
+      result: {
+        status: "denied",
+        code: "permission_denied",
+        root: REF,
+        diagnostics: [],
+      },
+      expected: "permission_denied",
+    },
+    {
+      label: "stale",
+      result: {
+        status: "stale",
+        code: "environment_stale",
+        root: REF,
+        diagnostics: [],
+      },
+      expected: "stale_decision",
+    },
+    {
+      label: "invalid",
+      result: {
+        status: "invalid",
+        code: "invalid_ir",
+        root: REF,
+        diagnostics: [],
+      },
+      expected: "invalid_input",
+    },
+  ];
+  for (const entry of cases) {
+    const value = fixture({
+      resolve: async () => entry.result,
+    });
+    const result = await tool(
+      value.tools,
+      SKILL_EXECUTE_TOOL_NAME,
+    ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+    assert.equal(result.status, "failed", entry.label);
+    assert.equal(result.metadata?.errorCode, entry.expected, entry.label);
+    await value.execution.shutdown();
+  }
+});
+
+test("Adapter environment failure and material identity conflicts fail closed", async () => {
+  const unavailable = fixture({
+    environmentError: new Error("adapter down"),
+  });
+  const failed = await tool(
+    unavailable.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.metadata?.errorCode, "binding_mismatch");
+  await unavailable.execution.shutdown();
+
+  const original = fixedDescription();
+  let current: FixedExecutionDescription = original;
+  const value = fixture({
+    resolve: async () => ({
+      status: "resolved",
+      description: current,
+    }),
+  });
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const changedBody = {
+    ...original,
+    inputs: { target: "other" },
+  };
+  const { fingerprint: _fingerprint, ...changed } = changedBody;
+  current = {
+    ...changed,
+    fingerprint: computeFixedDescriptionFingerprint(changed),
+  };
+  const duplicate = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  assert.equal(duplicate.status, "failed");
+  assert.equal(duplicate.metadata?.errorCode, "duplicate_execution");
+  await value.execution.shutdown();
+});
+
+test("status, cancel, and subscribe reflect terminal and unknown states", async () => {
+  const value = fixture();
+  const events: string[] = [];
+  const unsubscribe = value.port.subscribe((event) => {
+    events.push(event.type);
+  });
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  unsubscribe();
+  assert.ok(events.length > 0);
+  assert.ok(events.includes("completed"));
+
+  const status = await tool(
+    value.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler({ executionId: "missing" }, context());
+  assert.equal(status.status, "failed");
+  assert.equal(status.metadata?.errorCode, "execution_not_found");
+
+  const cancel = await tool(
+    value.tools,
+    SKILL_CANCEL_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(cancel.status, "completed");
+  assert.equal(cancel.metadata?.executionStatus, "completed");
+
+  const directCancel = await value.port.cancel(executionId, {
+    requestId: "port-cancel",
+    reason: "terminal",
+  });
+  assert.equal(directCancel.kind, "terminal");
+  if (directCancel.kind === "terminal") {
+    assert.equal(directCancel.snapshot.status, "completed");
+  }
+
+  const missingResult = await tool(
+    value.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler({ executionId: "missing" }, context());
+  assert.equal(missingResult.status, "failed");
+  await value.execution.shutdown();
+});
+
+test("an unconfirmed L4 outcome stays unknown through P6 and the tools", async () => {
+  const value = fixture({
+    invoke: async () => {
+      throw new Error("transport closed");
+    },
+  });
+  const eventTypes: string[] = [];
+  value.port.subscribe((event) => eventTypes.push(event.type));
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "unknown");
+  const status = await tool(
+    value.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(status.status, "completed");
+  assert.equal(status.metadata?.executionStatus, "unknown");
+  const page = await tool(
+    value.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(page.status, "completed");
+  assert.equal(page.metadata?.executionStatus, "unknown");
+  assert.ok(eventTypes.includes("important_event"));
+  await value.execution.shutdown();
+});
+
+test("the port uses its default clock for unknown status snapshots", async () => {
+  const value = fixture();
+  const store = createInMemoryExecutionMaterialStore();
+  const l4 = createSkillExecutionRuntime({ store });
+  const port = createSkillExecutionPort({
+    runtime: l4,
+    materialStore: store,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  const status = await port.getStatus("missing");
+  assert.equal(status.kind, "known");
+  if (status.kind === "known") {
+    assert.equal(status.snapshot.status, "unknown");
+    assert.ok(status.snapshot.observedAt > 0);
+  }
+  await l4.shutdown();
+  await value.execution.shutdown();
+});
+
+test("the bridge uses its default clock when none is injected", async () => {
+  const value = fixture({ noClock: true });
+  const startedBefore = Date.now();
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  await waitForStatus(value, result.externalExecutionId!, "completed");
+  const snapshot = await value.execution.getStatus(
+    result.externalExecutionId!,
+    value.access,
+  );
+  const finishedAfter = Date.now();
+  assert.ok(snapshot.observedAt >= startedBefore);
+  assert.ok(snapshot.observedAt <= finishedAfter);
+  await value.execution.shutdown();
+});
+
+test("canonical argument comparison is order-independent and array-safe", () => {
+  assert.equal(
+    canonicalJson({ b: 2, a: [1, 2] }),
+    canonicalJson({ a: [1, 2], b: 2 }),
+  );
+  assert.notEqual(
+    canonicalJson({ a: [1, 2] }),
+    canonicalJson({ a: [2, 1] }),
+  );
+  assert.equal(canonicalJson({ a: undefined, b: 1 }), canonicalJson({ b: 1 }));
+});
+
+test("the same logical retry reuses the persisted material and P6 record", async () => {
+  const value = fixture();
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const first = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const second = await execute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  assert.equal(second.externalExecutionId, first.externalExecutionId);
+  await waitForStatus(value, first.externalExecutionId!, "completed");
+  await value.execution.shutdown();
+});
+
+test("failed and cancelled executions map to tool statuses", async () => {
+  const failedEvents: string[] = [];
+  const failedFixture = fixture({
+    invoke: async (request) => ({
+      ...completedResult(request),
+      status: "failed",
+      summary: "adapter failed",
+      error: { code: "boom", message: "adapter failed" },
+    }),
+  });
+  failedFixture.port.subscribe((event) => failedEvents.push(event.type));
+  const failedExecute = tool(
+    failedFixture.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  );
+  const failedStart = await failedExecute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  await waitForStatus(
+    failedFixture,
+    failedStart.externalExecutionId!,
+    "failed",
+  );
+  const failedStatus = await tool(
+    failedFixture.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler(
+    { executionId: failedStart.externalExecutionId! },
+    context(),
+  );
+  assert.equal(failedStatus.status, "completed");
+  assert.equal(failedStatus.metadata?.executionStatus, "failed");
+  const failedResult = await tool(
+    failedFixture.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler(
+    { executionId: failedStart.externalExecutionId! },
+    context(),
+  );
+  assert.equal(failedResult.status, "completed");
+  assert.equal(failedResult.metadata?.executionStatus, "failed");
+  assert.ok(failedEvents.includes("failed"));
+  const failedSnapshot = await failedFixture.port.getStatus(
+    failedStart.externalExecutionId!,
+  );
+  assert.equal(failedSnapshot.kind, "known");
+  if (failedSnapshot.kind === "known") {
+    assert.equal(failedSnapshot.snapshot.status, "failed");
+    assert.ok(failedSnapshot.snapshot.error !== undefined);
+  }
+  const failedCancel = await failedFixture.port.cancel(
+    failedStart.externalExecutionId!,
+    { requestId: "failed-cancel", reason: "test" },
+  );
+  assert.equal(failedCancel.kind, "terminal");
+  if (failedCancel.kind === "terminal") {
+    assert.equal(failedCancel.snapshot.error?.code, "boom");
+  }
+  await failedFixture.execution.shutdown();
+
+  const cancelledEvents: string[] = [];
+  const cancelledFixture = fixture({
+    invoke: async (request) =>
+      new Promise((resolve) => {
+        const finish = (): void =>
+          resolve({
+            ...completedResult(request),
+            status: "cancelled",
+            summary: "cancelled",
+          });
+        if (request.signal?.aborted === true) {
+          finish();
+          return;
+        }
+        request.signal?.addEventListener("abort", finish, { once: true });
+      }),
+  });
+  cancelledFixture.port.subscribe((event) =>
+    cancelledEvents.push(event.type),
+  );
+  const cancelledExecute = tool(
+    cancelledFixture.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  );
+  const cancelledStart = await cancelledExecute.handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  await tool(cancelledFixture.tools, SKILL_CANCEL_TOOL_NAME).handler(
+    { executionId: cancelledStart.externalExecutionId! },
+    context(),
+  );
+  await waitForStatus(
+    cancelledFixture,
+    cancelledStart.externalExecutionId!,
+    "cancelled",
+  );
+  const cancelledResult = await tool(
+    cancelledFixture.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler(
+    { executionId: cancelledStart.externalExecutionId! },
+    context(),
+  );
+  assert.equal(cancelledResult.status, "completed");
+  assert.equal(cancelledResult.metadata?.executionStatus, "cancelled");
+  const cancelledStatus = await tool(
+    cancelledFixture.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler(
+    { executionId: cancelledStart.externalExecutionId! },
+    context(),
+  );
+  assert.equal(cancelledStatus.status, "completed");
+  assert.equal(cancelledStatus.metadata?.executionStatus, "cancelled");
+  assert.ok(cancelledEvents.includes("cancelled"));
+  const cancelledSnapshot = await cancelledFixture.port.getStatus(
+    cancelledStart.externalExecutionId!,
+  );
+  assert.equal(cancelledSnapshot.kind, "known");
+  if (cancelledSnapshot.kind === "known") {
+    assert.equal(cancelledSnapshot.snapshot.status, "cancelled");
+  }
+  await cancelledFixture.execution.shutdown();
+});
+
+test("the port maps idle and unknown material states", async () => {
+  const value = fixture();
+  const description = fixedDescription();
+  const makeMaterial = (
+    key: string,
+    status: "queued" | "unknown",
+  ) => {
+    const materialRef = deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey: key,
+    });
+    const base = createExecutionMaterial({
+      materialRef,
+      sessionId: SESSION,
+      origin: {
+        sessionId: SESSION,
+        turnId: "turn-1",
+        runId: "run-1",
+        toolCallId: "call-1",
+      },
+      description,
+      binding: value.adapter.binding,
+      environment: {
+        adapterId: "adapter.test",
+        gameId: "example",
+        gameVersion: { scheme: "example.semver", value: "1.0.0" },
+        environmentRevision: "env-r1",
+      },
+      clock: () => 1_000,
+    });
+    return {
+      ...base,
+      executionId: key,
+      report: { ...base.report, status },
+    };
+  };
+  await value.store.create(makeMaterial("idle", "queued"));
+  const idle = await value.port.getStatus("idle");
+  assert.equal(idle.kind, "known");
+  if (idle.kind === "known") {
+    assert.equal(idle.snapshot.status, "queued");
+  }
+  const cancelIdle = await value.port.cancel("idle", {
+    requestId: "r1",
+    reason: "idle",
+  });
+  assert.equal(cancelIdle.kind, "unsupported");
+
+  await value.store.create(makeMaterial("unknown-state", "unknown"));
+  const unknown = await value.port.getStatus("unknown-state");
+  assert.equal(unknown.kind, "known");
+  if (unknown.kind === "known") {
+    assert.equal(unknown.snapshot.status, "unknown");
+  }
+  await value.execution.shutdown();
+});
+
+test("running executions report running status and results", async () => {
+  const value = fixture({
+    invoke: async (request) =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve(completedResult(request)), 20),
+      ),
+  });
+  const result = await tool(
+    value.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const executionId = result.externalExecutionId!;
+  const status = await tool(
+    value.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(status.status, "completed");
+  assert.equal(status.metadata?.executionStatus, "running");
+  const page = await tool(
+    value.tools,
+    SKILL_RESULT_TOOL_NAME,
+  ).handler({ executionId }, context());
+  assert.equal(page.status, "completed");
+  assert.equal(page.metadata?.executionStatus, "running");
+  const runningSnapshot = await value.port.getStatus(executionId);
+  assert.equal(runningSnapshot.kind, "known");
+  if (runningSnapshot.kind === "known") {
+    assert.equal(runningSnapshot.snapshot.status, "running");
+  }
+  const requested = await value.port.cancel(executionId, {
+    requestId: "running-cancel",
+    reason: "test",
+  });
+  assert.equal(requested.kind, "requested");
+  await waitForStatus(value, executionId, "completed");
+  await value.execution.shutdown();
+});
+
+test("cancel reports unconfirmed and unsupported outcomes without claiming a stop", async () => {
+  const cases: ReadonlyArray<"unconfirmed" | "unsupported"> = [
+    "unconfirmed",
+    "unsupported",
+  ];
+  for (const outcome of cases) {
+    const value = fixture({ cancelOutcome: outcome });
+    const result = await tool(
+      value.tools,
+      SKILL_CANCEL_TOOL_NAME,
+    ).handler({ executionId: "exec-x" }, context());
+    assert.equal(result.status, "failed", outcome);
+    assert.equal(result.metadata?.cancelState, outcome);
+    await value.execution.shutdown();
+  }
+});
+
+test("material persistence failures fail closed before P6 dispatch", async () => {
+  const writeFailure = fixture({
+    storeCreateError: new Error("disk full"),
+  });
+  const failed = await tool(
+    writeFailure.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.metadata?.errorCode, "journal_write_failed");
+  await writeFailure.execution.shutdown();
+
+  const conflict = fixture({ materialConflict: true });
+  const conflicted = await tool(
+    conflict.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  assert.equal(conflicted.status, "failed");
+  assert.equal(conflicted.metadata?.errorCode, "duplicate_execution");
+  await conflict.execution.shutdown();
+});
+
+test("invalid tool calls and denied admission fail closed", async () => {
+  const value = fixture();
+  const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+  const issues = execute.validateArguments?.(
+    { skill: REF, inputs: {}, environment: "forged" },
+    execute,
+  );
+  assert.equal(issues?.length, 1);
+
+  const invalidStatus = await tool(
+    value.tools,
+    SKILL_STATUS_TOOL_NAME,
+  ).handler({}, context());
+  assert.equal(invalidStatus.status, "failed");
+  assert.equal(invalidStatus.metadata?.errorCode, "invalid_input");
+
+  const missingCancel = await tool(
+    value.tools,
+    SKILL_CANCEL_TOOL_NAME,
+  ).handler({ executionId: "missing" }, context());
+  assert.equal(missingCancel.status, "failed");
+  await value.execution.shutdown();
+
+  const cancelError = fixture({ cancelError: new Error("boom") });
+  const failedCancel = await tool(
+    cancelError.tools,
+    SKILL_CANCEL_TOOL_NAME,
+  ).handler({ executionId: "exec-x" }, context());
+  assert.equal(failedCancel.status, "failed");
+  assert.equal(failedCancel.metadata?.errorCode, "internal_error");
+  await cancelError.execution.shutdown();
+
+  const denied = fixture({
+    grantAuthority: {
+      async check() {
+        return {
+          allowed: false,
+          code: "revoked",
+          reason: "grant revoked",
+        };
+      },
+    },
+  });
+  const deniedResult = await tool(
+    denied.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  assert.equal(deniedResult.status, "failed");
+  assert.equal(deniedResult.metadata?.errorCode, "port_rejected");
+  await denied.execution.shutdown();
+});
+
+function recoveredHarness(value: Fixture) {
+  const l4 = createSkillExecutionRuntime({
+    store: value.store,
+    clock: () => 5_000,
+  });
+  const port = createSkillExecutionPort({
+    runtime: l4,
+    materialStore: value.store,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+    clock: () => 5_000,
+  });
+  const execution = createExecutionRuntime({
+    port,
+    journal: value.journal,
+    originValidator: {
+      async validate() {
+        return { valid: true };
+      },
+    },
+    sessions: {
+      async recordExecutionRef() {
+        return undefined;
+      },
+    },
+    clock: () => 5_000,
+    generateExecutionId: () => "exec-recovered",
+  });
+  return { l4, port, execution };
+}
+
+test("P6 and L4 recover terminal and unknown executions from shared stores", async () => {
+  const completed = fixture();
+  const started = await tool(
+    completed.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const completedId = started.externalExecutionId!;
+  await waitForStatus(completed, completedId, "completed");
+
+  const completedInvocations = completed.invocations.length;
+  const recoveredCompleted = recoveredHarness(completed);
+  const snapshot = await recoveredCompleted.execution.getStatus(
+    completedId,
+    completed.access,
+  );
+  assert.equal(snapshot.status, "completed");
+  const page = await recoveredCompleted.l4.readResult({
+    executionId: completedId,
+    sessionId: SESSION,
+    binding: completed.adapter.binding,
+  });
+  assert.equal(page.status, "completed");
+  assert.equal(completed.invocations.length, completedInvocations);
+  await recoveredCompleted.execution.shutdown();
+  await recoveredCompleted.l4.shutdown();
+  await completed.execution.shutdown();
+
+  const unknown = fixture({
+    invoke: async () => {
+      throw new Error("transport closed");
+    },
+  });
+  const unknownStart = await tool(
+    unknown.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const unknownId = unknownStart.externalExecutionId!;
+  await waitForStatus(unknown, unknownId, "unknown");
+
+  const unknownInvocations = unknown.invocations.length;
+  const recoveredUnknown = recoveredHarness(unknown);
+  const unknownSnapshot = await recoveredUnknown.execution.getStatus(
+    unknownId,
+    unknown.access,
+  );
+  assert.equal(unknownSnapshot.status, "unknown");
+  const unknownPage = await recoveredUnknown.l4.readResult({
+    executionId: unknownId,
+    sessionId: SESSION,
+    binding: unknown.adapter.binding,
+  });
+  assert.equal(unknownPage.status, "unknown");
+  assert.equal(unknownPage.completeness, "unknown");
+  assert.equal(unknown.invocations.length, unknownInvocations);
+  await recoveredUnknown.execution.shutdown();
+  await recoveredUnknown.l4.shutdown();
+  await unknown.execution.shutdown();
+});
+
+function portRequest() {
+  const origin = {
+    sessionId: SESSION,
+    turnId: "turn-1",
+    runId: "run-1",
+    toolCallId: "call-1",
+  };
+  return {
+    ...origin,
+    capability: SKILL_EXECUTE_TOOL_NAME,
+    arguments: {
+      skill: REF,
+      inputs: { target: "tree" },
+    },
+    executionId: "exec-port",
+    binding: { portId: "port.test", scopeId: "scope.test" },
+    idempotencyKey: deriveIdempotencyKey(origin),
+    requestFingerprint: "sha256:port",
+  };
+}

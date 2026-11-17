@@ -20,6 +20,18 @@ export function normalizeGameSignal(input: unknown): MindEvent {
     urgency: validated.urgency,
     summary: validated.summary,
     payload: validated.payload,
+    ...(validated.sourceEpoch === undefined
+      ? {}
+      : { sourceEpoch: validated.sourceEpoch }),
+    ...(validated.sourceEventId === undefined
+      ? {}
+      : { sourceEventId: validated.sourceEventId }),
+    ...(validated.sequence === undefined
+      ? {}
+      : { sequence: validated.sequence }),
+    ...(validated.environmentBindingId === undefined
+      ? {}
+      : { environmentBindingId: validated.environmentBindingId }),
     createdAt: validated.timestamp,
     ...(validated.handlingHint === undefined
       ? {}

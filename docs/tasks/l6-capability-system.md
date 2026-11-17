@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.3 Complete（L3-A--F 全部关闭） |
+| 当前批次 | L6.4 Complete（L4-A--G 全部关闭）；L6.5/L6.6 Not Started |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e` |
 | 最后更新 | 2026-11-17 14:30，Asia/Shanghai |
@@ -56,7 +56,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.1 Registry, Identity and Lineage | Complete | A--F Complete；E3 独立进程恢复、两轴 Review、codebase-design 与用户批准的覆盖率例外均记录；文档提交以 git log 为准 |
 | L6.2 Discovery and Version Filtering | Complete | L2-A--E 完成；代码提交 `784d51f`、`034632e`、`44190c8`、`ee73616`；两轴 final review + R2 PASS；codebase-design PASS；文档提交以 git log 为准 |
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
-| L6.4 Execution and Bidirectional Feedback | Not Started | --- |
+| L6.4 Execution and Bidirectional Feedback | Complete | L4-A--G Complete；L4-H 按要求先提升覆盖率（execution 121 tests；runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.10%，剩余为双失败清理防御）；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
 | L6.5 Derivation and Evolution | Not Started | --- |
 | L6.6 Integration Acceptance and Delivery | Not Started | --- |
 
@@ -2286,6 +2286,240 @@ Validator 的内部 outcome 将 `skill_not_found` 归为 invalid、
 | R2 | `code-review` | Standards；复核 subtype 修复、limit keys、fallback、测试 | PASS（无阻塞；invalid-ref root null 断言、台账滞后、残余分支列举为判断项） | 增加 root null 断言；台账 header/batch 更新；残余分支记录 |
 | R2 | `code-review` | Spec；复核 R1 修复与 V63-02--08 | PASS（无阻塞；outputs 表达式形状、台账滞后、`validateDataValue` 提前、诊断 path 为判断项） | 冻结记录明确 outputs 为 typed expression mapping；诊断 path 改 `call.target`；记录 `validateDataValue` 属 L3-D |
 
+## L6.4 Execution and Bidirectional Feedback
+
+执行依据：
+`ops/cability-system/ludens-l6-4-execution-bidirectional-feedback-implementation-guide-zh.md`
+（本地 `ops/` 被忽略，不作为仓内交付）。本小节是 L6.4 的唯一进度、
+设计与证据入口。
+
+### L6.4 Scope
+
+L6.4 把 L6.3 生成的 `FixedExecutionDescription` 交给唯一通用执行器
+L4，在可信 Adapter 环境中执行基础/派生 Skill，经既有 Core P6
+`ExecutionRuntime`/Journal/ExecutionPort/NoticeBridge 向 L7 报告
+生命周期和可授权结果；同时建立独立于单次 Skill 生命周期的持续环境
+事件身份、路由、缺口和恢复接缝。L6.4 不新建第二套 P6、事件总线、
+Session/Run 或游戏策略系统。
+
+### L6.4 Baseline（2026-11-17，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出 |
+| `git branch --show-current` | `dev/cability-system` |
+| `git rev-parse HEAD` | `7a6a357803779184b08ef24c3f81f5e3420f2c4e` |
+| `git log -5 --oneline` | `7a6a357`、`3d103c3`、`bfc5e7b`、`7c8ab6d`、`abfe471` |
+| `node` / `npm` / `tsc` | `v24.14.1` / `10.9.0` / `5.9.3` |
+| L6.0 / L6.1 / L6.2 / L6.3 | 均 `Complete` |
+| 本地 L6 总指南 / L6.3 手册 / L6.4 补充 | 总指南与 L6.3 手册可读；L6.4 指引可读；无额外 L6.4 补充资料（`Not Available`） |
+| ADR 0019 | `Proposed`；Decision 1、4、5、6、7、8 与当前代码一致 |
+| 当前 Core P6 | `ExecutionRuntime`/`ExecutionPort`/`ExecutionJournal`/`NoticeBridge` 已存在，不是 L4 |
+| 当前 L4 / 真实 Adapter | 均不存在；仓库只有 `packages/core` 与 `packages/capabilities` |
+
+前置门禁成立；L6.4 开始时工作树干净，未发现其他贡献者的未提交
+改动。
+
+### L6.4-A Design Freeze
+
+| 决策项 | 冻结结果 |
+|---|---|
+| L4 归属 | 新 workspace 包 `packages/execution`，包名 `@ludens/execution`，`private`，TypeScript 源码消费；不放入 capabilities，也不放入 Core AgentLoop |
+| L4 依赖方向 | 只依赖 `@ludens/capabilities` 的轻量合同（`/contracts`、`/resolution` 类型与 IR 类型）；不依赖 Core、Session、Run、模型客户端、游戏 SDK |
+| Core → L4 | Core 组合/桥接侧显式依赖 `@ludens/execution`；Core 负责把 P6 `ExecutionPort` 映射到 L4，L4 不导入 Core 类型 |
+| 稳定桥工具名 | `skill__execute`（启动）、`skill__status`、`skill__cancel`、`skill__result`；工具名是稳定协议，Skill 身份放在载荷中 |
+| P6 capability | `skill__execute`；与 P1 冷恢复按工具名重建 capability 的既有语义一致 |
+| P1 冷恢复 | 稳定工具名不随 Skill/version 改变；`externalExecutionOwner: "p6"` 由既有 P6 写 ExecutionRef |
+| Start 载荷 | 只接受四字段精确 `SkillRef` 与本次 `inputs`；拒绝模型提交环境、binding、grant、budget、executionId、工具名或 `latest` |
+| P6 ExecutionPort → L4 | Core `createSkillExecutionPort` 把 start/getStatus/cancel/subscribe 映射到 L4 `SkillExecutionRuntime`；P6 仍是唯一外部交接/Journal/Notice 权威 |
+| L4 material store | `ExecutionMaterialStore`（内存 + 文件），权威保存 FixedExecutionDescription、program state、budget ledger、report；materialRef 由 `sessionId + P6 idempotencyKey` 确定性派生 |
+| P6/L4 一致性 | 可信 handler 先持久化 admitted material，再调用 P6 start；P6 分配 executionId 后 `ExecutionPort.start` 重新核验并 link executionId；P6 有记录但材料缺失或材料/请求不匹配时 fail closed，不重新 resolve latest |
+| Adapter Port | `SkillAdapterPort`：binding、信任环境快照、精确 base implementation lookup、单次 invoke、可选 validate/getOperationStatus、可选 effect reserve/settle；结果状态 completed/rejected/failed/unknown/cancelled，unknown 不被压成失败或成功。L4-A 冻结曾含 `observe`；L4-G codebase-design 复核移除了未被调用的 `observe`/`AdapterObservationRequest` |
+| Base binding identity | `bindingKey + implementationId + implementationVersion` 必须与固定描述完全一致；不匹配/缺失/不可用 fail closed |
+| 三层授权 | P2 入口授权（既有 Dispatcher）→ L6.3 解析期 grant/namespace/budget → L4 admission 与每次 base 调用前的动态 `SkillGrantAuthority.check`；`actor`/`authorizationRef` 仍只是审计标签 |
+| 累计预算 | L4 material ledger 保存 calls/loop iterations/depth；父子调用共享，不因嵌套重置；effect reservation 在副作用前进入 ledger，unknown 结果保留预留等待对账 |
+| 结果读取 | 报告保存在 L4 material store；`resultRefs` 使用 `execution:<materialRef>`；`skill__result` 校验 session/binding 后分页、限字节、返回 hash/provenance/truncation |
+| 事件身份 | `sourceId`、`sourceEpoch`、`sourceEventId`、`environmentBindingId` 与本地 `ingressGeneration` 分开；queue 的 dropped/coalesced 诊断保留 |
+| 持续事件接线 | Core `createSessionEventBinding` 负责 per-Session 路由、stale epoch/binding 隔离、序列 gap 诊断、重复投递去重；不自动创建 Run 或 Skill |
+| 生命周期所有权 | Adapter/共享 source/P6 Journal/Port 是 borrowed；Runtime 只关闭自有 ingress 和 L4 执行接线；Skill 结束/取消不关闭共享环境源 |
+| 恢复 | P6 恢复 Journal/Notice/对账；L4 恢复 material/program/budget 并按 operation identity 对账；事件重连与执行恢复分开；prepared 可继续，dispatching/unknown 不自动重放副作用 |
+
+失败语义保持 P6 六个状态 `queued/running/completed/failed/cancelled/unknown`；
+partial/blocked/budget 停止原因、unknown 副作用和验证结果放入 L4
+结构化报告，不新增 P6 状态。
+
+### L6.4 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L4-A | 基线门禁、Core P6/事件/Adapter 接缝审计、L4 归属/工具名/Port/store/grant/budget/result/event 协议冻结 | Complete（设计冻结见上文；Core P6 不是 L4；L4 独立包） |
+| L4-B | `@ludens/execution` 包、窄 Adapter Port、base binding、material store、admission、base root 执行、operation identity、有界报告 | Complete（R1--R4 Review PASS；代码 `c37bdff`） |
+| L4-C | sequence/call/if/foreach/repeat interpreter、program counter/local scope/child call identity、累计预算、取消、checkpoint/recovery | Complete（R1--R4 修复后两轴 PASS；代码 `7dbd352`） |
+| L4-D | trusted environment/binding、grant authority、三层授权、动作前动态约束、compute/effect budget reserve/settle | Complete（L4-B/C 主路径 + 本批负向/边界测试；R2 两轴 PASS；代码 `6abe2d1`） |
+| L4-E | 稳定桥工具、P6 ExecutionPort 映射、status/cancel/Notice、授权结果读取、P1 工具名兼容 | Complete（R1 修复 + R2/R3 两轴 PASS；代码 `041b4e7`） |
+| L4-F | 持续事件身份/epoch/gap/drop/coalesce/replay 声明、per-Session binding、既有 L7 路由、L4 feedback 边界 | Complete（R1 修复后 R2 两轴 PASS；代码 `d4f588b`） |
+| L4-G | L4/P6/event/result recovery、fake Adapter E2、真实 Adapter E4（若具备）、回归、Review、README/台账 | Complete（跨层恢复、NoticeBridge、sourcesForSession 接线、最终回归与两轴 Review PASS；代码 `c89edaa`） |
+
+每批次：实现 → 定向测试 → `code-review`（适用时 `codebase-design`）
+→ 修复 → 重跑受影响测试与 Review → 显式路径提交。`ops/` 与 `docs/`
+不作为代码批次提交，档案例行在阶段完成后一次性提交。
+
+### L6.4 Progress Log
+
+| 批次 | 实际修改 | 测试/检查 | Review | 提交 |
+|---|---|---|---|---|
+| L4-A | 审计 Core P6 `ExecutionRuntime`/`ExecutionPort`/Journal/NoticeBridge、事件的 source/ingress/queue、Adapter Registry、Runtime composition；冻结 L4 独立包、稳定工具名、materialRef、Adapter Port、grant/budget/result/event 协议 | 基线命令组；无运行行为 | 随 L4-B R1/R2 | 文档随最终提交 |
+| L4-B | 新增 `packages/execution`（`@ludens/execution`）：contracts、Adapter Port、base binding identity、material store（内存+文件，嵌套边界校验）、admission、base root runtime、operation 幂等/对账、累计 call/loop/depth 与 effect reserve/settle、per-action grant、报告、结果分页；capabilities `resolution/fixed-description.ts` 增加纯 `computeFixedDescriptionFingerprint` 供消费者重算；根 workspace/lock 增加 execution | `npm run typecheck` exit 0；capabilities 193 pass、Core 1714 pass、execution 66 pass；执行包行/函数 100%（material-store/runtime 的已记录防御与 I/O 例外）；无 `@ludens/core` 导入 | R1 两轴 9+9 项；R2 两轴 1+4 项；R3 两轴 PASS（7/7 spec）；R4 两轴 PASS | 代码提交见下；README/台账随最终文档提交 |
+
+### L6.4-B Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；L4 包、Port、store、admission、base 执行、预算、测试 | Changes requested（4 项 hard：覆盖率例外未记录、依赖方向、effect cap 被放宽、material store 边界校验不足；另有判断项） | material store 增加嵌套边界校验；effect cap 改为逐键 min；coverage 例外写入 README；显式描述指纹重算；使用 `sameImplementationIdentity`/`serializeReport`；收窄 exports；移除别名与重复 re-export；记录 L4-C 将拆分长函数 |
+| R1 | `code-review` | Spec；L4-B §4/§5.4/§6.1/§7/§8/§9/§14/§15.2 | Changes requested（9 项：指纹未核验、无 operation 对账、per-action grant 不完整、effect 放宽、adapter unavailable 未区分、backend 未在接纳时拒绝、报告缺 budget/validator、cancelled+effectsUnknown 映射、reserve unsupported 未记录） | capabilities 增加纯 `computeFixedDescriptionFingerprint`；admission 重算指纹；实现 `getOperationStatus` 对账且不重放；每次 base 调用均过 grant 并携带 inputs/namespace/identity；effect cap 只收窄；`adapter_unavailable` 分类；运行前拒绝不支持的 backend；报告补 budget/validator/domain validation；cancelled+effectsUnknown → unknown；`effectEnforcement` 记录 none/estimated/strict |
+| R2 | `code-review` | Standards；R1 修复复核 | Changes requested（1 项 hard：`settleEffect` 抛错可把已完成 operation 改写成 failed 并丢失调用证据；其余判断项） | 两处 settle 调用加保护，保留 operation 事实与 ledger；`sameImplementationIdentity` 比较全部五个身份字段；`sameEnvironment` 加入 gameId；统一 status 映射；移除 `SkillExecutionRuntimeHandle` 别名；README 覆盖表与例外同步 |
+| R2 | `code-review` | Spec；R1 修复复核 | Changes requested（4 项：material/description 环境未对账、registration revision 未比较、completed+effectsUnknown 带 failure error、allowedNamespaces 非数组降级为 interpreter_failure；另有 startedAt/并发 start 判断项） | admission 比较 description pin 与 material/live environment，并逐节点重跑 `matchGameVersion`；`sameImplementationIdentity` 修复；completed+effectsUnknown 清除 failure error 并保留 effect reconciliation；description 校验 namespace 数组；`startedAt` 改为首次 start；并发 start 复用同一 in-flight 结果 |
+| R3 | `code-review` | 两轴；R2 修复复核 | Standards 无 hard 发现、blocking settlement 项 PASS；Spec 7/7 PASS | 接受 Standards 判断项：settle guard 收敛为共享 helper、rejected 分支复用 outcome 映射、`OutcomeStatus` 别名、补 bindingKey/implementationId 负向测试 |
+| R4 | `code-review` | 两轴；最后变更集复核 | 两轴 PASS（无回归；settlement 不变量成立；README 覆盖表与实测一致） | 关闭 L4-B；保留非阻塞观察：rejected settlement 测试未显式断言释放后的 ledger，记录为后续可选测试增强 |
+
+| L4-C | 新增 `src/interpreter.ts`：schema-1 sequence/call/if/foreach/repeat、typed value ref、三态条件、root outputs、稳定 child path、累计 call/loop/depth 记账、取消检查、已完成 base call memo、bounded node trace、`completedLoopIterations`；runtime 拆分 `runBaseOperation`/`runDerivedRoot`/`recordCallEvidence`/`recordDerivedCall`；dispatch 确定后才记账；base root 的 Adapter 动作记录但不计 IR call-site 预算；`CallOutput.effectsKnown`/`error` 与 `ExecutionReport.output`/stopReason 记录证据/结果 | `npm run typecheck` exit 0；execution 91 pass；interpreter 行/函数 97.86%/100%、分支 97.83%；runtime 行 98.19%/函数 100%、分支 91.84%（已记录防御/竞态例外） | R1 两轴 BLOCK/Changes；R2 两轴 PASS（Spec 6/7 + residual stopReason 修复） | 待最终 R3 PASS 后提交 |
+
+| L4-D | 新增 `test/authorization-budget.test.ts` 与 nested IR 描述 helper：覆盖动作间 grant revoke、child 不能绕过 per-action grant、child namespace 不能扩大、嵌套 call/depth 预算共享、per-action effect cap 收窄、拒绝/预算失败不产生已执行 call、rejected 释放 reservation；README 记录三层授权、L4-D 状态与 compute budget 固定快照限制 | `npm run typecheck` exit 0；execution 99 pass；README 覆盖表与实测一致 | R1 两轴 changes（README 三层矛盾、死代码、证据断言不足、child widening）；R2 两轴 PASS | 见后续提交 |
+
+| L4-E | 新增 `packages/core/src/skill-execution`：稳定工具 `skill__execute`/`skill__status`/`skill__cancel`/`skill__result`；可信 handler 先 resolve 并持久化 L4 material，再调用既有 P6 `ExecutionRuntime.start`；`createSkillExecutionPort` 将 P6 ExecutionPort 映射到 L4 start/getStatus/cancel/subscribe 并核验 capability/arguments/material；结果工具按 session+binding 分页读取 L4 report；查询工具返回 query completed + `metadata.executionStatus`，避免二次 P1 ref；`externalExecutionOwner: "p6"` 保持 P1 capability 恢复；P6 `synthesizeSnapshot` 对 accepted+knowledge unknown 返回 unknown，而非沿用 lastKnown running | 根 `npm run typecheck` exit 0；Core 1734 pass（含 20 bridge tests）；bridge：arguments 行 100%/分支 96.88%、port 行 97.94%/分支 86.79%/函数 90%、tools 行 100%/分支 92.41%/函数 73.68%；未覆盖为 port cancel-terminal 状态缺失防御、`preparingRuntime` 未使用委托方法、event/snapshot 可选分支，均已在 Review 记录 | R1 两轴 changes（ref 归属、signal、常量、latest、result_unavailable、Notice/分页证据）；R2 Standards PASS；Spec residual P6 unknown 合成 → 修复；R3 两轴 PASS | 待提交 |
+
+| L4-F | `GameSignal`/`MindEvent` 增加 `sourceEpoch`/`sourceEventId`/`sequence`/`environmentBindingId` 与 source capabilities/replay 声明；新增 Core `createSessionEventBinding`（source/session/binding/epoch 校验、发布成功后记录 sourceEventId/sequence、缺口与 queue dropped/coalesced 诊断、reconnect epoch 重置、声明式/停止态 replay、route metadata 与 borrowed ownership）；新增 L4 `createSkillFeedbackConsumer`（仅投递已声明类型/匹配 binding，handler 失败经 onError 记录，不启动 Skill/不选择策略） | 根 `npm run typecheck` exit 0；Core 1746 pass、execution 103 pass；source-binding 行/函数 100%、分支 96.88%；feedback 100/100/100 | R1 两轴 changes（supportsReplay 未读、发布失败/队列丢弃仍标记 duplicate、binding fail-open、replay 生命周期/epoch、identity 限制未声明、feedback 错误吞掉）；修复后 R2 Standards PASS、Spec 待记录 | 待 R2 PASS 后提交 |
+
+| L4-G | 跨层恢复测试（completed/unknown、L4 material 缺失、P6 record 缺失、无重放）、terminal Notice + 既有 NoticeBridge 投递、`MindRuntimeEventOptions.sourcesForSession` 注入 Runtime composition、设计清理（移除未使用 observe/isSkillAdapterPort/重复字段）、README/台账最终校准 | 根 `npm run typecheck` exit 0；capabilities 193、Core 1750、execution 103 pass；依赖方向扫描无 capabilities→Core/L4、无 execution→Core；execution 覆盖率见 README；Core bridge port 行 98.04%/分支 86.79%/函数 90%（未覆盖 212-216 为 cancel-terminal 状态缺失防御）、tools 行 100%/分支 92.41%/函数 73.68%（未覆盖为未使用的 preparation runtime 委托方法） | `codebase-design` PASS；`code-review` R2 两轴 PASS；`differential-review` 未安装 Not Run | 代码 `c89edaa`；README/台账随文档提交 |
+
+| L4-H | 按用户要求先提升覆盖率再声明完成（不申请批量化例外）：material-store 以固定字段顺序的 JSON envelope 取代重复 canonical JSON 实现，输出与旧版逐字节一致（以两条独立字面量 ref 回归固定，file store 记录与 P6 idempotency 键继续可寻址）；runtime 移除 admission 已保证的重复不变量 guard、把 root 校验放到 admission 之后；新增 derived root 成功/失败/取消/store 失败、base memo 无 output/无 error、start 无可信 grant authority、reconciliation rejected/已记录 call/保留 startedAt、terminal lifecycle observer 内的 cancel（覆盖 active-terminal 分支且不写 cancellationRequested）、file store 删除失败与序列化失败清理、default clock 区间、effect limit 拒绝与放行对照、effect 多键聚合、pending 并列时间排序、并发 start/shutdown 竞态、cancel 状态等用例；Core bridge 测试改以 admission 拒绝证明 effect limit 转发；Core options 收窄为实际使用面（tools 仅 `readResult`，P6 port 仅 `start`/`getStatus`/`cancel`/`subscribe`；handler 仅 `start`）；Core port catch 简化为 `errorMessage` | 根 `npm run typecheck` exit 0；根 `npm test`：capabilities 193、Core 1754、execution 121 pass；execution：runtime 行/函数 100%、分支 96.58%；material-store 行 99.49%/分支 99.10%/函数 100%；interpreter 行/函数 100%、分支 99.30%；admission/contracts/errors/feedback/index/adapter 100/100/100；budget 100/100/100、description 分支 99.19%；Core：port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100 | `code-review` 两轴 R3 PASS；`codebase-design` PASS（接口收窄经复核） | 已提交 `1a28454`；剩余不可达防御分支记录于 README |
+
+L4-F 语义补充：`sourceEpoch` 是源重新编号的身份范围，`sourceEventId` 只在
+epoch 内唯一，`sequence` 只在同一 epoch 内有序；本地 `ingressGeneration`
+仍由 EventIngress 管理，二者不混用。binding 在每次 subscribe/reconnect
+从 `source.capabilities.sourceEpoch` 重置期望 epoch，旧 generation 的迟到
+回调被 ingress 丢弃，旧 epoch/binding/session 事实被显式诊断并以
+`onDiagnostic` 报告。queue dropped/coalesced 直接从 `PublishResult` 记录；
+replay 只在 source 声明 `replay` 且 cursor epoch 仍活动时执行，否则返回
+`unavailable`，不补造历史。`createSessionEventBinding` 不创建 Run、不选择
+Session；L4-G 已通过 `MindRuntimeEventOptions.sourcesForSession` 注入
+Runtime composition，source 仍为 borrowed，Session 关闭只 dispose 自有
+ingress/binding。
+IR schema 1 没有 event/feedback 节点，因此 L4 feedback consumer 只建立
+已授权的窄投递 seam，Skill 内事件驱动行为 deferred 到 IR amendment。
+
+L4-E 语义补充：稳定工具名与 P6 capability 均冻结为 `skill__execute`，Skill 身份只放在载荷
+四字段 `SkillRef` + `inputs`；handler 拒绝任何模型提交的环境/binding/grant/executionId/工具名
+字段。可信 resolver 与 trusted environment provider 由组合注入；material 在 P6 start 前
+写入 L4 store，P6 `ExecutionPort.start` 用 `sessionId + idempotencyKey` 派生同一 materialRef，
+并核对 capability、SkillRef、inputs 与持久 material 一致后才启动 L4。status/cancel 走 P6；
+result 走 L4 授权分页读取（session/binding 校验、字节上限、sha256/truncation/provenance）。
+accepted 只报告启动事实；cancel requested 不标记 cancelled；Notice 仍由既有 P6/NoticeBridge
+负责，本批未另建投递状态机。
+
+L4-D 语义补充：P2 入口授权与 L6 解析期授权在 L4 之外；L4 在每次 base call 前
+重新调用可信 `SkillGrantAuthority`，传入结构化 inputs、action namespace 和完整
+implementation identity，并只接受收窄后的 effect cap。child/derived call 共享
+同一 call/loop/depth ledger，不能重置预算或绕过 grant。compute/control 预算
+是 admission 时固定的 granted 快照；运行中 grant 可以通过拒绝下一动作或收窄
+effect cap 表达 shrink，未提供独立的动态 compute-budget provider（记录为限制）。
+
+L4-C 语义补充：`sequence` 在子节点失败/unknown/cancelled 时停止并列出未尝试路径；
+`call` 只按固定闭包节点执行，不查 Registry/latest；`if` 的三态分别处理，
+无 unknown 分支时以 `unresolved_condition` 停止受影响路径；`foreach` 按固定
+顺序、`maxItems` 不可被运行时输入覆盖、item 只指最内层循环；`repeat`
+执行至 `maxIterations` 或 `until` true，`until` unknown 不得当 false。
+`accountCall` 只计 IR call site 的实际执行（root 本身不计，符合 L6.3 base
+`callSites=0`），loop iteration 与 depth 共享同一 ledger。child derived
+call 使用独立路径段 `.../call` 递归，不会与父 call path 冲突；derived
+call 记录自身身份后，内部 base call 的证据仍逐条保留。恢复时重新走固定
+IR，但已完成 base call 通过 `program.calls[path]` memo 复用，不重新调用；
+`dispatching`/unknown 的 pending operation 在 start 阶段整体保持 `unknown`，
+解释器不会重放。未声明的 IR 节点/格式在 admission 拒绝。
+
+### L6.4-C Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；interpreter/runtime 集成、预算/恢复、边界、测试与 README | BLOCK（2 项 hard：base root Adapter 动作未记账；原 base-root 预算测试被替换为 derived 用例，掩盖回归；另有 resume 重复计费、resolution barrel 导入、README 标题/百分比） | base root 动作计入 `budget.calls`/report 但不计 IR call-site 预算并注明语义；恢复 base-root 证据测试并保留 derived 零预算测试；call 记账移到实际 dispatch，memo/已完成 loop iteration 先检查；全部 L4 导入改到 `resolution/fixed-description`；README 更新 |
+| R1 | `code-review` | Spec；§6.1--§6.4、§7.2/§7.4、§12、§14 L4-C、§15.2 C/D | Changes requested（unsupported node 未明确拒绝、resume 重复计费、repeat 达到 maxIterations 无明确 stop reason、缺少节点级 trace、nested untriedPaths 丢弃、if unknown untried 诊断反向、base-root resume 重放） | admission/interpreter 增加 unsupported node 拒绝；resume 记账与 loop 记账去重；repeat 记录 `max_iterations_reached`/`until_satisfied`；program 增加有界 trace 和 completedLoopIterations；nested untriedPaths 透传；if unknown 列出 then/else；base-root 使用 `program.calls["root"]` memo |
+| R2 | `code-review` | Standards；R1 修复复核 | PASS（无 hard；判断项：base root/IR 调用在 guard 前记账过度、completed+effectsUnknown 缺 stopReason、derived pending 不对称） | 记账移到 dispatch 确定后；base root 只记录不设限；completed+effectsUnknown 记录 `effect_boundary_unknown`；derived completed 保留 pending；取消在 reservation 后释放 effect reserve |
+| R2 | `code-review` | Spec；R1 修复复核 | PASS 6/7；residual：sequence/foreach 复合节点丢弃子节点 stopReason | sequence/foreach 传播最后 completed 子节点的 stopReason；新增 bounded repeat 在 sequence 中的 stopReason 测试 |
+| R3 | `code-review` | 两轴；最后变更集复核 | Standards FAIL（Adapter reservation 在 reservation 后取消/预算失败时未 settle）；Spec 5/5 PASS（记录 residual：cancelled/generic catch 清 pending） | 两条 pre-dispatch 退出改为 `settleAdapterEffects`；cancelled/generic catch 保留 pending 与 `effect_boundary_unknown`；stopReason 以 effect boundary 优先；补 settlement/预算失败测试 |
+| R4 | `code-review` | 两轴微小复核 | 两轴 PASS（无 hard；README 覆盖范围已与实测对齐） | 关闭 L4-C；非阻塞：mid-loop partial iteration 重开记账记录为 L6.6 长时间恢复范围（L4-G 未实现完整 mid-loop checkpoint） |
+
+L4-B 语义补充：可信组合在 P6 dispatch 前用 `createExecutionMaterial`
+持久化固定描述、program/budget/report 初始状态；`ExecutionPort.start`
+用 `sessionId + idempotencyKey` 派生同一 `materialRef` 并重新 admission。
+描述指纹由 capabilities 纯函数重算，任何字段篡改在接纳时失败。已派发
+但结果未知的 operation 不重放；Adapter 提供 `getOperationStatus` 时先
+对账并按真实结果结算，无法确认则保持 `unknown`。每次 base 调用（无论
+是否声明效果）都走 per-action grant，并把结构化 inputs、namespace 与
+完整 implementation identity 交给可信 grant；授权只能收窄 effect cap。
+`cancelled` 仅在效果边界已知时为终态，否则 `unknown`。效果执行严格性
+记录为 `none`/`estimated`/`strict`。报告同时保存 budget request/grant/
+consumed、validator identity、Adapter domain validation 结果，expected
+与 observed effects 分离。L4-B 只执行 base root；derived 解释器、完整
+P6/Notice/工具桥、持续事件与完整恢复分别留给 L4-C/D/E/F/G。
+
+### L6.4-G Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `codebase-design` | L4/Core 模块深度、seam、依赖方向 | PASS（无 blocking；建议移除未使用 `observe`、test-only `isSkillAdapterPort`、重复 binding 字段） | 移除未使用 Port 方法/类型、test-only helper、重复字段；保留两阶段 material 与 feedback seam 并记录为已冻结接口 |
+| R1 | `code-review` | Standards；L4-G 恢复/接线/文档 | Changes requested（README 过时能力与完成声明、mid-loop L4-G 误述、recovery 测试无 invocation 计数） | README 校准；补充 invocation 计数；更新台账；后续加入 sourcesForSession/NoticeBridge/缺失记录测试 |
+| R1 | `code-review` | Spec；L4-G §13/§14/§15.2 G/V64 | Changes requested（Notice/event composition 被推迟、缺失 recovery 用例、L6.4 状态/证据不一致、observe seam 被移除） | 实现 `sourcesForSession` 注入 Runtime composition；加入 terminal Notice + NoticeBridge、missing material/P6 record、running→unknown 用例；更新台账与验收表；`observe` 移除记录为 L4-G 设计复核决定（contracts 不再声明未使用能力） |
+| R2 | `code-review` | 两轴；最终复核 | 两轴 PASS（无 hard；判断项：测试证据与文档一致性已修正） | 关闭 L4-G；E4/跨进程/长时间恢复记录为 L6.6 |
+
+`differential-review`：未安装/不可用，Not Run；不声称执行。已用 `code-review` 两轴与 `codebase-design` 覆盖。
+
+### L6.4-H Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| R1 | `code-review` | Standards；L4-H 覆盖率 diff | Changes requested（4 hard：materialRef 持久身份变更、文档/实测不一致、effect-limit bridge 测试同义反复、default clock 断言过弱；判断项：admission `as` cast、动态 import、memo 未用字段、白盒写序计数、codebase-design 误分类） | materialRef 改为与旧 canonical JSON 逐字节一致的固定 envelope 并以两条独立字面量回归固定；文档/README 数字与行号校准；effect-limit 改为 admission 拒绝 + 允许对照；default clock 断言时间窗口；AdmissionResult 承载 grantAuthority 并记录 totality；静态 import；删除未用字段；store-failure 改为按 call evidence 触发；codebase-design 记录为适用 |
+| R1 | `code-review` | Spec；L4-H 覆盖率证据 | CHANGES REQUESTED（快照期间：错误兼容向量、旧行号/百分比、V64-27 自相矛盾、material-store tie-break 与 shutdown 竞态被错误豁免、codebase-design 误分类） | 修正向量与文案；tie-break、并发 start/shutdown、多键 effect 聚合补测；V64-27 区分 material-store 行 99.49%；codebase-design 补审 |
+| R1 | `codebase-design` | 接口收窄、materialRef seam、依赖方向 | PASS（无非阻塞外发现；建议：AdmissionResult 后置条件未文档化） | `AdmissionResult.grantAuthority` 携带已解析授权；`nodes`/`implementations` 注释为 fixed closure 上的全函数 |
+| R2 | `code-review` | Standards；R1 修复复核 | PASS（无 hard；判断项：README runtime 行号漂移、`SkillExecutionPortOptions.runtime` 仍为全接口） | runtime 例外改为符号/站点描述（不再依赖行号）；`SkillExecutionToolOptions.runtime` 收窄为 `start`/`readResult`，新增 `SkillExecutionRuntimePort`（`start`/`getStatus`/`cancel`/`subscribe`），测试 double 去掉 cast |
+| R2 | `code-review` | Spec；R1 修复复核 | CHANGES REQUESTED（runtime 行号仍不精确、台账提前声明 L4-H 提交、`edges` 理由不精确） | 行号改为符号描述；删除提前提交声明（保持“待提交”）；`edges` 说明改为 trusted sealing 保证且 canonicalizer 拒绝显式 undefined |
+| R3 | `code-review` | Standards；R2 修复 delta | NOT PASS（`SkillExecutionToolOptions.runtime` 仍含未使用的 `start`）→ 复核 PASS | 收窄为 `Pick<SkillExecutionRuntime,"readResult">` 并修正注释；同一 reviewer 确认 `tools.ts` 仅调用 `readResult`、typecheck exit 0 |
+| R3 | `code-review` | Spec；R2 修复 delta | PASS（runtime 例外均映射到符号、无虚构提交、行数/百分比与实测一致；接口只暴露实际使用面、double 无 cast） | 无需修改 |
+
+### L6.4 Acceptance Evidence
+
+| 编号 | 状态 | 证据 |
+|---|---|---|
+| V64-01 | PASS | L6.0--L6.3 均 Complete（本台账） |
+| V64-02 | PASS | `packages/execution` 独立包；P6 仍为 Core execution runtime |
+| V64-03 | PASS | `SkillAdapterPort` 窄、类型化、无 SDK 对象 |
+| V64-04 | PASS | admission 重算描述指纹、schema/closure/env/binding/grant/budget 核验 + tests |
+| V64-05 | PASS | 精确 base registration/implementation identity；mismatch/缺失 fail closed |
+| V64-06 | PASS | schema-1 sequence/call/if/foreach/repeat/refs/outputs + unsupported node 拒绝 |
+| V64-07 | PASS | L4 program counter/local scope/child call identity、stable paths |
+| V64-08 | PASS | unknown/dispatching 不重放；Adapter reconciliation；tests |
+| V64-09 | PASS | P2/L6 在 L4 外；L4 per-action dynamic grant；Core bridge 连接 resolver |
+| V64-10 | PASS | 父子共享 call/loop/depth ledger；nested/loop tests |
+| V64-11 | PASS | 副作用前 reserve；按真实 consumed settle；unsupported → estimated；rejected/cancel release |
+| V64-12 | PASS | `skill__execute`/`skill__status`/`skill__cancel`/`skill__result` 稳定；P6 capability = execute 名 |
+| V64-13 | PASS | 复用 Core `ExecutionRuntime`/Journal/ExecutionPort/NoticeBridge；无第二 Journal |
+| V64-14 | PASS | accepted/running/terminal/unknown/cancel requested 语义 tests；P6 unknown 映射 |
+| V64-15 | PASS | L4 material store（内存+文件）持久化描述/program/budget/report；CAS |
+| V64-16 | PASS | executionId → resultRefs → `skill__result` session/binding/paging/hash/truncation |
+| V64-17 | PASS | request/program terminal/observed effect/goal/learning 分层；expected/observed 分离 |
+| V64-18 | PASS | sourceId/sourceEpoch/sourceEventId/binding 与 ingressGeneration 分离 + tests |
+| V64-19 | PASS | dropped/coalesced/gap/replay 诊断 + declared unavailable |
+| V64-20 | PASS（组件级） | `sourcesForSession` 已注入 Runtime composition；per-Session binding/borrowed ownership/close isolation tests |
+| V64-21 | PASS | 环境事件不需 executionId；idle/running/after 由 binding tests 覆盖 |
+| V64-22 | PASS | feedback consumer 仅投递已声明类型/匹配 binding；无自动动作 |
+| V64-23 | PASS | L4/P6/journal/store/event 分别恢复并跨层对账；running→unknown、缺失材料/记录 tests |
+| V64-24 | PASS | borrowed Adapter/Port/Journal/source 不被 Runtime 关闭；Session close 只 dispose 自有 binding |
+| V64-25 | PASS | fake Adapter E2 经真实 Core P6 + L4 链路（bridge tests） |
+| V64-26 | Not Run | 仓库无真实 Adapter/游戏环境；E4 转交 L6.6 |
+| V64-27 | PASS | execution：admission/adapter/contracts/description/errors/feedback/index/interpreter/runtime 行与函数 100%，material-store 行 99.49%/函数 100%（仅双失败清理）；分支 runtime 96.58%、interpreter 99.30%、budget 100.00%、description 99.19%、material-store 99.10%；Core skill-execution port 100/100/100、tools 100/95.12/100、arguments 100/96.88/100、source-binding 100/97.67/100；capabilities fixed-description 100/100/100；剩余不可达防御分支逐条记录于 README |
+| V64-28 | PASS | root typecheck exit 0；capabilities 193、Core 1754、execution 121 tests 全 pass |
+| V64-29 | PASS | `code-review` 两轴 PASS（各批次；L4-H 经 R1→R3，Standards/Spec 最终 PASS）；`codebase-design` PASS（L4-H 接口收窄经复核）；`differential-review` Not Run（不可用） |
+| V64-30 | PASS | 代码提交 `c89edaa`（L4-G）与前述批次 SHA；L4-H 代码提交 `1a28454`；README/台账文档提交记录以 git log 为准；L6.5/L6.6 保持 Not Started |
+
 ## Decisions
 
 A3 已创建
@@ -2347,7 +2581,7 @@ B 阶段补充决定：根 workspace 包名使用 `ludens-agent`（用户
 | L6A-L02 | 首期独立发布后置 | 先验证同仓源码消费，不建立发布流水线 |
 | L6A-L03 | 首期不拆额外公共协议包 | 出现真实跨包共享冲突时再评估 |
 | L6A-L04 | 远端状态未核验（见 L6A-002） | 不声称远端可达或同步 |
-| L6A-L05 | 仓库没有 L4、Adapter 包或真实游戏环境 | 只以参考示例核对方向，不声称 E4 |
+| L6A-L05 | 仓库没有真实游戏 Adapter 或游戏环境（L4 已由 L6.4 在 `packages/execution` 建立） | L4 以 fake Adapter 完成 E2；真实 Adapter E4 仍 Not Run，转交 L6.6 |
 | L6A-L06 | 当前只有 TypeScript 源码消费基线 | 构建产物与发布消费在后续独立阶段验证 |
 | L6A-L07 | Core `tsconfig` 未启用 `erasableSyntaxOnly` | 新包是否启用由 L6.0-B 决定，A 阶段不修改 Core |
 

@@ -107,12 +107,6 @@ export interface AdapterOperationLookup {
   readonly reason?: string;
 }
 
-export interface AdapterObservationRequest {
-  readonly operationId?: string;
-  readonly query: Readonly<Record<string, unknown>>;
-  readonly signal?: AbortSignal;
-}
-
 export interface AdapterValidationRequest {
   readonly operationId?: string;
   readonly expected: Readonly<Record<string, unknown>>;
@@ -172,8 +166,6 @@ export interface SkillAdapterPort {
   getBaseImplementation(
     identity: BaseImplementationIdentity,
   ): Promise<BaseSkillImplementation | null>;
-
-  observe?(request: AdapterObservationRequest): Promise<AdapterOperationResult>;
 
   validate?(
     request: AdapterValidationRequest,

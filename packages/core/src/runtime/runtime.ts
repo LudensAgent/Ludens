@@ -78,6 +78,12 @@ import { createEventManager } from "@ludens/core/events/event-manager.ts";
 import type { EventManager } from "@ludens/core/events/event-manager.ts";
 import { createEventIngress } from "@ludens/core/events/ingress.ts";
 import type { EventIngress } from "@ludens/core/events/ingress.ts";
+import {
+  createSessionEventBinding,
+} from "@ludens/core/events/source-binding.ts";
+import type {
+  SessionEventDiagnostic,
+} from "@ludens/core/events/source-binding.ts";
 import type {
   EventProcessResult,
   GameSignal,
@@ -209,10 +215,13 @@ import {
 } from "@ludens/core/runtime/errors.ts";
 import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
 import { CLEANUP_STEP_NAMES } from "@ludens/core/runtime/types.ts";
+import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
 import type {
   CreateMindSessionInput,
   MindRuntimeAdapterOptions,
   MindRuntimeEventSourceOptions,
+  MindRuntimeSessionEventContext,
+  MindRuntimeSessionEventSource,
   MindRuntimeExecutionOptions,
   MindRuntimeInst,
   MindRuntimeInstOptions,
@@ -396,6 +405,12 @@ interface CompositionContext {
   /** Schedules one delivery pass after a terminal notice is persisted. */
   onExecutionNotice: (sessionId: SessionId) => void;
   eventSources: readonly MindRuntimeEventSourceOptions[];
+  sourcesForSession?: (
+    context: MindRuntimeSessionEventContext
+  ) => Promise<readonly MindRuntimeSessionEventSource[]>;
+  onEventDiagnostic?: (
+    diagnostic: SessionEventDiagnostic
+  ) => void;
   onEventError?: (error: unknown, raw: unknown) => void;
   clock: () => number;
   generateId: (prefix: string) => string;
@@ -2094,6 +2109,41 @@ async function createSessionComposition(
       );
     }
 
+    if (context.sourcesForSession !== undefined) {
+      const sessionSources = await context.sourcesForSession({
+        sessionId: session.id,
+        ...(context.adapter === undefined
+          ? {}
+          : { binding: context.adapter.binding }),
+      });
+      for (const entry of sessionSources) {
+        const binding = createSessionEventBinding({
+          sessionId: session.id,
+          source: entry.source,
+          normalizer: entry.normalizer,
+          publisher: context.ingressPublisher,
+          ...(entry.environmentBindingId === undefined
+            ? {}
+            : {
+                environmentBindingId: entry.environmentBindingId,
+              }),
+          ...(context.onEventDiagnostic === undefined
+            ? {}
+            : { onDiagnostic: context.onEventDiagnostic }),
+          ...(context.onEventError === undefined
+            ? {}
+            : { onError: context.onEventError }),
+        });
+        ingresses.push({
+          start: () => binding.start(),
+          stop: () => binding.stop(),
+          reconnect: () => binding.reconnect(),
+          dispose: () => binding.dispose(),
+          isRunning: () => binding.isRunning(),
+        });
+      }
+    }
+
     if (toolPackages !== undefined) {
       try {
         const residentToolNames = [
@@ -3428,6 +3478,8 @@ export function createMindRuntimeInst(
     },
   };
 
+  const sessionSourceFactory = options.events?.sourcesForSession;
+
   const extensionGuard: ExtensionLifecycleGuard = {
     async tryExclusive(change: ExtensionChange, commit) {
       const blockers: ExtensionChangeBlocker[] = [];
@@ -3528,6 +3580,16 @@ export function createMindRuntimeInst(
     onExecutionNotice: (sessionId) =>
       scheduleExecutionNotice(sessionId),
     eventSources: options.events?.sources ?? [],
+    ...(sessionSourceFactory === undefined
+      ? {}
+      : {
+          sourcesForSession: async (
+            context: MindRuntimeSessionEventContext
+          ) => sessionSourceFactory(context),
+        }),
+    ...(options.events?.onEventDiagnostic === undefined
+      ? {}
+      : { onEventDiagnostic: options.events.onEventDiagnostic }),
     ...(options.events?.onError === undefined
       ? {}
       : { onEventError: options.events.onError }),

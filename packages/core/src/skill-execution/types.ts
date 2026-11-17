@@ -1,0 +1,71 @@
+import type {
+  ResolveResult,
+} from "@ludens/capabilities/resolution";
+import type {
+  TrustedResolveEnvironment,
+} from "@ludens/capabilities/resolution";
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type {
+  AdapterEffectDeclaration,
+  ExecutionMaterialStore,
+  SkillAdapterPort,
+  SkillExecutionRuntime,
+  SkillGrantAuthority,
+} from "@ludens/execution";
+import type {
+  ExecutionActor,
+  ExecutionRuntime,
+} from "@ludens/core/execution/types.ts";
+
+/** Stable Skill bridge tool names. They are P6 capabilities and P1 refs. */
+export const SKILL_EXECUTE_TOOL_NAME = "skill__execute";
+export const SKILL_STATUS_TOOL_NAME = "skill__status";
+export const SKILL_CANCEL_TOOL_NAME = "skill__cancel";
+export const SKILL_RESULT_TOOL_NAME = "skill__result";
+
+export interface SkillEnvironmentRequest {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly runId: string;
+  readonly toolCallId: string;
+  readonly ref: SkillRef;
+}
+
+export interface SkillExecutionResolver {
+  resolve(
+    ref: SkillRef,
+    inputs: unknown,
+    env: TrustedResolveEnvironment,
+  ): Promise<ResolveResult>;
+}
+
+export interface SkillExecutionToolOptions {
+  /** Existing Core P6 runtime; it remains the handoff/Journal authority. */
+  readonly execution: ExecutionRuntime;
+  /** L4 authorized result read; execution starts through the P6 runtime. */
+  readonly runtime: Pick<SkillExecutionRuntime, "readResult">;
+  readonly materialStore: ExecutionMaterialStore;
+  readonly adapter: SkillAdapterPort;
+  readonly resolve: SkillExecutionResolver;
+  readonly environmentFor: (
+    request: SkillEnvironmentRequest,
+  ) => Promise<TrustedResolveEnvironment>;
+  readonly expectedEffects?: readonly AdapterEffectDeclaration[];
+  readonly actor?: ExecutionActor;
+  readonly clock?: () => number;
+}
+
+/** The L4 surface the P6 bridge needs; it never reads results or shuts L4 down. */
+export type SkillExecutionRuntimePort = Pick<
+  SkillExecutionRuntime,
+  "start" | "getStatus" | "cancel" | "subscribe"
+>;
+
+export interface SkillExecutionPortOptions {
+  readonly runtime: SkillExecutionRuntimePort;
+  readonly materialStore: ExecutionMaterialStore;
+  readonly adapter: SkillAdapterPort;
+  readonly grantAuthority: SkillGrantAuthority;
+  readonly effectLimits?: readonly AdapterEffectDeclaration[];
+  readonly clock?: () => number;
+}

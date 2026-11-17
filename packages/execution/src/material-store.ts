@@ -25,22 +25,6 @@ import { executionFailure } from "@ludens/execution/errors";
 const MATERIAL_FORMAT_VERSION = 1;
 const MAX_PENDING_PAGE = 100;
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalJson).join(",")}]`;
-  }
-  if (typeof value === "object" && value !== null) {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, item]) => item !== undefined)
-      .sort(([left], [right]) => (left < right ? -1 : 1))
-      .map(
-        ([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`,
-      );
-    return `{${entries.join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -50,16 +34,17 @@ function sha256(value: string): string {
  * P6 ExecutionPort mapping compute the same reference from the origin-bound
  * idempotency key, so material is persisted before P6 dispatch without
  * mixing unstable values into the P6 request fingerprint.
+ *
+ * The hashed envelope is byte-identical to the canonical JSON object used by
+ * earlier L6.4 builds (keys sorted, both values defined), so existing file
+ * store records and P6 idempotency keys remain addressable.
  */
 export function deriveMaterialRef(input: {
   readonly sessionId: string;
   readonly idempotencyKey: string;
 }): string {
   return `mat_${sha256(
-    canonicalJson({
-      sessionId: input.sessionId,
-      idempotencyKey: input.idempotencyKey,
-    }),
+    `{"idempotencyKey":${JSON.stringify(input.idempotencyKey)},"sessionId":${JSON.stringify(input.sessionId)}}`,
   )}`;
 }
 

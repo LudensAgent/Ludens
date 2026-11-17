@@ -13,7 +13,6 @@ import {
   sameBinding,
   sameEnvironment,
   sameImplementationIdentity,
-  isSkillAdapterPort,
 } from "@ludens/execution";
 import {
   accountCall,
@@ -491,9 +490,6 @@ test("adapter identity helpers compare exact values", () => {
     }),
     false,
   );
-  assert.equal(isSkillAdapterPort(createFakeAdapter().port), true);
-  assert.equal(isSkillAdapterPort({}), false);
-  assert.equal(isSkillAdapterPort(null), false);
 });
 
 async function materialFor(storeLabel: string) {

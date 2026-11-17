@@ -196,6 +196,84 @@ test("cancellation is requested, idempotent, and only terminal when confirmed", 
   await runtime.shutdown();
 });
 
+test("shutdown during the start handoff does not wait for an unassigned task", async () => {
+  const base = createInMemoryExecutionMaterialStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered!: () => void;
+  const enteredUpdate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gated: ExecutionMaterialStore = {
+    ...base,
+    async update(material, expectedVersion) {
+      entered();
+      await gate;
+      return base.update(material, expectedVersion);
+    },
+  };
+  const runtime = createSkillExecutionRuntime({
+    store: gated,
+    clock: () => 2_000,
+  });
+  const adapter = createFakeAdapter();
+  const { executionId, materialRef } = await storeMaterial(base, {
+    executionId: "exec-shutdown-handoff",
+    adapter: adapter.port,
+  });
+  const starting = runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await enteredUpdate;
+  const shutdown = runtime.shutdown();
+  release();
+  await shutdown;
+  const outcome = await starting;
+  assert.equal(outcome.kind, "accepted");
+  const status = await waitForStatus(runtime, executionId, "cancelled");
+  assert.equal(status?.status, "cancelled");
+  await runtime.shutdown();
+});
+
+test("cancelling from a terminal lifecycle observer reports the terminal status", async () => {
+  const { store, runtime } = fixture();
+  const adapter = createFakeAdapter();
+  const { executionId, materialRef } = await storeMaterial(store, {
+    executionId: "exec-terminal-observer",
+    adapter: adapter.port,
+  });
+  const outcomes: Array<Awaited<ReturnType<typeof runtime.cancel>>> = [];
+  runtime.subscribe((event) => {
+    if (event.status !== "completed") {
+      return;
+    }
+    void runtime
+      .cancel(executionId, { requestId: "observer", reason: "observer" })
+      .then((outcome) => outcomes.push(outcome));
+  });
+  await runtime.start({
+    executionId,
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  await waitForStatus(runtime, executionId, "completed");
+  const deadline = Date.now() + 1_000;
+  while (outcomes.length === 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0]?.kind, "terminal");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.program.cancellationRequested, false);
+  await runtime.shutdown();
+});
+
 test("lifecycle subscribers see running and terminal facts and cannot break execution", async () => {
   const { store, runtime } = fixture();
   const adapter = createFakeAdapter();
@@ -406,7 +484,7 @@ test("result reads reject bad cursors and foreign bindings", async () => {
       binding: { portId: "other", scopeId: "other" },
     }),
     (error: unknown) =>
-      (error as { code?: string }).code === "not_found",
+      (error as { code?: string }).code === "result_unavailable",
   );
   await runtime.shutdown();
 });

@@ -333,6 +333,29 @@ function readCoalesceKey(value: unknown): string | undefined {
     : readString(value, "coalesceKey", maxCoalesceKeyLength);
 }
 
+function readOptionalIdentityString(
+  value: unknown,
+  label: string,
+): string | undefined {
+  return value === undefined
+    ? undefined
+    : readString(value, label, maxSourceLength);
+}
+
+function readOptionalSequence(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0
+  ) {
+    throw invalidEventInput("sequence must be a non-negative integer");
+  }
+  return value;
+}
+
 function readEvidence(value: unknown): EventEvidence | undefined {
   return value === undefined ? undefined : validateEventEvidence(value);
 }
@@ -349,6 +372,19 @@ export function validateGameSignal(input: unknown): GameSignal {
   const handlingHint = readHandlingHint(input.handlingHint);
   const evidence = readEvidence(input.evidence);
   const coalesceKey = readCoalesceKey(input.coalesceKey);
+  const sourceEpoch = readOptionalIdentityString(
+    input.sourceEpoch,
+    "sourceEpoch",
+  );
+  const sourceEventId = readOptionalIdentityString(
+    input.sourceEventId,
+    "sourceEventId",
+  );
+  const sequence = readOptionalSequence(input.sequence);
+  const environmentBindingId = readOptionalIdentityString(
+    input.environmentBindingId,
+    "environmentBindingId",
+  );
 
   return {
     id: readString(input.id, "id", maxIdLength),
@@ -365,6 +401,12 @@ export function validateGameSignal(input: unknown): GameSignal {
     summary: readString(input.summary, "summary", maxSummaryLength),
     timestamp: readNonNegativeInteger(input.timestamp, "timestamp"),
     payload: validateEventPayload(input.payload, "payload"),
+    ...(sourceEpoch === undefined ? {} : { sourceEpoch }),
+    ...(sourceEventId === undefined ? {} : { sourceEventId }),
+    ...(sequence === undefined ? {} : { sequence }),
+    ...(environmentBindingId === undefined
+      ? {}
+      : { environmentBindingId }),
     ...(handlingHint === undefined ? {} : { handlingHint }),
     ...(evidence === undefined ? {} : { evidence }),
     ...(contextRequirements === undefined ? {} : { contextRequirements }),
@@ -387,6 +429,19 @@ export function validateMindEvent(input: unknown): MindEvent {
   const handlingHint = readHandlingHint(input.handlingHint);
   const evidence = readEvidence(input.evidence);
   const coalesceKey = readCoalesceKey(input.coalesceKey);
+  const sourceEpoch = readOptionalIdentityString(
+    input.sourceEpoch,
+    "sourceEpoch",
+  );
+  const sourceEventId = readOptionalIdentityString(
+    input.sourceEventId,
+    "sourceEventId",
+  );
+  const sequence = readOptionalSequence(input.sequence);
+  const environmentBindingId = readOptionalIdentityString(
+    input.environmentBindingId,
+    "environmentBindingId",
+  );
   if (
     input.coalesceCount !== undefined &&
     !isPositiveInteger(input.coalesceCount)
@@ -412,6 +467,12 @@ export function validateMindEvent(input: unknown): MindEvent {
     ),
     summary: readString(input.summary, "summary", maxSummaryLength),
     payload: validateEventPayload(input.payload, "payload"),
+    ...(sourceEpoch === undefined ? {} : { sourceEpoch }),
+    ...(sourceEventId === undefined ? {} : { sourceEventId }),
+    ...(sequence === undefined ? {} : { sequence }),
+    ...(environmentBindingId === undefined
+      ? {}
+      : { environmentBindingId }),
     createdAt: readNonNegativeInteger(input.createdAt, "createdAt"),
     ...(input.firstSeenAt === undefined
       ? {}

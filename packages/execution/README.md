@@ -1,0 +1,184 @@
+# @ludens/execution (L4)
+
+L4 is the single generic Skill executor. It accepts an exact
+`FixedExecutionDescription` produced by `@ludens/capabilities/resolution`,
+revalidates it against the current trusted environment and grant, executes
+base/derived Skills through a narrow Adapter Port, and reports facts without
+choosing goals, methods, or extra resource spending.
+
+## Boundary
+
+- L4 does not depend on `@ludens/core`, Session/Run, the Agent Loop, a model
+  client, or a game SDK.
+- L4 consumes only the capabilities fixed-description contract
+  (`@ludens/capabilities/resolution/fixed-description`), IR types, and the
+  base `contracts` surface. It does not import the Resolver, Registry,
+  Discovery, or validation implementation. `resolution/fixed-description` is
+  the exact description contract module; its transitive imports are pure
+  serialization/freeze helpers, not the Registry facade.
+- The explicit `exports` entries below `.` are internal seams used by Core
+  composition and tests; they are not a stable public API.
+- P6 `ExecutionRuntime`/Journal/Notice remains the Core authority for external
+  handoff, state reconciliation, and Notice delivery. L4 does not create a
+  competing execution state machine.
+- The Adapter supplies trusted environment identity, exact base
+  implementation bindings, atomic operations, optional validation,
+  operation-status lookup, and effect reserve/settle. It never selects a
+  strategy.
+
+## Status: L4-G (L6.4 implementation complete)
+
+L4-G adds cross-layer recovery acceptance: completed and unknown executions
+are reconstructed from the shared L4 material store and P6 Journal, missing
+material/P6-record cases fail closed or remain auditable, terminal P6 Notices
+keep `resultRefs` and are deliverable through the existing Notice bridge, and
+Core runtime composition now owns a per-Session `sourcesForSession` binding.
+A real game Adapter is not present in this repository; E4 remains Not Run and
+is handed to L6.6.
+
+Core composition (`packages/core/src/skill-execution`) provides the stable
+`skill__execute` / `skill__status` / `skill__cancel` / `skill__result` bridge:
+it resolves and persists L4 material before P6 start, maps P6 ExecutionPort to
+L4, and reads bounded authorized reports. P6 remains the Journal/Notice
+authority.
+
+L4-D implemented:
+
+- Per-action trusted grant checks for every base call with structured inputs,
+  action namespace, and the full base implementation identity.
+- Grant revocation between actions stops the next dispatch; a per-action
+  effect cap can narrow the caller limit but never widen it.
+- Child/derived calls share the parent call, loop, and depth ledger; a child
+  cannot bypass the per-action grant or reset the budget.
+- Effect reservation and settlement remain pre-dispatch/actual-result based;
+  denied, rejected, cancelled, or budget-exhausted dispatches release the L4
+  ledger and settle any Adapter-side reservation.
+
+Three-layer authorization: the P2 tool-entry policy and the L6 resolve-time
+static authorization are outside L4 (Core composition wires them in L4-E).
+L4 is the dynamic layer: it rechecks the trusted grant before every base
+action with the action's structure and identity.
+
+Compute/control budget is the granted snapshot fixed at admission. A
+mid-execution grant can deny the next action and narrow effect limits; a
+separate dynamic compute-budget shrink provider is not implemented.
+
+L4-C implemented:
+
+- Schema-1 derived IR interpretation: `sequence`, `call`, `if` (true / false /
+  unknown), `foreach` (stable order, `maxItems`), `repeat`
+  (`maxIterations`, `until`), typed value references, and root outputs.
+- Program counter checkpoints, stable child call paths, cumulative call /
+  loop / depth accounting, cancellation checks, and memoized completed base
+  calls so a resumed walk does not replay a side effect.
+- Base roots and derived roots share admission, authorization, effect,
+  evidence, and report paths.
+
+Earlier L4-B surface:
+
+- `createSkillExecutionRuntime`, in-memory and durable execution material
+  stores, `deriveMaterialRef`, and `resultRefFor`.
+- Fixed-description admission: supported schema, exact closure/order/edges,
+  recomputed description fingerprint, environment snapshot, exact base
+  binding identity, root namespace/grant scope, static budget bounds.
+- Base-root execution with operation identity, `prepared`/`dispatching`
+  checkpoints, conservative unknown effects, cumulative call/loop/depth and
+  effect accounting, per-action grant checks, adapter reconciliation lookup,
+  bounded reports, and authorized result paging.
+- The narrow `SkillAdapterPort` and `SkillGrantAuthority` seams.
+
+L6.4 batches L4-A through L4-G are complete. Real Adapter E4, cross-process
+durability, and long-running live recovery acceptance belong to L6.6
+integration acceptance. Notice delivery retry is the existing P6 bridge
+behaviour, exercised here against a terminal P6 Notice.
+
+## Design notes
+
+- `createExecutionMaterial` is called by trusted composition before P6
+  dispatch. `ExecutionPort.start` later links the material to the P6
+  execution id and re-runs admission against the live Adapter.
+- A dispatched operation whose result is unknown is never replayed. If the
+  Adapter can answer `getOperationStatus`, L4 reconciles and settles; otherwise
+  the material stays `unknown`.
+- The IR call-site budget counts actual `call` dispatches, recorded only once
+  authorization and effect reservation have passed and dispatch is certain.
+  A base root's own Adapter action is recorded in `budget.calls` and the call
+  report, but is not charged against L6.3's zero call-site request for a base
+  definition.
+- Resume reuses completed base-call outputs and recorded loop iterations, so
+  re-walking the fixed IR does not re-charge or re-dispatch them.
+- Program state carries a bounded node-level trace of visited IR nodes.
+- Effect reservation is `strict` only when the Adapter accepts reservation
+  before dispatch. Declared effects without Adapter reservation are reported
+  as `estimated`, never as a strict guarantee.
+- `cancelled` is terminal only when the Adapter confirms the stop and the
+  effect boundary is known; otherwise the outcome is `unknown`.
+- Domain validation results are recorded only when the Adapter implements
+  `validate`; schema-1 IR does not declare game-specific validators.
+
+## Validation
+
+```bash
+npm run typecheck --workspace @ludens/execution
+npm test --workspace @ludens/execution
+node --test --experimental-test-coverage "test/**/*.test.ts"
+```
+
+Coverage (L6.4 L4-G/L4-H, module scope):
+
+| Module | Line | Branch | Functions |
+|---|---|---|---|
+| admission.ts | 100% | 100% | 100% |
+| adapter.ts | 100% | 100% | 100% |
+| budget.ts | 100% | 100% | 100% |
+| contracts.ts | 100% | 100% | 100% |
+| description.ts | 100% | 99.19% | 100% |
+| errors.ts | 100% | 100% | 100% |
+| feedback.ts | 100% | 100% | 100% |
+| index.ts | 100% | 100% | 100% |
+| interpreter.ts | 100% | 99.30% | 100% |
+| material-store.ts | 99.49% | 99.10% | 100% |
+| runtime.ts | 100% | 96.58% | 100% |
+
+Justified uncovered lines and branches:
+
+- `material-store.ts` 754-755/760-761: secondary handle-close and temporary
+  file removal failures while cleaning up after a primary write failure; the
+  primary failure is already reported and the cleanup failures add no fact.
+- `description.ts` (the `edges ?? []` fallback in fixed-description
+  verification): trusted L6.3 sealing always supplies `edges`, and the
+  fingerprint canonicalizer rejects an explicit `undefined`, so the fallback
+  is unreachable for sealed descriptions.
+- `interpreter.ts` (the output-carrying arm of a completed node result): the
+  no-output arm is covered; no current test drives an output-carrying call
+  through that helper.
+- `runtime.ts` remaining branch arms are defensive invariants that cannot be
+  produced through `start`/`cancel`/`readResult`: null-`executionId` render
+  fallbacks in `summaryFor`, `statusRecord`, and lifecycle event projection; a
+  non-`Error` throw fallback in `errorFor`; post-admission root and input
+  lookups in `reconcilePending` and `descriptionInputs`; a pending operation
+  without `preparedAt`; optional legacy `completedLoopIterations`/`trace`
+  fields; and a repeated identical `checkpoint` path. The concurrent
+  start/shutdown window where a record has no task yet is covered by a
+  deterministic test.
+
+## Limits
+
+- The interpreter supports IR schema 1 only and rejects an unsupported
+  `interpreterVersion` before dispatch.
+- Resume re-walks the fixed IR but reuses completed base-call outputs; a
+  dispatching operation with an unconfirmed result is parked as `unknown` and
+  is never replayed.
+- A crash inside a loop iteration before its completion is recorded can
+  re-charge that partial iteration once on resume; completed iterations and
+  dispatched calls are not re-charged. Full mid-loop checkpointing belongs to
+  L6.6 integration acceptance.
+- The result reader checks the owning session and optional binding and is
+  exposed through the Core `skill__result` tool.
+- Registering the bridge tools into the live MindRuntime composition is part
+  of L6.6 integration acceptance; this package only exposes the composition
+  seam.
+- E2 evidence uses the controlled fake Adapter. A real Adapter E4 run is Not
+  Run because the repository has no game Adapter.
+- No real game Adapter exists in this repository. Tests use a controlled fake
+  Adapter and do not constitute E4 evidence.
