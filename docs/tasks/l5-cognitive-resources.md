@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.1 / L5.2 --- Memory & Knowledge Resources（L5.0 已 Complete/Accepted） |
-| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen |
+| 阶段 | L5.1 / L5.2 / L5.3 --- Memory、Knowledge、World Model（L5.0 已 Complete/Accepted） |
+| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen；L5.3 W0--W5 Complete / Final Review |
 | 分支 | `dev/cognitive-resources` |
 | 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
 | 最后更新 | 2026-11-17，Asia/Shanghai |
@@ -392,12 +392,14 @@ L4 执行或 Adapter 游戏动作。
 | 路径 | 所有者 |
 |---|---|
 | `packages/core/src/context/**` | Core/P3 主线（L5.0 不修改内部行为） |
-| `packages/core/src/extensions/**` | Core/P7 主线；L5.0-F 新增 Memory/Knowledge adapter 与 mapping 文件，修改 `extensions/index.ts` barrel 导出，并对 `extensions/validation.ts` 的 `ResourceIdentity` codec 做向后兼容 contentHash/resourceType 扩展（5/6/7-element，legacy 字节不变）。上述为 mapping-required 变更，已经架构负责人确认；其他 Core 内部行为不修改 |
+| `packages/core/src/extensions/**` | Core/P7 主线；L5.0-F 新增 Memory/Knowledge adapter 与 mapping；L5.3-W5 新增 `world-state-context-adapter.ts`、`world-state-resource-provider.ts` 并在 mapping 增加 world 投影；修改 `extensions/index.ts` barrel。上述为 mapping-required 变更，已经架构负责人确认；其他 Core 内部行为不修改 |
 | `packages/cognitive-resources/src/contracts/**` | L5.0 冻结；L5.0-G 在 ADR §9 下增量扩展泛型/For parser/操作声明，之后再次冻结；后续变更需 ADR/Review |
 | `packages/cognitive-resources/test/consumers/**` | L5.0-G 新增 spatial/project test-only fixtures；不公开为 package API |
 | `packages/cognitive-resources/src/memory/**` | L5.1 |
 | `packages/cognitive-resources/src/knowledge/**` | L5.2 |
-| World Model / Spatial / Cognitive Core | L5.3--L5.5（未开始；G fixture 不改变状态） |
+| `packages/cognitive-resources/src/world/**` | L5.3（Complete；合同、acceptance、projection、read、validation） |
+| `packages/cognitive-resources/src/world/sqlite/**` | L5.3-W4（Complete；`./world-sqlite`） |
+| World Model / Spatial / Cognitive Core | L5.3 Complete；L5.4/L5.5 未开始（G fixture 不改变状态） |
 | 跨模块学习与反思 | L5.6（未开始） |
 
 ## L5.0 Completion
@@ -1243,7 +1245,302 @@ R1--R3 + Final Cleanup 后测试：cognitive-resources 139 tests，Core 1721；t
 provider 100% / 99.38% / 100%，schema 99.12% / 90.91% / 100%；memory
 backend 98.72% / 98.39% / 100%，composition 100% / 99.50% / 100%。
 
-## Next Batch
+## L5.3 World Model
 
-L5.2 已 Complete / Frozen。后续 L5.3+ 按架构文档推进；本台账不再把
-Knowledge 结构化事实/语义检索视为 L5.2 前置条件。
+### Baseline（2026-11-17，Asia/Shanghai）
+
+工作目录 `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree）。
+主工作区 `E:\LudensAgent\Ludens` 处于 `dev/cability-system`，存在其他
+未提交工作；本阶段未切换、未覆盖、未合并该分支。
+
+| 检查 | 实际结果 |
+|---|---|
+| `git status --short` | 无输出 |
+| `git branch --show-current` | `dev/cognitive-resources` |
+| `git rev-parse HEAD` | `7339c5acaa5bbbd2edda9c843f195c755630f322` |
+| `git rev-parse origin/dev/cognitive-resources` | `7339c5acaa5bbbd2edda9c843f195c755630f322` |
+| `git merge-base HEAD origin/dev/cognitive-resources` | `7339c5acaa5bbbd2edda9c843f195c755630f322` |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `npx tsc --version` | `5.9.3` |
+| 根 workspaces | `packages/capabilities`、`packages/cognitive-resources`、`packages/core` |
+| L5.0--L5.2 冻结提交 | 均在当前历史；L5.2 Final Freeze `7339c5a` |
+| ADR 0020/0021/0022 | Accepted；Memory/Knowledge API Frozen |
+| `CONTRACT_VERSION` | `0.2.0`，与源码一致 |
+| L5 依赖方向 | `cognitive-resources` 不依赖 Core/L6/Adapter SDK |
+| Adapter/Spatial/VoxelMap | 当前仓库不存在对应 package 或公开实现 |
+| `npm ls --workspaces` | 三个 workspace 均链接；依赖已安装 |
+
+### Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| L5.3-W0 | 基线审计、所有权/来源矩阵、身份/时效/冲突策略、持久化与 Core 映射、ADR 0023、台账 | Complete（docs 随最终 docs commit 提交） |
+| L5.3-W1 | World 领域合同、运行时 parser、Provider/内部 Port、fake consumer、package export | Complete（R1 CHANGES REQUESTED → 修复；R2 Standards/Spec PASS；`01984de`） |
+| L5.3-W2 | Observation Intake、Fact Acceptance、Identity、幂等/乱序/冲突、partial batch | Complete（R1 CHANGES REQUESTED → R2/R3 PASS；`0d15d06`） |
+| L5.3-W3 | Current State、Revision、Freshness、Change、History、有界 Query | Complete（R1/R2/R3 CHANGES fixed；R3 Standards/Spec PASS；`78474f6`） |
+| L5.3-W4 | SQLite 持久化、重启恢复、source cursor、close/closing、事务时长 | Complete（R1/R2 CHANGES fixed；R2 delta Standards/Spec PASS；`c9b2b06`） |
+| L5.3-W5 | Core P3 adapter、P7 显式资源通路、bounded summary、integration E2E | Complete（Standards/Spec PASS；`2e8785a`） |
+| L5.3-Final | 全量验收、README/ADR/台账同步、Final Review、Freeze | In Progress |
+
+每批：实现 -> 定向测试 -> typecheck -> `code-review` -> 适用时
+`codebase-design` -> 修复 -> 复测/复审 -> 显式路径提交。按用户指示，
+`docs/` 变更统一在最终 docs commit 提交，代码批次只提交代码与测试。
+
+### W0 Audit
+
+#### 所有权矩阵（World Facts Ownership）
+
+| 数据/职责 | 权威所有者 | L5.3 首期行为 |
+|---|---|---|
+| 原始世界事实、原生实体 ID、坐标、库存、区块、体素 | Adapter/环境后端（当前仓库无） | 只保存显式接入的 assertion、来源、时间、`nativeRef`；不复制地图/库存 |
+| 事件通知/唤醒 | P5 `GameSignal`/`MindEvent` | 不是结构化事实合同；首期不读取 payload，不作为 Observation 来源 |
+| 执行结果/Activity Receipt | L4 `ExecutionSnapshot`/`ExternalExecutionEvent` | 只经显式 ingest；保留 reported/execution_result；不把计划/请求当成功 |
+| Agent 经历 | L5.1 Memory | 仅精确 `ResourceRef` 引用；不复制，不把历史当当前事实 |
+| 规则/外部资料 | L5.2 Knowledge | 仅引用；不用规则覆盖当前观察 |
+| 当前已知状态、来源协调、时效、冲突、变化、有界投影 | L5.3 | 本阶段实现 |
+| 空间几何/拓扑/区域推理 | L5.4 Spatial Cognition | 只保存 `locationRef`/原生空间引用；不做空间引擎 |
+| 上下文注入/决策/授权 | L7 + Core P3/P7 | L5.3 只返回状态、证据、诊断与 follow-up |
+
+#### Observation Source Matrix
+
+| 来源 | 首期接入方式 | 语义 |
+|---|---|---|
+| Adapter observation/snapshot（当前仓库无） | 可信 composition 构造 `WorldObservationBatch` 后显式 `ingest` | `observed` + `direct_observation` |
+| L4 execution result | 可信 composition 将 `ExecutionSnapshot`/result refs 映射为 observation | `reported` + `execution_result` |
+| P5 Event | 不作为事实来源；只可提醒 L7 查询 | 不读取 payload，不自动 ingest |
+| 环境快照/外部 Provider | 显式 batch | `reported` + `adapter_report`/`external_source` |
+| Agent/模型推断 | 显式 assertion | `inferred` + `model_inference`；不升级为 observed |
+| 确定性推导 | 显式 assertion + derivation metadata | `derived` + rule/version/input evidence |
+
+#### Identity Strategy
+
+- `worldId` 稳定；省略 `generation` 时规范化为 `"default"`；世界重置/
+  回档使用新 generation，新旧当前状态与历史隔离。
+- `WorldEntityRef`/`WorldObjectRef` 使用 `kind` 判别，稳定 ID 仅在
+  `worldId + generation` 内有效；`nativeRef` 保留 Adapter 原生引用。
+- 首期不做视觉重识别/自动 merge；身份不确定时使用 observation-scoped ID；
+  alias/merge/split 为 Deferred。
+- 所有 subject/query 必须与 world/generation 一致；跨 World 数据拒绝。
+
+#### Origin / Freshness / Conflict Policy
+
+- origin 与 provenance 强一致：observed->direct_observation；
+  reported->adapter_report/execution_result；derived->system_generated/
+  structured_extraction + derivation；inferred->model_inference。
+- `unknown` 是 knowledge state，不是 origin/value；stale 保留 last known。
+- freshness 按 property/origin policy 在查询时计算；首期无全局 TTL。
+- 同一 key 的 active assertions 值不同 -> conflict，保留 assertion；无明确
+  来源优先级配置时不做自动裁决。
+- scope 由可信调用上下文注入；首期接受 world/agent/session，查询只返回
+  完全匹配 scope 的状态。
+
+#### Persistence / Recovery Decision
+
+- 首期使用 `node:sqlite`，入口 `@ludens/cognitive-resources/world-sqlite`；
+  `./world` 不含 SQLite。
+- 权威表：observations（append-only + idempotency + source sequence）、
+  current projection、change events、partition revisions、source cursors。
+- 事务覆盖 acceptance + projection + change + revision；失败回滚。
+- 重启恢复 current/revision/changes/idempotency；schema v1，未知更高版本
+  fail closed；没有 v1 之前迁移路径。
+- `close()` 拒绝新操作并等待已接受事务。首期无长驻队列/Worker；显式
+  batch 上限即 backpressure。
+
+#### P3 / P7 Composition Mapping
+
+- P3：新增 Core adapter 实现现有 `WorldStatePort.getCurrentState`，将 L5
+  `getCurrent` 的 bounded summary/selected facts 投影为 `ContextEntry`
+  （source `world`），不创建 Active Context/Run/任务。
+- P7：复用现有 `ResourceService` 与 kind `worldState`；新增 Core wrapper
+  只用于显式资源访问，不作为第二个 P3 source。
+- 每个 P3 source 只有一个生产者；L7 决定是否注入。
+
+#### Deferred
+
+- 真实游戏 Adapter/SpatialFactsPort E2E（仓库无 Adapter）。
+- 视觉/跨来源实体重识别、自动 alias/merge/split。
+- 来源优先级、复杂融合/自动冲突裁决。
+- 常驻 P5/Adapter 订阅、长驻队列、后台 Worker、自动 resync。
+- 跨 batch 高频聚合、历史压缩/保留、后台 stale 事件。
+- 独立查询索引、图/向量数据库、空间几何/拓扑。
+- 从 L4 计划/请求推导成功事实；自动行动或上下文注入。
+- schema v1 之前迁移路径。
+
+#### W0 退出条件核对
+
+- [x] 未把 Adapter 已有原始事实重复建库（仓库无 Adapter 原始库）。
+- [x] 不同来源责任明确（矩阵）。
+- [x] World identity/generation 可稳定区分。
+- [x] 首期数据规模与查询场景明确（显式 batch、有界 query、SQLite）。
+- [x] ADR 0023 与台账同步（docs 待最终提交）。
+
+### W1 Delivery（`01984de`）
+
+| 项目 | 结果 |
+|---|---|
+| 范围 | `src/world/{identity,property,observation,state,query,ports,provider,validation,index}.ts`；`./world` 与 `./world/*` export；world contract consumer；W1 tests |
+| World identity | `WorldIdentity` + generation 规范化；世界重置/回档隔离；所有 subject/query 校验 world/generation |
+| Identity mapping | `WorldEntityRef`/`WorldObjectRef` + `NativeEntityRef`（adapter、native id、generation、`idStability`、nativeRevision）+ `mapWorldEntityRef`；native ID 重用不自动合并 |
+| Property | 开放 namespace/name；typed value（null/boolean/number/string/enum/reference/json）；JSON 有 bytes/depth/nodes/key/string 上限 |
+| Observation | assertion/retraction；origin 与 provenance 强一致；derived 必须有 rule/version/input refs；inferred 不升级；时间/来源/证据/confidence/applicability/sequence/idempotency |
+| State/query | between `known/unknown/stale/conflict/unavailable`；revision/change 合同；bounded current/entity/change/unknown/revision query；`locationRefs` 仅作过滤引用 |
+| Provider/ports | `WorldModelProvider extends DomainProvider<"world">`；内部 `WorldStore` transaction/read ports；无常驻 Source port（显式 ingest 为选定输入路径） |
+| 依赖边界 | `world/` 不 import Core/L6/Adapter SDK；不扩大 `PROVIDER_DOMAINS`；使用 `parseDomainProviderIdentityFor<"world">` |
+| 测试 | `node --test "packages/cognitive-resources/test/**/*.test.ts"` → 154 pass（W1 15 项）；`npx tsc -p packages/cognitive-resources/tsconfig.json --noEmit` → 0 |
+| 覆盖率 | world identity 100/97.14/100；property 100/96.08/100；state/query/ports/provider/observation/index 100/100/100；validation 100/99.07/100 |
+| Review R1 | Standards/Spec 均 CHANGES REQUESTED：补 NativeEntityRef、结果 summary、location 过滤、change event 可选 property、signal 校验、batch world 继承；修 sparse array、重复解析、entity/object 重复、speculative helpers、README；补覆盖率 |
+| Review R2 | Standards PASS；Spec PASS。无 blocking finding |
+| 非阻塞跟进 | 条件/derivation 上限常量接线、`WORLD_OBSERVATION_KINDS` 复用、change-kind 词汇收敛、revision/change `scope` 用 `WorldFactScope`、`worldSubjectKey` 用途、`canonicalJson` 前置条件、stored observation 正常化类型、call-context try/catch、表驱动测试细化；在 W2/W3/Freeze 处理 |
+| W1 结论 | Complete；代码已提交，README/ADR/台账随最终 docs commit |
+
+### W2 Delivery（`0d15d06`）
+
+| 项目 | 结果 |
+|---|---|
+| 范围 | `src/world/{acceptance,projection,in-memory,execution-evidence}.ts`；`provider.ts` W2 组合；`ports/state/validation/index` W2 调整；W2 tests |
+| 输入 | 显式 `Provider.ingest(batch, context)`；parser 做结构校验，acceptance 做语义接纳 |
+| 幂等 | `observationId` + `idempotencyKey` 双重索引；同键同语义 duplicate，同键不同 payload rejected；同 batch draft 也参与索引 |
+| Source | 每条 observation 必须有 `source.sourceId`；observed 必须等于 world adapterId；可选 `trustedSourceIds` allowlist |
+| 顺序 | `sourceSequence` 优先；无 sequence 时仅同时间维度比较；迟到判断对照已接受历史（含 inactive），不只看 active；跨维度退回 recordedAt |
+| 冲突 | 同 key 多来源不同值保留 assertion 与 sourceKind/sourceId/revision/sequence/applicability/confidence/evidence；无自动裁决 |
+| Supersede/retract | 显式目标校验 world/scope/fact/kind；旧 assertion 保留为 inactive 历史；全部撤回后投影 `unknown + lastKnown`，不写成 false |
+| L4 evidence | `worldObservationFromExecutionResult` 强制 `effect`；failed/cancelled 不得声明 occurred；completed 仍只是 `reported` |
+| 批量 | 上限 256 条/1 MiB；per-item accepted/duplicate/late/rejected；partial diagnostics；存储失败整批失败；取消不提交 |
+| Revision | 每 batch 最多推进一次；per-item revision 只在确实改变投影时返回；cursor 在无 rejected 且已处理时推进（含全 duplicate/late） |
+| Store | in-memory 实现原子 transaction、observations、projection、changes、revisions、cursors、close/tail；`latestSourceAssertion` 包含 inactive 历史 |
+| 测试 | 全包 `node --test "packages/cognitive-resources/test/**/*.test.ts"` → 202 pass；`tsc --noEmit` → 0 |
+| 覆盖率 | acceptance 99.32/97.36/100（4 处 defensive 已注释）；projection 100/96.39/100；in-memory 100/96.81/100；execution-evidence 100/100/100；provider 100/100/100；W1 其他模块保持达标 |
+| Review R1 | Standards：未用 import/测试专用端口、重复 helper、测试表格化、coverage 例外；Spec：source 身份、冲突证据、cancel effect、generation/执行冲突测试、匿名来源、late 历史、per-item revision、cursor 分歧、时间维度 |
+| Review R2 | Standards R2 CHANGES（execution test 未表格化）→ 修复；Spec R2/R3 PASS |
+| Review R3 | Standards PASS；Spec PASS。修复：diagnostics `truncated` 与 issue 截断一致、空 batch 不声明 cursor、`storage` 命名、subject id 编码复用、session scope 隔离测试 |
+| 非阻塞跟进 | W3 补 store 层 location/freshness push-down；W3 查询与历史读取；W4 cursor 持久化/replay 与事务时长上限；测试断言 helper 可在后续收敛 |
+| W2 结论 | Complete（代码/测试；R3 Standards/Spec PASS；代码 `0d15d06`；docs 随最终提交） |
+
+### W3 Implementation Status（`78474f6`）
+
+| 项目 | 结果 |
+|---|---|
+| 范围 | `src/world/freshness.ts`、`read.ts`；`provider.ts` 查询实现；`validation.ts` freshness policy parser；`index.ts` freshness export；W3 tests |
+| Current/entity | `getCurrent`/`getEntity` 返回 bounded current projection、精确 state ref、revision、summary、diagnostics；entity 无历史返回 `null` |
+| Freshness | property/origin/sourceId 规则；无全局 TTL；查询时评估；超出 maxAge 转 `stale` 并保留 lastKnown；不把 stale 写成 false |
+| Changes/unknown | `getChanges` revision/time/subject/kind 过滤、cursor 与 **maxBytes**；`getUnknowns` 对 subject/property 直接点读（不受 128 页 cap 影响），无 subject 时按页扫描至 `MAX_SCAN_PAGES` 并明确 partial；覆盖 stale/retracted/never-observed，bounded cursor 与 **maxBytes** |
+| Cursor order | sort 与 cursor 统一使用 `compareWorldText` 的 code-unit 顺序，mixed-case ID 跨页不丢/不重；新增 mixed-case 分页测试 |
+| Truncation | limit/byte 到达后做 one-match lookahead：只有确实还有匹配项才返回 `truncated/nextCursor`，过滤后尾部为空时报告 complete |
+| Revision bounds | `revisionBound` 对 typed 调用拒绝非法 token（invalid_input），不静默退化为无界 |
+| Ports | 移除未消费的 `listChangesReverse`；`MAX_HISTORY_CHANGES` 不再导出；post-filter fallback 在 ADR/ports 注释中记录 |
+| History | `getAtRevision` 通过当前投影反向应用 change events 重建；known 状态 freshness 标为 historical；history/text/cursor/limit/byte 边界；窗口或当前投影过大返回 partial + `history_truncated`，不伪造完整历史 |
+| 一致性 | 每个查询在同一 store transaction 内读取 revision + projections/changes；避免读写交错产生不一致快照 |
+| 测试 | 全包 237 pass；`tsc --noEmit` → 0 |
+| 覆盖率 | read 99.38/96.61/100（无 subject 扫描 cap 的 6 行 defensive 已注释）；freshness 100/100/100；provider 100/97.67/100；validation 100/99.14/100；acceptance 99.32/97.37/100（已注释 defensive）；其他模块达标 |
+| Review R1 | Standards/Spec CHANGES REQUESTED：byte budget、post-filter 文档、tautological test、保守 truncation、invalid revision fallback、未用导出/seam；已逐项修复 |
+| Review R2 | Standards PASS；Spec CHANGES（unknown 页扫描、cursor 顺序、history oversized 一致性）→ 已修复：subject/property 点读、code-unit cursor、single oversized 一致性 + mixed-case/129-projection 测试 |
+| Review R3 | Standards/Spec final close 均 PASS；无 subject 时 `properties` 过滤已修复并测试 |
+| W3 结论 | Complete（代码/测试；R3 PASS；代码 `78474f6`；docs 随最终提交） |
+
+### W4 Implementation Status（`c9b2b06`）
+
+| 项目 | 结果 |
+|---|---|
+| 范围 | `src/world/sqlite/{schema,backend,index}.ts`；`world/projection.ts` 共享过滤 helper；`world/validation.ts` stored-record parser；`world-sqlite` tests；`./world-sqlite` export |
+| 持久化 | accepted observations（append-only）/current projection/changes/revisions/source cursors |
+| SQLite key | partition key 使用 NUL-free JSON tuple；`node:sqlite` 在绑定字符串的 NUL 处截断 |
+| 查询下推 | subject/property/text/origin/status 下推到 SQL；`limit + 1` lookahead，只有确实还有匹配项才返回 cursor |
+| 完整性 | stored JSON 通过 World Validation 合同 parser 重新校验，并与索引列交叉核对；损坏或列不一致返回非 retryable `storage_error` |
+| 生命周期 | 串行事务、WAL、`synchronous=FULL`、`busy_timeout=5000`；`maxTransactionDurationMs` 默认 15000，在 commit checkpoint 校验并回滚；`close()` 幂等、等待已接受事务 |
+| Schema | v1；建表前校验 schema version 与 provider identity；未知/更高版本 fail closed |
+| Source gap | 显式 deferred 到真实 Adapter：`sourceSequence` 不保证连续、cursor 不透明，ADR 0023 §8 记录理由 |
+| 测试 | world-sqlite 21 pass；全包 258 pass；`tsc --noEmit` 0 |
+| 覆盖率 | sqlite backend 99.07/97.28/100（health/close 防御分支已在文件头记录）；world validation 100/98.30/100；sqlite schema 100/100/100 |
+| Review R1 | Standards/Spec CHANGES REQUESTED：false cursor/truncation、SQL 窗口后过滤丢结果、`busy_timeout`、stored JSON 强校验、事务时长/close race、`limit: 0`、cursor 分歧、导出与重复 helper、测试空洞 |
+| Review R2 | Standards CHANGES：change/revision partition_key 未交叉核对、tracked subject 丢 nativeRef/locationRef、semantic hash/observation ref 未校验、anonymous source 不一致 → 已修复并补测试；边界 scope 损坏改为非 retryable。Spec PASS（非阻塞：ADR 下推措辞、W53-29 index rebuild 测试、cursor 过滤分歧测试、高频压缩 deferred 理由、partition revision 校验）→ 全部处理 |
+| W4 结论 | Complete（代码/测试；Standards R2 delta PASS；Spec R2 PASS；代码 `c9b2b06`；docs 随最终提交） |
+| W53-29 | DROP INDEX 后重开 store 由 `CREATE INDEX IF NOT EXISTS` 重建，测试覆盖 |
+| Review R2 delta | Standards delta PASS（partition/hash/ref/subject 一致性、corrupt scope、close/health 防御分支确认；residual partition 案例明确不承诺跨分区扫描）；Spec PASS |
+
+### W5 Implementation Status（`2e8785a`）
+
+| 项目 | 结果 |
+|---|---|
+| 范围 | `core/extensions/cognitive-resource-mapping.ts`、`world-state-context-adapter.ts`、`world-state-resource-provider.ts`、extensions index、core W5 tests；dependency allowlist 增加 world/world-sqlite |
+| P3 | `createWorldStateContextPort`：composition 绑定 world/scope/actor；query.trim 作为 text，limit 透传；摘要 ≤512 字符；精确 ref 在 metadata；P3 无 cursor 续页 |
+| P7 | `createWorldStateResourceProvider`：kind `worldState`，复用 ResourceService/context-router；provider cursor 透传；completeness/issues/truncated/nextCursor 映射；无新增 read 方法（无消费者且既有接口未定义） |
+| 状态投影 | known 映射 freshness/confidence/origin；stale/unknown/unavailable/conflict 不投影为 current；冲突不选胜者；derived 有证据为 extracted，否则 inferred |
+| 边界 | 不 ingest、不创建任务/Run/Skill/L4 execution；不复制世界；同一 world/provider 只组合 P3 直连或 P7 wrapper 之一 |
+| 选择性注入 | 只返回 lexical query + limit 约束下的当前状态；L7 决定是否注入；查询不自动触发全量状态 |
+| E2E | SQLite → provider → P3/P7 通路、精确 ref `getAtRevision` round-trip 与重启恢复；真实 Adapter E2E 仍按 ADR §8 deferred |
+| 测试 | core W5 8 pass；全 core 1729 pass；cognitive-resources 258 pass；`tsc --noEmit` 0 |
+| 覆盖率 | world-state-context-adapter 100/100/100；world-state-resource-provider 100/100/100；cognitive-resource-mapping 100/98.77/100 |
+| Review R1 | Standards CHANGES REQUESTED：mapping 变动模块 branch <95 且未验证 512/200 截断、P7 无用 `id` 选项、P7 缺 foreign-ref/empty-query 失败测试、同名 import 混淆、flow 测试名称过度声明 → 全部修复；Spec PASS（非阻塞：ADR 截断措辞、W53-35 仅有 wiring guidance、精确 ref 无 round-trip 测试）→ 已修正措辞并补 exact-revision round-trip；W53-35 由 composition guidance 约束，无中央 registry 可做注册守卫，记录为接线约束 |
+| Review R2 | Standards delta PASS、Spec 复验 PASS（仅余非阻塞 W53-35 guidance / W53-40 deferred） |
+| W5 结论 | Complete（代码/测试；Standards/Spec PASS；代码 `2e8785a`；docs 随最终提交） |
+
+### L5.3 Final Acceptance
+
+#### W53 Matrix
+
+| ID | 场景 | 证据（测试/实现） | 状态 |
+|---|---|---|---|
+| W53-01 | World identity | `world identity normalizes generation and rejects unknown fields`；`different world generations isolate current state and history`；`generation and scope isolation hold for reads` | Pass |
+| W53-02 | Entity identity | `native entity identity is mapped and generation-scoped`；`reused native entity ids do not merge distinct entity ids`；`subject references inherit and enforce world generation` | Pass |
+| W53-03 | origin | `derived and inferred origins stay distinct in current state`；`observation origin must match provenance and derivation rules` | Pass |
+| W53-04 | unknown != false | `retraction reports unknown with last-known, never a false value`；`unknown query reports stale, retracted and never-observed facts` | Pass |
+| W53-05 | scope | `world and agent scopes are isolated and keep separate projections`；`query scope mismatch and location filters are enforced` | Pass |
+| W53-06 | provenance | `cross-source conflicts retain assertions and resolve with evidence`；`change events retain coalesced evidence refs`；assertion refs 保留 sourceKind/id/revision/sequence | Pass |
+| W53-07 | timestamp | `observed and asserted time dimensions are not compared`；`same-source timestamps order late, duplicate and supersede` | Pass |
+| W53-08 | idempotency | `duplicate observations are accepted once and keep the revision`；`idempotency key replay is duplicate and reuse with a new payload is rejected`；`SQLite recovers idempotency and source cursors` | Pass |
+| W53-09 | out-of-order | `late source sequence is retained as history without replacing current`；`a late observation cannot supersede a newer assertion`；`a late observation stays historical after the newest assertion is retracted` | Pass |
+| W53-10 | conflict | `disagreeing sources produce conflict with retained assertions`；`cross-source conflicts retain assertions and resolve with evidence`；`SQLite conflict and stale origins are filterable` | Pass |
+| W53-11 | supersede | `explicit supersede keeps the old assertion as history`；`supersede validates target existence, address and kind`；`retraction reports unknown with last-known, never a false value` | Pass |
+| W53-12 | execution evidence | `execution result evidence is reported and never infers success`；`execution result evidence maps to a reported observation` | Pass |
+| W53-13 | cancellation | `cancellation rejects the ingest without writing state`；`query cancellation is reported as cancelled`；store/SQLite rollback tests | Pass |
+| W53-14 | partial batch | `partial batch reports per-item results and does not advance the cursor`；`diagnostics mark truncated issues and empty batches do not advance cursors`；`bounded batch rejects more than the configured observation count` | Pass |
+| W53-15 | current projection | `current query returns bounded state, refs and summaries`；`SQLite list projections and unknown queries use persisted records` | Pass |
+| W53-16 | exact revision | `historical read does not masquerade as current`；`history at the initial revision is empty, not the current state`；core exact-ref `getAtRevision` round-trip | Pass |
+| W53-17 | stale | `freshness policy marks stale without turning the value false`；`stale projections retain origin and status`；P3 stale entry 不投影为 current | Pass |
+| W53-18 | freshness policy | defaults / property / origin+source / first-match / parser 拒绝测试 | Pass |
+| W53-19 | change event | `change kinds describe discovery, conflict and correction`；`change query filters revisions, kinds and pages`；change persistence | Pass |
+| W53-20 | high-frequency updates | 同 batch 聚合由 `change events retain coalesced evidence refs` 覆盖；跨 batch 聚合/压缩按 ADR §8 deferred | Pass（同 batch）；跨 batch Deferred |
+| W53-21 | history | `historical read does not masquerade as current`；`history and current agree on a single oversized item` | Pass |
+| W53-22 | derived | `derived and inferred origins stay distinct`；derivation 必须带 rule/input refs；derived origin 不升级为 observed | Pass |
+| W53-23 | inferred | 同上 + `observation origin must match provenance and derivation rules`；P3 inferred provenance 映射 | Pass |
+| W53-24 | unknown query | `unknown query reports stale, retracted and never-observed facts`；subject/property 点读与分页测试；P3 unknown entry | Pass |
+| W53-25 | restart | `SQLite persists current state, changes and revisions across restart`；core `SQLite world state recovers across restart through the P3 adapter` | Pass |
+| W53-26 | idempotent replay | `SQLite recovers idempotency and source cursors`；restart test 中 replay 为 duplicate | Pass |
+| W53-27 | source cursor | `SQLite recovers idempotency and source cursors`；`a successful batch advances the source cursor`；全 duplicate batch 推进 cursor | Pass |
+| W53-28 | source gap | 无数值缺口猜测；`sourceSequence` 不保证连续、cursor 不透明、无 Adapter 缺口合同，ADR §8 显式 deferred | Deferred |
+| W53-29 | index rebuild | `SQLite recreates query indexes on reopen` | Pass |
+| W53-30 | migration | `SQLite fails closed on unknown schema and provider identity`；当前仅 v1，无迁移/回滚路径（ADR §6） | Deferred（v2 时建立） |
+| W53-31 | close race | `SQLite close is idempotent for concurrent calls and waits for accepted work`；`SQLite close rejects new reads, writes and reports unavailable`；store close test | Pass |
+| W53-32 | backpressure | 显式 batch 上限（256 条/1 MiB）+ `bounded batch rejects more than the configured observation count`；无常驻队列/Worker（ADR §6） | Pass（显式 batch） |
+| W53-33 | P3 projection | core P3 测试：≤512/200 bounded summary、exact ref、无 Active Context/task；`parseContextEntry` 校验 | Pass |
+| W53-34 | P7 resource access | P7 测试经 `createResourceService`/context-router；`worldState` kind；dependency allowlist | Pass |
+| W53-35 | no duplicate source | ADR §7/README：同一 world/provider 只组合 P3 直连或 P7 wrapper 之一；无中央 registry 注册守卫 | Partial（接线约束） |
+| W53-36 | no action | 两个适配器只调用 `getCurrent`；无 ingest/action API；测试验证 intake→P3/P7 查询路径 | Pass |
+| W53-37 | Memory boundary | world 包不依赖/不复制 Memory；历史只作为历史读取；所有权矩阵见 ADR §1 | Pass |
+| W53-38 | Knowledge boundary | world 包不依赖/不复制 Knowledge；外部规则不覆盖直接观察；origin 分离；所有权矩阵见 ADR §1 | Pass |
+| W53-39 | Spatial boundary | 只保存 `locationRef`/`nativeRef`，无 VoxelMap/几何/拓扑；空间过滤只按精确 ref | Pass |
+| W53-40 | real Adapter E2E | 仓库无真实 Adapter；repository-native SQLite intake→acceptance→P3/P7→restart 测试替代；ADR §8 显式 deferred，未声称完成 | Deferred |
+
+#### Final Verification
+
+| 项目 | 结果 |
+|---|---|
+| cognitive-resources | 260 pass；`tsc --noEmit` 0 |
+| core | 1729 pass；`tsc --noEmit` 0 |
+| 覆盖率（design cleanup 后，260 tests） | sqlite backend 99.04/97.12/100（仅 health/close 防御分支；W4 交付时为 99.07/97.28/100 历史值）；world validation 100/98.30/100；schema 100/100/100；全包 99.58/97.98/100 |
+| W5 覆盖率 | context adapter 100/100/100；resource provider 100/100/100；mapping 100/98.77/100 |
+| Deferred | W53-28 source gap、W53-30 migration（v2 时）、W53-40 real Adapter E2E、跨 batch 聚合/压缩（ADR §8）；W53-35 为接线约束（无注册守卫） |
+| Cross-game consumers | `entity and object/event worlds share the contract without spatial assumptions`（跨游戏 fake consumers：entity world / event-object world）；真实 Adapter 仍 Deferred |
+| Workspace | `npm run typecheck`（capabilities/cognitive-resources/core）通过；capabilities 96 pass |
+| Docs | ADR 0023、README、本台账；随 Final docs commit 提交 |
+
+#### Freeze
+
+| 项目 | 结果 |
+|---|---|
+| L5.3 API | 首期 World API Freeze：`@ludens/cognitive-resources/world`、`/world-sqlite`；Core `createWorldStateContextPort`/`createWorldStateResourceProvider`；`CONTRACT_VERSION` 0.2.0 |
+| Code SHAs | W1 `01984de`、W2 `0d15d06`、W3 `78474f6`、W4 `c9b2b06`、W5 `2e8785a`、Final evidence `bcddf04`（test-only；Standards final review 于提交后记录 PASS）、Design cleanup `9f4009b`（codebase-design blocking 修复，delta PASS） |
+| Frozen API | L5.1 Memory、L5.2 Knowledge 冻结接口不变；无 shared contract breaking change |
+| Deferred | W53-28 source gap、W53-30 migration（v2 时）、W53-40 real Adapter E2E、跨 batch 聚合/压缩、P7/P3 新增 read；W53-35 仅接线约束 |
+| codebase-design | PASS（W1 公共合同面 + W5 Core 边界）；唯一 blocking 为未使用的 `listTrackedSubjects`，已在 `9f4009b` 移除并 delta PASS；barrel 收窄与 read-cost 文档完成 |
+| Docs commit | 最终 docs commit（ADR 0023、README、本台账） |

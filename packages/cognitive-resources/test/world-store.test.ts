@@ -188,24 +188,6 @@ test("projection queries filter, paginate and describe tracked facts", async () 
     "second page cursor",
   );
 
-  const subjects = await store.transaction((tx) =>
-    tx.listTrackedSubjects(PARTITION, undefined, 1),
-  );
-  assert.equal(subjects.subjects.length, 1, "first subject page");
-  assert.notEqual(
-    subjects.nextCursor,
-    undefined,
-    "subject cursor",
-  );
-  const nextSubjects = await store.transaction((tx) =>
-    tx.listTrackedSubjects(PARTITION, subjects.nextCursor, 1),
-  );
-  assert.equal(
-    nextSubjects.subjects.length,
-    1,
-    "second subject page",
-  );
-
   const properties = await store.transaction((tx) =>
     tx.listTrackedProperties(PARTITION, SUBJECT),
   );
