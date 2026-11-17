@@ -1,0 +1,1271 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+
+import {
+  DomainProviderError,
+} from "@ludens/cognitive-resources/contracts";
+import {
+  createSqliteMemoryProvider,
+} from "@ludens/cognitive-resources/memory-sqlite";
+import type {
+  MemoryCallContext,
+  MemoryExactRef,
+  MemoryProvider,
+  MemoryQuery,
+  MemoryReadInput,
+  MemoryWriteInput,
+} from "@ludens/cognitive-resources/memory";
+
+// Some tests use a second SQLite connection or a trigger to simulate storage
+// corruption, schema damage, and insert races that cannot occur through the
+// public provider API. Those are adversarial test seams, not supported
+// production APIs.
+
+const SCOPE = { type: "agent", agentId: "agent-1" } as const;
+const OTHER_SCOPE = { type: "agent", agentId: "agent-2" } as const;
+const CONTEXT = { scope: SCOPE };
+
+const BASE_INPUT: MemoryWriteInput = {
+  kind: "experience",
+  claim: "fact",
+  category: "episodic",
+  content: "Mining at night attracted hostile mobs.",
+  scope: SCOPE,
+  provenance: {
+    kind: "agent_experience",
+    recordedAt: 1_000,
+    actorId: "agent-1",
+  },
+  evidenceRefs: [
+    {
+      id: "evidence-1",
+      source: {
+        providerId: "world:observation",
+        resourceType: "observation",
+        resourceId: "obs-1",
+        contentHash: "hash-1",
+      },
+      relation: "observed_at",
+    },
+  ],
+  occurredAt: 900,
+  recordedAt: 1_000,
+  applicability: { gameVersion: "fixture-r1" },
+  relatedEntityIds: ["entity-1"],
+  relatedGoalIds: ["goal-1"],
+};
+
+async function withStore(
+  run: (filePath: string) => Promise<void>,
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-memory-"));
+  try {
+    await run(join(directory, "memory.db"));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function expectCode(
+  code: ConstructorParameters<typeof DomainProviderError>[0],
+) {
+  return (error: unknown): boolean => {
+    assert.equal(error instanceof DomainProviderError, true);
+    assert.equal((error as DomainProviderError).code, code);
+    return true;
+  };
+}
+
+async function closeProvider(provider: MemoryProvider): Promise<void> {
+  await provider.close?.();
+}
+
+test("records and exact reads survive a process restart", async () => {
+  await withStore(async (filePath) => {
+    const first = await createSqliteMemoryProvider({ filePath });
+    const written = await first.store(BASE_INPUT, CONTEXT);
+    await closeProvider(first);
+
+    const second = await createSqliteMemoryProvider({ filePath });
+    try {
+      const read = await second.read({ ref: written.ref }, CONTEXT);
+      assert.deepEqual(read?.ref, written.ref);
+      assert.equal(read?.record.content, BASE_INPUT.content);
+      assert.equal(read?.record.kind, "experience");
+      assert.equal(read?.record.claim, "fact");
+      assert.deepEqual(read?.record.scope, SCOPE);
+      assert.deepEqual(read?.record.provenance, BASE_INPUT.provenance);
+      assert.deepEqual(read?.record.evidenceRefs, BASE_INPUT.evidenceRefs);
+      assert.deepEqual(read?.record.relatedEntityIds, ["entity-1"]);
+      assert.equal(read?.record.occurredAt, 900);
+      assert.equal(read?.record.recordedAt, 1_000);
+
+      const retrieved = await second.retrieve(
+        { query: "mobs", scope: SCOPE },
+        CONTEXT,
+      );
+      assert.equal(retrieved.items.length, 1);
+      assert.equal(retrieved.items[0]?.ref.resourceId, written.ref.resourceId);
+      assert.equal(retrieved.items[0]?.summary, BASE_INPUT.content);
+      assert.equal(retrieved.diagnostics.completeness, "complete");
+    } finally {
+      await closeProvider(second);
+    }
+  });
+});
+
+test("idempotency keys persist across restart and reject different payloads", async () => {
+  await withStore(async (filePath) => {
+    const input = { ...BASE_INPUT, idempotencyKey: "write-1" };
+    const first = await createSqliteMemoryProvider({ filePath });
+    const written = await first.store(input, CONTEXT);
+    await closeProvider(first);
+
+    const second = await createSqliteMemoryProvider({ filePath });
+    try {
+      const replay = await second.store(input, CONTEXT);
+      assert.equal(replay.deduplicated, true);
+      assert.deepEqual(replay.ref, written.ref);
+      assert.equal(replay.recordedAt, written.recordedAt);
+
+      await assert.rejects(
+        second.store({ ...input, content: "Different payload." }, CONTEXT),
+        expectCode("invalid_input"),
+      );
+      const retrieved = await second.retrieve(
+        { query: "mobs", scope: SCOPE },
+        CONTEXT,
+      );
+      assert.equal(retrieved.items.length, 1);
+    } finally {
+      await closeProvider(second);
+    }
+  });
+});
+
+test("scope is isolated across stores, reads and queries", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const cases = [
+        {
+          name: "agent",
+          first: { type: "agent", agentId: "agent-a" } as const,
+          second: { type: "agent", agentId: "agent-b" } as const,
+        },
+        {
+          name: "world",
+          first: { type: "world", worldId: "world-a" } as const,
+          second: { type: "world", worldId: "world-b" } as const,
+        },
+        {
+          name: "session",
+          first: { type: "session", sessionId: "session-a" } as const,
+          second: { type: "session", sessionId: "session-b" } as const,
+        },
+        {
+          name: "project",
+          first: { type: "project", projectId: "project-a" } as const,
+          second: { type: "project", projectId: "project-b" } as const,
+        },
+        {
+          name: "adapter",
+          first: { type: "adapter", adapterId: "adapter-a" } as const,
+          second: { type: "adapter", adapterId: "adapter-b" } as const,
+        },
+        {
+          name: "global",
+          first: { type: "global" } as const,
+          second: { type: "agent", agentId: "agent-b" } as const,
+        },
+      ];
+
+      for (const testCase of cases) {
+        const written = await provider.store(
+          { ...BASE_INPUT, scope: testCase.first },
+          { scope: testCase.first },
+        );
+
+        const otherQuery = await provider.retrieve(
+          { query: "mobs", scope: testCase.second },
+          { scope: testCase.second },
+        );
+        assert.deepEqual(otherQuery.items, [], testCase.name);
+
+        await assert.rejects(
+          provider.read(
+            { ref: written.ref },
+            { scope: testCase.second },
+          ),
+          expectCode("permission_denied"),
+          testCase.name,
+        );
+        await assert.rejects(
+          provider.store(
+            { ...BASE_INPUT, scope: testCase.second },
+            { scope: testCase.first },
+          ),
+          expectCode("permission_denied"),
+          testCase.name,
+        );
+        await assert.rejects(
+          provider.retrieve(
+            { query: "mobs", scope: testCase.second },
+            { scope: testCase.first },
+          ),
+          expectCode("permission_denied"),
+          testCase.name,
+        );
+      }
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("provider assigns recordedAt without overwriting occurredAt", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const written = await provider.store(
+        {
+          ...BASE_INPUT,
+          occurredAt: 123,
+          recordedAt: undefined,
+        },
+        CONTEXT,
+      );
+      const read = await provider.read({ ref: written.ref }, CONTEXT);
+      assert.equal(read?.record.occurredAt, 123);
+      assert.equal(read?.record.recordedAt, written.recordedAt);
+      assert.equal(written.recordedAt > 123, true);
+      assert.deepEqual(read?.record.provenance, BASE_INPUT.provenance);
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("exact read distinguishes not found, stale anchors and wrong types", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const written = await provider.store(BASE_INPUT, CONTEXT);
+
+      const missing = await provider.read(
+        {
+          ref: {
+            providerId: "memory:sqlite",
+            resourceType: "memory",
+            resourceId: "absent",
+            revision: "1",
+          },
+        },
+        CONTEXT,
+      );
+      assert.equal(missing, null);
+
+      const cases: readonly {
+        readonly name: string;
+        readonly ref: MemoryExactRef;
+        readonly code:
+          | "permission_denied"
+          | "invalid_input"
+          | "stale_reference";
+      }[] = [
+        {
+          name: "foreign provider",
+          ref: { ...written.ref, providerId: "memory:other" },
+          code: "permission_denied",
+        },
+        {
+          name: "wrong resource type",
+          ref: { ...written.ref, resourceType: "episode" },
+          code: "invalid_input",
+        },
+        {
+          name: "stale revision",
+          ref: { ...written.ref, revision: "2" },
+          code: "stale_reference",
+        },
+        {
+          name: "stale content hash",
+          ref: { ...written.ref, contentHash: "sha256:other" },
+          code: "stale_reference",
+        },
+      ];
+      for (const testCase of cases) {
+        await assert.rejects(
+          provider.read({ ref: testCase.ref }, CONTEXT),
+          expectCode(testCase.code),
+          testCase.name,
+        );
+      }
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("retrieval filters, paginates with a stable cursor and bounds summaries", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const longContent = "x".repeat(700);
+      const first = await provider.store(
+        {
+          ...BASE_INPUT,
+          content: longContent,
+          occurredAt: 100,
+          recordedAt: 100,
+          confidence: { kind: "numeric", value: 0.8 },
+          freshness: { status: "historical", recordedAt: 100 },
+        },
+        CONTEXT,
+      );
+      const second = await provider.store(
+        {
+          ...BASE_INPUT,
+          kind: "semantic",
+          claim: "summary",
+          category: "lesson",
+          content: "Night mining is risky.",
+          provenance: { kind: "model_inference", recordedAt: 200 },
+          relatedEntityIds: ["entity-1", "entity-2"],
+          relatedGoalIds: ["goal-1", "goal-2"],
+          occurredAt: 200,
+          recordedAt: 200,
+        },
+        CONTEXT,
+      );
+      await provider.store(
+        {
+          ...BASE_INPUT,
+          kind: "procedural",
+          claim: "hypothesis",
+          category: "method",
+          content: "Try a torch first.",
+          occurredAt: 300,
+          recordedAt: 300,
+          confidence: { kind: "qualitative", level: "high" },
+        },
+        CONTEXT,
+      );
+
+      const pageOne = await provider.retrieve(
+        { query: "", scope: SCOPE, limit: 1 },
+        CONTEXT,
+      );
+      assert.equal(pageOne.items.length, 1);
+      assert.equal(pageOne.items[0]?.recordedAt, 300);
+      assert.equal(pageOne.diagnostics.truncated, true);
+      assert.equal(typeof pageOne.diagnostics.nextCursor, "string");
+
+      const pageTwo = await provider.retrieve(
+        {
+          query: "",
+          scope: SCOPE,
+          limit: 2,
+          cursor: pageOne.diagnostics.nextCursor,
+        },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        pageTwo.items.map((item) => item.recordedAt),
+        [200, 100],
+      );
+      assert.equal(pageTwo.diagnostics.truncated, false);
+
+      const summary = pageTwo.items.find(
+        (item) => item.ref.resourceId === first.ref.resourceId,
+      );
+      assert.notEqual(summary, undefined);
+      assert.equal(Array.from(summary?.summary ?? "").length, 500);
+      assert.equal(summary?.summary.endsWith("…"), true);
+
+      const semantic = await provider.retrieve(
+        {
+          query: "night",
+          scope: SCOPE,
+          kinds: ["semantic"],
+          claims: ["summary"],
+          provenanceKinds: ["model_inference"],
+        },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        semantic.items.map((item) => item.ref.resourceId),
+        [second.ref.resourceId],
+      );
+
+      const related = await provider.retrieve(
+        {
+          query: "",
+          scope: SCOPE,
+          relatedEntityIds: ["entity-1", "entity-2"],
+          relatedGoalIds: ["goal-1", "goal-2"],
+        },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        related.items.map((item) => item.ref.resourceId),
+        [second.ref.resourceId],
+      );
+
+      const numeric = await provider.retrieve(
+        { query: "", scope: SCOPE, minConfidence: 0.5 },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        numeric.items.map((item) => item.ref.resourceId),
+        [first.ref.resourceId],
+      );
+
+      const historical = await provider.retrieve(
+        {
+          query: "",
+          scope: SCOPE,
+          freshnessStatuses: ["historical"],
+          timeRange: { from: 50, to: 150 },
+        },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        historical.items.map((item) => item.ref.resourceId),
+        [first.ref.resourceId],
+      );
+
+      const episodic = await provider.retrieve(
+        { query: "", scope: SCOPE, category: "episodic" },
+        CONTEXT,
+      );
+      assert.deepEqual(
+        episodic.items.map((item) => item.ref.resourceId),
+        [first.ref.resourceId],
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("application/json content is validated and read in full", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const written = await provider.store(
+        {
+          ...BASE_INPUT,
+          content: '{"subject":"ceiling","result":"collapsed"}',
+          contentMediaType: "application/json",
+          applicability: {
+            gameVersion: "fixture-r1",
+            environmentRevision: "env-1",
+            worldId: "world-1",
+          },
+        },
+        CONTEXT,
+      );
+      const read = await provider.read({ ref: written.ref }, CONTEXT);
+      assert.equal(read?.record.contentMediaType, "application/json");
+      assert.equal(
+        read?.record.content,
+        '{"subject":"ceiling","result":"collapsed"}',
+      );
+      assert.deepEqual(read?.record.applicability, {
+        gameVersion: "fixture-r1",
+        environmentRevision: "env-1",
+        worldId: "world-1",
+      });
+
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            content: "not-json",
+            contentMediaType: "application/json",
+          },
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            contentMediaType: "text/html",
+          } as unknown as MemoryWriteInput,
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("supersede keeps both the old and new record readable", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const original = await provider.store(
+        {
+          ...BASE_INPUT,
+          kind: "semantic",
+          claim: "interpretation",
+          content: "Cave ceilings are always safe.",
+        },
+        CONTEXT,
+      );
+      const revised = await provider.store(
+        {
+          ...BASE_INPUT,
+          kind: "semantic",
+          claim: "summary",
+          content: "Cave ceilings can collapse under specific conditions.",
+          supersedes: original.ref,
+          derivedFrom: [original.ref],
+        },
+        CONTEXT,
+      );
+
+      const oldRead = await provider.read({ ref: original.ref }, CONTEXT);
+      const newRead = await provider.read({ ref: revised.ref }, CONTEXT);
+      assert.equal(oldRead?.record.content, "Cave ceilings are always safe.");
+      assert.deepEqual(newRead?.record.supersedes, original.ref);
+      assert.deepEqual(newRead?.record.derivedFrom, [original.ref]);
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("invalid relation refs and malformed input fail closed", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const unanchored = {
+        providerId: "memory:sqlite",
+        resourceType: "memory",
+        resourceId: "memory-1",
+      } as unknown as MemoryExactRef;
+      const foreign = {
+        providerId: "memory:other",
+        resourceType: "memory",
+        resourceId: "memory-1",
+        revision: "1",
+      } as unknown as MemoryExactRef;
+      const wrongType = {
+        providerId: "memory:sqlite",
+        resourceType: "episode",
+        resourceId: "memory-1",
+        revision: "1",
+      } as unknown as MemoryExactRef;
+
+      for (const supersedes of [unanchored, foreign, wrongType]) {
+        await assert.rejects(
+          provider.store({ ...BASE_INPUT, supersedes }, CONTEXT),
+          expectCode("invalid_input"),
+        );
+        await assert.rejects(
+          provider.store(
+            { ...BASE_INPUT, derivedFrom: [supersedes] },
+            CONTEXT,
+          ),
+          expectCode("invalid_input"),
+        );
+      }
+
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, kind: "unknown" } as unknown as MemoryWriteInput,
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, claim: "guess" } as unknown as MemoryWriteInput,
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, occurredAt: -1 },
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+      await assert.rejects(
+        provider.store(
+          {
+            ...BASE_INPUT,
+            applicability: { unsupported: true },
+          } as unknown as MemoryWriteInput,
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("cancellation never writes and closed providers report unavailability", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    const controller = new AbortController();
+    controller.abort();
+    const cancelledContext = {
+      scope: SCOPE,
+      signal: controller.signal,
+    };
+    await assert.rejects(
+      provider.store(BASE_INPUT, cancelledContext),
+      expectCode("cancelled"),
+    );
+    await assert.rejects(
+      provider.retrieve({ query: "mobs", scope: SCOPE }, cancelledContext),
+      expectCode("cancelled"),
+    );
+    const empty = await provider.retrieve(
+      { query: "mobs", scope: SCOPE },
+      CONTEXT,
+    );
+    assert.deepEqual(empty.items, []);
+
+    const written = await provider.store(BASE_INPUT, CONTEXT);
+    await assert.rejects(
+      provider.read({ ref: written.ref }, cancelledContext),
+      expectCode("cancelled"),
+    );
+
+    await closeProvider(provider);
+    await assert.rejects(
+      provider.store(BASE_INPUT, CONTEXT),
+      expectCode("provider_unavailable"),
+    );
+    await assert.rejects(
+      provider.read({ ref: written.ref }, CONTEXT),
+      expectCode("provider_unavailable"),
+    );
+    await assert.rejects(
+      provider.retrieve({ query: "mobs", scope: SCOPE }, CONTEXT),
+      expectCode("provider_unavailable"),
+    );
+    assert.deepEqual(await provider.health(), {
+      status: "unavailable",
+      reason: "provider is closed",
+    });
+    await closeProvider(provider);
+  });
+});
+
+test("an unsupported schema version fails closed on open", async () => {
+  await withStore(async (filePath) => {
+    const database = new DatabaseSync(filePath);
+    database.exec(
+      "CREATE TABLE memory_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    );
+    database
+      .prepare("INSERT INTO memory_meta(key, value) VALUES('schema_version', ?)")
+      .run("999");
+    database.close();
+
+    await assert.rejects(
+      createSqliteMemoryProvider({ filePath }),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "storage_error" &&
+        error.retryable === false,
+    );
+  });
+});
+
+test("store rejects malformed inputs at the boundary", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      assert.deepEqual(await provider.health(), { status: "healthy" });
+      const cases: readonly {
+        readonly name: string;
+        readonly input: unknown;
+        readonly context?: unknown;
+      }[] = [
+        { name: "input not object", input: null },
+        {
+          name: "scope invalid",
+          input: { ...BASE_INPUT, scope: { type: "agent" } },
+        },
+        { name: "kind invalid", input: { ...BASE_INPUT, kind: "bogus" } },
+        { name: "claim invalid", input: { ...BASE_INPUT, claim: "guess" } },
+        { name: "category empty", input: { ...BASE_INPUT, category: "" } },
+        { name: "content empty", input: { ...BASE_INPUT, content: "" } },
+        { name: "content not string", input: { ...BASE_INPUT, content: 42 } },
+        {
+          name: "media type invalid",
+          input: { ...BASE_INPUT, contentMediaType: "text/html" },
+        },
+        {
+          name: "provenance invalid",
+          input: { ...BASE_INPUT, provenance: { kind: "bogus" } },
+        },
+        {
+          name: "evidence not array",
+          input: { ...BASE_INPUT, evidenceRefs: {} },
+        },
+        {
+          name: "evidence invalid item",
+          input: { ...BASE_INPUT, evidenceRefs: [{ id: "" }] },
+        },
+        { name: "occurredAt invalid", input: { ...BASE_INPUT, occurredAt: -1 } },
+        {
+          name: "recordedAt invalid",
+          input: { ...BASE_INPUT, recordedAt: "x" },
+        },
+        {
+          name: "applicability not object",
+          input: { ...BASE_INPUT, applicability: "x" },
+        },
+        {
+          name: "applicability empty value",
+          input: { ...BASE_INPUT, applicability: { gameVersion: "" } },
+        },
+        {
+          name: "related entities not array",
+          input: { ...BASE_INPUT, relatedEntityIds: "x" },
+        },
+        {
+          name: "related entity empty",
+          input: { ...BASE_INPUT, relatedEntityIds: [""] },
+        },
+        {
+          name: "related goal empty",
+          input: { ...BASE_INPUT, relatedGoalIds: [""] },
+        },
+        {
+          name: "confidence invalid",
+          input: {
+            ...BASE_INPUT,
+            confidence: { kind: "numeric", value: 2 },
+          },
+        },
+        {
+          name: "freshness invalid",
+          input: { ...BASE_INPUT, freshness: { status: "bogus" } },
+        },
+        {
+          name: "derivedFrom not array",
+          input: { ...BASE_INPUT, derivedFrom: {} },
+        },
+        {
+          name: "idempotency key empty",
+          input: { ...BASE_INPUT, idempotencyKey: "" },
+        },
+        { name: "context not object", input: BASE_INPUT, context: null },
+        {
+          name: "context scope invalid",
+          input: BASE_INPUT,
+          context: { scope: { type: "agent" } },
+        },
+        {
+          name: "context signal invalid",
+          input: BASE_INPUT,
+          context: { scope: SCOPE, signal: {} },
+        },
+      ];
+
+      for (const testCase of cases) {
+        const context = Object.hasOwn(testCase, "context")
+          ? testCase.context
+          : CONTEXT;
+        await assert.rejects(
+          provider.store(
+            testCase.input as MemoryWriteInput,
+            context as MemoryCallContext,
+          ),
+          expectCode("invalid_input"),
+          testCase.name,
+        );
+      }
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("query and read reject malformed inputs at the boundary", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const invalidJsonCursor = Buffer.from("not json", "utf8").toString(
+        "base64url",
+      );
+      const missingFieldsCursor = Buffer.from("{}", "utf8").toString(
+        "base64url",
+      );
+      const queryCases: readonly {
+        readonly name: string;
+        readonly query: unknown;
+        readonly code?: "invalid_input" | "permission_denied";
+      }[] = [
+        { name: "query not object", query: null },
+        { name: "query field missing", query: { scope: SCOPE } },
+        {
+          name: "scope invalid",
+          query: { query: "x", scope: { type: "agent" } },
+        },
+        {
+          name: "scope mismatch",
+          query: { query: "x", scope: OTHER_SCOPE },
+          code: "permission_denied",
+        },
+        {
+          name: "category empty",
+          query: { query: "x", scope: SCOPE, category: "" },
+        },
+        {
+          name: "kinds not array",
+          query: { query: "x", scope: SCOPE, kinds: "experience" },
+        },
+        {
+          name: "kinds invalid",
+          query: { query: "x", scope: SCOPE, kinds: ["bogus"] },
+        },
+        {
+          name: "claims not array",
+          query: { query: "x", scope: SCOPE, claims: {} },
+        },
+        {
+          name: "claims invalid",
+          query: { query: "x", scope: SCOPE, claims: ["guess"] },
+        },
+        {
+          name: "time range not object",
+          query: { query: "x", scope: SCOPE, timeRange: [] },
+        },
+        {
+          name: "time range from invalid",
+          query: { query: "x", scope: SCOPE, timeRange: { from: -1 } },
+        },
+        {
+          name: "time range to invalid",
+          query: { query: "x", scope: SCOPE, timeRange: { to: "x" } },
+        },
+        {
+          name: "time range reversed",
+          query: {
+            query: "x",
+            scope: SCOPE,
+            timeRange: { from: 2, to: 1 },
+          },
+        },
+        {
+          name: "related entities not array",
+          query: { query: "", scope: SCOPE, relatedEntityIds: "x" },
+        },
+        {
+          name: "related goal empty",
+          query: { query: "", scope: SCOPE, relatedGoalIds: [""] },
+        },
+        {
+          name: "limit zero",
+          query: { query: "", scope: SCOPE, limit: 0 },
+        },
+        {
+          name: "limit too high",
+          query: { query: "", scope: SCOPE, limit: 101 },
+        },
+        {
+          name: "limit fractional",
+          query: { query: "", scope: SCOPE, limit: 1.5 },
+        },
+        {
+          name: "cursor empty",
+          query: { query: "", scope: SCOPE, cursor: "" },
+        },
+        {
+          name: "cursor invalid json",
+          query: { query: "", scope: SCOPE, cursor: invalidJsonCursor },
+        },
+        {
+          name: "cursor missing fields",
+          query: {
+            query: "",
+            scope: SCOPE,
+            cursor: missingFieldsCursor,
+          },
+        },
+        {
+          name: "freshness statuses not array",
+          query: { query: "", scope: SCOPE, freshnessStatuses: "current" },
+        },
+        {
+          name: "freshness statuses invalid",
+          query: {
+            query: "",
+            scope: SCOPE,
+            freshnessStatuses: ["bogus"],
+          },
+        },
+        {
+          name: "min confidence invalid",
+          query: { query: "", scope: SCOPE, minConfidence: 2 },
+        },
+        {
+          name: "provenance kinds not array",
+          query: {
+            query: "",
+            scope: SCOPE,
+            provenanceKinds: "agent_experience",
+          },
+        },
+        {
+          name: "provenance kinds invalid",
+          query: {
+            query: "",
+            scope: SCOPE,
+            provenanceKinds: ["bogus"],
+          },
+        },
+      ];
+
+      for (const testCase of queryCases) {
+        await assert.rejects(
+          provider.retrieve(testCase.query as MemoryQuery, CONTEXT),
+          expectCode(testCase.code ?? "invalid_input"),
+          testCase.name,
+        );
+      }
+
+      const readCases: readonly {
+        readonly name: string;
+        readonly input: unknown;
+      }[] = [
+        { name: "read not object", input: null },
+        { name: "ref missing", input: {} },
+        { name: "ref invalid", input: { ref: { providerId: "" } } },
+        {
+          name: "ref unanchored",
+          input: {
+            ref: {
+              providerId: "memory:sqlite",
+              resourceType: "memory",
+              resourceId: "memory-1",
+            },
+          },
+        },
+      ];
+      for (const testCase of readCases) {
+        await assert.rejects(
+          provider.read(testCase.input as MemoryReadInput, CONTEXT),
+          expectCode("invalid_input"),
+          testCase.name,
+        );
+      }
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("corrupt stored fields fail closed", async () => {
+  await withStore(async (filePath) => {
+    const cases: readonly {
+      readonly name: string;
+      readonly column: string;
+      readonly value: string | number | Uint8Array;
+    }[] = [
+      { name: "scope", column: "scope_json", value: '{"type":"bogus"}' },
+      {
+        name: "provenance",
+        column: "provenance_json",
+        value: '{"kind":"bogus","recordedAt":1}',
+      },
+      {
+        name: "evidence not json",
+        column: "evidence_json",
+        value: "not-json",
+      },
+      {
+        name: "evidence not array",
+        column: "evidence_json",
+        value: '{"a":1}',
+      },
+      {
+        name: "applicability unknown key",
+        column: "applicability_json",
+        value: '{"unsupported":true}',
+      },
+      {
+        name: "applicability not object",
+        column: "applicability_json",
+        value: 42,
+      },
+      {
+        name: "applicability blob",
+        column: "applicability_json",
+        value: new Uint8Array([1, 2, 3]),
+      },
+      {
+        name: "confidence",
+        column: "confidence_json",
+        value: '{"kind":"numeric","value":2}',
+      },
+      {
+        name: "freshness",
+        column: "freshness_json",
+        value: '{"status":"bogus"}',
+      },
+      {
+        name: "supersedes",
+        column: "supersedes_json",
+        value:
+          '{"providerId":"memory:sqlite","resourceType":"memory","resourceId":"x"}',
+      },
+      {
+        name: "derivedFrom not json",
+        column: "derived_from_json",
+        value: "not-json",
+      },
+      {
+        name: "derivedFrom not array",
+        column: "derived_from_json",
+        value: '{"a":1}',
+      },
+      {
+        name: "related entities not array",
+        column: "related_entity_ids_json",
+        value: '{"a":1}',
+      },
+      {
+        name: "related entity empty",
+        column: "related_entity_ids_json",
+        value: '[""]',
+      },
+      {
+        name: "related goals not array",
+        column: "related_goal_ids_json",
+        value: '{"a":1}',
+      },
+      {
+        name: "related goal empty",
+        column: "related_goal_ids_json",
+        value: '[""]',
+      },
+      {
+        name: "media type value",
+        column: "content_media_type",
+        value: "text/html",
+      },
+      {
+        name: "media type type",
+        column: "content_media_type",
+        value: 42,
+      },
+      { name: "kind", column: "kind", value: "bogus" },
+      { name: "claim", column: "claim", value: "bogus" },
+      { name: "category", column: "category", value: "" },
+      { name: "content", column: "content", value: "" },
+      { name: "occurred at", column: "occurred_at", value: "x" },
+      { name: "recorded at", column: "recorded_at", value: "x" },
+      { name: "provider id", column: "provider_id", value: "memory:other" },
+      { name: "resource type", column: "resource_type", value: "episode" },
+      { name: "revision", column: "revision", value: "" },
+      { name: "content hash", column: "content_hash", value: "" },
+    ];
+
+    for (const [index, testCase] of cases.entries()) {
+      const casePath = join(dirname(filePath), `corrupt-${index}.db`);
+      const provider = await createSqliteMemoryProvider({ filePath: casePath });
+      const written = await provider.store(BASE_INPUT, CONTEXT);
+      await closeProvider(provider);
+
+      const database = new DatabaseSync(casePath);
+      database
+        .prepare(
+          `UPDATE memory_records SET ${testCase.column} = ? WHERE resource_id = ?`,
+        )
+        .run(testCase.value, written.ref.resourceId);
+      database.close();
+
+      const reopened = await createSqliteMemoryProvider({ filePath: casePath });
+      try {
+        await assert.rejects(
+          reopened.read({ ref: written.ref }, CONTEXT),
+          expectCode("storage_error"),
+          testCase.name,
+        );
+      } finally {
+        await closeProvider(reopened);
+      }
+    }
+  });
+});
+
+test("factory rejects invalid options", async () => {
+  await assert.rejects(
+    createSqliteMemoryProvider(null as never),
+    expectCode("invalid_input"),
+  );
+  await assert.rejects(
+    createSqliteMemoryProvider({ filePath: "" }),
+    expectCode("invalid_input"),
+  );
+  await assert.rejects(
+    createSqliteMemoryProvider({ filePath: ":memory:", providerId: "" }),
+    expectCode("invalid_input"),
+  );
+});
+
+test("factory reports an unusable database directory", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ludens-memory-"));
+  try {
+    const blocker = join(directory, "blocker");
+    await writeFile(blocker, "not a directory", "utf8");
+    await assert.rejects(
+      createSqliteMemoryProvider({
+        filePath: join(blocker, "memory.db"),
+      }),
+      expectCode("storage_error"),
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("unique-constraint insert races fail closed", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const database = new DatabaseSync(filePath);
+      database.exec(`
+        CREATE TRIGGER fail_memory_insert
+        BEFORE INSERT ON memory_records
+        BEGIN
+          SELECT RAISE(
+            ABORT,
+            'UNIQUE constraint failed: memory_records.scope_key, memory_records.idempotency_key'
+          );
+        END;
+      `);
+      database.close();
+
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, idempotencyKey: "race" },
+          CONTEXT,
+        ),
+        expectCode("storage_error"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("a conflicting idempotency row found after a race rejects the payload", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const scopeKey = JSON.stringify(SCOPE);
+      const provenance = JSON.stringify(BASE_INPUT.provenance);
+      const database = new DatabaseSync(filePath);
+      database.exec(`
+        CREATE TRIGGER replay_memory_insert
+        BEFORE INSERT ON memory_records
+        BEGIN
+          INSERT INTO memory_records (
+            resource_id, provider_id, resource_type, revision, content_hash,
+            scope_key, scope_json, kind, claim, category, content,
+            content_media_type, provenance_json, evidence_json, occurred_at,
+            recorded_at, applicability_json, related_entity_ids_json,
+            related_goal_ids_json, confidence_json, freshness_json,
+            supersedes_json, derived_from_json, payload_hash, idempotency_key
+          ) VALUES (
+            'trigger-row', 'memory:sqlite', 'memory', '1', 'sha256:trigger',
+            '${scopeKey}', '${scopeKey}', 'experience', 'fact', 'episodic',
+            'trigger', NULL, '${provenance}', '[]', 900, 1000, NULL, '[]',
+            '[]', NULL, NULL, NULL, '[]', 'sha256:different', 'race-existing'
+          );
+          SELECT RAISE(
+            FAIL,
+            'UNIQUE constraint failed: memory_records.scope_key, memory_records.idempotency_key'
+          );
+        END;
+      `);
+      database.close();
+
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, idempotencyKey: "race-existing" },
+          CONTEXT,
+        ),
+        expectCode("invalid_input"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("a trigger rollback leaves the original storage failure intact", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const database = new DatabaseSync(filePath);
+      database.exec(`
+        CREATE TRIGGER rollback_memory_insert
+        BEFORE INSERT ON memory_records
+        BEGIN
+          SELECT RAISE(ROLLBACK, 'forced rollback');
+        END;
+      `);
+      database.close();
+
+      await assert.rejects(
+        provider.store(
+          { ...BASE_INPUT, idempotencyKey: "rollback" },
+          CONTEXT,
+        ),
+        expectCode("storage_error"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
+
+test("database failures during read, query and store are storage errors", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      const written = await provider.store(BASE_INPUT, CONTEXT);
+      const database = new DatabaseSync(filePath);
+      database.exec("DROP TABLE memory_records");
+      database.close();
+
+      await assert.rejects(
+        provider.read({ ref: written.ref }, CONTEXT),
+        expectCode("storage_error"),
+      );
+      await assert.rejects(
+        provider.retrieve({ query: "mobs", scope: SCOPE }, CONTEXT),
+        expectCode("storage_error"),
+      );
+      await assert.rejects(
+        provider.store(BASE_INPUT, CONTEXT),
+        expectCode("storage_error"),
+      );
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});
