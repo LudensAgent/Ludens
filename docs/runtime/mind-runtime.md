@@ -131,6 +131,9 @@ workspace 时不要 preload 它。
 | `restoreSession(sessionId)` | 从 storage 恢复；返回 `ready`、`recovery.stages`、`issues`、执行/唤醒恢复报告；不重跑已接纳执行 |
 | `run({ sessionId?, trigger, focus?, signals?, signal? })` | 启动一次 Run；用户输入由 Runtime 写入 Turn，调用方不要重复 append |
 | `publishEvent({ event } \| { signal })` | 可信事件/信号接入；接收、交付、唤醒与目标完成是不同事实 |
+| `processPendingEvents(sessionId)` | 处理 Run 期间被 P5 延迟保留的事件；复用同一 policy/Wakeup Port，不直接创建 Run |
+| `getPendingEventCount(sessionId)` | 只读 P5 队列深度；不代表已交付或已唤醒 |
+| `interruptRun(sessionId, runId, reason)` | 通过 P1 interrupt port 中止一个活动 Run；终态仍由 Run 结果表达 |
 | `deliverPendingNotices(sessionId)` | 触发 P5 交付；返回 observed 数量，不代表 Agent 完成目标 |
 | `getSessionStatus(sessionId)` | 只读状态；区分 `not_loaded`、持久化状态、活动 Run、open execution |
 | `suspendSession(sessionId)` | 停止事件接入并保留数据；不等于目标完成；不取消外部执行 |
@@ -205,6 +208,14 @@ borrowed 不等于永不调用 hook；必须区分对象生命周期与底层连
 - `publishEvent` 只接受已经可信绑定的事件/信号；不会被模型文本伪装成事件。
 - 事件接收、交付、唤醒和 Agent 目标完成分别表达。`deliverPendingNotices`
   返回 observed 数量，不创建第二个决策循环。
+- Run 活动期间的 deferred 事件保留在 P5 队列；Run 结束后由调用方调用
+  `processPendingEvents`。它仍经过同一 policy 与 Wakeup Port，不是第二个
+  scheduler；`getPendingEventCount` 只读报告队列深度。
+- `events.onWakeupRunAccepted` / `onWakeupRunFinished` 只观察 Core 接受的
+  Wakeup Run。Accepted 观察者不阻塞 Session lock：Core 发起观察后立即允许
+  Wakeup 返回，观察者若回调同一 Session 会等待锁而不是死锁。观察者异常进入
+  `events.onError`，不改变 Run 结果。用户提交的 Run 不走这两个回调；
+  `interruptRun` 复用同一 P1 interrupt port。
 - 外部执行由调用方提供的 `ExecutionJournal` + `ExecutionPort` 和已注册、
   已披露、已授权的行为工具启动。
 - P6 `start` 返回 running 时，Run 通常以 `external_handoff` 结束；这不代表

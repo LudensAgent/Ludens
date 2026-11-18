@@ -352,7 +352,7 @@
 
 | 符号 | 位置 | 方法/职责 |
 |---|---|---|
-| `MindRuntimeInst` | `packages/core/src/runtime/types.ts:661` | `createSession`、`restoreSession`、`run`、`publishEvent`、`deliverPendingNotices`、`getSessionStatus`、`suspendSession`、`closeSession`、`shutdown` |
+| `MindRuntimeInst` | `packages/core/src/runtime/types.ts:661` | `createSession`、`restoreSession`、`run`、`publishEvent`、`processPendingEvents`、`getPendingEventCount`、`interruptRun`、`deliverPendingNotices`、`getSessionStatus`、`suspendSession`、`closeSession`、`shutdown` |
 | `MindRuntimeInstOptions` | `runtime/types.ts:377` | 组合入口；Adapter、事件、执行、L5/L6 provider 均由组合层注入 |
 | `MindRuntimeAdapterOptions` | `runtime/types.ts:189` | 借用 Adapter、`ResourceBinding`、`principalKey`、可选 general providers |
 | `GameExtensionRegistry` | `adapter-registry.ts:154` | `registerProvider`/`unregisterProvider`、`registerAdapter`/`unregisterAdapter`、`activate`/`deactivate`、`getEventSource`/`getEventNormalizer`/`getExecutionPort`、`shutdown` |

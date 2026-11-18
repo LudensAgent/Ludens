@@ -238,9 +238,38 @@ export interface MindRuntimeSessionEventSource {
   readonly environmentBindingId?: string;
 }
 
+export interface WakeupRunObservation {
+  sessionId: SessionId;
+  turnId: TurnId;
+  runId: RunId;
+  trigger: MindTrigger;
+}
+
+export interface WakeupRunFinishObservation extends WakeupRunObservation {
+  result?: MindRuntimeRunResult;
+  /** Present when the Run failed before producing a result. */
+  error?: unknown;
+}
+
 export interface MindRuntimeEventOptions {
   /** Reports stale/duplicate/gap/queue diagnostics from bound sources. */
   onEventDiagnostic?: (diagnostic: SessionEventDiagnostic) => void;
+
+  /**
+   * Observes a Run accepted by the Wakeup Port, after Core accepted it and
+   * before the Agent Loop executes. Observers cannot change the Run outcome.
+   */
+  onWakeupRunAccepted?: (
+    observation: WakeupRunObservation
+  ) => void | Promise<void>;
+
+  /**
+   * Observes the terminal outcome of a wakeup Run. A rejected observer is
+   * reported through `onError` and never changes the Run result.
+   */
+  onWakeupRunFinished?: (
+    observation: WakeupRunFinishObservation
+  ) => void | Promise<void>;
   /**
    * Borrowed explicit ingresses in addition to the active adapter's source.
    * The caller owns their Session routing and isolation contract; the runtime
@@ -663,6 +692,25 @@ export interface MindRuntimeInst {
   restoreSession(sessionId: SessionId): Promise<MindRuntimeRestoreResult>;
   run(input: MindRuntimeRunInput): Promise<MindRuntimeRunResult>;
   publishEvent(input: PublishMindEventInput): Promise<EventProcessResult>;
+
+  /**
+   * Processes events retained by P5 after a Run deferred them. It uses the
+   * same policy and Wakeup Port as a publish; it never creates a Run directly.
+   */
+  processPendingEvents(sessionId: SessionId): Promise<EventProcessResult>;
+
+  /** Non-destructive count of events retained in the P5 queue. */
+  getPendingEventCount(sessionId: SessionId): Promise<number>;
+
+  /**
+   * Aborts one active Run through the same P1 interrupt port used by the
+   * event policy. Terminal runs interrupt their own AbortController instead.
+   */
+  interruptRun(
+    sessionId: SessionId,
+    runId: RunId,
+    reason: string
+  ): Promise<void>;
 
   /**
    * Delivers pending external-execution notices through P5. Callers trigger
