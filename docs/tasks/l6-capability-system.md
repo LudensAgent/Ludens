@@ -4045,7 +4045,8 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
   `skill__status` 显示 latest progress；无第二 Journal。
 - E4-E：120s Derived 运行（8 条 real progress、跨度 120s）、durable
   reopen、multi-call、unknown、truncation、cancel；证据
-  `%TEMP%/ludens-l6-6-e-evidence/e4-e-lr01.json`。
+  `docs/tasks/l6-6-e-lr01-evidence.json`（writer PID 59340，reader
+  PID 96164，120.316s，span 120.036s）。
 - E5：controlled no-replay/re-invoke、shutdown subscription 释放、
   bounded history/storage；真实 Minecraft 断线/真实 SDK 停止确认未验证。
 - 未实现：Adapter progress replay API、L4 coalescing/drop 计数。
@@ -4056,11 +4057,11 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
 - `npm test --workspace @ludens/execution`：151 pass / 0 fail。
 - `node --test --test-name-pattern="LR-01" ...`：PASS，120353ms。
 - `npm test --workspaces`：capabilities 251、cognitive-resources 260、
-  core 1904、execution 153；0 fail（core 含 120s LR-01）。
-- execution coverage：`runtime.ts` 99.87% line / 96.95% branch /
-  100% function（未覆盖 1309-1311：>64 条重复 eventId 淘汰分支）。
-- P6 `core/src/execution/runtime.ts`：99.35% line / 95.48% branch /
-  100% function；`validation.ts` 99.55 / 97.52 / 100。
+  core 1905、execution 154；0 fail（core 含 120s LR-01）。
+- execution coverage：`runtime.ts` 99.87% line / 97.16% branch /
+  100% function（未覆盖 1326-1328：>64 条重复 eventId 淘汰分支）。
+- P6 `core/src/execution/runtime.ts`：99.35% line / 95.33% branch /
+  100% function；`validation.ts` 99.55 / 97.54 / 100。
 - Adapter：`npm run typecheck` 0 error；`npm test` 614 pass / 0 fail；
   build 需在 Ludens 新合同 commit 后重新生成 contract artifacts（见下）。
 
@@ -4074,7 +4075,7 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
 - Review：Ludens Standards R1 FAIL→R2 PASS；Spec R1 FAIL→R2 PASS；
   codebase-design PASS（1 项非阻塞 bounded-window 已修复）。
 - Adapter：Standards R1 FAIL→R2 PASS；Spec R1 FAIL→R2 PASS；
-  typecheck 0 error、615 pass、build/pack/consumer PASS。
+  typecheck 0 error、621 pass、build/pack/consumer PASS。
 - E Exit Gate：不得标记为真实 E4 PASS；本轮为 controlled E4/E5，
   剩余缺口已逐项记录。
 
@@ -4084,8 +4085,11 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
   skill calls`
 - `d467ece` `feat(core): persist bounded execution progress history`
 - `d55f6da` `test(core): add long-running progress acceptance`
-- Adapter `67855c6` `feat(minecraft-adapter): add durable operation
-  progress stream`（branch `feature/operation-progress`）
+- Adapter `67855c6` 主实现；`1c86887`、`8a6fe05` 复核修复；
+  `7b7220e`/`9e3987a` 文档（branch `feature/operation-progress`）。
+- `057e343`、`b925bde` 迟到复核修复（summary bounds、P6 revision、
+  byte-bounded summary、token fence）。
+- 证据 `docs/tasks/l6-6-e-lr01-evidence.json`。
 - 文档提交以 `git log` 为准。
 
 **最终状态**：E4-A..E4-D Complete；E4-E controlled PASS（LR-05/LR-07

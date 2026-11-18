@@ -96,6 +96,23 @@ const MAX_RESULT_BYTES = 64_000;
 const RESULT_CURSOR_VERSION = 1;
 /** Recent operation eventIds retained for duplicate detection. */
 const MAX_PROGRESS_EVENT_IDS = 64;
+/** Byte bound for the lifecycle summary derived from Adapter progress. */
+const MAX_PROGRESS_SUMMARY_BYTES = 512;
+
+function boundedProgressSummary(summary: string): string {
+  if (Buffer.byteLength(summary, "utf8") <= MAX_PROGRESS_SUMMARY_BYTES) {
+    return summary;
+  }
+  let kept = "";
+  let used = 0;
+  for (const character of summary) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (used + size + 3 > MAX_PROGRESS_SUMMARY_BYTES) break;
+    kept += character;
+    used += size;
+  }
+  return `${kept}...`;
+}
 const MAX_RESULT_CURSOR_CHARS = 512;
 
 interface ResultCursor {
@@ -1324,10 +1341,7 @@ export function createSkillExecutionRuntime(
         revision,
         occurredAt: event.occurredAt,
         type: "progress",
-        summary:
-          event.summary.length <= 500
-            ? event.summary
-            : `${event.summary.slice(0, 497)}...`,
+        summary: boundedProgressSummary(event.summary),
         status: record.material.report.status,
         resultRefs: resultRefsFor(record.material),
         progress: {
@@ -2143,6 +2157,7 @@ export function createSkillExecutionRuntime(
           signal.removeEventListener("abort", forwardAbort);
         }
         active.delete(input.executionId);
+        progressRevisions.delete(input.executionId);
       });
 
     return {

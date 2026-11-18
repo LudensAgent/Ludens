@@ -837,18 +837,24 @@ export function createExecutionRuntime(
       const history = record.progressHistory;
       if (
         history !== undefined &&
-        (history.items.some((item) => item.eventId === evidence.eventId) ||
-          event.revision <= history.latestRevision)
+        history.items.some((item) => item.eventId === evidence.eventId)
       ) {
         await noteIgnored(
           "progress_ignored",
-          `progress ${evidence.eventId} was a duplicate or did not advance revision ${history.latestRevision}`
+          `progress ${evidence.eventId} was already persisted`
         );
         return;
       }
+      // P6 owns the durable revision. The incoming revision is only an
+      // ordering hint: an L4 process restart can reset its counter, so the
+      // journal advances monotonically without dropping new eventIds.
+      const revision =
+        history === undefined
+          ? Math.max(1, event.revision)
+          : Math.max(history.latestRevision + 1, event.revision);
       const item: ExecutionProgressRecord = Object.freeze({
         eventId: evidence.eventId,
-        revision: event.revision,
+        revision,
         occurredAt: evidence.occurredAt,
         operationId: evidence.operationId,
         callId: evidence.callId,

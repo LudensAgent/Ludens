@@ -618,8 +618,10 @@ status/result 指向同一 execution。
 - 关联：`operationId` 必须等于本次 dispatch 的 ID；`environmentRevision`
   必须等于 Material 环境；`sequence` 严格递增且 `eventId` 去重；
   `fraction` 有限且在 `[0,1]`；终态/迟到事件忽略。
-- execution `revision` 以 durable `material.version + 1` 为下限、进程内
-  计数器排序，避免重启后低于 P6 已持久化的 revision。
+- execution `revision` 是 L4 的 ordering hint；P6 是 durable revision 的
+  owner。`applyProgress` 按 `latestRevision + 1` 规范化并只按 eventId
+  去重，因此 L4 进程重启导致计数器回退时不会丢失新的 progress。
+  L4 的 summary 按 UTF-8 bytes（512）截断。
 - progress 不修改 budget、Grant、effect settlement、program counter、
   `ExecutionReport.calls` 或最终结果语义。
 - `packages/execution/test/runtime-progress.test.ts`：关联字段、
@@ -664,30 +666,33 @@ Harness（controlled，不声称真实 Minecraft E4）：
 |---|---|---|
 | LR-01 | 120s 正常完成、Derived、≥2 真实 progress（≥90s 跨度） | PASS：wall-clock ≥120s；8 条 progress；首末跨度 ≥90s；单个 P6 executionId；两个 operationId/callId/path；final completed |
 | LR-02 | Progress 持久化与新进程读取 | PASS：关闭 Runtime 后由独立 OS 进程（不同 PID）重新打开 File Journal/material，history items/eventId/latestRevision 与关闭前一致 |
-| LR-03 | duplicate/stale progress | PASS（P6 单元）：相同 eventId、倒退 revision 不 append，`lastIssue=progress_ignored`；terminal 后 `progress_after_terminal`；`progress.test.ts` 覆盖 |
+| LR-03 | duplicate/stale progress | PASS（P6 单元）：相同 eventId 不 append 且 `lastIssue=progress_ignored`；新 eventId 的 revision 由 P6 规范化（覆盖 L4 重启回退）；terminal 后 `progress_after_terminal` |
 | LR-04 | 多个 Base Call | PASS：3 个 operationId/callId/path，P6 executionId 相同；eventId 不重复 |
 | LR-05 | Unknown / effect boundary | PARTIAL：progress 保留 2 条，final unknown/completeness unknown，不因 progress 变 completed；“Recovery 按原 operationId 对账”未与 progress 组合重测，引用既有 DN-01..12 controlled recovery 证据 |
 | LR-06 | Truncation/存储 | PASS：35 条 progress → 32 条 bounded history，`truncated=true`，latest 保留；material 不包含 progress 文本；history JSON <64KB |
 | LR-07 | Cancel while running | PASS（confirmed-stop 分支）：真实 `skill__cancel` 返回 requested；adapter stage body 观察 abort 并停止后 L4 才 cancelled；terminal 后 history 不追加；status 工具显示 latest progress。Unconfirmed-stop 分支由既有 live cancel 测试覆盖，未与 progress 组合重测 |
 
-证据：`%TEMP%/ludens-l6-6-e-evidence/e4-e-lr01.json`（Node v24.14.1，
-writer PID 83920；LR-02 reader PID 63504，独立 OS 进程）：
+证据：`docs/tasks/l6-6-e-lr01-evidence.json`（由
+`%TEMP%/ludens-l6-6-e-evidence/e4-e-lr01.json` 压缩提交，命令与
+exit code 在内；Node v24.14.1，writer PID 59340；LR-02 reader PID
+96164，独立 OS 进程）：
 
-- executionId `exec_ac36c111-7a37-412a-9b75-7d6beb1079ff`，materialRef
-  `mat_66ef7a226b798f7c8dbd6f00a339dca2635cc7ae2680c72353583509d03669be`；
-- wall-clock 120315ms，首末 progress 跨度 120031ms；
+- executionId `exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78`，materialRef
+  `mat_bd4c51ef9ec9d070b1af1f1dc567bad8b09f3f58a4b02979dc3554f734e0f936`；
+- wall-clock 120316ms，首末 progress 跨度 120036ms；
 - 两个 operationId（`root/steps[0]` callId `first`、`root/steps[1]`
   callId `second`），每个 operation sequence 1..4；
 - Adapter eventId 为 `<operationId>:<sequence>`，occurredAt 与 P6 记录一致；
 - P6 revisions 9、10、11、12、15、16、17、18（第二个 Base Call
   重新 dispatch 使 material version 前进），8 条 items，
   `firstRetainedRevision` 9、`latestRevision` 18、`truncated=false`；
-- P6 journal 仅 1 个 executionId；Adapter ledger 两个 operation 均
-  `completed`、executions 1、invocations 1；final status `completed`；
+- P6 journal 仅 1 个 executionId，`lastKnown.status=completed`；Adapter
+  ledger 两个 operation 均 `completed`、executions 1、invocations 1、
+  result status `completed`；final status `completed`；
 - `skill__result` 在 terminal 后仍可读取（tool status completed，3197
   content bytes）；material 8303 bytes、P6 journal 5020 bytes、每个
   adapter operation record 约 1366 bytes、progress event 平均 306 /
-  最大 307 bytes、writer RSS 87.7MB；
+  最大 307 bytes、writer RSS 约 92MB；
 - LR-02 由独立 OS 进程（不同 PID）读取同一 File Journal/material，
   history eventId/latestRevision 与 writer 进程一致。
 
@@ -698,7 +703,7 @@ writer PID 83920；LR-02 reader PID 63504，独立 OS 进程）：
 
 | 项 | 证据 | 结果 |
 |---|---|---|
-| E5-A 断线/重连/进度缺口 | 新 Runtime + 同 durable ledger/journal 不重放、不重 invoke、不补造 progress；旧 operationId 与 world/env 不变；Core `events/source-binding.test.ts` 覆盖 stale epoch/binding | PARTIAL（controlled）：无 replay API，也未写显式 `progress_gap` 标记；缺口以“不补造事件 + bounded history”表达，未把跨层引用合并成单一 live 场景 |
+| E5-A 断线/重连/进度缺口 | 新 Runtime + 同 durable ledger/journal 不重放、不重 invoke、不补造 progress；旧 operationId 与 world/env 不变；Adapter 的 sourceEpoch 折叠在 `environmentRevision` 中，L4 对 mismatch 事件直接丢弃（`runtime-progress.test.ts`）；Core `events/source-binding.test.ts` 覆盖 stale epoch/binding | PARTIAL（controlled）：无 replay API，也未写显式 `progress_gap` 标记；未把 epoch 断线/重连合并成单一 live 场景 |
 | E5-B Cancel stop confirmation | LR-07 + 既有 cancel requested/confirmed/unknown 测试；completed 不可改写为 cancelled；late progress fenced | PASS（controlled） |
 | E5-C Shutdown/admission/ownership | 既有 ownership/admission 测试 + `E5-C`：shutdown 后 adapter progress listener 归零；独立新进程仍可读取原 execution/material | PASS |
 | E5-D Queue/backpressure | P6 history 32、Adapter 32/1024；listener 同步投递；P6 每 execution 串行 CAS；未引入无界队列 | PARTIAL（有界）：未实现 progress coalescing/drop 计数与 queue-full 路径（listener 同步投递，无独立队列） |
@@ -731,13 +736,14 @@ writer PID 83920；LR-02 reader PID 63504，独立 OS 进程）：
 
 - `npm run typecheck --workspaces`：4/4 PASS。
 - `npm test --workspaces`：capabilities 251、cognitive-resources 260、
-  core 1904、execution 153；全部 0 fail（core 含 120s LR-01）。
-- `packages/execution` coverage：`runtime.ts` 99.87% line / 96.95% branch /
-  100% function（未覆盖 1309-1311：>64 条重复 eventId 的淘汰分支）。
+  core 1905、execution 154；全部 0 fail（core 含 120s LR-01）。
+- `packages/execution` coverage：`runtime.ts` 99.87% line / 97.16% branch /
+  100% function（未覆盖 1326-1328：>64 条重复 eventId 的淘汰分支）。
 - P6 `packages/core/src/execution/runtime.ts` coverage：99.35% line /
-  95.48% branch / 100% function；`validation.ts` 99.55% line / 97.52%
+  95.33% branch / 100% function；`validation.ts` 99.55% line / 97.54%
   branch / 100% function（未覆盖为既有 defensive/原子写失败分支）。
-- Adapter：typecheck 0 error；615 pass；build/pack/consumer PASS。
+- Adapter：typecheck 0 error；621 pass；build/pack/consumer PASS；
+  `operation-progress.test.ts` 15/15。
 
 ### 提交
 
@@ -746,15 +752,66 @@ writer PID 83920；LR-02 reader PID 63504，独立 OS 进程）：
 - `d467ece` `feat(core): persist bounded execution progress history`
   （9 files）
 - `d55f6da` `test(core): add long-running progress acceptance`（3 files）
-- Adapter `67855c6` `feat(minecraft-adapter): add durable operation
-  progress stream`（9 files；独立仓库 branch `feature/operation-progress`）
+- `057e343` `fix(execution): bound progress summaries and release
+  revision state`
+- `b925bde` `fix(core): own progress revision and share progress bounds`
+- Adapter `67855c6` 主实现；`1c86887` closed fence/writer validation；
+  `8a6fe05` per-invocation token fence；`7b7220e`/`9e3987a` 文档。
+- 证据文件 `docs/tasks/l6-6-e-lr01-evidence.json` 随文档提交。
 - 文档提交：以 `git log` 为准（本轮文档最后单独提交）。
 
 ### 最终 HEAD 验证
 
-- 代码 HEAD：`d55f6da`（文档提交不改代码）。
+- 代码 HEAD：`b925bde`（迟到复核修复后；文档提交不改代码）。
 - `npm run typecheck --workspaces`：4/4 PASS。
 - `npm test --workspaces`：capabilities 251、cognitive-resources 260、
-  core 1904、execution 153；0 fail。
-- Adapter `67855c6` / 文档 `7b7220e`：typecheck 0 error、615 pass、
-  build/pack/consumer PASS。
+  core 1905、execution 154；0 fail。
+- Adapter 代码 `67855c6` + `1c86887` + `8a6fe05`，文档 `7b7220e` +
+  `9e3987a`：typecheck 0 error、621 pass、build/pack/consumer PASS。
+
+### 迟到 Review/复核发现（已修复）
+
+首轮 fork 复核之外，早期 subagent 的完整报告随后送达，发现并修复了以下
+真实问题：
+
+- **P6 summary 上限不一致**：evidence 接受到 2000 chars，而写入的
+  history 只接受 1024，导致合法事件 CAS 失败并丢 progress。已统一为
+  `EXECUTION_LIMITS.maxProgressSummaryLength=1024`，stage 上限统一为
+  128；新增 1024/1500 边界测试。
+- **重启 revision 声明错误**：L4 的 `material.version+1` floor 无法保证
+  高于 P6 `latestRevision`。已改为 P6 拥有 durable revision
+  （`latestRevision+1` 规范化，eventId 去重），并更新测试与文档。
+- **L4 summary 字节上限**：由 UTF-16 500 chars 改为 UTF-8 512 bytes，
+  增加 emoji 边界测试。
+- **L4 `progressRevisions` 泄漏**：execution 结束（task finally）时删除。
+- **Adapter throw 后迟到 progress**：persisted phase 仍为 dispatching，
+  旧实现会接受；改为 per-invocation token fence（retry 安装新 token，
+  旧 reporter 被拒绝并写诊断），补 budget-retry 与 cross-invocation 测试。
+- **Adapter writer 输入/上限**：stage 类型、occurredAt 有限性、summary
+  最小 4 bytes、limit>1024 clamp、writer 字节截断与 reopen 测试。
+- **Adapter 构建**：用已提交 Ludens 合同重新生成 overlay artifacts，
+  build/pack/consumer 再次验证通过。
+- **证据**：LR-01 增加 P6 `lastKnown.status=completed` 与 Adapter
+  ledger result status 断言；evidence JSON 复制到
+  `docs/tasks/l6-6-e-lr01-evidence.json`。
+
+仍保留的 judgement：`getProgress` 作为公共 `ExecutionRuntime` 方法
+（spec §6.5 允许，用户已授权按推荐方向继续）；Adapter 每事件一个
+version file 的写放大；E5-A/D/E 的 replay/coalescing/HWM 缺口。
+
+复发复核：
+
+- Standards（修复后）：PASS — 共享 summary/stage 上限、P6 durable
+  revision 归一、L4 summary bytes、progressRevisions 清理、Adapter
+  closed fence/writer 校验与 evidence JSON 均已核实。
+- Spec（修复后）：PASS — P6 revision 归一、共享 caps、evidence JSON
+  （提交时加入）、E5 partial 与 getProgress 范围说明均核实；唯一 note
+  是把 spec 字面的“revision 必须大于当前”替换为 P6-owned normalization
+  的 restart-correctness 偏差，已在 §10.7/§10.8 记录。
+- Adapter Standards/Spec（token fence 修复后）：PASS — per-invocation
+  token 允许 retry 重新报告，旧 reporter 被拒绝并写诊断；budget-retry
+  与 cross-invocation 测试通过（621 tests）。
+- Design（修复后）：PASS — 单一 durable revision authority、共享 caps、
+  eventId 文档、progressRevisions 清理、seam 合同说明均已核实；额外把
+  snapshot progress summary 也对齐到 1024，并在 contract 中记录 L4 的
+  512-byte transport bound。

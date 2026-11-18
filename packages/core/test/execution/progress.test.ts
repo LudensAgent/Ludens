@@ -182,7 +182,7 @@ test("progress is persisted with bounded history and never creates a notice", as
   }
 });
 
-test("duplicate eventIds and non-increasing revisions are ignored", async () => {
+test("duplicate eventIds are ignored and a reset revision stream is renormalized", async () => {
   const harness = createHarness();
   try {
     const executionId = await startExecution(harness.runtime);
@@ -192,14 +192,20 @@ test("duplicate eventIds and non-increasing revisions are ignored", async () => 
     await flush();
     // Same event identity as revision 2: no duplicate record.
     harness.emit(progressEvent(executionId, 2));
-    // Same revision with a new identity: still not an increasing revision.
+    await flush();
+    assert.equal(
+      (await harness.journal.get(executionId))?.lastIssue?.code,
+      "progress_ignored",
+    );
+    // A new identity at a non-advancing revision can come from a restarted
+    // L4 counter. P6 owns the durable revision and must not drop it.
     harness.emit(
       progressEvent(executionId, 2, {
         eventId: `${executionId}:other`,
         progressOverrides: { eventId: `${executionId}:progress:other` },
       }),
     );
-    // Older revision: fenced off.
+    // A new identity with an older hint is ordered after the durable latest.
     harness.emit(
       progressEvent(executionId, 1, {
         eventId: `${executionId}:old`,
@@ -210,10 +216,18 @@ test("duplicate eventIds and non-increasing revisions are ignored", async () => 
     const record = await harness.journal.get(executionId);
     assert.deepEqual(
       record?.progressHistory?.items.map((item) => item.eventId),
-      [`${executionId}:progress:1`, `${executionId}:progress:2`],
+      [
+        `${executionId}:progress:1`,
+        `${executionId}:progress:2`,
+        `${executionId}:progress:other`,
+        `${executionId}:progress:old`,
+      ],
     );
-    assert.equal(record?.progressHistory?.latestRevision, 2);
-    assert.equal(record?.lastIssue?.code, "progress_ignored");
+    assert.deepEqual(
+      record?.progressHistory?.items.map((item) => item.revision),
+      [1, 2, 3, 4],
+    );
+    assert.equal(record?.progressHistory?.latestRevision, 4);
   } finally {
     await harness.runtime.shutdown();
   }
@@ -503,6 +517,31 @@ test("progress for an unknown or foreign execution is rejected without writing",
       (error: unknown) =>
         error instanceof ExecutionError && error.code === "cancelled",
     );
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("progress summary bounds are shared by validation and persistence", async () => {
+  const errors: unknown[] = [];
+  const harness = createHarness({ onEventError: (error) => errors.push(error) });
+  try {
+    const executionId = await startExecution(harness.runtime);
+    harness.emit(progressEvent(executionId, 1, { summary: "x".repeat(1_500) }));
+    await flush();
+    assert.ok(
+      errors.some(
+        (error) =>
+          error instanceof ExecutionError && error.code === "invalid_input",
+      ),
+    );
+    assert.equal((await harness.journal.get(executionId))?.progressHistory, undefined);
+
+    harness.emit(progressEvent(executionId, 2, { summary: "y".repeat(1_024) }));
+    await flush();
+    const history = (await harness.journal.get(executionId))?.progressHistory;
+    assert.equal(history?.items.length, 1);
+    assert.equal(history?.items[0]?.summary.length, 1_024);
   } finally {
     await harness.runtime.shutdown();
   }

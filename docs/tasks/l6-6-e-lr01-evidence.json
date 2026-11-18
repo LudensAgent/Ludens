@@ -1,0 +1,342 @@
+{
+  "scenario": "LR-01 / LR-02 (L6.6-E)",
+  "evidenceLevel": "controlled Adapter + real MindRuntime/L4/P6 composition; not real Minecraft E4",
+  "command": "LUDENS_EVIDENCE_DIR=<dir> node --test --test-name-pattern=\"LR-01\" packages/core/test/runtime/live-long-running.test.ts",
+  "exitCode": 0,
+  "testDurationMs": 120706.8691,
+  "node": "v24.14.1",
+  "writerPid": 59340,
+  "readerPid": 96164,
+  "executionId": "exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78",
+  "materialRef": "mat_bd4c51ef9ec9d070b1af1f1dc567bad8b09f3f58a4b02979dc3554f734e0f936",
+  "startedAt": 1795020021440,
+  "finishedAt": 1795020141756,
+  "wallClockMs": 120316,
+  "progressSpanMs": 120036,
+  "operationIds": [
+    "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+    "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea"
+  ],
+  "calls": [
+    {
+      "callId": "first",
+      "path": "root/steps[0]",
+      "operationSequence": 1,
+      "revision": 9,
+      "occurredAt": 1795020021485,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:1"
+    },
+    {
+      "callId": "first",
+      "path": "root/steps[0]",
+      "operationSequence": 2,
+      "revision": 10,
+      "occurredAt": 1795020066485,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:2"
+    },
+    {
+      "callId": "first",
+      "path": "root/steps[0]",
+      "operationSequence": 3,
+      "revision": 11,
+      "occurredAt": 1795020111488,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:3"
+    },
+    {
+      "callId": "first",
+      "path": "root/steps[0]",
+      "operationSequence": 4,
+      "revision": 12,
+      "occurredAt": 1795020141494,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:4"
+    },
+    {
+      "callId": "second",
+      "path": "root/steps[1]",
+      "operationSequence": 1,
+      "revision": 15,
+      "occurredAt": 1795020141518,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:1"
+    },
+    {
+      "callId": "second",
+      "path": "root/steps[1]",
+      "operationSequence": 2,
+      "revision": 16,
+      "occurredAt": 1795020141519,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:2"
+    },
+    {
+      "callId": "second",
+      "path": "root/steps[1]",
+      "operationSequence": 3,
+      "revision": 17,
+      "occurredAt": 1795020141520,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:3"
+    },
+    {
+      "callId": "second",
+      "path": "root/steps[1]",
+      "operationSequence": 4,
+      "revision": 18,
+      "occurredAt": 1795020141521,
+      "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:4"
+    }
+  ],
+  "adapterEvents": [
+    {
+      "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+      "sequence": 1,
+      "eventId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:1",
+      "occurredAt": 1795020021485,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-1",
+      "fraction": 0.25,
+      "summary": "stage 1 confirmed"
+    },
+    {
+      "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+      "sequence": 2,
+      "eventId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:2",
+      "occurredAt": 1795020066485,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-2",
+      "fraction": 0.5,
+      "summary": "stage 2 confirmed"
+    },
+    {
+      "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+      "sequence": 3,
+      "eventId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:3",
+      "occurredAt": 1795020111488,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-3",
+      "fraction": 0.75,
+      "summary": "stage 3 confirmed"
+    },
+    {
+      "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+      "sequence": 4,
+      "eventId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:4",
+      "occurredAt": 1795020141494,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-4",
+      "fraction": 1,
+      "summary": "stage 4 confirmed"
+    },
+    {
+      "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+      "sequence": 1,
+      "eventId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:1",
+      "occurredAt": 1795020141518,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-1",
+      "fraction": 0.25,
+      "summary": "stage 1 confirmed"
+    },
+    {
+      "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+      "sequence": 2,
+      "eventId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:2",
+      "occurredAt": 1795020141519,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-2",
+      "fraction": 0.5,
+      "summary": "stage 2 confirmed"
+    },
+    {
+      "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+      "sequence": 3,
+      "eventId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:3",
+      "occurredAt": 1795020141520,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-3",
+      "fraction": 0.75,
+      "summary": "stage 3 confirmed"
+    },
+    {
+      "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+      "sequence": 4,
+      "eventId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:4",
+      "occurredAt": 1795020141521,
+      "environmentRevision": "env-live-r1",
+      "stage": "stage-4",
+      "fraction": 1,
+      "summary": "stage 4 confirmed"
+    }
+  ],
+  "p6History": {
+    "items": [
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:1",
+        "revision": 9,
+        "occurredAt": 1795020021485,
+        "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+        "callId": "first",
+        "path": "root/steps[0]",
+        "operationSequence": 1,
+        "stage": "stage-1",
+        "fraction": 0.25,
+        "summary": "stage 1 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:2",
+        "revision": 10,
+        "occurredAt": 1795020066485,
+        "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+        "callId": "first",
+        "path": "root/steps[0]",
+        "operationSequence": 2,
+        "stage": "stage-2",
+        "fraction": 0.5,
+        "summary": "stage 2 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:3",
+        "revision": 11,
+        "occurredAt": 1795020111488,
+        "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+        "callId": "first",
+        "path": "root/steps[0]",
+        "operationSequence": 3,
+        "stage": "stage-3",
+        "fraction": 0.75,
+        "summary": "stage 3 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:4",
+        "revision": 12,
+        "occurredAt": 1795020141494,
+        "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+        "callId": "first",
+        "path": "root/steps[0]",
+        "operationSequence": 4,
+        "stage": "stage-4",
+        "fraction": 1,
+        "summary": "stage 4 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:1",
+        "revision": 15,
+        "occurredAt": 1795020141518,
+        "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+        "callId": "second",
+        "path": "root/steps[1]",
+        "operationSequence": 1,
+        "stage": "stage-1",
+        "fraction": 0.25,
+        "summary": "stage 1 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:2",
+        "revision": 16,
+        "occurredAt": 1795020141519,
+        "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+        "callId": "second",
+        "path": "root/steps[1]",
+        "operationSequence": 2,
+        "stage": "stage-2",
+        "fraction": 0.5,
+        "summary": "stage 2 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:3",
+        "revision": 17,
+        "occurredAt": 1795020141520,
+        "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+        "callId": "second",
+        "path": "root/steps[1]",
+        "operationSequence": 3,
+        "stage": "stage-3",
+        "fraction": 0.75,
+        "summary": "stage 3 confirmed"
+      },
+      {
+        "eventId": "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:4",
+        "revision": 18,
+        "occurredAt": 1795020141521,
+        "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+        "callId": "second",
+        "path": "root/steps[1]",
+        "operationSequence": 4,
+        "stage": "stage-4",
+        "fraction": 1,
+        "summary": "stage 4 confirmed"
+      }
+    ],
+    "firstRetainedRevision": 9,
+    "latestRevision": 18,
+    "truncated": false
+  },
+  "p6LastKnown": {
+    "status": "completed",
+    "progress": {
+      "stage": "stage-4",
+      "fraction": 1,
+      "summary": "stage 4 confirmed"
+    }
+  },
+  "adapterLedger": [
+    {
+      "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+      "status": "completed",
+      "executions": 1,
+      "invocations": 1,
+      "resultStatus": "completed"
+    },
+    {
+      "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+      "status": "completed",
+      "executions": 1,
+      "invocations": 1,
+      "resultStatus": "completed"
+    }
+  ],
+  "finalStatus": "completed",
+  "journalExecutionIds": [
+    "exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78"
+  ],
+  "resultPaging": {
+    "toolStatus": "completed",
+    "contentBytes": 3197
+  },
+  "measurements": {
+    "materialBytes": 8303,
+    "journalBytes": 5020,
+    "adapterLedgerFiles": [
+      {
+        "operationId": "op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea",
+        "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ludens-lr-tAXzqy\\adapter\\op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea.json",
+        "bytes": 1368
+      },
+      {
+        "operationId": "op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53",
+        "path": "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\ludens-lr-tAXzqy\\adapter\\op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53.json",
+        "bytes": 1365
+      }
+    ],
+    "progressEventBytes": {
+      "average": 306,
+      "max": 307
+    },
+    "rssBytes": 92000256,
+    "adapterHistoryPerOperation": 4,
+    "p6HistoryLimit": 32,
+    "sessionTranscript": "in-memory test Session storage; progress is not copied into transcript messages",
+    "queueHighWaterMark": "not instrumented (stage-boundary source, no unbounded queue)"
+  },
+  "reader": {
+    "pid": 96164,
+    "node": "v24.14.1",
+    "historyEventIds": [
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:1",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:2",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:3",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_d07c965cc5b9121d77b6c3b920f506e065052ed7b4e7ebe42f736cf337e91d53:4",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:1",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:2",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:3",
+      "progress:exec_c4105511-bdf6-4bf6-a90d-eded5b51cc78:op_7f2f4bc0f5c3b3cdea52c2bc3b9135c3dca98e65e6d2dacbff4841ea64b9a0ea:4"
+    ]
+  }
+}

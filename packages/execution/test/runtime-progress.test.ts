@@ -320,3 +320,28 @@ test("a throwing progress unsubscribe does not discard a valid result", async ()
     await fixture.runtime.shutdown();
   }
 });
+
+test("a long progress summary is bounded by UTF-8 bytes", async () => {
+  const fixture = await runProgressFixture(derivedFixedDescription(), {
+    progress: {
+      onInvoke: (operationId) => [
+        progressEvent(operationId, 1, {
+          summary: `😀${"x".repeat(600)}`,
+        }),
+      ],
+    },
+  });
+  try {
+    await waitForStatus(fixture.runtime, fixture.executionId, "completed");
+    const progress = fixture.events.filter(
+      (event) => event.type === "progress" && event.progress !== undefined,
+    );
+    assert.equal(progress.length, 1);
+    const summary = progress[0]!.summary;
+    assert.ok(Buffer.byteLength(summary, "utf8") <= 512);
+    assert.ok(summary.endsWith("..."));
+    assert.ok(!summary.includes("�"));
+  } finally {
+    await fixture.runtime.shutdown();
+  }
+});
