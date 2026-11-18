@@ -147,6 +147,25 @@ async function flush(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 10));
 }
 
+async function waitForProgressCount(
+  journal: ExecutionJournal,
+  executionId: string,
+  count: number,
+  timeoutMs = 2_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const record = await journal.get(executionId);
+    if ((record?.progressHistory?.items.length ?? 0) >= count) return;
+    if (Date.now() > deadline) {
+      throw new Error(
+        `execution ${executionId} did not reach ${count} progress records`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 test("progress is persisted with bounded history and never creates a notice", async () => {
   let notices = 0;
   const harness = createHarness({ onNotice: () => (notices += 1) });
@@ -240,7 +259,12 @@ test("history is capped, truncation is explicit and cursors page within it", asy
     for (let revision = 1; revision <= 40; revision += 1) {
       harness.emit(progressEvent(executionId, revision));
     }
-    await flush();
+    await waitForProgressCount(harness.journal, executionId, 32);
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const current = await harness.journal.get(executionId);
+      if ((current?.progressHistory?.latestRevision ?? 0) >= 40) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
     const record = await harness.journal.get(executionId);
     assert.equal(record?.progressHistory?.items.length, 32);
     assert.equal(record?.progressHistory?.firstRetainedRevision, 9);
@@ -545,4 +569,14 @@ test("progress summary bounds are shared by validation and persistence", async (
   } finally {
     await harness.runtime.shutdown();
   }
+});
+
+test("the runtime exposes the bounded ingress shutdown result", async () => {
+  const harness = createHarness();
+  await harness.runtime.shutdown();
+  const result = harness.runtime.getProgressIngressShutdown();
+  assert.ok(result);
+  assert.equal(result.status, "drained");
+  assert.equal(result.undrainedEvents, 0);
+  await result.whenSettled;
 });

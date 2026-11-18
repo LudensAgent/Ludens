@@ -21,6 +21,7 @@ import type {
   ExecutionProgressEvidence,
   ExecutionProgressHistory,
   ExecutionProgressRecord,
+  ExecutionProgressSequenceGap,
   ExecutionSnapshot,
   ExecutionStartRequest,
   ExecutionValidity,
@@ -63,6 +64,7 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxObservationIds: 32,
   maxProgressHistory: 32,
   maxProgressPage: 50,
+  maxProgressGaps: 4,
 });
 
 const {
@@ -458,6 +460,120 @@ export function validateExecutionProgress(
   };
 }
 
+/** Coalescing facts shared by accepted evidence and persisted records. */
+function validateProgressRangeFields(
+  input: Record<string, unknown>,
+  operationSequence: number,
+  label: string
+): {
+  firstOperationSequence?: number;
+  coalescedCount?: number;
+  gap?: ExecutionProgressSequenceGap;
+} {
+  const first =
+    input.firstOperationSequence === undefined
+      ? undefined
+      : readNonNegativeInteger(
+          input.firstOperationSequence,
+          `${label}.firstOperationSequence`
+        );
+  if (first !== undefined && (first < 1 || first > operationSequence)) {
+    throw invalidExecutionInput(
+      `${label}.firstOperationSequence must be within [1, operationSequence]`
+    );
+  }
+  const coalescedCount =
+    input.coalescedCount === undefined
+      ? undefined
+      : readNonNegativeInteger(
+          input.coalescedCount,
+          `${label}.coalescedCount`
+        );
+  if (coalescedCount !== undefined && coalescedCount < 1) {
+    throw invalidExecutionInput(`${label}.coalescedCount must be at least 1`);
+  }
+  if (coalescedCount !== undefined && coalescedCount > 1 && first === undefined) {
+    throw invalidExecutionInput(
+      `${label}.firstOperationSequence is required when coalescedCount > 1`
+    );
+  }
+  if (input.gaps !== undefined && input.gap !== undefined) {
+    throw invalidExecutionInput(
+      `${label}.gaps and the legacy ${label}.gap cannot both be set`
+    );
+  }
+  const rawGaps =
+    input.gaps !== undefined
+      ? input.gaps
+      : input.gap !== undefined
+        ? [input.gap]
+        : undefined;
+  let gaps: readonly ExecutionProgressSequenceGap[] | undefined;
+  if (rawGaps !== undefined) {
+    if (!Array.isArray(rawGaps)) {
+      throw invalidExecutionInput(`${label}.gaps must be an array`);
+    }
+    if (rawGaps.length > MAX_PROGRESS_GAPS) {
+      throw invalidExecutionInput(
+        `${label}.gaps must contain at most ${MAX_PROGRESS_GAPS} ranges`
+      );
+    }
+    let previousTo = 0;
+    gaps = Object.freeze(
+      rawGaps.map((raw, index) => {
+        const rangeLabel = `${label}.gaps[${index}]`;
+        if (!isPlainObject(raw)) {
+          throw invalidExecutionInput(`${rangeLabel} must be an object`);
+        }
+        const fromSequence = readNonNegativeInteger(
+          raw.fromSequence,
+          `${rangeLabel}.fromSequence`
+        );
+        const toSequence = readNonNegativeInteger(
+          raw.toSequence,
+          `${rangeLabel}.toSequence`
+        );
+        if (
+          fromSequence < 1 ||
+          fromSequence > toSequence ||
+          toSequence >= operationSequence ||
+          fromSequence <= previousTo ||
+          (first !== undefined &&
+            fromSequence < first &&
+            first <= toSequence)
+        ) {
+          throw invalidExecutionInput(
+            `${rangeLabel} must describe exact missing sequences before the record's sequence`
+          );
+        }
+        previousTo = toSequence;
+        return Object.freeze({ fromSequence, toSequence });
+      })
+    );
+  }
+  let gapSummaryTruncated: boolean | undefined;
+  if (input.gapSummaryTruncated !== undefined) {
+    if (typeof input.gapSummaryTruncated !== "boolean") {
+      throw invalidExecutionInput(
+        `${label}.gapSummaryTruncated must be a boolean`
+      );
+    }
+    gapSummaryTruncated = input.gapSummaryTruncated;
+  }
+  const truncated = gapSummaryTruncated === true;
+  if (truncated && gaps === undefined) {
+    throw invalidExecutionInput(
+      `${label}.gapSummaryTruncated requires gaps`
+    );
+  }
+  return {
+    ...(first === undefined ? {} : { firstOperationSequence: first }),
+    ...(coalescedCount === undefined ? {} : { coalescedCount }),
+    ...(gaps === undefined ? {} : { gaps }),
+    ...(truncated ? { gapSummaryTruncated: true } : {}),
+  };
+}
+
 /**
  * Validate ordinary progress evidence carried on an external event. It is
  * execution-scoped evidence, not a snapshot and not a terminal Notice.
@@ -482,6 +598,10 @@ export function validateExecutionProgressEvidence(
     }
     fraction = input.fraction;
   }
+  const operationSequence = readNonNegativeInteger(
+    input.operationSequence,
+    "progress.operationSequence"
+  );
   return Object.freeze({
     eventId: readString(
       input.eventId,
@@ -499,10 +619,8 @@ export function validateExecutionProgressEvidence(
     ),
     callId: readString(input.callId, "progress.callId", maxIdLength),
     path: readString(input.path, "progress.path", maxIdLength),
-    operationSequence: readNonNegativeInteger(
-      input.operationSequence,
-      "progress.operationSequence"
-    ),
+    operationSequence,
+    ...validateProgressRangeFields(input, operationSequence, "progress"),
     ...(input.stage === undefined
       ? {}
       : {
@@ -1225,6 +1343,7 @@ export function validateExecutionControlRecord(
 }
 
 const MAX_PROGRESS_HISTORY = EXECUTION_LIMITS.maxProgressHistory;
+const MAX_PROGRESS_GAPS = EXECUTION_LIMITS.maxProgressGaps;
 
 /**
  * Validate one bounded execution progress history. Optional additive field:
@@ -1266,6 +1385,10 @@ export function validateExecutionProgressHistory(
         `${label}.fraction must be within [0, 1]`
       );
     }
+    const operationSequence = readNonNegativeInteger(
+      raw.operationSequence,
+      `${label}.operationSequence`
+    );
     return Object.freeze({
       eventId: readString(raw.eventId, `${label}.eventId`, maxIdLength),
       revision: readNonNegativeInteger(raw.revision, `${label}.revision`),
@@ -1280,10 +1403,8 @@ export function validateExecutionProgressHistory(
       ),
       callId: readString(raw.callId, `${label}.callId`, maxIdLength),
       path: readString(raw.path, `${label}.path`, maxIdLength),
-      operationSequence: readNonNegativeInteger(
-        raw.operationSequence,
-        `${label}.operationSequence`
-      ),
+      operationSequence,
+      ...validateProgressRangeFields(raw, operationSequence, label),
       ...(raw.stage === undefined
         ? {}
         : {

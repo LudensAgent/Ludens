@@ -73,6 +73,9 @@ function fakeRuntime(
       async cancel() {
         throw new ExecutionError("unsupported", "not used");
       },
+      getProgressIngressShutdown() {
+        return null;
+      },
       async list() {
         throw new ExecutionError("unsupported", "not used");
       },

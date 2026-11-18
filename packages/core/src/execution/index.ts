@@ -8,3 +8,4 @@ export * from "@ludens/core/execution/receipt-barrier.ts";
 export * from "@ludens/core/execution/close-guard.ts";
 export * from "@ludens/core/execution/notice-bridge.ts";
 export * from "@ludens/core/execution/tool-handler.ts";
+export * from "@ludens/core/execution/progress-ingress.ts";

@@ -406,3 +406,120 @@ test("bounded progress history is optional and validated fail-closed", () => {
     );
   }
 });
+
+test("exact multiple gap ranges are validated and bounded", () => {
+  const accepted = validateExecutionControlRecord({
+    ...record(),
+    progressHistory: progressHistory({
+      items: [
+        progressItem({
+          operationSequence: 8,
+          firstOperationSequence: 1,
+          coalescedCount: 6,
+          gaps: [
+            { fromSequence: 2, toSequence: 2 },
+            { fromSequence: 5, toSequence: 6 },
+          ],
+        }),
+      ],
+      latestRevision: 1,
+    }),
+  });
+  assert.deepEqual(accepted.progressHistory?.items[0]?.gaps, [
+    { fromSequence: 2, toSequence: 2 },
+    { fromSequence: 5, toSequence: 6 },
+  ]);
+
+  const cases: Array<[string, unknown]> = [
+    [
+      "gaps not an array",
+      progressHistory({ items: [progressItem({ gaps: "bad" })] }),
+    ],
+    [
+      "too many gaps",
+      progressHistory({
+        items: [
+          progressItem({
+            gaps: [
+              { fromSequence: 1, toSequence: 1 },
+              { fromSequence: 3, toSequence: 3 },
+              { fromSequence: 5, toSequence: 5 },
+              { fromSequence: 7, toSequence: 7 },
+              { fromSequence: 9, toSequence: 9 },
+            ],
+          }),
+        ],
+      }),
+    ],
+    [
+      "overlapping gaps",
+      progressHistory({
+        items: [
+          progressItem({
+            gaps: [
+              { fromSequence: 2, toSequence: 4 },
+              { fromSequence: 4, toSequence: 5 },
+            ],
+          }),
+        ],
+      }),
+    ],
+    [
+      "gap reaches the record sequence",
+      progressHistory({
+        items: [progressItem({ gaps: [{ fromSequence: 1, toSequence: 1 }] })],
+      }),
+    ],
+    [
+      "first sequence inside a gap",
+      progressHistory({
+        items: [
+          progressItem({
+            operationSequence: 8,
+            firstOperationSequence: 3,
+            coalescedCount: 2,
+            gaps: [{ fromSequence: 2, toSequence: 4 }],
+          }),
+        ],
+      }),
+    ],
+    [
+      "legacy and new gaps together",
+      progressHistory({
+        items: [
+          progressItem({
+            gap: { fromSequence: 1, toSequence: 1 },
+            gaps: [{ fromSequence: 2, toSequence: 2 }],
+          }),
+        ],
+      }),
+    ],
+    [
+      "truncated marker without gaps",
+      progressHistory({
+        items: [progressItem({ gapSummaryTruncated: true })],
+      }),
+    ],
+    [
+      "truncated marker not boolean",
+      progressHistory({
+        items: [
+          progressItem({
+            gaps: [{ fromSequence: 1, toSequence: 1 }],
+            gapSummaryTruncated: "yes",
+          }),
+        ],
+      }),
+    ],
+  ];
+  for (const [name, progress] of cases) {
+    assert.throws(
+      () => validateExecutionControlRecord({ ...record(), progressHistory: progress }),
+      (error: unknown) => {
+        assert.ok(error instanceof ExecutionError, name);
+        assert.equal(error.code, "invalid_input", name);
+        return true;
+      },
+    );
+  }
+});
