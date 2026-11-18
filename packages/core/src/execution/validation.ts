@@ -50,6 +50,8 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxResultRefs: 32,
   maxResultRefLength: 512,
   maxProgressStageLength: 128,
+  /** One bound for both accepted evidence and persisted history. */
+  maxProgressSummaryLength: 1_024,
   maxErrorCodeLength: 128,
   maxErrorLength: 1_000,
   maxResourceKeys: 32,
@@ -70,6 +72,7 @@ const {
   maxResultRefs,
   maxResultRefLength,
   maxProgressStageLength,
+  maxProgressSummaryLength,
   maxErrorCodeLength,
   maxErrorLength,
   maxResourceKeys,
@@ -450,7 +453,7 @@ export function validateExecutionProgress(
     summary: readString(
       input.summary,
       "progress.summary",
-      maxSummaryLength
+      maxProgressSummaryLength
     ),
   };
 }
@@ -513,7 +516,7 @@ export function validateExecutionProgressEvidence(
     summary: readString(
       input.summary,
       "progress.summary",
-      maxSummaryLength
+      maxProgressSummaryLength
     ),
   });
 }
@@ -1222,7 +1225,6 @@ export function validateExecutionControlRecord(
 }
 
 const MAX_PROGRESS_HISTORY = EXECUTION_LIMITS.maxProgressHistory;
-const MAX_PROGRESS_SUMMARY_LENGTH = 1_024;
 
 /**
  * Validate one bounded execution progress history. Optional additive field:
@@ -1285,13 +1287,13 @@ export function validateExecutionProgressHistory(
       ...(raw.stage === undefined
         ? {}
         : {
-            stage: readString(raw.stage, `${label}.stage`, maxIdLength),
+            stage: readString(raw.stage, `${label}.stage`, maxProgressStageLength),
           }),
       ...(fraction === undefined ? {} : { fraction }),
       summary: readString(
         raw.summary,
         `${label}.summary`,
-        MAX_PROGRESS_SUMMARY_LENGTH
+        maxProgressSummaryLength
       ),
     });
   });

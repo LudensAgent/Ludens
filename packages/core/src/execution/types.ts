@@ -113,6 +113,10 @@ export interface ExecutionProgress {
  * Adapter operation's identity.
  */
 export interface ExecutionProgressRecord {
+  /**
+   * L4 execution-level event identity; it embeds the Adapter operation event
+   * id (`operationEventId`) and is the P6 idempotence key.
+   */
   readonly eventId: string;
   readonly revision: number;
   readonly occurredAt: number;

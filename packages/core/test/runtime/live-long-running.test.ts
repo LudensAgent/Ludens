@@ -376,6 +376,7 @@ test(
         new Set(["root/steps[0]", "root/steps[1]"]),
       );
       assert.equal(record?.lastKnown?.progress?.summary, "stage 4 confirmed");
+      assert.equal(record?.lastKnown?.status, "completed");
       assert.equal(record?.notifications.length, 1);
       assert.deepEqual(composition.journalExecutionIds, [executionId]);
       assert.deepEqual(
@@ -392,6 +393,9 @@ test(
       const ledgerEntries = await run.ledger.list();
       assert.equal(ledgerEntries.length, 2);
       assert.ok(ledgerEntries.every((entry) => entry.executions === 1));
+      assert.ok(
+        ledgerEntries.every((entry) => entry.result?.status === "completed"),
+      );
 
       // Result paging still works after a progress-heavy execution.
       run.provider.push(

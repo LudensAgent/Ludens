@@ -176,6 +176,11 @@ export interface AdapterOperationProgress {
   readonly summary: string;
 }
 
+/*
+ * L4 may further bound the lifecycle summary (512 UTF-8 bytes) so a runtime
+ * event stays small; the Adapter's persisted event keeps its own bound.
+ */
+
 /**
  * Narrow L4-facing Adapter port. All inputs and results are structured; no
  * game SDK object, function closure, or world reference crosses this seam.
@@ -202,7 +207,13 @@ export interface SkillAdapterPort {
   /**
    * Operation-scoped ordinary progress. Optional: an Adapter without this
    * method still executes normally, L4 simply records no granular progress.
-   * Unsubscribe is idempotent. Progress never proves operation completion.
+   *
+   * L4 subscribes before it invokes, so the operation may not exist yet; an
+   * Adapter may treat that id as a pending subscription. Delivery must stay
+   * bound to this exact `operationId` and its admission
+   * `environmentRevision`. Unsubscribe is idempotent. A subscription failure
+   * or a throwing unsubscribe must not block dispatch or change a result.
+   * Progress never proves operation completion.
    */
   subscribeOperationProgress?(
     operationId: string,
