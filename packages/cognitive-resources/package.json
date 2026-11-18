@@ -26,6 +26,8 @@
     "./cognition/planning": "./src/cognition/planning/index.ts",
     "./cognition/design": "./src/cognition/design/index.ts",
     "./cognition/blueprint": "./src/cognition/blueprint/index.ts",
+    "./cognition/construction": "./src/cognition/construction/index.ts",
+    "./cognition/assessment": "./src/cognition/assessment/index.ts",
     "./cognition/*": "./src/cognition/*.ts"
   },
   "scripts": {

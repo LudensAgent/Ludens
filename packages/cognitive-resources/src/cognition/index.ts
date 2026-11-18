@@ -28,3 +28,5 @@ export * from "@ludens/cognitive-resources/cognition/projects";
 export * from "@ludens/cognitive-resources/cognition/planning";
 export * from "@ludens/cognitive-resources/cognition/design";
 export * from "@ludens/cognitive-resources/cognition/blueprint";
+export * from "@ludens/cognitive-resources/cognition/construction";
+export * from "@ludens/cognitive-resources/cognition/assessment";

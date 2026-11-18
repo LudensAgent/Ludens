@@ -46,6 +46,15 @@ const L5_EXPORT_KEYS = [
   "./spatial",
   "./spatial/contracts",
   "./spatial/*",
+  "./cognition",
+  "./cognition/contracts",
+  "./cognition/projects",
+  "./cognition/planning",
+  "./cognition/design",
+  "./cognition/blueprint",
+  "./cognition/construction",
+  "./cognition/assessment",
+  "./cognition/*",
 ];
 
 function readManifest(path: string): PackageManifest {
