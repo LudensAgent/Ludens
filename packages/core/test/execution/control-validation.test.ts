@@ -523,3 +523,113 @@ test("exact multiple gap ranges are validated and bounded", () => {
     );
   }
 });
+
+test("operation watermarks are optional and validated", () => {
+  const watermarks = [
+    {
+      operationId: "op_1",
+      latestSequence: 2,
+      latestEventId: "exec_1:progress:op_1:2",
+      latestOccurredAt: 1_200,
+    },
+    {
+      operationId: "op_2",
+      latestSequence: 5,
+      latestEventId: "exec_1:progress:op_2:5",
+      latestOccurredAt: 1_500,
+    },
+  ];
+  const accepted = validateExecutionControlRecord({
+    ...record(),
+    progressHistory: progressHistory({
+      operationWatermarks: watermarks,
+      watermarkState: "complete",
+    }),
+  });
+  assert.deepEqual(accepted.progressHistory?.operationWatermarks, watermarks);
+  assert.equal(accepted.progressHistory?.watermarkState, "complete");
+
+  const cases: Array<[string, unknown]> = [
+    [
+      "watermarks not an array",
+      progressHistory({ operationWatermarks: "bad" }),
+    ],
+    [
+      "too many watermarks",
+      progressHistory({
+        operationWatermarks: Array.from(
+          { length: EXECUTION_LIMITS.maxProgressWatermarks + 1 },
+          (_, index) => ({
+            operationId: `op_${index}`,
+            latestSequence: 1,
+            latestEventId: `e${index}`,
+            latestOccurredAt: 1_000,
+          }),
+        ),
+      }),
+    ],
+    [
+      "duplicate watermark operation",
+      progressHistory({
+        operationWatermarks: [watermarks[0], watermarks[0]],
+      }),
+    ],
+    [
+      "zero latest sequence",
+      progressHistory({
+        operationWatermarks: [{ ...watermarks[0], latestSequence: 0 }],
+      }),
+    ],
+    [
+      "empty latest event id",
+      progressHistory({
+        operationWatermarks: [{ ...watermarks[0], latestEventId: "" }],
+      }),
+    ],
+    [
+      "negative latest occurredAt",
+      progressHistory({
+        operationWatermarks: [{ ...watermarks[0], latestOccurredAt: -1 }],
+      }),
+    ],
+    [
+      "invalid watermark state",
+      progressHistory({
+        operationWatermarks: watermarks,
+        watermarkState: "partial",
+      }),
+    ],
+    [
+      "watermark state without watermarks",
+      progressHistory({ watermarkState: "legacy" }),
+    ],
+    [
+      "watermarks without a state",
+      progressHistory({ operationWatermarks: [watermarks[0]] }),
+    ],
+    [
+      "watermark trails a retained item",
+      progressHistory({
+        items: [progressItem({ operationSequence: 5 })],
+        operationWatermarks: [
+          {
+            operationId: "op_1",
+            latestSequence: 3,
+            latestEventId: "e3",
+            latestOccurredAt: 1_000,
+          },
+        ],
+      }),
+    ],
+  ];
+  for (const [name, progress] of cases) {
+    assert.throws(
+      () => validateExecutionControlRecord({ ...record(), progressHistory: progress }),
+      (error: unknown) => {
+        assert.ok(error instanceof ExecutionError, name);
+        assert.equal(error.code, "invalid_input", name);
+        return true;
+      },
+    );
+  }
+});

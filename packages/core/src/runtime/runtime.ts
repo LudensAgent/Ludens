@@ -70,6 +70,7 @@ import type {
   ExecutionNotice,
   ExecutionNoticeSink,
   ExecutionOriginValidator,
+  ExecutionProgressIngressShutdownResult,
   ExecutionRecoveryReport,
   ExecutionRuntime,
   ExternalExecutionRequest,
@@ -234,6 +235,7 @@ import type {
   PublishMindEventInput,
   CleanupFailure,
   CleanupItem,
+  CleanupProgressIngressPending,
   CleanupReport,
   CleanupStatus,
   CleanupStepName,
@@ -330,7 +332,8 @@ interface CleanupStepFailure extends CleanupFailure {
 interface CleanupStepReport {
   completed: CleanupStepName[];
   failed: CleanupStepFailure[];
-  pending: CleanupStepName[];
+  pending: CleanupItem[];
+  progressIngress?: CleanupProgressIngressPending;
 }
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -2321,7 +2324,11 @@ async function createSessionComposition(
   ): Promise<CleanupStepReport> => {
     const completed: CleanupStepName[] = [];
     const failed: CleanupStepFailure[] = [];
-    const pending: CleanupStepName[] = [];
+    const pending: CleanupItem[] = [];
+    const ingressOutcomes: Array<{
+      name: CleanupStepName;
+      result: ExecutionProgressIngressShutdownResult;
+    }> = [];
     const record = async (
       name: CleanupStepName,
       task: () => Promise<unknown>
@@ -2330,7 +2337,7 @@ async function createSessionComposition(
       if (outcome.status === "completed") {
         completed.push(name);
       } else if (outcome.status === "timed_out") {
-        pending.push(name);
+        pending.push({ name });
       } else {
         failed.push({
           name,
@@ -2357,7 +2364,18 @@ async function createSessionComposition(
           ? CLEANUP_STEP_NAMES.executionRuntime
           : CLEANUP_STEP_NAMES.subagentRuntime;
       if (!skip.has(name)) {
-        await record(name, () => runtime.shutdown());
+        await record(name, async () => {
+          await runtime.shutdown();
+        });
+      }
+      // Read the result even when the step was already settled so a retry
+      // can observe `settled` after the caller awaited `whenSettled`.
+      const result = runtime.getProgressIngressShutdown();
+      if (
+        result !== null &&
+        !ingressOutcomes.some((entry) => entry.name === name)
+      ) {
+        ingressOutcomes.push({ name, result });
       }
     }
     if (extensions !== null && !skip.has(CLEANUP_STEP_NAMES.adapter)) {
@@ -2368,7 +2386,46 @@ async function createSessionComposition(
         await extensions.shutdown();
       });
     }
-    return { completed, failed, pending };
+    const incompleteIngress = ingressOutcomes.filter(
+      (entry) => entry.result.status === "incomplete"
+    );
+    const unsettledIngress: typeof incompleteIngress = [];
+    for (const { name, result } of incompleteIngress) {
+      if (result.settled) {
+        // A retry after whenSettled: the bounded shutdown finished with known
+        // drops, so the step may complete; the drops stay in the report from
+        // the first attempt (and in the ingress metrics).
+        const pendingIndex = pending.findIndex((item) => item.name === name);
+        if (pendingIndex !== -1) pending.splice(pendingIndex, 1);
+        if (!completed.includes(name)) completed.push(name);
+        continue;
+      }
+      unsettledIngress.push({ name, result });
+      const index = completed.indexOf(name);
+      if (index !== -1) completed.splice(index, 1);
+      if (!pending.some((item) => item.name === name)) {
+        pending.push({
+          name,
+          detail: `progress ingress incomplete: ${result.undrainedEvents} undrained, ${result.activeWriters} active writer(s); await whenSettled before releasing the journal`,
+        });
+      }
+    }
+    const firstIncomplete = unsettledIngress[0];
+    return {
+      completed,
+      failed,
+      pending,
+      ...(firstIncomplete === undefined
+        ? {}
+        : {
+            progressIngress: {
+              step: firstIncomplete.name,
+              undrainedEvents: firstIncomplete.result.undrainedEvents,
+              activeWriters: firstIncomplete.result.activeWriters,
+              whenSettled: firstIncomplete.result.whenSettled,
+            },
+          }),
+    };
   };
 
   return {
@@ -2402,7 +2459,7 @@ async function createSessionComposition(
     async stopIngressSteps(skip, wait) {
       const completed: CleanupStepName[] = [];
       const failed: CleanupStepFailure[] = [];
-      const pending: CleanupStepName[] = [];
+      const pending: CleanupItem[] = [];
       for (const [index, ingress] of ingresses.entries()) {
         const name = `event_ingress:${index}:stop` as const;
         if (skip.has(name)) {
@@ -2414,7 +2471,7 @@ async function createSessionComposition(
         if (outcome.status === "completed") {
           completed.push(name);
         } else if (outcome.status === "timed_out") {
-          pending.push(name);
+          pending.push({ name });
         } else {
           failed.push({
             name,
@@ -5689,6 +5746,9 @@ export function createMindRuntimeInst(
       clearPending(failure.name);
     };
     let compositionPending = false;
+    let progressIngressPending:
+      | CleanupReport["progressIngress"]
+      | undefined;
     const mergeSteps = (steps: CleanupStepReport): void => {
       for (const name of steps.completed) {
         markCompleted(name);
@@ -5696,8 +5756,13 @@ export function createMindRuntimeInst(
       for (const failure of steps.failed) {
         markFailedStep(failure);
       }
-      for (const name of steps.pending) {
-        addPending(name);
+      for (const item of steps.pending) {
+        addPending(item.name, item.detail);
+        compositionPending = true;
+        timedOut = true;
+      }
+      if (steps.progressIngress !== undefined) {
+        progressIngressPending = steps.progressIngress;
         compositionPending = true;
         timedOut = true;
       }
@@ -5724,6 +5789,9 @@ export function createMindRuntimeInst(
         activeExecutions,
         pendingNotices,
         retryable: status !== "completed",
+        ...(progressIngressPending === undefined
+          ? {}
+          : { progressIngress: progressIngressPending }),
       };
       shutdownReport = report;
       shutdownCompleted = status === "completed";

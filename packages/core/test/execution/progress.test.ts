@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +15,7 @@ import type {
   ExecutionJournal,
   ExecutionPort,
   ExecutionProgressEvidence,
+  ExecutionProgressRecord,
   ExecutionStartRequest,
   ExternalExecutionEvent,
   ExternalExecutionRequest,
@@ -119,7 +120,10 @@ function progressEvent(
     readonly progressOverrides?: Partial<ExecutionProgressEvidence>;
   } = {},
 ): ExternalExecutionEvent {
-  const eventId = overrides.eventId ?? `${executionId}:progress:${revision}`;
+  const operationId = overrides.progressOverrides?.operationId ?? "op_1";
+  const eventId =
+    overrides.eventId ??
+    `${executionId}:progress:${operationId}:${revision}`;
   const summary = overrides.summary ?? `step ${revision}`;
   return {
     eventId,
@@ -131,7 +135,7 @@ function progressEvent(
     progress: {
       eventId,
       occurredAt: 1_000 + revision,
-      operationId: "op_1",
+      operationId,
       callId: "call_1",
       path: "root",
       operationSequence: revision,
@@ -143,8 +147,8 @@ function progressEvent(
   };
 }
 
-async function flush(): Promise<void> {
-  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+async function flush(ms = 10): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 async function waitForProgressCount(
@@ -201,7 +205,7 @@ test("progress is persisted with bounded history and never creates a notice", as
   }
 });
 
-test("duplicate eventIds are ignored and a reset revision stream is renormalized", async () => {
+test("duplicate, conflicting and stale sequences are fenced by the watermark", async () => {
   const harness = createHarness();
   try {
     const executionId = await startExecution(harness.runtime);
@@ -209,22 +213,34 @@ test("duplicate eventIds are ignored and a reset revision stream is renormalized
     await flush();
     harness.emit(progressEvent(executionId, 2));
     await flush();
-    // Same event identity as revision 2: no duplicate record.
+
+    // Same identity at the same sequence: idempotent.
     harness.emit(progressEvent(executionId, 2));
     await flush();
-    assert.equal(
-      (await harness.journal.get(executionId))?.lastIssue?.code,
-      "progress_ignored",
+    let record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 2);
+    assert.equal(record?.lastIssue?.code, "progress_ignored");
+    assert.deepEqual(
+      record?.progressHistory?.operationWatermarks?.map((watermark) => [
+        watermark.operationId,
+        watermark.latestSequence,
+      ]),
+      [["op_1", 2]],
     );
-    // A new identity at a non-advancing revision can come from a restarted
-    // L4 counter. P6 owns the durable revision and must not drop it.
+
+    // A different identity at the same sequence is an identity conflict.
     harness.emit(
       progressEvent(executionId, 2, {
         eventId: `${executionId}:other`,
         progressOverrides: { eventId: `${executionId}:progress:other` },
       }),
     );
-    // A new identity with an older hint is ordered after the durable latest.
+    await flush();
+    record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 2);
+    assert.equal(record?.lastIssue?.code, "progress_identity_conflict");
+
+    // A sequence below the watermark is a stale replay.
     harness.emit(
       progressEvent(executionId, 1, {
         eventId: `${executionId}:old`,
@@ -232,21 +248,30 @@ test("duplicate eventIds are ignored and a reset revision stream is renormalized
       }),
     );
     await flush();
-    const record = await harness.journal.get(executionId);
+    record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 2);
+    assert.equal(record?.lastIssue?.code, "progress_stale");
+
+    // A reset L4 revision counter is only an ordering hint; a genuinely new
+    // operation sequence is still accepted with a normalized P6 revision.
+    harness.emit({
+      ...progressEvent(executionId, 3),
+      revision: 1,
+    });
+    await flush();
+    record = await harness.journal.get(executionId);
     assert.deepEqual(
-      record?.progressHistory?.items.map((item) => item.eventId),
-      [
-        `${executionId}:progress:1`,
-        `${executionId}:progress:2`,
-        `${executionId}:progress:other`,
-        `${executionId}:progress:old`,
-      ],
+      record?.progressHistory?.items.map((item) => item.operationSequence),
+      [1, 2, 3],
     );
     assert.deepEqual(
       record?.progressHistory?.items.map((item) => item.revision),
-      [1, 2, 3, 4],
+      [1, 2, 3],
     );
-    assert.equal(record?.progressHistory?.latestRevision, 4);
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      3,
+    );
   } finally {
     await harness.runtime.shutdown();
   }
@@ -333,7 +358,6 @@ test("progress is fenced after a terminal snapshot but the terminal notice remai
     assert.equal(record?.lastKnown?.status, "completed");
     assert.equal(record?.lastKnown?.progress?.summary, "step 1");
     assert.equal(record?.notifications.length, 1);
-    assert.equal(record?.lastIssue?.code, "progress_after_terminal");
     assert.equal(notices, 1);
   } finally {
     await harness.runtime.shutdown();
@@ -579,4 +603,318 @@ test("the runtime exposes the bounded ingress shutdown result", async () => {
   assert.equal(result.status, "drained");
   assert.equal(result.undrainedEvents, 0);
   await result.whenSettled;
+});
+
+test("watermarks dedupe events after the bounded history has truncated", async () => {
+  const harness = createHarness();
+  try {
+    const executionId = await startExecution(harness.runtime);
+    for (let sequence = 1; sequence <= 40; sequence += 1) {
+      harness.emit(progressEvent(executionId, sequence));
+    }
+    await waitForProgressCount(harness.journal, executionId, 32);
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const current = await harness.journal.get(executionId);
+      if ((current?.progressHistory?.latestRevision ?? 0) >= 40) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    let record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 32);
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      40,
+    );
+    // The retained window no longer contains sequence 1; the watermark does.
+    harness.emit(
+      progressEvent(executionId, 1, {
+        eventId: `${executionId}:replay-1`,
+        progressOverrides: {
+          eventId: `${executionId}:progress:replay-1`,
+        },
+      }),
+    );
+    await flush();
+    record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 32);
+    assert.equal(record?.lastIssue?.code, "progress_stale");
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      40,
+    );
+    const evidenceDirectory = process.env.LUDENS_EVIDENCE_DIR;
+    if (evidenceDirectory !== undefined) {
+      await mkdir(evidenceDirectory, { recursive: true });
+      await writeFile(
+        join(evidenceDirectory, "e5-gc1-watermarks.json"),
+        JSON.stringify(
+          {
+            scenario: "E5-GC1-B truncation replay watermark",
+            evidenceLevel: "controlled P6 watermark; not real Minecraft E4",
+            commit: process.env.LUDENS_EVIDENCE_COMMIT ?? null,
+            node: process.version,
+            pid: process.pid,
+            executionId,
+            emitted: 40,
+            retainedItems: record?.progressHistory?.items.length ?? 0,
+            truncated: record?.progressHistory?.truncated ?? null,
+            watermark: record?.progressHistory?.operationWatermarks?.[0] ?? null,
+            watermarkState: record?.progressHistory?.watermarkState ?? null,
+            replay: {
+              sequence: 1,
+              eventId: `${executionId}:replay-1`,
+              result: record?.lastIssue?.code ?? null,
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+    }
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("a sequence jump is accepted and records the gap fact", async () => {
+  const harness = createHarness();
+  try {
+    const executionId = await startExecution(harness.runtime);
+    harness.emit(progressEvent(executionId, 1));
+    await flush();
+    harness.emit(progressEvent(executionId, 4));
+    await flush();
+    const record = await harness.journal.get(executionId);
+    assert.deepEqual(
+      record?.progressHistory?.items.map((item) => item.operationSequence),
+      [1, 4],
+    );
+    assert.deepEqual(record?.progressHistory?.items[1]?.gaps, [
+      { fromSequence: 2, toSequence: 3 },
+    ]);
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      4,
+    );
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("each operation keeps an independent watermark", async () => {
+  const harness = createHarness();
+  try {
+    const executionId = await startExecution(harness.runtime);
+    harness.emit(
+      progressEvent(executionId, 1, {
+        progressOverrides: { operationId: "op_a" },
+      }),
+    );
+    harness.emit(
+      progressEvent(executionId, 1, {
+        progressOverrides: { operationId: "op_b" },
+      }),
+    );
+    await flush();
+    const record = await harness.journal.get(executionId);
+    assert.deepEqual(
+      record?.progressHistory?.operationWatermarks?.map((watermark) => [
+        watermark.operationId,
+        watermark.latestSequence,
+      ]),
+      [
+        ["op_a", 1],
+        ["op_b", 1],
+      ],
+    );
+    assert.equal(record?.progressHistory?.items.length, 2);
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("the operation watermark limit fails closed without evicting", async () => {
+  const harness = createHarness();
+  try {
+    const executionId = await startExecution(harness.runtime);
+    for (let index = 1; index <= 64; index += 1) {
+      harness.emit(
+        progressEvent(executionId, 1, {
+          progressOverrides: { operationId: `op_${index}` },
+        }),
+      );
+    }
+    await flush(200);
+    harness.emit(
+      progressEvent(executionId, 1, {
+        progressOverrides: { operationId: "op_65" },
+      }),
+    );
+    await flush(200);
+    const record = await harness.journal.get(executionId);
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.length,
+      64,
+    );
+    assert.equal(record?.lastIssue?.code, "progress_watermark_limit");
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.some(
+        (watermark) => watermark.operationId === "op_65",
+      ),
+      false,
+    );
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("file journal watermarks survive reopen and still reject a replay", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "p6-watermark-"));
+  try {
+    const journal = createFileExecutionJournal({ dataDir });
+    const first = createHarness({ journal });
+    const executionId = await startExecution(first.runtime);
+    first.emit(progressEvent(executionId, 1));
+    first.emit(progressEvent(executionId, 2));
+    await flush();
+    await first.runtime.shutdown();
+
+    const reopenedJournal = createFileExecutionJournal({ dataDir });
+    const reopenedRecord = await reopenedJournal.get(executionId);
+    assert.equal(
+      reopenedRecord?.progressHistory?.operationWatermarks?.[0]
+        ?.latestSequence,
+      2,
+    );
+    const reopened = createHarness({ journal: reopenedJournal });
+    try {
+      reopened.emit(
+        progressEvent(executionId, 1, {
+          eventId: `${executionId}:replay`,
+          progressOverrides: {
+            eventId: `${executionId}:progress:replay`,
+          },
+        }),
+      );
+      await flush();
+      const record = await reopened.journal.get(executionId);
+      assert.equal(record?.progressHistory?.items.length, 2);
+      assert.equal(record?.lastIssue?.code, "progress_stale");
+      assert.equal(
+        record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+        2,
+      );
+    } finally {
+      await reopened.runtime.shutdown();
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a pre-watermark journal is readable and rebuilds a legacy watermark", async () => {
+  const harness = createHarness();
+  try {
+    const executionId = await startExecution(harness.runtime);
+    const record = await harness.journal.get(executionId);
+    assert.ok(record);
+    const legacyItem: ExecutionProgressRecord = {
+      eventId: "legacy:1",
+      revision: 1,
+      occurredAt: 1_000,
+      operationId: "op_legacy",
+      callId: "call_1",
+      path: "root",
+      operationSequence: 1,
+      summary: "legacy step 1",
+    };
+    await harness.journal.compareAndSet(
+      {
+        ...record,
+        version: record.version + 1,
+        updatedAt: record.updatedAt,
+        progressHistory: {
+          items: [legacyItem],
+          firstRetainedRevision: 1,
+          latestRevision: 1,
+          truncated: false,
+        },
+      },
+      record.version,
+    );
+    const legacy = await harness.journal.get(executionId);
+    assert.equal(legacy?.progressHistory?.operationWatermarks, undefined);
+
+    harness.emit(
+      progressEvent(executionId, 2, {
+        progressOverrides: { operationId: "op_legacy" },
+      }),
+    );
+    await flush();
+    const updated = await harness.journal.get(executionId);
+    assert.equal(updated?.progressHistory?.watermarkState, "legacy");
+    assert.equal(
+      updated?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      2,
+    );
+    assert.equal(updated?.progressHistory?.items.length, 2);
+
+    harness.emit(
+      progressEvent(executionId, 1, {
+        eventId: "legacy:replay",
+        progressOverrides: {
+          operationId: "op_legacy",
+          eventId: "legacy:replay",
+        },
+      }),
+    );
+    await flush();
+    const afterReplay = await harness.journal.get(executionId);
+    assert.equal(afterReplay?.progressHistory?.items.length, 2);
+    assert.equal(afterReplay?.lastIssue?.code, "progress_stale");
+  } finally {
+    await harness.runtime.shutdown();
+  }
+});
+
+test("the durable P6 terminal fence survives a new ingress", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "p6-terminal-fence-"));
+  try {
+    const journal = createFileExecutionJournal({ dataDir });
+    const first = createHarness({ journal });
+    const executionId = await startExecution(first.runtime);
+    first.emit(progressEvent(executionId, 1));
+    first.emit({
+      eventId: `${executionId}:completed`,
+      executionId,
+      revision: 10,
+      occurredAt: 1_100,
+      type: "completed",
+      summary: "finished",
+    });
+    for (let attempt = 0; attempt < 400; attempt += 1) {
+      const record = await first.journal.get(executionId);
+      if (record?.lastKnown?.status === "completed") break;
+      await flush();
+    }
+    await first.runtime.shutdown();
+
+    // A new runtime has an empty in-memory closing fence; the durable P6
+    // terminal fence must still reject late progress.
+    const reopened = createHarness({
+      journal: createFileExecutionJournal({ dataDir }),
+    });
+    try {
+      reopened.emit(progressEvent(executionId, 2));
+      await flush();
+      const record = await reopened.journal.get(executionId);
+      assert.equal(record?.progressHistory?.items.length, 1);
+      assert.equal(record?.lastKnown?.status, "completed");
+      assert.equal(record?.lastIssue?.code, "progress_after_terminal");
+    } finally {
+      await reopened.runtime.shutdown();
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
 });

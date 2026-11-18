@@ -619,6 +619,18 @@ export interface ShutdownOptions {
 }
 
 /**
+ * A P6 progress ingress that did not fully drain within its bound. The
+ * execution runtime step must stay pending until `whenSettled` resolves if the
+ * journal is about to be released.
+ */
+export interface CleanupProgressIngressPending {
+  step: string;
+  undrainedEvents: number;
+  activeWriters: number;
+  whenSettled: Promise<void>;
+}
+
+/**
  * Structured shutdown evidence. A timed-out or failed resource is reported and
  * left for a later shutdown; it is never presented as completed.
  */
@@ -634,6 +646,12 @@ export interface CleanupReport {
   activeExecutions: string[];
   pendingNotices: string[];
   retryable: boolean;
+  /**
+   * Present when an execution runtime's progress ingress was incomplete.
+   * `whenSettled` is a live promise, so this report is for in-process use and
+   * is not JSON-serializable.
+   */
+  progressIngress?: CleanupProgressIngressPending;
 }
 
 export interface MindRuntimeSessionStatus {

@@ -20,6 +20,7 @@ import type {
   ExecutionProgress,
   ExecutionProgressEvidence,
   ExecutionProgressHistory,
+  ExecutionProgressOperationWatermark,
   ExecutionProgressRecord,
   ExecutionProgressSequenceGap,
   ExecutionSnapshot,
@@ -65,6 +66,7 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxProgressHistory: 32,
   maxProgressPage: 50,
   maxProgressGaps: 4,
+  maxProgressWatermarks: 64,
 });
 
 const {
@@ -1344,6 +1346,7 @@ export function validateExecutionControlRecord(
 
 const MAX_PROGRESS_HISTORY = EXECUTION_LIMITS.maxProgressHistory;
 const MAX_PROGRESS_GAPS = EXECUTION_LIMITS.maxProgressGaps;
+const MAX_PROGRESS_WATERMARKS = EXECUTION_LIMITS.maxProgressWatermarks;
 
 /**
  * Validate one bounded execution progress history. Optional additive field:
@@ -1450,10 +1453,109 @@ export function validateExecutionProgressHistory(
       );
     }
   }
+  let operationWatermarks:
+    | readonly ExecutionProgressOperationWatermark[]
+    | undefined;
+  if (input.operationWatermarks !== undefined) {
+    if (!Array.isArray(input.operationWatermarks)) {
+      throw invalidExecutionInput(
+        "control.progressHistory.operationWatermarks must be an array"
+      );
+    }
+    if (input.operationWatermarks.length > MAX_PROGRESS_WATERMARKS) {
+      throw invalidExecutionInput(
+        `control.progressHistory.operationWatermarks must contain at most ${MAX_PROGRESS_WATERMARKS} entries`
+      );
+    }
+    const seen = new Set<string>();
+    operationWatermarks = Object.freeze(
+      input.operationWatermarks.map((raw, index) => {
+        const label = `control.progressHistory.operationWatermarks[${index}]`;
+        if (!isPlainObject(raw)) {
+          throw invalidExecutionInput(`${label} must be an object`);
+        }
+        const operationId = readString(
+          raw.operationId,
+          `${label}.operationId`,
+          maxIdLength
+        );
+        if (seen.has(operationId)) {
+          throw invalidExecutionInput(
+            `${label}.operationId is duplicated`
+          );
+        }
+        seen.add(operationId);
+        const latestSequence = readNonNegativeInteger(
+          raw.latestSequence,
+          `${label}.latestSequence`
+        );
+        if (latestSequence < 1) {
+          throw invalidExecutionInput(
+            `${label}.latestSequence must be at least 1`
+          );
+        }
+        return Object.freeze({
+          operationId,
+          latestSequence,
+          latestEventId: readString(
+            raw.latestEventId,
+            `${label}.latestEventId`,
+            maxIdLength
+          ),
+          latestOccurredAt: readNonNegativeNumber(
+            raw.latestOccurredAt,
+            `${label}.latestOccurredAt`
+          ),
+        });
+      })
+    );
+  }
+  if (operationWatermarks !== undefined) {
+    const byOperation = new Map(
+      operationWatermarks.map((watermark) => [
+        watermark.operationId,
+        watermark,
+      ])
+    );
+    for (const item of items) {
+      const watermark = byOperation.get(item.operationId);
+      if (
+        watermark !== undefined &&
+        watermark.latestSequence < item.operationSequence
+      ) {
+        throw invalidExecutionInput(
+          "control.progressHistory.operationWatermarks must not trail retained items"
+        );
+      }
+    }
+  }
+  let watermarkState: "complete" | "legacy" | undefined;
+  if (input.watermarkState !== undefined) {
+    if (
+      input.watermarkState !== "complete" &&
+      input.watermarkState !== "legacy"
+    ) {
+      throw invalidExecutionInput(
+        "control.progressHistory.watermarkState must be complete or legacy"
+      );
+    }
+    watermarkState = input.watermarkState;
+    if (operationWatermarks === undefined) {
+      throw invalidExecutionInput(
+        "control.progressHistory.watermarkState requires operationWatermarks"
+      );
+    }
+  } else if (operationWatermarks !== undefined) {
+    throw invalidExecutionInput(
+      "control.progressHistory.watermarkState is required with operationWatermarks"
+    );
+  }
   return Object.freeze({
     items: Object.freeze(items),
     firstRetainedRevision,
     latestRevision,
     truncated: input.truncated,
+    ...(operationWatermarks === undefined ? {} : { operationWatermarks }),
+    ...(watermarkState === undefined ? {} : { watermarkState }),
   });
 }

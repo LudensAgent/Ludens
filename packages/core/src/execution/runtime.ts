@@ -10,6 +10,7 @@ import {
   deriveIdempotencyKey,
   type ExecutionJournal,
 } from "@ludens/core/execution/journal.ts";
+import { normalizeProgressGaps } from "@ludens/core/execution/progress-gaps.ts";
 import {
   createProgressIngress,
   type ExecutionProgressIngressMetrics,
@@ -26,8 +27,10 @@ import type {
   ExecutionOrigin,
   ExecutionProgress,
   ExecutionProgressHistory,
+  ExecutionProgressOperationWatermark,
   ExecutionProgressPage,
   ExecutionProgressRecord,
+  ExecutionProgressSequenceGap,
   ExecutionRecoveryReport,
   ExecutionRuntime,
   ExecutionSnapshot,
@@ -863,16 +866,116 @@ export function createExecutionRuntime(
         return { kind: "ignored", reason: "terminal" };
       }
       const history = record.progressHistory;
-      if (
-        history !== undefined &&
-        history.items.some((item) => item.eventId === evidence.eventId)
+      const watermarks = new Map<string, ExecutionProgressOperationWatermark>();
+      let watermarkState: "complete" | "legacy" | undefined;
+      if (history !== undefined) {
+        if (history.operationWatermarks !== undefined) {
+          for (const watermark of history.operationWatermarks) {
+            watermarks.set(watermark.operationId, watermark);
+          }
+          watermarkState = history.watermarkState ?? "legacy";
+        } else if (history.items.length > 0) {
+          // A pre-watermark journal only proves the retained window. Rebuild
+          // a lower-bound watermark and keep the legacy marker; a later
+          // replay reconciliation must not claim the truncated history.
+          watermarkState = "legacy";
+          for (const retained of history.items) {
+            const existing = watermarks.get(retained.operationId);
+            if (
+              existing === undefined ||
+              retained.operationSequence > existing.latestSequence
+            ) {
+              watermarks.set(
+                retained.operationId,
+                Object.freeze({
+                  operationId: retained.operationId,
+                  latestSequence: retained.operationSequence,
+                  latestEventId: retained.eventId,
+                  latestOccurredAt: retained.occurredAt,
+                })
+              );
+            }
+          }
+        }
+      }
+      const watermark = watermarks.get(evidence.operationId);
+      if (watermark !== undefined) {
+        if (evidence.eventId === watermark.latestEventId) {
+          if (evidence.operationSequence === watermark.latestSequence) {
+            await noteIgnored(
+              "progress_ignored",
+              `progress ${evidence.eventId} is a duplicate`
+            );
+            return { kind: "ignored", reason: "duplicate" };
+          }
+          await noteIgnored(
+            "progress_identity_conflict",
+            `progress event identity ${evidence.eventId} reappeared at sequence ${evidence.operationSequence}`
+          );
+          return { kind: "ignored", reason: "identity_conflict" };
+        }
+        if (evidence.operationSequence === watermark.latestSequence) {
+          await noteIgnored(
+            "progress_identity_conflict",
+            `operation ${evidence.operationId} sequence ${evidence.operationSequence} has two identities`
+          );
+          return { kind: "ignored", reason: "identity_conflict" };
+        }
+        if (evidence.operationSequence < watermark.latestSequence) {
+          await noteIgnored(
+            "progress_stale",
+            `operation ${evidence.operationId} sequence ${evidence.operationSequence} is below watermark ${watermark.latestSequence}`
+          );
+          return { kind: "ignored", reason: "stale" };
+        }
+      } else if (
+        watermarks.size >= EXECUTION_LIMITS.maxProgressWatermarks
       ) {
         await noteIgnored(
-          "progress_ignored",
-          `progress ${evidence.eventId} was already persisted`
+          "progress_watermark_limit",
+          `execution ${record.executionId} reached the operation watermark limit`
         );
-        return { kind: "ignored", reason: "duplicate" };
+        return { kind: "ignored", reason: "watermark_limit" };
       }
+      const firstSequence =
+        evidence.firstOperationSequence ?? evidence.operationSequence;
+      const gapRanges: ExecutionProgressSequenceGap[] = [
+        ...(evidence.gaps ?? []),
+      ];
+      if (watermark !== undefined) {
+        if (firstSequence > watermark.latestSequence + 1) {
+          gapRanges.push({
+            fromSequence: watermark.latestSequence + 1,
+            toSequence: firstSequence - 1,
+          });
+        }
+      } else if (firstSequence > 1) {
+        gapRanges.push({
+          fromSequence: 1,
+          toSequence: firstSequence - 1,
+        });
+      }
+      const mergedGaps = normalizeProgressGaps(
+        gapRanges,
+        EXECUTION_LIMITS.maxProgressGaps
+      );
+      const gaps = mergedGaps.gaps;
+      const gapSummaryTruncated =
+        evidence.gapSummaryTruncated === true || mergedGaps.truncated;
+      watermarks.set(
+        evidence.operationId,
+        Object.freeze({
+          operationId: evidence.operationId,
+          latestSequence: evidence.operationSequence,
+          latestEventId: evidence.eventId,
+          latestOccurredAt: evidence.occurredAt,
+        })
+      );
+      const operationWatermarks = Object.freeze(
+        [...watermarks.values()].sort((left, right) =>
+          left.operationId < right.operationId ? -1 : 1
+        )
+      );
       // P6 owns the durable revision. The incoming revision is only an
       // ordering hint: an L4 process restart can reset its counter, so the
       // journal advances monotonically without dropping new eventIds.
@@ -894,10 +997,8 @@ export function createExecutionRuntime(
         ...(evidence.coalescedCount === undefined
           ? {}
           : { coalescedCount: evidence.coalescedCount }),
-        ...(evidence.gaps === undefined ? {} : { gaps: evidence.gaps }),
-        ...(evidence.gapSummaryTruncated === true
-          ? { gapSummaryTruncated: true }
-          : {}),
+        ...(gaps.length === 0 ? {} : { gaps: Object.freeze(gaps) }),
+        ...(gapSummaryTruncated ? { gapSummaryTruncated: true } : {}),
         ...(evidence.stage === undefined ? {} : { stage: evidence.stage }),
         ...(evidence.fraction === undefined
           ? {}
@@ -915,6 +1016,8 @@ export function createExecutionRuntime(
         firstRetainedRevision: items[0]!.revision,
         latestRevision: item.revision,
         truncated: (history?.truncated ?? false) || overflow,
+        operationWatermarks,
+        watermarkState: watermarkState ?? "complete",
       });
       const latest = latestProgressOf({
         ...record,

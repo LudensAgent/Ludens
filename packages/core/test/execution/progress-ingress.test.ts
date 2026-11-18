@@ -374,7 +374,15 @@ test("a terminal event lands during a progress flood and fences later progress",
     await sleep(30);
     const after = await harness.journal.get(executionId);
     assert.equal(after?.progressHistory?.items.length, countAfterTerminal);
-    assert.equal(after?.lastIssue?.code, "progress_after_terminal");
+    assert.equal(after?.lastKnown?.status, "completed");
+    assert.ok(
+      latestMetrics(harness.metrics).rejectedAfterTerminal >= 1,
+    );
+    assert.ok(
+      harness.errors.some((error) =>
+        /terminal admission/.test(String(error)),
+      ),
+    );
   } finally {
     release();
     await harness.runtime.shutdown();
@@ -423,6 +431,10 @@ test("a transient CAS conflict is retried and a persistent failure is diagnosed"
     }
     const record = await conflict.journal.get(executionId);
     assert.equal(record?.progressHistory?.items.length, 1);
+    assert.equal(
+      record?.progressHistory?.operationWatermarks?.[0]?.latestSequence,
+      1,
+    );
     assert.ok(latestMetrics(conflict.metrics).writeRetries >= 1);
   } finally {
     await conflict.runtime.shutdown();
@@ -1028,4 +1040,68 @@ test("more than four coalesced gap ranges are bounded and marked truncated", asy
     release();
     await ingress.shutdown();
   }
+});
+
+test("progress after a failed terminal persistence is rejected", async () => {
+  let terminalAttempts = 0;
+  const processed: string[] = [];
+  const errors: unknown[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async (event) => {
+      processed.push(event.progress?.eventId ?? "");
+      return { kind: "persisted" };
+    },
+    processControl: async (event) => {
+      if (event.type === "completed") {
+        terminalAttempts += 1;
+        throw new Error("journal down");
+      }
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(progressEvent("exec_closed_fence", 1));
+  ingress.push(terminalEvent("exec_closed_fence"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (ingress.metrics().terminalFailures === 1) break;
+    await sleep(5);
+  }
+  assert.equal(terminalAttempts, 3);
+  assert.equal(ingress.metrics().terminalFailures, 1);
+  const processedBefore = processed.length;
+  // The terminal was admitted even though persistence failed; the mailbox may
+  // already be empty, so a fresh mailbox must not reopen progress intake.
+  ingress.push(progressEvent("exec_closed_fence", 2));
+  await sleep(30);
+  assert.equal(processed.length, processedBefore);
+  assert.equal(ingress.metrics().rejectedAfterTerminal, 1);
+  assert.ok(
+    errors.some((error) => /terminal admission/.test(String(error))),
+  );
+  const evidenceDirectory = process.env.LUDENS_EVIDENCE_DIR;
+  if (evidenceDirectory !== undefined) {
+    await mkdir(evidenceDirectory, { recursive: true });
+    await writeFile(
+      join(evidenceDirectory, "e5-gc1-terminal-fence.json"),
+      JSON.stringify(
+        {
+          scenario: "E5-GC1-A terminal admission closing fence",
+          evidenceLevel: "controlled P6 ingress; not real Minecraft E4",
+          commit: process.env.LUDENS_EVIDENCE_COMMIT ?? null,
+          node: process.version,
+          pid: process.pid,
+          terminalAttempts,
+          terminalFailures: ingress.metrics().terminalFailures,
+          rejectedAfterTerminal: ingress.metrics().rejectedAfterTerminal,
+          progressProcessedBeforeLateEvent: processedBefore,
+          progressProcessedAfterLateEvent: processed.length,
+          mailboxReopened: false,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  }
+  await ingress.shutdown();
 });
