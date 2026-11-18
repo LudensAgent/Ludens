@@ -12,6 +12,7 @@ import type {
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
   AdapterOperationLookup,
+  AdapterOperationProgress,
   AdapterOperationRequest,
   AdapterOperationResult,
   AdapterValidationRequest,
@@ -422,6 +423,20 @@ export interface FakeAdapterOptions {
   ) => Promise<AdapterValidationResult>;
   readonly environmentError?: Error;
   readonly implementationError?: Error;
+  /**
+   * Adapter progress support. A fake without this option models an older
+   * adapter that does not implement `subscribeOperationProgress`.
+   */
+  readonly progress?: {
+    /** Events emitted while the named operation is invoking, in order. */
+    readonly onInvoke?: (
+      operationId: string,
+    ) => readonly AdapterOperationProgress[];
+    /** Simulates an Adapter that cannot establish the optional stream. */
+    readonly subscribeThrows?: boolean;
+    /** Simulates a throwing teardown after a valid result. */
+    readonly unsubscribeThrows?: boolean;
+  };
 }
 
 export interface FakeAdapter {
@@ -430,6 +445,8 @@ export interface FakeAdapter {
   readonly reservations: string[];
   readonly settlements: string[];
   readonly implementation: BaseSkillImplementation;
+  /** Emit one progress event outside an invoke (for stale/late tests). */
+  emitProgress(operationId: string, event: AdapterOperationProgress): void;
 }
 
 export function completedResult(
@@ -456,6 +473,18 @@ export function createFakeAdapter(
   const invocations: string[] = [];
   const reservations: string[] = [];
   const settlements: string[] = [];
+  const progressListeners = new Map<
+    string,
+    Set<(event: AdapterOperationProgress) => void>
+  >();
+  const emitProgress = (
+    operationId: string,
+    event: AdapterOperationProgress,
+  ): void => {
+    const listeners = progressListeners.get(operationId);
+    if (listeners === undefined) return;
+    for (const listener of [...listeners]) listener(event);
+  };
   const implementation: BaseSkillImplementation = {
     identity: IMPLEMENTATION,
     ...(options.effects === undefined
@@ -470,6 +499,11 @@ export function createFakeAdapter(
         await new Promise((resolve) =>
           setTimeout(resolve, options.invokeDelayMs),
         );
+      }
+      if (options.progress?.onInvoke !== undefined) {
+        for (const event of options.progress.onInvoke(request.operationId)) {
+          emitProgress(request.operationId, event);
+        }
       }
       if (options.invoke !== undefined) {
         return options.invoke(request);
@@ -526,8 +560,42 @@ export function createFakeAdapter(
             return options.settleEffect!(request);
           },
         }),
+    ...(options.progress === undefined
+      ? {}
+      : {
+          subscribeOperationProgress(
+            operationId: string,
+            listener: (event: AdapterOperationProgress) => void,
+          ) {
+            if (options.progress?.subscribeThrows === true) {
+              throw new Error("progress subscription failed");
+            }
+            const listeners = progressListeners.get(operationId) ?? new Set();
+            listeners.add(listener);
+            progressListeners.set(operationId, listeners);
+            return () => {
+              const current = progressListeners.get(operationId);
+              if (current !== undefined) {
+                current.delete(listener);
+                if (current.size === 0) {
+                  progressListeners.delete(operationId);
+                }
+              }
+              if (options.progress?.unsubscribeThrows === true) {
+                throw new Error("progress unsubscribe failed");
+              }
+            };
+          },
+        }),
   };
-  return { port, invocations, reservations, settlements, implementation };
+  return {
+    port,
+    invocations,
+    reservations,
+    settlements,
+    implementation,
+    emitProgress,
+  };
 }
 
 export const allowAllGrants: SkillGrantAuthority = {

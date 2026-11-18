@@ -67,6 +67,9 @@ function fakeRuntime(
       async getStatus() {
         throw new ExecutionError("unsupported", "not used");
       },
+      async getProgress() {
+        throw new ExecutionError("unsupported", "not used");
+      },
       async cancel() {
         throw new ExecutionError("unsupported", "not used");
       },

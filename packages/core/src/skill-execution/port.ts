@@ -73,6 +73,25 @@ function eventFor(
               : "important_event",
     summary: event.summary,
     resultRefs: [...event.resultRefs],
+    ...(event.progress === undefined
+      ? {}
+      : {
+          progress: {
+            eventId: event.eventId,
+            occurredAt: event.occurredAt,
+            operationId: event.progress.operationId,
+            callId: event.progress.callId,
+            path: event.progress.path,
+            operationSequence: event.progress.operationSequence,
+            ...(event.progress.stage === undefined
+              ? {}
+              : { stage: event.progress.stage }),
+            ...(event.progress.fraction === undefined
+              ? {}
+              : { fraction: event.progress.fraction }),
+            summary: event.summary,
+          },
+        }),
   };
 }
 

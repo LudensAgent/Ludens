@@ -18,6 +18,10 @@ import type {
   ExecutionControlRecord,
   ExecutionNotice,
   ExecutionOrigin,
+  ExecutionProgress,
+  ExecutionProgressHistory,
+  ExecutionProgressPage,
+  ExecutionProgressRecord,
   ExecutionRecoveryReport,
   ExecutionRuntime,
   ExecutionSnapshot,
@@ -38,6 +42,7 @@ import {
   type NoticeDeliveryRecord,
 } from "@ludens/core/execution/types.ts";
 import {
+  EXECUTION_LIMITS,
   validateExecutionAccessContext,
   validateExecutionBinding,
   validateExecutionCancelRequest,
@@ -107,6 +112,30 @@ function isKnownSnapshot(
   return snapshot.status !== "unknown";
 }
 
+/** Latest durable progress derived from the bounded one-owner history. */
+function latestProgressOf(
+  record: ExecutionControlRecord
+): ExecutionProgress | undefined {
+  const items = record.progressHistory?.items;
+  if (items === undefined || items.length === 0) return undefined;
+  const item = items[items.length - 1]!;
+  return {
+    ...(item.stage === undefined ? {} : { stage: item.stage }),
+    ...(item.fraction === undefined ? {} : { fraction: item.fraction }),
+    summary: item.summary,
+  };
+}
+
+/** A status snapshot never erases the latest durable ordinary progress. */
+function withLatestProgress(
+  record: ExecutionControlRecord,
+  snapshot: ExecutionSnapshot
+): ExecutionSnapshot {
+  if (snapshot.progress !== undefined) return snapshot;
+  const progress = latestProgressOf(record);
+  return progress === undefined ? snapshot : { ...snapshot, progress };
+}
+
 function synthesizeSnapshot(
   record: ExecutionControlRecord
 ): ExecutionSnapshot {
@@ -116,6 +145,7 @@ function synthesizeSnapshot(
     record.knowledge === "unknown" && record.phase === "accepted"
       ? "unknown"
       : phaseStatus(record);
+  const progress = latestProgressOf(record);
   return {
     executionId: record.executionId,
     status,
@@ -128,6 +158,44 @@ function synthesizeSnapshot(
         ? `Execution ${record.executionId} is unknown; the last confirmed state was ${record.lastKnown?.status ?? "unavailable"}.`
         : (record.lastKnown?.summary ??
           `Execution ${record.executionId} is ${status}.`),
+    ...(progress === undefined ? {} : { progress }),
+  };
+}
+
+function encodeProgressCursor(
+  executionId: string,
+  latestRevision: number,
+  afterRevision: number
+): string {
+  return `${latestRevision}:${afterRevision}:${encodeURIComponent(executionId)}`;
+}
+
+function decodeProgressCursor(cursor: string): {
+  executionId: string;
+  latestRevision: number;
+  afterRevision: number;
+} {
+  const parts = cursor.split(":");
+  if (parts.length !== 3) {
+    throw invalidExecutionInput("progress cursor is invalid");
+  }
+  const [latestRaw, afterRaw, encoded] = parts as [string, string, string];
+  if (!/^\d+$/.test(latestRaw) || !/^\d+$/.test(afterRaw)) {
+    throw invalidExecutionInput("progress cursor is invalid");
+  }
+  let executionId: string;
+  try {
+    executionId = decodeURIComponent(encoded);
+  } catch {
+    throw invalidExecutionInput("progress cursor is invalid");
+  }
+  if (executionId.length === 0) {
+    throw invalidExecutionInput("progress cursor is invalid");
+  }
+  return {
+    executionId,
+    latestRevision: Number(latestRaw),
+    afterRevision: Number(afterRaw),
   };
 }
 
@@ -621,7 +689,7 @@ export function createExecutionRuntime(
             ? "accepted"
             : record.phase,
         knowledge: "known",
-        lastKnown: snapshot,
+        lastKnown: withLatestProgress(record, snapshot),
         notifications: addedNotice
           ? [...record.notifications, pendingNotice(terminalNotice)]
           : record.notifications,
@@ -711,6 +779,122 @@ export function createExecutionRuntime(
     });
   };
 
+  /**
+   * Persist one ordinary progress record. It updates the bounded history and
+   * the latest snapshot projection in a single CAS, never creates a Notice
+   * and never starts a turn. Terminal executions and stale/duplicate
+   * revisions are fenced off.
+   */
+  const applyProgress = async (
+    event: ExternalExecutionEvent
+  ): Promise<void> => {
+    const evidence = event.progress;
+    if (evidence === undefined) return;
+    await withExecutionLock(event.executionId, async () => {
+      const record = await journal.get(event.executionId);
+      if (record === null) {
+        throw new ExecutionError(
+          "execution_not_found",
+          `execution ${event.executionId} does not exist`
+        );
+      }
+      if (
+        record.binding.portId !== binding.portId ||
+        record.binding.scopeId !== binding.scopeId
+      ) {
+        throw new ExecutionError(
+          "binding_mismatch",
+          `execution ${event.executionId} belongs to another binding`
+        );
+      }
+      const noteIgnored = async (
+        code: string,
+        message: string
+      ): Promise<void> => {
+        // A duplicate flood must not create one journal write per dropped
+        // event; the first ignored event of a code leaves the diagnostic.
+        if (record.lastIssue?.code === code) return;
+        const ignored: ExecutionControlRecord = {
+          ...record,
+          version: record.version + 1,
+          updatedAt: clock(),
+          lastIssue: { code, message },
+        };
+        try {
+          await journal.compareAndSet(ignored, record.version);
+          await remember(ignored);
+        } catch {
+          // A diagnostic write failure cannot make ignored progress durable.
+        }
+      };
+      if (isExecutionClosed(record)) {
+        await noteIgnored(
+          "progress_after_terminal",
+          `progress ${evidence.eventId} arrived after the execution was closed`
+        );
+        return;
+      }
+      const history = record.progressHistory;
+      if (
+        history !== undefined &&
+        (history.items.some((item) => item.eventId === evidence.eventId) ||
+          event.revision <= history.latestRevision)
+      ) {
+        await noteIgnored(
+          "progress_ignored",
+          `progress ${evidence.eventId} was a duplicate or did not advance revision ${history.latestRevision}`
+        );
+        return;
+      }
+      const item: ExecutionProgressRecord = Object.freeze({
+        eventId: evidence.eventId,
+        revision: event.revision,
+        occurredAt: evidence.occurredAt,
+        operationId: evidence.operationId,
+        callId: evidence.callId,
+        path: evidence.path,
+        operationSequence: evidence.operationSequence,
+        ...(evidence.stage === undefined ? {} : { stage: evidence.stage }),
+        ...(evidence.fraction === undefined
+          ? {}
+          : { fraction: evidence.fraction }),
+        summary: evidence.summary,
+      });
+      const appended = [...(history?.items ?? []), item];
+      const overflow =
+        appended.length > EXECUTION_LIMITS.maxProgressHistory;
+      const items = overflow
+        ? appended.slice(-EXECUTION_LIMITS.maxProgressHistory)
+        : appended;
+      const nextHistory: ExecutionProgressHistory = Object.freeze({
+        items: Object.freeze(items),
+        firstRetainedRevision: items[0]!.revision,
+        latestRevision: item.revision,
+        truncated: (history?.truncated ?? false) || overflow,
+      });
+      const latest = latestProgressOf({
+        ...record,
+        progressHistory: nextHistory,
+      })!;
+      const next: ExecutionControlRecord = {
+        ...record,
+        version: record.version + 1,
+        updatedAt: clock(),
+        progressHistory: nextHistory,
+        ...(record.lastKnown === undefined
+          ? {}
+          : {
+              lastKnown: {
+                ...record.lastKnown,
+                progress: latest,
+              },
+            }),
+      };
+      await journal.compareAndSet(next, record.version);
+      await remember(next);
+    });
+  };
+
   const handlePortEvent = async (
     raw: ExternalExecutionEvent
   ): Promise<void> => {
@@ -722,6 +906,24 @@ export function createExecutionRuntime(
       if (event.type === "important_event") {
         await recordImportantNotice(event);
         return;
+      }
+      if (event.progress !== undefined) {
+        let lastError: unknown;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await applyProgress(event);
+            return;
+          } catch (error) {
+            lastError = error;
+            if (
+              !isExecutionError(error) ||
+              error.code !== "stale_snapshot"
+            ) {
+              throw error;
+            }
+          }
+        }
+        throw lastError;
       }
       const snapshot =
         (event.snapshot === undefined
@@ -1435,6 +1637,96 @@ export function createExecutionRuntime(
     }
   };
 
+  const getProgress = async (
+    executionId: string,
+    rawAccess: ExecutionAccessContext,
+    input: {
+      cursor?: string;
+      limit?: number;
+      signal?: AbortSignal;
+    } = {}
+  ): Promise<ExecutionProgressPage> => {
+    if (isAborted(input.signal)) {
+      throw new ExecutionError(
+        "cancelled",
+        "progress request was cancelled"
+      );
+    }
+    const access = validateExecutionAccessContext(rawAccess);
+    const limit = input.limit ?? 20;
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > EXECUTION_LIMITS.maxProgressPage
+    ) {
+      throw invalidExecutionInput(
+        `progress limit must be between 1 and ${EXECUTION_LIMITS.maxProgressPage}`
+      );
+    }
+    const record = await journal.get(executionId);
+    if (record === null) {
+      throw new ExecutionError(
+        "execution_not_found",
+        `execution ${executionId} does not exist`
+      );
+    }
+    assertAccess(access, record.origin);
+    if (
+      record.binding.portId !== binding.portId ||
+      record.binding.scopeId !== binding.scopeId
+    ) {
+      throw new ExecutionError(
+        "binding_mismatch",
+        `execution ${executionId} belongs to another binding`
+      );
+    }
+    const history = record.progressHistory ?? {
+      items: [] as readonly ExecutionProgressRecord[],
+      firstRetainedRevision: 0,
+      latestRevision: 0,
+      truncated: false,
+    };
+    let afterRevision = 0;
+    if (input.cursor !== undefined) {
+      const cursor = decodeProgressCursor(input.cursor);
+      if (cursor.executionId !== executionId) {
+        throw invalidExecutionInput(
+          "progress cursor belongs to another execution"
+        );
+      }
+      if (cursor.latestRevision !== history.latestRevision) {
+        throw new ExecutionError(
+          "stale_cursor",
+          "progress history changed since this cursor was issued"
+        );
+      }
+      afterRevision = cursor.afterRevision;
+    }
+    const items = history.items
+      .filter((item) => item.revision > afterRevision)
+      .slice(0, limit);
+    const last = items[items.length - 1];
+    const hasMore =
+      last !== undefined &&
+      history.items.some((item) => item.revision > last.revision);
+    return {
+      executionId,
+      items,
+      firstRetainedRevision: history.firstRetainedRevision,
+      latestRevision: history.latestRevision,
+      truncated: history.truncated,
+      ...(hasMore
+        ? {
+            nextCursor: encodeProgressCursor(
+              executionId,
+              history.latestRevision,
+              last.revision
+            ),
+          }
+        : {}),
+    };
+  };
+
   const cancel = async (
     executionId: string,
     rawRequest: unknown,
@@ -2140,6 +2432,7 @@ export function createExecutionRuntime(
   return {
     start,
     getStatus,
+    getProgress,
     cancel,
     list,
     recover,

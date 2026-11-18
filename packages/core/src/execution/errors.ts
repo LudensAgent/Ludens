@@ -14,6 +14,7 @@ export type ExecutionErrorCode =
   | "cancellation_unconfirmed"
   | "unsupported"
   | "stale_snapshot"
+  | "stale_cursor"
   | "terminal_conflict"
   | "cancelled"
   | "internal_error";

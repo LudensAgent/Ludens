@@ -62,10 +62,26 @@ function snapshotContent(snapshot: ExecutionSnapshot): ToolHandlerResult {
     snapshot.resultRefs === undefined || snapshot.resultRefs.length === 0
       ? ""
       : ` resultRefs: ${snapshot.resultRefs.join(", ")}`;
+  const progress =
+    snapshot.progress === undefined
+      ? ""
+      : (() => {
+          const detail = [
+            ...(snapshot.progress.stage === undefined
+              ? []
+              : [snapshot.progress.stage]),
+            ...(snapshot.progress.fraction === undefined
+              ? []
+              : [`${Math.round(snapshot.progress.fraction * 100)}%`]),
+          ];
+          return ` Latest progress: ${snapshot.progress.summary}${
+            detail.length === 0 ? "" : ` (${detail.join(", ")})`
+          }.`;
+        })();
   return {
     status: "completed",
     content: bounded(
-      `Execution ${snapshot.executionId} is ${snapshot.status}. ${snapshot.summary}${refs}`,
+      `Execution ${snapshot.executionId} is ${snapshot.status}. ${snapshot.summary}${refs}${progress}`,
     ),
     externalExecutionId: snapshot.executionId,
     metadata: {
@@ -76,6 +92,9 @@ function snapshotContent(snapshot: ExecutionSnapshot): ToolHandlerResult {
       ...(snapshot.error === undefined
         ? {}
         : { errorCode: snapshot.error.code }),
+      ...(snapshot.progress === undefined
+        ? {}
+        : { progress: { ...snapshot.progress } }),
     },
   };
 }
