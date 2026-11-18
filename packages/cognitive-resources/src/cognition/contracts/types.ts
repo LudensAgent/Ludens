@@ -471,12 +471,15 @@ export interface CognitiveModuleEvent {
 export const COGNITIVE_REFLECTION_REQUEST_KEYS = [
   "context",
   "topic",
+  "moduleIds",
   "budget",
 ] as const;
 
 export interface CognitiveReflectionRequest {
   readonly context: CognitiveCallContext;
   readonly topic: string;
+  /** If present, only these activated modules are asked. */
+  readonly moduleIds?: readonly string[];
   readonly budget?: CognitiveBudget;
 }
 

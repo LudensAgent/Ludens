@@ -795,7 +795,13 @@ test("event handling covers timeouts, module errors and no handlers", async () =
   });
   assert.equal(noneResult.accepted, false);
   assert.equal(noneResult.modules.length, 0);
-  assert.equal(noneResult.diagnostics.completeness, "complete");
+  assert.equal(noneResult.diagnostics.completeness, "partial");
+  assert.equal(
+    noneResult.diagnostics.issues.some(
+      (issue) => issue.code === "no_active_modules",
+    ),
+    true,
+  );
 });
 
 test("reflection covers missing modules, details, budgets, timeouts and errors", async () => {

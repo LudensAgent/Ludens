@@ -46,6 +46,8 @@ import {
   BLUEPRINT_LEVEL_KEYS,
   BLUEPRINT_PROVENANCE_KEYS,
   BLUEPRINT_RELATION_KEYS,
+  BLUEPRINT_DETAIL_LEVELS,
+  BLUEPRINT_DOMAIN_EXTENSION_KEYS,
   BLUEPRINT_REPRESENTATION_KINDS,
   BLUEPRINT_REVISION_INPUT_KEYS,
   BLUEPRINT_REVISION_KEYS,
@@ -54,6 +56,8 @@ import {
   type Blueprint,
   type BlueprintAttribute,
   type BlueprintComponent,
+  type BlueprintDetailLevel,
+  type BlueprintDomainExtensionRef,
   type BlueprintIntent,
   type BlueprintLevel,
   type BlueprintProvenance,
@@ -184,6 +188,63 @@ export function parseBlueprintRepresentation(
       ...(note === undefined ? {} : { note }),
     });
   }
+  if (kind === "extension") {
+    assertKnownKeys(
+      object,
+      [
+        "kind",
+        "extensionId",
+        "schemaId",
+        "schemaRevision",
+        "frameRef",
+        "contentRef",
+        "note",
+      ],
+      path,
+    );
+    const contentRef =
+      object.contentRef === undefined
+        ? undefined
+        : parseResourceRef(object.contentRef, `${path}.contentRef`);
+    if (
+      contentRef !== undefined &&
+      contentRef.revision === undefined &&
+      contentRef.contentHash === undefined
+    ) {
+      throw invalid(
+        `${path}.contentRef`,
+        "must carry a revision or contentHash anchor",
+      );
+    }
+    return deepFreeze({
+      kind,
+      extensionId: readBoundedString(
+        object.extensionId,
+        `${path}.extensionId`,
+        500,
+      ),
+      schemaId: readBoundedString(
+        object.schemaId,
+        `${path}.schemaId`,
+        500,
+      ),
+      schemaRevision: readBoundedString(
+        object.schemaRevision,
+        `${path}.schemaRevision`,
+        200,
+      ),
+      ...(object.frameRef === undefined
+        ? {}
+        : {
+            frameRef: parseResourceRef(
+              object.frameRef,
+              `${path}.frameRef`,
+            ),
+          }),
+      ...(contentRef === undefined ? {} : { contentRef }),
+      ...(note === undefined ? {} : { note }),
+    });
+  }
   if (kind === "native-geometry") {
     assertKnownKeys(
       object,
@@ -261,6 +322,7 @@ export function parseBlueprintComponent(
   const object = readRecord(value, path);
   assertKnownKeys(object, BLUEPRINT_COMPONENT_KEYS, path);
   const role = readOptionalString(object, "role", path, MAX_ID_CHARS);
+  const levelRef = readOptionalString(object, "levelRef", path, MAX_ID_CHARS);
   const attributes =
     object.attributes === undefined
       ? undefined
@@ -302,6 +364,7 @@ export function parseBlueprintComponent(
       MAX_TEXT_CHARS,
     ),
     ...(role === undefined ? {} : { role }),
+    ...(levelRef === undefined ? {} : { levelRef }),
     ...(object.bounds === undefined
       ? {}
       : { bounds: parseSpatialBounds(object.bounds, `${path}.bounds`) }),
@@ -540,6 +603,22 @@ function assertDesignBasis(
   }
 }
 
+export function parseBlueprintDomainExtension(
+  value: unknown,
+  path = "domainExtension",
+): BlueprintDomainExtensionRef {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, BLUEPRINT_DOMAIN_EXTENSION_KEYS, path);
+  return deepFreeze({
+    domainId: readBoundedString(object.domainId, `${path}.domainId`, 500),
+    schemaRevision: readBoundedString(
+      object.schemaRevision,
+      `${path}.schemaRevision`,
+      200,
+    ),
+  });
+}
+
 interface BlueprintRevisionBody {
   readonly id: string;
   readonly revision: string;
@@ -549,6 +628,8 @@ interface BlueprintRevisionBody {
   readonly constraints: readonly ProjectConstraint[];
   readonly validation: readonly ValidationCondition[];
   readonly representation: BlueprintRepresentation;
+  readonly domainExtension?: BlueprintDomainExtensionRef;
+  readonly detailLevel?: BlueprintDetailLevel;
   readonly provenance: BlueprintProvenance;
   readonly createdAt: number;
 }
@@ -615,6 +696,48 @@ function parseRevisionBody(
       `${path}.components[${index}]`,
     ),
   );
+  const levelIds =
+    representation.kind === "layered"
+      ? new Set(representation.levels.map((level) => level.id))
+      : undefined;
+  components.forEach((component, index) => {
+    if (levelIds === undefined) {
+      if (component.levelRef !== undefined) {
+        throw invalid(
+          `${path}.components[${index}].levelRef`,
+          "must be absent for non-layered representations",
+        );
+      }
+      return;
+    }
+    if (component.levelRef === undefined) {
+      throw invalid(
+        `${path}.components[${index}].levelRef`,
+        "must be present for a layered representation",
+      );
+    }
+    if (!levelIds.has(component.levelRef)) {
+      throw invalid(
+        `${path}.components[${index}].levelRef`,
+        `references unknown level ${component.levelRef}`,
+      );
+    }
+  });
+  const domainExtension =
+    object.domainExtension === undefined
+      ? undefined
+      : parseBlueprintDomainExtension(
+          object.domainExtension,
+          `${path}.domainExtension`,
+        );
+  const detailLevel =
+    object.detailLevel === undefined
+      ? undefined
+      : readOneOf(
+          object.detailLevel,
+          BLUEPRINT_DETAIL_LEVELS,
+          `${path}.detailLevel`,
+        );
   const provenance = parseBlueprintProvenance(
     object.provenance,
     `${path}.provenance`,
@@ -634,6 +757,8 @@ function parseRevisionBody(
     constraints,
     validation,
     representation,
+    ...(domainExtension === undefined ? {} : { domainExtension }),
+    ...(detailLevel === undefined ? {} : { detailLevel }),
     provenance,
     createdAt: readNonNegativeInteger(
       object.createdAt,

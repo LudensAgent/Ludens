@@ -731,6 +731,14 @@ export function parseCognitiveProject(
           "plan",
           `${path}.currentPlanRef`,
         );
+  const currentBlueprintRef =
+    object.currentBlueprintRef === undefined
+      ? undefined
+      : parseExactRevisionRef(
+          object.currentBlueprintRef,
+          "blueprint",
+          `${path}.currentBlueprintRef`,
+        );
 
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
@@ -750,6 +758,7 @@ export function parseCognitiveProject(
     progress,
     evidence,
     ...(currentPlanRef === undefined ? {} : { currentPlanRef }),
+    ...(currentBlueprintRef === undefined ? {} : { currentBlueprintRef }),
     createdAt,
     updatedAt,
   });
@@ -790,6 +799,9 @@ export function parseProjectDraft(
       ...(object.currentPlanRef === undefined
         ? {}
         : { currentPlanRef: object.currentPlanRef }),
+      ...(object.currentBlueprintRef === undefined
+        ? {}
+        : { currentBlueprintRef: object.currentBlueprintRef }),
       createdAt: at,
       updatedAt: at,
     },
@@ -814,6 +826,7 @@ const CREATE_PROJECT_KEYS = [
   "progress",
   "evidence",
   "currentPlanRef",
+  "currentBlueprintRef",
   "at",
 ] as const satisfies readonly (keyof CreateProjectInput)[];
 

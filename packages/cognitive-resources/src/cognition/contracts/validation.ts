@@ -522,6 +522,16 @@ export function parseCognitiveReflectionRequest(
   return deepFreeze({
     context: parseCognitiveCallContext(object.context, `${path}.context`),
     topic: readBoundedString(object.topic, `${path}.topic`, MAX_SUMMARY_CHARS),
+    ...(object.moduleIds === undefined
+      ? {}
+      : {
+          moduleIds: readStringArray(
+            object.moduleIds,
+            `${path}.moduleIds`,
+            MAX_ARRAY_ENTRIES,
+            MAX_ID_CHARS,
+          ),
+        }),
     ...(object.budget === undefined
       ? {}
       : { budget: parseCognitiveBudget(object.budget, `${path}.budget`) }),

@@ -783,6 +783,24 @@ test("asset store rejects cross-project references when targets are stored", () 
   const restored = store({ snapshot: sameProject.snapshot() });
   assert.equal(restored.query({}).items.length, 2);
 
+  expectInvalid(
+    () =>
+      assetStore.put({
+        type: "project",
+        value: {
+          ...project("project-2", "Second", 1),
+          currentBlueprintRef: {
+            providerId: "cognitive",
+            resourceType: "blueprint",
+            resourceId: "blueprint-1",
+            revision: "rev-1",
+          },
+        },
+      }),
+    "asset.currentBlueprintRef",
+    "project referencing another project's blueprint",
+  );
+
   assetStore.put({ type: "plan", value: plan() });
   expectInvalid(
     () =>

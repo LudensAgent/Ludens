@@ -326,6 +326,7 @@ export const COGNITIVE_PROJECT_KEYS = [
   "progress",
   "evidence",
   "currentPlanRef",
+  "currentBlueprintRef",
   "createdAt",
   "updatedAt",
 ] as const;
@@ -347,6 +348,8 @@ export interface CognitiveProject {
   readonly evidence: readonly EvidenceRef[];
   /** Reference to the current plan version; the plan stays in its own asset. */
   readonly currentPlanRef?: ResourceRef;
+  /** Reference to the selected exact Blueprint revision, if any. */
+  readonly currentBlueprintRef?: ResourceRef;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -364,6 +367,7 @@ export interface CreateProjectInput {
   readonly progress?: ProjectProgress;
   readonly evidence?: readonly EvidenceRef[];
   readonly currentPlanRef?: ResourceRef;
+  readonly currentBlueprintRef?: ResourceRef;
   /** Creation time; also becomes the initial `updatedAt`. */
   readonly at: number;
 }
