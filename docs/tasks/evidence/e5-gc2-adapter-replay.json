@@ -1,0 +1,39 @@
+{
+  "scenario": "E5-GC2-A bounded adapter progress replay",
+  "evidenceLevel": "adapter ledger + production file store + production port; not real Minecraft E4",
+  "commit": "6b81960",
+  "node": "v24.14.1",
+  "pid": 109532,
+  "operationId": "op-replay-pages",
+  "latestSequence": 5,
+  "firstRetainedSequence": 1,
+  "environmentRevision": "minecraft-env:1:ready:overworld:world.progress",
+  "pages": [
+    {
+      "limit": 2,
+      "sequences": [
+        1,
+        2
+      ],
+      "truncated": true,
+      "nextCursor": true
+    },
+    {
+      "cursor": "first.nextCursor",
+      "sequences": [
+        3,
+        4
+      ],
+      "truncated": true,
+      "nextCursor": true
+    },
+    {
+      "cursor": "second.nextCursor",
+      "sequences": [
+        5
+      ],
+      "truncated": false,
+      "nextCursor": false
+    }
+  ]
+}

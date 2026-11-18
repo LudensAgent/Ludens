@@ -176,6 +176,94 @@ export interface AdapterOperationProgress {
   readonly summary: string;
 }
 
+/**
+ * One bounded, read-only replay page of an operation's persisted progress.
+ *
+ * `events` are ascending and contain only events the Adapter actually
+ * persisted; a retention gap is reported through `firstRetainedSequence` and
+ * `retentionGap`, never filled with inferred events. `hasMore` describes only
+ * pagination. `environmentRevision` is the
+ * admission snapshot of the operation, not the current environment: replay is
+ * evidence about the past and stays readable after a reconnect.
+ */
+export interface AdapterOperationProgressReplayPage {
+  readonly operationId: string;
+  readonly environmentRevision: string;
+  /** Latest persisted sequence; 0 when no progress was retained. */
+  readonly latestSequence: number;
+  /** Lowest retained sequence, or null when nothing is retained. */
+  readonly firstRetainedSequence: number | null;
+  readonly events: readonly AdapterOperationProgress[];
+  /**
+   * True when the requested position predates the retained window, so
+   * persisted history before it was dropped by Adapter retention. This is the
+   * only field a reconciler may turn into a gap marker; it never means
+   * "another page exists".
+   */
+  readonly retentionGap: boolean;
+  /** True when further events follow this page. */
+  readonly hasMore: boolean;
+  /** Opaque continuation cursor; null when no newer event follows the page. */
+  readonly nextCursor: string | null;
+}
+
+/**
+ * Request exactly one replay page. Use either `afterSequence` or `cursor`, not
+ * both. `limit` is bounded by the Adapter and is a request, not a guarantee.
+ * Replay never invokes, executes a primitive, changes phase/result/effects, or
+ * creates an event.
+ */
+export interface AdapterOperationProgressReplayRequest {
+  readonly operationId: string;
+  /** Return events with sequence strictly greater than this value. */
+  readonly afterSequence?: number;
+  /** Opaque cursor returned by a previous page. */
+  readonly cursor?: string;
+  /** Requested page size; the Adapter bounds it. */
+  readonly limit?: number;
+}
+
+/**
+ * Replay result. A non-page result never carries events. `invalid_cursor`
+ * states why a cursor could not be used (malformed, foreign operation, or
+ * stale encoding); it is a fact about the request, not a retention gap.
+ */
+export type AdapterOperationProgressReplay =
+  | {
+      readonly kind: "page";
+      readonly page: AdapterOperationProgressReplayPage;
+    }
+  | {
+      readonly kind: "unknown_operation";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      /**
+       * The record may exist but cannot be read safely: the store failed, or
+       * the record belongs to another binding and must stay hidden. Never
+       * treat this as absence or as zero progress.
+       */
+      readonly kind: "unavailable";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "invalid_request";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "invalid_cursor";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly operationId: string;
+      readonly reason: string;
+    };
+
 /*
  * L4 may further bound the lifecycle summary (512 UTF-8 bytes) so a runtime
  * event stays small; the Adapter's persisted event keeps its own bound.
@@ -219,6 +307,20 @@ export interface SkillAdapterPort {
     operationId: string,
     listener: (event: AdapterOperationProgress) => void,
   ): () => void;
+
+  /**
+   * Read one bounded page of persisted progress for reconciliation. Optional:
+   * an Adapter without this method simply cannot be replayed; the caller must
+   * report the missing capability instead of assuming zero progress.
+   *
+   * The read is operation-scoped, read-only, and never proves completion. It
+   * must not invoke, execute a primitive, change phase/result/effects, or
+   * synthesize events; a retention gap is reported, not filled.
+   */
+  readOperationProgress?(
+    request: AdapterOperationProgressReplayRequest,
+    signal?: AbortSignal,
+  ): Promise<AdapterOperationProgressReplay>;
 
   /**
    * Reserve before dispatch. The same operationId may be reserved again after

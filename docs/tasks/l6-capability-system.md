@@ -4107,7 +4107,7 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 | E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json` |
 | E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
-| E5-GC2-A Adapter Progress Replay | NOT STARTED | — | — |
+| E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1`（contract）+ `6b81960`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B P6 Replay Reconciliation | NOT STARTED | — | — |
 | E5-GC2-C Disconnect / Reconnect | NOT STARTED | — | — |
 | E5-GC2-D Shutdown / Cancellation | NOT STARTED | — | — |
@@ -4201,3 +4201,24 @@ Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。
 - `code-review` Round 1 Standards FAIL、Spec PASS（partial），修复后
   Round 2 双轴 PASS；无剩余 blocking finding。
 - 下一步：E5-GC2-A Adapter Progress Replay。
+
+### E5-GC2-A Adapter Replay 记录
+
+- 合同：`398d359` 可选 `readOperationProgress`；`d69f4ad` 增加
+  `unavailable`（区分读取失败/foreign binding 与不存在）；
+  `4a044f1` 文档措辞。工件由 `4a044f1` 生成，execution sha256
+  `415d1894...` 安装到 Adapter。
+- Adapter `6b81960`：ledger.readProgress + port 委托；limit 32/64、
+  afterSequence 排他、operation-bound cursor、malformed/version/
+  foreign 原因、retention gap 精确、admission environmentRevision、
+  纯读不迁移 legacy。
+- 测试 7/7（12 例失败表、clamp、abort、legacy、store 读失败）；
+  全量 Adapter 631/631，typecheck exit 0；ledger 96.66–97.01 /
+  95.67–95.71 / 100；port 100/96.15/100。
+- 证据 `docs/tasks/evidence/e5-gc2-adapter-replay.json`（commit
+  `6b81960`）；受控 ledger + 生产 store + 生产 port，不是真实 E4。
+- `code-review` 双轴 Round 1 Standards FAIL、Spec PASS（partial），
+  修复后 Round 2 双轴 PASS。
+- 合同提交先于审查（工件构建只接受已提交 SHA）；审查覆盖合同提交，
+  `d69f4ad` 为审查修复。
+- 下一步：E5-GC2-B P6 Replay Reconciliation。
