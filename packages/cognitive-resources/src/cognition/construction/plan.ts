@@ -77,15 +77,72 @@ function issue(
 
 function diagnostics(
   truncated: boolean,
+  incomplete: boolean,
   issues: readonly ResourceIssue[],
 ): ResourceDiagnostics {
   return {
-    completeness: truncated ? "partial" : "complete",
+    completeness: truncated || incomplete ? "partial" : "complete",
     failedProviderIds: [],
     notQueriedProviderIds: [],
     truncated,
     issues: [...issues],
   };
+}
+
+/**
+ * Stable topological candidate ordering. Dependencies decide precedence;
+ * `candidateRank` then declaration order break ties. The result is analysis
+ * order only and never becomes an execution queue.
+ */
+function orderCandidateTasks(
+  tasks: readonly ConstructionTaskInput[],
+): readonly ConstructionTaskInput[] {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const index = new Map(tasks.map((task, position) => [task.id, position]));
+  const indegree = new Map(tasks.map((task) => [task.id, 0]));
+  const successors = new Map<string, string[]>(
+    tasks.map((task) => [task.id, []]),
+  );
+  for (const task of tasks) {
+    for (const prerequisite of task.prerequisites ?? []) {
+      const from = prerequisite.from;
+      const to = prerequisite.to;
+      if (
+        from.kind !== "task" ||
+        to.kind !== "task" ||
+        from.id === to.id ||
+        !byId.has(from.id) ||
+        !byId.has(to.id)
+      ) {
+        continue;
+      }
+      indegree.set(to.id, indegree.get(to.id)! + 1);
+      successors.get(from.id)!.push(to.id);
+    }
+  }
+  const ready = tasks.filter((task) => indegree.get(task.id) === 0);
+  const order: ConstructionTaskInput[] = [];
+  while (ready.length > 0) {
+    ready.sort((left, right) => {
+      const rank =
+        (left.candidateRank ?? 0) - (right.candidateRank ?? 0);
+      return rank !== 0 ? rank : index.get(left.id)! - index.get(right.id)!;
+    });
+    const next = ready.shift()!;
+    order.push(next);
+    for (const successor of successors.get(next.id)!) {
+      const remaining = indegree.get(successor)! - 1;
+      indegree.set(successor, remaining);
+      if (remaining === 0) {
+        ready.push(byId.get(successor)!);
+      }
+    }
+  }
+  if (order.length !== tasks.length) {
+    // assertTaskGraph rejects cycles first; this guards internal misuse.
+    throw invalid("revision.tasks", "must not contain a task dependency cycle");
+  }
+  return order;
 }
 
 function filterDroppedPrerequisites(
@@ -479,8 +536,13 @@ function buildRevision(
   input: ConstructionPlanRevisionInput,
 ): ConstructionPlanRevision {
   const maxTasks: number = input.maxTasks!;
+  // Budget truncation stays declaration-stable; candidate order is a separate
+  // analysis field and never changes which work items survive the budget.
   const truncated = input.tasks.length > maxTasks;
   const retained = truncated ? input.tasks.slice(0, maxTasks) : input.tasks;
+  const candidateOrder = orderCandidateTasks(retained).map(
+    (task) => task.id,
+  );
   const retainedIds = new Set(retained.map((task) => task.id));
   const filtered = filterDroppedPrerequisites(retained, retainedIds);
   if (filtered.droppedPrerequisites.length > MAX_DERIVED_ENTRIES) {
@@ -520,6 +582,19 @@ function buildRevision(
       issue("budget_exhausted", `task budget ${maxTasks} reached`),
     );
   }
+  const incomplete =
+    (input.unknowns?.length ?? 0) > 0 ||
+    (input.unsupported?.length ?? 0) > 0 ||
+    !estimate.estimate.complete;
+  if (incomplete) {
+    issues.push(
+      issue(
+        "information_incomplete",
+        "planner reported unknowns/unsupported conditions or the resource estimate is incomplete",
+        true,
+      ),
+    );
+  }
   const tasksWithStatus: ConstructionTask[] = tasks.map((task) => {
     const taskBlockers = blockers.filter(
       (blocker) => blocker.taskId === task.id,
@@ -534,6 +609,7 @@ function buildRevision(
       constraints: task.constraints!,
       validation: task.validation!,
       capabilityRequirements: task.capabilityRequirements!,
+      expectedEffects: task.expectedEffects ?? [],
       status: taskBlockers.length > 0 ? "blocked" : "planned",
       blockers: taskBlockers,
       ...(task.evidence === undefined ? {} : { evidence: task.evidence }),
@@ -555,14 +631,20 @@ function buildRevision(
     blueprintRef: input.blueprintRef,
     phases: input.phases,
     tasks: tasksWithStatus,
+    candidateOrder,
     materialRequirements: materials.requirements,
     capabilityRequirements,
     constraints: input.constraints!,
     validation: input.validation!,
+    // The revision parser always materializes these arrays.
+    assumptions: input.assumptions!,
+    unknowns: input.unknowns!,
+    unsupported: input.unsupported!,
     resourceEstimate: estimate.estimate,
     blockers,
     evidence: input.evidence!,
-    diagnostics: diagnostics(truncated, issues),
+    diagnostics: diagnostics(truncated, incomplete, issues),
+    ...(input.replan === undefined ? {} : { replan: input.replan }),
     ...(truncation === undefined ? {} : { truncation }),
     createdAt: input.createdAt,
   });

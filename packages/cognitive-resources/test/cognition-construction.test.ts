@@ -261,6 +261,8 @@ test("unknown resources stay unknown and do not block tasks", () => {
   assert.equal(revision.blockers.length, 0);
   assert.equal(revision.resourceEstimate.complete, false);
   assert.deepEqual(revision.resourceEstimate.unknownEntryIds, ["estimate-0"]);
+  assert.equal(revision.diagnostics.completeness, "partial");
+  assert.equal(revision.diagnostics.truncated, false);
   assert.equal(
     revision.diagnostics.issues.some(
       (issue) => issue.code === "resource_unknown",

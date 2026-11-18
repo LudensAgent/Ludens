@@ -5,3 +5,5 @@
 
 export * from "@ludens/cognitive-resources/cognition/construction/types";
 export * from "@ludens/cognitive-resources/cognition/construction/plan";
+export * from "@ludens/cognitive-resources/cognition/construction/domain";
+export * from "@ludens/cognitive-resources/cognition/construction/impact";
