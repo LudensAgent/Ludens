@@ -19,7 +19,14 @@
     "./world/*": "./src/world/*.ts",
     "./spatial": "./src/spatial/index.ts",
     "./spatial/contracts": "./src/spatial/contracts/index.ts",
-    "./spatial/*": "./src/spatial/*.ts"
+    "./spatial/*": "./src/spatial/*.ts",
+    "./cognition": "./src/cognition/index.ts",
+    "./cognition/contracts": "./src/cognition/contracts/index.ts",
+    "./cognition/projects": "./src/cognition/projects/index.ts",
+    "./cognition/planning": "./src/cognition/planning/index.ts",
+    "./cognition/design": "./src/cognition/design/index.ts",
+    "./cognition/blueprint": "./src/cognition/blueprint/index.ts",
+    "./cognition/*": "./src/cognition/*.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
