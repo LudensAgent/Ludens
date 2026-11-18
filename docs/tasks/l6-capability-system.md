@@ -4104,10 +4104,10 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 
 | 批次 | 状态 | Commit | 证据 |
 |---|---|---|---|
-| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json` |
+| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
-| E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1`（contract）+ `6b81960`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
+| E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B P6 Replay Reconciliation | NOT STARTED | — | — |
 | E5-GC2-C Disconnect / Reconnect | NOT STARTED | — | — |
 | E5-GC2-D Shutdown / Cancellation | NOT STARTED | — | — |
@@ -4217,8 +4217,27 @@ Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。
   95.67–95.71 / 100；port 100/96.15/100。
 - 证据 `docs/tasks/evidence/e5-gc2-adapter-replay.json`（commit
   `6b81960`）；受控 ledger + 生产 store + 生产 port，不是真实 E4。
+- 独立审计 R2：`truncated` 混合 retention 与分页语义 →
+  `fdf49cd` 拆为 `retentionGap`/`hasMore`，`d770085` 澄清请求
+  相对语义，Adapter `0eec89c` 同步实现/测试/证据（631/631，
+  ledger 97.02/95.92/100）。
 - `code-review` 双轴 Round 1 Standards FAIL、Spec PASS（partial），
   修复后 Round 2 双轴 PASS。
 - 合同提交先于审查（工件构建只接受已提交 SHA）；审查覆盖合同提交，
   `d69f4ad` 为审查修复。
-- 下一步：E5-GC2-B P6 Replay Reconciliation。
+- 后续独立审计 R1-01：failed-terminal 关闭事实不得被 LRU 淘汰；
+  `unresolvedTerminals` 永不淘汰，达到上限锁存全局 fence（fail
+  closed），`resolvedClosed` 依赖 P6 durable fence 可淘汰；
+  `rejectedByTerminalFence`/`terminalFenceClosed` 指标；`d521756`。
+  测试新增 overflow 锁存与 resolved 淘汰语义；core 1940/1940。
+- 后续审计 P2：Replay cursor/operationId 有界——原始 id ≤256
+  UTF-8 bytes 且最坏序列化 cursor ≤512 bytes（覆盖 JSON 转义膨胀），
+  入口统一拒绝；`4c75e02`，测试 9/9、全量 633/633。
+- 后续审计 P0（Final-Admission）：`MAX_MAILBOXES` 满时 terminal 可能
+  在分类前被丢弃。修复 `62e2405`：普通 mailbox 128 + terminal 专属
+  allowance ≤128；额度耗尽锁存 `terminalFenceClosed`，记录
+  `terminalAdmissionFailures`/`terminalOverflowAdmissions`；shutdown
+  后的 terminal 也计数并报告；ingress 29/29、core 1945/1945，
+  evidence `e5-gc1-terminal-admission.json`。
+- 下一步：E5-GC2-B P6 Replay Reconciliation（Terminal-first
+  恢复顺序已冻结在关闭计划文档）。

@@ -38,10 +38,10 @@
 
 | 批次 | 内容 | 状态 | Commit | 证据 |
 |---|---|---|---|---|
-| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；最终审计 R1/R2 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json` |
+| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
-| E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1`（contract）+ `6b81960`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
+| E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B | P6 Replay Reconciliation | NOT STARTED | — | `evidence/e5-gc2-p6-reconciliation.json` |
 | E5-GC2-C | Disconnect / Reconnect | NOT STARTED | — | `evidence/e5-gc2-disconnect-reconnect.json` |
 | E5-GC2-D | Shutdown / Cancellation | NOT STARTED | — | `evidence/e5-gc2-shutdown-cancellation.json` |
@@ -61,12 +61,18 @@
 | 单 execution pending bytes | 128 KiB |
 | 并行 execution writer | 4 |
 | 单 execution writer | 1 |
-| 活跃 mailbox 数 | 128 |
+| 普通 mailbox 数 | 128 |
+| terminal admission 额外 mailbox | ≤128（普通 mailbox 满时仍可接收 terminal；terminal 优先） |
 | important 队列（per execution） | 32 |
 | important 全局 pending | 256 |
 
 `pendingEvents/pendingBytes` 统计排队中的 progress；每个 execution 的
-in-flight writer 不计入队列但计入并发 writer 上限。控制 lane（每
+in-flight writer 不计入队列但计入并发 writer 上限。terminal 的
+admission 不依赖普通 mailbox 容量：普通 128 满后仍可使用至多 128 个
+terminal-only mailbox；该 allowance 也满时锁存
+`terminalFenceClosed`（fail closed），记录
+`terminalAdmissionFailures` 与 `terminalOverflowAdmissions`，并要求
+恢复时重新查询真实 outcome。控制 lane（每
 execution 至多 1 个 terminal/status slot + 32 important）和 mailbox 数
 另行有界。
 
@@ -184,8 +190,10 @@ writeRetries、writeFailures、activeWriters。
 ### E5-GC2-A Adapter Replay
 
 - operation-scoped、bounded read（afterSequence/cursor、limit、
-  latest/firstRetained、truncated、environment identity、nextCursor、
-  cursor 失效原因）。
+  latest/firstRetained、retentionGap、hasMore、environment identity、
+  nextCursor、cursor 失效原因）。`retentionGap` 只表示请求位置早于
+  retained 窗口（历史被淘汰），`hasMore` 只表示分页续页；二者不得
+  混用。
 - 不 invoke、不执行 primitive、不改 phase/effects/result、不造事件。
 
 ### E5-GC2-B P6 Reconciliation
@@ -409,6 +417,69 @@ latestSequence=40、state=complete；重放 sequence 1 得到
 - Standards 复审要求补回 P6 durable terminal fence 的重启测试：新增 `the durable P6 terminal fence survives a new ingress`（新 runtime + 文件 Journal，迟到 progress → history 不变、`lastIssue=progress_after_terminal`）。
 - GC1-A 标记 PASS（controlled）。
 
+### E5-GC1-A R1-01（failed-terminal fence 永久性）
+
+第二次独立审计（HEAD `68490f2`）指出：旧 `closedExecutions` 为单一
+有界 LRU，terminal 持久化失败的 execution 若被 1024 条记录淘汰，
+P6 又没有 durable fence，迟到 progress 仍可能被接受。
+
+修复：
+
+- 分开两类终态：
+  - `resolvedClosed`：terminal 已成功持久化，P6 durable fence 兜底，
+    可安全淘汰（LRU 有界）。
+  - `unresolvedTerminals`：terminal 已 admission 但尚未持久化；只
+    在持久化成功时移出，**永不淘汰**。
+- 未解决集合达到上限（默认 1024）：`terminalFenceClosed` 锁存，
+  拒绝一切新普通 progress（fail closed），直到进程重启；不丢弃关闭
+  事实。Terminal 事件仍继续尝试持久化，terminal 之前已接受的
+  progress 继续排空。
+- 第二轮审计发现 terminal 可能在 `MAX_MAILBOXES=128` 满时于分类前被
+  丢弃（`dropped++`）。修复：普通 mailbox 与 terminal admission 容量
+  分离；terminal 在普通容量满时使用至多 128 个额外 mailbox；该额度
+  也满时同样锁存 `terminalFenceClosed` 并记录
+  `terminalAdmissionFailures`（任何在 admission 前被丢弃的 terminal，
+  包括 allowance 满或 shutdown 后；报告一次）与
+  `terminalOverflowAdmissions`；普通/important 事件不能占用该额度。
+  普通 progress 的 fence 判定提前到 mailbox 创建之前，fence 关闭时
+  即使容量耗尽也按 fence 拒绝而非静默 dropped。
+- 指标拆分：`rejectedAfterTerminal` 只统计该 execution 自身已关闭的
+  拒绝；新增 `rejectedByTerminalFence` 统计全局 fence 拒绝；
+  `terminalFenceClosed` 为锁存布尔。
+- 有界 map 淘汰统一为 `evictOldest`；`maxResolvedTerminals` /
+  `maxUnresolvedTerminals` / `maxMailboxes` /
+  `maxTerminalOverflowMailboxes` 仅作为测试接缝（生产默认
+  1024/1024/128/128）。
+- 测试：`progress-ingress.test.ts` 新增
+  “a terminal is admitted when ordinary mailboxes are saturated”
+  （128 个活跃 mailbox + 第 129 个 terminal：admitted、
+  `terminalOverflowAdmissions=1`、最终持久化、迟到 progress 被拒）、
+  “a zero terminal allowance fails closed instead of admitting”、
+  “terminal admission exhaustion latches the global fence”（普通
+  progress 不能占用 terminal allowance；额度耗尽后 fence 锁存），
+  以及
+  “unresolved terminal overflow fences progress instead of evicting
+  closure facts”（成功 terminal 移出未解决集合；a/b 未解决；第 4 个
+  terminal 触发锁存；resolved/a/b 的迟到 progress 被按终态拒绝，
+  overflow/fresh 按全局 fence 拒绝）与
+  “resolved terminal entries are evictable because P6 owns the
+  durable fence”（淘汰后由 P6 fence 兜底的语义）、
+  “a terminal reusing an existing mailbox does not use the overflow
+  allowance”（复用已有 mailbox 不计数）与
+  “a terminal pushed after shutdown is counted, not silently
+  dropped”（shutdown 后 terminal 计数并诊断）。
+- 验证：core **1945/1945**，typecheck 4/4；execution 套件
+  246/246；ingress 定向 coverage 98.20% line / 94.37–94.44% branch
+  / 92.86% function；未覆盖为既有防御分支（gap 切分 183-193、
+  drain catch 551-558、重新调度 564），新增分支均已覆盖，作为
+  justified exception 记录。
+- 证据：`docs/tasks/evidence/e5-gc1-terminal-admission.json`
+  （commit `62e2405`，PID 106192）：128 个活跃 mailbox、
+  terminalAdmitted=true、terminalOverflowAdmissions=1、
+  terminalAdmissionFailures=0、dropped=0、迟到 progress 被拒 1。
+  证据级别为受控 P6 ingress，不是真实 Minecraft E4。
+- Review：Standards/Spec 本轮复审 PASS；无剩余 blocking finding。
+
 ## E5-GC1-C Adapter Environment Fence（PASS，controlled）
 
 实现位于 Adapter worktree `curio-minecraft-adapter-e4` 分支
@@ -473,53 +544,106 @@ latestSequence=40、state=complete；重放 sequence 1 得到
     `environmentRevision` 为 admission snapshot，重连后可读。
   - 纯读：不 invoke、不执行 primitive、不改 phase/result/effects、
     不造事件；legacy namespace 只读不迁移。
-- 测试：Adapter replay 7/7（分页/cursor、clamp、retention、
-  12 例失败表、foreign binding、store 读失败、abort、只读+环境
-  漂移、空页、legacy 不迁移）；全量 Adapter 631/631，typecheck
-  exit 0；`ledger.ts` 96.66–97.01 line / 95.67–95.71 branch /
-  100 function；`port.ts` 100/96.15/100。
+- 测试：Adapter replay 9/9（分页/cursor、clamp、retention、
+  19 例失败表含 512/513 cursor 与 256/257 bytes id、多字节/转义
+  膨胀 id、最大长度 cursor 往返、四个 ledger 入口边界、
+  foreign binding、store 读失败、abort、只读+环境漂移、空页、
+  legacy 不迁移）；全量 Adapter 633/633，typecheck exit 0；
+  `ledger.ts` 97.15 line / 95.90–96.11 branch / 100 function；
+  `port.ts` 100/96.15/100。cursor 与 operationId 均有界：原始
+  id ≤256 UTF-8 bytes 且其最坏序列化 cursor ≤512 bytes，JSON
+  转义膨胀的合法原始 id 在 admission 阶段即被拒绝，不会返回无法
+  兑回的 nextCursor。
 - 证据：`docs/tasks/evidence/e5-gc2-adapter-replay.json`（commit
-  `6b81960`，PID 109532）：latest 5、firstRetained 1、admission
-  revision 固定；limit 2 → [1,2] truncated/next；cursor → [3,4]；
-  cursor → [5] truncated false/next null。证据级别为受控 ledger +
-  生产 file store + 生产 port，**不是**真实 Minecraft E4。
+  `4c75e02`，PID 54148）：latest 5、firstRetained 1、admission
+  revision 固定；limit 2 → [1,2] retentionGap false/hasMore true；
+  cursor → [3,4]；cursor → [5] hasMore false/next null。证据级别为
+  受控 ledger + 生产 file store + 生产 port，**不是**真实 Minecraft
+  E4。
 - Review：`code-review` 双轴覆盖合同提交与 Adapter diff。Round 1
   Standards FAIL（孤儿 JSDoc、取消/clamp 未测、读取失败分类）、
   Spec PASS 但指出 cursor 原因不区分、读取失败误分类、foreign
   reason 泄露；修复后 Round 2 Standards PASS、Spec PASS，无剩余
-  blocking finding。未用 `codebase-design`（无模块边界变化）、
+  blocking finding。独立审计随后指出 `truncated` 混合 retention
+  与分页语义；`fdf49cd` 拆为 `retentionGap`/`hasMore`，`d770085`
+  澄清请求相对语义，Adapter `0eec89c` 同步实现/测试/证据；复审
+  Standards/Spec PASS。未用 `codebase-design`（无模块边界变化）、
   `differential-review`（非权限/持久化迁移）。
 - 已知限制：未证明真实 reconnect 产生相同历史；P6 reconciliation
   （GC2-B）尚未接线；无真实 E4。
 
-## E5-GC2-B P6 Replay Reconciliation（实施提案，待确认）
+## E5-GC2-B P6 Replay Reconciliation（Terminal-first 顺序已冻结）
 
-本批涉及 Core 公共端口与跨层组合，按 AGENTS §6.1 先记录提案：
+独立审计确认 R1-01 与 Replay 字段修订通过，并冻结以下恢复顺序；
+GC2-B 实现必须遵守，不得先 replay progress 再查 status。
 
-- 问题：P6 只知道 `executionId`；Adapter replay 以 `operationId` 为键
-  （L4 的 `operationIdFor(executionId, path)`）。P6 需从自身已持久化的
-  `ExecutionProgressRecord`（含 operationId）取得映射；无任何 progress
-  的执行无法安全 replay，必须报告 unsupported/unknown，不能假设零进度。
+### 恢复顺序（冻结）
+
+1. **Load P6 Execution**：恢复 executionId、已持久化的 operationId、
+   watermark（history/watermarks）与 terminal 状态。进程重启后旧的
+   in-memory `unresolvedTerminals` fence 已不存在，不能假设旧
+   Terminal 已解决。
+2. **Query Adapter Operation Status**：用原 operationId 查询真实状态
+   （`getOperationStatus`），先完成终态对账。
+3. **Terminal First**：
+   - completed/failed/cancelled → 先恢复终态事实；不得再把该
+     operation 送入普通 Progress Ingress。
+   - unknown → 保持 unknown；`unknown_operation` 不能被解释为
+     “operation 未执行”。
+   - 仍在运行（queued/running 等非终态）→ 才允许继续进度对账。
+4. **Replay Progress**：仅在非终态且已知 operationId 时，按
+   watermark 读取 Adapter replay；`unavailable` 不能被解释为零
+   进度，`retentionGap` 不能被解释为 operation 失败。
+5. **P6 CAS / Gap Persistence**：同一次 CAS 写入新 progress、
+   watermark 与有界 gaps；retention gap 只写 gap marker，不造事件，
+   `latestSequence` 不代表中间阶段完成。
+
+### 对账规则
+
+- duplicate：sequence ≤ watermark 或 eventId 已存在 → 忽略。
+- new：按 sequence 升序走现有 `processProgress`（保留 terminal
+  fence、environment fence、同一次 CAS）。
+- gap：`retentionGap` 为 true 或 `firstRetainedSequence >
+  watermark+1` → 持久化有界 gap ranges（`normalizeProgressGaps`）；
+  `hasMore` 只用于续页，不能转成 gap。
+- stale environment：page.environmentRevision 与 record 的 admission
+  revision 不一致 → 诊断，不持久化。
+- unsupported：端口缺失/返回 unsupported → 记录能力缺失，不当作
+  零进度。
+- Adapter Replay 永不改变 Effect Settlement。
+
+### 接缝与边界
+
 - 建议接缝：Core `ExecutionPort` 增加可选
-  `readOperationProgress?(request)`；组合层把它委托给
-  `SkillAdapterPort.readOperationProgress`。未实现的 Adapter 保持
-  unsupported，不改变既有调用链。
-- 对账规则（复用 GC1-B watermark 与精确 gaps）：
-  - duplicate：sequence ≤ watermark 或 eventId 已存在 → 忽略，不重复
-    追加。
-  - new：按 sequence 升序通过现有 `processProgress`（保留 terminal
-    栅栏、environment fence、同一次 CAS 更新 history/watermarks/gaps）。
-  - gap：replay 的 `firstRetainedSequence > watermark+1` 或
-    `truncated` → 持久化有界 gap ranges（`normalizeProgressGaps`），
-    不伪造事件；`latestSequence` 不代表中间阶段完成。
-  - stale environment：page.environmentRevision 与
-    record.world.environmentRevision 不一致 → 诊断，不持久化。
-  - unsupported：端口缺失/返回 unsupported → 记录能力缺失，不当作
-    零进度。
+  `readOperationProgress?(request)`；组合层委托给
+  `SkillAdapterPort.readOperationProgress`；未实现的 Adapter 保持
+  unsupported，不改变既有调用链。该公共接口变化按 AGENTS §6.1
+  在本节冻结后实施。
+- P6 只知道 executionId；operationId 从已持久化的
+  `ExecutionProgressRecord` 取得；无任何 progress 的执行不能安全
+  replay，必须报告 unsupported/unknown。
 - 不做：不新增 Progress Store；不从 replay 推断 completed；不
   auto-replay 已终态操作；不改变 P6 terminal 语义。
-- 测试（建议）：受控 port 分页 replay → duplicate/new/gap/stale/
-  unsupported；reconnect 后从 watermark 续读；终态后 replay 被拒；
-  cursor 循环有界；replay 不触发 invoke/副作用。
-- 待确认：Core `ExecutionPort` 增加可选 replay 方法（公共接口变化）
-  与组合层委托是否按上述形状实施。
+- 测试（建议）：受控 port 分页 replay → terminal-first 短路、
+  duplicate/new/gap/stale/unsupported；reconnect 后从 watermark
+  续读；终态后 replay 被拒；cursor 循环有界；replay 不触发
+  invoke/副作用。
+
+### 分支集成
+
+Adapter `feature/operation-progress` 与 `main` 已分叉（共同祖先
+`8f0ef1e`；feature 含 Progress/Replay，main 含 B09/B10）。GC2-B
+接线完成后再选择集成点；合并前检查 `ledger.ts`、`index.ts` 等共享
+文件与 B09/B10 的交叉修改，不强行提前合并。
+
+## E5 R3 远程交付核实
+
+- Adapter：`origin/feature/operation-progress` =
+  `4c75e029b5c2d19d460fe72f912022e90794fcbe`，包含 GC1-C
+  `19723f4`、GC2-A 实现 `6b81960`、字段修订 `0eec89c` 与
+  cursor/operationId 上限 `4c75e02`。
+- Ludens：`origin/dev/cability-system` 已推送到本次收尾提交
+  （契约 `398d359`/`d69f4ad`/`4a044f1`/`fdf49cd`/`d770085`，
+  R1-01 `d521756`，文档/证据 `a41be9a` 及其后续 docs 提交）。
+- 核对命令：`git ls-remote origin <branch>`；上述 SHA 与
+  `git log --oneline` 一致。
