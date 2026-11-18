@@ -4020,3 +4020,75 @@ multi-process recovery and settlement gaps`，4 files）；文档提交以 git l
 
 **最终状态**：E1 Complete；E2 Partial；E3 PASS（controlled cross-process）；
 E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
+
+## L6.6-E Finalization — Progress / Long-running / Lifecycle（本轮）
+
+基线：`dev/cability-system`，Adapter 工作树
+`curio-minecraft-adapter-e4`（branch `feature/operation-progress`，
+基于 `8f0ef1e`）；不修改 B09 navigation 工作树。
+
+### 实现摘要
+
+- E4-A：冻结 `AdapterOperationProgress`、可选
+  `SkillAdapterPort.subscribeOperationProgress`、L4
+  `SkillExecutionProgress`、P6 `ExecutionProgressRecord/History/Evidence`
+  与 bounded history（32）。
+- E4-B：在 Adapter B06 ledger 增加 per-operation bounded progress、
+  reportProgress、operation-scoped 订阅、terminal fence、byte-bounded
+  summary、fail-closed reader；不新增第二 Ledger。
+- E4-C：L4 关联 operationId/callId/path/executionId，校验 environment/
+  sequence/eventId/fraction，所有路径 unsubscribe；progress revision 以
+  durable material version 为下限。
+- E4-D：P6 `applyProgress` 单次 CAS 持久化 + `lastKnown.progress`；
+  terminal fence；duplicate/stale 诊断（`progress_ignored`/
+  `progress_after_terminal`）；`getProgress` 有界查询与 stale cursor；
+  `skill__status` 显示 latest progress；无第二 Journal。
+- E4-E：120s Derived 运行（8 条 real progress、跨度 120s）、durable
+  reopen、multi-call、unknown、truncation、cancel；证据
+  `%TEMP%/ludens-l6-6-e-evidence/e4-e-lr01.json`。
+- E5：controlled no-replay/re-invoke、shutdown subscription 释放、
+  bounded history/storage；真实 Minecraft 断线/真实 SDK 停止确认未验证。
+- 未实现：Adapter progress replay API、L4 coalescing/drop 计数。
+
+### 验证（本轮实测）
+
+- `npm run typecheck --workspaces`：4/4 exit 0。
+- `npm test --workspace @ludens/execution`：151 pass / 0 fail。
+- `node --test --test-name-pattern="LR-01" ...`：PASS，120353ms。
+- `npm test --workspaces`：capabilities 251、cognitive-resources 260、
+  core 1904、execution 153；0 fail（core 含 120s LR-01）。
+- execution coverage：`runtime.ts` 99.87% line / 96.95% branch /
+  100% function（未覆盖 1309-1311：>64 条重复 eventId 淘汰分支）。
+- P6 `core/src/execution/runtime.ts`：99.35% line / 95.48% branch /
+  100% function；`validation.ts` 99.55 / 97.52 / 100。
+- Adapter：`npm run typecheck` 0 error；`npm test` 614 pass / 0 fail；
+  build 需在 Ludens 新合同 commit 后重新生成 contract artifacts（见下）。
+
+### 状态
+
+- E4：E4-A..E4-D Complete；E4-E controlled PASS（LR-01/02/03/04/06
+  完整，LR-05 recovery 组合与 LR-07 unconfirmed 分支标记 PARTIAL）。
+  不是真实 Minecraft E4。
+- E5：Partial（controlled lifecycle/boundedness；真实断线/真实 SDK 停止
+  未验证；无 replay/coalescing；E5-A/D/E 明确 PARTIAL）。
+- Review：Ludens Standards R1 FAIL→R2 PASS；Spec R1 FAIL→R2 PASS；
+  codebase-design PASS（1 项非阻塞 bounded-window 已修复）。
+- Adapter：Standards R1 FAIL→R2 PASS；Spec R1 FAIL→R2 PASS；
+  typecheck 0 error、615 pass、build/pack/consumer PASS。
+- E Exit Gate：不得标记为真实 E4 PASS；本轮为 controlled E4/E5，
+  剩余缺口已逐项记录。
+
+**本轮提交**：
+
+- `a6d707f` `feat(execution): associate adapter operation progress with
+  skill calls`
+- `d467ece` `feat(core): persist bounded execution progress history`
+- `d55f6da` `test(core): add long-running progress acceptance`
+- Adapter `67855c6` `feat(minecraft-adapter): add durable operation
+  progress stream`（branch `feature/operation-progress`）
+- 文档提交以 `git log` 为准。
+
+**最终状态**：E4-A..E4-D Complete；E4-E controlled PASS（LR-05/LR-07
+分支 PARTIAL）；
+E5 Partial（controlled；真实断线/真实 SDK 停止未验证；无 replay/
+coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。

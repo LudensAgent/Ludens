@@ -19,6 +19,7 @@ import type {
   AdapterEffectDeclaration,
   AdapterEffectSettleRequest,
   AdapterEnvironmentSnapshot,
+  AdapterOperationProgress,
   AdapterOperationResult,
   AdapterOperationStatus,
   BaseSkillImplementation,
@@ -93,6 +94,8 @@ const ROOT_PATH = "root";
 const DEFAULT_RESULT_BYTES = 16_384;
 const MAX_RESULT_BYTES = 64_000;
 const RESULT_CURSOR_VERSION = 1;
+/** Recent operation eventIds retained for duplicate detection. */
+const MAX_PROGRESS_EVENT_IDS = 64;
 const MAX_RESULT_CURSOR_CHARS = 512;
 
 interface ResultCursor {
@@ -541,6 +544,19 @@ export function createSkillExecutionRuntime(
   >();
   let shutDown = false;
 
+  const notify = (event: SkillExecutionLifecycleEvent): void => {
+    for (const listener of listeners) {
+      try {
+        listener(event);
+      } catch {
+        // A lifecycle observer must not break execution.
+      }
+    }
+  };
+
+  /** Execution-level progress order, separate from Adapter operation sequence. */
+  const progressRevisions = new Map<string, number>();
+
   const emit = (material: ExecutionMaterial): void => {
     const event: SkillExecutionLifecycleEvent = {
       eventId: `${material.executionId ?? material.materialRef}:${material.version}:${material.report.status}`,
@@ -552,13 +568,7 @@ export function createSkillExecutionRuntime(
       status: material.report.status,
       resultRefs: resultRefsFor(material),
     };
-    for (const listener of listeners) {
-      try {
-        listener(event);
-      } catch {
-        // A lifecycle observer must not break execution.
-      }
-    }
+    notify(event);
   };
 
   const withRecordLock = <T>(
@@ -1265,6 +1275,96 @@ export function createSkillExecutionRuntime(
       },
     }));
 
+    let lastProgressSequence = 0;
+    // Bounded duplicate window: sequence monotonicity already rejects stale
+    // events, so only a small recent window of eventIds needs retention.
+    const seenProgress = new Set<string>();
+    const seenProgressOrder: string[] = [];
+    const onProgress = (event: AdapterOperationProgress): void => {
+      if (event.operationId !== operationId) return;
+      if (
+        event.environmentRevision !==
+        record.material.environment.environmentRevision
+      ) {
+        return;
+      }
+      if (
+        event.sequence <= lastProgressSequence ||
+        seenProgress.has(event.eventId)
+      ) {
+        return;
+      }
+      if (
+        event.fraction !== undefined &&
+        (!Number.isFinite(event.fraction) ||
+          event.fraction < 0 ||
+          event.fraction > 1)
+      ) {
+        return;
+      }
+      lastProgressSequence = event.sequence;
+      seenProgress.add(event.eventId);
+      seenProgressOrder.push(event.eventId);
+      if (seenProgressOrder.length > MAX_PROGRESS_EVENT_IDS) {
+        const oldest = seenProgressOrder.shift();
+        if (oldest !== undefined) seenProgress.delete(oldest);
+      }
+      // The durable material version is the floor so a process restart
+      // cannot make execution progress revisions regress below what P6
+      // already persisted; the in-memory counter orders events that do
+      // not mutate the material.
+      const revision = Math.max(
+        record.material.version + 1,
+        (progressRevisions.get(record.executionId) ?? 0) + 1,
+      );
+      progressRevisions.set(record.executionId, revision);
+      notify({
+        eventId: `progress:${record.executionId}:${event.eventId}`,
+        executionId: record.executionId,
+        revision,
+        occurredAt: event.occurredAt,
+        type: "progress",
+        summary:
+          event.summary.length <= 500
+            ? event.summary
+            : `${event.summary.slice(0, 497)}...`,
+        status: record.material.report.status,
+        resultRefs: resultRefsFor(record.material),
+        progress: {
+          operationId,
+          callId,
+          path,
+          operationSequence: event.sequence,
+          operationEventId: event.eventId,
+          ...(event.stage === undefined
+            ? {}
+            : { stage: event.stage }),
+          ...(event.fraction === undefined
+            ? {}
+            : { fraction: event.fraction }),
+        },
+      });
+    };
+
+    // Progress is optional assistance. A subscription failure must not stop
+    // (or replay) an operation that is already durably dispatching.
+    let unsubscribeProgress: (() => void) | undefined;
+    try {
+      unsubscribeProgress = input.adapter.subscribeOperationProgress?.(
+        operationId,
+        onProgress,
+      );
+    } catch {
+      unsubscribeProgress = undefined;
+    }
+    const releaseProgress = (): void => {
+      try {
+        unsubscribeProgress?.();
+      } catch {
+        // Unsubscribe is diagnostic-only and must not change the outcome.
+      }
+    };
+
     let result: AdapterOperationResult;
     try {
       result = await implementation.invoke({
@@ -1274,7 +1374,9 @@ export function createSkillExecutionRuntime(
         reservedEffects: declaredEffects,
         signal,
       });
+      releaseProgress();
     } catch (error) {
+      releaseProgress();
       // The operation is already marked dispatching, so it may have happened.
       // Ask the Adapter once for the exact operation id; a definitive result
       // settles through the normal path, anything else stays unknown.
@@ -2247,6 +2349,7 @@ export function createSkillExecutionRuntime(
       );
       active.clear();
       listeners.clear();
+      progressRevisions.clear();
     },
   };
 }

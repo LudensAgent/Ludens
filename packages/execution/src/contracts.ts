@@ -155,6 +155,28 @@ export interface BaseSkillImplementation {
 }
 
 /**
+ * Adapter-reported progress for exactly one dispatched operation.
+ *
+ * The Adapter owns `operationId`, `sequence`, `eventId`, the environment
+ * snapshot it was admitted against, and the bounded summary. It never reports
+ * completion: the terminal result still comes from `AdapterOperationResult`
+ * or `getOperationStatus`.
+ */
+export interface AdapterOperationProgress {
+  readonly operationId: string;
+  /** Strictly increasing within one operationId, starting at 1. */
+  readonly sequence: number;
+  /** Stable within the operation; normally derived from operationId+sequence. */
+  readonly eventId: string;
+  readonly occurredAt: number;
+  readonly environmentRevision: string;
+  readonly stage?: string;
+  /** Optional; finite and within [0, 1] when present. */
+  readonly fraction?: number;
+  readonly summary: string;
+}
+
+/**
  * Narrow L4-facing Adapter port. All inputs and results are structured; no
  * game SDK object, function closure, or world reference crosses this seam.
  */
@@ -176,6 +198,16 @@ export interface SkillAdapterPort {
     operationId: string,
     signal?: AbortSignal,
   ): Promise<AdapterOperationLookup>;
+
+  /**
+   * Operation-scoped ordinary progress. Optional: an Adapter without this
+   * method still executes normally, L4 simply records no granular progress.
+   * Unsubscribe is idempotent. Progress never proves operation completion.
+   */
+  subscribeOperationProgress?(
+    operationId: string,
+    listener: (event: AdapterOperationProgress) => void,
+  ): () => void;
 
   /**
    * Reserve before dispatch. The same operationId may be reserved again after
@@ -474,6 +506,21 @@ export type SkillExecutionLifecycleEventType =
   | "cancelled"
   | "important_event";
 
+/**
+ * L4 association of one Adapter operation progress event with the exact
+ * Skill execution path. Operation sequence stays Adapter-owned; `revision` on
+ * the lifecycle event is the execution-level order.
+ */
+export interface SkillExecutionProgress {
+  readonly operationId: string;
+  readonly callId: string;
+  readonly path: string;
+  readonly operationSequence: number;
+  readonly operationEventId: string;
+  readonly stage?: string;
+  readonly fraction?: number;
+}
+
 export interface SkillExecutionLifecycleEvent {
   readonly eventId: string;
   readonly executionId: string;
@@ -483,6 +530,8 @@ export interface SkillExecutionLifecycleEvent {
   readonly summary: string;
   readonly status: SkillExecutionStatus;
   readonly resultRefs: readonly string[];
+  /** Present only for ordinary `progress` events from a Base operation. */
+  readonly progress?: SkillExecutionProgress;
 }
 
 export interface SkillResultReadInput {

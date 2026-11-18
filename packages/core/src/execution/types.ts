@@ -107,6 +107,61 @@ export interface ExecutionProgress {
   summary: string;
 }
 
+/**
+ * One durable execution-level progress record. `revision` is P6-owned and
+ * monotonic per execution; `operationSequence` and `eventId` remain the
+ * Adapter operation's identity.
+ */
+export interface ExecutionProgressRecord {
+  readonly eventId: string;
+  readonly revision: number;
+  readonly occurredAt: number;
+  readonly operationId: string;
+  readonly callId: string;
+  readonly path: string;
+  readonly operationSequence: number;
+  readonly stage?: string;
+  readonly fraction?: number;
+  readonly summary: string;
+}
+
+export interface ExecutionProgressHistory {
+  readonly items: readonly ExecutionProgressRecord[];
+  readonly firstRetainedRevision: number;
+  readonly latestRevision: number;
+  readonly truncated: boolean;
+}
+
+/** One bounded page of durable progress for a single execution. */
+export interface ExecutionProgressPage {
+  readonly executionId: ExternalExecutionId;
+  readonly items: readonly ExecutionProgressRecord[];
+  readonly firstRetainedRevision: number;
+  readonly latestRevision: number;
+  readonly truncated: boolean;
+  /**
+   * Continuation bound to the execution, the history revision and the last
+   * returned revision. A changed history rejects the cursor as stale.
+   */
+  readonly nextCursor?: string;
+}
+
+/**
+ * Progress evidence carried on an external execution event. It is not a
+ * terminal Notice and must never be delivered through the wakeup path.
+ */
+export interface ExecutionProgressEvidence {
+  readonly eventId: string;
+  readonly occurredAt: number;
+  readonly operationId: string;
+  readonly callId: string;
+  readonly path: string;
+  readonly operationSequence: number;
+  readonly stage?: string;
+  readonly fraction?: number;
+  readonly summary: string;
+}
+
 export interface ExecutionSnapshot {
   executionId: ExternalExecutionId;
 
@@ -146,6 +201,9 @@ export interface ExternalExecutionEvent {
 
   snapshot?: ExecutionSnapshot;
   resultRefs?: readonly string[];
+
+  /** Ordinary progress evidence; it never creates a Notice or wakeup. */
+  progress?: ExecutionProgressEvidence;
 }
 
 export type ExecutionStartResult =
@@ -203,6 +261,16 @@ export interface ExecutionRuntime {
     access: ExecutionAccessContext,
     signal?: AbortSignal
   ): Promise<ExecutionSnapshot>;
+
+  /**
+   * Bounded durable progress history for one owned execution. Ordinary
+   * progress never creates a Notice and never starts a turn.
+   */
+  getProgress(
+    executionId: ExternalExecutionId,
+    access: ExecutionAccessContext,
+    input?: { cursor?: string; limit?: number; signal?: AbortSignal }
+  ): Promise<ExecutionProgressPage>;
 
   cancel(
     executionId: ExternalExecutionId,
@@ -431,6 +499,13 @@ export interface ExecutionControlRecord {
   refSync: ExecutionRefSync;
   cancelIntent?: ExecutionCancelIntent;
   notifications: readonly NoticeDeliveryRecord[];
+
+  /**
+   * Bounded ordinary progress history. Optional so journals written before
+   * this field remain readable without a format bump.
+   */
+  progressHistory?: ExecutionProgressHistory;
+
   lastIssue?: { code: string; message: string };
 }
 

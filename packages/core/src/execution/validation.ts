@@ -18,6 +18,9 @@ import type {
   ExecutionBinding,
   ExecutionOrigin,
   ExecutionProgress,
+  ExecutionProgressEvidence,
+  ExecutionProgressHistory,
+  ExecutionProgressRecord,
   ExecutionSnapshot,
   ExecutionStartRequest,
   ExecutionValidity,
@@ -56,6 +59,8 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxArgumentsBytes: 16_384,
   maxNotifications: 32,
   maxObservationIds: 32,
+  maxProgressHistory: 32,
+  maxProgressPage: 50,
 });
 
 const {
@@ -450,6 +455,69 @@ export function validateExecutionProgress(
   };
 }
 
+/**
+ * Validate ordinary progress evidence carried on an external event. It is
+ * execution-scoped evidence, not a snapshot and not a terminal Notice.
+ */
+export function validateExecutionProgressEvidence(
+  input: unknown
+): ExecutionProgressEvidence {
+  if (!isPlainObject(input)) {
+    throw invalidExecutionInput("event.progress must be an object");
+  }
+  let fraction: number | undefined;
+  if (input.fraction !== undefined) {
+    if (
+      typeof input.fraction !== "number" ||
+      !Number.isFinite(input.fraction) ||
+      input.fraction < 0 ||
+      input.fraction > 1
+    ) {
+      throw invalidExecutionInput(
+        "progress.fraction must be between 0 and 1"
+      );
+    }
+    fraction = input.fraction;
+  }
+  return Object.freeze({
+    eventId: readString(
+      input.eventId,
+      "progress.eventId",
+      maxIdLength
+    ),
+    occurredAt: readNonNegativeNumber(
+      input.occurredAt,
+      "progress.occurredAt"
+    ),
+    operationId: readString(
+      input.operationId,
+      "progress.operationId",
+      maxIdLength
+    ),
+    callId: readString(input.callId, "progress.callId", maxIdLength),
+    path: readString(input.path, "progress.path", maxIdLength),
+    operationSequence: readNonNegativeInteger(
+      input.operationSequence,
+      "progress.operationSequence"
+    ),
+    ...(input.stage === undefined
+      ? {}
+      : {
+          stage: readString(
+            input.stage,
+            "progress.stage",
+            maxProgressStageLength
+          ),
+        }),
+    ...(fraction === undefined ? {} : { fraction }),
+    summary: readString(
+      input.summary,
+      "progress.summary",
+      maxSummaryLength
+    ),
+  });
+}
+
 export function validateExecutionSnapshot(
   input: unknown
 ): ExecutionSnapshot {
@@ -570,6 +638,25 @@ export function validateExternalExecutionEvent(
     }
   }
 
+  let progress: ExecutionProgressEvidence | undefined;
+  if (input.progress !== undefined) {
+    if (type !== "progress") {
+      throw invalidExecutionInput(
+        "only a progress event can carry progress evidence"
+      );
+    }
+    progress = validateExecutionProgressEvidence(input.progress);
+    if (
+      typeof input.revision !== "number" ||
+      !Number.isInteger(input.revision) ||
+      input.revision < 1
+    ) {
+      throw invalidExecutionInput(
+        "progress event revision must be a positive integer"
+      );
+    }
+  }
+
   return {
     eventId: readString(
       input.eventId,
@@ -602,6 +689,7 @@ export function validateExternalExecutionEvent(
             maxResultRefs
           ),
         }),
+    ...(progress === undefined ? {} : { progress }),
   };
 }
 
@@ -1073,6 +1161,10 @@ export function validateExecutionControlRecord(
     };
   }
   const validity = validateExecutionValidity(input.validity);
+  const progressHistory =
+    input.progressHistory === undefined
+      ? undefined
+      : validateExecutionProgressHistory(input.progressHistory);
 
   return {
     executionId,
@@ -1124,6 +1216,121 @@ export function validateExecutionControlRecord(
     ),
     ...(cancelIntent === undefined ? {} : { cancelIntent }),
     notifications,
+    ...(progressHistory === undefined ? {} : { progressHistory }),
     ...(lastIssue === undefined ? {} : { lastIssue }),
   };
+}
+
+const MAX_PROGRESS_HISTORY = EXECUTION_LIMITS.maxProgressHistory;
+const MAX_PROGRESS_SUMMARY_LENGTH = 1_024;
+
+/**
+ * Validate one bounded execution progress history. Optional additive field:
+ * older journals without it remain valid, and a history that exceeds the cap
+ * is rejected rather than silently truncated during validation.
+ */
+export function validateExecutionProgressHistory(
+  input: unknown
+): ExecutionProgressHistory {
+  if (!isPlainObject(input)) {
+    throw invalidExecutionInput(
+      "control.progressHistory must be an object"
+    );
+  }
+  if (!Array.isArray(input.items)) {
+    throw invalidExecutionInput(
+      "control.progressHistory.items must be an array"
+    );
+  }
+  if (input.items.length > MAX_PROGRESS_HISTORY) {
+    throw invalidExecutionInput(
+      `control.progressHistory.items must contain at most ${MAX_PROGRESS_HISTORY} entries`
+    );
+  }
+  const items: ExecutionProgressRecord[] = input.items.map((raw, index) => {
+    const label = `control.progressHistory.items[${index}]`;
+    if (!isPlainObject(raw)) {
+      throw invalidExecutionInput(`${label} must be an object`);
+    }
+    const fraction =
+      raw.fraction === undefined
+        ? undefined
+        : readNonNegativeNumber(raw.fraction, `${label}.fraction`);
+    if (
+      fraction !== undefined &&
+      (fraction > 1 || !Number.isFinite(fraction))
+    ) {
+      throw invalidExecutionInput(
+        `${label}.fraction must be within [0, 1]`
+      );
+    }
+    return Object.freeze({
+      eventId: readString(raw.eventId, `${label}.eventId`, maxIdLength),
+      revision: readNonNegativeInteger(raw.revision, `${label}.revision`),
+      occurredAt: readNonNegativeNumber(
+        raw.occurredAt,
+        `${label}.occurredAt`
+      ),
+      operationId: readString(
+        raw.operationId,
+        `${label}.operationId`,
+        maxIdLength
+      ),
+      callId: readString(raw.callId, `${label}.callId`, maxIdLength),
+      path: readString(raw.path, `${label}.path`, maxIdLength),
+      operationSequence: readNonNegativeInteger(
+        raw.operationSequence,
+        `${label}.operationSequence`
+      ),
+      ...(raw.stage === undefined
+        ? {}
+        : {
+            stage: readString(raw.stage, `${label}.stage`, maxIdLength),
+          }),
+      ...(fraction === undefined ? {} : { fraction }),
+      summary: readString(
+        raw.summary,
+        `${label}.summary`,
+        MAX_PROGRESS_SUMMARY_LENGTH
+      ),
+    });
+  });
+  for (let index = 1; index < items.length; index += 1) {
+    if (items[index]!.revision <= items[index - 1]!.revision) {
+      throw invalidExecutionInput(
+        "control.progressHistory revisions must strictly increase"
+      );
+    }
+  }
+  const firstRetainedRevision = readNonNegativeInteger(
+    input.firstRetainedRevision,
+    "control.progressHistory.firstRetainedRevision"
+  );
+  const latestRevision = readNonNegativeInteger(
+    input.latestRevision,
+    "control.progressHistory.latestRevision"
+  );
+  if (typeof input.truncated !== "boolean") {
+    throw invalidExecutionInput(
+      "control.progressHistory.truncated must be a boolean"
+    );
+  }
+  if (items.length > 0) {
+    if (firstRetainedRevision !== items[0]!.revision) {
+      throw invalidExecutionInput(
+        "control.progressHistory.firstRetainedRevision must match the first item"
+      );
+    }
+    if (latestRevision !== items[items.length - 1]!.revision) {
+      throw invalidExecutionInput(
+        "control.progressHistory.latestRevision must match the last item"
+      );
+    }
+  }
+  return Object.freeze({
+    items: Object.freeze(items),
+    firstRetainedRevision,
+    latestRevision,
+    truncated: input.truncated,
+  });
 }

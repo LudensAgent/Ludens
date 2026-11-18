@@ -311,3 +311,98 @@ test("notices and delivery records reject invalid shapes", () => {
     );
   }
 });
+
+function progressItem(overrides: Record<string, unknown> = {}) {
+  return {
+    eventId: "exec_1:progress:1",
+    revision: 1,
+    occurredAt: 1_200,
+    operationId: "op_1",
+    callId: "call_1",
+    path: "root",
+    operationSequence: 1,
+    stage: "stage-1",
+    fraction: 0.5,
+    summary: "stage 1 confirmed",
+    ...overrides,
+  };
+}
+
+function progressHistory(overrides: Record<string, unknown> = {}) {
+  return {
+    items: [
+      progressItem(),
+      progressItem({
+        eventId: "exec_1:progress:2",
+        revision: 2,
+        operationSequence: 2,
+        summary: "stage 2 confirmed",
+      }),
+    ],
+    firstRetainedRevision: 1,
+    latestRevision: 2,
+    truncated: false,
+    ...overrides,
+  };
+}
+
+test("bounded progress history is optional and validated fail-closed", () => {
+  assert.equal(validateExecutionControlRecord(record()).progressHistory, undefined);
+  const accepted = validateExecutionControlRecord({
+    ...record(),
+    progressHistory: progressHistory(),
+  });
+  assert.deepEqual(accepted.progressHistory, progressHistory());
+
+  const cases: Array<[string, unknown]> = [
+    ["not an object", "bad"],
+    ["items not an array", progressHistory({ items: "bad" })],
+    [
+      "too many items",
+      progressHistory({
+        items: Array.from({ length: EXECUTION_LIMITS.maxProgressHistory + 1 }, (_, index) =>
+          progressItem({
+            eventId: `exec_1:progress:${index + 1}`,
+            revision: index + 1,
+            operationSequence: index + 1,
+          }),
+        ),
+        latestRevision: EXECUTION_LIMITS.maxProgressHistory + 1,
+      }),
+    ],
+    ["item not an object", progressHistory({ items: [null] })],
+    [
+      "fraction out of range",
+      progressHistory({ items: [progressItem({ fraction: 1.5 })], latestRevision: 1 }),
+    ],
+    [
+      "non-increasing revisions",
+      progressHistory({
+        items: [
+          progressItem({ revision: 2, eventId: "e1" }),
+          progressItem({ revision: 2, eventId: "e2" }),
+        ],
+        firstRetainedRevision: 2,
+        latestRevision: 2,
+      }),
+    ],
+    [
+      "first retained mismatch",
+      progressHistory({ firstRetainedRevision: 9 }),
+    ],
+    ["latest mismatch", progressHistory({ latestRevision: 9 })],
+    ["truncated not boolean", progressHistory({ truncated: "yes" })],
+    ["missing summary", progressHistory({ items: [progressItem({ summary: undefined })] })],
+    ["empty item eventId", progressHistory({ items: [progressItem({ eventId: "" })] })],
+  ];
+  for (const [name, progress] of cases) {
+    assert.throws(
+      () => validateExecutionControlRecord({ ...record(), progressHistory: progress }),
+      (error: unknown) => {
+        assert.ok(error instanceof ExecutionError, name);
+        assert.equal(error.code, "invalid_input", name);
+        return true;
+      },
+    );
+  }
+});
