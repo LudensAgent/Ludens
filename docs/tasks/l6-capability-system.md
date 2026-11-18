@@ -3,12 +3,12 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.6-A F66-A01--A04 Done — Review PASS；L4-CG Gate Added；B Blocked（需 L4-CG gate + B-prep） |
+| 当前批次 | L6.6-C Complete（E2）；L6.6-E Partial / Blocked（E3 受控跨进程证据；E4 Not Run）；B/D/F/G 未完成 |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e`（L6 阶段基线） |
 | 当前 L6.6 基线 | `72aadecd79f2f17affc787cdec16d4542945cb94` |
-| 最后更新 | 2026-11-17 23:25，Asia/Shanghai |
-| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据；L6.6-A 的静态/设计结论为 E0，另执行既有 E1 回归作为基线，B--G 未执行 |
+| 最后更新 | 2026-11-18，Asia/Shanghai |
+| 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据；L6.6-C 为 E2；L6.6-E 为 E3 受控跨进程（E4/E5 未运行）；L6.6-A 的静态/设计结论为 E0，另执行既有 E1 回归作为基线，B/D/F/G 未执行 |
 | 唯一进度入口 | 本文件 |
 
 本文件是 L6 的唯一进度、问题与证据入口。其他文档不得维护另一套完成
@@ -59,7 +59,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
 | L6.4 Execution and Bidirectional Feedback | Complete | L4-A--I Complete；L4-I 完成结果读取一致性收尾（UTF-8 安全分页、cursor 绑定 report hash、`stale_cursor`；material-store 行/函数/分支 100%，仅余分支防御例外）；最终 execution 123 tests、Core 1755、capabilities 193；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`、L4-I `0ce529e`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
 | L6.5 Derivation and Evolution | Implementation Complete — Pending L6.6 Integration Acceptance | A--H + F1/F2 完成并三轴 PASS；V65-10/11 Partial、V65-26 待批准，L6.6 承接真实游戏证据 |
-| L6.6 Integration Acceptance and Delivery | In Progress — A F66 Revision Done；Review PASS；Exit Blocked；B Blocked | L6.6-A 完成基线、真实 Adapter 盘点、MindRuntime/P1-P2-P6-P7 接缝审计、Adapter Port/环境/授权/事件/恢复/证据计划冻结（E0 + 既有 E1 基线）；F66-A01--A04 增加 L4 Completion Gap Matrix、L4-CG/B-prep 依赖、`move_to` 原子性边界和事件完整性范围；基线 A 范围 code-review 两轴 R2 PASS；F66 修订 Review（R1-R5）PASS；真实 `SkillAdapterPort`、环境身份、真实效果证据和 L4-CG gate 未满足，B 阻塞；详见 `docs/tasks/l6-6-a-baseline-and-integration-freeze.md` 与本文件 L6.6 小节 |
+| L6.6 Integration Acceptance and Delivery | In Progress — A Done；C Complete（E2）；E Partial / Blocked（E3 evidence；E4 Not Run）；B/D/F/G Not Started | L6.6-A 完成基线、真实 Adapter 盘点、MindRuntime/P1-P2-P6-P7 接缝审计、Adapter Port/环境/授权/事件/恢复/证据计划冻结（E0 + 既有 E1 基线）；F66-A01--A04 增加 L4 Completion Gap Matrix、L4-CG/B-prep 依赖、`move_to` 原子性边界和事件完整性范围；基线 A 范围 code-review 两轴 R2 PASS；F66 修订 Review（R1-R5）PASS；真实 `SkillAdapterPort`、环境身份、真实效果证据和 L4-CG gate 未满足，B 阻塞；L6.6-C 完成真实 MindRuntime E2（`264ffc5`）；L6.6-E 完成 E3 受控跨进程对账（18 场景，E2 16 PASS / 4 PARTIAL，E3 Partial），E4 Not Run、E Exit Gate NOT PASS；详见 `docs/tasks/l6-6-a-baseline-and-integration-freeze.md`、本文件 L6.6-C/E 小节 |
 
 L6.0 子批次：
 
@@ -3119,9 +3119,9 @@ AgentLoop，不把游戏专属语义放进通用包。
 | L4-CG | L4 Completion Audit & Gap Closure：关闭或接受 L4-CG-06/07，其余行 disposition | Done — Gate PASS（06/07 accepted；P1 返修 R6 PASS）；B 仍受 B-prep/真实环境阻塞 |
 | B-prep | Adapter Preparation：包/依赖/环境/批准 | Not Started（B 前置；可与 L4-CG 并行） |
 | L6.6-B | Real Adapter Port & Environment | Blocked：需 L4-CG gate PASS + B-prep READY |
-| L6.6-C | Live MindRuntime / P1-P2-P6-P7 | Not Started（依赖 B） |
+| L6.6-C | Live MindRuntime / P1-P2-P6-P7 | Complete（E2；C0-C6；Review 三轴 PASS；代码提交 `264ffc5`） |
 | L6.6-D | Semantic Verification & Bidirectional Events | Not Started（依赖 C；A-G01 前置） |
-| L6.6-E | E3 Recovery / Long-Running / Fault Injection | Not Started（依赖 B/C；L4-CG-07 结论） |
+| L6.6-E | E3 Recovery / Long-Running / Fault Injection | Partial / Blocked：E1 FX、E2 DN-01..12、E3 20 边界全部完成；E4 Not Run；E Exit Gate NOT PASS |
 | L6.6-F | Skill Conflict / Evolution / Real Game Acceptance | Not Started（依赖 D/E；A-G02 前置） |
 | L6.6-G | Final Acceptance / Review / Delivery | Not Started |
 
@@ -3203,12 +3203,12 @@ L6.6-A (含 A5)
 | L4-CG-06 | 动态 compute budget 收紧 | 未实现（显式接受 admission 快照） | Accepted（L4-CG；负责人批准 2026-11-18；E0/E1 分析） | compute 仍为 admission 固定快照；`grantAuthority.check` 在每个 Base Action 前检查；effect limit 可收窄；cancel 处理长执行；无独立 Provider | L4-CG 侧满足；B 仍受 B-prep/环境约束；复审条件见 L4-CG §CG-06 |
 | L4-CG-07 | Mid-loop checkpoint | Implemented（含 L4-CG 修复） | Accepted（L4-CG；负责人批准 2026-11-18；E1 确定性 crash injection） | `reconcilePending` 按精确 operationId 对账；嵌套确认结果折叠后继续 IR；未完成 iteration 可能重计一次 loop budget，但不重放已 dispatch 副作用 | L4-CG 侧满足；B 仍受 B-prep/环境约束；真实 Adapter 复核在 E |
 | L4-CG-08 | 同进程 file persistence/recovery | Implemented | Accepted（L4-G, E1/E2） | L4 material：`packages/execution/src/material-store.ts:714` `createFileExecutionMaterialStore`；P6 Journal 是独立跨层存储，不作为 L4 证据 | E3 |
-| L4-CG-09 | 独立进程恢复验收 | Implemented（file stores） | Not run | 原 executionId、no replay、unknown 保持 | E3 |
-| L4-CG-10 | 真实 Adapter operation reconciliation | Implemented（逻辑） | Not run | `runtime.ts:596` `reconcilePending`；目前仅 fake Adapter | B/E |
-| L4-CG-11 | Long-running/cancel/disconnect 验收 | Implemented（cancel 生命周期） | Not run | `runtime.ts:2030` `cancel`；long-running 在 E | E |
+| L4-CG-09 | 独立进程恢复验收 | Implemented（file stores） | Partial（E3 controlled cross-process） | 17→18 场景跨 OS process；原 executionId/materialRef/operationId、no replay、unknown 保持；E4 long-running Not Run | E3 |
+| L4-CG-10 | 真实 Adapter operation reconciliation | Implemented（逻辑） | Partial（controlled durable Adapter） | `reconcilePending` + durable ledger；真实 Adapter E4 未运行；environment 变化 fail closed（本轮修复） | B/E |
+| L4-CG-11 | Long-running/cancel/disconnect 验收 | Implemented（cancel 生命周期） | Partial | cancel requested/confirmed/unknown 与断线覆盖；120s long-running/队列/shutdown 矩阵 Not Run | E |
 | L4-CG-12 | Domain validation 与语义目标验证 | Limited | Not accepted | `runtime.ts:1306` `adapter.validate`；仅 per-base `validate`；whole-skill verifier 在 D/A-G01 | D |
 | L4-CG-13 | Result paging/授权读取 | Implemented | Accepted（L4-I） | `skill__result`；无已知缺口 | B 可依赖 |
-| L4-CG-14 | Cancellation 语义 | Implemented | Not run（真实确认） | `runtime.ts:2030` `cancel`；requested ≠ confirmed | B/E |
+| L4-CG-14 | Cancellation 语义 | Implemented | Partial | requested ≠ confirmed；E2/E3 覆盖 confirmed/unknown 与 cancel-dispatch 并发；真实 Adapter 停止确认未运行 | B/E |
 
 说明：`L4-CG-15`（effect provenance/effect undo）不属于 L4 完整度行；
 它是 A-G06/F 的“无 provenance 不得声称”限制，不能作为 B 可依赖项。
@@ -3568,12 +3568,12 @@ Operation 不会重放。按 §4.6 记录：
 | CG-06 | Dynamic compute budget | accepted | 本轮；负责人批准；复审条件见上 |
 | CG-07 | Mid-loop recovery | accepted | 本轮；E1 crash injection；真实 Adapter 复核在 E |
 | CG-08 | 同进程 file persistence/recovery | closed | 既有 L4-G E1/E2；不引用 P6 Journal |
-| CG-09 | 独立进程恢复 | deferred-with-owner | L6.6-E / E3 |
-| CG-10 | 真实 Adapter reconciliation | deferred-with-owner | L6.6-B/E |
-| CG-11 | Long-running/cancel/disconnect | deferred-with-owner | L6.6-E |
+| CG-09 | 独立进程恢复 | Partial（E3；E4 Not Run） | L6.6-E E3 受控跨进程；E4 继续 |
+| CG-10 | 真实 Adapter reconciliation | Partial（controlled durable Adapter） | 真实 Adapter E4 待 B |
+| CG-11 | Long-running/cancel/disconnect | Partial（cancel/disconnect；long-running Not Run） | L6.6-E E4 继续 |
 | CG-12 | Domain/semantic validation | deferred-with-owner | L6.6-D |
 | CG-13 | Result paging/authorized read | closed | L4-I 既有接受 |
-| CG-14 | Cancellation semantics | deferred-with-owner | L6.6-B/E 真实停止确认 |
+| CG-14 | Cancellation semantics | Partial（confirmed/unknown；真实 Adapter 停止确认待 B） | L6.6-B/E 继续 |
 
 - E3/E4/E5 未运行项保持 Not Run；本轮没有把受控 crash injection 标记为
   独立进程 E3，也没有把 Fake Adapter 标记为 E4。
@@ -3665,3 +3665,358 @@ Code Review (L4-CG-07 implement)
   `adapter_reconciled`（completeness 已 unknown，不与文档冲突）
 - Final result: PASS（L4-CG-07 代码与文档范围；R6 Standards + Spec 均 PASS）
 ```
+
+---
+
+## L6.6-C — Live MindRuntime / P1-P2-P6-P7（E2）
+
+> 本节是 L6.6-C 的正式证据入口。状态：Complete（E2）。执行依据为
+> `ops/cability-system/ludens-l6-6-c-e-serial-implementation-guidance-zh.md`
+> §3；任务说明与批次记录见
+> `docs/tasks/l6-6-c-e-live-runtime-and-recovery.md`（不持有正式状态）。
+
+### C0 Baseline
+
+- 分支 `dev/cability-system`；开始 HEAD
+  `d433b7a897c2e4852b0c23f63ea94856a3e9e6c5`；工作树干净；未
+  reset/rebase。
+- L4-CG-06/07 已 `accepted`（负责人 2026-11-18）；L4-CG-09/10/11/14
+  仍由 E 承接。
+- `createMindRuntimeInst` 是唯一工厂；C 不依赖真实 Minecraft Adapter，
+  不修改 Adapter 仓库。
+
+### C1--C5 Evidence
+
+- 测试 support：
+  - `packages/core/test/fixtures/live-skill-composition.ts`
+  - `packages/core/test/fixtures/live-skill-test-helpers.ts`
+- 测试：
+  - `packages/core/test/runtime/live-skill-composition.test.ts`
+  - `packages/core/test/runtime/live-skill-execution.test.ts`
+- 真实组件：`createMindRuntimeInst`、Session/Run/AgentLoop/Dispatcher、
+  P2 ToolAccessPolicy、L6 `createSkillRegistry`/`createSkillDiscovery`/
+  `createSkillResolver`/`createSkillValidator`、P7
+  `createSkillCapabilityProvider` + `resource__query/read`/
+  `capability__list`、`createSkillManagementTools`、
+  `createSkillExecutionRuntime`、`createSkillExecutionPort`、
+  `createSkillExecutionTools`、P6 `ExecutionRuntime`/Journal/Notice。
+- Controlled 替换：确定性 scripted ModelProvider、`SkillAdapterPort`、
+  `SkillGrantAuthority`、时钟。
+- E2 正向：8 个冻结工具真实注册路径（4 个在 adapter view，4 个 P6
+  execution tools 经调用证明）；Base 与 Derived 均从 Runtime 公共入口
+  `skill__execute` 执行；Derived 两个有序 Base Call 共用一个 P6
+  executionId，两个独立 operationId；status/result 读取同一 execution；
+  result 分页与 stale cursor；cancel requested → Adapter 确认后
+  cancelled；Adapter 不确认时保持 unknown。
+- E2 负向：未注册/未披露工具、P2 deny、payload 注入 grant/executionId、
+  unknown skillId/stale hash/invalid version、错误 contentHash/latest
+  read、跨 provider query、implementation unavailable、admission grant
+  revoked、environment change、effect reservation rejected、per-action
+  grant revoked、identity 5 字段逐一 mismatch、operation-status lookup
+  返回不同 operation、invoke throw、derived 中途 unknown 不继续、derived
+  第二个 child call 前 grant 撤销、derived 预算不足在 resolve 拒绝、
+  不支持 IR schema、跨 Session status/cancel/result。
+- 身份链：Tool Call/Tool Result → P6 executionId → L4 materialRef →
+  report call path/callId → Adapter operationId；由 transcript、Journal、
+  material 与 controlled Adapter 记录分别断言。
+- Ownership：Runtime shutdown 不关闭调用方 SessionStorage/stores/adapter/
+  L4；测试在 shutdown 后继续读取 Session 记录、material、Adapter 与 L4
+  status。Catalog 所有权为传入即转移，harness shutdown 关闭其 Registry。
+
+### Accepted limitations（C）
+
+- Core 的 `createSession` 同一时刻只允许一个 active composition；C5 的
+  Session 隔离以“关闭 A → 创建 B”证明，同时验证共享 P6 Journal/L4
+  material/Adapter 未被关闭。不是并发双 Session 证据。
+- per-Session Event Binding 独立性由既有 E1
+  `packages/core/test/events/source-binding.test.ts` 覆盖；C 组合无事件源。
+- “相同 idempotency key + 不同 material”无法由 P1 唯一 tool call id 在
+  公共入口产生；该 seam 由既有 E1
+  `packages/core/test/skill-execution/bridge.test.ts` 覆盖。
+- Derived 中途失败时 L4 `untriedPaths` 为空；剩余 IR 可由固定 IR 和已
+  保存 path 推断，但 L4 不显式列出。该限制由 E 的恢复语义复核。
+- 预算扩大在 L6 resolve 阶段拒绝（`maxCalls: 1` 对两个 call）；L4
+  admission 的 `granted >= request` 是防御性复核，正常描述不会触发。
+- C4 的 closure/order/edges/fingerprint 篡改负向由 L4 既有 E1
+  `packages/execution/test/**` 覆盖；C 证明 Runtime→L6→L4 的真实组合路径，
+  不重复 L4 内部篡改矩阵。
+- 无真实 Minecraft Adapter/模型请求；证据为 E2，不是 E4/E5。
+
+### C6 Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| C-R1 | `code-review` | Standards + Spec；C1-C5 新增文件 | Standards PASS（无 hard；judgement）；Spec Changes requested（未披露工具、ref/资源负向、effect/identity/op-status、running status、derived status、unsupported IR、cancel race、文档同步） | 真实 validator、共享 helper、精确 invoke 计数、catalog close、删除 C 阶段 E scaffolding；补 8 项负向与 running/derived 读取；cancel 改 gate |
+| C-R2 | `code-review` | Standards + Spec；复核 R1 修复 | Standards PASS；Spec NOT PASS（unknown skillId/version、跨 provider 断言、coexistence、预算/grant、identity 单字段、注入混用、single-P6 断言、cancel boundary、台账） | 三种 ref、精确 provider 拒绝/无泄漏、per-action grant、5 字段 identity、拆分注入、Journal executionId 记录、derived grant revoke、cancel call status/pending |
+| C-R3 | `code-review` | Standards + Spec；复核 R2 修复 | Standards PASS（nits：字面量/未用 import/文档 provenance）；Spec NOT PASS（预算 live case、latest read、no-leak、untriedPaths 恒真、台账 limitation） | 预算 resolve 拒绝、latest read、no-leak 断言、删除恒真断言并记录 untriedPaths 限制、台账补 limitation |
+| C-R4 | `code-review` | Standards + Spec；最终 delta | Standards PASS；Spec PASS（C4 closure/order 为 L4 E1 carryover；ownership 补 SessionStorage 读取后由 R5 复核） | 记录 non-blocking nits；补台账 limitation/E1 carryover；C6 evidence 收尾 |
+| C-R5 | `code-review` | Standards + Spec；SessionStorage ownership delta | Standards PASS；Spec PASS（SessionStorage 在 runtime.shutdown 后仍可读；catalog close 之前） | 关闭 C Review；non-blocking 措辞 nit 记录在下方 |
+| C-D1 | `codebase-design` | 组合 harness 深度/接缝/所有权 | PASS（深模块、真实 seam、所有权明确；记录判定） | 关闭 C design 复核 |
+
+```text
+Code Review (L6.6-C)
+- Mandatory skill: mattpocock/skills / code-review（实际调用两轴 Review）
+- Specialized skills: codebase-design
+- Reason for specialized review: Runtime/L6/L4/P6/P7 跨层组合、资源所有权、
+  Session 隔离与工具接缝
+- Review rounds: 5（C-R1--C-R5，两轴）+ C-D1 design
+- Findings fixed: R1 Spec 8 项 + Standards 6 项；R2 Spec 9 项；R3 Spec 5 项；
+  C-R4/C-R5 ownership 与台账收尾
+- Remaining findings: none blocking；non-blocking nits：runWhenIdle 冗余
+  trigger 赋值、mismatchedIdentity 字面量、ownership 测试 double close、
+  “不关闭 adapter”措辞应理解为不 dispose/不使其失效（Runtime 仍调用
+  Adapter 自有 shutdown hook；controlled fake 未定义该 hook）
+- Final result: PASS（L6.6-C E2 范围，Standards + Spec + codebase-design）
+```
+
+### C6 Verification
+
+- `npm run typecheck --workspaces`：4 个 workspace exit 0。
+- `npm test --workspaces`：capabilities 251、cognitive-resources 260、
+  core 1845、execution 141；0 fail。
+- C 定向：`live-skill-composition.test.ts` + `live-skill-execution.test.ts`
+  共 33 tests pass。
+- Coverage：`node --test --experimental-test-coverage
+  "test/runtime/live-skill-*.test.ts"` exit 0；Node 的报告范围是产品
+  `src` 模块，四个新增文件均为 `test/**` 测试 support，不在产品覆盖率
+  范围内。本批无生产代码变更，execution 100% line/function 与 core
+  既有覆盖率基线不变；新增文件不进入包导出或生产调用路径。
+- 代码提交：`264ffc5`（`test(core): cover live mind runtime skill
+  execution`，4 files）；本文档提交以 git log 为准。
+
+---
+
+## L6.6-E — E3 Recovery / Long-Running / Fault Injection
+
+> 状态：**Partial / Blocked**。E3 受控跨进程对账已有证据；E2 20 个边界中
+> 18 个场景通过；#14/#15/#16/#19 为 PARTIAL；E4
+> long-running 未执行；**E Exit Gate NOT PASS**。不得将 E 标记 Complete。
+
+### E0 Persistence Topology
+
+| 状态 | Owner | 位置 | 恢复 |
+|---|---|---|---|
+| Skill definition/release | L6 | File Registry Store | 原 exact ref/hash 重新打开 |
+| FixedExecutionDescription | L4 | File Material Store | 原 materialRef |
+| P6 lifecycle/Notice | P6 | File Execution Journal | 原 executionId |
+| call path/callId | L4 report | File Material Store | 精确 call identity |
+| operationId/status/effects | Adapter | Durable Operation Ledger | 原 operationId，不重复 invoke |
+| Session/Run/Tool transcript | P1 | File Session Storage | restoreSession |
+| Grant/Environment | Composition/Adapter | 身份记录 | 重新检查；变化 fail closed |
+
+### E1 Cross-process Harness
+
+- `packages/core/test/fixtures/live-recovery-child.ts`：writer/recovery
+  独立 OS process；writer 在命名 checkpoint 输出 stage JSON 后 exit 70；
+  recovery 重新打开同一 file Registry/Journal/Material/Session/Ledger，
+  按原 executionId/materialRef 调 L4 `start`，再 `restoreSession` 并用
+  `skill__status/result` 读取；从不调用 `skill__execute` 创建新 execution。
+- 每个场景独立临时目录；evidence（writer/recovery stdout/stderr/exit
+  code、state、material/journal/ledger）保存到
+  `tmpdir()/ludens-l6-6-e-evidence/<scenario>/`。
+
+### E2 20 Boundaries
+
+| # | 结果 | 证据 |
+|---|---|---|
+| 1 | PASS | orphan material；无 P6/ledger/副作用 |
+| 2 | PASS | P6 prepared 保持 queued；不 dispatch |
+| 3 | PASS | L4 running checkpoint；恢复一次执行 |
+| 4 | PASS | prepared 复用 operationId/reservation；invoke 1 |
+| 5 | PASS | dispatching；ledger 空；unknown，不重放 |
+| 6 | PASS | ledger result；恢复对账；invoke 1 |
+| 7 | PASS | Adapter 记录 unknown result（`resultStatus:"unknown"`）；恢复查询后仍 unknown，不重放 |
+| 8 | PASS | getOperationStatus 确认原 result |
+| 9 | PASS | 无 status query；unknown |
+| 10 | PASS | L4 terminal 推进原 P6 |
+| 11 | PASS | P6 terminal；Notice 恢复（observedNotices/stage） |
+| 12 | PASS | Notice 后 status/result 读取同一 execution |
+| 13 | PASS | loop budget 3（2 次执行 + 1 次接受的重计）；无重放 |
+| 14 | PARTIAL | 剩余 IR 可推断；L4 `untriedPaths` 为空 |
+| 15 | PARTIAL | cancel requested/unknown、无重放；P1 悬空 tool call 阻止 restore |
+| 16 | PARTIAL | Adapter 断线 → adapter_unavailable；不结算/不重放；未验证 source epoch/重连对账 |
+| 17 | PASS | grant revoke 阻止后续 child call |
+| 18 | PASS | environment 变化 → stale_environment；不结算 |
+| 19 | PARTIAL | 第二 Runtime + 新 Session 拒绝访问；非同一 Runtime 重建 |
+| 20 | PASS | 每个场景新进程；三套 store 重开 |
+
+### E3 Operation Reconciliation
+
+- 重复 operationId 不重执行；相同 id + 不同 fingerprint/identity 拒绝；
+  unknown→confirmed 不产生新 operationId；corrupt/unsupported schema
+  fail closed；无 status query 返回 unknown。
+- 未覆盖：effect reserve/settle 幂等结算；derived nested unknown→confirmed
+  两阶段恢复。因此 E3 为 **Partial**，不是完整 E3 PASS。
+
+### E4 Long-Running
+
+- **Not Run — Blocked**：120s wall-clock、90s 内 ≥2 progress/Notice、
+  disconnect 控制释放、shutdown 新准入/队列上限/文件增长未执行。
+- 已有：cancel requested vs confirmed/unknown（C 与 E#15）、Adapter
+  断线（#16）、Runtime shutdown ownership（C）。这些不能替代 E4。
+
+### L4 Repair
+
+- `reconcilePending` 在查询已 dispatch operation 前读取 Adapter
+  environment，并与 material snapshot 比较；不一致返回
+  `stale_environment`，不结算旧 operation；Adapter 不可用返回
+  `adapter_unavailable`。新增 L4 单元测试；`runtime.ts` line/function
+  100%，branch 96.94%。
+
+### E Limitations / Open Items
+
+- P1：assistant tool call 与 Tool Result 之间崩溃会使
+  `restoreSession` 拒绝 transcript；需 P1 transcript recovery 单独批准。
+- L4：derived 中途失败不报告 `untriedPaths`。
+- Core：同一时刻只有一个 active Session composition；#19 用第二 Runtime。
+- Effect settlement 幂等、derived nested unknown→confirmed、E4 未执行。
+- E Exit Gate NOT PASS；E 状态 Partial/Blocked。
+
+### E Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| E-R1 | `code-review` | Standards + Spec；E0-E4 | Standards PASS（nits：implicit any、evidence dir、doc typo）；Spec findings（writer stage/snapshot、state-echo IDs、E3 overclaim、#11/#12/#13/#14/#16/#19、corrupt schema） | stage JSON + evidence 文件；store-derived IDs；central P6/L4 一致性；Notice 断言；loop=3；durable ledger 单元测试；E2/E3 Partial；E4 Not Run |
+| E-R2 | `code-review` | Standards + Spec；复核 R1 修复 | Standards PASS；Spec PASS（非阻塞 accuracy：result 未断言、#16 epoch、#4 grant、#7 resultStatus、E1 snapshot、validateEntry） | 补 result 断言；#16 降为 PARTIAL；#4 去掉 grant 声明；新增 resultStatus unknown 场景；evidence 先落盘；validateEntry 强化 |
+| E-R3 | `code-review` | Standards + Spec；R2 accuracy delta | Standards PASS；Spec PASS（23 定向 tests；台账 #7 行已对齐） | 关闭 E review |
+| E-D1 | `codebase-design` | 三套状态权威/恢复 seam | PASS | 记录 design assessment |
+
+```text
+Code Review (L6.6-E)
+- Mandatory skill: mattpocock/skills / code-review（两轴）
+- Specialized skills: codebase-design
+- Reason for specialized review: P6/L4/Adapter 跨层持久化与恢复、operationId
+  对账、无重放
+- Review rounds: 3（E-R1 两轴；E-R2 复核修复；E-R3 accuracy delta）
+- Findings fixed: R1 Standards 3 项 nits + Spec 6 组；R2 Spec 6 项 accuracy；
+  R3 台账 #7 行对齐
+- Remaining findings: none blocking；E2/E3 Partial、E4 Not Run 是验收结论，
+  不是 review finding
+- Final result: PASS（E 代码与 E3 证据范围；不表示 E Exit Gate PASS）
+```
+
+### E Verification
+
+- `npm run typecheck --workspaces`：4/4 exit 0。
+- `npm test --workspaces`：capabilities 251、cognitive-resources 260、
+  core 1868、execution 143；0 fail。
+- E 定向：`live-recovery.test.ts` 18/18、`durable-ledger.test.ts` 5/5。
+- execution coverage：`runtime.ts` 100% line/function、96.94% branch；
+  新增 L4 分支均有正/负单元测试。
+- 代码提交：`958cca4`（`fix(execution): refuse stale environment during
+  recovery`，8 files）；文档提交以 git log 为准。
+
+### L6.6-E Gap Closure（2026-11-18）
+
+执行依据：外部实施指导 `ludens-l6-6-e-gap-closure-and-recovery-hardening-zh.md`；
+基线 `f6a4e00`；C 的 `264ffc5` 仍是祖先。二次增量审计只覆盖 E 缺口。
+
+**E1 — Effect Reservation / Settlement：Complete**
+
+- Durable ledger 增加 effect record（同目录 `effect-<operationId>.json`）：
+  `reserveCalls`/`settleCalls`/`appliedReservations`/`appliedSettlements`、
+  reserved/consumed/outcome/settled；reserve 幂等、不同 fingerprint/
+  implementation 拒绝；settle 幂等、未 reserve 拒绝、unknown 不结算、
+  冲突拒绝并保留第一次；corrupt/unsupported schema fail closed。
+- Operation record 分离 `invocations`（attempts）与 `executions`（实际
+  副作用），避免“重放 invoke 也能通过 `invocations===1`”。
+- FX-01--FX-10 全部有跨进程或（FX-08）单元证据；跨进程场景均断言原
+  executionId/materialRef/operationId、P6 journal 记录数 1、实际
+  `executions<=1`、completed 时每个 operation `executions===1`、
+  Adapter consumed 与 L4 `observedEffects`/budget 一致。
+
+**E2 — Derived Nested Unknown → Confirmed：Complete**
+
+- 新增 three-call Derived `survey_three`；durable lookupPlan 按 dispatch
+  ordinal/lookup 次数返回 unknown、known(effectsKnown) 或错误 operationId；
+  recovery 可连续多次 L4 `start` 并记录每步 material/path/program/ledger
+  快照。
+- DN-01..DN-10 PASS：A 不重放、B pending 保留、unknown 时 C 不执行、
+  confirmed 后按原 call path 折叠并继续 C、effectsKnown=false 阻止 C、
+  wrong operation identity fail closed、stale environment 不结算、
+  grant revoke 不继续 C。
+- DN-11 **PASS**：Writer crash → Recovery A 对账并 settle B、Material
+  写入前 crash → 不同 PID 的 Recovery B 再次对账同一 operationId、
+  folded B、继续 C；B `settleCalls: 2`、`appliedSettlements: 1`，
+  A/B/C `executions: 1`。
+- DN-12 **PASS**：Writer crash → Recovery A 完成 → 不同 PID 的 Recovery B
+  使用原 executionId/materialRef/operationId，无重放；另保留同进程重复
+  start 幂等测试（DN-12b）。
+- DN-07/08 按 Port 合同边界记录：lookup 只接收 operationId，fingerprint/
+  identity 的 fail closed 由 Adapter invoke/ledger 与 result.operationId
+  一致性保证。
+- 已知合同限制：`getOperationStatus` 只有 operationId，没有 fingerprint/
+  identity 入参；DN-07/08 的 fail closed 观察点在 Adapter invoke/ledger
+  与 L4 的 result.operationId 校验，不是 lookup 入参校验。
+
+**E3 — 20 Boundaries / #14 #15 #16 #19**
+
+- #14 `untriedPaths`：L4 在 pending/unknown parking 时用固定 IR 计算
+  未尝试的 sibling 路径（sequence/if/repeat/nested derived）；不新增第二
+  解释器；`foreach` 剩余 item 数静态不可知，记录为 bounded limitation。
+  覆盖 pending nested、grant stop、nested derived、base root。
+- #15 dangling Tool Call：`restoreSession` 对 interrupted run 调用现有
+  `closeUnresolvedToolCalls`，生成 synthetic `toolResultStatus:"unknown"`
+  Tool Result；保留 turn/run/toolCallId，不执行工具，不伪造 completed/
+  failed，重复 restore 幂等。E#15 的 status/result 已可读。
+- #16：Adapter 断线 fail closed；source epoch/stale binding 由 Core
+  `events/source-binding.test.ts` 覆盖；operation identity 由 durable
+  ledger 独立对账；environment 变化由 DN-09 覆盖。
+- #19：C5 同一 Runtime 内关闭 A→创建 B + E 第二 Runtime 新 Session
+  均拒绝访问；关闭 A 后共享 P6/L4/Adapter 仍可用。
+- 20 边界逐项状态：#1--#20 均 PASS（#16/#19 为组合证据）。
+
+**E4 — Long-running / Progress / Cancel / Disconnect / Shutdown：Not Run**
+
+- 120s wall-clock、90s 内 ≥2 progress/Notice、shutdown admission/队列/
+  文件增长未执行；已有 cancel requested/confirmed/unknown、disconnect、
+  ownership 证据不能替代 E4。
+
+**验证（本轮实测）**
+
+- `npm run typecheck --workspaces`：4/4 exit 0。
+- `npm test --workspaces`：capabilities 251、cognitive-resources 260、
+  core 1888、execution 147；0 fail。
+- execution coverage：`runtime.ts` 100% line/function、96.81% branch；
+  `interpreter.ts` 99.87% line、98.91% branch、100% function；仅余
+  `default` 防御分支（765）。
+- E1/E2/E3 定向：`live-recovery.test.ts` + `durable-ledger.test.ts` +
+  `interpreter.test.ts` 新增场景全部通过。
+
+**状态**
+
+- E1 Complete；E2 Complete；E3 PASS（controlled cross-process）。
+- E4 Not Run；**E Exit Gate NOT PASS**；L6.6-E 仍为 Partial/Blocked，
+  不标记 Complete。
+- Review/commit 记录见下方。
+
+**Gap Closure Review**
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| GC-R1 | `code-review` | Standards + Spec；E1/E2 | Standards PASS（nits）；Spec NOT PASS（invoke count vacuous、DN-07/08 overclaim、E2 assertions、FX-02/03 budget、DN-09 settle、DN-12） | 增加 executions 计数、path/program/ledger 快照、DN-09 effects、DN-12 重复 start、DN-07/08/DN-12 降为 PARTIAL、docs 对齐 |
+| GC-R2 | `code-review` | Standards + Spec；修复复核 | Standards PASS；Spec NOT PASS（operationId 断言、FX-10 相关） | 修正 central operationId 断言、corrupt raw、applied counters、docs |
+| GC-R3 | `code-review` | Standards + Spec；最终 delta | PASS（Standards + Spec；仅记录 #14 default 防御分支与 foreach 限制） | 关闭 gap-closure review |
+| GC-R4 | `code-review` | Standards + Spec；DN-11/12 + reservation mismatch | PASS | 两进程 Recovery 与 reservation 不一致负向测试 |
+| GC-D1 | `codebase-design` | Effect/untriedPaths/P1 recovery seams | PASS | 记录 design assessment |
+
+```text
+Code Review (L6.6-E Gap Closure)
+- Mandatory skill: mattpocock/skills / code-review（两轴）
+- Specialized skills: codebase-design
+- Reason for specialized review: effect settlement、derived nested recovery、
+  P1 transcript recovery、L4 untriedPaths 跨层状态
+- Review rounds: 4（GC-R1..GC-R4）+ GC-D1 design
+- Findings fixed: R1 Spec 6 组 + Standards nits；R2 Spec 2 项；R3 无阻塞；
+  R4 DN-11/12 两进程与 reservation mismatch
+- Remaining findings: none blocking；E4 Not Run 是验收结论
+- Final result: PASS（gap-closure 代码与 E1/E2/E3 证据范围）
+```
+
+**提交**：代码 `e51742d`（`fix(execution): harden recovery settlement
+and nested resume`，11 files）；`d66ff35`（`test(core): close
+multi-process recovery and settlement gaps`，4 files）；文档提交以 git log
+为准。
+
+**最终状态**：E1 Complete；E2 Partial；E3 PASS（controlled cross-process）；
+E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
