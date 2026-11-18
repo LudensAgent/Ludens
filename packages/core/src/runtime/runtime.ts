@@ -242,6 +242,8 @@ import type {
   ShutdownOptions,
   WakeupDeliveryRecoveryIssueCode,
   WakeupDeliveryRecoveryReport,
+  WakeupRunFinishObservation,
+  WakeupRunObservation,
 } from "@ludens/core/runtime/types.ts";
 
 interface ResolvedSubagentOptions {
@@ -1243,6 +1245,17 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
             `events.wakeupDelivery.${method} must be a function`
           );
         }
+      }
+    }
+    for (const callback of [
+      "onWakeupRunAccepted",
+      "onWakeupRunFinished",
+    ] as const) {
+      const value = events[callback];
+      if (value !== undefined && typeof value !== "function") {
+        throw invalidConfiguration(
+          `events.${callback} must be a function`
+        );
       }
     }
     if (
@@ -2993,6 +3006,31 @@ export function createMindRuntimeInst(
     },
   });
 
+  const notifyWakeupObserver = async (
+    callback:
+      | ((
+          observation: WakeupRunFinishObservation
+        ) => void | Promise<void>)
+      | undefined,
+    observation: WakeupRunObservation | WakeupRunFinishObservation
+  ): Promise<void> => {
+    if (callback === undefined) {
+      return;
+    }
+    try {
+      await callback(observation);
+    } catch (error) {
+      try {
+        options.events?.onError?.(error, {
+          kind: "wakeup_observer",
+          sessionId: observation.sessionId,
+        });
+      } catch {
+        // Observers cannot change the Run outcome.
+      }
+    }
+  };
+
   const wakeupStartTurn = async (
     input: SessionWakeupStartInput
   ): Promise<SessionWakeupStartResult> => {
@@ -3000,6 +3038,7 @@ export function createMindRuntimeInst(
     // only arrive after startRun is installed.
     const startRun = startRunRef!;
     let acceptedRunId: RunId | undefined;
+    let acceptedTurnId: TurnId | undefined;
     let settled = false;
     let resolveAccepted: () => void = () => undefined;
     let rejectAccepted: (error: unknown) => void = () => undefined;
@@ -3028,6 +3067,7 @@ export function createMindRuntimeInst(
         // Set before the callback: createRun already succeeded, so a store
         // failure must not be reported as "no Run started".
         acceptedRunId = acceptedInfo.runId;
+        acceptedTurnId = acceptedInfo.turnId;
         try {
           await input.onAccepted?.(acceptedInfo);
         } catch (error) {
@@ -3039,6 +3079,18 @@ export function createMindRuntimeInst(
         }
         if (!settled) {
           settled = true;
+          // Deliberately not awaited: EventManager.process holds the Session
+          // lock across this acceptance. An observer that calls back into the
+          // same Session must wait for that lock, not deadlock the wakeup.
+          void notifyWakeupObserver(
+            options.events?.onWakeupRunAccepted,
+            {
+              sessionId: input.sessionId,
+              turnId: acceptedInfo.turnId,
+              runId: acceptedInfo.runId,
+              trigger: input.turn.trigger,
+            }
+          );
           resolveAccepted();
         }
       },
@@ -3049,7 +3101,19 @@ export function createMindRuntimeInst(
     // The Run continues in the background. Its later failure is persisted by
     // startRun and reported through onError, never as an unhandled rejection.
     void completion.then(
-      () => {
+      async (result) => {
+        if (acceptedRunId !== undefined && acceptedTurnId !== undefined) {
+          await notifyWakeupObserver(
+            options.events?.onWakeupRunFinished,
+            {
+              sessionId: input.sessionId,
+              turnId: acceptedTurnId,
+              runId: acceptedRunId,
+              trigger: input.turn.trigger,
+              result,
+            }
+          );
+        }
         // Contract guard: startRun signals acceptance before executing the
         // loop. If that changes, fail the wakeup instead of hanging it.
         if (!settled) {
@@ -3059,7 +3123,19 @@ export function createMindRuntimeInst(
           );
         }
       },
-      (error) => {
+      async (error) => {
+        if (acceptedRunId !== undefined && acceptedTurnId !== undefined) {
+          await notifyWakeupObserver(
+            options.events?.onWakeupRunFinished,
+            {
+              sessionId: input.sessionId,
+              turnId: acceptedTurnId,
+              runId: acceptedRunId,
+              trigger: input.turn.trigger,
+              error,
+            }
+          );
+        }
         if (!settled) {
           settled = true;
           rejectAccepted(error);
@@ -5316,6 +5392,56 @@ export function createMindRuntimeInst(
     return processSessionEvents(sessionId);
   };
 
+  const processPendingEvents = (
+    rawSessionId: SessionId
+  ): Promise<EventProcessResult> =>
+    withSessionErrors(() =>
+      serialize(async () => {
+        assertNotShutdown();
+        await awaitDeliveryTail();
+        const sessionId = assertSessionId(rawSessionId);
+        if (runInProgress) {
+          throw runBusy(sessionId);
+        }
+        if (lifecycleLock) {
+          throw sessionChanging(sessionId);
+        }
+        requireComposition(sessionId);
+        return processSessionEvents(sessionId);
+      })
+    );
+
+  const getPendingEventCount = (
+    rawSessionId: SessionId
+  ): Promise<number> =>
+    withSessionErrors(async () => {
+      const sessionId = assertSessionId(rawSessionId);
+      const session = await sessions.get(sessionId);
+      if (session === null) {
+        throw sessionNotFound(sessionId);
+      }
+      return events.pendingCount(sessionId);
+    });
+
+  const interruptRun = (
+    rawSessionId: SessionId,
+    rawRunId: RunId,
+    reason: string
+  ): Promise<void> =>
+    withSessionErrors(async () => {
+      assertNotShutdown();
+      const sessionId = assertSessionId(rawSessionId);
+      if (!isNonEmptyString(rawRunId)) {
+        throw invalidRuntimeInput("runId must be a non-empty string");
+      }
+      if (!isNonEmptyString(reason)) {
+        throw invalidRuntimeInput(
+          "interrupt reason must be a non-empty string"
+        );
+      }
+      await interruptPort.interrupt(sessionId, rawRunId, reason);
+    });
+
   const deliverPendingNotices = (
     rawSessionId: SessionId
   ): Promise<number> =>
@@ -6044,6 +6170,9 @@ export function createMindRuntimeInst(
     restoreSession,
     run,
     publishEvent,
+    processPendingEvents,
+    getPendingEventCount,
+    interruptRun,
     deliverPendingNotices,
     getSessionStatus,
     suspendSession,

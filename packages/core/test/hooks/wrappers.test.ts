@@ -630,6 +630,9 @@ test("event wrapper observes decisions without changing results", async () => {
     async consume() {
       return [];
     },
+    async pendingCount() {
+      return 0;
+    },
     async process() {
       processCalls += 1;
       return result;

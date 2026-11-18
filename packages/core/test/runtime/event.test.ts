@@ -677,6 +677,143 @@ test("an ordinary event during a wakeup-started Run is deferred", async (t) => {
   await runtime.closeSession(session.id);
 });
 
+test("observes wakeup runs and processes deferred events after completion", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("slow wakeup")),
+    textResponse("second wakeup"),
+  ]);
+  let accepted = 0;
+  let finished = 0;
+  const harness = await createRuntimeHarness(provider, profiles, {
+    events: {
+      onWakeupRunAccepted: () => {
+        accepted += 1;
+      },
+      onWakeupRunFinished: () => {
+        finished += 1;
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_observer",
+  });
+  const started = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_wakeup_observed" }),
+  });
+  assert.equal(started.wakeup?.started, true);
+  await waitFor(() => accepted === 1, "wakeup acceptance observer");
+
+  const deferred = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_deferred_high" }),
+  });
+  assert.equal(deferred.decision?.deferred, true);
+  assert.equal(await runtime.getPendingEventCount(session.id), 1);
+
+  await waitFor(() => finished === 1, "wakeup finish observer");
+  const processed = await runtime.processPendingEvents(session.id);
+  assert.equal(processed.wakeup?.started, true);
+  await waitFor(() => finished === 2, "second wakeup finish");
+  assert.equal(await runtime.getPendingEventCount(session.id), 0);
+  await runtime.closeSession(session.id);
+});
+
+test("interrupts an active wakeup run through the runtime API", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(1_000, textResponse("slow wakeup")),
+  ]);
+  let finishedStatus: string | undefined;
+  const harness = await createRuntimeHarness(provider, profiles, {
+    events: {
+      onWakeupRunFinished: (observation) => {
+        finishedStatus = observation.result?.status;
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_interrupt",
+  });
+  const started = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_wakeup_interrupt" }),
+  });
+  assert.equal(started.wakeup?.started, true);
+  await runtime.interruptRun(
+    session.id,
+    started.wakeup!.runId!,
+    "test interrupt"
+  );
+  await waitFor(
+    () => finishedStatus === "interrupted",
+    "interrupted wakeup run"
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("wakeup observer failures are reported without changing the Run", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("observer failure run"),
+  ]);
+  const errors: string[] = [];
+  const harness = await createRuntimeHarness(provider, profiles, {
+    events: {
+      onWakeupRunAccepted: () => {
+        throw new Error("observer accepted failed");
+      },
+      onWakeupRunFinished: () => {
+        throw new Error("observer finished failed");
+      },
+      onError: (error, raw) => {
+        const kind =
+          typeof raw === "object" && raw !== null
+            ? (raw as { kind?: unknown }).kind
+            : undefined;
+        errors.push(
+          `${String(kind)}:${
+            error instanceof Error ? error.message : String(error)
+          }`
+        );
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_wakeup_observer_error",
+  });
+  const started = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_observer_error" }),
+  });
+  assert.equal(started.wakeup?.started, true);
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    1,
+    started.wakeup?.turnId
+  );
+  await waitFor(
+    () => errors.length === 2,
+    "observer errors are reported"
+  );
+  assert.ok(errors.every((entry) => entry.startsWith("wakeup_observer:")));
+  const records = await readSessionRecords(
+    harness.storage,
+    session.id
+  );
+  assert.equal(records.turns.at(-1)?.status, "completed");
+  await runtime.closeSession(session.id);
+});
+
 test("event ingress starts, stops on suspend and reconnects on restore", async (t) => {
   const provider = createFakeProvider([
     textResponse("first"),
