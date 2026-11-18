@@ -1968,3 +1968,57 @@ R5 微评审：**PASS**（absent 对象保留在 geometry.objects，但排除 to
 - `76b01db` — `feat(spatial): add general spatial cognition v2`（L5.4 spatial contracts/analyzers/provider/organization/identity/invalidation/compare/interpretation + tests）
 - `0c71b2a` — `feat(core): expose spatial cognition through p3 and p7`（Core source kind、P3/P7 adapters、runtime/context wiring + tests）
 - 本文档、README 与 ADR 0025 随后以最终 docs commit 提交。
+
+## L5.4 V2 Post-Freeze Audit（a264511）— Changes Requested
+
+外部审计固定 SHA `a264511b72bcee28be4d417da28ddca6ccb66639`，结论 Standards / Spec 均为 CHANGES REQUESTED。阶段状态改回 **In Progress / Changes Requested**；不重写既有提交历史，按四批修复。
+
+| 批次 | 修复项 | 完成标准 |
+|---|---|---|
+| B1 接线闭环 | F01 P3 pinned/merge/router；F02 P7 exact read；F09 Core voxel space/frame validation | P3 实际可检索；P7 ref 可读取；voxel fixture 进入 cognition provider 且稳定缓存 |
+| B2 身份与空间归属 | F03 对象身份与分区分离；F04 跨空间同名分区；F10 单候选 spans；F15 merge 跨世界；F16 split 原子性 | 对象不丢失；跨 Space 不误连/不自环；Registry 隔离且失败原子化 |
+| B3 证据与引用 | F05 负依赖；F06 Knowledge 后复核；F07 解释 ref；F12 compare exact ref | 负依赖可失效；发布前复核；解释引用不可变；compare 尊重 revision/hash |
+| B4 预算与解释完整性 | F08 结果/缓存字节上限；F11 时限/取消；F13 截断；F14 未知适用性 | 实际返回/缓存受限；超时及时；未评估不能被 supported |
+
+B1 提交：`20b06f9 fix(core): wire spatial cognition through p3 and p7`。B2 提交 `4e0802a`；B3/B4 提交 `421fe96`；docs 统一随最终 docs commit 更新。
+
+### Post-freeze audit 修复记录（已关闭）
+
+- **B1 接线闭环（已提交 `20b06f9`）**：P3 pinned/merge/router 保留 spatial；P7 `read` 支持 `spatial:<resourceId>`，exact 校验 served revision/contentHash、latest 省略锚点；Core sectioned-voxel `validateRefs` 处理 space/frame 依赖，cognition provider 可 complete/valid 并复用缓存。
+- **B2 身份与空间归属**：NativeGeometry 以 `nativeRef.resourceId` 为对象身份并按对象合并跨分区证据；present-only 分区用于边来源；跨 Space 目标先确定 Space，不再用当前空间同名分区或产生自环；单候选也校验 spans/bounds；Registry merge 校验 world/generation，split 先验证全部 part 再变更。
+- **B3 证据与引用**：coverage gap 依赖进入分析依赖，unknown-range（非本地 window）参与验证；interpret 在 Knowledge 返回后复核并按需重读一次；解释结果按最终语义内容重算不可变 ref 并缓存；compare 校验 exact revision/contentHash。
+- **B4 预算与解释完整性**：超限 projection 不再返回/写入缓存/历史；缓存拒绝单条超限；provider 在 read/validate/Knowledge 后检查 wall time，Knowledge 调用与 bridge 队列受 deadline/cancel 约束；interpretation 截断 feature/archetype 返回 budget 且不得 supported；未知 gameId 只到 hypothesis。
+
+### Post-freeze audit review record（B2–B4 final）
+
+| 轴 | 结果 | 说明 |
+|---|---|---|
+| Standards | PASS | B2 delta PASS；B3/B4 首轮 CHANGES（3 项 F11 时限缺口、4 项 Standards），返修后三轮 delta 全部 PASS |
+| Spec | PASS | B2 delta PASS；B3/B4 首轮 CHANGES（F11 三项），返修后 PASS；F05–F08、F11–F14 逐项复核通过 |
+| codebase-design | PASS | 仅新增两个可选 `timeoutMs` 字段；deadline 由 bridge/provider 承担，Adapter 无需配合；无新抽象层或方向反转 |
+
+补充返修（最终 delta 复核通过）：
+- describe/validateRefs 接受可选 caller `timeoutMs`，bridge 只向下钳制；describe、read、validate、cache-hit、inspect、Knowledge 共享同一 operation budget；Knowledge 后 reanalysis 复用 operation start。
+- 解释 assessments 在 post-Knowledge validity override 后使用最终 projection validity 与最终 exact ref。
+- 修正 `window:`/unknown-range 注释与代码语义一致；coverage 依赖去重键包含 spaceId/partitionId；queue timeout 移除 abort listener。
+- 新增回归：cache-hit validation 超时、describe/validateRefs caller deadline、compare/interpret 结果字节上限、changed vs unverifiable 的状态区分、assessment validity、Knowledge 等待与取消、无 unhandled rejection。
+
+非阻塞观察（已记录，不阻塞冻结）：
+- content-hash 字段清单是显式内容字段；未纳入 provenance/freshness。后续契约扩展需同步 hash 字段。
+- provider 内 validation/retry/ref-match/result-byte 策略存在可提取重复；`window:` 前缀是 analysis→provider 的隐式本地约定；interpret 的 `interpret:<resourceId>` request key 无查找方。
+- NativeGeometry 的 bounds 缺失/非法 span 防御分支未全部覆盖；unavailable-only 分区的 reason 为 `unscanned`，无专用 fixture。
+- 真实 Adapter E2E、VLM、在线游戏与性能基准仍为 Deferred。
+
+### Post-freeze audit final gates
+
+- Typecheck: capabilities / cognitive-resources / core / execution 全部通过。
+- Tests: cognitive-resources 405 pass；core 1829 pass；spatial 定向 145 pass。
+- Coverage（本轮变更模块）: provider 99.20% lines / 90.54% branches / 100% functions；facts bridge 99.67 / 98.21 / 97.06；native-geometry 95.07 / 90.00 / 94.44；analysis common 100 / 96.15 / 100；interpretation analyze 100 / 94.12 / 94.74。低于 95% 的分支为防御分支或不可达公开入口，已上方记录。
+- Status: `L5.4 V2 Complete / API Frozen`（post-freeze audit closed）。
+
+### Commit Record（audit closure）
+
+- `20b06f9` — `fix(core): wire spatial cognition through p3 and p7`（B1 F01/F02/F09）
+- `4e0802a` — `fix(spatial): separate object identity from backend partitions`（B2 F03/F04/F10/F15/F16 + F05 分析侧依赖收集）
+- `421fe96` — `fix(spatial): enforce evidence, exact refs and budgets`（B3/B4 F05–F08、F11–F14；B3/B4 共享 provider 内同一组复核/发布流程，按一个可独立验证的提交闭环，避免拆分同一函数的中间态）
+- 后续 docs commit：本 ledger、README、ADR 0025 §7.5。

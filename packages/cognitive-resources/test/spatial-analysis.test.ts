@@ -1795,3 +1795,401 @@ test("native geometry unknown groups coalesce and external nodes respect the bud
   assert.equal(withExternalNode.topology?.nodes.length, 2);
   assert.equal(withExternalNode.topology?.edges.length, 1);
 });
+
+test("one native object can span multiple backend partitions", () => {
+  const scope = gridScope("native-geometry");
+  const nativeRef = resourceRef(
+    "spatial:analysis",
+    "spatial-object",
+    "obj-spanning",
+    "v1",
+  );
+  const output = analyzeNativeGeometry(
+    analysisInput(
+      scope,
+      snapshotFor(scope, [
+        {
+          partitionId: "p0",
+          coordinates: [],
+          state: "present",
+          nativeRef,
+        },
+        {
+          partitionId: "p1",
+          coordinates: [],
+          state: "present",
+          nativeRef,
+        },
+      ]),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(output.geometry?.objects?.length, 1);
+  assert.deepEqual(output.geometry?.objects?.[0]?.partitionIds, [
+    "p0",
+    "p1",
+  ]);
+  assert.equal(output.topology?.nodes.length, 1);
+});
+
+test("cross-space targets are never resolved against the current space", () => {
+  const gridScopeValue = gridScope();
+  const grid = analyzeGrid2D(
+    analysisInput(
+      gridScopeValue,
+      snapshotFor(
+        gridScopeValue,
+        [cell("p0", [0, 0], "empty")],
+        [
+          {
+            id: "cross",
+            kind: "transition-link",
+            partitionId: "p0",
+            direction: "forward",
+            connectionDirection: "forward",
+            spans: [],
+            targetPartitionId: "p0",
+            targetSpaceId: "floor-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(grid.topology?.edges.length, 1);
+  assert.equal(grid.topology?.edges[0]?.to, "space:floor-2");
+
+  const heightScope = gridScope("heightfield");
+  const height = analyzeHeightfield(
+    analysisInput(
+      heightScope,
+      snapshotFor(
+        heightScope,
+        [{ ...cell("hf:0:0", [0, 0], "empty"), height: 1 }],
+        [
+          {
+            id: "cross",
+            kind: "transition-link",
+            partitionId: "hf:0:0",
+            direction: "forward",
+            connectionDirection: "forward",
+            spans: [],
+            targetPartitionId: "hf:0:0",
+            targetSpaceId: "floor-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(height.topology?.edges.length, 1);
+  assert.equal(height.topology?.edges[0]?.to, "space:floor-2");
+
+  const nativeScope = gridScope("native-geometry");
+  const nativeWithCross = analyzeNativeGeometry(
+    analysisInput(
+      nativeScope,
+      snapshotFor(
+        nativeScope,
+        [cell("p0", [], "present")],
+        [
+          {
+            id: "cross",
+            kind: "transition-link",
+            partitionId: "p0",
+            direction: "forward",
+            connectionDirection: "forward",
+            spans: [],
+            targetPartitionId: "p0",
+            targetSpaceId: "floor-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(nativeWithCross.topology?.edges.length, 1);
+  assert.equal(nativeWithCross.topology?.edges[0]?.to, "space:floor-2");
+
+  const topologyScope = makeScope({
+    providerId: "spatial:analysis",
+    spaceId: "graph-1",
+    representation: "topology",
+    frameRef: resourceRef("spatial:analysis", "spatial-frame", "graph", "f1"),
+  });
+  const topology = analyzeTopology(
+    analysisInput(
+      topologyScope,
+      snapshotFor(
+        topologyScope,
+        [cell("p0", [], "present")],
+        [
+          {
+            id: "cross",
+            kind: "transition-link",
+            partitionId: "p0",
+            direction: "forward",
+            connectionDirection: "forward",
+            spans: [],
+            targetPartitionId: "p0",
+            targetSpaceId: "floor-2",
+          },
+        ],
+      ),
+      topologyFrame(),
+    ),
+  );
+  assert.equal(topology.topology?.edges.length, 1);
+  assert.equal(topology.topology?.edges[0]?.to, "space:floor-2");
+  assert.notEqual(topology.topology?.edges[0]?.to, "p0");
+});
+
+test("a sole candidate whose spans do not match becomes an unknown seam", () => {
+  const gridScopeValue = gridScope();
+  const grid = analyzeGrid2D(
+    analysisInput(
+      gridScopeValue,
+      snapshotFor(
+        gridScopeValue,
+        [cell("p0", [0, 0], "empty")],
+        [
+          {
+            id: "wrong-span",
+            kind: "opening",
+            partitionId: "p0",
+            direction: "max-x",
+            spans: [{ axis: 0, offset: 99, from: 99, to: 99 }],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(grid.topology?.edges.length, 0);
+  assert.ok(
+    grid.topology?.unknownSeams.some((seam) =>
+      seam.id.includes("wrong-span"),
+    ),
+  );
+
+  const heightScope = gridScope("heightfield");
+  const height = analyzeHeightfield(
+    analysisInput(
+      heightScope,
+      snapshotFor(
+        heightScope,
+        [{ ...cell("hf:0:0", [0, 0], "empty"), height: 1 }],
+        [
+          {
+            id: "wrong-span",
+            kind: "opening",
+            partitionId: "hf:0:0",
+            direction: "max-x",
+            spans: [{ axis: 0, offset: 99, from: 99, to: 99 }],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(height.topology?.edges.length, 0);
+  assert.ok(
+    height.topology?.unknownSeams.some((seam) =>
+      seam.id.includes("wrong-span"),
+    ),
+  );
+
+  const nativeScope = gridScope("native-geometry");
+  const native = analyzeNativeGeometry(
+    analysisInput(
+      nativeScope,
+      snapshotFor(
+        nativeScope,
+        [
+          {
+            ...cell("p0", [], "present"),
+            bounds: {
+              kind: "bounds-2d" as const,
+              frameRef: nativeScope.frameRef,
+              min: [0, 0] as const,
+              max: [1, 1] as const,
+            },
+          },
+        ],
+        [
+          {
+            id: "wrong-span",
+            kind: "opening",
+            partitionId: "p0",
+            direction: "max-x",
+            spans: [{ axis: 0, offset: 99, from: 99, to: 99 }],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(native.topology?.edges.length, 0);
+  assert.ok(
+    native.topology?.unknownSeams.some((seam) =>
+      seam.id.includes("wrong-span"),
+    ),
+  );
+});
+
+test("an incomplete 3D fixed span cannot match a 3D object", () => {
+  const scope = gridScope("native-geometry");
+  const output = analyzeNativeGeometry(
+    analysisInput(
+      scope,
+      snapshotFor(
+        scope,
+        [
+          {
+            ...cell("p0", [], "present"),
+            bounds: {
+              kind: "bounds-3d" as const,
+              frameRef: scope.frameRef,
+              min: [0, 0, 0] as const,
+              max: [1, 1, 1] as const,
+            },
+          },
+        ],
+        [
+          {
+            id: "incomplete-fixed",
+            kind: "opening",
+            partitionId: "p0",
+            direction: "max-x",
+            spans: [{ axis: 0, offset: 0, from: 0, to: 0, fixed: [0] }],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame3D(),
+    ),
+  );
+  assert.equal(output.topology?.edges.length, 0);
+  assert.ok(
+    output.topology?.unknownSeams.some((seam) =>
+      seam.id.includes("incomplete-fixed"),
+    ),
+  );
+});
+
+test("native offset-only spans use bounds and never create self-loops", () => {
+  const scope = gridScope("native-geometry");
+  const bounds = {
+    kind: "bounds-2d" as const,
+    frameRef: scope.frameRef,
+    min: [0, 0] as const,
+    max: [1, 1] as const,
+  };
+  const offset = analyzeNativeGeometry(
+    analysisInput(
+      scope,
+      snapshotFor(
+        scope,
+        [{ ...cell("p0", [], "present"), bounds }],
+        [
+          {
+            id: "offset-match",
+            kind: "opening",
+            partitionId: "p0",
+            direction: "max-x",
+            spans: [{ axis: 1, offset: 0, from: 0, to: 0 }],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(offset.topology?.edges.length, 1);
+
+  const nativeRef = resourceRef(
+    "spatial:analysis",
+    "spatial-object",
+    "obj-shared",
+    "v1",
+  );
+  const selfLoop = analyzeNativeGeometry(
+    analysisInput(
+      scope,
+      snapshotFor(
+        scope,
+        [
+          {
+            partitionId: "p0",
+            coordinates: [],
+            state: "present",
+            nativeRef,
+          },
+          {
+            partitionId: "p1",
+            coordinates: [],
+            state: "present",
+            nativeRef,
+          },
+        ],
+        [
+          {
+            id: "self",
+            kind: "transition-link",
+            partitionId: "p0",
+            direction: "forward",
+            connectionDirection: "forward",
+            spans: [],
+            targetPartitionId: "p1",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(selfLoop.topology?.edges.length, 0);
+  assert.equal(selfLoop.topology?.nodes.length, 1);
+
+  const absentPartition = analyzeNativeGeometry(
+    analysisInput(
+      scope,
+      snapshotFor(
+        scope,
+        [
+          {
+            partitionId: "p0",
+            coordinates: [],
+            state: "present",
+            nativeRef,
+          },
+          {
+            partitionId: "p1",
+            coordinates: [],
+            state: "empty",
+            nativeRef,
+          },
+        ],
+        [
+          {
+            id: "absent-source",
+            kind: "opening",
+            partitionId: "p1",
+            direction: "max-x",
+            spans: [],
+            targetSpaceId: "space-2",
+          },
+        ],
+      ),
+      metricFrame2D(),
+    ),
+  );
+  assert.equal(absentPartition.topology?.edges.length, 0);
+  assert.ok(
+    absentPartition.topology?.unknownSeams.some((seam) =>
+      seam.id.includes("absent-source"),
+    ),
+  );
+});

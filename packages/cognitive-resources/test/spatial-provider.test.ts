@@ -14,6 +14,7 @@ import {
   createSpatialInvalidationTracker,
   type SpatialFactsPort,
   type SpatialOverviewQuery,
+  type SpatialQuery,
   type SpatialRelateQuery,
   type SpatialScope,
 } from "@ludens/cognitive-resources/spatial";
@@ -837,7 +838,10 @@ test("exact refs, entity refs, cancellation and close are bounded", async () => 
 
 test("cache delete, unknown invalidation, clear and byte eviction are safe", async () => {
   const { frameRef, scope, bridge } = gridFixture();
-  const cache = new SpatialProjectionCache({ maxEntries: 10, maxBytes: 1 });
+  const cache = new SpatialProjectionCache({
+    maxEntries: 10,
+    maxBytes: 6_000,
+  });
   const provider = createSpatialCognitionProvider({ facts: bridge, cache });
   const context = makeContext(scope);
   await provider.query(
@@ -1038,15 +1042,130 @@ test("wall-time budget is enforced through the monotonic clock seam", async () =
       return current;
     },
   });
-  const result = await provider.query(
-    {
-      ...overviewQuery(scope, metricTarget([0, 0], [1, 1], frameRef)),
-      limits: { ...SPATIAL_DEFAULT_LIMITS, remainingWallTimeMs: 10 },
-    },
-    makeContext(scope),
+  await assert.rejects(
+    provider.query(
+      {
+        ...overviewQuery(scope, metricTarget([0, 0], [1, 1], frameRef)),
+        limits: { ...SPATIAL_DEFAULT_LIMITS, remainingWallTimeMs: 10 },
+      },
+      makeContext(scope),
+    ),
+    (error: unknown) =>
+      isDomainProviderError(error) && error.code === "timeout",
   );
-  assert.equal(result.completion, "partial");
-  assert.ok(result.partialReasons?.includes("budget"));
+});
+
+test("a cache hit revalidates inside the remaining wall-time budget", async () => {
+  const { frameRef, scope, bridge } = gridFixture();
+  let current = 0;
+  let slowValidation = false;
+  const slowBridge = {
+    ...bridge,
+    async validateRefs(
+      query: Parameters<typeof bridge.validateRefs>[0],
+      context: Parameters<typeof bridge.validateRefs>[1],
+    ) {
+      if (slowValidation) {
+        current += 100;
+      }
+      return bridge.validateRefs(query, context);
+    },
+  };
+  const provider = createSpatialCognitionProvider({
+    facts: slowBridge,
+    now: () => current,
+  });
+  const query: SpatialQuery = {
+    ...overviewQuery(scope, metricTarget([0, 0], [1, 1], frameRef)),
+    limits: { ...SPATIAL_DEFAULT_LIMITS, remainingWallTimeMs: 20 },
+  };
+  const context = makeContext(scope);
+  await provider.query(query, context);
+  slowValidation = true;
+  await assert.rejects(
+    provider.query(query, context),
+    (error: unknown) =>
+      isDomainProviderError(error) && error.code === "timeout",
+  );
+});
+
+test("a changed coverage token invalidates a cached negative result", async () => {
+  const providerId = "spatial:provider-catalog";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const base = createFakeGridProvider({
+    providerId,
+    cells: { "0,0": "empty" },
+    bounds: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
+  });
+  let catalog = 0;
+  const port: SpatialFactsPort = {
+    ...base,
+    async readWindow(query, callContext) {
+      const result = await base.readWindow(query, callContext);
+      return {
+        ...result,
+        snapshot: {
+          ...result.snapshot,
+          coverage: {
+            ...result.snapshot.coverage,
+            gaps: [
+              ...result.snapshot.coverage.gaps,
+              {
+                reason: "unobserved" as const,
+                dependency: {
+                  kind: "unknown-range" as const,
+                  id: "catalog",
+                  version: `catalog:${catalog}`,
+                  spaceId: query.scope.spaceId,
+                },
+              },
+            ],
+          },
+        },
+      };
+    },
+    async validateRefs(query, callContext) {
+      const result = await base.validateRefs(query, callContext);
+      return {
+        ...result,
+        results: query.dependencies.map((dependency, index) =>
+          dependency.kind === "unknown-range" &&
+          dependency.id === "catalog"
+            ? {
+                dependency,
+                status:
+                  dependency.version === `catalog:${catalog}`
+                    ? ("unchanged" as const)
+                    : ("changed" as const),
+                observedVersion: `catalog:${catalog}`,
+              }
+            : result.results[index]!,
+        ),
+      };
+    },
+  };
+  const scope = makeScope({
+    providerId,
+    spaceId: base.spaceId,
+    representation: "grid-2d",
+    frameRef,
+  });
+  const provider = createSpatialCognitionProvider({
+    facts: createSpatialFactsBridge({
+      port,
+      binding: makeBinding({ providerId }),
+    }),
+  });
+  const context = makeContext(scope);
+  const query = overviewQuery(
+    scope,
+    metricTarget([0, 0], [0, 0], frameRef),
+  );
+  const first = await provider.query(query, context);
+  assert.equal(first.work.elementsRead, 1);
+  catalog += 1;
+  const second = await provider.query(query, context);
+  assert.equal(second.work.elementsRead, 1);
 });
 
 test("the cache key includes the query budget", async () => {
@@ -1072,7 +1191,8 @@ test("the cache key includes the query budget", async () => {
 
 test("scratch and result byte budgets produce explicit partial results", async () => {
   const { frameRef, scope, bridge } = gridFixture();
-  const provider = createSpatialCognitionProvider({ facts: bridge });
+  const cache = new SpatialProjectionCache();
+  const provider = createSpatialCognitionProvider({ facts: bridge, cache });
   const context = makeContext(scope);
   const query = overviewQuery(scope, metricTarget([0, 0], [1, 1], frameRef));
 
@@ -1088,6 +1208,7 @@ test("scratch and result byte budgets produce explicit partial results", async (
 
   const baseline = await provider.query(query, context);
   assert.ok(baseline.work.resultBytes > baseline.work.snapshotBytes);
+  cache.clear();
   const resultLimited = await provider.query(
     {
       ...query,
@@ -1100,6 +1221,29 @@ test("scratch and result byte budgets produce explicit partial results", async (
   );
   assert.equal(resultLimited.completion, "partial");
   assert.ok(resultLimited.partialReasons?.includes("budget"));
+  assert.equal(resultLimited.projection, undefined);
+  assert.equal(cache.stats().entries, 0);
+
+  const fresh = await provider.query(query, context);
+  const inspectLimited = await provider.query(
+    {
+      operation: "inspect",
+      scope,
+      limits: { ...SPATIAL_DEFAULT_LIMITS, maxResultBytes: 1 },
+      evidenceUse: "current-assessment",
+      detail: "summary",
+      ref: fresh.projection!.ref,
+      fields: ["geometry"],
+    },
+    context,
+  );
+  assert.equal(inspectLimited.completion, "partial");
+  assert.equal(inspectLimited.projection, undefined);
+  assert.ok(inspectLimited.partialReasons?.includes("budget"));
+
+  const tinyCache = new SpatialProjectionCache({ maxBytes: 1 });
+  tinyCache.put(baseline.projection!, "too-large");
+  assert.equal(tinyCache.stats().entries, 0);
 });
 
 test("dirty notifications force re-read and overflow invalidates every cached projection", async () => {
@@ -1172,11 +1316,47 @@ test("compare uses cached historical versions and never substitutes current cont
     },
     context,
   );
+  const wrongRevision = await provider.query(
+    {
+      operation: "compare",
+      scope,
+      limits: SPATIAL_DEFAULT_LIMITS,
+      evidenceUse: "last-known",
+      detail: "summary",
+      left: { ...first.projection!.ref, revision: "not-the-served-version" },
+      right: second.projection!.ref,
+    },
+    context,
+  );
+  assert.equal(wrongRevision.completion, "partial");
+  assert.equal(wrongRevision.comparison?.mode, "unavailable");
+
   assert.equal(truncated.completion, "partial");
   assert.ok(truncated.partialReasons?.includes("pagination"));
   assert.ok(
     truncated.diagnostics.issues.some(
       (entry) => entry.code === "spatial.compare-truncated",
+    ),
+  );
+
+  const byteLimited = await provider.query(
+    {
+      operation: "compare",
+      scope,
+      limits: { ...SPATIAL_DEFAULT_LIMITS, maxResultBytes: 1 },
+      evidenceUse: "last-known",
+      detail: "summary",
+      left: first.projection!.ref,
+      right: second.projection!.ref,
+    },
+    context,
+  );
+  assert.equal(byteLimited.completion, "partial");
+  assert.equal(byteLimited.comparison, undefined);
+  assert.ok(byteLimited.partialReasons?.includes("budget"));
+  assert.ok(
+    byteLimited.diagnostics.issues.some(
+      (entry) => entry.code === "spatial.budget-truncated",
     ),
   );
 

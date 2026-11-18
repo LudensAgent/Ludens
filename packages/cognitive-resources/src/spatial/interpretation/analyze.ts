@@ -128,12 +128,19 @@ function applicability(
   ) {
     return { applicable: false, known: true, notes: [] };
   }
-  if (
-    rule.gameId !== undefined &&
-    scope.gameId !== undefined &&
-    rule.gameId !== scope.gameId
-  ) {
-    return { applicable: false, known: true, notes: [] };
+  if (rule.gameId !== undefined) {
+    if (scope.gameId === undefined) {
+      return {
+        applicable: true,
+        known: false,
+        notes: [
+          "the game identity is unknown, so prototype applicability is unverified",
+        ],
+      };
+    }
+    if (rule.gameId !== scope.gameId) {
+      return { applicable: false, known: true, notes: [] };
+    }
   }
   if (rule.gameVersions !== undefined && rule.gameVersions.length > 0) {
     if (scope.gameVersion === undefined) {
@@ -188,28 +195,52 @@ export function interpretSpatialStructure(
     16,
     Math.max(0, input.limits.maxRelationCandidates),
   );
+  const selectedArchetypes = input.archetypes.slice(0, maxCandidates);
+  const omittedArchetypes = input.archetypes.length > selectedArchetypes.length;
+  let truncatedFeatures = false;
   const partialReasons: SpatialPartialReason[] =
-    maxCandidates === 0 || evidenceLimit === 0 ? ["budget"] : [];
+    maxCandidates === 0 ||
+    evidenceLimit === 0 ||
+    omittedArchetypes
+      ? ["budget"]
+      : [];
   const candidates: SpatialInterpretationCandidate[] = [];
   const assessments: SpatialAssessment[] = [];
   const informationNeeds: SpatialInformationNeed[] = [];
   const notes: string[] = [];
   const createdAt = input.clock();
 
-  for (const archetype of input.archetypes.slice(0, maxCandidates)) {
+  for (const archetype of selectedArchetypes) {
     const rule = applicability(archetype, input.projection);
     if (!rule.applicable) {
       continue;
     }
-    const required = archetype.features
-      .filter((feature) => feature.role === "required")
-      .slice(0, MAX_FEATURES_PER_CANDIDATE);
-    const optional = archetype.features
-      .filter((feature) => feature.role === "optional")
-      .slice(0, MAX_FEATURES_PER_CANDIDATE);
-    const contradicting = archetype.features
-      .filter((feature) => feature.role === "contradicting")
-      .slice(0, MAX_FEATURES_PER_CANDIDATE);
+    const requiredAll = archetype.features.filter(
+      (feature) => feature.role === "required",
+    );
+    const optionalAll = archetype.features.filter(
+      (feature) => feature.role === "optional",
+    );
+    const contradictingAll = archetype.features.filter(
+      (feature) => feature.role === "contradicting",
+    );
+    const required = requiredAll.slice(0, MAX_FEATURES_PER_CANDIDATE);
+    const optional = optionalAll.slice(0, MAX_FEATURES_PER_CANDIDATE);
+    const contradicting = contradictingAll.slice(
+      0,
+      MAX_FEATURES_PER_CANDIDATE,
+    );
+    const unassessedRequired =
+      requiredAll.length > required.length;
+    const unassessedContradicting =
+      contradictingAll.length > contradicting.length;
+    if (
+      unassessedRequired ||
+      unassessedContradicting ||
+      optionalAll.length > optional.length
+    ) {
+      truncatedFeatures = true;
+    }
 
     const missing: SpatialArchetypeFeature[] = [];
     let requiredHeld = 0;
@@ -238,7 +269,9 @@ export function interpretSpatialStructure(
     } else if (
       required.length > 0 &&
       missing.length === 0 &&
-      rule.known
+      rule.known &&
+      !unassessedRequired &&
+      !unassessedContradicting
     ) {
       assessment = "supported";
     } else if (
@@ -320,6 +353,9 @@ export function interpretSpatialStructure(
     });
   }
 
+  if (truncatedFeatures && !partialReasons.includes("budget")) {
+    partialReasons.push("budget");
+  }
   const aggregate: SpatialAssessmentStatus = candidates.some(
     (candidate) => candidate.assessment === "contradicted",
   )

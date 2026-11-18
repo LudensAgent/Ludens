@@ -2,9 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  isDomainProviderError,
+} from "@ludens/cognitive-resources/contracts";
+import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
+  type SpatialFactsPort,
   type SpatialProjection,
   type SpatialScope,
 } from "@ludens/cognitive-resources/spatial";
@@ -788,6 +792,298 @@ test("missing representation views leave every structural feature unknown", () =
   );
 });
 
+function providerFixture(
+  archetypes: SpatialArchetypeSource,
+  options: { readonly now?: () => number } = {},
+) {
+  const providerId = "spatial:interpret-fixture";
+  const frameRef = resourceRef(providerId, "spatial-frame", "frame-1", "f1");
+  const port = createFakeGridProvider({
+    providerId,
+    cells: { "0,0": "empty", "1,0": "empty" },
+    bounds: { minX: 0, minY: 0, maxX: 1, maxY: 1 },
+  });
+  const scope = makeScope({
+    providerId,
+    spaceId: port.spaceId,
+    representation: "grid-2d",
+    frameRef,
+  });
+  const bridge = createSpatialFactsBridge({
+    port,
+    binding: makeBinding({ providerId }),
+  });
+  const provider = createSpatialCognitionProvider({
+    facts: bridge,
+    archetypes,
+    ...options,
+  });
+  const query = {
+    operation: "interpret" as const,
+    scope,
+    limits: SPATIAL_DEFAULT_LIMITS,
+    evidenceUse: "current-assessment" as const,
+    detail: "summary" as const,
+    target: {
+      kind: "metric-window" as const,
+      bounds: {
+        kind: "bounds-2d" as const,
+        frameRef,
+        min: [0, 0] as const,
+        max: [1, 1] as const,
+      },
+    },
+    knowledgeScope: { type: "global" as const },
+    maxModelCalls: 0,
+  };
+  return { provider, query, scope, port };
+}
+
+test("interpretation revalidates facts after the Knowledge await", async () => {
+  let mutated = false;
+  const source: SpatialArchetypeSource = {
+    async findArchetypes() {
+      if (!mutated) {
+        mutated = true;
+        fixture.port.mutateCell(0, 0, "occupied");
+        fixture.port.mutateCell(1, 0, "occupied");
+      }
+      return {
+        archetypes: [archetypes[0]!],
+        diagnostics: {
+          completeness: "complete",
+          failedProviderIds: [],
+          notQueriedProviderIds: [],
+          truncated: false,
+          issues: [],
+        },
+      };
+    },
+  };
+  const fixture = providerFixture(source);
+  const result = await fixture.provider.query(
+    fixture.query,
+    makeContext(fixture.scope),
+  );
+  assert.equal(
+    result.projection?.geometry?.freeRegions.length ?? 0,
+    0,
+  );
+});
+
+test("interpretation publishes an exact ref for its own content", async () => {
+  let revision = 0;
+  const source: SpatialArchetypeSource = {
+    async findArchetypes() {
+      revision += 1;
+      return {
+        archetypes: [
+          {
+            ...archetypes[0]!,
+            revision: String(revision),
+          },
+        ],
+        diagnostics: {
+          completeness: "complete",
+          failedProviderIds: [],
+          notQueriedProviderIds: [],
+          truncated: false,
+          issues: [],
+        },
+      };
+    },
+  };
+  const fixture = providerFixture(source);
+  const context = makeContext(fixture.scope);
+  const first = await fixture.provider.query(fixture.query, context);
+  const second = await fixture.provider.query(fixture.query, context);
+  assert.notEqual(
+    first.projection?.ref.resourceId,
+    second.projection?.ref.resourceId,
+  );
+  const read = await fixture.provider.read(first.projection!.ref, context);
+  assert.ok(read.value !== null);
+  assert.ok(
+    "interpretation" in (read.value as object) &&
+      (read.value as { interpretation?: unknown }).interpretation !==
+        undefined,
+  );
+  const compared = await fixture.provider.query(
+    {
+      operation: "compare",
+      scope: fixture.scope,
+      limits: SPATIAL_DEFAULT_LIMITS,
+      evidenceUse: "last-known",
+      detail: "summary",
+      left: first.projection!.ref,
+      right: second.projection!.ref,
+    },
+    context,
+  );
+  assert.equal(compared.completion, "complete");
+  assert.ok((compared.comparison?.changes.length ?? 0) > 0);
+});
+
+test("unknown game identity cannot support a game-specific prototype", () => {
+  const result = interpretSpatialStructure({
+    projection: projection({
+      scope: {
+        ...scope(),
+        gameId: undefined,
+        gameVersion: "1.0",
+      },
+    }),
+    archetypes: [
+      {
+        id: "minecraft-base",
+        namespace: "test",
+        label: "Minecraft base",
+        revision: "1",
+        applicability: { gameId: "minecraft" },
+        features: [
+          {
+            id: "regions",
+            kind: "region-count",
+            label: "a free region",
+            role: "required",
+            value: 1,
+          },
+        ],
+      },
+    ],
+    limits: {
+      maxElements: 256,
+      maxPartitions: 16,
+      maxGraphNodes: 64,
+      maxGraphEdges: 64,
+      maxRelationCandidates: 64,
+      maxSnapshotBytes: 1_024,
+      maxScratchBytes: 1_024,
+      maxResultBytes: 1_024,
+      maxModelCalls: 0,
+      remainingWallTimeMs: 1_000,
+    },
+    clock: () => 5,
+  });
+  assert.equal(
+    result.interpretation.candidates[0]?.assessment,
+    "hypothesis",
+  );
+  assert.ok(
+    result.interpretation.notes?.some((note) =>
+      note.includes("game identity is unknown"),
+    ),
+  );
+});
+
+test("truncated required features cannot be reported as supported", () => {
+  const rich = projection({
+    scope: { ...scope(), gameVersion: "1.0" },
+  });
+  const features = Array.from({ length: 33 }, (_entry, index) => ({
+    id: `f${index}`,
+    kind: "region-count" as const,
+    label: `region feature ${index}`,
+    role: "required" as const,
+    value: 1,
+  }));
+  const result = interpretSpatialStructure({
+    projection: rich,
+    archetypes: [
+      {
+        id: "many-features",
+        namespace: "test",
+        label: "Many features",
+        revision: "1",
+        features,
+      },
+    ],
+    limits: {
+      maxElements: 256,
+      maxPartitions: 16,
+      maxGraphNodes: 64,
+      maxGraphEdges: 64,
+      maxRelationCandidates: 64,
+      maxSnapshotBytes: 1_024,
+      maxScratchBytes: 1_024,
+      maxResultBytes: 1_024,
+      maxModelCalls: 0,
+      remainingWallTimeMs: 1_000,
+    },
+    clock: () => 5,
+  });
+  assert.equal(
+    result.interpretation.candidates[0]?.assessment,
+    "hypothesis",
+  );
+  assert.ok(result.partialReasons.includes("budget"));
+});
+
+test("omitted archetypes produce a budget partial", () => {
+  const rich = projection({ scope: { ...scope(), gameVersion: "1.0" } });
+  const archetypes = Array.from({ length: 3 }, (_entry, index) => ({
+    id: `archetype-${index}`,
+    namespace: "test",
+    label: `Archetype ${index}`,
+    revision: "1",
+    features: [],
+  }));
+  const result = interpretSpatialStructure({
+    projection: rich,
+    archetypes,
+    limits: {
+      maxElements: 256,
+      maxPartitions: 16,
+      maxGraphNodes: 2,
+      maxGraphEdges: 64,
+      maxRelationCandidates: 64,
+      maxSnapshotBytes: 1_024,
+      maxScratchBytes: 1_024,
+      maxResultBytes: 1_024,
+      maxModelCalls: 0,
+      remainingWallTimeMs: 1_000,
+    },
+    clock: () => 5,
+  });
+  assert.equal(result.interpretation.candidates.length, 2);
+  assert.ok(result.partialReasons.includes("budget"));
+});
+
+test("a pending Knowledge lookup is bounded by the wall-time budget", async () => {
+  let current = 0;
+  let knowledgeCalls = 0;
+  const source: SpatialArchetypeSource = {
+    async findArchetypes() {
+      knowledgeCalls += 1;
+      return new Promise(() => {
+        // Intentionally never resolves.
+      });
+    },
+  };
+  const fixture = providerFixture(source, {
+    // Advance a little per clock read so the projection stages finish inside
+    // the budget and the timeout is proven to come from the Knowledge wait.
+    now: () => {
+      current += 1;
+      return current;
+    },
+  });
+  await assert.rejects(
+    fixture.provider.query(
+      {
+        ...fixture.query,
+        limits: { ...SPATIAL_DEFAULT_LIMITS, remainingWallTimeMs: 10 },
+      },
+      makeContext(fixture.scope),
+    ),
+    (error: unknown) =>
+      isDomainProviderError(error) &&
+      error.code === "timeout" &&
+      error.message.includes("knowledge lookup"),
+  );
+  assert.equal(knowledgeCalls, 1);
+});
+
 const fakeSource: SpatialArchetypeSource = {
   async findArchetypes() {
     return {
@@ -875,6 +1171,22 @@ test("provider interpret requires a Knowledge source and returns zero model call
   );
   assert.equal(modelRequested.work.modelCalls, 0);
 
+  const tooLarge = await provider.query(
+    {
+      ...query,
+      limits: {
+        ...SPATIAL_DEFAULT_LIMITS,
+        // Larger than the read result, smaller than the interpreted page.
+        maxResultBytes: Math.max(2, result.work.resultBytes - 1),
+      },
+    },
+    makeContext(scope),
+  );
+  assert.equal(tooLarge.completion, "partial");
+  assert.equal(tooLarge.projection, undefined);
+  assert.ok(tooLarge.partialReasons?.includes("budget"));
+  assert.equal(tooLarge.refs.length, 0);
+
   const partialSource: SpatialArchetypeSource = {
     async findArchetypes() {
       return {
@@ -903,4 +1215,146 @@ test("provider interpret requires a Knowledge source and returns zero model call
   const partial = await partialProvider.query(query, makeContext(scope));
   assert.equal(partial.completion, "partial");
   assert.ok(partial.partialReasons?.includes("read"));
+  // The cached, exact-ref projection must carry the same partial claim, so an
+  // exact read cannot report a completeness the published page never had.
+  assert.equal(partial.projection?.completion, "partial");
+  assert.ok(partial.projection?.partialReasons?.includes("read"));
+  const projectionRef = partial.refs?.[0];
+  assert.ok(projectionRef !== undefined);
+  const exact = await partialProvider.read(
+    projectionRef,
+    makeContext(scope),
+  );
+  const value = exact.value as { completion?: string; partialReasons?: string[] };
+  assert.equal(value.completion, "partial");
+  assert.ok(value.partialReasons?.includes("read"));
+
+  // An unverifiable backend is not a version conflict, even after Knowledge
+  // returns and the facts are revalidated.
+  const unverifiablePort: SpatialFactsPort = {
+    ...port,
+    validateRefs: async (validateQuery, callContext) => {
+      const result = await port.validateRefs(validateQuery, callContext);
+      return {
+        ...result,
+        results: result.results.map((entry) => ({
+          ...entry,
+          status: "unverifiable" as const,
+        })),
+      };
+    },
+  };
+  const unverifiableProvider = createSpatialCognitionProvider({
+    facts: createSpatialFactsBridge({
+      port: unverifiablePort,
+      binding: makeBinding({ providerId }),
+    }),
+    archetypes: fakeSource,
+  });
+  const unverifiable = await unverifiableProvider.query(
+    query,
+    makeContext(scope),
+  );
+  assert.equal(unverifiable.validity, "unverifiable");
+  assert.ok(!unverifiable.partialReasons?.includes("version-conflict"));
+  assert.ok(
+    (unverifiable.assessments?.length ?? 0) > 0 &&
+      unverifiable.assessments?.every(
+        (assessment) => assessment.validity === "unverifiable",
+      ),
+  );
+
+  const changedPort: SpatialFactsPort = {
+    ...port,
+    validateRefs: async (validateQuery, callContext) => {
+      const result = await port.validateRefs(validateQuery, callContext);
+      return {
+        ...result,
+        results: result.results.map((entry) => ({
+          ...entry,
+          status: "changed" as const,
+        })),
+      };
+    },
+  };
+  const changedProvider = createSpatialCognitionProvider({
+    facts: createSpatialFactsBridge({
+      port: changedPort,
+      binding: makeBinding({ providerId }),
+    }),
+    archetypes: fakeSource,
+  });
+  const changed = await changedProvider.query(query, makeContext(scope));
+  assert.equal(changed.validity, "changed");
+  assert.ok(changed.partialReasons?.includes("version-conflict"));
+  assert.ok(
+    (changed.assessments?.length ?? 0) > 0 &&
+      changed.assessments?.every(
+        (assessment) => assessment.validity === "changed",
+      ),
+  );
+
+  // Cancellation while the Knowledge lookup is pending.
+  const pendingSource: SpatialArchetypeSource = {
+    async findArchetypes() {
+      return new Promise(() => {
+        // Intentionally never resolves.
+      });
+    },
+  };
+  const pendingProvider = createSpatialCognitionProvider({
+    facts: bridge,
+    archetypes: pendingSource,
+  });
+  const controller = new AbortController();
+  const pending = pendingProvider.query(
+    query,
+    makeContext(scope, controller.signal),
+  );
+  setTimeout(() => controller.abort(), 0);
+  await assert.rejects(
+    pending,
+    (error: unknown) =>
+      isDomainProviderError(error) && error.code === "cancelled",
+  );
+
+  // A pre-aborted query must still observe a late Knowledge rejection instead
+  // of leaving it unhandled.
+  const rejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const noSignal = makeContext(scope);
+    const signalIgnoringBridge = {
+      ...bridge,
+      describe: (describeQuery: Parameters<typeof bridge.describe>[0]) =>
+        bridge.describe(describeQuery, noSignal),
+      readWindow: (readQuery: Parameters<typeof bridge.readWindow>[0]) =>
+        bridge.readWindow(readQuery, noSignal),
+      validateRefs: (validateQuery: Parameters<typeof bridge.validateRefs>[0]) =>
+        bridge.validateRefs(validateQuery, noSignal),
+    };
+    const lateSource: SpatialArchetypeSource = {
+      async findArchetypes() {
+        throw new Error("late knowledge failure");
+      },
+    };
+    const lateProvider = createSpatialCognitionProvider({
+      facts: signalIgnoringBridge,
+      archetypes: lateSource,
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      lateProvider.query(query, makeContext(scope, aborted.signal)),
+      (error: unknown) =>
+        isDomainProviderError(error) && error.code === "cancelled",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(rejections.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

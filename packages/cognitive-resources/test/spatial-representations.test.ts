@@ -205,6 +205,61 @@ test("native geometry objects are read by reference and never rasterised", async
   );
 });
 
+test("native objects sharing a backend partition stay distinct", async () => {
+  const providerId = "spatial:native-shared-partition";
+  const frameRef = resourceRef(providerId, "spatial-frame", "object-frame", "f1");
+  const port = createFakeNativeGeometryProvider({
+    providerId,
+    objects: [
+      {
+        id: "door-A",
+        kind: "door",
+        partitionId: "scene-page-1",
+        bounds: { kind: "bounds-2d", min: [0, 0], max: [1, 1] },
+      },
+      {
+        id: "table-B",
+        kind: "table",
+        partitionId: "scene-page-1",
+        bounds: { kind: "bounds-2d", min: [2, 0], max: [3, 1] },
+      },
+    ],
+  });
+  const scope = makeScope({
+    providerId,
+    spaceId: port.spaceId,
+    representation: "native-geometry",
+    frameRef,
+  });
+  const provider = createSpatialCognitionProvider({
+    facts: createSpatialFactsBridge({
+      port,
+      binding: makeBinding({ providerId }),
+    }),
+  });
+  const result = await provider.query(
+    overviewQuery(scope, {
+      kind: "object",
+      objects: [
+        resourceRef(providerId, "spatial-object", "door-A"),
+        resourceRef(providerId, "spatial-object", "table-B"),
+      ],
+      geometryDetail: "coarse",
+    }),
+    makeContext(scope),
+  );
+  assert.equal(result.completion, "complete");
+  assert.equal(result.projection?.geometry?.objects?.length, 2);
+  assert.deepEqual(
+    result.projection?.geometry?.objects?.map((object) => object.id).sort(),
+    ["door-A", "table-B"],
+  );
+  for (const object of result.projection?.geometry?.objects ?? []) {
+    assert.deepEqual(object.partitionIds, ["scene-page-1"]);
+  }
+  assert.equal(result.projection?.topology?.nodes.length, 2);
+});
+
 test("the same provider consumes six different representations without a grid fallback", async () => {
   async function run(
     providerId: string,

@@ -268,3 +268,37 @@ the V2 implementation is a forward migration, not a rewrite.
 - L5.5 Cognitive Core / Blueprint / ConstructionPlan.
 - Any global connectivity proof that requires a larger read than the bounded
   sparse relation structure can provide.
+
+### 7.5 Post-freeze audit amendments (2026-11-18)
+
+The external audit of `a264511` reopened V2 with CHANGES REQUESTED. The
+architecture was kept; the following contracts and evidence rules were
+tightened before re-freezing.
+
+- **One operation budget:** `SpatialDescribeQuery` and
+  `SpatialValidateRefsQuery` accept an optional caller `timeoutMs`; the bridge
+  clamps it downward to its default. Description, read, validation, cache-hit
+  revalidation, inspect and Knowledge lookup all consume the remaining
+  operation budget. A reanalysis after an async Knowledge lookup does not
+  restart the budget.
+- **Identity:** native objects are identified by `nativeRef`, not by backend
+  partition; partitions remain evidence. Cross-space interfaces resolve the
+  target Space first and never match a same-named local partition or form a
+  self-loop. Absent/unavailable observations never become present topology or
+  extent measurements.
+- **Negative dependencies:** backend unknown-range gaps are included in the
+  dependency set so a negative conclusion is invalidated when new facts enter
+  the gap. Version-less ranges and synthesized `window:` edges are omitted by
+  id/version; they are analysis boundaries, not backend-verifiable tokens.
+- **Post-Knowledge evidence:** `interpret` revalidates the projection after the
+  Knowledge await, distinguishes `changed` (version conflict) from
+  `unverifiable`, rehashes the final semantic page into a new immutable exact
+  ref, and merges interpretation/Knowledge partial reasons before caching.
+  Exact `read`/`inspect` preserve the same completeness claim.
+- **Budgets and refs:** result and cache byte limits omit oversized payloads
+  instead of only labelling them; comparison honors requested
+  revision/contentHash; registry merge checks world/generation and split
+  validates every part before mutating.
+- **Evidence of review:** the mandatory `code-review` Standards/Spec axes,
+  specialized `codebase-design`, and the round-by-round findings are recorded
+  in `docs/tasks/l5-cognitive-resources.md`.

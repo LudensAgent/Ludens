@@ -268,6 +268,55 @@ test("alias quota is bounded", () => {
   );
 });
 
+test("merge rejects entities from another world or generation without mutation", () => {
+  const entities = registry();
+  const first = create(entities, "first");
+  const otherScope = {
+    ...scope(),
+    worldId: "world-2",
+    generation: "gen-2",
+  };
+  const second = entities.create({
+    kind: "structure",
+    name: "second",
+    scope: otherScope,
+    anchors: [{ kind: "native", id: "second", spaceId: "space-1" }],
+  });
+  assert.throws(
+    () => entities.merge(first.ref, second.ref),
+    (error) =>
+      isDomainProviderError(error) && error.code === "invalid_input",
+  );
+  assert.equal(entities.get(first.ref)?.lifecycle, "active");
+  assert.equal(entities.get(second.ref)?.lifecycle, "active");
+  assert.deepEqual(entities.get(second.ref)?.aliases, []);
+});
+
+test("split validates every part before mutating the parent", () => {
+  const entities = registry();
+  const original = create(entities, "village");
+  const before = entities.stats().entries;
+  assert.throws(
+    () =>
+      entities.split(original.ref, [
+        {
+          kind: "structure",
+          scope: scope(),
+          anchors: [anchor("north")],
+        },
+        {
+          kind: "structure",
+          scope: scope(),
+          anchors: [],
+        },
+      ]),
+    (error) =>
+      isDomainProviderError(error) && error.code === "invalid_input",
+  );
+  assert.equal(entities.get(original.ref)?.lifecycle, "active");
+  assert.equal(entities.stats().entries, before);
+});
+
 test("split respects the registry quota", () => {
   const entities = registry({ maxEntries: 2 });
   const original = create(entities, "village");

@@ -25,6 +25,7 @@ import {
 import {
   baseDependencies,
   completionOf,
+  coverageDependencies,
   coverageGapReason,
   partitionDependencies,
   unknownDependencies,
@@ -82,15 +83,17 @@ export function analyzeTopology(
     }
     let to: string | undefined;
     if (
+      observed.targetSpaceId !== undefined &&
+      observed.targetSpaceId !== input.scope.spaceId
+    ) {
+      // A target partition id is local to the other space; never resolve it
+      // against the current space's node table.
+      to = `space:${observed.targetSpaceId}`;
+    } else if (
       observed.targetPartitionId !== undefined &&
       nodeIds.has(observed.targetPartitionId)
     ) {
       to = observed.targetPartitionId;
-    } else if (
-      observed.targetSpaceId !== undefined &&
-      observed.targetSpaceId !== input.scope.spaceId
-    ) {
-      to = `space:${observed.targetSpaceId}`;
     } else if (observed.targetPartitionId !== undefined) {
       to = observed.targetPartitionId;
     }
@@ -144,6 +147,7 @@ export function analyzeTopology(
   const dependencies: SpatialDependencyRef[] = [
     ...baseDependencies(input, TOPOLOGY_ALGORITHM_ID),
     ...partitionDependencies(input),
+    ...coverageDependencies(input),
     ...unknownDependencies(input, unknowns),
   ];
   const { completion, partialReasons } = completionOf(

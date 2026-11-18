@@ -16,6 +16,7 @@ import {
   parseSpatialBounds2,
   parseSpatialBounds3,
   parseSpatialCallContext,
+  parseSpatialDescribeQuery,
   parseSpatialEntityRef,
   parseSpatialFrame,
   parseSpatialProjectionRef,
@@ -1206,6 +1207,31 @@ test("nested parser guards reject non-plain, sparse and malformed values", () =>
       dependencies: [{ kind: "space", id: "s" }],
     }).dependencies.length,
     1,
+  );
+  assert.equal(
+    parseSpatialValidateRefsQuery({
+      scope,
+      dependencies: [{ kind: "space", id: "s" }],
+      timeoutMs: 25,
+    }).timeoutMs,
+    25,
+  );
+  assert.throws(
+    () =>
+      parseSpatialValidateRefsQuery({
+        scope,
+        dependencies: [{ kind: "space", id: "s" }],
+        timeoutMs: 0,
+      }),
+    invalid,
+  );
+  assert.equal(
+    parseSpatialDescribeQuery({ scope, timeoutMs: 25 }).timeoutMs,
+    25,
+  );
+  assert.throws(
+    () => parseSpatialDescribeQuery({ scope, timeoutMs: 0 }),
+    invalid,
   );
   assert.equal(
     parseSpatialReadWindowResult({

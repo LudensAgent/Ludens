@@ -30,7 +30,10 @@ contracts, a read-only `SpatialFactsPort`, bounded read/validation/change
 contracts, runtime parsers, `createSpatialFactsBridge`, six analyzer paths
 (Grid2D, Layered, Heightfield, Voxel3D, NativeGeometry, Topology),
 task-driven organization, an explicit entity registry, bounded invalidation,
-historical comparison and Knowledge-backed interpretation. L5.4 is a
+historical comparison and Knowledge-backed interpretation. The post-freeze
+audit closed the P3/P7 wiring, identity, exact-reference, evidence and
+wall-time/byte-budget gaps; `describe` and `validateRefs` accept an optional
+caller timeout so every stage shares one operation budget. L5.4 is a
 cognition layer, not a map store: raw maps, voxels, tiles, object geometry,
 partitions and checkpoints remain owned by the Adapter/native backend.
 `CONTRACT_VERSION` is `0.2.0`; the npm package version remains `0.1.0`, and V3
@@ -182,7 +185,9 @@ evidence-backed assessments only.
 - `SpatialFactsPort.describe` declares capabilities and limits;
   `readWindow` returns a bounded immutable snapshot; `validateRefs` reports
   unchanged/changed/unavailable/unverifiable; `subscribeChanges` is optional
-  and only marks dependencies dirty.
+  and only marks dependencies dirty. `describe` and `validateRefs` accept an
+  optional caller `timeoutMs`; the bridge clamps it to its default, never
+  widens it.
 - `createSpatialFactsBridge` re-verifies the trusted scope, enforces element/
   partition/byte/time/concurrency budgets, maps cancellation and deadlines,
   validates provider output, and never returns a live backend object. Without

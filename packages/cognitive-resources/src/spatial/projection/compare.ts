@@ -205,6 +205,23 @@ export function compareProjections(
     limit,
   );
 
+  summaryChanges(
+    "interpretation.candidate",
+    left.interpretation?.candidates,
+    right.interpretation?.candidates,
+    (candidate) => `assessment=${candidate.assessment}`,
+    changes,
+    limit,
+  );
+  summaryChanges(
+    "interpretation.knowledge",
+    left.interpretation?.knowledgeDependencies,
+    right.interpretation?.knowledgeDependencies,
+    (dependency) => `version=${dependency.version ?? ""}`,
+    changes,
+    limit,
+  );
+
   identityChanges(
     "topology.node",
     (left.topology?.nodes ?? []).map((node) => node.id),
