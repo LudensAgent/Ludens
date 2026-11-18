@@ -317,6 +317,8 @@ export function createFakeHeightfieldProvider(
 export interface FakeNativeGeometryObject {
   readonly id: string;
   readonly kind?: string;
+  /** Backend storage partition; several objects may share one partition. */
+  readonly partitionId?: string;
   readonly bounds?: {
     readonly kind: "bounds-2d" | "bounds-3d";
     readonly min: readonly number[];
@@ -387,6 +389,16 @@ export function createFakeNativeGeometryProvider(
     )}`;
   }
 
+  function partitionVersion(partitionId: string): string {
+    const entries = [...objects.values()]
+      .filter((object) => (object.partitionId ?? object.id) === partitionId)
+      .map((object) => `${object.id}:${objectVersion(object.id)}`)
+      .sort();
+    return entries.length === 0
+      ? "missing"
+      : `opv:${hashText(entries.join("|"))}`;
+  }
+
   return {
     spaceId,
 
@@ -452,7 +464,7 @@ export function createFakeNativeGeometryProvider(
         }
         if (object.unavailable === true) {
           elements.push({
-            partitionId: objectId,
+            partitionId: object.partitionId ?? objectId,
             coordinates: [],
             state: "not-resident",
             nativeRef: resourceRef(
@@ -465,7 +477,7 @@ export function createFakeNativeGeometryProvider(
           continue;
         }
         elements.push({
-          partitionId: objectId,
+          partitionId: object.partitionId ?? objectId,
           coordinates: [],
           state: "present",
           nativeRef: resourceRef(
@@ -511,7 +523,8 @@ export function createFakeNativeGeometryProvider(
         .map((relation) => ({
           id: relation.id,
           kind: "transition-link",
-          partitionId: relation.from,
+          partitionId:
+            objects.get(relation.from)?.partitionId ?? relation.from,
           direction: relation.direction ?? "forward",
           connectionDirection:
             relation.connectionDirection ??
@@ -523,7 +536,8 @@ export function createFakeNativeGeometryProvider(
                 ? relation.direction
                 : "unknown"),
           spans: [],
-          targetPartitionId: relation.to,
+          targetPartitionId:
+            objects.get(relation.to)?.partitionId ?? relation.to,
           ...(relation.conditions === undefined
             ? {}
             : { conditions: relation.conditions }),
@@ -537,14 +551,28 @@ export function createFakeNativeGeometryProvider(
           revision: `ogr:${hashText([...requested].sort().join("|"))}`,
           sourceEpoch,
           elements,
-          partitions: [...requested].sort().map((objectId) => ({
-            partitionId: objectId,
-            version: objectVersion(objectId),
-            state: objects.has(objectId)
-              ? ("read" as const)
-              : ("unscanned" as const),
-            elementCount: 1,
-          })),
+          partitions: [
+            ...new Set(
+              elements.map((element) => element.partitionId),
+            ),
+          ]
+            .sort()
+            .map((partitionId) => ({
+              partitionId,
+              version: partitionVersion(partitionId),
+              state: elements.some(
+                (element) =>
+                  element.partitionId === partitionId &&
+                  element.state !== "not-resident" &&
+                  element.state !== "unreadable" &&
+                  element.state !== "unscanned",
+              )
+                ? ("read" as const)
+                : ("unscanned" as const),
+              elementCount: elements.filter(
+                (element) => element.partitionId === partitionId,
+              ).length,
+            })),
           interfaces,
           coverage: coverageOf(
             elements,
@@ -564,7 +592,7 @@ export function createFakeNativeGeometryProvider(
         referenceEpoch: sourceEpoch,
         results: query.dependencies.map((dependency) => {
           if (dependency.kind === "partition") {
-            const current = objectVersion(dependency.id);
+            const current = partitionVersion(dependency.id);
             if (current === "missing") {
               return { dependency, status: "unavailable" as const };
             }

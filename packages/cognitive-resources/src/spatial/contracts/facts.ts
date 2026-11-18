@@ -122,9 +122,14 @@ export const SPATIAL_SPACE_DESCRIPTION_KEYS = [
 
 export interface SpatialDescribeQuery {
   readonly scope: SpatialScope;
+  /**
+   * Optional caller budget. The bridge clamps it to its default operation
+   * timeout so description shares the query's wall-time budget.
+   */
+  readonly timeoutMs?: number;
 }
 
-export const SPATIAL_DESCRIBE_QUERY_KEYS = ["scope"] as const;
+export const SPATIAL_DESCRIBE_QUERY_KEYS = ["scope", "timeoutMs"] as const;
 
 export interface SpatialDescribeResult {
   readonly providerId: string;
@@ -333,11 +338,17 @@ export const SPATIAL_READ_WINDOW_RESULT_KEYS = [
 export interface SpatialValidateRefsQuery {
   readonly scope: SpatialScope;
   readonly dependencies: readonly SpatialDependencyRef[];
+  /**
+   * Optional caller budget. The bridge clamps it to its default operation
+   * timeout so validation shares the query's wall-time budget.
+   */
+  readonly timeoutMs?: number;
 }
 
 export const SPATIAL_VALIDATE_REFS_QUERY_KEYS = [
   "scope",
   "dependencies",
+  "timeoutMs",
 ] as const;
 
 export const SPATIAL_REF_STATUSES = [

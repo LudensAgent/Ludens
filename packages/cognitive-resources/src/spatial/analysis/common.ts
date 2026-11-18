@@ -84,6 +84,37 @@ export function partitionDependencies(
   }));
 }
 
+/**
+ * Negative/coverage dependencies supplied by the backend. A gap dependency
+ * records that a negative or empty conclusion also depended on that range
+ * still being unobserved; new facts entering it must invalidate the result.
+ */
+export function coverageDependencies(
+  input: SpatialAnalysisInput,
+): SpatialDependencyRef[] {
+  const seen = new Set<string>();
+  const dependencies: SpatialDependencyRef[] = [];
+  for (const gap of input.snapshot.coverage.gaps) {
+    const dependency = gap.dependency;
+    if (dependency === undefined) {
+      continue;
+    }
+    const key = [
+      dependency.kind,
+      dependency.id,
+      dependency.version ?? "",
+      dependency.spaceId ?? "",
+      dependency.partitionId ?? "",
+    ].join("\u0000");
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    dependencies.push(dependency);
+  }
+  return dependencies;
+}
+
 export function unknownDependencies(
   input: SpatialAnalysisInput,
   unknowns: readonly SpatialUnknownArea[],

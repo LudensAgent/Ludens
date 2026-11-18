@@ -43,6 +43,7 @@ import {
 import {
   baseDependencies,
   completionOf,
+  coverageDependencies,
   coverageGapReason,
   frameSpacing,
   partitionDependencies,
@@ -368,7 +369,16 @@ export function analyzeGridCells(
       return undefined;
     }
     if (candidates.size === 1) {
-      return [...candidates][0];
+      const only = [...candidates][0]!;
+      if (spans.length === 0) {
+        return only;
+      }
+      const members = regionMembers.get(only) ?? [];
+      return members.some((member) =>
+        spans.some((span) => spanCovers(span, member.coords)),
+      )
+        ? only
+        : undefined;
     }
     if (spans.length === 0) {
       return undefined;
@@ -542,18 +552,15 @@ export function analyzeGridCells(
       continue;
     }
     let to: string | undefined;
-    if (observed.targetPartitionId !== undefined) {
-      to = resolveRegion(observed.targetPartitionId, []);
-    }
-    if (
-      to === undefined &&
+    const crossesSpace =
       observed.targetSpaceId !== undefined &&
-      observed.targetSpaceId !== input.scope.spaceId
-    ) {
-      // A cross-space transition explicitly names the target space. The
-      // target partition may live outside this read window, so the observed
-      // space is the honest endpoint.
+      observed.targetSpaceId !== input.scope.spaceId;
+    if (crossesSpace) {
+      // A target partition id is local to the other space. Never resolve it
+      // against the current space's partition table.
       to = `space:${observed.targetSpaceId}`;
+    } else if (observed.targetPartitionId !== undefined) {
+      to = resolveRegion(observed.targetPartitionId, []);
     }
     if (to === undefined) {
       if (observed.targetPartitionId !== undefined) {
@@ -644,6 +651,7 @@ export function analyzeGridCells(
   const dependencies: SpatialDependencyRef[] = [
     ...baseDependencies(input, algorithmId),
     ...partitionDependencies(input),
+    ...coverageDependencies(input),
     ...unknownDependencies(input, unknownAreas),
   ];
   if (windowEdge) {

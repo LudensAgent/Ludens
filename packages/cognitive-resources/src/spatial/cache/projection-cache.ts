@@ -69,19 +69,24 @@ export class SpatialProjectionCache {
 
   put(projection: SpatialProjection, requestKey: string): void {
     this.delete(projection.ref.resourceId);
+    const previous = this.byRequest.get(requestKey);
+    if (previous !== undefined && previous !== projection.ref.resourceId) {
+      this.delete(previous);
+    }
+    const bytes = projectionBytes(projection);
+    if (bytes > this.maxBytes) {
+      // An entry larger than the whole cache budget is not cached at all.
+      return;
+    }
     const dependencyKeys = [
       ...new Set(projection.dependencies.map(dependencyKey)),
     ];
     const entry: CacheEntry = {
       projection,
       requestKey,
-      bytes: projectionBytes(projection),
+      bytes,
       dependencyKeys,
     };
-    const previous = this.byRequest.get(requestKey);
-    if (previous !== undefined && previous !== projection.ref.resourceId) {
-      this.delete(previous);
-    }
     this.byId.set(projection.ref.resourceId, entry);
     this.byRequest.set(requestKey, projection.ref.resourceId);
     this.totalBytes += entry.bytes;

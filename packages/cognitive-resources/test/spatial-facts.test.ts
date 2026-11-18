@@ -29,6 +29,7 @@ import {
   type SpatialReadWindowQuery,
   type SpatialReadWindowResult,
   type SpatialScope,
+  type SpatialValidateRefsResult,
   type SpatialWindowSnapshot,
 } from "@ludens/cognitive-resources/spatial";
 import {
@@ -936,6 +937,41 @@ test("admission queue wakes the next reader and preserves ordering", async () =>
   assert.equal(calls, 2);
 });
 
+test("a queued reader times out while the active reader holds the slot", async () => {
+  const { providerId, frameRef, port, scope } = gridFixture();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const slowPort: SpatialFactsPort = {
+    ...port,
+    readWindow: async (query, context) => {
+      await gate;
+      return port.readWindow(query, context);
+    },
+  };
+  const bridge = createSpatialFactsBridge({
+    port: slowPort,
+    binding: makeBinding({ providerId }),
+    maxConcurrentReads: 1,
+    maxQueuedReads: 1,
+  });
+  const target = metricTarget([0, 0], [0, 0], frameRef);
+  const first = bridge.readWindow(
+    readQuery(scope, target, readLimits({ timeoutMs: 5_000 })),
+    makeContext(scope),
+  );
+  const started = performance.now();
+  const second = bridge.readWindow(
+    readQuery(scope, target, readLimits({ timeoutMs: 20 })),
+    makeContext(scope),
+  );
+  await rejectsWithCode(second, "timeout", "queued reader timeout");
+  assert.ok(performance.now() - started < 500);
+  release();
+  await first;
+});
+
 test("bridge passes through domain errors and maps unknown failures", async () => {
   const { providerId, frameRef, port, scope } = gridFixture();
   const target = metricTarget([0, 0], [0, 0], frameRef);
@@ -1276,6 +1312,48 @@ test("bridge validates a dependency snapshot and supports explicit unsupported s
   (port as ReturnType<typeof createFakeGridProvider>).mutateCell(0, 1, "empty");
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(asyncErrors.length, 1);
+});
+
+test("validation honors the caller's remaining wall-time budget", async () => {
+  const { providerId, port, scope } = gridFixture();
+  const hanging: SpatialFactsPort = {
+    ...port,
+    validateRefs: () =>
+      new Promise<SpatialValidateRefsResult>(() => {
+        // Intentionally never resolves.
+      }),
+  };
+  const bridge = createSpatialFactsBridge({
+    port: hanging,
+    binding: makeBinding({ providerId }),
+  });
+  await rejectsWithCode(
+    bridge.validateRefs(
+      {
+        scope,
+        dependencies: [
+          { kind: "partition", id: "p:0:0", version: "pv:1" },
+        ],
+        timeoutMs: 5,
+      },
+      makeContext(scope),
+    ),
+    "timeout",
+    "caller validation deadline",
+  );
+
+  const hangingDescribe: SpatialFactsPort = {
+    ...port,
+    describe: () => new Promise<never>(() => {}),
+  };
+  await rejectsWithCode(
+    createSpatialFactsBridge({
+      port: hangingDescribe,
+      binding: makeBinding({ providerId }),
+    }).describe({ scope, timeoutMs: 5 }, makeContext(scope)),
+    "timeout",
+    "caller describe deadline",
+  );
 });
 
 test("all three fake providers satisfy the shared SpatialFactsPort contract", async () => {

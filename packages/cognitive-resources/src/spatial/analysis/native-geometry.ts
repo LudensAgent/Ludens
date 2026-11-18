@@ -7,12 +7,17 @@
  * only from explicit observed interfaces.
  */
 
-import type { EvidenceRef } from "@ludens/cognitive-resources/contracts";
 import type {
+  EvidenceRef,
+  ResourceRef,
+} from "@ludens/cognitive-resources/contracts";
+import type {
+  SpatialBounds,
   SpatialDependencyRef,
   SpatialElementState,
 } from "@ludens/cognitive-resources/spatial/contracts/identity";
 import type {
+  SpatialElementSpan,
   SpatialGeometryView,
   SpatialMeasurement,
   SpatialObjectState,
@@ -29,6 +34,7 @@ import type {
 import {
   baseDependencies,
   completionOf,
+  coverageDependencies,
   coverageGapReason,
   partitionDependencies,
   unknownDependencies,
@@ -54,10 +60,62 @@ function objectState(state: SpatialElementState): SpatialObjectState {
   }
 }
 
+interface ObjectAccumulator {
+  readonly id: string;
+  state: "present" | "absent";
+  /** Partitions where the object was observed present. */
+  readonly presentPartitions: Set<string>;
+  /** Partitions where the object was observed absent. */
+  readonly absentPartitions: Set<string>;
+  nativeRef?: ResourceRef;
+  nativeKind?: string;
+  bounds?: SpatialBounds;
+}
+
+function objectIdOf(element: {
+  readonly partitionId: string;
+  readonly nativeRef?: ResourceRef;
+}): string {
+  return element.nativeRef?.resourceId ?? element.partitionId;
+}
+
+function boundsCoverSpan(
+  bounds: SpatialBounds | undefined,
+  span: SpatialElementSpan,
+): boolean {
+  if (bounds === undefined) {
+    return false;
+  }
+  const min = bounds.min[span.axis];
+  const max = bounds.max[span.axis];
+  if (min === undefined || max === undefined) {
+    return false;
+  }
+  if (span.to < min || span.from > max) {
+    return false;
+  }
+  const effectiveFixed =
+    span.fixed ??
+    (bounds.min.length === 2 ? [span.offset] : undefined);
+  if (effectiveFixed === undefined) {
+    return false;
+  }
+  const otherAxes = bounds.min
+    .map((_value, axis) => axis)
+    .filter((axis) => axis !== span.axis);
+  if (effectiveFixed.length !== otherAxes.length) {
+    return false;
+  }
+  return effectiveFixed.every((value, index) => {
+    const axis = otherAxes[index]!;
+    return value >= bounds.min[axis]! && value <= bounds.max[axis]!;
+  });
+}
+
 export function analyzeNativeGeometry(
   input: SpatialAnalysisInput,
 ): SpatialAnalysisOutput {
-  const objects = new Map<string, SpatialObjectSummary>();
+  const grouped = new Map<string, ObjectAccumulator>();
   const unknownGroups = new Map<
     string,
     { partitionId: string; reason: SpatialUnknownArea["reason"]; count: number }
@@ -79,18 +137,66 @@ export function analyzeNativeGeometry(
       }
       continue;
     }
-    objects.set(element.partitionId, {
-      id: element.partitionId,
+    const id = objectIdOf(element);
+    const existing = grouped.get(id);
+    if (existing === undefined) {
+      grouped.set(id, {
+        id,
+        state,
+        presentPartitions:
+          state === "present"
+            ? new Set([element.partitionId])
+            : new Set(),
+        absentPartitions:
+          state === "absent"
+            ? new Set([element.partitionId])
+            : new Set(),
+        ...(element.nativeRef === undefined
+          ? {}
+          : { nativeRef: element.nativeRef }),
+        ...(element.nativeKind === undefined
+          ? {}
+          : { nativeKind: element.nativeKind }),
+        ...(element.bounds === undefined ? {} : { bounds: element.bounds }),
+      });
+      continue;
+    }
+    if (state === "present") {
+      existing.state = "present";
+      existing.presentPartitions.add(element.partitionId);
+    } else {
+      existing.absentPartitions.add(element.partitionId);
+    }
+    if (existing.nativeRef === undefined && element.nativeRef !== undefined) {
+      existing.nativeRef = element.nativeRef;
+    }
+    if (existing.nativeKind === undefined && element.nativeKind !== undefined) {
+      existing.nativeKind = element.nativeKind;
+    }
+    if (existing.bounds === undefined && element.bounds !== undefined) {
+      existing.bounds = element.bounds;
+    }
+  }
+  const objects = new Map<string, SpatialObjectSummary>();
+  for (const accumulated of grouped.values()) {
+    objects.set(accumulated.id, {
+      id: accumulated.id,
       spaceId: input.scope.spaceId,
-      ...(element.nativeRef === undefined
+      ...(accumulated.nativeRef === undefined
         ? {}
-        : { nativeRef: element.nativeRef }),
-      ...(element.nativeKind === undefined
+        : { nativeRef: accumulated.nativeRef }),
+      ...(accumulated.nativeKind === undefined
         ? {}
-        : { nativeKind: element.nativeKind }),
-      state,
-      partitionIds: [element.partitionId],
-      ...(element.bounds === undefined ? {} : { bounds: element.bounds }),
+        : { nativeKind: accumulated.nativeKind }),
+      state: accumulated.state,
+      partitionIds: [
+        ...(accumulated.state === "present"
+          ? accumulated.presentPartitions
+          : accumulated.absentPartitions),
+      ].sort(),
+      ...(accumulated.bounds === undefined
+        ? {}
+        : { bounds: accumulated.bounds }),
     });
   }
 
@@ -119,6 +225,47 @@ export function analyzeNativeGeometry(
       kind: "region",
     }));
   const nodeIds = new Set(nodes.map((node) => node.id));
+  const partitionObjects = new Map<string, Set<string>>();
+  for (const object of kept) {
+    if (object.state !== "present") {
+      continue;
+    }
+    for (const partitionId of object.partitionIds) {
+      const ids = partitionObjects.get(partitionId) ?? new Set<string>();
+      ids.add(object.id);
+      partitionObjects.set(partitionId, ids);
+    }
+  }
+  function resolveObject(
+    partitionId: string,
+    spans: readonly SpatialElementSpan[],
+  ): string | undefined {
+    const candidates = partitionObjects.get(partitionId);
+    if (candidates === undefined) {
+      return undefined;
+    }
+    const present = [...candidates].filter((id) => nodeIds.has(id));
+    if (present.length === 0) {
+      return undefined;
+    }
+    if (present.length === 1) {
+      if (spans.length === 0) {
+        return present[0];
+      }
+      const bounds = objects.get(present[0]!)?.bounds;
+      return spans.some((span) => boundsCoverSpan(bounds, span))
+        ? present[0]
+        : undefined;
+    }
+    if (spans.length === 0) {
+      return undefined;
+    }
+    const matched = present.filter((id) => {
+      const bounds = objects.get(id)?.bounds;
+      return spans.some((span) => boundsCoverSpan(bounds, span));
+    });
+    return matched.length === 1 ? matched[0] : undefined;
+  }
   const edges: SpatialTopologyEdge[] = [];
   const unknownSeams: SpatialUnknownSeam[] = [];
   let relationCandidates = 0;
@@ -129,20 +276,31 @@ export function analyzeNativeGeometry(
       break;
     }
     relationCandidates += 1;
-    if (!nodeIds.has(observed.partitionId)) {
+    const from = resolveObject(observed.partitionId, observed.spans);
+    if (from === undefined) {
+      const neighbor =
+        observed.targetPartitionId ?? observed.targetSpaceId;
+      if (neighbor !== undefined) {
+        unknownSeams.push({
+          id: `seam:${observed.id}:source`,
+          partitionId: observed.partitionId,
+          neighborPartitionId: neighbor,
+          direction: "topology",
+          reason: "unobserved",
+        });
+      }
       continue;
     }
     let to: string | undefined;
-    if (
-      observed.targetPartitionId !== undefined &&
-      nodeIds.has(observed.targetPartitionId)
-    ) {
-      to = observed.targetPartitionId;
-    } else if (
+    const crossesSpace =
       observed.targetSpaceId !== undefined &&
-      observed.targetSpaceId !== input.scope.spaceId
-    ) {
+      observed.targetSpaceId !== input.scope.spaceId;
+    if (crossesSpace) {
+      // A target partition id is local to the other space; never resolve it
+      // against the current space's partition table.
       to = `space:${observed.targetSpaceId}`;
+    } else if (observed.targetPartitionId !== undefined) {
+      to = resolveObject(observed.targetPartitionId, []);
     }
     if (to === undefined) {
       if (observed.targetPartitionId !== undefined) {
@@ -168,13 +326,16 @@ export function analyzeNativeGeometry(
         kind: "space",
       });
     }
+    if (to === from) {
+      continue;
+    }
     if (edges.length >= input.limits.maxGraphEdges) {
       edgeBudgetTruncated = true;
       break;
     }
     edges.push({
       id: `edge:${observed.id}`,
-      from: observed.partitionId,
+      from,
       to,
       relation:
         observed.kind === "transition-link"
@@ -229,6 +390,7 @@ export function analyzeNativeGeometry(
   const dependencies: SpatialDependencyRef[] = [
     ...baseDependencies(input, NATIVE_GEOMETRY_ALGORITHM_ID),
     ...partitionDependencies(input),
+    ...coverageDependencies(input),
     ...unknownDependencies(input, unknownAreas),
   ];
   const geometry: SpatialGeometryView | undefined =

@@ -146,19 +146,25 @@ export function createSpatialEntityRegistry(
     return entity;
   }
 
-  function register(
-    input: SpatialEntityRegistration,
-    aliases: readonly SpatialEntityAlias[],
-  ): SpatialEntity {
+  function validateRegistration(input: SpatialEntityRegistration): void {
     if (input.anchors.length === 0) {
       throw invalid("a spatial entity requires at least one anchor");
     }
-    if (entries.size >= maxEntries) {
+  }
+
+  function assertQuota(additional: number): void {
+    if (entries.size + additional > maxEntries) {
       throw new DomainProviderError(
         "provider_degraded",
         "spatial entity registry quota is exhausted",
       );
     }
+  }
+
+  function buildEntity(
+    input: SpatialEntityRegistration,
+    aliases: readonly SpatialEntityAlias[],
+  ): SpatialEntity {
     const now = clock();
     sequence += 1;
     const resourceId = `spatial-entity:${hashText(
@@ -173,7 +179,7 @@ export function createSpatialEntityRegistry(
         String(now),
       ].join("\u0000"),
     )}`;
-    const entity: SpatialEntity = {
+    return {
       ref: {
         providerId,
         resourceType: "spatial-entity",
@@ -196,7 +202,10 @@ export function createSpatialEntityRegistry(
       createdAt: now,
       updatedAt: now,
     };
-    entries.set(resourceId, entity);
+  }
+
+  function addEntity(entity: SpatialEntity): SpatialEntity {
+    entries.set(entity.ref.resourceId, entity);
     return entity;
   }
 
@@ -221,7 +230,9 @@ export function createSpatialEntityRegistry(
 
   return {
     create(input) {
-      return register(input, []);
+      validateRegistration(input);
+      assertQuota(1);
+      return addEntity(buildEntity(input, []));
     },
 
     get(ref) {
@@ -268,6 +279,14 @@ export function createSpatialEntityRegistry(
       if (from.ref.resourceId === into.ref.resourceId) {
         throw invalid("a spatial entity cannot be merged into itself");
       }
+      if (
+        from.scope.worldId !== into.scope.worldId ||
+        from.scope.generation !== into.scope.generation
+      ) {
+        throw invalid(
+          "spatial entities from different worlds or generations cannot be merged",
+        );
+      }
       if (into.aliases.length >= maxAliases) {
         throw new DomainProviderError(
           "provider_degraded",
@@ -304,29 +323,32 @@ export function createSpatialEntityRegistry(
       if (parts.length === 0) {
         throw invalid("a split requires at least one part");
       }
-      if (entries.size + parts.length > maxEntries) {
-        throw new DomainProviderError(
-          "provider_degraded",
-          "spatial entity registry quota is exhausted",
-        );
+      // Validate every child before mutating the parent or registry so a
+      // rejected part cannot leave a half-split entity behind.
+      for (const part of parts) {
+        validateRegistration(part);
       }
-      update(entity, { lifecycle: "split" });
+      assertQuota(parts.length);
       const now = clock();
-      return parts.map((part) =>
-        register(
+      const alias: SpatialEntityAlias = {
+        aliasId: entity.ref.resourceId,
+        reason: "split",
+        since: now,
+      };
+      const created = parts.map((part) =>
+        buildEntity(
           {
             ...part,
             evidence: [...(part.evidence ?? []), ...evidence],
           },
-          [
-            {
-              aliasId: entity.ref.resourceId,
-              reason: "split",
-              since: now,
-            },
-          ],
+          [alias],
         ),
       );
+      for (const child of created) {
+        addEntity(child);
+      }
+      update(entity, { lifecycle: "split" });
+      return created;
     },
 
     archive(ref) {

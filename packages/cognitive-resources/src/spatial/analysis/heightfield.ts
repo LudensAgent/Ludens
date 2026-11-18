@@ -34,6 +34,7 @@ import type {
 import {
   baseDependencies,
   completionOf,
+  coverageDependencies,
   coverageGapReason,
   frameSpacing,
   partitionDependencies,
@@ -329,7 +330,16 @@ export function analyzeHeightfield(
       return undefined;
     }
     if (candidates.size === 1) {
-      return [...candidates][0];
+      const only = [...candidates][0]!;
+      if (spans.length === 0) {
+        return only;
+      }
+      const members = surfaceMembers.get(only) ?? [];
+      return members.some((member) =>
+        spans.some((span) => spanCovers(span, member)),
+      )
+        ? only
+        : undefined;
     }
     if (spans.length === 0) {
       return undefined;
@@ -373,15 +383,13 @@ export function analyzeHeightfield(
       continue;
     }
     let to: string | undefined;
-    if (observed.targetPartitionId !== undefined) {
-      to = resolveSurface(observed.targetPartitionId, []);
-    }
-    if (
-      to === undefined &&
+    const crossesSpace =
       observed.targetSpaceId !== undefined &&
-      observed.targetSpaceId !== input.scope.spaceId
-    ) {
+      observed.targetSpaceId !== input.scope.spaceId;
+    if (crossesSpace) {
       to = `space:${observed.targetSpaceId}`;
+    } else if (observed.targetPartitionId !== undefined) {
+      to = resolveSurface(observed.targetPartitionId, []);
     }
     if (to === undefined) {
       if (observed.targetPartitionId !== undefined) {
@@ -449,6 +457,7 @@ export function analyzeHeightfield(
   const dependencies: SpatialDependencyRef[] = [
     ...baseDependencies(input, HEIGHTFIELD_ALGORITHM_ID),
     ...partitionDependencies(input),
+    ...coverageDependencies(input),
     ...unknownDependencies(input, unknownAreas),
   ];
   const geometry: SpatialGeometryView | undefined =

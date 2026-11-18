@@ -168,6 +168,7 @@ export function createSpatialFactsBridge(
     readonly reject: (error: unknown) => void;
     readonly signal?: AbortSignal;
     readonly onAbort: () => void;
+    readonly timer: ReturnType<typeof setTimeout>;
   }> = [];
 
   const stats = {
@@ -188,7 +189,10 @@ export function createSpatialFactsBridge(
     }
   }
 
-  async function acquire(signal: AbortSignal | undefined): Promise<void> {
+  async function acquire(
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): Promise<void> {
     signal?.throwIfAborted();
     if (activeReads < maxConcurrent) {
       activeReads += 1;
@@ -202,16 +206,44 @@ export function createSpatialFactsBridge(
       );
     }
     await new Promise<void>((resolve, reject) => {
-      const onAbort = () => {
+      const remove = () => {
         const index = waiters.findIndex((waiter) => waiter.onAbort === onAbort);
         if (index >= 0) {
           waiters.splice(index, 1);
         }
+      };
+      const onAbort = () => {
+        remove();
+        clearTimeout(timer);
         reject(
           new DomainProviderError("cancelled", "spatial facts read was cancelled"),
         );
       };
-      waiters.push({ resolve, reject, signal, onAbort });
+      const timer = setTimeout(() => {
+        remove();
+        signal?.removeEventListener("abort", onAbort);
+        stats.timedOut += 1;
+        reject(
+          new DomainProviderError(
+            "timeout",
+            "spatial facts read exceeded its deadline while queued",
+            { retryable: true },
+          ),
+        );
+      }, Math.max(1, timeoutMs));
+      waiters.push({
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+        signal,
+        onAbort,
+        timer,
+      });
       signal?.addEventListener("abort", onAbort, { once: true });
     });
     activeReads += 1;
@@ -382,9 +414,15 @@ export function createSpatialFactsBridge(
       const parsedQuery = parseSpatialDescribeQuery(query);
       const parsedContext = parseSpatialFactsContext(context);
       verifyTrustedScope(parsedQuery.scope, parsedContext);
+      // Description shares the caller's wall-time budget; a caller can lower
+      // the bridge default but cannot raise it.
+      const timeoutMs = Math.min(
+        parsedQuery.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+        SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+      );
       const result = parseSpatialDescribeResult(
         await withinDeadline(
-          SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+          timeoutMs,
           parsedContext.signal,
           (signal) =>
             options.port.describe(parsedQuery, {
@@ -423,10 +461,12 @@ export function createSpatialFactsBridge(
           "spatial facts read was cancelled",
         );
       }
-      await acquire(parsedContext.signal);
+      const timeoutMs = parsedQuery.limits.timeoutMs;
+      const acquireStartedAt = Date.now();
+      await acquire(parsedContext.signal, timeoutMs);
       try {
         const raw = await withinDeadline(
-          parsedQuery.limits.timeoutMs,
+          Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
           parsedContext.signal,
           (signal) =>
             options.port.readWindow(parsedQuery, {
@@ -456,11 +496,18 @@ export function createSpatialFactsBridge(
           "spatial reference validation was cancelled",
         );
       }
-      await acquire(parsedContext.signal);
+      // Validation shares the caller's wall-time budget; a caller can lower
+      // the bridge default but cannot raise it.
+      const timeoutMs = Math.min(
+        parsedQuery.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+        SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+      );
+      const acquireStartedAt = Date.now();
+      await acquire(parsedContext.signal, timeoutMs);
       try {
         const result = parseSpatialValidateRefsResult(
           await withinDeadline(
-            SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+            Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
             parsedContext.signal,
             (signal) =>
               options.port.validateRefs(parsedQuery, {

@@ -1036,7 +1036,21 @@ export function parseSpatialDescribeQuery(
 ): SpatialDescribeQuery {
   const record = readRecord(value, path);
   assertKnownKeys(record, SPATIAL_DESCRIBE_QUERY_KEYS, path);
-  return deepFreeze({ scope: parseSpatialScope(record.scope, `${path}.scope`) });
+  const timeoutMs =
+    record.timeoutMs === undefined
+      ? undefined
+      : readCappedInteger(
+          record.timeoutMs,
+          `${path}.timeoutMs`,
+          SPATIAL_FACTS_LIMITS.maxTimeoutMs,
+        );
+  if (timeoutMs === 0) {
+    throw invalid(`${path}.timeoutMs`, "must be positive");
+  }
+  return deepFreeze({
+    scope: parseSpatialScope(record.scope, `${path}.scope`),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
 }
 
 export function parseSpatialReadWindowQuery(
@@ -1104,9 +1118,21 @@ export function parseSpatialValidateRefsQuery(
       `must contain at most ${SPATIAL_FACTS_LIMITS.maxDependencyRefs} items`,
     );
   }
+  const timeoutMs =
+    record.timeoutMs === undefined
+      ? undefined
+      : readCappedInteger(
+          record.timeoutMs,
+          `${path}.timeoutMs`,
+          SPATIAL_FACTS_LIMITS.maxTimeoutMs,
+        );
+  if (timeoutMs === 0) {
+    throw invalid(`${path}.timeoutMs`, "must be positive");
+  }
   return deepFreeze({
     scope: parseSpatialScope(record.scope, `${path}.scope`),
     dependencies,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
   });
 }
 

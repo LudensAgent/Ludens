@@ -7,6 +7,7 @@
  * executes an action, starts a Run/Skill, or reads a game SDK.
  */
 
+import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
 import {
@@ -30,6 +31,7 @@ import {
   spatialScopeKey,
   type SpatialReadTarget,
   type SpatialScope,
+  type SpatialWorkLimits,
 } from "@ludens/cognitive-resources/spatial/contracts/identity";
 import {
   type SpatialAssessmentStatus,
@@ -180,15 +182,11 @@ function withInputBudgets(
   analysis: SpatialAnalysisOutput,
   snapshot: SpatialWindowSnapshot,
   limits: SpatialQuery["limits"],
-  elapsedMs: number,
 ): SpatialAnalysisOutput {
   const partialReasons = new Set(analysis.partialReasons ?? []);
   // Scratch is counted as a conservative per-element working estimate; the
   // exact allocation is backend/engine specific and never claimed as exact.
   if (snapshot.elements.length * 64 > limits.maxScratchBytes) {
-    partialReasons.add("budget");
-  }
-  if (elapsedMs > limits.remainingWallTimeMs) {
     partialReasons.add("budget");
   }
   if (partialReasons.size === (analysis.partialReasons?.length ?? 0)) {
@@ -309,6 +307,82 @@ function mergeDiagnostics(
   };
 }
 
+function contentHashOf(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/**
+ * Race an external (Knowledge/model) call against the shared wall-time budget
+ * and caller cancellation. A backend that ignores the signal cannot keep the
+ * query pending past its deadline.
+ */
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  label: string,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (error?: DomainProviderError, value?: T) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      if (error === undefined) {
+        resolve(value as T);
+      } else {
+        reject(error);
+      }
+    };
+    const onAbort = () => {
+      finish(
+        new DomainProviderError(
+          "cancelled",
+          "spatial query was cancelled",
+        ),
+      );
+    };
+    const timer = setTimeout(() => {
+      finish(
+        new DomainProviderError("timeout", label, {
+          retryable: true,
+        }),
+      );
+    }, Math.max(1, timeoutMs));
+    // Attach the handlers before any early return so a later rejection from a
+    // lookup that lost the race is observed, not left unhandled.
+    promise.then(
+      (value) => finish(undefined, value),
+      (error: unknown) =>
+        finish(
+          error instanceof DomainProviderError
+            ? error
+            : new DomainProviderError(
+                "provider_unavailable",
+                "spatial knowledge lookup failed",
+                { retryable: true, cause: error },
+              ),
+        ),
+    );
+    if (signal?.aborted === true) {
+      finish(
+        new DomainProviderError(
+          "cancelled",
+          "spatial query was cancelled",
+        ),
+      );
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function emptyWork(): SpatialWorkStats {
   return {
     elementsRead: 0,
@@ -383,11 +457,19 @@ function resultFromProjection(
     readonly assessment?: SpatialAssessmentStatus;
     readonly informationNeeds?: readonly SpatialInformationNeed[];
   } = {},
+  maxResultBytes?: number,
 ): SpatialResult {
+  const projectionBytes = Buffer.byteLength(
+    JSON.stringify(projection),
+    "utf8",
+  );
+  const projectionTooLarge =
+    maxResultBytes !== undefined && projectionBytes > maxResultBytes;
   const partialReasons = [
     ...new Set([
       ...(projection.partialReasons ?? []),
       ...(extras.partialReasons ?? []),
+      ...(projectionTooLarge ? (["budget"] as const) : []),
     ]),
   ];
   const completion =
@@ -399,7 +481,7 @@ function resultFromProjection(
   return {
     operation,
     scope: projection.scope,
-    projection,
+    ...(projectionTooLarge ? {} : { projection }),
     ...(extras.relations === undefined
       ? {}
       : { relations: extras.relations }),
@@ -415,7 +497,7 @@ function resultFromProjection(
     ),
     work,
     ...(informationNeeds.length === 0 ? {} : { informationNeeds }),
-    refs: [projection.ref],
+    refs: projectionTooLarge ? [] : [projection.ref],
   };
 }
 
@@ -478,6 +560,7 @@ export function createSpatialCognitionProvider(
   async function describeSpace(
     scope: SpatialScope,
     context: SpatialFactsContext,
+    timeoutMs?: number,
   ): Promise<SpatialSpaceDescription> {
     const descriptionKey = `${scope.spaceId}\u0000${scope.representation}\u0000${scope.sourceEpoch}`;
     const cached = descriptions.get(descriptionKey);
@@ -487,7 +570,10 @@ export function createSpatialCognitionProvider(
       descriptions.set(descriptionKey, cached);
       return cached.description;
     }
-    const described = await options.facts.describe({ scope }, context);
+    const described = await options.facts.describe(
+      { scope, ...(timeoutMs === undefined ? {} : { timeoutMs }) },
+      context,
+    );
     const space = described.spaces.find(
       (entry) =>
         entry.spaceId === scope.spaceId &&
@@ -555,6 +641,58 @@ export function createSpatialCognitionProvider(
     }
   }
 
+  function assertWithinDeadline(
+    startedAt: number,
+    limits: SpatialQuery["limits"],
+  ): void {
+    if (monotonicNow() - startedAt > limits.remainingWallTimeMs) {
+      throw new DomainProviderError(
+        "timeout",
+        "spatial query exceeded its deadline",
+        { retryable: true },
+      );
+    }
+  }
+
+  function remainingWallTimeMs(
+    startedAt: number,
+    limits: SpatialWorkLimits,
+  ): number {
+    return limits.remainingWallTimeMs - (monotonicNow() - startedAt);
+  }
+
+  /**
+   * Work limits for one stage of a query that has already been running since
+   * `startedAt`. Every stage shares the single caller budget.
+   */
+  function stageLimits(
+    startedAt: number,
+    limits: SpatialWorkLimits,
+  ): SpatialWorkLimits {
+    return {
+      ...limits,
+      remainingWallTimeMs: Math.max(
+        1,
+        Math.floor(remainingWallTimeMs(startedAt, limits)),
+      ),
+    };
+  }
+
+  function operationTimeoutMs(
+    startedAt: number,
+    limits: SpatialWorkLimits,
+  ): number {
+    return Math.max(
+      1,
+      Math.floor(
+        Math.min(
+          SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+          remainingWallTimeMs(startedAt, limits),
+        ),
+      ),
+    );
+  }
+
   function projectionDirty(projection: SpatialProjection): boolean {
     return projection.dependencies.some(
       (dependency) => options.invalidation?.isDirty(dependency) === true,
@@ -580,23 +718,36 @@ export function createSpatialCognitionProvider(
   async function validateProjection(
     projection: SpatialProjection,
     context: SpatialFactsContext,
+    timeoutMs?: number,
   ): Promise<SpatialValidateRefsResult> {
-    // Algorithm/knowledge/actor-model/unknown-range dependencies are local
-    // cache keys; the fact backend cannot verify them and must not report a
-    // false conflict. The provider still keys its cache on the algorithm
-    // version and partition coverage.
+    // Only backend-verifiable dependencies are sent: algorithm, knowledge and
+    // actor-model versions are local cache keys. A versioned unknown-range gap
+    // is validated so new facts entering the gap invalidate a negative
+    // conclusion; version-less unknown ranges and synthesized `window:` edges
+    // (excluded by id) cannot be verified and are omitted rather than reported
+    // as conflicts.
     const backendKinds = new Set([
       "space",
       "frame",
       "partition",
       "element",
+      "unknown-range",
     ]);
     return options.facts.validateRefs(
       {
         scope: projection.scope,
-        dependencies: projection.dependencies.filter((dependency) =>
-          backendKinds.has(dependency.kind),
+        dependencies: projection.dependencies.filter(
+          (dependency) =>
+            backendKinds.has(dependency.kind) &&
+            // A synthesized local unknown range without a backend token
+            // cannot be verified by the backend; do not turn it into a
+            // false conflict. Window edges are analysis boundaries, not
+            // backend catalog ranges.
+            (dependency.kind !== "unknown-range" ||
+              (dependency.version !== undefined &&
+                !dependency.id.startsWith("window:"))),
         ),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
       },
       context,
     );
@@ -613,23 +764,31 @@ export function createSpatialCognitionProvider(
     query: SpatialOverviewQuery | SpatialRelateQuery | SpatialInterpretQuery,
     context: SpatialFactsContext,
     views: readonly SpatialView[],
+    operationStartedAt = monotonicNow(),
   ): Promise<Analyzed> {
-    const startedAt = monotonicNow();
+    // The operation start is shared with Knowledge lookups and later stages,
+    // so a reanalysis after an async dependency does not restart the budget.
+    const startedAt = operationStartedAt;
     const selection = selectionFor(query.scope, query.target);
     const analysisVersion = algorithmVersionFor(selection, algorithmVersion);
-    const space = await describeSpace(query.scope, context);
+    const space = await describeSpace(
+      query.scope,
+      context,
+      operationTimeoutMs(startedAt, query.limits),
+    );
+    assertWithinDeadline(startedAt, query.limits);
     const profile = readProfileFor(query.scope.representation, query.target);
     assertCapability(query.scope, space, profile);
-    const limits = deriveSpatialReadLimits(query.limits);
     const read = await options.facts.readWindow(
       {
         scope: query.scope,
         target: query.target,
         fields: profile.fields,
-        limits,
+        limits: deriveSpatialReadLimits(stageLimits(startedAt, query.limits)),
       },
       context,
     );
+    assertWithinDeadline(startedAt, query.limits);
     let snapshot = read.snapshot;
     let readDiagnostics = read.diagnostics;
     let analysis = withInputBudgets(
@@ -650,7 +809,6 @@ export function createSpatialCognitionProvider(
       ),
       snapshot,
       query.limits,
-      monotonicNow() - startedAt,
     );
     const requestKey = projectionRequestKey({
       scope: query.scope,
@@ -672,7 +830,12 @@ export function createSpatialCognitionProvider(
       requestKey,
       clock,
     });
-    const validation = await validateProjection(projection, context);
+    const validation = await validateProjection(
+      projection,
+      context,
+      operationTimeoutMs(startedAt, query.limits),
+    );
+    assertWithinDeadline(startedAt, query.limits);
     if (validation.results.some((entry) => entry.status !== "unchanged")) {
       // One retry: re-read and rebuild only after a detected change.
       const retryRead = await options.facts.readWindow(
@@ -680,7 +843,7 @@ export function createSpatialCognitionProvider(
           scope: query.scope,
           target: query.target,
           fields: profile.fields,
-          limits,
+          limits: deriveSpatialReadLimits(stageLimits(startedAt, query.limits)),
         },
         context,
       );
@@ -704,7 +867,6 @@ export function createSpatialCognitionProvider(
         ),
         snapshot,
         query.limits,
-        monotonicNow() - startedAt,
       );
       projection = buildProjection({
         providerId,
@@ -717,7 +879,12 @@ export function createSpatialCognitionProvider(
         requestKey,
         clock,
       });
-      const retryValidation = await validateProjection(projection, context);
+      const retryValidation = await validateProjection(
+        projection,
+        context,
+        operationTimeoutMs(startedAt, query.limits),
+      );
+      assertWithinDeadline(startedAt, query.limits);
       if (retryValidation.results.some((entry) => entry.status === "changed")) {
         projection = {
           ...projection,
@@ -788,6 +955,8 @@ export function createSpatialCognitionProvider(
   async function cachedProjection(
     requestKey: string,
     context: SpatialFactsContext,
+    startedAt: number,
+    limits: SpatialWorkLimits,
   ): Promise<SpatialProjection | undefined> {
     if (clearOnOverflow()) {
       return undefined;
@@ -800,7 +969,12 @@ export function createSpatialCognitionProvider(
       cache.delete(cached.ref.resourceId);
       return undefined;
     }
-    const validation = await validateProjection(cached, context);
+    const validation = await validateProjection(
+      cached,
+      context,
+      operationTimeoutMs(startedAt, limits),
+    );
+    assertWithinDeadline(startedAt, limits);
     if (validation.results.some((entry) => entry.status !== "unchanged")) {
       cache.delete(cached.ref.resourceId);
       return undefined;
@@ -817,7 +991,7 @@ export function createSpatialCognitionProvider(
     const cached =
       requestKey === undefined
         ? undefined
-        : await cachedProjection(requestKey, context);
+        : await cachedProjection(requestKey, context, start, query.limits);
     if (cached !== undefined) {
       return resultFromProjection(
         "overview",
@@ -831,13 +1005,23 @@ export function createSpatialCognitionProvider(
           issues: [],
         },
         workFor(undefined, undefined, cached, monotonicNow() - start),
+        {},
+        query.limits.maxResultBytes,
       );
     }
-    const analyzed = await analyzeQuery(query, context, query.views);
-    remember(analyzed.projection);
+    const analyzed = await analyzeQuery(query, context, query.views, start);
+    const resultFits =
+      Buffer.byteLength(
+        JSON.stringify(analyzed.projection),
+        "utf8",
+      ) <= query.limits.maxResultBytes;
+    if (resultFits) {
+      remember(analyzed.projection);
+    }
     if (
       analyzed.projection.validity === "valid" &&
-      requestKey !== undefined
+      requestKey !== undefined &&
+      resultFits
     ) {
       cache.put(analyzed.projection, requestKey);
     }
@@ -852,6 +1036,8 @@ export function createSpatialCognitionProvider(
         analyzed.projection,
         monotonicNow() - start,
       ),
+      {},
+      query.limits.maxResultBytes,
     );
   }
 
@@ -859,6 +1045,7 @@ export function createSpatialCognitionProvider(
     query: Extract<SpatialQuery, { operation: "inspect" }>,
     context: SpatialFactsContext,
   ): Promise<SpatialResult> {
+    const start = monotonicNow();
     if (query.ref.providerId !== providerId) {
       throw new DomainProviderError(
         "permission_denied",
@@ -897,7 +1084,12 @@ export function createSpatialCognitionProvider(
         "spatial projection ref does not match the cached revision",
       );
     }
-    const validation = await validateProjection(projection, context);
+    const validation = await validateProjection(
+      projection,
+      context,
+      operationTimeoutMs(start, query.limits),
+    );
+    assertWithinDeadline(start, query.limits);
     if (validation.results.some((entry) => entry.status !== "unchanged")) {
       cache.delete(projection.ref.resourceId);
       throw new DomainProviderError(
@@ -920,7 +1112,9 @@ export function createSpatialCognitionProvider(
         truncated: projection.completion === "partial",
         issues: [],
       },
-      workFor(undefined, undefined, projection, 0),
+      workFor(undefined, undefined, projection, monotonicNow() - start),
+      {},
+      query.limits.maxResultBytes,
     );
   }
 
@@ -990,6 +1184,26 @@ export function createSpatialCognitionProvider(
         "the left projection is no longer cached; history is unavailable",
       );
     }
+    function exactRefMatches(
+      ref: typeof query.left,
+      projection: SpatialProjection,
+    ): boolean {
+      return (
+        (ref.revision === undefined ||
+          ref.revision === projection.ref.revision) &&
+        (ref.contentHash === undefined ||
+          ref.contentHash === projection.ref.contentHash)
+      );
+    }
+    if (
+      !exactRefMatches(query.left, left) ||
+      !exactRefMatches(query.right, right)
+    ) {
+      return historyUnavailable(
+        query,
+        "the requested exact projection version is no longer available",
+      );
+    }
     // Comparison is explicitly historical: it does not revalidate against the
     // current world, because that would substitute current content for an
     // older version instead of comparing the two stored records.
@@ -1000,36 +1214,56 @@ export function createSpatialCognitionProvider(
     );
     const truncated =
       compared.note?.includes("reached the configured limit") === true;
+    const comparison = {
+      ...compared,
+      note:
+        compared.note ??
+        "compares stored projections; not a claim about current world state",
+    };
+    const comparisonTooLarge =
+      Buffer.byteLength(JSON.stringify(comparison), "utf8") >
+      query.limits.maxResultBytes;
+    const partial = truncated || comparisonTooLarge;
+    const partialReasons = [
+      ...(truncated ? (["pagination"] as const) : []),
+      ...(comparisonTooLarge ? (["budget"] as const) : []),
+    ];
     return {
       operation: "compare",
       scope: query.scope,
-      comparison: {
-        ...compared,
-        note:
-          compared.note ??
-          "compares stored projections; not a claim about current world state",
-      },
-      completion: truncated ? "partial" : "complete",
-      ...(truncated ? { partialReasons: ["pagination" as const] } : {}),
+      ...(comparisonTooLarge ? {} : { comparison }),
+      completion: partial ? "partial" : "complete",
+      ...(partialReasons.length === 0 ? {} : { partialReasons }),
       assessment: "supported",
       validity: "valid",
       diagnostics: {
-        completeness: truncated ? "partial" : "complete",
+        completeness: partial ? "partial" : "complete",
         failedProviderIds: [],
         notQueriedProviderIds: [],
-        truncated,
-        issues: truncated
-          ? [
-              issue(
-                providerId,
-                "spatial.compare-truncated",
-                "comparison reached the configured change limit",
-              ),
-            ]
-          : [],
+        truncated: partial,
+        issues: [
+          ...(truncated
+            ? [
+                issue(
+                  providerId,
+                  "spatial.compare-truncated",
+                  "comparison reached the configured change limit",
+                ),
+              ]
+            : []),
+          ...(comparisonTooLarge
+            ? [
+                issue(
+                  providerId,
+                  "spatial.budget-truncated",
+                  "comparison exceeded the result byte budget",
+                ),
+              ]
+            : []),
+        ],
       },
       work: emptyWork(),
-      refs: [left.ref, right.ref],
+      refs: comparisonTooLarge ? [] : [left.ref, right.ref],
     };
   }
 
@@ -1042,7 +1276,7 @@ export function createSpatialCognitionProvider(
     const views: readonly SpatialView[] = wantsOrganization
       ? ["topology", "organization"]
       : ["topology"];
-    const analyzed = await analyzeQuery(query, context, views);
+    const analyzed = await analyzeQuery(query, context, views, start);
     const relations: SpatialRelationRecord[] = [];
     const topology = analyzed.projection.topology;
     let assessment: SpatialAssessmentStatus =
@@ -1131,6 +1365,7 @@ export function createSpatialCognitionProvider(
         assessment,
         informationNeeds,
       },
+      query.limits.maxResultBytes,
     );
   }
 
@@ -1150,21 +1385,56 @@ export function createSpatialCognitionProvider(
       "topology",
       "organization",
     ];
-    const analyzed = await analyzeQuery(query, context, views);
-    const found = await options.archetypes.findArchetypes(
-      {
-        scope: query.scope,
-        knowledgeScope: query.knowledgeScope,
-        target: query.target,
-      },
-      {
-        scope: query.knowledgeScope,
-        ...(context.actorId === undefined
-          ? {}
-          : { actorId: context.actorId }),
-        ...(context.signal === undefined ? {} : { signal: context.signal }),
-      },
+    let analyzed = await analyzeQuery(query, context, views, start);
+    const remainingMs = () =>
+      Math.max(1, remainingWallTimeMs(start, query.limits));
+    const found = await withTimeout(
+      options.archetypes.findArchetypes(
+        {
+          scope: query.scope,
+          knowledgeScope: query.knowledgeScope,
+          target: query.target,
+        },
+        {
+          scope: query.knowledgeScope,
+          ...(context.actorId === undefined
+            ? {}
+            : { actorId: context.actorId }),
+          ...(context.signal === undefined
+            ? {}
+            : { signal: context.signal }),
+        },
+      ),
+      remainingMs(),
+      context.signal,
+      "spatial knowledge lookup exceeded its deadline",
     );
+    // Knowledge lookup is asynchronous. Revalidate the spatial facts after it
+    // returns; on a conflict, reread once before publishing an interpretation.
+    const validation = await validateProjection(
+      analyzed.projection,
+      context,
+      operationTimeoutMs(start, query.limits),
+    );
+    // Mirror the analysis path: only a concrete change is a version conflict.
+    // Unverifiable/unavailable dependencies make the result unverifiable.
+    let validityOverride: "changed" | "unverifiable" | undefined;
+    if (validation.results.some((entry) => entry.status !== "unchanged")) {
+      analyzed = await analyzeQuery(query, context, views, start);
+      const retryValidation = await validateProjection(
+        analyzed.projection,
+        context,
+        operationTimeoutMs(start, query.limits),
+      );
+      if (retryValidation.results.some((entry) => entry.status === "changed")) {
+        validityOverride = "changed";
+      } else if (
+        retryValidation.results.some((entry) => entry.status !== "unchanged")
+      ) {
+        validityOverride = "unverifiable";
+      }
+    }
+    assertWithinDeadline(start, query.limits);
     const interpreted = interpretSpatialStructure({
       projection: analyzed.projection,
       archetypes: found.archetypes,
@@ -1188,7 +1458,7 @@ export function createSpatialCognitionProvider(
           ]
         : []),
     ];
-    const projection: SpatialProjection = {
+    let projection: SpatialProjection = {
       ...analyzed.projection,
       views: [
         ...new Set<SpatialView>([
@@ -1206,9 +1476,11 @@ export function createSpatialCognitionProvider(
         ? {}
         : { informationNeeds }),
     };
-    remember(projection);
-    const partialReasons = [
-      ...new Set([
+    // Interpretation truncation and a partial Knowledge read are properties of
+    // the published projection, not only of this result envelope. Merge them
+    // before hashing so exact reads keep the same completeness claim.
+    const mergedPartialReasons = [
+      ...new Set<SpatialPartialReason>([
         ...(projection.partialReasons ?? []),
         ...interpreted.partialReasons,
         ...(found.diagnostics.completeness === "partial"
@@ -1216,6 +1488,75 @@ export function createSpatialCognitionProvider(
           : []),
       ]),
     ];
+    if (
+      validityOverride === "changed" &&
+      !mergedPartialReasons.includes("version-conflict")
+    ) {
+      mergedPartialReasons.push("version-conflict");
+    }
+    if (mergedPartialReasons.length > 0) {
+      projection = {
+        ...projection,
+        completion: "partial",
+        partialReasons: mergedPartialReasons,
+      };
+    }
+    if (validityOverride !== undefined) {
+      projection = { ...projection, validity: validityOverride };
+    }
+    // Interpretation changes the content (interpretation view, assessment,
+    // Knowledge dependencies), so derive a new immutable exact ref from the
+    // semantic page actually published.
+    const hash = contentHashOf({
+      scope: projection.scope,
+      views: projection.views,
+      completion: projection.completion,
+      partialReasons: projection.partialReasons,
+      coverage: projection.coverage,
+      assessment: projection.assessment,
+      validity: projection.validity,
+      dependencies: projection.dependencies,
+      algorithmVersion: projection.algorithmVersion,
+      evidence: projection.evidence,
+      geometry: projection.geometry,
+      topology: projection.topology,
+      organization: projection.organization,
+      interpretation: projection.interpretation,
+      informationNeeds: projection.informationNeeds,
+    });
+    const finalRef = {
+      providerId,
+      resourceType: "spatial-projection" as const,
+      resourceId: `projection:${hash}`,
+      revision: hash,
+      contentHash: hash,
+    };
+    projection = { ...projection, ref: finalRef };
+    const assessments = interpreted.assessments.map((assessment) => ({
+      ...assessment,
+      subjectRefs: assessment.subjectRefs.map((subject) =>
+        subject.resourceType === "spatial-projection"
+          ? finalRef
+          : subject,
+      ),
+      basedOnRevision: hash,
+      validity: projection.validity,
+    }));
+    const projectionBytes = Buffer.byteLength(
+      JSON.stringify(projection),
+      "utf8",
+    );
+    const interpretFits = projectionBytes <= query.limits.maxResultBytes;
+    if (interpretFits) {
+      remember(projection);
+      cache.put(projection, `interpret:${finalRef.resourceId}`);
+    }
+    const partialReasons: SpatialPartialReason[] = [
+      ...(projection.partialReasons ?? []),
+    ];
+    if (!interpretFits && !partialReasons.includes("budget")) {
+      partialReasons.push("budget");
+    }
     const completion =
       partialReasons.length === 0 ? projection.completion : "partial";
     const diagnostics = mergeDiagnostics(
@@ -1225,8 +1566,8 @@ export function createSpatialCognitionProvider(
     return {
       operation: "interpret",
       scope: projection.scope,
-      projection,
-      assessments: interpreted.assessments,
+      ...(interpretFits ? { projection } : {}),
+      assessments,
       completion,
       ...(partialReasons.length === 0 ? {} : { partialReasons }),
       assessment: interpreted.assessment,
@@ -1244,10 +1585,12 @@ export function createSpatialCognitionProvider(
         monotonicNow() - start,
       ),
       ...(informationNeeds.length === 0 ? {} : { informationNeeds }),
-      refs: [
-        projection.ref,
-        ...interpreted.assessments.map((assessment) => assessment.ref),
-      ],
+      refs: interpretFits
+        ? [
+            projection.ref,
+            ...assessments.map((assessment) => assessment.ref),
+          ]
+        : [],
     };
   }
 
@@ -1372,7 +1715,13 @@ export function createSpatialCognitionProvider(
         ...(context.actorId === undefined ? {} : { actorId: context.actorId }),
         ...(context.signal === undefined ? {} : { signal: context.signal }),
       };
-      const validation = await validateProjection(projection, parsedContext);
+      // A resource read carries no work budget; the bridge's default
+      // operation timeout bounds validation and the caller signal cancels it.
+      const validation = await validateProjection(
+        projection,
+        parsedContext,
+        SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+      );
       if (validation.results.some((entry) => entry.status !== "unchanged")) {
         cache.delete(projection.ref.resourceId);
         throw new DomainProviderError(
