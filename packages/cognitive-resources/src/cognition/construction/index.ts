@@ -5,5 +5,15 @@
 
 export * from "@ludens/cognitive-resources/cognition/construction/types";
 export * from "@ludens/cognitive-resources/cognition/construction/plan";
-export * from "@ludens/cognitive-resources/cognition/construction/domain";
 export * from "@ludens/cognitive-resources/cognition/construction/impact";
+// The low-level assembly function is not re-exported from this barrel; callers
+// of the public entry enter through planConstructionWithDomainPlanner so the
+// Extension Gate runs. The wildcard deep path remains an internal seam, but
+// assembly of an extension-declaring blueprint requires the module-private
+// gate ticket issued only after registry validation.
+export {
+  parseConstructionPlanProposal,
+  planConstructionWithDomainPlanner,
+  replanConstructionPlan,
+  type DomainPlannerOptions,
+} from "@ludens/cognitive-resources/cognition/construction/domain";

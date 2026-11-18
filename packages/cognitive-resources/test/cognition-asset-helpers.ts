@@ -5,12 +5,14 @@
 import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
 import {
   createAssessment,
+  createBehavioralTrait,
   createBlueprint,
   createConstructionPlan,
   createDesignStudy,
   createPlan,
   createPlanAttempt,
   createProject,
+  createStockPolicy,
   type Blueprint,
   type CognitiveAsset,
 } from "@ludens/cognitive-resources/cognition";
@@ -132,6 +134,58 @@ export function construction(blueprintValue: Blueprint = blueprint()) {
   });
 }
 
+export function stockPolicy() {
+  return createStockPolicy({
+    id: "policy-1",
+    revision: {
+      id: "policy-r1",
+      revision: "v1",
+      status: "active",
+      targets: [],
+      evidence: [evidence("policy")],
+      createdAt: 1,
+    },
+  });
+}
+
+export function behavioralTrait() {
+  return createBehavioralTrait({
+    id: "trait-1",
+    revision: {
+      id: "trait-r1",
+      revision: "v1",
+      name: "careful",
+      statement: "checks twice",
+      status: "active",
+      supporting: [
+        {
+          id: "s1",
+          kind: "supports",
+          observation: "checked twice at the mine",
+          context: "mine",
+          evidence: [evidence("mine")],
+          at: 1,
+        },
+        {
+          id: "s2",
+          kind: "supports",
+          observation: "checked twice at the base",
+          context: "base",
+          evidence: [evidence("base")],
+          at: 2,
+        },
+      ],
+      counter: [],
+      contexts: ["mine", "base"],
+      confidence: { kind: "qualitative", level: "medium" },
+      lastReviewedAt: 2,
+      sourceRefs: [],
+      evidence: [evidence("review")],
+      createdAt: 2,
+    },
+  });
+}
+
 export function assessment(projectId?: string) {
   return createAssessment({
     id: "assessment-1",
@@ -180,5 +234,7 @@ export function allAssets(): readonly CognitiveAsset[] {
     { type: "construction-plan", value: construction(blueprintValue) },
     { type: "assessment", value: assessment("project-1") },
     { type: "plan-attempt", value: attempt() },
+    { type: "stock-policy", value: stockPolicy() },
+    { type: "behavioral-trait", value: behavioralTrait() },
   ];
 }

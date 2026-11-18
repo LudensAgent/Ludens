@@ -82,12 +82,33 @@ export interface FacilityRelation {
   readonly description?: string;
 }
 
+export const FACILITY_STRUCTURE_COVERAGE_STATUSES = [
+  "complete",
+  "partial",
+  "unknown",
+] as const;
+
+export type FacilityStructureCoverageStatus =
+  (typeof FACILITY_STRUCTURE_COVERAGE_STATUSES)[number];
+
+/**
+ * Declares how much of the facility's spatial extent was observed. Missing
+ * components are only `removed` when coverage is complete; partial/unknown
+ * coverage keeps them unconfirmed.
+ */
+export interface FacilityStructureCoverage {
+  readonly status: FacilityStructureCoverageStatus;
+  readonly unobservedSpatialRefs?: readonly ResourceRef[];
+  readonly note?: string;
+}
+
 export interface FacilityStructure {
   readonly facilityId: string;
   readonly components: readonly FacilityComponent[];
   readonly relations: readonly FacilityRelation[];
   /** Components expected but not observed; never invented as absent. */
   readonly unknownComponentKinds: readonly string[];
+  readonly coverage?: FacilityStructureCoverage;
   readonly evidence: readonly EvidenceRef[];
   readonly asOf: number;
 }
@@ -107,10 +128,16 @@ export interface FacilityStructureChange {
   readonly previousAsOf: number;
   readonly currentAsOf: number;
   readonly addedComponentIds: readonly string[];
+  /** Only populated when the current observation coverage is complete. */
   readonly removedComponentIds: readonly string[];
+  /** Missing under partial/unknown coverage; not proof of removal. */
+  readonly unconfirmedAbsentComponentIds: readonly string[];
   readonly stateChanges: readonly FacilityComponentStateChange[];
   readonly addedRelationIds: readonly string[];
+  /** Only populated when the current observation coverage is complete. */
   readonly removedRelationIds: readonly string[];
+  /** Missing relations under partial/unknown coverage; not proof of removal. */
+  readonly unconfirmedAbsentRelationIds: readonly string[];
   readonly addedUnknownComponentKinds: readonly string[];
   readonly removedUnknownComponentKinds: readonly string[];
   readonly evidence: readonly EvidenceRef[];

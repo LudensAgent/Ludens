@@ -23,6 +23,8 @@ import {
   type ResourceIssue,
   type ResourceScope,
 } from "@ludens/cognitive-resources/contracts";
+import type { CognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/domain-results";
+import { deepFreeze } from "@ludens/cognitive-resources/cognition/validation-support";
 import {
   DEFAULT_COGNITIVE_BUDGET,
   type CognitiveAssessmentStatus,
@@ -255,6 +257,14 @@ function clampBudget(
       requested.maxAnalysisMs,
       ceiling.maxAnalysisMs,
     ),
+    maxResultBytes: Math.min(
+      requested.maxResultBytes ?? DEFAULT_COGNITIVE_BUDGET.maxResultBytes!,
+      ceiling.maxResultBytes ?? DEFAULT_COGNITIVE_BUDGET.maxResultBytes!,
+    ),
+    maxDomainResults: Math.min(
+      requested.maxDomainResults ?? DEFAULT_COGNITIVE_BUDGET.maxDomainResults!,
+      ceiling.maxDomainResults ?? DEFAULT_COGNITIVE_BUDGET.maxDomainResults!,
+    ),
   };
 }
 
@@ -288,9 +298,11 @@ function remainingMs(deadline: Deadline): number {
 async function runWithinDeadline<T>(
   operation: () => Promise<T>,
   deadline: Deadline,
+  onTimeout?: () => void,
 ): Promise<T | typeof DEADLINE_EXCEEDED> {
   const remaining = remainingMs(deadline);
   if (remaining <= 0) {
+    onTimeout?.();
     return DEADLINE_EXCEEDED;
   }
   if (isAborted(deadline.signal)) {
@@ -299,7 +311,10 @@ async function runWithinDeadline<T>(
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<typeof DEADLINE_EXCEEDED>((resolve) => {
-    timer = setTimeout(() => resolve(DEADLINE_EXCEEDED), remaining);
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve(DEADLINE_EXCEEDED);
+    }, remaining);
   });
 
   let abortListener: (() => void) | undefined;
@@ -376,6 +391,60 @@ function appendFollowUp(
     target.push(followUp);
   }
   return dropped;
+}
+
+
+function truncateDomainResults(
+  payload: CognitiveDomainResults,
+  maxEntries: number,
+  maxBytes: number,
+): CognitiveDomainResults | undefined {
+  const record = payload.value as unknown as Record<string, unknown>;
+  const value: Record<string, unknown> = { ...record };
+  const arrays = Object.entries(value)
+    .filter((entry): entry is [string, unknown[]] => Array.isArray(entry[1]))
+    .map(([key, array]) => ({ key, array }));
+  let total = arrays.reduce((sum, entry) => sum + entry.array.length, 0);
+  let omitted = 0;
+  for (let index = arrays.length - 1; index >= 0 && total > maxEntries; index -= 1) {
+    const entry = arrays[index]!;
+    const excess = total - maxEntries;
+    const removed = Math.min(excess, entry.array.length);
+    if (removed === 0) {
+      continue;
+    }
+    value[entry.key] = entry.array.slice(0, entry.array.length - removed);
+    total -= removed;
+    omitted += removed;
+  }
+  const measure = (candidate: Record<string, unknown>): number =>
+    new TextEncoder().encode(JSON.stringify(candidate)).length;
+  while (measure(value) > maxBytes) {
+    const largest = arrays
+      .map((entry) => ({
+        key: entry.key,
+        length: Array.isArray(value[entry.key])
+          ? (value[entry.key] as unknown[]).length
+          : 0,
+      }))
+      .sort((left, right) => right.length - left.length)[0];
+    if (largest === undefined || largest.length === 0) {
+      return undefined;
+    }
+    const current = value[largest.key] as unknown[];
+    const removed = Math.max(1, Math.ceil(current.length / 2));
+    value[largest.key] = current.slice(0, current.length - removed);
+    omitted += removed;
+  }
+  if (omitted === 0) {
+    return payload;
+  }
+  return deepFreeze({
+    ...payload,
+    value: value as never,
+    truncated: true,
+    omittedEntries: omitted,
+  });
 }
 
 export function createCognitiveRegistry(
@@ -475,7 +544,7 @@ export function createCognitiveRegistry(
     entry: RegistryEntry,
     deadline: Deadline,
     signal: AbortSignal | undefined,
-    operation: () => Promise<unknown>,
+    operation: (moduleSignal: AbortSignal) => Promise<unknown>,
     parse: (raw: unknown, path: string) => T,
     label: string,
   ): Promise<InvokeOutcome<T>> {
@@ -492,9 +561,28 @@ export function createCognitiveRegistry(
       };
     }
 
+    // Each module call gets its own controller. Caller cancellation and the
+    // internal deadline both abort it, but aborting it never aborts the
+    // caller's shared signal or another module invocation.
+    const controller = new AbortController();
+    const onCallerAbort = (): void => controller.abort();
+    if (signal?.aborted === true) {
+      controller.abort();
+    } else {
+      signal?.addEventListener("abort", onCallerAbort, { once: true });
+    }
+
+    let expired = false;
     let raw: unknown | typeof DEADLINE_EXCEEDED;
     try {
-      raw = await runWithinDeadline(operation, deadline);
+      raw = await runWithinDeadline(
+        () => operation(controller.signal),
+        deadline,
+        () => {
+          expired = true;
+          controller.abort();
+        },
+      );
     } catch (error) {
       if (
         isAborted(signal) ||
@@ -510,16 +598,22 @@ export function createCognitiveRegistry(
           boundedMessage(error),
         ),
       };
+    } finally {
+      signal?.removeEventListener("abort", onCallerAbort);
     }
 
-    if (raw === DEADLINE_EXCEEDED) {
+    if (expired || raw === DEADLINE_EXCEEDED) {
       return {
         kind: "timeout",
         issue: budgetIssue(
           entry.descriptor.id,
-          `module ${entry.descriptor.id} exceeded the ${label} budget`,
+          `module ${entry.descriptor.id} exceeded the ${label} budget; cancellation was signalled but is cooperative`,
         ),
       };
+    }
+    // A result that races with caller cancellation is not accepted.
+    if (isAborted(signal)) {
+      return { kind: "cancelled" };
     }
 
     try {
@@ -683,7 +777,11 @@ export function createCognitiveRegistry(
           entry,
           deadline,
           parsed.context.signal,
-          () => entry.module.contributeContext(moduleRequest),
+          (moduleSignal) =>
+            entry.module.contributeContext({
+              ...moduleRequest,
+              context: { ...moduleRequest.context, signal: moduleSignal },
+            }),
           parseCognitiveContextContribution,
           "contribution",
         );
@@ -792,6 +890,13 @@ export function createCognitiveRegistry(
       const summaries: string[] = [];
       const statuses: CognitiveAssessmentStatus[] = [];
       const confidences: Confidence[] = [];
+      // Single payload view: module entries keep status/summary only, and the
+      // capped payload lives here with its moduleId provenance. The payload is
+      // never duplicated on modules[].result.
+      const domainResults: {
+        moduleId: string;
+        result: CognitiveDomainResults;
+      }[] = [];
       let stop = false;
 
       for (const entry of selected) {
@@ -802,7 +907,11 @@ export function createCognitiveRegistry(
           entry,
           deadline,
           parsed.context.signal,
-          () => entry.module.evaluate(moduleRequest),
+          (moduleSignal) =>
+            entry.module.evaluate({
+              ...moduleRequest,
+              context: { ...moduleRequest.context, signal: moduleSignal },
+            }),
           parseCognitiveEvaluationResult,
           "evaluation",
         );
@@ -833,10 +942,45 @@ export function createCognitiveRegistry(
 
         const result = outcome.value;
         entry.status = "evaluated";
+        // Payloads live only in the aggregate's flattened view; module entries
+        // keep status/summary and never duplicate the payload on serialization.
+        let moduleResult: CognitiveEvaluationResult = result;
+        if (result.domainResults !== undefined) {
+          const { domainResults: payload, ...withoutPayload } = result;
+          moduleResult = withoutPayload;
+          const capped = truncateDomainResults(
+            payload,
+            effectiveBudget.maxDomainResults ?? DEFAULT_COGNITIVE_BUDGET.maxDomainResults!,
+            effectiveBudget.maxResultBytes ?? DEFAULT_COGNITIVE_BUDGET.maxResultBytes!,
+          );
+          if (capped === undefined) {
+            markTruncated(
+              diagnostics,
+              budgetIssue(
+                entry.descriptor.id,
+                "domainResults exceed the payload budget and cannot be safely truncated",
+              ),
+            );
+          } else {
+            if (capped.truncated === true) {
+              markTruncated(
+                diagnostics,
+                budgetIssue(
+                  entry.descriptor.id,
+                  `domainResults truncated by ${capped.omittedEntries ?? 0} entries`,
+                ),
+              );
+            }
+            domainResults.push({
+              moduleId: entry.descriptor.id,
+              result: capped,
+            });
+          }
+        }
         modules.push({
           moduleId: entry.descriptor.id,
           status: "ok",
-          result,
+          result: moduleResult,
         });
         summaries.push(result.summary);
         statuses.push(result.status);
@@ -894,6 +1038,7 @@ export function createCognitiveRegistry(
         confidence,
         diagnostics: finalizeDiagnostics(diagnostics),
         modules,
+        ...(domainResults.length === 0 ? {} : { domainResults }),
       };
     },
 
@@ -936,7 +1081,11 @@ export function createCognitiveRegistry(
           entry,
           deadline,
           parsed.context.signal,
-          () => entry.module.handleEvent!(parsed),
+          (moduleSignal) =>
+            entry.module.handleEvent!({
+              ...parsed,
+              context: { ...parsed.context, signal: moduleSignal },
+            }),
           (raw, path) =>
             raw === undefined ? undefined : parseCognitiveEventResult(raw, path),
           "event",
@@ -1102,7 +1251,11 @@ export function createCognitiveRegistry(
           entry,
           deadline,
           parsed.context.signal,
-          () => entry.module.reflect!(moduleRequest),
+          (moduleSignal) =>
+            entry.module.reflect!({
+              ...moduleRequest,
+              context: { ...moduleRequest.context, signal: moduleSignal },
+            }),
           parseCognitiveReflectionResult,
           "reflection",
         );

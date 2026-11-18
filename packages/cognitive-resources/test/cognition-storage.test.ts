@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+  createBehavioralTrait,
   createInMemoryCognitiveAssetStorage,
   createInMemoryCognitiveAssetStore,
   createJsonFileCognitiveAssetStorage,
+  createStockPolicy,
   openCognitiveAssetStore,
   saveCognitiveAssetStore,
   type CognitiveAssetSnapshot,
@@ -17,6 +19,7 @@ import {
   construction,
   project,
 } from "./cognition-asset-helpers.ts";
+import { evidence } from "./cognition-test-helpers.ts";
 
 function populatedStore() {
   const store = createInMemoryCognitiveAssetStore({
@@ -119,6 +122,102 @@ test("in-memory storage round-trips exact refs and project scope", () => {
   assertStorageError(
     () => saveCognitiveAssetStore(store, seeded, 3),
     "generation conflict",
+  );
+});
+
+test("long-lived economic records persist through the asset store", () => {
+  const stone = {
+    providerId: "world",
+    resourceType: "material",
+    resourceId: "stone",
+  };
+  const policy = createStockPolicy({
+    id: "policy-1",
+    revision: {
+      id: "policy-r1",
+      revision: "v1",
+      status: "active",
+      targets: [
+        {
+          id: "target-1",
+          resource: stone,
+          reserve: {
+            status: "known",
+            value: 5,
+            unit: "stone",
+            source: "reserved",
+            evidence: [evidence("reserve")],
+          },
+        },
+      ],
+      evidence: [evidence("policy")],
+      createdAt: 1,
+    },
+  });
+  const trait = createBehavioralTrait({
+    id: "trait-1",
+    revision: {
+      id: "trait-r1",
+      revision: "v1",
+      name: "careful",
+      statement: "checks twice before building",
+      status: "active",
+      supporting: [
+        {
+          id: "s1",
+          kind: "supports",
+          observation: "checked twice at the mine",
+          context: "mine",
+          evidence: [evidence("mine")],
+          at: 1,
+        },
+        {
+          id: "s2",
+          kind: "supports",
+          observation: "checked twice at the base",
+          context: "base",
+          evidence: [evidence("base")],
+          at: 2,
+        },
+      ],
+      counter: [],
+      contexts: ["mine", "base"],
+      confidence: { kind: "qualitative", level: "medium" },
+      lastReviewedAt: 2,
+      sourceRefs: [],
+      evidence: [evidence("review")],
+      createdAt: 2,
+    },
+  });
+  const store = createInMemoryCognitiveAssetStore({
+    providerId: "cognitive",
+    clock: () => 5,
+  });
+  const policyRef = store.put({ type: "stock-policy", value: policy });
+  const traitRef = store.put({ type: "behavioral-trait", value: trait });
+  const storage = createInMemoryCognitiveAssetStorage({
+    providerId: "cognitive",
+  });
+  saveCognitiveAssetStore(store, storage, 0);
+  const opened = openCognitiveAssetStore(storage).store;
+  assert.equal(
+    opened.get(policyRef, "exact", { type: "global" })?.asset.type,
+    "stock-policy",
+  );
+  assert.equal(
+    opened.get(traitRef, "exact", { type: "global" })?.asset.type,
+    "behavioral-trait",
+  );
+  // Both appear in summaries with their current revision refs.
+  const summaries = opened.query({ types: ["stock-policy", "behavioral-trait"] });
+  assert.equal(summaries.items.length, 2);
+  // These records currently have no owner scope; they are global-only.
+  assert.equal(
+    opened.query({
+      types: ["stock-policy"],
+      scope: { type: "project", projectId: "project-1" },
+    }).items.length,
+    0,
   );
 });
 

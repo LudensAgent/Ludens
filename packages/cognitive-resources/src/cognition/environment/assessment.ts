@@ -113,6 +113,17 @@ export function assessOperationalState(
     });
   }
   const conflict = status === "inactive" && statuses.has("operational");
+  // A definite adverse state stays adverse, but an "operational" claim is not
+  // complete when another current observation is explicitly unknown.
+  if (status === "operational" && statuses.has("unknown")) {
+    return deepFreeze({
+      facilityId,
+      status: "unknown" as const,
+      observedAt: Math.max(...current.map((entry) => entry.observedAt)),
+      evidence,
+      reasons: ["operational and unknown observations are mixed"],
+    });
+  }
   const causes = [
     ...new Set(
       current.flatMap((entry) =>
@@ -322,6 +333,11 @@ export function assessMaintenanceState(
     // Only an inspection at or after the repair verifies recovery; an older
     // inspection cannot retroactively clear a later repair.
     if (latestInspection >= latestRepair) {
+      if (kinds.has("unknown")) {
+        return state("unknown", [
+          "repair was verified but other maintenance evidence is unknown",
+        ]);
+      }
       return state("ok", ["repair was verified by a later inspection"]);
     }
     return state("inspection-required", [
@@ -329,6 +345,11 @@ export function assessMaintenanceState(
     ]);
   }
   if (kinds.has("inspection-passed")) {
+    if (kinds.has("unknown")) {
+      return state("unknown", [
+        "inspection passed but other maintenance evidence is unknown",
+      ]);
+    }
     return state("ok", []);
   }
   return state("unknown", ["maintenance evidence is unknown"]);

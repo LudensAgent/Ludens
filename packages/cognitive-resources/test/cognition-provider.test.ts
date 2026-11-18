@@ -72,7 +72,7 @@ test("cognitive provider queries bounded summaries and diagnostics", async () =>
   });
 
   const all = await provider.query({}, GLOBAL);
-  assert.equal(all.summaries.length, 7);
+  assert.equal(all.summaries.length, allAssets().length);
   assert.equal(all.diagnostics.completeness, "complete");
   assert.equal(all.diagnostics.truncated, false);
   assert.deepEqual(all.diagnostics.failedProviderIds, []);
@@ -641,7 +641,7 @@ test("cognitive provider honors cancellation before work starts", async () => {
 test("cognitive provider does not invent assets or create work", async () => {
   const provider = createCognitiveAssetProvider({ store: store() });
   const before = await provider.query({}, GLOBAL);
-  assert.equal(before.summaries.length, 7);
+  assert.equal(before.summaries.length, allAssets().length);
   const missing = await provider.read(
     {
       ref: {

@@ -9,3 +9,4 @@ export * from "@ludens/cognitive-resources/cognition/environment/faults";
 export * from "@ludens/cognitive-resources/cognition/environment/improvements";
 export * from "@ludens/cognitive-resources/cognition/environment/maintenance";
 export * from "@ludens/cognitive-resources/cognition/environment/history";
+export * from "@ludens/cognitive-resources/cognition/environment/module";

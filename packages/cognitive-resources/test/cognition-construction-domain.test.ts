@@ -4,14 +4,19 @@ import { test } from "node:test";
 import {
   analyzeConstructionImpact,
   createBlueprint,
+  createBlueprintExtensionRegistry,
   createConstructionPlan,
   currentConstructionPlanRevision,
-  planConstructionFromProposal,
+  parseConstructionPlanProposal,
+  planConstructionWithDomainPlanner,
   replanConstructionPlan,
   reviseBlueprint,
+  type BlueprintRevisionInput,
   type Blueprint,
+  type ConstructionDomainPlanner,
   type ConstructionTaskInput,
 } from "@ludens/cognitive-resources/cognition";
+import { planConstructionFromProposal } from "@ludens/cognitive-resources/cognition/construction/domain";
 import {
   parseConstructionPlan,
   parseConstructionPlanRevision,
@@ -250,6 +255,707 @@ test("domain proposal composes a dependency-ordered candidate plan", () => {
   assert.equal(Object.hasOwn(plan, "start"), false);
 });
 
+test("domain planner seam receives context and supplies the decomposition", () => {
+  let received: {
+    currentStateRefs: number;
+    knowledgeRefs: number;
+    resourceFacts: number;
+  } | undefined;
+  const planner: ConstructionDomainPlanner = {
+    id: "building-planner",
+    domain: "generic",
+    propose(request) {
+      received = {
+        currentStateRefs: request.currentStateRefs.length,
+        knowledgeRefs: request.knowledgeRefs.length,
+        resourceFacts: request.resourceFacts.length,
+      };
+      assert.equal(request.blueprint.id, "blueprint-1");
+      return {
+        phases: [{ id: "phase-1", title: "build", order: 0 }],
+        workItems: [
+          task("foundation", {
+            target: { componentId: "c1" },
+            inputs: [
+              {
+                id: "i1",
+                resource: STONE,
+                kind: "material",
+                criticality: "required",
+                quantity: { value: 2, unit: "stone" },
+              },
+            ],
+          }),
+          task("wall", {
+            target: { componentId: "c2" },
+            prerequisites: [dependency("foundation", "wall")],
+          }),
+        ],
+        validation: [
+          {
+            id: "v1",
+            statement: "foundation is level",
+            kind: "predicate",
+            status: "pending",
+            evidence: [],
+          },
+        ],
+        assumptions: [
+          {
+            id: "a1",
+            statement: "site access is available",
+            status: "unverified",
+            evidence: [],
+          },
+        ],
+        unknowns: [
+          {
+            id: "u1",
+            kind: "spatial",
+            description: "site slope is unobserved",
+            requiredObservations: ["survey"],
+            affectedTaskIds: ["foundation"],
+          },
+        ],
+        unsupported: [
+          {
+            id: "s1",
+            description: "drainage",
+            reason: "no domain rule",
+          },
+        ],
+      };
+    },
+  };
+  const plan = planConstructionWithDomainPlanner(
+    {
+      id: "plan-planner",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request: {
+        blueprint: blueprint(),
+        blueprintRef: BLUEPRINT_REF,
+        currentStateRefs: [
+          { providerId: "world", resourceType: "state", resourceId: "s1" },
+        ],
+        knowledgeRefs: [
+          { providerId: "knowledge", resourceType: "rule", resourceId: "k1" },
+        ],
+        resourceFacts: [
+          {
+            resource: STONE,
+            status: "known",
+            available: { value: 2, unit: "stone" },
+            committed: { value: 0, unit: "stone" },
+            evidence: [],
+          },
+        ],
+        constraints: [],
+        capabilitySnapshotRef: {
+          providerId: "capabilities",
+          resourceType: "snapshot",
+          resourceId: "snap-1",
+        },
+        evidence: [evidence("survey")],
+      },
+    },
+    planner,
+  );
+  assert.deepEqual(received, {
+    currentStateRefs: 1,
+    knowledgeRefs: 1,
+    resourceFacts: 1,
+  });
+  const revision = currentConstructionPlanRevision(plan);
+  assert.deepEqual(revision.candidateOrder, ["foundation", "wall"]);
+  assert.equal(revision.tasks[0]?.status, "planned");
+  assert.equal(revision.diagnostics.completeness, "partial");
+  assert.equal(revision.unknowns[0]?.kind, "spatial");
+  assert.equal(revision.validation[0]?.statement, "foundation is level");
+  assert.equal(
+    revision.assumptions[0]?.statement,
+    "site access is available",
+  );
+  assert.equal(revision.unsupported[0]?.reason, "no domain rule");
+
+  // Request context is required; omission is not silently defaulted.
+  expectInvalid(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-planner",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request: {
+            blueprint: blueprint(),
+            blueprintRef: BLUEPRINT_REF,
+            currentStateRefs: [],
+            resourceFacts: [],
+            constraints: [],
+            evidence: [],
+          },
+        },
+        planner,
+      ),
+    "planWithDomainPlanner.request.knowledgeRefs",
+    "missing planner request context",
+  );
+  const requestBase = {
+    blueprint: blueprint(),
+    blueprintRef: BLUEPRINT_REF,
+    currentStateRefs: [],
+    resourceFacts: [],
+    constraints: [],
+    knowledgeRefs: [],
+    evidence: [],
+  };
+  for (const key of [
+    "blueprint",
+    "blueprintRef",
+    "currentStateRefs",
+    "resourceFacts",
+    "constraints",
+    "evidence",
+  ] as const) {
+    const request: Record<string, unknown> = { ...requestBase };
+    delete request[key];
+    expectInvalid(
+      () =>
+        planConstructionWithDomainPlanner(
+          {
+            id: "plan-planner",
+            projectId: "project-1",
+            revisionId: "rev-1",
+            revision: "v1",
+            createdAt: 2,
+            request,
+          },
+          planner,
+        ),
+      `planWithDomainPlanner.request.${key}`,
+      `missing planner request ${key}`,
+    );
+  }
+
+  // Optional capability snapshot/maxTasks may be omitted.
+  const minimal = planConstructionWithDomainPlanner(
+    {
+      id: "plan-planner-min",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request: {
+        blueprint: blueprint(),
+        blueprintRef: BLUEPRINT_REF,
+        currentStateRefs: [],
+        resourceFacts: [],
+        constraints: [],
+        knowledgeRefs: [],
+        evidence: [],
+        maxTasks: 5,
+      },
+    },
+    planner,
+  );
+  assert.equal(currentConstructionPlanRevision(minimal).tasks.length, 2);
+
+  // A planner may omit optional plan-level output arrays.
+  const lean = planConstructionWithDomainPlanner(
+    {
+      id: "plan-planner-lean",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request: {
+        blueprint: blueprint(),
+        blueprintRef: BLUEPRINT_REF,
+        currentStateRefs: [],
+        resourceFacts: [],
+        constraints: [],
+        knowledgeRefs: [],
+        evidence: [],
+      },
+    },
+    {
+      id: "lean",
+      domain: "generic",
+      propose: () => ({
+        phases: [{ id: "phase-1", title: "build", order: 0 }],
+        workItems: [task("t1")],
+      }),
+    },
+  );
+  assert.deepEqual(currentConstructionPlanRevision(lean).assumptions, []);
+  assert.deepEqual(currentConstructionPlanRevision(lean).unknowns, []);
+
+  // A planner cannot smuggle unknown fields through the output seam.
+  expectInvalid(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-planner-bad",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request: {
+            blueprint: blueprint(),
+            blueprintRef: BLUEPRINT_REF,
+            currentStateRefs: [],
+            resourceFacts: [],
+            constraints: [],
+            knowledgeRefs: [],
+            evidence: [],
+          },
+        },
+        {
+          id: "bad",
+          domain: "generic",
+          propose: () => ({ phases: [], workItems: [], unexpected: true }),
+        } as never,
+      ),
+    "domainPlan.unexpected",
+    "planner output with an unknown field",
+  );
+});
+
+test("planner domain must match the blueprint domain extension", () => {
+  const domainBlueprint = createBlueprint({
+    id: "blueprint-domain",
+    projectId: "project-1",
+    revision: {
+      id: "rev-1",
+      revision: "v1",
+      intent: { statement: "build" },
+      components: [{ id: "c1", kind: "wall", label: "wall" }],
+      relations: [],
+      constraints: [],
+      validation: [],
+      representation: { kind: "topological", nodes: ["c1"] },
+      domainExtension: {
+        domainId: "building",
+        schemaRevision: "building-r1",
+      },
+      provenance: {
+        recordedAt: 1,
+        requirementIds: [],
+        spatialRefs: [],
+        knowledgeRefs: [],
+        evidence: [],
+      },
+      createdAt: 1,
+    },
+  });
+  const ref = {
+    providerId: "cognitive",
+    resourceType: "blueprint",
+    resourceId: "blueprint-domain",
+    revision: "rev-1",
+  };
+  const request = {
+    blueprint: domainBlueprint,
+    blueprintRef: ref,
+    currentStateRefs: [],
+    resourceFacts: [],
+    constraints: [],
+    knowledgeRefs: [],
+    evidence: [],
+  };
+  const matching: ConstructionDomainPlanner = {
+    id: "building",
+    domain: "building",
+    propose: () => ({
+      phases: [{ id: "phase-1", title: "build", order: 0 }],
+      workItems: [task("t1", { target: { componentId: "c1" } })],
+    }),
+  };
+  const extensionRegistry = createBlueprintExtensionRegistry({
+    validators: [
+      {
+        requirement: {
+          kind: "domain",
+          id: "building",
+          schemaRevision: "building-r1",
+        },
+        validate: () => [],
+      },
+    ],
+  });
+  extensionRegistry.register({
+    kind: "domain",
+    id: "building",
+    schemaRevision: "building-r1",
+  });
+  const plan = planConstructionWithDomainPlanner(
+    {
+      id: "plan-domain",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request,
+    },
+    matching,
+    { extensionRegistry },
+  );
+  assert.equal(currentConstructionPlanRevision(plan).tasks.length, 1);
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-domain",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request,
+        },
+        matching,
+      ),
+    (error: unknown) => {
+      const typed = error as { code?: string; message?: string };
+      assert.equal(typed.code, "unsupported_operation");
+      assert.match(typed.message ?? "", /no extension registry/);
+      return true;
+    },
+  );
+
+  let mismatchedCalls = 0;
+  const mismatched: ConstructionDomainPlanner = {
+    ...matching,
+    id: "agriculture",
+    domain: "agriculture",
+    propose: () => {
+      mismatchedCalls += 1;
+      return { phases: [], workItems: [] };
+    },
+  };
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-domain",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request,
+        },
+        mismatched,
+        { extensionRegistry },
+      ),
+    (error: unknown) => {
+      const typed = error as { code?: string; message?: string };
+      assert.equal(typed.code, "unsupported_operation");
+      assert.match(typed.message ?? "", /does not match blueprint domain/);
+      return true;
+    },
+  );
+  assert.equal(mismatchedCalls, 0);
+
+  const invalidRegistry = createBlueprintExtensionRegistry({
+    validators: [
+      {
+        requirement: {
+          kind: "domain",
+          id: "building",
+          schemaRevision: "building-r1",
+        },
+        validate: () => ["invalid building layout"],
+      },
+    ],
+  });
+  invalidRegistry.register({
+    kind: "domain",
+    id: "building",
+    schemaRevision: "building-r1",
+  });
+  let invalidCalls = 0;
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-domain",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request,
+        },
+        {
+          ...matching,
+          propose: () => {
+            invalidCalls += 1;
+            return { phases: [], workItems: [] };
+          },
+        },
+        { extensionRegistry: invalidRegistry },
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_operation",
+  );
+  assert.equal(invalidCalls, 0);
+
+  const applicabilityRegistry = createBlueprintExtensionRegistry({
+    validators: [
+      {
+        requirement: {
+          kind: "domain",
+          id: "building",
+          schemaRevision: "building-r1",
+        },
+        validate: () => [],
+      },
+    ],
+  });
+  applicabilityRegistry.register({
+    kind: "domain",
+    id: "building",
+    schemaRevision: "building-r1",
+    applicability: { gameId: "game-a" },
+  });
+  let applicableCalls = 0;
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-domain",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request,
+        },
+        {
+          ...matching,
+          propose: () => {
+            applicableCalls += 1;
+            return { phases: [], workItems: [] };
+          },
+        },
+        {
+          extensionRegistry: applicabilityRegistry,
+          validationContext: { applicability: { gameId: "game-b" } },
+        },
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_operation",
+  );
+  assert.equal(applicableCalls, 0);
+  const applicablePlan = planConstructionWithDomainPlanner(
+    {
+      id: "plan-domain",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request,
+    },
+    matching,
+    {
+      extensionRegistry: applicabilityRegistry,
+      validationContext: { applicability: { gameId: "game-a" } },
+    },
+  );
+  assert.equal(currentConstructionPlanRevision(applicablePlan).tasks.length, 1);
+
+  // A domain planner is rejected for a blueprint without a domain extension.
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-generic",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request: {
+            blueprint: blueprint(),
+            blueprintRef: BLUEPRINT_REF,
+            currentStateRefs: [],
+            resourceFacts: [],
+            constraints: [],
+            knowledgeRefs: [],
+            evidence: [],
+          },
+        },
+        matching,
+      ),
+    (error: unknown) => {
+      const typed = error as { code?: string; message?: string };
+      assert.equal(typed.code, "unsupported_operation");
+      assert.match(typed.message ?? "", /without a domain extension/);
+      return true;
+    },
+  );
+
+  // Deep-import assembly cannot bypass the gate for an extension blueprint.
+  assert.throws(
+    () =>
+      planConstructionFromProposal({
+        id: "plan-direct",
+        projectId: "project-1",
+        revisionId: "rev-1",
+        revision: "v1",
+        createdAt: 2,
+        proposal: {
+          blueprint: domainBlueprint,
+          blueprintRef: ref,
+          phases: [{ id: "phase-1", title: "build", order: 0 }],
+          workItems: [task("t1", { target: { componentId: "c1" } })],
+          resourceFacts: [],
+        },
+      }),
+    (error: unknown) => {
+      const typed = error as { code?: string; message?: string };
+      assert.equal(typed.code, "unsupported_operation");
+      assert.match(typed.message ?? "", /validated Extension Gate/);
+      return true;
+    },
+  );
+
+  // A forged-looking ticket cannot satisfy the private symbol identity.
+  assert.throws(
+    () =>
+      planConstructionFromProposal(
+        {
+          id: "plan-direct",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          proposal: {
+            blueprint: domainBlueprint,
+            blueprintRef: ref,
+            phases: [{ id: "phase-1", title: "build", order: 0 }],
+            workItems: [task("t1", { target: { componentId: "c1" } })],
+            resourceFacts: [],
+          },
+        },
+        { marker: Symbol("construction-extension-gate") },
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_operation",
+  );
+
+  // A generic planner is also rejected for a domain-scoped blueprint.
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-domain",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request,
+        },
+        { ...matching, id: "generic", domain: "generic" },
+        { extensionRegistry },
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_operation",
+  );
+});
+
+test("planner domain is resolved from the referenced blueprint revision", () => {
+  const generic = blueprint();
+  const specialized = reviseBlueprint(
+    generic,
+    {
+      id: "rev-2",
+      revision: "v2",
+      intent: { statement: "domain build" },
+      components: [{ id: "c1", kind: "wall", label: "wall" }],
+      relations: [],
+      constraints: [],
+      validation: [],
+      representation: { kind: "topological", nodes: ["c1"] },
+      domainExtension: {
+        domainId: "building",
+        schemaRevision: "building-r1",
+      },
+      provenance: {
+        recordedAt: 2,
+        requirementIds: [],
+        spatialRefs: [],
+        knowledgeRefs: [],
+        evidence: [],
+      },
+      createdAt: 2,
+    } satisfies BlueprintRevisionInput,
+    { expectedCurrentRevisionId: "rev-1" },
+  );
+  const genericPlanner: ConstructionDomainPlanner = {
+    id: "generic",
+    domain: "generic",
+    propose: () => ({
+      phases: [{ id: "phase-1", title: "build", order: 0 }],
+      workItems: [task("t1", { target: { componentId: "c1" } })],
+    }),
+  };
+  const oldRef = {
+    providerId: "cognitive",
+    resourceType: "blueprint",
+    resourceId: "blueprint-1",
+    revision: "rev-1",
+  };
+  const plan = planConstructionWithDomainPlanner(
+    {
+      id: "plan-old-revision",
+      projectId: "project-1",
+      revisionId: "rev-1",
+      revision: "v1",
+      createdAt: 2,
+      request: {
+        blueprint: specialized,
+        blueprintRef: oldRef,
+        currentStateRefs: [],
+        resourceFacts: [],
+        constraints: [],
+        knowledgeRefs: [],
+        evidence: [],
+      },
+    },
+    genericPlanner,
+  );
+  assert.equal(currentConstructionPlanRevision(plan).tasks.length, 1);
+  assert.throws(
+    () =>
+      planConstructionWithDomainPlanner(
+        {
+          id: "plan-old-revision",
+          projectId: "project-1",
+          revisionId: "rev-1",
+          revision: "v1",
+          createdAt: 2,
+          request: {
+            blueprint: specialized,
+            blueprintRef: oldRef,
+            currentStateRefs: [],
+            resourceFacts: [],
+            constraints: [],
+            knowledgeRefs: [],
+            evidence: [],
+          },
+        },
+        {
+          id: "building",
+          domain: "building",
+          propose: () => ({ phases: [], workItems: [] }),
+        },
+      ),
+    (error: unknown) =>
+      (error as { code?: string }).code === "unsupported_operation",
+  );
+});
+
 test("agriculture fixture uses the same core without hardcoded rules", () => {
   const agricultural = createBlueprint({
     id: "blueprint-1",
@@ -339,6 +1045,15 @@ test("agriculture fixture uses the same core without hardcoded rules", () => {
 });
 
 test("proposal omits optional planner fields without inventing values", () => {
+  const parsed = parseConstructionPlanProposal({
+    blueprint: blueprint(),
+    blueprintRef: BLUEPRINT_REF,
+    phases: [{ id: "phase-1", title: "build", order: 0 }],
+    workItems: [{ id: "t1", phaseId: "phase-1", objective: "do t1" }],
+    resourceFacts: [],
+  });
+  assert.deepEqual(parsed.assumptions, []);
+  assert.deepEqual(parsed.unknowns, []);
   const plan = planConstructionFromProposal({
     id: "plan-min",
     projectId: "project-1",

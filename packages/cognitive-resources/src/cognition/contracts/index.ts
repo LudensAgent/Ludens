@@ -7,3 +7,4 @@
  */
 
 export * from "@ludens/cognitive-resources/cognition/contracts/types";
+export * from "@ludens/cognitive-resources/cognition/contracts/domain-results";

@@ -77,6 +77,16 @@ export function compareFacilityStructures(
   for (const entry of [...previous.evidence, ...current.evidence]) {
     evidence.set(evidenceKey(entry), entry);
   }
+  const missingComponentIds = [...previousComponents.keys()].filter(
+    (id) => !currentComponents.has(id),
+  );
+  const missingRelationIds = [...previousRelations.keys()].filter(
+    (id) => !currentRelations.has(id),
+  );
+  // Missing components are proof of removal only when the current observation
+  // covered the whole facility. Partial/unknown coverage keeps them
+  // unconfirmed instead of inventing an absence.
+  const coverageComplete = current.coverage?.status === "complete";
   return deepFreeze({
     facilityId: current.facilityId,
     previousAsOf: previous.asOf,
@@ -84,9 +94,10 @@ export function compareFacilityStructures(
     addedComponentIds: [...currentComponents.keys()].filter(
       (id) => !previousComponents.has(id),
     ),
-    removedComponentIds: [...previousComponents.keys()].filter(
-      (id) => !currentComponents.has(id),
-    ),
+    removedComponentIds: coverageComplete ? missingComponentIds : [],
+    unconfirmedAbsentComponentIds: coverageComplete
+      ? []
+      : missingComponentIds,
     stateChanges: [...currentComponents.values()].flatMap((component) => {
       const before = previousComponents.get(component.id);
       if (
@@ -106,9 +117,10 @@ export function compareFacilityStructures(
     addedRelationIds: [...currentRelations.keys()].filter(
       (id) => !previousRelations.has(id),
     ),
-    removedRelationIds: [...previousRelations.keys()].filter(
-      (id) => !currentRelations.has(id),
-    ),
+    removedRelationIds: coverageComplete ? missingRelationIds : [],
+    unconfirmedAbsentRelationIds: coverageComplete
+      ? []
+      : missingRelationIds,
     addedUnknownComponentKinds: current.unknownComponentKinds.filter(
       (kind) => !previous.unknownComponentKinds.includes(kind),
     ),

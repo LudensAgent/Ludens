@@ -50,6 +50,14 @@ test("cognitive budget parser rejects unknown fields and out-of-range values", (
     maxAnalysisMs: 5,
   });
   assert.ok(Object.isFrozen(valid));
+  assert.deepEqual(
+    parseCognitiveBudget({
+      ...valid,
+      maxResultBytes: 1024,
+      maxDomainResults: 4,
+    }),
+    { ...valid, maxResultBytes: 1024, maxDomainResults: 4 },
+  );
 
   const cases: readonly { id: string; path: string; value: unknown }[] = [
     { id: "not an object", path: "budget", value: null },
@@ -72,6 +80,16 @@ test("cognitive budget parser rejects unknown fields and out-of-range values", (
       id: "over ceiling",
       path: "budget.maxTasks",
       value: { ...valid, maxTasks: 4_097 },
+    },
+    {
+      id: "result bytes over ceiling",
+      path: "budget.maxResultBytes",
+      value: { ...valid, maxResultBytes: 262_145 },
+    },
+    {
+      id: "domain results over ceiling",
+      path: "budget.maxDomainResults",
+      value: { ...valid, maxDomainResults: 65 },
     },
   ];
   for (const entry of cases) {
@@ -399,6 +417,78 @@ test("module failures are isolated, invalid output is rejected, and diagnostics 
   ]);
   assert.equal(result.findings.length, 1);
   assert.equal(result.summary, "summary");
+});
+
+test("deadline aborts the module signal and discards late results", async () => {
+  const registry = createCognitiveRegistry({
+    scope: SCOPE,
+    budget: budget({ maxAnalysisMs: 5 }),
+  });
+  let moduleSignal: AbortSignal | undefined;
+  let resolvedLate = false;
+  registry.register(
+    createTestModule({
+      contribution: async (request) => {
+        moduleSignal = request.context.signal;
+        await new Promise<void>((resolve) => {
+          request.context.signal?.addEventListener("abort", () => resolve(), {
+            once: true,
+          });
+        });
+        resolvedLate = true;
+        return { ...CONTRIBUTION, summary: "late" };
+      },
+    }),
+  );
+  await registry.initialize("m1");
+  registry.activate("m1");
+  const caller = new AbortController();
+  const result = await registry.contributeContext({
+    context: { scope: SCOPE, signal: caller.signal },
+    topic: "status",
+  });
+  assert.equal(moduleSignal?.aborted, true);
+  // The per-call controller is distinct and never aborts the caller signal.
+  assert.notEqual(moduleSignal, caller.signal);
+  assert.equal(caller.signal.aborted, false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(resolvedLate, true);
+  // The module may finish despite cooperative cancellation, but its late
+  // result must never be accepted into the call result.
+  assert.notEqual(result.summary, "late");
+  assert.equal(result.modules[0]?.status, "failed");
+  assert.deepEqual(issueCodes(result.diagnostics), ["budget_exhausted"]);
+});
+
+test("concurrent module calls use distinct deadline controllers", async () => {
+  const registry = createCognitiveRegistry({
+    scope: SCOPE,
+    budget: budget({ maxAnalysisMs: 5 }),
+  });
+  const signals: AbortSignal[] = [];
+  registry.register(
+    createTestModule({
+      contribution: async (request) => {
+        const signal = request.context.signal!;
+        signals.push(signal);
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return CONTRIBUTION;
+      },
+    }),
+  );
+  await registry.initialize("m1");
+  registry.activate("m1");
+  const [first, second] = await Promise.all([
+    registry.contributeContext({ context: { scope: SCOPE }, topic: "one" }),
+    registry.contributeContext({ context: { scope: SCOPE }, topic: "two" }),
+  ]);
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  assert.ok(signals.every((signal) => signal.aborted));
+  assert.equal(first.diagnostics.truncated, true);
+  assert.equal(second.diagnostics.truncated, true);
 });
 
 test("contribution enforces time, candidate, reference and cancellation budgets", async () => {

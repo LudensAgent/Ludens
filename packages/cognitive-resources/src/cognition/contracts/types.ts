@@ -13,6 +13,7 @@
  */
 
 import type { DomainCallContext } from "@ludens/cognitive-resources/contracts/provider";
+import type { CognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/domain-results";
 import type {
   Confidence,
   EvidenceRef,
@@ -35,6 +36,8 @@ export const COGNITIVE_BUDGET_KEYS = [
   "maxCandidates",
   "maxTasks",
   "maxAnalysisMs",
+  "maxResultBytes",
+  "maxDomainResults",
 ] as const;
 
 /**
@@ -51,6 +54,13 @@ export interface CognitiveBudget {
   readonly maxTasks: number;
   /** Maximum wall-clock analysis time in milliseconds; 0 means no work. */
   readonly maxAnalysisMs: number;
+  /**
+   * Maximum serialized bytes for one domain payload. Omitted uses the
+   * registry default. Structural truncation is preferred over dropping.
+   */
+  readonly maxResultBytes?: number;
+  /** Maximum array entries across one domain payload. */
+  readonly maxDomainResults?: number;
 }
 
 export const COGNITIVE_BUDGET_LIMITS = Object.freeze({
@@ -58,6 +68,8 @@ export const COGNITIVE_BUDGET_LIMITS = Object.freeze({
   maxCandidates: 64,
   maxTasks: 4_096,
   maxAnalysisMs: 600_000,
+  maxResultBytes: 262_144,
+  maxDomainResults: 64,
 } as const satisfies CognitiveBudget);
 
 export const DEFAULT_COGNITIVE_BUDGET: CognitiveBudget = Object.freeze({
@@ -65,6 +77,8 @@ export const DEFAULT_COGNITIVE_BUDGET: CognitiveBudget = Object.freeze({
   maxCandidates: 8,
   maxTasks: 256,
   maxAnalysisMs: 10_000,
+  maxResultBytes: 16_384,
+  maxDomainResults: 16,
 });
 
 /**
@@ -349,6 +363,7 @@ export const COGNITIVE_EVALUATION_RESULT_KEYS = [
   "references",
   "confidence",
   "diagnostics",
+  "domainResults",
 ] as const;
 
 export interface CognitiveEvaluationResult {
@@ -358,6 +373,8 @@ export interface CognitiveEvaluationResult {
   readonly references: readonly EvidenceRef[];
   readonly confidence: Confidence;
   readonly diagnostics?: ResourceDiagnostics;
+  /** Typed module payload; the registry structurally truncates it to budget. */
+  readonly domainResults?: CognitiveDomainResults;
 }
 
 export const COGNITIVE_EVALUATION_AGGREGATE_KEYS = [
@@ -368,6 +385,7 @@ export const COGNITIVE_EVALUATION_AGGREGATE_KEYS = [
   "confidence",
   "diagnostics",
   "modules",
+  "domainResults",
 ] as const;
 
 export interface CognitiveEvaluationAggregate {
@@ -378,6 +396,11 @@ export interface CognitiveEvaluationAggregate {
   readonly confidence: Confidence;
   readonly diagnostics: ResourceDiagnostics;
   readonly modules: readonly CognitiveModuleEvaluation[];
+  /** Typed payloads with explicit module provenance. */
+  readonly domainResults?: readonly {
+    readonly moduleId: string;
+    readonly result: CognitiveDomainResults;
+  }[];
 }
 
 export const COGNITIVE_MODULE_EVALUATION_KEYS = [
