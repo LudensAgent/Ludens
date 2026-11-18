@@ -55,6 +55,7 @@ import {
 } from "@ludens/execution/admission";
 import {
   bindingFailure,
+  sameEnvironment,
   sameImplementationIdentity,
 } from "@ludens/execution/adapter";
 import {
@@ -74,6 +75,7 @@ import {
 } from "@ludens/execution/description";
 import {
   interpretSkillIr,
+  remainingUntriedPaths,
   type CallRequest,
   type InterpreterHooks,
   type NodeOutcome,
@@ -366,6 +368,28 @@ async function lookupDispatchedOperation(
   }
 }
 
+function remainingPathsForPending(
+  material: ExecutionMaterial,
+  pendingPath: string,
+): string[] {
+  const rootNode = material.description.nodes.find((node) =>
+    sameSkillRef(node.ref, material.description.root),
+  );
+  if (rootNode?.kind !== "derived") {
+    return [];
+  }
+  return remainingUntriedPaths(
+    rootNode.derived.ir,
+    pendingPath,
+    (callNode) => {
+      const target = material.description.nodes.find((node) =>
+        sameSkillRef(node.ref, callNode.target),
+      );
+      return target?.kind === "derived" ? target.derived.ir : null;
+    },
+  );
+}
+
 function outcomeStatus(result: {
   readonly status: AdapterOperationStatus;
   readonly effectsKnown: boolean;
@@ -608,6 +632,36 @@ export function createSkillExecutionRuntime(
       // authoritative result for it; it is retried, not reconciled.
       return null;
     }
+    // A dispatched operation belongs to the environment snapshot recorded in
+    // the material. Reconciliation must not settle it against a different
+    // Adapter environment: the lookup may reuse the Adapter's durable ledger,
+    // but the result is only meaningful in the environment that dispatched it.
+    let environment: AdapterEnvironmentSnapshot;
+    try {
+      environment = await input.adapter.getEnvironment(signal);
+    } catch {
+      return {
+        kind: "outcome",
+        outcome: {
+          kind: "rejected",
+          executionId: input.executionId,
+          code: "adapter_unavailable",
+          reason: "the Adapter environment is unavailable during reconciliation",
+        },
+      };
+    }
+    if (!sameEnvironment(environment, material.environment)) {
+      return {
+        kind: "outcome",
+        outcome: {
+          kind: "rejected",
+          executionId: input.executionId,
+          code: "stale_environment",
+          reason:
+            "the Adapter environment no longer matches the invocation snapshot",
+        },
+      };
+    }
     const result = await lookupDispatchedOperation(
       input.adapter,
       pending.operationId,
@@ -803,6 +857,11 @@ export function createSkillExecutionRuntime(
             : status === "completed"
               ? "complete"
               : "partial",
+        untriedPaths:
+          parksDerivedExecution &&
+          material.report.untriedPaths.length === 0
+            ? remainingPathsForPending(material, pending.path)
+            : material.report.untriedPaths,
       },
       version: material.version + 1,
       updatedAt: clock(),
@@ -1856,6 +1915,11 @@ export function createSkillExecutionRuntime(
     ) {
       // A dispatched operation with an unconfirmed result must not be
       // replayed. Keep it unknown until an Adapter reconciliation exists.
+      const pending = material.program.pendingOperation;
+      const computedUntried =
+        pending === undefined
+          ? []
+          : remainingPathsForPending(material, pending.path);
       const unknownMaterial: ExecutionMaterial = {
         ...material,
         executionId: input.executionId,
@@ -1871,6 +1935,12 @@ export function createSkillExecutionRuntime(
           },
           stopReason: "unknown_side_effect_pending_reconciliation",
           completeness: "unknown",
+          // Preserve an earlier, more precise list if one exists; otherwise
+          // report the still-unattempted sibling paths from the fixed IR.
+          untriedPaths:
+            material.report.untriedPaths.length > 0
+              ? material.report.untriedPaths
+              : computedUntried,
           endedAt: clock(),
         },
         version: material.version + 1,

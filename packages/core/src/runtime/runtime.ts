@@ -4626,6 +4626,27 @@ export function createMindRuntimeInst(
           const message = `P1 repaired interrupted runs: ${result.report.interruptedRunIds.join(", ")}`;
           issues.push(message);
           sessionIssues.push(message);
+          // A crash can leave an assistant Tool Call without its Tool Result.
+          // Close it with the existing synthetic unknown representation so the
+          // transcript remains pairable and the outcome is not fabricated.
+          for (const runId of result.report.interruptedRunIds) {
+            try {
+              const closed = await sessions.closeUnresolvedToolCalls(
+                sessionId,
+                runId,
+                "the runtime restarted before a Tool Result was recorded"
+              );
+              if (closed.length > 0) {
+                const closedMessage = `P1 closed ${closed.length} unresolved tool call(s) for run ${runId}`;
+                issues.push(closedMessage);
+                sessionIssues.push(closedMessage);
+              }
+            } catch (error) {
+              const failedMessage = `P1 could not close unresolved tool calls for run ${runId}: ${errorMessage(error)}`;
+              issues.push(failedMessage);
+              sessionIssues.push(failedMessage);
+            }
+          }
         }
         // Recovery only reconciles known executions and notices; it never
         // re-runs accepted external work.

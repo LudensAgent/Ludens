@@ -641,3 +641,127 @@ async function interpretNode(
   }
 }
 
+
+/**
+ * Remaining IR paths after a failed or pending call path. It walks the same
+ * fixed IR used by the interpreter and reports sibling paths that were not
+ * attempted. Runtime-dependent foreach item counts are not listed; nested
+ * derived calls are resolved through `resolveDerived` when supplied.
+ */
+export function remainingUntriedPaths(
+  document: SkillIrDocument,
+  failedPath: string,
+  resolveDerived?: (
+    node: Extract<SkillIrNode, { type: "call" }>,
+  ) => SkillIrDocument | null,
+): string[] {
+  const segments = failedPath.split("/");
+  if (segments[0] !== "root") {
+    return [];
+  }
+  return collectRemaining(
+    document.root,
+    segments.slice(1),
+    "root",
+    resolveDerived,
+  );
+}
+
+function collectRemaining(
+  node: SkillIrNode,
+  rest: readonly string[],
+  base: string,
+  resolveDerived?: (
+    node: Extract<SkillIrNode, { type: "call" }>,
+  ) => SkillIrDocument | null,
+): string[] {
+  const head = rest[0];
+  if (head === undefined) {
+    return [];
+  }
+  switch (node.type) {
+    case "sequence": {
+      const match = /^steps\[(\d+)\]$/.exec(head);
+      if (match === null) {
+        return [];
+      }
+      const index = Number(match[1]);
+      const child = node.steps[index];
+      if (child === undefined) {
+        return [];
+      }
+      return [
+        ...remainingChildPaths(
+          base,
+          index + 1,
+          node.steps.length,
+          (stepIndex) => `steps[${stepIndex}]`,
+        ),
+        ...collectRemaining(
+          child,
+          rest.slice(1),
+          childPath(base, head),
+          resolveDerived,
+        ),
+      ];
+    }
+    case "if": {
+      if (head !== "then" && head !== "else" && head !== "unknown") {
+        return [];
+      }
+      const child = node[head];
+      if (child === undefined) {
+        return [];
+      }
+      return collectRemaining(
+        child,
+        rest.slice(1),
+        childPath(base, head),
+        resolveDerived,
+      );
+    }
+    case "foreach":
+    case "repeat": {
+      const match = /^body(?:\[i=(\d+)\])?$/.exec(head);
+      if (match === null) {
+        return [];
+      }
+      const index = match[1] === undefined ? 0 : Number(match[1]);
+      const remaining =
+        node.type === "repeat"
+          ? remainingChildPaths(
+              base,
+              index + 1,
+              node.maxIterations,
+              iterationSegment,
+            )
+          : [];
+      return [
+        ...remaining,
+        ...collectRemaining(
+          node.body,
+          rest.slice(1),
+          childPath(base, head),
+          resolveDerived,
+        ),
+      ];
+    }
+    case "call": {
+      if (head !== "call" || resolveDerived === undefined) {
+        return [];
+      }
+      const nested = resolveDerived(node);
+      if (nested === null) {
+        return [];
+      }
+      return collectRemaining(
+        nested.root,
+        rest.slice(1),
+        childPath(base, "call"),
+        resolveDerived,
+      );
+    }
+    default:
+      return [];
+  }
+}

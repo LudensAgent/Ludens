@@ -24,7 +24,10 @@ import type {
   SkillExecutionRuntime,
   SkillExecutionStartOutcome,
 } from "@ludens/execution";
-import { interpretSkillIr } from "@ludens/execution/interpreter";
+import {
+  interpretSkillIr,
+  remainingUntriedPaths,
+} from "@ludens/execution/interpreter";
 import {
   BASE_REF,
   DERIVED_REF,
@@ -35,6 +38,8 @@ import {
   environment,
   fixedDescription,
   irFixedDescription,
+  NESTED_CHILD_REF,
+  nestedIrFixedDescription,
   sealDescription,
   waitForStatus,
 } from "./helpers.ts";
@@ -1888,4 +1893,328 @@ test("cancellation stops the interpreter before or during a call", async () => {
   assert.equal(cancelResult.kind, "requested");
   await waitForStatus(running.runtime, running.executionId, "cancelled");
   await running.runtime.shutdown();
+});
+
+test("parking an unconfirmed nested call reports the remaining IR paths", async () => {
+  const ir = document(sequence(call("c1"), call("c2"), call("c3")));
+  const base = resumedMaterial(ir);
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter();
+  const materialRef = base.materialRef;
+  const material = {
+    ...base,
+    executionId: "exec-untried",
+    program: {
+      ...base.program,
+      phase: "dispatching" as const,
+      calls: {
+        "root/steps[0]": {
+          path: "root/steps[0]",
+          callId: "c1",
+          ref: BASE_REF,
+          status: "completed" as const,
+          output: { result: "oak" },
+          summary: "completed",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      },
+      pendingOperation: {
+        path: "root/steps[1]",
+        callId: "c2",
+        ref: BASE_REF,
+        operationId: "op-pending-b",
+        implementation: IMPLEMENTATION,
+        status: "dispatching" as const,
+        preparedAt: 1_000,
+      },
+    },
+    report: {
+      ...base.report,
+      executionId: "exec-untried",
+      status: "running" as const,
+    },
+  };
+  await store.create(material);
+  const outcome = await runtime.start({
+    executionId: "exec-untried",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  if (outcome.kind === "accepted") {
+    assert.equal(outcome.status, "unknown");
+  }
+  const stored = await store.findByExecutionId("exec-untried");
+  assert.deepEqual(stored?.report.untriedPaths, ["root/steps[2]"]);
+  assert.equal(stored?.program.pendingOperation?.operationId, "op-pending-b");
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("remainingUntriedPaths reports sequence, branch, repeat, and nested siblings", () => {
+  const leaf = call("leaf");
+  const nestedChild = document(sequence(call("n1"), call("n2"), call("n3")));
+  const nestedRoot = document(sequence(call("nested")));
+  const branch = document(
+    {
+      type: "if",
+      condition: { op: "exists", value: literal("x") },
+      then: sequence(call("t1"), call("t2")),
+    },
+  );
+  const repeated = document({
+    type: "repeat",
+    maxIterations: 3,
+    body: call("r"),
+  });
+  const each = document({
+    type: "foreach",
+    over: inputRef("items"),
+    itemAs: "item",
+    maxItems: 3,
+    body: call("f"),
+  });
+  const cases: Array<{
+    label: string;
+    document: SkillIrDocument;
+    path: string;
+    resolve?: (node: Extract<SkillIrNode, { type: "call" }>) =>
+      SkillIrDocument | null;
+    expected: string[];
+  }> = [
+    {
+      label: "sequence siblings",
+      document: document(sequence(leaf, call("b"), call("c"))),
+      path: "root/steps[0]",
+      expected: ["root/steps[1]", "root/steps[2]"],
+    },
+    {
+      label: "branch siblings",
+      document: branch,
+      path: "root/then/steps[0]",
+      expected: ["root/then/steps[1]"],
+    },
+    {
+      label: "repeat iterations",
+      document: repeated,
+      path: "root/body[i=0]",
+      expected: ["root/body[i=1]", "root/body[i=2]"],
+    },
+    {
+      label: "foreach body",
+      document: each,
+      path: "root/body[i=1]",
+      expected: [],
+    },
+    {
+      label: "nested derived call",
+      document: nestedRoot,
+      path: "root/steps[0]/call/steps[1]",
+      resolve: () => nestedChild,
+      expected: ["root/steps[0]/call/steps[2]"],
+    },
+    {
+      label: "unresolvable nested call",
+      document: nestedRoot,
+      path: "root/steps[0]/call/steps[1]",
+      expected: [],
+    },
+    {
+      label: "foreign path",
+      document: nestedRoot,
+      path: "other/steps[0]",
+      expected: [],
+    },
+    {
+      label: "missing sequence child",
+      document: document(sequence(leaf)),
+      path: "root/steps[9]",
+      expected: [],
+    },
+    {
+      label: "invalid sequence segment",
+      document: document(sequence(leaf)),
+      path: "root/other",
+      expected: [],
+    },
+    {
+      label: "missing branch",
+      document: branch,
+      path: "root/else",
+      expected: [],
+    },
+    {
+      label: "invalid branch segment",
+      document: branch,
+      path: "root/other",
+      expected: [],
+    },
+    {
+      label: "invalid loop segment",
+      document: repeated,
+      path: "root/other",
+      expected: [],
+    },
+    {
+      label: "repeat body without index",
+      document: repeated,
+      path: "root/body",
+      expected: ["root/body[i=1]", "root/body[i=2]"],
+    },
+    {
+      label: "leaf node has no remaining paths",
+      document: document(leaf),
+      path: "root/steps[0]",
+      expected: [],
+    },
+    {
+      label: "nested resolver returns null",
+      document: nestedRoot,
+      path: "root/steps[0]/call/steps[1]",
+      resolve: () => null,
+      expected: [],
+    },
+  ];
+  for (const entry of cases) {
+    assert.deepEqual(
+      remainingUntriedPaths(entry.document, entry.path, entry.resolve),
+      entry.expected,
+      entry.label,
+    );
+  }
+});
+
+test("a pending base root reports no untried derived paths", async () => {
+  const { store } = await (async () => {
+    const store = createInMemoryExecutionMaterialStore();
+    const adapter = createFakeAdapter();
+    const materialRef = deriveMaterialRef({
+      sessionId: SESSION,
+      idempotencyKey: "origin:pending-base-root",
+    });
+    const base = createExecutionMaterial({
+      materialRef,
+      sessionId: SESSION,
+      origin: ORIGIN,
+      description: fixedDescription(),
+      binding: adapter.port.binding,
+      environment: environment(),
+      clock: () => 1_000,
+    });
+    await store.create(base);
+    await store.update(
+      {
+        ...base,
+        executionId: "exec-base-pending",
+        version: 1,
+        updatedAt: 1_000,
+        program: {
+          ...base.program,
+          phase: "dispatching",
+          pendingOperation: {
+            path: "root",
+            operationId: "op-base-pending",
+            implementation: IMPLEMENTATION,
+            status: "dispatching",
+            preparedAt: 1_000,
+          },
+        },
+        report: {
+          ...base.report,
+          executionId: "exec-base-pending",
+          status: "running",
+        },
+      },
+      0,
+    );
+    const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+    const outcome = await runtime.start({
+      executionId: "exec-base-pending",
+      materialRef,
+      adapter: adapter.port,
+      grantAuthority: allowAllGrants,
+    });
+    assert.equal(outcome.kind, "accepted");
+    if (outcome.kind === "accepted") {
+      assert.equal(outcome.status, "unknown");
+    }
+    await runtime.shutdown();
+    return { store };
+  })();
+  const stored = await store.findByExecutionId("exec-base-pending");
+  assert.deepEqual(stored?.report.untriedPaths, []);
+});
+
+test("a pending nested derived call resolves remaining paths across closures", async () => {
+  const childIr = document(sequence(call("n1"), call("n2"), call("n3")));
+  const rootIr = document(
+    sequence({
+      type: "call",
+      callId: "nested",
+      target: NESTED_CHILD_REF,
+      inputs: {},
+    }),
+  );
+  const description = nestedIrFixedDescription(childIr, rootIr);
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 2_000 });
+  const adapter = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:pending-nested",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description,
+    binding: adapter.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(base);
+  await store.update(
+    {
+      ...base,
+      executionId: "exec-nested-pending",
+      version: 1,
+      updatedAt: 1_000,
+      program: {
+        ...base.program,
+        phase: "dispatching",
+        pendingOperation: {
+          path: "root/steps[0]/call/steps[1]",
+          operationId: "op-nested-pending",
+          implementation: IMPLEMENTATION,
+          status: "dispatching",
+          preparedAt: 1_000,
+        },
+      },
+      report: {
+        ...base.report,
+        executionId: "exec-nested-pending",
+        status: "running",
+      },
+    },
+    0,
+  );
+  const outcome = await runtime.start({
+    executionId: "exec-nested-pending",
+    materialRef,
+    adapter: adapter.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "accepted");
+  const stored = await store.findByExecutionId("exec-nested-pending");
+  assert.ok(
+    stored?.report.untriedPaths.includes(
+      "root/steps[0]/call/steps[2]",
+    ),
+  );
+  await runtime.shutdown();
 });

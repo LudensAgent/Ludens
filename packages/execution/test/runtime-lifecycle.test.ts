@@ -204,6 +204,137 @@ test("start rejects a foreign binding before reconciling persisted material", as
   await runtime.shutdown();
 });
 
+test("start refuses to reconcile a dispatched operation in a changed environment", async () => {
+  const { store, runtime } = fixture();
+  const owner = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:changed-environment",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description: fixedDescription(),
+    binding: owner.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(base);
+  await store.update(
+    {
+      ...base,
+      executionId: "exec-changed-environment",
+      version: 1,
+      updatedAt: 1_000,
+      program: {
+        ...base.program,
+        phase: "dispatching",
+        pendingOperation: {
+          path: "root",
+          operationId: "op-existing",
+          implementation: IMPLEMENTATION,
+          status: "dispatching",
+          preparedAt: 1_000,
+        },
+      },
+      report: {
+        ...base.report,
+        executionId: "exec-changed-environment",
+        status: "running",
+      },
+    },
+    0,
+  );
+  let lookups = 0;
+  const changed = createFakeAdapter({
+    environment: environment({ environmentRevision: "env-r2" }),
+    getOperationStatus: async () => {
+      lookups += 1;
+      return { status: "known", result: completedResult("op-existing") };
+    },
+  });
+
+  const outcome = await runtime.start({
+    executionId: "exec-changed-environment",
+    materialRef,
+    adapter: changed.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "rejected");
+  if (outcome.kind === "rejected") {
+    assert.equal(outcome.code, "stale_environment");
+  }
+  assert.equal(lookups, 0, "a changed environment must not query the old operation");
+  const stored = await store.findByExecutionId("exec-changed-environment");
+  assert.equal(stored?.report.status, "running");
+  assert.equal(stored?.program.pendingOperation?.operationId, "op-existing");
+  assert.equal(stored?.binding.portId, owner.port.binding.portId);
+  await runtime.shutdown();
+});
+
+test("start keeps a dispatched operation unknown when the Adapter is unavailable", async () => {
+  const { store, runtime } = fixture();
+  const owner = createFakeAdapter();
+  const materialRef = deriveMaterialRef({
+    sessionId: SESSION,
+    idempotencyKey: "origin:adapter-offline",
+  });
+  const base = createExecutionMaterial({
+    materialRef,
+    sessionId: SESSION,
+    origin: ORIGIN,
+    description: fixedDescription(),
+    binding: owner.port.binding,
+    environment: environment(),
+    clock: () => 1_000,
+  });
+  await store.create(base);
+  await store.update(
+    {
+      ...base,
+      executionId: "exec-adapter-offline",
+      version: 1,
+      updatedAt: 1_000,
+      program: {
+        ...base.program,
+        phase: "dispatching",
+        pendingOperation: {
+          path: "root",
+          operationId: "op-existing",
+          implementation: IMPLEMENTATION,
+          status: "dispatching",
+          preparedAt: 1_000,
+        },
+      },
+      report: {
+        ...base.report,
+        executionId: "exec-adapter-offline",
+        status: "running",
+      },
+    },
+    0,
+  );
+  const offline = createFakeAdapter({
+    environmentError: new Error("the adapter is offline"),
+  });
+  const outcome = await runtime.start({
+    executionId: "exec-adapter-offline",
+    materialRef,
+    adapter: offline.port,
+    grantAuthority: allowAllGrants,
+  });
+  assert.equal(outcome.kind, "rejected");
+  if (outcome.kind === "rejected") {
+    assert.equal(outcome.code, "adapter_unavailable");
+  }
+  assert.equal(offline.invocations.length, 0);
+  const stored = await store.findByExecutionId("exec-adapter-offline");
+  assert.equal(stored?.report.status, "running");
+  assert.equal(stored?.program.pendingOperation?.operationId, "op-existing");
+  await runtime.shutdown();
+});
+
 test("start reports a malformed adapter binding as invalid input", async () => {
   const { store, runtime } = fixture();
   const adapter = createFakeAdapter();
