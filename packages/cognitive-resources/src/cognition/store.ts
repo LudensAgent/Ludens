@@ -37,6 +37,17 @@ import type {
   BehavioralTrait,
   StockPolicy,
 } from "@ludens/cognitive-resources/cognition/economics/types";
+import type {
+  LearningApplicationStatus,
+  LearningRecord,
+  LearningReviewStatus,
+} from "@ludens/cognitive-resources/cognition/learning/types";
+import {
+  parseLearningRecord,
+} from "@ludens/cognitive-resources/cognition/learning/validation";
+import {
+  learningScopeKey,
+} from "@ludens/cognitive-resources/cognition/learning/canonical";
 import {
   parseBehavioralTrait,
   parseStockPolicy,
@@ -65,6 +76,7 @@ export const COGNITIVE_ASSET_TYPES = [
   "plan-attempt",
   "stock-policy",
   "behavioral-trait",
+  "learning-record",
 ] as const;
 
 export type CognitiveAssetType = (typeof COGNITIVE_ASSET_TYPES)[number];
@@ -81,7 +93,8 @@ export type CognitiveAsset =
   | { readonly type: "assessment"; readonly value: Assessment }
   | { readonly type: "plan-attempt"; readonly value: PlanAttempt }
   | { readonly type: "stock-policy"; readonly value: StockPolicy }
-  | { readonly type: "behavioral-trait"; readonly value: BehavioralTrait };
+  | { readonly type: "behavioral-trait"; readonly value: BehavioralTrait }
+  | { readonly type: "learning-record"; readonly value: LearningRecord };
 
 export type CognitiveAssetStatus =
   | { readonly kind: "project"; readonly value: ProjectStatus }
@@ -93,6 +106,13 @@ export type CognitiveAssetStatus =
   | {
       readonly kind: "plan-attempt";
       readonly value: PlanAttemptStatus;
+    }
+  | {
+      readonly kind: "learning-record";
+      readonly value: {
+        readonly review: LearningReviewStatus;
+        readonly application: LearningApplicationStatus;
+      };
     };
 
 export interface CognitiveAssetSummary {
@@ -124,7 +144,8 @@ export interface CognitiveAssetPage {
 }
 
 export interface CognitiveAssetSnapshot {
-  readonly version: 1;
+  /** Version 1 predates learning records; version 2 accepts them. */
+  readonly version: 1 | 2;
   readonly providerId: string;
   readonly snapshots: readonly {
     readonly ref: ResourceRef;
@@ -218,6 +239,11 @@ function parseAssetValue(asset: CognitiveAsset): CognitiveAsset {
         type: "behavioral-trait",
         value: parseBehavioralTrait(asset.value, "asset.behavioralTrait"),
       };
+    case "learning-record":
+      return {
+        type: "learning-record",
+        value: parseLearningRecord(asset.value, "asset.learningRecord"),
+      };
   }
 }
 
@@ -246,6 +272,7 @@ function assetRevision(asset: CognitiveAsset): string {
     case "construction-plan":
     case "stock-policy":
     case "behavioral-trait":
+    case "learning-record":
       return asset.value.currentRevisionId;
     case "design":
       return asset.value.revision;
@@ -284,6 +311,7 @@ function directProjectId(
       return asset.value.projectId;
     case "stock-policy":
     case "behavioral-trait":
+    case "learning-record":
       return undefined;
   }
 }
@@ -324,6 +352,16 @@ function assetTitle(asset: CognitiveAsset): string {
             asset.value.revisions,
             asset.value.currentRevisionId,
           ).name
+        }`,
+        MAX_TITLE_CHARS,
+      );
+    case "learning-record":
+      return bounded(
+        `Learning record ${asset.value.id}: ${
+          currentRevision(
+            asset.value.revisions,
+            asset.value.currentRevisionId,
+          ).proposal.input.summary
         }`,
         MAX_TITLE_CHARS,
       );
@@ -375,6 +413,19 @@ function assetSummaryText(asset: CognitiveAsset): string {
       );
       return `status ${current.status}; ${current.contexts.length} contexts; ${current.supporting.length} supports; ${current.counter.length} counter-evidence`;
     }
+    case "learning-record": {
+      const current = currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      );
+      return [
+        `review ${current.review.status}`,
+        `application ${current.application.status}`,
+        `${current.proposal.evidence.length} supports`,
+        `${current.proposal.counterEvidence.length} counter-evidence`,
+        `target ${current.proposal.input.target.kind}`,
+      ].join("; ");
+    }
   }
 }
 
@@ -396,6 +447,19 @@ function assetStatus(
       return { kind: "assessment", value: asset.value.status };
     case "plan-attempt":
       return { kind: "plan-attempt", value: asset.value.status };
+    case "learning-record": {
+      const current = currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      );
+      return {
+        kind: "learning-record",
+        value: {
+          review: current.review.status,
+          application: current.application.status,
+        },
+      };
+    }
     case "construction-plan":
     case "design":
     case "blueprint":
@@ -424,6 +488,7 @@ function assetUpdatedAt(asset: CognitiveAsset): number {
     case "construction-plan":
     case "stock-policy":
     case "behavioral-trait":
+    case "learning-record":
       return createdAtOfCurrent(asset.value);
     case "design":
       return asset.value.createdAt;
@@ -469,6 +534,19 @@ function assetEvidence(asset: CognitiveAsset): readonly EvidenceRef[] {
         asset.value.revisions,
         asset.value.currentRevisionId,
       ).evidence;
+    case "learning-record": {
+      const proposal = currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      ).proposal;
+      return [...proposal.evidence, ...proposal.counterEvidence].map(
+        (entry, index) => ({
+          id: `learning-evidence-${index}`,
+          source: entry.ref,
+          relation: entry.relation,
+        }),
+      );
+    }
   }
 }
 
@@ -504,22 +582,6 @@ function summarize(
   };
 }
 
-function scopeKey(scope: ResourceScope): string {
-  switch (scope.type) {
-    case "global":
-      return "global";
-    case "agent":
-      return JSON.stringify(["agent", scope.agentId]);
-    case "world":
-      return JSON.stringify(["world", scope.worldId]);
-    case "session":
-      return JSON.stringify(["session", scope.sessionId]);
-    case "project":
-      return JSON.stringify(["project", scope.projectId]);
-    case "adapter":
-      return JSON.stringify(["adapter", scope.adapterId]);
-  }
-}
 
 function refKey(ref: ResourceRef): string {
   return JSON.stringify([
@@ -641,6 +703,10 @@ function outboundReferences(asset: CognitiveAsset): OutboundReference[] {
       // Long-lived economic records carry evidence, not project targets; they
       // do not establish cross-project structural references.
       return [];
+    case "learning-record":
+      // Evidence and target refs are associations, never ownership. They stay
+      // out of the project-association graph.
+      return [];
   }
 }
 
@@ -692,10 +758,15 @@ export function createInMemoryCognitiveAssetStore(
   }
   if (
     options.snapshot !== undefined &&
-    (options.snapshot.version !== 1 ||
-      options.snapshot.providerId !== providerId)
+    (options.snapshot.version !== 1 && options.snapshot.version !== 2)
   ) {
-    throw invalid("snapshot", "version or provider id is unsupported");
+    throw invalid("snapshot.version", "is unsupported");
+  }
+  if (
+    options.snapshot !== undefined &&
+    options.snapshot.providerId !== providerId
+  ) {
+    throw invalid("snapshot.providerId", "does not match the store");
   }
   if ((options.snapshot?.snapshots.length ?? 0) > maxSnapshots) {
     throw invalid("snapshot", "exceeds maxSnapshots");
@@ -721,11 +792,33 @@ export function createInMemoryCognitiveAssetStore(
     };
   });
   const restoredProjectScopes = new Map<string, string>();
+  const restoredLearningScopes = new Map<string, string>();
   for (const entry of snapshots) {
+    if (
+      entry.asset.type === "learning-record" &&
+      options.snapshot?.version === 1
+    ) {
+      throw invalid(
+        "snapshot",
+        "version 1 does not support learning records",
+      );
+    }
     assertProjectAssociation(entry.asset, projectIdOfStored);
+    if (entry.asset.type === "learning-record") {
+      const id = entry.asset.value.id;
+      const key = learningScopeKey(entry.asset.value.ownerScope);
+      const existing = restoredLearningScopes.get(id);
+      if (existing !== undefined && existing !== key) {
+        throw invalid(
+          "snapshot.learningRecordScope",
+          "must not change across learning record revisions",
+        );
+      }
+      restoredLearningScopes.set(id, key);
+    }
     if (entry.asset.type === "project") {
       const id = entry.asset.value.id;
-      const key = scopeKey(entry.asset.value.scope.resourceScope);
+      const key = learningScopeKey(entry.asset.value.scope.resourceScope);
       const existing = restoredProjectScopes.get(id);
       if (existing !== undefined && existing !== key) {
         throw invalid(
@@ -780,13 +873,23 @@ export function createInMemoryCognitiveAssetStore(
     >,
     candidate: ResourceScope,
   ): boolean {
-    return scopeKey(requested) === scopeKey(candidate);
+    return learningScopeKey(requested) === learningScopeKey(candidate);
   }
 
   function visible(
     asset: CognitiveAsset,
     scope: ResourceScope | undefined,
   ): boolean {
+    if (asset.type === "learning-record") {
+      const owner = asset.value.ownerScope;
+      // The trusted global view may see global-owned learning records; it
+      // never reveals another owner's records. Every explicit scope must match
+      // exactly, including global.
+      if (scope === undefined) {
+        return owner.type === "global";
+      }
+      return learningScopeKey(scope) === learningScopeKey(owner);
+    }
     if (scope === undefined || scope.type === "global") {
       return true;
     }
@@ -841,13 +944,28 @@ export function createInMemoryCognitiveAssetStore(
 
     put(asset: CognitiveAsset): ResourceRef {
       const parsed = parseAsset(asset);
+      if (parsed.type === "learning-record") {
+        const key = learningScopeKey(parsed.value.ownerScope);
+        for (const entry of snapshots) {
+          if (
+            entry.asset.type === "learning-record" &&
+            entry.asset.value.id === parsed.value.id &&
+            learningScopeKey(entry.asset.value.ownerScope) !== key
+          ) {
+            throw invalid(
+              "asset.learningRecord.ownerScope",
+              "must not change across learning record revisions",
+            );
+          }
+        }
+      }
       if (parsed.type === "project") {
-        const key = scopeKey(parsed.value.scope.resourceScope);
+        const key = learningScopeKey(parsed.value.scope.resourceScope);
         for (const entry of snapshots) {
           if (
             entry.asset.type === "project" &&
             entry.asset.value.id === parsed.value.id &&
-            scopeKey(entry.asset.value.scope.resourceScope) !== key
+            learningScopeKey(entry.asset.value.scope.resourceScope) !== key
           ) {
             throw invalid(
               "asset.project.scope.resourceScope",
@@ -1004,7 +1122,7 @@ export function createInMemoryCognitiveAssetStore(
 
     snapshot(): CognitiveAssetSnapshot {
       return {
-        version: 1,
+        version: 2,
         providerId,
         snapshots: snapshots.map((entry) => ({
           ref: entry.ref,

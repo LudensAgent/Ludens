@@ -32,6 +32,7 @@ export * from "@ludens/cognitive-resources/cognition/construction";
 export * from "@ludens/cognitive-resources/cognition/assessment";
 export * from "@ludens/cognitive-resources/cognition/economics";
 export * from "@ludens/cognitive-resources/cognition/environment";
+export * from "@ludens/cognitive-resources/cognition/learning";
 export {
   COGNITIVE_ASSET_TYPES,
   createInMemoryCognitiveAssetStore,

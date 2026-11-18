@@ -2934,3 +2934,42 @@ C4 完成后不再增加批次。最终验收范围限定为已承诺的通用�
 | R1 修复 | — | — | — | 截断一次后同时写入 module result 与扁平列表；clamp 缺省使用 DEFAULT（16 KiB/16）；文档改为 in-package trusted seam 而非安全 gate；记录截断顺序；parser 增加 truncated/omittedEntries 一致性；补 byte-drop、byte 部分截断与两视图一致测试；capped payload 深冻结。 |
 | R2 | PASS | PASS | PASS | 最终确认：结构化截断不伪造完整、不丢 findings、opportunityCost 不降级；双视图共享 capped 值；公共 barrel 不含低层 assembly；689 tests、typecheck、覆盖数字一致。 |
 | R3 | PASS | PASS | PASS | 复审 deep-import 绕过与双视图重复：低层 assembly 增加模块私有 gate ticket（伪造 marker 测试拒绝）；aggregate 仅保留单一 domainResults[]，module result 不再复制 payload；文档/注释更新，`reviseConstructionPlan` 的非 gate 路径记录为已知限制。689 tests、typecheck 通过。 |
+
+## L5.6 — 认知集成与长期学习
+
+**状态：** Implementation Complete / Live Acceptance Blocked（2026-11-19）
+**业务起点：** `dev/cognitive-resources@e7d80fb`（L5.5 Final / API Freeze）
+**联合基线：** `21002d3`（吸收 L4 `d433b7a` 四项恢复语义）
+**实施依据：** `ops/cognitive-resources/ludens-l5-6-cognitive-integration-and-learning-complete-implementation-guide-zh.md`
+**详细批次、验证、Review 与例外：** `docs/tasks/l5-6-cognitive-integration-and-learning.md`
+
+### 已交付
+
+- `learning-record` 认知资产：不可变 proposal、支持/反例证据、review 与
+  application 两轴、单一目标、精确 ownerScope、append-only revision。
+- `CognitiveAssetStore`/`Storage`：learning-record 可见性精确隔离、跨 revision
+  ownerScope 不变、snapshot v1 拒绝 learning-record、新保存写 v2、v1→v2
+  读取/保存路径。
+- `createCognitiveLearningService`：串行 writer；propose 不写目标；review
+  accept/reject/defer；先持久 accepted/applying，再 Memory.store，最后
+  applied/targetRef；确定性幂等键与 unknown 对账；StockPolicy/BehavioralTrait
+  同 snapshot 单 CAS 修订；首期 global-only。
+- Core：`cognitive__analyze`、`learning__propose`、`learning__review`、
+  受信 evidence bridge、`l5-tool-support`、progressive
+  `cognitive-learning` tool package；Runtime 经 `tools.initial` 注册。
+- 后续使用：Memory retrieve/read → EconomicExperience → economics module
+  实际引用；反证通过 supersedes 保留旧 exact ref；领域修订不触发动作。
+
+### 验证
+
+- workspace typecheck 通过。
+- capabilities 251、cognitive-resources 729、core 1889、execution 141 通过。
+- 覆盖率与防御性分支例外见任务文档 §4.G；未用测试删除或弱断言换数字。
+
+### Blocked / Deferred
+
+- I-13 真实跨 Memory/Knowledge/World/Cognitive 场景未运行：缺少 Minecraft
+  测试服务器、角色授权、真实 Knowledge 来源与模型凭据。恢复验收所需最小
+  输入见任务文档 §4.F。
+- 生产多进程锁、备份、迁移平台与 L6.6 其余真实模型/长跑不在本阶段。
+- API 不标记 Frozen（I-13 未通过）。

@@ -586,3 +586,83 @@ node --test packages/core/test/extensions/cognitive-core-adapters.test.ts
 
 The L5 task ledger and ADR 0020/0021/0022/0025/0026 record acceptance evidence,
 review rounds, dependencies, source/storage decisions, and deferred work.
+
+## L5.6 Learning Control Records
+
+`@ludens/cognitive-resources/cognition/learning` adds the candidate/review/
+application lifecycle used by L5.6. It reuses the cognitive asset store and
+storage; it is not a second Memory provider.
+
+```ts
+import {
+  createCognitiveLearningService,
+  createJsonFileCognitiveAssetStorage,
+  openCognitiveAssetStore,
+} from "@ludens/cognitive-resources/cognition";
+import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+import {
+  createLearningEvidenceBridge,
+  createMemoryLearningEvidenceReader,
+} from "@ludens/core/extensions";
+import {
+  createLearningTools,
+} from "@ludens/core/extensions";
+import { createMindRuntimeInst } from "@ludens/core/runtime";
+import { createCognitiveLearningToolPackages } from "@ludens/core/tool-packages";
+
+const storage = createJsonFileCognitiveAssetStorage({
+  path: "cognitive-assets.json",
+  providerId: "cognitive:assets",
+});
+const opened = openCognitiveAssetStore(storage);
+const memory = await createSqliteMemoryProvider({ filePath: "memory.db" });
+
+const service = createCognitiveLearningService({
+  store: opened.store,
+  storage,
+  scope: { type: "agent", agentId: "agent-1" }, // trusted composition only
+  actorId: "agent-1",
+  memory,
+});
+const evidence = createLearningEvidenceBridge({
+  readers: [createMemoryLearningEvidenceReader(memory)],
+  scope: { type: "agent", agentId: "agent-1" },
+});
+const tools = createLearningTools({ service, evidence });
+
+// Register through the existing runtime seam. The progressive package only
+// changes model-visible disclosure; it grants no permission.
+const runtime = createMindRuntimeInst({
+  // ...model, storage, prompts, profiles...
+  tools: { initial: tools /* accessPolicy is required for external effects */ },
+  toolPackages: {
+    mode: "progressive",
+    packages: createCognitiveLearningToolPackages(),
+  },
+});
+```
+
+Rules the implementation enforces:
+
+- `learning__propose` never writes Memory or revises an asset. Evidence without
+  a trusted anchor or reader stays `unavailable` and makes the candidate
+  unapprovable.
+- `learning__review` requires the exact candidate revision plus its proposal
+  digest. `reject` is terminal; `defer` keeps the same immutable proposal and
+  may be reviewed again on the current deferred revision. New evidence forms a
+  new candidate linked with `associations.derivedFromCandidate`; it never
+  mutates the deferred proposal.
+- A session-scoped learning service or analysis port requires the tool factory
+  to be bound to that same session id; an omitted binding is rejected.
+- Accept persists `accepted/applying` before the Memory write and persists
+  `applied` only after the target ref is durably saved. A lost response becomes
+  `unknown` and is reconciled with the same payload and idempotency key.
+- StockPolicy/BehavioralTrait revisions are global-only, use
+  `expectedCurrentRevisionId`, and keep the old exact revision readable.
+- Snapshot v1 is read as legacy data; v1 containing a learning-record is
+  rejected, and new saves write v2.
+
+Not yet proven: real Minecraft/Knowledge/World/Memory acceptance (I-13) is
+Blocked on server access, authorization, real knowledge sources and model
+credentials. See ADR 0028 and the L5.6 task document for the exact evidence,
+coverage exceptions and recovery inputs.
