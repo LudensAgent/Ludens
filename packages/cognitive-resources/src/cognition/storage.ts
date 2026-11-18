@@ -90,9 +90,10 @@ function parseSnapshot(
 ): CognitiveAssetSnapshot {
   const object = readRecord(value, "storage.snapshot");
   assertKnownKeys(object, SNAPSHOT_KEYS, "storage.snapshot");
-  if (object.version !== 1) {
+  if (object.version !== 1 && object.version !== 2) {
     throw storageError("snapshot version is unsupported");
   }
+  const version = object.version as 1 | 2;
   const snapshotProviderId = readBoundedString(
     object.providerId,
     "storage.snapshot.providerId",
@@ -114,7 +115,7 @@ function parseSnapshot(
     return record;
   });
   const candidate = {
-    version: 1 as const,
+    version,
     providerId: snapshotProviderId,
     snapshots: snapshots as unknown as CognitiveAssetSnapshot["snapshots"],
   };

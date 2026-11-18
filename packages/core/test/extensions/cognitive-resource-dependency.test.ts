@@ -29,6 +29,7 @@ const L5_PUBLIC_SUBPATHS = new Set([
   "@ludens/cognitive-resources/world-sqlite",
   "@ludens/cognitive-resources/spatial",
   "@ludens/cognitive-resources/cognition",
+  "@ludens/cognitive-resources/cognition/learning",
 ]);
 
 const L5_EXPORT_KEYS = [
@@ -57,6 +58,7 @@ const L5_EXPORT_KEYS = [
   "./cognition/assessment",
   "./cognition/economics",
   "./cognition/environment",
+  "./cognition/learning",
   "./cognition/*",
 ];
 

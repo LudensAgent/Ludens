@@ -52,6 +52,7 @@ test("asset store assigns exact refs and resolves every asset type", () => {
     "t2",
     "policy-r1",
     "trait-r1",
+    "r1",
   ] as const;
   const refs = assets.map((asset, index) => {
     const ref = assetStore.put(asset);
@@ -197,7 +198,7 @@ test("asset queries return bounded summaries and paginate deterministically", ()
 
   assert.deepEqual(
     all.items.map((item) => item.updatedAt),
-    [2, 1, 2, 1, 1, 1, 1, 1, 1],
+    [1, 2, 1, 2, 1, 1, 1, 1, 1, 1],
   );
   const byType = new Map(all.items.map((item) => [item.type, item]));
   assert.deepEqual(byType.get("project")?.status, {
@@ -271,7 +272,7 @@ test("asset queries return bounded summaries and paginate deterministically", ()
   assert.equal(fourth.nextCursor, "8");
   assert.equal(fourth.truncated, true);
   const fifth = assetStore.query({ limit: 2, cursor: fourth.nextCursor });
-  assert.equal(fifth.items.length, 1);
+  assert.equal(fifth.items.length, 2);
   assert.equal(fifth.nextCursor, undefined);
   assert.equal(fifth.truncated, false);
   assert.deepEqual(
@@ -960,7 +961,7 @@ test("asset store rejects invalid assets, queries and restored snapshots", () =>
   expectInvalid(
     () =>
       store({
-        snapshot: { ...snapshot, version: 2 } as never,
+        snapshot: { ...snapshot, version: 3 } as never,
       }),
     "snapshot",
     "unsupported snapshot version",

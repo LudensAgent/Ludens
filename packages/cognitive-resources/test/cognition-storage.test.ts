@@ -389,7 +389,7 @@ test("storage rejects a snapshot whose provider or shape is wrong", () => {
       createInMemoryCognitiveAssetStorage({
         providerId: "cognitive",
         initial: {
-          snapshot: { ...snapshot, version: 2 as never },
+          snapshot: { ...snapshot, version: 3 as never },
           generation: 1,
         },
       }),

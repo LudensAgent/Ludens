@@ -16,6 +16,14 @@ import {
   type Blueprint,
   type CognitiveAsset,
 } from "@ludens/cognitive-resources/cognition";
+import {
+  computeProposalDigest,
+  parseLearningProposalInput,
+  parseLearningRecord,
+} from "@ludens/cognitive-resources/cognition/learning/validation";
+import type {
+  LearningEvidenceDescriptor,
+} from "@ludens/cognitive-resources/cognition/learning/types";
 import { evidence } from "./cognition-test-helpers.ts";
 
 export const PLAN_REF: ResourceRef = {
@@ -224,6 +232,68 @@ export function attempt(projectId?: string, id = "attempt-1") {
   });
 }
 
+export function learningRecord() {
+  const recordedAt = 1;
+  const input = parseLearningProposalInput({
+    summary: "one bounded action reported a cost",
+    claim: {
+      kind: "interpretation",
+      statement: "the action consumed one unit in this environment",
+    },
+    unresolved: ["inventory delta was not observed"],
+    target: {
+      kind: "memory-write",
+      memoryKind: "experience",
+      category: "economic:action",
+      content: "a bounded action reported one unit of cost",
+      occurredAt: 1,
+    },
+  });
+  const source: LearningEvidenceDescriptor = {
+    sourceKind: "execution-report",
+    ref: {
+      providerId: "execution",
+      resourceType: "execution-report",
+      resourceId: "exec-1",
+      revision: "report-1",
+    },
+    relation: "supports",
+    recordedAt,
+    resolution: "resolved",
+    claimOrigin: "reported",
+    completeness: "complete",
+  };
+  return parseLearningRecord({
+    id: "learning-1",
+    ownerScope: { type: "global" },
+    createdAt: recordedAt,
+    revisions: [
+      {
+        id: "r1",
+        revision: 1,
+        createdAt: recordedAt,
+        proposal: {
+          revisionId: "p1",
+          revision: 1,
+          input,
+          evidence: [source],
+          counterEvidence: [],
+          recordedAt,
+          digest: computeProposalDigest({
+            input,
+            evidence: [source],
+            counterEvidence: [],
+            recordedAt,
+          }),
+        },
+        review: { status: "pending" },
+        application: { status: "not_applied" },
+      },
+    ],
+    currentRevisionId: "r1",
+  });
+}
+
 export function allAssets(): readonly CognitiveAsset[] {
   const blueprintValue = blueprint();
   return [
@@ -236,5 +306,6 @@ export function allAssets(): readonly CognitiveAsset[] {
     { type: "plan-attempt", value: attempt() },
     { type: "stock-policy", value: stockPolicy() },
     { type: "behavioral-trait", value: behavioralTrait() },
+    { type: "learning-record", value: learningRecord() },
   ];
 }

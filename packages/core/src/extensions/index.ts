@@ -18,6 +18,10 @@ export {
 export * from "@ludens/core/extensions/cognitive-context-adapter.ts";
 export * from "@ludens/core/extensions/cognitive-resource-provider.ts";
 export * from "@ludens/core/extensions/cognitive-invocation.ts";
+export * from "@ludens/core/extensions/cognitive-analysis.ts";
+export * from "@ludens/core/extensions/cognitive-tools.ts";
+export * from "@ludens/core/extensions/learning-evidence.ts";
+export * from "@ludens/core/extensions/learning-tools.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/capability-provider.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";

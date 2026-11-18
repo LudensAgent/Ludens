@@ -30,6 +30,7 @@
     "./cognition/assessment": "./src/cognition/assessment/index.ts",
     "./cognition/economics": "./src/cognition/economics/index.ts",
     "./cognition/environment": "./src/cognition/environment/index.ts",
+    "./cognition/learning": "./src/cognition/learning/index.ts",
     "./cognition/*": "./src/cognition/*.ts"
   },
   "scripts": {
