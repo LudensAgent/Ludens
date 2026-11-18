@@ -1072,7 +1072,8 @@ export function createResourceService(
       if (
         (provider.kind !== "knowledge" &&
           provider.kind !== "capability" &&
-          provider.kind !== "spatial") ||
+          provider.kind !== "spatial" &&
+          provider.kind !== "cognitive") ||
         typeof provider.read !== "function"
       ) {
         throw new ExtensionError(

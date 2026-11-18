@@ -137,9 +137,15 @@ function aggregateMaterials(
     unknownQuantity: boolean;
     taskIds: string[];
   }>();
+  const unknownScopes = new Set<string>();
   for (const task of tasks) {
     for (const input of task.inputs!) {
       const unit = input.quantity?.unit;
+      if (input.quantity === undefined) {
+        unknownScopes.add(
+          `${resourceKey(input.resource)}|${input.criticality}`,
+        );
+      }
       const key = `${resourceKey(input.resource)}|${unit ?? ""}|${input.criticality}`;
       const existing = groups.get(key);
       if (existing === undefined) {
@@ -161,13 +167,64 @@ function aggregateMaterials(
         );
       }
       existing.total = nextTotal;
+      existing.unknownQuantity =
+        existing.unknownQuantity || input.quantity === undefined;
       if (!existing.taskIds.includes(task.id)) {
         existing.taskIds.push(task.id);
       }
     }
   }
 
-  const groupList = [...groups.values()];
+  const merged = new Map<string, {
+    resource: ResourceRef;
+    criticality: "required" | "optional";
+    unit?: string;
+    total: number;
+    unknownQuantity: boolean;
+    taskIds: string[];
+    mixedUnits?: boolean;
+  }>();
+  for (const group of groups.values()) {
+    const scopeKey = `${resourceKey(group.resource)}|${group.criticality}`;
+    if (!unknownScopes.has(scopeKey)) {
+      merged.set(`${scopeKey}|${group.unit ?? ""}`, group);
+      continue;
+    }
+    const existing = merged.get(scopeKey);
+    if (existing === undefined) {
+      merged.set(scopeKey, { ...group, unknownQuantity: true });
+      continue;
+    }
+    for (const taskId of group.taskIds) {
+      if (!existing.taskIds.includes(taskId)) {
+        existing.taskIds.push(taskId);
+      }
+    }
+    if (existing.mixedUnits === true) {
+      continue;
+    }
+    const nextTotal = existing.total + group.total;
+    if (!Number.isFinite(nextTotal)) {
+      throw invalid(
+        "revision.tasks",
+        "material quantity sum exceeds the finite range",
+      );
+    }
+    existing.total = nextTotal;
+    existing.unknownQuantity = true;
+    if (group.unit !== undefined) {
+      if (existing.unit === undefined) {
+        existing.unit = group.unit;
+      } else if (existing.unit !== group.unit) {
+        // Mixing known units cannot produce a meaningful lower bound.
+        existing.unit = undefined;
+        existing.total = 0;
+        existing.mixedUnits = true;
+      }
+    }
+  }
+
+  const groupList = [...merged.values()];
   const requirements: MaterialRequirement[] = groupList.map(
     (group, index) => ({
       id: `material-${index}`,
@@ -182,7 +239,11 @@ function aggregateMaterials(
               unit: group.unit!,
             },
           }),
-      note: `${group.taskIds.length} task(s)`,
+      note: group.unknownQuantity && group.total > 0
+        ? `${group.taskIds.length} task(s); known minimum ${group.total}${
+            group.unit === undefined ? "" : ` ${group.unit}`
+          }`
+        : `${group.taskIds.length} task(s)`,
     }),
   );
   return {

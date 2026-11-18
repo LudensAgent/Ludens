@@ -1,0 +1,184 @@
+/**
+ * Minimal valid L5.5 assets shared by store, provider and integration tests.
+ */
+
+import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+import {
+  createAssessment,
+  createBlueprint,
+  createConstructionPlan,
+  createDesignStudy,
+  createPlan,
+  createPlanAttempt,
+  createProject,
+  type Blueprint,
+  type CognitiveAsset,
+} from "@ludens/cognitive-resources/cognition";
+import { evidence } from "./cognition-test-helpers.ts";
+
+export const PLAN_REF: ResourceRef = {
+  providerId: "cognitive",
+  resourceType: "plan",
+  resourceId: "plan-1",
+  revision: "rev-1",
+};
+
+export function project(
+  id = "project-1",
+  title = "Workshop",
+  at = 1,
+) {
+  return createProject({
+    id,
+    title,
+    scope: { resourceScope: { type: "project", projectId: id } },
+    at,
+  });
+}
+
+export function plan() {
+  return createPlan({
+    id: "plan-1",
+    projectId: "project-1",
+    revision: {
+      id: "rev-1",
+      revision: "v1",
+      status: "draft",
+      activities: [],
+      createdAt: 1,
+    },
+  });
+}
+
+export function design() {
+  return createDesignStudy({
+    id: "study-1",
+    revision: "study-r1",
+    projectId: "project-1",
+    requirements: [
+      {
+        id: "req-1",
+        statement: "workshop fits",
+        kind: "functional",
+        priority: "required",
+      },
+    ],
+    alternatives: [
+      {
+        id: "alt-1",
+        title: "alt-1",
+        summary: "alternative",
+        coverage: [
+          {
+            requirementId: "req-1",
+            status: "covered",
+            evidence: [evidence("coverage")],
+          },
+        ],
+        constraints: [],
+        tradeoffs: [],
+        risks: [],
+        resourceEstimates: [],
+        spatialRefs: [],
+        evidence: [],
+      },
+    ],
+    at: 1,
+  });
+}
+
+export function blueprint(): Blueprint {
+  return createBlueprint({
+    id: "blueprint-1",
+    projectId: "project-1",
+    revision: {
+      id: "rev-1",
+      revision: "v1",
+      intent: { statement: "build a workshop" },
+      components: [],
+      relations: [],
+      representation: { kind: "topological", nodes: [] },
+      provenance: {
+        recordedAt: 1,
+        requirementIds: [],
+        spatialRefs: [],
+        knowledgeRefs: [],
+        evidence: [],
+      },
+      createdAt: 1,
+    },
+  });
+}
+
+export function construction(blueprintValue: Blueprint = blueprint()) {
+  return createConstructionPlan({
+    id: "construction-1",
+    projectId: "project-1",
+    revision: {
+      id: "rev-1",
+      revision: "v1",
+      blueprint: blueprintValue,
+      blueprintRef: {
+        providerId: "cognitive",
+        resourceType: "blueprint",
+        resourceId: blueprintValue.id,
+        revision: "rev-1",
+      },
+      phases: [{ id: "phase-1", title: "build", order: 0 }],
+      tasks: [{ id: "t1", phaseId: "phase-1", objective: "do it" }],
+      resourceFacts: [],
+      createdAt: 1,
+    },
+  });
+}
+
+export function assessment(projectId?: string) {
+  return createAssessment({
+    id: "assessment-1",
+    kind: "plan",
+    ...(projectId === undefined ? {} : { projectId }),
+    target: PLAN_REF,
+    summary: "compare plan to observed state",
+    checks: [
+      {
+        id: "c1",
+        statement: "plan matches",
+        expected: "wall",
+        observed: "wall",
+        difference: "none",
+        status: "verified",
+        evidence: [evidence("check")],
+        confidence: { kind: "unknown" },
+      },
+    ],
+    confidence: { kind: "unknown" },
+    at: 1,
+  });
+}
+
+export function attempt(projectId?: string, id = "attempt-1") {
+  return createPlanAttempt({
+    id,
+    ...(projectId === undefined ? {} : { projectId }),
+    planRef: PLAN_REF,
+    status: "completed",
+    evidence: [evidence("execution")],
+    outcome: [evidence("wall")],
+    blockers: [],
+    startedAt: 1,
+    completedAt: 2,
+  });
+}
+
+export function allAssets(): readonly CognitiveAsset[] {
+  const blueprintValue = blueprint();
+  return [
+    { type: "project", value: project() },
+    { type: "plan", value: plan() },
+    { type: "design", value: design() },
+    { type: "blueprint", value: blueprintValue },
+    { type: "construction-plan", value: construction(blueprintValue) },
+    { type: "assessment", value: assessment("project-1") },
+    { type: "plan-attempt", value: attempt() },
+  ];
+}

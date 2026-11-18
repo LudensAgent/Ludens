@@ -216,6 +216,7 @@ export function parseAssessmentDraft(
     {
       id: object.id,
       kind: object.kind,
+      ...(object.projectId === undefined ? {} : { projectId: object.projectId }),
       target: object.target,
       status: aggregateAssessmentStatus(checks),
       summary: object.summary,
@@ -238,6 +239,7 @@ export function parseAssessment(
   const object = readRecord(value, path);
   assertKnownKeys(object, ASSESSMENT_KEYS, path);
   const kind = readOneOf(object.kind, ASSESSMENT_KINDS, `${path}.kind`);
+  const projectId = readOptionalString(object, "projectId", path, MAX_ID_CHARS);
   const checks = readBoundedArray(
     object.checks,
     `${path}.checks`,
@@ -304,6 +306,7 @@ export function parseAssessment(
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
     kind,
+    ...(projectId === undefined ? {} : { projectId }),
     target: parseTarget(kind, object.target, `${path}.target`),
     status,
     summary: readBoundedString(
@@ -374,6 +377,7 @@ export function parsePlanAttempt(
 ): PlanAttempt {
   const object = readRecord(value, path);
   assertKnownKeys(object, PLAN_ATTEMPT_KEYS, path);
+  const projectId = readOptionalString(object, "projectId", path, MAX_ID_CHARS);
   const status = readOneOf(
     object.status,
     PLAN_ATTEMPT_STATUSES,
@@ -427,6 +431,7 @@ export function parsePlanAttempt(
   const taskId = readOptionalString(object, "taskId", path, MAX_ID_CHARS);
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
+    ...(projectId === undefined ? {} : { projectId }),
     planRef: parseAttemptPlanRef(object.planRef, `${path}.planRef`),
     ...(taskId === undefined ? {} : { taskId }),
     status,

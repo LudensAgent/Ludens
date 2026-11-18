@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.1 / L5.2 / L5.3 --- Memory、Knowledge、World Model（L5.0 已 Complete/Accepted） |
-| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen；L5.3 Complete / World API Frozen |
+| 阶段 | L5.1–L5.4 Complete / API Frozen；L5.5 S1–S5 Complete；L5.5 V3 Scope Completion 进行中 |
+| 当前批次 | L5.0–L5.4 Complete；L5.5 S1–S5 Complete；V3 收尾 Batch 1 Complete；Batch 2–6 Pending |
 | 分支 | `dev/cognitive-resources` |
-| 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
-| 最后更新 | 2026-11-17，Asia/Shanghai |
+| 基线提交 | `ff8200450df94ceadf16f86e474dbe53d6af7f0f`（L5.4 post-freeze audit closure docs） |
+| 最后更新 | 2026-11-18，Asia/Shanghai |
 | 唯一进度入口 | 本文件 |
 
 本文件是 L5 的唯一进度、问题、验收与证据入口。`ops/` 下的实施指引
@@ -2022,3 +2022,451 @@ B1 提交：`20b06f9 fix(core): wire spatial cognition through p3 and p7`。B2 �
 - `4e0802a` — `fix(spatial): separate object identity from backend partitions`（B2 F03/F04/F10/F15/F16 + F05 分析侧依赖收集）
 - `421fe96` — `fix(spatial): enforce evidence, exact refs and budgets`（B3/B4 F05–F08、F11–F14；B3/B4 共享 provider 内同一组复核/发布流程，按一个可独立验证的提交闭环，避免拆分同一函数的中间态）
 - 后续 docs commit：本 ledger、README、ADR 0025 §7.5。
+
+---
+
+# L5.5 — General Cognitive Core / Design & Project Planning
+
+## L5.5 Scope and Boundaries
+
+依据 `ops/cognitive-resources/ludens-l5-5-general-cognitive-core-implementation-guide-zh.md`（本地执行参考，`ops/` 被 gitignore）与 `docs/architecture/l5-cognitive-information-resources.md` 第 12 章实施。
+
+L5.5 只提供分析、候选、项目、计划、设计资产、评估与证据。不可违反的边界：
+
+- Goal / Intent / Authorization 属于 L7；L5.5 的 `goalRef` 只是 `ResourceRef`。
+- 不建立第二套 Memory、Knowledge、Spatial Map 或 World Model；一律通过 `ResourceRef` / `EvidenceRef` 引用。
+- Blueprint 是版本化目标状态资产，不是世界事实、地图、Memory、Skill 或执行队列。
+- Construction Plan 是计划，不是 L4 Execution Queue；不调用 L4/L6。
+- `CapabilityRequirement` 只描述“需要什么能力”，不解析或注册 Skill。
+- 信息不足时保留 `unknown`，不降级为 `false` / 空 / 成功。
+- 通用合同不得出现 Minecraft / Voxel / Block / Chunk / Section 专用假设；体素仅作为某个具体 `BlueprintRepresentation`。
+- 项目进度必须区分 `activity` / `coverage` / `outcome`，动作数量不能自动等于项目推进。
+
+## L5.5 Baseline
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| 分支 | `dev/cognitive-resources` |
+| `git status --short` | 无输出（开始前） |
+| `git rev-parse HEAD` | `ff8200450df94ceadf16f86e474dbe53d6af7f0f` |
+| Node / npm / tsc | `v24.14.1` / `10.9.0` / `5.9.3` |
+| 前置阶段 | L5.0–L5.4 Complete / API Frozen |
+
+## L5.5 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| S1 | Cognitive Core contracts、Module Registry/Lifecycle、Context Contribution、Evaluation、通用 Project / Milestone / Dependency / Constraint / Blocker / Progress | Complete（R3 delta Standards/Spec PASS；commit 见 S1 Record） |
+| S2 | Plan / PlanRevision / DesignAlternative / Blueprint / BlueprintRevision（不可变版本） | Complete（R2 Standards/Spec/Design PASS；commit 见 S2 Record） |
+| S3 | Construction Planning / Phase / Task / Dependency / Material / CapabilityRequirement / ResourceEstimate / Validation | Complete（最终 Standards/Spec/Design PASS；commit 见 S3 Record） |
+| S4 | Assessment（expected vs observed）/ Evidence / PlanAttempt / 增量 Replanning / unknown-stale-unsupported 传播 | Complete（最终 Standards/Spec/Design PASS；commit 见 S4 Record） |
+| S5 | L5.1–L5.4 引用式集成、Core P3/P7 渐进披露、资产存储接缝、ADR/README/API Freeze、性能与最终验收 | Complete（R2 Standards/Spec/Design PASS） |
+
+每个批次固定流程：读取本台账 → 实现 → 定向测试 + typecheck → 强制 `code-review`（必要时 `codebase-design`）→ 修复 → 重跑测试与 Review → 显式路径 commit → 更新台账。`docs/`（本台账、README、ADR 0026）按用户指示在全部批次完成后一次性提交。
+
+## L5.5 Architecture / Seam Decisions
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 包路径 | `packages/cognitive-resources/src/cognition/`，公共入口 `@ludens/cognitive-resources/cognition` 与 `/cognition/contracts` | 与 L5.1–L5.4 的 `spatial` 布局一致；不新增 npm 包 |
+| 基础合同 | 复用 L5.0 `ResourceRef`、`EvidenceRef`、`ResourceScope`、`Provenance`、`Freshness`、`Confidence`、`DomainProviderError` | 禁止第二套基础语义 |
+| 模块运行时 | 显式 Registry 状态机（registered → available → activated → released/failed），不自动激活模块 | 按需激活；避免“常驻全认知” |
+| 上下文披露 | `summary + findings + references + followUp`，不返回完整项目/蓝图 | 渐进披露；细节经引用按需展开 |
+| 预算 | 统一 `CognitiveBudget`（maxDepth/maxCandidates/maxTasks/maxAnalysisMs）；超限返回 `partial` / `budget-truncated` | 禁止无限规划；不伪装 complete |
+| 项目状态 | 显式迁移表；`completed`/`reached`/`resolved`/非零进度必须有证据 | 证据优先于声明；计划不能自我打勾 |
+| Blueprint 版本 | 版本链不可变；修订产生新版本，旧版本保留并保持精确引用 | 旧计划不得静默换版 |
+| 施工分解 | 由调用方（Agent）提供工作项/阶段/能力需求；L5.5 只校验、组织、计算缺口与阻塞 | 不把“地基→外墙→屋顶”攻略写进通用规划 |
+| L6/L4 | 只输出 `CapabilityRequirement` / 计划；无 resolve/register/execute/schedule API | AGENTS.md 自主性硬约束 |
+| Core 接线 | 新增 P3 `CognitivePort` adapter 与 P7 `CognitiveProvider` adapter；P7 可选 `read?` 做精确展开 | 复用既有 P3/P7 路径，不建新 AgentLoop |
+| 资产存储 | 在 S5 提供内聚的内存资产存储接缝（不可变 revision、保留与恢复、被引用内容保护） | 项目/计划/蓝图/评估需要可追溯的版本化保存 |
+
+## L5.5 Decision Log（自主决策）
+
+用户授权：出现需要选择的事项时按推荐方向继续，并统一记录于本台账。
+
+| 编号 | 决策 | 说明 |
+|---|---|---|
+| D-L55-01 | `cognition` 使用独立子路径而非扩展 `contracts` | L5.5 是阶段级领域能力，不应污染 L5.0 已冻结共享合同 |
+| D-L55-02 | Registry 不提供“运行全部模块”的隐式入口 | 只运行调用方显式激活/选择的模块，保持按需激活与最小上下文 |
+| D-L55-03 | 项目/里程碑/阻塞的证据缺失即拒绝“完成/达成/解决” | 满足“证据优先于声明”，防止计划自我勾选 |
+| D-L55-04 | S3 的施工任务分解输入由调用方提供 | 遵守“不编码完整攻略”；模块只做依赖/资源/能力/验收组织 |
+| D-L55-05 | P7 `CognitiveProvider` 增加可选 `read?` | 支撑 summary → reference → explicit expansion；与 Knowledge/Spatial 的既有模式一致 |
+| D-L55-06 | 文档（ledger/README/ADR）最后统一提交 | 用户明确指示；代码批次仍逐批 commit |
+| D-L55-07 | 模块生命周期增加 `evaluated` / `retain()` | 落实指引 §3.2 的 registered → available → activated → evaluated → retained/released；`evaluated` 为 inactive，必须显式 `retain()` 才恢复参与分析 |
+| D-L55-08 | 模块诊断复用 L5.0 `ResourceDiagnostics` / `ResourceIssue` | 避免第二套诊断合同；截断映射为 completeness=partial + truncated=true |
+| D-L55-09 | 缺失进度写为 `unknown`，不伪造 0 | 指引 §7.3；ProgressMetric 使用 known/unknown 判别式 |
+| D-L55-10 | 依赖按 kind 携带 resource / requiredEvidence / requiredState | 指引 §4.4；kind 与先决条件不能互相矛盾 |
+| D-L55-11 | 完成与里程碑达成必须携带“新的”证据 id | 证据优先于声明；重复提交旧引用不算新证据 |
+| D-L55-12 | 不以开放阻塞自动否决恢复；恢复由 Agent 显式决定 | AGENTS §2.3：风险是事实，不得自动接管游戏决策；进入 blocked 仍要求存在开放阻塞 |
+| D-L55-13 | S1 不预置 blueprint/construction 评估 subject 或 state.blueprintId | 避免提前实现 S2/S3；后续批次按需增加 |
+| D-L55-14 | `CognitiveCallContext` 复用 L5.0 `DomainCallContext` | 指引 §3.1；不建立第二套调用上下文 |
+| D-L55-15 | 并发 release/dispose 的等待语义暂不增加额外状态机 | 低概率边界；按 AGENTS §7 记录为已知限制，避免为推测性竞态增加复杂度 |
+| D-L55-16 | 精确资产引用必须带 resourceType + revision | plan designRef/blueprintRef、project currentPlanRef 统一使用 `parseTypedResourceRef`/`parseExactRevisionRef`；禁止 latest 隐式漂移 |
+| D-L55-17 | DesignStudy 是不可变快照 + opaque revision | 不引入第二套修订链；plan/blueprint 通过 id+revision 精确引用，S5 可按此键保留 |
+| D-L55-18 | 共享 `record-validation.ts` 与 `revision-chain.ts` 接缝 | 消除 planning/design/blueprint 的 evidence/ref/id/修订资产重复；S3 复用 |
+| D-L55-19 | PlanActivity.prerequisites 复用 ProjectDependency + `analyzePlanRevision` | 提供 resource/evidence/state 先决条件与确定性依赖/计数分析，不调度、不执行 |
+| D-L55-20 | BlueprintConstraint/BlueprintValidation 作为共享合同别名 | 满足 S2 命名交付，同时遵守不复制 L5.0/S1 合同 |
+| D-L55-21 | 材料需求按 criticality 分组；仅 required shortage 阻塞任务 | optional shortage 仍进入 estimate，但不成为 blocker；避免可选需求替 Agent 做取舍 |
+| D-L55-22 | known ResourceFact 必须显式给出 committed（含 0） | 缺失 committed 不等于 0；避免高估 effectiveAvailable |
+| D-L55-23 | 派生聚合（material/capability/blocker/dropped-prerequisite）上限 256，超限明确拒绝 | 分解过大时要求拆分计划，而不是输出超出自身解析上限的资产 |
+| D-L55-24 | 截断元数据任务化：droppedTasks + {taskId, prerequisiteId, counterpartTaskId} | 保留 S4 可重连信息；受影响任务进入 blocked，不静默变成 planned |
+| D-L55-25 | unknown 身份使用 entry id；resourceKey 使用 JSON tuple | 避免 bare resourceId / 分隔符碰撞；同一 resource 的不同 revision/unit 独立 |
+| D-L55-26 | 构造输入只接受 maxTasks（上限 256，与 task 数组上限一致） | 不保留未走通调用路径的 budget 字段；其他预算轴不属于 S3 |
+| D-L55-27 | 任务 prerequisite 的 to 必须指向所属任务 | 依赖边与 owning task 一致，阻塞传播和截断元数据才可靠 |
+| D-L55-28 | 截断必须伴随非空 droppedTaskIds 且 maxTasks == retained count | 截断只由 task 上限引起；空/dropped 不一致视为不诚实截断 |
+| D-L55-29 | Assessment status 由 checks 派生，调用方不能直接提供 | 防止伪造 complete；stored status 必须等于 aggregate |
+| D-L55-30 | 无 verified 的 not-verified+unknown 保持 unknown | 不把不完整知识说成 partial 成功；verified+unknown 仍为 partial |
+| D-L55-31 | verified/not-verified/failed 必须提供 observed 与 difference | 落实 Expected/Observed/Difference/Evidence/Confidence；observedAt 可选 |
+| D-L55-32 | PlanAttempt 是已完成尝试，completedAt 必填 | 消除类型/解析器契约分裂；completed/partial 必须有 outcome evidence |
+| D-L55-33 | Risk assessment 携带 severity/likelihood/mitigation；resource/risk target 可省略 revision | risk 领域字段不再缺失；plan/blueprint/construction target 仍需精确 revision |
+| D-L55-34 | affectedTaskIds 仅 plan/construction 使用，其他 kind 必须为空 | 目标范围明确；不把 review 标记变成执行命令 |
+| D-L55-35 | 增量 replanning 复用 revisePlan/reviseConstructionPlan | v1 不可变；assessment 只标记 affected tasks，由 Agent 决定是否重规划 |
+| D-L55-36 | 资产存储使用内存接缝 + 不可变快照链 | S5 只冻结 store 合同；真实持久化后端需单独 ADR/恢复验证，不在本批次伪造生产存储 |
+| D-L55-37 | Provider 只读，scope 由 composition 注入 | query/read 不能扩大 project scope；跨项目资产读取返回 null |
+| D-L55-38 | P7 `CognitiveProvider.read?` 使用 `cognitive:<type>:<id>` 文档标识 | 复用既有 ResourceService read 路径；P3 只查询，P7 做精确展开 |
+| D-L55-39 | Assessment 增加可选 `projectId` | 仅用于资产查询/存储归类；不改变 target 精确 ref 或 status 派生规则 |
+| D-L55-40 | Store query 只返回有界 summary | 完整资产必须经 `read` 显式展开；避免把 Project/Blueprint/Tasks 全量注入上下文 |
+| D-L55-41 | 快照恢复重新解析资产并核对 ref/type/provider | 损坏/漂移快照 fail closed，不静默修复 |
+| D-L55-42 | `put` 对冲突 ref 拒绝、对完全相同内容幂等 | 防止同一 revision label 的旧 ref 静默解析到新内容；重复查询不产生歧义 |
+| D-L55-43 | Query 每个资产只返回最新快照 summary | 旧 revision 仍可 exact 读取；避免历史 revision 淹没上下文 |
+| D-L55-44 | Summary status 使用 `{kind, value}` 判别式 | 不混淆 project/plan/assessment/attempt 状态；construction completeness 作为诊断文本 |
+| D-L55-45 | PlanAttempt 增加可选 `projectId`；store 校验 assessment/attempt 与已存储目标项目一致 | 修复 project scope 下 attempt 不可见；目标未存储时保留调用方关联并明确记录 |
+| D-L55-46 | Scope 隔离策略放在 store，provider 只传可信 `ResourceScope` | store 拥有项目所有权与 revision 图；provider 保持薄；global 为受托全局视图，其他 scope 精确匹配项目 resourceScope，未知归属 fail closed |
+| D-L55-47 | 未知材料数量按 resource+criticality 合并并保留已知下界 | 输入顺序无关；混合已知单位时不虚构下界；unknown 继续传播到 estimate，不生成 blocker |
+| D-L55-48 | 跨项目引用在 store put 时校验已存储目标 | Plan/Blueprint/Construction/Project 的精确引用不得跨项目；未存储/外部 provider 目标保留为未验证，文档明确 |
+| D-L55-49 | P7 详情超预算返回合法 JSON 部分结果 | 不再返回非法 JSON 片段；`truncated/assetType/resourceId/totalChars/preview` 明确表达截断 |
+
+## L5.5 Test Seams
+
+| Seam | 能发现 | 不能据此声称 |
+|---|---|---|
+| L5.5 runtime parsers | 未知字段、非法枚举、预算越界、重复 ID、非法迁移 | 真实后端存储或真实玩家行为 |
+| Module Registry | 注册/初始化/激活/评估/retain/释放/重复注册/错误隔离/取消/预算截断 | 真实 LLM 规划质量 |
+| Project transitions | 非法状态迁移、证据缺失、依赖环、开放阻塞 | 世界中的项目真的推进 |
+| Plan/Blueprint revisions | 旧版本被修改、引用漂移、版本链断裂 | 设计符合游戏规则 |
+| Construction planning | 缺失能力/材料、未知资源、依赖环、任务上限 | L4 已接受或执行计划 |
+| Assessment | expected/observed 混淆、stale/unknown 被当成成功 | 目标在世界上已达成 |
+| Core P3/P7 adapters | 渐进披露、精确引用、权限/预算映射 | 真实 Adapter E2E |
+
+## L5.5 Progress Log
+
+（每批次完成后更新实际修改、审核、测试、遗留问题与下一批次计划。）
+
+### S1 — Cognitive Core Contracts & Project Foundation
+
+**实际修改**
+
+- 新增 `packages/cognitive-resources/src/cognition/`：
+  - `contracts/types.ts`：`CognitiveBudget`、模块描述符/状态、`CognitiveCallContext`（复用 L5.0 `DomainCallContext`）、Context Request/Contribution/Result、Evaluation、Event、Reflection；诊断复用 `ResourceDiagnostics`/`ResourceIssue`。
+  - `contracts/validation.ts`：所有 L5.5 边界解析器；未知字段、越界、非法枚举、信号类型均拒绝。
+  - `core/module.ts`：`CognitiveModule` 合同。
+  - `core/registry.ts`：显式 Registry、`registered → available → activated → evaluated → retained/released`、失败隔离、取消、预算（时间/候选/引用）、渐进披露与共享诊断聚合。
+  - `projects/types.ts`、`projects/validation.ts`、`projects/project.ts`：通用 Project、Milestone、Dependency（按 kind 携带 resource/evidence/state 先决条件）、Constraint、Blocker、Progress（activity/coverage/outcome，known/unknown）、证据校验、状态迁移与纯函数变更。
+- `package.json` 新增 `./cognition`、`./cognition/contracts`、`./cognition/projects` 与 `./cognition/*` 导出。
+- 新增测试 helper 与三个测试文件：`cognition-test-helpers.ts`、`cognition-contracts.test.ts`、`cognition-registry.test.ts`、`cognition-projects.test.ts`。
+
+**审核记录（强制 `code-review` 两轴）**
+
+| 轮次 | Standards | Spec | 说明 |
+|---|---|---|---|
+| R1 | CHANGES | CHANGES | Standards：reflect 超时模块丢失、release/dispose 双调用、测试重复与命名、registry 重复骨架、字符串状态。Spec：lifecycle 缺 evaluated/retain、依赖缺先决条件、unknown 被写成 0、budget-truncated 偏离 partial 语义、S2/S3 预置 subject、诊断合同重复、完成证据可用旧引用、blocked→active 否决不一致。 |
+| R2 | PASS | CHANGES | 上述全部修复；Spec 仍发现“新证据”只校验非空，重复旧 id 可完成/达成。 |
+| R3 delta | PASS | PASS | `hasNewEvidence` 按 id 校验，completion 与 reached 均拒绝旧引用；`CognitiveCallContext` 复用 `DomainCallContext`。无新发现。 |
+
+**架构审核（`codebase-design`）**
+
+| 轮次 | 结果 | 说明 |
+|---|---|---|
+| D1 | CHANGES | 公共 seam 过宽（输出解析器从入口导出）、`retain`/`evaluated` 无行为杠杆、`custom` evaluation subject 为推测性设计。 |
+| D2 | PASS | 入口仅导出调用方输入解析器；`evaluated` 改为 inactive，`retain()` 成为显式恢复决策；移除 `custom`，S1 仅保留 `project`。`evaluate` 增加可选 `moduleIds`；时间戳与证据规则已文档化。 |
+
+- 非阻塞观察及处理（不阻塞冻结）：
+  - 四个聚合路径仍重复 findings/references/follow-up 预算块：`invokeModule` 已吸收高风险调用骨架；各聚合上限语义不同，暂不再抽象。
+  - registry 内 `invalid()` 与 `validation-support.invalid()` 形状重复：保留局部小助手，避免跨层导入扩大耦合。
+  - 依赖 kind 的显式 if 分支：清晰且测试覆盖，未引入 kind→field map。
+  - `parseProjectStatus` 为单次使用的领域命名解析器；保留可读性。
+  - `"ok" | "failed"` 字面量重复于四个模块聚合类型：留待 S5 API Freeze 时统一别名。
+  - 并发 `release()`/`dispose()` 的等待语义未增加额外状态机：低概率边界，记录为 D-L55-15。
+  - `moduleIds: []` 会显式选择零模块且不产生 `no_active_modules` 诊断；与既有 context request 行为一致，S5 再统一诊断语义。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 473 pass（其中 L5.5 cognition 68 pass）。
+- Coverage（新增 `src/cognition/**`）：lines/functions 100%；branches 96.70–99.45%。无未覆盖防御分支进入公开入口。
+- 明确未覆盖：真实 Adapter E2E、LLM Planner、L4/L6 接线（按 S1 范围排除）。
+
+**Commit Record**
+
+- `5ea0c1f` — `feat(cognitive): establish l5.5 cognitive core contracts`（本批次代码与测试；docs 按用户指示随最终 docs commit 提交）。
+- `7867852` — `fix(cognitive): narrow l5.5 public seam and lifecycle`（codebase-design D1 修复：收窄入口、evaluated→retain、移除 custom subject）。
+- 下一批次：S2 — Plan/PlanRevision、DesignAlternative、Blueprint/BlueprintRevision（不可变版本），在 S1 合同上增量实现。
+
+
+### S2 — Plan / Design / Blueprint
+
+**实际修改**
+
+- 新增 `src/cognition/planning/`：
+  - `Plan`、`PlanRevision`、`PlanAssumption`、`PlanActivity`、`PlanAnalysis`；append-only 线性修订，`expectedCurrentRevisionId` 乐观并发保护。
+  - Activity 依赖图校验（未知/自依赖/环/DAG 菱形）；`prerequisites` 复用 `ProjectDependency` 表达 resource/evidence/state 先决条件。
+  - `analyzePlanRevision` 输出确定性依赖顺序、先决条件计数、constraint/assumption/validation 计数，不调度、不执行、不选策略。
+- 新增 `src/cognition/design/`：
+  - `DesignStudy`（不可变快照 + opaque `revision`）、`DesignRequirement`、`DesignAlternative`、coverage/tradeoff/risk/resource estimate。
+  - 每个 alternative 必须显式覆盖每个 requirement；covered/partial 需要证据。
+  - `compareDesignAlternatives` 只输出覆盖/风险/tradeoff 计数与未覆盖/未知 required id，不排名、不选 best、无展示文案。
+- 新增 `src/cognition/blueprint/`：
+  - `Blueprint`、`BlueprintRevision`、`BlueprintComponent`、`BlueprintRelation`、`BlueprintConstraint`/`BlueprintValidation`（复用共享合同）、跨游戏 representation（2D、layered、voxel、continuous、native、topological）。
+  - 目标状态 bounds 使用 L5.4 `SpatialBounds` 引用 frame，不复制地图；topological 不允许 bounds；relation 可选 `spatialRelationRef`；native representation 可选 `contentRef`。
+  - intent/provenance 的 design ref、alternative id、requirementIds 一致性校验；v1 不可变，v2 追加，旧 plan 保持 v1。
+- 新增 `record-validation.ts`（共享 evidence/ref/id/typed-ref 读取）与 `revision-chain.ts`（线性链 + append/read/current 通用修订资产接缝）。
+- `PlanRevision.designRef`/`blueprintRef`、`Project.currentPlanRef` 均要求精确 resourceType + revision；`setCurrentPlanRef` 与 `parseCognitiveProject` 使用同一解析器。
+- 模块公共入口统一为 types + operations；record parsers 留在各模块 `validation` seam。
+- 新增测试：`cognition-planning.test.ts`、`cognition-design.test.ts`、`cognition-blueprint.test.ts`、`cognition-s2-parsers.test.ts`、`cognition-s2-integration.test.ts`。S2 必须链路 Project → Design → Blueprint v1 → v2 → Plan 已用真实创建对象验证。
+
+**审核记录（`code-review` 两轴 + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：validation-condition 证据分支未测、plan binding 仅 setter 校验、精确 ref 未强制、helper 重复、plan/blueprint 重复、Middle Man、入口不一致。Spec：S2 端到端链未验证、BlueprintConstraint/Validation 未命名、plan ref 未锚定、relation 未引用 SpatialRelation、分析能力偏弱。Design：精确 ref 未强制、DesignStudy 无 revision key、revision seam 抽取不足、helper 重复、intent/provenance 重复、native 无 payload seam、comparison 带展示文案。 |
+| R2 | PASS | PASS | PASS | 全部修复：共享 `record-validation`/`revision-chain`；plan/blueprint/design 使用同一 exact-ref 与修订资产接缝；DesignStudy 增加 opaque revision；新增 prerequisites 与 `analyzePlanRevision`；命名 BlueprintConstraint/Validation；新增 `spatialRelationRef`/`contentRef`；S2 integration test；模块入口收窄。无新阻塞。 |
+
+- 非阻塞观察及处理：
+  - `projects/validation.ts` 仍保留一个私有 `parseEvidenceArray`（S1 遗留）；S2 新模块已统一使用 `record-validation`，S5 收口时再合并。
+  - `native-geometry.contentRef` 未强制 revision；若 S5 需要 payload 固定，改为 `parseExactRevisionRef` 或要求 contentHash。
+  - L5.4 尚无独立 `spatial-relation` ResourceRef 类型；当前 forward-compatible opaque ref，S5 集成时再与实际 spatial provider 对齐。
+  - `plan.ts` 的 designRef 使用 `parseTypedResourceRef(..., true)` 而非命名 wrapper；语义相同，暂不调整。
+  - `design.ts` 单导入多行格式为 cosmetic。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 513 pass（其中 S2 targeted 64 pass）。
+- Coverage（S2 新增模块）：lines/functions 100%；branches 95.08–100%（blueprint 97.78、design 100、planning 95.08、plan 96.97、record/revision 100）。
+- 明确未覆盖：真实 Adapter/游戏规则 E2E、L4/L6 接线、性能基准（按 S2 范围排除）。
+
+**Commit Record**
+
+- `feat(cognitive): add l5.5 plans, designs and blueprints`（本批次代码与测试；docs 随最终 docs commit）。
+- 下一批次：S3 — Construction Planning / Phase / Task / Dependency / Material / CapabilityRequirement / ResourceEstimate / Validation，复用 S2 的 exact refs、revision seam 与 ValidationCondition。
+
+
+### S3 — Construction Planning / Resource / Constraint
+
+**实际修改**
+
+- 新增 `src/cognition/construction/`：
+  - `types.ts`：ConstructionPlan/Revision、Phase、Task、TaskDependency、MaterialRequirement、CapabilityRequirement、ConstructionConstraint、ValidationCondition、ResourceFact、ResourceEstimate（required/available/committed/effectiveAvailable/shortage/unknown + criticality）、ConstructionBlocker、ConstructionTruncation。
+  - `validation.ts`：严格边界解析；task 依赖无环且 to 指向所属任务；phase/order、target component、blueprintRef 精确 revision、resource fact（known 必须显式 committed）、estimate 派生值一致性、blocker 归属/顶层汇总一致、截断元数据一致性。
+  - `plan.ts`：Blueprint→ConstructionPlan 转换；按 criticality 聚合材料与能力；确定性 resource estimate；required shortage 才阻塞；未知/单位冲突保持 unknown；任务预算截断结构化；派生聚合上限拒绝；append-only 修订。
+- `record-validation.ts` 新增 JSON tuple `resourceKey`；`package.json`/`cognition/index.ts` 增加 `./cognition/construction`。
+- 新增 `test/cognition-construction.test.ts`（37 tests）：材料/能力/短缺、optional-only shortage、未知/单位冲突、预算截断、修订不可变、target/phase/cycle/ref 校验、版本化资源身份、分隔符碰撞、截断元数据/配对/上限、blocker 归属、constraint/validation 传播、派生/blocker/dropped-prerequisite 上限。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：派生聚合可超过自身解析上限、unknown 身份按 bare resourceId 去重；Spec：constraint/validation 未断言、optional demand 折叠进 required、未用的完整 budget；Design：unknown 身份、截断静默丢关系、seam 过宽、criticality 未参与阻塞。 |
+| R2 | CHANGES | PASS | PASS | 修复 criticality 分离、显式 committed、entry 身份、结构化截断、派生上限、maxTasks-only、blueprint revision 派生；Standards 仍发现 delimiter/NUL 配对与测试缺口。 |
+| R3 | CHANGES | PASS | PASS | JSON tuple resourceKey、element-wise unknown ids、截断 pair JSON key、counterpartTaskId、blocker ownership、非空 droppedTaskIds；最终 Standards/Spec/Design PASS。 |
+
+- 非阻塞观察/已知限制：
+  - 派生 id（material-N/capability-N/estimate-N/blocker-N）仅在 revision 内稳定；S4 应按结构字段（resource ref/criticality/taskId）关联，而不是跨 revision 复用 id。
+  - revision 顶层 blockers 与 tasks[].blockers 双存且一致性校验；S4 可将顶层视为摘要。
+  - 依赖阻塞级联只记录首个 blocked prerequisite，不声称完整因果图。
+  - 截断只保留 dropped task ids / pair / counterpart，不保留 dropped task body 或 prerequisite kind；S4 需从 Agent 提供的分解重新规划。
+  - 派生聚合/blocker/dropped-prerequisite 超过 256 时明确拒绝并要求拆分计划；maxTasks 上限 256 与 task 数组解析上限一致。
+  - 测试文件一处 cosmetic 缩进；不影响行为。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 550 pass（construction 37）。
+- Coverage（construction）：lines/functions 100%；branches plan 95.73、validation 96.13、index/types 100%。
+- 明确未覆盖：真实 Adapter/游戏规则 E2E、L4/L6 接线、性能基准（按 S3 范围排除）。
+
+**Commit Record**
+
+- `9b8161e` — `feat(cognitive): add l5.5 construction planning and resource estimates`（本批次代码与测试；docs 随最终 docs commit）。
+- `d9dd49b` — `fix(cognitive): enforce construction material and truncation invariants`（延迟 Standards 复核发现：非 material 输入、truncated=partial、有限求和）。
+- 下一批次：S4 — Assessment / Evidence / PlanAttempt / 增量 Replanning / unknown-stale-unsupported 传播。
+
+
+### S4 — Assessment / Evidence / PlanAttempt / Incremental Replanning
+
+**实际修改**
+
+- 新增 `src/cognition/assessment/`：
+  - `types.ts`：AssessmentCheck（expected/observed/observedAt/difference/status/evidence/confidence）、Assessment（kind/target/status/summary/checks/progress/risk/affectedTaskIds/evidence/confidence）、AssessmentRisk（severity/likelihood/mitigation/confidence）、PlanAttempt（exact plan/construction-plan ref、status、evidence/outcome/blockers、startedAt/completedAt）、AttemptBlocker（复用 ProjectBlockerKind + optional resource）。
+  - `status.ts`：确定性状态聚合；truncated/unavailable/unsupported/stale/blocked/failed 优先；无 verified 的负/未知混合保持 unknown；verified+unknown 为 partial。
+  - `validation.ts`：严格解析；verified/not-verified/failed 需要 evidence、observed、difference；stored status 必须等于聚合；risk 仅用于 risk kind；affectedTaskIds 仅 plan/construction。
+  - `assessment.ts`：createAssessment/createPlanAttempt。
+- `package.json`/`cognition/index.ts` 增加 `./cognition/assessment`。
+- Core `cognitive-resource-dependency.test.ts` 的 L5 export 列表补充 cognition 子路径（修复全工作区测试）。
+- 新增 `test/cognition-assessment.test.ts`（12 tests）：状态聚合、证据/observed/difference、risk、resource shortage、PlanAttempt、增量 plan/construction replanning、affectedTaskIds 范围。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：completedAt 类型/解析分裂、helper 重复、unknown 折叠为 partial；Spec：unknown 未传播、observed/difference 未强制、risk/resource 偏弱、construction replanning 未测；Design：completedAt、helper、blocker 范围、observedAt、affectedTaskIds 含糊。 |
+| R2 | CHANGES | PASS | PASS | 修复 completedAt、共享 helper、unknown 聚合、observed/difference、risk 字段、resource/risk target、blocker resource、construction replanning；Standards 仅剩未用 import/常量/注释。 |
+| R3 | PASS | PASS | CHANGES | 清理未用 import/常量/注释；Design 发现 affectedTaskIds 注释与行为不一致。 |
+| R4 | PASS | PASS | PASS | 强制 blueprint/resource/risk 的 affectedTaskIds 为空并加负向测试；Core export 测试修复；最终 PASS。 |
+
+- 非阻塞观察/已知限制：
+  - `parseAssessmentDraft` 为聚合 status 解析一次 checks，`parseAssessment` 再解析一次以校验 stored shape；bounded arrays，且有 aggregate equality 保护。
+  - 聚合 precedence 是策略性选择，已文档化并测试；不是游戏规则。
+  - `affectedTaskIds` 为 target-kind 作用域字符串，S5 可按 `ProjectNodeRef` 演进。
+  - risk assessment 复用通用 assessment 记录 + risk 字段，不建立第二套 risk 存储。
+  - 真实 execution→observation→assessment E2E 仍依赖 L4/Adapter，当前用合同 fixture 验证。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 565 pass（assessment 12）；全工作区 `npm test` 通过（含 Core 1829）。
+- Coverage（assessment）：lines/functions 100%；branches 97.83%。
+- 明确未覆盖：真实 Adapter E2E、在线游戏、L4/L6 实机接线（按 S4 范围排除）。
+
+**Commit Record**
+
+- `feat(cognitive): add l5.5 assessment and incremental replanning`（本批次代码与测试；docs 随最终 docs commit）。
+- Core 导出测试随本批次提交（test-only 修复）。
+- 下一批次：S5 — L5.1–L5.4 引用式集成、Core P3/P7 渐进披露、资产存储接缝、ADR/README/API Freeze、性能与最终验收。
+
+### S5 — Integration / Progressive Disclosure / Asset Store / Final Freeze
+
+**实际修改**
+
+- 新增 `src/cognition/store.ts`：内存 `CognitiveAssetStore` 接缝。
+  - 覆盖 project / plan / design / blueprint / construction-plan / assessment / plan-attempt 七类资产。
+  - `put` 复用各模块严格解析器；精确 ref 由 `cognitiveAssetRef` 派生（project `p<updatedAt>`、plan/blueprint/construction `currentRevisionId`、design opaque `revision`、assessment `a<createdAt>`、attempt `t<completedAt>`）。
+  - 不可变快照链；exact 只命中存储 revision，latest 必须显式请求；不覆盖旧 revision。
+  - 相同 ref + 相同内容幂等；相同 ref 但内容不同 fail closed，避免旧 ref 静默漂移。
+  - Query 每个资产只返回最新快照 summary；旧 revision 仍可 exact 读取。
+  - 有界 summary（title/summary/status/projectId/updatedAt/≤8 条证据引用）；status 为 `{kind, value}`；类型/项目/文本过滤与 cursor 分页；`truncated`/`nextCursor` 如实报告。
+  - `projectId` 优先取自身字段，缺失时从已存储 target/planRef 推导；调用方提供值与 target 冲突则拒绝。
+  - snapshot/restore 重新解析资产并核对 ref/type/provider；损坏快照、provider/version 不匹配、超 `maxSnapshots` 均 fail closed。
+- 新增 `src/cognition/provider.ts`：只读 `CognitiveAssetProvider`。
+  - 严格 query/read 解析；trusted `ResourceScope` 由调用方提供；project scope 只返回/读取本项目资产；attempt 通过可选 projectId 参与 scope。
+  - query 返回 summary + `ResourceDiagnostics`；有界 `maxItems`、cursor、取消；read 支持 exact/latest 并返回实际服务的 revision。
+- 新增 Core P3/P7 adapter：
+  - `cognitive-context-adapter.ts`：`CognitivePort.query` 只输出 summary entry、精确 cognitive ref、`cognitiveReadRef`、证据引用与诊断；`provenance=summary`、`synthetic=true`。
+  - `cognitive-resource-provider.ts`：P7 `cognitive` provider，复用 `ResourceService`；query 输出相同 summary；可选 `read` 用 `cognitive:<type>:<id>` + version 做精确展开，按 `maxReadChars` 截断并报告 `truncated`。
+  - `CognitiveProvider.read?` 与 ResourceService read allowlist 增加 `cognitive`；不新增 AgentLoop、工具或调度器。
+- Assessment 与 PlanAttempt 增加可选 `projectId`，用于资产归类/scope；store 在目标已存储时校验项目一致性；target 精确 ref 与 status 聚合规则不变。
+- 测试：
+  - `cognition-asset-helpers.ts`：七类最小合法资产 fixture，store/provider 共用。
+  - `cognition-store.test.ts`（11 tests）：ref/revision、exact/latest、冲突 ref/幂等、summary 有界、分页、最新快照去重、项目关联推导、snapshot/restore、损坏快照、容量上限、时间戳并列。
+  - `cognition-provider.test.ts`（10 tests）：scope、只读、exact/latest、取消、query/read 校验、2,000 资产性能边界。
+  - `packages/core/test/extensions/cognitive-core-adapters.test.ts`（10 tests）：P3 渐进披露/诊断/错误映射；S5 集成闭环；P7 summary→read、读预算、document id 校验、latest、无写接口。
+- 审查后修复：
+  - 冲突 ref 拒绝/幂等、query 最新快照去重；
+  - summary status 判别式；
+  - 共享 Core cognitive document identity（去除 P3/P7 重复编码）；
+  - 冻结返回的 ResourceRef，snapshot restore 用 `parseResourceRef` 严格校验；
+  - query 文本上限与 Core 对齐为 2,000 字符；
+  - 补充 S5 集成测试与 attempt project scope 测试。
+- 文档：
+  - `packages/cognitive-resources/README.md` 增加 L5.5 是什么/不是什么、与 L5.1–L5.4/L6/L4/L7 关系、Project/Design/Blueprint/Plan 区别、扩展方式、P3/P7 接线与限制。
+  - `docs/adr/0026-general-cognitive-core-architecture.md`：模块架构、Goal/Project/Plan 分离、Blueprint 版本资产、Construction 边界、store/provider、替代方案、后果与验证。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：project ref 冲突静默解析到新内容、coverage 声明过高、P7 注释与 per-snapshot 查询不一致、invalid helper 重复、status 词表混淆、fixture 重复。Spec：集成闭环缺 goalRef/capability、ledger 未更新、无性能基线、projectId scope creep、exact ref/immutability 泄漏、attempt project scope 不可见。Design：store identity helpers 泄漏、P3/P7 document identity 重复且 P7 依赖 P3、public entry 过宽、providerId/contractVersion 冗余选项、projectId 双索引。 |
+| R2 | PASS | PASS | PASS | 修复冲突 ref/幂等、query 最新快照去重、冻结 ref、严格 restore、共享 cognitive-entry、project 关联推导与校验、status 判别式、goalRef/capability 集成、性能基线 2.3 ms、ledger/README/ADR 更新；Standards delta PASS，Design PASS，Spec 最终确认 PASS。 |
+| R3 | PASS | PASS | PASS | 迟到的 Standards 复核发现并修复：foreign-provider target 误关联、非单调时钟下 query/latest 不一致、restore 静默丢弃伪造 contentHash、asset wrapper 未冻结、README 对“未存储 target 仍校验”的过度声明；补充负向测试后 Standards/Spec late delta PASS。 |
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: mattpocock/skills / codebase-design
+- Reason for specialized review: new subsystem, public interfaces, P3/P7 seams
+- Review rounds: 2
+- Findings fixed: 13 blocking/judgement findings (ref conflict, revision collapse, immutability, identity duplication, scope/attempt visibility, status conflation, integration/ledger/coverage claims, dead options)
+- Remaining findings: none (unreachable defensive branches documented with coverage exceptions)
+- Final result: PASS
+```
+
+- 已知限制/非阻塞观察：
+  - 内存 store 不是持久后端；持久化需新 ADR 与恢复/迁移验证。
+  - `currentRevision` 的防御性 `undefined` 分支在解析器保证链完整后不可达；保留为 fail-closed 防御。
+  - project/assessment/attempt revision 由时间戳派生；同一毫秒内内容不同的两次写入会共享 revision label，store 现在拒绝该冲突（相同内容幂等）；生产后端应使用显式单调 revision。
+  - 无真实 L4→world observation→Assessment E2E、无 L6 skill resolution、无在线游戏验证；集成使用合同 fixture + spatial/knowledge/world 引用。
+  - Core adapter branch coverage 低于 95% 的部分来自 `ResourceRef.revision` 可选、`contentHash` 未产生以及目标未存储时的关联校验防御分支；line/function 为 100%，已在 ADR 0026 §5 与本节逐项记录。
+
+**测试与检查**
+
+- Typecheck：`npm run typecheck`（capabilities / cognitive-resources / core / execution）通过。
+- Tests：全工作区 `npm test` 通过：capabilities 251、cognitive-resources 586、core 1839、execution 137；S5 定向 store/provider/core adapters 全部通过。
+- 性能基线：2,000 个 project 资产、`maxItems=10` 的 query 实测 2.3 ms（Node 24，本机）；测试设置（2,000 次 put）约 0.35 s，总 guard <2 s。
+- Coverage（最终）：
+  - store：lines 99.59%、functions 100%、branches 96.94%；未覆盖 209-210（currentRevision 不一致防御）与 582（当前 union 下不可达的 effective project fallback）。
+  - provider：lines/functions 100%、branches 100%；取消只在同步 store 调用前检查，无调用后死分支。
+  - Core cognitive entry：lines/functions 100%，branches 77.78%；P7 provider：100%/87.18%；P3 context adapter：100%/100%。未覆盖为可选 revision/contentHash/status 投影防御分支。
+
+**Commit Record**
+
+- `8b6319d feat(cognitive): add l5.5 asset store, provider and core adapters`（S5 代码与测试）。
+- `6869507 docs(cognitive): freeze l5.5 cognitive core contracts`（本 ledger、README、ADR 0026）。
+- `fix(cognitive): close l5.5 asset store review gaps`（R3 迟到发现；包含 foreign-provider/时钟/contentHash/wrapper/文档修正）。
+
+## L5.5 V3 Scope Completion (Audit 2026-11-18)
+
+外部审计基线为 `4069a6f`。结论为 **CHANGES REQUESTED**：现有 S1–S5 实现可保留，
+但尚未完成 V3 定义的完整 L5.5。以下批次按审计建议串联推进，不重新拆分阶段编号。
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| V3-B1 | F01 未知材料数量传播；F02 非 Project Scope 隔离；F07 跨项目引用校验；F08 P7 结构化截断 | Complete（R1 CHANGES → R2 PASS） |
+| V3-B2 | Blueprint Core / Representation Extension / Domain Extension / Validation Extension / Compatibility 合同 | Pending |
+| V3-B3 | CognitiveRegistry 的 Core 显式调用闭环（受限 Evaluation/Reflection，不建第二 AgentLoop） | Pending |
+| V3-B4 | Economic Cognition P1–P7（P3 复用既有 Project） | Pending |
+| V3-B5 | Environment & Infrastructure Cognition（设施身份/结构/运行/生产/维护/诊断/改善/历史） | Pending |
+| V3-B6 | Construction domain planning 扩展、最终集成、持久化后端决策 | Pending |
+
+**V3-B1 修改**
+
+- `construction/plan.ts`：同一 resource + criticality 下只要任一输入缺少 quantity，
+  合并组保留 `unknownQuantity`；已知数量仅作为 note 中的下界，不再输出完整 quantity；
+  ResourceEstimate 继续报告 `required quantity unknown`，不生成 shortage/blocker。
+- `store.ts`：
+  - query/get 接受可信 `ResourceScope`；global 为受托全局视图；project 仅按 projectId；
+    agent/world/session/adapter 按项目 `scope.resourceScope` 精确匹配；无法确定项目归属时
+    非 global scope fail closed。
+  - `assertProjectAssociation` 扩展为项目内引用校验：project.currentPlanRef、
+    plan 的所有 revision designRef/blueprintRef、blueprint 的所有 provenance.designRef、
+    construction 的所有 blueprintRef；目标已存储且项目不一致时拒绝。
+  - 存入 target（plan/design/blueprint/construction）时反向检查已存储引用；
+    若目标项目与既有跨项目引用冲突则拒绝，避免“先引用后补 target”制造无法恢复的 store。
+- `cognitive-resource-provider.ts`：详情读取超过 `maxReadChars` 时返回合法 JSON 部分结果
+  （`truncated`、`assetType`、实际总长度/可选 preview），不再返回被截断的非法 JSON 片段。
+- 测试：F01 两种输入顺序 + 混合单位；跨 world/session/agent/adapter Scope 查询与负向读取；
+  无归属项目 fail closed；跨项目 plan/blueprint/construction/project ref 拒绝；
+  P7 截断内容可 JSON.parse（64/128 字符两档；64 字符最小回退仅 `truncated/assetType`，
+  metadata 保留 totalChars；128 字符含 preview）。
+- 验证：全工作区 typecheck 通过；capabilities 251、cognitive-resources 590、core 1839、
+  execution 137 tests 通过。Coverage：construction/plan lines/functions 100% / branches
+  98.54%；store lines 99.67% / branches 96.95%（未覆盖 213-214、728 为不可达防御）；
+  P7 provider lines/functions 100% / branches 88.10%（未覆盖为可选 revision/contentHash/
+  预览回退分支，已记录为例外）。
+
+**V3-B1 Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | PASS（无阻断） | PASS | Standards：sameTarget 忽略 providerId、incoming 未覆盖 project target、缺 3 单位/providerId/读取正向/round-trip 测试、scope 扫描未缓存、ref 遍历重复；Spec：F02 读取负向测试/ledger 措辞、F08 最小回退说明；Design：scope 策略/store 归属正确，truncation 留在 P7。 |
+| R2 | PASS | PASS | PASS | 修复 providerId 匹配、project incoming、缓存、统一 outbound refs、补 3 单位/正向读取/providerId 冲突/round-trip 测试并修正文档；最终复核 PASS。 |
+
+**V3-B1 Commit Record**
+
+- `fix(cognitive): close v3 batch 1 asset store and scope gaps`（F01/F02/F07/F08 + tests + docs）。
+- 后续：V3-B2 Blueprint 扩展架构。
+
+**V3-B1 非目标**
+
+- 未实现 Blueprint 表示/领域扩展、Registry 调用闭环、Economic/Environment Cognition、
+  Construction 候选分解或持久化后端；这些仍为 Pending，不能声称 V3 完成。
