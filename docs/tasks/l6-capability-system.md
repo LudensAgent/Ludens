@@ -4104,9 +4104,9 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 
 | 批次 | 状态 | Commit | 证据 |
 |---|---|---|---|
-| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；审计 F1-F5 关闭） | `96789e0` + `15d2142` + `27e2fba` | `docs/tasks/evidence/e5-gc1-ingress.json` |
-| E5-GC1-B P6 Operation Watermark | NOT STARTED | — | — |
-| E5-GC1-C Adapter Environment Fence | NOT STARTED | — | — |
+| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json` |
+| E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
+| E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A Adapter Progress Replay | NOT STARTED | — | — |
 | E5-GC2-B P6 Replay Reconciliation | NOT STARTED | — | — |
 | E5-GC2-C Disconnect / Reconnect | NOT STARTED | — | — |
@@ -4146,3 +4146,58 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 
 返修验证：core 1928/1928 PASS；typecheck 4/4；ingress 21/21；
 Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。
+
+### E5-GC1-B 记录
+
+- `ExecutionProgressHistory.operationWatermarks` + `watermarkState`
+  （complete/legacy），cap 64；watermark 与 history/gaps 同一次 CAS。
+- 截断后旧 sequence/eventId 仍按 duplicate/identity_conflict/stale
+  拒绝；sequence 跳跃写入有界精确 gaps；新 operation 独立水位；
+  超限 fail closed 不驱逐。
+- 旧 Journal 无 watermark：从 retained items 重建 legacy lower bound，
+  不声称完整历史。
+- 测试：progress 16/16、control-validation 7/7；全量 core 1935/1935；
+  Standards/Spec/Design 复审 PASS。
+- 证据：emitted 40 / retained 32 / truncated true / watermark 40；
+  replay sequence 1 → progress_stale。
+
+
+### E5-GC1-A 最终审计 R1/R2
+
+- R1：Terminal admission 后拒绝一切新普通 Progress（包括 Terminal 持久化
+  失败后）；有界 `closedExecutions` 防止空 mailbox 重建绕过；首次拒绝写
+  诊断，`rejectedAfterTerminal` 计数；pre-terminal 已接受进度仍处理。
+- R2：MindRuntime cleanup 读取 P6 ingress shutdown 结果；incomplete 的
+  execution_runtime 标为 pending，`CleanupReport.progressIngress` 保留
+  undrained/active/whenSettled；不无限等待。
+- 测试：ingress 22、progress 17、validation 7、live shutdown 1。
+- `settled` + 重试：whenSettled 后重试 MindRuntime shutdown 可完成
+  execution_runtime 步骤；首次报告保留 drops。
+- R1 有界限制：closedExecutions 1024 淘汰后，failed-terminal 的迟到
+  progress 只能依赖 P6（无持久终态时不保证拒绝），已记录。
+- 验证：focused 22/22、17/17、7/7、1/1；全量 core 1938/1938，
+  typecheck 4/4。Standards/Spec/Design 复审 PASS，无剩余 finding。
+- 证据：`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`
+  （controlled P6 + 真实 MindRuntime 组合，不是真实 Minecraft E4）。
+- GC1-A 标记 PASS（controlled）；下一步 E5-GC1-C Adapter Environment
+  Fence。
+
+### E5-GC1-C Adapter Environment Fence 记录
+
+- Adapter `19723f4`（worktree `curio-minecraft-adapter-e4`）：每次
+  `reportProgress` 前通过既有 `readWorld()` 重读
+  worldIdentity/worldGeneration/characterId/dimension/sourceEpoch/
+  environmentRevision/ownerId，全部一致才写入。
+- 环境变化、reader 返回 null 或抛错：拒绝、不通知、写有界诊断、
+  不改 result/effects；诊断 best-effort；TOCTOU 非原子已记录。
+- 拒绝复用 `rejectProgressWithDiagnostic`；不建第二套身份。
+- Adapter 测试 3/3（七个字段逐项、null/throw、漂移后停止序列）；
+  全量 624/624，typecheck exit 0；ledger coverage 96.01–96.41 line /
+  95.55–95.80 branch / 98.28 function。
+- 证据 `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json`（commit
+  `19723f4`）：七个字段变化均 rejected/persisted 0/notified 0/
+  diagnostic true；证据级别为受控 ledger + 生产 file store + 注入
+  reader，不是真实 Minecraft E4。
+- `code-review` Round 1 Standards FAIL、Spec PASS（partial），修复后
+  Round 2 双轴 PASS；无剩余 blocking finding。
+- 下一步：E5-GC2-A Adapter Progress Replay。

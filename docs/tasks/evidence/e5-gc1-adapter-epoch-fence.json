@@ -1,0 +1,74 @@
+{
+  "scenario": "E5-GC1-C adapter environment fence for progress",
+  "evidenceLevel": "adapter ledger with production file store and injected trusted world; not real Minecraft E4",
+  "commit": "19723f4",
+  "node": "v24.14.1",
+  "pid": 6224,
+  "fields": [
+    "worldIdentity",
+    "worldGeneration",
+    "characterId",
+    "dimension",
+    "sourceEpoch",
+    "environmentRevision",
+    "ownerId"
+  ],
+  "cases": [
+    {
+      "name": "unchanged",
+      "rejected": false,
+      "persisted": 1,
+      "notified": 1,
+      "diagnostic": false
+    },
+    {
+      "name": "world identity",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "world generation",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "character",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "dimension",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "source epoch",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "environment revision",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    },
+    {
+      "name": "owner",
+      "rejected": true,
+      "persisted": 0,
+      "notified": 0,
+      "diagnostic": true
+    }
+  ]
+}

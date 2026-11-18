@@ -15,8 +15,10 @@
  * persisted progress.
  */
 
+import { normalizeProgressGaps } from "@ludens/core/execution/progress-gaps.ts";
 import type {
   ExecutionProgressIngressShutdownResult,
+  ExecutionProgressSequenceGap,
   ExternalExecutionEvent,
 } from "@ludens/core/execution/types.ts";
 
@@ -38,6 +40,7 @@ export interface ExecutionProgressIngressMetrics {
   writeRetries: number;
   writeFailures: number;
   terminalFailures: number;
+  rejectedAfterTerminal: number;
   activeWriters: number;
   drained: number;
   undrainedAtShutdown: number;
@@ -90,12 +93,8 @@ const MAX_CAS_RETRIES = 3;
 const MAX_TERMINAL_ATTEMPTS = 3;
 const YIELD_EVERY = 8;
 const MAX_GAP_RANGES = 4;
+const MAX_CLOSED_EXECUTIONS = 1_024;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 1_000;
-
-interface SequenceGap {
-  fromSequence: number;
-  toSequence: number;
-}
 
 interface PendingProgress {
   event: ExternalExecutionEvent;
@@ -105,7 +104,7 @@ interface PendingProgress {
   firstOccurredAt: number;
   latestOccurredAt: number;
   coalescedCount: number;
-  gaps: SequenceGap[];
+  gaps: ExecutionProgressSequenceGap[];
   gapsTruncated: boolean;
   bytes: number;
   afterClosing: boolean;
@@ -125,41 +124,19 @@ interface Mailbox {
   scheduled: boolean;
 }
 
-/**
- * Sort, merge overlapping/adjacent ranges and bound the retained list. The
- * earliest `MAX_GAP_RANGES` exact ranges are kept; later missing ranges are
- * summarized by the truncation marker rather than silently forgotten.
- */
-function normalizeGaps(
-  gaps: readonly SequenceGap[],
-): { gaps: SequenceGap[]; truncated: boolean } {
-  const sorted = [...gaps].sort(
-    (left, right) => left.fromSequence - right.fromSequence,
-  );
-  const merged: SequenceGap[] = [];
-  for (const gap of sorted) {
-    const last = merged[merged.length - 1];
-    if (last !== undefined && gap.fromSequence <= last.toSequence + 1) {
-      last.toSequence = Math.max(last.toSequence, gap.toSequence);
-      continue;
-    }
-    merged.push({ ...gap });
-  }
-  if (merged.length > MAX_GAP_RANGES) {
-    return {
-      gaps: merged.slice(0, MAX_GAP_RANGES),
-      truncated: true,
-    };
-  }
-  return { gaps: merged, truncated: false };
-}
+const normalizeGaps = (
+  gaps: readonly ExecutionProgressSequenceGap[],
+): { gaps: ExecutionProgressSequenceGap[]; truncated: boolean } =>
+  // The earliest MAX_GAP_RANGES exact ranges are kept; later missing ranges
+  // are summarized by the truncation marker rather than silently forgotten.
+  normalizeProgressGaps(gaps, MAX_GAP_RANGES);
 
 /** A received sequence is no longer missing; split or remove its range. */
 function removeGapSequence(
-  gaps: readonly SequenceGap[],
+  gaps: readonly ExecutionProgressSequenceGap[],
   sequence: number,
-): SequenceGap[] {
-  const next: SequenceGap[] = [];
+): ExecutionProgressSequenceGap[] {
+  const next: ExecutionProgressSequenceGap[] = [];
   for (const gap of gaps) {
     if (sequence < gap.fromSequence || sequence > gap.toSequence) {
       next.push({ ...gap });
@@ -207,6 +184,12 @@ export function createProgressIngress(
   const mailboxes = new Map<string, Mailbox>();
   const runnable: Mailbox[] = [];
   const activeTasks = new Set<Promise<void>>();
+  /**
+   * Terminal-admitted executions, bounded. This only suppresses new ordinary
+   * progress in this process; P6's terminal fence remains authoritative if an
+   * entry is evicted.
+   */
+  const closedExecutions = new Map<string, boolean>();
   let activeWriters = 0;
   let pendingEvents = 0;
   let pendingBytes = 0;
@@ -230,6 +213,7 @@ export function createProgressIngress(
   let writeRetries = 0;
   let writeFailures = 0;
   let terminalFailures = 0;
+  let rejectedAfterTerminal = 0;
   let drained = 0;
   let undrainedAtShutdown = 0;
   let shuttingDown = false;
@@ -257,6 +241,7 @@ export function createProgressIngress(
     writeRetries,
     writeFailures,
     terminalFailures,
+    rejectedAfterTerminal,
     activeWriters,
     drained,
     undrainedAtShutdown,
@@ -730,12 +715,23 @@ export function createProgressIngress(
     // The result states that explicitly and lets an owner that releases the
     // journal wait for the declared post-shutdown writes.
     const writers = [...activeTasks];
-    return {
+    const result: {
+      status: "drained" | "incomplete";
+      undrainedEvents: number;
+      activeWriters: number;
+      settled: boolean;
+      whenSettled: Promise<void>;
+    } = {
       status: incomplete ? "incomplete" : "drained",
       undrainedEvents: incomplete ? undrainedAtShutdown : 0,
       activeWriters,
-      whenSettled: Promise.allSettled(writers).then(() => undefined),
+      settled: !incomplete,
+      whenSettled: Promise.resolve(),
     };
+    result.whenSettled = Promise.allSettled(writers).then(() => {
+      result.settled = true;
+    });
+    return result;
   }
 
   const ingress: ExecutionProgressIngress = {
@@ -779,10 +775,39 @@ export function createProgressIngress(
         return;
       }
       if (event.progress !== undefined) {
+        const reported = closedExecutions.get(event.executionId);
+        if (reported !== undefined || mailbox.closing) {
+          // Terminal admission fences every later ordinary progress event.
+          rejectedAfterTerminal += 1;
+          if (reported !== true) {
+            closedExecutions.set(event.executionId, true);
+            while (closedExecutions.size > MAX_CLOSED_EXECUTIONS) {
+              const oldest = closedExecutions.keys().next().value;
+              if (oldest === undefined) break;
+              closedExecutions.delete(oldest);
+            }
+            options.report(
+              new Error(
+                `progress rejected after terminal admission for ${event.executionId}`,
+              ),
+              event,
+            );
+          }
+          emit();
+          return;
+        }
         addProgress(mailbox, event);
         return;
       }
       if (isTerminalEvent(event) && mailbox.terminal === undefined) {
+        if (!closedExecutions.has(event.executionId)) {
+          closedExecutions.set(event.executionId, false);
+          while (closedExecutions.size > MAX_CLOSED_EXECUTIONS) {
+            const oldest = closedExecutions.keys().next().value;
+            if (oldest === undefined) break;
+            closedExecutions.delete(oldest);
+          }
+        }
         mailbox.terminal = event;
         mailbox.closing = true;
         schedule(mailbox);

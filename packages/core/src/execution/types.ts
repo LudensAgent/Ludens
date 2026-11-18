@@ -145,11 +145,32 @@ export interface ExecutionProgressRecord {
   readonly summary: string;
 }
 
+/**
+ * Durable per-operation dedupe position. It is independent of the bounded
+ * history, so a replayed event is still recognized after its record has been
+ * truncated.
+ */
+export interface ExecutionProgressOperationWatermark {
+  readonly operationId: string;
+  readonly latestSequence: number;
+  readonly latestEventId: string;
+  readonly latestOccurredAt: number;
+}
+
 export interface ExecutionProgressHistory {
   readonly items: readonly ExecutionProgressRecord[];
   readonly firstRetainedRevision: number;
   readonly latestRevision: number;
   readonly truncated: boolean;
+  /**
+   * One watermark per operation in this execution. Optional additive field:
+   * journals written before watermarks remain readable and are treated as
+   * legacy (watermarks are rebuilt only from retained items and never claim
+   * to prove the truncated history).
+   */
+  readonly operationWatermarks?: readonly ExecutionProgressOperationWatermark[];
+  /** `legacy` when watermarks were derived from a pre-watermark journal. */
+  readonly watermarkState?: "complete" | "legacy";
 }
 
 /**
@@ -161,6 +182,12 @@ export interface ExecutionProgressIngressShutdownResult {
   readonly status: "drained" | "incomplete";
   readonly undrainedEvents: number;
   readonly activeWriters: number;
+  /**
+   * True once the writers captured at shutdown have settled. A settled
+   * `incomplete` result means the bounded shutdown finished with known drops;
+   * a retry may treat the step as complete, but the drops stay recorded.
+   */
+  readonly settled: boolean;
   readonly whenSettled: Promise<void>;
 }
 

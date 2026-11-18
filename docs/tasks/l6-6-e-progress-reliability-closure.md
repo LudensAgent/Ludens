@@ -38,9 +38,9 @@
 
 | 批次 | 内容 | 状态 | Commit | 证据 |
 |---|---|---|---|---|
-| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled，审计 F1-F5 已关闭） | `96789e0` + `15d2142` + `27e2fba` | `docs/tasks/evidence/e5-gc1-ingress.json` |
-| E5-GC1-B | P6 Operation Watermark | NOT STARTED | — | `evidence/e5-gc1-watermarks.json` |
-| E5-GC1-C | Adapter Environment Fence | NOT STARTED | — | `evidence/e5-gc1-adapter-epoch-fence.json` |
+| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；最终审计 R1/R2 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json` |
+| E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
+| E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A | Adapter Progress Replay | NOT STARTED | — | `evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B | P6 Replay Reconciliation | NOT STARTED | — | `evidence/e5-gc2-p6-reconciliation.json` |
 | E5-GC2-C | Disconnect / Reconnect | NOT STARTED | — | `evidence/e5-gc2-disconnect-reconnect.json` |
@@ -318,3 +318,131 @@ terminal status、是否 replay invoke、文件字节增长、证据等级。
 | GC1-AUD-D1 | codebase-design | CONCERNS：gap removal 未限界、outcome 丢失原因、shutdown result 仅可选观察者、truncation 方向未文档 | 已修：每次 gap 变更归一/限界并在 coalescedEvent 防御；结构化 reason + ignoredByReason；`getProgressIngressShutdown()`；保留最早 4 个 range 的策略写入注释与文档 |
 | GC1-AUD-D2 | Design（修复后） | PASS（gap 限界、结构化 reason、shutdown accessor、truncation 策略均已核实） |
 | GC1-AUD-S2 | Spec（outcome/accessor delta） | PASS（F5 reason、F2 accessor、F4 truncation 方向均满足） |
+
+
+## E5-GC1-B Watermark 实现记录
+
+- `ExecutionProgressHistory` 增加 optional additive
+  `operationWatermarks`（operationId、latestSequence、latestEventId、
+  latestOccurredAt）与 `watermarkState: complete|legacy`；
+  `EXECUTION_LIMITS.maxProgressWatermarks=64`。
+- `applyProgress` 在同一 CAS 中同时更新 gaps、history、watermark：
+  - 同 eventId 同 sequence → duplicate（ignored reason duplicate）；
+  - 同 sequence 不同 eventId，或 eventId 复用在其他 sequence →
+    identity_conflict；
+  - sequence < watermark → stale；
+  - sequence 跳跃 → 接受并在 `gaps` 中记录缺失范围（与 coalescing gaps
+    合并、最多 4 个 range）；
+  - 不同 operationId 独立 watermark；
+  - 第 65 个 operation → watermark_limit fail closed，不驱逐已有水位。
+- 旧 Journal（有 history、无 watermarks）：从 retained items 重建
+  lower-bound watermark，`watermarkState=legacy`；不从截断窗口推断完整
+  历史；replay 时的 legacy 限制留给 GC2 受控 reconciliation。
+- 校验：watermark 字段、唯一 operationId、cap 64、state 必须与
+  watermarks 同时出现（有 watermarks 无 state 被拒绝）、watermark 不得
+  落后于 retained item；旧记录无该字段仍可读。
+- 已知限制（GC2 处理）：bounded watermark 只保留每个 operation 的最新
+  eventId；被截断的旧 eventId 若在更高 sequence 重新出现，无法仅凭
+  eventId 识别（sequence 单调性与同 sequence identity conflict 仍有效）。
+  Replay/Reconciliation 需按 operation cursor 与 retention 规则处理。
+- 已有 GC1-A 的 `gap` 旧字段读取时归一为 `gaps`，writer 只写 `gaps`。
+
+### GC1-WM 测试矩阵
+
+| ID | 场景 | 结果 |
+|---|---|---|
+| GC1-WM-01 | 截断后重放旧事件 | PASS（watermark stale） |
+| GC1-WM-02 | 同 sequence/eventId | PASS（idempotent） |
+| GC1-WM-03 | 同 sequence/不同 eventId | PASS（identity conflict） |
+| GC1-WM-04 | sequence 倒退 | PASS（stale） |
+| GC1-WM-05 | sequence 跳跃 | PASS（gaps 记录） |
+| GC1-WM-06 | 两个 operation 各自从 1 | PASS |
+| GC1-WM-07 | watermark 超限 | PASS（fail closed，不驱逐） |
+| GC1-WM-08 | CAS 冲突 | PASS（history + watermark 同次持久化） |
+| GC1-WM-09 | File Journal reopen | PASS |
+| GC1-WM-10 | 旧 Journal 无 watermark | PASS（legacy 读取与重建） |
+
+- 共享 helper：`packages/core/src/execution/progress-gaps.ts`
+  `normalizeProgressGaps`，ingress 与 P6 使用同一 sort/merge/cap 策略。
+
+### GC1-B Review
+
+| 轮次 | 轴 | 结果 |
+|---|---|---|
+| GC1-B-R1 | Standards | FAIL（runtime 仍保留重复 gap 合并函数）→ 修复后 PASS |
+| GC1-B-S1 | Spec | PASS（WM-01..10；legacy lower bound；笔记：legacy 读取无 state 需 GC2 归一、F5 未端到端、证据待生成） |
+| GC1-B-D1 | codebase-design | CONCERNS（缺 state 视为 complete、items 预检查分裂去重、gap 算法重复）→ 修复后 PASS |
+
+验证：`progress.test.ts` 16/16；`control-validation.test.ts` 7/7；
+typecheck 4/4；全量 core 1935/1935 PASS（含 120s LR-01）。
+证据：`docs/tasks/evidence/e5-gc1-watermarks.json`（commit `01f7db6`，
+PID 34616）：emitted 40、retained 32、truncated=true、watermark
+latestSequence=40、state=complete；重放 sequence 1 得到
+`progress_stale`。
+
+
+## E5-GC1-A 最终审计返修（R1/R2）
+
+第二次独立审计（HEAD `45d77fe`）发现两个剩余问题：
+
+| ID | 问题 | 修复 | 测试 |
+|---|---|---|---|
+| R1 | Terminal 到达后（尤其 Terminal 持久化失败后）普通 Progress 仍可能被接受/合并 | `push()` 在 Terminal admission 时登记有界 `closedExecutions`；之后所有普通 Progress 直接拒绝（不排队、不合并），首次拒绝写有界诊断，计数 `rejectedAfterTerminal`；空 mailbox 删除后仍由该集合保持 closing；P6 的 terminal fence 仍是 durable 最终防线；Terminal 之前已接受的 Progress 继续处理 | "progress after a failed terminal persistence is rejected"（journal down → 3 次失败 → progress2 不处理、terminalFailures=1、rejectedAfterTerminal=1） |
+| R2 | P6 ingress 的 `incomplete` 未传递到 MindRuntime 清理报告 | `CleanupStepReport.pending` 改为 `CleanupItem[]`；`cleanupResources` 读取 `getProgressIngressShutdown()`，将未 settled 的 incomplete execution_runtime 从 completed 移至 pending（含 undrained/active），`CleanupReport.progressIngress` 保留 step/undrainedEvents/activeWriters/whenSettled；结果增加 `settled`，`whenSettled` 后重试可完成该步骤；不把超时改为无限等待 | `live-progress-shutdown.test.ts`：真实组合 + 阻塞 journal → MindRuntime shutdown → report not completed、pending execution_runtime、progressIngress.activeWriters≥1、whenSettled 释放后完成 |
+
+验证（返修后）：
+
+- `progress-ingress.test.ts` 22/22、`progress.test.ts` 17/17、
+  `control-validation.test.ts` 7/7、`live-progress-shutdown.test.ts` 1/1。
+- 全量 core 1938/1938 PASS（含 120s LR-01），typecheck 4/4。
+- Standards 复审 PASS；Spec 复审 PASS；Design 复审 PASS（含 `settled`
+  类型与重试语义的增量检查）。Review rounds：R1/R2 返修共 3 轮
+  （Standards 2 + Spec 2 + Design 1），修复 findings 4 个，无剩余
+  blocking finding。
+- 证据：`e5-gc1-terminal-fence.json`（terminal fails 3 次后
+  terminalFailures=1、rejectedAfterTerminal=1、迟到 progress 未处理）、
+  `e5-gc1-shutdown-propagation.json`（report timed_out、pending
+  execution_runtime、activeWriters=1、whenSettled 后重试 completed）。
+  证据级别为 controlled P6 + 真实 MindRuntime 组合，**不是**真实
+  Minecraft E4。
+- R1 已知有界限制：`closedExecutions` 最多 1024 条；极旧的 **terminal 持久化失败** 执行被淘汰后，新 ingress 可能接受迟到 progress，而 P6 没有可用的持久终态。已记录为 bounded best-effort；已持久化 terminal 由 P6 fence 兜底。
+- Standards 复审要求补回 P6 durable terminal fence 的重启测试：新增 `the durable P6 terminal fence survives a new ingress`（新 runtime + 文件 Journal，迟到 progress → history 不变、`lastIssue=progress_after_terminal`）。
+- GC1-A 标记 PASS（controlled）。
+
+## E5-GC1-C Adapter Environment Fence（PASS，controlled）
+
+实现位于 Adapter worktree `curio-minecraft-adapter-e4` 分支
+`feature/operation-progress` 的 commit `19723f4`：
+
+- `reportProgress` 在每次写入前通过既有 `readWorld()` 重读完整环境
+  snapshot，并用 `sameProgressEnvironment`（既有 `sameWorld` 三项 +
+  dimension/sourceEpoch/environmentRevision/ownerId）与 admission
+  snapshot 比较；全部一致才进入 CAS 写入。
+- reader 返回 `null` 或抛错都按“不可验证”拒绝；环境字段任一变化也
+  拒绝。拒绝路径只写有界诊断（best-effort，CAS 失败不改变拒绝），
+  不写 progress/event、不通知订阅者、不修改 phase/result/consumption。
+- 诊断统一由 `rejectProgressWithDiagnostic` 承担（复用既有迟到
+  progress 诊断语义）。
+- TOCTOU：检查紧邻 progress CAS 之前；与游戏自身环境变化非原子，
+  读写之间的变化由下一次 report 观察到；不宣称绝对原子。
+- Admission snapshot 由 `reserve` 或首次 `invoke` 写入；`reserve` 后
+  漂移再 `invoke` 仍按 B06 的 3 字段 `sameWorld` 派发，但其所有
+  progress 在报告时被栅栏拒绝。`invoke` 的 3 字段行为本批不改。
+- 测试：Adapter 新增 `test/operation-progress-environment.test.ts`
+  3/3（七个字段逐项变化 + 不变基线、reader null/throw、已接受后漂移
+  停止序列），断言无事件/无通知/有诊断/result-consumption 不变。
+  全量 Adapter 624/624，typecheck exit 0；`ledger.ts` coverage
+  96.01–96.41% line / 95.55–95.80% branch / 98.28% function。
+- 证据：`docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json`（commit
+  `19723f4`，PID 6224）：unchanged 持久化/通知 1 次；七个字段变化
+  均 rejected、persisted 0、notified 0、diagnostic true。证据级别为
+  受控 ledger + 生产 file store + 注入 trusted reader，**不是**真实
+  Minecraft E4。
+- Review：`code-review` 双轴；Round 1 Standards FAIL（接缝遗漏说明、
+  缺 §21.7/coverage）、Spec PASS 但指出 reader 抛错未覆盖；修复后
+  Round 2 Standards PASS、Spec PASS，无剩余 blocking finding。
+  未选用 `codebase-design`（无接口/模块边界变化）与
+  `differential-review`（非权限/持久化 schema 迁移）。
+- 已知限制：真实 Mineflayer reconnect/dimension 切换产生匹配
+  `MinecraftOperationWorld` 的路径未在本批验证；诊断写入为
+  best-effort；无真实 E4 证据。

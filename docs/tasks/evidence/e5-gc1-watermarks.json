@@ -1,0 +1,23 @@
+{
+  "scenario": "E5-GC1-B truncation replay watermark",
+  "evidenceLevel": "controlled P6 watermark; not real Minecraft E4",
+  "commit": "01f7db6",
+  "node": "v24.14.1",
+  "pid": 34616,
+  "executionId": "exec_3267017a-a102-4129-b3d7-3287942bbcfd",
+  "emitted": 40,
+  "retainedItems": 32,
+  "truncated": true,
+  "watermark": {
+    "operationId": "op_1",
+    "latestSequence": 40,
+    "latestEventId": "exec_3267017a-a102-4129-b3d7-3287942bbcfd:progress:op_1:40",
+    "latestOccurredAt": 1040
+  },
+  "watermarkState": "complete",
+  "replay": {
+    "sequence": 1,
+    "eventId": "exec_3267017a-a102-4129-b3d7-3287942bbcfd:replay-1",
+    "result": "progress_stale"
+  }
+}
