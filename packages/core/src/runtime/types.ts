@@ -703,6 +703,17 @@ export interface MindRuntimeInst {
   getPendingEventCount(sessionId: SessionId): Promise<number>;
 
   /**
+   * Applies an operator's manual mode choice to the Session. The current Run
+   * keeps its fixed mode; the next Run uses this one. A pending Agent/Event
+   * request is acknowledged so an explicit operator choice takes precedence.
+   */
+  setNextRunMode(
+    sessionId: SessionId,
+    mode: ReasoningMode,
+    reason?: string
+  ): Promise<void>;
+
+  /**
    * Aborts one active Run through the same P1 interrupt port used by the
    * event policy. Terminal runs interrupt their own AbortController instead.
    */
