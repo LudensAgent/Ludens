@@ -115,3 +115,14 @@ export function sameResourceRef(
     left.contentHash === right.contentHash
   );
 }
+
+/** Ambiguity-free identity key for a resource ref. */
+export function resourceKey(resource: ResourceRef): string {
+  return JSON.stringify([
+    resource.providerId,
+    resource.resourceType,
+    resource.resourceId,
+    resource.revision ?? "",
+    resource.contentHash ?? "",
+  ]);
+}
