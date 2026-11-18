@@ -8,7 +8,7 @@
 | 基线 | `14daeb3`（L5.5 S4） |
 | 上游 | ADR 0020（L5 包与 Provider 合同）、ADR 0025（L5.4 空间认知） |
 | 依据 | `ops/cognitive-resources/ludens-l5-5-general-cognitive-core-implementation-guide-zh.md`；AGENTS.md |
-| 影响范围 | 新增 `@ludens/cognitive-resources/cognition` 与 Core P3/P7 cognitive adapters；不修改 L5.1–L5.4 冻结 API |
+| 影响范围 | 新增 `@ludens/cognitive-resources/cognition`、Blueprint 扩展合同与 Core P3/P7 cognitive adapters；不修改 L5.1–L5.4 冻结 API |
 
 ---
 
@@ -84,6 +84,28 @@ L5.1–L5.4 已提供 Memory、Knowledge、World Model 与 Spatial Cognition，�
   `{taskId, prerequisiteId, counterpartTaskId}`，受影响任务进入 blocked，
   诊断必须为 `partial`。
 - 派生聚合有界（256）；超限拒绝并要求拆分计划，而不是输出超出解析上限的资产。
+- diagnostics 的 `partial` 表示信息或 budget 不完整：planner unknowns/unsupported
+  非空、或资源 estimate 仍含 unknown 时为 partial；`truncated` 仍只表示 budget
+  截断，二者不混用。
+- Domain planning 扩展只提出 work items、prerequisites、expected effects、
+  material/capability requirements、validation、assumptions、unknowns 与
+  unsupported conditions；generic core 负责校验、依赖解析、candidate ordering
+  与 revision 生成。核心不包含“地基→墙→屋顶”等通用攻略，依赖必须来自
+  Domain Planner/Knowledge/明确约束。
+- `candidateOrder` 是依赖一致的候选分析顺序，不是执行队列；budget 截断仍按
+  声明顺序保留，candidate order 不改变保留集合。`candidateRank` 只影响候选排序。
+- `replanConstructionPlan` 保留未受影响任务，替换或删除受影响任务（仅当没有
+  保留任务依赖它）、追加新 revision、记录 affected/dependent tasks；旧
+  revision 不变，不自动替换 L4 运行中的授权。plan 级 constraints/validation/
+  assumptions/unknowns/unsupported/evidence 必须显式提供，缺失即拒绝，避免
+  局部重规划静默清空先前 unknown。
+  `analyzeConstructionImpact` 只标记 blueprint 变化的受影响的 target/dependent，
+  不自动 replan 或切换 blueprint；是否采用新计划由 L7 决定。
+- ExpectedEffect 的 `targetComponentId` 只在提供 blueprint 内容的输入边界校验，
+  `validationId` 只对 owning task 的 validation conditions 校验；与 task target
+  的现有校验范围一致。impact 使用 effect target 标记受影响任务。
+- L5.5 只表达 capability 名称与约束，不解析/注册/创建 Skill，不 import L6
+  Registry；capability descriptor snapshot 由组合层只读提供。
 
 ### 2.5 Asset Store and Read-Only Provider
 
@@ -123,6 +145,155 @@ L5.1–L5.4 已提供 Memory、Knowledge、World Model 与 Spatial Cognition，�
   CognitiveContextContribution 承担；asset provider 额外提供 `summary +
   references + exact read identity`。P3/P7 的 ContextEntry 没有 findings/
   followUp 字段，因此这里不另造并行通道；exact read 即 next useful operation。
+
+### 2.6 Blueprint Core and Extension Architecture (V3-B2)
+
+Blueprint Core 只拥有 identity、project ownership、immutable revision、intent、
+components、relations、constraints、validation requirements、provenance/evidence、
+representation/domain descriptor、compatibility 与 validation result。核心不解释
+具体领域组件/规则，不生成布局、不选择方案、不执行动作。
+
+- 表示扩展：新增 `kind:"extension"` envelope，携带稳定 `extensionId`、
+  `schemaId`、`schemaRevision`、可选 `frameRef` 与带 revision/contentHash 锚点的
+  `contentRef`。六种内建表示保持兼容；未知 kind 仍拒绝。未安装扩展时允许安全
+  保存不透明 envelope，但不得声称已理解或验证。
+- 领域扩展：revision 可声明 `domainExtension: {domainId, schemaRevision}`；
+  核心只保存并参与 registry 解析。领域 descriptor 可声明 capabilities、
+  limitations、applicability（game/rules 版本）、source、requires 与 description；
+  domain 身份不使用 `schemaId`。
+- 扩展注册：`BlueprintExtensionRegistry` 解析 exact/compatible/unsupported；
+  descriptor 的 `requires` 形成可递归检查的依赖，缺失依赖即 unsupported。
+  版本比较使用不透明 revision，不解析 semver，不自动迁移。
+- 验证扩展：分层 envelope/representation/domain/context/feasibility；同一
+  requirement 可按层注册 validator。`envelope` 表示扩展自身的 payload envelope
+  结构（核心 parser 之外），context/feasibility validator 可由可信组合注入只读
+  端口；`applicability` 是描述性元数据，经 validation context 提供给 validator，
+  核心不自动判定游戏/规则版本匹配。缺少 validator 返回 unsupported，绝不默认
+  通过；findings 非空为 invalid。validator 是纯分析/校验，不能写 World Model、
+  修改 Blueprint 或触发动作。
+- Layered：component 必须有 `levelRef` 且指向当前 revision 的 level；非 layered
+  禁止 levelRef；跨层关系用 relation 显式表达，不按 bounds 猜测。旧数据缺少
+  levelRef 时拒绝，迁移必须显式产生新 revision/记录。每层不同表示/Frame 的转换
+  仍属于扩展 payload；核心只表达 level 身份，扩展必须显式声明转换，不能由核心猜测。
+- 细化程度：revision 可声明 `detailLevel`（conceptual/layout/detailed/
+  implementation-specific）；粗略设计不会因缺少逐对象坐标被核心判为无效，但
+  不能伪装成可直接施工的精确蓝图。
+- 版本绑定：Project 可保存精确 `currentBlueprintRef`，并通过
+  `setCurrentBlueprintRef` 显式更新；Plan/ConstructionPlan 使用精确
+  `blueprintRef`；新 Blueprint revision 不热替换旧计划；旧 revision 不可读时
+  报 unavailable，不回退 latest。
+
+### 2.7 Cognitive Invocation (V3-B3)
+
+三条路径职责分开：
+
+| 路径 | 职责 |
+|---|---|
+| P3 Context | 小型认知摘要，不运行完整认知任务 |
+| P7 Resource | 按精确 ref 读取已保存资产，不触发昂贵计算 |
+| Cognitive Invocation | 显式调用已注册模块执行一次受限任务 |
+
+- `createCognitiveInvocationPort` 只接受闭集 operation：`context`、`evaluate`、
+  `reflect`、`event`；拒绝任意字符串 invoke/payload。
+- 调用方可指定 module id 与可选精确版本；未注册、版本不匹配直接拒绝；
+  模块必须处于 activated（registry 状态机），registered/available 不会运行。
+- trusted scope/actor 由 Core Composition 注入；请求不能覆盖。模块端口由组合层
+  在构造时绑定，invocation 不传任意资源端口或授权。
+- budget/signal 透传；registry 负责 deadline、候选/任务/时间预算与取消。同一
+  invocation port 串行化调用，避免同一模块并发共享任务互相取消；取消一个调用
+  不取消其他调用。
+- 结果返回 operation、结构化聚合 result 与诚实 status（complete/partial/
+  unsupported/unavailable）；timeout 以 partial + budget_exhausted 诊断表达；
+  模块异常/非法输出为 partial + issue，不伪装完成。
+- `handleEvent` 只接受可信规范化事件，事件分发使用 registry 预算；不允许
+  每个动作自动触发 Reflection。Reflection 是显式调用，只能产出 findings/
+  references；写入 L5.1 Memory 仍走既有策略，Trait/preference 不能直接改 L7 目标。
+- 不创建第二 AgentLoop、Tool Registry 或自动模块工具；P3/P7 不隐式调用 Registry。
+- 资源端口/引用由组合层在构造模块时绑定；第一版 invocation 不提供逐调用
+  allowlist。模块必须自行遵守绑定端口。
+- 取消是协作式的：模块必须响应 signal；不响应 signal 的工作无法被强制终止，
+  其结果会被丢弃。队列等待与执行共享同一 deadline 预算。
+- Core 提供并测试该 seam；仓库内尚无 L7 Runtime composition 调用点，接入 L7
+  属于后续集成，不改变本批次合同。**B3 明确按“seam + Core consumer tests”收尾**，
+  不伪造 production call site。
+- 第一版 invocation 不接受任意输入资源 ref；模块通过组合层绑定的只读端口访问
+  L5.1–L5.4，并在结果中以 unavailable/unsupported 报告不可用输入。逐调用
+  allowlist 与 stale-ref 预检属于后续集成，不在本批次伪造。
+
+### 2.8 Economic Cognition P1–P7 (V3-B4)
+
+经济认知是分析能力，不是自动经济控制器。所有结果都是候选/证据，不能采集、消费、
+交易、分配或修改目标。
+
+- P1 Resource Economy：`ResourceAssetSnapshot` 分离 observed/accessible/
+  reserved/committed/estimated/unknown；available 仅由已知 accessible 减去
+  reserved+committed 得出，未知不当作 0，committed 不当作可用。估值只返回
+  cost factors（acquisition/consumption/scarcity）与 known/unknown factor ids，
+  不给隐藏总分。
+- P4 Opportunity Cost：候选成本、时间、风险、空间与 displaces 逐项比较；
+  资源/时间差异仅在已知同单位时计算，否则 unknown；不排序、不选出最佳。
+- P2 Stock Policy：Agent 显式创建/修订的储备意图，revision chain + evidence；
+  gap 可产生 reminder，但不触发采集/分配。
+- P3 Project Planning：复用既有 CognitiveProject/ResourceRequirement；commitment 使用
+  经济域 `ProjectCommitment` 输入（不是第二套项目系统）；
+  分析覆盖/短缺/未知与储备冲突，返回 projectStatus 但从不修改。
+- P5 Economic Memory：只生成 `MemoryWriteInput` 候选（experience），区分事实、
+  理由与 hypothesis；不调用 Memory store、不改写历史。估值修正通过新 factor/
+  evidence 表达。
+- P6 Personal Projects：候选 → Agent/L7 显式 accept/dismiss/defer；接受后仍由
+  调用方创建普通 Project；不建立第二项目系统。
+- P7 Behavioral Traits：多情境、独立证据的 candidate；parser 对 create/revise
+  同样强制至少两条独立支持证据、至少两个 context，外部约束不得作为支持；保留
+  counter-evidence、context 与 revision；不自动 active、不改目标/权限/动作。
+- P1 availability 可选 `now`/`staleAfterMs` 标记 stale；两者必须同时提供且为
+  有限非负数。P2/P3 当前不消费 stale，如未来影响储备/项目判断需显式接入。
+- 通过 fixture 验证 P1/P4/P2/P3/P5/P6/P7 的独立结果与 P3+P2、P1+P5 组合；
+  未声称每次查询同时激活七个模块。无任何 action/queue/gather API。
+
+### 2.9 Environment & Infrastructure Cognition (V3-B5)
+
+设施认知是功能/运行语义资产，不是地图、World Model 或 Construction Planning。
+
+- Facility identity 与 SpatialEntity 分离：Facility 引用 0..N 个空间实体；identity
+  必须有 recognition evidence，未确认时保持 candidate，不按距离/名称合并。
+- Structure 只保存组件/功能关系/空间引用/观察状态与未知组件 kind；具体 kind 来自
+  Domain Extension/Knowledge，不硬编码游戏方块。两次观察的差异由
+  `compareFacilityStructures` 生成派生 `FacilityStructureChange`（新增/移除/状态
+  变化/未知 kind），不修改任一结构，也要求 current `asOf` 不早于 previous。
+- Operational / Production / Maintenance 状态分离，并由证据聚合：
+  unknown/stale/degraded/blocked/damaged 不混淆；蓝图完整度或执行成功回执不能
+  直接证明运行正常。`stale` 是 operational status 本身，不再另设布尔标志；
+  显式标记 `stale` 的 observation 与过期时间戳一样按 stale 证据处理。
+- Staleness 参数 `now`/`staleAfterMs` 必须成对出现且为有限非负数；只提供一个
+  视为调用错误，不隐式解释为“永不过期”。
+- Production 区分输入可用性、observed output、expected output、throughput、
+  cycle/downtime；理论产能不当实际产量，一次产出不推断长期效率。
+- Maintenance 区分 inspection/defect/repair evidence/overdue/unknown；repair
+  evidence 不等于恢复，需不早于该次 repair 的 inspection-passed 才能 ok；
+  更早的 inspection 不能追溯清除后来的 repair。`MaintenanceCandidate` 固定
+  suggested，只描述建议并引用证据；维护建议不是维修命令，不选择、不调度、
+  不执行。
+- Fault diagnosis 支持多个 candidate causes、supporting/counter evidence、
+  required observations、impact 与 mitigation options；无证据时 unknown/hypothesis。
+- Improvement candidate 只引用 Design/Blueprint/Project，状态固定 suggested；
+  不修改设计、不选择方案。
+- History append-only，按 append 顺序保存而不重排或改写时间戳；事件引用
+  evidence/references（包括 L5.1 Memory 记录），历史正常不证明当前正常。
+- 所有环境记录经 `validation.ts` 的严格 parser 进入：拒绝未知字段、重复
+  id、越界文本/数组和缺失必填字段，并在返回前 `deepFreeze`。构造函数与
+  评估函数在边界接受 `unknown`，内部只处理已解析的冻结记录。
+- 无地图/库存/Knowledge 数据复制，无自动维护/收割/维修/执行 API。
+- Facility 记录当前尚未加入 `CognitiveAssetStore` 资产类型；B6 的存储决策与
+  Storage Port 负责长期持久化路径，在此之前不声称设施资产已持久化。
+
+### 2.10 Cognitive Asset Persistence (V3-B6)
+
+- `CognitiveAssetStorage` 是显式存储 port；store 写入不会隐式落盘。
+- 持久化单位是 store snapshot（ref/asset/storedAt），不是资产类型的第二套
+  schema；exact ref、revision chain、project scope 由 store restore 再验证。
+- generation compare-and-swap；陈旧 generation 拒绝覆盖。
+- 本地 JSON file 候选使用 temp+rename，损坏/版本/provider/超限 fail closed；
+  生产数据库后端、迁移与运维验收 **Deferred**（ADR 0027）。
 
 ## 3. Alternatives
 

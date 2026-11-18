@@ -22,6 +22,8 @@ import {
   parseResourceRequirement,
 } from "@ludens/cognitive-resources/cognition/projects/validation";
 import { assertLinearRevisionChain } from "@ludens/cognitive-resources/cognition/revision-chain";
+import { parsePlanAssumption } from "@ludens/cognitive-resources/cognition/planning/validation";
+import type { PlanAssumption } from "@ludens/cognitive-resources/cognition/planning/types";
 import {
   collectIds,
   parseEvidenceArray,
@@ -52,12 +54,17 @@ import {
   CONSTRUCTION_PLAN_KEYS,
   CONSTRUCTION_PLAN_REVISION_INPUT_KEYS,
   CONSTRUCTION_PLAN_REVISION_KEYS,
+  CONSTRUCTION_REPLAN_KEYS,
   CONSTRUCTION_TRUNCATION_KEYS,
   DROPPED_PREREQUISITE_KEYS,
   CONSTRUCTION_TASK_INPUT_KEYS,
   CONSTRUCTION_TASK_KEYS,
   CONSTRUCTION_TASK_STATUSES,
   CREATE_CONSTRUCTION_PLAN_INPUT_KEYS,
+  EXPECTED_EFFECT_KEYS,
+  PLAN_UNKNOWN_KEYS,
+  PLAN_UNKNOWN_KINDS,
+  PLAN_UNSUPPORTED_KEYS,
   RESOURCE_ESTIMATE_ENTRY_KEYS,
   RESOURCE_ESTIMATE_KEYS,
   RESOURCE_FACT_KEYS,
@@ -68,6 +75,7 @@ import {
   type ConstructionPhase,
   type ConstructionPlan,
   type ConstructionPlanRevision,
+  type ConstructionReplan,
   type ConstructionTruncation,
   type DroppedPrerequisite,
   type ConstructionPlanRevisionInput,
@@ -75,12 +83,15 @@ import {
   type ConstructionTaskInput,
   type ConstructionTaskTarget,
   type CreateConstructionPlanInput,
+  type ExpectedEffect,
+  type PlanUnknown,
+  type PlanUnsupported,
   type ResourceEstimate,
   type ResourceEstimateEntry,
   type ResourceFact,
   type ReviseConstructionPlanOptions,
 } from "@ludens/cognitive-resources/cognition/construction/types";
-import type { EvidenceRef, ResourceRef } from "@ludens/cognitive-resources/contracts/types";
+import type { EvidenceRef } from "@ludens/cognitive-resources/contracts/types";
 import type {
   ProjectConstraint,
   ProjectDependency,
@@ -192,6 +203,151 @@ function parseCapabilities(
   return parseArray(value, path, parseCapabilityRequirement);
 }
 
+export function parseExpectedEffect(
+  value: unknown,
+  path = "expectedEffect",
+): ExpectedEffect {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, EXPECTED_EFFECT_KEYS, path);
+  const targetComponentId = readOptionalString(
+    object,
+    "targetComponentId",
+    path,
+    MAX_ID_CHARS,
+  );
+  const validationId = readOptionalString(
+    object,
+    "validationId",
+    path,
+    MAX_ID_CHARS,
+  );
+  return deepFreeze({
+    id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
+    description: readBoundedString(
+      object.description,
+      `${path}.description`,
+      MAX_TEXT_CHARS,
+    ),
+    ...(targetComponentId === undefined ? {} : { targetComponentId }),
+    ...(validationId === undefined ? {} : { validationId }),
+  });
+}
+
+function parseExpectedEffects(
+  value: unknown,
+  path: string,
+): readonly ExpectedEffect[] {
+  return parseArray(value, path, parseExpectedEffect);
+}
+
+export function parsePlanUnknown(
+  value: unknown,
+  path = "unknown",
+): PlanUnknown {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, PLAN_UNKNOWN_KEYS, path);
+  const evidence =
+    object.evidence === undefined
+      ? undefined
+      : parseEvidenceArray(object.evidence, `${path}.evidence`);
+  return deepFreeze({
+    id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
+    kind: readOneOf(object.kind, PLAN_UNKNOWN_KINDS, `${path}.kind`),
+    description: readBoundedString(
+      object.description,
+      `${path}.description`,
+      MAX_TEXT_CHARS,
+    ),
+    requiredObservations: readStringArray(
+      object.requiredObservations,
+      `${path}.requiredObservations`,
+      MAX_ARRAY_ENTRIES,
+      MAX_TEXT_CHARS,
+    ),
+    affectedTaskIds: readStringArray(
+      object.affectedTaskIds,
+      `${path}.affectedTaskIds`,
+      MAX_ARRAY_ENTRIES,
+      MAX_ID_CHARS,
+    ),
+    ...(evidence === undefined ? {} : { evidence }),
+  });
+}
+
+export function parsePlanUnsupported(
+  value: unknown,
+  path = "unsupported",
+): PlanUnsupported {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, PLAN_UNSUPPORTED_KEYS, path);
+  const evidence =
+    object.evidence === undefined
+      ? undefined
+      : parseEvidenceArray(object.evidence, `${path}.evidence`);
+  return deepFreeze({
+    id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
+    description: readBoundedString(
+      object.description,
+      `${path}.description`,
+      MAX_TEXT_CHARS,
+    ),
+    reason: readBoundedString(
+      object.reason,
+      `${path}.reason`,
+      MAX_TEXT_CHARS,
+    ),
+    ...(evidence === undefined ? {} : { evidence }),
+  });
+}
+
+export function parseConstructionReplan(
+  value: unknown,
+  path = "replan",
+): ConstructionReplan {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, CONSTRUCTION_REPLAN_KEYS, path);
+  return deepFreeze({
+    previousRevisionId: readBoundedString(
+      object.previousRevisionId,
+      `${path}.previousRevisionId`,
+      MAX_ID_CHARS,
+    ),
+    affectedTaskIds: readStringArray(
+      object.affectedTaskIds,
+      `${path}.affectedTaskIds`,
+      MAX_ARRAY_ENTRIES,
+      MAX_ID_CHARS,
+    ),
+    dependentTaskIds: readStringArray(
+      object.dependentTaskIds,
+      `${path}.dependentTaskIds`,
+      MAX_ARRAY_ENTRIES,
+      MAX_ID_CHARS,
+    ),
+  });
+}
+
+function parsePlanAssumptions(
+  value: unknown,
+  path: string,
+): readonly PlanAssumption[] {
+  return parseArray(value, path, parsePlanAssumption);
+}
+
+function parsePlanUnknowns(
+  value: unknown,
+  path: string,
+): readonly PlanUnknown[] {
+  return parseArray(value, path, parsePlanUnknown);
+}
+
+function parsePlanUnsupportedArray(
+  value: unknown,
+  path: string,
+): readonly PlanUnsupported[] {
+  return parseArray(value, path, parsePlanUnsupported);
+}
+
 export function parseConstructionTaskInput(
   value: unknown,
   path = "task",
@@ -247,6 +403,18 @@ export function parseConstructionTaskInput(
     `${path}.capabilityRequirements`,
     "capability requirement",
   );
+  const expectedEffects = parseExpectedEffects(
+    object.expectedEffects ?? [],
+    `${path}.expectedEffects`,
+  );
+  collectIds(expectedEffects, `${path}.expectedEffects`, "expected effect");
+  const candidateRank =
+    object.candidateRank === undefined
+      ? undefined
+      : readNonNegativeNumber(
+          object.candidateRank,
+          `${path}.candidateRank`,
+        );
   const evidence = parseOptionalEvidence(object, path);
   return deepFreeze({
     id,
@@ -268,6 +436,8 @@ export function parseConstructionTaskInput(
     constraints,
     validation,
     capabilityRequirements,
+    expectedEffects,
+    ...(candidateRank === undefined ? {} : { candidateRank }),
     ...(evidence === undefined ? {} : { evidence }),
   });
 }
@@ -420,6 +590,10 @@ export function parseResourceEstimateEntry(
     `${path}.effectiveAvailable`,
   );
   const shortage = readNonNegativeNumber(object.shortage, `${path}.shortage`);
+  const reason =
+    object.reason === undefined
+      ? undefined
+      : readBoundedString(object.reason, `${path}.reason`, MAX_TEXT_CHARS);
   if (effectiveAvailable !== Math.max(available - committed, 0)) {
     throw invalid(
       `${path}.effectiveAvailable`,
@@ -443,6 +617,7 @@ export function parseResourceEstimateEntry(
     effectiveAvailable,
     shortage,
     unknown,
+    ...(reason === undefined ? {} : { reason }),
     evidence,
   });
 }
@@ -568,10 +743,26 @@ export function parseConstructionTask(
       constraints: object.constraints,
       validation: object.validation,
       capabilityRequirements: object.capabilityRequirements,
+      expectedEffects: object.expectedEffects,
       ...(object.evidence === undefined ? {} : { evidence: object.evidence }),
     },
     path,
   );
+  // The input parser always materializes these arrays.
+  const validationIds = new Set(
+    input.validation!.map((condition) => condition.id),
+  );
+  input.expectedEffects!.forEach((effect, index) => {
+    if (
+      effect.validationId !== undefined &&
+      !validationIds.has(effect.validationId)
+    ) {
+      throw invalid(
+        `${path}.expectedEffects[${index}].validationId`,
+        `references unknown validation condition ${effect.validationId}`,
+      );
+    }
+  });
   const status = readOneOf(
     object.status,
     CONSTRUCTION_TASK_STATUSES,
@@ -607,6 +798,7 @@ export function parseConstructionTask(
     constraints: input.constraints ?? [],
     validation: input.validation ?? [],
     capabilityRequirements: input.capabilityRequirements ?? [],
+    expectedEffects: input.expectedEffects ?? [],
     ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
     status,
     blockers,
@@ -685,6 +877,9 @@ function parseRevisionContent(
   readonly capabilityRequirements: readonly CapabilityRequirement[];
   readonly constraints: readonly ProjectConstraint[];
   readonly validation: readonly ValidationCondition[];
+  readonly assumptions: readonly PlanAssumption[];
+  readonly unknowns: readonly PlanUnknown[];
+  readonly unsupported: readonly PlanUnsupported[];
   readonly evidence: readonly EvidenceRef[];
 } {
   const phaseIds = new Set(phases.map((phase) => phase.id));
@@ -726,11 +921,40 @@ function parseRevisionContent(
     `${path}.validation`,
   );
   collectIds(validation, `${path}.validation`, "validation condition");
+  const assumptions = parsePlanAssumptions(
+    object.assumptions ?? [],
+    `${path}.assumptions`,
+  );
+  collectIds(assumptions, `${path}.assumptions`, "assumption");
+  const unknowns = parsePlanUnknowns(
+    object.unknowns ?? [],
+    `${path}.unknowns`,
+  );
+  collectIds(unknowns, `${path}.unknowns`, "unknown");
+  const unsupported = parsePlanUnsupportedArray(
+    object.unsupported ?? [],
+    `${path}.unsupported`,
+  );
+  collectIds(unsupported, `${path}.unsupported`, "unsupported item");
+  const taskIds = new Set(tasks.map((task) => task.id));
+  unknowns.forEach((unknown, index) => {
+    for (const taskId of unknown.affectedTaskIds) {
+      if (!taskIds.has(taskId)) {
+        throw invalid(
+          `${path}.unknowns[${index}].affectedTaskIds`,
+          `references unknown task ${taskId}`,
+        );
+      }
+    }
+  });
   return {
     materialRequirements,
     capabilityRequirements,
     constraints,
     validation,
+    assumptions,
+    unknowns,
+    unsupported,
     evidence: parseEvidenceArray(object.evidence ?? [], `${path}.evidence`),
   };
 }
@@ -744,6 +968,10 @@ export function parseConstructionPlanRevision(
   const phases = parsePhases(object.phases, `${path}.phases`);
   const tasks = parseArray(object.tasks, `${path}.tasks`, parseConstructionTask);
   const content = parseRevisionContent(object, path, tasks, phases);
+  const resourceEstimate = parseResourceEstimate(
+    object.resourceEstimate,
+    `${path}.resourceEstimate`,
+  );
   const blockers = parseArray(
     object.blockers,
     `${path}.blockers`,
@@ -783,6 +1011,20 @@ export function parseConstructionPlanRevision(
     throw invalid(
       `${path}.diagnostics.completeness`,
       "must be partial when diagnostics are truncated",
+    );
+  }
+  const informationIncomplete =
+    content.unknowns.length > 0 ||
+    content.unsupported.length > 0 ||
+    !resourceEstimate.complete;
+  if (
+    !parsedDiagnostics.truncated &&
+    informationIncomplete &&
+    parsedDiagnostics.completeness !== "partial"
+  ) {
+    throw invalid(
+      `${path}.diagnostics.completeness`,
+      "must be partial when unknowns, unsupported conditions or unknown estimates remain",
     );
   }
   const taskBlockers = tasks.flatMap((task) => task.blockers);
@@ -859,6 +1101,65 @@ export function parseConstructionPlanRevision(
           `${path}.supersedes`,
           MAX_ID_CHARS,
         );
+  const candidateOrder = readStringArray(
+    object.candidateOrder,
+    `${path}.candidateOrder`,
+    MAX_ARRAY_ENTRIES,
+    MAX_ID_CHARS,
+  );
+  if (
+    candidateOrder.length !== tasks.length ||
+    new Set(candidateOrder).size !== tasks.length ||
+    candidateOrder.some((id) => !taskIds.has(id))
+  ) {
+    throw invalid(
+      `${path}.candidateOrder`,
+      "must contain every task id exactly once",
+    );
+  }
+  const orderIndex = new Map(
+    candidateOrder.map((id, index) => [id, index]),
+  );
+  for (const task of tasks) {
+    for (const prerequisite of task.prerequisites) {
+      if (
+        prerequisite.from.kind === "task" &&
+        prerequisite.to.kind === "task" &&
+        orderIndex.get(prerequisite.from.id)! >=
+          orderIndex.get(prerequisite.to.id)!
+      ) {
+        throw invalid(
+          `${path}.candidateOrder`,
+          `must place ${prerequisite.from.id} before ${prerequisite.to.id}`,
+        );
+      }
+    }
+  }
+  const replan =
+    object.replan === undefined
+      ? undefined
+      : parseConstructionReplan(object.replan, `${path}.replan`);
+  if (replan !== undefined) {
+    if (
+      supersedes !== undefined &&
+      replan.previousRevisionId !== supersedes
+    ) {
+      throw invalid(
+        `${path}.replan.previousRevisionId`,
+        "must match the superseded revision",
+      );
+    }
+    // Affected ids may name a task removed by this replan; dependents must
+    // still exist because they are retained work requiring review.
+    for (const id of replan.dependentTaskIds) {
+      if (!taskIds.has(id)) {
+        throw invalid(
+          `${path}.replan`,
+          `references unknown dependent task ${id}`,
+        );
+      }
+    }
+  }
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
     revision: readBoundedString(
@@ -873,13 +1174,12 @@ export function parseConstructionPlanRevision(
     ),
     phases,
     tasks,
+    candidateOrder,
     ...content,
-    resourceEstimate: parseResourceEstimate(
-      object.resourceEstimate,
-      `${path}.resourceEstimate`,
-    ),
+    resourceEstimate,
     blockers,
     diagnostics: parsedDiagnostics,
+    ...(replan === undefined ? {} : { replan }),
     ...(truncation === undefined ? {} : { truncation }),
     createdAt: readNonNegativeInteger(
       object.createdAt,
@@ -906,6 +1206,14 @@ export function parseConstructionPlan(
     MAX_ID_CHARS,
   );
   assertLinearRevisionChain(revisions, currentRevisionId, path);
+  revisions.forEach((revision, index) => {
+    if (revision.replan !== undefined && revision.supersedes === undefined) {
+      throw invalid(
+        `${path}.revisions[${index}].replan`,
+        "requires a superseded revision; a root revision cannot be a replan",
+      );
+    }
+  });
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
     projectId: readBoundedString(
@@ -966,6 +1274,30 @@ export function parseConstructionPlanRevisionInput(
         `references unknown blueprint component ${task.target.componentId}`,
       );
     }
+    // parseConstructionTaskInput always materializes these arrays.
+    const validationIds = new Set(
+      task.validation!.map((condition) => condition.id),
+    );
+    task.expectedEffects!.forEach((effect, effectIndex) => {
+      if (
+        effect.targetComponentId !== undefined &&
+        !componentIds.has(effect.targetComponentId)
+      ) {
+        throw invalid(
+          `${path}.tasks[${index}].expectedEffects[${effectIndex}].targetComponentId`,
+          `references unknown blueprint component ${effect.targetComponentId}`,
+        );
+      }
+      if (
+        effect.validationId !== undefined &&
+        !validationIds.has(effect.validationId)
+      ) {
+        throw invalid(
+          `${path}.tasks[${index}].expectedEffects[${effectIndex}].validationId`,
+          `references unknown validation condition ${effect.validationId}`,
+        );
+      }
+    });
   });
   const content = parseRevisionContent(object, path, tasks, phases);
   const resourceFacts = parseArray(
@@ -994,6 +1326,22 @@ export function parseConstructionPlanRevisionInput(
       `must be at most ${MAX_ARRAY_ENTRIES}`,
     );
   }
+  const replan =
+    object.replan === undefined
+      ? undefined
+      : parseConstructionReplan(object.replan, `${path}.replan`);
+  if (replan !== undefined) {
+    const taskIds = new Set(tasks.map((task) => task.id));
+    // Affected ids may describe a removed task; dependents must be retained.
+    for (const id of replan.dependentTaskIds) {
+      if (!taskIds.has(id)) {
+        throw invalid(
+          `${path}.replan`,
+          `references unknown dependent task ${id}`,
+        );
+      }
+    }
+  }
   return deepFreeze({
     id: readBoundedString(object.id, `${path}.id`, MAX_ID_CHARS),
     revision: readBoundedString(
@@ -1008,7 +1356,11 @@ export function parseConstructionPlanRevisionInput(
     resourceFacts,
     constraints: content.constraints,
     validation: content.validation,
+    assumptions: content.assumptions,
+    unknowns: content.unknowns,
+    unsupported: content.unsupported,
     evidence: content.evidence,
+    ...(replan === undefined ? {} : { replan }),
     maxTasks,
     createdAt: readNonNegativeInteger(
       object.createdAt,

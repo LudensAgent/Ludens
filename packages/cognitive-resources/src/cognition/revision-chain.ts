@@ -25,13 +25,19 @@ export interface RevisionAsset<TRevision extends RevisionLink> {
   readonly currentRevisionId: string;
 }
 
+export interface RevisionDocument<TRevision extends RevisionLink> {
+  readonly id: string;
+  readonly revisions: readonly TRevision[];
+  readonly currentRevisionId: string;
+}
+
 /**
  * Appends one revision and re-validates the resulting asset. The caller has
  * already parsed and validated the new revision.
  */
-export function appendRevisionAsset<
+export function appendRevisionDocument<
   TRevision extends RevisionLink,
-  TAsset extends RevisionAsset<TRevision>,
+  TAsset extends RevisionDocument<TRevision>,
 >(
   asset: TAsset,
   revision: TRevision,
@@ -68,6 +74,23 @@ export function appendRevisionAsset<
   });
 }
 
+export function appendRevisionAsset<
+  TRevision extends RevisionLink,
+  TAsset extends RevisionAsset<TRevision>,
+>(
+  asset: TAsset,
+  revision: TRevision,
+  expectedCurrentRevisionId: string,
+  parseAsset: (value: unknown) => TAsset,
+): TAsset {
+  return appendRevisionDocument(
+    asset,
+    revision,
+    expectedCurrentRevisionId,
+    parseAsset,
+  );
+}
+
 export function readRevisionAsset<TRevision extends RevisionLink>(
   asset: RevisionAsset<TRevision>,
   revisionId: string,
@@ -84,13 +107,19 @@ export function readRevisionAsset<TRevision extends RevisionLink>(
   return revision;
 }
 
+export function currentRevisionDocument<TRevision extends RevisionLink>(
+  document: RevisionDocument<TRevision>,
+): TRevision {
+  // assertLinearRevisionChain guarantees that the current id is stored.
+  return document.revisions.find(
+    (entry) => entry.id === document.currentRevisionId,
+  )!;
+}
+
 export function currentRevisionAsset<TRevision extends RevisionLink>(
   asset: RevisionAsset<TRevision>,
 ): TRevision {
-  // assertLinearRevisionChain guarantees that the current id is stored.
-  return asset.revisions.find(
-    (entry) => entry.id === asset.currentRevisionId,
-  )!;
+  return currentRevisionDocument(asset);
 }
 
 export function assertLinearRevisionChain(

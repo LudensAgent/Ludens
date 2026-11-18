@@ -62,7 +62,9 @@ ADR update. Parsers reject unknown fields; they never silently drop them.
 | `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
 | `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
 | `@ludens/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
-| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan and resource estimates, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the read-only `createCognitiveAssetProvider` (Core P3/P7 mappings live in Core; see ADR 0026) |
+| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan with domain-planner proposals, partial replanning and blueprint-impact analysis, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the `CognitiveAssetStorage` port with a JSON-file candidate, the read-only `createCognitiveAssetProvider`, Blueprint extensions, Economic Cognition P1–P7 and Environment & Infrastructure Cognition (Core P3/P7 mappings live in Core; see ADR 0026/0027) |
+| `@ludens/cognitive-resources/cognition/economics` | Economic Cognition P1–P7: resource availability/uses/valuation factors, opportunity-cost comparison, revisioned stock policy/gaps, project-economy analysis, Memory write candidates, personal-project decisions and revisable behavioral traits |
+| `@ludens/cognitive-resources/cognition/environment` | Environment & Infrastructure Cognition: evidence-backed facility identity/structure and structure-change comparison, operational/production/maintenance state aggregation, multi-cause fault diagnosis with counter-evidence, improvement and maintenance candidates (suggested only), and append-only facility history |
 
 Wildcard subpaths such as `./memory/*`, `./knowledge/*` and `./world/*` are
 technically resolvable but remain internal seams, not a stable consumption
@@ -285,6 +287,43 @@ goal system and not a gameplay strategy library.
 - **Budget:** planning accepts a bounded `CognitiveBudget`; a truncated result
   is `partial`/`budget-truncated`, never `complete`. Construction planning
   records dropped tasks/prerequisites explicitly.
+- **Construction domain planning:** `planConstructionFromProposal` accepts a
+  domain planner's work items, dependencies, material/capability requirements,
+  expected effects, assumptions, unknowns and unsupported conditions, then
+  validates and assembles an immutable plan. `candidateOrder` is analysis order,
+  not an execution queue. `replanConstructionPlan` retains unaffected tasks,
+  replaces or removes affected tasks (removal only when no retained task still
+  depends on them), appends a new revision and records affected/dependent tasks;
+  plan-level assumptions/unknowns/unsupported/constraints/validation/evidence
+  must be supplied explicitly so a replan cannot silently erase prior content;
+  expected-effect `targetComponentId` is checked where blueprint content is
+  supplied (creation/proposal input) and `validationId` against the owning
+  task's validation conditions, matching the existing task-target scope;
+  diagnostics are `partial` when planner unknowns/unsupported exist or the
+  resource estimate still contains unknown entries (truncation remains a
+  separate `truncated` flag);
+  `analyzeConstructionImpact` marks targets and dependents of a blueprint
+  change without switching or replanning automatically. Capabilities are names
+  and constraints only; no skill id is resolved and no L6 registry is imported.
+- **Economic cognition:** `./cognition/economics` adds P1 resource availability and
+  valuation factors, P4 opportunity-cost comparison, P2 revisioned stock policy
+  gaps, P3 project-economy analysis, P5 Memory write candidates, P6 personal
+  project decisions and P7 revisable traits. Unknown is not zero, committed is
+  not free, no candidate is auto-ranked, and no function gathers, allocates,
+  executes or changes project/goal state.
+- **Environment & infrastructure:** `./cognition/environment` adds evidence-backed
+  facility identity/structure, operational/production/maintenance state,
+  multi-cause fault diagnosis, suggested improvement candidates and append-only
+  history. Facilities reference spatial/world/knowledge assets rather than
+  copying them; no maintenance, harvest or repair action is triggered.
+- **Invocation:** `createCognitiveInvocationPort` is the explicit Core consumer for
+  registered modules. It accepts typed `context`/`evaluate`/`reflect`/`event`
+  operations, optional module versions, budget and cancellation; it rejects
+  unregistered and version-mismatched modules; inactive modules are not run and
+  surface as a partial diagnostic. Calls are serialized per port.
+  It never creates an AgentLoop or Tool Registry, and P3/P7 reads never invoke it.
+  Cancellation is cooperative, resource ports are composition-bound, and wiring
+  the port into an L7 runtime remains a deferred integration step.
 - **Store and provider:** `createInMemoryCognitiveAssetStore` validates every
   put, keeps append-only snapshots, supports exact/latest reads, bounded
   summary queries, cursor pagination and snapshot/restore recovery. Identical
@@ -305,10 +344,27 @@ goal system and not a gameplay strategy library.
   `truncated`, `assetType` and total length instead of a broken JSON fragment.
   `createCognitiveAssetProvider` is read-only: it queries summaries and resolves
   one exact or explicitly latest asset under a trusted `ResourceScope`.
+- **Persistence:** the `CognitiveAssetStorage` port plus
+  `createJsonFileCognitiveAssetStorage` provide an explicit
+  snapshot/compare-and-swap path with atomic file replacement. Missing data
+  opens an empty store at generation 0; corrupt or unsupported data fails
+  closed. The single-file backend is a runnable candidate, not a production
+  deployment claim (ADR 0027; production acceptance Deferred).
 - **Extending:** add a new cognitive module by implementing `CognitiveModule`
   and registering it explicitly. Declare purposes and capabilities in its
   descriptor; return findings/references instead of performing gameplay. Do
   not add game item names, recipes or mandatory gameplay flows to the core.
+- **Blueprint extensions:** representations may use `kind: "extension"` with an
+  opaque `schemaId`/`schemaRevision`; revisions may declare `domainExtension`.
+  `createBlueprintExtensionRegistry` resolves exact/compatible revisions,
+  checks dependencies and returns `unsupported` when no descriptor or validator
+  exists. Validators are composition-provided structure/rules checks; they
+  never choose designs, generate layouts or execute construction. Validation
+  layers are envelope/representation/domain/context/feasibility; missing
+  validators return `unsupported`. Layered components require an explicit
+  `levelRef`; level is never inferred from bounds. Revisions may declare a
+  coarse-to-fine `detailLevel`, and a Project may bind an exact
+  `currentBlueprintRef`.
 
 ## Domain extensibility
 

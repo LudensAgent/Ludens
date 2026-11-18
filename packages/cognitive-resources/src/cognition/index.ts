@@ -30,6 +30,8 @@ export * from "@ludens/cognitive-resources/cognition/design";
 export * from "@ludens/cognitive-resources/cognition/blueprint";
 export * from "@ludens/cognitive-resources/cognition/construction";
 export * from "@ludens/cognitive-resources/cognition/assessment";
+export * from "@ludens/cognitive-resources/cognition/economics";
+export * from "@ludens/cognitive-resources/cognition/environment";
 export {
   COGNITIVE_ASSET_TYPES,
   createInMemoryCognitiveAssetStore,
@@ -44,6 +46,7 @@ export {
   type CognitiveAssetSummary,
   type CognitiveAssetType,
 } from "@ludens/cognitive-resources/cognition/store";
+export * from "@ludens/cognitive-resources/cognition/storage";
 export {
   createCognitiveAssetProvider,
   type CognitiveAssetProvider,

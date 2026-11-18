@@ -23,6 +23,7 @@ import type {
   ResourceRequirement,
 } from "@ludens/cognitive-resources/cognition/projects/types";
 import type { ValidationCondition } from "@ludens/cognitive-resources/cognition/contracts/types";
+import type { PlanAssumption } from "@ludens/cognitive-resources/cognition/planning/types";
 
 export const CAPABILITY_CRITICALITIES = ["required", "optional"] as const;
 
@@ -45,6 +46,79 @@ export interface CapabilityRequirement {
   readonly capability: string;
   readonly criticality: CapabilityCriticality;
   readonly note?: string;
+}
+
+export const EXPECTED_EFFECT_KEYS = [
+  "id",
+  "description",
+  "targetComponentId",
+  "validationId",
+] as const;
+
+/** An outcome a domain planner expects a work item to produce. */
+export interface ExpectedEffect {
+  readonly id: string;
+  readonly description: string;
+  readonly targetComponentId?: string;
+  readonly validationId?: string;
+}
+
+export const PLAN_UNKNOWN_KINDS = [
+  "resource",
+  "capability",
+  "spatial",
+  "knowledge",
+  "observation",
+  "other",
+] as const;
+
+export type PlanUnknownKind = (typeof PLAN_UNKNOWN_KINDS)[number];
+
+export const PLAN_UNKNOWN_KEYS = [
+  "id",
+  "kind",
+  "description",
+  "requiredObservations",
+  "affectedTaskIds",
+  "evidence",
+] as const;
+
+/** An explicit information gap; it is never treated as zero or satisfied. */
+export interface PlanUnknown {
+  readonly id: string;
+  readonly kind: PlanUnknownKind;
+  readonly description: string;
+  readonly requiredObservations: readonly string[];
+  readonly affectedTaskIds: readonly string[];
+  readonly evidence?: readonly EvidenceRef[];
+}
+
+export const PLAN_UNSUPPORTED_KEYS = [
+  "id",
+  "description",
+  "reason",
+  "evidence",
+] as const;
+
+/** A goal part the domain planner has no rule for. */
+export interface PlanUnsupported {
+  readonly id: string;
+  readonly description: string;
+  readonly reason: string;
+  readonly evidence?: readonly EvidenceRef[];
+}
+
+export const CONSTRUCTION_REPLAN_KEYS = [
+  "previousRevisionId",
+  "affectedTaskIds",
+  "dependentTaskIds",
+] as const;
+
+/** Records which work items and dependents a replan touched. */
+export interface ConstructionReplan {
+  readonly previousRevisionId: string;
+  readonly affectedTaskIds: readonly string[];
+  readonly dependentTaskIds: readonly string[];
 }
 
 export type TaskDependency = ProjectDependency;
@@ -102,6 +176,7 @@ export const CONSTRUCTION_TASK_KEYS = [
   "constraints",
   "validation",
   "capabilityRequirements",
+  "expectedEffects",
   "status",
   "blockers",
   "evidence",
@@ -121,6 +196,7 @@ export interface ConstructionTask {
   readonly constraints: readonly ConstructionConstraint[];
   readonly validation: readonly ValidationCondition[];
   readonly capabilityRequirements: readonly CapabilityRequirement[];
+  readonly expectedEffects: readonly ExpectedEffect[];
   readonly status: ConstructionTaskStatus;
   readonly blockers: readonly ConstructionBlocker[];
   readonly evidence?: readonly EvidenceRef[];
@@ -230,14 +306,19 @@ export const CONSTRUCTION_PLAN_REVISION_KEYS = [
   "blueprintRef",
   "phases",
   "tasks",
+  "candidateOrder",
   "materialRequirements",
   "capabilityRequirements",
   "constraints",
   "validation",
+  "assumptions",
+  "unknowns",
+  "unsupported",
   "resourceEstimate",
   "blockers",
   "evidence",
   "diagnostics",
+  "replan",
   "truncation",
   "createdAt",
   "supersedes",
@@ -256,14 +337,20 @@ export interface ConstructionPlanRevision {
   readonly blueprintRef: ResourceRef;
   readonly phases: readonly ConstructionPhase[];
   readonly tasks: readonly ConstructionTask[];
+  /** Candidate analysis order; it is not an execution queue. */
+  readonly candidateOrder: readonly string[];
   readonly materialRequirements: readonly MaterialRequirement[];
   readonly capabilityRequirements: readonly CapabilityRequirement[];
   readonly constraints: readonly ConstructionConstraint[];
   readonly validation: readonly ValidationCondition[];
+  readonly assumptions: readonly PlanAssumption[];
+  readonly unknowns: readonly PlanUnknown[];
+  readonly unsupported: readonly PlanUnsupported[];
   readonly resourceEstimate: ResourceEstimate;
   readonly blockers: readonly ConstructionBlocker[];
   readonly evidence: readonly EvidenceRef[];
   readonly diagnostics: ResourceDiagnostics;
+  readonly replan?: ConstructionReplan;
   readonly truncation?: ConstructionTruncation;
   readonly createdAt: number;
   readonly supersedes?: string;
@@ -293,6 +380,8 @@ export const CONSTRUCTION_TASK_INPUT_KEYS = [
   "constraints",
   "validation",
   "capabilityRequirements",
+  "expectedEffects",
+  "candidateRank",
   "evidence",
 ] as const;
 
@@ -306,6 +395,12 @@ export interface ConstructionTaskInput {
   readonly constraints?: readonly ConstructionConstraint[];
   readonly validation?: readonly ValidationCondition[];
   readonly capabilityRequirements?: readonly CapabilityRequirement[];
+  readonly expectedEffects?: readonly ExpectedEffect[];
+  /**
+   * Stable candidate-order hint supplied by a domain planner. It never starts
+   * work; the core stores the resulting order as analysis only.
+   */
+  readonly candidateRank?: number;
   readonly evidence?: readonly EvidenceRef[];
 }
 
@@ -319,7 +414,11 @@ export const CONSTRUCTION_PLAN_REVISION_INPUT_KEYS = [
   "resourceFacts",
   "constraints",
   "validation",
+  "assumptions",
+  "unknowns",
+  "unsupported",
   "evidence",
+  "replan",
   "maxTasks",
   "createdAt",
 ] as const;
@@ -336,7 +435,11 @@ export interface ConstructionPlanRevisionInput {
   readonly resourceFacts: readonly ResourceFact[];
   readonly constraints?: readonly ConstructionConstraint[];
   readonly validation?: readonly ValidationCondition[];
+  readonly assumptions?: readonly PlanAssumption[];
+  readonly unknowns?: readonly PlanUnknown[];
+  readonly unsupported?: readonly PlanUnsupported[];
   readonly evidence?: readonly EvidenceRef[];
+  readonly replan?: ConstructionReplan;
   /** Trusted task cap; defaults to the cognitive budget's task limit. */
   readonly maxTasks?: number;
   readonly createdAt: number;
@@ -360,4 +463,110 @@ export const REVISE_CONSTRUCTION_PLAN_OPTIONS_KEYS = [
 
 export interface ReviseConstructionPlanOptions {
   readonly expectedCurrentRevisionId: string;
+}
+
+export const CONSTRUCTION_PROPOSAL_KEYS = [
+  "blueprint",
+  "blueprintRef",
+  "phases",
+  "workItems",
+  "resourceFacts",
+  "constraints",
+  "validation",
+  "assumptions",
+  "unknowns",
+  "unsupported",
+  "evidence",
+  "maxTasks",
+] as const;
+
+/**
+ * A domain planner's proposal. The generic core validates and assembles it;
+ * the planner supplies the decomposition, dependencies and domain rules.
+ */
+export interface ConstructionPlanProposal {
+  readonly blueprint: Blueprint;
+  readonly blueprintRef: ResourceRef;
+  readonly phases: readonly ConstructionPhase[];
+  readonly workItems: readonly ConstructionTaskInput[];
+  readonly resourceFacts: readonly ResourceFact[];
+  readonly constraints: readonly ConstructionConstraint[];
+  readonly validation: readonly ValidationCondition[];
+  readonly assumptions: readonly PlanAssumption[];
+  readonly unknowns: readonly PlanUnknown[];
+  readonly unsupported: readonly PlanUnsupported[];
+  readonly evidence: readonly EvidenceRef[];
+  readonly maxTasks: number;
+}
+
+export const COMPOSE_CONSTRUCTION_PLAN_INPUT_KEYS = [
+  "id",
+  "projectId",
+  "revisionId",
+  "revision",
+  "createdAt",
+  "proposal",
+] as const;
+
+export interface ComposeConstructionPlanInput {
+  readonly id: string;
+  readonly projectId: string;
+  readonly revisionId: string;
+  readonly revision: string;
+  readonly createdAt: number;
+  readonly proposal: ConstructionPlanProposal;
+}
+
+export const REPLAN_CONSTRUCTION_PLAN_INPUT_KEYS = [
+  "revisionId",
+  "revision",
+  "createdAt",
+  "blueprint",
+  "blueprintRef",
+  "affectedTaskIds",
+  "workItems",
+  "resourceFacts",
+  "constraints",
+  "validation",
+  "assumptions",
+  "unknowns",
+  "unsupported",
+  "evidence",
+  "maxTasks",
+] as const;
+
+/**
+ * A partial replan: unaffected previous tasks are retained, affected tasks are
+ * replaced or removed, and dependents are recorded for review.
+ */
+export interface ConstructionImpact {
+  readonly planRevisionId: string;
+  readonly previousBlueprintRef: ResourceRef;
+  readonly nextBlueprintRef: ResourceRef;
+  readonly affectedTaskIds: readonly string[];
+  /** Retained tasks that depend on an affected task and need review. */
+  readonly dependentTaskIds: readonly string[];
+  readonly addedComponentIds: readonly string[];
+  readonly removedComponentIds: readonly string[];
+  readonly changedComponentIds: readonly string[];
+  readonly reasons: readonly string[];
+}
+
+export interface ReplanConstructionPlanInput {
+  readonly revisionId: string;
+  readonly revision: string;
+  readonly createdAt: number;
+  readonly blueprint: Blueprint;
+  readonly blueprintRef: ResourceRef;
+  readonly affectedTaskIds: readonly string[];
+  readonly workItems: readonly ConstructionTaskInput[];
+  readonly resourceFacts: readonly ResourceFact[];
+  /** Explicit plan-level content; omission is rejected, never treated as empty. */
+  readonly constraints: readonly ConstructionConstraint[];
+  readonly validation: readonly ValidationCondition[];
+  readonly assumptions: readonly PlanAssumption[];
+  readonly unknowns: readonly PlanUnknown[];
+  readonly unsupported: readonly PlanUnsupported[];
+  readonly evidence: readonly EvidenceRef[];
+  readonly maxTasks?: number;
 }

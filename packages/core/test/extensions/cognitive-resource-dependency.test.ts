@@ -55,6 +55,8 @@ const L5_EXPORT_KEYS = [
   "./cognition/blueprint",
   "./cognition/construction",
   "./cognition/assessment",
+  "./cognition/economics",
+  "./cognition/environment",
   "./cognition/*",
 ];
 
