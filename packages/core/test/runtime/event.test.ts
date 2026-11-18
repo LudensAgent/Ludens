@@ -842,6 +842,67 @@ test("an operator mode selection applies to the next Run", async (t) => {
   await runtime.closeSession(session.id);
 });
 
+test("coalesces deferred events into one follow-up wakeup", async (t) => {
+  const provider = createFakeProvider([
+    delayedResponse(100, textResponse("first wakeup")),
+    textResponse("coalesced wakeup"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_event_coalesce",
+  });
+  const first = await runtime.publishEvent({
+    signal: signal(session.id, { id: "evt_coalesce_first" }),
+  });
+  assert.equal(first.wakeup?.started, true);
+  await waitFor(
+    () => provider.requests.length === 1,
+    "first coalesce run"
+  );
+  const one = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_coalesce_one",
+      coalesceKey: "t8:coalesce",
+      summary: "First queued fact.",
+    }),
+  });
+  const two = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_coalesce_two",
+      coalesceKey: "t8:coalesce",
+      summary: "Second queued fact.",
+    }),
+  });
+  assert.equal(one.decision?.deferred, true);
+  assert.equal(two.decision?.deferred, true);
+  assert.equal(await runtime.getPendingEventCount(session.id), 1);
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    1,
+    first.wakeup?.turnId
+  );
+  const processed = await runtime.processPendingEvents(session.id);
+  assert.equal(processed.wakeup?.started, true);
+  assert.equal(processed.events.length, 1);
+  assert.equal(processed.events[0]?.coalesceCount, 2);
+  await waitForWakeupRun(
+    runtime,
+    provider,
+    harness.storage,
+    session.id,
+    2,
+    processed.wakeup?.turnId
+  );
+  await runtime.closeSession(session.id);
+});
+
 test("an explicit operator mode overrides a pending agent request", async (t) => {
   const provider = createFakeProvider([
     toolResponse([
