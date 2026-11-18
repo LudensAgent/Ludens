@@ -25,6 +25,7 @@ import {
   createFakeProvider,
   delayedResponse,
   textResponse,
+  toolResponse,
 } from "../agent/helpers.ts";
 import { createClock } from "../session/helpers.ts";
 import {
@@ -811,6 +812,86 @@ test("wakeup observer failures are reported without changing the Run", async (t)
     session.id
   );
   assert.equal(records.turns.at(-1)?.status, "completed");
+  await runtime.closeSession(session.id);
+});
+
+test("an operator mode selection applies to the next Run", async (t) => {
+  const provider = createFakeProvider([textResponse("deliberate run")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_operator_mode",
+  });
+  await runtime.setNextRunMode(
+    session.id,
+    "deliberate",
+    "operator chose deliberate"
+  );
+  const status = await runtime.getSessionStatus(session.id);
+  assert.equal(status.currentReasoningMode, "deliberate");
+  const run = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "plan the next step" },
+  });
+  assert.equal(run.status, "completed");
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
+  await runtime.closeSession(session.id);
+});
+
+test("an explicit operator mode overrides a pending agent request", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode_request",
+        name: "reasoning__request_mode",
+        arguments: { mode: "deliberate", reason: "complex planning" },
+      },
+    ]),
+    textResponse("request recorded"),
+    textResponse("operator-selected fast run"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_precedence",
+  });
+  const first = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "request deliberate" },
+  });
+  assert.equal(first.status, "completed");
+  const entries = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  const requestResult = entries.find(
+    (entry) =>
+      entry.message.role === "tool" &&
+      entry.message.metadata?.toolName === "reasoning__request_mode"
+  );
+  assert.equal(
+    requestResult?.message.metadata?.toolResultStatus,
+    "completed"
+  );
+
+  await runtime.setNextRunMode(
+    session.id,
+    "fast",
+    "operator keeps fast mode"
+  );
+  const second = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "continue" },
+  });
+  assert.equal(second.status, "completed");
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "fast");
   await runtime.closeSession(session.id);
 });
 

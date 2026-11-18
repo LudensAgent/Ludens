@@ -134,6 +134,7 @@ workspace 时不要 preload 它。
 | `processPendingEvents(sessionId)` | 处理 Run 期间被 P5 延迟保留的事件；复用同一 policy/Wakeup Port，不直接创建 Run |
 | `getPendingEventCount(sessionId)` | 只读 P5 队列深度；不代表已交付或已唤醒 |
 | `interruptRun(sessionId, runId, reason)` | 通过 P1 interrupt port 中止一个活动 Run；终态仍由 Run 结果表达 |
+| `setNextRunMode(sessionId, mode, reason?)` | 操作员显式选择下一次 Run 的模式；当前 Run 不变，并清除待处理的 Agent/Event 建议 |
 | `deliverPendingNotices(sessionId)` | 触发 P5 交付；返回 observed 数量，不代表 Agent 完成目标 |
 | `getSessionStatus(sessionId)` | 只读状态；区分 `not_loaded`、持久化状态、活动 Run、open execution |
 | `suspendSession(sessionId)` | 停止事件接入并保留数据；不等于目标完成；不取消外部执行 |

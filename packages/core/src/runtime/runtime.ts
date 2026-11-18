@@ -5442,6 +5442,34 @@ export function createMindRuntimeInst(
       await interruptPort.interrupt(sessionId, rawRunId, reason);
     });
 
+  const setNextRunMode = (
+    rawSessionId: SessionId,
+    mode: ReasoningMode,
+    reason = "operator selected the next run mode"
+  ): Promise<void> =>
+    withSessionErrors(async () => {
+      assertNotShutdown();
+      const sessionId = assertSessionId(rawSessionId);
+      if (mode !== "fast" && mode !== "deliberate") {
+        throw invalidRuntimeInput("mode must be fast or deliberate");
+      }
+      if (!isNonEmptyString(reason)) {
+        throw invalidRuntimeInput(
+          "mode reason must be a non-empty string"
+        );
+      }
+      const session = await sessions.get(sessionId);
+      if (session === null) {
+        throw sessionNotFound(sessionId);
+      }
+      // An operator choice is explicit. Switch first, then consume any pending
+      // advisory request so it cannot override the next Run.
+      await modes.switchMode(sessionId, mode, reason, {
+        source: "manual",
+        clearPendingRequest: true,
+      });
+    });
+
   const deliverPendingNotices = (
     rawSessionId: SessionId
   ): Promise<number> =>
@@ -6173,6 +6201,7 @@ export function createMindRuntimeInst(
     processPendingEvents,
     getPendingEventCount,
     interruptRun,
+    setNextRunMode,
     deliverPendingNotices,
     getSessionStatus,
     suspendSession,
