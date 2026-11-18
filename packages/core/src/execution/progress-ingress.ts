@@ -41,6 +41,18 @@ export interface ExecutionProgressIngressMetrics {
   writeFailures: number;
   terminalFailures: number;
   rejectedAfterTerminal: number;
+  /**
+   * True once terminal closure could not be guaranteed (unresolved-terminal
+   * bound or terminal admission allowance exhausted); the global fence
+   * rejects new ordinary progress until restart.
+   */
+  terminalFenceClosed: boolean;
+  /** Rejections caused by the global fence, not by this execution's terminal. */
+  rejectedByTerminalFence: number;
+  /** Terminals dropped before admission (allowance full or after shutdown). */
+  terminalAdmissionFailures: number;
+  /** Terminals admitted beyond the ordinary mailbox bound. */
+  terminalOverflowAdmissions: number;
   activeWriters: number;
   drained: number;
   undrainedAtShutdown: number;
@@ -71,6 +83,29 @@ export interface ExecutionProgressIngressOptions {
   report(error: unknown, event: ExternalExecutionEvent): void;
   onMetrics?: (metrics: ExecutionProgressIngressMetrics) => void;
   shutdownDrainTimeoutMs?: number;
+  /**
+   * Unresolved terminal admissions kept without eviction. When the bound is
+   * reached the ingress fences all new ordinary progress until a restart,
+   * because dropping a failed terminal's closing fact would let late progress
+   * reopen it. Tests set this lower; production uses the default.
+   */
+  maxUnresolvedTerminals?: number;
+  /**
+   * Durably persisted terminal admissions kept for the first-rejection
+   * diagnostic. Evicting one is safe because P6 owns the durable fence; tests
+   * set this lower to exercise eviction.
+   */
+  maxResolvedTerminals?: number;
+  /**
+   * Ordinary mailbox bound. Tests set this lower; production uses 128.
+   * Non-positive values fall back to the default.
+   */
+  maxMailboxes?: number;
+  /**
+   * Extra mailboxes reserved for terminal admissions beyond the ordinary
+   * bound. 0 explicitly disables the allowance; omitted uses 128.
+   */
+  maxTerminalOverflowMailboxes?: number;
 }
 
 export interface ExecutionProgressIngress {
@@ -88,12 +123,14 @@ const MAX_ACTIVE_WRITERS = 4;
 const MAX_IMPORTANT_EVENTS = 32;
 const MAX_PENDING_IMPORTANT = 256;
 const MAX_MAILBOXES = 128;
+const MAX_TERMINAL_MAILBOXES = 128;
 const MAX_TERMINAL_PRE_FLUSH = 8;
 const MAX_CAS_RETRIES = 3;
 const MAX_TERMINAL_ATTEMPTS = 3;
 const YIELD_EVERY = 8;
 const MAX_GAP_RANGES = 4;
 const MAX_CLOSED_EXECUTIONS = 1_024;
+const MAX_UNRESOLVED_TERMINALS = 1_024;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 1_000;
 
 interface PendingProgress {
@@ -184,12 +221,57 @@ export function createProgressIngress(
   const mailboxes = new Map<string, Mailbox>();
   const runnable: Mailbox[] = [];
   const activeTasks = new Set<Promise<void>>();
+  const unresolvedLimit =
+    Number.isInteger(options.maxUnresolvedTerminals) &&
+    (options.maxUnresolvedTerminals as number) > 0
+      ? Math.min(
+          options.maxUnresolvedTerminals as number,
+          MAX_UNRESOLVED_TERMINALS
+        )
+      : MAX_UNRESOLVED_TERMINALS;
+  const mailboxLimit =
+    Number.isInteger(options.maxMailboxes) && (options.maxMailboxes as number) > 0
+      ? Math.min(options.maxMailboxes as number, MAX_MAILBOXES)
+      : MAX_MAILBOXES;
+  const terminalOverflowLimit =
+    Number.isInteger(options.maxTerminalOverflowMailboxes) &&
+    (options.maxTerminalOverflowMailboxes as number) >= 0
+      ? Math.min(
+          options.maxTerminalOverflowMailboxes as number,
+          MAX_TERMINAL_MAILBOXES
+        )
+      : MAX_TERMINAL_MAILBOXES;
+  const resolvedLimit =
+    Number.isInteger(options.maxResolvedTerminals) &&
+    (options.maxResolvedTerminals as number) > 0
+      ? Math.min(
+          options.maxResolvedTerminals as number,
+          MAX_CLOSED_EXECUTIONS
+        )
+      : MAX_CLOSED_EXECUTIONS;
+  /** Bounded FIFO eviction; used by evictable diagnostic indexes. */
+  function evictOldest(map: Map<string, true>, limit: number): void {
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
   /**
-   * Terminal-admitted executions, bounded. This only suppresses new ordinary
-   * progress in this process; P6's terminal fence remains authoritative if an
-   * entry is evicted.
+   * Terminals whose persistence succeeded. P6's durable terminal fence is the
+   * authority for these, so the in-process entry may be evicted.
    */
-  const closedExecutions = new Map<string, boolean>();
+  const resolvedClosed = new Map<string, true>();
+  /**
+   * Terminals admitted but not yet durably persisted. These must never be
+   * evicted: P6 has no fence for them yet, so forgetting one would let late
+   * progress reopen a closed execution. When this bound is reached the
+   * ingress fences all new ordinary progress until restart (fail closed).
+   */
+  const unresolvedTerminals = new Map<string, true>();
+  /** First-rejection diagnostic per execution; evictable, always safe. */
+  const reportedRejections = new Map<string, true>();
+  let terminalFenceClosed = false;
   let activeWriters = 0;
   let pendingEvents = 0;
   let pendingBytes = 0;
@@ -214,6 +296,10 @@ export function createProgressIngress(
   let writeFailures = 0;
   let terminalFailures = 0;
   let rejectedAfterTerminal = 0;
+  let rejectedByTerminalFence = 0;
+  let terminalAdmissionFailures = 0;
+  let terminalOverflowAdmissions = 0;
+  let reportedAdmissionFailure = false;
   let drained = 0;
   let undrainedAtShutdown = 0;
   let shuttingDown = false;
@@ -242,6 +328,10 @@ export function createProgressIngress(
     writeFailures,
     terminalFailures,
     rejectedAfterTerminal,
+    terminalFenceClosed,
+    rejectedByTerminalFence,
+    terminalAdmissionFailures,
+    terminalOverflowAdmissions,
     activeWriters,
     drained,
     undrainedAtShutdown,
@@ -260,10 +350,20 @@ export function createProgressIngress(
     if (pendingBytes > highWaterBytes) highWaterBytes = pendingBytes;
   };
 
-  function mailboxFor(executionId: string): Mailbox | undefined {
+  interface MailboxAdmission {
+    readonly mailbox: Mailbox;
+    /** True only when this call created a terminal mailbox past the bound. */
+    readonly overflowed: boolean;
+  }
+
+  function mailboxFor(
+    executionId: string,
+    admission: "ordinary" | "terminal",
+  ): MailboxAdmission | undefined {
     const existing = mailboxes.get(executionId);
-    if (existing !== undefined) return existing;
-    if (mailboxes.size >= MAX_MAILBOXES) {
+    if (existing !== undefined) return { mailbox: existing, overflowed: false };
+    let overflowed = false;
+    if (mailboxes.size >= mailboxLimit) {
       // An idle shell is safe to recreate on demand; a live one is not.
       for (const [id, candidate] of mailboxes) {
         if (!hasWork(candidate) && !candidate.running) {
@@ -271,7 +371,17 @@ export function createProgressIngress(
           break;
         }
       }
-      if (mailboxes.size >= MAX_MAILBOXES) return undefined;
+      if (mailboxes.size >= mailboxLimit) {
+        // A terminal admission must not be dropped merely because ordinary
+        // mailboxes are saturated; it may use its own bounded allowance.
+        if (
+          admission !== "terminal" ||
+          mailboxes.size >= mailboxLimit + terminalOverflowLimit
+        ) {
+          return undefined;
+        }
+        overflowed = true;
+      }
     }
     const mailbox: Mailbox = {
       executionId,
@@ -285,7 +395,17 @@ export function createProgressIngress(
       scheduled: false,
     };
     mailboxes.set(executionId, mailbox);
-    return mailbox;
+    return { mailbox, overflowed };
+  }
+
+  /** Count and diagnose one event that could not be admitted. */
+  function dropUnadmitted(
+    event: ExternalExecutionEvent,
+    error: Error,
+  ): void {
+    dropped += 1;
+    options.report(error, event);
+    emit();
   }
 
   function adjustPending(
@@ -599,6 +719,42 @@ export function createProgressIngress(
     }
   }
 
+  /**
+   * Remember that an execution's terminal was admitted but is not yet
+   * durable. The set is bounded but never evicts: once full, the ingress
+   * stops accepting all new ordinary progress (fail closed) until restart,
+   * because an evicted entry would let late progress reopen a closed
+   * execution that P6 cannot fence yet.
+   */
+  function rememberUnresolvedTerminal(
+    executionId: string,
+    event: ExternalExecutionEvent,
+  ): void {
+    if (resolvedClosed.has(executionId) || unresolvedTerminals.has(executionId)) {
+      return;
+    }
+    if (unresolvedTerminals.size >= unresolvedLimit) {
+      if (!terminalFenceClosed) {
+        terminalFenceClosed = true;
+        options.report(
+          new Error(
+            `unresolved terminal fence exhausted at ${unresolvedLimit}; new ordinary progress is rejected until restart`,
+          ),
+          event,
+        );
+      }
+      return;
+    }
+    unresolvedTerminals.set(executionId, true);
+  }
+
+  function rememberResolvedTerminal(executionId: string): void {
+    unresolvedTerminals.delete(executionId);
+    resolvedClosed.delete(executionId);
+    resolvedClosed.set(executionId, true);
+    evictOldest(resolvedClosed, resolvedLimit);
+  }
+
   async function drain(mailbox: Mailbox): Promise<void> {
     let processedSinceYield = 0;
     const maybeYield = async (): Promise<void> => {
@@ -630,7 +786,11 @@ export function createProgressIngress(
         }
         mailbox.terminal = undefined;
         mailbox.terminalDone = true;
-        if (!persisted) {
+        if (persisted) {
+          rememberResolvedTerminal(mailbox.executionId);
+        } else {
+          // The admission fact stays in `unresolvedTerminals`; recovery must
+          // re-query the true outcome.
           mailbox.terminalFailures += 1;
           terminalFailures += 1;
           options.report(
@@ -737,35 +897,54 @@ export function createProgressIngress(
   const ingress: ExecutionProgressIngress = {
     push(event) {
       if (shuttingDown) {
-        dropped += 1;
-        emit();
+        if (isTerminalEvent(event)) {
+          // Shutdown already declared incomplete drain; a terminal still must
+          // not disappear as an anonymous drop. Count it and report once so
+          // recovery re-queries the true outcome.
+          terminalAdmissionFailures += 1;
+          if (!reportedAdmissionFailure) {
+            reportedAdmissionFailure = true;
+            dropUnadmitted(
+              event,
+              new Error(
+                "terminal rejected during ingress shutdown; recovery must re-query the true outcome",
+              ),
+            );
+          } else {
+            dropped += 1;
+            emit();
+          }
+        } else {
+          dropped += 1;
+          emit();
+        }
         return;
       }
-      const mailbox = mailboxFor(event.executionId);
-      if (mailbox === undefined) {
-        dropped += 1;
-        options.report(
-          new Error(
-            `progress ingress mailbox capacity reached for ${event.executionId}`,
-          ),
-          event,
-        );
-        emit();
-        return;
-      }
+      const terminal = isTerminalEvent(event);
       if (event.type === "important_event") {
+        // Important events keep the ordinary capacity policy and never use
+        // the terminal allowance.
+        const admission = mailboxFor(event.executionId, "ordinary");
+        if (admission === undefined) {
+          dropUnadmitted(
+            event,
+            new Error(
+              `progress ingress mailbox capacity reached for ${event.executionId}`,
+            ),
+          );
+          return;
+        }
+        const mailbox = admission.mailbox;
         if (
           mailbox.important.length >= MAX_IMPORTANT_EVENTS ||
           pendingImportant >= MAX_PENDING_IMPORTANT
         ) {
-          dropped += 1;
-          options.report(
+          dropUnadmitted(
+            event,
             new Error(
               `progress ingress important lane is full for ${mailbox.executionId}`,
             ),
-            event,
           );
-          emit();
           return;
         }
         mailbox.important.push(event);
@@ -775,20 +954,30 @@ export function createProgressIngress(
         return;
       }
       if (event.progress !== undefined) {
-        const reported = closedExecutions.get(event.executionId);
-        if (reported !== undefined || mailbox.closing) {
+        // Fence decisions come first: a rejected progress event must not
+        // create a mailbox, and the global fence must reject even when
+        // ordinary mailbox capacity is already exhausted.
+        const existing = mailboxes.get(event.executionId);
+        const closed =
+          existing?.closing === true ||
+          resolvedClosed.has(event.executionId) ||
+          unresolvedTerminals.has(event.executionId);
+        if (closed || terminalFenceClosed) {
           // Terminal admission fences every later ordinary progress event.
-          rejectedAfterTerminal += 1;
-          if (reported !== true) {
-            closedExecutions.set(event.executionId, true);
-            while (closedExecutions.size > MAX_CLOSED_EXECUTIONS) {
-              const oldest = closedExecutions.keys().next().value;
-              if (oldest === undefined) break;
-              closedExecutions.delete(oldest);
-            }
+          // A resolved terminal is backed by P6's durable fence; an
+          // unresolved one must be remembered here until it either persists
+          // or the process restarts. The global fence covers executions whose
+          // closure fact could not be retained and is counted separately.
+          if (closed) rejectedAfterTerminal += 1;
+          else rejectedByTerminalFence += 1;
+          if (!reportedRejections.has(event.executionId)) {
+            reportedRejections.set(event.executionId, true);
+            evictOldest(reportedRejections, MAX_CLOSED_EXECUTIONS);
             options.report(
               new Error(
-                `progress rejected after terminal admission for ${event.executionId}`,
+                closed
+                  ? `progress rejected after terminal admission for ${event.executionId}`
+                  : "progress rejected because the unresolved-terminal fence is closed",
               ),
               event,
             );
@@ -796,18 +985,59 @@ export function createProgressIngress(
           emit();
           return;
         }
-        addProgress(mailbox, event);
+        const admission = mailboxFor(event.executionId, "ordinary");
+        if (admission === undefined) {
+          dropUnadmitted(
+            event,
+            new Error(
+              `progress ingress mailbox capacity reached for ${event.executionId}`,
+            ),
+          );
+          return;
+        }
+        addProgress(admission.mailbox, event);
         return;
       }
-      if (isTerminalEvent(event) && mailbox.terminal === undefined) {
-        if (!closedExecutions.has(event.executionId)) {
-          closedExecutions.set(event.executionId, false);
-          while (closedExecutions.size > MAX_CLOSED_EXECUTIONS) {
-            const oldest = closedExecutions.keys().next().value;
-            if (oldest === undefined) break;
-            closedExecutions.delete(oldest);
+      const admission = mailboxFor(
+        event.executionId,
+        terminal ? "terminal" : "ordinary",
+      );
+      if (admission?.overflowed === true) {
+        terminalOverflowAdmissions += 1;
+      }
+      const mailbox = admission?.mailbox;
+      if (mailbox === undefined) {
+        if (terminal) {
+          // The terminal allowance is exhausted too. Latch the global fence:
+          // ordinary progress must stop because a closure fact could not be
+          // admitted, and recovery must re-query the true outcome. The
+          // diagnostic is reported once; the counter records every loss.
+          terminalFenceClosed = true;
+          terminalAdmissionFailures += 1;
+          if (!reportedAdmissionFailure) {
+            reportedAdmissionFailure = true;
+            dropUnadmitted(
+              event,
+              new Error(
+                `terminal admission capacity exhausted; recovery must re-query the true outcome`,
+              ),
+            );
+          } else {
+            dropped += 1;
+            emit();
           }
+        } else {
+          dropUnadmitted(
+            event,
+            new Error(
+              `progress ingress mailbox capacity reached for ${event.executionId}`,
+            ),
+          );
         }
+        return;
+      }
+      if (terminal && mailbox.terminal === undefined) {
+        rememberUnresolvedTerminal(event.executionId, event);
         mailbox.terminal = event;
         mailbox.closing = true;
         schedule(mailbox);

@@ -1105,3 +1105,311 @@ test("progress after a failed terminal persistence is rejected", async () => {
   }
   await ingress.shutdown();
 });
+
+test("unresolved terminal overflow fences progress instead of evicting closure facts", async () => {
+  const processed: string[] = [];
+  const errors: unknown[] = [];
+  let resolvedTerminals = 0;
+  const ingress = createProgressIngress({
+    processProgress: async (event) => {
+      processed.push(event.progress?.eventId ?? "");
+      return { kind: "persisted" };
+    },
+    processControl: async (event) => {
+      if (event.executionId === "exec_resolved") {
+        resolvedTerminals += 1;
+        return;
+      }
+      throw new Error("journal down");
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+    maxUnresolvedTerminals: 3,
+  });
+  // A successfully persisted terminal leaves the unresolved set and may be
+  // evicted safely because P6 owns its durable fence.
+  // Progress accepted before the fence must still drain when terminals fail.
+  ingress.push(progressEvent("exec_accepted_before_fence", 1));
+  ingress.push(terminalEvent("exec_resolved"));
+  ingress.push(terminalEvent("exec_unresolved_a"));
+  ingress.push(terminalEvent("exec_unresolved_b"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (
+      resolvedTerminals === 1 &&
+      ingress.metrics().terminalFailures === 2
+    ) {
+      break;
+    }
+    await sleep(5);
+  }
+  assert.equal(resolvedTerminals, 1);
+  assert.equal(ingress.metrics().terminalFailures, 2);
+  // The resolved terminal freed its unresolved slot, so this failure fits.
+  ingress.push(terminalEvent("exec_unresolved_c"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (ingress.metrics().terminalFailures === 3) break;
+    await sleep(5);
+  }
+  assert.equal(ingress.metrics().terminalFailures, 3);
+  assert.equal(
+    ingress.metrics().terminalFenceClosed,
+    false,
+    "the resolved terminal left the unresolved set and freed a slot",
+  );
+  ingress.push(terminalEvent("exec_overflow"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (ingress.metrics().terminalFailures === 4) break;
+    await sleep(5);
+  }
+  assert.equal(ingress.metrics().terminalFailures, 4);
+  assert.equal(ingress.metrics().terminalFenceClosed, true);
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (processed.length === 1) break;
+    await sleep(5);
+  }
+  assert.deepEqual(processed, ["progress:exec_accepted_before_fence:op_1:1"]);
+  const processedBefore = processed.length;
+  for (const executionId of [
+    "exec_resolved",
+    "exec_unresolved_a",
+    "exec_unresolved_b",
+    "exec_unresolved_c",
+    "exec_overflow",
+    "exec_fresh",
+  ]) {
+    ingress.push(progressEvent(executionId, 2));
+  }
+  await sleep(30);
+  assert.equal(processed.length, processedBefore);
+  assert.equal(ingress.metrics().rejectedAfterTerminal, 4);
+  assert.equal(ingress.metrics().rejectedByTerminalFence, 2);
+  assert.ok(
+    errors.some((error) => /unresolved terminal fence exhausted/.test(String(error))),
+  );
+  await ingress.shutdown();
+});
+
+test("resolved terminal entries are evictable because P6 owns the durable fence", async () => {
+  let terminalsProcessed = 0;
+  const processed: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async (event) => {
+      processed.push(event.progress?.eventId ?? "");
+      return { kind: "persisted" };
+    },
+    processControl: async () => {
+      terminalsProcessed += 1;
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+    maxResolvedTerminals: 1,
+  });
+  ingress.push(terminalEvent("exec_resolved_a"));
+  ingress.push(terminalEvent("exec_resolved_b"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (terminalsProcessed === 2) break;
+    await sleep(5);
+  }
+  assert.equal(terminalsProcessed, 2);
+  // A was evicted from the in-process index; P6's durable terminal fence is
+  // the authority that still rejects this late progress in the real runtime.
+  ingress.push(progressEvent("exec_resolved_a", 2));
+  await sleep(20);
+  assert.deepEqual(processed, ["progress:exec_resolved_a:op_1:2"]);
+  ingress.push(progressEvent("exec_resolved_b", 2));
+  await sleep(20);
+  assert.equal(processed.length, 1);
+  assert.equal(ingress.metrics().rejectedAfterTerminal, 1);
+  await ingress.shutdown();
+});
+
+test("a terminal is admitted when ordinary mailboxes are saturated", async () => {
+  let releaseProgress!: () => void;
+  const progressGate = new Promise<void>((resolve) => {
+    releaseProgress = resolve;
+  });
+  let terminals = 0;
+  const ingress = createProgressIngress({
+    processProgress: async () => {
+      await progressGate;
+      return { kind: "persisted" };
+    },
+    processControl: async () => {
+      terminals += 1;
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+  });
+  for (let index = 0; index < 128; index += 1) {
+    ingress.push(progressEvent(`exec_saturated_${index}`, 1));
+  }
+  // Ordinary progress work keeps the 128 mailboxes live.
+  assert.equal(ingress.metrics().dropped, 0);
+  ingress.push(terminalEvent("exec_terminal_under_pressure"));
+  await sleep(20);
+  assert.equal(ingress.metrics().dropped, 0, "the terminal was admitted");
+  assert.equal(
+    ingress.metrics().terminalOverflowAdmissions,
+    1,
+    "the terminal used its own allowance beyond the ordinary bound"
+  );
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 0);
+  // Writers are blocked by the gate; releasing it drains both lanes.
+  releaseProgress();
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (terminals === 1) break;
+    await sleep(5);
+  }
+  assert.equal(terminals, 1, "the admitted terminal must still persist");
+  ingress.push(progressEvent("exec_terminal_under_pressure", 2));
+  await sleep(10);
+  assert.equal(ingress.metrics().rejectedAfterTerminal, 1);
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    if (ingress.metrics().pendingEvents === 0) break;
+    await sleep(5);
+  }
+  assert.equal(ingress.metrics().dropped, 0);
+  const evidenceDirectory = process.env.LUDENS_EVIDENCE_DIR;
+  if (evidenceDirectory !== undefined) {
+    await mkdir(evidenceDirectory, { recursive: true });
+    await writeFile(
+      join(evidenceDirectory, "e5-gc1-terminal-admission.json"),
+      JSON.stringify(
+        {
+          scenario: "E5-GC1-Final-Admission terminal under mailbox saturation",
+          evidenceLevel: "controlled P6 ingress; not real Minecraft E4",
+          commit: process.env.LUDENS_EVIDENCE_COMMIT ?? null,
+          node: process.version,
+          pid: process.pid,
+          ordinaryMailboxes: 128,
+          activeMailboxesBeforeTerminal: 128,
+          terminalAdmitted: true,
+          terminalOverflowAdmissions:
+            ingress.metrics().terminalOverflowAdmissions,
+          terminalAdmissionFailures:
+            ingress.metrics().terminalAdmissionFailures,
+          dropped: ingress.metrics().dropped,
+          rejectedAfterTerminal: ingress.metrics().rejectedAfterTerminal,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  }
+  await ingress.shutdown();
+});
+
+test("a zero terminal allowance fails closed instead of admitting", async () => {
+  let controls = 0;
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async () => {
+      controls += 1;
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+    maxMailboxes: 1,
+    maxTerminalOverflowMailboxes: 0,
+  });
+  ingress.push(progressEvent("exec_no_allowance_fill", 1));
+  ingress.push(terminalEvent("exec_no_allowance_terminal"));
+  assert.equal(controls, 0, "the terminal had no allowance");
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 1);
+  assert.equal(ingress.metrics().terminalFenceClosed, true);
+  assert.equal(ingress.metrics().terminalOverflowAdmissions, 0);
+  await ingress.shutdown();
+});
+
+test("terminal admission exhaustion latches the global fence", async () => {
+  let releaseProgress!: () => void;
+  const progressGate = new Promise<void>((resolve) => {
+    releaseProgress = resolve;
+  });
+  let releaseTerminal!: () => void;
+  const terminalGate = new Promise<void>((resolve) => {
+    releaseTerminal = resolve;
+  });
+  const errors: unknown[] = [];
+  let controls = 0;
+  const ingress = createProgressIngress({
+    processProgress: async () => {
+      await progressGate;
+      return { kind: "persisted" };
+    },
+    processControl: async () => {
+      await terminalGate;
+      controls += 1;
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+    maxMailboxes: 1,
+    maxTerminalOverflowMailboxes: 1,
+  });
+  ingress.push(progressEvent("exec_fill_one", 1));
+  ingress.push(terminalEvent("exec_terminal_one"));
+  assert.equal(ingress.metrics().terminalOverflowAdmissions, 1);
+  // Ordinary progress may not consume the terminal allowance.
+  ingress.push(progressEvent("exec_ordinary_pressure", 1));
+  assert.equal(ingress.metrics().dropped, 1);
+  ingress.push(terminalEvent("exec_terminal_overflow"));
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 1);
+  assert.equal(ingress.metrics().terminalFenceClosed, true);
+  assert.equal(ingress.metrics().dropped, 2);
+  assert.ok(
+    errors.some((error) => /terminal admission capacity exhausted/.test(String(error))),
+  );
+  ingress.push(progressEvent("exec_fresh_after_admission_loss", 1));
+  await sleep(10);
+  assert.equal(ingress.metrics().rejectedByTerminalFence, 1);
+  releaseProgress();
+  releaseTerminal();
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (controls === 1) break;
+    await sleep(5);
+  }
+  assert.equal(controls, 1, "the admitted overflow terminal still persists");
+  assert.equal(ingress.metrics().terminalFailures, 0);
+  await ingress.shutdown();
+});
+
+test("a terminal reusing an existing mailbox does not use the overflow allowance", async () => {
+  let controls = 0;
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async () => {
+      controls += 1;
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+    maxMailboxes: 1,
+    maxTerminalOverflowMailboxes: 1,
+  });
+  ingress.push(progressEvent("exec_existing_mailbox", 1));
+  ingress.push(terminalEvent("exec_existing_mailbox"));
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (controls === 1) break;
+    await sleep(5);
+  }
+  assert.equal(controls, 1);
+  assert.equal(ingress.metrics().terminalOverflowAdmissions, 0);
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 0);
+  await ingress.shutdown();
+});
+
+test("a terminal pushed after shutdown is counted, not silently dropped", async () => {
+  const errors: unknown[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async () => {},
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+  });
+  await ingress.shutdown();
+  ingress.push(terminalEvent("exec_after_shutdown"));
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 1);
+  assert.equal(ingress.metrics().dropped, 1);
+  assert.ok(
+    errors.some((error) => /ingress shutdown/.test(String(error))),
+  );
+});
