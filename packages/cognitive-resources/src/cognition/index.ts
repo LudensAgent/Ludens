@@ -30,3 +30,27 @@ export * from "@ludens/cognitive-resources/cognition/design";
 export * from "@ludens/cognitive-resources/cognition/blueprint";
 export * from "@ludens/cognitive-resources/cognition/construction";
 export * from "@ludens/cognitive-resources/cognition/assessment";
+export {
+  COGNITIVE_ASSET_TYPES,
+  createInMemoryCognitiveAssetStore,
+  type CognitiveAsset,
+  type CognitiveAssetEntry,
+  type CognitiveAssetPage,
+  type CognitiveAssetQuery,
+  type CognitiveAssetSnapshot,
+  type CognitiveAssetStatus,
+  type CognitiveAssetStore,
+  type CognitiveAssetStoreOptions,
+  type CognitiveAssetSummary,
+  type CognitiveAssetType,
+} from "@ludens/cognitive-resources/cognition/store";
+export {
+  createCognitiveAssetProvider,
+  type CognitiveAssetProvider,
+  type CognitiveAssetProviderIdentity,
+  type CognitiveAssetProviderOptions,
+  type CognitiveAssetQueryRequest,
+  type CognitiveAssetQueryResult,
+  type CognitiveAssetReadRequest,
+  type CognitiveAssetReadResult,
+} from "@ludens/cognitive-resources/cognition/provider";

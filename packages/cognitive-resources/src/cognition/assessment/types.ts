@@ -111,6 +111,7 @@ export interface AssessmentRisk {
 export const ASSESSMENT_KEYS = [
   "id",
   "kind",
+  "projectId",
   "target",
   "status",
   "summary",
@@ -126,6 +127,8 @@ export const ASSESSMENT_KEYS = [
 export interface Assessment {
   readonly id: string;
   readonly kind: AssessmentKind;
+  /** Optional project association for asset queries. */
+  readonly projectId?: string;
   /**
    * Plan/blueprint/construction targets carry an exact revision; resource/risk
    * targets may omit one and are then only as exact as their ref.
@@ -153,6 +156,7 @@ export interface Assessment {
 export const CREATE_ASSESSMENT_INPUT_KEYS = [
   "id",
   "kind",
+  "projectId",
   "target",
   "summary",
   "checks",
@@ -167,6 +171,7 @@ export const CREATE_ASSESSMENT_INPUT_KEYS = [
 export interface CreateAssessmentInput {
   readonly id: string;
   readonly kind: AssessmentKind;
+  readonly projectId?: string;
   readonly target: ResourceRef;
   readonly summary: string;
   readonly checks: readonly AssessmentCheck[];
@@ -211,6 +216,7 @@ export interface AttemptBlocker {
 
 export const PLAN_ATTEMPT_KEYS = [
   "id",
+  "projectId",
   "planRef",
   "taskId",
   "status",
@@ -227,6 +233,8 @@ export const PLAN_ATTEMPT_KEYS = [
  */
 export interface PlanAttempt {
   readonly id: string;
+  /** Optional project association for asset queries and scope checks. */
+  readonly projectId?: string;
   /** Exact `plan` or `construction-plan` revision. */
   readonly planRef: ResourceRef;
   readonly taskId?: string;

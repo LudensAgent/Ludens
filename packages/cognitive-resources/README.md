@@ -2,16 +2,18 @@
 
 Shared cognitive and information resource contracts for Ludens. The package
 freezes the vocabulary used by Memory (L5.1), Knowledge (L5.2), World Model
-(L5.3) and Spatial Cognition (L5.4). It contains contracts, runtime parsers,
-explicit persistent implementations (`./memory-sqlite`,
-`./knowledge-sqlite`, `./world-sqlite`), the Knowledge Markdown ingestion
-model/parser, and general spatial cognition. Contract entries do not import a
-storage backend. There is no vector index or Core runtime here. L5.4 V2 adds
-cross-game spatial facts contracts, representation-aware geometry/topology
-analysis, task-driven organization, explicit semantic identity, bounded
-invalidation, historical comparison and Knowledge-backed interpretation. The
-Core P3/P7 adapters and the generic sectioned-voxel bridge live in Core and are
-not part of the frozen L5.1–L5.3 APIs.
+(L5.3), Spatial Cognition (L5.4) and the General Cognitive Core (L5.5). It
+contains contracts, runtime parsers, explicit persistent implementations
+(`./memory-sqlite`, `./knowledge-sqlite`, `./world-sqlite`), the Knowledge
+Markdown ingestion model/parser, general spatial cognition, and game-agnostic
+project/planning records. Contract entries do not import a storage backend.
+There is no vector index or Core runtime here. L5.4 V2 adds cross-game spatial
+facts contracts, representation-aware geometry/topology analysis, task-driven
+organization, explicit semantic identity, bounded invalidation, historical
+comparison and Knowledge-backed interpretation. L5.5 adds projects, plans,
+designs, versioned blueprints, construction plans, assessments and a read-only
+asset provider/store. The Core P3/P7 adapters and the generic sectioned-voxel
+bridge live in Core and are not part of the frozen L5.1–L5.3 APIs.
 
 ## Status
 
@@ -33,9 +35,15 @@ task-driven organization, an explicit entity registry, bounded invalidation,
 historical comparison and Knowledge-backed interpretation. The post-freeze
 audit closed the P3/P7 wiring, identity, exact-reference, evidence and
 wall-time/byte-budget gaps; `describe` and `validateRefs` accept an optional
-caller timeout so every stage shares one operation budget. L5.4 is a
-cognition layer, not a map store: raw maps, voxels, tiles, object geometry,
-partitions and checkpoints remain owned by the Adapter/native backend.
+caller timeout so every stage shares one operation budget. L5.5 (General
+Cognitive Core) adds `./cognition`: a module registry and lifecycle, generic
+projects/milestones/blockers/progress, candidate plans, immutable design
+studies and blueprints, construction plans with material/capability gaps,
+assessments and plan attempts, an in-memory immutable asset store, and a
+read-only provider. It owns no goal system, second memory/knowledge store,
+spatial map, skill manager or execution queue. L5.4 is a cognition layer, not a
+map store: raw maps, voxels, tiles, object geometry, partitions and checkpoints
+remain owned by the Adapter/native backend.
 `CONTRACT_VERSION` is `0.2.0`; the npm package version remains `0.1.0`, and V3
 is an independent document version. Fields may be added in a coordinated
 minor change, and removing or renaming a field requires a major change plus an
@@ -54,6 +62,7 @@ ADR update. Parsers reject unknown fields; they never silently drop them.
 | `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
 | `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
 | `@ludens/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
+| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan and resource estimates, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the read-only `createCognitiveAssetProvider` (Core P3/P7 mappings live in Core; see ADR 0026) |
 
 Wildcard subpaths such as `./memory/*`, `./knowledge/*` and `./world/*` are
 technically resolvable but remain internal seams, not a stable consumption
@@ -240,6 +249,67 @@ evidence-backed assessments only.
   P7 `ResourceService`/`spatial` kind. Register one producer per source.
   Neither adapter chooses goals, reads raw maps, or starts an action.
 
+## General cognitive core (L5.5)
+
+L5.5 turns Agent-chosen intent into inspectable cognitive assets. It is not a
+goal system and not a gameplay strategy library.
+
+- **What it is:** a module registry with explicit activation; a generic
+  Project lifecycle (milestones, dependencies, constraints, blockers, progress);
+  candidate Plan revisions; immutable DesignStudy/Blueprint revisions;
+  ConstructionPlan revisions with phases, tasks, material/capability demand and
+  blockers; Assessment/PlanAttempt evidence records; an immutable in-memory
+  asset store; and a read-only provider for progressive disclosure.
+- **What it is not:** it does not choose goals, select targets, gather or craft
+  resources, schedule work, execute actions, or define a walkthrough. It does
+  not own Memory, Knowledge, World Model or spatial maps. It references them
+  through `ResourceRef`/`EvidenceRef` instead of copying their data.
+- **Relationships:** L5.1–L5.4 provide memory, knowledge, world facts and
+  spatial projections by reference. L6 receives `CapabilityRequirement` records
+  but no registration or invocation API. L4 receives no plan and is not
+  scheduled. L7 decides which module to use, which project to pursue and when
+  to replan.
+- **Project vs Design vs Blueprint vs Plan:** a Project records intent,
+  lifecycle and evidence-backed milestones; a DesignStudy compares alternatives
+  and requirement coverage; a Blueprint is a versioned target-state design
+  asset; a Plan is candidate work with assumptions and dependencies. None of
+  them is an execution queue or proof that the target exists.
+- **Immutable revisions:** updating a plan, blueprint or construction plan
+  appends a revision. Exact refs carry `resourceType` + `revision`; an older
+  ref never resolves to newer content silently.
+- **Evidence and unknowns:** completion, milestone reach and non-zero progress
+  require new evidence. `unknown`, `stale`, `unsupported`, `unavailable` and
+  budget truncation stay distinct and never become success. Summary status is a
+  `{kind, value}` pair so plan/project/assessment/attempt vocabularies are not
+  conflated; construction `completeness` is reported as a diagnostic.
+- **Budget:** planning accepts a bounded `CognitiveBudget`; a truncated result
+  is `partial`/`budget-truncated`, never `complete`. Construction planning
+  records dropped tasks/prerequisites explicitly.
+- **Store and provider:** `createInMemoryCognitiveAssetStore` validates every
+  put, keeps append-only snapshots, supports exact/latest reads, bounded
+  summary queries, cursor pagination and snapshot/restore recovery. Identical
+  re-puts are idempotent; a conflicting duplicate ref is rejected rather than
+  resolving an old ref to newer content. Queries list the latest snapshot per
+  asset, while older revisions remain exact-readable. `Assessment` and
+  `PlanAttempt` may carry an optional `projectId`; the store derives it from a
+  stored target/plan and verifies a supplied value against that stored target.
+  If the target is not stored yet, the association remains caller-supplied and
+  unverified.
+- **Scope and ownership:** reads and queries bind the trusted `ResourceScope`.
+  Project scope uses the project id; world/session/agent/adapter scope matches
+  the project's own `resourceScope`; global is the trusted global view. Assets
+  whose owner project cannot be determined fail closed outside global scope.
+  Stored plan/blueprint/construction/project references are also checked for
+  same-project ownership; unresolved external targets remain unverified.
+  P7 detail reads that exceed `maxReadChars` return valid partial JSON with
+  `truncated`, `assetType` and total length instead of a broken JSON fragment.
+  `createCognitiveAssetProvider` is read-only: it queries summaries and resolves
+  one exact or explicitly latest asset under a trusted `ResourceScope`.
+- **Extending:** add a new cognitive module by implementing `CognitiveModule`
+  and registering it explicitly. Declare purposes and capabilities in its
+  descriptor; return findings/references instead of performing gameplay. Do
+  not add game item names, recipes or mandatory gameplay flows to the core.
+
 ## Domain extensibility
 
 - Default known provider domains remain `memory` and `knowledge`.
@@ -285,6 +355,12 @@ Core or L6.
   bounded overview through P7 `spatial`. Both project one summary entry plus an
   exact projection ref and diagnostics; detailed geometry/topology/evidence
   stays behind the domain `read` or P7. Register one producer per source.
+- `createCognitiveContextPort` maps the trusted scope/query to
+  `CognitivePort.query`; `createCognitiveResourceProvider` exposes the same
+  bounded summaries through P7 `cognitive`, with optional exact/latest `read`
+  for explicit expansion. Summaries carry the exact cognitive ref and a
+  provider-local read identity; full projects, plans, blueprints, construction
+  tasks and evidence are not inlined. Register one producer per source.
 - Adapters project entries and document references, map provenance/freshness
   lossily where P3 has no equivalent (`stale` becomes `unknown`), preserve
   diagnostics, and inject trusted scope/actor while forwarding query/limit/
@@ -342,8 +418,14 @@ Core or L6.
   A concrete Minecraft/real-game Adapter, real Adapter E2E, a real VLM/vision
   provider and online-game validation remain Deferred. Evidence levels are
   recorded separately: contract/Fake, offline fixture, native backend, real
-  Adapter, online game, and performance. Project store, Blueprint,
-  ConstructionPlan, material analysis, planner and scheduler are still absent.
+  Adapter, online game, and performance.
+- L5.5 is contract- and seam-complete, not a planner or scheduler. It does not
+  choose goals, targets, alternative designs, task order or resource spending.
+  The in-memory asset store is a composition/test seam; a persistent backend
+  must implement the same `CognitiveAssetStore` interface. There is no real L4
+  execution→world observation→assessment E2E, no L6 skill resolution, and no
+  online-game validation. Construction material analysis uses supplied facts
+  and estimates; it does not query the world.
 - A spatial read is bounded by elements, partitions, snapshot/result bytes,
   time and concurrency. `unknown`, `empty`, `not-resident`, `unreadable`,
   `unscanned` and `partial` are distinct; the bridge never converts one into
@@ -385,7 +467,10 @@ node --test packages/cognitive-resources/test/spatial-compare.test.ts
 node --test packages/cognitive-resources/test/spatial-interpretation.test.ts
 node --test packages/core/test/extensions/spatial-facts-bridge.test.ts
 node --test packages/core/test/extensions/spatial-cognition-adapters.test.ts
+node --test packages/cognitive-resources/test/cognition-store.test.ts
+node --test packages/cognitive-resources/test/cognition-provider.test.ts
+node --test packages/core/test/extensions/cognitive-core-adapters.test.ts
 ```
 
-The L5 task ledger and ADR 0020/0021/0022/0025 record acceptance evidence,
+The L5 task ledger and ADR 0020/0021/0022/0025/0026 record acceptance evidence,
 review rounds, dependencies, source/storage decisions, and deferred work.

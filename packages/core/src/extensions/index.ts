@@ -10,6 +10,13 @@ export * from "@ludens/core/extensions/world-state-resource-provider.ts";
 export * from "@ludens/core/extensions/spatial-facts-bridge.ts";
 export * from "@ludens/core/extensions/spatial-context-adapter.ts";
 export * from "@ludens/core/extensions/spatial-resource-provider.ts";
+export {
+  cognitiveDocumentId,
+  cognitiveSummaryEntry,
+  decodeCognitiveDocumentId,
+} from "@ludens/core/extensions/cognitive-entry.ts";
+export * from "@ludens/core/extensions/cognitive-context-adapter.ts";
+export * from "@ludens/core/extensions/cognitive-resource-provider.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/capability-provider.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";

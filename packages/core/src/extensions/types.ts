@@ -191,6 +191,11 @@ export interface CognitiveProvider
     request: ResourceSearchRequest,
     call: ResourceCallContext
   ): Promise<ResourceQueryResult>;
+
+  read?(
+    request: ResourceReadRequest,
+    call: ResourceCallContext
+  ): Promise<ResourceReadResult | null>;
 }
 
 export interface WorldModelProvider

@@ -336,6 +336,136 @@ test("unit conflicts and unknown required quantities do not become shortages", (
   assert.equal(unknownRevision.tasks[0]?.status, "planned");
 });
 
+test("unknown material quantity propagates in either input order", () => {
+  const orders = [
+    {
+      id: "known-first",
+      first: { value: 64, unit: "stone" },
+      second: undefined,
+    },
+    {
+      id: "unknown-first",
+      first: undefined,
+      second: { value: 64, unit: "stone" },
+    },
+  ] as const;
+  for (const order of orders) {
+    const plan = createConstructionPlan(
+      planInput({
+        tasks: [
+          task("t1", {
+            inputs: [
+              {
+                id: "i1",
+                resource: STONE,
+                kind: "material",
+                criticality: "required",
+                ...(order.first === undefined
+                  ? {}
+                  : { quantity: order.first }),
+              },
+            ],
+          }),
+          task("t2", {
+            inputs: [
+              {
+                id: "i2",
+                resource: STONE,
+                kind: "material",
+                criticality: "required",
+                ...(order.second === undefined
+                  ? {}
+                  : { quantity: order.second }),
+              },
+            ],
+          }),
+        ],
+        resourceFacts: [
+          {
+            resource: STONE,
+            status: "known",
+            available: { value: 100, unit: "stone" },
+            committed: { value: 0, unit: "stone" },
+          },
+        ],
+      }),
+    );
+    const revision = currentConstructionPlanRevision(plan);
+    assert.equal(
+      revision.materialRequirements[0]?.quantity,
+      undefined,
+      order.id,
+    );
+    assert.match(
+      revision.materialRequirements[0]?.note ?? "",
+      /known minimum 64/,
+      order.id,
+    );
+    assert.equal(revision.resourceEstimate.complete, false, order.id);
+    assert.equal(revision.resourceEstimate.entries[0]?.unknown, true, order.id);
+    assert.equal(
+      revision.resourceEstimate.entries[0]?.reason,
+      "required quantity unknown",
+      order.id,
+    );
+    assert.deepEqual(
+      revision.resourceEstimate.unknownEntryIds,
+      ["estimate-0"],
+      order.id,
+    );
+    assert.equal(revision.blockers.length, 0, order.id);
+  }
+});
+
+test("unknown material with mixed known units omits a fake lower bound", () => {
+  const plan = createConstructionPlan(
+    planInput({
+      tasks: [
+        task("t1", {
+          inputs: [
+            {
+              id: "i1",
+              resource: STONE,
+              kind: "material",
+              criticality: "required",
+              quantity: { value: 4, unit: "kg" },
+            },
+          ],
+        }),
+        task("t2", {
+          inputs: [
+            {
+              id: "i2",
+              resource: STONE,
+              kind: "material",
+              criticality: "required",
+              quantity: { value: 64, unit: "stone" },
+            },
+          ],
+        }),
+        task("t3", {
+          inputs: [
+            {
+              id: "i3",
+              resource: STONE,
+              kind: "material",
+              criticality: "required",
+            },
+          ],
+        }),
+      ],
+    }),
+  );
+  const revision = currentConstructionPlanRevision(plan);
+  assert.equal(revision.materialRequirements.length, 1);
+  assert.equal(revision.materialRequirements[0]?.quantity, undefined);
+  assert.doesNotMatch(
+    revision.materialRequirements[0]?.note ?? "",
+    /known minimum/,
+  );
+  assert.equal(revision.resourceEstimate.entries[0]?.unknown, true);
+});
+
 test("the task budget truncates deterministically and filters dangling deps", () => {
   const plan = createConstructionPlan(
     planInput({
