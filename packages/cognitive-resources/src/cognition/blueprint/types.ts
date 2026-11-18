@@ -26,6 +26,7 @@ export const BLUEPRINT_REPRESENTATION_KINDS = [
   "continuous-3d",
   "native-geometry",
   "topological",
+  "extension",
 ] as const;
 
 export type BlueprintRepresentationKind =
@@ -80,7 +81,42 @@ export type BlueprintRepresentation =
   | (RepresentationBase & {
       readonly kind: "topological";
       readonly nodes: readonly string[];
+    })
+  | (RepresentationBase & {
+      /**
+       * Declared representation extension. The core stores and references it
+       * but does not interpret its schema; a registry/validator must do so.
+       */
+      readonly kind: "extension";
+      /** Stable extension identity, independent of schema revision. */
+      readonly extensionId: string;
+      readonly schemaId: string;
+      readonly schemaRevision: string;
+      readonly frameRef?: ResourceRef;
+      /** Optional exact content payload ref; never inlined layout data. */
+      readonly contentRef?: ResourceRef;
     });
+
+export const BLUEPRINT_DETAIL_LEVELS = [
+  "conceptual",
+  "layout",
+  "detailed",
+  "implementation-specific",
+] as const;
+
+export type BlueprintDetailLevel =
+  (typeof BLUEPRINT_DETAIL_LEVELS)[number];
+
+export const BLUEPRINT_DOMAIN_EXTENSION_KEYS = [
+  "domainId",
+  "schemaRevision",
+] as const;
+
+/** Opaque domain-extension identity declared by a blueprint revision. */
+export interface BlueprintDomainExtensionRef {
+  readonly domainId: string;
+  readonly schemaRevision: string;
+}
 
 export const BLUEPRINT_ATTRIBUTE_KEYS = ["key", "value"] as const;
 
@@ -95,6 +131,7 @@ export const BLUEPRINT_COMPONENT_KEYS = [
   "kind",
   "label",
   "role",
+  "levelRef",
   "bounds",
   "attributes",
   "requirementIds",
@@ -107,6 +144,8 @@ export interface BlueprintComponent {
   readonly kind: string;
   readonly label: string;
   readonly role?: string;
+  /** Layered representation level id; required to be absent otherwise. */
+  readonly levelRef?: string;
   /** Target bounds in a spatial frame; never observed geometry. */
   readonly bounds?: SpatialBounds;
   readonly attributes?: readonly BlueprintAttribute[];
@@ -182,6 +221,8 @@ export const BLUEPRINT_REVISION_KEYS = [
   "constraints",
   "validation",
   "representation",
+  "domainExtension",
+  "detailLevel",
   "provenance",
   "createdAt",
   "supersedes",
@@ -200,6 +241,10 @@ export interface BlueprintRevision {
   readonly constraints: readonly BlueprintConstraint[];
   readonly validation: readonly BlueprintValidation[];
   readonly representation: BlueprintRepresentation;
+  /** Optional declared domain semantics; not interpreted by the core. */
+  readonly domainExtension?: BlueprintDomainExtensionRef;
+  /** Coarse-to-fine design state; not a construction precision claim. */
+  readonly detailLevel?: BlueprintDetailLevel;
   readonly provenance: BlueprintProvenance;
   readonly createdAt: number;
   /** Previous revision id; absent on the first revision. */
@@ -230,6 +275,8 @@ export const BLUEPRINT_REVISION_INPUT_KEYS = [
   "constraints",
   "validation",
   "representation",
+  "domainExtension",
+  "detailLevel",
   "provenance",
   "createdAt",
 ] as const;
@@ -243,6 +290,8 @@ export interface BlueprintRevisionInput {
   readonly constraints?: readonly ProjectConstraint[];
   readonly validation?: readonly ValidationCondition[];
   readonly representation: BlueprintRepresentation;
+  readonly domainExtension?: BlueprintDomainExtensionRef;
+  readonly detailLevel?: BlueprintDetailLevel;
   readonly provenance: BlueprintProvenance;
   readonly createdAt: number;
 }

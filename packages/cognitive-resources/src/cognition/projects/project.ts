@@ -484,6 +484,24 @@ export function setCurrentPlanRef(
   return commit(current, parsedOptions.at, { currentPlanRef: parsedRef });
 }
 
+export function setCurrentBlueprintRef(
+  project: CognitiveProject,
+  ref: ResourceRef,
+  options: ProjectMutationOptions,
+): CognitiveProject {
+  const current = parseCognitiveProject(project);
+  assertMutable(current);
+  const parsedRef = parseExactRevisionRef(
+    ref,
+    "blueprint",
+    "currentBlueprintRef",
+  );
+  const parsedOptions = parseProjectMutationOptions(options);
+  return commit(current, parsedOptions.at, {
+    currentBlueprintRef: parsedRef,
+  });
+}
+
 export function updateProjectProgress(
   project: CognitiveProject,
   progress: ProjectProgress,

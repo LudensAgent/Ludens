@@ -11,6 +11,7 @@ import {
   createProject,
   nextProjectStatuses,
   projectHasOpenBlockers,
+  setCurrentBlueprintRef,
   transitionProject,
   updateMilestoneStatus,
   updateProjectProgress,
@@ -1296,5 +1297,92 @@ test("project parser rejects an unknown milestone dependency target", () => {
       }),
     "project.dependencies[0].to.id",
     "unknown milestone dependency target",
+  );
+});
+
+test("project can bind an exact blueprint revision but not an unanchored ref", () => {
+  const blueprintRef = {
+    providerId: "cognitive",
+    resourceType: "blueprint",
+    resourceId: "blueprint-1",
+    revision: "rev-1",
+  };
+  const project = createProject({
+    id: "project-1",
+    title: "Workshop",
+    scope: { resourceScope: SCOPE },
+    currentBlueprintRef: blueprintRef,
+    at: 1,
+  });
+  assert.deepEqual(project.currentBlueprintRef, blueprintRef);
+
+  expectInvalid(
+    () =>
+      createProject({
+        id: "project-1",
+        title: "Workshop",
+        scope: { resourceScope: SCOPE },
+        currentBlueprintRef: {
+          providerId: "cognitive",
+          resourceType: "blueprint",
+          resourceId: "blueprint-1",
+        },
+        at: 1,
+      }),
+    "project.currentBlueprintRef.revision",
+    "unanchored blueprint ref",
+  );
+  expectInvalid(
+    () =>
+      createProject({
+        id: "project-1",
+        title: "Workshop",
+        scope: { resourceScope: SCOPE },
+        currentBlueprintRef: {
+          providerId: "cognitive",
+          resourceType: "plan",
+          resourceId: "plan-1",
+          revision: "rev-1",
+        },
+        at: 1,
+      }),
+    "project.currentBlueprintRef.resourceType",
+    "wrong blueprint ref type",
+  );
+});
+
+test("project can explicitly update its selected blueprint revision", () => {
+  const project = createProject({
+    id: "project-1",
+    title: "Workshop",
+    scope: { resourceScope: SCOPE },
+    at: 1,
+  });
+  const updated = setCurrentBlueprintRef(
+    project,
+    {
+      providerId: "cognitive",
+      resourceType: "blueprint",
+      resourceId: "blueprint-1",
+      revision: "rev-2",
+    },
+    { at: 2 },
+  );
+  assert.equal(updated.currentBlueprintRef?.revision, "rev-2");
+  assert.equal(updated.updatedAt, 2);
+  assert.equal(project.currentBlueprintRef, undefined);
+  expectInvalid(
+    () =>
+      setCurrentBlueprintRef(
+        project,
+        {
+          providerId: "cognitive",
+          resourceType: "blueprint",
+          resourceId: "blueprint-1",
+        },
+        { at: 2 },
+      ),
+    "currentBlueprintRef.revision",
+    "unanchored blueprint update",
   );
 });

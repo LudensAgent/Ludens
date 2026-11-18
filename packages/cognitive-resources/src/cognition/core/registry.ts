@@ -917,6 +917,16 @@ export function createCognitiveRegistry(
           isActive(entry) &&
           typeof entry.module.handleEvent === "function",
       );
+      if (selected.length === 0) {
+        diagnostics.completeness = "partial";
+        diagnostics.issues.push(
+          issue(
+            CORE_MODULE_ID,
+            "no_active_modules",
+            "no activated module handles events",
+          ),
+        );
+      }
 
       for (const entry of selected) {
         if (stop) {
@@ -1042,19 +1052,38 @@ export function createCognitiveRegistry(
       const summaries: string[] = [];
       let stop = false;
 
-      const selected = [...entries.values()].filter(
-        (entry) =>
-          isActive(entry) && typeof entry.module.reflect === "function",
+      const selected = selectActive(parsed.moduleIds, diagnostics).filter(
+        (entry) => {
+          if (typeof entry.module.reflect === "function") {
+            return true;
+          }
+          diagnostics.completeness = "partial";
+          addNotQueried(diagnostics, entry.descriptor.id);
+          diagnostics.issues.push(
+            issue(
+              entry.descriptor.id,
+              "unsupported_operation",
+              `module ${entry.descriptor.id} does not support reflection`,
+            ),
+          );
+          return false;
+        },
       );
       if (selected.length === 0) {
         diagnostics.completeness = "partial";
-        diagnostics.issues.push(
-          issue(
-            CORE_MODULE_ID,
-            "no_active_modules",
-            "no activated module supports reflection",
-          ),
-        );
+        if (
+          !diagnostics.issues.some(
+            (entry) => entry.code === "no_active_modules",
+          )
+        ) {
+          diagnostics.issues.push(
+            issue(
+              CORE_MODULE_ID,
+              "no_active_modules",
+              "no activated module supports reflection",
+            ),
+          );
+        }
         return {
           summary: "",
           findings,

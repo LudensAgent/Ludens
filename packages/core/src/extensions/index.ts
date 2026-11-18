@@ -17,6 +17,7 @@ export {
 } from "@ludens/core/extensions/cognitive-entry.ts";
 export * from "@ludens/core/extensions/cognitive-context-adapter.ts";
 export * from "@ludens/core/extensions/cognitive-resource-provider.ts";
+export * from "@ludens/core/extensions/cognitive-invocation.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/capability-provider.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";

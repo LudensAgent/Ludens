@@ -515,6 +515,13 @@ function outboundReferences(asset: CognitiveAsset): OutboundReference[] {
               field: "currentPlanRef",
               projectId: asset.value.id,
             }]),
+        ...(asset.value.currentBlueprintRef === undefined
+          ? []
+          : [{
+              ref: asset.value.currentBlueprintRef,
+              field: "currentBlueprintRef",
+              projectId: asset.value.id,
+            }]),
       ];
     case "plan":
       return asset.value.revisions.flatMap((revision) =>
