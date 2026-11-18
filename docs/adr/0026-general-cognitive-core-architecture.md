@@ -295,6 +295,110 @@ representation/domain descriptor、compatibility 与 validation result。核心�
 - 本地 JSON file 候选使用 temp+rename，损坏/版本/provider/超限 fail closed；
   生产数据库后端、迁移与运维验收 **Deferred**（ADR 0027）。
 
+### 2.11 V3 Final Correction (Audit F01–F07)
+
+- **Deadline cancellation:** 每次 module 调用创建独立 `AbortController`，caller
+  signal 与内部 deadline 都 abort 它；deadline 到期后即使模块晚到返回，结果也
+  被丢弃。取消是 cooperative：不响应 signal 的模块仍可能继续运行，issue 文本
+  明确记录该限制；单次调用的 controller 不会取消其他调用或共享 signal。
+- **Blueprint applicability:** descriptor 声明 `applicability` 时必须由 trusted
+  validation context 精确匹配 `gameId`/`gameVersion`/`rulesVersion`；缺少 context
+  返回 `applicability_unknown`，不匹配返回 `applicability_mismatch`，均不是
+  `supported`。未声明 applicability 的 descriptor 保持通用。assessment/validate
+  使用同一判断，validator 无需重复实现。
+- **Unknown aggregation:** operational 出现 `operational + unknown` 时不能声称
+  operational，返回 unknown（明确 adverse 状态如 damaged 仍优先）；maintenance
+  的 `inspection-passed + unknown` 不返回 ok。unknown 不是最高优先级，但会阻止
+  “正常”结论。
+- **Structure coverage:** `FacilityStructure.coverage` 为 complete/partial/unknown；
+  只有 current coverage complete 时缺失组件/关系进入
+  `removedComponentIds`/`removedRelationIds`，否则进入
+  `unconfirmedAbsentComponentIds`/`unconfirmedAbsentRelationIds`，不把未观察当成拆除。
+- **Domain planner seam:** 新增 `ConstructionDomainPlanner`/request/output 合同；
+  L5.5 将 blueprint、current state refs、resource facts、knowledge refs、capability
+  snapshot ref、constraints 与 evidence 交给 planner，planner 只返回 phases/work
+  items/validation/assumptions/unknowns/unsupported，再由 generic core 校验与组装。
+  仍无通用攻略、无执行。
+- **Economic persistence boundary:** `stock-policy` 与 `behavioral-trait` 作为长期
+  资产类型进入 `CognitiveAssetStore`（含 restore/snapshot tests）；二者当前没有
+  owner scope，只能经 trusted global view 读取（ADR 0027 §2.1）。economic
+  experience 仍只产出 `MemoryWriteInput` 交给 L5.1；personal-project candidate 是
+  L7 决策候选，不入库；Facility identity/structure/history 仍为调用方拥有的领域
+  记录（Memory/后续专用资产合同），当前不声称已纳入 store。
+- **Registry composition:** 新增 `createEconomicCognitionModule` 与
+  `createEnvironmentCognitionModule`；composition 注入只读 state provider，L7 可经
+  Registry 请求经济/设施能力，而不是绕过 Registry 调内部函数。经济模块输出
+  uses/valuation 计数与 stock gap findings；设施模块输出运行/维护/诊断/改善
+  findings。两者无采集、分配、维修或执行 API。
+
+### 2.12 V3-C2 Audit Closure (F08–F10)
+
+- **Economic completeness:** availability、stock gaps、project-economy、candidate
+  unknowns 与 supplied-but-unused inputs 统一参与 evaluate completeness；任一必需
+  reserve 无快照/未知数量、candidate 仍有 unknown、或输入无法被消费时结果为
+  partial，不再出现 `status=complete` + unknown finding 的矛盾。Known shortage 是
+  已知信息，不自动降级为 partial，其 finding 使用 qualitative confidence。
+- **Planner domain binding:** blueprint 有 `domainExtension` 时，planner.domain 必须
+  精确匹配 domainId；无 domain extension 的通用 blueprint 只接受 `domain: "generic"`
+  planner；不匹配返回 `unsupported_operation`，不做字符串相似或隐式 fallback。
+- **Task-scoped composition:** 经济模块按 state 中存在的输入组合 P1/P2/P3/P4/P5/P6/P7
+  输出（availability、stock gap、project economy、candidate unknowns、Memory
+  candidate、personal-project decision、trait review）；设施模块组合 structure/
+  operational/production/maintenance/fault/improvement/history。缺失输入不执行对应
+  分析，也不伪装已覆盖；不是每次调用跑全部能力。presence→capability 映射由
+  `assessEconomics`/`assessFacility` 单一 seam 持有，contribution 与 evaluate 复用同一
+  findings/completeness；无法被消费的组合（如 commitments 无 project）报告为
+  `economic.input.unused`，不静默丢弃。
+- **Facility completeness:** 供应的 structure coverage 非 complete 或仍有
+  unknownComponentKinds 时，即使 operational 为 operational，evaluate 也不能
+  complete；production unknown/blocked 同理。已知 adverse/正常状态使用
+  qualitative confidence，unknown/stale 使用 unknown，避免把已知信息标成未知。
+  diagnosis hypothesis 与 suggested improvement 是已知的可选观察，不阻止 complete，
+  但 summary 会列出实际 partial 触发项（structure/production/maintenance/operational）。
+
+### 2.13 V3-C3 Final Output & Extension Gate (F01–F02)
+
+- **Structured domain output:** `CognitiveEvaluationResult.domainResults` 是强类型
+  discriminated union（`economic`/`environment`）；registry 原样传输并在 aggregate
+  `domainResults[]` 中按模块顺序保留。经济值包含 resourceEconomy、可选 stockGap/
+  projectEconomy/opportunityCost、memoryCandidates、personalProjectCandidates、
+  traitAssessments 与 experiences；设施值包含 structure/operational/production/
+  maintenance/diagnosis/improvements/history。payload 大小由 composition 提供的
+  trusted state 决定，并由 §2.14 的 maxResultBytes/maxDomainResults 结构化截断。
+  Registry 校验 envelope 并 deepFreeze；payload 是 trusted
+  in-process 模块输出，由领域类型保证，envelope 不重新解析所有字段。payload 只保留
+  在 aggregate `domainResults[]`（带 moduleId）；`modules[].result` 不再复制 payload，
+  避免序列化重复。通用 contracts
+  对两个 first-party 领域类型形成 type-only 依赖，这是为强类型 transport 接受的
+  方向，领域模块仍不反向依赖 registry。
+- **Planner extension gate:** `planConstructionWithDomainPlanner` 在调用 `propose`
+  之前，必须用 B2 `BlueprintExtensionRegistry` 对引用的 blueprint revision 执行
+  requirements/descriptor/compatibility/applicability/validator 校验；缺 registry、
+  unsupported 或 invalid 都返回 `unsupported_operation`，planner 不会被调用。
+  domain 匹配在 extension gate 之后执行，不能绕过 applicability。该 gate 只属于
+  `planConstructionWithDomainPlanner`；`planConstructionFromProposal` 是 trusted
+  composition 的低层组装路径，不重复执行 registry 校验。
+
+### 2.14 DomainResults Budget and Public Construction Boundary (C4-F01/F02)
+
+- **domainResults budget:** `CognitiveBudget` 新增可选 `maxResultBytes`（default
+  16 KiB，ceiling 256 KiB）与 `maxDomainResults`（default 16，ceiling 64）。
+  Registry 按领域 payload 的顶层数组做结构化截断：先裁尾部数组，再对最大数组
+  反复减半直到满足 byte 上限；保留 moduleId/对象结构/信息类型，不把 Opportunity
+  Cost 比较压成一个总分，也不截断 JSON 字符串。截断设置 envelope
+  `truncated`/`omittedEntries`，diagnostics 标记 partial+truncated。payload 只保留在
+  aggregate `domainResults[]`（带 moduleId）；`modules[].result` 不再复制 payload，
+  避免序列化重复与总预算翻倍。无法安全截断时丢弃该 payload 并报告 budget issue，
+  不丢弃已获得的 findings。
+- **Public construction boundary:** `planConstructionFromProposal` 不再从
+  `cognition`/`cognition/construction` 公共 barrel 导出；公共调用方应走
+  `planConstructionWithDomainPlanner`（Extension Gate）。wildcard 深路径仍可解析，
+  因此低层组装本身强制检查：引用 revision 声明 extension 时，必须持有本模块私有
+  gate ticket（仅 gate 路径签发），否则返回 `unsupported_operation`。这阻止了
+  deep-import 绕过；wildcard 仍是 internal seam，不是 package ACL。当前已知限制：
+  `reviseConstructionPlan` 仍可直接接收含 extension 的 revision input；它属于低层
+  trusted composition，不在本 gate 范围内，调用方需自行复用 registry 验证。
+
 ## 3. Alternatives
 
 - **把 Goal 纳入 L5.5**：否决。Goal 属于 L7/Agent，纳入会导致框架代替 Agent 选择目标。

@@ -63,6 +63,24 @@ snapshot = { version: 1, providerId, snapshots: [{ ref, asset, storedAt }] }
 - `asset` 由既有 asset parser 深度校验（项目、蓝图、计划、施工计划、评估等）。
 - project scope 不可变性由 store restore 再次验证。
 
+### 2.1 资产持久化边界
+
+| 记录 | 持久化归属 |
+|---|---|
+| Project / Plan / Design / Blueprint / ConstructionPlan / Assessment / PlanAttempt | `CognitiveAssetStore` snapshot |
+| StockPolicy / BehavioralTrait | `CognitiveAssetStore`（long-lived revision assets） |
+| EconomicExperience | L5.1 `MemoryWriteInput`，不写入 asset store |
+| PersonalProjectCandidate | L7 决策候选，调用方持有，不入 asset store |
+| FacilityIdentity / Structure / History / FaultDiagnosis / Improvement | 调用方领域记录；重要历史写 Memory；当前未加入 store asset types（见 ADR 0026 §2.11） |
+
+因此重启后必须恢复的是 store asset snapshot；Memory 通过 L5.1 后端恢复；
+facility/fault/improvement 记录在其资产合同明确前不声称已持久化。
+
+StockPolicy 与 BehavioralTrait 当前没有 `ownerScope`/projectId 字段，只能通过
+trusted global view 读取；project/agent/world/session/adapter scope 下不可见。
+这是显式的当前归属，不是静默丢弃。若未来需要项目级归属，必须先增加 scope
+字段、parser 与迁移，不能在存储层猜测。
+
 ### 3. 本地文件后端候选
 
 `createJsonFileCognitiveAssetStorage`：

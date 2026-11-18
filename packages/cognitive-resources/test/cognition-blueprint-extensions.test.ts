@@ -613,10 +613,38 @@ test("descriptor metadata preserves applicability, limitations and source", () =
       revision: "k1",
     },
   });
-  const support = registry.resolve({
-    kind: "domain",
+  const requirement = {
+    kind: "domain" as const,
     id: "agriculture.irrigation",
     schemaRevision: "agri-r1",
+  };
+  assert.deepEqual(registry.resolve(requirement), {
+    status: "unsupported",
+    compatibility: "unknown",
+    reason: "applicability_unknown",
+  });
+  assert.deepEqual(
+    registry.resolve(requirement, {
+      applicability: { gameId: "other-game" },
+    }),
+    {
+      status: "unsupported",
+      compatibility: "unknown",
+      reason: "applicability_mismatch",
+    },
+  );
+  assert.equal(
+    registry.resolve(requirement, {
+      applicability: { gameId: "fixture-game", gameVersion: "1.0" },
+    }).status,
+    "unsupported",
+  );
+  const support = registry.resolve(requirement, {
+    applicability: {
+      gameId: "fixture-game",
+      gameVersion: "1.0",
+      rulesVersion: "rules-r1",
+    },
   });
   assert.equal(support.status, "supported");
   assert.deepEqual(support.descriptor?.applicability, {
@@ -626,6 +654,56 @@ test("descriptor metadata preserves applicability, limitations and source", () =
   });
   assert.deepEqual(support.descriptor?.limitations, ["no drainage model"]);
   assert.equal(support.descriptor?.source?.resourceId, "irrigation");
+});
+
+test("assessment and validation reject inapplicable extensions", () => {
+  const representationRequirement = {
+    kind: "representation" as const,
+    id: "factory.layout.v1",
+    schemaId: "factory.layout",
+    schemaRevision: "layout-r1",
+  };
+  const domainRequirement = {
+    kind: "domain" as const,
+    id: "factory.production",
+    schemaRevision: "domain-r1",
+  };
+  const registry = createBlueprintExtensionRegistry({
+    validators: [
+      {
+        requirement: representationRequirement,
+        validate: () => [],
+      },
+      {
+        requirement: domainRequirement,
+        validate: () => [],
+      },
+    ],
+  });
+  registry.register({
+    ...representationRequirement,
+    applicability: { gameId: "fixture-game" },
+  });
+  registry.register({
+    ...domainRequirement,
+    applicability: { gameId: "fixture-game", rulesVersion: "rules-r1" },
+  });
+  const current = currentBlueprintRevision(blueprint());
+  const unknown = registry.assess(current);
+  assert.equal(unknown.status, "unsupported");
+  assert.ok(unknown.issues.some((issue) => issue.includes("unverified")));
+  const mismatch = registry.assess(current, {
+    applicability: { gameId: "other-game", rulesVersion: "rules-r1" },
+  });
+  assert.equal(mismatch.status, "unsupported");
+  assert.ok(mismatch.issues.some((issue) => issue.includes("not applicable")));
+  assert.equal(
+    registry.validate(current, {
+      applicability: { gameId: "fixture-game", rulesVersion: "rules-r1" },
+    }).status,
+    "supported",
+  );
+  assert.equal(registry.validate(current).status, "unsupported");
 });
 
 test("compatible revisions reuse the registered implementation validator", () => {

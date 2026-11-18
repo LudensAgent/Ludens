@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.1–L5.4 Complete / API Frozen；L5.5 S1–S5 Complete；L5.5 V3 Scope Complete（生产持久化部署 Deferred） |
-| 当前批次 | L5.0–L5.4 Complete；L5.5 S1–S5 Complete；V3-B1–B6 Complete |
+| 阶段 | L5.1–L5.4 Complete / API Frozen；L5.5 S1–S5、V3-B1–B6、C1–C4 Complete；L5.5 Final Acceptance & API Freeze 完成（生产持久化、真实 L4/L6/Adapter E2E 仍 Deferred） |
+| 当前批次 | L5.0–L5.4 Complete；L5.5 S1–S5、V3-B1–B6、C1–C4 Complete；Final Acceptance 完成 |
 | 分支 | `dev/cognitive-resources` |
 | 基线提交 | `ff8200450df94ceadf16f86e474dbe53d6af7f0f`（L5.4 post-freeze audit closure docs） |
 | 最后更新 | 2026-11-18，Asia/Shanghai |
@@ -2431,6 +2431,10 @@ Code Review
 | V3-B4 | Economic Cognition P1–P7（P3 复用既有 Project） | Complete（R1 CHANGES → R2 PASS） |
 | V3-B5 | Environment & Infrastructure Cognition（设施身份/结构/运行/生产/维护/诊断/改善/历史） | Complete |
 | V3-B6 | Construction domain planning 扩展、最终集成、持久化后端决策 | Complete |
+| V3-C1 | 独立审计 F01–F07 修复：deadline 取消、applicability、unknown 聚合、domain planner、coverage、持久化边界、Registry 组合 | Complete（R1 CHANGES → R2 PASS） |
+| V3-C2 | F08 stock-gap unknown→partial、F09 planner/blueprint domain 绑定、F10 经济/设施按需 Registry 组合 | Complete（R1 CHANGES → R2/R3 PASS） |
+| V3-C3 | F01 经济/设施结构化 domainResults 输出；F02 Planner 调用前复用 Extension applicability/compatibility 验证 | Complete（R1 CHANGES → R2 PASS） |
+| V3-C4 | F01 domainResults 结构化预算/截断；F02 低层 construction assembly 移出公共 barrel | Complete（R1 CHANGES → R2 PASS） |
 
 **V3 最终结论**
 
@@ -2445,6 +2449,9 @@ Code Review
 - 明确 Deferred：真实 L4/L6/Adapter 建造 E2E、生产持久化部署/迁移/备份、
   多进程存储锁与容量清理；ADR 0027 不声称生产就绪。
 - 未声称：每次查询同时激活全部经济模块；Facility 已作为 store 资产类型持久化。
+- **V3-C1 审计修复**：F01–F07 已实现并通过 R1 CHANGES → R2 PASS；StockPolicy/
+  BehavioralTrait 进入 asset store（当前 global-only），Facility 记录仍为
+  caller-owned；生产持久化部署与真实 L4/L6/Adapter E2E 继续 Deferred。
 
 **V3-B1 修改**
 
@@ -2747,3 +2754,183 @@ Code Review
 | R2 | PASS（修复后重审） | PASS（delta） | PASS（delta） | Standards R2 首判 CHANGES：storage snapshot 仍是调用方对象别名（浅冻结 wrapper），且 parser 未强制 unknowns/unsupported/estimate-incomplete⇒partial；judgement：ADR 错误码措辞、double cast、unused imports、known estimate `reason` 丢弃、root revision 可带 replan。修复后 gate 复审 PASS：深克隆+深冻结、parser 不完整⇒partial、root replan 拒绝、reason 保留、错误码文档一致。 |
 | R2 修复 | — | — | — | storage `parseSnapshot` 先 `structuredClone` 再 `deepFreeze`，测试深冻结与 mutation 不可见；parser 强制信息不完整⇒partial（含 unknown estimate），并有负向测试；root plan revision 禁止 replan；known estimate 保留 reason；ADR 统一 fail-closed 错误码；清理 casts/imports。 |
 | R3 | PASS | PASS（delta） | PASS（delta） | Standards gate 复审 PASS；Spec 确认 §8.1–8.9 仍满足，storage 隔离/partial 语义/root replan/reason 均验证；Design 无剩余发现。`information_incomplete` 文案已覆盖 estimate 不完整。 |
+
+### V3-C1 — 独立审计 F01–F07 修复
+
+审计结论：B1–B6 骨架与领域算法成立，但 F01–F04 为 P1 correctness/runtime，F05–F07 为 P2 边界/组合缺口。保留全部现有提交，新增收尾批次。
+
+**修复**
+
+- **F01 Registry deadline：** 每次 module 调用创建独立 `AbortController`；
+  caller signal 与内部 deadline 都 abort 它；timeout 后 `expired` 标记保证
+  晚到结果不被接受。issue 文本说明 cooperative cancellation。caller signal
+  不被内部 controller 反向 abort；每个调用独立 controller。
+- **F02 Blueprint applicability：** `resolve/assess/validate` 接受 trusted
+  `BlueprintValidationContext`；descriptor 声明 applicability 时要求
+  gameId/gameVersion/rulesVersion 精确匹配；缺 context →
+  `applicability_unknown`，不匹配 → `applicability_mismatch`，均 unsupported；
+  无 applicability 的 descriptor 保持通用。issue 区分 unknown/mismatch。
+- **F03 unknown 聚合：** operational `operational + unknown` → unknown；
+  明确 adverse 状态仍优先。maintenance `inspection-passed + unknown`（以及
+  repair 已验证但有 unknown）→ unknown；defect/overdue 仍优先。
+- **F04 Domain planner：** 新增 `ConstructionDomainPlanner`、
+  `ConstructionDomainPlanningRequest`、`ConstructionDomainPlanOutput` 与
+  `planConstructionWithDomainPlanner`；L5.5 把 blueprint/current state refs/
+  resource facts/knowledge refs/capability snapshot ref/constraints/evidence
+  交给 planner，planner 返回 phases/work items/validation/assumptions/unknowns/
+  unsupported，再由 core 校验/排序/组装。
+- **F05 Structure coverage：** 新增 `FacilityStructure.coverage`
+  （complete/partial/unknown）；仅 complete 时缺失组件进入
+  `removedComponentIds`，否则进入 `unconfirmedAbsentComponentIds`。
+- **F06 持久化边界：** `stock-policy`、`behavioral-trait` 加入
+  `CognitiveAssetStore`（含 revision ref/summary/restore 测试）；ADR 0027 新增
+  资产归属表；EconomicExperience 仍交 L5.1 Memory，personal candidate 不入库，
+  Facility 记录保持 caller-owned（未声称已持久化）。
+- **F07 Registry 组合：** 新增 `createEconomicCognitionModule` 与
+  `createEnvironmentCognitionModule`；composition 注入只读 state provider，
+  经 Registry 提供 context/evaluate，不绕过 Registry，也无采集/维修/执行 API。
+
+**测试**
+
+- `cognition-registry.test.ts`：deadline 后 module signal aborted、晚到结果丢弃。
+- `cognition-blueprint-extensions.test.ts`：applicability unknown/mismatch/
+  exact match、assess/validate 拒绝不适用扩展。
+- `cognition-environment.test.ts`：operational/maintenance mixed unknown。
+- `cognition-construction-domain.test.ts`：domain planner 接缝。
+- `cognition-storage.test.ts`：policy/trait 持久化与恢复。
+- `cognition-domain-modules.test.ts`：经济/设施模块经 Registry 组合、无条件伪装、
+  stock gap 输出与 global-only 说明。
+- 全量：capabilities 251、cognitive-resources 680、core 1859、execution 137。
+- 覆盖：registry 98.42/97.78；blueprint extensions 99.38/97.18；environment
+  assessment 100/100、facility 100/100；construction domain 100/91.80
+  （100 行/函数；剩余分支为 planner 可选输出的冗余组合，已由等价路径覆盖并
+  记录为例外）；store 99.71/98.65；economic module 100/98.00、
+  environment module 100/96.36（module 生命周期 stub 未计入函数覆盖）。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | PASS | CHANGES | Standards：economic module 非 satisfied stock-gap 分支未测且 ledger 覆盖率夸大；judgement：environment diagnostics 硬编码 providerId、缺少 caller signal/concurrency 测试、经济模块重复计算。Design：F01/F02/F04 PASS；F05 relation removal 未受 coverage 约束；F06 stock-policy/trait 无 owner scope 且未说明 global-only；F07 经济模块 uses/costFactors/stockPolicy 未影响输出。 |
+| R1 修复 | — | — | — | 新增 stock gap 正/负分支测试与 caller signal/并发 controller 测试；environment diagnostics 使用 `descriptor.id`；经济模块复用 assessment 并输出 uses/valuation/stock gap；新增 `unconfirmedAbsentRelationIds` 并受 coverageComplete 约束；ADR 0027/README 说明 stock-policy/trait global-only。 |
+| R2 | PASS | PASS（delta） | PASS | Standards/Design 复审确认：stock-gap 正/负分支、caller signal 与并发 controller 测试、diagnostics providerId、单次 assessment、类型检查与 680 测试均通过。Spec 确认 F01–F07 在代码中落实且无虚假 Complete 声明。剩余非阻塞：stock-gap finding 数量可更精确、module 生命周期 stub 函数覆盖 93.75%。 |
+
+### V3-C2 — 最终审计 F08–F10 修复
+
+审计结论：C1 后仍有 3 项正确性/组合边界；完成后不再新增 C3/C4，直接进入 L5.5 Final Acceptance & API Freeze。
+
+**修复**
+
+- **F08 Economic completeness：** `assessEconomics` 统一计算 findings 与
+  requiredUnknowns；completeness = availability 全 known + stock unknown gap 为 0 +
+  project unknown requirement 为 0 + candidate unknownCount 为 0 + unused supplied
+  inputs 为 0。任一必需 reserve 无快照/数量未知、candidate 仍有 unknown 或输入无法
+  消费时为 partial，不再出现 complete + unknown finding 矛盾；known shortage 明确
+  报告但不视为信息缺失。新增 unknown gap / known shortage / covered project /
+  candidate+unused 回归测试，并断言 complete 不含 unknown-confidence finding。
+- **F09 Planner domain binding：** blueprint 有 `domainExtension` 时 planner.domain 必须
+  精确匹配；无 domain extension 的通用 blueprint 只接受 `domain: "generic"`；其余
+  返回 `unsupported_operation`，无相似度/隐式 fallback。新增匹配、域不匹配、generic
+  不匹配测试。
+- **F10 按需组合：** 经济模块按 state 输入组合 P1 availability、P2 stock gap、
+  P3 project economy、P4 candidate unknowns、P5 Memory candidate、P6 personal
+  decision-needed、P7 trait review；设施模块组合 structure/operational/production/
+  maintenance/fault/improvement/history。缺失输入不执行对应能力。
+- 文档：ADR 0026 §2.12、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 684、core 1859、execution 137。
+- 覆盖（定向）：economic module 100/95.96、environment module 100/95.35、
+  construction domain 100/91.30；均为 100 行，未覆盖分支为可选输入/输出组合，
+  已记录为 branch 例外。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：F08/F10 缺单一 completeness seam；environment structure incomplete 仍可 complete；known status confidence 标为 unknown；需文档化 presence→capability 映射；补边界测试；F09 方向正确，建议 generic 常量。 |
+| R1 修复 | — | — | — | 抽取 `assessEconomics` 单 seam（availability/stock/project/findings/unused inputs）与 `assessFacility` 单 seam；structure coverage/unknown kinds 参与 complete；known status 使用 qualitative confidence；`GENERIC_PLANNER_DOMAIN` 常量；新增 unused input、structure partial/unknown-kind、idle production、contribution stock-gap diagnostics、older blueprint revision、propose-not-called 测试。 |
+| R2 | CHANGES | PASS（delta） | PASS | Standards：candidate unknowns 与 unused supplied inputs 未计入 completeness，complete 仍可与 unknown finding 共存；judgement：known stock/project shortage confidence、environment partial summary 缺触发项、unusedInputs 未消费。已修复：candidate/unused 计入 requiredUnknowns，known finding 使用 qualitative confidence，environment diagnosis/improvement 为已知 confidence，partial summary 列出 triggers；新增 complete⇒无 unknown finding 回归测试。 |
+| R3 | PASS | PASS | PASS | 最终 tree 确认：candidate/unused 计入 completeness，complete⇒无 unknown-confidence finding；known shortage qualitative；environment triggers/optional findings；684 tests、typecheck、覆盖数字一致。剩余为非阻塞文案/注释 polish。 |
+
+### L5.5 Final Acceptance & API Freeze
+
+C4 完成后不再增加批次。最终验收范围限定为已承诺的通用认知合同与领域能力；真实 L4/L6/Adapter 和生产持久化仍按既有 Deferred 记录。
+
+- **API freeze：** `@ludens/cognitive-resources/cognition`、`/cognition/economics`、`/cognition/environment`、`/cognition/construction` 的公共类型与函数按当前签名冻结；新增能力需单独 ADR。
+- **验证：** workspace typecheck 通过；capabilities 251、cognitive-resources 689、core 1859、execution 137 全部通过。
+- **Review：** B1–B6、C1–C4 均完成 `code-review`（Standards+Spec）与适用的 `codebase-design`；C4 最终 Standards/Spec/Design 均为 PASS。
+- **明确限制（不因冻结而消失）：** cooperative cancellation；StockPolicy/BehavioralTrait global-only；Facility 记录 caller-owned；EconomicExperience 仅生成 MemoryWriteInput；PersonalProject 持久化未实现；L7 生产 Runtime composition 未接线；真实建造 E2E、生产数据库迁移/备份/多进程锁 Deferred。
+- **非阻塞 polish（记录不阻塞冻结）：** economics evaluate diagnostic 文案仍偏窄；一处 completeness 注释略旧；environment partial trigger summary 无直接断言。
+
+### V3-C3 — Final Output & Extension Gate
+
+**修复**
+
+- **C3-F01 Structured output：** `CognitiveEvaluationResult.domainResults` 新增强类型
+  discriminated union（`economic`/`environment`），registry aggregate 保留
+  `domainResults[]`。经济模块输出 ResourceEconomyAssessment、可选 StockGapAssessment/
+  ProjectEconomyAssessment/EconomicCandidateComparison、Memory candidates、personal
+  candidates、trait assessments、experiences；设施模块输出 structure/operational/
+  production/maintenance/diagnosis/improvements/history。payload 只包含当次调用输入，
+  registry 校验 envelope 并 deepFreeze。
+- **C3-F02 Extension gate：** `planConstructionWithDomainPlanner` 新增
+  `DomainPlannerOptions { extensionRegistry?, validationContext? }`；在 `propose` 前对
+  引用的 blueprint revision 执行 B2 registry 的 validate（requirements、compatibility、
+  applicability、validators）。缺 registry 或 unsupported/invalid 返回
+  `unsupported_operation`，planner 不被调用；domain 精确匹配在 gate 之后。
+- 测试：opportunityCost/projectEconomy/memory/trait domainResults 断言；environment
+  domainResults 断言；aggregate domainResults；planner 缺 registry、applicability
+  mismatch、匹配 context 三种路径，mismatch 时 propose 调用计数为 0。
+- 文档：ADR 0026 §2.13、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 686、core 1859、execution 137。
+- 覆盖（定向）：economic module 100/96.40、environment module 100/96.00、
+  construction domain 100/92.00（branch 例外：gate 可选分支，已记录）。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：gate PASS；aggregate domainResults 缺 module provenance；contracts barrel 未导出 domain-results；validation 注释 overclaim；无 payload budget 却声称 bounded；建议复用 trait 类型。 |
+| R1 修复 | — | — | — | aggregate 改为 `{moduleId, result}[]`；`contracts/index.ts` 导出 domain-results；注释/ADR/README 改为 trusted module output + 无独立 payload budget（caller bound）；gate 明确 planner-only；`planConstructionFromProposal` 为 trusted assembly。Standards 追加：assessEconomics 复用 comparison/memory/trait，不再重复计算；补 invalid-extension、parser envelope、moduleId/order 测试；头注释修正；trait assessment 类型复用。 |
+| R2 | PASS | PASS | PASS | 最终确认：单 assessment bundle（findings/domainResults 同源）、invalid-extension 分支 propose 不调用、parser envelope/moduleId order、trait 类型复用；aggregate 双视图与无 payload budget 已文档化；coverage 100/96.40。 |
+
+### V3-C4 — Final Budget & API Boundary
+
+**修复**
+
+- **C4-F01 domainResults budget：** `CognitiveBudget` 增加可选
+  `maxResultBytes`（default 16 KiB / ceiling 256 KiB）与 `maxDomainResults`
+  （default 16 / ceiling 64）；parser/clampBudget 透传并校验。
+  `truncateDomainResults` 按 payload 顶层数组结构化截断，保留 moduleId/对象结构与
+  信息类型，不截断 JSON 字符串、不把 Opportunity Cost 压成总分；成功截断设置
+  envelope `truncated`/`omittedEntries` 与 diagnostics partial/truncated；无法安全
+  截断时丢弃该 payload 并报告 budget issue，findings 不丢失。
+- **C4-F02 public boundary：** `planConstructionFromProposal` 从
+  `cognition/construction` 公共 barrel 移除；测试改用内部 domain seam。公共调用方
+  必须经 `planConstructionWithDomainPlanner` 的 Extension Gate。
+- 测试：maxDomainResults 截断、findings 保留、moduleId/omittedEntries、两视图
+  深相等、diagnostics/status partial；byte 部分截断（payload 存活且满足上限）与
+  cannot-safely-truncate drop（两视图均移除 + issue）；budget parser 新字段/ceiling
+  与 truncated↔omittedEntries 一致性负例。
+- 文档：ADR 0026 §2.13/§2.14、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 689、core 1859、execution 137。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：capped payload 只进入扁平列表，modules[] 仍保留未截断结果；clamp 把缺省解析成 ceiling 而非 default；barrel fence 被表述成安全 gate；截断顺序/byte 分支未测。 |
+| R1 修复 | — | — | — | 截断一次后同时写入 module result 与扁平列表；clamp 缺省使用 DEFAULT（16 KiB/16）；文档改为 in-package trusted seam 而非安全 gate；记录截断顺序；parser 增加 truncated/omittedEntries 一致性；补 byte-drop、byte 部分截断与两视图一致测试；capped payload 深冻结。 |
+| R2 | PASS | PASS | PASS | 最终确认：结构化截断不伪造完整、不丢 findings、opportunityCost 不降级；双视图共享 capped 值；公共 barrel 不含低层 assembly；689 tests、typecheck、覆盖数字一致。 |
+| R3 | PASS | PASS | PASS | 复审 deep-import 绕过与双视图重复：低层 assembly 增加模块私有 gate ticket（伪造 marker 测试拒绝）；aggregate 仅保留单一 domainResults[]，module result 不再复制 payload；文档/注释更新，`reviseConstructionPlan` 的非 gate 路径记录为已知限制。689 tests、typecheck 通过。 |

@@ -33,6 +33,14 @@ import type {
   PlanAttempt,
   PlanAttemptStatus,
 } from "@ludens/cognitive-resources/cognition/assessment/types";
+import type {
+  BehavioralTrait,
+  StockPolicy,
+} from "@ludens/cognitive-resources/cognition/economics/types";
+import {
+  parseBehavioralTrait,
+  parseStockPolicy,
+} from "@ludens/cognitive-resources/cognition/economics/validation";
 import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
 import { parseCognitiveProject } from "@ludens/cognitive-resources/cognition/projects/validation";
 import { parsePlan } from "@ludens/cognitive-resources/cognition/planning/validation";
@@ -55,6 +63,8 @@ export const COGNITIVE_ASSET_TYPES = [
   "construction-plan",
   "assessment",
   "plan-attempt",
+  "stock-policy",
+  "behavioral-trait",
 ] as const;
 
 export type CognitiveAssetType = (typeof COGNITIVE_ASSET_TYPES)[number];
@@ -69,7 +79,9 @@ export type CognitiveAsset =
       readonly value: ConstructionPlan;
     }
   | { readonly type: "assessment"; readonly value: Assessment }
-  | { readonly type: "plan-attempt"; readonly value: PlanAttempt };
+  | { readonly type: "plan-attempt"; readonly value: PlanAttempt }
+  | { readonly type: "stock-policy"; readonly value: StockPolicy }
+  | { readonly type: "behavioral-trait"; readonly value: BehavioralTrait };
 
 export type CognitiveAssetStatus =
   | { readonly kind: "project"; readonly value: ProjectStatus }
@@ -196,6 +208,16 @@ function parseAssetValue(asset: CognitiveAsset): CognitiveAsset {
         type: "plan-attempt",
         value: parsePlanAttempt(asset.value, "asset.planAttempt"),
       };
+    case "stock-policy":
+      return {
+        type: "stock-policy",
+        value: parseStockPolicy(asset.value, "asset.stockPolicy"),
+      };
+    case "behavioral-trait":
+      return {
+        type: "behavioral-trait",
+        value: parseBehavioralTrait(asset.value, "asset.behavioralTrait"),
+      };
   }
 }
 
@@ -222,6 +244,8 @@ function assetRevision(asset: CognitiveAsset): string {
     case "plan":
     case "blueprint":
     case "construction-plan":
+    case "stock-policy":
+    case "behavioral-trait":
       return asset.value.currentRevisionId;
     case "design":
       return asset.value.revision;
@@ -258,6 +282,9 @@ function directProjectId(
       return asset.value.projectId;
     case "plan-attempt":
       return asset.value.projectId;
+    case "stock-policy":
+    case "behavioral-trait":
+      return undefined;
   }
 }
 
@@ -288,6 +315,18 @@ function assetTitle(asset: CognitiveAsset): string {
       );
     case "plan-attempt":
       return bounded(`Plan attempt ${asset.value.id}`, MAX_TITLE_CHARS);
+    case "stock-policy":
+      return bounded(`Stock policy ${asset.value.id}`, MAX_TITLE_CHARS);
+    case "behavioral-trait":
+      return bounded(
+        `Behavioral trait ${
+          currentRevision(
+            asset.value.revisions,
+            asset.value.currentRevisionId,
+          ).name
+        }`,
+        MAX_TITLE_CHARS,
+      );
   }
 }
 
@@ -322,6 +361,20 @@ function assetSummaryText(asset: CognitiveAsset): string {
       return asset.value.summary;
     case "plan-attempt":
       return `status ${asset.value.status}; ${asset.value.outcome.length} outcome refs; ${asset.value.blockers.length} blockers`;
+    case "stock-policy": {
+      const current = currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      );
+      return `status ${current.status}; ${current.targets.length} targets`;
+    }
+    case "behavioral-trait": {
+      const current = currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      );
+      return `status ${current.status}; ${current.contexts.length} contexts; ${current.supporting.length} supports; ${current.counter.length} counter-evidence`;
+    }
   }
 }
 
@@ -346,6 +399,8 @@ function assetStatus(
     case "construction-plan":
     case "design":
     case "blueprint":
+    case "stock-policy":
+    case "behavioral-trait":
       return undefined;
   }
 }
@@ -367,6 +422,8 @@ function assetUpdatedAt(asset: CognitiveAsset): number {
     case "plan":
     case "blueprint":
     case "construction-plan":
+    case "stock-policy":
+    case "behavioral-trait":
       return createdAtOfCurrent(asset.value);
     case "design":
       return asset.value.createdAt;
@@ -402,6 +459,16 @@ function assetEvidence(asset: CognitiveAsset): readonly EvidenceRef[] {
       return asset.value.evidence;
     case "plan-attempt":
       return [...asset.value.evidence, ...asset.value.outcome];
+    case "stock-policy":
+      return currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      ).evidence;
+    case "behavioral-trait":
+      return currentRevision(
+        asset.value.revisions,
+        asset.value.currentRevisionId,
+      ).evidence;
   }
 }
 
@@ -568,6 +635,11 @@ function outboundReferences(asset: CognitiveAsset): OutboundReference[] {
           : { projectId: asset.value.projectId }),
       }];
     case "design":
+      return [];
+    case "stock-policy":
+    case "behavioral-trait":
+      // Long-lived economic records carry evidence, not project targets; they
+      // do not establish cross-project structural references.
       return [];
   }
 }

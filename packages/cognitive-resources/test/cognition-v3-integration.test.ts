@@ -16,13 +16,13 @@ import {
   createStockPolicy,
   currentConstructionPlanRevision,
   diagnoseFault,
-  planConstructionFromProposal,
   replanConstructionPlan,
   reviseBlueprint,
   type Blueprint,
   type ConstructionTaskInput,
   type ResourceAmount,
 } from "@ludens/cognitive-resources/cognition";
+import { planConstructionFromProposal } from "@ludens/cognitive-resources/cognition/construction/domain";
 import { evidence } from "./cognition-test-helpers.ts";
 import { design, project } from "./cognition-asset-helpers.ts";
 

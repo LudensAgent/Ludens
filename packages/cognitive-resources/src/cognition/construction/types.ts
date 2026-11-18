@@ -517,6 +517,84 @@ export interface ComposeConstructionPlanInput {
   readonly proposal: ConstructionPlanProposal;
 }
 
+export const DOMAIN_PLANNING_REQUEST_KEYS = [
+  "blueprint",
+  "blueprintRef",
+  "currentStateRefs",
+  "resourceFacts",
+  "constraints",
+  "knowledgeRefs",
+  "capabilitySnapshotRef",
+  "evidence",
+  "maxTasks",
+] as const;
+
+/** Trusted inputs a domain planner needs to propose candidate work. */
+export interface ConstructionDomainPlanningRequest {
+  readonly blueprint: Blueprint;
+  readonly blueprintRef: ResourceRef;
+  readonly currentStateRefs: readonly ResourceRef[];
+  readonly resourceFacts: readonly ResourceFact[];
+  readonly constraints: readonly ConstructionConstraint[];
+  readonly knowledgeRefs: readonly ResourceRef[];
+  readonly capabilitySnapshotRef?: ResourceRef;
+  readonly evidence: readonly EvidenceRef[];
+  readonly maxTasks: number;
+}
+
+export const DOMAIN_PLAN_OUTPUT_KEYS = [
+  "phases",
+  "workItems",
+  "validation",
+  "assumptions",
+  "unknowns",
+  "unsupported",
+] as const;
+
+/** What a domain planner may propose; the core supplies trusted context. */
+export interface ConstructionDomainPlanOutput {
+  readonly phases: readonly ConstructionPhase[];
+  readonly workItems: readonly ConstructionTaskInput[];
+  readonly validation?: readonly ValidationCondition[];
+  readonly assumptions?: readonly PlanAssumption[];
+  readonly unknowns?: readonly PlanUnknown[];
+  readonly unsupported?: readonly PlanUnsupported[];
+}
+
+/** Domain value required when a blueprint declares no domain extension. */
+export const GENERIC_PLANNER_DOMAIN = "generic";
+
+/**
+ * A domain planning extension. It proposes decomposition and domain rules; it
+ * never executes, acquires resources or resolves a skill. The generic core
+ * validates and assembles the candidate plan.
+ */
+export interface ConstructionDomainPlanner {
+  readonly id: string;
+  readonly domain: string;
+  propose(
+    request: ConstructionDomainPlanningRequest,
+  ): ConstructionDomainPlanOutput;
+}
+
+export const PLAN_WITH_DOMAIN_PLANNER_INPUT_KEYS = [
+  "id",
+  "projectId",
+  "revisionId",
+  "revision",
+  "createdAt",
+  "request",
+] as const;
+
+export interface PlanWithDomainPlannerInput {
+  readonly id: string;
+  readonly projectId: string;
+  readonly revisionId: string;
+  readonly revision: string;
+  readonly createdAt: number;
+  readonly request: ConstructionDomainPlanningRequest;
+}
+
 export const REPLAN_CONSTRUCTION_PLAN_INPUT_KEYS = [
   "revisionId",
   "revision",

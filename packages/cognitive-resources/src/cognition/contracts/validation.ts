@@ -2,9 +2,10 @@
  * Runtime validation at the L5.5 trust boundary.
  *
  * TypeScript types are not a validation boundary. Module output is validated
- * again after every call so a buggy or malicious module cannot widen the
- * disclosure surface, invent unknown statuses, or smuggle untyped payloads.
- * Diagnostics reuse the frozen L5.0 `ResourceDiagnostics` parser.
+ * again after every call so unknown fields, unsupported statuses and malformed
+ * envelopes are rejected. `domainResults` payloads are the exception: they are
+ * trusted in-process module output typed at compile time, so only the envelope
+ * is checked and frozen. Diagnostics reuse the frozen L5.0 parser.
  */
 
 import {
@@ -17,6 +18,11 @@ import {
   type EvidenceRef,
   type ResourceDiagnostics,
 } from "@ludens/cognitive-resources/contracts";
+import {
+  COGNITIVE_DOMAIN_RESULTS_KEYS,
+  COGNITIVE_DOMAIN_RESULT_KINDS,
+  type CognitiveDomainResults,
+} from "@ludens/cognitive-resources/cognition/contracts/domain-results";
 import {
   COGNITIVE_ASSESSMENT_STATUSES,
   COGNITIVE_BUDGET_KEYS,
@@ -99,7 +105,7 @@ export function parseCognitiveBudget(
 ): CognitiveBudget {
   const object = readRecord(value, path);
   assertKnownKeys(object, COGNITIVE_BUDGET_KEYS, path);
-  const parsed = {
+  const parsed: CognitiveBudget = {
     maxDepth: readNonNegativeInteger(object.maxDepth, `${path}.maxDepth`),
     maxCandidates: readNonNegativeInteger(
       object.maxCandidates,
@@ -110,9 +116,26 @@ export function parseCognitiveBudget(
       object.maxAnalysisMs,
       `${path}.maxAnalysisMs`,
     ),
+    ...(object.maxResultBytes === undefined
+      ? {}
+      : {
+          maxResultBytes: readNonNegativeInteger(
+            object.maxResultBytes,
+            `${path}.maxResultBytes`,
+          ),
+        }),
+    ...(object.maxDomainResults === undefined
+      ? {}
+      : {
+          maxDomainResults: readNonNegativeInteger(
+            object.maxDomainResults,
+            `${path}.maxDomainResults`,
+          ),
+        }),
   };
   for (const key of COGNITIVE_BUDGET_KEYS) {
-    if (parsed[key] > COGNITIVE_BUDGET_LIMITS[key]) {
+    const value = parsed[key];
+    if (value !== undefined && value > COGNITIVE_BUDGET_LIMITS[key]) {
       throw invalid(
         `${path}.${key}`,
         `must be at most ${COGNITIVE_BUDGET_LIMITS[key]}`,
@@ -429,6 +452,55 @@ export function parseCognitiveEvaluationRequest(
   });
 }
 
+/**
+ * Envelope validation for module-produced typed payloads. Payloads are trusted
+ * in-process module output typed at compile time; this boundary validates the
+ * envelope (`kind` + object value) and freezes it. It does not independently
+ * re-parse every domain field, and `kind` is not yet bound to module identity.
+ */
+export function parseCognitiveDomainResults(
+  value: unknown,
+  path = "domainResults",
+): CognitiveDomainResults {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, COGNITIVE_DOMAIN_RESULTS_KEYS, path);
+  const kind = readOneOf(
+    object.kind,
+    COGNITIVE_DOMAIN_RESULT_KINDS,
+    `${path}.kind`,
+  );
+  const payload = readRecord(object.value, `${path}.value`);
+  const truncated =
+    object.truncated === undefined
+      ? undefined
+      : readBoolean(object.truncated, `${path}.truncated`);
+  const omittedEntries =
+    object.omittedEntries === undefined
+      ? undefined
+      : readNonNegativeInteger(
+          object.omittedEntries,
+          `${path}.omittedEntries`,
+        );
+  if (truncated === true && omittedEntries === undefined) {
+    throw invalid(
+      `${path}.omittedEntries`,
+      "is required when the payload is truncated",
+    );
+  }
+  if (truncated !== true && omittedEntries !== undefined) {
+    throw invalid(
+      `${path}.truncated`,
+      "must be true when omittedEntries is present",
+    );
+  }
+  return deepFreeze({
+    kind,
+    value: payload,
+    ...(truncated === undefined ? {} : { truncated }),
+    ...(omittedEntries === undefined ? {} : { omittedEntries }),
+  } as CognitiveDomainResults);
+}
+
 export function parseCognitiveEvaluationResult(
   value: unknown,
   path = "result",
@@ -436,6 +508,10 @@ export function parseCognitiveEvaluationResult(
   const object = readRecord(value, path);
   assertKnownKeys(object, COGNITIVE_EVALUATION_RESULT_KEYS, path);
   const diagnostics = readOptionalDiagnostics(object, path);
+  const domainResults =
+    object.domainResults === undefined
+      ? undefined
+      : parseCognitiveDomainResults(object.domainResults, `${path}.domainResults`);
   return deepFreeze({
     status: readOneOf(
       object.status,
@@ -451,6 +527,7 @@ export function parseCognitiveEvaluationResult(
     references: parseEvidenceArray(object.references, `${path}.references`),
     confidence: parseConfidence(object.confidence, `${path}.confidence`),
     ...(diagnostics === undefined ? {} : { diagnostics }),
+    ...(domainResults === undefined ? {} : { domainResults }),
   });
 }
 

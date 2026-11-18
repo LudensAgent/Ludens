@@ -62,7 +62,7 @@ ADR update. Parsers reject unknown fields; they never silently drop them.
 | `@ludens/cognitive-resources/world` | `WorldModelProvider`, World identity/entity/object refs, observations/retractions, origin and knowledge-state semantics, revisions/changes, bounded queries and runtime parsers (contracts only; SQLite stays behind `./world-sqlite`) |
 | `@ludens/cognitive-resources/world-sqlite` | `createSqliteWorldStore` and `SqliteWorldStoreOptions`; `WorldStore` port types; explicit SQLite implementation of accepted facts, current projection, changes, revisions and source cursors (see ADR 0023) |
 | `@ludens/cognitive-resources/spatial` | L5.4 V2 general spatial cognition: `SpatialScope`/`SpatialFrame`/representation/limits, read-only `SpatialFactsPort`, representation-aware analyzers, projection/entity/assessment and query/result types, organization, identity registry, invalidation tracker, historical comparison, interpretation ports, runtime parsers, `createSpatialFactsBridge` and `deriveSpatialReadLimits` (Adapter mappings live in Core; see ADR 0025) |
-| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan with domain-planner proposals, partial replanning and blueprint-impact analysis, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the `CognitiveAssetStorage` port with a JSON-file candidate, the read-only `createCognitiveAssetProvider`, Blueprint extensions, Economic Cognition P1–P7 and Environment & Infrastructure Cognition (Core P3/P7 mappings live in Core; see ADR 0026/0027) |
+| `@ludens/cognitive-resources/cognition` | L5.5 General Cognitive Core: `CognitiveModule`/registry, Project/Milestone/Blocker/Progress, immutable Plan/DesignStudy/Blueprint revisions, ConstructionPlan with domain-planner proposals, partial replanning and blueprint-impact analysis, Assessment/PlanAttempt, `createInMemoryCognitiveAssetStore` and the `CognitiveAssetStorage` port with a JSON-file candidate, the read-only `createCognitiveAssetProvider`, Blueprint extensions, Economic Cognition P1–P7, Environment & Infrastructure Cognition, domain planners and Registry-backed economic/environment modules (Core P3/P7 mappings live in Core; see ADR 0026/0027) |
 | `@ludens/cognitive-resources/cognition/economics` | Economic Cognition P1–P7: resource availability/uses/valuation factors, opportunity-cost comparison, revisioned stock policy/gaps, project-economy analysis, Memory write candidates, personal-project decisions and revisable behavioral traits |
 | `@ludens/cognitive-resources/cognition/environment` | Environment & Infrastructure Cognition: evidence-backed facility identity/structure and structure-change comparison, operational/production/maintenance state aggregation, multi-cause fault diagnosis with counter-evidence, improvement and maintenance candidates (suggested only), and append-only facility history |
 
@@ -303,27 +303,79 @@ goal system and not a gameplay strategy library.
   resource estimate still contains unknown entries (truncation remains a
   separate `truncated` flag);
   `analyzeConstructionImpact` marks targets and dependents of a blueprint
-  change without switching or replanning automatically. Capabilities are names
-  and constraints only; no skill id is resolved and no L6 registry is imported.
+  change without switching or replanning automatically. A
+  `ConstructionDomainPlanner` receives the blueprint, current-state refs,
+  resource facts, knowledge refs, capability snapshot ref, constraints and
+  evidence, and proposes phases/work items/unknowns; the core validates and
+  assembles. Before `propose` runs, a blueprint that declares extensions is
+  assessed/validated through the Blueprint Extension Registry (requirements,
+  compatibility, applicability, validators); a missing registry or non-supported
+  result returns `unsupported_operation` without calling the planner. This gate
+  applies to the planner entry; `planConstructionFromProposal` is an
+  in-package trusted-composition seam and is not re-exported from the public
+  construction barrel. The wildcard deep path is an internal seam, not a package
+  ACL; deep-import assembly of an extension-declaring blueprint is rejected
+  without the module-private gate ticket issued by the planner path. The
+  low-level `reviseConstructionPlan` remains a trusted-composition path and does
+  not run the registry gate itself. A
+  blueprint with `domainExtension` then requires a planner whose `domain`
+  matches exactly; a generic blueprint accepts only a
+  `domain: "generic"` planner. Capabilities are names and constraints only; no
+  skill id is resolved and no L6 registry is imported.
 - **Economic cognition:** `./cognition/economics` adds P1 resource availability and
   valuation factors, P4 opportunity-cost comparison, P2 revisioned stock policy
   gaps, P3 project-economy analysis, P5 Memory write candidates, P6 personal
   project decisions and P7 revisable traits. Unknown is not zero, committed is
   not free, no candidate is auto-ranked, and no function gathers, allocates,
-  executes or changes project/goal state.
+  executes or changes project/goal state. `createEconomicCognitionModule`
+  composes available P1–P7 inputs behind the Registry: availability, stock
+  gaps, project economy, candidate unknowns, Memory candidates,
+  personal-project decisions and trait review. Unknown stock gaps and unknown
+  project requirements, candidate unknowns and supplied-but-unused inputs make
+  the evaluation `partial`; a known shortage is reported without being treated
+  as missing information. One `assessEconomics` seam derives findings and
+  completeness from the supplied inputs; combinations that cannot be consumed
+  (commitments without a project) are reported as `economic.input.unused`
+  rather than dropped. `complete` never coexists with an unknown-confidence
+  finding. StockPolicy and
+  BehavioralTrait are long-lived store asset types (currently global-only,
+  without owner scope), EconomicExperience remains a Memory write candidate,
+  and personal-project candidates stay L7 decisions.
 - **Environment & infrastructure:** `./cognition/environment` adds evidence-backed
   facility identity/structure, operational/production/maintenance state,
   multi-cause fault diagnosis, suggested improvement candidates and append-only
   history. Facilities reference spatial/world/knowledge assets rather than
   copying them; no maintenance, harvest or repair action is triggered.
+  `operational + unknown` never reports operational, `inspection-passed +
+  unknown` never reports ok, and a missing component is `removed` only under
+  complete structure coverage; otherwise it is unconfirmed absent.
+  `createEnvironmentCognitionModule` exposes structure/operational/production/
+  maintenance/fault/improvement/history through the Registry when the
+  composition supplies them; missing inputs are not silently analyzed. A
+  supplied structure with partial/unknown coverage or unknown component kinds
+  makes the evaluation partial even when operation looks normal. Facility
+  records remain caller-owned; they are not store asset types.
 - **Invocation:** `createCognitiveInvocationPort` is the explicit Core consumer for
   registered modules. It accepts typed `context`/`evaluate`/`reflect`/`event`
   operations, optional module versions, budget and cancellation; it rejects
   unregistered and version-mismatched modules; inactive modules are not run and
   surface as a partial diagnostic. Calls are serialized per port.
   It never creates an AgentLoop or Tool Registry, and P3/P7 reads never invoke it.
-  Cancellation is cooperative, resource ports are composition-bound, and wiring
-  the port into an L7 runtime remains a deferred integration step.
+  Each module call gets its own `AbortController`; the caller signal and the
+  internal `maxAnalysisMs` deadline both abort it, and late results are
+  discarded. Cancellation remains cooperative: modules that ignore the signal
+  may keep running, which the timeout issue states explicitly. One call's
+  controller never aborts another call or the shared caller signal. Evaluation
+  results may carry a typed `domainResults` payload (e.g. full opportunity-cost
+  comparison, project requirements/conflicts, facility states); the aggregate
+  preserves them per module so L7 can consume domain results directly without
+  parsing prose. Payloads live only on the aggregate `domainResults[]` (with
+  `moduleId`); `modules[].result` keeps status/summary and does not duplicate the
+  payload, so serialization does not double it. The registry applies
+  `maxResultBytes`/`maxDomainResults` (optional budget fields) with structural
+  array truncation and `truncated`/`omittedEntries`; findings are never dropped
+  because a payload was pruned. Wiring the
+  port into an L7 runtime remains a deferred integration step.
 - **Store and provider:** `createInMemoryCognitiveAssetStore` validates every
   put, keeps append-only snapshots, supports exact/latest reads, bounded
   summary queries, cursor pagination and snapshot/restore recovery. Identical
@@ -364,7 +416,11 @@ goal system and not a gameplay strategy library.
   validators return `unsupported`. Layered components require an explicit
   `levelRef`; level is never inferred from bounds. Revisions may declare a
   coarse-to-fine `detailLevel`, and a Project may bind an exact
-  `currentBlueprintRef`.
+  `currentBlueprintRef`. A descriptor's `applicability` is exact-match metadata:
+  a matching trusted game/rules context is required for `supported`; missing
+  context is `applicability_unknown` and a mismatch is
+  `applicability_mismatch`, never silently supported. Descriptors without
+  applicability remain general.
 
 ## Domain extensibility
 

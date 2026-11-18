@@ -20,6 +20,7 @@ import type {
   FacilityLifecycleStatus,
   FacilityRelation,
   FacilityStructure,
+  FacilityStructureCoverage,
   FaultCauseCandidate,
   FaultDiagnosisInput,
   ImprovementCandidate,
@@ -38,6 +39,7 @@ import {
   COMPONENT_OBSERVATION_STATES,
   FACILITY_HISTORY_EVENT_KINDS,
   FACILITY_LIFECYCLE_STATUSES,
+  FACILITY_STRUCTURE_COVERAGE_STATUSES,
   IMPROVEMENT_KINDS,
   MAINTENANCE_SIGNAL_KINDS,
   MAINTENANCE_URGENCIES,
@@ -105,8 +107,15 @@ const FACILITY_STRUCTURE_KEYS = [
   "components",
   "relations",
   "unknownComponentKinds",
+  "coverage",
   "evidence",
   "asOf",
+] as const;
+
+const FACILITY_STRUCTURE_COVERAGE_KEYS = [
+  "status",
+  "unobservedSpatialRefs",
+  "note",
 ] as const;
 
 const OPERATIONAL_OBSERVATION_KEYS = [
@@ -324,6 +333,31 @@ export function parseFacilityIdentity(
   });
 }
 
+function parseFacilityStructureCoverage(
+  value: unknown,
+  path: string,
+): FacilityStructureCoverage {
+  const object = readRecord(value, path);
+  assertKnownKeys(object, FACILITY_STRUCTURE_COVERAGE_KEYS, path);
+  const note = readOptionalString(object, "note", path, MAX_TEXT_CHARS);
+  return deepFreeze({
+    status: readOneOf(
+      object.status,
+      FACILITY_STRUCTURE_COVERAGE_STATUSES,
+      `${path}.status`,
+    ),
+    ...(object.unobservedSpatialRefs === undefined
+      ? {}
+      : {
+          unobservedSpatialRefs: parseResourceRefArray(
+            object.unobservedSpatialRefs,
+            `${path}.unobservedSpatialRefs`,
+          ),
+        }),
+    ...(note === undefined ? {} : { note }),
+  });
+}
+
 export function parseFacilityStructure(
   value: unknown,
   path = "structure",
@@ -373,6 +407,13 @@ export function parseFacilityStructure(
       );
     }
   });
+  const coverage =
+    object.coverage === undefined
+      ? undefined
+      : parseFacilityStructureCoverage(
+          object.coverage,
+          `${path}.coverage`,
+        );
   return deepFreeze({
     facilityId: readBoundedString(
       object.facilityId,
@@ -387,6 +428,7 @@ export function parseFacilityStructure(
       MAX_ARRAY_ENTRIES,
       MAX_TEXT_CHARS,
     ),
+    ...(coverage === undefined ? {} : { coverage }),
     evidence: parseEvidenceArray(object.evidence, `${path}.evidence`),
     asOf: readNonNegativeInteger(object.asOf, `${path}.asOf`),
   });

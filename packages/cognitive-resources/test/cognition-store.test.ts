@@ -50,6 +50,8 @@ test("asset store assigns exact refs and resolves every asset type", () => {
     "rev-1",
     "a1",
     "t2",
+    "policy-r1",
+    "trait-r1",
   ] as const;
   const refs = assets.map((asset, index) => {
     const ref = assetStore.put(asset);
@@ -195,7 +197,7 @@ test("asset queries return bounded summaries and paginate deterministically", ()
 
   assert.deepEqual(
     all.items.map((item) => item.updatedAt),
-    [2, 1, 1, 1, 1, 1, 1],
+    [2, 1, 2, 1, 1, 1, 1, 1, 1],
   );
   const byType = new Map(all.items.map((item) => [item.type, item]));
   assert.deepEqual(byType.get("project")?.status, {
@@ -265,17 +267,28 @@ test("asset queries return bounded summaries and paginate deterministically", ()
   assert.equal(third.nextCursor, "6");
   assert.equal(third.truncated, true);
   const fourth = assetStore.query({ limit: 2, cursor: third.nextCursor });
-  assert.equal(fourth.items.length, 1);
-  assert.equal(fourth.nextCursor, undefined);
-  assert.equal(fourth.truncated, false);
+  assert.equal(fourth.items.length, 2);
+  assert.equal(fourth.nextCursor, "8");
+  assert.equal(fourth.truncated, true);
+  const fifth = assetStore.query({ limit: 2, cursor: fourth.nextCursor });
+  assert.equal(fifth.items.length, 1);
+  assert.equal(fifth.nextCursor, undefined);
+  assert.equal(fifth.truncated, false);
   assert.deepEqual(
-    [...first.items, ...second.items, ...third.items, ...fourth.items].map(
-      (item) => item.ref,
-    ),
+    [
+      ...first.items,
+      ...second.items,
+      ...third.items,
+      ...fourth.items,
+      ...fifth.items,
+    ].map((item) => item.ref),
     all.items.map((item) => item.ref),
   );
 
-  assert.deepEqual(refs.map((ref) => ref.providerId), Array(7).fill("cognitive"));
+  assert.deepEqual(
+    refs.map((ref) => ref.providerId),
+    Array(assets.length).fill("cognitive"),
+  );
 });
 
 test("asset queries break timestamp ties by insertion order", () => {

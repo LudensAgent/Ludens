@@ -127,14 +127,18 @@ export function inferBehavioralTraitCandidate(
   return createBehavioralTrait({ id: input.id, revision });
 }
 
-export function assessBehavioralTrait(trait: BehavioralTrait): {
+export interface BehavioralTraitAssessment {
   readonly status: BehavioralTraitRevision["status"];
   readonly supporting: number;
   readonly counter: number;
   readonly contexts: readonly string[];
   readonly confidence: BehavioralTraitRevision["confidence"];
   readonly strength?: number;
-} {
+}
+
+export function assessBehavioralTrait(
+  trait: BehavioralTrait,
+): BehavioralTraitAssessment {
   const revision = currentBehavioralTraitRevision(trait);
   return {
     status: revision.status,

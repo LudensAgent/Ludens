@@ -67,6 +67,11 @@ export type BlueprintExtensionDescriptor =
     readonly description?: string;
   };
 
+export type BlueprintExtensionUnsupportedReason =
+  | "not_registered"
+  | "applicability_unknown"
+  | "applicability_mismatch";
+
 export type BlueprintExtensionSupport =
   | {
       readonly status: "supported";
@@ -76,6 +81,7 @@ export type BlueprintExtensionSupport =
   | {
       readonly status: "unsupported";
       readonly compatibility: "unknown";
+      readonly reason: BlueprintExtensionUnsupportedReason;
       readonly descriptor?: never;
     };
 
@@ -125,8 +131,12 @@ export interface BlueprintExtensionRegistry {
   register(descriptor: BlueprintExtensionDescriptor): void;
   resolve(
     requirement: BlueprintExtensionRequirement,
+    context?: BlueprintValidationContext,
   ): BlueprintExtensionSupport;
-  assess(revision: BlueprintRevision): BlueprintExtensionAssessment;
+  assess(
+    revision: BlueprintRevision,
+    context?: BlueprintValidationContext,
+  ): BlueprintExtensionAssessment;
   validate(
     revision: BlueprintRevision,
     context?: BlueprintValidationContext,
@@ -411,16 +421,54 @@ export function createBlueprintExtensionRegistry(
     validators.set(key, byLayer);
   }
 
+  /**
+   * Applicability is exact-match metadata. A descriptor that declares a
+   * game/rules scope is supported only when the caller supplies a matching
+   * trusted context; missing context is `applicability_unknown`, never
+   * silently treated as applicable. Descriptors without applicability are
+   * general and remain supported without context.
+   */
+  function applicabilityOf(
+    descriptor: BlueprintExtensionDescriptor,
+    context: BlueprintValidationContext | undefined,
+  ): "applicable" | "unknown" | "mismatch" {
+    const declared = descriptor.applicability;
+    if (declared === undefined) {
+      return "applicable";
+    }
+    const current = context?.applicability;
+    if (current === undefined) {
+      return "unknown";
+    }
+    for (const key of [
+      "gameId",
+      "gameVersion",
+      "rulesVersion",
+    ] as const) {
+      const expected = declared[key];
+      if (expected !== undefined && expected !== current[key]) {
+        return "mismatch";
+      }
+    }
+    return "applicable";
+  }
+
   function resolve(
     requirement: BlueprintExtensionRequirement,
+    context?: BlueprintValidationContext,
   ): BlueprintExtensionSupport {
+    let inapplicable: "unknown" | "mismatch" | undefined;
     const exact = descriptors.get(keyOf(requirement));
     if (exact !== undefined) {
-      return {
-        status: "supported",
-        compatibility: "exact",
-        descriptor: exact,
-      };
+      const applicable = applicabilityOf(exact, context);
+      if (applicable === "applicable") {
+        return {
+          status: "supported",
+          compatibility: "exact",
+          descriptor: exact,
+        };
+      }
+      inapplicable = applicable;
     }
     for (const descriptor of descriptors.values()) {
       if (
@@ -433,14 +481,43 @@ export function createBlueprintExtensionRegistry(
           requirement.schemaRevision,
         ) === true
       ) {
-        return {
-          status: "supported",
-          compatibility: "compatible",
-          descriptor,
-        };
+        const applicable = applicabilityOf(descriptor, context);
+        if (applicable === "applicable") {
+          return {
+            status: "supported",
+            compatibility: "compatible",
+            descriptor,
+          };
+        }
+        inapplicable ??= applicable;
       }
     }
-    return { status: "unsupported", compatibility: "unknown" };
+    return {
+      status: "unsupported",
+      compatibility: "unknown",
+      reason:
+        inapplicable === "unknown"
+          ? "applicability_unknown"
+          : inapplicable === "mismatch"
+            ? "applicability_mismatch"
+            : "not_registered",
+    };
+  }
+
+  function unsupportedIssue(
+    requirement: BlueprintExtensionRequirement,
+    support: BlueprintExtensionSupport,
+  ): string {
+    if (support.status === "supported") {
+      return "";
+    }
+    if (support.reason === "applicability_unknown") {
+      return `${requirement.kind} ${requirement.id}@${requirement.schemaRevision} has unverified applicability: no trusted game/rules context was supplied`;
+    }
+    if (support.reason === "applicability_mismatch") {
+      return `${requirement.kind} ${requirement.id}@${requirement.schemaRevision} is not applicable to the current game/rules environment`;
+    }
+    return `${requirement.kind} ${requirement.id}@${requirement.schemaRevision} is not supported`;
   }
 
   function collect(
@@ -448,6 +525,7 @@ export function createBlueprintExtensionRegistry(
     seen: Set<string>,
     output: Map<string, BlueprintExtensionRequirement>,
     issues: string[],
+    context: BlueprintValidationContext | undefined,
   ): void {
     const key = keyOf(requirement);
     if (seen.has(key)) {
@@ -455,23 +533,22 @@ export function createBlueprintExtensionRegistry(
     }
     seen.add(key);
     output.set(key, requirement);
-    const support = resolve(requirement);
+    const support = resolve(requirement, context);
     if (support.descriptor?.requires === undefined) {
       return;
     }
     for (const dependency of support.descriptor.requires) {
-      const dependencySupport = resolve(dependency);
+      const dependencySupport = resolve(dependency, context);
       if (dependencySupport.status === "unsupported") {
-        issues.push(
-          `${dependency.kind} ${dependency.id}@${dependency.schemaRevision} is not supported`,
-        );
+        issues.push(unsupportedIssue(dependency, dependencySupport));
       }
-      collect(dependency, seen, output, issues);
+      collect(dependency, seen, output, issues, context);
     }
   }
 
   function assessRevision(
     revision: BlueprintRevision,
+    context?: BlueprintValidationContext,
   ): BlueprintExtensionAssessment {
     const requirements = blueprintExtensionRequirements(revision);
     if (requirements.length === 0) {
@@ -480,19 +557,17 @@ export function createBlueprintExtensionRegistry(
     const issues: string[] = [];
     const collected = new Map<string, BlueprintExtensionRequirement>();
     for (const requirement of requirements) {
-      const support = resolve(requirement);
+      const support = resolve(requirement, context);
       if (support.status === "unsupported") {
-        issues.push(
-          `${requirement.kind} ${requirement.id}@${requirement.schemaRevision} is not supported`,
-        );
+        issues.push(unsupportedIssue(requirement, support));
       }
-      collect(requirement, new Set(), collected, issues);
+      collect(requirement, new Set(), collected, issues, context);
     }
     return {
       status: issues.length === 0 ? "supported" : "unsupported",
       requirements: [...collected.values()].map((requirement) => ({
         requirement,
-        support: resolve(requirement),
+        support: resolve(requirement, context),
       })),
       issues: [...new Set(issues)].slice(0, MAX_FINDINGS),
     };
@@ -519,7 +594,7 @@ export function createBlueprintExtensionRegistry(
       revision: BlueprintRevision,
       context: BlueprintValidationContext = {},
     ): BlueprintExtensionValidationResult {
-      const assessment = assessRevision(revision);
+      const assessment = assessRevision(revision, context);
       if (assessment.status === "unsupported") {
         return {
           status: "unsupported",

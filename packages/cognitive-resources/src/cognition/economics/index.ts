@@ -10,3 +10,4 @@ export * from "@ludens/cognitive-resources/cognition/economics/project-economy";
 export * from "@ludens/cognitive-resources/cognition/economics/experience";
 export * from "@ludens/cognitive-resources/cognition/economics/personal-projects";
 export * from "@ludens/cognitive-resources/cognition/economics/traits";
+export * from "@ludens/cognitive-resources/cognition/economics/module";

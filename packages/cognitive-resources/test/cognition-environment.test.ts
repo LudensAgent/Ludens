@@ -271,6 +271,7 @@ test("structure changes are derived from two observations without mutation", () 
       },
     ],
     unknownComponentKinds: ["pump"],
+    coverage: { status: "complete" },
     evidence: [evidence("after"), evidence("before")],
     asOf: 2,
   });
@@ -287,6 +288,18 @@ test("structure changes are derived from two observations without mutation", () 
   assert.equal(change.evidence.length, 4);
   assert.equal(change.previousAsOf, 1);
   assert.equal(change.currentAsOf, 2);
+  // Partial coverage cannot prove removal; the component stays unconfirmed.
+  const partial = compareFacilityStructures(before, {
+    ...after,
+    coverage: {
+      status: "partial",
+      unobservedSpatialRefs: [SPATIAL_ENTITY],
+    },
+  });
+  assert.deepEqual(partial.removedComponentIds, []);
+  assert.deepEqual(partial.unconfirmedAbsentComponentIds, ["water"]);
+  assert.deepEqual(partial.removedRelationIds, []);
+  assert.deepEqual(partial.unconfirmedAbsentRelationIds, ["flow"]);
   // The change is a new record; both observations keep their components.
   assert.equal(before.components.length, 2);
   assert.equal(after.components.length, 2);
@@ -385,6 +398,24 @@ test("operational state separates unknown, stale, degraded and damaged", () => {
   ]);
   assert.equal(conflict.status, "degraded");
   assert.equal(conflict.reasons.length, 1);
+
+  // An unknown observation prevents claiming a complete operational state.
+  const mixedUnknown = assessOperationalState("f", [
+    { id: "o1", status: "operational", observedAt: 2, evidence: [] },
+    { id: "o2", status: "unknown", observedAt: 3, evidence: [] },
+  ]);
+  assert.equal(mixedUnknown.status, "unknown");
+  assert.ok(mixedUnknown.reasons.includes(
+    "operational and unknown observations are mixed",
+  ));
+  // A definite adverse state remains adverse despite another unknown.
+  assert.equal(
+    assessOperationalState("f", [
+      { id: "o1", status: "damaged", observedAt: 2, evidence: [] },
+      { id: "o2", status: "unknown", observedAt: 3, evidence: [] },
+    ]).status,
+    "damaged",
+  );
 });
 
 test("production state keeps input availability and observed output distinct", () => {
@@ -514,6 +545,42 @@ test("maintenance state never treats repair evidence as verified recovery", () =
     },
   ]);
   assert.equal(ok.status, "ok");
+  // A passed inspection plus an unknown signal is not a complete "ok".
+  assert.equal(
+    assessMaintenanceState("f", [
+      {
+        id: "inspection",
+        kind: "inspection-passed",
+        observedAt: 2,
+        evidence: [evidence("inspection")],
+      },
+      {
+        id: "unknown",
+        kind: "unknown",
+        observedAt: 3,
+        evidence: [],
+      },
+    ]).status,
+    "unknown",
+  );
+  // A definite defect still dominates an unknown signal.
+  assert.equal(
+    assessMaintenanceState("f", [
+      {
+        id: "defect",
+        kind: "known-defect",
+        observedAt: 2,
+        evidence: [evidence("defect")],
+      },
+      {
+        id: "unknown",
+        kind: "unknown",
+        observedAt: 3,
+        evidence: [],
+      },
+    ]).status,
+    "repair-required",
+  );
   // A later inspection verifies recovery; an earlier one cannot.
   assert.equal(
     assessMaintenanceState("f", [
