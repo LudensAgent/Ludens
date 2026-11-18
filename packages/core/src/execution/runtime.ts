@@ -10,6 +10,12 @@ import {
   deriveIdempotencyKey,
   type ExecutionJournal,
 } from "@ludens/core/execution/journal.ts";
+import {
+  createProgressIngress,
+  type ExecutionProgressIngressMetrics,
+  type ExecutionProgressIngressOutcome,
+  type ExecutionProgressIngressShutdownResult,
+} from "@ludens/core/execution/progress-ingress.ts";
 import type { ExecutionRegistry } from "@ludens/core/execution/registry.ts";
 import type {
   ExecutionAccessContext,
@@ -80,6 +86,25 @@ export interface ExecutionRuntimeOptions {
    * delivery check.
    */
   onNotice?: (executionId: string) => void;
+
+  /**
+   * Observability hook for the bounded ingress. It reports pending counts,
+   * bytes, high-water marks and coalesced/dropped/write counters; it never
+   * changes event handling.
+   */
+  onProgressIngress?: (metrics: ExecutionProgressIngressMetrics) => void;
+
+  /** Bound on shutdown draining; undrained events become explicit drops. */
+  progressIngressShutdownTimeoutMs?: number;
+
+  /**
+   * Observability hook for the bounded shutdown outcome. `incomplete` means
+   * an in-flight writer may still settle after shutdown returns; its
+   * `whenSettled` promise is the explicit completion point.
+   */
+  onProgressIngressShutdown?: (
+    result: ExecutionProgressIngressShutdownResult
+  ) => void;
 }
 
 function isAborted(signal: AbortSignal | undefined): boolean {
@@ -414,6 +439,7 @@ export function createExecutionRuntime(
   const binding = validateExecutionBinding(port.binding);
   const locks = new Map<string, Promise<unknown>>();
   let shutDown = false;
+  let lastIngressShutdown: ExecutionProgressIngressShutdownResult | null = null;
   let admissionPaused = false;
 
   const remember = async (
@@ -787,10 +813,12 @@ export function createExecutionRuntime(
    */
   const applyProgress = async (
     event: ExternalExecutionEvent
-  ): Promise<void> => {
+  ): Promise<ExecutionProgressIngressOutcome> => {
     const evidence = event.progress;
-    if (evidence === undefined) return;
-    await withExecutionLock(event.executionId, async () => {
+    if (evidence === undefined) return { kind: "ignored", reason: "other" };
+    return await withExecutionLock(
+      event.executionId,
+      async (): Promise<ExecutionProgressIngressOutcome> => {
       const record = await journal.get(event.executionId);
       if (record === null) {
         throw new ExecutionError(
@@ -832,7 +860,7 @@ export function createExecutionRuntime(
           "progress_after_terminal",
           `progress ${evidence.eventId} arrived after the execution was closed`
         );
-        return;
+        return { kind: "ignored", reason: "terminal" };
       }
       const history = record.progressHistory;
       if (
@@ -843,7 +871,7 @@ export function createExecutionRuntime(
           "progress_ignored",
           `progress ${evidence.eventId} was already persisted`
         );
-        return;
+        return { kind: "ignored", reason: "duplicate" };
       }
       // P6 owns the durable revision. The incoming revision is only an
       // ordering hint: an L4 process restart can reset its counter, so the
@@ -860,6 +888,16 @@ export function createExecutionRuntime(
         callId: evidence.callId,
         path: evidence.path,
         operationSequence: evidence.operationSequence,
+        ...(evidence.firstOperationSequence === undefined
+          ? {}
+          : { firstOperationSequence: evidence.firstOperationSequence }),
+        ...(evidence.coalescedCount === undefined
+          ? {}
+          : { coalescedCount: evidence.coalescedCount }),
+        ...(evidence.gaps === undefined ? {} : { gaps: evidence.gaps }),
+        ...(evidence.gapSummaryTruncated === true
+          ? { gapSummaryTruncated: true }
+          : {}),
         ...(evidence.stage === undefined ? {} : { stage: evidence.stage }),
         ...(evidence.fraction === undefined
           ? {}
@@ -898,87 +936,93 @@ export function createExecutionRuntime(
       };
       await journal.compareAndSet(next, record.version);
       await remember(next);
-    });
+      return { kind: "persisted" };
+      }
+    );
   };
 
-  const handlePortEvent = async (
-    raw: ExternalExecutionEvent
+  /**
+   * Control-lane processor: important notices and execution status snapshots
+   * (including terminal facts). Ordinary progress is handled by the bounded
+   * ingress so it cannot starve these events.
+   */
+  const processControlEvent = async (
+    event: ExternalExecutionEvent
   ): Promise<void> => {
-    if (shutDown) {
+    if (event.type === "important_event") {
+      await recordImportantNotice(event);
       return;
     }
-    try {
-      const event = validateExternalExecutionEvent(raw);
-      if (event.type === "important_event") {
-        await recordImportantNotice(event);
-        return;
-      }
-      if (event.progress !== undefined) {
-        let lastError: unknown;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            await applyProgress(event);
-            return;
-          } catch (error) {
-            lastError = error;
-            if (
-              !isExecutionError(error) ||
-              error.code !== "stale_snapshot"
-            ) {
-              throw error;
-            }
-          }
-        }
-        throw lastError;
-      }
-      const snapshot =
-        (event.snapshot === undefined
-          ? undefined
-          : {
-              ...event.snapshot,
-              revision:
-                event.snapshot.revision ?? event.revision,
-            }) ??
-        (event.type === "completed" ||
-        event.type === "failed" ||
-        event.type === "cancelled"
-          ? {
-              executionId: event.executionId,
-              status: event.type,
-              revision: event.revision,
-              observedAt: event.occurredAt,
-              summary: event.summary,
-              ...(event.resultRefs === undefined
-                ? {}
-                : { resultRefs: event.resultRefs }),
-            }
-          : undefined);
-      if (snapshot === undefined) {
-        return;
-      }
-      let lastError: unknown;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          await applySnapshot(event.executionId, snapshot);
-          return;
-        } catch (error) {
-          lastError = error;
-          if (
-            !isExecutionError(error) ||
-            error.code !== "stale_snapshot"
-          ) {
-            throw error;
-          }
-        }
-      }
-      throw lastError;
-    } catch (error) {
-      report(error, raw);
+    if (event.progress !== undefined) {
+      // The ingress owns progress routing; reaching this lane is a bug.
+      throw new Error("progress event routed to the control lane");
     }
+    const snapshot =
+      (event.snapshot === undefined
+        ? undefined
+        : {
+            ...event.snapshot,
+            revision: event.snapshot.revision ?? event.revision,
+          }) ??
+      (event.type === "completed" ||
+      event.type === "failed" ||
+      event.type === "cancelled"
+        ? {
+            executionId: event.executionId,
+            status: event.type,
+            revision: event.revision,
+            observedAt: event.occurredAt,
+            summary: event.summary,
+            ...(event.resultRefs === undefined
+              ? {}
+              : { resultRefs: event.resultRefs }),
+          }
+        : undefined);
+    if (snapshot === undefined) {
+      return;
+    }
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await applySnapshot(event.executionId, snapshot);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (
+          !isExecutionError(error) ||
+          error.code !== "stale_snapshot"
+        ) {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
   };
 
-  const unsubscribe = port.subscribe((event) => {
-    void handlePortEvent(event);
+  const ingress = createProgressIngress({
+    processProgress: (event) => applyProgress(event),
+    processControl: processControlEvent,
+    report,
+    ...(options.onProgressIngress === undefined
+      ? {}
+      : { onMetrics: options.onProgressIngress }),
+    ...(options.progressIngressShutdownTimeoutMs === undefined
+      ? {}
+      : {
+          shutdownDrainTimeoutMs:
+            options.progressIngressShutdownTimeoutMs,
+        }),
+  });
+
+  const unsubscribe = port.subscribe((raw) => {
+    let event: ExternalExecutionEvent;
+    try {
+      event = validateExternalExecutionEvent(raw);
+    } catch (error) {
+      report(error, raw);
+      return;
+    }
+    ingress.push(event);
   });
 
   const assertRunning = (): void => {
@@ -2442,12 +2486,22 @@ export function createExecutionRuntime(
     cancel,
     list,
     recover,
+    getProgressIngressShutdown: () => lastIngressShutdown,
     async shutdown() {
       if (shutDown) {
         return;
       }
       shutDown = true;
       unsubscribe();
+      // The ingress drains accepted work within its bound; undrained events
+      // are counted as explicit drops rather than silently kept in memory.
+      const result = await ingress.shutdown();
+      lastIngressShutdown = result;
+      try {
+        options.onProgressIngressShutdown?.(result);
+      } catch {
+        // An observer must not change shutdown semantics.
+      }
     },
   };
 }

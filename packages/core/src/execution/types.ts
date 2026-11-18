@@ -107,6 +107,12 @@ export interface ExecutionProgress {
   summary: string;
 }
 
+/** Operation-sequence range that was never individually persisted. */
+export interface ExecutionProgressSequenceGap {
+  readonly fromSequence: number;
+  readonly toSequence: number;
+}
+
 /**
  * One durable execution-level progress record. `revision` is P6-owned and
  * monotonic per execution; `operationSequence` and `eventId` remain the
@@ -124,6 +130,16 @@ export interface ExecutionProgressRecord {
   readonly callId: string;
   readonly path: string;
   readonly operationSequence: number;
+  /** First received sequence represented when a record coalesced events. */
+  readonly firstOperationSequence?: number;
+  /** Number of received events represented; 1 or absent for a single event. */
+  readonly coalescedCount?: number;
+  /** Bounded exact ranges that were never individually received. */
+  readonly gaps?: readonly ExecutionProgressSequenceGap[];
+  /** True when more gap ranges existed than the retained bound. */
+  readonly gapSummaryTruncated?: boolean;
+  /** Legacy single-range form; readers normalize it into `gaps`. */
+  readonly gap?: ExecutionProgressSequenceGap;
   readonly stage?: string;
   readonly fraction?: number;
   readonly summary: string;
@@ -134,6 +150,18 @@ export interface ExecutionProgressHistory {
   readonly firstRetainedRevision: number;
   readonly latestRevision: number;
   readonly truncated: boolean;
+}
+
+/**
+ * The bounded shutdown outcome of the progress ingress. `incomplete` means a
+ * journal writer was still running at the deadline; it is not cancelled, and
+ * `whenSettled` resolves after the declared post-shutdown writes finish.
+ */
+export interface ExecutionProgressIngressShutdownResult {
+  readonly status: "drained" | "incomplete";
+  readonly undrainedEvents: number;
+  readonly activeWriters: number;
+  readonly whenSettled: Promise<void>;
 }
 
 /** One bounded page of durable progress for a single execution. */
@@ -161,6 +189,16 @@ export interface ExecutionProgressEvidence {
   readonly callId: string;
   readonly path: string;
   readonly operationSequence: number;
+  /** First received sequence represented when ingress coalesced events. */
+  readonly firstOperationSequence?: number;
+  /** Number of received events represented by this coalesced event. */
+  readonly coalescedCount?: number;
+  /** Bounded exact ranges inside the record that were never received. */
+  readonly gaps?: readonly ExecutionProgressSequenceGap[];
+  /** True when more gap ranges existed than the retained bound. */
+  readonly gapSummaryTruncated?: boolean;
+  /** Legacy single-range form; readers normalize it into `gaps`. */
+  readonly gap?: ExecutionProgressSequenceGap;
   readonly stage?: string;
   readonly fraction?: number;
   readonly summary: string;
@@ -305,6 +343,13 @@ export interface ExecutionRuntime {
     },
     signal?: AbortSignal
   ): Promise<ExecutionRecoveryReport>;
+
+  /**
+   * The latest bounded ingress shutdown result, or null before shutdown.
+   * Compositions that release the journal must await `whenSettled` when the
+   * status is `incomplete`.
+   */
+  getProgressIngressShutdown(): ExecutionProgressIngressShutdownResult | null;
 
   shutdown(): Promise<void>;
 }

@@ -4096,3 +4096,53 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
 分支 PARTIAL）；
 E5 Partial（controlled；真实断线/真实 SDK 停止未验证；无 replay/
 coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
+
+## L6.6-E Progress Reliability Gap Closure
+
+执行文档：`docs/tasks/l6-6-e-progress-reliability-closure.md`
+（纳入 E5-GC1-A/B/C、E5-GC2-A/B/C/D、E6 计划、边界、测试矩阵与证据要求）。
+
+| 批次 | 状态 | Commit | 证据 |
+|---|---|---|---|
+| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；审计 F1-F5 关闭） | `96789e0` + `15d2142` + `27e2fba` | `docs/tasks/evidence/e5-gc1-ingress.json` |
+| E5-GC1-B P6 Operation Watermark | NOT STARTED | — | — |
+| E5-GC1-C Adapter Environment Fence | NOT STARTED | — | — |
+| E5-GC2-A Adapter Progress Replay | NOT STARTED | — | — |
+| E5-GC2-B P6 Replay Reconciliation | NOT STARTED | — | — |
+| E5-GC2-C Disconnect / Reconnect | NOT STARTED | — | — |
+| E5-GC2-D Shutdown / Cancellation | NOT STARTED | — | — |
+| E6 Final Review / Closeout | NOT STARTED | — | — |
+
+### E5-GC1-A 记录
+
+- 新增 `packages/core/src/execution/progress-ingress.ts`：显式
+  pending 事件/字节上限（全局 512 / 1 MiB，单 execution 64 /
+  128 KiB）、4 个并发 writer、单 execution 1 writer、mailbox 128、
+  important 全局 256；同 operation 合并保留 first/latest sequence、
+  coalescedCount、gap；terminal/important 控制 lane；terminal 前
+  有界排空/合并；stale CAS 3 次重试；持续失败诊断；
+  shutdown 有界排空并报告 `undrainedAtShutdown`。
+- P6 record/evidence 增加 optional `firstOperationSequence`、
+  `coalescedCount`、`gap`，同一次 CAS 持久化并校验。
+- 测试：`progress-ingress.test.ts` 8 个场景；core 1913/1913；
+  execution 154/154；typecheck 4/4。
+- Review：Standards R1 FAIL→R2 PASS；Spec R1 FAIL→R2 PASS；
+  codebase-design CONCERNS→PASS。GC1-P6-10 标为 PARTIAL
+  （durable gap marker 归 GC1-B）。
+- 证据：peak pending 64 / 25,430 bytes（恰好命中单 execution 上限）、
+  HWM 相同、accepted 200 = persisted 200、coalesced 135、dropped 0。
+- 未声称真实 Minecraft；本批为 controlled P6 ingress 证据。
+
+
+### E5-GC1-A 提交审计返修（F1-F5）
+
+- F1 Terminal 优先于 ordinary Important，并在 drain 中定期让出事件循环。
+- F2 `shutdown()` 返回 `drained|incomplete` + `whenSettled`；不取消无法取消的 Journal CAS，显式声明 post-shutdown 写入。
+- F3 Terminal 持久化 3 次有界重试，失败产生 `terminalFailures` 与恢复指引，不伪装 completed。
+- F4 Gap 改为最多 4 个精确 range + `gapSummaryTruncated`；迟到 sequence 移除对应 gap。
+- F5 `processProgress` 返回 persisted/ignored，`persistedEvents` 不再高估。
+- 暂不标记 Complete：需重新 Review 与全量验证。
+
+
+返修验证：core 1928/1928 PASS；typecheck 4/4；ingress 21/21；
+Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。

@@ -1,0 +1,54 @@
+{
+  "scenario": "E5-GC1-A / GC1-P6-03/04/05 burst",
+  "evidenceLevel": "controlled P6 ingress; not real Minecraft E4",
+  "commit": "27e2fba",
+  "node": "v24.14.1",
+  "pid": 43096,
+  "executionId": "exec_af9342a4-4b33-4f9c-8d06-ae227fa8c6cb",
+  "emitted": 200,
+  "bounds": {
+    "globalPendingEvents": 512,
+    "perExecutionPendingEvents": 64,
+    "globalPendingBytes": 1048576,
+    "perExecutionPendingBytes": 131072,
+    "maxActiveWriters": 4
+  },
+  "peak": {
+    "pendingEvents": 64,
+    "pendingBytes": 25430,
+    "highWaterEvents": 64,
+    "highWaterBytes": 25430,
+    "activeWriters": 1
+  },
+  "final": {
+    "pendingEvents": 0,
+    "pendingBytes": 0,
+    "pendingExecutions": 0,
+    "highWaterEvents": 64,
+    "highWaterBytes": 25430,
+    "accepted": 200,
+    "persistedEvents": 200,
+    "ignoredEvents": 0,
+    "ignoredByReason": {
+      "duplicate": 0,
+      "terminal": 0,
+      "identity_conflict": 0,
+      "stale": 0,
+      "watermark_limit": 0,
+      "other": 0
+    },
+    "failedEvents": 0,
+    "coalesced": 135,
+    "dropped": 0,
+    "writeRetries": 0,
+    "writeFailures": 0,
+    "terminalFailures": 0,
+    "activeWriters": 0,
+    "drained": 65,
+    "undrainedAtShutdown": 0
+  },
+  "accounted": true,
+  "persistedEvents": 200,
+  "failedEvents": 0,
+  "coalescedCountsPersisted": 167
+}
