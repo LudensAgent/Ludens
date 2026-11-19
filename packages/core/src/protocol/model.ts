@@ -62,6 +62,12 @@ export interface TokenUsage {
 
   /** Provider-reported input tokens served from cache, when available. */
   cacheReadTokens?: number;
+
+  /** Provider-reported input tokens that missed the cache, when available. */
+  cacheMissTokens?: number;
+
+  /** Provider-reported input tokens written to a cache, when available. */
+  cacheWriteTokens?: number;
 }
 
 export interface ProviderResponseMetadata {

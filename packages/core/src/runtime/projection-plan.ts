@@ -2,7 +2,11 @@ import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type { TranscriptEntry } from "@ludens/core/session/types.ts";
-import { readTail } from "@ludens/core/context/tail.ts";
+import { resolveWatermarks } from "@ludens/core/context/profile.ts";
+import {
+  historyWindowStart,
+  readTail,
+} from "@ludens/core/context/tail.ts";
 import {
   contentHashOf,
   encodeArtifactId,
@@ -50,6 +54,7 @@ export interface ProjectionPlanDeps {
    */
   window?: {
     maxHistoryMessages?: number;
+    historyRetainMessages?: number;
     requireUserMessage?: boolean;
   };
 }
@@ -242,14 +247,22 @@ export async function buildProjectionPlan(
     return undefined;
   }
   const active = await deps.sessions.getActiveContext(sessionId);
-  const tailRead = await readTail(
-    deps.sessions,
-    sessionId,
-    session,
-    active,
-    deps.window?.maxHistoryMessages ?? 10,
-    deps.window?.requireUserMessage ?? false
+  const requestedHigh = deps.window?.maxHistoryMessages ?? 10;
+  const watermarks = resolveWatermarks(
+    requestedHigh,
+    deps.window?.historyRetainMessages,
+    active.items.length
   );
+  const tailRead = await readTail(deps.sessions, sessionId, session, active, {
+    windowStartSequence: historyWindowStart({
+      anchor: active.transcriptAnchor,
+      lastSequence: session.transcriptVersion,
+      highWatermark: watermarks.high,
+      lowWatermark: watermarks.low,
+    }),
+    maxHistoryMessages: requestedHigh,
+    requireUserMessage: deps.window?.requireUserMessage ?? false,
+  });
   const tail = tailRead.entries;
   const byMessageId = new Map<string, TranscriptEntry>();
   for (const item of active.items) {

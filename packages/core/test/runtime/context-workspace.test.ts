@@ -64,11 +64,7 @@ function dynamicContext(
   request: { messages: Array<{ role: string; content?: string }> }
 ): string {
   return request.messages
-    .filter(
-      (message) =>
-        message.role === "system" &&
-        (message.content ?? "").includes("Runtime context")
-    )
+    .filter((message) => (message.content ?? "").includes("Runtime context"))
     .map((message) => message.content ?? "")
     .join("\n");
 }

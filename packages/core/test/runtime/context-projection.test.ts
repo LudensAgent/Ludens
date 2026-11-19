@@ -687,7 +687,7 @@ test("a committed release candidate becomes a distilled next request", async (t)
   assert.equal(readTool.content?.includes(content), false);
 
   const fourthContext = fourth.messages
-    .filter((message) => message.role === "system")
+    .filter((message) => (message.content ?? "").includes("<runtime_context>"))
     .map((message) => message.content ?? "")
     .join(" ");
   assert.match(fourthContext, /The source is ten digits repeated/);

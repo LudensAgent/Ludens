@@ -21,13 +21,21 @@ import type {
 } from "@ludens/core/session/types.ts";
 import { isCancelled } from "@ludens/core/context/abort.ts";
 import { assembleContext } from "@ludens/core/context/assembler.ts";
+import { createCacheTrace } from "@ludens/core/context/cache-fingerprint.ts";
 import {
   createContextCompactor,
   type ContextCompactor,
 } from "@ludens/core/context/compactor.ts";
 import { ContextError, isContextError } from "@ludens/core/context/errors.ts";
+import {
+  contextProfileFieldIssue,
+  resolveWatermarks,
+} from "@ludens/core/context/profile.ts";
 import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
-import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
+import {
+  estimateGuidanceTokens,
+  MAX_RUNTIME_GUIDANCE_CHARS,
+} from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { pruneEntries } from "@ludens/core/context/pruner.ts";
 import {
@@ -40,7 +48,10 @@ import {
   type ContextRetriever,
 } from "@ludens/core/context/retriever.ts";
 import { selectContext } from "@ludens/core/context/selector.ts";
-import { readTail } from "@ludens/core/context/tail.ts";
+import {
+  historyWindowStart,
+  readTail,
+} from "@ludens/core/context/tail.ts";
 import { createDeterministicSummaryGenerator } from "@ludens/core/context/summary.ts";
 import {
   createTokenEstimator,
@@ -53,6 +64,7 @@ import {
 import { validateContextFocus } from "@ludens/core/context/validation.ts";
 import { createContextValidator } from "@ludens/core/context/validator.ts";
 import type {
+  ContextCacheSegments,
   ContextRetrievalSourceDiagnostics,
   CompactionRequest,
   CompactionResult,
@@ -69,7 +81,12 @@ import type {
   SequenceCoverage,
 } from "@ludens/core/context/types.ts";
 
-const MAX_RUNTIME_GUIDANCE_CHARS = 16_000;
+/**
+ * Cache attribution keeps one previous request per session. The bound is
+ * independent of session lifetime: an evicted session simply starts a new
+ * baseline on its next build.
+ */
+const MAX_TRACKED_CACHE_SESSIONS = 64;
 
 function invalidRequest(message: string): ContextError {
   return new ContextError("invalid_request", message);
@@ -172,6 +189,10 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
     !isNonNegativeInteger(input.profile.maxHistoryMessages)
   ) {
     throw invalidRequest("context build request.profile is invalid");
+  }
+  const profileIssue = contextProfileFieldIssue(input.profile);
+  if (profileIssue !== undefined) {
+    throw invalidRequest(`context build request.profile: ${profileIssue}`);
   }
   validateContextFocus(input.focus);
   try {
@@ -276,6 +297,23 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ? {}
       : { projectionVerifier: deps.projectionVerifier }),
   });
+  const cacheFingerprints = new Map<string, ContextCacheSegments>();
+  const rememberFingerprint = (
+    sessionId: string,
+    segments: ContextCacheSegments
+  ): void => {
+    if (
+      !cacheFingerprints.has(sessionId) &&
+      cacheFingerprints.size >= MAX_TRACKED_CACHE_SESSIONS
+    ) {
+      const oldest = cacheFingerprints.keys().next().value;
+      if (oldest !== undefined) {
+        cacheFingerprints.delete(oldest);
+      }
+    }
+    cacheFingerprints.delete(sessionId);
+    cacheFingerprints.set(sessionId, segments);
+  };
 
   return {
     async buildRequest(
@@ -316,13 +354,31 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           );
         }
         active = await deps.sessions.getActiveContext(sessionId);
+        // Active Context items (summary + retained messages) count toward the
+        // same high/low watermarks as transcript messages. This keeps the
+        // loaded history at or below the high watermark in the common case;
+        // backward expansion or unusually large active contexts can still
+        // leave the selector to trim further.
+        const watermarks = resolveWatermarks(
+          input.profile.maxHistoryMessages,
+          input.profile.historyRetainMessages,
+          active.items.length
+        );
         const tailRead = await readTail(
           deps.sessions,
           sessionId,
           session,
           active,
-          input.profile.maxHistoryMessages,
-          input.trigger.type === "user_input"
+          {
+            windowStartSequence: historyWindowStart({
+              anchor: active.transcriptAnchor,
+              lastSequence: session.transcriptVersion,
+              highWatermark: watermarks.high,
+              lowWatermark: watermarks.low,
+            }),
+            maxHistoryMessages: input.profile.maxHistoryMessages,
+            requireUserMessage: input.trigger.type === "user_input",
+          }
         );
         tail = tailRead.entries;
         unreadHistory = tailRead.unreadHistory;
@@ -390,11 +446,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         throw invalidRequest("prompt source returned invalid content");
       }
       // Tool disclosure guidance is caller-derived usage information, not an
-      // observation. It shares the runtime message so it is budgeted and
-      // remains subordinate to the stable system prompt.
-      const runtimeInstructions = mergeRuntimeGuidance(
-        baseRuntimeInstructions,
-        input.runtimeGuidance ?? ""
+      // observation. It is rendered inside the ephemeral tail so it never
+      // invalidates the stable system and history prefix; its tokens are
+      // reserved here so selection and extraction budget against it.
+      const runtimeGuidance = input.runtimeGuidance ?? "";
+      const guidanceTokens = estimateGuidanceTokens(
+        runtimeGuidance,
+        estimator
       );
 
       const tools = input.tools ?? deps.tools?.definitions() ?? [];
@@ -418,13 +476,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           content: systemPrompt,
           createdAt: now,
         },
-        ...(runtimeInstructions.length === 0
+        ...(baseRuntimeInstructions.length === 0
           ? []
           : [
               {
                 id: "ctx_runtime",
                 role: "system" as const,
-                content: runtimeInstructions,
+                content: baseRuntimeInstructions,
                 createdAt: now,
               },
             ]),
@@ -437,10 +495,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         tools.reduce(
           (total, tool) => total + estimator.estimateTool(tool),
           0
-        );
+        ) +
+        guidanceTokens;
       if (fixedTokens > input.profile.budget.maxInputTokens) {
         throw budgetExhausted(
-          "fixed prompt and tool tokens exceed the input budget",
+          "fixed prompt, tool, and guidance tokens exceed the input budget",
           {
             budget: input.profile.budget.maxInputTokens,
             fixedTokens,
@@ -518,7 +577,8 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           model: input.model,
           profile: input.profile,
           systemPrompt,
-          runtimeInstructions,
+          runtimeInstructions: baseRuntimeInstructions,
+          ...(runtimeGuidance.length === 0 ? {} : { runtimeGuidance }),
           history: selection.history,
           dynamicEntries: selection.dynamicEntries,
           tools,
@@ -532,6 +592,16 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         },
         signal
       );
+
+      const previousCache = cacheFingerprints.get(sessionId);
+      const cache = createCacheTrace({
+        request: assembled.request,
+        layout: assembled.layout,
+        estimator,
+        ...(previousCache === undefined ? {} : { previous: previousCache }),
+      });
+      rememberFingerprint(sessionId, cache.segments);
+
 
       const selectedIds = new Set(
         selection.history.map((message) => message.id)
@@ -604,12 +674,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
       const dynamicEntryTokens =
         focusDynamicTokens + otherDynamicEntryTokens;
+      const tailShareTokens = dynamicEntryTokens + guidanceTokens;
       const workspaceCost =
         dynamicEntryTokens === 0
           ? 0
           : Math.round(
               (assembled.breakdown.dynamic * focusDynamicTokens) /
-                dynamicEntryTokens
+                tailShareTokens
             );
       const otherDynamicCost =
         assembled.breakdown.dynamic - workspaceCost;
@@ -722,6 +793,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         ...(finalProjectionTrace === undefined
           ? {}
           : { projection: finalProjectionTrace }),
+        cache,
         builtAt,
         durationMs: Math.max(0, builtAt - startedAt),
       };

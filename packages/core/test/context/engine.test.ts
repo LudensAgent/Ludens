@@ -187,7 +187,7 @@ test("engine builds a provider-neutral request with trace evidence", async () =>
     });
     assert.deepEqual(
       result.request.messages.map((message) => message.role),
-      ["system", "system", "system", "user", "assistant"]
+      ["system", "system", "user", "assistant", "user"]
     );
     assert.equal(
       result.request.messages.filter(
@@ -196,7 +196,7 @@ test("engine builds a provider-neutral request with trace evidence", async () =>
       1
     );
     assert.match(
-      result.request.messages[2].content ?? "",
+      result.request.messages.at(-1)?.content ?? "",
       /Goal: reach safety/
     );
     assert.deepEqual(result.selectedEntryIds, [
@@ -207,6 +207,11 @@ test("engine builds a provider-neutral request with trace evidence", async () =>
       "group:seq:1",
       "group:seq:2",
     ]);
+    assert.equal(
+      (await harness.manager.getTranscriptEntries(harness.session.id)).length,
+      2,
+      "buildRequest leaves the transcript unchanged"
+    );
     assert.equal(result.trace.sessionId, harness.session.id);
     assert.equal(result.trace.turnId, "turn_1");
     assert.equal(result.trace.runId, "run_1");
@@ -702,6 +707,23 @@ test("engine delegates validation and compaction", async () => {
   }
 });
 
+test("engine rejects a projection plan without a trusted verifier", async () => {
+  const harness = await createHarness();
+  try {
+    await expectEngineError(
+      harness.engine.buildRequest(
+        buildInput(harness.session.id, {
+          projection: { version: 1, entries: [] },
+        })
+      ),
+      "invalid_request",
+      "projection verifier"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("engine uses open execution facts and default dependencies", async () => {
   const harness = await createHarness();
   try {
@@ -727,7 +749,7 @@ test("engine uses open execution facts and default dependencies", async () => {
       })
     );
     assert.ok(result.selectedEntryIds.includes("execution:exec_1"));
-    assert.match(result.request.messages[2].content ?? "", /exec_1/);
+    assert.match(result.request.messages.at(-1)?.content ?? "", /exec_1/);
 
     const defaultEngine = createContextEngine({
       sessions: harness.manager,
@@ -1124,7 +1146,7 @@ test("engine keeps document references only for selected content", async () => {
   }
 });
 
-test("runtime guidance joins runtime instructions and is budgeted", async () => {
+test("runtime guidance enters the tail and is budgeted", async () => {
   const harness = await createHarness();
   try {
     const baseline = await harness.engine.buildRequest(
@@ -1138,18 +1160,24 @@ test("runtime guidance joins runtime instructions and is budgeted", async () => 
 
     const runtimeMessage = guided.request.messages[1];
     assert.equal(runtimeMessage?.role, "system");
-    assert.equal(
-      runtimeMessage?.content,
-      "RUNTIME INSTRUCTIONS\n\nPACKAGE GUIDE"
-    );
+    assert.equal(runtimeMessage?.content, "RUNTIME INSTRUCTIONS");
     assert.equal(
       guided.request.messages.length,
-      baseline.request.messages.length,
-      "guidance reuses the runtime message"
+      baseline.request.messages.length + 1,
+      "guidance adds an ephemeral tail message when none existed"
+    );
+    assert.match(
+      guided.request.messages.at(-1)?.content ?? "",
+      /Tool guidance[\s\S]*PACKAGE GUIDE/
     );
     assert.ok(
-      guided.breakdown.runtime > baseline.breakdown.runtime,
-      "guidance participates in runtime token accounting"
+      guided.breakdown.dynamic > baseline.breakdown.dynamic,
+      "guidance participates in tail token accounting"
+    );
+    assert.equal(
+      guided.breakdown.runtime,
+      baseline.breakdown.runtime,
+      "guidance does not change the stable runtime message"
     );
 
     const empty = await harness.engine.buildRequest(
@@ -1178,9 +1206,9 @@ test("runtime guidance stands alone when base instructions are empty", async () 
     );
 
     assert.equal(result.request.messages[0]?.content, "SYSTEM PROMPT");
-    assert.equal(result.request.messages[1]?.role, "system");
-    assert.equal(result.request.messages[1]?.content, "GUIDE ONLY");
-    assert.equal(result.request.messages[2]?.role, "user");
+    assert.equal(result.request.messages[1]?.role, "user");
+    assert.equal(result.request.messages.at(-1)?.role, "user");
+    assert.match(result.request.messages.at(-1)?.content ?? "", /GUIDE ONLY/);
   } finally {
     await harness.cleanup();
   }

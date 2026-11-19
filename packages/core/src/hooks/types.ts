@@ -8,6 +8,7 @@ import type {
   FinishReason,
   TokenUsage,
 } from "@ludens/core/protocol/model.ts";
+import type { ContextCacheSegmentKind } from "@ludens/core/context/types.ts";
 
 /**
  * Lifecycle observation points. Hooks only observe; they never approve tools,
@@ -86,6 +87,16 @@ export interface ContextBuildValue {
   selectedEntryCount: number;
   documentRefCount: number;
   estimatedInputTokens?: number;
+
+  /** Estimated tokens that match the previous request's prefix. */
+  estimatedCacheablePrefixTokens?: number;
+
+  /** First request segment that differs from the previous request. */
+  cacheBreak?: ContextCacheSegmentKind;
+
+  /** History index behind `cacheBreak: "history"`, when known. */
+  cacheBreakIndex?: number;
+
   truncated: boolean;
 }
 

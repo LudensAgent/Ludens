@@ -806,7 +806,7 @@ test("progressive keeps the default request bounded and the same knowledge resul
       0
     );
     const guidanceMessage = request.messages.find((message) =>
-      (message.content ?? "").startsWith("System tool packages:")
+      (message.content ?? "").includes("System tool packages:")
     )?.content;
     return {
       toolCount: request.tools.length,

@@ -37,6 +37,8 @@ const TOKEN_KEYS: ReadonlySet<string> = new Set([
   "outputTokens",
   "totalTokens",
   "cacheReadTokens",
+  "cacheMissTokens",
+  "cacheWriteTokens",
 ]);
 
 interface ResolvedOptions {
@@ -152,7 +154,11 @@ function normalizeUsage(value: unknown): TokenUsage | undefined {
     !isNonNegativeInteger(value.outputTokens) ||
     !isNonNegativeInteger(value.totalTokens) ||
     (value.cacheReadTokens !== undefined &&
-      !isNonNegativeInteger(value.cacheReadTokens))
+      !isNonNegativeInteger(value.cacheReadTokens)) ||
+    (value.cacheMissTokens !== undefined &&
+      !isNonNegativeInteger(value.cacheMissTokens)) ||
+    (value.cacheWriteTokens !== undefined &&
+      !isNonNegativeInteger(value.cacheWriteTokens))
   ) {
     return undefined;
   }
@@ -163,6 +169,12 @@ function normalizeUsage(value: unknown): TokenUsage | undefined {
     ...(value.cacheReadTokens === undefined
       ? {}
       : { cacheReadTokens: value.cacheReadTokens }),
+    ...(value.cacheMissTokens === undefined
+      ? {}
+      : { cacheMissTokens: value.cacheMissTokens }),
+    ...(value.cacheWriteTokens === undefined
+      ? {}
+      : { cacheWriteTokens: value.cacheWriteTokens }),
   };
 }
 
@@ -297,9 +309,13 @@ function emptyUsage(): UsageAggregate {
     reportedInputTokens: 0,
     reportedOutputTokens: 0,
     reportedCacheReadTokens: 0,
+    reportedCacheMissTokens: 0,
+    reportedCacheWriteTokens: 0,
     callsWithUsage: 0,
     callsWithoutUsage: 0,
     callsWithCacheUsage: 0,
+    callsWithCacheMissUsage: 0,
+    callsWithCacheWriteUsage: 0,
     totalCalls: 0,
   };
 }
@@ -455,6 +471,14 @@ export function createMetricsCollector(
       if (fact.usage.cacheReadTokens !== undefined) {
         usage.callsWithCacheUsage += 1;
         usage.reportedCacheReadTokens += fact.usage.cacheReadTokens;
+      }
+      if (fact.usage.cacheMissTokens !== undefined) {
+        usage.callsWithCacheMissUsage += 1;
+        usage.reportedCacheMissTokens += fact.usage.cacheMissTokens;
+      }
+      if (fact.usage.cacheWriteTokens !== undefined) {
+        usage.callsWithCacheWriteUsage += 1;
+        usage.reportedCacheWriteTokens += fact.usage.cacheWriteTokens;
       }
     }
   };

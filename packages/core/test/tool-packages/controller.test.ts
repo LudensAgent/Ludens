@@ -3,7 +3,6 @@ import test from "node:test";
 
 import { createAgentLoop } from "@ludens/core/agent/agent-loop.ts";
 import type { AgentRequestBuilder } from "@ludens/core/agent/types.ts";
-import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { validateMessageBatch } from "@ludens/core/session/message-validation.ts";
@@ -1455,7 +1454,7 @@ test("Run limits are validated at beginRun", () => {
   }
 });
 
-test("fixed-token admission matches P3's merged runtime message", () => {
+test("fixed-token admission reserves runtime and tail guidance separately", () => {
   const registry = createToolRegistry();
   for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
     registry.register(testTool({ name }));
@@ -1473,31 +1472,31 @@ test("fixed-token admission matches P3's merged runtime message", () => {
     content: systemPrompt,
     createdAt: 0,
   });
-  const splitRuntimeTokens =
-    estimator.estimateMessage({
-      id: "probe_base",
-      role: "system",
-      content: baseRuntimeInstructions,
-      createdAt: 0,
-    }) + estimator.estimateText(guidance);
-  const mergedRuntimeTokens = estimator.estimateMessage({
-    id: "probe_merged",
+  const runtimeTokens = estimator.estimateMessage({
+    id: "probe_base",
     role: "system",
-    content: mergeRuntimeGuidance(
-      baseRuntimeInstructions,
-      guidance
-    ),
+    content: baseRuntimeInstructions,
+    createdAt: 0,
+  });
+  const guidanceTokens = estimator.estimateMessage({
+    id: "probe_guidance",
+    role: "user",
+    content: guidance,
     createdAt: 0,
   });
   const schemaTokens = 3 * 112;
   const fixedTokens =
-    systemTokens + mergedRuntimeTokens + schemaTokens;
-  const splitTokens =
-    systemTokens + splitRuntimeTokens + schemaTokens;
+    systemTokens + runtimeTokens + guidanceTokens + schemaTokens;
+  const mergedTokens = estimator.estimateMessage({
+    id: "probe_merged",
+    role: "system",
+    content: `${baseRuntimeInstructions}\n\n${guidance}`,
+    createdAt: 0,
+  });
   assert.notEqual(
-    splitTokens,
-    fixedTokens,
-    "fixture distinguishes split from merged estimation"
+    mergedTokens,
+    runtimeTokens + guidanceTokens,
+    "fixture distinguishes merged from split estimation"
   );
 
   const build = (maxInputTokens: number) => {
@@ -1537,7 +1536,7 @@ test("fixed-token admission matches P3's merged runtime message", () => {
   );
 });
 
-test("empty base runtime guidance has no synthetic separator", () => {
+test("empty base runtime instructions contribute only tail guidance", () => {
   const registry = createToolRegistry();
   for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
     registry.register(testTool({ name }));
@@ -1555,24 +1554,15 @@ test("empty base runtime guidance has no synthetic separator", () => {
     content: systemPrompt,
     createdAt: 0,
   });
-  const mergedTokens = estimator.estimateMessage({
-    id: "probe_merged",
-    role: "system",
-    content: mergeRuntimeGuidance(baseRuntimeInstructions, guidance),
+  const guidanceTokens = estimator.estimateMessage({
+    id: "probe_guidance",
+    role: "user",
+    content: guidance,
     createdAt: 0,
   });
-  const prefixedTokens = estimator.estimateMessage({
-    id: "probe_prefixed",
-    role: "system",
-    content: `\n\n${guidance}`,
-    createdAt: 0,
-  });
-  assert.notEqual(
-    mergedTokens,
-    prefixedTokens,
-    "fixture distinguishes empty-base merging from a synthetic separator"
-  );
-  const fixedTokens = systemTokens + mergedTokens + 3 * 112;
+  // An empty base runtime instruction adds no segment, so only the tail
+  // guidance message is reserved.
+  const fixedTokens = systemTokens + guidanceTokens + 3 * 112;
 
   const build = (maxInputTokens: number) => {
     const controller = createToolDisclosureController({

@@ -95,9 +95,9 @@ export interface ToolDisclosureRunLimits {
   readonly maxVisibleTools?: number;
 
   /**
-   * Exact P3 fixed-budget inputs. Admission merges guidance with the base
-   * runtime instructions using the same rule P3 uses, then estimates the
-   * complete message rather than summing two independent estimates.
+   * Exact P3 fixed-budget inputs. Admission estimates the base runtime
+   * instructions and the guidance as separate messages, matching the Context
+   * Engine's cache-ordered layout, then adds the tool schema tokens.
    */
   readonly fixedTokens?: ToolDisclosureFixedBudget;
 }

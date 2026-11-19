@@ -11,11 +11,13 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import { MAX_RUNTIME_GUIDANCE_CHARS } from "@ludens/core/context/guidance.ts";
 import { createTokenBreakdown } from "@ludens/core/context/tracker.ts";
 import type {
   ContextAssemblyRequest,
   ContextAssemblyResult,
   ContextEntry,
+  ContextRequestLayout,
   ContextTokenBreakdown,
 } from "@ludens/core/context/types.ts";
 import { parseContextEntry } from "@ludens/core/context/validation.ts";
@@ -59,6 +61,20 @@ function validateInput(
   }
   if (typeof request.runtimeInstructions !== "string") {
     throw invalidRequest("assembly request.runtimeInstructions is invalid");
+  }
+  if (
+    request.runtimeGuidance !== undefined &&
+    typeof request.runtimeGuidance !== "string"
+  ) {
+    throw invalidRequest("assembly request.runtimeGuidance is invalid");
+  }
+  if (
+    typeof request.runtimeGuidance === "string" &&
+    request.runtimeGuidance.length > MAX_RUNTIME_GUIDANCE_CHARS
+  ) {
+    throw invalidRequest(
+      `assembly request.runtimeGuidance exceeds ${MAX_RUNTIME_GUIDANCE_CHARS} characters`
+    );
   }
   if (!isRecord(request.profile) || !isRecord(request.profile.budget)) {
     throw invalidRequest("assembly request.profile is invalid");
@@ -184,7 +200,19 @@ function renderEntry(entry: ContextEntry): string {
   return lines.join("\n");
 }
 
-function renderDynamicContext(entries: ContextEntry[]): string {
+const TAIL_OPENING =
+  "<runtime_context>\n" +
+  "This is the runtime state snapshot for this Model Call. It is not part of the conversation history.";
+const TAIL_CLOSING = "</runtime_context>";
+
+/**
+ * Renders the ephemeral tail. It is a user message appended after history so
+ * changes never invalidate the cached system, tools, or history prefix.
+ *
+ * Returns a string only when the tail has content; an empty snapshot is
+ * omitted rather than sent as a hollow message.
+ */
+function renderTail(entries: ContextEntry[], guidance: string): string {
   const runtimeEntries: ContextEntry[] = [];
   const retrievedEntries: ContextEntry[] = [];
   for (const entry of entries) {
@@ -199,6 +227,14 @@ function renderDynamicContext(entries: ContextEntry[]): string {
   }
 
   const sections: string[] = [];
+  if (guidance.length > 0) {
+    sections.push(
+      [
+        "Tool guidance (caller-provided usage notes for the currently visible tools)",
+        guidance,
+      ].join("\n\n")
+    );
+  }
   if (runtimeEntries.length > 0) {
     sections.push(
       [
@@ -215,15 +251,23 @@ function renderDynamicContext(entries: ContextEntry[]): string {
       ].join("\n\n")
     );
   }
-  return sections.join("\n\n");
+  if (sections.length === 0) {
+    return "";
+  }
+  return `${TAIL_OPENING}\n\n${sections.join("\n\n")}\n${TAIL_CLOSING}`;
 }
 
 /**
  * Builds the provider-neutral ModelRequest from selected context.
  *
+ * The layout is cache-ordered: stable system messages first, then the
+ * append-only history, then an ephemeral user-message tail that carries the
+ * runtime snapshot for this call. The tail is never written to the transcript
+ * and changes do not invalidate the cached prefix.
+ *
  * The current user input stays in `history`; it is never copied into a system
  * message. External retrieved entries are placed in an explicitly untrusted
- * data section. Trace data is not part of the request.
+ * data section inside the tail. Trace data is not part of the request.
  */
 export function assembleContext(
   input: ContextAssemblyRequest,
@@ -268,7 +312,10 @@ export function assembleContext(
     seenIds.add(message.id);
   }
 
-  const syntheticMessage = (content: string): MindMessage => {
+  const syntheticMessage = (
+    content: string,
+    role: "system" | "user"
+  ): MindMessage => {
     const id = input.generateMessageId("ctx");
     if (!isNonEmptyString(id)) {
       throw invalidRequest("generateMessageId returned an invalid id");
@@ -279,7 +326,7 @@ export function assembleContext(
     seenIds.add(id);
     return {
       id,
-      role: "system",
+      role,
       content,
       createdAt: input.now,
       metadata: {
@@ -290,23 +337,34 @@ export function assembleContext(
     };
   };
 
-  const systemMessage = syntheticMessage(input.systemPrompt);
+  const systemMessage = syntheticMessage(input.systemPrompt, "system");
   const runtimeMessage =
     input.runtimeInstructions.length === 0
       ? undefined
-      : syntheticMessage(input.runtimeInstructions);
-  const dynamicContent = renderDynamicContext(dynamicEntries);
-  const dynamicMessage =
-    dynamicContent.length === 0
+      : syntheticMessage(input.runtimeInstructions, "system");
+  const tailContent = renderTail(dynamicEntries, input.runtimeGuidance ?? "");
+  const tailMessage =
+    tailContent.length === 0
       ? undefined
-      : syntheticMessage(dynamicContent);
+      : syntheticMessage(tailContent, "user");
 
-  const messages: MindMessage[] = [
-    systemMessage,
-    ...(runtimeMessage === undefined ? [] : [runtimeMessage]),
-    ...(dynamicMessage === undefined ? [] : [dynamicMessage]),
-    ...input.history,
-  ];
+  const messages: MindMessage[] = [systemMessage];
+  const layout: ContextRequestLayout = {
+    system1: 0,
+    historyStart: 0,
+    historyEnd: 0,
+  };
+  if (runtimeMessage !== undefined) {
+    layout.system2 = messages.length;
+    messages.push(runtimeMessage);
+  }
+  layout.historyStart = messages.length;
+  messages.push(...input.history);
+  layout.historyEnd = messages.length;
+  if (tailMessage !== undefined) {
+    layout.tail = messages.length;
+    messages.push(tailMessage);
+  }
 
   const request: ModelRequest = {
     requestId: input.modelCallId,
@@ -347,9 +405,9 @@ export function assembleContext(
         ? 0
         : input.estimator.estimateMessage(runtimeMessage),
     dynamic:
-      dynamicMessage === undefined
+      tailMessage === undefined
         ? 0
-        : input.estimator.estimateMessage(dynamicMessage),
+        : input.estimator.estimateMessage(tailMessage),
     history: input.history.reduce(
       (total, message) => total + input.estimator.estimateMessage(message),
       0
@@ -365,5 +423,5 @@ export function assembleContext(
     });
   }
 
-  return { request, breakdown };
+  return { request, breakdown, layout };
 }

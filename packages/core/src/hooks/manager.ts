@@ -6,6 +6,7 @@ import {
   isPositiveInteger,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
+import { CONTEXT_CACHE_SEGMENT_KINDS } from "@ludens/core/context/types.ts";
 import {
   HookError,
   isHookEventName,
@@ -219,8 +220,15 @@ const CONTEXT_VALUE_KEYS: ReadonlySet<string> = new Set([
   "selectedEntryCount",
   "documentRefCount",
   "estimatedInputTokens",
+  "estimatedCacheablePrefixTokens",
+  "cacheBreak",
+  "cacheBreakIndex",
   "truncated",
 ]);
+
+const CACHE_BREAK_KINDS: ReadonlySet<string> = new Set(
+  CONTEXT_CACHE_SEGMENT_KINDS
+);
 
 const COMPACTION_VALUE_KEYS: ReadonlySet<string> = new Set([
   "checkpointId",
@@ -233,6 +241,8 @@ const TOKEN_USAGE_KEYS: ReadonlySet<string> = new Set([
   "outputTokens",
   "totalTokens",
   "cacheReadTokens",
+  "cacheMissTokens",
+  "cacheWriteTokens",
 ]);
 
 function invalidConfiguration(message: string): HookError {
@@ -366,7 +376,9 @@ function isTokenUsage(value: unknown): boolean {
     isCount(value.inputTokens) &&
     isCount(value.outputTokens) &&
     isCount(value.totalTokens) &&
-    (value.cacheReadTokens === undefined || isCount(value.cacheReadTokens))
+    (value.cacheReadTokens === undefined || isCount(value.cacheReadTokens)) &&
+    (value.cacheMissTokens === undefined || isCount(value.cacheMissTokens)) &&
+    (value.cacheWriteTokens === undefined || isCount(value.cacheWriteTokens))
   );
 }
 
@@ -403,7 +415,13 @@ function isContextSuccess(value: unknown): boolean {
     isCount(value.documentRefCount) &&
     typeof value.truncated === "boolean" &&
     (value.estimatedInputTokens === undefined ||
-      isCount(value.estimatedInputTokens))
+      isCount(value.estimatedInputTokens)) &&
+    (value.estimatedCacheablePrefixTokens === undefined ||
+      isCount(value.estimatedCacheablePrefixTokens)) &&
+    (value.cacheBreak === undefined ||
+      (typeof value.cacheBreak === "string" &&
+        CACHE_BREAK_KINDS.has(value.cacheBreak))) &&
+    (value.cacheBreakIndex === undefined || isCount(value.cacheBreakIndex))
   );
 }
 

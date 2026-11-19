@@ -17,6 +17,8 @@ test("default context profiles match the documented starting budgets", () => {
         maxInputTokens: 16_000,
         maxOutputTokens: 2_000,
         maxHistoryMessages: 20,
+        historyRetainMessages: 12,
+        tailBudgetRatio: 0.35,
         maxDynamicEntries: 8,
         retrieval: "minimal",
       },
@@ -29,6 +31,8 @@ test("default context profiles match the documented starting budgets", () => {
         maxInputTokens: 64_000,
         maxOutputTokens: 8_000,
         maxHistoryMessages: 80,
+        historyRetainMessages: 56,
+        tailBudgetRatio: 0.35,
         maxDynamicEntries: 24,
         retrieval: "full",
       },
@@ -40,6 +44,12 @@ test("default context profiles match the documented starting budgets", () => {
     assert.equal(profile.budget.maxInputTokens, expected.maxInputTokens, name);
     assert.equal(profile.budget.maxOutputTokens, expected.maxOutputTokens, name);
     assert.equal(profile.maxHistoryMessages, expected.maxHistoryMessages, name);
+    assert.equal(
+      profile.historyRetainMessages,
+      expected.historyRetainMessages,
+      name
+    );
+    assert.equal(profile.tailBudgetRatio, expected.tailBudgetRatio, name);
     assert.equal(profile.maxDynamicEntries, expected.maxDynamicEntries, name);
     assert.equal(profile.retrieval, expected.retrieval, name);
   }

@@ -292,11 +292,11 @@ test("a simple task acts without querying cognition", async (t) => {
   );
   const dynamic = messages.find(
     (message) =>
-      message.role === "system" &&
       message.content?.includes("Standing in the reference room") === true
   );
   assert.ok(stable !== undefined);
   assert.ok(dynamic !== undefined);
+  assert.equal(dynamic.role, "user");
   assert.notEqual(stable, dynamic);
 
   const transcript = await harness.storage.read((stores) =>
@@ -373,11 +373,11 @@ test("a risk event is presented without executing behavior", async (t) => {
   );
   const dynamic = messages.find(
     (message) =>
-      message.role === "system" &&
       message.content?.includes("The north walkway is damaged.") === true
   );
   assert.ok(stable !== undefined);
   assert.ok(dynamic !== undefined);
+  assert.equal(dynamic.role, "user");
   assert.notEqual(stable, dynamic);
   await runtime.closeSession(session.id);
 });

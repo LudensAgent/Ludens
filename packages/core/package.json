@@ -45,7 +45,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test \"test/**/*.test.ts\""
+    "test": "node --test \"test/**/*.test.ts\"",
+    "bench:cache": "node bench/cache-replay.ts"
   },
   "dependencies": {
     "@ludens/capabilities": "0.1.0",

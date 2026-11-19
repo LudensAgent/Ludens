@@ -372,7 +372,12 @@ test("parses normal responses and usage", async () => {
     context
   );
   assert.equal(usageOf(deepseek).cacheReadTokens, 80);
-  assert.equal(deepseek.metadata.extensions?.promptCacheMissTokens, 20);
+  assert.equal(usageOf(deepseek).cacheMissTokens, 20);
+  assert.equal(
+    deepseek.metadata.extensions?.promptCacheMissTokens,
+    undefined,
+    "cache miss tokens belong to usage, not extensions"
+  );
   assert.equal(deepseek.metadata.extensions?.reasoningTokens, 3);
 
   const reasoning = fromOpenAiChatResponse(

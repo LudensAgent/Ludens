@@ -419,6 +419,30 @@ test("rejects profiles that violate the documented invariants", () => {
       },
     },
     {
+      name: "retain watermark above high watermark",
+      input: {
+        ...validInput,
+        fast: {
+          ...fastTemplate,
+          context: {
+            ...fastTemplate.context,
+            historyRetainMessages:
+              fastTemplate.context.maxHistoryMessages + 1,
+          },
+        },
+      },
+    },
+    {
+      name: "zero tail budget ratio",
+      input: {
+        ...validInput,
+        fast: {
+          ...fastTemplate,
+          context: { ...fastTemplate.context, tailBudgetRatio: 0 },
+        },
+      },
+    },
+    {
       name: "negative dynamic entry limit",
       input: {
         ...validInput,

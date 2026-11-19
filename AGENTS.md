@@ -493,6 +493,11 @@ chore(scope): update development tooling
 -   Never add Claude attribution, co-author lines, or generated-by
     markers. Never set Git author or committer to Claude.
 -   Commit only after the mandatory review gate.
+-   Batch documentation follows the batch, not each edit. Keep progress,
+    review, and other in-scope documentation updates uncommitted while a
+    batch or phase is in progress, then commit them together with that
+    batch's final state. Do not create a separate commit for every
+    documentation update.
 -   Stage explicit file paths only. Never use `git add .` or
     `git add -A`.
 -   Do not use destructive workspace commands such as

@@ -344,6 +344,75 @@ test("context build truncation branches and validate pass-through", async () => 
   assert.equal(metrics.snapshot().byKind.context_build.partialCount, 2);
 });
 
+test("context build cache attribution reaches the hook payload", async () => {
+  const { hooks, metrics, received } = await captureContext();
+  const base = buildResult();
+  const engine: ContextEngine = {
+    async buildRequest() {
+      return {
+        ...base,
+        trace: {
+          ...base.trace,
+          cache: {
+            segments: {
+              model: "model_hash",
+              system1: "system_hash",
+              tools: "tools_hash",
+              history: [],
+            },
+            previous: {
+              commonPrefixTokens: 40,
+              commonPrefixBytes: 160,
+              commonPrefixMessages: 2,
+              firstDivergent: "history",
+              firstDivergentHistoryIndex: 1,
+            },
+            cacheablePrefixTokens: 40,
+            cacheablePrefixBytes: 160,
+            totalTokens: 50,
+            cacheablePrefixRatio: 0.8,
+          },
+        },
+      };
+    },
+    async compact() {
+      throw new Error("unused");
+    },
+    async validate() {
+      return { valid: true, issues: [] };
+    },
+  };
+  const wrapped = wrapContextEngine(engine, {
+    hooks,
+    metrics,
+    generateId: ids(),
+  });
+  await wrapped.buildRequest(buildInput("mc_cache"));
+  await hooks.flush({ deadlineAt: Date.now() + 1_000 });
+  const buildAfter = received.find(
+    (event) => event.event === "context:build_after"
+  );
+  assert.ok(buildAfter !== undefined);
+  assert.deepEqual(buildAfter.payload.outcome, {
+    outcome: "success",
+    value: {
+      modelCallId: "mc_cache",
+      selectedEntryCount: 1,
+      documentRefCount: 0,
+      estimatedInputTokens: 10,
+      estimatedCacheablePrefixTokens: 40,
+      cacheBreak: "history",
+      cacheBreakIndex: 1,
+      truncated: true,
+    },
+  });
+  assert.equal(
+    metrics.snapshot().byKind.context_build.counts
+      ?.estimatedCacheablePrefixTokens,
+    40
+  );
+});
+
 function eventDecision(): EventDecision {
   return {
     wakeup: true,
@@ -488,6 +557,8 @@ test("model cache usage and missing optional metadata are reported honestly", as
         outputTokens: 2,
         totalTokens: 12,
         cacheReadTokens: 4,
+        cacheMissTokens: 6,
+        cacheWriteTokens: 5,
       });
     },
   };
@@ -508,9 +579,33 @@ test("model cache usage and missing optional metadata are reported honestly", as
   await hooks.flush({ deadlineAt: Date.now() + 1_000 });
   assert.equal(received[0].turnId, undefined);
   assert.equal(received[0].runId, undefined);
+  const modelAfter = received.find((event) => event.event === "model:after");
+  assert.ok(modelAfter !== undefined);
+  assert.deepEqual(
+    modelAfter.payload.outcome,
+    {
+      outcome: "success",
+      value: {
+        finishReason: "stop",
+        usage: {
+          inputTokens: 10,
+          outputTokens: 2,
+          totalTokens: 12,
+          cacheReadTokens: 4,
+          cacheMissTokens: 6,
+          cacheWriteTokens: 5,
+        },
+      },
+    },
+    "cache miss and write tokens are preserved on the hook payload"
+  );
   const snapshot = metrics.snapshot();
   assert.equal(snapshot.usage.callsWithCacheUsage, 1);
   assert.equal(snapshot.usage.reportedCacheReadTokens, 4);
+  assert.equal(snapshot.usage.callsWithCacheMissUsage, 1);
+  assert.equal(snapshot.usage.reportedCacheMissTokens, 6);
+  assert.equal(snapshot.usage.callsWithCacheWriteUsage, 1);
+  assert.equal(snapshot.usage.reportedCacheWriteTokens, 5);
 });
 
 test("context cancellation and compaction turn ids are classified", async () => {
