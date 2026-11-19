@@ -1,0 +1,684 @@
+/**
+ * Shared deployment stores owned by the composition layer.
+ *
+ * One deployment has one L6 Registry, one L4 material store/runtime, one
+ * Knowledge provider, one Session storage, and one routed P6 Journal/wakeup
+ * store. Memory providers are cached per resolved partition. Injected Memory
+ * and Knowledge providers stay owned by their injector; defaults are closed
+ * here in the L3-E shutdown order.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, type Dirent } from "node:fs";
+import { access, readdir } from "node:fs/promises";
+import { join } from "node:path";
+
+import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
+import type {
+  KnowledgeIngestionProvider,
+  KnowledgeProvider,
+} from "@ludens/cognitive-resources/knowledge";
+import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
+import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
+import type { WorldModelProvider } from "@ludens/cognitive-resources/world";
+import { createWorldModelProvider } from "@ludens/cognitive-resources/world";
+import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
+import {
+  createSkillRegistry,
+  type LockedClosureValidator,
+  type SkillRegistry,
+} from "@ludens/capabilities/registry";
+import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+import { createFileExecutionJournal } from "@ludens/core/execution";
+import type {
+  ExecutionControlRecord,
+  ExecutionJournal,
+  ListPendingInput,
+} from "@ludens/core/execution";
+import { createFileWakeupDeliveryStore } from "@ludens/core/events";
+import type {
+  WakeupDeliveryRecord,
+  WakeupDeliveryStore,
+} from "@ludens/core/events";
+import { createFileSessionStorage } from "@ludens/core/session";
+import type { SessionStorage } from "@ludens/core/session";
+import type { SessionId } from "@ludens/core/protocol";
+import {
+  createFileExecutionMaterialStore,
+  createSkillExecutionRuntime,
+  type ExecutionMaterialStore,
+  type SkillExecutionRuntime,
+} from "@ludens/execution";
+
+/**
+ * Resolved Memory partition. F3 maps the profile's memoryScope to one of
+ * these variants; the scope is never read from model arguments.
+ */
+export type MemoryPartitionScope =
+  | { readonly kind: "world"; readonly profileId: string; readonly worldKey: string }
+  | { readonly kind: "shared"; readonly profileId: string };
+
+/** Session reads plus the explicit ingestion surface used by F2. */
+export type KnowledgeStore = KnowledgeProvider & KnowledgeIngestionProvider;
+
+export interface DeploymentStoresConfig {
+  readonly dataDir: string;
+  /**
+   * Optional replacement backend. Defaults:
+   *   world  -> <dataDir>/profiles/<profileId>/memory/world/<worldKey>.sqlite
+   *   shared -> <dataDir>/profiles/<profileId>/memory/shared.sqlite
+   */
+  readonly memoryProvider?: (
+    scope: MemoryPartitionScope
+  ) => MemoryProvider | Promise<MemoryProvider>;
+  /** Optional replacement backend. Default: <dataDir>/deployment/knowledge.sqlite. */
+  readonly knowledgeProvider?: () =>
+    | KnowledgeStore
+    | Promise<KnowledgeStore>;
+  /** Trusted locked-closure validator supplied by the installing composition. */
+  readonly lockedClosureValidator?: LockedClosureValidator;
+  readonly clock?: () => number;
+}
+
+export interface DeploymentStores {
+  readonly dataDir: string;
+  readonly registry: SkillRegistry;
+  readonly materialStore: ExecutionMaterialStore;
+  readonly l4: SkillExecutionRuntime;
+  readonly knowledge: KnowledgeStore;
+  readonly sessionStorage: SessionStorage;
+  readonly journal: ExecutionJournal;
+  readonly wakeupDelivery: WakeupDeliveryStore;
+  getMemoryProvider(scope: MemoryPartitionScope): Promise<MemoryProvider>;
+  openWorldProvider(
+    worldKey: string,
+    options?: { readonly trustedSourceIds?: readonly string[] }
+  ): WorldModelProvider;
+  /** Names in the order this deployment closed owned resources. */
+  readonly closeOrder: readonly string[];
+  close(): Promise<void>;
+}
+
+const WINDOWS_RESERVED =
+  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+function invalidPath(field: string, reason: string): never {
+  throw new Error(`${field} ${reason}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function assertSafePathSegment(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    return invalidPath(field, "must be a non-empty string");
+  }
+  if (value.length > 128) {
+    return invalidPath(field, "must be at most 128 characters");
+  }
+  if (
+    value === "." ||
+    value === ".." ||
+    /[/\\:\u0000-\u001f]/.test(value) ||
+    /[. ]$/.test(value) ||
+    WINDOWS_RESERVED.test(value)
+  ) {
+    return invalidPath(
+      field,
+      "contains a reserved, separator or Windows-normalized character"
+    );
+  }
+  return value;
+}
+
+/**
+ * Rejects an on-disk sibling that differs only by case. The in-memory map
+ * catches collisions created in this process; this check catches partitions
+ * created by an earlier process.
+ */
+export function assertNoCaseCollision(
+  directory: string,
+  value: string,
+  field: string,
+  suffix = ""
+): void {
+  if (!existsSync(directory)) {
+    return;
+  }
+  const folded = value.toLowerCase();
+  const clash = readdirSync(directory).find((entry) => {
+    if (!entry.endsWith(suffix)) {
+      return false;
+    }
+    const name = suffix.length === 0 ? entry : entry.slice(0, -suffix.length);
+    return name !== value && name.toLowerCase() === folded;
+  });
+  if (clash !== undefined) {
+    invalidPath(field, `collides case-insensitively with "${clash}"`);
+  }
+}
+
+async function readDirectory(root: string): Promise<readonly Dirent[]> {
+  try {
+    return await readdir(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+}
+
+/** Finds the Session directory that contains `<folder>/<fileName>`. */
+async function findSessionDirectoryContaining(
+  root: string,
+  folder: string,
+  fileName: string
+): Promise<string | undefined> {
+  for (const entry of await readDirectory(root)) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    try {
+      await access(join(root, entry.name, folder, fileName));
+    } catch {
+      continue;
+    }
+    return decodeURIComponent(entry.name);
+  }
+  return undefined;
+}
+
+function providerIdentity(provider: unknown, domain: string): void {
+  if (!isRecord(provider) || !isRecord(provider.identity)) {
+    throw new Error(`${domain} provider identity is unavailable`);
+  }
+  const identity = provider.identity;
+  if (identity.domain !== domain) {
+    throw new Error(
+      `${domain} provider identity.domain must be ${domain}`
+    );
+  }
+  if (
+    typeof identity.providerId !== "string" ||
+    identity.providerId.length === 0
+  ) {
+    throw new Error(
+      `${domain} provider identity.providerId must be non-empty`
+    );
+  }
+  if (identity.contractVersion !== CONTRACT_VERSION) {
+    throw new Error(
+      `${domain} provider contractVersion must be ${CONTRACT_VERSION}`
+    );
+  }
+}
+
+function assertKnowledgeStore(provider: unknown): asserts provider is KnowledgeStore {
+  providerIdentity(provider, "knowledge");
+  if (
+    !isRecord(provider) ||
+    typeof provider.ingest !== "function" ||
+    typeof provider.update !== "function"
+  ) {
+    throw new Error("knowledge provider must expose ingest and update");
+  }
+}
+
+function sessionFromDeliveryKey(key: string): string | undefined {
+  const match = /^(\d+):/.exec(key);
+  if (match === null) {
+    return undefined;
+  }
+  const length = Number(match[1]);
+  const start = match[0].length;
+  if (!Number.isSafeInteger(length) || length < 1) {
+    return undefined;
+  }
+  if (key.length < start + length) {
+    return undefined;
+  }
+  return key.slice(start, start + length);
+}
+
+function sessionDirectory(root: string, sessionId: SessionId): string {
+  return join(root, encodeURIComponent(sessionId));
+}
+
+/**
+ * Routes one file Journal per Session under `root/<sessionId>/p6-journal`.
+ * Execution ids are looked up by directory scan on first access, so a restart
+ * does not need an in-memory index.
+ */
+function createSessionRoutedJournal(root: string): ExecutionJournal {
+  const journals = new Map<string, ExecutionJournal>();
+  const index = new Map<string, string>();
+
+  const journalFor = (sessionId: SessionId): ExecutionJournal => {
+    const existing = journals.get(sessionId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const created = createFileExecutionJournal({
+      dataDir: join(sessionDirectory(root, sessionId), "p6-journal"),
+    });
+    journals.set(sessionId, created);
+    return created;
+  };
+
+  const sessionFor = async (
+    executionId: string
+  ): Promise<SessionId | undefined> => {
+    const known = index.get(executionId);
+    if (known !== undefined) {
+      return known;
+    }
+    const fileName = `${encodeURIComponent(executionId)}.json`;
+    const sessionId = await findSessionDirectoryContaining(
+      root,
+      "p6-journal",
+      fileName
+    );
+    if (sessionId !== undefined) {
+      index.set(executionId, sessionId);
+    }
+    return sessionId;
+  };
+
+  return {
+    async reserve(record: ExecutionControlRecord) {
+      index.set(record.executionId, record.origin.sessionId);
+      return journalFor(record.origin.sessionId).reserve(record);
+    },
+    async get(executionId) {
+      const sessionId = await sessionFor(executionId);
+      return sessionId === undefined
+        ? null
+        : journalFor(sessionId).get(executionId);
+    },
+    findByKey(binding, sessionId, key) {
+      return journalFor(sessionId).findByKey(binding, sessionId, key);
+    },
+    compareAndSet(record, expectedVersion) {
+      index.set(record.executionId, record.origin.sessionId);
+      return journalFor(record.origin.sessionId).compareAndSet(
+        record,
+        expectedVersion
+      );
+    },
+    async listPending(input: ListPendingInput) {
+      if (input.sessionId !== undefined) {
+        return journalFor(input.sessionId).listPending(input);
+      }
+      const records: ExecutionControlRecord[] = [];
+      for (const entry of await readDirectory(root)) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const sessionId = decodeURIComponent(entry.name);
+        let cursor: string | undefined;
+        do {
+          const page = await journalFor(sessionId).listPending({
+            sessionId,
+            limit: 100,
+            ...(cursor === undefined ? {} : { cursor }),
+          });
+          records.push(...page.records);
+          cursor = page.nextCursor;
+        } while (cursor !== undefined);
+      }
+      records.sort(
+        (left, right) =>
+          left.createdAt - right.createdAt ||
+          left.executionId.localeCompare(right.executionId)
+      );
+      const offset = (() => {
+        if (input.cursor === undefined) {
+          return 0;
+        }
+        const match = /^offset:(\d+)$/.exec(input.cursor);
+        return match === null ? 0 : Number(match[1]);
+      })();
+      const page = records.slice(offset, offset + input.limit);
+      const nextOffset = offset + page.length;
+      return {
+        records: page,
+        ...(nextOffset < records.length
+          ? { nextCursor: `offset:${nextOffset}` }
+          : {}),
+      };
+    },
+  };
+}
+
+/** Routes one file wakeup-delivery store per Session. */
+function createSessionRoutedWakeupStore(root: string): WakeupDeliveryStore {
+  const stores = new Map<string, WakeupDeliveryStore>();
+
+  const storeFor = (
+    sessionId: SessionId
+  ): WakeupDeliveryStore & {
+    list(sessionId: SessionId): Promise<WakeupDeliveryRecord[]>;
+    clearSession(sessionId: SessionId): Promise<void>;
+  } => {
+    const existing = stores.get(sessionId);
+    if (existing !== undefined) {
+      return existing as WakeupDeliveryStore & {
+        list(sessionId: SessionId): Promise<WakeupDeliveryRecord[]>;
+        clearSession(sessionId: SessionId): Promise<void>;
+      };
+    }
+    const created = createFileWakeupDeliveryStore({
+      dataDir: sessionDirectory(root, sessionId),
+    }) as WakeupDeliveryStore & {
+      list(sessionId: SessionId): Promise<WakeupDeliveryRecord[]>;
+      clearSession(sessionId: SessionId): Promise<void>;
+    };
+    stores.set(sessionId, created);
+    return created;
+  };
+
+  return {
+    async find(deliveryKey) {
+      const sessionId = sessionFromDeliveryKey(deliveryKey);
+      if (sessionId !== undefined) {
+        return storeFor(sessionId).find(deliveryKey);
+      }
+      const fileName = `${createHash("sha256")
+        .update(deliveryKey)
+        .digest("hex")}.json`;
+      const scannedSession = await findSessionDirectoryContaining(
+        root,
+        "wakeup-delivery",
+        fileName
+      );
+      return scannedSession === undefined
+        ? null
+        : storeFor(scannedSession).find(deliveryKey);
+    },
+    save(deliveryKey, record) {
+      return storeFor(record.sessionId).save(deliveryKey, record);
+    },
+    list(sessionId) {
+      return storeFor(sessionId).list(sessionId);
+    },
+    clearSession(sessionId) {
+      return storeFor(sessionId).clearSession(sessionId);
+    },
+  };
+}
+
+function closeAll(
+  closers: readonly { readonly close: () => Promise<void> }[]
+): Promise<void> {
+  return closers.reduce(
+    (tail, closer) => tail.then(() => closer.close()),
+    Promise.resolve()
+  );
+}
+
+export async function createDeploymentStores(
+  config: DeploymentStoresConfig
+): Promise<DeploymentStores> {
+  if (
+    typeof config !== "object" ||
+    config === null ||
+    typeof config.dataDir !== "string" ||
+    config.dataDir.length === 0
+  ) {
+    throw new Error("deployment dataDir must be a non-empty string");
+  }
+  const dataDir = config.dataDir;
+  const deploymentDir = join(dataDir, "deployment");
+  const sessionsDir = join(dataDir, "sessions");
+  const profilesDir = join(dataDir, "profiles");
+  const worldsDir = join(deploymentDir, "worlds");
+  const clock = config.clock ?? Date.now;
+  const created: { readonly name: string; readonly close: () => Promise<void> }[] =
+    [];
+  const segmentOwners = new Map<string, string>();
+
+  const rememberSegment = (folder: string, value: string, field: string): void => {
+    const folded = `${folder.toLowerCase()}|${value.toLowerCase()}`;
+    const owner = segmentOwners.get(folded);
+    if (owner !== undefined && owner !== value) {
+      invalidPath(field, `collides case-insensitively with "${owner}"`);
+    }
+    segmentOwners.set(folded, value);
+  };
+
+  try {
+    const registry = createSkillRegistry({
+      store: createFileRegistryStore({
+        filePath: join(deploymentDir, "registry.json"),
+      }),
+      ...(config.lockedClosureValidator === undefined
+        ? {}
+        : { lockedClosureValidator: config.lockedClosureValidator }),
+    });
+    await registry.open();
+    created.push({ name: "registry", close: () => registry.close() });
+
+    const materialStore = createFileExecutionMaterialStore({
+      dataDir: join(deploymentDir, "materials"),
+    });
+    const l4 = createSkillExecutionRuntime({ store: materialStore, clock });
+    created.push({
+      name: "l4_runtime",
+      close: () => l4.shutdown(),
+    });
+
+    // The core file storage appends "sessions" itself.
+    const sessionStorage = createFileSessionStorage({ dataDir });
+    await sessionStorage.init();
+    created.push({
+      name: "session_storage",
+      close: () => sessionStorage.close(),
+    });
+
+    const injectedKnowledge = config.knowledgeProvider;
+    const knowledge: KnowledgeStore =
+      injectedKnowledge === undefined
+        ? await createSqliteKnowledgeProvider({
+            filePath: join(deploymentDir, "knowledge.sqlite"),
+          })
+        : await injectedKnowledge();
+    assertKnowledgeStore(knowledge);
+
+    const journal = createSessionRoutedJournal(sessionsDir);
+    const wakeupDelivery = createSessionRoutedWakeupStore(sessionsDir);
+    const memoryProviders = new Map<
+      string,
+      Promise<{ readonly provider: MemoryProvider; readonly owned: boolean }>
+    >();
+    const worldProviders = new Map<string, WorldModelProvider>();
+    const closeOrder: string[] = [];
+    let closed = false;
+    let closedComplete = false;
+    let closing: Promise<void> | undefined;
+    let pendingClose: CloseStep[] | undefined;
+
+    interface CloseStep {
+      readonly name: string;
+      readonly close: () => Promise<void>;
+      readonly error?: unknown;
+    }
+
+    const buildCloseSteps = async (): Promise<CloseStep[]> => {
+      const steps: CloseStep[] = [
+        { name: "l4_runtime", close: () => l4.shutdown() },
+        { name: "registry", close: () => registry.close() },
+        {
+          name: "session_storage",
+          close: () => sessionStorage.close(),
+        },
+      ];
+      if (injectedKnowledge === undefined) {
+        steps.push({
+          name: "knowledge",
+          close: async () => {
+            await knowledge.close?.();
+          },
+        });
+      }
+      for (const worldKey of [...worldProviders.keys()].sort()) {
+        const provider = worldProviders.get(worldKey)!;
+        steps.push({
+          name: `world:${worldKey}`,
+          close: async () => {
+            await provider.close?.();
+          },
+        });
+      }
+      for (const [key, entry] of [...memoryProviders.entries()].sort(
+        ([left], [right]) => left.localeCompare(right)
+      )) {
+        let value;
+        try {
+          value = await entry;
+        } catch {
+          continue;
+        }
+        if (!value.owned) {
+          continue;
+        }
+        steps.push({
+          name: `memory:${key}`,
+          close: async () => {
+            await value.provider.close?.();
+          },
+        });
+      }
+      return steps;
+    };
+
+    const stores: DeploymentStores = {
+      dataDir,
+      registry,
+      materialStore,
+      l4,
+      knowledge,
+      sessionStorage,
+      journal,
+      wakeupDelivery,
+      get closeOrder() {
+        return closeOrder;
+      },
+      async getMemoryProvider(scope) {
+        if (closed) {
+          throw new Error("deployment stores are closed");
+        }
+        if (
+          typeof scope !== "object" ||
+          scope === null ||
+          (scope.kind !== "world" && scope.kind !== "shared")
+        ) {
+          throw new Error("memory partition scope is invalid");
+        }
+        const profileId = assertSafePathSegment(scope.profileId, "profileId");
+        assertNoCaseCollision(profilesDir, profileId, "profileId");
+        rememberSegment("profiles", profileId, "profileId");
+        const profileDir = join(profilesDir, profileId, "memory");
+        let filePath = join(profileDir, "shared.sqlite");
+        if (scope.kind === "world") {
+          const worldKey = assertSafePathSegment(scope.worldKey, "worldKey");
+          const worldDir = join(profileDir, "world");
+          assertNoCaseCollision(worldDir, worldKey, "worldKey", ".sqlite");
+          rememberSegment(worldDir, worldKey, "worldKey");
+          filePath = join(worldDir, `${worldKey}.sqlite`);
+        }
+        const key =
+          scope.kind === "world"
+            ? `world:${scope.profileId}:${scope.worldKey}`
+            : `shared:${scope.profileId}`;
+        const existing = memoryProviders.get(key);
+        if (existing !== undefined) {
+          return existing.then((entry) => entry.provider);
+        }
+        const opening = (async () => {
+          if (config.memoryProvider !== undefined) {
+            const provider = await config.memoryProvider(scope);
+            providerIdentity(provider, "memory");
+            return { provider, owned: false } as const;
+          }
+          const provider = await createSqliteMemoryProvider({ filePath });
+          return { provider, owned: true } as const;
+        })();
+        memoryProviders.set(key, opening);
+        return opening.then(
+          (entry) => entry.provider,
+          (error) => {
+            memoryProviders.delete(key);
+            throw error;
+          }
+        );
+      },
+      openWorldProvider(worldKey, options) {
+        if (closed) {
+          throw new Error("deployment stores are closed");
+        }
+        const key = assertSafePathSegment(worldKey, "worldKey");
+        assertNoCaseCollision(worldsDir, key, "worldKey", ".sqlite");
+        rememberSegment(worldsDir, key, "worldKey");
+        const existing = worldProviders.get(key);
+        if (existing !== undefined) {
+          return existing;
+        }
+        const store = createSqliteWorldStore({
+          filePath: join(worldsDir, `${key}.sqlite`),
+        });
+        const provider = createWorldModelProvider({
+          store,
+          clock,
+          ...(options?.trustedSourceIds === undefined
+            ? {}
+            : { trustedSourceIds: options.trustedSourceIds }),
+        });
+        worldProviders.set(key, provider);
+        return provider;
+      },
+      async close() {
+        if (closedComplete) {
+          return;
+        }
+        if (closing !== undefined) {
+          return closing;
+        }
+        closed = true;
+        const attempt = (async () => {
+          const steps = pendingClose ?? (await buildCloseSteps());
+          pendingClose = undefined;
+          const failed: CloseStep[] = [];
+          for (const step of steps) {
+            closeOrder.push(step.name);
+            try {
+              await step.close();
+            } catch (error) {
+              failed.push({ ...step, error });
+            }
+          }
+          if (failed.length > 0) {
+            pendingClose = failed;
+            throw new AggregateError(
+              failed.map((step) => step.error),
+              `deployment store close failed: ${failed
+                .map((step) => step.name)
+                .join(", ")}`
+            );
+          }
+          closedComplete = true;
+        })();
+        closing = attempt;
+        try {
+          await attempt;
+        } finally {
+          closing = undefined;
+        }
+      },
+    };
+
+    return stores;
+  } catch (error) {
+    await closeAll([...created].reverse());
+    throw error;
+  }
+}

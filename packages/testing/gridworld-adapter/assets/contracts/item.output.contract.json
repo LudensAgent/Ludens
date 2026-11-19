@@ -1,0 +1,20 @@
+{
+  "ref": {
+    "id": "ludens.gridworld.contract.item.output",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": { "type": "string" },
+      "count": { "type": "number" }
+    }
+  },
+  "output": {
+    "type": "object",
+    "fields": {
+      "item": { "type": "string" },
+      "count": { "type": "number" }
+    }
+  }
+}

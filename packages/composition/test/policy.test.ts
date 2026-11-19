@@ -1,0 +1,504 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
+import {
+  createSessionGrantAuthority,
+  type SessionGrantConfig,
+} from "@ludens/composition/grants";
+import { createCompositionPrompts } from "@ludens/composition/prompts";
+import {
+  deriveEnvironmentBindingId,
+  stampedSourcesForSession,
+} from "@ludens/composition/events";
+import { startObservationFeed } from "@ludens/composition/observations";
+import type { GameAdapterHost } from "@ludens/composition/adapter-module";
+import type { GameSignal } from "@ludens/core/events";
+import type { ContextPromptInput } from "@ludens/core/context/types.ts";
+import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+
+const BINDING = { portId: "p", scopeId: "s" };
+const ROOT = {
+  namespace: "test",
+  skillId: "work",
+  version: "1.0.0",
+  contentHash: "hash",
+};
+
+function grant(overrides: Partial<SessionGrantConfig> = {}): SessionGrantConfig {
+  return {
+    sessionId: "session-1",
+    grantRef: "grant-1",
+    allowedNamespaces: ["test"],
+    ...overrides,
+  };
+}
+
+describe("createSessionGrantAuthority", () => {
+  it("allows a trusted configured grant", async () => {
+    const authority = createSessionGrantAuthority([grant()]);
+    assert.deepEqual(
+      await authority.check({
+        sessionId: "session-1",
+        grantRef: "grant-1",
+        root: ROOT,
+        requiredNamespaces: ["test"],
+      }),
+      { allowed: true, grantRef: "grant-1", allowedNamespaces: ["test"] }
+    );
+  });
+
+  it("denies unknown, foreign, revoked and uncovered grants", async () => {
+    const authority = createSessionGrantAuthority([
+      grant(),
+      grant({ grantRef: "revoked", revoked: true }),
+      grant({ grantRef: "limited", allowedNamespaces: ["other"] }),
+    ]);
+    const cases = [
+      {
+        name: "missing",
+        request: {
+          sessionId: "session-1",
+          grantRef: "missing",
+          root: ROOT,
+          requiredNamespaces: ["test"],
+        },
+        code: "grant_not_found",
+      },
+      {
+        name: "foreign",
+        request: {
+          sessionId: "session-2",
+          grantRef: "grant-1",
+          root: ROOT,
+          requiredNamespaces: ["test"],
+        },
+        code: "grant_session_mismatch",
+      },
+      {
+        name: "revoked",
+        request: {
+          sessionId: "session-1",
+          grantRef: "revoked",
+          root: ROOT,
+          requiredNamespaces: ["test"],
+        },
+        code: "grant_revoked",
+      },
+      {
+        name: "namespace",
+        request: {
+          sessionId: "session-1",
+          grantRef: "limited",
+          root: ROOT,
+          requiredNamespaces: ["test"],
+        },
+        code: "namespace_not_granted",
+      },
+    ] as const;
+    for (const testCase of cases) {
+      const result = await authority.check(testCase.request);
+      assert.equal(result.allowed, false, testCase.name);
+      if (!result.allowed) {
+        assert.equal(result.code, testCase.code, testCase.name);
+      }
+    }
+  });
+
+  it("binds configured grants to the composition-created Session id", async () => {
+    const authority = createSessionGrantAuthority(
+      [grant({ sessionId: undefined })],
+      "ses_generated"
+    );
+    assert.equal(
+      (
+        await authority.check({
+          sessionId: "ses_generated",
+          grantRef: "grant-1",
+          root: ROOT,
+          requiredNamespaces: ["test"],
+        })
+      ).allowed,
+      true
+    );
+    const foreign = await authority.check({
+      sessionId: "session-1",
+      grantRef: "grant-1",
+      root: ROOT,
+      requiredNamespaces: ["test"],
+    });
+    assert.equal(foreign.allowed, false);
+    if (!foreign.allowed) {
+      assert.equal(foreign.code, "grant_session_mismatch");
+    }
+  });
+
+  it("returns configured effect limits", async () => {
+    const authority = createSessionGrantAuthority([
+      grant({
+        effectLimits: [{ effectKey: "energy", amount: 2 }],
+      }),
+    ]);
+    const result = await authority.check({
+      sessionId: "session-1",
+      grantRef: "grant-1",
+      root: ROOT,
+      requiredNamespaces: ["test"],
+    });
+    assert.equal(result.allowed, true);
+    if (result.allowed) {
+      assert.deepEqual(result.effectLimits, [
+        { effectKey: "energy", amount: 2 },
+      ]);
+    }
+  });
+
+  it("enforces per-grant operation budgets", async () => {
+    const authority = createSessionGrantAuthority([
+      grant({ maxCalls: 1 }),
+    ]);
+    const operation = {
+      implementation: {
+        registrationId: "r",
+        providerRegistrationRevision: "1",
+        bindingKey: "b",
+        implementationId: "i",
+        implementationVersion: "1",
+      },
+      namespace: "test",
+      inputs: {},
+    };
+    const request = {
+      sessionId: "session-1",
+      grantRef: "grant-1",
+      root: ROOT,
+      requiredNamespaces: ["test"],
+      operation,
+    } as const;
+    assert.equal((await authority.check(request)).allowed, true);
+    const second = await authority.check(request);
+    assert.equal(second.allowed, false);
+    if (!second.allowed) {
+      assert.equal(second.code, "grant_exhausted");
+    }
+  });
+
+  it("rejects malformed and duplicate configuration", () => {
+    assert.throws(
+      () => createSessionGrantAuthority([grant({ grantRef: "" })]),
+      /grantRef/
+    );
+    assert.throws(
+      () => createSessionGrantAuthority([grant(), grant()]),
+      /duplicate/
+    );
+    assert.throws(
+      () => createSessionGrantAuthority([grant({ sessionId: undefined })]),
+      /bound Session id/
+    );
+    assert.throws(
+      () =>
+        createSessionGrantAuthority([
+          grant({ sessionId: "one" }),
+          grant({ grantRef: "grant-2", sessionId: "two" }),
+        ]),
+      /share one Session id/
+    );
+  });
+});
+
+describe("createToolAccessPolicy", () => {
+  it("allows documented tools and denies unknown ones", async () => {
+    const policy = createToolAccessPolicy();
+    const allow = await policy.check({
+      tool: { name: DEFAULT_ALLOWED_TOOLS[0] } as never,
+      context: {} as never,
+    });
+    assert.deepEqual(allow, { allowed: true });
+    const deny = await policy.check({
+      tool: { name: "unknown__tool" } as never,
+      context: {} as never,
+    });
+    assert.equal(deny.allowed, false);
+    if (!deny.allowed) {
+      assert.equal(deny.code, "permission_denied");
+    }
+  });
+
+  it("accepts an explicit narrower list", async () => {
+    const policy = createToolAccessPolicy({ allowedTools: ["only"] });
+    assert.deepEqual(
+      await policy.check({
+        tool: { name: "only" } as never,
+        context: {} as never,
+      }),
+      { allowed: true }
+    );
+    assert.equal(
+      (
+        await policy.check({
+          tool: { name: "other" } as never,
+          context: {} as never,
+        })
+      ).allowed,
+      false
+    );
+  });
+});
+
+describe("createCompositionPrompts", () => {
+  it("keeps the system prompt byte-stable and mode independent", () => {
+    const prompts = createCompositionPrompts();
+    const first = prompts.systemPrompt({} as ContextPromptInput);
+    const second = prompts.systemPrompt({} as ContextPromptInput);
+    assert.equal(first, second);
+    const fast = prompts.runtimeInstructions({
+      profile: { mode: "fast" },
+    } as ContextPromptInput);
+    const deliberate = prompts.runtimeInstructions({
+      profile: { mode: "deliberate" },
+    } as ContextPromptInput);
+    assert.match(fast, /fast/);
+    assert.match(deliberate, /deliberate/);
+    assert.notEqual(fast, deliberate);
+    assert.doesNotMatch(first, /skill__|knowledge body|gridworld/);
+  });
+
+  it("appends the operator persona verbatim", () => {
+    const prompts = createCompositionPrompts("  A careful explorer.  ");
+    assert.match(
+      prompts.systemPrompt({} as ContextPromptInput),
+      /Operator-provided identity:\nA careful explorer\./
+    );
+    assert.equal(
+      prompts.systemPrompt({} as ContextPromptInput),
+      prompts.systemPrompt({} as ContextPromptInput)
+    );
+  });
+});
+
+describe("event sources", () => {
+  it("derives a stable binding id", () => {
+    const input = {
+      packageId: "pkg",
+      adapterId: "adapter",
+      gameId: "game",
+      world: { worldKey: "w", worldId: "w", generation: "g" },
+    };
+    assert.match(
+      deriveEnvironmentBindingId(input),
+      /^envbind:sha256:[0-9a-f]{64}$/
+    );
+    assert.equal(deriveEnvironmentBindingId(input), deriveEnvironmentBindingId(input));
+    assert.notEqual(
+      deriveEnvironmentBindingId(input),
+      deriveEnvironmentBindingId({
+        ...input,
+        world: { ...input.world, generation: "g2" },
+      })
+    );
+  });
+
+  it("stamps one or many signals and preserves null", () => {
+    const signal: GameSignal = {
+      id: "e1",
+      sessionId: "s",
+      gameId: "g",
+      source: "src",
+      category: "world",
+      type: "t",
+      urgency: "normal",
+      summary: "fact",
+      timestamp: 1,
+      payload: null,
+    };
+    const normalize = (
+      result: GameSignal | GameSignal[] | null
+    ) => {
+      const sources = stampedSourcesForSession({
+        eventSource: {
+          source: {
+            id: "src",
+            async subscribe() {
+              return () => undefined;
+            },
+          },
+          createNormalizer: () => ({ normalize: () => result }),
+        },
+        environmentBindingId: "binding",
+      })({ sessionId: "s" });
+      return sources[0]!.normalizer.normalize(null);
+    };
+    const single = normalize(signal) as GameSignal;
+    assert.equal(single.environmentBindingId, "binding");
+    const many = normalize([signal]) as GameSignal[];
+    assert.equal(many[0]?.environmentBindingId, "binding");
+    assert.equal(normalize(null), null);
+  });
+
+  it("drops and reports a signal with a foreign binding", () => {
+    const signal: GameSignal = {
+      id: "e1",
+      sessionId: "s",
+      gameId: "g",
+      source: "src",
+      category: "world",
+      type: "t",
+      urgency: "normal",
+      summary: "fact",
+      timestamp: 1,
+      payload: null,
+      environmentBindingId: "foreign",
+    };
+    const violations: GameSignal[] = [];
+    const sources = stampedSourcesForSession({
+      eventSource: {
+        source: {
+          id: "src",
+          async subscribe() {
+            return () => undefined;
+          },
+        },
+        createNormalizer: () => ({ normalize: () => signal }),
+      },
+      environmentBindingId: "binding",
+      onBindingViolation: (event) => violations.push(event),
+    })({ sessionId: "s" });
+    assert.equal(sources[0]!.normalizer.normalize(null), null);
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0]?.id, "e1");
+  });
+
+  it("returns no sources without an adapter event source", () => {
+    const sources = stampedSourcesForSession({
+      environmentBindingId: "binding",
+    })({ sessionId: "s" });
+    assert.deepEqual(sources, []);
+  });
+});
+
+describe("observation feed", () => {
+  it("ingests batches without starting work and stops on close", async () => {
+    const batches: WorldObservationBatch[] = [];
+    let listener: ((batch: WorldObservationBatch) => void) | undefined;
+    const ingested: unknown[] = [];
+    const host = {
+      subscribeObservations(callback: (batch: WorldObservationBatch) => void) {
+        listener = callback;
+        return () => undefined;
+      },
+    } as unknown as GameAdapterHost;
+    const provider = {
+      async ingest(batch: WorldObservationBatch) {
+        ingested.push(batch.cursor);
+        return { accepted: 1 } as never;
+      },
+    } as never;
+    const trusted = {
+      expectedAdapterId: "adapter",
+      world: { worldId: "w", generation: "g" },
+    };
+    const observationBatch = (cursor: string) => ({
+      world: { worldId: "w", generation: "g", adapterId: "adapter" } as never,
+      observations: [],
+      cursor,
+    });
+    const stop = startObservationFeed({
+      host,
+      provider,
+      scope: { type: "global" },
+      ...trusted,
+      onIngested: (result) => batches.push(result as never),
+    });
+    listener?.(observationBatch("c1"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(ingested, ["c1"]);
+    assert.equal(batches.length, 1);
+    stop();
+    listener?.(observationBatch("c2"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(ingested, ["c1"]);
+  });
+
+  it("rejects a batch from another environment", async () => {
+    let listener: ((batch: WorldObservationBatch) => void) | undefined;
+    const rejected: string[] = [];
+    const ingested: unknown[] = [];
+    const host = {
+      subscribeObservations(callback: (batch: WorldObservationBatch) => void) {
+        listener = callback;
+        return () => undefined;
+      },
+    } as unknown as GameAdapterHost;
+    startObservationFeed({
+      host,
+      provider: {
+        async ingest() {
+          ingested.push("ingested");
+          return {} as never;
+        },
+      } as never,
+      scope: { type: "global" },
+      expectedAdapterId: "adapter",
+      world: { worldId: "w", generation: "g" },
+      onRejected: (reason) => rejected.push(reason),
+    });
+    listener?.({
+      world: {
+        worldId: "other",
+        generation: "g",
+        adapterId: "adapter",
+      } as never,
+      observations: [],
+      cursor: "c1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(ingested.length, 0);
+    assert.equal(rejected.length, 1);
+  });
+
+  it("reports ingest failures and handles a missing stream", async () => {
+    let listener: ((batch: WorldObservationBatch) => void) | undefined;
+    const errors: unknown[] = [];
+    const host = {
+      subscribeObservations(callback: (batch: WorldObservationBatch) => void) {
+        listener = callback;
+        return () => undefined;
+      },
+    } as unknown as GameAdapterHost;
+    const provider = {
+      async ingest() {
+        throw new Error("ingest failed");
+      },
+    } as never;
+    const trusted = {
+      expectedAdapterId: "adapter",
+      world: { worldId: "w", generation: "g" },
+    };
+    const stop = startObservationFeed({
+      host,
+      provider,
+      scope: { type: "global" },
+      ...trusted,
+      onError: (error) => errors.push(error),
+    });
+    listener?.({
+      world: { worldId: "w", generation: "g", adapterId: "adapter" } as never,
+      observations: [],
+      cursor: "c1",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(errors.length, 1);
+    stop();
+    assert.equal(
+      startObservationFeed({
+        host: {} as GameAdapterHost,
+        provider,
+        scope: { type: "global" },
+        expectedAdapterId: "adapter",
+        world: { worldId: "w", generation: "g" },
+      })(),
+      undefined
+    );
+  });
+});

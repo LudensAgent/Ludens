@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Integrity-checked package data must keep the exact bytes that were hashed.
+packages/testing/gridworld-adapter/assets/** -text

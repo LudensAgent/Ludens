@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rename, rm, stat, truncate, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
+import { renameWithRetry } from "@ludens/core/fs";
 import { SessionError } from "@ludens/core/session/errors.ts";
 
 export interface FileOps {
@@ -248,7 +249,7 @@ export async function writeJsonAtomic(
   const tempPath = `${path}.tmp-${randomUUID()}`;
   try {
     await io.fileOps.writeFile(tempPath, text);
-    await io.fileOps.rename(tempPath, path);
+    await renameWithRetry(io.fileOps, tempPath, path);
   } catch (error) {
     await io.fileOps.unlink(tempPath).catch(() => undefined);
     throw storageUnavailable("failed to write JSON file", error);
@@ -427,7 +428,7 @@ export async function createSessionDirectory(
       formatVersion: 1,
       session: options.session,
     });
-    await io.fileOps.rename(tempDir, finalDir);
+    await renameWithRetry(io.fileOps, tempDir, finalDir);
   } catch (error) {
     await io.fileOps.rm(tempDir, { recursive: true, force: true }).catch(
       () => undefined

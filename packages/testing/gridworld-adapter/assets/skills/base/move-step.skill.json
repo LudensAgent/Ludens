@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "gridworld",
+    "skillId": "grid.move_step",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "gridworld.semver",
+      "value": "1.0.0"
+    },
+    "description": "Move the agent one neutral grid cell in a named direction.",
+    "inputContract": {
+      "id": "ludens.gridworld.contract.target.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.gridworld.contract.move.output",
+      "version": "1"
+    },
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.gridworld.contract.exec.move",
+        "version": "1"
+      }
+    },
+    "dependencyRefs": [],
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "gridworld/base/move_step",
+    "implementationId": "gridworld.base.move_step",
+    "implementationVersion": "1.0.0"
+  }
+}

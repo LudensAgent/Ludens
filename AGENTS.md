@@ -443,7 +443,7 @@ Never claim a review, test, or commit that did not happen.
     under `packages/core/test` remain relative (`../helpers.ts` /
     `./helpers.ts`). The public subpaths are `@ludens/core`,
     `@ludens/core/protocol`, `@ludens/core/providers`,
-    `@ludens/core/session`, `@ludens/core/tools`,
+    `@ludens/core/fs`, `@ludens/core/session`, `@ludens/core/tools`,
     `@ludens/core/tool-packages`, `@ludens/core/context`,
     `@ludens/core/context-state`, `@ludens/core/agent`,
     `@ludens/core/reasoning`, `@ludens/core/events`,

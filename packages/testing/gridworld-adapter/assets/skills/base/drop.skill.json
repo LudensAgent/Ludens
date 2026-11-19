@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "gridworld",
+    "skillId": "grid.drop",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "gridworld.semver",
+      "value": "1.0.0"
+    },
+    "description": "Drop one held item at the agent's cell.",
+    "inputContract": {
+      "id": "ludens.gridworld.contract.item.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.gridworld.contract.item.output",
+      "version": "1"
+    },
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.gridworld.contract.exec.drop",
+        "version": "1"
+      }
+    },
+    "dependencyRefs": [],
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "gridworld/base/drop",
+    "implementationId": "gridworld.base.drop",
+    "implementationVersion": "1.0.0"
+  }
+}

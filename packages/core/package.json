@@ -6,6 +6,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./fs": "./src/fs/index.ts",
+    "./fs/*": "./src/fs/*",
     "./protocol": "./src/protocol/index.ts",
     "./protocol/*": "./src/protocol/*",
     "./providers": "./src/providers/index.ts",

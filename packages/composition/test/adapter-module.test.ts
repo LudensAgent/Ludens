@@ -1,0 +1,850 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import { createAdapterModuleValidator as rootExport } from "@ludens/composition";
+import type {
+  AdapterLease,
+  AdapterModuleValidationFailureCode,
+  AdapterModuleValidationInput,
+  GameAdapterHost,
+  GameAdapterModule,
+  GamePackageManifestIdentity,
+} from "@ludens/composition/adapter-module";
+import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import type { ExecutionBindingRef, SkillAdapterPort } from "@ludens/execution";
+
+const BINDING: ExecutionBindingRef = {
+  portId: "grid-port",
+  scopeId: "grid-scope-1",
+};
+
+function baseModule(): GameAdapterModule {
+  return {
+    descriptor: {
+      moduleId: "@ludens/gridworld-adapter",
+      runtimeVersion: "0.1.0",
+      adapterId: "gridworld",
+      gameId: "gridworld",
+    },
+    packageRoot: new URL("file:///gridworld/"),
+    capabilities: {
+      supported: ["skill", "observation"],
+      unsupported: ["clock"],
+    },
+    connectionSchema: {
+      type: "object",
+      properties: { seed: { type: "number" } },
+      additionalProperties: false,
+    },
+    async createHost() {
+      throw new Error("not used by the validator");
+    },
+  };
+}
+
+function baseManifest(): GamePackageManifestIdentity {
+  return {
+    packageId: "ludens.gridworld",
+    packageVersion: "1.0.0",
+    adapter: {
+      adapterId: "gridworld",
+      runtimeVersion: "0.1.0",
+      runtime: { moduleId: "@ludens/gridworld-adapter" },
+    },
+    game: { gameId: "gridworld" },
+  };
+}
+
+function baseLease(): AdapterLease {
+  const skillAdapterPort: SkillAdapterPort = {
+    binding: { ...BINDING },
+    async getEnvironment() {
+      return {
+        adapterId: "gridworld",
+        gameId: "gridworld",
+        gameVersion: { scheme: "gridworld.semver", value: "1.0.0" },
+        environmentRevision: "env-1",
+      };
+    },
+    async getBaseImplementation() {
+      return null;
+    },
+  };
+  return {
+    gameAdapterPort: {
+      manifest: {
+        adapterId: "gridworld",
+        gameId: "gridworld",
+        extensionVersion: "0.1.0",
+        capabilities: ["skill"],
+        eventTypes: ["entity_entered"],
+      },
+    },
+    skillAdapterPort,
+  };
+}
+
+function baseHost(): GameAdapterHost {
+  return {
+    openLease() {
+      return baseLease();
+    },
+    async readEnvironmentIdentity() {
+      return {
+        world: { worldKey: "world-1", worldId: "world-1", generation: "gen-1" },
+        adapterId: "gridworld",
+        gameId: "gridworld",
+        gameVersion: "1.0.0",
+        environmentRevision: "env-1",
+        sourceEpoch: "epoch-1",
+      };
+    },
+    readHealth() {
+      return { state: "ready", since: 1 };
+    },
+    async shutdown() {
+      return undefined;
+    },
+  };
+}
+
+function validInput(): AdapterModuleValidationInput {
+  return {
+    module: baseModule(),
+    manifest: baseManifest(),
+    host: baseHost(),
+    lease: baseLease(),
+    binding: { ...BINDING },
+  };
+}
+
+interface Case {
+  readonly name: string;
+  readonly build: () => AdapterModuleValidationInput;
+  readonly code?: AdapterModuleValidationFailureCode;
+}
+
+const cases: readonly Case[] = [
+  {
+    name: "accepts a consistent module, manifest, host and lease",
+    build: validInput,
+  },
+  {
+    name: "rejects an empty module id",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, moduleId: "" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a non-URL package root",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          packageRoot: "file:///gridworld/" as unknown as URL,
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest adapterId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          adapter: { ...input.manifest.adapter, adapterId: "other" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest moduleId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          adapter: {
+            ...input.manifest.adapter,
+            runtime: { moduleId: "@ludens/other-adapter" },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest adapter without a runtime module id",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          adapter: {
+            adapterId: input.manifest.adapter.adapterId,
+            runtimeVersion: input.manifest.adapter.runtimeVersion,
+          } as never,
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest gameId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: { ...input.manifest, game: { gameId: "other" } },
+      };
+    },
+  },
+  {
+    name: "rejects a module adapterId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, adapterId: "other" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a runtime gameId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort: {
+            ...input.lease.gameAdapterPort,
+            manifest: {
+              ...input.lease.gameAdapterPort.manifest,
+              gameId: "other",
+            },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest runtimeVersion mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          adapter: { ...input.manifest.adapter, runtimeVersion: "9.9.9" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a runtime extensionVersion mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort: {
+            ...input.lease.gameAdapterPort,
+            manifest: {
+              ...input.lease.gameAdapterPort.manifest,
+              extensionVersion: "9.9.9",
+            },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects an empty package id",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, manifest: { ...input.manifest, packageId: "" } };
+    },
+  },
+  {
+    name: "rejects a lease that exposes getEventSource",
+    code: "forbidden_port_method",
+    build: () => {
+      const input = validInput();
+      const gameAdapterPort = {
+        ...input.lease.gameAdapterPort,
+        getEventSource() {
+          return undefined;
+        },
+      };
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort:
+            gameAdapterPort as unknown as AdapterLease["gameAdapterPort"],
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a lease that exposes getExecutionPort",
+    code: "forbidden_port_method",
+    build: () => {
+      const input = validInput();
+      const gameAdapterPort = {
+        ...input.lease.gameAdapterPort,
+        getExecutionPort() {
+          return undefined;
+        },
+      };
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort:
+            gameAdapterPort as unknown as AdapterLease["gameAdapterPort"],
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a skill adapter binding mismatch",
+    code: "binding_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          skillAdapterPort: {
+            ...input.lease.skillAdapterPort,
+            binding: { portId: "other", scopeId: BINDING.scopeId },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a skill adapter that cannot report its environment",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          skillAdapterPort: {
+            binding: { ...BINDING },
+            getBaseImplementation: async () => null,
+          } as unknown as SkillAdapterPort,
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a host without openLease",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: { ...input.host, openLease: undefined } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects an event source without createNormalizer",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          eventSource: {
+            source: { id: "grid", async subscribe() { return () => undefined; } },
+          },
+        } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects spatial facts without validateRefs",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          spatialFacts: {
+            describe: async () => undefined,
+            readWindow: async () => undefined,
+          },
+        } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects an empty packageVersion",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, manifest: { ...input.manifest, packageVersion: "" } };
+    },
+  },
+  {
+    name: "rejects a manifest without an adapter declaration",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const manifest = { ...input.manifest } as Record<string, unknown>;
+      delete manifest.adapter;
+      return { ...input, manifest: manifest as never };
+    },
+  },
+  {
+    name: "rejects a manifest adapter with empty identity",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: {
+          ...input.manifest,
+          adapter: {
+            adapterId: "",
+            runtimeVersion: "",
+            runtime: { moduleId: "" },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a manifest without a game declaration",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const manifest = { ...input.manifest } as Record<string, unknown>;
+      delete manifest.game;
+      return { ...input, manifest: manifest as never };
+    },
+  },
+  {
+    name: "rejects a manifest game with an empty gameId",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        manifest: { ...input.manifest, game: { gameId: "" } },
+      };
+    },
+  },
+  {
+    name: "rejects a runtime adapterId mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort: {
+            ...input.lease.gameAdapterPort,
+            manifest: {
+              ...input.lease.gameAdapterPort.manifest,
+              adapterId: "runtime-other",
+            },
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a module runtimeVersion mismatch",
+    code: "identity_mismatch",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, runtimeVersion: "0.2.0" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects an empty module runtimeVersion",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, runtimeVersion: "" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects an empty module adapterId",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, adapterId: "" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects an empty module gameId",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          descriptor: { ...input.module.descriptor, gameId: "" },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a missing capability declaration",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const module = { ...input.module } as Record<string, unknown>;
+      delete module.capabilities;
+      return { ...input, module: module as unknown as GameAdapterModule };
+    },
+  },
+  {
+    name: "rejects a capability declaration with an empty entry",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          capabilities: { supported: [""], unsupported: [] },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects an unsupported capability list that is not an array",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          capabilities: {
+            supported: ["skill"],
+            unsupported: "clock" as unknown as readonly string[],
+          },
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a missing connection schema",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          connectionSchema: null as unknown as Record<string, unknown>,
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a module without createHost",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        module: {
+          ...input.module,
+          createHost: undefined as unknown as GameAdapterModule["createHost"],
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a missing manifest",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, manifest: null as unknown as GamePackageManifestIdentity };
+    },
+  },
+  {
+    name: "rejects a non-object host",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return { ...input, host: null as unknown as GameAdapterHost };
+    },
+  },
+  {
+    name: "rejects a host without readEnvironmentIdentity",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      const host = { ...input.host } as Record<string, unknown>;
+      delete host.readEnvironmentIdentity;
+      return { ...input, host: host as unknown as GameAdapterHost };
+    },
+  },
+  {
+    name: "rejects a host without readHealth",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      const host = { ...input.host } as Record<string, unknown>;
+      delete host.readHealth;
+      return { ...input, host: host as unknown as GameAdapterHost };
+    },
+  },
+  {
+    name: "rejects a host without shutdown",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      const host = { ...input.host } as Record<string, unknown>;
+      delete host.shutdown;
+      return { ...input, host: host as unknown as GameAdapterHost };
+    },
+  },
+  {
+    name: "rejects a non-object event source",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: { ...input.host, eventSource: "grid" } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects an event source without a source id",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          eventSource: {
+            source: { id: "", async subscribe() { return () => undefined; } },
+            createNormalizer() {
+              return { normalize: () => null };
+            },
+          },
+        } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects a non-object spatial facts port",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: { ...input.host, spatialFacts: "grid" } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects a non-function observation subscriber",
+    code: "invalid_host",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          subscribeObservations: "grid",
+        } as unknown as GameAdapterHost,
+      };
+    },
+  },
+  {
+    name: "rejects a missing lease",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, lease: null as unknown as AdapterLease };
+    },
+  },
+  {
+    name: "rejects a lease without skillAdapterPort",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const lease = { ...input.lease } as Record<string, unknown>;
+      delete lease.skillAdapterPort;
+      return { ...input, lease: lease as unknown as AdapterLease };
+    },
+  },
+  {
+    name: "rejects a missing binding",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, binding: null as unknown as ExecutionBindingRef };
+    },
+  },
+  {
+    name: "rejects a binding with an empty portId",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return { ...input, binding: { portId: "", scopeId: BINDING.scopeId } };
+    },
+  },
+  {
+    name: "rejects a lease without a runtime manifest",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const gameAdapterPort = { ...input.lease.gameAdapterPort } as Record<
+        string,
+        unknown
+      >;
+      delete gameAdapterPort.manifest;
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          gameAdapterPort:
+            gameAdapterPort as unknown as AdapterLease["gameAdapterPort"],
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a skill adapter without getBaseImplementation",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        lease: {
+          ...input.lease,
+          skillAdapterPort: {
+            ...input.lease.skillAdapterPort,
+            getBaseImplementation: undefined,
+          } as unknown as SkillAdapterPort,
+        },
+      };
+    },
+  },
+  {
+    name: "rejects a non-object validation input",
+    code: "invalid_input",
+    build: () => null as unknown as AdapterModuleValidationInput,
+  },
+  {
+    name: "rejects a missing module descriptor",
+    code: "invalid_input",
+    build: () => {
+      const input = validInput();
+      const module = { ...input.module } as Record<string, unknown>;
+      delete module.descriptor;
+      return { ...input, module: module as unknown as GameAdapterModule };
+    },
+  },
+  {
+    name: "accepts a host with a stable event source and spatial facts",
+    build: () => {
+      const input = validInput();
+      return {
+        ...input,
+        host: {
+          ...input.host,
+          eventSource: {
+            source: { id: "grid", async subscribe() { return () => undefined; } },
+            createNormalizer() {
+              return { normalize: () => null };
+            },
+          },
+          spatialFacts: {
+            describe: async () => ({}) as never,
+            readWindow: async () => ({}) as never,
+            validateRefs: async () => ({}) as never,
+          },
+        },
+      };
+    },
+  },
+];
+
+describe("createAdapterModuleValidator", () => {
+  const validator = createAdapterModuleValidator();
+
+  it("exports the validator from the package root", () => {
+    assert.equal(rootExport, createAdapterModuleValidator);
+  });
+
+  for (const testCase of cases) {
+    it(testCase.name, () => {
+      const result = validator.validate(testCase.build());
+      if (testCase.code === undefined) {
+        assert.deepEqual(result, { valid: true });
+        return;
+      }
+      assert.equal(result.valid, false);
+      if (!result.valid) {
+        assert.equal(result.code, testCase.code);
+        assert.ok(result.reason.length > 0);
+      }
+    });
+  }
+});

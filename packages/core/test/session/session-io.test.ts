@@ -108,6 +108,60 @@ test("atomic JSON read and write", async () => {
   }
 });
 
+test("atomic JSON write retries a transient Windows rename sharing violation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-io-rety-"));
+  try {
+    let failures = 2;
+    const fileOps: FileOps = {
+      ...nodeFileOps,
+      rename: async (from, to) => {
+        if (failures > 0) {
+          failures -= 1;
+          throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+        }
+        await nodeFileOps.rename(from, to);
+      },
+    };
+    const io = createSessionIo({ dataDir: dir, fileOps });
+    await io.fileOps.mkdir(io.sessionsDir, { recursive: true });
+    const path = join(io.sessionsDir, "retry.json");
+    await writeJsonAtomic(io, path, { value: "new" });
+    assert.equal(failures, 0);
+    assert.deepEqual(
+      await readJsonFile(io, path, {
+        missing: "error",
+        corruptCode: "session_corrupt",
+        label: "retry.json",
+      }),
+      { value: "new" }
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("atomic JSON write gives up after bounded transient rename retries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-io-retry-fail-"));
+  try {
+    let attempts = 0;
+    const fileOps: FileOps = {
+      ...nodeFileOps,
+      rename: async () => {
+        attempts += 1;
+        throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+      },
+    };
+    const io = createSessionIo({ dataDir: dir, fileOps });
+    await io.fileOps.mkdir(io.sessionsDir, { recursive: true });
+    await assert.rejects(
+      writeJsonAtomic(io, join(io.sessionsDir, "never.json"), { value: 1 })
+    );
+    assert.equal(attempts, 9);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("atomic JSON write keeps the old file when rename fails", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ludens-io-fail-"));
   try {

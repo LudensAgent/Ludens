@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+
+import { renameWithRetry } from "@ludens/core/fs";
 import {
   mkdir,
   open,
@@ -687,7 +689,7 @@ export function createFileExecutionJournal(
         await handle.sync();
         await handle.close();
         handle = undefined;
-        await rename(temporary, path);
+        await renameWithRetry({ rename }, temporary, path);
       } catch (error) {
         // Best-effort cleanup; the primary failure is reported below.
         if (handle !== undefined) {

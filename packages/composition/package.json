@@ -1,0 +1,36 @@
+{
+  "name": "@ludens/composition",
+  "version": "0.1.0",
+  "description": "Application composition for Ludens: adapter host/lease, shared deployment stores, and per-Session runtime assembly.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./adapter-module": "./src/adapter-module.ts",
+    "./access-policy": "./src/access-policy.ts",
+    "./cognition": "./src/cognition.ts",
+    "./events": "./src/events.ts",
+    "./grants": "./src/grants.ts",
+    "./lease": "./src/lease.ts",
+    "./observations": "./src/observations.ts",
+    "./prompts": "./src/prompts.ts",
+    "./session-runtime": "./src/session-runtime.ts",
+    "./skills": "./src/skills.ts",
+    "./stores": "./src/stores.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@ludens/capabilities": "0.1.0",
+    "@ludens/cognitive-resources": "0.1.0",
+    "@ludens/core": "0.1.0",
+    "@ludens/execution": "0.1.0"
+  },
+  "devDependencies": {
+    "@ludens/gridworld-adapter": "0.1.0",
+    "@types/node": "^24.19.2",
+    "typescript": "~5.9.2"
+  }
+}
