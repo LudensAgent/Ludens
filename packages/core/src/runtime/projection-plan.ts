@@ -11,6 +11,7 @@ import {
   contentHashOf,
   encodeArtifactId,
 } from "@ludens/core/context-state/artifact-access.ts";
+import { retainedConclusionIssue } from "@ludens/core/context-state/projection-conclusions.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import type {
   WorkingContext,
@@ -28,6 +29,7 @@ import {
 } from "@ludens/core/context/projection.ts";
 import type {
   ContextProjectedFreshness,
+  ContextProjectionDecisionStore,
   ContextProjectionEntry,
   ContextProjectionPlan,
 } from "@ludens/core/context/types.ts";
@@ -35,6 +37,13 @@ import type {
 export interface ProjectionPlanOptions {
   minProjectedChars: number;
   maxEntries: number;
+
+  /**
+   * First-seen decisions for this Session. Present means a message is
+   * projected the same way on every later build while the decision remains
+   * verifiable; absent keeps the stateless behavior.
+   */
+  decisions?: ContextProjectionDecisionStore;
 }
 
 export interface ProjectionPlanDeps {
@@ -224,6 +233,94 @@ function createReferenceEntry(
     : undefined;
 }
 
+function decisionStillVerified(
+  entry: ContextProjectionEntry,
+  workspace: WorkingContext | null,
+  isPage: boolean
+): boolean {
+  const workspaceMatches =
+    workspace !== null &&
+    entry.workspaceId !== undefined &&
+    entry.workspaceId === workspace.workspaceId;
+  if (isPage) {
+    if (!workspaceMatches || workspace === null) {
+      return false;
+    }
+    if (
+      entry.artifactContentHash === undefined ||
+      entry.pageRange === undefined
+    ) {
+      return false;
+    }
+    if (
+      !coverageCovers(
+        workspace,
+        entry.artifactRef,
+        entry.artifactContentHash,
+        entry.pageRange
+      )
+    ) {
+      return false;
+    }
+  }
+  if (entry.presentation !== "distilled") {
+    return true;
+  }
+  if (!workspaceMatches || workspace === null) {
+    return false;
+  }
+  if (
+    !isPage &&
+    workspace.releaseCandidates?.includes(entry.artifactRef) !== true
+  ) {
+    return false;
+  }
+  return retainedConclusionIssue(entry, workspace) === undefined;
+}
+
+/**
+ * Reuses the first-seen projection while it stays verifiable. A workspace
+ * revision advance only refreshes the verification field, not the rendered
+ * content. If the workspace no longer supports the decision (for example a
+ * removed finding), the fresh projection replaces it.
+ */
+function applyDecision(input: {
+  decisions: ContextProjectionDecisionStore | undefined;
+  messageId: string;
+  sourceContentHash: string;
+  sourceSequence: number;
+  workspace: WorkingContext | null;
+  computed: ContextProjectionEntry | undefined;
+}): ContextProjectionEntry | undefined {
+  const decisions = input.decisions;
+  if (decisions === undefined) {
+    return input.computed;
+  }
+  const stored = decisions.get(input.messageId);
+  if (
+    stored !== undefined &&
+    stored.sourceContentHash === input.sourceContentHash &&
+    stored.sourceSequence === input.sourceSequence &&
+    decisionStillVerified(
+      stored,
+      input.workspace,
+      stored.pageRange !== undefined
+    )
+  ) {
+    // Pages carry a workspace revision regardless of presentation; the
+    // verifier requires it to equal the active revision on every page entry.
+    const needsRevision =
+      stored.presentation === "distilled" || stored.pageRange !== undefined;
+    return needsRevision && input.workspace !== null
+      ? { ...stored, workspaceRevision: input.workspace.revision }
+      : stored;
+  }
+  if (input.computed !== undefined) {
+    decisions.set(input.messageId, input.computed);
+  }
+  return input.computed;
+}
+
 /**
  * Builds one bounded projection snapshot from the same candidate messages P3
  * groups: the Active Context plus P3's shared readTail window. Every eligible
@@ -329,6 +426,24 @@ export async function buildProjectionPlan(
     }
   }
   const entries: ContextProjectionEntry[] = [];
+  const recordDecision = (
+    messageId: string,
+    sourceContentHash: string,
+    sourceSequence: number,
+    computed: ContextProjectionEntry | undefined
+  ): void => {
+    const decided = applyDecision({
+      decisions: deps.options.decisions,
+      messageId,
+      sourceContentHash,
+      sourceSequence,
+      workspace,
+      computed,
+    });
+    if (decided !== undefined) {
+      entries.push(decided);
+    }
+  };
   for (const entry of candidates) {
     const message = entry.message;
     if (message.role !== "tool") {
@@ -398,9 +513,12 @@ export async function buildProjectionPlan(
       const projected =
         distilled ??
         createReferenceEntry(base, message, content.length);
-      if (projected !== undefined) {
-        entries.push(projected);
-      }
+      recordDecision(
+        message.id,
+        base.sourceContentHash,
+        entry.sequence,
+        projected
+      );
       continue;
     }
     const toolName = metadata?.toolName;
@@ -420,6 +538,7 @@ export async function buildProjectionPlan(
       artifactRef,
       readTool: CONTEXT_STATE_TOOL_NAMES.read,
     };
+    let projected: ContextProjectionEntry | undefined;
     if (
       workspace !== null &&
       workspace.releaseCandidates?.includes(artifactRef) === true
@@ -427,7 +546,7 @@ export async function buildProjectionPlan(
       const findings = findingEntries(workspace, artifactRef);
       const constraints = constraintEntries(workspace, artifactRef);
       if (findings.length > 0 || constraints.length > 0) {
-        const candidate = createDistilledEntry(
+        projected = createDistilledEntry(
           base,
           workspace,
           findings,
@@ -435,20 +554,10 @@ export async function buildProjectionPlan(
           message,
           content.length
         );
-        if (candidate !== undefined) {
-          entries.push(candidate);
-          continue;
-        }
       }
     }
-    const reference = createReferenceEntry(
-      base,
-      message,
-      content.length
-    );
-    if (reference !== undefined) {
-      entries.push(reference);
-    }
+    projected ??= createReferenceEntry(base, message, content.length);
+    recordDecision(message.id, contentHash, entry.sequence, projected);
   }
   if (entries.length > deps.options.maxEntries) {
     throw new ProjectionPlanLimitError(

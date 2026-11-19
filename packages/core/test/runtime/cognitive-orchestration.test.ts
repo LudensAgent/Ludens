@@ -382,7 +382,7 @@ test("a risk event is presented without executing behavior", async (t) => {
   await runtime.closeSession(session.id);
 });
 
-test("a large cognitive result is read, distilled, and preserved", async (t) => {
+test("a large cognitive result is read, first projected as a reference, and preserved", async (t) => {
   const longContent = "Survey evidence. ".repeat(300);
   let queries = 0;
   let workspaceId = "";
@@ -654,17 +654,17 @@ test("a large cognitive result is read, distilled, and preserved", async (t) => 
     { offset: 0, endOffset: readBody.page.endOffset },
   ]);
 
-  const distilledView = JSON.parse(
+  const secondView = JSON.parse(
     provider.requests[5]?.messages.find(
       (message) =>
         message.role === "tool" && message.toolCallId === "call_query"
     )?.content ?? ""
-  ) as { presentation: string; findings: Array<{ statement: string }> };
-  assert.equal(distilledView.presentation, "distilled");
-  assert.equal(
-    distilledView.findings[0]?.statement,
-    "The survey covers only the checked area."
-  );
+  ) as { presentation: string; findings?: Array<{ statement: string }> };
+  // C4: the result was first projected before the commit, so the later
+  // workspace revision must not rewrite the cached reference view. The
+  // retained conclusion still reaches the Agent through the workspace overview.
+  assert.equal(secondView.presentation, "reference");
+  assert.equal(secondView.findings, undefined);
   assert.equal(
     provider.requests[5]?.messages.some(
       (message) =>
@@ -1014,9 +1014,10 @@ async function runNoticeScenario(
       .join("\n") ?? "";
   assert.ok(noticeText.includes(executionId), item.label);
   assert.ok(noticeText.includes(item.summary), item.label);
+  // C3: a package loaded earlier in the Session remains disclosed across Runs.
   assert.equal(
     toolNamesAt(provider, NOTICE_REQUEST).includes("fixture__perform_work"),
-    false,
+    true,
     item.label
   );
   for (const toolName of ["context__workspace", "capability__list"]) {

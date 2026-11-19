@@ -18,11 +18,22 @@ import {
   fromOpenAiChatResponse,
   toOpenAiChatRequest,
 } from "@ludens/core/providers/openai-chat-mapper.ts";
-import type { ReasoningDialect } from "@ludens/core/providers/openai-chat-types.ts";
+import type {
+  OpenAiCacheFields,
+  ReasoningDialect,
+} from "@ludens/core/providers/openai-chat-types.ts";
 import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_ERROR_MESSAGE_LENGTH = 512;
+
+export interface OpenAiPromptCacheOptions {
+  /** Send `prompt_cache_key` derived from session, model, and thinking mode. */
+  key?: boolean;
+
+  /** Send `user` derived from the session id. */
+  user?: boolean;
+}
 
 export interface OpenAiCompatibleProviderOptions {
   /** Provider identity used by the registry and response metadata. */
@@ -55,6 +66,12 @@ export interface OpenAiCompatibleProviderOptions {
    * Defaults to "openai".
    */
   reasoningDialect?: ReasoningDialect;
+
+  /**
+   * Optional provider cache hints. Both default to disabled because not every
+   * OpenAI-compatible endpoint accepts these fields.
+   */
+  promptCache?: OpenAiPromptCacheOptions;
 }
 
 interface StatusMapping {
@@ -120,6 +137,20 @@ function validateOptions(
       "reasoningDialect must be openai or deepseek",
       options.id
     );
+  }
+  if (options.promptCache !== undefined) {
+    if (
+      !isRecord(options.promptCache) ||
+      (options.promptCache.key !== undefined &&
+        typeof options.promptCache.key !== "boolean") ||
+      (options.promptCache.user !== undefined &&
+        typeof options.promptCache.user !== "boolean")
+    ) {
+      throw configurationError(
+        "promptCache.key and promptCache.user must be booleans",
+        options.id
+      );
+    }
   }
   if (
     options.defaultReasoning !== undefined &&
@@ -386,6 +417,33 @@ function mapRequestError(
   });
 }
 
+function promptCacheFields(
+  request: ModelRequest,
+  options: OpenAiCompatibleProviderOptions
+): OpenAiCacheFields | undefined {
+  const cache = options.promptCache;
+  if (cache === undefined) {
+    return undefined;
+  }
+  const sessionId = request.metadata?.sessionId;
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    return undefined;
+  }
+  // Match the mapper: an omitted request reasoning falls back to the
+  // provider default, so the key must describe the mode actually sent.
+  const reasoning = request.reasoning ?? options.defaultReasoning;
+  const mode =
+    reasoning !== undefined && reasoning !== null && reasoning.enabled
+      ? "thinking"
+      : "plain";
+  return {
+    ...(cache.key === true
+      ? { promptCacheKey: `${sessionId}:${request.model}:${mode}` }
+      : {}),
+    ...(cache.user === true ? { user: sessionId } : {}),
+  };
+}
+
 export function createOpenAiCompatibleProvider(
   options: OpenAiCompatibleProviderOptions
 ): ModelProvider {
@@ -400,6 +458,10 @@ export function createOpenAiCompatibleProvider(
 
   return {
     id,
+    capabilities: {
+      promptCacheKey: options.promptCache?.key === true,
+      user: options.promptCache?.user === true,
+    },
 
     async generate(request: ModelRequest, signal?: AbortSignal) {
       validateModelRequest(request);
@@ -407,7 +469,8 @@ export function createOpenAiCompatibleProvider(
       const body = toOpenAiChatRequest(
         request,
         options.defaultReasoning,
-        options.reasoningDialect ?? "openai"
+        options.reasoningDialect ?? "openai",
+        promptCacheFields(request, options)
       );
 
       if (signal?.aborted) {

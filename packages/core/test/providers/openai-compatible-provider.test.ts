@@ -73,6 +73,60 @@ function assertProviderErrorCode(code: ProviderErrorCode) {
   };
 }
 
+test("prompt cache fields are opt-in and derived from the session", async () => {
+  const bodies: Array<Record<string, unknown>> = [];
+  const { fetchImpl } = createFetch(async (_url, init) => {
+    bodies.push(bodyOf(init));
+    return textResponse();
+  });
+  const plain = createProvider(fetchImpl);
+  assert.deepEqual(plain.capabilities, {
+    promptCacheKey: false,
+    user: false,
+  });
+  await plain.generate(
+    baseRequest({ metadata: { sessionId: "ses_1" } })
+  );
+  assert.equal("prompt_cache_key" in bodies[0]!, false);
+  assert.equal("user" in bodies[0]!, false);
+
+  const cached = createProvider(fetchImpl, {
+    promptCache: { key: true, user: true },
+  });
+  assert.deepEqual(cached.capabilities, {
+    promptCacheKey: true,
+    user: true,
+  });
+  await cached.generate(
+    baseRequest({
+      metadata: { sessionId: "ses_1" },
+      reasoning: { enabled: true, effort: "high" },
+    })
+  );
+  assert.equal(bodies[1]!.prompt_cache_key, "ses_1:model-name:thinking");
+  assert.equal(bodies[1]!.user, "ses_1");
+
+  await cached.generate(baseRequest({ metadata: { sessionId: "ses_2" } }));
+  assert.equal(bodies[2]!.prompt_cache_key, "ses_2:model-name:plain");
+
+  await cached.generate(baseRequest());
+  assert.equal("prompt_cache_key" in bodies[3]!, false);
+  assert.equal("user" in bodies[3]!, false);
+
+  const defaultThinking = createProvider(fetchImpl, {
+    promptCache: { key: true },
+    defaultReasoning: { enabled: true, effort: "high" },
+  });
+  await defaultThinking.generate(
+    baseRequest({ metadata: { sessionId: "ses_3" } })
+  );
+  assert.equal(
+    bodies[4]!.prompt_cache_key,
+    "ses_3:model-name:thinking",
+    "omitted request reasoning must use the provider default"
+  );
+});
+
 test("generates requests with auth, headers, tools, and a safe body", async () => {
   const bodies: Array<Record<string, unknown>> = [];
   const { fetchImpl, calls } = createFetch(async (_url, init) => {
@@ -547,6 +601,15 @@ test("rejects invalid configuration", () => {
     [
       "invalid dialect",
       { reasoningDialect: "other" as never },
+    ],
+    ["non-object promptCache", { promptCache: "bad" as never }],
+    [
+      "non-boolean promptCache.key",
+      { promptCache: { key: "yes" } as never },
+    ],
+    [
+      "non-boolean promptCache.user",
+      { promptCache: { user: 1 } as never },
     ],
     [
       "non-object defaultReasoning",

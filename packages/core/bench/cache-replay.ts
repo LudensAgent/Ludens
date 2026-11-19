@@ -186,7 +186,9 @@ async function main(): Promise<void> {
   const session = await manager.create("cache_replay_world");
 
   let workspaceRevision = 1;
-  let retrievalEpoch = 1;
+  // Retrieval is a Run snapshot (C5), so the script keeps it stable within a
+  // Run; a new Run retrieves again.
+  const retrievalEpoch = 1;
   const memoryPort = {
     async search(): Promise<{
       entries: ContextEntry[];
@@ -295,7 +297,6 @@ async function main(): Promise<void> {
       }
       if (run === 1 && call === 4) {
         workspaceRevision = 2;
-        retrievalEpoch = 2;
         notes.push("workspace commit");
       }
       if (run === 4 && call === 5) {
@@ -306,7 +307,6 @@ async function main(): Promise<void> {
       }
       if (run === 6 && call === 2) {
         workspaceRevision = 3;
-        retrievalEpoch = 3;
         notes.push("workspace commit");
       }
       if (run === 6 && call === 3) {
@@ -400,7 +400,7 @@ function renderReport(rows: BuildRow[], warmup: number): string {
   );
   lines.push("");
   lines.push(
-    `Script: ${RUNS} Runs x ${CALLS_PER_RUN} Model Calls, one tool-package load, two workspace revisions, one mindset switch, one compaction, and retrieval on every build.`
+    `Script: ${RUNS} Runs x ${CALLS_PER_RUN} Model Calls, one tool-package load, two workspace revisions, one mindset switch, one compaction, and one retrieval snapshot per Run.`
   );
   lines.push(
     `Warm-up: ${warmup} pre-filled turns before Run 1 (0 = cold start).`

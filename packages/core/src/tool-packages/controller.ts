@@ -281,7 +281,7 @@ export function createToolDisclosureController(
       registry,
       catalog,
       residentToolNames,
-      activePackageIds: [...active.keys()].sort(),
+      activePackageIds: [...active.keys()],
       revision: state.revision,
       diagnostics: state.diagnostics,
       ...(state.runLimits === undefined
@@ -289,6 +289,108 @@ export function createToolDisclosureController(
         : { runLimits: state.runLimits }),
       limits,
     });
+
+  /**
+   * Package activation is monotonic for the controller's Session-composition
+   * lifetime. A Run begins with what earlier Runs loaded, so a package the
+   * Agent already disclosed does not disappear (and reorder the tool list) at
+   * the next Run start. Only an explicit unload retires a package; preloads do
+   * not resurrect it. This state is in memory: a restored Session creates a
+   * new composition and starts from its preloads again.
+   */
+  const sessionActive = new Map<string, string>();
+  const sessionRetired = new Set<string>();
+
+  const activateSession = (packageId: string, version: string): void => {
+    sessionActive.set(packageId, version);
+    sessionRetired.delete(packageId);
+  };
+
+  const retireSession = (packageId: string): void => {
+    sessionActive.delete(packageId);
+    sessionRetired.add(packageId);
+  };
+
+  type PackageInspection =
+    | { ok: true; pkg: ToolPackage }
+    | { ok: false; reason: string };
+
+  const inspectPackage = (
+    packageId: string,
+    expectedVersion?: string
+  ): PackageInspection => {
+    const pkg = catalog.get(packageId);
+    if (pkg === undefined) {
+      return { ok: false, reason: "no longer registered" };
+    }
+    if (
+      expectedVersion !== undefined &&
+      pkg.manifest.version !== expectedVersion
+    ) {
+      return {
+        ok: false,
+        reason: `version changed from ${expectedVersion} to ${pkg.manifest.version}`,
+      };
+    }
+    const missing = unavailableTools(pkg, registry);
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        reason: `tools unavailable: ${missing.join(", ")}`,
+      };
+    }
+    return { ok: true, pkg };
+  };
+
+  /**
+   * Adds a package to the Run view only when the Run's limits admit it.
+   * Budget exhaustion is a diagnosed skip; any other configuration error is a
+   * real failure and is rethrown.
+   */
+  const tryActivatePackage = (
+    state: RunDisclosureState,
+    pkg: ToolPackage,
+    source: "session" | "preloaded"
+  ): boolean => {
+    const candidate = new Map(state.active);
+    candidate.set(pkg.manifest.id, pkg.manifest.version);
+    try {
+      buildExposure(state, candidate);
+    } catch (error) {
+      if (
+        error instanceof ToolPackageError &&
+        error.code !== "budget_exceeded"
+      ) {
+        throw error;
+      }
+      const reason =
+        error instanceof ToolPackageError
+          ? `${error.code}: ${error.message}`
+          : errorMessage(error);
+      state.diagnostics.push(
+        `${source} package ${pkg.manifest.id} skipped: ${reason}`
+      );
+      return false;
+    }
+    state.active.set(pkg.manifest.id, pkg.manifest.version);
+    return true;
+  };
+
+  const seedFromSession = (state: RunDisclosureState): void => {
+    for (const [packageId, version] of [...sessionActive]) {
+      const inspection = inspectPackage(packageId, version);
+      if (!inspection.ok) {
+        sessionActive.delete(packageId);
+        state.diagnostics.push(
+          `session package ${packageId} skipped: ${inspection.reason}`
+        );
+        continue;
+      }
+      // A budget skip keeps the package in sessionActive so a later Run with
+      // a larger budget can activate it without an explicit load.
+      tryActivatePackage(state, inspection.pkg, "session");
+    }
+  };
 
   const appliedActive = (
     state: RunDisclosureState
@@ -342,42 +444,27 @@ export function createToolDisclosureController(
       diagnostics: [],
       ...(runLimits === undefined ? {} : { runLimits }),
     };
+    seedFromSession(state);
     for (const packageId of preloadedPackageIds) {
-      const pkg = catalog.get(packageId);
-      if (pkg === undefined) {
+      // Preload is a Run-start default, not a load: it applies on every Run
+      // until the package is active or explicitly retired.
+      if (state.active.has(packageId) || sessionRetired.has(packageId)) {
+        continue;
+      }
+      const inspection = inspectPackage(packageId);
+      if (!inspection.ok) {
         state.diagnostics.push(
-          `preloaded package ${packageId} is not registered`
+          `preloaded package ${packageId} skipped: ${inspection.reason}`
         );
         continue;
       }
-      const missing = unavailableTools(pkg, registry);
-      if (missing.length > 0) {
-        state.diagnostics.push(
-          `preloaded package ${packageId} skipped: tools unavailable: ${missing.join(", ")}`
-        );
+      if (!tryActivatePackage(state, inspection.pkg, "preloaded")) {
         continue;
       }
-      const candidate = new Map(state.active);
-      candidate.set(pkg.manifest.id, pkg.manifest.version);
-      try {
-        buildExposure(state, candidate);
-      } catch (error) {
-        if (
-          error instanceof ToolPackageError &&
-          error.code !== "budget_exceeded"
-        ) {
-          throw error;
-        }
-        const reason =
-          error instanceof ToolPackageError
-            ? `${error.code}: ${error.message}`
-            : errorMessage(error);
-        state.diagnostics.push(
-          `preloaded package ${packageId} skipped: ${reason}`
-        );
-        continue;
-      }
-      state.active.set(pkg.manifest.id, pkg.manifest.version);
+      activateSession(
+        inspection.pkg.manifest.id,
+        inspection.pkg.manifest.version
+      );
       state.revision += 1;
     }
     states.set(state.runId, state);
@@ -409,9 +496,7 @@ export function createToolDisclosureController(
 
     activePackageIds(runId) {
       const state = states.get(runId);
-      return state === undefined
-        ? undefined
-        : [...state.active.keys()].sort();
+      return state === undefined ? undefined : [...state.active.keys()];
     },
 
     commitBatch(batch) {
@@ -447,8 +532,10 @@ export function createToolDisclosureController(
         }
         if (change.kind === "load" && change.version !== undefined) {
           state.active.set(change.packageId, change.version);
+          activateSession(change.packageId, change.version);
         } else if (change.kind === "unload") {
           state.active.delete(change.packageId);
+          retireSession(change.packageId);
         }
         state.revision += 1;
       }

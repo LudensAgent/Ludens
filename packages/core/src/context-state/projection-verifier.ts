@@ -5,6 +5,7 @@ import type {
   ContextProjectionVerifier,
 } from "@ludens/core/context/types.ts";
 import { ContextArtifactError } from "@ludens/core/context-state/errors.ts";
+import { retainedConclusionIssue } from "@ludens/core/context-state/projection-conclusions.ts";
 import type {
   ContextArtifactAccess,
   ContextArtifactReadContext,
@@ -27,55 +28,6 @@ function artifactError(
   message: string
 ): ContextArtifactError {
   return new ContextArtifactError(code, message);
-}
-
-function includesAll(
-  stored: readonly string[],
-  claimed: readonly string[]
-): boolean {
-  return claimed.every((item) => stored.includes(item));
-}
-
-function evidenceMatches(
-  finding: {
-    evidenceRefs: string[];
-    evidence?: Array<{
-      ref: string;
-      contentHash?: string;
-      ranges?: Array<{ offset: number; endOffset: number }>;
-      freshness?: string;
-    }>;
-  },
-  claimed: Array<{
-    ref: string;
-    contentHash?: string;
-    ranges?: Array<{ offset: number; endOffset: number }>;
-    freshness?: string;
-  }>
-): boolean {
-  const stored: Array<{
-    ref: string;
-    contentHash?: string;
-    ranges?: Array<{ offset: number; endOffset: number }>;
-    freshness?: string;
-  }> = finding.evidence ?? finding.evidenceRefs.map((ref) => ({ ref }));
-  return claimed.every((claim) =>
-    stored.some(
-      (reference) =>
-        reference.ref === claim.ref &&
-        (claim.contentHash === undefined ||
-          reference.contentHash === claim.contentHash) &&
-        (claim.freshness === undefined ||
-          reference.freshness === claim.freshness) &&
-        (claim.ranges ?? []).every((range) =>
-          (reference.ranges ?? []).some(
-            (candidate) =>
-              candidate.offset <= range.offset &&
-              candidate.endOffset >= range.endOffset
-          )
-        )
-    )
-  );
 }
 
 /**
@@ -232,62 +184,26 @@ export function createProjectionVerifier(
               "projection source is not a release candidate"
             );
           }
-          for (const finding of entry.findings ?? []) {
-            const stored = active.findings.find(
-              (candidate) => candidate.id === finding.id
-            );
-            if (
-              stored === undefined ||
-              stored.statement !== finding.statement ||
-              stored.kind !== finding.kind ||
-              !stored.evidenceRefs.includes(entry.artifactRef) ||
-              !includesAll(stored.evidenceRefs, finding.evidenceRefs) ||
-              (finding.evidence !== undefined &&
-                !evidenceMatches(stored, finding.evidence)) ||
-              (finding.assumptions !== undefined &&
-                !includesAll(
-                  stored.assumptions ?? [],
-                  finding.assumptions
-                )) ||
-              (finding.applicability !== undefined &&
-                !includesAll(
-                  stored.applicability ?? [],
-                  finding.applicability
-                ))
-            ) {
+          const conclusionIssue = retainedConclusionIssue(entry, active);
+          if (conclusionIssue !== undefined) {
+            if (conclusionIssue.kind === "finding") {
               throw new WorkingContextError(
                 "unread_evidence",
                 "projection retained finding is not committed in the workspace",
-                { details: { findingId: finding.id } }
+                { details: { findingId: conclusionIssue.findingId } }
               );
             }
-          }
-          for (const constraint of entry.constraints ?? []) {
-            const stored = active.constraints.find(
-              (candidate) => candidate.id === constraint.id
-            );
-            if (
-              stored === undefined ||
-              stored.text !== constraint.text ||
-              !stored.evidenceRefs.includes(entry.artifactRef) ||
-              !includesAll(stored.evidenceRefs, constraint.evidenceRefs) ||
-              (constraint.evidence !== undefined &&
-                !evidenceMatches(stored, constraint.evidence))
-            ) {
+            if (conclusionIssue.kind === "constraint") {
               throw new WorkingContextError(
                 "unread_evidence",
                 "projection retained constraint is not committed in the workspace",
-                { details: { constraintId: constraint.id } }
+                { details: { constraintId: conclusionIssue.constraintId } }
               );
             }
-          }
-          for (const uncertainty of entry.uncertainties ?? []) {
-            if (!active.uncertainties.includes(uncertainty)) {
-              throw new WorkingContextError(
-                "unread_evidence",
-                "projection uncertainty is not committed in the workspace"
-              );
-            }
+            throw new WorkingContextError(
+              "unread_evidence",
+              "projection uncertainty is not committed in the workspace"
+            );
           }
           workspaces.set(active.workspaceId, active.revision);
         }

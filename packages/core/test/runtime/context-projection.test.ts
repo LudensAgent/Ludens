@@ -479,7 +479,7 @@ test("projection configuration rejects unbounded entries", async () => {
   }
 });
 
-test("a committed release candidate becomes a distilled next request", async (t) => {
+test("a first-seen reference view stays a reference after a later commit", async (t) => {
   const content = DISTILLED_CONTENT;
   const hash = DISTILLED_HASH;
   const store = createWorkspaceStore();
@@ -653,18 +653,20 @@ test("a committed release candidate becomes a distilled next request", async (t)
   const projected = JSON.parse(tool?.content ?? "") as {
     presentation: string;
     artifactRef: string;
-    workspaceId: string;
-    workspaceRevision: number;
-    findings: Array<{ id: string; statement: string }>;
-    constraints: Array<{ id: string; text: string }>;
+    workspaceId?: string;
+    workspaceRevision?: number;
+    findings?: Array<{ id: string; statement: string }>;
+    constraints?: Array<{ id: string; text: string }>;
     readWith: string;
   };
-  assert.equal(projected.presentation, "distilled");
+  // C4: the bulk result was projected as a reference before the workspace
+  // commit, so the later commit must not rewrite the cached history.
+  assert.equal(projected.presentation, "reference");
   assert.equal(projected.artifactRef, readRef);
-  assert.equal(projected.workspaceId, workspace.workspaceId);
-  assert.equal(projected.workspaceRevision, 2);
-  assert.equal(projected.findings[0]?.statement, "The source is ten digits repeated");
-  assert.equal(projected.constraints[0]?.text, "Use the committed view");
+  assert.equal(projected.workspaceId, undefined);
+  assert.equal(projected.workspaceRevision, undefined);
+  assert.equal(projected.findings, undefined);
+  assert.equal(projected.constraints, undefined);
   assert.equal(projected.readWith, "context__read");
 
   const readTool = fourth.messages.find(

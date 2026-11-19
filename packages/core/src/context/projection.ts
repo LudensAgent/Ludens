@@ -531,7 +531,9 @@ export function renderProjectedToolContent(
       ? { pageRange: entry.pageRange, consumed: true }
       : {}),
     workspaceId: entry.workspaceId,
-    workspaceRevision: entry.workspaceRevision,
+    // The workspace revision stays in the plan entry for verification but is
+    // not rendered: including it would rewrite every distilled view whenever
+    // the workspace advances, which breaks the cached history prefix.
     findings: (entry.findings ?? []).map((finding) => ({
       id: finding.id,
       statement: finding.statement,

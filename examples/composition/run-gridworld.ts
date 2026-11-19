@@ -13,6 +13,8 @@
  *   LUDENS_MODEL_FAST        fast profile model name (required)
  *   LUDENS_MODEL_DELIBERATE  deliberate profile model (default: fast)
  *   LUDENS_DATA_DIR          deployment data directory (default: .ludens/example)
+ *   LUDENS_PROMPT_CACHE_KEY  send prompt_cache_key (1/true/yes; default off)
+ *   LUDENS_PROMPT_CACHE_USER send user (1/true/yes; default off)
  */
 
 import { mkdir } from "node:fs/promises";
@@ -57,12 +59,19 @@ function required(name: string): string {
   return value;
 }
 
+function enabled(name: string): boolean {
+  const value = process.env[name]?.toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
+}
+
 export async function runGridworldExample(): Promise<void> {
   const baseUrl = required("LUDENS_MODEL_BASE_URL");
   const fastModel = required("LUDENS_MODEL_FAST");
   const dataDir =
     process.env.LUDENS_DATA_DIR ?? join(process.cwd(), ".ludens", "example");
   await mkdir(dataDir, { recursive: true });
+  const promptCacheKey = enabled("LUDENS_PROMPT_CACHE_KEY");
+  const promptCacheUser = enabled("LUDENS_PROMPT_CACHE_USER");
 
   const provider = createOpenAiCompatibleProvider({
     id: process.env.LUDENS_MODEL_ID ?? "example",
@@ -71,6 +80,9 @@ export async function runGridworldExample(): Promise<void> {
       ? {}
       : { apiKey: process.env.LUDENS_MODEL_API_KEY }),
     defaultReasoning: null,
+    ...(promptCacheKey || promptCacheUser
+      ? { promptCache: { key: promptCacheKey, user: promptCacheUser } }
+      : {}),
   });
 
   const stores = await createDeploymentStores({ dataDir });

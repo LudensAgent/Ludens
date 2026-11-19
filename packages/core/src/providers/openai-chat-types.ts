@@ -30,12 +30,23 @@ export interface OpenAiTool {
   };
 }
 
+export interface OpenAiCacheFields {
+  promptCacheKey?: string;
+  user?: string;
+}
+
 export interface OpenAiChatRequest {
   model: string;
   messages: OpenAiChatMessage[];
   max_tokens: number;
   tools?: OpenAiTool[];
   tool_choice?: "auto";
+
+  /** Optional provider cache hint; only sent when explicitly enabled. */
+  prompt_cache_key?: string;
+
+  /** Optional stable end-user identity; only sent when explicitly enabled. */
+  user?: string;
 
   /**
    * Superset for both dialects. The mapper enforces the dialect constraint:

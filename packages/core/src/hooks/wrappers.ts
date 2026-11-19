@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type { ContextEngine } from "@ludens/core/context/types.ts";
+const RETRIEVAL_SNAPSHOT_COUNTS = {
+  fresh: "retrievalFresh",
+  reused: "retrievalReused",
+} as const satisfies Record<RetrievalSnapshotStatus, string>;
+
+import type {
+  ContextEngine,
+  RetrievalSnapshotStatus,
+} from "@ludens/core/context/types.ts";
 import type { EventManager } from "@ludens/core/events/event-manager.ts";
 import type {
   EventDecision,
@@ -104,6 +112,12 @@ export interface WrapperTelemetryOptions {
 
   /** Reports facts that could not be observed, without failing the call. */
   onDiagnostic?: (diagnostic: WrapperDiagnostic) => void;
+
+  /**
+   * Receives provider-reported usage after a successful model call. It is a
+   * local calibration signal, not a hook or a metric fact.
+   */
+  onUsage?: (input: { request: ModelRequest; usage: TokenUsage }) => void;
 }
 
 interface Telemetry {
@@ -116,6 +130,7 @@ interface Telemetry {
   now: () => number;
   id: (prefix: string) => string;
   onDiagnostic?: (diagnostic: WrapperDiagnostic) => void;
+  onUsage?: (input: { request: ModelRequest; usage: TokenUsage }) => void;
 }
 
 interface FactTarget {
@@ -191,6 +206,10 @@ function createTelemetry(
   ) {
     throw new TypeError("onDiagnostic must be a function");
   }
+  const usageInput = input?.onUsage;
+  if (usageInput !== undefined && typeof usageInput !== "function") {
+    throw new TypeError("onUsage must be a function");
+  }
   const hooks = hooksInput as HookManager | undefined;
   const metrics = metricsInput as MetricsCollector | undefined;
   const taskId = taskIdInput as string | undefined;
@@ -209,6 +228,14 @@ function createTelemetry(
           onDiagnostic: diagnosticInput as (
             diagnostic: WrapperDiagnostic
           ) => void,
+        }),
+    ...(usageInput === undefined
+      ? {}
+      : {
+          onUsage: usageInput as (input: {
+            request: ModelRequest;
+            usage: TokenUsage;
+          }) => void,
         }),
   };
 }
@@ -318,7 +345,8 @@ function hasTelemetry(telemetry: Telemetry): boolean {
   return (
     telemetry.hooks !== undefined ||
     telemetry.metrics !== undefined ||
-    telemetry.onDiagnostic !== undefined
+    telemetry.onDiagnostic !== undefined ||
+    telemetry.onUsage !== undefined
   );
 }
 
@@ -417,6 +445,9 @@ export function wrapModelProvider(
     get id() {
       return provider.id;
     },
+    ...(provider.capabilities === undefined
+      ? {}
+      : { capabilities: provider.capabilities }),
     async generate(request, signal) {
       if (!hasTelemetry(telemetry)) {
         return provider.generate(request, signal);
@@ -443,6 +474,13 @@ export function wrapModelProvider(
         const response = await provider.generate(request, signal);
         const durationMs = Math.max(0, safeNow(telemetry) - startedAt);
         const usage = copyUsage(response.usage);
+        if (usage !== undefined && telemetry.onUsage !== undefined) {
+          try {
+            telemetry.onUsage({ request, usage });
+          } catch {
+            // A calibration observer must never fail an accepted call.
+          }
+        }
         emitHook(telemetry, "model:after", target, {
           model: response.metadata.model,
           durationMs,
@@ -664,6 +702,7 @@ export function wrapContextEngine(
           (result.retrievalDiagnostics ?? []).some(
             (item) => item.completeness === "partial"
           );
+        const previousCache = result.trace.cache?.previous;
         emitHook(telemetry, "context:build_after", target, {
           modelCallId: input.modelCallId,
           durationMs,
@@ -723,6 +762,16 @@ export function wrapContextEngine(
                     result.trace.projection.savedTokens
                   ),
                 }),
+            ...(result.trace.retrievalSnapshotStatus === undefined
+              ? {}
+              : {
+                  [RETRIEVAL_SNAPSHOT_COUNTS[
+                    result.trace.retrievalSnapshotStatus
+                  ]]: 1,
+                }),
+            ...(previousCache === undefined
+              ? {}
+              : { [`cacheBreak_${previousCache.firstDivergent}`]: 1 }),
           },
         });
         return result;

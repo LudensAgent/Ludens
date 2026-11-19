@@ -90,9 +90,46 @@ function fingerprintRequest(
       ? {}
       : { system2: messageHash(layout.system2) }),
     tools: hash(serializeTools(request.tools)),
+    toolNames: request.tools.map((tool) => tool.name),
     history,
     ...(layout.tail === undefined ? {} : { tail: messageHash(layout.tail) }),
   };
+}
+
+function sameNames(previous: string[], current: string[]): boolean {
+  return (
+    previous.length === current.length &&
+    previous.every((name, index) => current[index] === name)
+  );
+}
+
+function sameNameSet(previous: string[], current: string[]): boolean {
+  if (previous.length !== current.length) {
+    return false;
+  }
+  const left = [...previous].sort();
+  const right = [...current].sort();
+  return left.every((name, index) => right[index] === name);
+}
+
+/** Classifies a tool-list change for cache-break attribution. */
+function classifyToolsChange(
+  previous: string[],
+  current: string[]
+): "append" | "reorder" | "modify" | "change" {
+  if (
+    previous.length < current.length &&
+    previous.every((name, index) => current[index] === name)
+  ) {
+    return "append";
+  }
+  if (sameNames(previous, current)) {
+    return "modify";
+  }
+  if (sameNameSet(previous, current)) {
+    return "reorder";
+  }
+  return "change";
 }
 
 function compareSegments(
@@ -142,7 +179,13 @@ function compareSegments(
   addMessage(layout.system2);
 
   if (previous.tools !== current.tools) {
-    return diverged("tools");
+    return {
+      ...diverged("tools"),
+      toolsChange: classifyToolsChange(
+        previous.toolNames,
+        current.toolNames
+      ),
+    };
   }
   commonPrefixTokens += request.tools.reduce(
     (total, tool) => total + estimator.estimateTool(tool),

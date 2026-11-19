@@ -95,6 +95,11 @@ test("registry validates tool definitions", () => {
       code: "invalid_tool_definition",
     },
     {
+      name: "whitespace-only description",
+      tool: { ...base, description: " \n\t " },
+      code: "invalid_tool_definition",
+    },
+    {
       name: "non-string description",
       tool: { ...base, description: 1 as unknown as string },
       code: "invalid_tool_definition",
@@ -454,4 +459,65 @@ test("definitions deep-copy nested array parameter values", () => {
     { enum: string[] }
   >;
   assert.deepEqual(original.mode.enum, ["fast", "slow"]);
+});
+
+test("definitions support registration order for append-only disclosure", () => {
+  const registry = createToolRegistry();
+  registry.register(testTool({ name: "z__tool" }));
+  registry.register(testTool({ name: "a__tool" }));
+
+  assert.deepEqual(
+    registry.definitions().map((definition) => definition.name),
+    ["a__tool", "z__tool"]
+  );
+  assert.deepEqual(
+    registry
+      .definitions({ order: "registration" })
+      .map((definition) => definition.name),
+    ["z__tool", "a__tool"]
+  );
+  assert.throws(
+    () => registry.definitions({ order: "sideways" as never }),
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.code === "invalid_tool_definition"
+  );
+});
+
+test("registration canonicalizes schema keys and trims descriptions", () => {
+  const registry = createToolRegistry();
+  registry.register(
+    testTool({
+      name: "canonical__tool",
+      description: "  spaced description  ",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          z: {
+            type: "object",
+            properties: { b: { type: "string" }, a: { type: "number" } },
+          },
+          a: { type: "string" },
+        },
+      },
+    })
+  );
+
+  const definition = registry.definitions()[0]!;
+  assert.equal(definition.description, "spaced description");
+  assert.deepEqual(Object.keys(definition.parameters), [
+    "additionalProperties",
+    "properties",
+    "type",
+  ]);
+  const properties = definition.parameters.properties as Record<
+    string,
+    Record<string, unknown>
+  >;
+  assert.deepEqual(Object.keys(properties), ["a", "z"]);
+  assert.deepEqual(Object.keys(properties.z!.properties as object), [
+    "a",
+    "b",
+  ]);
 });
