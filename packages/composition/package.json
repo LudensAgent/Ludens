@@ -13,6 +13,8 @@
     "./grants": "./src/grants.ts",
     "./lease": "./src/lease.ts",
     "./observations": "./src/observations.ts",
+    "./packages": "./src/packages/index.ts",
+    "./packages/*": "./src/packages/*.ts",
     "./prompts": "./src/prompts.ts",
     "./session-runtime": "./src/session-runtime.ts",
     "./skills": "./src/skills.ts",
