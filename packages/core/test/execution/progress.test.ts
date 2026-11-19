@@ -906,8 +906,14 @@ test("the durable P6 terminal fence survives a new ingress", async () => {
     });
     try {
       reopened.emit(progressEvent(executionId, 2));
-      await flush();
-      const record = await reopened.journal.get(executionId);
+      // The ingress is asynchronous; wait for the durable diagnostic rather
+      // than assuming one event-loop turn is enough.
+      let record = await reopened.journal.get(executionId);
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (record?.lastIssue?.code === "progress_after_terminal") break;
+        await flush();
+        record = await reopened.journal.get(executionId);
+      }
       assert.equal(record?.progressHistory?.items.length, 1);
       assert.equal(record?.lastKnown?.status, "completed");
       assert.equal(record?.lastIssue?.code, "progress_after_terminal");

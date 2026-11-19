@@ -630,6 +630,8 @@ export interface SkillExecutionProgress {
   readonly path: string;
   readonly operationSequence: number;
   readonly operationEventId: string;
+  /** Adapter admission environment the event belongs to. */
+  readonly environmentRevision: string;
   readonly stage?: string;
   readonly fraction?: number;
 }

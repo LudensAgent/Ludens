@@ -130,6 +130,8 @@ export interface ExecutionProgressRecord {
   readonly callId: string;
   readonly path: string;
   readonly operationSequence: number;
+  /** Adapter admission environment the progress belongs to. */
+  readonly environmentRevision?: string;
   /** First received sequence represented when a record coalesced events. */
   readonly firstOperationSequence?: number;
   /** Number of received events represented; 1 or absent for a single event. */
@@ -155,6 +157,13 @@ export interface ExecutionProgressOperationWatermark {
   readonly latestSequence: number;
   readonly latestEventId: string;
   readonly latestOccurredAt: number;
+  /**
+   * Replay anchors. Optional so pre-GC2-B journals stay readable; they survive
+   * history truncation, unlike the retained items.
+   */
+  readonly callId?: string;
+  readonly path?: string;
+  readonly environmentRevision?: string;
 }
 
 export interface ExecutionProgressHistory {
@@ -216,6 +225,8 @@ export interface ExecutionProgressEvidence {
   readonly callId: string;
   readonly path: string;
   readonly operationSequence: number;
+  /** Adapter admission environment the evidence belongs to. */
+  readonly environmentRevision?: string;
   /** First received sequence represented when ingress coalesced events. */
   readonly firstOperationSequence?: number;
   /** Number of received events represented by this coalesced event. */
@@ -309,6 +320,10 @@ export interface ExecutionRecoveryReport {
   unknown: number;
   pendingRefSync: number;
   pendingDelivery: number;
+  /** Executions whose progress replay produced at least one page. */
+  progressReplayed?: number;
+  /** New progress events appended from replay (duplicates excluded). */
+  progressEvents?: number;
 
   nextCursor?: string;
   issues: Array<{
@@ -404,6 +419,77 @@ export type ExternalCancelReply =
   | { kind: "terminal"; snapshot: ExecutionSnapshot }
   | { kind: "unsupported"; reason: string };
 
+/**
+ * One bounded, read-only replay page requested from the Adapter for a known
+ * operation. Replay never invokes or settles anything and never proves
+ * completion.
+ */
+export interface ExecutionProgressReplayRequest {
+  readonly operationId: string;
+  readonly afterSequence?: number;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface ExecutionProgressReplayEvent {
+  readonly operationId: string;
+  readonly sequence: number;
+  readonly eventId: string;
+  readonly occurredAt: number;
+  readonly environmentRevision: string;
+  readonly stage?: string;
+  readonly fraction?: number;
+  readonly summary: string;
+}
+
+export interface ExecutionProgressReplayPage {
+  readonly operationId: string;
+  readonly environmentRevision: string;
+  readonly latestSequence: number;
+  readonly firstRetainedSequence: number | null;
+  readonly events: readonly ExecutionProgressReplayEvent[];
+  readonly retentionGap: boolean;
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+}
+
+export type ExecutionOperationStatusReply =
+  | {
+      readonly kind: "terminal";
+      readonly status: "completed" | "failed" | "cancelled";
+      readonly summary: string;
+      readonly observedAt: number;
+    }
+  | { readonly kind: "unknown"; readonly reason: string };
+
+export type ExecutionProgressReplay =
+  | { readonly kind: "page"; readonly page: ExecutionProgressReplayPage }
+  | {
+      readonly kind: "unknown_operation";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "unavailable";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "invalid_request";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "invalid_cursor";
+      readonly operationId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly kind: "unsupported";
+      readonly operationId: string;
+      readonly reason: string;
+    };
+
 export interface ExecutionPort {
   readonly binding: ExecutionBinding;
 
@@ -426,6 +512,27 @@ export interface ExecutionPort {
   subscribe(
     listener: (event: ExternalExecutionEvent) => void
   ): () => void;
+
+  /**
+   * Optional bounded progress replay. A port that cannot replay must report
+   * that capability honestly; absence is never interpreted as zero progress.
+   * Recovery also requires `getOperationStatus`; without it replay is deferred.
+   */
+  readOperationProgress?(
+    request: ExecutionProgressReplayRequest,
+    signal?: AbortSignal
+  ): Promise<ExecutionProgressReplay>;
+
+  /**
+   * Optional authoritative operation status. Recovery uses a confirmed
+   * terminal status to skip replay for that operation; an unknown reply never
+   * proves that a non-terminal operation is safe or unsafe to replay. Replay
+   * is deferred when this method is absent.
+   */
+  getOperationStatus?(
+    operationId: string,
+    signal?: AbortSignal
+  ): Promise<ExecutionOperationStatusReply>;
 }
 
 export interface ExecutionVersionCheckInput {

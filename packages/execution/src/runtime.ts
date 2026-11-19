@@ -1350,6 +1350,7 @@ export function createSkillExecutionRuntime(
           path,
           operationSequence: event.sequence,
           operationEventId: event.eventId,
+          environmentRevision: event.environmentRevision,
           ...(event.stage === undefined
             ? {}
             : { stage: event.stage }),

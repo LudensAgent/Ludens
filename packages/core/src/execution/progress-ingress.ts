@@ -16,6 +16,7 @@
  */
 
 import { normalizeProgressGaps } from "@ludens/core/execution/progress-gaps.ts";
+import { EXECUTION_LIMITS } from "@ludens/core/execution/validation.ts";
 import type {
   ExecutionProgressIngressShutdownResult,
   ExecutionProgressSequenceGap,
@@ -125,7 +126,7 @@ const MAX_PENDING_IMPORTANT = 256;
 const MAX_MAILBOXES = 128;
 const MAX_TERMINAL_MAILBOXES = 128;
 const MAX_TERMINAL_PRE_FLUSH = 8;
-const MAX_CAS_RETRIES = 3;
+const MAX_CAS_RETRIES = EXECUTION_LIMITS.maxCasRetries;
 const MAX_TERMINAL_ATTEMPTS = 3;
 const YIELD_EVERY = 8;
 const MAX_GAP_RANGES = 4;

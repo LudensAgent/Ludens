@@ -1413,3 +1413,77 @@ test("a terminal pushed after shutdown is counted, not silently dropped", async 
     errors.some((error) => /ingress shutdown/.test(String(error))),
   );
 });
+
+test("cancellation is not blocked by an in-flight progress write", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = createHarness({ gate });
+  try {
+    const executionId = await harness.start();
+    harness.emit(progressEvent(executionId, 1));
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (harness.controls.progressWrites > 0) break;
+      await sleep(5);
+    }
+    assert.equal(harness.controls.progressWrites, 1);
+    const cancel = harness.runtime.cancel(
+      executionId,
+      { requestId: "cancel-1", reason: "operator request" },
+      ACCESS,
+    );
+    const outcome = await Promise.race([
+      cancel,
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), 500),
+      ),
+    ]);
+    void cancel.catch(() => {});
+    assert.notEqual(outcome, "timeout", "cancel must not wait for progress");
+    assert.ok(
+      typeof outcome === "object" &&
+        ["requested", "unsupported", "unconfirmed", "already_terminal"].includes(
+          outcome.kind,
+        ),
+    );
+    release();
+    await waitFor(() => {
+      const current = latestMetrics(harness.metrics);
+      return current.pendingEvents === 0 && current.activeWriters === 0;
+    });
+    const record = await harness.journal.get(executionId);
+    assert.equal(record?.progressHistory?.items.length, 1);
+    const evidenceDirectory = process.env.LUDENS_EVIDENCE_DIR;
+    if (evidenceDirectory !== undefined) {
+      await mkdir(evidenceDirectory, { recursive: true });
+      await writeFile(
+        join(evidenceDirectory, "e5-gc2-shutdown-cancellation.json"),
+        JSON.stringify(
+          {
+            scenario: "E5-GC2-D cancellation under an in-flight progress write",
+            evidenceLevel: "controlled P6 ingress; not real Minecraft E4",
+            commit: process.env.LUDENS_EVIDENCE_COMMIT ?? null,
+            node: process.version,
+            pid: process.pid,
+            cancelOutcome:
+              typeof outcome === "object" ? outcome.kind : "timeout",
+            progressPersisted:
+              record?.progressHistory?.items.length ?? 0,
+            pendingEvents:
+              harness.metrics.at(-1)?.pendingEvents ?? null,
+            activeWriters:
+              harness.metrics.at(-1)?.activeWriters ?? null,
+            terminalCoalesced: false,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+    }
+    await harness.runtime.shutdown();
+  } finally {
+    release();
+  }
+});
