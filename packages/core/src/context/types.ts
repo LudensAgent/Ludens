@@ -39,8 +39,25 @@ export interface ContextProfile {
   /** Upper bound for selected history messages; not a fill target. */
   maxHistoryMessages: number;
 
+  /**
+   * Low watermark for block-aligned trimming. When post-anchor history
+   * exceeds `maxHistoryMessages`, the window start advances in blocks of
+   * `maxHistoryMessages - historyRetainMessages`, so it moves only once per
+   * block instead of on every new message. Defaults to `maxHistoryMessages`
+   * (trim back to the high watermark, the pre-C2 behavior).
+   */
+  historyRetainMessages?: number;
+
   /** Upper bound for optional dynamic entries such as signals and retrieval. */
   maxDynamicEntries: number;
+
+  /**
+   * Share of the post-fixed input budget reserved for tail entries (focus,
+   * trigger, signals, retrieval). Tool guidance is reserved separately in the
+   * fixed budget. History is budgeted separately so retrieval cannot displace
+   * it. Defaults to 0.35, matching the shipped profiles.
+   */
+  tailBudgetRatio?: number;
 
   /** Upstream tool-set constraint. P3 never silently drops tools. */
   maxToolDefinitions?: number;
@@ -49,11 +66,16 @@ export interface ContextProfile {
   retrieval: ContextRetrievalDepth;
 }
 
+/** Fallback tail share for profiles built without an explicit ratio. */
+export const DEFAULT_TAIL_BUDGET_RATIO = 0.35;
+
 export const DEFAULT_FAST_CONTEXT_PROFILE: ContextProfile = {
   mode: "fast",
   budget: { maxInputTokens: 16_000, maxOutputTokens: 2_000 },
   maxHistoryMessages: 20,
+  historyRetainMessages: 12,
   maxDynamicEntries: 8,
+  tailBudgetRatio: DEFAULT_TAIL_BUDGET_RATIO,
   retrieval: "minimal",
 };
 
@@ -61,7 +83,9 @@ export const DEFAULT_DELIBERATE_CONTEXT_PROFILE: ContextProfile = {
   mode: "deliberate",
   budget: { maxInputTokens: 64_000, maxOutputTokens: 8_000 },
   maxHistoryMessages: 80,
+  historyRetainMessages: 56,
   maxDynamicEntries: 24,
+  tailBudgetRatio: DEFAULT_TAIL_BUDGET_RATIO,
   retrieval: "full",
 };
 
@@ -427,15 +451,16 @@ export interface ContextProjectionTrace extends ContextProjectionCost {
 }
 
 /**
- * One consistent cost view over the final request. `fixed` is system, runtime
- * guidance, and the current tool schemas; `protocol` is the selected
- * role/call/status skeleton; `readBodies` covers selected tool results and
- * projected views; `recent` is other selected conversation. `workspace` is
- * the focus-origin share of the dynamic entry (workspace overview and caller
- * focus); `otherDynamic` is the trigger/signal/retrieval share. `total` is
- * the same estimator total used by budget preflight and assembly. Auxiliary
- * model calls are measured by provider-reported model metric facts, not
- * estimated here.
+ * One consistent cost view over the final request. `fixed` is the stable
+ * system prompt, runtime instructions, and the current tool schemas;
+ * `protocol` is the selected role/call/status skeleton; `readBodies` covers
+ * selected tool results and projected views; `recent` is other selected
+ * conversation. `workspace` is the focus-origin share of the ephemeral tail
+ * (workspace overview and caller focus); `otherDynamic` is the remaining tail
+ * share: trigger/signal/retrieval entries and tool guidance. `total` is the
+ * same estimator total used by budget preflight and assembly. Auxiliary model
+ * calls are measured by provider-reported model metric facts, not estimated
+ * here.
  */
 export interface ContextCostBreakdown {
   fixed: number;
@@ -475,8 +500,7 @@ export type ContextSelectionDropReason =
   | "max_dynamic_entries"
   | "over_limit"
   | "max_history"
-  | "incomplete"
-  | "retrieved_priority";
+  | "incomplete";
 
 export interface ContextAssemblyRequest {
   sessionId: SessionId;
@@ -489,6 +513,12 @@ export interface ContextAssemblyRequest {
 
   systemPrompt: string;
   runtimeInstructions: string;
+
+  /**
+   * Caller-derived usage guidance for the visible tools. After C1 it is
+   * rendered inside the ephemeral tail, not in the stable runtime message.
+   */
+  runtimeGuidance?: string;
 
   history: MindMessage[];
   dynamicEntries: ContextEntry[];
@@ -509,6 +539,108 @@ export interface ContextAssemblyRequest {
 export interface ContextAssemblyResult {
   request: ModelRequest;
   breakdown: ContextTokenBreakdown;
+
+  /** Segment boundaries of the assembled request, used for cache attribution. */
+  layout: ContextRequestLayout;
+}
+
+/**
+ * Which request segment changed first relative to the previous Model Call.
+ * `model` precedes the prompt: a different model or thinking mode starts a
+ * separate provider cache. The remaining order assumes the provider
+ * serializes system messages before tool schemas; a provider that injects
+ * tools earlier can invalidate a larger prefix than the reported break.
+ */
+export const CONTEXT_CACHE_SEGMENT_KINDS = [
+  "model",
+  "system1",
+  "system2",
+  "tools",
+  "history",
+  "tail",
+  "none",
+] as const;
+
+export type ContextCacheSegmentKind =
+  (typeof CONTEXT_CACHE_SEGMENT_KINDS)[number];
+
+/** Indexes of the request messages that belong to each ordered segment. */
+export interface ContextRequestLayout {
+  /** Index of the stable system prompt. */
+  system1: number;
+
+  /** Index of the stable runtime instructions message, when present. */
+  system2?: number;
+
+  /** First history message index. */
+  historyStart: number;
+
+  /** Exclusive history end; the ephemeral tail starts here. */
+  historyEnd: number;
+
+  /** Index of the ephemeral user-message tail, when present. */
+  tail?: number;
+}
+
+/** Per-segment request hashes. Absent optional segments are omitted. */
+export interface ContextCacheSegments {
+  /** Model and thinking-mode identity; a change starts a separate cache. */
+  model: string;
+
+  /** Stable system prompt. */
+  system1: string;
+
+  /** Stable runtime instructions, when present. */
+  system2?: string;
+
+  tools: string;
+  history: string[];
+
+  /** Ephemeral runtime snapshot appended after history, when present. */
+  tail?: string;
+}
+
+export interface ContextCacheComparison {
+  /** Estimated tokens that match the previous request from the start. */
+  commonPrefixTokens: number;
+
+  /** UTF-8 bytes of the canonical serialization of the matched segments. */
+  commonPrefixBytes: number;
+
+  /** Messages whose hash matches the previous request. */
+  commonPrefixMessages: number;
+
+  firstDivergent: ContextCacheSegmentKind;
+
+  /** Set when `firstDivergent` is `history` and a message index is known. */
+  firstDivergentHistoryIndex?: number;
+}
+
+/**
+ * Prompt-cache attribution for one assembled request. Diagnostic only: it is
+ * written to the build trace and never enters the provider request.
+ *
+ * The prefix is conservative: attribution compares whole messages/segments,
+ * so a partially identical segment contributes no cacheable tokens. Provider
+ * reports remain the authority for actual cache hits.
+ */
+export interface ContextCacheTrace {
+  segments: ContextCacheSegments;
+
+  /** Present only after a previous build for the same session. */
+  previous?: ContextCacheComparison;
+
+  /** Estimated tokens matching the previous request; 0 without a baseline. */
+  cacheablePrefixTokens: number;
+
+  /** Canonical-serialization bytes matching the previous request. */
+  cacheablePrefixBytes: number;
+
+  /** Estimated tokens of the whole request. */
+  totalTokens: number;
+
+  /** cacheablePrefixTokens / totalTokens, from 0 to 1. */
+  cacheablePrefixRatio: number;
 }
 
 export interface ContextSelectionResult {
@@ -643,7 +775,14 @@ export interface ContextPromptInput {
   focus: ContextFocus;
 }
 
-/** Prompts must be stable and side-effect free. */
+/**
+ * Prompts must be stable and side-effect free.
+ *
+ * For prompt-cache reuse, `systemPrompt` should return the same bytes for the
+ * whole Session and should not depend on `focus` or the reasoning mode. Put
+ * per-Run state and mode notes in dynamic context: they render inside the
+ * ephemeral tail, not in the stable prefix.
+ */
 export interface ContextPromptSource {
   systemPrompt(input: ContextPromptInput): string;
   runtimeInstructions(input: ContextPromptInput): string;
@@ -741,6 +880,9 @@ export interface ContextBuildTrace {
 
   cost?: ContextCostBreakdown;
 
+  /** Prompt-cache attribution; never part of the provider request. */
+  cache?: ContextCacheTrace;
+
   builtAt: number;
   durationMs: number;
 }
@@ -766,8 +908,9 @@ export interface ContextBuildRequest {
 
   /**
    * Bounded, caller-derived usage guidance for the tools in `tools`. It is
-   * rendered as part of the runtime instructions (not as an observation) and
-   * participates in fixed-token budgeting.
+   * rendered inside the ephemeral tail, not in the stable runtime
+   * instructions and not as an observation, and participates in
+   * fixed-token budgeting.
    */
   runtimeGuidance?: string;
 

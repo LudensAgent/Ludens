@@ -1,4 +1,4 @@
-import { mergeRuntimeGuidance } from "@ludens/core/context/guidance.ts";
+import { estimateGuidanceTokens } from "@ludens/core/context/guidance.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import {
   isNonNegativeInteger,
@@ -420,26 +420,28 @@ export function createToolExposureSnapshot(
       content: fixedBudget.systemPrompt,
       createdAt: 0,
     });
-    const mergedRuntimeInstructions = mergeRuntimeGuidance(
-      fixedBudget.baseRuntimeInstructions,
-      guidance
-    );
+    // The Context Engine renders guidance in the ephemeral tail after C1.
+    // Estimate the same content once as its own message so admission remains
+    // conservative and independent of the stable runtime instructions.
     const runtimeTokens =
-      mergedRuntimeInstructions.length === 0
+      fixedBudget.baseRuntimeInstructions.length === 0
         ? 0
         : tokenEstimator.estimateMessage({
             id: "mcall_runtime_probe",
             role: "system",
-            content: mergedRuntimeInstructions,
+            content: fixedBudget.baseRuntimeInstructions,
             createdAt: 0,
           });
-    const fixedTokens = systemTokens + runtimeTokens + schemaTokens;
+    const guidanceTokens = estimateGuidanceTokens(guidance, tokenEstimator);
+    const fixedTokens =
+      systemTokens + runtimeTokens + guidanceTokens + schemaTokens;
     if (fixedTokens > fixedBudget.maxInputTokens) {
       budgetExceeded(
-        `exposure fixed prompt and tools have ${fixedTokens} estimated tokens; Run limit is ${fixedBudget.maxInputTokens}`,
+        `exposure fixed prompt, guidance, and tools have ${fixedTokens} estimated tokens; Run limit is ${fixedBudget.maxInputTokens}`,
         {
           systemTokens,
           runtimeTokens,
+          guidanceTokens,
           schemaTokens,
           fixedTokens,
           maxInputTokens: fixedBudget.maxInputTokens,

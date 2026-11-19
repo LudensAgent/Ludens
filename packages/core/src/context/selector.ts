@@ -7,6 +7,8 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 import type { MindTrigger } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
+import { DEFAULT_TAIL_BUDGET_RATIO } from "@ludens/core/context/types.ts";
 import type {
   ContextEntry,
   ContextEntryOrigin,
@@ -107,6 +109,10 @@ function validateSelectionInput(request: unknown): void {
   }
   if (!isNonNegativeInteger(profile.maxHistoryMessages)) {
     throw invalidRequest("selection profile.maxHistoryMessages is invalid");
+  }
+  const profileIssue = contextProfileFieldIssue(profile);
+  if (profileIssue !== undefined) {
+    throw invalidRequest(`selection profile: ${profileIssue}`);
   }
   if (!isNonNegativeInteger(profile.maxDynamicEntries)) {
     throw invalidRequest("selection profile.maxDynamicEntries is invalid");
@@ -479,9 +485,9 @@ function sortRetrieved(entries: ContextEntry[]): ContextEntry[] {
  * Selects context within a hard input budget.
  *
  * Mandatory focus and trigger-derived facts are protected, as is the pinned
- * current turn. Signals are optional and capped. History is selected by
- * complete message groups only; retrieved entries may displace older optional
- * history but never mandatory content.
+ * current turn. Signals and retrieved entries are optional and share the tail
+ * budget; when they do not fit, they are dropped instead of displacing
+ * history. History is selected by complete message groups only.
  */
 export function selectContext(
   request: ContextSelectionRequest
@@ -600,6 +606,16 @@ export function selectContext(
     );
   }
 
+  // The tail has its own share of the budget. Focus and the trigger are
+  // mandatory and protected; signals and retrieval must fit the remainder.
+  // History is budgeted after the tail, so retrieval can never displace it.
+  const tailBudgetRatio =
+    profile.tailBudgetRatio ?? DEFAULT_TAIL_BUDGET_RATIO;
+  const tailBudget = Math.floor(
+    (budget - fixedTokens - pinnedTokens) * tailBudgetRatio
+  );
+  const optionalTailLimit = Math.max(0, tailBudget - requiredTokens);
+
   const optionalSignalCap = profile.maxDynamicEntries;
   const droppedEntries: Array<{
     entry: ContextEntry;
@@ -619,13 +635,40 @@ export function selectContext(
       droppedEntries.push({ entry, reason: "max_dynamic_entries" });
       continue;
     }
-    if (signalTokens + tokens > remainingAfterMandatory) {
+    if (signalTokens + tokens > optionalTailLimit) {
       droppedEntries.push({ entry, reason: "over_limit" });
       continue;
     }
     selectedSignals.push(entry);
     seenDynamicIds.add(entry.id);
     signalTokens += tokens;
+  }
+
+  // Retrieval fits the remaining tail share; it is never allowed to evict
+  // history. Entries that do not fit are reported as dropped.
+  const retrievedLimit = Math.max(0, optionalTailLimit - signalTokens);
+  const retrieved = sortRetrieved(retrievedEntries);
+  const selectedRetrieved: ContextEntry[] = [];
+  let retrievedTokens = 0;
+  let retrievedCount = 0;
+  for (const entry of retrieved) {
+    if (seenDynamicIds.has(entry.id)) {
+      droppedEntries.push({ entry, reason: "duplicate" });
+      continue;
+    }
+    const tokens = estimateEntryTokens(entry, estimator);
+    if (retrievedCount >= profile.maxDynamicEntries - selectedSignals.length) {
+      droppedEntries.push({ entry, reason: "max_dynamic_entries" });
+      continue;
+    }
+    if (retrievedTokens + tokens > retrievedLimit) {
+      droppedEntries.push({ entry, reason: "over_limit" });
+      continue;
+    }
+    selectedRetrieved.push({ ...entry, origin: "retrieval" });
+    seenDynamicIds.add(entry.id);
+    retrievedTokens += tokens;
+    retrievedCount += 1;
   }
 
   const pinnedCount = pinnedGroups.reduce(
@@ -636,10 +679,15 @@ export function selectContext(
     0,
     profile.maxHistoryMessages - pinnedCount
   );
+  const optionalRetainLimit = Math.max(
+    0,
+    (profile.historyRetainMessages ?? profile.maxHistoryMessages) -
+      pinnedCount
+  );
   const pinnedIds = new Set(pinnedGroups.map((group) => group.id));
-  const optionalGroups: ContextMessageGroup[] = [];
   const droppedGroups = new Map<string, ContextSelectionDropReason>();
-  let optionalCount = 0;
+  const candidates: ContextMessageGroup[] = [];
+  let candidateCount = 0;
   let countStopped = false;
 
   for (let index = groups.length - 1; index >= 0; index -= 1) {
@@ -654,13 +702,31 @@ export function selectContext(
       countStopped = true;
       continue;
     }
+    if (countStopped) {
+      droppedGroups.set(group.id, "max_history");
+      continue;
+    }
+    candidates.push(group);
+    candidateCount += group.messages.length;
+  }
+
+  // Hysteresis: below the high watermark keep everything; above it, trim
+  // once to the low watermark so the window start moves in blocks.
+  const countLimit =
+    candidateCount > optionalCountLimit
+      ? optionalRetainLimit
+      : optionalCountLimit;
+  const optionalGroups: ContextMessageGroup[] = [];
+  let optionalCount = 0;
+  let limitStopped = false;
+  for (const group of candidates) {
     if (
-      countStopped ||
-      optionalCount + group.messages.length > optionalCountLimit
+      limitStopped ||
+      optionalCount + group.messages.length > countLimit
     ) {
       // Keep the optional history window contiguous: once a group does not
       // fit, older groups are not allowed to leapfrog it.
-      countStopped = true;
+      limitStopped = true;
       droppedGroups.set(group.id, "max_history");
       continue;
     }
@@ -668,7 +734,13 @@ export function selectContext(
     optionalCount += group.messages.length;
   }
 
-  const historyPool = remainingAfterMandatory - signalTokens;
+  // Reserve the tail's full share for history budgeting. The actual tail may
+  // use less, but the history trim point then depends only on the profile and
+  // transcript, never on retrieval size.
+  const historyPool = Math.max(
+    0,
+    remainingAfterMandatory - optionalTailLimit
+  );
   let selectedOptional = [...optionalGroups];
   let historyTokens = selectedOptional.reduce(
     (total, group) => total + group.tokenCount,
@@ -683,59 +755,9 @@ export function selectContext(
     droppedGroups.set(candidate.id, reason);
   };
 
-  // Drop history that cannot fit even before retrieval is considered.
+  // Drop history that cannot fit. Retrieval never participates here.
   while (historyTokens > historyPool && selectedOptional.length > 0) {
     trimOldest("over_limit");
-  }
-
-  const retrieved = sortRetrieved(retrievedEntries);
-  const selectedRetrieved: ContextEntry[] = [];
-  let retrievedTokens = 0;
-  let retrievedCount = 0;
-
-  for (const entry of retrieved) {
-    if (seenDynamicIds.has(entry.id)) {
-      droppedEntries.push({ entry, reason: "duplicate" });
-      continue;
-    }
-    const tokens = estimateEntryTokens(entry, estimator);
-    if (retrievedCount >= profile.maxDynamicEntries - selectedSignals.length) {
-      droppedEntries.push({ entry, reason: "max_dynamic_entries" });
-      continue;
-    }
-    if (historyTokens + retrievedTokens + tokens <= historyPool) {
-      selectedRetrieved.push({ ...entry, origin: "retrieval" });
-      seenDynamicIds.add(entry.id);
-      retrievedTokens += tokens;
-      retrievedCount += 1;
-      continue;
-    }
-
-    // Retrieved entries may displace older optional history, never the newest
-    // selected history group (priority #5 over #6).
-    const deficit = historyTokens + retrievedTokens + tokens - historyPool;
-    let reclaimable = 0;
-    for (
-      let index = selectedOptional.length - 1;
-      index >= 1 && reclaimable < deficit;
-      index -= 1
-    ) {
-      reclaimable += selectedOptional[index].tokenCount;
-    }
-    if (reclaimable < deficit) {
-      droppedEntries.push({ entry, reason: "over_limit" });
-      continue;
-    }
-    while (
-      historyTokens + retrievedTokens + tokens > historyPool &&
-      selectedOptional.length > 1
-    ) {
-      trimOldest("retrieved_priority");
-    }
-    selectedRetrieved.push({ ...entry, origin: "retrieval" });
-    seenDynamicIds.add(entry.id);
-    retrievedTokens += tokens;
-    retrievedCount += 1;
   }
 
   const selectedOptionalIds = new Set(

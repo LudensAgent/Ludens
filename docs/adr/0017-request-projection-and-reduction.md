@@ -115,6 +115,12 @@ workspace revision, and caller authorization.
   hit for one call. The trade-off is possible; real-provider cost and cache
   usage are not measured in this environment and are explicitly deferred
   (task doc §5.3). No cost reduction is claimed.
+- **Revision (2026-11-20, ADR 0030):** A first projection still rewrites one
+  history message. Under the cache-ordered layout the rewrite only affects the
+  history prefix from that message onward; dynamic context no longer sits
+  before history, so a workspace revision alone does not invalidate the whole
+  history. The sticky-projection rule (C4) will replace the one-call change
+  with a first-seen-only decision.
 - The receipt binds source identity and workspace revision but does not hash
   the retained conclusion payload. The production plan is built and verified
   inside one trusted L7 call; an external caller that mutates its own plan

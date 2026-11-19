@@ -3,6 +3,12 @@
 - Status: Accepted
 - Date: 2026-11-14
 
+> **Revision (2026-11-20, ADR 0030):** The Assemble order is now
+> System / Runtime / History / Tail. Dynamic context is an ephemeral `user`
+> message after history, not a third `system` message, and tool guidance now
+> renders inside that tail. The rest of this ADR, including the P3 module
+> boundary, retrieval plan, budget, and compaction rules, still applies.
+
 ## Phase Names
 
 本 ADR 使用 `ops/ludens-mind-runtime-implementation-roadmap-zh.md` 的批次编号。
@@ -61,7 +67,9 @@ Context、检索计划、上下文证据或压缩。P3 需要在不选择目标�
      `unavailableSources`，required 源失败返回 `provider_required_unavailable`。
    - Select：Focus、触发、当前 Turn、Signal、History 与检索结果在硬预算内选择；
      强制内容不可被普通历史挤掉。
-   - Assemble：System / Runtime / Dynamic / History / Tools；外部检索内容进入
+   - Assemble：消息顺序 System / Runtime / History / Tail，tools 作为独立请求字段
+     位于稳定段（ADR 0030 修订；原顺序为 System / Runtime / Dynamic / History /
+     Tools）；外部检索内容进入
      显式不可信区段；最终通过 P0 `validateModelRequest`。
    - Evidence：`ContextBuildResult` 返回 request、Token breakdown、used/dropped
      Entry ID、trimmed Message ID、不可用源、document references 与 Trace；
@@ -111,8 +119,9 @@ Context、检索计划、上下文证据或压缩。P3 需要在不选择目标�
    - **F1 尾部窗口。** 以 `version === 0 && items.length === 0` 判定 Active Context
      尚未建立。此时读取范围限定为
      `profile.maxHistoryMessages`（最小为 1，保证当前 Turn 可被观察）；若窗口起点
-     落在 Tool Group 中间或缺少当前 User Input，则向前按窗口大小扩展，直到 Group
-     边界与 user 消息完整。未读取的更早范围记录为
+     落在 Tool Group 中间或缺少当前 User Input，则向前扩展到 Group 边界与 user
+     消息完整（ADR 0030：Tool Group 断裂只回退到该组的 assistant 消息；缺少
+     User Input 时仍按窗口大小回退）。未读取的更早范围记录为
      `ContextBuildTrace.unreadHistory`，不伪造成 dropped group。
      consolidated §9.3 的“丢弃不完整组、不读取更早历史”与 §9.2 的“窗口边界只能落在
      Group 边界”存在冲突；P3 采用 §9.2 与 F1 要求，优先保证当前 Turn 的 Trigger 与

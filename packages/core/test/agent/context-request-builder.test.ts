@@ -741,9 +741,17 @@ test("maps exposure guidance to P3 runtimeGuidance", async () => {
       toolGuidance: "PACKAGE GUIDE",
     });
 
-    assert.deepEqual(
-      request.messages.map((message) => message.content),
-      ["SYSTEM PROMPT", "PACKAGE GUIDE", "hello"]
+    assert.equal(request.messages[0].content, "SYSTEM PROMPT");
+    assert.equal(request.messages[1].content, "hello");
+    assert.match(request.messages.at(-1)?.content ?? "", /PACKAGE GUIDE/);
+    assert.equal(
+      request.messages.some(
+        (message) =>
+          message.role === "system" &&
+          (message.content ?? "").includes("PACKAGE GUIDE")
+      ),
+      false,
+      "guidance must not alter the stable system prefix"
     );
   } finally {
     await harness.cleanup();
@@ -786,11 +794,10 @@ test("resolves an asynchronous focus before each Model Call", async () => {
     assert.equal(result.endReason, "final_response");
     const contexts = harness.provider.requests.map(
       (request) =>
-        request.messages.find(
-          (message) =>
-            message.role === "system" &&
-            (message.content ?? "").includes("Runtime context")
-        )?.content ?? ""
+        request.messages
+          .map((message) => message.content ?? "")
+          .filter((content) => content.includes("Runtime context"))
+          .at(-1) ?? ""
     );
     assert.match(contexts[0], /workspace revision 1/);
     assert.match(contexts[1], /workspace revision 2/);

@@ -984,6 +984,9 @@ test("context, compaction, and cancelled outcomes follow their schemas", async (
             selectedEntryCount: 2,
             documentRefCount: 1,
             estimatedInputTokens: 100,
+            estimatedCacheablePrefixTokens: 80,
+            cacheBreak: "history",
+            cacheBreakIndex: 1,
             truncated: false,
           },
         },
@@ -1031,6 +1034,8 @@ test("context, compaction, and cancelled outcomes follow their schemas", async (
         outputTokens: 2,
         totalTokens: 12,
         cacheReadTokens: 4,
+        cacheMissTokens: 6,
+        cacheWriteTokens: 5,
       }),
     },
     {
@@ -1092,6 +1097,24 @@ test("context, compaction, and cancelled outcomes follow their schemas", async (
             documentRefCount: 0,
             truncated: false,
             secret: "x",
+          },
+        },
+      },
+    },
+    {
+      name: "context success unknown cache break",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            cacheBreak: "prompt",
+            truncated: false,
           },
         },
       },

@@ -9,6 +9,13 @@
 | 实施记录 | `docs/tasks/mind-runtime-f4.md` |
 | 相关 ADR | `docs/adr/0011-mind-runtime-composition.md`, `docs/adr/0012-mind-runtime-lifecycle.md` |
 
+> **Revision (2026-11-20, ADR 0030):** Guidance is no longer merged into the
+> runtime instruction message. P3 renders `runtimeGuidance` inside the
+> ephemeral tail; tool-package admission estimates the base runtime
+> instructions and guidance as separate messages for the fixed-token check.
+> The disclosure rules, snapshot semantics, and permission boundaries in this
+> ADR are unchanged.
+
 ## Context
 
 F1--F3 已固定 P0--P8 契约、统一 `MindRuntimeInst` 组合与生命周期边界。
@@ -45,8 +52,8 @@ F4 需要在不改变底层 Tool Registry、Dispatcher、Adapter、P4 模式或 
 
 3. **指导片段是 runtime context，不是观察**
    - `AgentBuildInput.toolGuidance` 由快照提供；P3 通过
-     `ContextBuildRequest.runtimeGuidance` 合入 runtime instructions，
-     参与 `fixedTokens` 预算。
+     `ContextBuildRequest.runtimeGuidance` 把它渲染进临时尾段，不修改
+     runtime instructions，并让 guidance 参与 `fixedTokens` 预算（ADR 0030 修订）。
    - 空字符串等价于未提供；超长或非字符串在 P3 边界拒绝。
    - 指导片段不伪造 observation、Memory 或用户请求，也不能提升权限。
 

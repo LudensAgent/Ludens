@@ -38,6 +38,8 @@ test("aggregates model usage with explicit missing-usage coverage", () => {
         outputTokens: 5,
         totalTokens: 9,
         cacheReadTokens: 2,
+        cacheMissTokens: 2,
+        cacheWriteTokens: 1,
       },
     }),
     fact({ operationId: "op_3", durationMs: 30, outcome: "error" }),
@@ -53,9 +55,13 @@ test("aggregates model usage with explicit missing-usage coverage", () => {
     reportedInputTokens: 5,
     reportedOutputTokens: 7,
     reportedCacheReadTokens: 2,
+    reportedCacheMissTokens: 2,
+    reportedCacheWriteTokens: 1,
     callsWithUsage: 2,
     callsWithoutUsage: 1,
     callsWithCacheUsage: 1,
+    callsWithCacheMissUsage: 1,
+    callsWithCacheWriteUsage: 1,
     totalCalls: 3,
   });
   assert.deepEqual(snapshot.byKind.model.outcomes, {

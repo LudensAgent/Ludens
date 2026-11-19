@@ -68,9 +68,13 @@ export interface UsageAggregate {
   reportedInputTokens: number;
   reportedOutputTokens: number;
   reportedCacheReadTokens: number;
+  reportedCacheMissTokens: number;
+  reportedCacheWriteTokens: number;
   callsWithUsage: number;
   callsWithoutUsage: number;
   callsWithCacheUsage: number;
+  callsWithCacheMissUsage: number;
+  callsWithCacheWriteUsage: number;
   totalCalls: number;
 }
 

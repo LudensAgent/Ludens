@@ -497,12 +497,7 @@ function mapUsage(value: unknown): UsageMapping {
     extensions.compatibilityCacheHitTokens = deepSeekCached;
   }
 
-  const promptCacheMissTokens = finiteNumber(
-    value.prompt_cache_miss_tokens
-  );
-  if (promptCacheMissTokens !== undefined) {
-    extensions.promptCacheMissTokens = promptCacheMissTokens;
-  }
+  const cacheMissTokens = finiteNumber(value.prompt_cache_miss_tokens);
 
   const reasoningTokens = isRecord(value.completion_tokens_details)
     ? finiteNumber(value.completion_tokens_details.reasoning_tokens)
@@ -517,6 +512,7 @@ function mapUsage(value: unknown): UsageMapping {
       outputTokens,
       totalTokens: reportedTotal ?? inputTokens + outputTokens,
       ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+      ...(cacheMissTokens === undefined ? {} : { cacheMissTokens }),
     },
     extensions,
   };

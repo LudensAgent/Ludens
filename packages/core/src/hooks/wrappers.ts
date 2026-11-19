@@ -369,6 +369,12 @@ function copyUsage(usage: TokenUsage | undefined): TokenUsage | undefined {
     ...(usage.cacheReadTokens === undefined
       ? {}
       : { cacheReadTokens: usage.cacheReadTokens }),
+    ...(usage.cacheMissTokens === undefined
+      ? {}
+      : { cacheMissTokens: usage.cacheMissTokens }),
+    ...(usage.cacheWriteTokens === undefined
+      ? {}
+      : { cacheWriteTokens: usage.cacheWriteTokens }),
   };
 }
 
@@ -668,6 +674,22 @@ export function wrapContextEngine(
               selectedEntryCount: result.selectedEntryIds.length,
               documentRefCount: result.documentRefs.length,
               estimatedInputTokens: result.breakdown.total,
+              ...(result.trace.cache === undefined
+                ? {}
+                : {
+                    estimatedCacheablePrefixTokens:
+                      result.trace.cache.cacheablePrefixTokens,
+                  }),
+              ...(result.trace.cache?.previous === undefined
+                ? {}
+                : { cacheBreak: result.trace.cache.previous.firstDivergent }),
+              ...(result.trace.cache?.previous?.firstDivergentHistoryIndex ===
+              undefined
+                ? {}
+                : {
+                    cacheBreakIndex:
+                      result.trace.cache.previous.firstDivergentHistoryIndex,
+                  }),
               truncated,
             },
           },
@@ -685,6 +707,12 @@ export function wrapContextEngine(
             droppedEntries: result.droppedEntryIds.length,
             documentRefs: result.documentRefs.length,
             unavailableSources: result.unavailableSources.length,
+            ...(result.trace.cache === undefined
+              ? {}
+              : {
+                  estimatedCacheablePrefixTokens:
+                    result.trace.cache.cacheablePrefixTokens,
+                }),
             ...(result.trace.projection === undefined
               ? {}
               : {

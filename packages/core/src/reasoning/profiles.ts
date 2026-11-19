@@ -1,4 +1,5 @@
 import type { AgentRunBudget } from "@ludens/core/agent/types.ts";
+import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
 import {
   CONTEXT_RETRIEVAL_SOURCES,
   DEFAULT_DELIBERATE_CONTEXT_PROFILE,
@@ -97,19 +98,37 @@ function validateContextProfile(input: unknown, label: string): ContextProfile {
     throw invalidReasoningInput(`${label}.retrieval must be minimal or full`);
   }
 
+  const maxHistoryMessages = readNonNegativeInteger(
+    input,
+    "maxHistoryMessages",
+    label
+  );
+  const fieldIssue = contextProfileFieldIssue(input);
+  if (fieldIssue !== undefined) {
+    throw invalidReasoningInput(`${label}: ${fieldIssue}`);
+  }
+  const historyRetainMessages =
+    input.historyRetainMessages === undefined
+      ? undefined
+      : readNonNegativeInteger(input, "historyRetainMessages", label);
+  const tailBudgetRatio =
+    typeof input.tailBudgetRatio === "number"
+      ? input.tailBudgetRatio
+      : undefined;
+
   return {
     mode: input.mode,
     budget: { maxInputTokens, maxOutputTokens },
-    maxHistoryMessages: readNonNegativeInteger(
-      input,
-      "maxHistoryMessages",
-      label
-    ),
+    maxHistoryMessages,
+    ...(historyRetainMessages === undefined
+      ? {}
+      : { historyRetainMessages }),
     maxDynamicEntries: readNonNegativeInteger(
       input,
       "maxDynamicEntries",
       label
     ),
+    ...(tailBudgetRatio === undefined ? {} : { tailBudgetRatio }),
     ...(input.maxToolDefinitions === undefined
       ? {}
       : { maxToolDefinitions: input.maxToolDefinitions }),

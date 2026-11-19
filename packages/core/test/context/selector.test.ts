@@ -351,7 +351,7 @@ test("signals are selected newest-first within the optional cap", () => {
   assert.equal(tight.droppedEntries[0].reason, "over_limit");
 });
 
-test("retrieved entries displace older history but not recent history", () => {
+test("retrieval fits the tail budget and never displaces history", () => {
   const groups = groupMessages({
     estimator,
     entries: [
@@ -370,30 +370,49 @@ test("retrieved entries displace older history but not recent history", () => {
     freshness: "recent",
   };
 
-  const result = selectContext(
+  // The mandatory trigger consumes the tail share, leaving no room for
+  // retrieval. It is dropped; history stays intact.
+  const tight = selectContext(
     request({
       groups,
-      profile: profile({ maxInputTokens: 16 }),
+      profile: profile({ maxInputTokens: 30 }),
       retrievedEntries: [retrieved],
     })
   );
-
-  // Trigger 10 + history 6 fills the 16-token budget; the 1-token retrieved
-  // entry displaces the oldest two-token group.
   assert.deepEqual(
-    result.history.map((message) => message.id),
-    ["msg_u2", "msg_u3"]
+    tight.history.map((message) => message.id),
+    ["msg_u1", "msg_u2", "msg_u3"]
   );
   assert.deepEqual(
-    result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    tight.dynamicEntries.map((entry) => [entry.id, entry.origin]),
+    [["trigger:scheduled", "trigger"]]
+  );
+  assert.deepEqual(
+    tight.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["retrieved_1", "over_limit"]]
+  );
+  assert.deepEqual(tight.droppedGroups, []);
+
+  // With a larger budget the same entry fits the tail share and is selected,
+  // still without removing any history group.
+  const roomy = selectContext(
+    request({
+      groups,
+      profile: profile({ maxInputTokens: 100 }),
+      retrievedEntries: [retrieved],
+    })
+  );
+  assert.deepEqual(
+    roomy.history.map((message) => message.id),
+    ["msg_u1", "msg_u2", "msg_u3"]
+  );
+  assert.deepEqual(
+    roomy.dynamicEntries.map((entry) => [entry.id, entry.origin]),
     [
       ["trigger:scheduled", "trigger"],
       ["retrieved_1", "retrieval"],
     ]
   );
-  assert.deepEqual(result.droppedGroups, [
-    { groupId: "group:seq:1", reason: "over_limit" },
-  ]);
 
   const tooLarge: ContextEntry = {
     ...retrieved,
@@ -403,7 +422,7 @@ test("retrieved entries displace older history but not recent history", () => {
   const oversized = selectContext(
     request({
       groups,
-      profile: profile({ maxInputTokens: 17 }),
+      profile: profile({ maxInputTokens: 100 }),
       retrievedEntries: [tooLarge],
     })
   );
@@ -1145,6 +1164,21 @@ test("selection validates boundary input", () => {
       name: "invalid trigger type",
       value: { ...base, trigger: { type: "other" } },
     },
+    {
+      name: "retain watermark above high watermark",
+      value: {
+        ...base,
+        profile: { ...base.profile, historyRetainMessages: 11 },
+      },
+    },
+    {
+      name: "zero tail budget ratio",
+      value: { ...base, profile: { ...base.profile, tailBudgetRatio: 0 } },
+    },
+    {
+      name: "tail budget ratio above one",
+      value: { ...base, profile: { ...base.profile, tailBudgetRatio: 1.2 } },
+    },
   ];
 
   for (const { name, value } of cases) {
@@ -1274,7 +1308,7 @@ test("assistant turn correlation cannot satisfy user-input verification", () => 
   );
 });
 
-test("retrieved entries can trim multiple older groups", () => {
+test("retrieval is dropped instead of trimming history", () => {
   const groups = groupMessages({
     estimator,
     entries: [
@@ -1303,22 +1337,17 @@ test("retrieved entries can trim multiple older groups", () => {
 
   assert.deepEqual(
     result.history.map((message) => message.id),
-    ["msg_u3"]
+    ["msg_u1", "msg_u2", "msg_u3"]
   );
   assert.deepEqual(
     result.dynamicEntries.map((entry) => [entry.id, entry.origin]),
-    [
-      ["trigger:scheduled", "trigger"],
-      ["retrieved_1", "retrieval"],
-    ]
+    [["trigger:scheduled", "trigger"]]
   );
   assert.deepEqual(
-    result.droppedGroups.map((group) => [group.groupId, group.reason]),
-    [
-      ["group:seq:1", "retrieved_priority"],
-      ["group:seq:2", "retrieved_priority"],
-    ]
+    result.droppedEntries.map((item) => [item.entry.id, item.reason]),
+    [["retrieved_1", "over_limit"]]
   );
+  assert.deepEqual(result.droppedGroups, []);
 });
 
 test("selection re-checks the hard budget after reassembly estimates", () => {

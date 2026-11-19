@@ -5270,6 +5270,12 @@ export function createMindRuntimeInst(
                       window: {
                         maxHistoryMessages:
                           profile.context.maxHistoryMessages,
+                        ...(profile.context.historyRetainMessages === undefined
+                          ? {}
+                          : {
+                              historyRetainMessages:
+                                profile.context.historyRetainMessages,
+                            }),
                         requireUserMessage:
                           input.trigger.type === "user_input",
                       },
