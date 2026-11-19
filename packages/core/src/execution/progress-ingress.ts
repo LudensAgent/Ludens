@@ -202,6 +202,33 @@ function removeGapSequence(
   return next;
 }
 
+/** Deterministic JSON (sorted object keys) for identity comparison. */
+function canonicalValue(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalValue).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalValue(record[key])}`)
+    .join(",")}}`;
+}
+
+/** Canonical identity content for a terminal fact. */
+function terminalIdentityDigest(event: ExternalExecutionEvent): string {
+  return canonicalValue({
+    type: event.type,
+    summary: event.summary,
+    revision: event.revision,
+    occurredAt: event.occurredAt,
+    resultRefs: event.resultRefs ?? null,
+    snapshot: event.snapshot ?? null,
+  });
+}
+
 function isTerminalEvent(event: ExternalExecutionEvent): boolean {
   return (
     event.type === "completed" ||
@@ -257,7 +284,7 @@ export function createProgressIngress(
         )
       : MAX_CLOSED_EXECUTIONS;
   /** Bounded FIFO eviction; used by evictable diagnostic indexes. */
-  function evictOldest(map: Map<string, true>, limit: number): void {
+  function evictOldest<T>(map: Map<string, T>, limit: number): void {
     while (map.size > limit) {
       const oldest = map.keys().next().value;
       if (oldest === undefined) break;
@@ -278,6 +305,30 @@ export function createProgressIngress(
   const unresolvedTerminals = new Map<string, true>();
   /** First-rejection diagnostic per execution; evictable, always safe. */
   const reportedRejections = new Map<string, true>();
+  /**
+   * First admitted terminal identity per execution: event id plus a canonical
+   * content digest (type, summary, revision, occurredAt, refs, snapshot).
+   * Closure facts outlive the mailbox shell, so an exact duplicate arriving
+   * after the shell was dropped is recognized without a new admission while a
+   * same-id/different-content payload is an identity conflict. Bounded by the
+   * resolved-terminal limit; the progress fence deliberately does not consult
+   * this map (P6 owns the durable terminal fence for resolved executions). If
+   * this index is evicted while the unresolved fence was already saturated, a
+   * later terminal may be delivered to P6 again; recovery re-queries the true
+   * outcome.
+   */
+  const admittedTerminalEvents = new Map<
+    string,
+    {
+      readonly eventId: string;
+      /** Canonical content digest of the first terminal for this id. */
+      readonly digest: string;
+    }
+  >();
+  /** One terminal identity-conflict diagnostic per execution; evictable. */
+  const reportedTerminalIdentityConflicts = new Map<string, true>();
+  /** One duplicate-drop diagnostic per execution; evictable. */
+  const reportedDuplicateDrops = new Map<string, true>();
   let terminalFenceClosed = false;
   let activeWriters = 0;
   let pendingEvents = 0;
@@ -554,7 +605,7 @@ export function createProgressIngress(
    * This is a latency bound, not preemption: the first writer to release its
    * turn picks a pending terminal, so the wait is at most one quantum plus
    * that writer's in-flight write. Precondition: a mailbox holds at most one
-   * terminal.
+   * terminal slot; later terminal facts travel through the control lane.
    */
   function takeNextRunnable(): Mailbox | undefined {
     const terminalIndex = runnable.findIndex(
@@ -1036,6 +1087,88 @@ export function createProgressIngress(
         addProgress(admission.mailbox, event);
         return;
       }
+      if (terminal) {
+        // Duplicate/conflict decisions are closure facts and must precede
+        // mailbox admission: a redundant terminal must not consume the
+        // terminal allowance or latch fail-closed under saturation. An exact
+        // duplicate event is ignored; any other later terminal is delivered
+        // through the control lane so P6 can apply its revision/conflict
+        // rules instead of being silently suppressed here.
+        const knownTerminal = admittedTerminalEvents.get(event.executionId);
+        const existing = mailboxes.get(event.executionId);
+        const closed =
+          resolvedClosed.has(event.executionId) ||
+          unresolvedTerminals.has(event.executionId) ||
+          existing?.closing === true;
+        if (knownTerminal !== undefined || closed) {
+          if (knownTerminal?.eventId === event.eventId) {
+            // The event id is the identity. Reusing it for different content
+            // (within the retention window of this bounded index) is an
+            // identity conflict, not an ignorable duplicate and not a new
+            // terminal fact for P6.
+            if (
+              knownTerminal.digest !== terminalIdentityDigest(event)
+            ) {
+              if (!reportedTerminalIdentityConflicts.has(event.executionId)) {
+                reportedTerminalIdentityConflicts.set(event.executionId, true);
+                evictOldest(
+                  reportedTerminalIdentityConflicts,
+                  MAX_CLOSED_EXECUTIONS,
+                );
+                options.report(
+                  new Error(
+                    `terminal identity conflict for ${event.executionId}: event ${event.eventId} was reused with different content`,
+                  ),
+                  event,
+                );
+              }
+            }
+            emit();
+            return;
+          }
+          const duplicate =
+            existing ?? mailboxFor(event.executionId, "ordinary")?.mailbox;
+          if (duplicate === undefined) {
+            dropped += 1;
+            if (!reportedDuplicateDrops.has(event.executionId)) {
+              reportedDuplicateDrops.set(event.executionId, true);
+              evictOldest(reportedDuplicateDrops, MAX_CLOSED_EXECUTIONS);
+              options.report(
+                new Error(
+                  `duplicate terminal could not be queued for ${event.executionId}`,
+                ),
+                event,
+              );
+            }
+            emit();
+            return;
+          }
+          duplicate.closing = true;
+          if (
+            duplicate.important.length >= MAX_IMPORTANT_EVENTS ||
+            pendingImportant >= MAX_PENDING_IMPORTANT
+          ) {
+            dropped += 1;
+            if (!reportedDuplicateDrops.has(event.executionId)) {
+              reportedDuplicateDrops.set(event.executionId, true);
+              evictOldest(reportedDuplicateDrops, MAX_CLOSED_EXECUTIONS);
+              options.report(
+                new Error(
+                  `duplicate terminal lane is full for ${event.executionId}`,
+                ),
+                event,
+              );
+            }
+            emit();
+            return;
+          }
+          duplicate.important.push(event);
+          pendingImportant += 1;
+          schedule(duplicate);
+          emit();
+          return;
+        }
+      }
       const admission = mailboxFor(
         event.executionId,
         terminal ? "terminal" : "ordinary",
@@ -1074,9 +1207,14 @@ export function createProgressIngress(
         }
         return;
       }
-      if (terminal && mailbox.terminal === undefined) {
+      if (terminal) {
         rememberUnresolvedTerminal(event.executionId, event);
         mailbox.terminal = event;
+        admittedTerminalEvents.set(event.executionId, {
+          eventId: event.eventId,
+          digest: terminalIdentityDigest(event),
+        });
+        evictOldest(admittedTerminalEvents, resolvedLimit);
         mailbox.closing = true;
         schedule(mailbox);
         emit();

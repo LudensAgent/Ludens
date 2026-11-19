@@ -38,7 +38,7 @@
 
 | 批次 | 内容 | 状态 | Commit | 证据 |
 |---|---|---|---|---|
-| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
+| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` + `03fda2f` + `382435f` + `deddb40` + `29fa84c` + `83af2c5` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
@@ -503,6 +503,49 @@ execution 的 Terminal 可能长期得不到 Writer。
   98.36/94.67/93.18（未覆盖为既有 gap 切分/防御分支）。
 - 已知前置条件：每个 mailbox 至多一个 Terminal；重复 Terminal 的
   极端场景（terminalDone 后仍有 post-terminal 工作）作为后续测试项。
+
+### E5-GC1-A 重复 Terminal 生命周期边界
+
+第二轮审计发现：Terminal 处理完后 `terminalDone=true` 且无重置逻辑；
+同一 execution 再收到 Terminal 时会占用 `terminal` slot，但 drain 因
+`!terminalDone` 永不处理，`hasWork` 永真导致重调度 spin；若 mailbox
+已被删除，则会被当作全新 admission 再次处理。
+
+修复（`03fda2f`）：
+
+- 重复/冲突判定**先于 mailbox admission**：`admittedTerminalEvents`
+  （有界，eventId 索引）与 `resolvedClosed`/`unresolvedTerminals`/
+  `mailbox.closing` 共同构成 closure facts。精确重复（同 eventId 且
+  canonical digest 相同）直接忽略，不消耗 terminal allowance、不触发
+  fail-closed；同 eventId 但内容不同（type/summary/revision/
+  occurredAt/resultRefs/snapshot）按 identity conflict 诊断一次，且
+  不送入 P6（identity 索引有界，淘汰后由 P6 幂等/恢复兜底，已记录）。
+- 其他后续 Terminal 不重开 terminal slot，而是进入有界 control lane
+  （important 队列），由 P6 按 revision 与 `terminal_conflict` 语义
+  处理；ingress 不再自行判定终态冲突。
+- 若 control lane 或 mailbox 容量已满，重复 Terminal 只计数并每
+  execution 诊断一次，不锁存全局 fence。
+- P2 identity 一致性（`29fa84c` + `83af2c5`）：同 eventId 时比较
+  canonical digest（type/summary/revision/occurredAt/resultRefs/
+  snapshot，sorted keys）；同 id 同内容忽略；同 id 不同内容记一次
+  identity conflict 诊断且不送入 P6。索引有界淘汰后由 P6 幂等/恢复
+  兜底，已记录。
+- `admittedTerminalEvents` 被淘汰而 unresolved fence 已饱和的极端
+  情况下，后续 Terminal 可能再次送达 P6；P6 幂等/恢复重新查询兜底，
+  已记录。
+
+测试（`382435f`，identity conflict 补充于后续提交）：精确重复只
+投递一次；同 id 不同内容只诊断一次且不送达 P6；后续不同类型 Terminal 经
+control lane 全部送达且不 spin；mailbox shell 删除后的重复不重新
+admission；mailbox 饱和时重复不锁存 fail-closed；drop 分支诊断每
+execution 一次；live mailbox（gated important）+ `terminalDone` 的
+真实 spin 路径（旧实现会持续重调度）；lane-full 与 mailbox 容量两种
+丢弃分支均只诊断一次（`deddb40`）。
+
+验证：core **1986/1986**、typecheck 4/4；ingress 定向 coverage
+98.38/94.47/93.62（未覆盖为既有 gap/防御分支）。全量期间观察到一次
+E3 子进程 crash-injection 未触发的偶发失败，单测与复跑均通过，与
+本 diff 无关，记录为既有 flake。
 
 ## E5-GC1-C Adapter Environment Fence（PASS，controlled）
 
