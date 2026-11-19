@@ -129,6 +129,12 @@ const MAX_TERMINAL_PRE_FLUSH = 8;
 const MAX_CAS_RETRIES = EXECUTION_LIMITS.maxCasRetries;
 const MAX_TERMINAL_ATTEMPTS = 3;
 const YIELD_EVERY = 8;
+/**
+ * One writer turn. This bounds loop iterations, not journal writes: a single
+ * iteration may flush a pre-terminal backlog. After this many iterations an
+ * ordinary mailbox yields its writer and is rescheduled.
+ */
+const MAX_DRAIN_QUANTUM = 32;
 const MAX_GAP_RANGES = 4;
 const MAX_CLOSED_EXECUTIONS = 1_024;
 const MAX_UNRESOLVED_TERMINALS = 1_024;
@@ -540,9 +546,28 @@ export function createProgressIngress(
     pump();
   }
 
+  /**
+   * Global terminal priority: a mailbox holding an unprocessed terminal is
+   * chosen before ordinary runnable work, so terminal facts cannot starve
+   * behind other executions' continuous important/progress streams.
+   *
+   * This is a latency bound, not preemption: the first writer to release its
+   * turn picks a pending terminal, so the wait is at most one quantum plus
+   * that writer's in-flight write. Precondition: a mailbox holds at most one
+   * terminal.
+   */
+  function takeNextRunnable(): Mailbox | undefined {
+    const terminalIndex = runnable.findIndex(
+      (mailbox) => mailbox.terminal !== undefined && !mailbox.terminalDone,
+    );
+    if (terminalIndex === -1) return runnable.shift();
+    return runnable.splice(terminalIndex, 1)[0];
+  }
+
   function pump(): void {
     while (activeWriters < MAX_ACTIVE_WRITERS && runnable.length > 0) {
-      const mailbox = runnable.shift()!;
+      const mailbox = takeNextRunnable();
+      if (mailbox === undefined) return;
       mailbox.scheduled = false;
       mailbox.running = true;
       activeWriters += 1;
@@ -767,8 +792,20 @@ export function createProgressIngress(
       // starve the event loop.
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     };
+    let processed = 0;
     while (true) {
       if (shuttingDown && !hasWork(mailbox)) return;
+      if (processed >= MAX_DRAIN_QUANTUM) {
+        // A terminal always finishes within the current turn; ordinary work
+        // yields the writer so another execution (especially one holding a
+        // terminal) can run. The finally block reschedules this mailbox.
+        if (mailbox.terminal !== undefined && !mailbox.terminalDone) {
+          processed = 0;
+        } else {
+          return;
+        }
+      }
+      processed += 1;
       // Terminal outranks ordinary important events: a sustained important
       // stream must not starve the execution's terminal fact.
       if (mailbox.terminal !== undefined && !mailbox.terminalDone) {

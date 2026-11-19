@@ -1487,3 +1487,49 @@ test("cancellation is not blocked by an in-flight progress write", async () => {
     release();
   }
 });
+
+test("a terminal is scheduled globally ahead of continuously refilled lanes", async () => {
+  const busy = [
+    "exec_busy_a",
+    "exec_busy_b",
+    "exec_busy_c",
+    "exec_busy_d",
+  ] as const;
+  const processedPerExecution = new Map<string, number>();
+  let terminalProcessed = false;
+  let busyAtTerminal = 0;
+  let busyProcessed = 0;
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (event.type === "completed") {
+        busyAtTerminal = busyProcessed;
+        terminalProcessed = true;
+        return;
+      }
+      const count = (processedPerExecution.get(event.executionId) ?? 0) + 1;
+      processedPerExecution.set(event.executionId, count);
+      busyProcessed += 1;
+      // Reentrant replenishment keeps the mailbox non-empty from inside the
+      // drain loop, so an unfair scheduler would stay in that lane forever.
+      if (count < 200) {
+        ingress.push(importantEvent(event.executionId));
+      }
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 100,
+  });
+  for (const executionId of busy) {
+    ingress.push(importantEvent(executionId));
+  }
+  ingress.push(terminalEvent("exec_terminal_fair"));
+  await waitFor(() => terminalProcessed, 5_000);
+  assert.equal(terminalProcessed, true);
+  // Four writers × at most one quantum each before the terminal is chosen;
+  // the old per-mailbox-only priority would process all 800 refills first.
+  assert.ok(
+    busyAtTerminal <= 4 * 32,
+    `terminal ran after ${busyAtTerminal} busy events; expected a fair bound`,
+  );
+  await ingress.shutdown();
+});
