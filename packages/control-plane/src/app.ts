@@ -50,6 +50,7 @@ import type { ControlPlaneConfig } from "@ludens/control-plane/config";
 import type { AuditLog } from "@ludens/control-plane/audit";
 import { createEventHub, type EventHub } from "@ludens/control-plane/event-hub";
 import { createAdapterRoutes } from "@ludens/control-plane/adapters-routes";
+import { createAuditRoutes } from "@ludens/control-plane/audit-routes";
 import type { ControlRoute } from "@ludens/control-plane/http";
 import {
   createOperationRegistry,
@@ -373,6 +374,9 @@ export async function createControlPlaneApp(
     });
 
     const routes: ControlRoute[] = [
+      ...(options.audit === undefined
+        ? []
+        : createAuditRoutes({ audit: options.audit })),
       ...createAdapterRoutes({ lifecycle, catalog, operations }),
       ...createProviderRoutes({
         providers,

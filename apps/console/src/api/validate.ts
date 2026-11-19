@@ -1,0 +1,1484 @@
+/**
+ * Runtime validation for control-plane success payloads.
+ *
+ * The client validates each response at its owning boundary and passes typed
+ * values inward. Only fields the console renders or acts on are required;
+ * unknown extra fields are preserved for forward compatibility.
+ */
+
+import type {
+  AdapterOperationAccepted,
+  AgentProfileView,
+  AuditEntryBody,
+  AuditPageResponse,
+  CatalogEntryView,
+  ConnectionSchemaResponse,
+  DriverStatusView,
+  ExecutionView,
+  HealthResponse,
+  HealthSessionSummary,
+  InstallPlanView,
+  MemoryPartitionView,
+  PackageDetailView,
+  PackageRecordView,
+  Paginated,
+  PlanOutcomeView,
+  ProviderCheckResultWire,
+  ProviderWireView,
+  RunDetailView,
+  RunView,
+  SessionDetailView,
+  SessionSpecView,
+  SessionStateView,
+  SkillSummaryView,
+  StandingOrderView,
+  StreamTicketResponse,
+  TimeIntervalView,
+  TranscriptEntryView,
+  WorldStateView,
+  WorkingContextView,
+} from "@ludens/control-plane/api-types";
+
+export class ResponseValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResponseValidationError";
+  }
+}
+
+function fail(path: string, expected: string): never {
+  throw new ResponseValidationError(`${path} must be ${expected}`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function object(value: unknown, path: string): Record<string, unknown> {
+  return isRecord(value) ? value : fail(path, "an object");
+}
+
+function text(value: unknown, path: string): string {
+  return typeof value === "string" ? value : fail(path, "a string");
+}
+
+function number(value: unknown, path: string): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : fail(path, "a finite number");
+}
+
+function boolean(value: unknown, path: string): boolean {
+  return typeof value === "boolean" ? value : fail(path, "a boolean");
+}
+
+function array(value: unknown, path: string): readonly unknown[] {
+  return Array.isArray(value) ? value : fail(path, "an array");
+}
+
+function optionalText(
+  value: unknown,
+  path: string
+): string | undefined {
+  return value === undefined ? undefined : text(value, path);
+}
+
+function nullable<T>(
+  value: unknown,
+  path: string,
+  parse: (input: unknown, path: string) => T
+): T | null {
+  return value === null ? null : parse(value, path);
+}
+
+function parseArray<T>(
+  value: unknown,
+  path: string,
+  parse: (input: unknown, path: string) => T
+): readonly T[] {
+  return array(value, path).map((item, index) =>
+    parse(item, `${path}[${index}]`)
+  );
+}
+
+function optionalStringArray(
+  value: unknown,
+  path: string
+): readonly string[] | undefined {
+  return value === undefined
+    ? undefined
+    : parseArray(value, path, text);
+}
+
+function oneOf<T extends string>(
+  value: unknown,
+  path: string,
+  allowed: readonly T[]
+): T {
+  const parsed = text(value, path);
+  if (!(allowed as readonly string[]).includes(parsed)) {
+    fail(path, `one of ${allowed.join(", ")}`);
+  }
+  return parsed as T;
+}
+
+function parseRecord(value: unknown, path: string): Record<string, unknown> {
+  return object(value, path);
+}
+
+function parseHealthSession(
+  value: unknown,
+  path: string
+): HealthSessionSummary {
+  const entry = object(value, path);
+  return {
+    sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    phase: text(entry["phase"], `${path}.phase`),
+    packageId: text(entry["packageId"], `${path}.packageId`),
+  };
+}
+
+export function parseHealth(value: unknown): HealthResponse {
+  const entry = object(value, "health");
+  if (entry["status"] !== "ok") {
+    fail("health.status", '"ok"');
+  }
+  return {
+    status: "ok",
+    version: text(entry["version"], "health.version"),
+    uptimeMs: number(entry["uptimeMs"], "health.uptimeMs"),
+    sessions: parseArray(
+      entry["sessions"],
+      "health.sessions",
+      parseHealthSession
+    ),
+    ...(entry["packages"] === undefined
+      ? {}
+      : { packages: number(entry["packages"], "health.packages") }),
+    ...(entry["sessionCount"] === undefined
+      ? {}
+      : { sessionCount: number(entry["sessionCount"], "health.sessionCount") }),
+    ...(entry["gate"] === undefined
+      ? {}
+      : { gate: text(entry["gate"], "health.gate") }),
+    ...(entry["activeRuns"] === undefined
+      ? {}
+      : { activeRuns: number(entry["activeRuns"], "health.activeRuns") }),
+  };
+}
+
+export function parsePaginated<T>(
+  parseItem: (value: unknown, path: string) => T
+) {
+  return (value: unknown): Paginated<T> => {
+    const entry = object(value, "page");
+    const nextCursor = optionalText(entry["nextCursor"], "page.nextCursor");
+    return {
+      items: parseArray(entry["items"], "page.items", parseItem),
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    };
+  };
+}
+
+const PACKAGE_STATES = [
+  "available",
+  "installing",
+  "install_failed",
+  "installed",
+  "enabled",
+  "uninstalling",
+  "uninstall_failed",
+] as const;
+
+function parseAllowlist(value: unknown, path: string) {
+  const entry = object(value, path);
+  return {
+    approvedAt: text(entry["approvedAt"], `${path}.approvedAt`),
+    approvedBy: text(entry["approvedBy"], `${path}.approvedBy`),
+    digest: text(entry["digest"], `${path}.digest`),
+  };
+}
+
+export function parseCatalogEntry(
+  value: unknown,
+  path = "package"
+): CatalogEntryView {
+  const entry = object(value, path);
+  return {
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    packageVersion: text(entry["packageVersion"], `${path}.packageVersion`),
+    adapterId: text(entry["adapterId"], `${path}.adapterId`),
+    gameId: text(entry["gameId"], `${path}.gameId`),
+    moduleId: text(entry["moduleId"], `${path}.moduleId`),
+    runtimeVersion: text(entry["runtimeVersion"], `${path}.runtimeVersion`),
+    moduleDigest: text(entry["moduleDigest"], `${path}.moduleDigest`),
+    manifestDigest: text(entry["manifestDigest"], `${path}.manifestDigest`),
+    state: oneOf(entry["state"], `${path}.state`, PACKAGE_STATES),
+    allowlist: nullable(entry["allowlist"], `${path}.allowlist`, parseAllowlist),
+    upgradeAvailable: boolean(
+      entry["upgradeAvailable"],
+      `${path}.upgradeAvailable`
+    ),
+  };
+}
+
+function parseStep(value: unknown, path: string) {
+  const entry = object(value, path);
+  return {
+    step: text(entry["step"], `${path}.step`),
+    status: oneOf(entry["status"], `${path}.status`, ["done", "skipped", "failed"] as const),
+    at: text(entry["at"], `${path}.at`),
+    ...(entry["evidenceRef"] === undefined
+      ? {}
+      : { evidenceRef: text(entry["evidenceRef"], `${path}.evidenceRef`) }),
+    ...(entry["error"] === undefined
+      ? {}
+      : { error: text(entry["error"], `${path}.error`) }),
+  };
+}
+
+function parseRegistration(value: unknown, path: string) {
+  const entry = object(value, path);
+  const skillRef = object(entry["skillRef"], `${path}.skillRef`);
+  return {
+    skillRef: {
+      namespace: text(skillRef["namespace"], `${path}.skillRef.namespace`),
+      skillId: text(skillRef["skillId"], `${path}.skillRef.skillId`),
+      version: text(skillRef["version"], `${path}.skillRef.version`),
+    },
+    registrationId: text(entry["registrationId"], `${path}.registrationId`),
+    releaseStatus: text(entry["releaseStatus"], `${path}.releaseStatus`),
+  };
+}
+
+function parseHistory(value: unknown, path: string) {
+  const entry = object(value, path);
+  return {
+    action: text(entry["action"], `${path}.action`),
+    at: text(entry["at"], `${path}.at`),
+    by: text(entry["by"], `${path}.by`),
+    result: text(entry["result"], `${path}.result`),
+  };
+}
+
+function parsePackageRecord(value: unknown, path: string): PackageRecordView {
+  const entry = object(value, path);
+  return {
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    packageVersion: text(entry["packageVersion"], `${path}.packageVersion`),
+    adapterId: text(entry["adapterId"], `${path}.adapterId`),
+    moduleId: text(entry["moduleId"], `${path}.moduleId`),
+    runtimeVersion: text(entry["runtimeVersion"], `${path}.runtimeVersion`),
+    moduleDigest: text(entry["moduleDigest"], `${path}.moduleDigest`),
+    manifestDigest: text(entry["manifestDigest"], `${path}.manifestDigest`),
+    state: oneOf(entry["state"], `${path}.state`, PACKAGE_STATES),
+    steps: parseArray(entry["steps"], `${path}.steps`, parseStep),
+    ...(entry["allowlist"] === undefined
+      ? {}
+      : {
+          allowlist: parseAllowlist(
+            entry["allowlist"],
+            `${path}.allowlist`
+          ),
+        }),
+    knowledgeDomains: parseArray(
+      entry["knowledgeDomains"],
+      `${path}.knowledgeDomains`,
+      text
+    ),
+    contractRefs: parseArray(entry["contractRefs"], `${path}.contractRefs`, text),
+    baseRegistrations: parseArray(
+      entry["baseRegistrations"],
+      `${path}.baseRegistrations`,
+      parseRegistration
+    ),
+    history: parseArray(entry["history"], `${path}.history`, parseHistory),
+  };
+}
+
+function parseInstallPlan(value: unknown, path: string): InstallPlanView {
+  const entry = object(value, path);
+  const manifest = object(entry["manifest"], `${path}.manifest`);
+  const integrity = object(entry["integrity"], `${path}.integrity`);
+  const allowlist = object(entry["allowlist"], `${path}.allowlist`);
+  return {
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    packageVersion: text(entry["packageVersion"], `${path}.packageVersion`),
+    adapterId: text(entry["adapterId"], `${path}.adapterId`),
+    gameId: text(entry["gameId"], `${path}.gameId`),
+    moduleId: text(entry["moduleId"], `${path}.moduleId`),
+    runtimeVersion: text(entry["runtimeVersion"], `${path}.runtimeVersion`),
+    moduleDigest: text(entry["moduleDigest"], `${path}.moduleDigest`),
+    manifestDigest: text(entry["manifestDigest"], `${path}.manifestDigest`),
+    manifest: {
+      ...(manifest["skillNamespace"] === undefined
+        ? {}
+        : {
+            skillNamespace: text(
+              manifest["skillNamespace"],
+              `${path}.manifest.skillNamespace`
+            ),
+          }),
+      ...(manifest["assets"] === undefined
+        ? {}
+        : {
+            assets: object(
+              manifest["assets"],
+              `${path}.manifest.assets`
+            ) as NonNullable<InstallPlanView["manifest"]["assets"]>,
+          }),
+      ...(manifest["provenance"] === undefined
+        ? {}
+        : {
+            provenance: object(
+              manifest["provenance"],
+              `${path}.manifest.provenance`
+            ) as NonNullable<InstallPlanView["manifest"]["provenance"]>,
+          }),
+    },
+    knowledgeDomains: parseArray(
+      entry["knowledgeDomains"],
+      `${path}.knowledgeDomains`,
+      (item, itemPath) => {
+        const domain = object(item, itemPath);
+        return {
+          domainId: text(domain["domainId"], `${itemPath}.domainId`),
+          ...(domain["title"] === undefined
+            ? {}
+            : { title: text(domain["title"], `${itemPath}.title`) }),
+          ...(domain["description"] === undefined
+            ? {}
+            : {
+                description: text(
+                  domain["description"],
+                  `${itemPath}.description`
+                ),
+              }),
+        };
+      }
+    ),
+    knowledge: parseArray(entry["knowledge"], `${path}.knowledge`, parseRecord),
+    contracts: parseArray(entry["contracts"], `${path}.contracts`, parseRecord),
+    baseSkills: parseArray(entry["baseSkills"], `${path}.baseSkills`, parseRecord),
+    observationContracts: parseArray(
+      entry["observationContracts"],
+      `${path}.observationContracts`,
+      parseRecord
+    ),
+    eventContracts: parseArray(
+      entry["eventContracts"],
+      `${path}.eventContracts`,
+      parseRecord
+    ),
+    integrity: {
+      files: number(integrity["files"], `${path}.integrity.files`),
+      verified: number(integrity["verified"], `${path}.integrity.verified`),
+    },
+    allowlist: {
+      runtimeTrusted: boolean(
+        allowlist["runtimeTrusted"],
+        `${path}.allowlist.runtimeTrusted`
+      ),
+      approved: boolean(allowlist["approved"], `${path}.allowlist.approved`),
+      ...(allowlist["digest"] === undefined
+        ? {}
+        : {
+            digest: text(allowlist["digest"], `${path}.allowlist.digest`),
+          }),
+    },
+  };
+}
+
+export function parsePlanOutcome(
+  value: unknown,
+  path = "plan"
+): PlanOutcomeView {
+  const entry = object(value, path);
+  if (entry["ok"] === true) {
+    return { ok: true, plan: parseInstallPlan(entry["plan"], `${path}.plan`) };
+  }
+  if (entry["ok"] === false) {
+    return {
+      ok: false,
+      code: text(entry["code"], `${path}.code`),
+      step: text(entry["step"], `${path}.step`),
+      reason: text(entry["reason"], `${path}.reason`),
+    };
+  }
+  return fail(`${path}.ok`, "a boolean");
+}
+
+function parsePackageRegistration(value: unknown, path: string) {
+  const entry = object(value, path);
+  const ref = object(entry["ref"], `${path}.ref`);
+  return {
+    ref: {
+      namespace: text(ref["namespace"], `${path}.ref.namespace`),
+      skillId: text(ref["skillId"], `${path}.ref.skillId`),
+      version: text(ref["version"], `${path}.ref.version`),
+    },
+    registrationId: text(entry["registrationId"], `${path}.registrationId`),
+    recordedReleaseStatus: text(
+      entry["recordedReleaseStatus"],
+      `${path}.recordedReleaseStatus`
+    ),
+    currentReleaseStatus: text(
+      entry["currentReleaseStatus"],
+      `${path}.currentReleaseStatus`
+    ),
+  };
+}
+
+export function parsePackageDetail(value: unknown): PackageDetailView {
+  const entry = object(value, "package");
+  return {
+    packageId: text(entry["packageId"], "package.packageId"),
+    record: nullable(entry["record"], "package.record", parsePackageRecord),
+    catalog: nullable(
+      entry["catalog"],
+      "package.catalog",
+      parseCatalogEntry
+    ),
+    plan: parsePlanOutcome(entry["plan"], "package.plan"),
+    registrations: parseArray(
+      entry["registrations"],
+      "package.registrations",
+      parsePackageRegistration
+    ),
+    affectedDerivedSkills:
+      entry["affectedDerivedSkills"] === null
+        ? null
+        : number(
+            entry["affectedDerivedSkills"],
+            "package.affectedDerivedSkills"
+          ),
+  };
+}
+
+export function parsePlanResponse(value: unknown): {
+  readonly plan: PlanOutcomeView;
+} {
+  const entry = object(value, "planResponse");
+  return { plan: parsePlanOutcome(entry["plan"], "planResponse.plan") };
+}
+
+export function parseRemoved(value: unknown): { readonly removed: boolean } {
+  const entry = object(value, "removed");
+  return { removed: boolean(entry["removed"], "removed.removed") };
+}
+
+export function parseMessageAccepted(value: unknown): {
+  readonly accepted: boolean;
+  readonly trigger: string;
+  readonly annotation?: string;
+} {
+  const entry = object(value, "messageAccepted");
+  return {
+    accepted: boolean(entry["accepted"], "messageAccepted.accepted"),
+    trigger: text(entry["trigger"], "messageAccepted.trigger"),
+    ...(entry["annotation"] === undefined
+      ? {}
+      : {
+          annotation: text(
+            entry["annotation"],
+            "messageAccepted.annotation"
+          ),
+        }),
+  };
+}
+
+export function parseNextMode(value: unknown): { readonly mode: string } {
+  const entry = object(value, "nextMode");
+  return { mode: text(entry["mode"], "nextMode.mode") };
+}
+
+export function parseInterrupt(value: unknown): {
+  readonly interrupted: boolean;
+  readonly runId: string;
+} {
+  const entry = object(value, "interrupt");
+  return {
+    interrupted: boolean(entry["interrupted"], "interrupt.interrupted"),
+    runId: text(entry["runId"], "interrupt.runId"),
+  };
+}
+
+export function parseConnectionSchema(
+  value: unknown
+): ConnectionSchemaResponse {
+  const entry = object(value, "connectionSchema");
+  return {
+    packageId: text(entry["packageId"], "connectionSchema.packageId"),
+    adapterId: text(entry["adapterId"], "connectionSchema.adapterId"),
+    schema: object(entry["schema"], "connectionSchema.schema"),
+    secretFields: parseArray(
+      entry["secretFields"],
+      "connectionSchema.secretFields",
+      text
+    ),
+  };
+}
+
+export function parseOperationAccepted(
+  value: unknown
+): AdapterOperationAccepted {
+  const entry = object(value, "operation");
+  return {
+    operationId: text(entry["operationId"], "operation.operationId"),
+    status: text(entry["status"], "operation.status"),
+  };
+}
+
+export function parseProvider(value: unknown, path = "provider"): ProviderWireView {
+  const entry = object(value, path);
+  const extraHeaders =
+    entry["extraHeaders"] === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(
+            object(entry["extraHeaders"], `${path}.extraHeaders`)
+          ).map(([key, header]) => [
+            key,
+            text(header, `${path}.extraHeaders.${key}`),
+          ])
+        );
+  return {
+    providerId: text(entry["providerId"], `${path}.providerId`),
+    kind: oneOf(entry["kind"], `${path}.kind`, [
+      "openai-compatible",
+      "deepseek",
+    ] as const),
+    baseUrl: text(entry["baseUrl"], `${path}.baseUrl`),
+    ...(extraHeaders === undefined ? {} : { extraHeaders }),
+    ...(entry["reasoningEffort"] === undefined
+      ? {}
+      : {
+          reasoningEffort: oneOf(
+            entry["reasoningEffort"],
+            `${path}.reasoningEffort`,
+            ["low", "medium", "high", "max"] as const
+          ),
+        }),
+    createdAt: text(entry["createdAt"], `${path}.createdAt`),
+    revision: number(entry["revision"], `${path}.revision`),
+    hasApiKey: boolean(entry["hasApiKey"], `${path}.hasApiKey`),
+    ...(entry["apiKeyMask"] === undefined
+      ? {}
+      : { apiKeyMask: text(entry["apiKeyMask"], `${path}.apiKeyMask`) }),
+  };
+}
+
+export function parseProviderCheck(
+  value: unknown
+): ProviderCheckResultWire {
+  const entry = object(value, "providerCheck");
+  if (entry["ok"] === true) {
+    return {
+      ok: true,
+      latencyMs: number(entry["latencyMs"], "providerCheck.latencyMs"),
+      finishReason: text(
+        entry["finishReason"],
+        "providerCheck.finishReason"
+      ),
+      ...(entry["usage"] === undefined ? {} : { usage: entry["usage"] }),
+    };
+  }
+  if (entry["ok"] === false) {
+    return {
+      ok: false,
+      latencyMs: number(entry["latencyMs"], "providerCheck.latencyMs"),
+      code: text(entry["code"], "providerCheck.code"),
+      message: text(entry["message"], "providerCheck.message"),
+      ...(entry["retryable"] === undefined
+        ? {}
+        : { retryable: boolean(entry["retryable"], "providerCheck.retryable") }),
+    };
+  }
+  return fail("providerCheck.ok", "a boolean");
+}
+
+function parseTemplate(value: unknown, path: string) {
+  const entry = object(value, path);
+  const reasoning =
+    entry["reasoning"] === undefined
+      ? undefined
+      : object(entry["reasoning"], `${path}.reasoning`);
+  return {
+    ...(reasoning === undefined
+      ? {}
+      : {
+          reasoning: {
+            enabled: boolean(reasoning["enabled"], `${path}.reasoning.enabled`),
+            ...(reasoning["effort"] === undefined
+              ? {}
+              : {
+                  effort: text(
+                    reasoning["effort"],
+                    `${path}.reasoning.effort`
+                  ),
+                }),
+          },
+        }),
+    ...(entry["maxModelCalls"] === undefined
+      ? {}
+      : { maxModelCalls: number(entry["maxModelCalls"], `${path}.maxModelCalls`) }),
+    ...(entry["maxToolCalls"] === undefined
+      ? {}
+      : { maxToolCalls: number(entry["maxToolCalls"], `${path}.maxToolCalls`) }),
+    ...(entry["maxDurationMs"] === undefined
+      ? {}
+      : { maxDurationMs: number(entry["maxDurationMs"], `${path}.maxDurationMs`) }),
+    ...(entry["maxOutputTokens"] === undefined
+      ? {}
+      : {
+          maxOutputTokens: number(
+            entry["maxOutputTokens"],
+            `${path}.maxOutputTokens`
+          ),
+        }),
+  };
+}
+
+export function parseProfile(value: unknown, path = "profile"): AgentProfileView {
+  const entry = object(value, path);
+  const models = object(entry["models"], `${path}.models`);
+  const provider = object(models["provider"], `${path}.models.provider`);
+  return {
+    profileId: text(entry["profileId"], `${path}.profileId`),
+    displayName: text(entry["displayName"], `${path}.displayName`),
+    persona: text(entry["persona"], `${path}.persona`),
+    ...(entry["locale"] === undefined
+      ? {}
+      : { locale: text(entry["locale"], `${path}.locale`) }),
+    models: {
+      provider: {
+        providerId: text(
+          provider["providerId"],
+          `${path}.models.provider.providerId`
+        ),
+        ...(provider["baseUrl"] === undefined
+          ? {}
+          : {
+              baseUrl: text(
+                provider["baseUrl"],
+                `${path}.models.provider.baseUrl`
+              ),
+            }),
+      },
+      fast: text(models["fast"], `${path}.models.fast`),
+      deliberate: text(models["deliberate"], `${path}.models.deliberate`),
+      ...(models["fastTemplate"] === undefined
+        ? {}
+        : {
+            fastTemplate: parseTemplate(
+              models["fastTemplate"],
+              `${path}.models.fastTemplate`
+            ),
+          }),
+      ...(models["deliberateTemplate"] === undefined
+        ? {}
+        : {
+            deliberateTemplate: parseTemplate(
+              models["deliberateTemplate"],
+              `${path}.models.deliberateTemplate`
+            ),
+          }),
+    },
+    memoryScope: oneOf(entry["memoryScope"], `${path}.memoryScope`, [
+      "per_world",
+      "shared_across_worlds",
+    ] as const),
+    createdAt: text(entry["createdAt"], `${path}.createdAt`),
+    revision: number(entry["revision"], `${path}.revision`),
+    hasApiKey: boolean(entry["hasApiKey"], `${path}.hasApiKey`),
+  };
+}
+
+function parseInterval(value: unknown, path: string): TimeIntervalView {
+  const entry = object(value, path);
+  return {
+    from: number(entry["from"], `${path}.from`),
+    ...(entry["to"] === undefined
+      ? {}
+      : { to: number(entry["to"], `${path}.to`) }),
+  };
+}
+
+function parsePartition(value: unknown, path: string): MemoryPartitionView {
+  const entry = object(value, path);
+  const profileId = text(entry["profileId"], `${path}.profileId`);
+  if (entry["kind"] === "shared") {
+    return { kind: "shared", profileId };
+  }
+  if (entry["kind"] === "world") {
+    return {
+      kind: "world",
+      profileId,
+      worldKey: text(entry["worldKey"], `${path}.worldKey`),
+    };
+  }
+  return fail(`${path}.kind`, 'one of "world", "shared"');
+}
+
+export function parseSessionState(
+  value: unknown,
+  path = "session"
+): SessionStateView {
+  const entry = object(value, path);
+  const world = object(entry["world"], `${path}.world`);
+  return {
+    sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    phase: text(entry["phase"], `${path}.phase`),
+    ...(entry["coreSessionId"] === undefined
+      ? {}
+      : { coreSessionId: text(entry["coreSessionId"], `${path}.coreSessionId`) }),
+    profileId: text(entry["profileId"], `${path}.profileId`),
+    profileRevision: number(entry["profileRevision"], `${path}.profileRevision`),
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    worldKey: text(entry["worldKey"], `${path}.worldKey`),
+    memoryPartition: parsePartition(
+      entry["memoryPartition"],
+      `${path}.memoryPartition`
+    ),
+    world: {
+      worldKey: text(world["worldKey"], `${path}.world.worldKey`),
+      worldId: text(world["worldId"], `${path}.world.worldId`),
+      generation: text(world["generation"], `${path}.world.generation`),
+    },
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    updatedAt: number(entry["updatedAt"], `${path}.updatedAt`),
+    ...(entry["lastObservedAt"] === undefined
+      ? {}
+      : {
+          lastObservedAt: number(
+            entry["lastObservedAt"],
+            `${path}.lastObservedAt`
+          ),
+        }),
+    pausedIntervals: parseArray(
+      entry["pausedIntervals"],
+      `${path}.pausedIntervals`,
+      parseInterval
+    ),
+    offlineIntervals: parseArray(
+      entry["offlineIntervals"],
+      `${path}.offlineIntervals`,
+      parseInterval
+    ),
+    briefDelivered: boolean(entry["briefDelivered"], `${path}.briefDelivered`),
+    ...(entry["lastRunEndedAt"] === undefined
+      ? {}
+      : {
+          lastRunEndedAt: number(
+            entry["lastRunEndedAt"],
+            `${path}.lastRunEndedAt`
+          ),
+        }),
+    ...(entry["lastError"] === undefined
+      ? {}
+      : { lastError: text(entry["lastError"], `${path}.lastError`) }),
+  };
+}
+
+function parseDriverConfig(
+  value: unknown,
+  path: string
+): SessionSpecView["driver"] {
+  const entry = object(value, path);
+  return {
+    ...(entry["idleHeartbeatSeconds"] === undefined
+      ? {}
+      : {
+          idleHeartbeatSeconds: number(
+            entry["idleHeartbeatSeconds"],
+            `${path}.idleHeartbeatSeconds`
+          ),
+        }),
+    ...(entry["maxIdleHeartbeatSeconds"] === undefined
+      ? {}
+      : {
+          maxIdleHeartbeatSeconds: number(
+            entry["maxIdleHeartbeatSeconds"],
+            `${path}.maxIdleHeartbeatSeconds`
+          ),
+        }),
+    ...(entry["reflexEnabled"] === undefined
+      ? {}
+      : {
+          reflexEnabled: boolean(
+            entry["reflexEnabled"],
+            `${path}.reflexEnabled`
+          ),
+        }),
+    ...(entry["reflexCooldownSeconds"] === undefined
+      ? {}
+      : {
+          reflexCooldownSeconds: number(
+            entry["reflexCooldownSeconds"],
+            `${path}.reflexCooldownSeconds`
+          ),
+        }),
+  };
+}
+
+function parseBrief(
+  value: unknown,
+  path: string
+): NonNullable<SessionSpecView["brief"]> {
+  const entry = object(value, path);
+  const goal =
+    entry["goal"] === undefined
+      ? undefined
+      : object(entry["goal"], `${path}.goal`);
+  return {
+    ...(goal === undefined
+      ? {}
+      : {
+          goal: {
+            description: text(
+              goal["description"],
+              `${path}.goal.description`
+            ),
+            ...(goal["constraints"] === undefined
+              ? {}
+              : {
+                  constraints: parseArray(
+                    goal["constraints"],
+                    `${path}.goal.constraints`,
+                    text
+                  ),
+                }),
+          },
+        }),
+    ...(entry["note"] === undefined
+      ? {}
+      : { note: text(entry["note"], `${path}.note`) }),
+  };
+}
+
+export function parseSessionSpec(
+  value: unknown,
+  path = "session.spec"
+): SessionSpecView {
+  const entry = object(value, path);
+  const limits = object(entry["limits"], `${path}.limits`);
+  const grants = object(entry["grants"], `${path}.grants`);
+  const effectLimits =
+    grants["effectLimits"] === undefined
+      ? undefined
+      : object(grants["effectLimits"], `${path}.grants.effectLimits`);
+  return {
+    sessionKey: text(entry["sessionKey"], `${path}.sessionKey`),
+    profileId: text(entry["profileId"], `${path}.profileId`),
+    profileRevision: number(entry["profileRevision"], `${path}.profileRevision`),
+    packageId: text(entry["packageId"], `${path}.packageId`),
+    connection: entry["connection"],
+    worldKey: text(entry["worldKey"], `${path}.worldKey`),
+    ...(entry["brief"] === undefined
+      ? {}
+      : { brief: parseBrief(entry["brief"], `${path}.brief`) }),
+    limits: {
+      ...(limits["maxRunsPerHour"] === undefined
+        ? {}
+        : {
+            maxRunsPerHour: number(
+              limits["maxRunsPerHour"],
+              `${path}.limits.maxRunsPerHour`
+            ),
+          }),
+      ...(limits["maxTokensPerHour"] === undefined
+        ? {}
+        : {
+            maxTokensPerHour: number(
+              limits["maxTokensPerHour"],
+              `${path}.limits.maxTokensPerHour`
+            ),
+          }),
+      ...(limits["maxCostPerDay"] === undefined
+        ? {}
+        : {
+            maxCostPerDay: number(
+              limits["maxCostPerDay"],
+              `${path}.limits.maxCostPerDay`
+            ),
+          }),
+      ...(limits["maxConsecutiveFailedRuns"] === undefined
+        ? {}
+        : {
+            maxConsecutiveFailedRuns: number(
+              limits["maxConsecutiveFailedRuns"],
+              `${path}.limits.maxConsecutiveFailedRuns`
+            ),
+          }),
+      ...(limits["maxPendingEvents"] === undefined
+        ? {}
+        : {
+            maxPendingEvents: number(
+              limits["maxPendingEvents"],
+              `${path}.limits.maxPendingEvents`
+            ),
+          }),
+    },
+    grants: {
+      allowedNamespaces: parseArray(
+        grants["allowedNamespaces"],
+        `${path}.grants.allowedNamespaces`,
+        text
+      ),
+      ...(effectLimits === undefined
+        ? {}
+        : {
+            effectLimits: Object.fromEntries(
+              Object.entries(effectLimits).map(([key, amount]) => [
+                key,
+                number(amount, `${path}.grants.effectLimits.${key}`),
+              ])
+            ),
+          }),
+    },
+    driver: parseDriverConfig(entry["driver"], `${path}.driver`),
+    ...(entry["memoryPartition"] === undefined
+      ? {}
+      : {
+          memoryPartition: parsePartition(
+            entry["memoryPartition"],
+            `${path}.memoryPartition`
+          ),
+        }),
+    ...(entry["createdAt"] === undefined
+      ? {}
+      : { createdAt: text(entry["createdAt"], `${path}.createdAt`) }),
+    ...(entry["revision"] === undefined
+      ? {}
+      : { revision: number(entry["revision"], `${path}.revision`) }),
+  };
+}
+
+function parseDriverStatus(value: unknown, path: string): DriverStatusView {
+  const entry = object(value, path);
+  return {
+    active: boolean(entry["active"], `${path}.active`),
+    limited: boolean(entry["limited"], `${path}.limited`),
+    lastRunEndedAt:
+      entry["lastRunEndedAt"] === null
+        ? null
+        : number(entry["lastRunEndedAt"], `${path}.lastRunEndedAt`),
+    pendingMissedWakeups: number(
+      entry["pendingMissedWakeups"],
+      `${path}.pendingMissedWakeups`
+    ),
+    runsThisWindow: number(
+      entry["runsThisWindow"],
+      `${path}.runsThisWindow`
+    ),
+    lastError:
+      entry["lastError"] === null
+        ? null
+        : text(entry["lastError"], `${path}.lastError`),
+  };
+}
+
+export function parseSessionDetail(value: unknown): SessionDetailView {
+  const entry = object(value, "session");
+  const counters = object(entry["counters"], "session.counters");
+  const limits =
+    entry["limits"] === null
+      ? null
+      : object(entry["limits"], "session.limits");
+  const activeRun =
+    counters["activeRun"] === null
+      ? null
+      : object(counters["activeRun"], "session.counters.activeRun");
+  return {
+    state: parseSessionState(entry["state"], "session.state"),
+    spec:
+      entry["spec"] === null
+        ? null
+        : parseSessionSpec(entry["spec"], "session.spec"),
+    driver:
+      entry["driver"] === null
+        ? null
+        : parseDriverStatus(entry["driver"], "session.driver"),
+    mode:
+      entry["mode"] === null
+        ? null
+        : oneOf(entry["mode"], "session.mode", ["fast", "deliberate"] as const),
+    counters: {
+      runsThisWindow: number(
+        counters["runsThisWindow"],
+        "session.counters.runsThisWindow"
+      ),
+      activeRun:
+        activeRun === null
+          ? null
+          : { runId: text(activeRun["runId"], "session.counters.activeRun.runId") },
+      openExecutions: number(
+        counters["openExecutions"],
+        "session.counters.openExecutions"
+      ),
+    },
+    limits:
+      limits === null
+        ? null
+        : {
+            maxRunsPerHour: number(
+              limits["maxRunsPerHour"],
+              "session.limits.maxRunsPerHour"
+            ),
+            maxTokensPerHour:
+              limits["maxTokensPerHour"] === null
+                ? null
+                : number(
+                    limits["maxTokensPerHour"],
+                    "session.limits.maxTokensPerHour"
+                  ),
+            maxCostPerDay:
+              limits["maxCostPerDay"] === null
+                ? null
+                : number(
+                    limits["maxCostPerDay"],
+                    "session.limits.maxCostPerDay"
+                  ),
+          },
+  };
+}
+
+function parseRunFailure(
+  value: unknown,
+  path: string
+): NonNullable<RunView["failure"]> {
+  const entry = object(value, path);
+  return {
+    ...(entry["code"] === undefined
+      ? {}
+      : { code: text(entry["code"], `${path}.code`) }),
+    ...(entry["message"] === undefined
+      ? {}
+      : { message: text(entry["message"], `${path}.message`) }),
+  };
+}
+
+function parseTrigger(value: unknown, path: string): RunView["trigger"] {
+  const entry = object(value, path);
+  return {
+    type: text(entry["type"], `${path}.type`),
+    ...(entry["reason"] === undefined || entry["reason"] === null
+      ? {}
+      : { reason: text(entry["reason"], `${path}.reason`) }),
+    ...(entry["annotation"] === undefined
+      ? {}
+      : { annotation: text(entry["annotation"], `${path}.annotation`) }),
+    ...(entry["externalExecutionId"] === undefined
+      ? {}
+      : {
+          externalExecutionId: text(
+            entry["externalExecutionId"],
+            `${path}.externalExecutionId`
+          ),
+        }),
+    ...(entry["event"] === undefined ? {} : { event: entry["event"] }),
+  };
+}
+
+export function parseRun(value: unknown, path = "run"): RunView {
+  const entry = object(value, path);
+  const usage = object(entry["usage"], `${path}.usage`);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    turnId: text(entry["turnId"], `${path}.turnId`),
+    reasoningMode: text(entry["reasoningMode"], `${path}.reasoningMode`),
+    ...(entry["modeDecisionSource"] === undefined
+      ? {}
+      : {
+          modeDecisionSource: text(
+            entry["modeDecisionSource"],
+            `${path}.modeDecisionSource`
+          ),
+        }),
+    status: text(entry["status"], `${path}.status`),
+    modelCallCount: number(entry["modelCallCount"], `${path}.modelCallCount`),
+    toolCallCount: number(entry["toolCallCount"], `${path}.toolCallCount`),
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    ...(entry["startedAt"] === undefined
+      ? {}
+      : { startedAt: number(entry["startedAt"], `${path}.startedAt`) }),
+    ...(entry["finishedAt"] === undefined
+      ? {}
+      : { finishedAt: number(entry["finishedAt"], `${path}.finishedAt`) }),
+    ...(entry["failure"] === undefined
+      ? {}
+      : {
+          failure: parseRunFailure(
+            entry["failure"],
+            `${path}.failure`
+          ),
+        }),
+    trigger:
+      entry["trigger"] === null
+        ? null
+        : parseTrigger(entry["trigger"], `${path}.trigger`),
+    usage: {
+      available: boolean(usage["available"], `${path}.usage.available`),
+      ...(usage["reason"] === undefined
+        ? {}
+        : { reason: text(usage["reason"], `${path}.usage.reason`) }),
+    },
+  };
+}
+
+function parseTranscriptEntry(
+  value: unknown,
+  path: string
+): TranscriptEntryView {
+  const entry = object(value, path);
+  const message = object(entry["message"], `${path}.message`);
+  return {
+    sequence: number(entry["sequence"], `${path}.sequence`),
+    appendedAt: number(entry["appendedAt"], `${path}.appendedAt`),
+    message: {
+      ...(message["id"] === undefined
+        ? {}
+        : { id: text(message["id"], `${path}.message.id`) }),
+      role: text(message["role"], `${path}.message.role`),
+      ...(message["content"] === undefined
+        ? {}
+        : { content: text(message["content"], `${path}.message.content`) }),
+      ...(message["createdAt"] === undefined
+        ? {}
+        : { createdAt: number(message["createdAt"], `${path}.message.createdAt`) }),
+      ...(message["metadata"] === undefined
+        ? {}
+        : {
+            metadata: object(
+              message["metadata"],
+              `${path}.message.metadata`
+            ),
+          }),
+      ...(message["toolCalls"] === undefined
+        ? {}
+        : {
+            toolCalls: parseArray(
+              message["toolCalls"],
+              `${path}.message.toolCalls`,
+              (item, itemPath) => {
+                const call = object(item, itemPath);
+                return {
+                  id: text(call["id"], `${itemPath}.id`),
+                  name: text(call["name"], `${itemPath}.name`),
+                  ...(call["arguments"] === undefined
+                    ? {}
+                    : { arguments: call["arguments"] }),
+                };
+              }
+            ),
+          }),
+      ...(message["toolCallId"] === undefined
+        ? {}
+        : {
+            toolCallId: text(
+              message["toolCallId"],
+              `${path}.message.toolCallId`
+            ),
+          }),
+    },
+  };
+}
+
+export function parseRunDetail(value: unknown): RunDetailView {
+  const entry = object(value, "runDetail");
+  const trace = object(entry["contextTrace"], "runDetail.contextTrace");
+  return {
+    run: parseRun(entry["run"], "runDetail.run"),
+    transcript: parseArray(
+      entry["transcript"],
+      "runDetail.transcript",
+      parseTranscriptEntry
+    ),
+    transcriptScope: oneOf(entry["transcriptScope"], "runDetail.transcriptScope", [
+      "run",
+      "session_recent",
+    ] as const),
+    contextSnapshot: entry["contextSnapshot"],
+    contextTrace:
+      trace["available"] === true
+        ? { available: true }
+        : {
+            available: false,
+            reason: text(trace["reason"], "runDetail.contextTrace.reason"),
+          },
+  };
+}
+
+export function parseExecution(value: unknown, path = "execution"): ExecutionView {
+  const entry = object(value, path);
+  const ref = object(entry["ref"], `${path}.ref`);
+  return {
+    ref: {
+      externalExecutionId: text(
+        ref["externalExecutionId"],
+        `${path}.ref.externalExecutionId`
+      ),
+      ...(ref["sessionId"] === undefined
+        ? {}
+        : { sessionId: text(ref["sessionId"], `${path}.ref.sessionId`) }),
+      ...(ref["turnId"] === undefined
+        ? {}
+        : { turnId: text(ref["turnId"], `${path}.ref.turnId`) }),
+      ...(ref["runId"] === undefined
+        ? {}
+        : { runId: text(ref["runId"], `${path}.ref.runId`) }),
+      ...(ref["toolCallId"] === undefined
+        ? {}
+        : { toolCallId: text(ref["toolCallId"], `${path}.ref.toolCallId`) }),
+      ...(ref["capability"] === undefined
+        ? {}
+        : { capability: text(ref["capability"], `${path}.ref.capability`) }),
+      ...(ref["status"] === undefined
+        ? {}
+        : { status: text(ref["status"], `${path}.ref.status`) }),
+      ...(ref["startedAt"] === undefined
+        ? {}
+        : { startedAt: number(ref["startedAt"], `${path}.ref.startedAt`) }),
+      ...(ref["updatedAt"] === undefined
+        ? {}
+        : { updatedAt: number(ref["updatedAt"], `${path}.ref.updatedAt`) }),
+    },
+    journal:
+      entry["journal"] === null
+        ? null
+        : (object(entry["journal"], `${path}.journal`) as ExecutionView["journal"]),
+  };
+}
+
+export function parseWorld(value: unknown): WorldStateView {
+  const entry = object(value, "world");
+  return {
+    worldId: text(entry["worldId"], "world.worldId"),
+    generation: text(entry["generation"], "world.generation"),
+    revision: text(entry["revision"], "world.revision"),
+    items: parseArray(entry["items"], "world.items", (item, itemPath) => {
+      const record = object(item, itemPath);
+      return {
+        ...(record["subject"] === undefined
+          ? {}
+          : { subject: object(record["subject"], `${itemPath}.subject`) }),
+        ...(record["property"] === undefined
+          ? {}
+          : { property: text(record["property"], `${itemPath}.property`) }),
+        ...(record["state"] === undefined
+          ? {}
+          : { state: object(record["state"], `${itemPath}.state`) }),
+        ...(record["ref"] === undefined ? {} : { ref: record["ref"] }),
+      };
+    }),
+    summary: text(entry["summary"], "world.summary"),
+    ...(entry["diagnostics"] === undefined
+      ? {}
+      : { diagnostics: object(entry["diagnostics"], "world.diagnostics") as never }),
+  };
+}
+
+export function parseSkill(value: unknown, path = "skill"): SkillSummaryView {
+  const entry = object(value, path);
+  return {
+    ...(entry["kind"] === undefined
+      ? {}
+      : { kind: text(entry["kind"], `${path}.kind`) }),
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    skillId: text(entry["skillId"], `${path}.skillId`),
+    version: text(entry["version"], `${path}.version`),
+    contentHash: text(entry["contentHash"], `${path}.contentHash`),
+    ...(entry["candidateRevision"] === undefined
+      ? {}
+      : {
+          candidateRevision: number(
+            entry["candidateRevision"],
+            `${path}.candidateRevision`
+          ),
+        }),
+    releases:
+      entry["releases"] === null
+        ? null
+        : parseArray(entry["releases"], `${path}.releases`, (item, itemPath) => {
+            const release = object(item, itemPath);
+            return {
+              releaseId: text(release["releaseId"], `${itemPath}.releaseId`),
+              status: text(release["status"], `${itemPath}.status`),
+              publishedAt: number(
+                release["publishedAt"],
+                `${itemPath}.publishedAt`
+              ),
+            };
+          }),
+  };
+}
+
+export function parseWorkspace(value: unknown): {
+  readonly workspace: WorkingContextView | null;
+} {
+  const entry = object(value, "workspaceResponse");
+  if (entry["workspace"] === null) {
+    return { workspace: null };
+  }
+  const workspace = object(entry["workspace"], "workspaceResponse.workspace");
+  return {
+    workspace: {
+      workspaceId: text(workspace["workspaceId"], "workspace.workspaceId"),
+      sessionId: text(workspace["sessionId"], "workspace.sessionId"),
+      revision: number(workspace["revision"], "workspace.revision"),
+      ...(workspace["taskRef"] === undefined
+        ? {}
+        : { taskRef: text(workspace["taskRef"], "workspace.taskRef") }),
+      ...(workspace["lifecycle"] === undefined
+        ? {}
+        : { lifecycle: text(workspace["lifecycle"], "workspace.lifecycle") }),
+      ...(workspace["summary"] === undefined
+        ? {}
+        : { summary: text(workspace["summary"], "workspace.summary") }),
+      ...(workspace["findings"] === undefined
+        ? {}
+        : {
+            findings: parseArray(
+              workspace["findings"],
+              "workspace.findings",
+              (item, itemPath) => {
+                const finding = object(item, itemPath);
+                return {
+                  statement: text(
+                    finding["statement"],
+                    `${itemPath}.statement`
+                  ),
+                  ...(finding["kind"] === undefined
+                    ? {}
+                    : { kind: text(finding["kind"], `${itemPath}.kind`) }),
+                  ...(finding["evidenceRefs"] === undefined
+                    ? {}
+                    : {
+                        evidenceRefs: optionalStringArray(
+                          finding["evidenceRefs"],
+                          `${itemPath}.evidenceRefs`
+                        )!,
+                      }),
+                };
+              }
+            ),
+          }),
+      ...(workspace["constraints"] === undefined
+        ? {}
+        : {
+            constraints: parseArray(
+              workspace["constraints"],
+              "workspace.constraints",
+              (item, itemPath) => {
+                const constraint = object(item, itemPath);
+                return {
+                  text: text(constraint["text"], `${itemPath}.text`),
+                  ...(constraint["evidenceRefs"] === undefined
+                    ? {}
+                    : {
+                        evidenceRefs: optionalStringArray(
+                          constraint["evidenceRefs"],
+                          `${itemPath}.evidenceRefs`
+                        )!,
+                      }),
+                };
+              }
+            ),
+          }),
+      ...(workspace["uncertainties"] === undefined
+        ? {}
+        : {
+            uncertainties: optionalStringArray(
+              workspace["uncertainties"],
+              "workspace.uncertainties"
+            )!,
+          }),
+      ...(workspace["conflicts"] === undefined
+        ? {}
+        : {
+            conflicts: optionalStringArray(
+              workspace["conflicts"],
+              "workspace.conflicts"
+            )!,
+          }),
+      ...(workspace["createdAt"] === undefined
+        ? {}
+        : { createdAt: number(workspace["createdAt"], "workspace.createdAt") }),
+      ...(workspace["updatedAt"] === undefined
+        ? {}
+        : { updatedAt: number(workspace["updatedAt"], "workspace.updatedAt") }),
+    },
+  };
+}
+
+export function parseReflex(value: unknown, path = "reflex"): StandingOrderView {
+  const entry = object(value, path);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    eventType: text(entry["eventType"], `${path}.eventType`),
+    ...(entry["skill"] === undefined
+      ? {}
+      : { skill: object(entry["skill"], `${path}.skill`) as never }),
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    expiresAt: number(entry["expiresAt"], `${path}.expiresAt`),
+    maxTriggers: number(entry["maxTriggers"], `${path}.maxTriggers`),
+    cooldownSeconds: number(
+      entry["cooldownSeconds"],
+      `${path}.cooldownSeconds`
+    ),
+    triggerCount: number(entry["triggerCount"], `${path}.triggerCount`),
+    ...(entry["lastTriggeredAt"] === undefined
+      ? {}
+      : {
+          lastTriggeredAt: number(
+            entry["lastTriggeredAt"],
+            `${path}.lastTriggeredAt`
+          ),
+        }),
+  };
+}
+
+export function parseAuditEntry(value: unknown, path = "auditEntry"): AuditEntryBody {
+  const entry = object(value, path);
+  const result = object(entry["result"], `${path}.result`);
+  return {
+    at: text(entry["at"], `${path}.at`),
+    actor: text(entry["actor"], `${path}.actor`),
+    action: text(entry["action"], `${path}.action`),
+    ...(entry["target"] === undefined
+      ? {}
+      : { target: text(entry["target"], `${path}.target`) }),
+    ...(entry["params"] === undefined ? {} : { params: entry["params"] }),
+    result: {
+      ok: boolean(result["ok"], `${path}.result.ok`),
+      ...(result["code"] === undefined
+        ? {}
+        : { code: text(result["code"], `${path}.result.code`) }),
+    },
+    ...(entry["requestId"] === undefined
+      ? {}
+      : { requestId: text(entry["requestId"], `${path}.requestId`) }),
+  };
+}
+
+export function parseAuditPage(value: unknown): AuditPageResponse {
+  const entry = object(value, "audit");
+  return {
+    items: parseArray(entry["items"], "audit.items", parseAuditEntry),
+    ...(entry["nextCursor"] === undefined
+      ? {}
+      : { nextCursor: text(entry["nextCursor"], "audit.nextCursor") }),
+    ...(entry["skipped"] === undefined
+      ? {}
+      : { skipped: number(entry["skipped"], "audit.skipped") }),
+  };
+}
+
+export function parseTicket(value: unknown): StreamTicketResponse {
+  const entry = object(value, "ticket");
+  return {
+    ticket: text(entry["ticket"], "ticket.ticket"),
+    expiresAt: number(entry["expiresAt"], "ticket.expiresAt"),
+    sessions: parseArray(entry["sessions"], "ticket.sessions", text),
+  };
+}

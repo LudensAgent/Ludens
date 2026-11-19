@@ -1,0 +1,148 @@
+import { describe, expect, it } from "vitest";
+import {
+  parseCatalogEntry,
+  parseHealth,
+  parsePackageDetail,
+  parsePaginated,
+  parseProfile,
+  parseProvider,
+  parseRun,
+  parseRunDetail,
+  parseSessionDetail,
+  parseSessionState,
+  parseTicket,
+  parseWorkspace,
+  ResponseValidationError,
+} from "@ludens/console/api/validate";
+import {
+  healthSample,
+  packageDetailSample,
+  profileSample,
+  providerSample,
+  runDetailSample,
+  runSample,
+  sessionDetailSample,
+  sessionStateSample,
+} from "./api-samples";
+
+describe("response validation", () => {
+  it("accepts the documented samples", () => {
+    expect(parseHealth(healthSample).status).toBe("ok");
+    expect(parsePackageDetail(packageDetailSample).packageId).toBe(
+      "ludens.gridworld"
+    );
+    expect(parseSessionState(sessionStateSample).sessionKey).toBe("alpha");
+    expect(parseSessionDetail(sessionDetailSample).state.phase).toBe("created");
+    expect(parseRun(runSample).id).toBe("run-1");
+    expect(parseRunDetail(runDetailSample).run.id).toBe("run-1");
+    expect(parseProvider(providerSample).providerId).toBe("local");
+    expect(parseProfile(profileSample).profileId).toBe("alpha");
+    expect(parseWorkspace({ workspace: null }).workspace).toBeNull();
+    expect(
+      parseTicket({ ticket: "t", expiresAt: 1, sessions: ["alpha"] }).ticket
+    ).toBe("t");
+    expect(parsePaginated(parseRun)({ items: [runSample] }).items).toHaveLength(
+      1
+    );
+    expect(parseCatalogEntry({
+      packageId: "p",
+      packageVersion: "1",
+      adapterId: "a",
+      gameId: "g",
+      moduleId: "m",
+      runtimeVersion: "1",
+      moduleDigest: "d",
+      manifestDigest: "m",
+      state: "enabled",
+      allowlist: null,
+      upgradeAvailable: false,
+    }).state).toBe("enabled");
+  });
+
+  const malformed: readonly {
+    readonly name: string;
+    readonly parse: () => unknown;
+  }[] = [
+    { name: "health without a version", parse: () => parseHealth({ ...healthSample, version: 1 }) },
+    { name: "health with a non-ok status", parse: () => parseHealth({ ...healthSample, status: "down" }) },
+    {
+      name: "package with an unknown state",
+      parse: () =>
+        parseCatalogEntry({
+          packageId: "p",
+          packageVersion: "1",
+          adapterId: "a",
+          gameId: "g",
+          moduleId: "m",
+          runtimeVersion: "1",
+          moduleDigest: "d",
+          manifestDigest: "m",
+          state: "exploded",
+          allowlist: null,
+          upgradeAvailable: false,
+        }),
+    },
+    {
+      name: "package detail without a plan outcome",
+      parse: () => parsePackageDetail({ ...packageDetailSample, plan: { ok: "yes" } }),
+    },
+    {
+      name: "session with an unknown partition kind",
+      parse: () =>
+        parseSessionState({
+          ...sessionStateSample,
+          memoryPartition: { kind: "other", profileId: "alpha" },
+        }),
+    },
+    {
+      name: "session without a valid partition",
+      parse: () =>
+        parseSessionState({
+          ...sessionStateSample,
+          memoryPartition: { kind: "world", profileId: "alpha" },
+        }),
+    },
+    {
+      name: "session detail with an unknown mode",
+      parse: () => parseSessionDetail({ ...sessionDetailSample, mode: "turbo" }),
+    },
+    {
+      name: "run without usage",
+      parse: () => parseRun({ ...runSample, usage: undefined }),
+    },
+    {
+      name: "run detail with an unknown transcript scope",
+      parse: () =>
+        parseRunDetail({ ...runDetailSample, transcriptScope: "everything" }),
+    },
+    {
+      name: "provider with an unknown kind",
+      parse: () => parseProvider({ ...providerSample, kind: "anthropic" }),
+    },
+    {
+      name: "profile with an unknown memory scope",
+      parse: () => parseProfile({ ...profileSample, memoryScope: "global" }),
+    },
+    {
+      name: "workspace without a revision",
+      parse: () =>
+        parseWorkspace({
+          workspace: { workspaceId: "w", sessionId: "s" },
+        }),
+    },
+    {
+      name: "ticket without sessions",
+      parse: () => parseTicket({ ticket: "t", expiresAt: 1 }),
+    },
+    {
+      name: "page without items",
+      parse: () => parsePaginated(parseRun)({ nextCursor: "x" }),
+    },
+  ];
+
+  for (const testCase of malformed) {
+    it(`rejects ${testCase.name}`, () => {
+      expect(testCase.parse).toThrow(ResponseValidationError);
+    });
+  }
+});
