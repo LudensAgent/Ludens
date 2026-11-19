@@ -5,8 +5,10 @@
   "workspaces": [
     "packages/capabilities",
     "packages/cognitive-resources",
+    "packages/composition",
     "packages/core",
-    "packages/execution"
+    "packages/execution",
+    "packages/testing/gridworld-adapter"
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",

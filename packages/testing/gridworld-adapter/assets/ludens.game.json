@@ -1,0 +1,191 @@
+{
+  "format": "ludens.game",
+  "manifestSchemaVersion": 1,
+  "packageId": "ludens.gridworld",
+  "packageVersion": "1.0.0",
+  "game": {
+    "gameId": "gridworld",
+    "supportedVersions": {
+      "type": "exact",
+      "scheme": "gridworld.semver",
+      "value": "1.0.0"
+    }
+  },
+  "skillNamespace": "gridworld",
+  "adapter": {
+    "adapterId": "gridworld",
+    "runtimeVersion": "0.1.0",
+    "runtime": {
+      "language": "typescript",
+      "moduleId": "@ludens/gridworld-adapter"
+    }
+  },
+  "dependencies": [],
+  "assets": {
+    "knowledgeDomains": [
+      {
+        "domainId": "gridworld.mechanics",
+        "title": "Gridworld mechanics",
+        "description": "Static facts about neutral grid cells, items, and movement.",
+        "authority": "official"
+      }
+    ],
+    "knowledge": [
+      {
+        "assetId": "grid-mechanics",
+        "domainId": "gridworld.mechanics",
+        "path": "knowledge/mechanics/grid.md",
+        "mediaType": "text/markdown",
+        "title": "Grid mechanics",
+        "authority": "official"
+      },
+      {
+        "assetId": "token-items",
+        "domainId": "gridworld.mechanics",
+        "path": "knowledge/items/token.md",
+        "mediaType": "text/markdown",
+        "title": "Token items",
+        "authority": "official"
+      }
+    ],
+    "contracts": [
+      {
+        "id": "ludens.gridworld.contract.target.input",
+        "version": "1",
+        "path": "contracts/target.input.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.item.input",
+        "version": "1",
+        "path": "contracts/item.input.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.move.output",
+        "version": "1",
+        "path": "contracts/move.output.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.item.output",
+        "version": "1",
+        "path": "contracts/item.output.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.exec.move",
+        "version": "1",
+        "path": "contracts/exec.move.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.exec.pick",
+        "version": "1",
+        "path": "contracts/exec.pick.contract.json"
+      },
+      {
+        "id": "ludens.gridworld.contract.exec.drop",
+        "version": "1",
+        "path": "contracts/exec.drop.contract.json"
+      }
+    ],
+    "skills": {
+      "base": [
+        {
+          "path": "skills/base/move-step.skill.json",
+          "skillId": "grid.move_step",
+          "version": "1.0.0",
+          "bindingKey": "gridworld/base/move_step",
+          "implementationId": "gridworld.base.move_step",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/pick.skill.json",
+          "skillId": "grid.pick",
+          "version": "1.0.0",
+          "bindingKey": "gridworld/base/pick",
+          "implementationId": "gridworld.base.pick",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/drop.skill.json",
+          "skillId": "grid.drop",
+          "version": "1.0.0",
+          "bindingKey": "gridworld/base/drop",
+          "implementationId": "gridworld.base.drop",
+          "implementationVersion": "1.0.0"
+        }
+      ],
+      "derived": []
+    },
+    "observationContracts": [],
+    "eventContracts": []
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "files": [
+      {
+        "path": "knowledge/mechanics/grid.md",
+        "sha256": "sha256:99ce3634fcc42e11ba79985bb759e34ed60f9da68b0e32c210d20d4ecb4f9ac9",
+        "bytes": 678
+      },
+      {
+        "path": "knowledge/items/token.md",
+        "sha256": "sha256:63b0bbb185fa7a8309cd885c91444ea58a79c0a9429ce362ebfbb21ae1621f07",
+        "bytes": 616
+      },
+      {
+        "path": "contracts/target.input.contract.json",
+        "sha256": "sha256:97bfae4d8812c885817fa5aee6e628b2bcee1944524995a80ff91ed8c4d512d8",
+        "bytes": 289
+      },
+      {
+        "path": "contracts/item.input.contract.json",
+        "sha256": "sha256:206583875aeb9a00b0af439f3ee535e274df6e194fccd10ece1cc2924b8202d7",
+        "bytes": 283
+      },
+      {
+        "path": "contracts/move.output.contract.json",
+        "sha256": "sha256:7fa89e5c9c0171ccb86a935d296eadffeb4c0f9b913edac4b2a478ec6e9421a8",
+        "bytes": 288
+      },
+      {
+        "path": "contracts/item.output.contract.json",
+        "sha256": "sha256:dbedb7f15d336f63a20a45334d862162515751d2328becaa15fcd14685d4a6be",
+        "bytes": 358
+      },
+      {
+        "path": "contracts/exec.move.contract.json",
+        "sha256": "sha256:e180ef7850af32cd07b455a1031a31e37dd6b36e5331768db5a37dd1dcf0a4ee",
+        "bytes": 286
+      },
+      {
+        "path": "contracts/exec.pick.contract.json",
+        "sha256": "sha256:69e0ff1d5a8153ed5bc7bea715e0da6a375194efde8829a39fbc36a76a8be62f",
+        "bytes": 319
+      },
+      {
+        "path": "contracts/exec.drop.contract.json",
+        "sha256": "sha256:04fb1b0e44f6e86f52fc15c96fc9d3149d180a44fe864425a29d973f5d3f9ec9",
+        "bytes": 319
+      },
+      {
+        "path": "skills/base/move-step.skill.json",
+        "sha256": "sha256:afbfb78ebe3c8b4d32e22c680ff60501e46a5b7f4896c5d2469f206ecef9f3e3",
+        "bytes": 905
+      },
+      {
+        "path": "skills/base/pick.skill.json",
+        "sha256": "sha256:02bdecbae46dae1c08f3d98579eb55bf14616015ba598d6dbd27bcffb767896b",
+        "bytes": 875
+      },
+      {
+        "path": "skills/base/drop.skill.json",
+        "sha256": "sha256:b7677aac155595cf5586909171d631e85e556b28adf3d3ff40c1107ecbc9e82a",
+        "bytes": 869
+      }
+    ]
+  },
+  "provenance": {
+    "publisher": "ludens",
+    "source": "repo",
+    "builtAt": "2026-11-20T00:00:00Z"
+  },
+  "gameSpecific": {}
+}

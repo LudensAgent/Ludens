@@ -1,0 +1,602 @@
+/**
+ * One Session runtime assembled from the composition-owned stores, adapter
+ * lease, skill layer, cognition, and trusted authorization.
+ *
+ * This is the only place that calls `createMindRuntimeInst`. The returned
+ * handle exposes the runtime plus a read-only observer stream for F4.
+ */
+
+import type {
+  AdapterWorldIdentity,
+  GameAdapterHost,
+  GameAdapterModule,
+  GamePackageManifestIdentity,
+} from "@ludens/composition/adapter-module";
+import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import type { AdapterLeaseManager } from "@ludens/composition/lease";
+import type {
+  DeploymentStores,
+  MemoryPartitionScope,
+} from "@ludens/composition/stores";
+import type { SessionGrantConfig } from "@ludens/composition/grants";
+import { createSessionGrantAuthority } from "@ludens/composition/grants";
+import { createToolAccessPolicy } from "@ludens/composition/access-policy";
+import type { CognitionSpatialOptions } from "@ludens/composition/cognition";
+import { createCognitionLayer } from "@ludens/composition/cognition";
+import {
+  deriveEnvironmentBindingId,
+  stampedSourcesForSession,
+} from "@ludens/composition/events";
+import { startObservationFeed } from "@ludens/composition/observations";
+import {
+  createSkillLayer,
+  createSkillToolPackage,
+} from "@ludens/composition/skills";
+import {
+  createCognitiveLearningToolPackages,
+  createReferenceToolPackages,
+} from "@ludens/core/tool-packages";
+import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import type {
+  BaseImplementationCatalogInput,
+} from "@ludens/composition/adapter-module";
+import type {
+  ExecutionBindingRef,
+  SkillGrantAuthority,
+} from "@ludens/execution";
+import type { ExecutionRuntime } from "@ludens/core/execution";
+import type {
+  WorldIngestionResult,
+  WorldObservationBatch,
+} from "@ludens/cognitive-resources/world";
+import type { TrustedResolveEnvironment } from "@ludens/capabilities/resolution";
+import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
+import type {
+  ContextPromptSource,
+} from "@ludens/core/context";
+import type {
+  MindRuntimeContextStateOptions,
+  MindRuntimeInst,
+  MindRuntimeInstOptions,
+  MindRuntimeLeaseOptions,
+  MindRuntimeReasoningOptions,
+  MindRuntimeRestoreResult,
+  MindRuntimeToolPackageOptions,
+} from "@ludens/core/runtime";
+import { createMindRuntimeInst } from "@ludens/core/runtime";
+import type { ModelProvider } from "@ludens/core/providers";
+import type { ReasoningProfiles } from "@ludens/core/reasoning";
+import type {
+  ToolAccessPolicy,
+} from "@ludens/core/tools";
+import {
+  deriveExecutionBindingKey,
+  type L3SpatialEnvironmentIdentity,
+  type ResourceBinding,
+} from "@ludens/core/extensions";
+import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
+import { createSkillExecutionPort } from "@ludens/core/skill-execution";
+import { createSkillExecutionTools } from "@ludens/core/skill-execution";
+import type { SessionId } from "@ludens/core/protocol";
+
+export interface SessionObserverEvent {
+  readonly kind: string;
+  readonly at: number;
+  readonly payload: unknown;
+}
+
+export interface SessionObserver {
+  subscribe(listener: (event: SessionObserverEvent) => void): () => void;
+  history(): readonly SessionObserverEvent[];
+}
+
+export interface SessionRuntimeHandle {
+  readonly runtime: MindRuntimeInst;
+  readonly sessionId: SessionId;
+  readonly observer: SessionObserver;
+  readonly restore?: MindRuntimeRestoreResult;
+  close(): Promise<void>;
+}
+
+export interface SessionRuntimeSessionInput {
+  readonly worldSessionId: string;
+  readonly adapterId?: string;
+}
+
+export interface SessionRuntimeRestoreInput {
+  readonly sessionId: SessionId;
+}
+
+export interface ResumeBudget {
+  readonly budgetRef: string;
+  readonly maxClosureNodes: number;
+  readonly maxDepth: number;
+  readonly maxCalls: number;
+  readonly maxLoopIterations: number;
+}
+
+export const DEFAULT_RESUME_BUDGET: ResumeBudget = Object.freeze({
+  budgetRef: "composition-session",
+  maxClosureNodes: 32,
+  maxDepth: 8,
+  maxCalls: 32,
+  maxLoopIterations: 16,
+});
+
+export interface CreateSessionRuntimeInput {
+  readonly module: GameAdapterModule;
+  readonly manifest: GamePackageManifestIdentity;
+  readonly host: GameAdapterHost;
+  readonly leaseManager: AdapterLeaseManager;
+  readonly stores: DeploymentStores;
+  readonly world: AdapterWorldIdentity;
+  readonly environment: L3SpatialEnvironmentIdentity;
+  /** Optional trusted values checked against the adapter-reported facts. */
+  readonly expectedEnvironment?: {
+    readonly gameVersion?: string;
+    readonly environmentRevision?: string;
+  };
+  readonly binding: ExecutionBindingRef;
+  readonly baseImplementations: BaseImplementationCatalogInput;
+  readonly contracts: readonly ContractDefinition[];
+  readonly resourceScope: ResourceScope;
+  readonly memoryScope: MemoryPartitionScope;
+  readonly profileId: string;
+  readonly partition: string;
+  readonly allowedNamespaces: readonly string[];
+  readonly grants: readonly SessionGrantConfig[];
+  readonly primaryGrantRef: string;
+  readonly knowledgeDomains?: readonly string[];
+  readonly model: ModelProvider;
+  readonly prompts: ContextPromptSource;
+  readonly profiles: ReasoningProfiles;
+  readonly spatial?: CognitionSpatialOptions;
+  readonly cognitiveStates?: ReadonlyMap<string, unknown>;
+  readonly accessPolicy?: ToolAccessPolicy;
+  readonly toolPackages?: MindRuntimeToolPackageOptions;
+  readonly contextState?: MindRuntimeContextStateOptions;
+  readonly reasoning?: MindRuntimeReasoningOptions;
+  readonly lease?: MindRuntimeLeaseOptions;
+  readonly resumeBudget?: ResumeBudget;
+  readonly session:
+    | SessionRuntimeSessionInput
+    | SessionRuntimeRestoreInput;
+  readonly clock?: () => number;
+  readonly generateId?: (prefix: string) => string;
+}
+
+function createObserver(): {
+  observer: SessionObserver;
+  hooks: ReturnType<typeof createHookManager>;
+  push(event: SessionObserverEvent): void;
+  dispose(): Promise<void>;
+} {
+  const history: SessionObserverEvent[] = [];
+  const listeners = new Set<(event: SessionObserverEvent) => void>();
+  const hooks = createHookManager({
+    maxQueuedEvents: 256,
+    maxHandlers: 4,
+  });
+  const push = (event: SessionObserverEvent): void => {
+    history.push(event);
+    if (history.length > 512) {
+      history.shift();
+    }
+    for (const listener of listeners) {
+      listener(event);
+    }
+  };
+  hooks.register({
+    id: "composition-observer",
+    events: HOOK_EVENT_NAMES,
+    timeoutMs: 1_000,
+    handle: async (event) => {
+      push({ kind: event.event, at: event.occurredAt, payload: event.payload });
+    },
+  });
+  return {
+    hooks,
+    push,
+    observer: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      history() {
+        return [...history];
+      },
+    },
+    dispose: async () => {
+      listeners.clear();
+      await hooks.dispose();
+    },
+  };
+}
+
+export function assertAdapterEnvironment(
+  facts: {
+    readonly world: AdapterWorldIdentity;
+    readonly adapterId: string;
+    readonly gameId: string;
+    readonly gameVersion: string;
+    readonly environmentRevision: string;
+  },
+  trusted: {
+    readonly world: AdapterWorldIdentity;
+    readonly adapterId: string;
+    readonly gameId: string;
+    readonly gameVersion?: string;
+    readonly environmentRevision?: string;
+  }
+): void {
+  if (
+    facts.world.worldKey !== trusted.world.worldKey ||
+    facts.world.worldId !== trusted.world.worldId ||
+    facts.world.generation !== trusted.world.generation ||
+    facts.adapterId !== trusted.adapterId ||
+    facts.gameId !== trusted.gameId ||
+    (trusted.gameVersion !== undefined &&
+      facts.gameVersion !== trusted.gameVersion) ||
+    (trusted.environmentRevision !== undefined &&
+      facts.environmentRevision !== trusted.environmentRevision)
+  ) {
+    throw new Error(
+      "the adapter-reported environment does not match the trusted composition configuration"
+    );
+  }
+}
+
+export async function createSessionRuntime(
+  input: CreateSessionRuntimeInput
+): Promise<SessionRuntimeHandle> {
+  const clock = input.clock ?? Date.now;
+  const lease = input.leaseManager.acquire(input.binding);
+  const validation = createAdapterModuleValidator().validate({
+    module: input.module,
+    manifest: input.manifest,
+    host: input.host,
+    lease,
+    binding: input.binding,
+  });
+  if (!validation.valid) {
+    await lease.gameAdapterPort.shutdown?.();
+    throw new Error(
+      `adapter module validation failed: ${validation.code}: ${validation.reason}`
+    );
+  }
+  let environmentBindingId = "";
+  try {
+    if (
+      input.environment.adapterId !== input.module.descriptor.adapterId ||
+      input.environment.gameId !== input.module.descriptor.gameId ||
+      input.environment.packageId !== input.manifest.packageId
+    ) {
+      throw new Error(
+        "the trusted environment identity does not match the adapter package"
+      );
+    }
+    if (
+      input.environment.worldKey !== input.world.worldKey ||
+      input.environment.worldId !== input.world.worldId ||
+      input.environment.generation !== input.world.generation
+    ) {
+      throw new Error(
+        "the trusted environment identity does not match the trusted world"
+      );
+    }
+    environmentBindingId = deriveEnvironmentBindingId({
+      packageId: input.environment.packageId,
+      adapterId: input.environment.adapterId,
+      gameId: input.environment.gameId,
+      world: input.world,
+    });
+    if (environmentBindingId !== input.environment.environmentBindingId) {
+      throw new Error(
+        "the trusted environment binding id does not match its inputs"
+      );
+    }
+    const facts = await input.host.readEnvironmentIdentity();
+    assertAdapterEnvironment(facts, {
+      world: input.world,
+      adapterId: input.module.descriptor.adapterId,
+      gameId: input.module.descriptor.gameId,
+      ...(input.expectedEnvironment?.gameVersion === undefined
+        ? {}
+        : { gameVersion: input.expectedEnvironment.gameVersion }),
+      ...(input.expectedEnvironment?.environmentRevision === undefined
+        ? {}
+        : {
+            environmentRevision:
+              input.expectedEnvironment.environmentRevision,
+          }),
+    });
+  } catch (error) {
+    await lease.gameAdapterPort.shutdown?.();
+    throw error;
+  }
+
+  const grant = input.grants.find(
+    (config) => config.grantRef === input.primaryGrantRef
+  );
+  if (grant === undefined) {
+    await lease.gameAdapterPort.shutdown?.();
+    throw new Error(
+      `primary grant ${input.primaryGrantRef} is not configured`
+    );
+  }
+
+  const observerState = createObserver();
+  let stopObservations: (() => void) | undefined;
+  let stopExecution: (() => void) | undefined;
+  let runtime: MindRuntimeInst | undefined;
+  let activeGrantAuthority: SkillGrantAuthority | undefined;
+  const grantAuthority: SkillGrantAuthority = {
+    async check(request, signal) {
+      if (activeGrantAuthority === undefined) {
+        return {
+          allowed: false,
+          code: "session_not_ready",
+          reason: "the Session is not ready",
+        };
+      }
+      return activeGrantAuthority.check(request, signal);
+    },
+  };
+  try {
+  const skills = createSkillLayer({
+    registry: input.stores.registry,
+    namespaces: input.allowedNamespaces,
+    contracts: input.contracts,
+    materialStore: input.stores.materialStore,
+    clock,
+  });
+  const cognition = await createCognitionLayer({
+    dataDir: input.stores.dataDir,
+    profileId: input.profileId,
+    partition: input.partition,
+    stores: input.stores,
+    host: input.host,
+    scope: input.resourceScope,
+    memoryScope: input.memoryScope,
+    world: input.world,
+    environment: input.environment,
+    ...(input.knowledgeDomains === undefined
+      ? {}
+      : { knowledgeDomains: input.knowledgeDomains }),
+    ...(input.spatial === undefined ? {} : { spatial: input.spatial }),
+    ...(input.cognitiveStates === undefined
+      ? {}
+      : { cognitiveStates: input.cognitiveStates }),
+    clock,
+  });
+
+  const executionPort = createSkillExecutionPort({
+    runtime: input.stores.l4,
+    materialStore: input.stores.materialStore,
+    adapter: lease.skillAdapterPort,
+    grantAuthority,
+    clock,
+  });
+
+  const envFor = async (): Promise<TrustedResolveEnvironment> => {
+    const snapshot = await lease.skillAdapterPort.getEnvironment();
+    return {
+      actualGameVersion: snapshot.gameVersion,
+      environmentRevision: snapshot.environmentRevision,
+      allowedNamespaces: [...input.allowedNamespaces],
+      bindings: input.baseImplementations.entries.map((entry) => ({
+        implementationId: entry.identity.implementationId,
+        implementationVersion: entry.identity.implementationVersion,
+        bindingKey: entry.identity.bindingKey,
+        available: true,
+      })),
+      authorization: {
+        grantRef: input.primaryGrantRef,
+        allowedNamespaces: [...input.allowedNamespaces],
+      },
+      budget: input.resumeBudget ?? DEFAULT_RESUME_BUDGET,
+    };
+  };
+
+  const observer = observerState;
+  if (cognition.worldProvider !== undefined) {
+    stopObservations = startObservationFeed({
+      host: input.host,
+      provider: cognition.worldProvider,
+      scope: input.resourceScope,
+      expectedAdapterId: input.module.descriptor.adapterId,
+      world: {
+        worldId: input.world.worldId,
+        generation: input.world.generation,
+      },
+    onIngested: (result: WorldIngestionResult) =>
+      observer.push({
+        kind: "observation_ingested",
+        at: clock(),
+        payload: result,
+      }),
+    onError: (error: unknown, batch: WorldObservationBatch) =>
+      observer.push({
+        kind: "observation_ingest_failed",
+        at: clock(),
+        payload: { error: String(error), cursor: batch.cursor },
+      }),
+      onRejected: (reason: string, batch: WorldObservationBatch) =>
+        observer.push({
+          kind: "observation_rejected",
+          at: clock(),
+          payload: { reason, cursor: batch.cursor },
+        }),
+    });
+  }
+  stopExecution = input.stores.l4.subscribe((event) => {
+    observer.push({
+      kind: `execution:${event.type}`,
+      at: event.occurredAt,
+      payload: event,
+    });
+  });
+
+  const resourceBinding: ResourceBinding = {
+    adapterId: input.module.descriptor.adapterId,
+    worldKey: input.world.worldKey,
+    executionBindingKey: deriveExecutionBindingKey(input.binding),
+  };
+  const toolPackages =
+    input.toolPackages ?? {
+      mode: "progressive" as const,
+      packages: [
+        ...createReferenceToolPackages(),
+        ...createCognitiveLearningToolPackages(),
+        createSkillToolPackage(),
+      ],
+      preloadedPackageIds: [],
+      residentToolNames: [
+        "skill__execute",
+        "skill__status",
+        "skill__cancel",
+        "skill__result",
+        "skill__manage",
+        "capability__list",
+        "resource__query",
+        "resource__read",
+      ],
+    };
+  const runtimeOptions = {
+    model: input.model,
+    storage: input.stores.sessionStorage,
+    prompts: input.prompts,
+    profiles: input.profiles,
+    adapter: {
+      adapter: lease.gameAdapterPort,
+      binding: resourceBinding,
+      principalKey: input.profileId,
+      generalProviders: [
+        skills.capabilityProvider,
+        ...cognition.providers,
+      ],
+    },
+    events: {
+      sourcesForSession: stampedSourcesForSession({
+        ...(input.host.eventSource === undefined
+          ? {}
+          : { eventSource: input.host.eventSource }),
+        environmentBindingId,
+        onBindingViolation: (signal) =>
+          observer.push({
+            kind: "event_binding_violation",
+            at: clock(),
+            payload: { eventId: signal.id, source: signal.source },
+          }),
+      }),
+      wakeupDelivery: input.stores.wakeupDelivery,
+      onWakeupRunAccepted: (observation) =>
+        observer.push({
+          kind: "wakeup_run_accepted",
+          at: clock(),
+          payload: observation,
+        }),
+      onWakeupRunFinished: (observation) =>
+        observer.push({
+          kind: "wakeup_run_finished",
+          at: clock(),
+          payload: observation,
+        }),
+      onEventDiagnostic: (diagnostic) =>
+        observer.push({
+          kind: "event_diagnostic",
+          at: clock(),
+          payload: diagnostic,
+        }),
+    },
+    execution: {
+      journal: input.stores.journal,
+      port: executionPort,
+      tools: (executionRuntime: ExecutionRuntime) =>
+        createSkillExecutionTools({
+          execution: executionRuntime,
+          runtime: input.stores.l4,
+          materialStore: input.stores.materialStore,
+          adapter: lease.skillAdapterPort,
+          resolve: {
+            resolve: (ref, inputs, env) =>
+              skills.resolver.resolve(ref, inputs, env),
+          },
+          environmentFor: envFor,
+          clock,
+        }),
+    },
+    tools: {
+      initial: [...skills.managementTools, ...cognition.tools],
+      accessPolicy:
+        input.accessPolicy ?? createToolAccessPolicy(),
+    },
+    toolPackages,
+    context: { ports: cognition.contextPorts },
+    contextState:
+      input.contextState ?? {
+        enabled: true,
+        workspace: {},
+        projection: { minProjectedChars: 100 },
+      },
+    ...(input.reasoning === undefined
+      ? {}
+      : { reasoning: input.reasoning }),
+    ...(input.lease === undefined ? {} : { lease: input.lease }),
+    observability: { hooks: observer.hooks },
+    clock,
+    ...(input.generateId === undefined
+      ? {}
+      : { generateId: input.generateId }),
+  } satisfies MindRuntimeInstOptions;
+
+  const runtimeInstance = createMindRuntimeInst(runtimeOptions);
+  runtime = runtimeInstance;
+    const restored =
+      "sessionId" in input.session
+        ? await runtime.restoreSession(input.session.sessionId)
+        : undefined;
+    const sessionId =
+      "sessionId" in input.session
+        ? input.session.sessionId
+        : (
+            await runtime.createSession({
+              worldSessionId: input.session.worldSessionId,
+              adapterId:
+                input.session.adapterId ??
+                input.module.descriptor.adapterId,
+            })
+          ).id;
+    activeGrantAuthority = createSessionGrantAuthority(
+      input.grants,
+      sessionId
+    );
+    return {
+      runtime: runtimeInstance,
+      sessionId,
+      observer: observer.observer,
+      ...(restored === undefined ? {} : { restore: restored }),
+      async close() {
+        stopObservations?.();
+        stopExecution?.();
+        try {
+          await runtimeInstance.shutdown();
+        } finally {
+          await observer.dispose();
+        }
+      },
+    };
+  } catch (error) {
+    stopObservations?.();
+    stopExecution?.();
+    if (runtime !== undefined) {
+      await runtime.shutdown().catch(() => undefined);
+    }
+    await observerState.dispose();
+    await lease.gameAdapterPort.shutdown?.();
+    throw error;
+  }
+}
+

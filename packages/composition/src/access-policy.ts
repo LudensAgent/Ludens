@@ -1,0 +1,65 @@
+/**
+ * Explicit composition-owned tool allowlist. Unknown tools and tools outside
+ * the list fail closed; the policy never changes a tool or its arguments.
+ */
+
+import { COGNITIVE_TOOL_NAMES } from "@ludens/core/extensions";
+import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state";
+import { LEARNING_TOOL_NAMES } from "@ludens/core/extensions";
+import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management";
+import {
+  SKILL_CANCEL_TOOL_NAME,
+  SKILL_EXECUTE_TOOL_NAME,
+  SKILL_RESULT_TOOL_NAME,
+  SKILL_STATUS_TOOL_NAME,
+} from "@ludens/core/skill-execution";
+import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages";
+import type {
+  ToolAccessPolicy,
+  ToolAccessRequest,
+} from "@ludens/core/tools";
+
+export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
+  SKILL_EXECUTE_TOOL_NAME,
+  SKILL_STATUS_TOOL_NAME,
+  SKILL_CANCEL_TOOL_NAME,
+  SKILL_RESULT_TOOL_NAME,
+  SKILL_MANAGE_TOOL_NAME,
+  COGNITIVE_TOOL_NAMES.analyze,
+  LEARNING_TOOL_NAMES.propose,
+  LEARNING_TOOL_NAMES.review,
+  "reasoning__request_mode",
+  "resource__query",
+  "resource__read",
+  "capability__list",
+  CONTEXT_STATE_TOOL_NAMES.read,
+  CONTEXT_STATE_TOOL_NAMES.workspace,
+  CONTEXT_STATE_TOOL_NAMES.commit,
+  TOOL_PACKAGE_TOOL_NAMES.discover,
+  TOOL_PACKAGE_TOOL_NAMES.read,
+  TOOL_PACKAGE_TOOL_NAMES.load,
+  TOOL_PACKAGE_TOOL_NAMES.unload,
+]);
+
+export interface ToolAccessPolicyOptions {
+  readonly allowedTools?: readonly string[];
+}
+
+export function createToolAccessPolicy(
+  options: ToolAccessPolicyOptions = {}
+): ToolAccessPolicy {
+  const allowed = new Set(
+    options.allowedTools ?? DEFAULT_ALLOWED_TOOLS
+  );
+  return {
+    async check(request: ToolAccessRequest) {
+      return allowed.has(request.tool.name)
+        ? { allowed: true as const }
+        : {
+            allowed: false as const,
+            code: "permission_denied" as const,
+            reason: `tool ${request.tool.name} is not in the composition allowlist`,
+          };
+    },
+  };
+}

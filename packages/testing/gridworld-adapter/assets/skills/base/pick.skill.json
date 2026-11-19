@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "gridworld",
+    "skillId": "grid.pick",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "gridworld.semver",
+      "value": "1.0.0"
+    },
+    "description": "Pick up one item present at the agent's cell.",
+    "inputContract": {
+      "id": "ludens.gridworld.contract.item.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.gridworld.contract.item.output",
+      "version": "1"
+    },
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.gridworld.contract.exec.pick",
+        "version": "1"
+      }
+    },
+    "dependencyRefs": [],
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "gridworld/base/pick",
+    "implementationId": "gridworld.base.pick",
+    "implementationVersion": "1.0.0"
+  }
+}

@@ -1,0 +1,698 @@
+import assert from "node:assert/strict";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
+import type { KnowledgeProvider } from "@ludens/cognitive-resources/knowledge";
+import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
+import type { ExecutionControlRecord } from "@ludens/core/execution";
+import { createWakeupDeliveryKey } from "@ludens/core/events";
+import type {
+  KnowledgeStore,
+  MemoryPartitionScope,
+} from "@ludens/composition/stores";
+import { createDeploymentStores } from "@ludens/composition/stores";
+
+async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-stores-"));
+  try {
+    return await run(dir);
+  } finally {
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+  }
+}
+
+function fakeMemory(closed: { value: boolean }): MemoryProvider {
+  return {
+    identity: {
+      providerId: "memory:test",
+      domain: "memory",
+      implementationVersion: "1",
+      contractVersion: CONTRACT_VERSION,
+    },
+    async health() {
+      return { status: "ok" } as never;
+    },
+    async store() {
+      return {} as never;
+    },
+    async read() {
+      return null;
+    },
+    async retrieve() {
+      return { items: [], diagnostics: {} } as never;
+    },
+    async close() {
+      closed.value = true;
+    },
+  };
+}
+
+function fakeKnowledge(closed: { value: boolean }): KnowledgeStore {
+  const provider: KnowledgeProvider = {
+    identity: {
+      providerId: "knowledge:test",
+      domain: "knowledge",
+      implementationVersion: "1",
+      contractVersion: CONTRACT_VERSION,
+    },
+    async health() {
+      return { status: "ok" } as never;
+    },
+    async discover() {
+      return { items: [], diagnostics: {} } as never;
+    },
+    async search() {
+      return { items: [], diagnostics: {} } as never;
+    },
+    async read() {
+      return null;
+    },
+    async close() {
+      closed.value = true;
+    },
+  };
+  return {
+    ...provider,
+    async ingest() {
+      return {} as never;
+    },
+    async update() {
+      return {} as never;
+    },
+  };
+}
+
+function record(
+  sessionId: string,
+  executionId: string
+): ExecutionControlRecord {
+  return {
+    executionId,
+    origin: {
+      sessionId,
+      turnId: `turn-${executionId}`,
+      runId: `run-${executionId}`,
+      toolCallId: `call-${executionId}`,
+    },
+    binding: { portId: "p", scopeId: "s" },
+    capability: "test",
+    idempotencyKey: `key-${executionId}`,
+    requestFingerprint: `fingerprint-${executionId}`,
+    resourceKeys: [],
+    version: 0,
+    phase: "prepared",
+    createdAt: 1,
+    updatedAt: 1,
+    knowledge: "known",
+    refSync: "synced",
+    notifications: [],
+  };
+}
+
+function wakeupRecord(key: string, sessionId: string) {
+  return {
+    deliveryKey: key,
+    sessionId,
+    stage: "received" as const,
+    eventId: "event-1",
+    sourceId: "source-1",
+    updatedAt: 1,
+    attempts: 0,
+  };
+}
+
+describe("createDeploymentStores", () => {
+  it("creates default stores and closes them in order", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        clock: () => 1_000,
+      });
+      const memory = await stores.getMemoryProvider({
+        kind: "shared",
+        profileId: "profile",
+      });
+      assert.equal(
+        memory,
+        await stores.getMemoryProvider({
+          kind: "shared",
+          profileId: "profile",
+        })
+      );
+      await stores.getMemoryProvider({
+        kind: "shared",
+        profileId: "profile2",
+      });
+      const world = stores.openWorldProvider("world-1");
+      assert.equal(world, stores.openWorldProvider("world-1"));
+      await Promise.all([stores.close(), stores.close()]);
+      assert.deepEqual(stores.closeOrder, [
+        "l4_runtime",
+        "registry",
+        "session_storage",
+        "knowledge",
+        "world:world-1",
+        "memory:shared:profile",
+        "memory:shared:profile2",
+      ]);
+      await stores.close();
+      assert.equal(stores.closeOrder.length, 7);
+      await assert.rejects(
+        () =>
+          stores.getMemoryProvider({ kind: "shared", profileId: "profile" }),
+        /closed/
+      );
+      assert.throws(() => stores.openWorldProvider("world-2"), /closed/);
+    });
+  });
+
+  it("uses the documented default paths", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      await stores.getMemoryProvider({ kind: "shared", profileId: "p" });
+      await stores.getMemoryProvider({
+        kind: "world",
+        profileId: "p",
+        worldKey: "w",
+      });
+      stores.openWorldProvider("w");
+      for (const path of [
+        ["deployment"],
+        ["deployment", "knowledge.sqlite"],
+        ["profiles", "p", "memory", "shared.sqlite"],
+        ["profiles", "p", "memory", "world", "w.sqlite"],
+        ["deployment", "worlds", "w.sqlite"],
+        ["sessions"],
+      ]) {
+        await access(join(dir, ...path));
+      }
+      await stores.close();
+    });
+  });
+
+  it("routes journal records per Session", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      await stores.journal.reserve(record("session-a", "exec-a"));
+      await stores.journal.reserve(record("session-b", "exec-b"));
+      assert.equal((await stores.journal.get("exec-a"))?.executionId, "exec-a");
+      assert.equal(await stores.journal.get("missing"), null);
+      assert.equal(
+        (
+          await stores.journal.findByKey(
+            { portId: "p", scopeId: "s" },
+            "session-a",
+            "key-exec-a"
+          )
+        )?.executionId,
+        "exec-a"
+      );
+      assert.equal(
+        (await stores.journal.listPending({ limit: 10 })).records.length,
+        2
+      );
+      assert.equal(
+        (
+          await stores.journal.listPending({
+            sessionId: "session-a",
+            limit: 10,
+          })
+        ).records.length,
+        1
+      );
+      const current = await stores.journal.get("exec-a");
+      assert.ok(current !== null);
+      await stores.journal.compareAndSet(
+        { ...current, version: current.version + 1, updatedAt: 2 },
+        current.version
+      );
+      assert.equal((await stores.journal.get("exec-a"))?.updatedAt, 2);
+      await stores.close();
+    });
+  });
+
+  it("paginates deployment-wide pending records deterministically", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      await stores.journal.reserve({
+        ...record("session-a", "exec-3"),
+        createdAt: 3,
+        updatedAt: 3,
+      });
+      await stores.journal.reserve({
+        ...record("session-b", "exec-1"),
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      await stores.journal.reserve({
+        ...record("session-a", "exec-2"),
+        createdAt: 2,
+        updatedAt: 2,
+      });
+      const first = await stores.journal.listPending({ limit: 2 });
+      assert.deepEqual(
+        first.records.map((entry) => entry.executionId),
+        ["exec-1", "exec-2"]
+      );
+      assert.equal(first.nextCursor, "offset:2");
+      const second = await stores.journal.listPending({
+        limit: 2,
+        cursor: first.nextCursor,
+      });
+      assert.deepEqual(
+        second.records.map((entry) => entry.executionId),
+        ["exec-3"]
+      );
+      assert.equal(second.nextCursor, undefined);
+      const reset = await stores.journal.listPending({
+        limit: 1,
+        cursor: "bogus",
+      });
+      assert.equal(reset.records[0]?.executionId, "exec-1");
+      await stores.close();
+    });
+  });
+
+  it("routes wakeup deliveries per Session", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      const keyA = createWakeupDeliveryKey("session-a", "delivery-1");
+      const keyB = createWakeupDeliveryKey("session-b", "delivery-2");
+      await stores.wakeupDelivery.save(keyA, wakeupRecord(keyA, "session-a"));
+      await stores.wakeupDelivery.save(keyB, wakeupRecord(keyB, "session-b"));
+      assert.equal(
+        (await stores.wakeupDelivery.find(keyA))?.sessionId,
+        "session-a"
+      );
+      await stores.wakeupDelivery.save(
+        "manual-key",
+        wakeupRecord("manual-key", "session-b")
+      );
+      assert.equal(
+        (await stores.wakeupDelivery.find("manual-key"))?.sessionId,
+        "session-b"
+      );
+      assert.equal(
+        (await stores.wakeupDelivery.list?.("session-a"))?.length,
+        1
+      );
+      await stores.wakeupDelivery.clearSession?.("session-a");
+      assert.equal(await stores.wakeupDelivery.find(keyA), null);
+      assert.equal(
+        (await stores.wakeupDelivery.list?.("session-b"))?.length,
+        2
+      );
+      await stores.close();
+    });
+  });
+
+  it("leaves injected providers open and validates their identity", async () => {
+    await withTempDir(async (dir) => {
+      const memoryClosed = { value: false };
+      const knowledgeClosed = { value: false };
+      const scopes: MemoryPartitionScope[] = [];
+      let knowledgeCalls = 0;
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        memoryProvider(scope) {
+          scopes.push(scope);
+          return fakeMemory(memoryClosed);
+        },
+        knowledgeProvider() {
+          knowledgeCalls += 1;
+          return fakeKnowledge(knowledgeClosed);
+        },
+      });
+      const first = await stores.getMemoryProvider({
+        kind: "world",
+        profileId: "p",
+        worldKey: "W",
+      });
+      const second = await stores.getMemoryProvider({
+        kind: "world",
+        profileId: "p",
+        worldKey: "W",
+      });
+      assert.equal(first, second);
+      assert.equal(scopes.length, 1);
+      await stores.getMemoryProvider({
+        kind: "world",
+        profileId: "p",
+        worldKey: "W",
+      });
+      await assert.rejects(
+        () =>
+          stores.getMemoryProvider({
+            kind: "world",
+            profileId: "p",
+            worldKey: "w",
+          }),
+        /collides/
+      );
+      assert.equal(knowledgeCalls, 1);
+      await stores.close();
+      assert.equal(memoryClosed.value, false);
+      assert.equal(knowledgeClosed.value, false);
+      assert.deepEqual(stores.closeOrder, [
+        "l4_runtime",
+        "registry",
+        "session_storage",
+      ]);
+    });
+  });
+
+  it("keeps ingestion and reads on the same injected knowledge provider", async () => {
+    await withTempDir(async (dir) => {
+      const closed = { value: false };
+      let content = "";
+      const knowledge = {
+        ...fakeKnowledge(closed),
+        async ingest(input: unknown) {
+          content = (input as { content?: string }).content ?? "empty";
+          return {} as never;
+        },
+        async search() {
+          return {
+            items:
+              content === ""
+                ? []
+                : [
+                    {
+                      title: "ingested",
+                      snippet: content,
+                      ref: {
+                        providerId: "knowledge:test",
+                        resourceType: "document",
+                        resourceId: "doc-1",
+                        revision: "1",
+                      },
+                    },
+                  ],
+            diagnostics: { completeness: "complete" },
+          } as never;
+        },
+      };
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        knowledgeProvider: () => knowledge,
+      });
+      await stores.knowledge.ingest({ content: "grid" } as never, {} as never);
+      const found = await stores.knowledge.search(
+        { query: "grid" } as never,
+        {} as never
+      );
+      assert.equal(found.items[0]?.snippet, "grid");
+      await stores.close();
+      assert.equal(closed.value, false);
+    });
+  });
+
+  it("fails closed for invalid injected providers", async () => {
+    await withTempDir(async (dir) => {
+      const wrongDomain = {
+        ...fakeKnowledge({ value: false }),
+        identity: {
+          providerId: "x",
+          domain: "memory",
+          implementationVersion: "1",
+          contractVersion: CONTRACT_VERSION,
+        },
+      };
+      await assert.rejects(
+        () =>
+          createDeploymentStores({
+            dataDir: dir,
+            knowledgeProvider: () => wrongDomain as never,
+          }),
+        /identity.domain/
+      );
+      const missingIngest = {
+        ...fakeKnowledge({ value: false }),
+      } as Record<string, unknown>;
+      delete missingIngest.ingest;
+      await assert.rejects(
+        () =>
+          createDeploymentStores({
+            dataDir: dir,
+            knowledgeProvider: () => missingIngest as never,
+          }),
+        /ingest and update/
+      );
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        memoryProvider: () =>
+          ({
+            ...fakeMemory({ value: false }),
+            identity: {
+              providerId: "x",
+              domain: "memory",
+              implementationVersion: "1",
+              contractVersion: "0.0.0",
+            },
+          }) as never,
+      });
+      await assert.rejects(
+        () => stores.getMemoryProvider({ kind: "shared", profileId: "p" }),
+        /contractVersion/
+      );
+      await stores.close();
+    });
+  });
+
+  it("retries a failed memory factory", async () => {
+    await withTempDir(async (dir) => {
+      let calls = 0;
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        memoryProvider: () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new Error("factory failed");
+          }
+          return fakeMemory({ value: false });
+        },
+      });
+      await assert.rejects(
+        () => stores.getMemoryProvider({ kind: "shared", profileId: "p" }),
+        /factory failed/
+      );
+      const provider = await stores.getMemoryProvider({
+        kind: "shared",
+        profileId: "p",
+      });
+      assert.equal(provider.identity.providerId, "memory:test");
+      assert.equal(calls, 2);
+      await stores.close();
+    });
+  });
+
+  it("rejects invalid partition keys and case-fold collisions", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      const invalid: { readonly name: string; readonly scope: MemoryPartitionScope }[] = [
+        { name: "empty profile", scope: { kind: "shared", profileId: "" } },
+        { name: "dot profile", scope: { kind: "shared", profileId: ".." } },
+        { name: "separator profile", scope: { kind: "shared", profileId: "a/b" } },
+        { name: "reserved CON", scope: { kind: "shared", profileId: "CON" } },
+        { name: "reserved LPT1", scope: { kind: "shared", profileId: "LPT1" } },
+        { name: "trailing dot", scope: { kind: "shared", profileId: "p." } },
+        { name: "trailing space", scope: { kind: "shared", profileId: "p " } },
+        {
+          name: "separator world",
+          scope: { kind: "world", profileId: "p", worldKey: "a\\b" },
+        },
+        {
+          name: "reserved world",
+          scope: { kind: "world", profileId: "p", worldKey: "nul" },
+        },
+      ];
+      for (const { name, scope } of invalid) {
+        await assert.rejects(
+          () => stores.getMemoryProvider(scope),
+          name
+        );
+      }
+      await stores.getMemoryProvider({ kind: "shared", profileId: "Profile" });
+      await assert.rejects(
+        () => stores.getMemoryProvider({ kind: "shared", profileId: "profile" }),
+        /collides/
+      );
+      stores.openWorldProvider("World");
+      assert.throws(() => stores.openWorldProvider("world"), /collides/);
+      await assert.rejects(
+        () =>
+          stores.getMemoryProvider({
+            kind: "shared",
+            profileId: "a".repeat(129),
+          }),
+        /at most 128/
+      );
+      await assert.rejects(
+        () => stores.getMemoryProvider(null as never),
+        /scope is invalid/
+      );
+      await stores.close();
+    });
+  });
+
+  it("resumes journal and wakeup scans across a restart", async () => {
+    await withTempDir(async (dir) => {
+      const first = await createDeploymentStores({ dataDir: dir });
+      await first.journal.reserve(record("session-r", "exec-r"));
+      await first.close();
+      const second = await createDeploymentStores({ dataDir: dir });
+      await writeFile(join(dir, "sessions", "note.txt"), "x");
+      assert.equal(
+        (await second.journal.get("exec-r"))?.executionId,
+        "exec-r"
+      );
+      assert.equal(
+        (await second.journal.listPending({ limit: 10 })).records.length,
+        1
+      );
+      assert.equal(await second.wakeupDelivery.find("0:x"), null);
+      assert.equal(await second.wakeupDelivery.find("99:short"), null);
+      assert.equal(await second.wakeupDelivery.find("not-present"), null);
+      await rm(join(dir, "sessions"), { recursive: true, force: true });
+      assert.equal(await second.journal.get("exec-never-seen"), null);
+      assert.deepEqual(
+        (await second.journal.listPending({ limit: 10 })).records,
+        []
+      );
+      assert.equal(await second.wakeupDelivery.find("missing-after-rm"), null);
+      await second.close();
+    });
+  });
+
+  it("fails closed for malformed provider identities and config", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        memoryProvider: (scope) => {
+          if (scope.kind === "shared" && scope.profileId === "missing") {
+            return {} as never;
+          }
+          return {
+            ...fakeMemory({ value: false }),
+            identity: {
+              providerId: "",
+              domain: "memory",
+              implementationVersion: "1",
+              contractVersion: CONTRACT_VERSION,
+            },
+          } as never;
+        },
+      });
+      await assert.rejects(
+        () =>
+          stores.getMemoryProvider({ kind: "shared", profileId: "missing" }),
+        /identity is unavailable/
+      );
+      await assert.rejects(
+        () =>
+          stores.getMemoryProvider({ kind: "shared", profileId: "empty" }),
+        /providerId must be non-empty/
+      );
+      await stores.close();
+    });
+    await assert.rejects(
+      () => createDeploymentStores(null as never),
+      /dataDir/
+    );
+    await assert.rejects(
+      () => createDeploymentStores({ dataDir: "" }),
+      /dataDir/
+    );
+  });
+
+  it("detects case-fold collisions after a restart", async () => {
+    await withTempDir(async (dir) => {
+      const first = await createDeploymentStores({ dataDir: dir });
+      await first.getMemoryProvider({ kind: "shared", profileId: "Profile" });
+      first.openWorldProvider("World");
+      await first.close();
+      const second = await createDeploymentStores({ dataDir: dir });
+      await assert.rejects(
+        () =>
+          second.getMemoryProvider({ kind: "shared", profileId: "profile" }),
+        /collides/
+      );
+      assert.throws(
+        () => second.openWorldProvider("world"),
+        /collides/
+      );
+      await second.close();
+    });
+  });
+
+  it("attempts every closer, reports failures, and retries pending ones", async () => {
+    await withTempDir(async (dir) => {
+      const stores = await createDeploymentStores({ dataDir: dir });
+      stores.openWorldProvider("w");
+      await stores.getMemoryProvider({ kind: "shared", profileId: "p" });
+      const original = stores.knowledge.close;
+      let failed = false;
+      stores.knowledge.close = async function closeOnce() {
+        if (!failed) {
+          failed = true;
+          throw new Error("close failed");
+        }
+        await original?.call(stores.knowledge);
+      };
+      await assert.rejects(() => stores.close(), /knowledge/);
+      assert.ok(stores.closeOrder.includes("world:w"));
+      assert.ok(stores.closeOrder.includes("memory:shared:p"));
+      await stores.close();
+      assert.equal(failed, true);
+      await assert.rejects(
+        () => stores.getMemoryProvider({ kind: "shared", profileId: "p" }),
+        /closed/
+      );
+    });
+  });
+
+  it("closes already-opened defaults when a factory fails", async () => {
+    await withTempDir(async (dir) => {
+      await assert.rejects(
+        () =>
+          createDeploymentStores({
+            dataDir: dir,
+            knowledgeProvider: () => {
+              throw new Error("knowledge failed");
+            },
+          }),
+        /knowledge failed/
+      );
+    });
+  });
+
+  it("ignores a memory factory that rejects during close", async () => {
+    await withTempDir(async (dir) => {
+      let rejectFactory: (error: Error) => void = () => undefined;
+      const gate = new Promise<MemoryProvider>((_resolve, reject) => {
+        rejectFactory = reject;
+      });
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        memoryProvider: () => gate,
+      });
+      const pending = stores.getMemoryProvider({
+        kind: "shared",
+        profileId: "late",
+      });
+      pending.catch(() => undefined);
+      const closing = stores.close();
+      rejectFactory(new Error("late failure"));
+      await assert.rejects(pending, /late failure/);
+      await closing;
+    });
+  });
+});

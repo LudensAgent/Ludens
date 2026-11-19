@@ -1,0 +1,339 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import { createLeaseManager } from "@ludens/composition/lease";
+import { createCompositionPrompts } from "@ludens/composition/prompts";
+import {
+  createSessionRuntime,
+  type CreateSessionRuntimeInput,
+} from "@ludens/composition/session-runtime";
+import { createDeploymentStores } from "@ludens/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+import {
+  createGridworldAdapterModule,
+  createGridworldImplementations,
+  GRIDWORLD_BASE_SKILLS,
+  GRIDWORLD_CONTRACTS,
+  GRIDWORLD_MANIFEST,
+} from "@ludens/gridworld-adapter";
+import type { BaseImplementationIdentity } from "@ludens/execution";
+import type { ModelProvider } from "@ludens/core/providers";
+import type { ModelResponse } from "@ludens/core/protocol";
+import {
+  buildReasoningProfiles,
+  DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+  DEFAULT_FAST_REASONING_TEMPLATE,
+} from "@ludens/core/reasoning";
+import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
+
+const IDENTITIES = new Map<string, BaseImplementationIdentity>(
+  GRIDWORLD_BASE_SKILLS.map((skill, index) => [
+    skill.bindingKey,
+    {
+      registrationId: `registration:${index + 1}`,
+      providerRegistrationRevision: "r1",
+      bindingKey: skill.bindingKey,
+      implementationId: skill.implementationId,
+      implementationVersion: skill.implementationVersion,
+    },
+  ])
+);
+
+const BINDING = { portId: "gridworld-port", scopeId: "world-1" };
+const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
+
+function environment(): L3SpatialEnvironmentIdentity {
+  return {
+    packageId: "ludens.gridworld",
+    adapterId: "gridworld",
+    gameId: "gridworld",
+    worldKey: WORLD.worldKey,
+    worldId: WORLD.worldId,
+    generation: WORLD.generation,
+    environmentBindingId: deriveEnvironmentBindingId({
+      packageId: "ludens.gridworld",
+      adapterId: "gridworld",
+      gameId: "gridworld",
+      world: WORLD,
+    }),
+    sourceId: "gridworld-events",
+    sourceEpoch: "epoch-gridworld-1",
+  };
+}
+
+function modelProvider(): ModelProvider {
+  let calls = 0;
+  return {
+    id: "fake",
+    async generate(): Promise<ModelResponse> {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "call-1",
+              name: "skill__execute",
+              arguments: {
+                skill: {
+                  namespace: "gridworld",
+                  skillId: "grid.move_step",
+                  version: "1.0.0",
+                  contentHash: "hash",
+                },
+                inputs: { target: "east" },
+                grantRef: "model-supplied",
+              },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        };
+      }
+      return {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      };
+    },
+  };
+}
+
+async function withRuntime(
+  run: (input: CreateSessionRuntimeInput) => Promise<void>
+): Promise<void> {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-session-"));
+  const stores = await createDeploymentStores({ dataDir });
+  const module = createGridworldAdapterModule();
+  const host = await module.createHost({
+    connection: { seed: 0, tokenCount: 2 },
+    dataDir: join(dataDir, "adapter"),
+    worldIdentity: WORLD,
+    baseImplementations: {
+      entries: createGridworldImplementations((bindingKey) => {
+        const identity = IDENTITIES.get(bindingKey);
+        assert.ok(identity !== undefined);
+        return identity;
+      }),
+    },
+  });
+  const leaseManager = createLeaseManager(host);
+  try {
+    await run({
+      module,
+      manifest: {
+        packageId: GRIDWORLD_MANIFEST.packageId,
+        packageVersion: GRIDWORLD_MANIFEST.packageVersion,
+        adapter: {
+          adapterId: "gridworld",
+          runtimeVersion: GRIDWORLD_MANIFEST.adapter.runtimeVersion,
+          runtime: GRIDWORLD_MANIFEST.adapter.runtime,
+        },
+        game: { gameId: "gridworld" },
+      },
+      host,
+      leaseManager,
+      stores,
+      world: WORLD,
+      environment: environment(),
+      binding: BINDING,
+      baseImplementations: {
+        entries: createGridworldImplementations((bindingKey) => {
+          const identity = IDENTITIES.get(bindingKey);
+          assert.ok(identity !== undefined);
+          return identity;
+        }),
+      },
+      contracts: GRIDWORLD_CONTRACTS,
+      resourceScope: { type: "agent", agentId: "agent-1" },
+      memoryScope: { kind: "shared", profileId: "profile-1" },
+      profileId: "profile-1",
+      partition: "shared",
+      allowedNamespaces: ["gridworld"],
+      grants: [
+        {
+          sessionId: "session-1",
+          grantRef: "grant-1",
+          allowedNamespaces: ["gridworld"],
+        },
+      ],
+      primaryGrantRef: "grant-1",
+      model: modelProvider(),
+      prompts: createCompositionPrompts(),
+      profiles: buildReasoningProfiles({
+        provider: "fake",
+        models: { fast: "fast-model", deliberate: "deliberate-model" },
+        fast: { ...DEFAULT_FAST_REASONING_TEMPLATE, maxModelCalls: 2 },
+        deliberate: {
+          ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+          maxModelCalls: 2,
+        },
+      }),
+      session: { worldSessionId: "world-1" },
+      clock: () => 1_000,
+    });
+  } finally {
+    await stores.close();
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+}
+
+describe("createSessionRuntime", () => {
+  it("assembles the runtime and rejects model-supplied grant fields", async () => {
+    await withRuntime(async (input) => {
+      const handle = await createSessionRuntime(input);
+      const seen: string[] = [];
+      const unsubscribe = handle.observer.subscribe((event) =>
+        seen.push(event.kind)
+      );
+      const run = await handle.runtime.run({
+        trigger: { type: "user_input", content: "try the tool" },
+      });
+      assert.notEqual(run.status, "unknown", JSON.stringify(run));
+      const transcript = await input.stores.sessionStorage.read((stores) =>
+        stores.transcript.read(handle.sessionId)
+      );
+      const tool = transcript.find((entry) => entry.message.role === "tool");
+      assert.ok(
+        tool !== undefined,
+        JSON.stringify({
+          run,
+          history: handle.observer.history(),
+          transcript: transcript.map((entry) => ({
+            role: entry.message.role,
+            name: entry.message.metadata?.toolName,
+            status: entry.message.metadata?.toolResultStatus,
+          })),
+        })
+      );
+      assert.equal(
+        (tool.message.metadata as Record<string, unknown>)
+          .toolResultStatus,
+        "failed"
+      );
+      assert.match(tool.message.content ?? "", /grantRef/);
+      assert.ok(
+        handle.observer.history().some((event) => event.kind === "model:before")
+      );
+      assert.ok(seen.includes("model:before"));
+      unsubscribe();
+      await handle.close();
+      assert.ok(
+        createAdapterModuleValidator().validate({
+          module: input.module,
+          manifest: input.manifest,
+          host: input.host,
+          lease: input.host.openLease(BINDING),
+          binding: BINDING,
+        }).valid
+      );
+    });
+  });
+
+  it("closes the lease when module validation or the grant is missing", async () => {
+    await withRuntime(async (input) => {
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            manifest: {
+              ...input.manifest,
+              adapter: {
+                ...input.manifest.adapter,
+                adapterId: "other-adapter",
+              },
+            },
+          }),
+        /validation failed/
+      );
+      assert.equal(input.leaseManager.activeCount(), 0);
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            primaryGrantRef: "missing-grant",
+          }),
+        /not configured/
+      );
+      assert.equal(input.leaseManager.activeCount(), 0);
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            allowedNamespaces: [],
+          }),
+        /namespace scope/
+      );
+      assert.equal(input.leaseManager.activeCount(), 0);
+    });
+  });
+
+  it("restores the stored Session on a new runtime", async () => {
+    await withRuntime(async (input) => {
+      const first = await createSessionRuntime(input);
+      const sessionId = first.sessionId;
+      await first.close();
+      const second = await createSessionRuntime({
+        ...input,
+        session: { sessionId },
+      });
+      assert.equal(second.sessionId, sessionId);
+      assert.ok(second.restore !== undefined);
+      await second.close();
+    });
+  });
+
+  it("fails closed when the adapter environment is not trusted", async () => {
+    await withRuntime(async (input) => {
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            world: { ...input.world, worldKey: "other-world" },
+          }),
+        /does not match/
+      );
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            environment: {
+              ...input.environment,
+              adapterId: "other-adapter",
+            },
+          }),
+        /does not match/
+      );
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            expectedEnvironment: { gameVersion: "9.9.9" },
+          }),
+        /does not match/
+      );
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            expectedEnvironment: { environmentRevision: "other-revision" },
+          }),
+        /does not match/
+      );
+      await assert.rejects(
+        () =>
+          createSessionRuntime({
+            ...input,
+            environment: {
+              ...input.environment,
+              environmentBindingId: "envbind:sha256:wrong",
+            },
+          }),
+        /binding id does not match/
+      );
+    });
+  });
+});

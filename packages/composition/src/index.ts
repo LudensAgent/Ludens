@@ -1,0 +1,19 @@
+/**
+ * Application composition entry.
+ *
+ * The package has no UI and no HTTP surface. It assembles the four layers,
+ * owns adapter hosts/leases and shared deployment stores, and exposes a
+ * read-only Session observer for F4.
+ */
+
+export * from "@ludens/composition/adapter-module";
+export * from "@ludens/composition/access-policy";
+export * from "@ludens/composition/cognition";
+export * from "@ludens/composition/events";
+export * from "@ludens/composition/grants";
+export * from "@ludens/composition/lease";
+export * from "@ludens/composition/observations";
+export * from "@ludens/composition/prompts";
+export * from "@ludens/composition/session-runtime";
+export * from "@ludens/composition/skills";
+export * from "@ludens/composition/stores";

@@ -461,7 +461,7 @@ export function createResourceTools(
     {
       name: "resource__query",
       description:
-        "Query one authorized external source (memory, knowledge, cognitive, worldState, capability). Returns bounded entries, references, completeness, and a cursor only when a provider supplied one.",
+        "Query one authorized external source (memory, knowledge, cognitive, worldState, spatial, capability). Returns bounded entries, references, completeness, and a cursor only when a provider supplied one.",
       parameters: QUERY_PARAMETERS,
       category: "information",
       executionMode: "immediate",

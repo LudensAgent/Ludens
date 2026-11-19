@@ -1,0 +1,388 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { createCognitionLayer } from "@ludens/composition/cognition";
+import { createDeploymentStores } from "@ludens/composition/stores";
+import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+import {
+  createGridworldAdapterModule,
+  GRIDWORLD_EVENT_SOURCE_ID,
+  GRIDWORLD_SPATIAL_FRAME,
+  GRIDWORLD_SPATIAL_SPACE,
+} from "@ludens/gridworld-adapter";
+import {
+  DEFAULT_RESOURCE_QUERY_LIMITS,
+  type L3SpatialEnvironmentIdentity,
+} from "@ludens/core/extensions";
+import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+
+const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
+
+function environment(): L3SpatialEnvironmentIdentity {
+  return {
+    packageId: "ludens.gridworld",
+    adapterId: "gridworld",
+    gameId: "gridworld",
+    worldKey: WORLD.worldKey,
+    worldId: WORLD.worldId,
+    generation: WORLD.generation,
+    environmentBindingId: deriveEnvironmentBindingId({
+      packageId: "ludens.gridworld",
+      adapterId: "gridworld",
+      gameId: "gridworld",
+      world: WORLD,
+    }),
+    sourceId: GRIDWORLD_EVENT_SOURCE_ID,
+    sourceEpoch: "epoch-gridworld-1",
+  };
+}
+
+async function withCognition(
+  run: (
+    layer: Awaited<ReturnType<typeof createCognitionLayer>>,
+    stores: Awaited<ReturnType<typeof createDeploymentStores>>
+  ) => Promise<void>
+): Promise<void> {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-"));
+  const stores = await createDeploymentStores({ dataDir });
+  const module = createGridworldAdapterModule();
+  const host = await module.createHost({
+    connection: { seed: 0, tokenCount: 1 },
+    dataDir: join(dataDir, "adapter"),
+    worldIdentity: WORLD,
+    baseImplementations: { entries: [] },
+  });
+  try {
+    const layer = await createCognitionLayer({
+      dataDir,
+      profileId: "profile-1",
+      partition: "shared",
+      stores,
+      host,
+      scope: { type: "agent", agentId: "agent-1" },
+      memoryScope: { kind: "shared", profileId: "profile-1" },
+      world: WORLD,
+      environment: environment(),
+      knowledgeDomains: ["gridworld.mechanics", "other.domain"],
+      spatial: {
+        space: GRIDWORLD_SPATIAL_SPACE,
+        target: {
+          kind: "metric-window",
+          bounds: {
+            kind: "bounds-3d",
+            frameRef: GRIDWORLD_SPATIAL_FRAME,
+            min: [0, 0, 0],
+            max: [7, 0, 7],
+          },
+        },
+        sourceProviderId: "gridworld.spatial",
+      },
+      cognitiveStates: new Map<string, unknown>([
+        ["economics", { snapshots: [] }],
+        ["environment", { facilityId: "facility-1" }],
+      ]),
+      clock: () => 1_000,
+    });
+    await run(layer, stores);
+  } finally {
+    await stores.close();
+    await rm(dataDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+  }
+}
+
+const TOOL_CONTEXT: ToolCallContext = {
+  sessionId: "session-1",
+  turnId: "turn-1",
+  runId: "run-1",
+  toolCallId: "call-1",
+  signal: new AbortController().signal,
+};
+
+describe("createCognitionLayer", () => {
+  it("filters knowledge domains and wires world, spatial and cognitive providers", async () => {
+    await withCognition(async (layer) => {
+      assert.equal(layer.providers.length, 3);
+      const spatial = layer.providers.find(
+        (provider) => provider.kind === "spatial"
+      );
+      assert.ok(spatial !== undefined);
+      const spatialResult = await spatial.query(
+        { query: "overview" },
+        {
+          access: { sessionId: "session-1", principalKey: "agent-1" },
+          generation: 0,
+          requestId: "request-1",
+          signal: new AbortController().signal,
+          limits: DEFAULT_RESOURCE_QUERY_LIMITS,
+        }
+      );
+      assert.ok(spatialResult.entries.length > 0);
+      const empty = await layer.contextPorts.knowledge!.search({
+        query: "anything",
+      });
+      assert.equal(empty.entries.length, 0);
+      assert.equal(layer.contextPorts.memory !== undefined, true);
+      const call = { scope: { type: "agent" as const, agentId: "agent-1" } };
+      const visible = await layer.knowledgeProvider.discover(
+        { domainId: "gridworld.mechanics" },
+        call
+      );
+      assert.equal(Array.isArray(visible.items), true);
+      const hidden = await layer.knowledgeProvider.discover(
+        { domainId: "hidden.domain" },
+        call
+      );
+      assert.equal(hidden.items.length, 0);
+      assert.equal(hidden.diagnostics.issues[0]?.code, "domain_not_visible");
+      const all = await layer.knowledgeProvider.discover({}, call);
+      assert.equal(Array.isArray(all.items), true);
+    });
+  });
+
+  it("returns empty knowledge for an empty domain allowlist", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-empty-"));
+    const stores = await createDeploymentStores({ dataDir });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: {},
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    try {
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "p",
+        partition: "shared",
+        stores,
+        host,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "p" },
+        world: WORLD,
+        environment: environment(),
+        knowledgeDomains: [],
+        clock: () => 1_000,
+      });
+      assert.equal(layer.providers.length, 2);
+      const result = await layer.contextPorts.knowledge!.search({
+        query: "anything",
+      });
+      assert.deepEqual(result.entries, []);
+    } finally {
+      await stores.close();
+      await rm(dataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    }
+  });
+
+  it("resolves memory evidence and reports unknown cognitive assets", async () => {
+    await withCognition(async (layer) => {
+      const stored = await layer.memoryProvider.store(
+        {
+          kind: "semantic",
+          claim: "fact",
+          category: "test",
+          content: "a fact",
+          scope: { type: "agent", agentId: "agent-1" },
+          provenance: {
+            kind: "direct_observation",
+            recordedAt: 1_000,
+          },
+          occurredAt: 1_000,
+          evidenceRefs: [],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+      const memoryEvidence = await layer.evidence.resolve({
+        ref: stored.ref,
+        sourceKind: "memory",
+        relation: "supports",
+      });
+      assert.equal(memoryEvidence.resolution, "resolved");
+      assert.equal(memoryEvidence.claimOrigin, "reported");
+      const cognitive = await layer.evidence.resolve({
+        ref: {
+          providerId: "cognitive:json",
+          resourceType: "learning-record",
+          resourceId: "missing",
+          revision: "1",
+        },
+        sourceKind: "cognitive-asset",
+        relation: "supports",
+      });
+      assert.equal(cognitive.resolution, "unavailable");
+      const missingMemory = await layer.evidence.resolve({
+        ref: {
+          providerId: layer.memoryProvider.identity.providerId,
+          resourceType: "memory",
+          resourceId: "missing",
+          revision: "1",
+        },
+        sourceKind: "memory",
+        relation: "supports",
+      });
+      assert.equal(missingMemory.resolution, "unavailable");
+    });
+  });
+
+  it("rejects an unsafe cognitive asset partition", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-invalid-"));
+    const stores = await createDeploymentStores({ dataDir });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: {},
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    try {
+      await assert.rejects(
+        () =>
+          createCognitionLayer({
+            dataDir,
+            profileId: "..",
+            partition: "shared",
+            stores,
+            host,
+            scope: { type: "agent", agentId: "agent-1" },
+            memoryScope: { kind: "shared", profileId: "p" },
+            world: WORLD,
+            environment: environment(),
+            clock: () => 1_000,
+          }),
+        /reserved/
+      );
+    } finally {
+      await stores.close();
+      await rm(dataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    }
+  });
+
+  it("does not register World when the host has no observation stream", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-noobs-"));
+    const stores = await createDeploymentStores({ dataDir });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: {},
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    const { subscribeObservations: _ignored, ...hostWithoutObservations } =
+      host;
+    try {
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "p",
+        partition: "shared",
+        stores,
+        host: hostWithoutObservations,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "p" },
+        world: WORLD,
+        environment: environment(),
+        clock: () => 1_000,
+      });
+      assert.equal(layer.worldProvider, undefined);
+      assert.equal(layer.providers.length, 1);
+    } finally {
+      await stores.close();
+      await rm(dataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    }
+  });
+
+  it("reports missing module state through the analysis port", async () => {
+    await withCognition(async (layer, stores) => {
+      void layer;
+      const module = createGridworldAdapterModule();
+      const host = await module.createHost({
+        connection: {},
+        dataDir: join(stores.dataDir, "adapter-2"),
+        worldIdentity: WORLD,
+        baseImplementations: { entries: [] },
+      });
+      const withoutStates = await createCognitionLayer({
+        dataDir: stores.dataDir,
+        profileId: "profile-2",
+        partition: "shared",
+        stores,
+        host,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "profile-2" },
+        world: WORLD,
+        environment: environment(),
+        clock: () => 1_000,
+      });
+      const analyze = withoutStates.tools.find(
+        (tool) => tool.name === "cognitive__analyze"
+      );
+      assert.ok(analyze !== undefined);
+      const result = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics"],
+          inputRefs: [],
+          topic: "current resources",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(result.status, "completed", result.content);
+      assert.match(result.content, /state_not_supplied|unavailable|partial/);
+    });
+  });
+
+  it("runs an explicit analysis and reports missing trusted state", async () => {
+    await withCognition(async (layer) => {
+      const analyze = layer.tools.find(
+        (tool) => tool.name === "cognitive__analyze"
+      );
+      assert.ok(analyze !== undefined);
+      const ok = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics", "environment"],
+          inputRefs: [],
+          topic: "current resources",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(ok.status, "completed", ok.content);
+      const missing = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["unknown"],
+          inputRefs: [],
+          topic: "current resources",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(missing.status, "failed");
+      assert.equal(
+        (missing.metadata as Record<string, unknown> | undefined)?.errorCode,
+        "unsupported_operation"
+      );
+    });
+  });
+});

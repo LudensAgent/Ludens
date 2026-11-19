@@ -1,0 +1,500 @@
+/**
+ * GameAdapterModule: the composition-owned assembly contract for one
+ * statically linked game adapter.
+ *
+ * An adapter module supplies a host (connection, environment, base
+ * implementation catalog, shared event source, optional spatial facts) and
+ * one ref-counted lease per Session runtime. The module never declares itself
+ * trusted and never loads code from manifest paths. Composition validates the
+ * three identity declarations before activation and fails closed.
+ */
+
+import type { SessionId } from "@ludens/core/protocol";
+import type {
+  GameAdapterManifest,
+  GameAdapterPort,
+} from "@ludens/core/extensions";
+import type {
+  GameEventNormalizer,
+  GameEventSource,
+} from "@ludens/core/events";
+import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
+import type {
+  BaseSkillImplementation,
+  ExecutionBindingRef,
+  SkillAdapterPort,
+} from "@ludens/execution";
+
+/** JSON-Schema subset rendered by the console for operator connection input. */
+export type ConnectionSchema = Readonly<Record<string, unknown>>;
+
+/**
+ * Data-only mapping of adapter events to generic learning-signal categories
+ * (F3a). It never supplies a lesson, a skill, or a next action.
+ */
+export interface LearningSignalDeclaration {
+  readonly category: string;
+  readonly eventTypes: readonly string[];
+  readonly description: string;
+}
+
+export interface AdapterWorldIdentity {
+  readonly worldKey: string;
+  readonly worldId: string;
+  readonly generation: string;
+}
+
+/** Trusted implementation catalog produced from L6 registration (F2). */
+export interface BaseImplementationCatalogInput {
+  readonly entries: readonly BaseSkillImplementation[];
+}
+
+export interface AdapterHostInput {
+  /** Validated against the module's connectionSchema by composition first. */
+  readonly connection: unknown;
+  /** Adapter-private persistent directory (operation ledger, caches). */
+  readonly dataDir: string;
+  readonly worldIdentity: AdapterWorldIdentity;
+  readonly baseImplementations: BaseImplementationCatalogInput;
+  readonly clock?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+export const ADAPTER_HEALTH_STATES = [
+  "connecting",
+  "ready",
+  "disconnected",
+  "failed",
+] as const;
+
+export type AdapterHealthState = (typeof ADAPTER_HEALTH_STATES)[number];
+
+/** Connection health facts for the console; never a gameplay signal. */
+export interface AdapterHealth {
+  readonly state: AdapterHealthState;
+  readonly since: number;
+  readonly detail?: string;
+}
+
+/**
+ * Adapter-reported environment facts. They are never trusted as the binding:
+ * composition compares them with its explicit configuration, fails closed on a
+ * mismatch, and derives `environmentBindingId` from trusted input only.
+ */
+export interface AdapterEnvironmentFacts {
+  readonly world: AdapterWorldIdentity;
+  readonly adapterId: string;
+  readonly gameId: string;
+  readonly gameVersion: string;
+  readonly environmentRevision: string;
+  readonly sourceEpoch: string;
+}
+
+export interface AdapterEventSource {
+  /** Shared, stable source object; never replaced across reconnects. */
+  readonly source: GameEventSource;
+  createNormalizer(sessionId: SessionId): GameEventNormalizer;
+}
+
+export interface AdapterLease {
+  /** Core view. MUST NOT implement getEventSource / getExecutionPort. */
+  readonly gameAdapterPort: GameAdapterPort;
+  /** L4 view bound to the same host state. */
+  readonly skillAdapterPort: SkillAdapterPort;
+}
+
+export interface GameAdapterHost {
+  /** One lease per MindRuntimeInst; initialize/shutdown are ref-counted. */
+  openLease(binding: ExecutionBindingRef): AdapterLease;
+  readonly eventSource?: AdapterEventSource;
+  /** Absence means spatial capability is unsupported, never fabricated. */
+  readonly spatialFacts?: SpatialFactsPort;
+  subscribeObservations?(
+    listener: (batch: WorldObservationBatch) => void
+  ): () => void;
+  readEnvironmentIdentity(): Promise<AdapterEnvironmentFacts>;
+  readHealth(): AdapterHealth;
+  shutdown(): Promise<void>;
+}
+
+export interface GameAdapterModule {
+  readonly descriptor: {
+    /** npm package name, for example "@ludens/gridworld-adapter". */
+    readonly moduleId: string;
+    /** Must equal manifest.adapter.runtimeVersion. */
+    readonly runtimeVersion: string;
+    /** Must equal manifest.adapter.adapterId. */
+    readonly adapterId: string;
+    readonly gameId: string;
+  };
+  /** Absolute URL of the directory holding ludens.game.json (data assets). */
+  readonly packageRoot: URL;
+  /**
+   * Structured capability declaration. Unsupported optional concepts are
+   * listed explicitly; composition must never fabricate them.
+   */
+  readonly capabilities: {
+    readonly supported: readonly string[];
+    readonly unsupported: readonly string[];
+  };
+  readonly connectionSchema: ConnectionSchema;
+  /** Connection fields that must never be echoed or logged. */
+  readonly secretFields?: readonly string[];
+  createHost(input: AdapterHostInput): Promise<GameAdapterHost>;
+  readonly learningSignals?: readonly LearningSignalDeclaration[];
+}
+
+/** Manifest identity fields the validator can reconcile without a loader. */
+export interface GamePackageManifestIdentity {
+  readonly packageId: string;
+  readonly packageVersion: string;
+  readonly adapter: {
+    readonly adapterId: string;
+    readonly runtimeVersion: string;
+    readonly runtime: {
+      readonly moduleId: string;
+    };
+  };
+  readonly game: {
+    readonly gameId: string;
+  };
+}
+
+export interface AdapterModuleValidationInput {
+  readonly module: GameAdapterModule;
+  readonly manifest: GamePackageManifestIdentity;
+  readonly host: GameAdapterHost;
+  readonly lease: AdapterLease;
+  readonly binding: ExecutionBindingRef;
+}
+
+export type AdapterModuleValidationFailureCode =
+  | "invalid_input"
+  | "identity_mismatch"
+  | "forbidden_port_method"
+  | "binding_mismatch"
+  | "invalid_host";
+
+export type AdapterModuleValidation =
+  | { readonly valid: true }
+  | {
+      readonly valid: false;
+      readonly code: AdapterModuleValidationFailureCode;
+      readonly reason: string;
+    };
+
+export interface AdapterModuleValidator {
+  validate(input: AdapterModuleValidationInput): AdapterModuleValidation;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isFunction(value: unknown): value is (...args: never[]) => unknown {
+  return typeof value === "function";
+}
+
+function isStringList(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => typeof item === "string" && item.length > 0)
+  );
+}
+
+function failure(
+  code: AdapterModuleValidationFailureCode,
+  reason: string
+): AdapterModuleValidation {
+  return { valid: false, code, reason };
+}
+
+function identityFailure(
+  field: string,
+  left: string,
+  right: string
+): AdapterModuleValidation {
+  return failure(
+    "identity_mismatch",
+    `${field} mismatch: ${left} vs ${right}`
+  );
+}
+
+/** Requires every value to be identical; reports the first difference. */
+function sameIdentity(
+  field: string,
+  ...values: readonly string[]
+): AdapterModuleValidation | undefined {
+  const first = values[0]!;
+  const other = values.find((value) => value !== first);
+  return other === undefined ? undefined : identityFailure(field, first, other);
+}
+
+function checkManifestIdentity(
+  module: GameAdapterModule,
+  manifest: GamePackageManifestIdentity,
+  adapterManifest: GameAdapterManifest
+): AdapterModuleValidation | undefined {
+  if (!isNonEmptyString(manifest.packageId)) {
+    return failure("invalid_input", "manifest.packageId must be non-empty");
+  }
+  if (!isNonEmptyString(manifest.packageVersion)) {
+    return failure(
+      "invalid_input",
+      "manifest.packageVersion must be non-empty"
+    );
+  }
+  const adapter = manifest.adapter;
+  const game = manifest.game;
+  if (
+    !isRecord(adapter) ||
+    !isNonEmptyString(adapter.adapterId) ||
+    !isNonEmptyString(adapter.runtimeVersion) ||
+    !isRecord(adapter.runtime) ||
+    !isNonEmptyString(adapter.runtime.moduleId)
+  ) {
+    return failure(
+      "invalid_input",
+      "manifest.adapter requires adapterId, runtimeVersion and runtime.moduleId"
+    );
+  }
+  if (!isRecord(game) || !isNonEmptyString(game.gameId)) {
+    return failure("invalid_input", "manifest.game.gameId must be non-empty");
+  }
+  return (
+    sameIdentity(
+      "moduleId",
+      adapter.runtime.moduleId,
+      module.descriptor.moduleId
+    ) ??
+    sameIdentity(
+      "adapterId",
+      adapter.adapterId,
+      module.descriptor.adapterId,
+      adapterManifest.adapterId
+    ) ??
+    sameIdentity(
+      "gameId",
+      game.gameId,
+      module.descriptor.gameId,
+      adapterManifest.gameId
+    ) ??
+    sameIdentity(
+      "runtimeVersion",
+      adapter.runtimeVersion,
+      module.descriptor.runtimeVersion,
+      adapterManifest.extensionVersion
+    )
+  );
+}
+
+function checkHost(host: GameAdapterHost): AdapterModuleValidation | undefined {
+  if (!isRecord(host)) {
+    return failure("invalid_host", "host must be an object");
+  }
+  if (!isFunction(host.openLease)) {
+    return failure("invalid_host", "host.openLease must be a function");
+  }
+  if (!isFunction(host.readEnvironmentIdentity)) {
+    return failure(
+      "invalid_host",
+      "host.readEnvironmentIdentity must be a function"
+    );
+  }
+  if (!isFunction(host.readHealth)) {
+    return failure("invalid_host", "host.readHealth must be a function");
+  }
+  if (!isFunction(host.shutdown)) {
+    return failure("invalid_host", "host.shutdown must be a function");
+  }
+  if (host.eventSource !== undefined) {
+    if (!isRecord(host.eventSource)) {
+      return failure("invalid_host", "host.eventSource must be an object");
+    }
+    if (
+      !isRecord(host.eventSource.source) ||
+      !isNonEmptyString(host.eventSource.source.id) ||
+      !isFunction(host.eventSource.source.subscribe)
+    ) {
+      return failure(
+        "invalid_host",
+        "host.eventSource.source requires id and subscribe"
+      );
+    }
+    if (!isFunction(host.eventSource.createNormalizer)) {
+      return failure(
+        "invalid_host",
+        "host.eventSource.createNormalizer must be a function"
+      );
+    }
+  }
+  if (host.spatialFacts !== undefined) {
+    if (
+      !isRecord(host.spatialFacts) ||
+      !isFunction(host.spatialFacts.describe) ||
+      !isFunction(host.spatialFacts.readWindow) ||
+      !isFunction(host.spatialFacts.validateRefs)
+    ) {
+      return failure(
+        "invalid_host",
+        "host.spatialFacts requires describe, readWindow and validateRefs"
+      );
+    }
+  }
+  if (
+    host.subscribeObservations !== undefined &&
+    !isFunction(host.subscribeObservations)
+  ) {
+    return failure(
+      "invalid_host",
+      "host.subscribeObservations must be a function"
+    );
+  }
+  return undefined;
+}
+
+/**
+ * Creates the activation-time validator. It is pure: it reads the supplied
+ * module, manifest, host and lease, and never mutates or activates them.
+ */
+export function createAdapterModuleValidator(): AdapterModuleValidator {
+  return {
+    validate(input) {
+      if (!isRecord(input)) {
+        return failure("invalid_input", "validation input must be an object");
+      }
+      const { module, manifest, host, lease, binding } = input;
+      if (!isRecord(module) || !isRecord(module.descriptor)) {
+        return failure("invalid_input", "module.descriptor must be an object");
+      }
+      for (const field of [
+        "moduleId",
+        "runtimeVersion",
+        "adapterId",
+        "gameId",
+      ] as const) {
+        if (!isNonEmptyString(module.descriptor[field])) {
+          return failure(
+            "invalid_input",
+            `module.descriptor.${field} must be non-empty`
+          );
+        }
+      }
+      if (!(module.packageRoot instanceof URL)) {
+        return failure("invalid_input", "module.packageRoot must be a URL");
+      }
+      if (
+        !isRecord(module.capabilities) ||
+        !isStringList(module.capabilities.supported) ||
+        !isStringList(module.capabilities.unsupported)
+      ) {
+        return failure(
+          "invalid_input",
+          "module.capabilities requires supported and unsupported string lists"
+        );
+      }
+      if (!isRecord(module.connectionSchema)) {
+        return failure(
+          "invalid_input",
+          "module.connectionSchema must be an object"
+        );
+      }
+      if (!isFunction(module.createHost)) {
+        return failure("invalid_input", "module.createHost must be a function");
+      }
+      if (!isRecord(manifest)) {
+        return failure("invalid_input", "manifest must be an object");
+      }
+
+      const hostFailure = checkHost(host);
+      if (hostFailure !== undefined) {
+        return hostFailure;
+      }
+
+      if (!isRecord(lease) || !isRecord(lease.gameAdapterPort)) {
+        return failure("invalid_input", "lease.gameAdapterPort is required");
+      }
+      if (!isRecord(lease.skillAdapterPort)) {
+        return failure("invalid_input", "lease.skillAdapterPort is required");
+      }
+      if (!isRecord(binding)) {
+        return failure("invalid_input", "binding must be an object");
+      }
+      if (
+        !isNonEmptyString(binding.portId) ||
+        !isNonEmptyString(binding.scopeId)
+      ) {
+        return failure(
+          "invalid_input",
+          "binding requires non-empty portId and scopeId"
+        );
+      }
+
+      const adapterManifest = lease.gameAdapterPort.manifest;
+      if (
+        !isRecord(adapterManifest) ||
+        !isNonEmptyString(adapterManifest.adapterId) ||
+        !isNonEmptyString(adapterManifest.gameId) ||
+        !isNonEmptyString(adapterManifest.extensionVersion)
+      ) {
+        return failure(
+          "invalid_input",
+          "lease.gameAdapterPort.manifest requires adapterId, gameId and extensionVersion"
+        );
+      }
+
+      const identityFailure = checkManifestIdentity(
+        module,
+        manifest,
+        adapterManifest
+      );
+      if (identityFailure !== undefined) {
+        return identityFailure;
+      }
+
+      if ("getEventSource" in lease.gameAdapterPort) {
+        return failure(
+          "forbidden_port_method",
+          "lease.gameAdapterPort must not implement getEventSource; use host.eventSource"
+        );
+      }
+      if ("getExecutionPort" in lease.gameAdapterPort) {
+        return failure(
+          "forbidden_port_method",
+          "lease.gameAdapterPort must not implement getExecutionPort; composition owns the P6 port"
+        );
+      }
+
+      const skillBinding = lease.skillAdapterPort.binding;
+      if (
+        !isRecord(skillBinding) ||
+        skillBinding.portId !== binding.portId ||
+        skillBinding.scopeId !== binding.scopeId
+      ) {
+        return failure(
+          "binding_mismatch",
+          `lease.skillAdapterPort.binding=${String(skillBinding?.portId)}/${String(skillBinding?.scopeId)} expected=${binding.portId}/${binding.scopeId}`
+        );
+      }
+      if (!isFunction(lease.skillAdapterPort.getEnvironment)) {
+        return failure(
+          "invalid_input",
+          "lease.skillAdapterPort.getEnvironment must be a function"
+        );
+      }
+      if (!isFunction(lease.skillAdapterPort.getBaseImplementation)) {
+        return failure(
+          "invalid_input",
+          "lease.skillAdapterPort.getBaseImplementation must be a function"
+        );
+      }
+
+      return { valid: true };
+    },
+  };
+}

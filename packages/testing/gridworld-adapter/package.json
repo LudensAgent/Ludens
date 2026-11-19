@@ -1,0 +1,27 @@
+{
+  "name": "@ludens/gridworld-adapter",
+  "version": "0.1.0",
+  "description": "Minimal original grid world used to verify Ludens composition contracts.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./gridworld": "./src/gridworld.ts",
+    "./package-data": "./src/package-data.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@ludens/capabilities": "0.1.0",
+    "@ludens/cognitive-resources": "0.1.0",
+    "@ludens/composition": "0.1.0",
+    "@ludens/core": "0.1.0",
+    "@ludens/execution": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "~5.9.2"
+  }
+}

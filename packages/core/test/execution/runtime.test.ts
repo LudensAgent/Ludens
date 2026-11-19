@@ -252,6 +252,52 @@ function expectCode(
   });
 }
 
+test("start retries a concurrent progress commit instead of pausing admission", async () => {
+  const base = createInMemoryExecutionJournal();
+  let injected = false;
+  const journal: ExecutionJournal = {
+    reserve: (record) => base.reserve(record),
+    get: (executionId) => base.get(executionId),
+    findByKey: (binding, sessionId, key) =>
+      base.findByKey(binding, sessionId, key),
+    listPending: (input) => base.listPending(input),
+    async compareAndSet(record, expectedVersion) {
+      if (
+        !injected &&
+        expectedVersion === 1 &&
+        record.lastKnown !== undefined
+      ) {
+        // Simulate a progress writer that read the dispatching record and
+        // committed before this snapshot CAS reached the journal.
+        injected = true;
+        const current = await base.get(record.executionId);
+        assert.ok(current !== null);
+        await base.compareAndSet(
+          {
+            ...current,
+            version: current.version + 1,
+            updatedAt: current.updatedAt,
+          },
+          current.version
+        );
+      }
+      return base.compareAndSet(record, expectedVersion);
+    },
+  };
+  const { runtime, port } = createRuntime({ journal });
+
+  const first = await runtime.start(request(), access);
+  assert.equal(first.kind, "accepted");
+  assert.equal(injected, true);
+
+  const second = await runtime.start(
+    request({ toolCallId: "call_2", capability: "example.second" }),
+    access
+  );
+  assert.equal(second.kind, "accepted");
+  assert.equal(port.starts.length, 2);
+});
+
 test("start reserves, dispatches, returns accepted, and projects Ref", async () => {
   const { runtime, journal, port, sessions } = createRuntime();
   const result = await runtime.start(request(), access);

@@ -748,6 +748,30 @@ export function createExecutionRuntime(
     });
   };
 
+  /**
+   * A progress writer may commit between this snapshot's journal read and its
+   * CAS (ordinary progress deliberately does not take the control lock). That
+   * is a retryable stale read, not a journal failure: re-read and re-apply the
+   * snapshot instead of pausing admission.
+   */
+  const applySnapshotWithRetry = async (
+    executionId: string,
+    snapshot: ExecutionSnapshot
+  ) => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < EXECUTION_LIMITS.maxCasRetries; attempt += 1) {
+      try {
+        return await applySnapshot(executionId, snapshot);
+      } catch (error) {
+        lastError = error;
+        if (!isExecutionError(error) || error.code !== "stale_snapshot") {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
+  };
+
   const recordImportantNotice = async (
     event: ExternalExecutionEvent
   ): Promise<void> => {
@@ -1140,22 +1164,7 @@ export function createExecutionRuntime(
     if (snapshot === undefined) {
       return;
     }
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        await applySnapshot(event.executionId, snapshot);
-        return;
-      } catch (error) {
-        lastError = error;
-        if (
-          !isExecutionError(error) ||
-          error.code !== "stale_snapshot"
-        ) {
-          throw error;
-        }
-      }
-    }
-    throw lastError;
+    await applySnapshotWithRetry(event.executionId, snapshot);
   };
 
   const ingress = createProgressIngress({
@@ -1446,7 +1455,7 @@ export function createExecutionRuntime(
 
       if (reconciled !== undefined) {
         try {
-          const applied = await applySnapshot(
+          const applied = await applySnapshotWithRetry(
             executionId,
             reconciled
           );
@@ -1568,7 +1577,7 @@ export function createExecutionRuntime(
     }
 
     try {
-      const applied = await applySnapshot(
+      const applied = await applySnapshotWithRetry(
         executionId,
         reply.snapshot
       );
@@ -1754,7 +1763,10 @@ export function createExecutionRuntime(
     }
 
     try {
-      const applied = await applySnapshot(executionId, reply.snapshot);
+      const applied = await applySnapshotWithRetry(
+        executionId,
+        reply.snapshot
+      );
       return applied.snapshot;
     } catch (error) {
       if (isAborted(signal)) {
