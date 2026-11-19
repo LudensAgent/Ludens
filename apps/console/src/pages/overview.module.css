@@ -1,0 +1,268 @@
+.overview {
+  container: overview / inline-size;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  grid-column: span var(--card-span);
+  min-width: 0;
+  padding: 14px;
+}
+
+.card[data-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.cardHeading,
+.cardFoot,
+.rows li,
+.session,
+.sessionMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.cardHeading,
+.cardFoot,
+.rows li {
+  justify-content: space-between;
+}
+
+.cardHeading h2,
+.card p {
+  margin: 0;
+}
+
+.cardHeading h2 {
+  font-size: 0.94rem;
+}
+
+.cardLink,
+.cardFoot {
+  margin-top: auto;
+}
+
+.cardLink {
+  align-self: start;
+}
+
+.session {
+  align-items: baseline;
+}
+
+.session strong {
+  font-size: clamp(1.3rem, 4cqi, 1.7rem);
+  letter-spacing: -0.035em;
+  line-height: 1.15;
+}
+
+.sessionMeta {
+  color: var(--muted);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.rows {
+  display: grid;
+  gap: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rows li {
+  min-height: 34px;
+  padding: 4px 0;
+}
+
+.rows li + li {
+  border-top: 1px solid var(--line);
+}
+
+.metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 18px;
+}
+
+.metrics strong {
+  font-size: 1.2rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.035em;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 10px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.hitKey,
+.missKey {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-inline-end: 5px;
+  border-radius: 2px;
+}
+
+.hitKey,
+.hit {
+  background: var(--chart-hit, var(--accent));
+}
+
+.missKey,
+.miss {
+  background: repeating-linear-gradient(
+    135deg,
+    var(--chart-miss, var(--muted)) 0 3px,
+    color-mix(in srgb, var(--chart-miss, var(--muted)) 70%, var(--panel)) 3px 5px
+  );
+}
+
+.chart {
+  display: flex;
+  gap: 8px;
+  height: 104px;
+  margin-top: 2px;
+}
+
+.ticks {
+  display: flex;
+  flex-direction: column;
+  align-items: end;
+  justify-content: space-between;
+  padding-block-end: 20px;
+  color: var(--muted);
+  font-size: 0.69rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.bars {
+  position: relative;
+  display: flex;
+  flex: 1;
+  justify-content: space-evenly;
+  min-width: 0;
+}
+
+.bars::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 18px;
+  border-block: 1px solid var(--line);
+  background: linear-gradient(var(--line), var(--line)) center / 100% 1px no-repeat;
+  pointer-events: none;
+}
+
+.column {
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) 18px;
+  justify-items: center;
+  flex: 1;
+  min-width: 0;
+}
+
+.barTrack {
+  display: flex;
+  flex-direction: column-reverse;
+  align-self: stretch;
+  width: min(55%, 24px);
+}
+
+.runTick {
+  align-self: end;
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.chartDetails {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.chartDetails summary {
+  width: fit-content;
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+
+.chartDetails[open] summary {
+  margin-bottom: 6px;
+}
+
+.cardFoot {
+  border-top: 1px solid var(--line);
+}
+
+.editor {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding: 12px;
+}
+
+.editor [aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.feedback {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.feedback:not(:empty) {
+  margin-bottom: 9px;
+}
+
+.grip {
+  padding-inline: 7px;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  cursor: grab;
+  user-select: none;
+}
+
+.grip:active {
+  cursor: grabbing;
+}
+
+@container overview (max-width: 760px) {
+  .card {
+    grid-column: 1 / -1;
+  }
+
+  .resizeControls {
+    display: none;
+  }
+}
+
+@container overview (max-width: 300px) {
+  .runTick {
+    font-size: 0.63rem;
+  }
+}

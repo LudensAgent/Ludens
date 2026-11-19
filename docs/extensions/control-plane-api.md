@@ -321,6 +321,23 @@ Unknown fields in domain objects follow F3 validation and return `400
 invalid_input` / `422`; unsupported query values return `400 invalid_input`
 or `400 invalid_limit`.
 
+### Audit (read-only)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/audit` | Paginated redacted operator audit entries |
+
+`GET /api/v1/audit?limit=<1..200>&cursor=<offset:N>&order=<asc|desc>`
+returns `{"items":[...],"skipped":N,"nextCursor"?}`. `order` defaults to
+`desc` (newest first); `asc` follows append order. Cursors are offsets in the
+selected order. Entries are the JSONL records already written by the audit
+pipeline; secrets were redacted at write time. `skipped` counts malformed lines
+in the whole log. Reading never writes an audit entry and never re-reads
+request bodies. Invalid limits return `400 invalid_limit`; an invalid cursor
+returns `400 invalid_cursor`; an unknown `order` returns `400 invalid_input`.
+The route exists only when the control plane was constructed with an audit log
+(the `serve` CLI always does).
+
 ### Endpoint error summary
 
 All endpoints can additionally return `401 unauthorized`, `404 not_found`
@@ -342,6 +359,7 @@ above. Route-specific codes:
 | `GET /sessions/:key/runs`, `/executions`, `/skills`, `/reflexes` | `404 session_not_found`, `400 invalid_limit` (paginated) |
 | `GET /sessions/:key/runs/:runId`, `/workspace` | `404 session_not_found`; run detail also `404 not_found` for an unknown Run; neither paginates |
 | `GET /sessions/:key/world` | `404 session_not_found`, `404 package_not_found`; local world-store failures map to 500/503 domain errors |
+| `GET /audit` | `400 invalid_limit`, `400 invalid_cursor`, `400 invalid_input` (order) |
 | `POST /stream-ticket` | `400 invalid_input`, `404 session_not_found` |
 | `GET /stream` | `401 invalid_ticket`, `403 stream_scope_denied`, `400 invalid_cursor`, `429 too_many_streams` |
 

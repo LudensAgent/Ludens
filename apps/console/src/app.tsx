@@ -1,0 +1,317 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { SessionPreview } from "@ludens/console/examples";
+import {
+  createApiClient,
+  isApiError,
+  type ApiClient,
+} from "@ludens/console/api/client";
+import { describeApiError } from "@ludens/console/api/errors";
+import { authStore } from "@ludens/console/auth/session";
+import type { AuthStore } from "@ludens/console/auth/store";
+import {
+  ConsoleProvider,
+  useConsole,
+  type ConsoleServices,
+} from "@ludens/console/console-context";
+import { t, type MessageKey } from "@ludens/console/i18n";
+import { AuditPage, AdaptersPage, ModelsPage, ProfilesPage } from "@ludens/console/pages/management";
+import { LoginPage } from "@ludens/console/pages/login";
+import { OverviewPage } from "@ludens/console/pages/overview";
+import { NewSessionPage, SessionPage, SessionsPage } from "@ludens/console/pages/sessions";
+import { resolveView, type View } from "@ludens/console/routing";
+import { createStreamStore, type StreamStatus, type StreamStore } from "@ludens/console/stream/store";
+import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
+import { PageHeader } from "@ludens/console/ui";
+import logoUrl from "./assets/logo.svg";
+import styles from "./app.module.css";
+
+const menu = [
+  { page: "overview", labelKey: "nav.overview", icon: styles.dashboard },
+  { page: "sessions", labelKey: "nav.sessions", icon: styles.sessions },
+  { page: "adapters", labelKey: "nav.adapters", icon: styles.adapters },
+  { page: "models", labelKey: "nav.models", icon: styles.models },
+  { page: "profiles", labelKey: "nav.profiles", icon: styles.profiles },
+  { page: "audit", labelKey: "nav.audit", icon: styles.audit },
+] as const satisfies readonly {
+  readonly page: View["page"];
+  readonly labelKey: MessageKey;
+  readonly icon: string;
+}[];
+
+const streamLabels: Readonly<Record<StreamStatus, MessageKey>> = {
+  idle: "connection.idle",
+  connecting: "connection.connecting",
+  open: "connection.open",
+  reconnecting: "connection.reconnecting",
+  gap: "connection.gap",
+  unauthorized: "connection.unauthorized",
+  failed: "connection.failed",
+};
+
+export interface ConsoleBackend {
+  readonly api: ApiClient;
+  readonly auth: AuthStore;
+  readonly stream: StreamStore;
+}
+
+const defaultAuth = authStore;
+const defaultApi = createApiClient({
+  getToken: () => defaultAuth.getToken(),
+  onUnauthorized: () => defaultAuth.signOut(),
+});
+const defaultStream = createStreamStore({
+  issueTicket: (sessions) => defaultApi.issueStreamTicket(sessions),
+});
+const defaultBackend: ConsoleBackend = {
+  api: defaultApi,
+  auth: defaultAuth,
+  stream: defaultStream,
+};
+
+function subscribeToRoute(change: () => void) {
+  window.addEventListener("hashchange", change);
+  return () => window.removeEventListener("hashchange", change);
+}
+
+function currentHash() {
+  return window.location.hash;
+}
+
+function ConnectionStatus() {
+  const { stream } = useConsole();
+  const snapshot = useStreamSnapshot(stream);
+  return (
+    <p className={styles.connection} data-status={snapshot.status}>
+      <span className={styles.previewDot} aria-hidden="true" />
+      {t(streamLabels[snapshot.status])}
+    </p>
+  );
+}
+
+function Brand() {
+  return (
+    <a className={styles.brand} href="#/overview" aria-label="Ludens 总览">
+      <img className={styles.logo} src={logoUrl} width={32} height={32} alt="" />
+      <span className={styles.wordmark}>Ludens</span>
+    </a>
+  );
+}
+
+function pageTitle(view: View): string | undefined {
+  const item = menu.find(candidate => candidate.page === view.page);
+  return item === undefined ? undefined : t(item.labelKey);
+}
+
+function signedInContent(
+  view: View,
+  session: SessionPreview,
+  onSessionChange: (next: SessionPreview) => void
+) {
+  switch (view.page) {
+    case "overview":
+      return <OverviewPage session={session} />;
+    case "sessions":
+      return view.id === "new"
+        ? <NewSessionPage />
+        : view.id
+          ? <SessionPage key={view.id} sessionKey={view.id} tab={view.tab} runId={view.runId} session={session} onChange={onSessionChange} />
+          : <SessionsPage session={session} />;
+    case "adapters":
+      return <AdaptersPage packageId={view.id} />;
+    case "models":
+      return <ModelsPage />;
+    case "profiles":
+      return <ProfilesPage key={view.id ?? ""} profileId={view.id} />;
+    case "audit":
+      return <AuditPage />;
+    case "login":
+      return (
+        <PageHeader
+          title={t("login.enteringTitle")}
+          description={t("login.enteringDescription")}
+        />
+      );
+    case "missing":
+    default:
+      return (
+        <PageHeader
+          title={t("notFound.title")}
+          description={t("notFound.description")}
+          actions={<a className="button primary" href="#/overview">{t("notFound.back")}</a>}
+        />
+      );
+  }
+}
+
+export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
+  const { api, auth, stream } = backend;
+  const hash = useSyncExternalStore(subscribeToRoute, currentHash);
+  const authSnapshot = useSyncExternalStore(auth.subscribe, auth.getSnapshot);
+  const [session, setSession] = useState<SessionPreview>({ state: "running", interrupted: false });
+  const [streamSession, setStreamSessionState] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeAttempt, setProbeAttempt] = useState(0);
+  const view = resolveView(hash);
+  const label = pageTitle(view);
+  const signedIn =
+    authSnapshot.kind === "local" || authSnapshot.kind === "token";
+
+  useEffect(() => {
+    document.title = label ? `${label} · Ludens` : t("notFound.title");
+  }, [label]);
+
+  useEffect(() => {
+    if (authSnapshot.kind !== "probing") {
+      return;
+    }
+    let cancelled = false;
+    setProbeError(null);
+    void api
+      .health()
+      .then(() => {
+        if (!cancelled) {
+          auth.useLocal();
+        }
+      })
+      .catch((error: unknown) => {
+        if (cancelled) {
+          return;
+        }
+        if (isApiError(error) && error.status === 401) {
+          auth.requireLogin();
+          return;
+        }
+        setProbeError(describeApiError(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, auth, authSnapshot.kind, probeAttempt]);
+
+  useEffect(
+    () =>
+      stream.subscribe(() => {
+        if (
+          stream.getSnapshot().status === "unauthorized" &&
+          auth.getSnapshot().kind !== "required"
+        ) {
+          auth.signOut();
+        }
+      }),
+    [auth, stream]
+  );
+
+  useEffect(() => {
+    if (!signedIn) {
+      stream.stop();
+      return;
+    }
+    stream.start(streamSession === null ? [] : [streamSession]);
+  }, [signedIn, stream, streamSession]);
+
+  useEffect(() => {
+    if (signedIn && view.page === "login") {
+      window.location.hash = view.returnTo ?? "#/overview";
+    }
+  }, [signedIn, view]);
+
+  const setStreamSession = useCallback((sessionKey: string | null) => {
+    setStreamSessionState(sessionKey);
+  }, []);
+
+  const services = useMemo<ConsoleServices>(
+    () => ({ api, auth, stream, setStreamSession }),
+    [api, auth, stream, setStreamSession]
+  );
+
+  const signOut = () => {
+    stream.stop();
+    auth.signOut();
+    setStreamSessionState(null);
+    window.location.hash = "#/login";
+  };
+
+  if (authSnapshot.kind === "probing") {
+    return (
+      <ConsoleProvider services={services}>
+        <div className={styles.gate}>
+          <section className={`panel ${styles.gateCard}`} aria-live="polite">
+            <h1>{t("gate.title")}</h1>
+            {probeError === null ? (
+              <p className="muted">{t("gate.checking")}</p>
+            ) : (
+              <>
+                <p className="note" role="alert">{probeError}</p>
+                <button
+                  className="button primary"
+                  type="button"
+                  onClick={() => {
+                    setProbeError(null);
+                    setProbeAttempt((attempt) => attempt + 1);
+                  }}
+                >
+                  {t("gate.retry")}
+                </button>
+              </>
+            )}
+          </section>
+        </div>
+      </ConsoleProvider>
+    );
+  }
+
+  if (!signedIn) {
+    return (
+      <ConsoleProvider services={services}>
+        <LoginPage returnTo={view.page === "login" ? view.returnTo : undefined} />
+      </ConsoleProvider>
+    );
+  }
+
+  return (
+    <ConsoleProvider services={services}>
+      <div className={styles.shell}>
+        <aside className={styles.sidebar}>
+          <Brand />
+          <nav className={styles.navigation} aria-label={t("nav.label")}>
+            {menu.map(item => (
+              <a
+                key={item.page}
+                href={`#/${item.page}`}
+                aria-current={view.page === item.page ? "page" : undefined}
+                className={styles.navLink}
+              >
+                <span className={`${styles.icon} ${item.icon}`} aria-hidden="true" />
+                {t(item.labelKey)}
+              </a>
+            ))}
+          </nav>
+          <footer className={styles.sidebarFooter}>
+            <ConnectionStatus />
+            <p className="muted">
+              {t(authSnapshot.kind === "local" ? "mode.local" : "mode.token")}
+            </p>
+            {authSnapshot.kind === "token" && (
+              <button className="button text" type="button" onClick={signOut}>
+                {t("action.signOut")}
+              </button>
+            )}
+          </footer>
+        </aside>
+        <main className={styles.view} aria-label={label ?? t("nav.content")}>
+          <div className={styles.content}>{signedInContent(view, session, setSession)}</div>
+        </main>
+      </div>
+    </ConsoleProvider>
+  );
+}
+
+export function App() {
+  return <ConsoleApp backend={defaultBackend} />;
+}

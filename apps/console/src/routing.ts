@@ -1,0 +1,121 @@
+/**
+ * Hash routing for the console.
+ *
+ * The shell is a single page: every route is a hash so static hosting works
+ * without server-side rewrites. Path segments are decoded once and rejected
+ * when they contain path separators or are empty, so a route can never be
+ * confused with a storage path.
+ */
+
+export type View =
+  | { readonly page: "overview" }
+  | {
+      readonly page: "sessions";
+      readonly id?: string;
+      readonly tab?: string;
+      readonly runId?: string;
+    }
+  | { readonly page: "adapters"; readonly id?: string }
+  | { readonly page: "models" }
+  | { readonly page: "profiles"; readonly id?: string }
+  | { readonly page: "audit" }
+  | { readonly page: "login"; readonly returnTo?: string }
+  | { readonly page: "missing" };
+
+function safeId(encoded: string | undefined): string | null | undefined {
+  if (encoded === undefined) {
+    return undefined;
+  }
+  if (encoded === "") {
+    return null;
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+  return decoded.includes("/") || decoded.includes("\\") || decoded.trim().length === 0
+    ? null
+    : decoded;
+}
+
+/**
+ * Accepts a hash such as `#/sessions/alpha?tab=llm&run=run-1`. Unknown
+ * shapes resolve to `missing`; no input throws.
+ */
+export function resolveView(hash: string): View {
+  if (hash === "" || hash === "#") {
+    return { page: "overview" };
+  }
+  if (!hash.startsWith("#")) {
+    return { page: "missing" };
+  }
+  const [pathname = "", query = ""] = hash.slice(1).split("?", 2);
+  if (!pathname.startsWith("/")) {
+    return { page: "missing" };
+  }
+  const segments = pathname.slice(1).split("/");
+  const [page, encodedId, ...rest] = segments;
+
+  if (segments.length === 1 && page === "") {
+    return { page: "overview" };
+  }
+  if (page === "login") {
+    if (segments.length !== 1) {
+      return { page: "missing" };
+    }
+    const returnTo = new URLSearchParams(query).get("return");
+    return {
+      page: "login",
+      ...(returnTo !== null && isProtectedHash(returnTo)
+        ? { returnTo }
+        : {}),
+    };
+  }
+  if (rest.length > 0) {
+    return { page: "missing" };
+  }
+  const id = safeId(encodedId);
+  if (id === null) {
+    return { page: "missing" };
+  }
+
+  switch (page) {
+    case "overview":
+      return id === undefined ? { page } : { page: "missing" };
+    case "models":
+      return id === undefined ? { page } : { page: "missing" };
+    case "audit":
+      return id === undefined ? { page } : { page: "missing" };
+    case "adapters":
+    case "profiles":
+      return { page, ...(id === undefined ? {} : { id }) };
+    case "sessions": {
+      if (id === undefined) {
+        return { page };
+      }
+      const params = new URLSearchParams(query);
+      const tab = params.get("tab");
+      const runId = params.get("run");
+      return {
+        page,
+        id,
+        ...(tab === null || tab === "" ? {} : { tab }),
+        ...(runId === null || runId === "" ? {} : { runId }),
+      };
+    }
+    default:
+      return { page: "missing" };
+  }
+}
+
+/** A hash that a signed-in operator can be returned to after login. */
+export function isProtectedHash(hash: string): boolean {
+  if (!hash.startsWith("#/")) {
+    return false;
+  }
+  const view = resolveView(hash);
+  return view.page !== "missing" && view.page !== "login";
+}
+

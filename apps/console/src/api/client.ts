@@ -1,0 +1,844 @@
+/**
+ * Typed REST boundary for the control plane.
+ *
+ * Every request through this module carries the in-memory bearer token and
+ * state-changing requests carry an `Idempotency-Key`. Responses are parsed
+ * once here; pages receive typed wire views and never build URLs themselves.
+ *
+ * Success payloads are validated at this boundary; pages receive typed wire
+ * views and never build URLs themselves.
+ */
+
+import type {
+  AdapterOperationAccepted,
+  AgentProfileDraftView,
+  AgentProfileView,
+  AuditPageResponse,
+  CatalogEntryView,
+  ConnectionSchemaResponse,
+  ExecutionView,
+  HealthResponse,
+  PackageDetailView,
+  Paginated,
+  PlanOutcomeView,
+  ProviderCheckResultWire,
+  ProviderDraftWireView,
+  ProviderWireView,
+  RunDetailView,
+  RunView,
+  SessionDetailView,
+  SessionSpecView,
+  SessionStateView,
+  SkillSummaryView,
+  StandingOrderView,
+  StreamTicketResponse,
+  WorldStateView,
+  WorkingContextView,
+} from "@ludens/control-plane/api-types";
+import { API_PREFIX } from "@ludens/console/api/contract";
+import {
+  parseAuditPage,
+  parseCatalogEntry,
+  parseConnectionSchema,
+  parseExecution,
+  parseHealth,
+  parseInterrupt,
+  parseMessageAccepted,
+  parseNextMode,
+  parseOperationAccepted,
+  parsePackageDetail,
+  parsePaginated,
+  parsePlanResponse,
+  parseProfile,
+  parseProvider,
+  parseProviderCheck,
+  parseReflex,
+  parseRemoved,
+  parseRun,
+  parseRunDetail,
+  parseSessionDetail,
+  parseSessionState,
+  parseSkill,
+  parseTicket,
+  parseWorkspace,
+  parseWorld,
+} from "@ludens/console/api/validate";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: unknown;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: unknown
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
+}
+
+export type TicketResponse = StreamTicketResponse;
+
+export interface PageOptions {
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface RequestOptions {
+  readonly signal?: AbortSignal;
+  /** Overrides the stored credential for this request (used by login). */
+  readonly token?: string;
+}
+
+export interface WriteOptions extends RequestOptions {
+  /** Reused when retrying the same logical operation. */
+  readonly idempotencyKey?: string;
+}
+
+export interface ApiClientOptions {
+  readonly baseUrl?: string;
+  readonly getToken?: () => string | null;
+  readonly fetch?: typeof fetch;
+  readonly generateIdempotencyKey?: () => string;
+  /** Called once per 401 so the shell can clear the credential and views. */
+  readonly onUnauthorized?: () => void;
+}
+
+export interface ProfileSecretInput {
+  readonly apiKey?: string;
+}
+
+export interface ProviderSecretInput {
+  readonly apiKey?: string;
+}
+
+export interface ApiClient {
+  health(options?: RequestOptions): Promise<HealthResponse>;
+
+  listAdapters(
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<CatalogEntryView>>;
+  getAdapter(
+    packageId: string,
+    options?: RequestOptions
+  ): Promise<PackageDetailView>;
+  planAdapter(
+    packageId: string,
+    options?: RequestOptions
+  ): Promise<{ readonly plan: PlanOutcomeView }>;
+  connectionSchema(
+    packageId: string,
+    options?: RequestOptions
+  ): Promise<ConnectionSchemaResponse>;
+  installAdapter(
+    packageId: string,
+    options?: WriteOptions
+  ): Promise<AdapterOperationAccepted>;
+  enableAdapter(
+    packageId: string,
+    options?: WriteOptions
+  ): Promise<AdapterOperationAccepted>;
+  disableAdapter(
+    packageId: string,
+    options?: WriteOptions
+  ): Promise<AdapterOperationAccepted>;
+  uninstallAdapter(
+    packageId: string,
+    options?: WriteOptions
+  ): Promise<AdapterOperationAccepted>;
+  retryAdapter(
+    packageId: string,
+    options?: WriteOptions
+  ): Promise<AdapterOperationAccepted>;
+
+  listProviders(
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<ProviderWireView>>;
+  getProvider(
+    providerId: string,
+    options?: RequestOptions
+  ): Promise<ProviderWireView>;
+  createProvider(
+    provider: ProviderDraftWireView,
+    secret?: ProviderSecretInput,
+    options?: WriteOptions
+  ): Promise<ProviderWireView>;
+  updateProvider(
+    providerId: string,
+    revision: number,
+    provider: ProviderDraftWireView,
+    secret?: ProviderSecretInput,
+    options?: WriteOptions
+  ): Promise<ProviderWireView>;
+  deleteProvider(
+    providerId: string,
+    revision?: number,
+    options?: WriteOptions
+  ): Promise<{ readonly removed: boolean }>;
+  checkProvider(
+    providerId: string,
+    model: string,
+    options?: WriteOptions
+  ): Promise<ProviderCheckResultWire>;
+
+  listProfiles(
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<AgentProfileView>>;
+  getProfile(
+    profileId: string,
+    options?: RequestOptions
+  ): Promise<AgentProfileView>;
+  createProfile(
+    profile: AgentProfileDraftView,
+    secret?: ProfileSecretInput,
+    options?: WriteOptions
+  ): Promise<AgentProfileView>;
+  updateProfile(
+    profileId: string,
+    revision: number,
+    profile: AgentProfileDraftView,
+    secret?: ProfileSecretInput,
+    options?: WriteOptions
+  ): Promise<AgentProfileView>;
+  deleteProfile(
+    profileId: string,
+    revision?: number,
+    options?: WriteOptions
+  ): Promise<{ readonly removed: boolean }>;
+
+  listSessions(
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<SessionStateView>>;
+  createSession(
+    session: SessionSpecView,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  getSession(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<SessionDetailView>;
+  startSession(
+    sessionKey: string,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  pauseSession(
+    sessionKey: string,
+    interrupt?: boolean,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  resumeSession(
+    sessionKey: string,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  stopSession(
+    sessionKey: string,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  sendSessionMessage(
+    sessionKey: string,
+    content: string,
+    options?: WriteOptions
+  ): Promise<{
+    readonly accepted: boolean;
+    readonly trigger: string;
+    readonly annotation?: string;
+  }>;
+  setNextMode(
+    sessionKey: string,
+    mode: "fast" | "deliberate",
+    reason?: string,
+    options?: WriteOptions
+  ): Promise<{ readonly mode: string }>;
+  interruptSession(
+    sessionKey: string,
+    reason?: string,
+    options?: WriteOptions
+  ): Promise<{ readonly interrupted: boolean; readonly runId: string }>;
+
+  listRuns(
+    sessionKey: string,
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<RunView>>;
+  getRun(
+    sessionKey: string,
+    runId: string,
+    options?: RequestOptions
+  ): Promise<RunDetailView>;
+  listExecutions(
+    sessionKey: string,
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<ExecutionView>>;
+  getWorld(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<WorldStateView>;
+  listSkills(
+    sessionKey: string,
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<SkillSummaryView>>;
+  getWorkspace(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<{ readonly workspace: WorkingContextView | null }>;
+  listReflexes(
+    sessionKey: string,
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<Paginated<StandingOrderView>>;
+
+  listAudit(
+    page?: PageOptions,
+    options?: RequestOptions
+  ): Promise<AuditPageResponse>;
+
+  issueStreamTicket(
+    sessions: readonly string[],
+    options?: WriteOptions
+  ): Promise<TicketResponse>;
+}
+
+function queryString(
+  entries: Readonly<Record<string, string | number | undefined>>
+): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(entries)) {
+    if (value !== undefined) {
+      query.set(key, String(value));
+    }
+  }
+  const text = query.toString();
+  return text.length === 0 ? "" : `?${text}`;
+}
+
+function pageValues(page: PageOptions | undefined): {
+  limit?: number;
+  cursor?: string;
+} {
+  return {
+    ...(page?.limit === undefined ? {} : { limit: page.limit }),
+    ...(page?.cursor === undefined || page.cursor.length === 0
+      ? {}
+      : { cursor: page.cursor }),
+  };
+}
+
+function errorFromBody(
+  status: number,
+  body: unknown
+): ApiError {
+  if (typeof body === "object" && body !== null && "error" in body) {
+    const error = (body as { error?: unknown }).error;
+    if (typeof error === "object" && error !== null) {
+      const code = (error as { code?: unknown }).code;
+      const message = (error as { message?: unknown }).message;
+      const details = (error as { details?: unknown }).details;
+      if (typeof code === "string") {
+        return new ApiError(
+          status,
+          code,
+          typeof message === "string" ? message : code,
+          details
+        );
+      }
+    }
+  }
+  return new ApiError(
+    status,
+    "invalid_response",
+    `the control plane returned status ${status}`
+  );
+}
+
+function defaultIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `console-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+export function createApiClient(options: ApiClientOptions = {}): ApiClient {
+  const baseUrl = options.baseUrl ?? "";
+  const getToken = options.getToken ?? (() => null);
+  const fetchImpl = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const generateKey = options.generateIdempotencyKey ?? defaultIdempotencyKey;
+
+  const request = async <T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    parse: (body: unknown) => T,
+    input: {
+      readonly body?: unknown;
+      readonly query?: string;
+      readonly signal?: AbortSignal;
+      readonly token?: string;
+      readonly idempotencyKey?: string;
+    } = {}
+  ): Promise<T> => {
+    const headers: Record<string, string> = {
+      accept: "application/json",
+    };
+    const token = input.token ?? getToken();
+    if (token !== null && token.length > 0) {
+      headers.authorization = `Bearer ${token}`;
+    }
+    if (input.body !== undefined) {
+      headers["content-type"] = "application/json";
+    }
+    if (method !== "GET") {
+      headers["idempotency-key"] = input.idempotencyKey ?? generateKey();
+    }
+
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}${input.query ?? ""}`, {
+        method,
+        headers,
+        ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      throw new ApiError(
+        0,
+        "network_error",
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+
+    const text = await response.text();
+    let parsed: unknown;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new ApiError(
+          response.status,
+          "invalid_response",
+          "the control plane returned malformed JSON"
+        );
+      }
+    }
+    if (!response.ok) {
+      if (response.status === 401) {
+        options.onUnauthorized?.();
+      }
+      throw errorFromBody(response.status, parsed);
+    }
+    try {
+      return parse(parsed);
+    } catch (error) {
+      throw new ApiError(
+        response.status,
+        "invalid_response",
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+  };
+
+  const readOptions = (options: RequestOptions | undefined) => ({
+    ...(options?.signal === undefined ? {} : { signal: options.signal }),
+    ...(options?.token === undefined ? {} : { token: options.token }),
+  });
+  const writeOptions = (options: WriteOptions | undefined) => ({
+    ...readOptions(options),
+    ...(options?.idempotencyKey === undefined
+      ? {}
+      : { idempotencyKey: options.idempotencyKey }),
+  });
+  const pageQuery = (page: PageOptions | undefined): string =>
+    queryString(pageValues(page));
+
+  return {
+    health(options) {
+      return request<HealthResponse>(
+        "GET",
+        `${API_PREFIX}/health`,
+        parseHealth,
+        readOptions(options)
+      );
+    },
+
+    listAdapters(page, options) {
+      return request<Paginated<CatalogEntryView>>(
+        "GET",
+        `${API_PREFIX}/adapters`,
+        parsePaginated(parseCatalogEntry),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getAdapter(packageId, options) {
+      return request<PackageDetailView>(
+        "GET",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}`,
+        parsePackageDetail,
+        readOptions(options)
+      );
+    },
+    planAdapter(packageId, options) {
+      return request<{ plan: PlanOutcomeView }>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/plan`,
+        parsePlanResponse,
+        writeOptions(options)
+      );
+    },
+    connectionSchema(packageId, options) {
+      return request<ConnectionSchemaResponse>(
+        "GET",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/connection-schema`,
+        parseConnectionSchema,
+        readOptions(options)
+      );
+    },
+    installAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/install`,
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+    enableAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/enable`,
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+    disableAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/disable`,
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+    uninstallAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/uninstall`,
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+    retryAdapter(packageId, options) {
+      return request<AdapterOperationAccepted>(
+        "POST",
+        `${API_PREFIX}/adapters/${encodeURIComponent(packageId)}/retry`,
+        parseOperationAccepted,
+        writeOptions(options)
+      );
+    },
+
+    listProviders(page, options) {
+      return request<Paginated<ProviderWireView>>(
+        "GET",
+        `${API_PREFIX}/providers`,
+        parsePaginated(parseProvider),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getProvider(providerId, options) {
+      return request<ProviderWireView>(
+        "GET",
+        `${API_PREFIX}/providers/${encodeURIComponent(providerId)}`,
+        parseProvider,
+        readOptions(options)
+      );
+    },
+    createProvider(provider, secret, options) {
+      return request<ProviderWireView>(
+        "POST",
+        `${API_PREFIX}/providers`,
+        parseProvider,
+        {
+          ...writeOptions(options),
+          body: { provider, ...(secret === undefined ? {} : { secret }) },
+        }
+      );
+    },
+    updateProvider(providerId, revision, provider, secret, options) {
+      return request<ProviderWireView>(
+        "PUT",
+        `${API_PREFIX}/providers/${encodeURIComponent(providerId)}`,
+        parseProvider,
+        {
+          ...writeOptions(options),
+          body: {
+            revision,
+            provider,
+            ...(secret === undefined ? {} : { secret }),
+          },
+        }
+      );
+    },
+    deleteProvider(providerId, revision, options) {
+      return request<{ removed: boolean }>(
+        "DELETE",
+        `${API_PREFIX}/providers/${encodeURIComponent(providerId)}`,
+        parseRemoved,
+        {
+          ...writeOptions(options),
+          query: queryString({ revision }),
+        }
+      );
+    },
+    checkProvider(providerId, model, options) {
+      return request<ProviderCheckResultWire>(
+        "POST",
+        `${API_PREFIX}/providers/${encodeURIComponent(providerId)}/check`,
+        parseProviderCheck,
+        { ...writeOptions(options), body: { model } }
+      );
+    },
+
+    listProfiles(page, options) {
+      return request<Paginated<AgentProfileView>>(
+        "GET",
+        `${API_PREFIX}/profiles`,
+        parsePaginated(parseProfile),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getProfile(profileId, options) {
+      return request<AgentProfileView>(
+        "GET",
+        `${API_PREFIX}/profiles/${encodeURIComponent(profileId)}`,
+        parseProfile,
+        readOptions(options)
+      );
+    },
+    createProfile(profile, secret, options) {
+      return request<AgentProfileView>(
+        "POST",
+        `${API_PREFIX}/profiles`,
+        parseProfile,
+        {
+          ...writeOptions(options),
+          body: { profile, ...(secret === undefined ? {} : { secret }) },
+        }
+      );
+    },
+    updateProfile(profileId, revision, profile, secret, options) {
+      return request<AgentProfileView>(
+        "PUT",
+        `${API_PREFIX}/profiles/${encodeURIComponent(profileId)}`,
+        parseProfile,
+        {
+          ...writeOptions(options),
+          body: {
+            revision,
+            profile,
+            ...(secret === undefined ? {} : { secret }),
+          },
+        }
+      );
+    },
+    deleteProfile(profileId, revision, options) {
+      return request<{ removed: boolean }>(
+        "DELETE",
+        `${API_PREFIX}/profiles/${encodeURIComponent(profileId)}`,
+        parseRemoved,
+        {
+          ...writeOptions(options),
+          query: queryString({ revision }),
+        }
+      );
+    },
+
+    listSessions(page, options) {
+      return request<Paginated<SessionStateView>>(
+        "GET",
+        `${API_PREFIX}/sessions`,
+        parsePaginated(parseSessionState),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    createSession(session, options) {
+      return request<SessionStateView>(
+        "POST",
+        `${API_PREFIX}/sessions`,
+        parseSessionState,
+        {
+          ...writeOptions(options),
+          body: { session },
+        }
+      );
+    },
+    getSession(sessionKey, options) {
+      return request<SessionDetailView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}`,
+        parseSessionDetail,
+        readOptions(options)
+      );
+    },
+    startSession(sessionKey, options) {
+      return request<SessionStateView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/start`,
+        parseSessionState,
+        writeOptions(options)
+      );
+    },
+    pauseSession(sessionKey, interrupt, options) {
+      return request<SessionStateView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/pause`,
+        parseSessionState,
+        {
+          ...writeOptions(options),
+          body: interrupt === undefined ? {} : { interrupt },
+        }
+      );
+    },
+    resumeSession(sessionKey, options) {
+      return request<SessionStateView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/resume`,
+        parseSessionState,
+        writeOptions(options)
+      );
+    },
+    stopSession(sessionKey, options) {
+      return request<SessionStateView>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/stop`,
+        parseSessionState,
+        writeOptions(options)
+      );
+    },
+    sendSessionMessage(sessionKey, content, options) {
+      return request<{
+        accepted: boolean;
+        trigger: string;
+        annotation?: string;
+      }>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/messages`,
+        parseMessageAccepted,
+        { ...writeOptions(options), body: { content } }
+      );
+    },
+    setNextMode(sessionKey, mode, reason, options) {
+      return request<{ mode: string }>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/next-mode`,
+        parseNextMode,
+        {
+          ...writeOptions(options),
+          body: {
+            mode,
+            ...(reason === undefined ? {} : { reason }),
+          },
+        }
+      );
+    },
+    interruptSession(sessionKey, reason, options) {
+      return request<{ interrupted: boolean; runId: string }>(
+        "POST",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/interrupt`,
+        parseInterrupt,
+        {
+          ...writeOptions(options),
+          body: reason === undefined ? {} : { reason },
+        }
+      );
+    },
+
+    listRuns(sessionKey, page, options) {
+      return request<Paginated<RunView>>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/runs`,
+        parsePaginated(parseRun),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getRun(sessionKey, runId, options) {
+      return request<RunDetailView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/runs/${encodeURIComponent(runId)}`,
+        parseRunDetail,
+        readOptions(options)
+      );
+    },
+    listExecutions(sessionKey, page, options) {
+      return request<Paginated<ExecutionView>>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/executions`,
+        parsePaginated(parseExecution),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getWorld(sessionKey, options) {
+      return request<WorldStateView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/world`,
+        parseWorld,
+        readOptions(options)
+      );
+    },
+    listSkills(sessionKey, page, options) {
+      return request<Paginated<SkillSummaryView>>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/skills`,
+        parsePaginated(parseSkill),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getWorkspace(sessionKey, options) {
+      return request<{ workspace: WorkingContextView | null }>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/workspace`,
+        parseWorkspace,
+        readOptions(options)
+      );
+    },
+    listReflexes(sessionKey, page, options) {
+      return request<Paginated<StandingOrderView>>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/reflexes`,
+        parsePaginated(parseReflex),
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+
+    listAudit(page, options) {
+      return request<AuditPageResponse>(
+        "GET",
+        `${API_PREFIX}/audit`,
+        parseAuditPage,
+        { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+
+    issueStreamTicket(sessions, options) {
+      return request<TicketResponse>(
+        "POST",
+        `${API_PREFIX}/stream-ticket`,
+        parseTicket,
+        { ...writeOptions(options), body: { sessions } }
+      );
+    },
+  };
+}

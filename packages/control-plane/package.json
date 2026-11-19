@@ -10,6 +10,7 @@
     "./api-types": "./src/api-types.ts",
     "./app": "./src/app.ts",
     "./audit": "./src/audit.ts",
+    "./audit-routes": "./src/audit-routes.ts",
     "./auth": "./src/auth.ts",
     "./cli": "./src/cli.ts",
     "./config": "./src/config.ts",

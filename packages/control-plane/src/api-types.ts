@@ -2,7 +2,9 @@
  * Wire types shared by the control plane and the web console.
  *
  * The shapes here are transport contracts only. They carry no gameplay
- * decisions and never contain credentials.
+ * decisions and never contain credentials. They are intentionally
+ * self-contained: importing composition source types would drag Node-only
+ * modules into the browser type check.
  */
 
 import packageJson from "../package.json" with { type: "json" };
@@ -18,12 +20,33 @@ export interface ApiErrorBody {
   };
 }
 
+export interface Paginated<T> {
+  readonly items: readonly T[];
+  readonly nextCursor?: string;
+}
+
+export interface StreamTicketResponse {
+  readonly ticket: string;
+  readonly expiresAt: number;
+  readonly sessions: readonly string[];
+}
+
+export interface HealthSessionSummary {
+  readonly sessionKey: string;
+  readonly phase: string;
+  readonly packageId: string;
+}
+
 export interface HealthResponse {
   readonly status: "ok";
   readonly version: string;
   readonly uptimeMs: number;
-  /** Opaque per-Session summaries supplied by the composition layer (F4-T3). */
-  readonly sessions: readonly unknown[];
+  /** Per-Session summaries supplied by the composition layer (F4-T3). */
+  readonly sessions: readonly HealthSessionSummary[];
+  readonly packages?: number;
+  readonly sessionCount?: number;
+  readonly gate?: string;
+  readonly activeRuns?: number;
 }
 
 export interface AuditEntryBody {
@@ -34,4 +57,733 @@ export interface AuditEntryBody {
   readonly params?: unknown;
   readonly result: { readonly ok: boolean; readonly code?: string };
   readonly requestId?: string;
+}
+
+export interface AuditPageResponse {
+  readonly items: readonly AuditEntryBody[];
+  readonly nextCursor?: string;
+  /** Audit lines that were not valid entries and were skipped. */
+  readonly skipped?: number;
+}
+
+export type PackageStateView =
+  | "available"
+  | "installing"
+  | "install_failed"
+  | "installed"
+  | "enabled"
+  | "uninstalling"
+  | "uninstall_failed";
+
+export interface PackageAllowlistEntryView {
+  readonly approvedAt: string;
+  readonly approvedBy: string;
+  readonly digest: string;
+}
+
+export interface PackageStepView {
+  readonly step: string;
+  readonly status: "done" | "skipped" | "failed";
+  readonly at: string;
+  readonly evidenceRef?: string;
+  readonly error?: string;
+}
+
+export interface PackageBaseRegistrationView {
+  readonly skillRef: {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+  };
+  readonly registrationId: string;
+  readonly releaseStatus: string;
+}
+
+export interface PackageRecordView {
+  readonly packageId: string;
+  readonly packageVersion: string;
+  readonly adapterId: string;
+  readonly moduleId: string;
+  readonly runtimeVersion: string;
+  readonly moduleDigest: string;
+  readonly manifestDigest: string;
+  readonly state: PackageStateView;
+  readonly steps: readonly PackageStepView[];
+  readonly allowlist?: PackageAllowlistEntryView;
+  readonly knowledgeDomains: readonly string[];
+  readonly contractRefs: readonly string[];
+  readonly baseRegistrations: readonly PackageBaseRegistrationView[];
+  readonly history: readonly {
+    readonly action: string;
+    readonly at: string;
+    readonly by: string;
+    readonly result: string;
+  }[];
+}
+
+export interface CatalogEntryView {
+  readonly packageId: string;
+  readonly packageVersion: string;
+  readonly adapterId: string;
+  readonly gameId: string;
+  readonly moduleId: string;
+  readonly runtimeVersion: string;
+  readonly moduleDigest: string;
+  readonly manifestDigest: string;
+  readonly state: PackageStateView;
+  readonly allowlist: PackageAllowlistEntryView | null;
+  readonly upgradeAvailable: boolean;
+}
+
+export interface InstallPlanView {
+  readonly packageId: string;
+  readonly packageVersion: string;
+  readonly adapterId: string;
+  readonly gameId: string;
+  readonly moduleId: string;
+  readonly runtimeVersion: string;
+  readonly moduleDigest: string;
+  readonly manifestDigest: string;
+  readonly manifest: {
+    readonly skillNamespace?: string;
+    readonly game?: { readonly gameId?: string };
+    readonly assets?: {
+      readonly knowledge?: readonly unknown[];
+      readonly contracts?: readonly unknown[];
+      readonly skills?: {
+        readonly base?: readonly unknown[];
+        readonly derived?: readonly unknown[];
+      };
+      readonly observationContracts?: readonly unknown[];
+      readonly eventContracts?: readonly unknown[];
+    };
+    readonly provenance?: {
+      readonly publisher?: string;
+      readonly source?: string;
+      readonly builtAt?: string;
+    };
+  };
+  readonly knowledgeDomains: readonly {
+    readonly domainId: string;
+    readonly title?: string;
+    readonly description?: string;
+  }[];
+  readonly knowledge: readonly unknown[];
+  readonly contracts: readonly unknown[];
+  readonly baseSkills: readonly unknown[];
+  readonly observationContracts: readonly unknown[];
+  readonly eventContracts: readonly unknown[];
+  readonly integrity: { readonly files: number; readonly verified: number };
+  readonly allowlist: {
+    readonly runtimeTrusted: boolean;
+    readonly approved: boolean;
+    readonly digest?: string;
+  };
+}
+
+export type PlanOutcomeView =
+  | { readonly ok: true; readonly plan: InstallPlanView }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly step: string;
+      readonly reason: string;
+    };
+
+export interface PackageRegistrationView {
+  readonly ref: {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+  };
+  readonly registrationId: string;
+  readonly recordedReleaseStatus: string;
+  readonly currentReleaseStatus: string;
+}
+
+export interface PackageDetailView {
+  readonly packageId: string;
+  readonly record: PackageRecordView | null;
+  readonly catalog: CatalogEntryView | null;
+  readonly plan: PlanOutcomeView;
+  readonly registrations: readonly PackageRegistrationView[];
+  /** `null` means the Registry read failed; never reported as zero. */
+  readonly affectedDerivedSkills: number | null;
+}
+
+export interface ConnectionSchemaResponse {
+  readonly packageId: string;
+  readonly adapterId: string;
+  readonly schema: Readonly<Record<string, unknown>>;
+  readonly secretFields: readonly string[];
+}
+
+export interface AdapterOperationAccepted {
+  readonly operationId: string;
+  readonly status: string;
+}
+
+export type ProviderKindView = "openai-compatible" | "deepseek";
+
+export interface ProviderWireView {
+  readonly providerId: string;
+  readonly kind: ProviderKindView;
+  readonly baseUrl: string;
+  readonly extraHeaders?: Readonly<Record<string, string>>;
+  readonly reasoningEffort?: "low" | "medium" | "high" | "max";
+  readonly createdAt: string;
+  readonly revision: number;
+  readonly hasApiKey: boolean;
+  /** Display-only mask; never the full credential. */
+  readonly apiKeyMask?: string;
+}
+
+export interface ProviderDraftWireView {
+  readonly providerId: string;
+  readonly kind: ProviderKindView;
+  readonly baseUrl: string;
+  readonly extraHeaders?: Readonly<Record<string, string>>;
+  readonly reasoningEffort?: "low" | "medium" | "high" | "max";
+}
+
+export type ProviderCheckResultWire =
+  | {
+      readonly ok: true;
+      readonly latencyMs: number;
+      readonly finishReason: string;
+      readonly usage?: unknown;
+    }
+  | {
+      readonly ok: false;
+      readonly latencyMs: number;
+      readonly code: string;
+      readonly message: string;
+      readonly retryable?: boolean;
+    };
+
+export type MemoryScopeView = "per_world" | "shared_across_worlds";
+
+export interface ProviderConfigRefView {
+  readonly providerId: string;
+  readonly baseUrl?: string;
+}
+
+export interface ReasoningTemplateView {
+  readonly reasoning?: { readonly enabled: boolean; readonly effort?: string };
+  readonly maxModelCalls?: number;
+  readonly maxToolCalls?: number;
+  readonly maxDurationMs?: number;
+  readonly maxOutputTokens?: number;
+  readonly [key: string]: unknown;
+}
+
+export interface AgentProfileView {
+  readonly profileId: string;
+  readonly displayName: string;
+  /** Identity and temperament only; never parsed or rewritten. */
+  readonly persona: string;
+  readonly locale?: string;
+  readonly models: {
+    readonly provider: ProviderConfigRefView;
+    readonly fast: string;
+    readonly deliberate: string;
+    readonly fastTemplate?: ReasoningTemplateView;
+    readonly deliberateTemplate?: ReasoningTemplateView;
+  };
+  readonly memoryScope: MemoryScopeView;
+  readonly createdAt: string;
+  readonly revision: number;
+  readonly hasApiKey: boolean;
+}
+
+export interface AgentProfileDraftView {
+  readonly profileId: string;
+  readonly displayName: string;
+  readonly persona: string;
+  readonly locale?: string;
+  readonly models: {
+    readonly provider: ProviderConfigRefView;
+    readonly fast: string;
+    readonly deliberate: string;
+    readonly fastTemplate?: ReasoningTemplateView;
+    readonly deliberateTemplate?: ReasoningTemplateView;
+  };
+  readonly memoryScope: MemoryScopeView;
+}
+
+export interface TimeIntervalView {
+  readonly from: number;
+  readonly to?: number;
+}
+
+export type MemoryPartitionView =
+  | { readonly kind: "world"; readonly profileId: string; readonly worldKey: string }
+  | { readonly kind: "shared"; readonly profileId: string };
+
+export interface AdapterWorldIdentityView {
+  readonly worldKey: string;
+  readonly worldId: string;
+  readonly generation: string;
+}
+
+export interface SessionStateView {
+  readonly sessionKey: string;
+  readonly phase: string;
+  readonly coreSessionId?: string;
+  readonly profileId: string;
+  readonly profileRevision: number;
+  readonly packageId: string;
+  readonly worldKey: string;
+  readonly memoryPartition: MemoryPartitionView;
+  readonly world: AdapterWorldIdentityView;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly lastObservedAt?: number;
+  readonly pausedIntervals: readonly TimeIntervalView[];
+  readonly offlineIntervals: readonly TimeIntervalView[];
+  readonly briefDelivered: boolean;
+  readonly lastRunEndedAt?: number;
+  readonly lastError?: string;
+}
+
+export interface SessionBriefView {
+  readonly goal?: {
+    readonly description: string;
+    readonly constraints?: readonly string[];
+  };
+  readonly note?: string;
+}
+
+export interface SessionLimitsView {
+  readonly maxRunsPerHour?: number;
+  readonly maxTokensPerHour?: number;
+  readonly maxCostPerDay?: number;
+  readonly maxConsecutiveFailedRuns?: number;
+  readonly maxPendingEvents?: number;
+}
+
+export interface SessionGrantsView {
+  readonly allowedNamespaces: readonly string[];
+  readonly effectLimits?: Readonly<Record<string, number>>;
+}
+
+export interface DriverConfigView {
+  readonly idleHeartbeatSeconds?: number;
+  readonly maxIdleHeartbeatSeconds?: number;
+  readonly modeDefaults?: Readonly<Record<string, "fast" | "deliberate">>;
+  readonly reflexEnabled?: boolean;
+  readonly reflexCooldownSeconds?: number;
+}
+
+export interface SessionSpecView {
+  readonly sessionKey: string;
+  readonly profileId: string;
+  readonly profileRevision: number;
+  readonly packageId: string;
+  readonly connection: unknown;
+  readonly worldKey: string;
+  readonly brief?: SessionBriefView;
+  readonly limits: SessionLimitsView;
+  readonly grants: SessionGrantsView;
+  readonly driver: DriverConfigView;
+  readonly memoryPartition?: MemoryPartitionView;
+  readonly createdAt?: string;
+  readonly revision?: number;
+}
+
+export interface DriverStatusView {
+  readonly active: boolean;
+  readonly limited: boolean;
+  readonly lastRunEndedAt: number | null;
+  readonly pendingMissedWakeups: number;
+  readonly runsThisWindow: number;
+  readonly lastError: string | null;
+}
+
+export interface ActiveRunView {
+  readonly runId: string;
+  readonly turnId?: string;
+  readonly reasoningMode?: string;
+  readonly status?: string;
+}
+
+export interface SessionDetailView {
+  readonly state: SessionStateView;
+  readonly spec: SessionSpecView | null;
+  readonly driver: DriverStatusView | null;
+  readonly mode: "fast" | "deliberate" | null;
+  readonly counters: {
+    readonly runsThisWindow: number;
+    readonly activeRun: ActiveRunView | null;
+    readonly openExecutions: number;
+  };
+  readonly limits: {
+    readonly maxRunsPerHour: number;
+    readonly maxTokensPerHour: number | null;
+    readonly maxCostPerDay: number | null;
+  } | null;
+}
+
+export interface RunTriggerView {
+  readonly type: string;
+  readonly reason?: string | null;
+  readonly annotation?: string;
+  readonly externalExecutionId?: string;
+  readonly event?: unknown;
+}
+
+export interface RunUsageView {
+  readonly available: boolean;
+  readonly reason?: string;
+}
+
+export interface RunView {
+  readonly id: string;
+  readonly sessionId?: string;
+  readonly turnId: string;
+  readonly reasoningMode: string;
+  readonly modeDecisionSource?: string;
+  readonly status: string;
+  readonly modelCallCount: number;
+  readonly toolCallCount: number;
+  readonly createdAt: number;
+  readonly startedAt?: number;
+  readonly finishedAt?: number;
+  readonly failure?: { readonly code?: string; readonly message?: string };
+  readonly trigger: RunTriggerView | null;
+  readonly usage: RunUsageView;
+}
+
+export interface TranscriptToolCallView {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments?: unknown;
+}
+
+export interface TranscriptMessageView {
+  readonly id?: string;
+  readonly role: string;
+  readonly content?: string;
+  readonly createdAt?: number;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly toolCalls?: readonly TranscriptToolCallView[];
+  readonly toolCallId?: string;
+}
+
+export interface TranscriptEntryView {
+  readonly sequence: number;
+  readonly message: TranscriptMessageView;
+  readonly appendedAt: number;
+}
+
+export interface RunDetailView {
+  readonly run: RunView;
+  readonly transcript: readonly TranscriptEntryView[];
+  readonly transcriptScope: "run" | "session_recent";
+  readonly contextSnapshot: unknown;
+  readonly contextTrace:
+    | { readonly available: true }
+    | { readonly available: false; readonly reason: string };
+}
+
+export interface ExecutionRefView {
+  readonly externalExecutionId: string;
+  readonly sessionId?: string;
+  readonly turnId?: string;
+  readonly runId?: string;
+  readonly toolCallId?: string;
+  readonly capability?: string;
+  readonly status?: string;
+  readonly startedAt?: number;
+  readonly updatedAt?: number;
+}
+
+export interface ExecutionJournalView {
+  readonly phase?: string;
+  readonly capability?: string;
+  readonly version?: number;
+  readonly createdAt?: number;
+  readonly updatedAt?: number;
+  readonly lastKnown?: unknown;
+  readonly lastIssue?: { readonly code: string; readonly message: string };
+  readonly progressHistory?: unknown;
+}
+
+export interface ExecutionView {
+  readonly ref: ExecutionRefView;
+  readonly journal: ExecutionJournalView | null;
+}
+
+export interface ResourceIssueView {
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface ResourceDiagnosticsView {
+  readonly completeness?: string;
+  readonly failedProviderIds?: readonly string[];
+  readonly notQueriedProviderIds?: readonly string[];
+  readonly truncated?: boolean;
+  readonly issues?: readonly ResourceIssueView[];
+  readonly nextCursor?: string;
+}
+
+export interface WorldStateItemView {
+  readonly subject?: Readonly<Record<string, unknown>>;
+  readonly property?: string;
+  readonly state?: Readonly<Record<string, unknown>>;
+  readonly ref?: unknown;
+}
+
+export interface WorldStateView {
+  readonly worldId: string;
+  readonly generation: string;
+  readonly revision: string;
+  readonly items: readonly WorldStateItemView[];
+  readonly summary: string;
+  readonly diagnostics?: ResourceDiagnosticsView;
+}
+
+export interface SkillReleaseView {
+  readonly releaseId: string;
+  readonly status: string;
+  readonly publishedAt: number;
+}
+
+export interface SkillSummaryView {
+  readonly kind?: string;
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly contentHash: string;
+  readonly candidateRevision?: number;
+  readonly releases: readonly SkillReleaseView[] | null;
+}
+
+export interface WorkingContextFindingView {
+  readonly statement: string;
+  readonly kind?: string;
+  readonly evidenceRefs?: readonly string[];
+}
+
+export interface WorkingContextConstraintView {
+  readonly text: string;
+  readonly evidenceRefs?: readonly string[];
+}
+
+export interface WorkingContextView {
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly revision: number;
+  readonly taskRef?: string;
+  readonly lifecycle?: string;
+  readonly summary?: string;
+  readonly findings?: readonly WorkingContextFindingView[];
+  readonly constraints?: readonly WorkingContextConstraintView[];
+  readonly uncertainties?: readonly string[];
+  readonly conflicts?: readonly string[];
+  readonly createdAt?: number;
+  readonly updatedAt?: number;
+}
+
+export interface StandingOrderView {
+  readonly id: string;
+  readonly eventType: string;
+  readonly skill?: {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+  };
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly maxTriggers: number;
+  readonly cooldownSeconds: number;
+  readonly triggerCount: number;
+  readonly lastTriggeredAt?: number;
+}
+
+export type ControlEventTypeView =
+  | "session.state"
+  | "run.started"
+  | "run.finished"
+  | "model.call"
+  | "model.output"
+  | "context.built"
+  | "tool.batch"
+  | "execution.progress"
+  | "execution.result"
+  | "event.decision"
+  | "world.ingest"
+  | "driver.tick"
+  | "package.lifecycle"
+  | "gate.state"
+  | "adapter.health"
+  | "skill.lifecycle"
+  | "gap";
+
+export interface SessionStateEventView {
+  readonly sessionKey: string;
+  readonly phase: string;
+  readonly change: string;
+}
+
+export interface RunStartedEventView {
+  readonly runId: string;
+  readonly turnId: string;
+  readonly trigger: RunTriggerView | null;
+  readonly reasoningMode: string;
+  readonly modeDecisionSource: string | null;
+  readonly startedAt: number | null;
+}
+
+export interface RunFinishedEventView {
+  readonly runId: string;
+  readonly status: string;
+  readonly modelCallCount: number;
+  readonly toolCallCount: number;
+  readonly durationMs: number | null;
+  readonly failure: { readonly code?: string; readonly message: string } | null;
+}
+
+export interface ModelOutputEventView {
+  readonly runId: string;
+  readonly content?: string;
+  readonly toolCalls: readonly { readonly id: string; readonly name: string }[];
+}
+
+export interface ModelCallEventView {
+  readonly phase: "before" | "after";
+  readonly model?: string;
+  readonly messageCount?: number;
+  readonly toolCount?: number;
+  readonly maxOutputTokens?: number;
+  readonly durationMs?: number;
+  readonly outcome?:
+    | {
+        readonly outcome: "success";
+        readonly value: {
+          readonly finishReason?: string;
+          readonly usage?: {
+            readonly inputTokens?: number;
+            readonly outputTokens?: number;
+            readonly totalTokens?: number;
+            readonly cacheReadTokens?: number;
+            readonly cacheMissTokens?: number;
+            readonly cacheWriteTokens?: number;
+          };
+        };
+      }
+    | { readonly outcome: "error"; readonly errorCode: string }
+    | { readonly outcome: "cancelled"; readonly reasonCode?: string };
+  readonly ttftMs: number | null;
+}
+
+export interface ContextBuiltEventView {
+  readonly modelCallId?: string;
+  readonly durationMs?: number;
+  readonly outcome?: unknown;
+  readonly perSourceTrace: null;
+  readonly selectedEntryCount?: number;
+  readonly documentRefCount?: number;
+  readonly estimatedInputTokens?: number;
+  readonly truncated?: boolean;
+}
+
+export interface ToolBatchEventView {
+  readonly phase: "before" | "after";
+  readonly callCount?: number;
+  readonly toolNames?: readonly string[];
+  readonly durationMs?: number;
+  readonly statusCounts?: Readonly<Record<string, number>>;
+  readonly argumentSummaries: null;
+}
+
+export interface ExecutionEventView {
+  readonly eventId?: string;
+  readonly executionId: string;
+  readonly revision?: number;
+  readonly occurredAt?: number;
+  readonly type?: string;
+  readonly summary?: string;
+  readonly status?: string;
+  readonly resultRefs?: readonly string[];
+}
+
+export interface ExecutionProgressEventView extends ExecutionEventView {
+  readonly type: "progress" | "important_event";
+}
+
+export interface ExecutionResultEventView extends ExecutionEventView {
+  readonly type: "completed" | "failed" | "cancelled";
+}
+
+export interface EventDecisionView {
+  readonly eventCount: number;
+  readonly eventIds: readonly string[];
+  readonly handling: string;
+  readonly urgency: string;
+  readonly wakeup: boolean;
+  readonly deferred: boolean;
+}
+
+export interface WorldIngestEventView {
+  readonly revision?: unknown;
+  readonly accepted?: number;
+  readonly duplicate?: number;
+  readonly late?: number;
+  readonly rejected?: number;
+  readonly failed?: number;
+  readonly conflicts?: number;
+  readonly issueCodes?: readonly string[];
+  readonly reason?: unknown;
+  readonly error?: unknown;
+}
+
+export interface DriverTickEventView {
+  readonly type: string;
+  readonly reason?: string | null;
+}
+
+export interface PackageLifecycleEventView {
+  readonly operationId: string;
+  readonly kind: string;
+  readonly packageId: string;
+  readonly actor: string;
+  readonly status: string;
+  readonly startedAt: number;
+  readonly finishedAt: number | null;
+  readonly error: string | null;
+  readonly result: {
+    readonly ok: unknown;
+    readonly code: unknown;
+    readonly step: unknown;
+  } | null;
+}
+
+export interface GateStateEventView {
+  readonly state: string;
+  readonly activeRuns: number;
+}
+
+export interface AdapterHealthEventView {
+  readonly state: string;
+  readonly since?: number;
+  readonly detail?: string;
+}
+
+export interface SkillLifecycleEventView {
+  readonly observationId?: string;
+  readonly source?: string;
+  readonly operation?: string;
+  readonly ref?: unknown;
+  readonly objectId?: unknown;
+  readonly recordedAt?: number;
+  readonly status?: string;
+  readonly mutationId?: string;
+  readonly executionId?: string;
+}
+
+export interface GapEventView {
+  readonly since: number;
+  readonly reason: string;
 }

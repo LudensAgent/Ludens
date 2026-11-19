@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "workspaces": [
+    "apps/console",
     "packages/capabilities",
     "packages/cognitive-resources",
     "packages/composition",
