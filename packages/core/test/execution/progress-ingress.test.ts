@@ -1533,3 +1533,298 @@ test("a terminal is scheduled globally ahead of continuously refilled lanes", as
   );
   await ingress.shutdown();
 });
+
+test("an exact duplicate terminal is ignored once", async () => {
+  const terminals: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (event.type === "completed") terminals.push(event.executionId);
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(terminalEvent("exec_dup_terminal"));
+  ingress.push(terminalEvent("exec_dup_terminal"));
+  await waitFor(() => terminals.length > 0);
+  await waitFor(() => ingress.metrics().pendingEvents === 0);
+  assert.deepEqual(terminals, ["exec_dup_terminal"]);
+  assert.equal(ingress.metrics().pendingExecutions, 0);
+  await ingress.shutdown();
+});
+
+test("a later terminal is delivered to the control lane, not the terminal slot", async () => {
+  const terminals: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (
+        event.type === "completed" ||
+        event.type === "failed" ||
+        event.type === "cancelled"
+      ) {
+        terminals.push(event.type);
+      }
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(terminalEvent("exec_conflict_terminal"));
+  ingress.push({
+    ...terminalEvent("exec_conflict_terminal"),
+    eventId: "progress:exec_conflict_terminal:failed",
+    type: "failed",
+    summary: "failed later",
+  });
+  ingress.push({
+    ...terminalEvent("exec_conflict_terminal"),
+    eventId: "progress:exec_conflict_terminal:cancelled",
+    type: "cancelled",
+    summary: "cancelled later",
+  });
+  await waitFor(() => terminals.length > 0);
+  await waitFor(() => ingress.metrics().pendingEvents === 0);
+  // P6 owns terminal_conflict; the ingress only guarantees these later facts
+  // reach the control lane without reopening the terminal slot or spinning.
+  assert.deepEqual(terminals, ["completed", "failed", "cancelled"]);
+  assert.equal(ingress.metrics().terminalFailures, 0);
+  assert.equal(ingress.metrics().pendingExecutions, 0);
+  await ingress.shutdown();
+});
+
+test("a duplicate terminal after the mailbox shell was dropped is not re-admitted", async () => {
+  const terminals: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (event.type === "completed") terminals.push(event.executionId);
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(terminalEvent("exec_shell_dropped"));
+  await waitFor(() => terminals.length === 1);
+  await waitFor(() => ingress.metrics().pendingExecutions === 0);
+  ingress.push(terminalEvent("exec_shell_dropped"));
+  await sleep(20);
+  assert.deepEqual(terminals, ["exec_shell_dropped"]);
+  assert.equal(ingress.metrics().terminalFenceClosed, false);
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 0);
+  await ingress.shutdown();
+});
+
+test("a duplicate terminal under mailbox saturation does not latch fail-closed", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const terminals: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => {
+      await gate;
+      return { kind: "persisted" };
+    },
+    processControl: async (event) => {
+      if (event.type === "completed") terminals.push(event.executionId);
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+    maxMailboxes: 1,
+    maxTerminalOverflowMailboxes: 0,
+  });
+  ingress.push(terminalEvent("exec_closed_first"));
+  await waitFor(() => terminals.length === 1);
+  await waitFor(() => ingress.metrics().pendingExecutions === 0);
+  ingress.push(progressEvent("exec_fill_slot", 1));
+  await sleep(20);
+  ingress.push(terminalEvent("exec_closed_first"));
+  await sleep(20);
+  assert.deepEqual(terminals, ["exec_closed_first"]);
+  assert.equal(ingress.metrics().terminalFenceClosed, false);
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 0);
+  release();
+  await ingress.shutdown();
+});
+
+test("a terminal after terminalDone on a live mailbox does not spin", async () => {
+  let releaseImportant!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseImportant = resolve;
+  });
+  const terminals: string[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (event.type === "completed") {
+        terminals.push(event.executionId);
+        return;
+      }
+      // Keep the shell alive after terminalDone without admitting progress
+      // (progress is fenced once the terminal is admitted).
+      await gate;
+    },
+    report: () => {},
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(terminalEvent("exec_terminal_repeat"));
+  ingress.push(importantEvent("exec_terminal_repeat"));
+  await waitFor(() => terminals.length === 1);
+  // Exact duplicate: ignored. Distinct terminal: routed to the control lane,
+  // never reopening the terminal slot.
+  ingress.push(terminalEvent("exec_terminal_repeat"));
+  ingress.push({
+    ...terminalEvent("exec_terminal_repeat"),
+    eventId: "progress:exec_terminal_repeat:failed",
+    type: "failed",
+    summary: "later terminal",
+  });
+  await sleep(20);
+  assert.deepEqual(terminals, ["exec_terminal_repeat"]);
+  releaseImportant();
+  await waitFor(() => {
+    const current = ingress.metrics();
+    return current.pendingEvents === 0 && current.activeWriters === 0;
+  });
+  assert.equal(ingress.metrics().pendingExecutions, 0);
+  assert.equal(ingress.metrics().terminalFailures, 0);
+  await ingress.shutdown();
+});
+
+test("a duplicate terminal dropped under saturation is diagnosed once", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const terminals: string[] = [];
+  const errors: unknown[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => {
+      await gate;
+      return { kind: "persisted" };
+    },
+    processControl: async (event) => {
+      if (event.type === "completed") terminals.push(event.executionId);
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+    maxMailboxes: 1,
+    maxTerminalOverflowMailboxes: 0,
+  });
+  ingress.push(terminalEvent("exec_dup_dropped"));
+  await waitFor(() => terminals.length === 1);
+  await waitFor(() => ingress.metrics().pendingExecutions === 0);
+  ingress.push(progressEvent("exec_fill_slot_dup", 1));
+  await sleep(20);
+  ingress.push({
+    ...terminalEvent("exec_dup_dropped"),
+    eventId: "progress:exec_dup_dropped:failed",
+    type: "failed",
+  });
+  ingress.push({
+    ...terminalEvent("exec_dup_dropped"),
+    eventId: "progress:exec_dup_dropped:cancelled",
+    type: "cancelled",
+  });
+  await sleep(20);
+  assert.deepEqual(terminals, ["exec_dup_dropped"]);
+  assert.equal(ingress.metrics().terminalFenceClosed, false);
+  assert.equal(ingress.metrics().terminalAdmissionFailures, 0);
+  assert.equal(
+    errors.filter((error) =>
+      /duplicate terminal could not be queued/.test(String(error)),
+    ).length,
+    1,
+  );
+  release();
+  await ingress.shutdown();
+});
+
+test("a duplicate terminal dropped by a full control lane is diagnosed once", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const terminals: string[] = [];
+  const errors: unknown[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (event.type === "completed") {
+        terminals.push(event.executionId);
+        return;
+      }
+      await gate;
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+  });
+  ingress.push(terminalEvent("exec_lane_full"));
+  for (let index = 0; index < 32; index += 1) {
+    ingress.push(importantEvent("exec_lane_full"));
+  }
+  await waitFor(() => terminals.length === 1);
+  ingress.push({
+    ...terminalEvent("exec_lane_full"),
+    eventId: "progress:exec_lane_full:failed",
+    type: "failed",
+  });
+  ingress.push({
+    ...terminalEvent("exec_lane_full"),
+    eventId: "progress:exec_lane_full:cancelled",
+    type: "cancelled",
+  });
+  await sleep(20);
+  assert.deepEqual(terminals, ["exec_lane_full"]);
+  assert.equal(
+    errors.filter((error) =>
+      /duplicate terminal lane is full/.test(String(error)),
+    ).length,
+    1,
+  );
+  assert.equal(ingress.metrics().terminalFenceClosed, false);
+  release();
+  await ingress.shutdown();
+});
+
+test("the same terminal event id with different content is an identity conflict", async () => {
+  const terminals: string[] = [];
+  const errors: unknown[] = [];
+  const ingress = createProgressIngress({
+    processProgress: async () => ({ kind: "persisted" }),
+    processControl: async (event) => {
+      if (
+        event.type === "completed" ||
+        event.type === "failed" ||
+        event.type === "cancelled"
+      ) {
+        terminals.push(event.type);
+      }
+    },
+    report: (error) => errors.push(error),
+    shutdownDrainTimeoutMs: 40,
+  });
+  const first = terminalEvent("exec_identity_conflict");
+  ingress.push(first);
+  ingress.push(first);
+  ingress.push({
+    ...first,
+    type: "failed",
+    summary: "different content under the same id",
+  });
+  ingress.push({
+    ...first,
+    type: "cancelled",
+    summary: "another conflicting payload",
+  });
+  await waitFor(() => terminals.length > 0);
+  await waitFor(() => ingress.metrics().pendingEvents === 0);
+  assert.deepEqual(terminals, ["completed"]);
+  assert.equal(
+    errors.filter((error) =>
+      /terminal identity conflict/.test(String(error)),
+    ).length,
+    1,
+  );
+  assert.equal(ingress.metrics().pendingExecutions, 0);
+  await ingress.shutdown();
+});
