@@ -38,14 +38,14 @@
 
 | 批次 | 内容 | 状态 | Commit | 证据 |
 |---|---|---|---|---|
-| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` + `03fda2f` + `382435f` + `deddb40` + `29fa84c` + `83af2c5` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
+| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭；P6-10 保留 PARTIAL：durable gap 由 GC1-B watermark/sequence-jump 机制覆盖，无专门“持久失败后 gap”测试） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` + `03fda2f` + `382435f` + `deddb40` + `29fa84c` + `83af2c5` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B | P6 Replay Reconciliation | PASS（controlled） | `31ce720` | `docs/tasks/evidence/e5-gc2b-reconciliation.json` |
-| E5-GC2-C | Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连/新 OS 进程 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267`（Adapter tests） | `docs/tasks/evidence/e5-gc2-disconnect-reconnect.json` |
+| E5-GC2-C | Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连仍 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267`（Adapter tests）+ `cb9e17a`（new OS process） | `e5-gc2-disconnect-reconnect.json`、`e5-gc2-new-process.json` |
 | E5-GC2-D | Shutdown / Cancellation | PASS（controlled） | `42ee41b` + `77bcd8f` | `docs/tasks/evidence/e5-gc2-shutdown-cancellation.json` |
-| E6 | Final Review / Closeout | NOT STARTED | — | `evidence/e6-final-review.md` |
+| E6 | Final Review / Closeout | Review completed（Phase Partial/Blocked） | `ddb243a` | `docs/tasks/evidence/e6-final-review.md` |
 
 ## E5-GC1-A 合同（本批冻结）
 
@@ -141,10 +141,9 @@ writeRetries、writeFailures、activeWriters。
   为 defensive 分支，已记录为 justified exception；分支目标 95% 未
   完全达到，新增测试已覆盖 mailbox/important 全局上限、gap 扩展、
   observer 异常、shutdown 后 push、terminal control 异常。
-- 证据：`docs/tasks/evidence/e5-gc1-ingress.json`（commit 96789e0，
-  PID 24320，200 events：peak pending 64 / 25,430 bytes，HWM 64 /
-  25,430 bytes，accepted 200、persisted 200、coalesced 135、
-  dropped 0、failed 0；per-execution cap 64 与 128 KiB 生效）。
+- 证据：`docs/tasks/evidence/e5-gc1-ingress.json`（最终重生成 commit
+  `27e2fba`、PID 43096；早期 96789e0/PID 24320 的记录已被该次重生成
+  取代）。
 - 指标语义：`accepted` 为进入 ingress 的 progress 事件数；
   `persistedEvents + failedEvents + undrainedAtShutdown` 应与已排空/
   失败的 accepted 对账；`dropped` 只表示 ingress overflow 丢弃，
@@ -240,29 +239,29 @@ Adapter:
 
 ## E5 最终验收矩阵
 
-| ID | 项目 | 证据 |
-|---|---|---|
-| E5-GC1-01 | P6 有界 ingress | pending count/bytes |
-| E5-GC1-02 | 多 execution 隔离 | 并发测试 |
-| E5-GC1-03 | Progress coalescing | sequence 范围 |
-| E5-GC1-04 | Terminal 优先级 | 洪峰中 terminal 落盘 |
-| E5-GC1-05 | Journal failure | gap/诊断 |
-| E5-GC1-06 | P6 Watermark | 截断后去重 |
-| E5-GC1-07 | CAS 原子性 | 故障注入/reopen |
-| E5-GC1-08 | Adapter Epoch Fence | 旧 epoch 拒绝 |
-| E5-GC1-09 | Invocation Token | 旧 reporter 隔离 |
-| E5-GC2-01 | Adapter Replay | bounded page |
-| E5-GC2-02 | Retention gap | 明确 gap |
-| E5-GC2-03 | P6 Reconciliation | watermark 对齐 |
-| E5-GC2-04 | Duplicate Replay | 不重复追加 |
-| E5-GC2-05 | Sequence Gap | 不伪造 |
-| E5-GC2-06 | Environment Mismatch | fail closed |
-| E5-GC2-07 | Runtime Restart | 不重放 operation |
-| E5-GC2-08 | New Adapter Owner | epoch 隔离 |
-| E5-GC2-09 | Shutdown with Backlog | 有界排空 |
-| E5-GC2-10 | Cancellation under Flood | 不被阻塞 |
-| E5-GC2-11 | Multi-operation Recovery | 独立水位 |
-| E5-GC2-12 | Real Minecraft | 真实 SDK/Server |
+| ID | 项目 | 证据 | 状态 |
+|---|---|---|---|
+| E5-GC1-01 | P6 有界 ingress | pending count/bytes | PASS（controlled） |
+| E5-GC1-02 | 多 execution 隔离 | 并发测试 | PASS（controlled） |
+| E5-GC1-03 | Progress coalescing | sequence 范围 | PASS（controlled） |
+| E5-GC1-04 | Terminal 优先级 | 洪峰中 terminal 落盘 | PASS（controlled） |
+| E5-GC1-05 | Journal failure | gap/诊断 | PASS（controlled） |
+| E5-GC1-06 | P6 Watermark | 截断后去重 | PASS（controlled） |
+| E5-GC1-07 | CAS 原子性 | 故障注入/reopen | PASS（controlled） |
+| E5-GC1-08 | Adapter Epoch Fence | 旧 epoch 拒绝 | PASS（controlled） |
+| E5-GC1-09 | Invocation Token | 旧 reporter 隔离 | PASS（controlled） |
+| E5-GC2-01 | Adapter Replay | bounded page | PASS（controlled） |
+| E5-GC2-02 | Retention gap | 明确 gap | PASS（controlled） |
+| E5-GC2-03 | P6 Reconciliation | watermark 对齐 | PASS（controlled） |
+| E5-GC2-04 | Duplicate Replay | 不重复追加 | PASS（controlled） |
+| E5-GC2-05 | Sequence Gap | 不伪造 | PASS（controlled） |
+| E5-GC2-06 | Environment Mismatch | fail closed | PASS（controlled） |
+| E5-GC2-07 | Runtime Restart | 不重放 operation | PASS（controlled） |
+| E5-GC2-08 | New Adapter Owner | epoch 隔离 | PASS（controlled） |
+| E5-GC2-09 | Shutdown with Backlog | 有界排空 | PASS（controlled） |
+| E5-GC2-10 | Cancellation under Flood | 不被阻塞 | PASS（controlled） |
+| E5-GC2-11 | Multi-operation Recovery | 独立水位 | PASS（controlled） |
+| E5-GC2-12 | Real Minecraft | 真实 SDK/Server | NOT RUN |
 
 状态只能记为 PASS / PARTIAL / NOT RUN / BLOCKED，不能用总 PASS 掩盖
 单项缺失。
@@ -611,7 +610,7 @@ E3 子进程 crash-injection 未触发的偶发失败，单测与复跑均通过
     `environmentRevision` 为 admission snapshot，重连后可读。
   - 纯读：不 invoke、不执行 primitive、不改 phase/result/effects、
     不造事件；legacy namespace 只读不迁移。
-- 测试：Adapter replay 9/9（分页/cursor、clamp、retention、
+- 测试：Adapter replay（最新 `fa3d267` 为 10/10；分页/cursor、clamp、retention、
   19 例失败表含 512/513 cursor 与 256/257 bytes id、多字节/转义
   膨胀 id、最大长度 cursor 往返、四个 ledger 入口边界、
   foreign binding、store 读失败、abort、只读+环境漂移、空页、
@@ -747,11 +746,14 @@ E3 子进程 crash-injection 未触发的偶发失败，单测与复跑均通过
   恰好落盘一次。证据 `e5-gc2-shutdown-cancellation.json`。
 - GC2-C：**PARTIAL（controlled）**。受控 `ActionFakeBot.end` 断线
   PASS（旧 reporter 被 environment fence 拒绝、无静默重连、owner
-  拒绝重新 initialize）；新 Adapter owner（read path）、新 Runtime
-  （file journal）、sourceEpoch/worldGeneration（GC1-C write fence）、
-  retention gap、unsupported、unknown、terminal 均 PASS。**真实
-  transport 重连**与**新 OS 进程** NOT RUN，因此不标记 PASS；真实
-  Minecraft NOT RUN。矩阵与机器可读状态见
+  拒绝重新 initialize）；**新 OS 进程 PASS**（`cb9e17a`：writer 子进程
+  写入 seq1 并退出；独立 recovery 子进程从 file journal 的
+  watermark=1 起 replay 追加 seq2/3，startCalls=0；第二次恢复从
+  watermark=3 起不重复追加；第三进程读回 [1,2,3]/watermark=3）；
+  新 Adapter owner（read path）、新 Runtime、sourceEpoch/
+  worldGeneration（GC1-C write fence）、retention gap、unsupported、
+  unknown、terminal 均 PASS。**真实 transport 重连**仍 NOT RUN，
+  因此不标记 PASS；真实 Minecraft NOT RUN。矩阵与机器可读状态见
   `docs/tasks/evidence/e5-gc2cd-matrix.md` 与
   `e5-gc2-disconnect-reconnect.json`。
 - 实现变更：progress 持久化改为纯 CAS 写入，不再持有

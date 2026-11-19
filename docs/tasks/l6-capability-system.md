@@ -4049,7 +4049,8 @@ E4 Not Run；**L6.6-E Partial / Blocked，E Exit Gate NOT PASS**。
   PID 96164，120.316s，span 120.036s）。
 - E5：controlled no-replay/re-invoke、shutdown subscription 释放、
   bounded history/storage；真实 Minecraft 断线/真实 SDK 停止确认未验证。
-- 未实现：Adapter progress replay API、L4 coalescing/drop 计数。
+- 未实现：Adapter progress replay API（已被 E5-GC2-A/B 的
+  `readOperationProgress` 实现取代）、L4 coalescing/drop 计数。
 
 ### 验证（本轮实测）
 
@@ -4104,14 +4105,14 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 
 | 批次 | 状态 | Commit | 证据 |
 |---|---|---|---|
-| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` + `03fda2f` + `382435f` + `deddb40` + `29fa84c` + `83af2c5` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
+| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 关闭；P6-10 保留 PARTIAL，durable gap 由 GC1-B 机制覆盖） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` + `03fda2f` + `382435f` + `deddb40` + `29fa84c` + `83af2c5` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
 | E5-GC2-B P6 Replay Reconciliation | PASS（controlled） | `31ce720` | `docs/tasks/evidence/e5-gc2b-reconciliation.json` |
-| E5-GC2-C Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连/新 OS 进程 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267` | `docs/tasks/evidence/e5-gc2-disconnect-reconnect.json` |
+| E5-GC2-C Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267` + `cb9e17a` | `e5-gc2-disconnect-reconnect.json`、`e5-gc2-new-process.json` |
 | E5-GC2-D Shutdown / Cancellation | PASS（controlled） | `42ee41b` + `77bcd8f` | `docs/tasks/evidence/e5-gc2-shutdown-cancellation.json` |
-| E6 Final Review / Closeout | NOT STARTED | — | — |
+| E6 Final Review / Closeout | Review completed（Phase Partial/Blocked） | `ddb243a` | `docs/tasks/evidence/e6-final-review.md` |
 
 ### E5-GC1-A 记录
 
@@ -4250,13 +4251,16 @@ Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。
   core 1974/1974、typecheck 4/4；`runtime.ts` 98.66/93.05/97.14、
   `validation.ts` 97.85/95.45/100（未覆盖为防御分支）。
 - 证据 `e5-gc2b-reconciliation.json`（31ce720）。
-- E5-GC2-C：PARTIAL（controlled）——新 owner/新 Runtime/同进程断线
-  等已验，**新 OS 进程** 与真实 Minecraft NOT RUN，不冒充 PASS。
+- E5-GC2-C：PARTIAL（controlled）——新 owner/新 Runtime/同进程断线/
+  新 OS 进程已验；**真实 transport 重连**与真实 Minecraft NOT RUN，
+  不冒充 PASS。
 - E5-GC2-D：PASS（controlled）——bounded drain/incomplete、shutdown
   有界、cancellation 不被在途 progress 写入阻塞、terminal 不合并、
   unsubscribe 幂等、旧 reporter 被 fence。实现上 progress 持久化改为
   纯 CAS 写入，不再持有控制锁（`42ee41b`）；证据
   `e5-gc2-shutdown-cancellation.json`。
-- E5-GC2-C 详细矩阵：`e5-gc2cd-matrix.md` /
-  `e5-gc2-disconnect-reconnect.json`；受控 bot.end 断线 PASS，真实
-  transport 重连与新 OS 进程 NOT RUN。
+- E5-GC2-C：`cb9e17a` 新 OS 进程恢复 PASS（独立子进程 + file
+  journal：writer seq1 → recovery 从 watermark=1 追加 seq2/3、
+  startCalls=0；二次恢复幂等；第三进程读回 [1,2,3]）。受控 bot.end
+  断线 PASS；真实 transport 重连与真实 Minecraft 仍 NOT RUN，批次
+  保持 PARTIAL。矩阵：`e5-gc2cd-matrix.md`。

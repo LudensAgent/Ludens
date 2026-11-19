@@ -7,16 +7,17 @@ transport/port），**不是**真实 Minecraft E4。真实游戏相关项按合�
 
 ## E5-GC2-C Disconnect / Reconnect — **PARTIAL（controlled）**
 
-受控 `ActionFakeBot.end` 断线已 PASS；**真实 transport 重连**与
-**新 OS 进程**仍 NOT RUN，因此本批保持 PARTIAL，不用受控断线冒充真实
-重连。机器可读版本见 `e5-gc2-disconnect-reconnect.json`。
+受控 `ActionFakeBot.end` 断线与新 OS 进程（独立子进程 + file journal
++ controlled replay）已 PASS；**真实 transport 重连**与真实 Minecraft
+仍 NOT RUN，因此本批保持 PARTIAL。机器可读版本见
+`e5-gc2-disconnect-reconnect.json`。
 
 | 场景 | 结果 | 证据 / 说明 |
 |---|---|---|
 | 同进程断线（transport end） | PASS（controlled） | `operation-progress.test.ts` "a same-process disconnect fences the pre-disconnect reporter"：bot end 后旧 reporter 被 environment fence 拒绝、无静默重连、adapter 拒绝再次 initialize；重连由新 owner 场景覆盖 |
 | 新 Adapter owner | PASS（controlled，读路径） | `operation-progress-replay.test.ts` "a new adapter owner can replay historical progress"：新 owner 读取历史 admission environmentRevision，事件级 environmentRevision 一并断言；新写入被 GC1-C fence 拒绝 |
 | 新 Runtime（同进程，新实例，共享 file journal） | PASS（controlled） | `progress-replay-reconciliation.test.ts` "a new runtime reconciles replay from the same file journal"：runtime A ingest → shutdown → runtime B recover 追加 replay 2,3 |
-| 新 OS 进程 | NOT RUN | 现有 final-restart worker 未覆盖 progress replay；同进程新实例不能等同于新 OS 进程 |
+| 新 OS 进程 | PASS（controlled） | `live-progress-restart.test.ts`：writer 子进程写入 seq1 并退出；独立 recovery 子进程共享 file journal，recover 追加 seq2/3、watermark=3、1 次 replay；第二次恢复从 watermark=3 起、不重复追加 |
 | sourceEpoch 变化 | PASS（controlled） | GC1-C 七字段 fence 表（sourceEpoch 行）+ GC2-B replay environment mismatch 测试；旧 reporter/subscription 被拒 |
 | worldGeneration 变化 | PASS（controlled） | GC1-C 七字段 fence 表（worldGeneration 行）拒绝旧 reporter；replay 只比较 admission environmentRevision |
 | replay retention gap | PASS（controlled） | GC2-A retention 测试（[3,4]、retentionGap=true）+ GC2-B gap 持久化/空页诊断 |
@@ -41,6 +42,6 @@ transport/port），**不是**真实 Minecraft E4。真实游戏相关项按合�
 
 ## 未覆盖与后续
 
-- 真实断线/重连、新 OS 进程、真实 Minecraft 均 NOT RUN；
-  GC2-C 保持 PARTIAL，不用同进程新实例冒充。
+- 真实 transport 重连与真实 Minecraft 仍 NOT RUN；GC2-C 保持
+  PARTIAL，不用受控断线或子进程测试冒充真实环境验收。
 - GC2-B replay helper 的模块提取仍是后续重构项。

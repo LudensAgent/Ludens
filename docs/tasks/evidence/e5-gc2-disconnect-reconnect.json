@@ -2,9 +2,14 @@
   "scenario": "E5-GC2-C disconnect / reconnect verification matrix",
   "evidenceLevel": "controlled P6/Adapter seams; real Minecraft NOT RUN",
   "generatedAt": "2026-11-19",
+  "commit": "244c310",
+  "node": "v24.14.1",
+  "pid": null,
+  "pidNote": "matrix artifact; no single process produced this file",
+  "commitNote": "commit records the matrix revision; individual case evidence references its own test/commit in sources",
   "sources": {
     "adapterCommit": "fa3d267",
-    "ludensBaseline": "77bcd8f",
+    "ludensBaseline": "cb9e17a",
     "adapterTests": [
       "test/operation-progress-environment.test.ts",
       "test/operation-progress-replay.test.ts",
@@ -12,7 +17,8 @@
     ],
     "coreTests": [
       "packages/core/test/execution/progress-replay-reconciliation.test.ts",
-      "packages/core/test/execution/progress.test.ts"
+      "packages/core/test/execution/progress.test.ts",
+      "packages/core/test/runtime/live-progress-restart.test.ts"
     ]
   },
   "cases": [
@@ -33,8 +39,8 @@
     },
     {
       "case": "new_os_process",
-      "status": "NOT RUN",
-      "reason": "no progress-replay worker exists; same-process new instances are not equivalent"
+      "status": "PASS_CONTROLLED",
+      "evidence": "live-progress-restart.test.ts: writer child writes seq1 and exits; separate recovery child shares only the file journal, appends seq2/3 with watermark 3 and one replay request"
     },
     {
       "case": "source_epoch_change",
@@ -73,5 +79,5 @@
     }
   ],
   "batchStatus": "PARTIAL",
-  "note": "GC2-C remains PARTIAL while new-OS-process verification is NOT RUN; same-process disconnect is verified as terminal for the owner."
+  "note": "GC2-C remains PARTIAL while real transport reconnect and real Minecraft are NOT RUN; same-process disconnect and new-OS-process replay are verified controlled."
 }

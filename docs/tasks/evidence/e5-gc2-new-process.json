@@ -1,0 +1,48 @@
+{
+  "scenario": "E5-GC2-C progress replay across a new OS process",
+  "evidenceLevel": "separate child processes + file journal + controlled adapter; not real Minecraft E4",
+  "commit": "cb9e17a",
+  "node": "v24.14.1",
+  "writer": {
+    "executionId": "exec_2ba41584-55a1-4ca3-8d8d-58220e633802",
+    "sessionId": "ses_progress_restart",
+    "sequences": [
+      1
+    ]
+  },
+  "recovery": {
+    "executionId": "exec_2ba41584-55a1-4ca3-8d8d-58220e633802",
+    "progressEvents": 2,
+    "sequences": [
+      1,
+      2,
+      3
+    ],
+    "watermark": 3,
+    "replayRequests": 1,
+    "afterSequence": 1,
+    "startCalls": 0
+  },
+  "repeatedRecovery": {
+    "executionId": "exec_2ba41584-55a1-4ca3-8d8d-58220e633802",
+    "progressEvents": null,
+    "sequences": [
+      1,
+      2,
+      3
+    ],
+    "watermark": 3,
+    "replayRequests": 1,
+    "afterSequence": 3,
+    "startCalls": 0
+  },
+  "readBack": {
+    "executionId": "exec_2ba41584-55a1-4ca3-8d8d-58220e633802",
+    "sequences": [
+      1,
+      2,
+      3
+    ],
+    "watermark": 3
+  }
+}
