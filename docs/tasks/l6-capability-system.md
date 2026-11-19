@@ -4104,7 +4104,7 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 
 | 批次 | 状态 | Commit | 证据 |
 |---|---|---|---|
-| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
+| E5-GC1-A P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |

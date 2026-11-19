@@ -38,7 +38,7 @@
 
 | 批次 | 内容 | 状态 | Commit | 证据 |
 |---|---|---|---|---|
-| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
+| E5-GC1-A | P6 Bounded Progress Ingress | PASS（controlled；R1/R2/R1-01 已关闭） | `96789e0` + `15d2142` + `27e2fba` + `0ba08a9` + `a3add97` + `19d90de` + `d521756` + `62e2405` + `677f115` + `9e0ed3e` | `docs/tasks/evidence/e5-gc1-ingress.json`、`e5-gc1-terminal-fence.json`、`e5-gc1-shutdown-propagation.json`、`e5-gc1-terminal-admission.json` |
 | E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
@@ -479,6 +479,30 @@ P6 又没有 durable fence，迟到 progress 仍可能被接受。
   terminalAdmissionFailures=0、dropped=0、迟到 progress 被拒 1。
   证据级别为受控 P6 ingress，不是真实 Minecraft E4。
 - Review：Standards/Spec 本轮复审 PASS；无剩余 blocking finding。
+
+### E5-GC1-A P1 全局 Terminal 调度公平性
+
+第二轮审计发现：Terminal 优先级只在单个 mailbox 内生效。4 个 Writer 被
+其他 execution 的持续 important/progress 流长期占用时，第 5 个
+execution 的 Terminal 可能长期得不到 Writer。
+
+修复（`677f115`）：
+
+- `drain` 增加调度量子 `MAX_DRAIN_QUANTUM=32`（按迭代计数，不按写入
+  次数）；普通 mailbox 用满量子后返回，由 pump 的 finally 重新入队并
+  释放 Writer；pending Terminal 在当前 turn 内继续处理，不受量子截断。
+- `pump` 通过 `takeNextRunnable` 全局优先选择带未处理 Terminal 的
+  mailbox（`runnable` ≤256，线性扫描成本可忽略），再按 FIFO。
+- 不改 `MAX_ACTIVE_WRITERS=4`；Terminal 仍不可抢占在途写入，最坏等待
+  为一个量子 + 该 Writer 的在途写入（已写入 JSDoc）。
+- 回归测试（`9e0ed3e`）：4 个 execution 在 `processControl` 内
+  reentrant 补充 important（每个 200 次），第 5 个 execution 的
+  Terminal 必须在 `busyAtTerminal ≤ 4×32` 内开始处理；旧实现会先处理
+  800 个事件。Spec 复审在修复前代码上验证该测试确定性失败。
+- 验证：core **1978/1978**、typecheck 4/4；ingress 定向 coverage
+  98.36/94.67/93.18（未覆盖为既有 gap 切分/防御分支）。
+- 已知前置条件：每个 mailbox 至多一个 Terminal；重复 Terminal 的
+  极端场景（terminalDone 后仍有 post-terminal 工作）作为后续测试项。
 
 ## E5-GC1-C Adapter Environment Fence（PASS，controlled）
 
