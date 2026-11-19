@@ -4108,9 +4108,9 @@ coalescing；E5-A/D/E 明确 PARTIAL）；E Exit Gate 不标记真实 E4 PASS。
 | E5-GC1-B P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
-| E5-GC2-B P6 Replay Reconciliation | NOT STARTED | — | — |
-| E5-GC2-C Disconnect / Reconnect | NOT STARTED | — | — |
-| E5-GC2-D Shutdown / Cancellation | NOT STARTED | — | — |
+| E5-GC2-B P6 Replay Reconciliation | PASS（controlled） | `31ce720` | `docs/tasks/evidence/e5-gc2b-reconciliation.json` |
+| E5-GC2-C Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连/新 OS 进程 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267` | `docs/tasks/evidence/e5-gc2-disconnect-reconnect.json` |
+| E5-GC2-D Shutdown / Cancellation | PASS（controlled） | `42ee41b` + `77bcd8f` | `docs/tasks/evidence/e5-gc2-shutdown-cancellation.json` |
 | E6 Final Review / Closeout | NOT STARTED | — | — |
 
 ### E5-GC1-A 记录
@@ -4239,5 +4239,24 @@ Standards/Spec/Design 复审 PASS。GC1-A 标记 PASS（controlled）。
   `terminalAdmissionFailures`/`terminalOverflowAdmissions`；shutdown
   后的 terminal 也计数并报告；ingress 29/29、core 1945/1945，
   evidence `e5-gc1-terminal-admission.json`。
-- 下一步：E5-GC2-B P6 Replay Reconciliation（Terminal-first
-  恢复顺序已冻结在关闭计划文档）。
+- E5-GC2-B（`31ce720`）：Terminal-first recovery 已实现。Core
+  `ExecutionPort` 可选 `readOperationProgress`/`getOperationStatus`，
+  recovery 先查 operation 状态（terminal 跳过、缺失能力延后），再按
+  watermark 做有界 replay；legacy watermark 不可 replay；结果经边界
+  校验；retentionGap 显式转 gap；environment 不一致/未知有诊断；
+  duplicate 幂等、new 同 CAS 追加；per-operation/per-recovery 上限；
+  replay 不 invoke、不结算 effect。
+- 测试：reconciliation 26/26、bridge 30/30、execution 154/154、
+  core 1974/1974、typecheck 4/4；`runtime.ts` 98.66/93.05/97.14、
+  `validation.ts` 97.85/95.45/100（未覆盖为防御分支）。
+- 证据 `e5-gc2b-reconciliation.json`（31ce720）。
+- E5-GC2-C：PARTIAL（controlled）——新 owner/新 Runtime/同进程断线
+  等已验，**新 OS 进程** 与真实 Minecraft NOT RUN，不冒充 PASS。
+- E5-GC2-D：PASS（controlled）——bounded drain/incomplete、shutdown
+  有界、cancellation 不被在途 progress 写入阻塞、terminal 不合并、
+  unsubscribe 幂等、旧 reporter 被 fence。实现上 progress 持久化改为
+  纯 CAS 写入，不再持有控制锁（`42ee41b`）；证据
+  `e5-gc2-shutdown-cancellation.json`。
+- E5-GC2-C 详细矩阵：`e5-gc2cd-matrix.md` /
+  `e5-gc2-disconnect-reconnect.json`；受控 bot.end 断线 PASS，真实
+  transport 重连与新 OS 进程 NOT RUN。

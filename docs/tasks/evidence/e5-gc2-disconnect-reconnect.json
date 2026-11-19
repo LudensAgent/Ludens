@@ -1,0 +1,77 @@
+{
+  "scenario": "E5-GC2-C disconnect / reconnect verification matrix",
+  "evidenceLevel": "controlled P6/Adapter seams; real Minecraft NOT RUN",
+  "generatedAt": "2026-11-19",
+  "sources": {
+    "adapterCommit": "fa3d267",
+    "ludensBaseline": "77bcd8f",
+    "adapterTests": [
+      "test/operation-progress-environment.test.ts",
+      "test/operation-progress-replay.test.ts",
+      "test/operation-progress.test.ts"
+    ],
+    "coreTests": [
+      "packages/core/test/execution/progress-replay-reconciliation.test.ts",
+      "packages/core/test/execution/progress.test.ts"
+    ]
+  },
+  "cases": [
+    {
+      "case": "same_process_disconnect",
+      "status": "PASS_CONTROLLED",
+      "evidence": "controlled ActionFakeBot.end fences the pre-disconnect reporter, no silent reconnect, the owner refuses re-initialize; real transport reconnect is NOT RUN; reconnect is covered by the new-owner case"
+    },
+    {
+      "case": "new_adapter_owner",
+      "status": "PASS_CONTROLLED",
+      "evidence": "a new adapter owner can replay historical progress; admission environmentRevision is preserved and replay is read-only"
+    },
+    {
+      "case": "new_runtime_same_process_file_journal",
+      "status": "PASS_CONTROLLED",
+      "evidence": "runtime A ingests progress, shuts down; runtime B recovers from the same file journal and appends replayed events"
+    },
+    {
+      "case": "new_os_process",
+      "status": "NOT RUN",
+      "reason": "no progress-replay worker exists; same-process new instances are not equivalent"
+    },
+    {
+      "case": "source_epoch_change",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC1-C environment fence table (sourceEpoch row); old reporter/subscription rejected"
+    },
+    {
+      "case": "world_generation_change",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC1-C environment fence table (worldGeneration row); replay compares only the admission environmentRevision"
+    },
+    {
+      "case": "retention_gap",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC2-A retention page [3,4] + GC2-B explicit gap persistence"
+    },
+    {
+      "case": "replay_unsupported",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC2-B capability table; unsupported/missing method reported, never zero progress"
+    },
+    {
+      "case": "operation_unknown",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC2-B unknown_operation branch; unknown stays unknown"
+    },
+    {
+      "case": "operation_terminal",
+      "status": "PASS_CONTROLLED",
+      "evidence": "GC2-B terminal-first status query skips replay"
+    },
+    {
+      "case": "real_minecraft",
+      "status": "NOT RUN",
+      "reason": "no real server/SDK environment in this workspace"
+    }
+  ],
+  "batchStatus": "PARTIAL",
+  "note": "GC2-C remains PARTIAL while new-OS-process verification is NOT RUN; same-process disconnect is verified as terminal for the owner."
+}

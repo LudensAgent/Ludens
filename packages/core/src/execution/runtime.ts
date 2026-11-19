@@ -29,6 +29,8 @@ import type {
   ExecutionProgressHistory,
   ExecutionProgressOperationWatermark,
   ExecutionProgressPage,
+  ExecutionProgressReplay,
+  ExecutionProgressReplayRequest,
   ExecutionProgressRecord,
   ExecutionProgressSequenceGap,
   ExecutionRecoveryReport,
@@ -60,6 +62,7 @@ import {
   validateExternalCancelReply,
   validateExternalExecutionEvent,
   validateExternalStartReply,
+  validateExecutionProgressReplay,
   validateExternalStatusReply,
 } from "@ludens/core/execution/validation.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
@@ -467,7 +470,16 @@ export function createExecutionRuntime(
     }
   };
 
-  const withExecutionLock = <T>(
+  /**
+   * Serializes control-plane mutations for one execution (cancel admission,
+   * terminal/status projection, notice repair). Ordinary progress persistence
+   * deliberately does not take this lock: it is a CAS writer that re-reads the
+   * record and re-applies the terminal fence on every attempt. Cancellation,
+   * recovery, and control-plane admission therefore never wait for a slow
+   * progress write; the ingress still services that execution's own terminal
+   * after its in-flight progress write (ordering within one execution).
+   */
+  const withControlLock = <T>(
     executionId: string,
     task: () => Promise<T>
   ): Promise<T> => {
@@ -553,7 +565,7 @@ export function createExecutionRuntime(
     snapshot: ExecutionSnapshot;
     refSync: "synced" | "pending";
   }> => {
-    return withExecutionLock(executionId, async () => {
+    return withControlLock(executionId, async () => {
       const record = await journal.get(executionId);
       if (record === null) {
         throw new ExecutionError(
@@ -739,7 +751,7 @@ export function createExecutionRuntime(
   const recordImportantNotice = async (
     event: ExternalExecutionEvent
   ): Promise<void> => {
-    await withExecutionLock(event.executionId, async () => {
+    await withControlLock(event.executionId, async () => {
       const record = await journal.get(event.executionId);
       if (record === null) {
         return;
@@ -809,239 +821,283 @@ export function createExecutionRuntime(
   };
 
   /**
-   * Persist one ordinary progress record. It updates the bounded history and
-   * the latest snapshot projection in a single CAS, never creates a Notice
-   * and never starts a turn. Terminal executions and stale/duplicate
-   * revisions are fenced off.
+   * Persist one ordinary progress record as a pure CAS writer. It never takes
+   * the control lock; every attempt re-reads the record and re-applies the
+   * terminal fence, so safety does not depend on mutual exclusion. Bounded
+   * retry lives with the caller: the ingress owns its own retry diagnostics,
+   * and replay uses `applyProgressWithRetry`.
    */
   const applyProgress = async (
     event: ExternalExecutionEvent
   ): Promise<ExecutionProgressIngressOutcome> => {
     const evidence = event.progress;
     if (evidence === undefined) return { kind: "ignored", reason: "other" };
-    return await withExecutionLock(
-      event.executionId,
-      async (): Promise<ExecutionProgressIngressOutcome> => {
-      const record = await journal.get(event.executionId);
-      if (record === null) {
-        throw new ExecutionError(
-          "execution_not_found",
-          `execution ${event.executionId} does not exist`
-        );
-      }
-      if (
-        record.binding.portId !== binding.portId ||
-        record.binding.scopeId !== binding.scopeId
-      ) {
-        throw new ExecutionError(
-          "binding_mismatch",
-          `execution ${event.executionId} belongs to another binding`
-        );
-      }
-      const noteIgnored = async (
-        code: string,
-        message: string
-      ): Promise<void> => {
-        // A duplicate flood must not create one journal write per dropped
-        // event; the first ignored event of a code leaves the diagnostic.
-        if (record.lastIssue?.code === code) return;
-        const ignored: ExecutionControlRecord = {
-          ...record,
-          version: record.version + 1,
-          updatedAt: clock(),
-          lastIssue: { code, message },
-        };
-        try {
-          await journal.compareAndSet(ignored, record.version);
-          await remember(ignored);
-        } catch {
-          // A diagnostic write failure cannot make ignored progress durable.
-        }
-      };
-      if (isExecutionClosed(record)) {
-        await noteIgnored(
-          "progress_after_terminal",
-          `progress ${evidence.eventId} arrived after the execution was closed`
-        );
-        return { kind: "ignored", reason: "terminal" };
-      }
-      const history = record.progressHistory;
-      const watermarks = new Map<string, ExecutionProgressOperationWatermark>();
-      let watermarkState: "complete" | "legacy" | undefined;
-      if (history !== undefined) {
-        if (history.operationWatermarks !== undefined) {
-          for (const watermark of history.operationWatermarks) {
-            watermarks.set(watermark.operationId, watermark);
-          }
-          watermarkState = history.watermarkState ?? "legacy";
-        } else if (history.items.length > 0) {
-          // A pre-watermark journal only proves the retained window. Rebuild
-          // a lower-bound watermark and keep the legacy marker; a later
-          // replay reconciliation must not claim the truncated history.
-          watermarkState = "legacy";
-          for (const retained of history.items) {
-            const existing = watermarks.get(retained.operationId);
-            if (
-              existing === undefined ||
-              retained.operationSequence > existing.latestSequence
-            ) {
-              watermarks.set(
-                retained.operationId,
-                Object.freeze({
-                  operationId: retained.operationId,
-                  latestSequence: retained.operationSequence,
-                  latestEventId: retained.eventId,
-                  latestOccurredAt: retained.occurredAt,
-                })
-              );
-            }
-          }
-        }
-      }
-      const watermark = watermarks.get(evidence.operationId);
-      if (watermark !== undefined) {
-        if (evidence.eventId === watermark.latestEventId) {
-          if (evidence.operationSequence === watermark.latestSequence) {
-            await noteIgnored(
-              "progress_ignored",
-              `progress ${evidence.eventId} is a duplicate`
-            );
-            return { kind: "ignored", reason: "duplicate" };
-          }
-          await noteIgnored(
-            "progress_identity_conflict",
-            `progress event identity ${evidence.eventId} reappeared at sequence ${evidence.operationSequence}`
-          );
-          return { kind: "ignored", reason: "identity_conflict" };
-        }
-        if (evidence.operationSequence === watermark.latestSequence) {
-          await noteIgnored(
-            "progress_identity_conflict",
-            `operation ${evidence.operationId} sequence ${evidence.operationSequence} has two identities`
-          );
-          return { kind: "ignored", reason: "identity_conflict" };
-        }
-        if (evidence.operationSequence < watermark.latestSequence) {
-          await noteIgnored(
-            "progress_stale",
-            `operation ${evidence.operationId} sequence ${evidence.operationSequence} is below watermark ${watermark.latestSequence}`
-          );
-          return { kind: "ignored", reason: "stale" };
-        }
-      } else if (
-        watermarks.size >= EXECUTION_LIMITS.maxProgressWatermarks
-      ) {
-        await noteIgnored(
-          "progress_watermark_limit",
-          `execution ${record.executionId} reached the operation watermark limit`
-        );
-        return { kind: "ignored", reason: "watermark_limit" };
-      }
-      const firstSequence =
-        evidence.firstOperationSequence ?? evidence.operationSequence;
-      const gapRanges: ExecutionProgressSequenceGap[] = [
-        ...(evidence.gaps ?? []),
-      ];
-      if (watermark !== undefined) {
-        if (firstSequence > watermark.latestSequence + 1) {
-          gapRanges.push({
-            fromSequence: watermark.latestSequence + 1,
-            toSequence: firstSequence - 1,
-          });
-        }
-      } else if (firstSequence > 1) {
-        gapRanges.push({
-          fromSequence: 1,
-          toSequence: firstSequence - 1,
-        });
-      }
-      const mergedGaps = normalizeProgressGaps(
-        gapRanges,
-        EXECUTION_LIMITS.maxProgressGaps
+    const record = await journal.get(event.executionId);
+    if (record === null) {
+      throw new ExecutionError(
+        "execution_not_found",
+        `execution ${event.executionId} does not exist`
       );
-      const gaps = mergedGaps.gaps;
-      const gapSummaryTruncated =
-        evidence.gapSummaryTruncated === true || mergedGaps.truncated;
-      watermarks.set(
-        evidence.operationId,
-        Object.freeze({
-          operationId: evidence.operationId,
-          latestSequence: evidence.operationSequence,
-          latestEventId: evidence.eventId,
-          latestOccurredAt: evidence.occurredAt,
-        })
+    }
+    if (
+      record.binding.portId !== binding.portId ||
+      record.binding.scopeId !== binding.scopeId
+    ) {
+      throw new ExecutionError(
+        "binding_mismatch",
+        `execution ${event.executionId} belongs to another binding`
       );
-      const operationWatermarks = Object.freeze(
-        [...watermarks.values()].sort((left, right) =>
-          left.operationId < right.operationId ? -1 : 1
-        )
-      );
-      // P6 owns the durable revision. The incoming revision is only an
-      // ordering hint: an L4 process restart can reset its counter, so the
-      // journal advances monotonically without dropping new eventIds.
-      const revision =
-        history === undefined
-          ? Math.max(1, event.revision)
-          : Math.max(history.latestRevision + 1, event.revision);
-      const item: ExecutionProgressRecord = Object.freeze({
-        eventId: evidence.eventId,
-        revision,
-        occurredAt: evidence.occurredAt,
-        operationId: evidence.operationId,
-        callId: evidence.callId,
-        path: evidence.path,
-        operationSequence: evidence.operationSequence,
-        ...(evidence.firstOperationSequence === undefined
-          ? {}
-          : { firstOperationSequence: evidence.firstOperationSequence }),
-        ...(evidence.coalescedCount === undefined
-          ? {}
-          : { coalescedCount: evidence.coalescedCount }),
-        ...(gaps.length === 0 ? {} : { gaps: Object.freeze(gaps) }),
-        ...(gapSummaryTruncated ? { gapSummaryTruncated: true } : {}),
-        ...(evidence.stage === undefined ? {} : { stage: evidence.stage }),
-        ...(evidence.fraction === undefined
-          ? {}
-          : { fraction: evidence.fraction }),
-        summary: evidence.summary,
-      });
-      const appended = [...(history?.items ?? []), item];
-      const overflow =
-        appended.length > EXECUTION_LIMITS.maxProgressHistory;
-      const items = overflow
-        ? appended.slice(-EXECUTION_LIMITS.maxProgressHistory)
-        : appended;
-      const nextHistory: ExecutionProgressHistory = Object.freeze({
-        items: Object.freeze(items),
-        firstRetainedRevision: items[0]!.revision,
-        latestRevision: item.revision,
-        truncated: (history?.truncated ?? false) || overflow,
-        operationWatermarks,
-        watermarkState: watermarkState ?? "complete",
-      });
-      const latest = latestProgressOf({
-        ...record,
-        progressHistory: nextHistory,
-      })!;
-      const next: ExecutionControlRecord = {
+    }
+    const noteIgnored = async (
+      code: string,
+      message: string
+    ): Promise<void> => {
+      // A duplicate flood must not create one journal write per dropped
+      // event; the first ignored event of a code leaves the diagnostic.
+      if (record.lastIssue?.code === code) return;
+      const ignored: ExecutionControlRecord = {
         ...record,
         version: record.version + 1,
         updatedAt: clock(),
-        progressHistory: nextHistory,
-        ...(record.lastKnown === undefined
-          ? {}
-          : {
-              lastKnown: {
-                ...record.lastKnown,
-                progress: latest,
-              },
-            }),
+        lastIssue: { code, message },
       };
-      await journal.compareAndSet(next, record.version);
-      await remember(next);
-      return { kind: "persisted" };
+      try {
+        await journal.compareAndSet(ignored, record.version);
+        await remember(ignored);
+      } catch {
+        // A diagnostic write failure cannot make ignored progress durable.
       }
+    };
+    if (isExecutionClosed(record)) {
+      await noteIgnored(
+        "progress_after_terminal",
+        `progress ${evidence.eventId} arrived after the execution was closed`
+      );
+      return { kind: "ignored", reason: "terminal" };
+    }
+    const history = record.progressHistory;
+    const watermarks = new Map<string, ExecutionProgressOperationWatermark>();
+    let watermarkState: "complete" | "legacy" | undefined;
+    if (history !== undefined) {
+      if (history.operationWatermarks !== undefined) {
+        for (const watermark of history.operationWatermarks) {
+          watermarks.set(watermark.operationId, watermark);
+        }
+        watermarkState = history.watermarkState ?? "legacy";
+      } else if (history.items.length > 0) {
+        // A pre-watermark journal only proves the retained window. Rebuild
+        // a lower-bound watermark and keep the legacy marker; a later
+        // replay reconciliation must not claim the truncated history.
+        watermarkState = "legacy";
+        for (const retained of history.items) {
+          const existing = watermarks.get(retained.operationId);
+          if (
+            existing === undefined ||
+            retained.operationSequence > existing.latestSequence
+          ) {
+            watermarks.set(
+              retained.operationId,
+              Object.freeze({
+                operationId: retained.operationId,
+                latestSequence: retained.operationSequence,
+                latestEventId: retained.eventId,
+                latestOccurredAt: retained.occurredAt,
+                callId: retained.callId,
+                path: retained.path,
+                ...(retained.environmentRevision === undefined
+                  ? {}
+                  : {
+                      environmentRevision: retained.environmentRevision,
+                    }),
+              })
+            );
+          }
+        }
+      }
+    }
+    const watermark = watermarks.get(evidence.operationId);
+    if (watermark !== undefined) {
+      if (evidence.eventId === watermark.latestEventId) {
+        if (evidence.operationSequence === watermark.latestSequence) {
+          await noteIgnored(
+            "progress_ignored",
+            `progress ${evidence.eventId} is a duplicate`
+          );
+          return { kind: "ignored", reason: "duplicate" };
+        }
+        await noteIgnored(
+          "progress_identity_conflict",
+          `progress event identity ${evidence.eventId} reappeared at sequence ${evidence.operationSequence}`
+        );
+        return { kind: "ignored", reason: "identity_conflict" };
+      }
+      if (evidence.operationSequence === watermark.latestSequence) {
+        await noteIgnored(
+          "progress_identity_conflict",
+          `operation ${evidence.operationId} sequence ${evidence.operationSequence} has two identities`
+        );
+        return { kind: "ignored", reason: "identity_conflict" };
+      }
+      if (evidence.operationSequence < watermark.latestSequence) {
+        await noteIgnored(
+          "progress_stale",
+          `operation ${evidence.operationId} sequence ${evidence.operationSequence} is below watermark ${watermark.latestSequence}`
+        );
+        return { kind: "ignored", reason: "stale" };
+      }
+    } else if (
+      watermarks.size >= EXECUTION_LIMITS.maxProgressWatermarks
+    ) {
+      await noteIgnored(
+        "progress_watermark_limit",
+        `execution ${record.executionId} reached the operation watermark limit`
+      );
+      return { kind: "ignored", reason: "watermark_limit" };
+    }
+    const firstSequence =
+      evidence.firstOperationSequence ?? evidence.operationSequence;
+    const gapRanges: ExecutionProgressSequenceGap[] = [
+      ...(evidence.gaps ?? []),
+    ];
+    if (watermark !== undefined) {
+      if (firstSequence > watermark.latestSequence + 1) {
+        gapRanges.push({
+          fromSequence: watermark.latestSequence + 1,
+          toSequence: firstSequence - 1,
+        });
+      }
+    } else if (firstSequence > 1) {
+      gapRanges.push({
+        fromSequence: 1,
+        toSequence: firstSequence - 1,
+      });
+    }
+    const mergedGaps = normalizeProgressGaps(
+      gapRanges,
+      EXECUTION_LIMITS.maxProgressGaps
     );
+    const gaps = mergedGaps.gaps;
+    const gapSummaryTruncated =
+      evidence.gapSummaryTruncated === true || mergedGaps.truncated;
+    watermarks.set(
+      evidence.operationId,
+      Object.freeze({
+        operationId: evidence.operationId,
+        latestSequence: evidence.operationSequence,
+        latestEventId: evidence.eventId,
+        latestOccurredAt: evidence.occurredAt,
+        callId: evidence.callId,
+        path: evidence.path,
+        ...(evidence.environmentRevision === undefined
+          ? {}
+          : { environmentRevision: evidence.environmentRevision }),
+      })
+    );
+    const operationWatermarks = Object.freeze(
+      [...watermarks.values()].sort((left, right) =>
+        left.operationId < right.operationId ? -1 : 1
+      )
+    );
+    // P6 owns the durable revision. The incoming revision is only an
+    // ordering hint: an L4 process restart can reset its counter, so the
+    // journal advances monotonically without dropping new eventIds.
+    const revision =
+      history === undefined
+        ? Math.max(1, event.revision)
+        : Math.max(history.latestRevision + 1, event.revision);
+    const item: ExecutionProgressRecord = Object.freeze({
+      eventId: evidence.eventId,
+      revision,
+      occurredAt: evidence.occurredAt,
+      operationId: evidence.operationId,
+      callId: evidence.callId,
+      path: evidence.path,
+      operationSequence: evidence.operationSequence,
+      ...(evidence.environmentRevision === undefined
+        ? {}
+        : { environmentRevision: evidence.environmentRevision }),
+      ...(evidence.firstOperationSequence === undefined
+        ? {}
+        : { firstOperationSequence: evidence.firstOperationSequence }),
+      ...(evidence.coalescedCount === undefined
+        ? {}
+        : { coalescedCount: evidence.coalescedCount }),
+      ...(gaps.length === 0 ? {} : { gaps: Object.freeze(gaps) }),
+      ...(gapSummaryTruncated ? { gapSummaryTruncated: true } : {}),
+      ...(evidence.stage === undefined ? {} : { stage: evidence.stage }),
+      ...(evidence.fraction === undefined
+        ? {}
+        : { fraction: evidence.fraction }),
+      summary: evidence.summary,
+    });
+    const appended = [...(history?.items ?? []), item];
+    const overflow =
+      appended.length > EXECUTION_LIMITS.maxProgressHistory;
+    const items = overflow
+      ? appended.slice(-EXECUTION_LIMITS.maxProgressHistory)
+      : appended;
+    const nextHistory: ExecutionProgressHistory = Object.freeze({
+      items: Object.freeze(items),
+      firstRetainedRevision: items[0]!.revision,
+      latestRevision: item.revision,
+      truncated: (history?.truncated ?? false) || overflow,
+      operationWatermarks,
+      watermarkState: watermarkState ?? "complete",
+    });
+    const latest = latestProgressOf({
+      ...record,
+      progressHistory: nextHistory,
+    })!;
+    const next: ExecutionControlRecord = {
+      ...record,
+      version: record.version + 1,
+      updatedAt: clock(),
+      progressHistory: nextHistory,
+      ...(record.lastKnown === undefined
+        ? {}
+        : {
+            lastKnown: {
+              ...record.lastKnown,
+              progress: latest,
+            },
+          }),
+    };
+    await journal.compareAndSet(next, record.version);
+    try {
+      await remember(next);
+    } catch (error) {
+      // A concurrent terminal/control commit may have advanced the record;
+      // the durable progress write is already committed. Other projection
+      // failures stay diagnosable.
+      if (!isExecutionError(error) || error.code !== "stale_snapshot") {
+        throw error;
+      }
+    }
+    return { kind: "persisted" };
+  };
+
+  const applyProgressWithRetry = async (
+    event: ExternalExecutionEvent
+  ): Promise<ExecutionProgressIngressOutcome> => {
+    let lastError: unknown;
+    for (
+      let attempt = 0;
+      attempt < EXECUTION_LIMITS.maxCasRetries;
+      attempt += 1
+    ) {
+      try {
+        return await applyProgress(event);
+      } catch (error) {
+        lastError = error;
+        if (
+          !isExecutionError(error) ||
+          error.code !== "stale_snapshot"
+        ) {
+          throw error;
+        }
+      }
+    }
+    throw lastError;
   };
 
   /**
@@ -1413,7 +1469,7 @@ export function createExecutionRuntime(
         }
       }
 
-      const settled = await withExecutionLock(
+      const settled = await withControlLock(
         executionId,
         async () => {
           let current: ExecutionControlRecord | null;
@@ -1472,7 +1528,7 @@ export function createExecutionRuntime(
     }
 
     if (reply.kind === "rejected") {
-      return withExecutionLock(executionId, async () => {
+      return withControlLock(executionId, async () => {
         const current = await journal.get(executionId);
         if (
           current !== null &&
@@ -1552,7 +1608,7 @@ export function createExecutionRuntime(
   ): Promise<ExecutionSnapshot> => {
     let snapshot: ExecutionSnapshot =
       fallback.lastKnown ?? observed ?? synthesizeSnapshot(fallback);
-    await withExecutionLock(executionId, async () => {
+    await withControlLock(executionId, async () => {
       const current = await journal.get(executionId);
       if (current === null) {
         return;
@@ -1896,7 +1952,7 @@ export function createExecutionRuntime(
     const request = validateExecutionCancelRequest(rawRequest);
     const access = validateExecutionAccessContext(rawAccess);
 
-    const admission = await withExecutionLock(
+    const admission = await withControlLock(
       executionId,
       async (): Promise<
         | { kind: "done"; result: ExecutionCancelResult }
@@ -2337,6 +2393,345 @@ export function createExecutionRuntime(
     return next;
   };
 
+  /**
+   * Terminal-first replay: the caller has already reconciled the Adapter
+   * operation status and only invokes this while the execution is still
+   * non-terminal. Replay appends persisted progress through the same durable
+   * CAS path as live progress; it never invokes, settles effects, or turns a
+   * sequence into completion. A missing capability, unknown operation,
+   * unreadable record or environment mismatch is reported, never treated as
+   * zero progress.
+   */
+  const reconcileProgressReplay = async (
+    record: ExecutionControlRecord,
+    report: ExecutionRecoveryReport,
+    signal?: AbortSignal
+  ): Promise<ExecutionControlRecord> => {
+    const history = record.progressHistory;
+    const items = history?.items ?? [];
+    const watermarks = history?.operationWatermarks ?? [];
+    const operationIds = new Set<string>();
+    for (const item of items) operationIds.add(item.operationId);
+    for (const watermark of watermarks) operationIds.add(watermark.operationId);
+    if (operationIds.size === 0) {
+      // Replay is only expected when the port exposes the capability. A
+      // missing operationId then means the execution cannot be reconciled and
+      // must be reported, not assumed to have zero progress. Ports without
+      // replay are not degraded by an issue for every ordinary execution.
+      if (
+        port.readOperationProgress !== undefined &&
+        port.getOperationStatus !== undefined
+      ) {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_replay_unavailable",
+          message:
+            "no persisted operationId; replay cannot be safely attempted",
+        });
+      }
+      return record;
+    }
+    if (
+      history?.watermarkState === "legacy" ||
+      (history !== undefined &&
+        history.operationWatermarks === undefined &&
+        history.items.length > 0)
+    ) {
+      // A pre-watermark journal only proves a lower bound. Replaying it could
+      // re-derive truncated positions as new, so it stays explicitly
+      // unavailable until a controlled reconciliation exists.
+      report.issues.push({
+        executionId: record.executionId,
+        code: "progress_replay_legacy_unavailable",
+        message:
+          "the journal has legacy watermarks; progress replay is not safe",
+      });
+      return record;
+    }
+    if (port.readOperationProgress === undefined) {
+      report.issues.push({
+        executionId: record.executionId,
+        code: "progress_replay_unsupported",
+        message: "the adapter port does not expose progress replay",
+      });
+      return record;
+    }
+    if (port.getOperationStatus === undefined) {
+      // Terminal-first requires an authoritative operation status query.
+      // Without it, replay could re-open an operation that already ended.
+      report.issues.push({
+        executionId: record.executionId,
+        code: "progress_operation_status_unsupported",
+        message:
+          "the adapter port does not expose operation status; replay is deferred",
+      });
+      return record;
+    }
+    let replayedAny = false;
+    let appended = 0;
+    let totalEvents = 0;
+    const operations = [...operationIds];
+    for (const [operationIndex, operationId] of operations.entries()) {
+      const itemAnchor = items.find(
+        (item) => item.operationId === operationId
+      );
+      const watermarkEntry = watermarks.find(
+        (entry) => entry.operationId === operationId
+      );
+      const callId = itemAnchor?.callId ?? watermarkEntry?.callId;
+      const path = itemAnchor?.path ?? watermarkEntry?.path;
+      if (callId === undefined || path === undefined) {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_replay_unavailable",
+          message: `operation ${operationId} has no retained item or watermark anchor for call/path`,
+        });
+        continue;
+      }
+      const watermark =
+        watermarkEntry?.latestSequence ??
+        items
+          .filter((item) => item.operationId === operationId)
+          .reduce(
+            (max, item) => Math.max(max, item.operationSequence),
+            0
+          );
+      const expectedEnvironment =
+        itemAnchor?.environmentRevision ?? watermarkEntry?.environmentRevision;
+      let operationStatus: Awaited<
+        ReturnType<NonNullable<ExecutionPort["getOperationStatus"]>>
+      >;
+      try {
+        operationStatus = await port.getOperationStatus(operationId, signal);
+      } catch (error) {
+        if (isAborted(signal)) {
+          throw new ExecutionError("cancelled", "recovery was cancelled");
+        }
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_operation_status_failed",
+          message: `operation ${operationId}: ${errorMessage(error)}`,
+        });
+        operationStatus = { kind: "unknown", reason: "status query failed" };
+      }
+      if (operationStatus.kind === "terminal") {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_replay_operation_terminal",
+          message: `operation ${operationId} is ${operationStatus.status}; replay skipped`,
+        });
+        continue;
+      }
+      if (expectedEnvironment === undefined) {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_replay_environment_unknown",
+          message: `operation ${operationId}: admission environment is unknown; replay is unfenced`,
+        });
+      }
+      let cursor: string | undefined;
+      let afterSequence = watermark;
+      let pages = 0;
+      let events = 0;
+      let stopOperation = false;
+      let lastPageHadMore = false;
+      while (
+        pages < EXECUTION_LIMITS.maxProgressReplayPages &&
+        !stopOperation
+      ) {
+        if (isAborted(signal)) {
+          throw new ExecutionError("cancelled", "recovery was cancelled");
+        }
+        const request: ExecutionProgressReplayRequest = {
+          operationId,
+          limit: EXECUTION_LIMITS.maxProgressReplayPageSize,
+          ...(cursor === undefined ? { afterSequence } : { cursor }),
+        };
+        let raw: unknown;
+        try {
+          raw = await port.readOperationProgress(request, signal);
+        } catch (error) {
+          if (isAborted(signal)) {
+            throw new ExecutionError("cancelled", "recovery was cancelled");
+          }
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_failed",
+            message: `operation ${operationId}: ${errorMessage(error)}`,
+          });
+          break;
+        }
+        let result: ExecutionProgressReplay;
+        try {
+          result = validateExecutionProgressReplay(raw, operationId);
+        } catch (error) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_invalid",
+            message: `operation ${operationId}: ${errorMessage(error)}`,
+          });
+          break;
+        }
+        if (result.kind !== "page") {
+          report.issues.push({
+            executionId: record.executionId,
+            code:
+              result.kind === "unknown_operation"
+                ? "progress_replay_unknown_operation"
+                : result.kind === "unavailable"
+                  ? "progress_replay_unavailable"
+                  : result.kind === "invalid_cursor"
+                    ? "progress_replay_invalid_cursor"
+                    : result.kind === "invalid_request"
+                      ? "progress_replay_invalid_request"
+                      : "progress_replay_unsupported",
+            message: `operation ${operationId}: ${result.reason}`,
+          });
+          break;
+        }
+        const page = result.page;
+        if (
+          expectedEnvironment !== undefined &&
+          page.environmentRevision !== expectedEnvironment
+        ) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_environment_mismatch",
+            message: `operation ${operationId}: admission environment ${expectedEnvironment} differs from replay ${page.environmentRevision}`,
+          });
+          break;
+        }
+        replayedAny = true;
+        if (page.retentionGap && page.events.length === 0) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_retention_gap",
+            message: `operation ${operationId}: retained history starts at ${page.firstRetainedSequence ?? "unknown"} and no retained event exists to attach the gap`,
+          });
+        }
+        const retentionGaps =
+          page.retentionGap &&
+          page.firstRetainedSequence !== null &&
+          afterSequence < page.firstRetainedSequence - 1
+            ? [
+                {
+                  fromSequence: afterSequence + 1,
+                  toSequence: page.firstRetainedSequence - 1,
+                },
+              ]
+            : undefined;
+        for (const [eventIndex, event] of page.events.entries()) {
+          if (
+            events >= EXECUTION_LIMITS.maxProgressReplayEvents ||
+            totalEvents >= EXECUTION_LIMITS.maxProgressReplayEvents
+          ) {
+            break;
+          }
+          events += 1;
+          totalEvents += 1;
+          const eventId = `progress:${record.executionId}:${event.eventId}`;
+          if (eventId.length > EXECUTION_LIMITS.maxIdLength) {
+            report.issues.push({
+              executionId: record.executionId,
+              code: "progress_replay_invalid",
+              message: `operation ${operationId}: composed event id exceeds ${EXECUTION_LIMITS.maxIdLength} characters`,
+            });
+            stopOperation = true;
+            break;
+          }
+          let outcome: ExecutionProgressIngressOutcome;
+          try {
+            outcome = await applyProgressWithRetry({
+            eventId,
+            executionId: record.executionId,
+            revision: 0,
+            occurredAt: event.occurredAt,
+            type: "progress",
+            summary: event.summary,
+            progress: {
+              eventId,
+              occurredAt: event.occurredAt,
+              operationId,
+              callId,
+              path,
+              operationSequence: event.sequence,
+              environmentRevision: event.environmentRevision,
+              ...(eventIndex !== 0 || retentionGaps === undefined
+                ? {}
+                : { gaps: retentionGaps }),
+              ...(event.stage === undefined ? {} : { stage: event.stage }),
+              ...(event.fraction === undefined
+                ? {}
+                : { fraction: event.fraction }),
+              summary: event.summary,
+            },
+            });
+          } catch (error) {
+            // Invalid replay data is the adapter's fault; a journal/binding
+            // failure is infrastructure and must stay diagnosable as such.
+            const invalidData =
+              error instanceof ExecutionError && error.code === "invalid_input";
+            report.issues.push({
+              executionId: record.executionId,
+              code: invalidData
+                ? "progress_replay_invalid"
+                : "progress_replay_failed",
+              message: `operation ${operationId}: ${errorMessage(error)}`,
+            });
+            stopOperation = true;
+            break;
+          }
+          if (outcome.kind === "persisted") appended += 1;
+        }
+        pages += 1;
+        afterSequence =
+          page.events[page.events.length - 1]?.sequence ?? afterSequence;
+        lastPageHadMore = page.hasMore && page.nextCursor !== null;
+        if (!page.hasMore || page.nextCursor === null) break;
+        cursor = page.nextCursor;
+        if (pages >= EXECUTION_LIMITS.maxProgressReplayPages) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_bounded",
+            message: `operation ${operationId}: replay stopped after ${pages} pages; more progress remains for a later recovery`,
+          });
+          break;
+        }
+      }
+      if (
+        events >= EXECUTION_LIMITS.maxProgressReplayEvents &&
+        lastPageHadMore
+      ) {
+        report.issues.push({
+          executionId: record.executionId,
+          code: "progress_replay_bounded",
+          message: `operation ${operationId}: replay stopped after ${events} events; more progress remains for a later recovery`,
+        });
+      }
+      if (totalEvents >= EXECUTION_LIMITS.maxProgressReplayEvents) {
+        if (
+          lastPageHadMore ||
+          operationIndex < operations.length - 1
+        ) {
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_bounded",
+            message: `replay stopped after ${totalEvents} events across operations; more progress remains for a later recovery`,
+          });
+        }
+        break;
+      }
+    }
+    if (replayedAny) {
+      report.progressReplayed = (report.progressReplayed ?? 0) + 1;
+    }
+    if (appended > 0) {
+      report.progressEvents = (report.progressEvents ?? 0) + appended;
+    }
+    const latest = await journal.get(record.executionId);
+    return latest ?? record;
+  };
+
   const recover = async (
     rawInput: unknown,
     signal?: AbortSignal
@@ -2443,10 +2838,34 @@ export function createExecutionRuntime(
             record.executionId
           );
           if (reply.kind === "known") {
-            const applied = await applySnapshot(
-              record.executionId,
-              reply.snapshot
-            );
+            let applied: Awaited<ReturnType<typeof applySnapshot>> | undefined;
+            for (
+              let attempt = 0;
+              attempt < EXECUTION_LIMITS.maxCasRetries;
+              attempt += 1
+            ) {
+              try {
+                applied = await applySnapshot(
+                  record.executionId,
+                  reply.snapshot
+                );
+                break;
+              } catch (error) {
+                if (
+                  !isExecutionError(error) ||
+                  error.code !== "stale_snapshot" ||
+                  attempt === EXECUTION_LIMITS.maxCasRetries - 1
+                ) {
+                  throw error;
+                }
+              }
+            }
+            if (applied === undefined) {
+              throw new ExecutionError(
+                "stale_snapshot",
+                `status reconciliation for ${record.executionId} kept conflicting`
+              );
+            }
             const matches =
               applied.snapshot.status === reply.snapshot.status &&
               applied.snapshot.revision ===
@@ -2477,6 +2896,29 @@ export function createExecutionRuntime(
             code: "status_query_failed",
             message: errorMessage(error),
           });
+        }
+      }
+
+      // Terminal-first: only a still non-terminal execution may replay
+      // progress. The status reconciliation above is authoritative.
+      if (
+        record.lastKnown === undefined ||
+        !isExecutionTerminalStatus(record.lastKnown.status)
+      ) {
+        try {
+          record = await reconcileProgressReplay(record, report, signal);
+        } catch (error) {
+          if (isAborted(signal)) {
+            throw new ExecutionError("cancelled", "recovery was cancelled");
+          }
+          report.issues.push({
+            executionId: record.executionId,
+            code: "progress_replay_failed",
+            message: errorMessage(error),
+          });
+          // Events persisted before the failure must still be visible to the
+          // notice/ref stages below.
+          record = (await journal.get(record.executionId)) ?? record;
         }
       }
 

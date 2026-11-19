@@ -22,6 +22,7 @@ import type {
   ExecutionProgressHistory,
   ExecutionProgressOperationWatermark,
   ExecutionProgressRecord,
+  ExecutionProgressReplay,
   ExecutionProgressSequenceGap,
   ExecutionSnapshot,
   ExecutionStartRequest,
@@ -52,6 +53,11 @@ export const EXECUTION_LIMITS = Object.freeze({
   maxResultRefs: 32,
   maxResultRefLength: 512,
   maxProgressStageLength: 128,
+  maxProgressEnvironmentLength: 256,
+  maxProgressReplayPages: 8,
+  maxProgressReplayEvents: 256,
+  maxProgressReplayPageSize: 32,
+  maxCasRetries: 3,
   /** One bound for both accepted evidence and persisted history. */
   maxProgressSummaryLength: 1_024,
   maxErrorCodeLength: 128,
@@ -622,6 +628,15 @@ export function validateExecutionProgressEvidence(
     callId: readString(input.callId, "progress.callId", maxIdLength),
     path: readString(input.path, "progress.path", maxIdLength),
     operationSequence,
+    ...(input.environmentRevision === undefined
+      ? {}
+      : {
+          environmentRevision: readString(
+            input.environmentRevision,
+            "progress.environmentRevision",
+            EXECUTION_LIMITS.maxProgressEnvironmentLength
+          ),
+        }),
     ...validateProgressRangeFields(input, operationSequence, "progress"),
     ...(input.stage === undefined
       ? {}
@@ -1407,6 +1422,15 @@ export function validateExecutionProgressHistory(
       callId: readString(raw.callId, `${label}.callId`, maxIdLength),
       path: readString(raw.path, `${label}.path`, maxIdLength),
       operationSequence,
+      ...(raw.environmentRevision === undefined
+        ? {}
+        : {
+            environmentRevision: readString(
+              raw.environmentRevision,
+              `${label}.environmentRevision`,
+              EXECUTION_LIMITS.maxProgressEnvironmentLength
+            ),
+          }),
       ...validateProgressRangeFields(raw, operationSequence, label),
       ...(raw.stage === undefined
         ? {}
@@ -1506,6 +1530,29 @@ export function validateExecutionProgressHistory(
             raw.latestOccurredAt,
             `${label}.latestOccurredAt`
           ),
+          ...(raw.callId === undefined
+            ? {}
+            : {
+                callId: readString(
+                  raw.callId,
+                  `${label}.callId`,
+                  maxIdLength
+                ),
+              }),
+          ...(raw.path === undefined
+            ? {}
+            : {
+                path: readString(raw.path, `${label}.path`, maxIdLength),
+              }),
+          ...(raw.environmentRevision === undefined
+            ? {}
+            : {
+                environmentRevision: readString(
+                  raw.environmentRevision,
+                  `${label}.environmentRevision`,
+                  EXECUTION_LIMITS.maxProgressEnvironmentLength
+                ),
+              }),
         });
       })
     );
@@ -1557,5 +1604,208 @@ export function validateExecutionProgressHistory(
     truncated: input.truncated,
     ...(operationWatermarks === undefined ? {} : { operationWatermarks }),
     ...(watermarkState === undefined ? {} : { watermarkState }),
+  });
+}
+
+/**
+ * Validate an Adapter replay result at the P6 boundary. Replay data is
+ * untrusted like any other port reply: a foreign operation id, a sequence
+ * that goes backwards, an event attributed to another environment, or an
+ * oversized page must be rejected instead of being persisted.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function validateExecutionProgressReplay(
+  value: unknown,
+  expectedOperationId: string
+): ExecutionProgressReplay {
+  if (!isRecord(value) || typeof value.kind !== "string") {
+    throw invalidExecutionInput("progress replay result must be an object");
+  }
+  if (value.kind !== "page") {
+    if (
+      value.kind !== "unknown_operation" &&
+      value.kind !== "unavailable" &&
+      value.kind !== "invalid_request" &&
+      value.kind !== "invalid_cursor" &&
+      value.kind !== "unsupported"
+    ) {
+      throw invalidExecutionInput("progress replay kind is invalid");
+    }
+    const operationId = readString(
+      value.operationId,
+      "progress replay operationId",
+      EXECUTION_LIMITS.maxProgressEnvironmentLength
+    );
+    if (operationId !== expectedOperationId) {
+      throw invalidExecutionInput(
+        "progress replay result belongs to another operation"
+      );
+    }
+    return Object.freeze({
+      kind: value.kind,
+      operationId,
+      reason: readString(
+        value.reason,
+        "progress replay reason",
+        EXECUTION_LIMITS.maxProgressSummaryLength
+      ),
+    }) as ExecutionProgressReplay;
+  }
+  if (!isRecord(value.page)) {
+    throw invalidExecutionInput("progress replay page must be an object");
+  }
+  const raw = value.page;
+  const operationId = readString(
+    raw.operationId,
+    "progress replay page.operationId",
+    EXECUTION_LIMITS.maxProgressEnvironmentLength
+  );
+  if (operationId !== expectedOperationId) {
+    throw invalidExecutionInput(
+      "progress replay page belongs to another operation"
+    );
+  }
+  const environmentRevision = readString(
+    raw.environmentRevision,
+    "progress replay page.environmentRevision",
+    EXECUTION_LIMITS.maxProgressEnvironmentLength
+  );
+  const latestSequence = readNonNegativeInteger(
+    raw.latestSequence,
+    "progress replay page.latestSequence"
+  );
+  const firstRetainedSequence =
+    raw.firstRetainedSequence === null
+      ? null
+      : readNonNegativeInteger(
+          raw.firstRetainedSequence,
+          "progress replay page.firstRetainedSequence"
+        );
+  if (firstRetainedSequence !== null && firstRetainedSequence > latestSequence) {
+    throw invalidExecutionInput(
+      "progress replay page.firstRetainedSequence exceeds latestSequence"
+    );
+  }
+  if (typeof raw.retentionGap !== "boolean" || typeof raw.hasMore !== "boolean") {
+    throw invalidExecutionInput(
+      "progress replay page flags must be booleans"
+    );
+  }
+  const nextCursor =
+    raw.nextCursor === null
+      ? null
+      : readString(
+          raw.nextCursor,
+          "progress replay page.nextCursor",
+          EXECUTION_LIMITS.maxProgressSummaryLength
+        );
+  if (raw.hasMore && nextCursor === null) {
+    throw invalidExecutionInput(
+      "progress replay page.hasMore requires a nextCursor"
+    );
+  }
+  if (!Array.isArray(raw.events)) {
+    throw invalidExecutionInput("progress replay page.events must be an array");
+  }
+  if (raw.events.length > EXECUTION_LIMITS.maxProgressReplayPageSize) {
+    throw invalidExecutionInput("progress replay page is too large");
+  }
+  if (firstRetainedSequence === null && raw.events.length > 0) {
+    throw invalidExecutionInput(
+      "progress replay page with events must declare firstRetainedSequence"
+    );
+  }
+  let previousSequence = firstRetainedSequence === null ? 0 : firstRetainedSequence - 1;
+  const events = raw.events.map((entry: unknown, index: number) => {
+    if (!isRecord(entry)) {
+      throw invalidExecutionInput("progress replay event must be an object");
+    }
+    const eventOperationId = readString(
+      entry.operationId,
+      `progress replay event[${index}].operationId`,
+      EXECUTION_LIMITS.maxProgressEnvironmentLength
+    );
+    if (eventOperationId !== operationId) {
+      throw invalidExecutionInput(
+        "progress replay event belongs to another operation"
+      );
+    }
+    const eventEnvironment = readString(
+      entry.environmentRevision,
+      `progress replay event[${index}].environmentRevision`,
+      EXECUTION_LIMITS.maxProgressEnvironmentLength
+    );
+    if (eventEnvironment !== environmentRevision) {
+      throw invalidExecutionInput(
+        "progress replay event environment differs from its page"
+      );
+    }
+    const sequence = readNonNegativeInteger(
+      entry.sequence,
+      `progress replay event[${index}].sequence`
+    );
+    if (sequence <= previousSequence || sequence > latestSequence) {
+      throw invalidExecutionInput(
+        "progress replay events must ascend within the retained window"
+      );
+    }
+    previousSequence = sequence;
+    const fraction = entry.fraction;
+    if (
+      fraction !== undefined &&
+      (typeof fraction !== "number" ||
+        !Number.isFinite(fraction) ||
+        fraction < 0 ||
+        fraction > 1)
+    ) {
+      throw invalidExecutionInput(
+        "progress replay event fraction must be within [0, 1]"
+      );
+    }
+    return Object.freeze({
+      operationId,
+      sequence,
+      eventId: readString(
+        entry.eventId,
+        `progress replay event[${index}].eventId`,
+        EXECUTION_LIMITS.maxIdLength
+      ),
+      occurredAt: readNonNegativeNumber(
+        entry.occurredAt,
+        `progress replay event[${index}].occurredAt`
+      ),
+      environmentRevision,
+      ...(entry.stage === undefined
+        ? {}
+        : {
+            stage: readString(
+              entry.stage,
+              `progress replay event[${index}].stage`,
+              EXECUTION_LIMITS.maxProgressStageLength
+            ),
+          }),
+      ...(fraction === undefined ? {} : { fraction }),
+      summary: readString(
+        entry.summary,
+        `progress replay event[${index}].summary`,
+        EXECUTION_LIMITS.maxProgressSummaryLength
+      ),
+    });
+  });
+  return Object.freeze({
+    kind: "page" as const,
+    page: Object.freeze({
+      operationId,
+      environmentRevision,
+      latestSequence,
+      firstRetainedSequence,
+      events: Object.freeze(events),
+      retentionGap: raw.retentionGap,
+      hasMore: raw.hasMore,
+      nextCursor,
+    }),
   });
 }

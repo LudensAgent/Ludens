@@ -11,6 +11,7 @@ import {
   EXECUTION_LIMITS,
   validateExecutionControlRecord,
   validateExecutionNotice,
+  validateExecutionProgressReplay,
   validateNoticeDeliveryRecord,
 } from "@ludens/core/execution/validation.ts";
 
@@ -321,6 +322,7 @@ function progressItem(overrides: Record<string, unknown> = {}) {
     callId: "call_1",
     path: "root",
     operationSequence: 1,
+    environmentRevision: "env-1",
     stage: "stage-1",
     fraction: 0.5,
     summary: "stage 1 confirmed",
@@ -393,6 +395,22 @@ test("bounded progress history is optional and validated fail-closed", () => {
     ["latest mismatch", progressHistory({ latestRevision: 9 })],
     ["truncated not boolean", progressHistory({ truncated: "yes" })],
     ["missing summary", progressHistory({ items: [progressItem({ summary: undefined })] })],
+    [
+      "empty environment revision",
+      progressHistory({ items: [progressItem({ environmentRevision: "" })] }),
+    ],
+    [
+      "oversized environment revision",
+      progressHistory({
+        items: [
+          progressItem({
+            environmentRevision: "x".repeat(
+              EXECUTION_LIMITS.maxProgressEnvironmentLength + 1,
+            ),
+          }),
+        ],
+      }),
+    ],
     ["empty item eventId", progressHistory({ items: [progressItem({ eventId: "" })] })],
   ];
   for (const [name, progress] of cases) {
@@ -631,5 +649,162 @@ test("operation watermarks are optional and validated", () => {
         return true;
       },
     );
+  }
+});
+
+test("adapter replay results are validated at the P6 boundary", () => {
+  const validPage = {
+    kind: "page",
+    page: {
+      operationId: "op_1",
+      environmentRevision: "env-1",
+      latestSequence: 2,
+      firstRetainedSequence: 1,
+      events: [
+        {
+          operationId: "op_1",
+          sequence: 1,
+          eventId: "op_1:1",
+          occurredAt: 1_000,
+          environmentRevision: "env-1",
+          stage: "stage-1",
+          fraction: 0.5,
+          summary: "step 1",
+        },
+      ],
+      retentionGap: false,
+      hasMore: false,
+      nextCursor: null,
+    },
+  };
+  const accepted = validateExecutionProgressReplay(validPage, "op_1");
+  assert.equal(accepted.kind, "page");
+  assert.deepEqual(
+    accepted.kind === "page" ? accepted.page.events[0] : null,
+    validPage.page.events[0],
+  );
+
+  const invalid: Array<[string, unknown]> = [
+    ["not an object", null],
+    ["unknown kind", { kind: "other" }],
+    [
+      "foreign non-page operation",
+      { kind: "unsupported", operationId: "op_2", reason: "no" },
+    ],
+    [
+      "foreign page operation",
+      {
+        kind: "page",
+        page: { ...validPage.page, operationId: "op_2" },
+      },
+    ],
+    [
+      "empty environment",
+      {
+        kind: "page",
+        page: { ...validPage.page, environmentRevision: "" },
+      },
+    ],
+    [
+      "first retained beyond latest",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          latestSequence: 1,
+          firstRetainedSequence: 2,
+        },
+      },
+    ],
+    [
+      "non-boolean flags",
+      {
+        kind: "page",
+        page: { ...validPage.page, retentionGap: "yes" },
+      },
+    ],
+    [
+      "hasMore without a cursor",
+      {
+        kind: "page",
+        page: { ...validPage.page, hasMore: true },
+      },
+    ],
+    [
+      "too many events",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          latestSequence: EXECUTION_LIMITS.maxProgressReplayPageSize,
+          events: Array.from(
+            { length: EXECUTION_LIMITS.maxProgressReplayPageSize + 1 },
+            (_, index) => ({
+              ...validPage.page.events[0],
+              sequence: index + 1,
+              eventId: `op_1:${index + 1}`,
+            }),
+          ),
+        },
+      },
+    ],
+    [
+      "foreign event operation",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          events: [{ ...validPage.page.events[0], operationId: "op_2" }],
+        },
+      },
+    ],
+    [
+      "event environment differs from page",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          events: [{ ...validPage.page.events[0], environmentRevision: "env-2" }],
+        },
+      },
+    ],
+    [
+      "descending events",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          latestSequence: 2,
+          events: [
+            { ...validPage.page.events[0], sequence: 2, eventId: "op_1:2" },
+            { ...validPage.page.events[0], sequence: 1, eventId: "op_1:1" },
+          ],
+        },
+      },
+    ],
+    [
+      "event beyond latest",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          latestSequence: 1,
+          events: [{ ...validPage.page.events[0], sequence: 2 }],
+        },
+      },
+    ],
+    [
+      "invalid fraction",
+      {
+        kind: "page",
+        page: {
+          ...validPage.page,
+          events: [{ ...validPage.page.events[0], fraction: 1.5 }],
+        },
+      },
+    ],
+  ];
+  for (const [name, value] of invalid) {
+    expectInvalid(() => validateExecutionProgressReplay(value, "op_1"));
   }
 });

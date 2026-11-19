@@ -1711,3 +1711,142 @@ function portRequest() {
     requestFingerprint: "sha256:port",
   };
 }
+
+test("the Core execution port forwards bounded progress replay", async () => {
+  const value = fixture();
+  const runtime: SkillExecutionRuntimePort = {
+    async start() {
+      throw new Error("start is not part of this scenario");
+    },
+    async getStatus() {
+      return null;
+    },
+    async cancel() {
+      return { kind: "unsupported", reason: "not used" };
+    },
+    subscribe() {
+      return () => undefined;
+    },
+  };
+  const requests: unknown[] = [];
+  const adapter: SkillAdapterPort = {
+    ...value.adapter,
+    async readOperationProgress(request) {
+      requests.push(request);
+      return {
+        kind: "page",
+        page: {
+          operationId: request.operationId,
+          environmentRevision: "env-1",
+          latestSequence: 1,
+          firstRetainedSequence: 1,
+          events: [],
+          retentionGap: false,
+          hasMore: false,
+          nextCursor: null,
+        },
+      };
+    },
+  };
+  const port = createSkillExecutionPort({
+    runtime,
+    materialStore: value.store,
+    adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  assert.ok(port.readOperationProgress);
+  const replay = await port.readOperationProgress({
+    operationId: "op-1",
+    afterSequence: 0,
+  });
+  assert.equal(replay.kind, "page");
+  assert.deepEqual(requests, [{ operationId: "op-1", afterSequence: 0 }]);
+
+  const withoutReplay = createSkillExecutionPort({
+    runtime,
+    materialStore: value.store,
+    adapter: value.adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  assert.equal(withoutReplay.readOperationProgress, undefined);
+  await value.execution.shutdown();
+});
+
+test("the Core port maps operation status and rejects a foreign result", async () => {
+  const value = fixture();
+  const runtime: SkillExecutionRuntimePort = {
+    async start() {
+      throw new Error("start is not part of this scenario");
+    },
+    async getStatus() {
+      return null;
+    },
+    async cancel() {
+      return { kind: "unsupported", reason: "not used" };
+    },
+    subscribe() {
+      return () => undefined;
+    },
+  };
+  let answer: "foreign" | "rejected" = "foreign";
+  const adapter: SkillAdapterPort = {
+    ...value.adapter,
+    async getOperationStatus(operationId) {
+      return {
+        status: "known",
+        result: {
+          operationId: answer === "foreign" ? `${operationId}-other` : operationId,
+          status: answer === "foreign" ? "completed" : "rejected",
+          summary: "looked up",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      };
+    },
+  };
+  const port = createSkillExecutionPort({
+    runtime,
+    materialStore: value.store,
+    adapter,
+    grantAuthority: {
+      async check(request) {
+        return {
+          allowed: true,
+          grantRef: request.grantRef,
+          allowedNamespaces: [...request.requiredNamespaces],
+        };
+      },
+    },
+  });
+  assert.ok(port.getOperationStatus);
+  const foreign = await port.getOperationStatus("op-1");
+  assert.equal(foreign.kind, "unknown");
+  assert.match(foreign.kind === "unknown" ? foreign.reason : "", /another operation/);
+  answer = "rejected";
+  const rejected = await port.getOperationStatus("op-1");
+  assert.deepEqual(rejected, {
+    kind: "terminal",
+    status: "failed",
+    summary: "looked up",
+    observedAt: 1_000,
+  });
+  await value.execution.shutdown();
+});

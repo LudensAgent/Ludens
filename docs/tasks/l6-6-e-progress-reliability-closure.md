@@ -42,9 +42,9 @@
 | E5-GC1-B | P6 Operation Watermark | PASS（controlled） | `01f7db6` | `docs/tasks/evidence/e5-gc1-watermarks.json` |
 | E5-GC1-C | Adapter Environment Fence | PASS（controlled） | `19723f4`（Adapter） | `docs/tasks/evidence/e5-gc1-adapter-epoch-fence.json` |
 | E5-GC2-A | Adapter Progress Replay | PASS（controlled） | `398d359` + `d69f4ad` + `4a044f1` + `fdf49cd` + `d770085`（contract）+ `6b81960` + `0eec89c` + `4c75e02`（Adapter） | `docs/tasks/evidence/e5-gc2-adapter-replay.json` |
-| E5-GC2-B | P6 Replay Reconciliation | NOT STARTED | — | `evidence/e5-gc2-p6-reconciliation.json` |
-| E5-GC2-C | Disconnect / Reconnect | NOT STARTED | — | `evidence/e5-gc2-disconnect-reconnect.json` |
-| E5-GC2-D | Shutdown / Cancellation | NOT STARTED | — | `evidence/e5-gc2-shutdown-cancellation.json` |
+| E5-GC2-B | P6 Replay Reconciliation | PASS（controlled） | `31ce720` | `docs/tasks/evidence/e5-gc2b-reconciliation.json` |
+| E5-GC2-C | Disconnect / Reconnect | PARTIAL（controlled；真实 transport 重连/新 OS 进程 NOT RUN） | `42ee41b` + `77bcd8f` + `fa3d267`（Adapter tests） | `docs/tasks/evidence/e5-gc2-disconnect-reconnect.json` |
+| E5-GC2-D | Shutdown / Cancellation | PASS（controlled） | `42ee41b` + `77bcd8f` | `docs/tasks/evidence/e5-gc2-shutdown-cancellation.json` |
 | E6 | Final Review / Closeout | NOT STARTED | — | `evidence/e6-final-review.md` |
 
 ## E5-GC1-A 合同（本批冻结）
@@ -572,70 +572,93 @@ P6 又没有 durable fence，迟到 progress 仍可能被接受。
 - 已知限制：未证明真实 reconnect 产生相同历史；P6 reconciliation
   （GC2-B）尚未接线；无真实 E4。
 
-## E5-GC2-B P6 Replay Reconciliation（Terminal-first 顺序已冻结）
+## E5-GC2-B P6 Replay Reconciliation（PASS，controlled）
 
-独立审计确认 R1-01 与 Replay 字段修订通过，并冻结以下恢复顺序；
-GC2-B 实现必须遵守，不得先 replay progress 再查 status。
+### 冻结的恢复顺序（已实现）
 
-### 恢复顺序（冻结）
+1. Load P6 execution（executionId、operationId、watermark、terminal）。
+2. Query Adapter operation status（`ExecutionPort.getOperationStatus`）：
+   - 确认 terminal → 跳过该 operation 的 replay，记录
+     `progress_replay_operation_terminal`（这是 terminal-first 的
+     预期结果，不是降级；证据读者不应把它计为失败）；
+   - 缺少该能力 → 记录 `progress_operation_status_unsupported` 并
+     延后 replay（不允许在未核对终态时 replay）；
+   - unknown → 不证明安全/不安全，按 L4 状态继续。
+3. Terminal first：execution 已终态时不 replay；每 operation 的
+   terminal 状态先于 replay 判定。
+4. Replay Progress：仅对非终态且具有 operationId/anchor 的 operation；
+   `unavailable`/`unknown` 不得解释为零进度；`retentionGap` 不是失败。
+5. Same-CAS 写入 progress/watermark/gaps；`latestSequence` 不表示完成。
 
-1. **Load P6 Execution**：恢复 executionId、已持久化的 operationId、
-   watermark（history/watermarks）与 terminal 状态。进程重启后旧的
-   in-memory `unresolvedTerminals` fence 已不存在，不能假设旧
-   Terminal 已解决。
-2. **Query Adapter Operation Status**：用原 operationId 查询真实状态
-   （`getOperationStatus`），先完成终态对账。
-3. **Terminal First**：
-   - completed/failed/cancelled → 先恢复终态事实；不得再把该
-     operation 送入普通 Progress Ingress。
-   - unknown → 保持 unknown；`unknown_operation` 不能被解释为
-     “operation 未执行”。
-   - 仍在运行（queued/running 等非终态）→ 才允许继续进度对账。
-4. **Replay Progress**：仅在非终态且已知 operationId 时，按
-   watermark 读取 Adapter replay；`unavailable` 不能被解释为零
-   进度，`retentionGap` 不能被解释为 operation 失败。
-5. **P6 CAS / Gap Persistence**：同一次 CAS 写入新 progress、
-   watermark 与有界 gaps；retention gap 只写 gap marker，不造事件，
-   `latestSequence` 不代表中间阶段完成。
+### 实现
 
-### 对账规则
+- Core `ExecutionPort` 新增可选
+  `readOperationProgress(request)` 与 `getOperationStatus(operationId)`；
+  `createSkillExecutionPort` 将其委托给 `SkillAdapterPort`
+  （replay 结果经中间类型赋值做编译期一致性检查，status 结果校验
+  operationId 身份，rejected → failed）。
+- P6 `recover()` 在 L4 状态对账后、notice/ref 投影前执行
+  `reconcileProgressReplay`：
+  - 只对持久化过的 operationId 对账；具备 replay+status 能力但无
+    operationId 时报告 `progress_replay_unavailable`；不具备 replay
+    能力的普通执行不产生该 issue。
+  - 显式/隐式 legacy journal（`watermarkState=legacy` 或
+    items>0 且无 watermarks）→ `progress_replay_legacy_unavailable`，
+    不 replay。
+  - watermark 新增可选 `callId/path/environmentRevision` anchors，
+    使被截断出 items 的 operation 仍可 replay；旧 watermark 无
+    environment 时报告 `progress_replay_environment_unknown` 并按
+    “unfenced”明确记录（仍然只写 progress，不结算 effect）。
+  - replay 结果经 `validateExecutionProgressReplay` 边界校验
+    （operation 身份、升序、窗口、page/event 环境一致、page 上限、
+    hasMore/cursor、fraction、eventId 长度）；组合后的 eventId 也
+    校验，单事件失败只停止该 operation。
+  - duplicate 由 watermark/eventId 幂等；new 走 `applyProgress`；
+    `retentionGap`/`firstRetainedSequence > watermark+1` 显式转成
+    有界 gap ranges（无事件的 retention page 报 issue）；`hasMore`
+    只用于续页。
+  - 上限在 `EXECUTION_LIMITS`：page 8 / events 256（per operation 与
+    per recovery）；恰好达到上限且无后续时不再误报 bounded。
+  - 失败分类：replay 数据非法 → `progress_replay_invalid`；
+    journal/binding 等基础设施失败 → `progress_replay_failed`；
+    中途失败后从 journal 刷新 record，notice/ref 阶段使用最新状态。
+  - Report 新增 `progressReplayed`（至少成功读取一页的 execution 数）
+    与 `progressEvents`（实际追加事件数）。
+- L4 `SkillExecutionProgress` 新增 `environmentRevision`；Core
+  evidence/record 持久化可选 environmentRevision（≤256），用于
+  admission 环境比较。
 
-- duplicate：sequence ≤ watermark 或 eventId 已存在 → 忽略。
-- new：按 sequence 升序走现有 `processProgress`（保留 terminal
-  fence、environment fence、同一次 CAS）。
-- gap：`retentionGap` 为 true 或 `firstRetainedSequence >
-  watermark+1` → 持久化有界 gap ranges（`normalizeProgressGaps`）；
-  `hasMore` 只用于续页，不能转成 gap。
-- stale environment：page.environmentRevision 与 record 的 admission
-  revision 不一致 → 诊断，不持久化。
-- unsupported：端口缺失/返回 unsupported → 记录能力缺失，不当作
-  零进度。
-- Adapter Replay 永不改变 Effect Settlement。
+### 测试
 
-### 接缝与边界
+- `progress-replay-reconciliation.test.ts` 26/26：terminal-first、
+  terminal operation skip、missing status deferral、legacy（显式/
+  隐式）、duplicate/new、retention gap（事件/空页）、watermark
+  anchor replay、环境 mismatch/unknown、invalid/foreign/越界结果、
+  page/event/total caps、abort（before/mid）、journal failure、空
+  progress、multi-operation。
+- `control-validation.test.ts` 增加 replay 结果校验表；
+  `bridge.test.ts` 覆盖 replay 委托与 status 映射/身份拒绝。
+- 全量：core **1974/1974**、execution 154/154、typecheck 4/4。
+- 证据：`docs/tasks/evidence/e5-gc2b-reconciliation.json`（commit
+  `31ce720`，PID 26020）：afterSequence=1、replay requests=1、
+  replayedEvents=2、retained [1,2,3]、watermark 3；duplicate 1 被
+  忽略。证据级别为受控 P6 recovery + controlled replay port，
+  不是真实 Minecraft E4。
 
-- 建议接缝：Core `ExecutionPort` 增加可选
-  `readOperationProgress?(request)`；组合层委托给
-  `SkillAdapterPort.readOperationProgress`；未实现的 Adapter 保持
-  unsupported，不改变既有调用链。该公共接口变化按 AGENTS §6.1
-  在本节冻结后实施。
-- P6 只知道 executionId；operationId 从已持久化的
-  `ExecutionProgressRecord` 取得；无任何 progress 的执行不能安全
-  replay，必须报告 unsupported/unknown。
-- 不做：不新增 Progress Store；不从 replay 推断 completed；不
-  auto-replay 已终态操作；不改变 P6 terminal 语义。
-- 测试（建议）：受控 port 分页 replay → terminal-first 短路、
-  duplicate/new/gap/stale/unsupported；reconnect 后从 watermark
-  续读；终态后 replay 被拒；cursor 循环有界；replay 不触发
-  invoke/副作用。
+### 审查
 
-### 分支集成
+- `code-review` Standards/Spec 多轮；`codebase-design` 复审：seam
+  （可选 ExecutionPort replay/status）、类型所有权（Core 原生类型，
+  不依赖 adapter 层）、recovery 顺序与失败处理 PASS。剩余非阻塞项
+  （reconcile helper 提取为独立模块）作为后续重构，不阻塞本批。
 
-Adapter `feature/operation-progress` 与 `main` 已分叉（共同祖先
-`8f0ef1e`；feature 含 Progress/Replay，main 含 B09/B10）。GC2-B
-接线完成后再选择集成点；合并前检查 `ledger.ts`、`index.ts` 等共享
-文件与 B09/B10 的交叉修改，不强行提前合并。
+### 已知限制
 
+- 未证明真实 Adapter reconnect/新进程产生相同历史；`getOperationStatus`
+  与 replay 均由组合层接线，未在真实 Minecraft E4 验证。
+- 状态查询失败或环境未知时 replay 仍可能继续（明确记录为 unfenced），
+  因为 replay 只写 progress、不结算 effect；终态仍由 P6 terminal
+  fence 兜底。
 ## E5 R3 远程交付核实
 
 - Adapter：`origin/feature/operation-progress` =
@@ -647,3 +670,24 @@ Adapter `feature/operation-progress` 与 `main` 已分叉（共同祖先
   R1-01 `d521756`，文档/证据 `a41be9a` 及其后续 docs 提交）。
 - 核对命令：`git ls-remote origin <branch>`；上述 SHA 与
   `git log --oneline` 一致。
+
+## E5-GC2-C / GC2-D 验收结果
+
+- GC2-D：**PASS（controlled）**。bounded drain/incomplete、shutdown
+  有界、terminal 不合并、unsubscribe 幂等、旧 reporter 被 fence 已有
+  覆盖；新增 cancellation-under-in-flight-write 测试证明 progress
+  持久化不再持控制锁（旧实现会超时），并断言 cancel 结果、progress
+  恰好落盘一次。证据 `e5-gc2-shutdown-cancellation.json`。
+- GC2-C：**PARTIAL（controlled）**。受控 `ActionFakeBot.end` 断线
+  PASS（旧 reporter 被 environment fence 拒绝、无静默重连、owner
+  拒绝重新 initialize）；新 Adapter owner（read path）、新 Runtime
+  （file journal）、sourceEpoch/worldGeneration（GC1-C write fence）、
+  retention gap、unsupported、unknown、terminal 均 PASS。**真实
+  transport 重连**与**新 OS 进程** NOT RUN，因此不标记 PASS；真实
+  Minecraft NOT RUN。矩阵与机器可读状态见
+  `docs/tasks/evidence/e5-gc2cd-matrix.md` 与
+  `e5-gc2-disconnect-reconnect.json`。
+- 实现变更：progress 持久化改为纯 CAS 写入，不再持有
+  `withControlLock`；ingress 与 replay 各有有界重试
+  （`EXECUTION_LIMITS.maxCasRetries`），terminal fence 每次尝试重读；
+  recovery 的 `applySnapshot` 同样对 stale 重试。

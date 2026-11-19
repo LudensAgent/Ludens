@@ -5,6 +5,9 @@ import type {
   ExternalExecutionRequest,
   ExternalStartReply,
   ExternalStatusReply,
+  ExecutionOperationStatusReply,
+  ExecutionProgressReplay,
+  ExecutionProgressReplayRequest,
   ExecutionSnapshot,
   ExecutionStatus,
 } from "@ludens/core/execution/types.ts";
@@ -12,6 +15,7 @@ import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import {
   deriveMaterialRef,
   resultRefFor,
+  type AdapterOperationProgressReplay,
   type SkillExecutionLifecycleEvent,
   type SkillExecutionStatus,
 } from "@ludens/execution";
@@ -83,6 +87,7 @@ function eventFor(
             callId: event.progress.callId,
             path: event.progress.path,
             operationSequence: event.progress.operationSequence,
+            environmentRevision: event.progress.environmentRevision,
             ...(event.progress.stage === undefined
               ? {}
               : { stage: event.progress.stage }),
@@ -267,5 +272,66 @@ export function createSkillExecutionPort(
         listener(eventFor(event)),
       );
     },
+    ...(options.adapter.readOperationProgress === undefined
+      ? {}
+      : {
+          readOperationProgress: async (
+            request: ExecutionProgressReplayRequest,
+            signal?: AbortSignal,
+          ): Promise<ExecutionProgressReplay> => {
+            const replay: AdapterOperationProgressReplay =
+              await options.adapter.readOperationProgress!(request, signal);
+            // Compile-time guard against the two contracts drifting apart.
+            return replay;
+          },
+        }),
+    ...(options.adapter.getOperationStatus === undefined
+      ? {}
+      : {
+          getOperationStatus: async (
+            operationId: string,
+            signal?: AbortSignal,
+          ): Promise<ExecutionOperationStatusReply> => {
+            const lookup = await options.adapter.getOperationStatus!(
+              operationId,
+              signal,
+            );
+            if (lookup.status !== "known" || lookup.result === undefined) {
+              return {
+                kind: "unknown",
+                reason: lookup.reason ?? "operation status is unknown",
+              };
+            }
+            if (lookup.result.operationId !== operationId) {
+              return {
+                kind: "unknown",
+                reason: "operation status belongs to another operation",
+              };
+            }
+            switch (lookup.result.status) {
+              case "completed":
+              case "failed":
+              case "cancelled":
+                return {
+                  kind: "terminal",
+                  status: lookup.result.status,
+                  summary: lookup.result.summary,
+                  observedAt: lookup.result.observedAt,
+                };
+              case "rejected":
+                return {
+                  kind: "terminal",
+                  status: "failed",
+                  summary: lookup.result.summary,
+                  observedAt: lookup.result.observedAt,
+                };
+              case "unknown":
+                return {
+                  kind: "unknown",
+                  reason: lookup.result.summary,
+                };
+            }
+          },
+        }),
   };
 }
