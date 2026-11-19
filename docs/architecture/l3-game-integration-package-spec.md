@@ -802,16 +802,16 @@ Discovery / Resolver
 | 逻辑目录与资产类型 | Frozen | §1 |
 | Manifest 字段与 schema 版本 | Frozen | §3；schema 草案随 L3-B 交付 |
 | 版本维度分离 | Frozen | §2 |
-| Knowledge → L5.2 映射 | Frozen | §5.2；Loader 实现 Deferred |
-| Base Skill → L6 `registerBase` | Frozen | §5.3；Loader 实现 Deferred |
-| `providerRegistrationRevision` 公式/身份映射 | Deferred（L3-C） | §2.1、§5.3；L3-B 只冻结“不含 packageVersion”等约束 |
+| Knowledge → L5.2 映射 | Frozen | §5.2；F2 已实现（T3） |
+| Base Skill → L6 `registerBase` | Frozen | §5.3；F2 已实现（T3） |
+| `providerRegistrationRevision` 公式/身份映射 | Frozen（L3-C §2.3.2） | §2.1、§5.3；F2 已实现 |
 | Derived Skill 导入 | Deferred | 需 L6 生命周期实现与证据 |
 | Builtin runtime 信任 | Frozen | §6.2；首个参考 Adapter 的部署模式 |
 | External runtime / 沙箱 / 签名 | Deferred | 明确不支持，不是“已实现” |
-| 完整性/依赖/升级/回滚 | Frozen（规范） | §7；依赖执行与完整性校验由未来 loader 实现 |
-| `gameSpecific` 64 KiB 上限 | Frozen（规范）/ Deferred（强制） | §3.6；schema 只表达 `maxProperties` |
-| Package Loader | Deferred | 本阶段不实现 |
-| Schema 校验测试 | Deferred | 仅在 Loader/schema 获批实现后添加 |
+| 完整性/依赖/升级/回滚 | Frozen（规范） | §7；完整性校验已实现（F2）；依赖执行与升级执行仍 Deferred |
+| `gameSpecific` 64 KiB 上限 | Frozen（规范）/ 已强制（F2） | §3.6；schema 只表达 `maxProperties`，Loader 强制 canonical 上限 |
+| Package Loader | 已实现（F2） | `packages/composition/src/packages/loader.ts`；进度见 F2 tracker |
+| Schema 校验测试 | 部分实现（F2） | 手写结构校验（无 JSON Schema 运行时）；见 `packages/composition/test/packages-loader.test.ts` |
 | 外部包安装审批 | Deferred | 需要信任模型与运维流程 |
 
 ---

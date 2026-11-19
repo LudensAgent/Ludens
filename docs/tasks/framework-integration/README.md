@@ -276,7 +276,7 @@ Worktree：
 |---|---|---|---|
 | F0 | 已完成 | `5324363` | 合并记录见 `evidence/f0-merge-record.md`；已推送 |
 | F1 | 已完成（§6 例外） | — | 批次 1–5 已提交；验收 §6 覆盖率缺口见 `docs/integration/F1-execution-tracker.md` §7.9 |
-| F2 | 未开始 | — | D2 = A |
+| F2 | 已完成（本批提交） | `docs/integration/F2-execution-tracker.md` | D2 = A；操作手册 `docs/extensions/package-lifecycle-operation-manual.md`；批次 1–4 提交哈希见 tracker，批次 5 与本状态同一提交 |
 | F3 / F3a | 未开始 | — | D3/D4/D9 已采纳；D5 见 F3a |
 | F4 | 未开始 | — | D6 = 单进程 v1 |
 | F5 | 未开始 | — | D7 已采纳 |

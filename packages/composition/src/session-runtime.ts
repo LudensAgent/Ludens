@@ -78,6 +78,44 @@ import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
 import { createSkillExecutionPort } from "@ludens/core/skill-execution";
 import { createSkillExecutionTools } from "@ludens/core/skill-execution";
 import type { SessionId } from "@ludens/core/protocol";
+import type {
+  ActivationOutcome,
+  PackageActivationInput,
+  PackageErrorCode,
+} from "@ludens/composition/packages/types";
+
+/**
+ * Minimal activation seam supplied by the package lifecycle (F2-T4). It
+ * rechecks the enabled state, the operator allowlist and the catalog digests
+ * immediately before a Session runtime is created.
+ */
+export interface PackageActivationPort {
+  resolveActivation(input: PackageActivationInput): Promise<ActivationOutcome>;
+}
+
+function assertSubset(
+  label: string,
+  requested: readonly string[],
+  allowed: readonly string[]
+): void {
+  const unsupported = requested.filter((value) => !allowed.includes(value));
+  if (unsupported.length > 0) {
+    throw new SessionPackageActivationError(
+      "allowlist_denied",
+      `${label} are not enabled: ${unsupported.join(", ")}`
+    );
+  }
+}
+
+export class SessionPackageActivationError extends Error {
+  readonly code: PackageErrorCode;
+
+  constructor(code: PackageErrorCode, reason: string) {
+    super(`package activation denied: ${code}: ${reason}`);
+    this.name = "SessionPackageActivationError";
+    this.code = code;
+  }
+}
 
 export interface SessionObserverEvent {
   readonly kind: string;
@@ -143,7 +181,18 @@ export interface CreateSessionRuntimeInput {
   readonly memoryScope: MemoryPartitionScope;
   readonly profileId: string;
   readonly partition: string;
-  readonly allowedNamespaces: readonly string[];
+  /**
+   * Explicit scope. Optional when `packages` supplies the enabled set; a
+   * provided value must be a subset of the enabled namespaces.
+   */
+  readonly allowedNamespaces?: readonly string[];
+  /** Enabled-package activation recheck (F2-T4). */
+  readonly packages?: PackageActivationPort;
+  /**
+   * Trusted deployment-level knowledge domains (shared general knowledge).
+   * They widen the domain universe but never the Skill namespace scope.
+   */
+  readonly deploymentKnowledgeDomains?: readonly string[];
   readonly grants: readonly SessionGrantConfig[];
   readonly primaryGrantRef: string;
   readonly knowledgeDomains?: readonly string[];
@@ -345,9 +394,61 @@ export async function createSessionRuntime(
     },
   };
   try {
+  let allowedNamespaces = input.allowedNamespaces;
+  let knowledgeDomains = input.knowledgeDomains;
+  if (input.packages !== undefined) {
+    const activation = await input.packages.resolveActivation({
+      packageId: input.manifest.packageId,
+      packageVersion: input.manifest.packageVersion,
+      adapterId: input.manifest.adapter.adapterId,
+      runtimeVersion: input.manifest.adapter.runtimeVersion,
+    });
+    if (!activation.ok) {
+      throw new SessionPackageActivationError(
+        activation.code,
+        activation.reason
+      );
+    }
+    const enabled = activation.activation;
+    if (allowedNamespaces !== undefined) {
+      assertSubset(
+        "namespaces",
+        allowedNamespaces,
+        enabled.allowedNamespaces
+      );
+    }
+    const domainUniverse = [
+      ...new Set([
+        ...enabled.knowledgeDomains,
+        ...(input.deploymentKnowledgeDomains ?? []),
+      ]),
+    ];
+    if (knowledgeDomains !== undefined) {
+      assertSubset("knowledge domains", knowledgeDomains, domainUniverse);
+    }
+    // An explicit value is a least-privilege narrowing; only fill in the
+    // enabled set when the caller did not ask for a subset.
+    allowedNamespaces = allowedNamespaces ?? enabled.allowedNamespaces;
+    knowledgeDomains = knowledgeDomains ?? domainUniverse;
+  } else if (input.deploymentKnowledgeDomains !== undefined) {
+    const deploymentDomains = [
+      ...new Set(input.deploymentKnowledgeDomains),
+    ];
+    if (knowledgeDomains !== undefined) {
+      assertSubset("knowledge domains", knowledgeDomains, deploymentDomains);
+    } else {
+      knowledgeDomains = deploymentDomains;
+    }
+  }
+  if (allowedNamespaces === undefined || allowedNamespaces.length === 0) {
+    throw new SessionPackageActivationError(
+      "invalid_state",
+      "an explicit enabled namespace scope is required"
+    );
+  }
   const skills = createSkillLayer({
     registry: input.stores.registry,
-    namespaces: input.allowedNamespaces,
+    namespaces: allowedNamespaces,
     contracts: input.contracts,
     materialStore: input.stores.materialStore,
     clock,
@@ -362,9 +463,7 @@ export async function createSessionRuntime(
     memoryScope: input.memoryScope,
     world: input.world,
     environment: input.environment,
-    ...(input.knowledgeDomains === undefined
-      ? {}
-      : { knowledgeDomains: input.knowledgeDomains }),
+    ...(knowledgeDomains === undefined ? {} : { knowledgeDomains }),
     ...(input.spatial === undefined ? {} : { spatial: input.spatial }),
     ...(input.cognitiveStates === undefined
       ? {}
@@ -385,7 +484,7 @@ export async function createSessionRuntime(
     return {
       actualGameVersion: snapshot.gameVersion,
       environmentRevision: snapshot.environmentRevision,
-      allowedNamespaces: [...input.allowedNamespaces],
+      allowedNamespaces: [...allowedNamespaces],
       bindings: input.baseImplementations.entries.map((entry) => ({
         implementationId: entry.identity.implementationId,
         implementationVersion: entry.identity.implementationVersion,
@@ -394,7 +493,7 @@ export async function createSessionRuntime(
       })),
       authorization: {
         grantRef: input.primaryGrantRef,
-        allowedNamespaces: [...input.allowedNamespaces],
+        allowedNamespaces: [...allowedNamespaces],
       },
       budget: input.resumeBudget ?? DEFAULT_RESUME_BUDGET,
     };

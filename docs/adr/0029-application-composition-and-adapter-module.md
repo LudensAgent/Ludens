@@ -331,3 +331,60 @@ createSessionRuntime(input) ->
 - 后续批次用 gridworld 验证 Host/Lease ref-count、shutdown 顺序、事件 source
   稳定、空间事实缺口与端到端链路。
 - `npm run typecheck` 与 `npm test`（composition workspace）。
+
+## Appendix A — F2 digest, allowlist and activation (2026-11-20)
+
+本节记录 F2 实现补充的公式与检查，不改变上文合同结论。
+
+### A.1 Module digest
+
+```text
+entry = package.json.exports（string 形式）
+        | package.json.exports["."]
+        | exports["."].{import|default|node}
+        | package.json.main
+        （相对模块包根解析；必须位于包根内，且不能是 package.json 本身）
+
+moduleDigest = "sha256:" + sha256(canonicalJson({
+  algorithm: "sha256",
+  moduleId: <module.descriptor.moduleId>,
+  files: {
+    "package.json": "sha256:" + sha256(package.json bytes),
+    <entry package-relative POSIX path>: "sha256:" + sha256(entry bytes)
+  }
+}))
+```
+
+`manifestDigest` 是 `ludens.game.json` 原始字节的 sha256。二者只用于发现
+变更，不是签名；不证明发布者身份。
+
+`canonicalizeJson` 通过
+`@ludens/capabilities/registry/content-hash`（wildcard 子路径，属
+internal seam）复用，组合层不定义第二套 JSON 规范化；若该 seam 调整，
+composition 必须同步。测试用独立构造的 canonical 字符串校验模块
+digest 的一致性。
+
+### A.2 Allowlist 与操作者批准
+
+- 运行时信任来源是部署方静态声明的 Adapter Catalog；不在 catalog 中的
+  模块被 Loader 以 `allowlist_denied` 拒绝。
+- `enable` 写入的批准绑定
+  `packageId + packageVersion + adapterId + runtimeVersion + moduleDigest`；
+  任一字段变化都会使旧批准不再适用。
+- 安装、注册、发布都不是 grant，也不创建 Session/Run。
+
+### A.3 `providerRegistrationRevision`
+
+按 `docs/architecture/l3-skill-implementation-binding.md` §2.3.2 的冻结
+公式计算：canonical JSON 包含 `format`、`schemaVersion`、
+`canonicalizationVersion`、可信 `providerId`、精确 `ref`（含 L6
+contentHash）与 implementation binding；不含 `packageVersion`。
+
+### A.4 Session 激活复核
+
+`createSessionRuntime` 在创建 Session 前通过 `PackageActivationPort`
+复核：记录为 `enabled`；allowlist digest 与记录一致；catalog 的
+packageVersion / adapterId / runtimeVersion / moduleDigest /
+manifestDigest 与记录一致。随后从启用包派生 Skill namespace 与
+knowledge domain；显式值只能收窄，不能扩大。停用/卸载只影响新建
+Session，运行中 Session 保留构造时的 discovery（v1 不做热替换）。

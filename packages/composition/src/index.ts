@@ -13,6 +13,7 @@ export * from "@ludens/composition/events";
 export * from "@ludens/composition/grants";
 export * from "@ludens/composition/lease";
 export * from "@ludens/composition/observations";
+export * from "@ludens/composition/packages";
 export * from "@ludens/composition/prompts";
 export * from "@ludens/composition/session-runtime";
 export * from "@ludens/composition/skills";

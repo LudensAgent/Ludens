@@ -687,9 +687,9 @@ createMindRuntimeInst({ adapter, binding, events, execution, ... })
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 唯一组合入口 | Frozen | §1 |
-| Package Loader 职责/非职责 | Frozen | §2；实现 Deferred |
-| 安装 saga/幂等/失败 | Frozen（规范） | §3；无实现 |
-| 可见性隔离/激活提交点 | Frozen（规范） | §3.4；实现 Deferred |
+| Package Loader 职责/非职责 | Frozen | §2；F2 已实现 |
+| 安装 saga/幂等/失败 | Frozen（规范） | §3；F2 已实现 T3 的 knowledge/register/validate/publish/commit；adapter 激活发生在 Session 创建（F3/F4） |
+| 可见性隔离/激活提交点 | Frozen（规范） | §3.4；F2 已实现 T4 的 Session 作用域与激活复核；运行中热替换不做 |
 | Adapter runtime 创建/共享 | Frozen | §4 |
 | Core 接线/扩展注册 | Frozen / Reuse | §5 |
 | Execution port 接线 | Frozen / Reuse | §5.4 |
@@ -699,9 +699,9 @@ createMindRuntimeInst({ adapter, binding, events, execution, ... })
 | External runtime/沙箱/签名 | Deferred | 明确不支持 |
 | `getExecutionPort` | Legacy / compatibility | §9；移除 Deferred |
 | 共享合同包 | Rejected（当前） | §10；证据不足 |
-| 安装审批流程 | Deferred | 需要运维流程 |
+| 安装审批流程 | 部分实现 | 组合层 allowlist（F2）；控制面 API 属 F4，操作员 UI 属 F5 |
 | 跨进程恢复/operation ledger | Deferred | L4-CG / L6.6 |
-| 真实 composition root | Deferred | 无生产实现 |
+| 真实 composition root | 部分实现 | 组合层已实现（F1/F2）；控制面属 F4 |
 
 ---
 
