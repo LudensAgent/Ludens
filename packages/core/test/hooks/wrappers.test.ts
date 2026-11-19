@@ -496,6 +496,45 @@ test("context wrapper reports build and compaction facts and errors", async () =
   });
 });
 
+test("context wrapper records fresh and reused retrieval snapshots", async () => {
+  const { hooks, metrics } = await captureContext();
+  const statuses: Array<"fresh" | "reused"> = ["fresh", "reused"];
+  const engine: ContextEngine = {
+    async buildRequest() {
+      const base = buildResult();
+      const status = statuses.shift();
+      return {
+        ...base,
+        trace: {
+          ...base.trace,
+          ...(status === undefined
+            ? {}
+            : { retrievalSnapshotStatus: status }),
+        },
+      };
+    },
+    async compact() {
+      return compactResult();
+    },
+    async validate() {
+      return { valid: true, issues: [] };
+    },
+  };
+  const wrapped = wrapContextEngine(engine, {
+    hooks,
+    metrics,
+    monotonicNow: () => 100,
+    generateId: ids(),
+  });
+  await wrapped.buildRequest(buildInput());
+  await wrapped.buildRequest({ ...buildInput(), modelCallId: "mc_2" });
+  await hooks.flush({ deadlineAt: Date.now() + 1_000 });
+
+  const counts = metrics.snapshot().byKind.context_build.counts;
+  assert.equal(counts?.retrievalFresh, 1);
+  assert.equal(counts?.retrievalReused, 1);
+});
+
 test("context failures keep the original error and omit success values", async () => {
   const { hooks, metrics, received } = await captureContext();
   const error = Object.assign(new Error("compact failed"), {
@@ -758,6 +797,7 @@ test("wrapper options are validated", () => {
     { name: "bad id generator", options: { generateId: 1 } },
     { name: "empty task id", options: { taskId: "" } },
     { name: "bad diagnostic sink", options: { onDiagnostic: 1 } },
+    { name: "bad usage sink", options: { onUsage: 1 } },
   ];
   for (const item of invalid) {
     assert.throws(

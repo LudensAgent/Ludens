@@ -146,6 +146,45 @@ test("cache advice requires complete cache reporting", () => {
   assert.deepEqual(missing.advice, []);
 });
 
+test("a dominant non-tail cache break produces an attribution hypothesis", () => {
+  const dominant = Array.from({ length: 16 }, () =>
+    fact({ kind: "context_build", counts: { cacheBreak_tools: 1 } })
+  ).concat(
+    Array.from({ length: 4 }, () =>
+      fact({ kind: "context_build", counts: { cacheBreak_tail: 1 } })
+    )
+  );
+  const diagnosis = snapshotOf(dominant).diagnosis;
+  const advice = diagnosis.advice.find(
+    (item) => item.id === "cache_break_attribution"
+  );
+  assert.ok(advice !== undefined);
+  assert.equal(advice.evidence.metrics.dominantBreak, "tools");
+  assert.equal(advice.evidence.metrics.dominantCount, 16);
+  assert.equal(advice.evidence.metrics.totalBreaks, 20);
+  assert.equal(advice.evidence.metrics.share, 0.8);
+
+  const tailOnly = Array.from({ length: 20 }, () =>
+    fact({ kind: "context_build", counts: { cacheBreak_tail: 1 } })
+  );
+  assert.equal(
+    snapshotOf(tailOnly).diagnosis.advice.some(
+      (item) => item.id === "cache_break_attribution"
+    ),
+    false
+  );
+
+  const identical = Array.from({ length: 20 }, () =>
+    fact({ kind: "context_build", counts: { cacheBreak_none: 1 } })
+  );
+  assert.equal(
+    snapshotOf(identical).diagnosis.advice.some(
+      (item) => item.id === "cache_break_attribution"
+    ),
+    false
+  );
+});
+
 test("research missing-report share produces a research hypothesis", () => {
   const facts = Array.from({ length: 20 }, (_, index) =>
     fact({

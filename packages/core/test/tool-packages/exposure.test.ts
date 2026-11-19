@@ -52,7 +52,7 @@ function registryWith(names: string[]): ToolRegistry {
   return registry;
 }
 
-test("exposure unions resident and active package tools deterministically", () => {
+test("exposure appends package tools in load order after residents", () => {
   const registry = registryWith([
     "resident__tool",
     "alpha__tool",
@@ -74,18 +74,26 @@ test("exposure unions resident and active package tools deterministically", () =
 
   assert.deepEqual(
     result.snapshot.definitions().map((tool) => tool.name),
-    ["alpha__tool", "beta__tool", "resident__tool", "shared__tool"]
+    ["resident__tool", "beta__tool", "shared__tool", "alpha__tool"]
   );
   assert.deepEqual(
     result.snapshot.exposure.packages.map((pkg) => pkg.id),
-    ["alpha", "beta"]
+    ["beta", "alpha"]
   );
   assert.equal(result.snapshot.exposure.revision, 2);
   assert.match(result.guidance ?? "", /\[alpha@1\.0\.0\] Guide for alpha\./);
   assert.match(result.guidance ?? "", /\[beta@1\.0\.0\] Guide for beta\./);
   assert.ok(
-    (result.guidance ?? "").indexOf("[alpha@") <
-      (result.guidance ?? "").indexOf("[beta@")
+    (result.guidance ?? "").indexOf("[beta@") <
+      (result.guidance ?? "").indexOf("[alpha@")
+  );
+  assert.deepEqual(
+    result.snapshot.definitions({ order: "name" }).map((tool) => tool.name),
+    ["alpha__tool", "beta__tool", "resident__tool", "shared__tool"]
+  );
+  assert.deepEqual(
+    result.snapshot.definitions({}).map((tool) => tool.name),
+    ["resident__tool", "beta__tool", "shared__tool", "alpha__tool"]
   );
 });
 
@@ -523,7 +531,7 @@ test("exposure snapshots preserve metadata when re-snapshotted", () => {
   const copy = result.snapshot.snapshot() as ToolExposureSnapshot;
   assert.deepEqual(
     copy.definitions().map((tool) => tool.name),
-    ["alpha__tool", "resident__tool"]
+    ["resident__tool", "alpha__tool"]
   );
   assert.equal(copy.exposure.revision, 3);
   assert.deepEqual(copy.exposure.packages, result.snapshot.exposure.packages);

@@ -12,6 +12,7 @@ import type {
   ReasoningRequest,
   ToolDefinition,
 } from "@ludens/core/protocol/model.ts";
+import type { TokenCalibrator } from "@ludens/core/context/token-calibration.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type {
   CheckpointId,
@@ -408,6 +409,16 @@ export interface ContextProjectionPlan {
   entries: ContextProjectionEntry[];
 }
 
+/**
+ * First-seen projection decisions for one Session. The planner consults this
+ * before projecting a message again so a workspace advance cannot turn a
+ * reference view into a distilled one (or rewrite retained conclusions).
+ */
+export interface ContextProjectionDecisionStore {
+  get(messageId: MessageId): ContextProjectionEntry | undefined;
+  set(messageId: MessageId, entry: ContextProjectionEntry): void;
+}
+
 export interface ContextProjectionReceiptEntry {
   sourceMessageId: MessageId;
   artifactRef: string;
@@ -594,6 +605,13 @@ export interface ContextCacheSegments {
   system2?: string;
 
   tools: string;
+
+  /**
+   * Provider-facing tool names in serialized order. Used to tell an append
+   * (cache-friendly) apart from a reorder (earlier divergence).
+   */
+  toolNames: string[];
+
   history: string[];
 
   /** Ephemeral runtime snapshot appended after history, when present. */
@@ -611,6 +629,14 @@ export interface ContextCacheComparison {
   commonPrefixMessages: number;
 
   firstDivergent: ContextCacheSegmentKind;
+
+  /**
+   * Set when `firstDivergent` is `tools`: `append` extends the previous list,
+   * `modify` keeps the same names/order but changes a definition, `reorder`
+   * keeps the same names in a different order, and `change` adds, removes, or
+   * replaces tools.
+   */
+  toolsChange?: "append" | "reorder" | "modify" | "change";
 
   /** Set when `firstDivergent` is `history` and a message index is known. */
   firstDivergentHistoryIndex?: number;
@@ -846,6 +872,9 @@ export interface ContextRetrievalResult {
   diagnostics?: ContextRetrievalSourceDiagnostics[];
 }
 
+/** Whether a build retrieved fresh context or reused its Run snapshot. */
+export type RetrievalSnapshotStatus = "fresh" | "reused";
+
 export interface ContextBuildTrace {
   sessionId: SessionId;
   turnId: TurnId;
@@ -872,6 +901,23 @@ export interface ContextBuildTrace {
   selectedGroupIds?: string[];
   droppedGroups?: ContextDroppedGroupTrace[];
   retrieval?: ContextRetrievalTrace[];
+
+  /**
+   * `fresh` means this build ran retrieval; `reused` means it served the
+   * Run's snapshot. Absent when the plan has no sources, because retrieval is
+   * a no-op. A new Run or a different retrieval plan retrieves again.
+   */
+  retrievalSnapshotStatus?: RetrievalSnapshotStatus;
+
+  /**
+   * Calibration applied to this build. `estimatedInputTokens` is the
+   * unscaled base estimate sent to the observer; provider-reported tokens
+   * remain in the model usage fact. Omitted when the factor is 1.
+   */
+  tokenCalibration?: {
+    factor: number;
+    estimatedInputTokens: number;
+  };
 
   /** Provider completeness evidence retained alongside per-source traces. */
   retrievalDiagnostics?: ContextRetrievalSourceDiagnostics[];
@@ -1093,6 +1139,14 @@ export interface ContextEngineDeps {
   tools?: ToolCatalog;
 
   tokenEstimator?: TokenEstimator;
+
+  /**
+   * Per-session correction learned from provider-reported input tokens. The
+   * engine scales its estimates for selection and budgeting; the base
+   * estimator still drives compaction and summaries.
+   */
+  tokenCalibration?: Pick<TokenCalibrator, "factor">;
+
   extractor?: ContextExtractor;
   summaryGenerator?: ContextSummaryGenerator;
 

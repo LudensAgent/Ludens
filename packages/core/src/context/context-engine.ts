@@ -57,6 +57,7 @@ import {
   createTokenEstimator,
   estimateEntryTokens,
 } from "@ludens/core/context/token-estimator.ts";
+import { scaleTokenEstimator } from "@ludens/core/context/token-calibration.ts";
 import {
   applyTrackerSections,
   createContextTracker,
@@ -78,6 +79,7 @@ import type {
   ContextValidationInput,
   ContextValidationResult,
   DocumentReference,
+  RetrievalSnapshotStatus,
   SequenceCoverage,
 } from "@ludens/core/context/types.ts";
 
@@ -87,6 +89,24 @@ import type {
  * baseline on its next build.
  */
 const MAX_TRACKED_CACHE_SESSIONS = 64;
+const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
+
+/** Inserts or promotes an entry in a bounded least-recently-used map. */
+function rememberBounded<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  limit: number
+): void {
+  if (!map.has(key) && map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+    }
+  }
+  map.delete(key);
+  map.set(key, value);
+}
 
 function invalidRequest(message: string): ContextError {
   return new ContextError("invalid_request", message);
@@ -226,11 +246,15 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
       `context build request.runtimeGuidance exceeds ${MAX_RUNTIME_GUIDANCE_CHARS} characters`
     );
   }
-  if (
-    input.retrievalPlan !== undefined &&
-    !isRecord(input.retrievalPlan)
-  ) {
-    throw invalidRequest("context build request.retrievalPlan is invalid");
+  if (input.retrievalPlan !== undefined) {
+    if (
+      !isRecord(input.retrievalPlan) ||
+      !Array.isArray(input.retrievalPlan.sources) ||
+      (input.retrievalPlan.requiredSources !== undefined &&
+        !Array.isArray(input.retrievalPlan.requiredSources))
+    ) {
+      throw invalidRequest("context build request.retrievalPlan is invalid");
+    }
   }
   if (input.projection !== undefined) {
     validateProjectionPlan(input.projection);
@@ -265,14 +289,15 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   if (typeof deps.validateModelRequest !== "function") {
     throw invalidRequest("validateModelRequest must be a function");
   }
-  const estimator = deps.tokenEstimator ?? createTokenEstimator();
+  const baseEstimator = deps.tokenEstimator ?? createTokenEstimator();
   const clock = deps.clock ?? (() => Date.now());
   const generateMessageId =
     deps.generateMessageId ??
     ((prefix: "ctx" | "sum") => `${prefix}_${randomUUID()}`);
-  const extractor = deps.extractor ?? createTruncatingExtractor(estimator);
+  const extractor = deps.extractor ?? createTruncatingExtractor(baseEstimator);
   const summaryGenerator =
-    deps.summaryGenerator ?? createDeterministicSummaryGenerator(estimator);
+    deps.summaryGenerator ??
+    createDeterministicSummaryGenerator(baseEstimator);
 
   const retriever: ContextRetriever = createContextRetriever({
     ports: deps.ports,
@@ -284,36 +309,25 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   });
   const compactor: ContextCompactor = createContextCompactor({
     sessions: deps.sessions,
-    tokenEstimator: estimator,
+    tokenEstimator: baseEstimator,
     summaryGenerator,
     clock,
     generateMessageId,
   });
   const validator = createContextValidator({
     sessions: deps.sessions,
-    tokenEstimator: estimator,
+    tokenEstimator: baseEstimator,
     validateModelRequest: deps.validateModelRequest,
     ...(deps.projectionVerifier === undefined
       ? {}
       : { projectionVerifier: deps.projectionVerifier }),
   });
+  interface RetrievalSnapshot {
+    planKey: string;
+    result: ContextRetrievalResult;
+  }
+  const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
   const cacheFingerprints = new Map<string, ContextCacheSegments>();
-  const rememberFingerprint = (
-    sessionId: string,
-    segments: ContextCacheSegments
-  ): void => {
-    if (
-      !cacheFingerprints.has(sessionId) &&
-      cacheFingerprints.size >= MAX_TRACKED_CACHE_SESSIONS
-    ) {
-      const oldest = cacheFingerprints.keys().next().value;
-      if (oldest !== undefined) {
-        cacheFingerprints.delete(oldest);
-      }
-    }
-    cacheFingerprints.delete(sessionId);
-    cacheFingerprints.set(sessionId, segments);
-  };
 
   return {
     async buildRequest(
@@ -339,6 +353,12 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const startedAt = clock();
       const now = startedAt;
       const sessionId = input.sessionId;
+      const calibrationFactor =
+        deps.tokenCalibration?.factor(sessionId) ?? 1;
+      const buildEstimator = scaleTokenEstimator(
+        baseEstimator,
+        calibrationFactor
+      );
 
       let session: MindSession | null;
       let active: ActiveContextSnapshot;
@@ -426,7 +446,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             transcriptSequence: entry.sequence,
           })),
         ],
-        estimator,
+        estimator: buildEstimator,
         currentTurnId: input.turnId,
         trigger: input.trigger,
       });
@@ -452,7 +472,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const runtimeGuidance = input.runtimeGuidance ?? "";
       const guidanceTokens = estimateGuidanceTokens(
         runtimeGuidance,
-        estimator
+        buildEstimator
       );
 
       const tools = input.tools ?? deps.tools?.definitions() ?? [];
@@ -489,11 +509,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ];
       const fixedTokens =
         fixedMessages.reduce(
-          (total, message) => total + estimator.estimateMessage(message),
+          (total, message) => total + buildEstimator.estimateMessage(message),
           0
         ) +
         tools.reduce(
-          (total, tool) => total + estimator.estimateTool(tool),
+          (total, tool) => total + buildEstimator.estimateTool(tool),
           0
         ) +
         guidanceTokens;
@@ -507,11 +527,37 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
       }
 
-      const retrieval = await retriever.retrieve({
-        sessionId,
-        plan: input.retrievalPlan,
-        signal,
-      });
+      // Retrieval is a Run snapshot: every Model Call in one Run sees the same
+      // retrieved facts. New information reaches the Agent through its own
+      // tool results, which append to history. A new Run or a different plan
+      // retrieves again. An empty plan is a no-op and is not reported or
+      // cached. A failed or cancelled build never defines the Run snapshot.
+      const sourceCount =
+        (input.retrievalPlan?.sources.length ?? 0) +
+        (input.retrievalPlan?.requiredSources?.length ?? 0);
+      // validateBuildRequest has already ensured both fields are arrays.
+      const hasRetrievalSources = sourceCount > 0;
+      const retrievalKey = `${sessionId}\u0000${input.runId}`;
+      const planKey = JSON.stringify(input.retrievalPlan ?? null);
+      const cachedRetrieval = hasRetrievalSources
+        ? retrievalSnapshots.get(retrievalKey)
+        : undefined;
+      let retrieval: ContextRetrievalResult;
+      let retrievalSnapshotStatus: RetrievalSnapshotStatus | undefined;
+      if (
+        cachedRetrieval !== undefined &&
+        cachedRetrieval.planKey === planKey
+      ) {
+        retrieval = cachedRetrieval.result;
+        retrievalSnapshotStatus = "reused";
+      } else {
+        retrieval = await retriever.retrieve({
+          sessionId,
+          plan: input.retrievalPlan,
+          signal,
+        });
+        retrievalSnapshotStatus = hasRetrievalSources ? "fresh" : undefined;
+      }
 
       const pruned = pruneEntries(retrieval.entries, {
         now,
@@ -551,7 +597,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const projection =
         input.projection === undefined
           ? undefined
-          : applyProjectionPlan(groups, input.projection, estimator);
+          : applyProjectionPlan(groups, input.projection, buildEstimator);
       const effectiveGroups = projection?.groups ?? groups;
 
       const selection = selectContext({
@@ -563,7 +609,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         groups: effectiveGroups,
         activeExecutions: executionFacts(openRefs),
         retrievedEntries: extraction.entries,
-        estimator,
+        estimator: buildEstimator,
         fixedTokens,
         now,
       });
@@ -585,7 +631,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(input.reasoning === undefined
             ? {}
             : { reasoning: input.reasoning }),
-          estimator,
+          estimator: buildEstimator,
           validateModelRequest: deps.validateModelRequest,
           generateMessageId,
           now,
@@ -593,14 +639,36 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         signal
       );
 
+      // Calibration compares provider-reported tokens with the unscaled base
+      // estimate. Using the already-scaled total would feed the factor back
+      // into itself and converge to its square root instead of the truth.
+      const baseEstimatedInputTokens =
+        assembled.request.messages.reduce(
+          (total, message) => total + baseEstimator.estimateMessage(message),
+          0
+        ) +
+        assembled.request.tools.reduce(
+          (total, tool) => total + baseEstimator.estimateTool(tool),
+          0
+        );
+      assembled.request.metadata = {
+        ...assembled.request.metadata,
+        estimatedInputTokens: baseEstimatedInputTokens,
+      };
+
       const previousCache = cacheFingerprints.get(sessionId);
       const cache = createCacheTrace({
         request: assembled.request,
         layout: assembled.layout,
-        estimator,
+        estimator: buildEstimator,
         ...(previousCache === undefined ? {} : { previous: previousCache }),
       });
-      rememberFingerprint(sessionId, cache.segments);
+      rememberBounded(
+        cacheFingerprints,
+        sessionId,
+        cache.segments,
+        MAX_TRACKED_CACHE_SESSIONS
+      );
 
 
       const selectedIds = new Set(
@@ -643,12 +711,12 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       let readBodyTokens = 0;
       let recentTokens = 0;
       for (const message of selection.history) {
-        const skeleton = estimator.estimateMessage({
+        const skeleton = buildEstimator.estimateMessage({
           ...message,
           content: "",
           reasoningContent: undefined,
         });
-        const body = estimator.estimateMessage(message) - skeleton;
+        const body = buildEstimator.estimateMessage(message) - skeleton;
         protocolTokens += skeleton;
         if (message.role === "tool") {
           readBodyTokens += body;
@@ -663,13 +731,13 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const focusDynamicTokens = selection.dynamicEntries
         .filter((entry) => entry.origin === "focus")
         .reduce(
-          (total, entry) => total + estimateEntryTokens(entry, estimator),
+          (total, entry) => total + estimateEntryTokens(entry, buildEstimator),
           0
         );
       const otherDynamicEntryTokens = selection.dynamicEntries
         .filter((entry) => entry.origin !== "focus")
         .reduce(
-          (total, entry) => total + estimateEntryTokens(entry, estimator),
+          (total, entry) => total + estimateEntryTokens(entry, buildEstimator),
           0
         );
       const dynamicEntryTokens =
@@ -690,7 +758,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         tracker.recordEntry(entry, {
           included: true,
           reason: "selected",
-          tokenCount: estimateEntryTokens(entry, estimator),
+          tokenCount: estimateEntryTokens(entry, buildEstimator),
         });
       }
       const dropped = new Map<string, { entry: ContextEntry; reason: string }>();
@@ -714,7 +782,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         tracker.recordEntry(item.entry, {
           included: false,
           reason: item.reason,
-          tokenCount: estimateEntryTokens(item.entry, estimator),
+          tokenCount: estimateEntryTokens(item.entry, buildEstimator),
         });
       }
       for (const groupId of selection.selectedGroupIds) {
@@ -745,6 +813,17 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         activeContextVersion: active.version,
         transcriptAnchor: active.transcriptAnchor,
         ...(unreadHistory === undefined ? {} : { unreadHistory }),
+        ...(retrievalSnapshotStatus === undefined
+          ? {}
+          : { retrievalSnapshotStatus }),
+        ...(calibrationFactor === 1
+          ? {}
+          : {
+              tokenCalibration: {
+                factor: calibrationFactor,
+                estimatedInputTokens: baseEstimatedInputTokens,
+              },
+            }),
         ...(retrieval.diagnostics === undefined
           ? {}
           : {
@@ -798,6 +877,17 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         durationMs: Math.max(0, builtAt - startedAt),
       };
       const trace = applyTrackerSections(tracker, baseTrace);
+
+      // Only a successful build defines the Run's retrieval snapshot, so a
+      // failed or cancelled attempt cannot freeze partial results.
+      if (retrievalSnapshotStatus !== undefined) {
+        rememberBounded(
+          retrievalSnapshots,
+          retrievalKey,
+          { planKey, result: retrieval },
+          MAX_TRACKED_RETRIEVAL_SNAPSHOTS
+        );
+      }
 
       return {
         request: assembled.request,

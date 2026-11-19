@@ -36,6 +36,7 @@ export interface OptimizationAdvice {
     | "context_build_share"
     | "tool_batch_without_handler"
     | "cache_low_hit"
+    | "cache_break_attribution"
     | "research_missing_report";
   scope: OptimizationScope;
   hypothesis: string;
@@ -210,6 +211,47 @@ export function diagnoseOptimization(
           "Applies only when every call reported cache fields; absent fields are not zero usage.",
         verification:
           "Check stable prompt prefixes and provider cache semantics before changing prompt construction.",
+      });
+    }
+  }
+
+  // `none` means the request was identical; it is not a cache break and must
+  // not dilute the share of segments that actually diverged.
+  const breakEntries = Object.entries(
+    snapshot.byKind.context_build.counts ?? {}
+  )
+    .filter(([key]) => key.startsWith("cacheBreak_"))
+    .map(([key, count]) => ({
+      break: key.slice("cacheBreak_".length),
+      count,
+    }))
+    .filter((entry) => entry.break !== "none");
+  const totalBreaks = breakEntries.reduce(
+    (total, entry) => total + entry.count,
+    0
+  );
+  if (totalBreaks >= minSamples) {
+    const dominant = breakEntries
+      .filter((entry) => entry.break !== "tail")
+      .sort((left, right) => right.count - left.count)[0];
+    const share =
+      dominant === undefined ? 0 : dominant.count / totalBreaks;
+    if (dominant !== undefined && share >= 0.5) {
+      advice.push({
+        id: "cache_break_attribution",
+        scope: "cache",
+        hypothesis:
+          "The first divergent request segment is usually a non-tail segment.",
+        evidence: evidence(snapshot, coverage, totalBreaks, {
+          dominantBreak: dominant.break,
+          dominantCount: dominant.count,
+          totalBreaks,
+          share,
+        }),
+        applicability:
+          "Applies to builds that had a previous request in the same session; tail-only breaks are excluded from the dominant segment.",
+        verification:
+          "Inspect those builds' cache traces and correlate with model/mindset, tool, projection, or history changes; change one segment at a time and use provider-reported cache tokens.",
       });
     }
   }

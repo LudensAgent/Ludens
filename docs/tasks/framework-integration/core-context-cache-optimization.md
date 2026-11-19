@@ -171,6 +171,11 @@ provider 的前缀缓存（DeepSeek 自动前缀缓存、OpenAI `cached_tokens`�
 
 ### C3 — 工具列表稳定化
 
+**实施选择（2026-11-20）：方案 a（Session 内单调加载）。** 工具列表按
+「常驻工具 → 各包按首次加载顺序」追加；显式 unload 才移除，compaction 或
+版本/可用性变化在 Run 边界处理。没有采用固定全集（b）或元工具（c），因为
+两者都改变模型的工具调用契约，需要额外的 A/B 证据。
+
 可选方案（C3-1 中按度量结果选择，并写入 ADR 0030）：
 
 | 方案 | 做法 | 优点 | 缺点 |
@@ -189,12 +194,23 @@ provider 的前缀缓存（DeepSeek 自动前缀缓存、OpenAI `cached_tokens`�
 
 ### C4 — 投影粘性
 
+**实施选择（2026-11-20）：** 决定保存在 Session 组合内存（`ContextProjectionDecisionStore`，
+上限 256 条，按最近使用淘汰），不写入 Active Context。理由是 Active Context
+属于 P1 schema，写入投影决定需要迁移与过期清理；当前实现只在组合生命周期内
+粘性，restore 后首次构建可能重新决定一次。该偏差与范围在 ADR 0017 / ADR 0030
+§10 记录。
+
 - 从 distilled 信封的**内容**中去掉 `workspaceRevision`（`projection.ts:533-534`），改为放在 trace 或 metadata 中。如果模型确实需要知道是哪个版本，就在 tail 中给出当前 revision。
 - 投影决定**只在消息首次进入请求时做一次**，并记录到 Active Context 中（`messageId → projection kind + envelope hash`）。之后不再因为 workspace 发布而把 reference 翻成 distilled。翻转只允许在 compaction 时一起进行。
 - 必须同步修订 ADR 0017 第 114–117 行（「A first projection can change the request prefix …」），写明新的粘性规则。
 - 验收：C0-3 基准中，workspace 提交不再导致历史段中任何一条消息的哈希变化。
 
 ### C5 — 检索快照
+
+**实施选择（2026-11-20）：** 缓存在 Context Engine 内，键为
+`sessionId + runId + 序列化 retrievalPlan`，上限 64 条 LRU；不新增 Session
+schema。`ContextBuildTrace.retrievalSnapshotStatus` 标记 `fresh` / `reused`（空
+plan 不标记），`context_build` metrics 增加对应计数；只有成功构建才写入快照。
 
 - 现在每次模型调用都会重新检索（`context-engine.ts:451`）。改为：每个 Run 开始时检索一次，结果作为 tail 的「检索」部分，在 Run 内保持不变。
 - Run 内的新信息通过 Agent 自己的工具调用（`resource__query` 等）进入历史，这本来就是只追加的。
@@ -203,13 +219,17 @@ provider 的前缀缓存（DeepSeek 自动前缀缓存、OpenAI `cached_tokens`�
 
 ### C6 — provider 与心智策略
 
-- **OpenAI 兼容**：可选的 `prompt_cache_key`（按 Session 加心智）与 `user` 字段（`openai-compatible-provider.ts:407-433`）；能力声明中加入 `supportsPromptCacheKey`。
+**实施选择（2026-11-20）：** `promptCache.key` / `promptCache.user` 默认关闭；
+token 校准在 Engine 内按 Session 生效，只缩放 build 估算，compaction/摘要保持
+基础 estimator；advisor 只读 metrics，不进入 prompt；本批不新增 Anthropic。
+
+- **OpenAI 兼容**：可选的 `prompt_cache_key`（按 Session 加心智）与 `user` 字段（`openai-compatible-provider.ts` 的 `promptCache` 选项）；能力声明使用 `capabilities.promptCacheKey` / `capabilities.user`。
 - **Anthropic**（如果新增 provider）：在 S 段末尾和历史最后一条消息上放 `cache_control` 断点（最多 4 个）。断点位置由 assembler 给出段边界，mapper 负责放置。
 - **心智与模型**：
   - 如果 fast 和 deliberate 用**同一个模型**、只是 thinking 开关不同，那么在 S 段相同的前提下，跨心智可能共享缓存（需要按 provider 实测，DeepSeek 的 thinking 模式可能单独计算）；
   - 如果用不同模型，各自的缓存相互独立，此时要保证**同一心智内**跨 Run 的稳定；
-  - 结论写进档案配置的说明（F3 §2.1）。
-- **token 估算校准**：`context/token-estimator.ts:15-26` 是字符类启发式。用 provider 报告的 `prompt_tokens` 回写一个按 Session 的校准系数（滑动平均），供预算判断使用；trace 同时保留估算值和报告值。不引入 tokenizer 依赖（可以作为可选项）。
+  - 结论写进档案配置的说明（F3 §2.1）。F3 尚未开始，本批在 C6 记录中登记为后续项。
+- **token 估算校准**：`context/token-estimator.ts:15-26` 是字符类启发式。用 provider 报告的 `prompt_tokens` 回写一个按 Session 的校准系数（滑动平均），供预算判断使用；trace 记录基础估算值与因子，报告值保留在 model usage。不引入 tokenizer 依赖（可以作为可选项）。
 - **advisor**：`metrics/advisor.ts:190-214` 增加 `cache_break_attribution` 建议（基于 C0-1 的首个不同段）。它只是给开发者和运维的诊断，**不进入 Agent 的 prompt**。
 
 ---
@@ -253,6 +273,10 @@ provider 的前缀缓存（DeepSeek 自动前缀缓存、OpenAI `cached_tokens`�
 | C0 | 度量与归因（C0-1 ~ C0-4） | 完成 | 本批提交 |
 | C1 | 动态上下文移到尾段 + ADR 0030 | 完成（≥85% 待 C2 复核） | 本批提交 |
 | C2 | 历史窗口块对齐与滞回；检索不挤占历史 | 完成（90% 指标口径待确认） | 本批提交 |
+| C3 | 工具列表稳定化（方案 a + schema 规范化 + 归因） | 完成 | `b131ab3` |
+| C4 | 投影粘性（首次决定 + 渲染去 revision） | 完成 | `acb1d31` |
+| C5 | 检索快照（每 Run 一次检索 + trace 标记） | 完成 | `ebd7809` |
+| C6 | provider cache key/user、token 校准、advisor 归因、真实冒烟 | 完成 | 本批提交 |
 
 ### C0 — 度量与归因
 
@@ -409,3 +433,384 @@ provider 的前缀缓存（DeepSeek 自动前缀缓存、OpenAI `cached_tokens`�
 - 裁剪点不写入 Active Context，改为可复现的确定性重算（+ trace 的 `unreadHistory`）；避免 P1 schema 变更与过期状态。
 - 历史 token 裁剪属于单次请求的省略；compaction 仍只在固定段/强制内容/最终组装超预算时由 autoCompact 触发。
 - tail 未用完的份额不回流给历史（保守），以保证历史预算与检索解耦。
+
+---
+
+### C3 — 工具列表稳定化
+
+**修改**
+
+- `src/tools/registry.ts`：`definitions()` 增加 `{ order: "name" | "registration" }`，
+  默认仍按名字排序以保持既有契约；注册时递归排序 `parameters` 的对象键并去掉
+  描述首尾空白，使等价字面量产生相同字节；空描述（仅空白）仍被拒绝。
+- `src/tool-packages/exposure.ts`：可见工具按「常驻工具（调用方顺序）→ 包按
+  加载顺序 → manifest 内顺序」加入；guidance 与暴露的包引用同序；快照的
+  `definitions()` 使用注册/追加顺序，`definitions({ order: "name" })` 仍可取回
+  名字排序。删除不再使用的 id 排序 helper。
+- `src/tool-packages/controller.ts`：新增 Session 组合生命周期内的
+  `sessionActive` / `sessionRetired`。`beginRun` 先恢复之前 Run 已加载的包：
+  版本/可用性在 Run 边界复核，超出当前 Run `runLimits` 的包只跳过本次 Run、
+  保留在 `sessionActive` 等待更大预算。Preload 是 Run 起点默认集合：包尚未
+  active 且未 retired 时每个 Run 都重试；显式 unload 进入 retired，之后的
+  preload 不会复活它。批次提交同步更新 Session 状态；`activePackageIds` 返回
+  加载顺序。retired/active 状态在内存中，Session 还原会创建新组合并重新应用
+  preload（记录为限制）。
+- `src/context/cache-fingerprint.ts`、`src/context/types.ts`：分段指纹增加
+  `toolNames`；`tools` 变化时给出
+  `toolsChange: "append" | "reorder" | "modify" | "change"`（append = 旧列表
+  是新列表前缀；modify = 名字与顺序相同但定义变化；reorder = 名字集合相同但
+  顺序变化；change = 增删/替换）。
+- `src/tool-packages/exposure.ts`、`src/runtime/runtime.ts`：快照
+  `definitions()` 默认使用追加顺序，显式 `{ order: "name" }` 仍生效；
+  runtime 的路由注册表转发 `definitions(options)`，不再吞掉调用方选项。
+- ADR 0030 增加 §9，记录方案 a、追加顺序、schema 规范化、预算复核、归因口径
+  与已知限制。
+
+**测试 seam**
+
+- `createToolRegistry().definitions`：注册顺序、默认名字顺序、非法 order、
+  schema 深度键排序、描述去空白、仅空白描述被拒绝；
+- `createToolExposureSnapshot`：常驻/包/包内顺序、guidance 顺序、重复工具只出现
+  一次、re-snapshot 保持顺序、`definitions({})` 默认追加顺序；
+- `createToolDisclosureController`：跨 Run 保持已加载包；新包追加；显式 unload
+  在后续 Run 与 preload 中保持 retired；未注册、版本变化、工具不可用、超出
+  当前 Run 预算四种 seed 跳过路径；
+- `engine.buildRequest`：工具追加/重排/修改/替换分别报告
+  `append` / `reorder` / `modify` / `change`，不变报告 `none`。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| 根 `npm run typecheck` | 通过（6 个 workspace） |
+| 全 workspace `npm test` | 通过：capabilities 251、cognitive-resources 729、composition 110、core 2100、execution 154、gridworld 25（共 3369） |
+| 覆盖率（core 全量） | `tools/registry.ts` 100/98.80/100；`tool-packages/exposure.ts` 100/99.16/100；`tool-packages/controller.ts` 100/98.90/100；`cache-fingerprint.ts` 100/98.77/100（未覆盖均为防御分支） |
+| 离线回放（冷启动 / 稳态） | 81.4% / 83.8%（Run 内）、66.2% / 69.7%（跨 Run）、85.2% / 88.0%（普通调用），与 C2 一致 |
+| 新增归因测试 | append / reorder / modify / change / none 五种工具变化分别断言 |
+| 新增 seed 测试 | 未注册、版本变化、工具不可用、超出当前 Run 预算四条路径 |
+
+**记录的偏差与限制**
+
+- C0-3 的离线 bench 只驱动 Context Engine，不经过 `ToolDisclosureController`；
+  因此 C3 的「跨 Run 保持已加载包」不会改变 bench 数值。C3 的收益由 runtime
+  回归测试证明：已加载包在后续 Run 仍可见，工具列表只追加。
+- 当前 adapter registry 没有运行中的 capability 刷新路径，也没有 compaction
+  触发的工具重排路径；任务卡中的这两项在当前代码里没有对应生产者，未新增空实现。
+- 方案 a 的已知代价：tools 段仍会在追加处使 provider 前缀失效，只是避免重排
+  已有工具。`toolsChange` 归因用于区分这两种情况。
+- 多组测试更新为「跨 Run 保持披露」：`final-acceptance` 的反馈 Run 与
+  `cognitive-orchestration` 的通知 Run 现在期望先前加载的工具仍可见；加载不是
+  grant，access policy 仍逐次校验。
+- retired / active 状态不跨进程持久化；restore 后的新组合会重新应用 preload。
+  这属于 F3/F4 的 Session 恢复范围，本批不新增持久化 schema。
+- 当前没有运行中的 adapter capability 刷新路径，也没有 compaction 触发的重排
+  路径；工具集变化由每次 Model Call 的 `trace.cache.previous.toolsChange`
+  记录，作为可观察证据。
+
+**评审（`code-review` 第 1 轮，Standards + Spec）**
+
+- 已修复：`seedFromSession` 的三个跳过路径（未注册、版本变化、工具不可用）与
+  仅空白描述缺少测试；preload 语义文档与实现不一致（实际在每个 Run 重试直到
+  active/retired，已改文档）；Session 恢复后 retired 状态不持久（记录为限制）；
+  seed 未按当前 Run 的 `runLimits` 复核，可能让 `currentSnapshot()` 抛
+  `budget_exceeded`（已复用预算试算，超预算只跳过本 Run 并保留待后续 Run）；
+  `toolsChange` 的 `reorder` 误覆盖删除与 schema 修改（拆为 append / reorder /
+  modify / change）；exposure 快照的 `definitions({})` 未走追加顺序；runtime
+  路由注册表吞掉 `definitions(options)`；三个 Session 状态写点重复（抽出
+  `activateSession` / `retireSession` 与 `inspectPackage` / `tryActivatePackage`）。
+- 保留并记录的判断：preload 在包未 active/retired 时每个 Run 重试是期望行为
+  （Run 起点默认集合）；单次使用的 `classifyToolsChange` 与种子 helper 因边界
+  清晰而保留；adapter capability 刷新与 compaction 重排没有当前生产者，不新增
+  空实现。
+- **第 2 轮结果：Standards PASS / Spec PASS。** 两轴复核了更新后的 diff；新增
+  测试与文档口径一致，无阻塞发现。剩余 nit：覆盖率说明未逐条列出防御分支名，
+  不阻塞。
+
+**评审（`codebase-design`，C3 必需项）**
+
+- 结论：PASS。Session/Run 披露状态完全隐藏在 `ToolDisclosureController` 的
+  既有接口后，没有扩大调用方需要知道的契约；registry 只增加一个可选
+  `definitions({ order })` 参数，schema 规范化属于实现细节；exposure 快照把
+  「常驻 → 加载顺序 → manifest 顺序」作为其披露视图契约；fingerprint 的
+  `toolNames` / `toolsChange` 是诊断数据，不进入 provider 请求。
+- 依赖方向不变（controller → registry/catalog/exposure），没有引入 Session
+  持久化或 runtime 依赖。删除测试不会把复杂度推回调用方，说明模块在承担职责。
+- 保留观察：snapshot 的默认追加顺序与 registry 的默认名字顺序不同，已在代码
+  注释与测试中明确；可选参数而非新增方法，避免破坏既有 registry 实现。
+
+---
+
+### C4 — 投影粘性
+
+**修改**
+
+- `src/context/projection.ts`：distilled 信封不再渲染 `workspaceRevision`；
+  注释说明 revision 只用于可信校验，避免 workspace 推进重写缓存历史。
+- `src/context/types.ts`：新增 `ContextProjectionDecisionStore`
+  （`get` / `set`，按 message id）。
+- `src/context/projection-decisions.ts`（新增）：上限 256 的 LRU 决策存储；
+  `get` 提升最近使用，`set` 更新或淘汰最久未用条目，构造时校验上限。
+- `src/runtime/projection-plan.ts`：`ProjectionPlanOptions.decisions`；新增
+  `applyDecision` 与局部 `recordDecision`。首次投影时记录条目；后续构建优先
+  复用，并把 distilled 或页面条目的 `workspaceRevision` 刷新到当前 revision
+  （不改变渲染字节）。复用前按 verifier 规则复核：活动 workspace 与 id、
+  release candidate、页面 coverage、保留的 finding / constraint / evidence /
+  uncertainty；任一不满足就重新计算并覆盖旧决定。
+- `src/context-state/projection-conclusions.ts`（新增）：finding / constraint /
+  uncertainty 与 evidence 匹配的唯一实现，供 verifier 与粘性决策共用。
+- `src/context-state/projection-verifier.ts`：改用共享结论校验，不再保留本地副本。
+- `src/runtime/runtime.ts`：`SessionComposition.projectionDecisions` 使用新的
+  LRU 存储；每次 `buildProjectionPlan` 传入同一 store。
+- ADR 0017 增加 C4 修订与验证说明；ADR 0030 增加 §10。
+
+**测试 seam**
+
+- `renderProjectedToolContent`：distilled 内容不含 `workspaceRevision`；
+- `buildProjectionPlan`：distilled 跨 workspace revision 保持 findings 与渲染
+  字节；reference 不翻成 distilled；workspace 消失、release 撤销、finding 移除、
+  页面 coverage 撤销时回退并替换决定；页面 reference 在 revision 推进后刷新
+  校验用 revision 且渲染字节不变；
+- `createProjectionDecisionStore`：LRU 提升、更新、上限淘汰与非法上限；
+- runtime：首次 reference 决策在后续 commit 后保持 reference，正文仍被隐藏，
+  findings 通过 workspace overview 进入 tail；commit 前后的投影消息字节相等。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| 根 `npm run typecheck` | 通过（6 个 workspace） |
+| 全 workspace `npm test` | 通过：capabilities 251、cognitive-resources 729、composition 110、core 2110、execution 154、gridworld 25（共 3379） |
+| 覆盖率（core 全量） | `context/projection.ts` 100/100/100；`context/projection-decisions.ts` 100/100/100；`context-state/projection-conclusions.ts` 100/97.87/100；`runtime/projection-plan.ts` 100/98.04/100；`runtime/runtime.ts` 98.56/95.76/97.18 |
+| 离线回放 | 81.4% / 83.8%（Run 内）、66.2% / 69.7%（跨 Run）、85.2% / 88.0%（普通调用）；bench 不驱动投影，数值与 C2/C3 一致 |
+| 归因/回归 | workspace 提交后历史投影消息的渲染字节不变；reference 不再翻转 |
+
+**覆盖率例外**
+
+- `context-state/projection-conclusions.ts` 分支 97.87%：未覆盖的是 evidence
+  缺字段时的防御性组合（claim 没有 contentHash/freshness/ranges）。这些组合由
+  verifier 的独立用例覆盖同一实现，公开 seam 不再单独构造。
+- 共享结论校验替换后，`runtime/projection-plan.ts` 的行覆盖为 100%，不再有
+  不可达的页面分支例外。
+
+**记录的偏差与限制**
+
+- 决定保存在组合内存，未写入 Active Context（任务卡原文要求）。原因与范围见
+  ADR 0017 的 C4 修订和 ADR 0030 §10；restore 后新组合会重新决定一次。
+- 决定在构建计划时产生（早于历史选择），因此从未进入最终请求的消息也可能先
+  冻结一个 reference 决定。
+- C0-3 bench 不驱动投影，C4 的收益由 runtime 回归与投影 plan 测试证明；
+  B4 的缓存收益需要在 F4 的 Run 详情或真实 provider 冒烟中继续观察。
+
+**评审（`code-review` 第 1 轮，Standards + Spec）**
+
+- 已修复：页面 reference 决策在 workspace revision 推进后未刷新
+  `workspaceRevision`，会被 verifier 以 `revision_conflict` 拒绝并使后续构建
+  持续失败（现在任何带 `pageRange` 的复用条目都刷新 revision，并新增回归测试）；
+  决策存储实际是 FIFO 而非文档声称的 LRU（抽出
+  `context/projection-decisions.ts`，`get` 提升最近使用，补 LRU/淘汰/上限测试）；
+  verifier 与粘性决策重复实现 finding/constraint/evidence 规则（抽出
+  `context-state/projection-conclusions.ts`，两处共用）；粘性测试重复构造
+  构建参数（加 `buildPlan` helper 并使用真实 LRU store）；ADR 0017 的失效条件
+  漏写 uncertainty 与内容变化；README §9 与覆盖率说明过期。
+- 保留并记录的判断：决策仍在组合内存、未写入 Active Context；决定在历史选择
+  之前产生。两者都是已记录的范围限制，不在本批引入 P1 schema 变更。
+- **第 2 轮结果：Standards PASS / Spec PASS。** 两轴复核了实际 diff：LRU 与文档
+  一致、重复规则已消除、页面 revision 回归已闭合、共享模块与测试齐全。剩余
+  nit 是 `runtime.ts` 与 `projection-plan.ts` 的既有分支覆盖未逐条列出；不阻塞。
+
+---
+
+### C5 — 检索快照
+
+**修改**
+
+- `src/context/context-engine.ts`：新增 `retrievalSnapshots`（上限 64 条 LRU）。
+  键为 `sessionId + runId + JSON(retrievalPlan)`；同一 Run 且 plan 相同则复用，
+  否则调用 retriever。trace 增加
+  `retrievalSnapshotStatus: "fresh" | "reused"`；空 plan（无 sources /
+  requiredSources）不标记、不缓存。只有成功构建返回前才写入快照，失败/取消/
+  重试不会冻结部分结果。LRU 维护抽为通用 `rememberBounded`，与缓存指纹共用。
+- `src/context/types.ts`：`RetrievalSnapshotStatus` 与
+  `ContextBuildTrace.retrievalSnapshotStatus`。
+- `src/hooks/wrappers.ts`：`context_build` metric counts 增加 `retrievalFresh`
+  与 `retrievalReused`，供 F4/advisor 观察每 Run 的检索次数。
+- ADR 0030 增加 §11，记录快照键、范围与已知代价。
+
+**测试 seam**
+
+- `engine.buildRequest`：表驱动覆盖同一 Run + 同一 plan 复用、新 Run 重新检索、
+  同一 Run 不同 plan 重新检索、空 plan 不报告；复用后 tail 段哈希与首次相同；
+  检索后失败（projection verifier 抛错）不定义快照，下一次仍为 `fresh`；非法
+  plan（缺 sources / 非数组 sources / 非数组 requiredSources）在检索前返回
+  `invalid_request`，不会触发原始 TypeError；
+- `wrapContextEngine`：`retrievalFresh` / `retrievalReused` 两个计数分支；
+- 现有 context / runtime 测试确认 Run 内动态内容仍从 tail 读取，检索快照不改变
+  Agent 可见的事实。seam 不覆盖真实 provider 的检索延迟或远端数据变化；这些
+  属于 adapter / provider 合同。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| 根 `npm run typecheck` | 通过（6 个 workspace） |
+| 全 workspace `npm test` | 通过：capabilities 251、cognitive-resources 729、composition 110、core 2114、execution 154、gridworld 25（共 3383） |
+| 覆盖率（core 全量） | `context-engine.ts` 100/99.56/100；`hooks/wrappers.ts` 100/99.58/100 |
+| 离线回放 | 81.4% / 83.8%（Run 内）、66.2% / 69.7%（跨 Run）、85.2% / 88.0%（普通调用），与 C2–C4 一致 |
+| 检索次数 | 同一 Run + plan：1 次；新 Run 或新 plan：各 1 次新检索 |
+
+**记录的偏差与限制**
+
+- 快照保存在 Engine 实例内，不写入 Session；引擎重建后第一次构建会重新检索。
+- Run 内 transcript 搜索等依赖会话内容的结果不会刷新；这是 C5 的语义，新的
+  信息应通过 Agent 的工具结果进入历史。
+- plan 的序列化键序必须稳定；运行时每个 Run 只构造一次 plan，因此正常路径稳定。
+- C0-3 的 bench 原先在 Run 中途改变 retrieval epoch；C5 后同一 Run 会复用快照，
+  因此脚本改为在 Run 内保持检索稳定（移除中途 epoch 变化），并在报告说明
+  「one retrieval snapshot per Run」。bench 数值不变。
+- tail 内检索条目仍按当次 tail 预算裁剪；focus/trigger/open executions 增长
+  可能挤掉检索条目。检索源不变，但 tail 字节可能因此变化；这不是重新检索。
+- C5 的收益是减少重复检索与相关开销，不是直接提高前缀命中率。
+
+**评审（`code-review` 第 1 轮，Standards + Spec）**
+
+- 已修复：README §9 未更新；`retrievalFresh` / `retrievalReused` 计数分支无测试
+  （补 wrapper 测试）；检索测试未表驱动（改为带标签的用例表）；LRU 维护在
+  cache fingerprint 与 retrieval snapshot 两处重复（抽 `rememberBounded`）；
+  `retrievalSnapshot` 命名不清晰（改为 `retrievalSnapshotStatus` 并导出
+  `RetrievalSnapshotStatus`，wrappers 用状态到计数的映射）；检索后失败仍写入
+  快照（改为仅成功返回时写入，并补 verifier 抛错回归）；空 plan 误报
+  `retrievalFresh`（现在不标记、不缓存）；bench 在 Run 中途改变检索源，与 C5
+  语义冲突（已移除并更新说明）。
+- **第 2 轮结果：Standards PASS；Spec 发现非法 plan 回归。** 已修复：`sources` /
+  `requiredSources` 在 `validateBuildRequest` 中必须是数组，非法 plan 在检索前
+  抛 `invalid_request`，并补 4 个表驱动用例，避免原始 TypeError。
+- 保留并记录的判断：tail 预算可能挤掉检索条目（属于 tail 动态内容）；C1-5 的
+  「Run 内世界变化，Agent 仍主动查询」A/B 仍留待 F4/F6 真实模型验证（本轮
+  明确记录为未覆盖证据）。
+- **第 3 轮结果：Standards PASS / Spec PASS。** 非法 plan 的 `invalid_request`
+  回归已闭合，未引入新问题。
+
+---
+
+### C6 — provider 与心智策略
+
+**修改**
+
+- `src/providers/openai-compatible-provider.ts`：新增
+  `promptCache?: { key?: boolean; user?: boolean }`（默认关闭）与
+  `capabilities` 声明；开启时 `prompt_cache_key` 按
+  `sessionId:model:thinking|plain` 派生，thinking 状态取
+  `request.reasoning ?? defaultReasoning`，`user` 使用 session id；请求无
+  session id 时省略。`openai-chat-types.ts` 增加共享的 `OpenAiCacheFields`，
+  mapper 与 provider 复用。
+- `src/providers/model-provider.ts`：可选 `capabilities`
+  （`promptCacheKey` / `user`）；`wrapModelProvider` 转发该声明。
+- `src/context/token-calibration.ts`（新增）：按 Session 的滑动平均校准因子，
+  初始 1、范围 [1,4]、采样阈值 reported ≥1000 / estimated ≥500、最多 64 个
+  Session（LRU）；`scaleTokenEstimator` 在因子为 1 时返回原实例。
+- `src/context/context-engine.ts`：build 内使用校准后的 estimator 做分组、
+  预算、选择、投影、组装与缓存指纹；组装后用**基础 estimator**重新计算请求
+  总量，写入 metadata `estimatedInputTokens`（校准观察的基础值）；trace 增加
+  `tokenCalibration: { factor, estimatedInputTokens }`（非 1 时）；
+  compaction/摘要仍用基础 estimator。
+- `src/hooks/wrappers.ts`：`onUsage` 观察成功调用的 provider usage；新增
+  `cacheBreak_<segment>` metric counts；`onUsage` 异常不影响调用；转发
+  provider `capabilities`。
+- `src/runtime/runtime.ts`：创建共享 `TokenCalibrator`，注入每个 Session 的
+  Context Engine，并通过 model wrapper 的 `onUsage` 回写。
+- `src/metrics/advisor.ts`：新增 `cache_break_attribution`；排除
+  `cacheBreak_none` 后，非 tail 段占全部实际 break ≥50% 时给出诊断建议，
+  不进入 Agent prompt。
+- `examples/composition/run-gridworld.ts`：`LUDENS_PROMPT_CACHE_KEY` /
+  `LUDENS_PROMPT_CACHE_USER` 提供开启 cache 字段的完整运行路径。
+- `bench/cache-smoke.ts`：接入 calibrator，真实冒烟输出最终因子；标题不再
+  固定为 C0-4。
+- ADR 0030 增加 §12。
+
+**测试 seam**
+
+- provider：默认不发送 cache 字段；开启后 key/user 的派生（thinking/plain、
+  provider 默认 thinking、不同 session）；无 session id 时省略；非法
+  `promptCache` 配置；capabilities；
+- token calibration：首次/EMA/上限/忽略小样本与非正数/每 Session 隔离/LRU；
+  `scaleTokenEstimator` 的 1 倍直通与缩放；
+- engine：校准因子进入 breakdown 与 trace；metadata 与 trace 的
+  `estimatedInputTokens` 是未缩放的基础估算，避免因子自我反馈；
+  compaction/摘要仍使用基础 estimator（由既有 compaction 测试覆盖）；
+- wrapper：`onUsage` 收到成功调用的 usage，无 usage 不调用；非法配置；
+  capabilities 转发；
+- advisor：主导非 tail break 产生建议，tail-only 与 `none`-only 不产生；
+- 真实 provider：`bench/cache-smoke.ts` 写入
+  `evidence/cache-smoke-c6.md`，并运行 calibrator。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| 根 `npm run typecheck` | 通过（6 个 workspace） |
+| 全 workspace `npm test` | 通过：capabilities 251、cognitive-resources 729、composition 110、core 2122、execution 154、gridworld 25（共 3391） |
+| 覆盖率（core 全量） | `context/token-calibration.ts` 100/100/100；`context/assembler.ts` 100/100/100；`providers/openai-compatible-provider.ts` 100/97.93/100；`providers/openai-chat-mapper.ts` 100/98.60/100；`hooks/wrappers.ts` 100/99.60/100；`metrics/advisor.ts` 100/100/90.91 |
+| 真实 DeepSeek 冒烟 | 12 次 `deepseek-chat`：input 9,405 / hit 7,167 / miss 2,238 / output 659；Call 2+ 实际命中 74.7%；最终校准因子 1.184；token 总数与 C2 缩减剧本一致 |
+| 校准行为 | 只有大样本（reported ≥1000 且 estimated ≥500）更新因子；观察未缩放的基础估算；因子不会缩小估算 |
+
+**记录的偏差与限制**
+
+- `promptCache` 默认关闭；示例运行器提供 `LUDENS_PROMPT_CACHE_KEY` /
+  `LUDENS_PROMPT_CACHE_USER` 开启路径。DeepSeek 冒烟保持关闭，因为其文档
+  没有 `prompt_cache_key` 字段。字段是否存在以目标端点为准。
+- 校准因子只作用于 build 的选择与预算；compaction 与摘要仍用基础 estimator，
+  避免改写 checkpoint 的口径。因子不跨进程持久化。
+- 小 prompt 不参与校准，避免 overhead 噪声；因子下限为 1，保持保守。
+- advisor 是诊断建议，不是因果结论；不进入 prompt。
+- 本批未新增 Anthropic provider，`cache_control` 未实现。
+- F3 §2.1 的「同一模型 + thinking 是否共享缓存」结论尚未落地；F3 未开始，
+  本批只保证 key 包含 thinking 状态，不假设 provider 共享。
+- 真实冒烟使用的是 12 次缩减剧本，路径未覆盖 C3 的跨 Run 工具披露、C4 的
+  投影粘性或 C5 的 Run 内检索复用；这些收益由各自的离线/回归证据记录，
+  不用字符数宣称费用下降。冒烟现在会运行 calibrator，并在报告中给出因子。
+- 覆盖率表中 `metrics/advisor.ts` 的函数覆盖显示 90.91%；用 V8 function
+  counts 在完整 core 套件中检查未发现未调用函数，line/branch 均为 100%，
+  记录为报告器口径差异。
+
+**评审（`code-review` 第 1 轮，Standards + Spec）**
+
+- 已修复：校准使用已缩放的估算，因子会收敛到真实比率的平方根（改为在组装后
+  用基础 estimator 计算 `estimatedInputTokens`，并补 metadata/trace 断言）；
+  `wrapModelProvider` 丢弃 capabilities（已转发）；`prompt_cache_key` 只看
+  request reasoning，未考虑 provider `defaultReasoning`（已按实际发送模式派生）；
+  advisor 把 `cacheBreak_none` 计入 break 总数（已排除并补测试）；capabilities
+  文档与任务卡的 `supportsPromptCacheKey` 命名不一致（改为
+  `capabilities.promptCacheKey/user`）；`promptCache` 缺少完整运行路径（示例
+  运行器增加 `LUDENS_PROMPT_CACHE_*`）；真实冒烟未运行 calibrator（已接入并
+  记录最终因子）；共享 cache 字段类型与 calibrator 类型重复；wrappers 的长链
+  取值重复；README/任务卡/ADR 的旧引用与 C0-4 标题。
+- 保留并记录的判断：`promptCache` 默认关闭、由端点决定是否支持；F3 的
+  mindset/cache 结论未落地；advisor 函数覆盖率显示差异已用 V8 counts 核对。
+- **第 2 轮结果：Standards PASS / Spec PASS。** 两轴复核了修正后的 diff：
+  校准使用未缩放基础估算、capabilities 转发、默认 thinking key、advisor 排除
+  `none`、示例运行路径与冒烟校准均通过。
+- **第 3 轮结果：两轴确认 PASS。** 仅文档/注释对齐（`model` 段归因措辞、
+  capabilities “configured to send”），无行为变化。
+
+---
+
+## 7. C0–C6 完成摘要（2026-11-20）
+
+- **提交**：C0 `6856804`、C1 `2a72f7a`、C2 `4eabcbc`、C3 `b131ab3`、
+  C4 `acb1d31`、C5 `ebd7809`、C6 `ec00460`。
+- **离线指标**：稳态 Run 内 83.8%、跨 Run 69.7%、普通调用 88.0%；冷启动
+  81.4% / 66.2% / 85.2%。真实 DeepSeek 12 次冒烟实际命中 74.7%，最终校准
+  因子 1.184。按负责人要求，80% / 90% 不作为硬门槛；本文件不宣称达标。
+- **结构变化**：C1 动态上下文移到 tail；C2 历史块对齐与独立 tail 预算；
+  C3 Session 内工具单调加载与 append 归因；C4 首次投影决定（LRU）与去
+  `workspaceRevision` 渲染；C5 每 Run 一次检索快照；C6 可选 provider cache
+  字段、按 Session token 校准、advisor 归因。
+- **证据**：[cache-baseline.md](evidence/cache-baseline.md) §5–§10、
+  [cache-smoke-c6.md](evidence/cache-smoke-c6.md)、ADR 0030 / 0017。
+- **评审**：每阶段 `code-review`（Standards + Spec）；C1、C3 另做
+  `codebase-design`；无未处理阻塞发现。C4 的 verifier 规则抽为共享模块，
+  C5 的非法 plan 回归与 C6 的校准自反馈均已修复并复审。
+- **未覆盖 / 局限**：C1-5 的「Run 内世界变化，Agent 仍主动查询」A/B 留待
+  F4/F6 真实模型验证；12 次冒烟未覆盖 C3–C5 路径；`prompt_cache_key` 对
+  DeepSeek 关闭；投影决定、retired 状态与校准因子只在进程内；F3 的
+  mindset/cache 结论尚未落地。

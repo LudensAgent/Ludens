@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | Proposed（C1/C2 实现完成；90% 指标口径待负责人确认后转为 Accepted） |
+| 状态 | Proposed（C1–C6 实现完成；90% 指标口径待负责人确认后转为 Accepted） |
 | 日期 | 2026-11-20 |
-| 批次 | C1（core-context-cache-optimization.md） |
+| 批次 | C1–C6（core-context-cache-optimization.md） |
 | 基线 | `integration/framework` @ `6856804`（C0 之后） |
 | 唯一台账 | `docs/tasks/framework-integration/core-context-cache-optimization.md` |
 | 相关 ADR | 0005 Context Engine；0013 工具包披露；0017 Request Projection |
@@ -123,6 +123,123 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
   实测水位敏感度：deliberate 80/56 时普通 Run 内调用 88.0%，100/70 时 90.0%，
   120/84 时 90.6%；全量均值还受 fast 窗口和一次性事件影响。是否提高默认水位或
   调整指标口径由负责人决定（证据文档 §6.3–§6.4）。
+
+### 9. 工具列表稳定化（C3）
+
+- **Session 内单调加载（方案 a）。** `createToolDisclosureController` 维护
+  Session 组合生命周期内的 `sessionActive` 与 `sessionRetired`。新的 Run 以之前
+  各个 Run 的已加载包为起点。Preload 是 Run 起点的默认集合：只要包尚未 active
+  且未被 retired，每个 Run 都会重试；成功加载后由 `sessionActive` 保持。
+  显式 unload 会把包标记为 retired，之后的 preload 不会把它重新带回。包版本
+  变化或工具不可用时，在 Run 边界丢弃并写入 diagnostics；包超出当前 Run 的
+  `runLimits` 时只跳过本次 Run，保留在 `sessionActive` 中，等待预算更大的
+  Run。还原（restore）会创建新的组合，内存中的 retired / active 状态不跨进程
+  持久化，这是当前限制。
+- **包诊断。** 恢复、preload、显式 unload 都通过同一套检查与预算试算；预算耗尽
+  是诊断性跳过，其他配置错误照常抛出。
+- **追加顺序。** provider 可见的工具定义顺序为「常驻工具（调用方给的顺序）
+  → 包按首次加载顺序 → 包内 manifest 顺序」。`ToolRegistry.definitions()` 默认
+  仍按名字排序以保持既有契约；`definitions({ order: "registration" })` 暴露
+  注册顺序，工具披露快照使用后者。新加载的包只会追加到末尾，不会重排已有工具。
+- **guidance 顺序。** 已加载包的 guidance 按加载顺序拼接，与工具顺序一致。
+- **schema 规范化。** 注册时递归排序 `parameters` 的对象键，并去掉描述首尾
+  空白，使等价的字面量产生相同字节。数组顺序保持不变。
+- **归因。** 缓存指纹新增 `toolNames` 与
+  `toolsChange: "append" | "reorder" | "modify" | "change"`。`append` 扩展旧
+  列表；`modify` 名字与顺序不变但定义内容变化；`reorder` 名字集合相同但顺序
+  变化；`change` 是增删/替换。方案 a 下的工具变化仍报告
+  `firstDivergent: "tools"`；system2 不随包加载变化。
+- **工具集变化的可观察性。** 每次 Model Call 的 `trace.cache.previous`
+  记录 tools 变化及分类，作为「工具集变更」的 trace 证据。当前 adapter
+  registry 只在激活/停用时注册或注销工具，没有运行中的 capability 刷新路径；
+  激活本身是显式宿主操作，因此没有额外的 Run 边界延迟层。compaction 触发的
+  重排也未实现：超过 `maxVisibleTools` / `maxActivePackages` 时加载会被拒绝，
+  Agent 需要显式 unload。
+- **验收口径说明。** 任务卡写「首个不同的段不再是 tools」并允许「方案 a 下
+  出现在 tools 末尾」。实现保留 `tools` 作为首个不同段，同时用 append 归因
+  证明没有重排；provider 的前缀缓存仍会在 tools 追加处断开，这是方案 a 的
+  已知代价。
+
+### 10. 投影粘性（C4）
+
+- **首次决策。** Session 组合维护一个上限 256 的 LRU
+  `ContextProjectionDecisionStore`（`get` 会提升最近使用），以 message id 记录
+  第一次可投影时的条目。之后的构建优先复用该决定：reference 不会翻成
+  distilled，distilled 保留当时的 findings/constraints/uncertainties。
+- **渲染与校验分离。** distilled 信封不再渲染 `workspaceRevision`；revision
+  只保留在计划条目中供可信 verifier 绑定。复用决定时把 distilled 或页面条目
+  的 `workspaceRevision` 刷新为当前 workspace revision，渲染字节不变。页面
+  reference 也带 revision，必须刷新，否则下一次构建会被 verifier 拒绝。
+- **共享结论校验。** finding/constraint/uncertainty 与 evidence 的匹配规则由
+  `context-state/projection-conclusions.ts` 统一提供，verifier 与粘性决策
+  共用同一实现。
+- **失效回退。** 复用前按 verifier 的同一规则复核：workspace 必须是活动
+  workspace；非页面投影必须是 release candidate；页面 coverage 必须仍覆盖；
+  所有保留的 finding/constraint/uncertainty 必须仍在 workspace 中。任一条不
+  满足就重新计算，并覆盖旧决定。
+- **范围。** 决定只存在于当前组合内存；Session 还原会重建组合，首次请求可能
+  重新决定一次。决策在构建计划时产生（早于历史选择），因此一个从未进入最终
+  请求的消息也可能先冻结一个决定。这两点都记录为限制。
+- **验证。** `test/runtime/projection-plan.test.ts` 覆盖 distilled 跨 revision
+  稳定、reference 不翻转、workspace 消失、release 撤销、finding 被移除和页面
+  coverage 撤销；runtime 测试断言 workspace 提交后历史信封保持 reference。
+
+### 11. 检索快照（C5）
+
+- **每 Run 一次检索。** Context Engine 以 `sessionId + runId + 序列化后的
+  retrievalPlan` 为键缓存检索结果，上限 64 条 LRU。同一 Run 的后续 Model Call
+  复用快照；新 Run 或不同 plan 重新检索。Run 内新信息只通过 Agent 自己的工具
+  结果进入历史（append-only）。
+- **可观察性。** `ContextBuildTrace.retrievalSnapshotStatus` 标记
+  `fresh` / `reused`；空 plan 不产生状态。`context_build` metric fact 增加
+  `retrievalFresh` / `retrievalReused` 计数。快照本身不进入 provider 请求。
+- **成功构建才定义快照。** 检索发生在构建早期，但只有构建成功返回时才写入
+  快照；失败、取消或 compaction 重试不会冻结部分结果。空 plan 不缓存。
+- **tail 内稳定性。** 检索条目缓存后，Run 内仍会按当次 tail 预算重新裁剪；
+  focus/trigger/open executions 增长可能挤掉检索条目。这属于 tail 动态内容，
+  不是重新检索；检索源本身不变。
+- **仍然每次重建的部分。** open executions、focus、trigger、signals 与 tool
+  guidance 仍在 tail 中按调用重建；只有检索结果被固定。
+- **已知代价。** transcript 搜索等依赖会话内容变化的结果在同一个 Run 内不会
+  刷新；这是有意为之，避免检索结果在 Run 内改变 tail 的前缀之外还改变知识来源。
+  C1-5 的 A/B 场景需要覆盖「Run 内世界变化，Agent 仍主动查询」的情况。
+- **范围。** 快照缓存在 Engine 实例内，不写入 Session；引擎重启后重新检索。
+  plan 的 JSON 键序必须稳定（运行时每个 Run 只构造一次）。
+
+### 12. Provider 与心智策略（C6）
+
+- **可选的 provider 缓存字段。** OpenAI 兼容 provider 增加
+  `promptCache.key` / `promptCache.user`，默认关闭。开启时 `prompt_cache_key`
+  由 `sessionId:model:thinking|plain` 派生，`user` 使用 session id。thinking
+  状态取 `request.reasoning ?? defaultReasoning`，与 mapper 一致；请求缺少
+  session id 时两者都省略。provider 的 `capabilities` 声明配置允许发送的字段；
+  请求级省略仍可能发生。默认关闭是因为并非所有 OpenAI 兼容端点接受这些字段；
+  DeepSeek 冒烟保持关闭。示例运行器可用 `LUDENS_PROMPT_CACHE_KEY` /
+  `LUDENS_PROMPT_CACHE_USER` 开启。
+- **token 估算校准。** `context/token-calibration.ts` 按 Session 维护
+  provider-reported / **unscaled base estimate** 的滑动平均因子，初始 1，
+  范围 [1, 4]，只对 ≥1000 reported、≥500 estimated 的调用采样，最多 64 个
+  Session（LRU）。Engine 在每次 build 用 `scaleTokenEstimator` 缩放选择与预算
+  估算；compaction 与摘要仍使用基础 estimator。
+  `ContextBuildTrace.tokenCalibration` 记录非 1 的因子与基础估算总量；
+  provider 报告值仍由 model usage 保存。校准器可选参数（上限、平滑、阈值）是
+  测试与宿主注入接缝，运行时使用默认值。
+- **校准的接线。** Engine 在组装后用**基础 estimator**重新计算请求估算总量并
+  写入请求 metadata `estimatedInputTokens`（不进入 wire request，也不进入缓存
+  指纹）；runtime 通过 `wrapModelProvider` 的 `onUsage` 观察 provider usage。
+  只有成功的模型调用会更新因子；观察者异常不影响调用。若把已缩放的估算写回，
+  因子会把自身反馈进比率并收敛到真实比率的平方根，因此必须使用基础估算。
+- **advisor 归因。** `context_build` counts 增加 `cacheBreak_<segment>`；
+  `none` 不计入 break 总数。advisor 在非 tail 段占全部实际 break 的 ≥50% 时
+  给出 `cache_break_attribution` 建议。它只面向开发/运维诊断，不进入 Agent
+  prompt。`model` 段变化（心智切换）也计入 break 与主导判断；若它主导，建议会
+  提示同时检查模型/心智配置与 provider 缓存独立性，而不是只按工具或历史归因。
+- **心智与模型。** fast/deliberate 若使用不同模型，缓存相互独立；同一模型只
+  切换 thinking 时，本实现把 thinking 纳入 `prompt_cache_key`，不假设 provider
+  共享缓存。是否共享需按 provider 实测；F3 尚未开始，档案配置说明中记录这一
+  结论的后续项已登记在 C6 记录中。
+- **Anthropic。** 本批没有新增 Anthropic provider，`cache_control` 断点留到
+  新增该 provider 时实现。
 
 ## Alternatives Considered
 

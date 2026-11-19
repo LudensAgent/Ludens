@@ -816,3 +816,49 @@ test("cache attribution is scoped to the owning session", async () => {
     await harness.cleanup();
   }
 });
+
+test("tool additions are attributed as appends and reorders separately", async () => {
+  const harness = await createHarness();
+  const added: ToolDefinition = {
+    name: "observe",
+    description: "observe the world",
+    parameters: { type: "object", properties: {} },
+  };
+  try {
+    const first = await harness.build({ tools: [tool] });
+    assert.equal(first.trace.cache?.previous, undefined);
+
+    const appended = await harness.build({ tools: [tool, added] });
+    assert.equal(appended.trace.cache?.previous?.firstDivergent, "tools");
+    assert.equal(appended.trace.cache?.previous?.toolsChange, "append");
+
+    const reordered = await harness.build({ tools: [added, tool] });
+    assert.equal(reordered.trace.cache?.previous?.firstDivergent, "tools");
+    assert.equal(reordered.trace.cache?.previous?.toolsChange, "reorder");
+
+    const modified = await harness.build({
+      tools: [{ ...added, description: "observe carefully" }, tool],
+    });
+    assert.equal(modified.trace.cache?.previous?.firstDivergent, "tools");
+    assert.equal(modified.trace.cache?.previous?.toolsChange, "modify");
+
+    const changed = await harness.build({
+      tools: [
+        { ...added, description: "observe carefully" },
+        { ...tool, name: "inspect_other" },
+      ],
+    });
+    assert.equal(changed.trace.cache?.previous?.firstDivergent, "tools");
+    assert.equal(changed.trace.cache?.previous?.toolsChange, "change");
+
+    const unchanged = await harness.build({
+      tools: [
+        { ...added, description: "observe carefully" },
+        { ...tool, name: "inspect_other" },
+      ],
+    });
+    assert.equal(unchanged.trace.cache?.previous?.firstDivergent, "none");
+  } finally {
+    await harness.cleanup();
+  }
+});

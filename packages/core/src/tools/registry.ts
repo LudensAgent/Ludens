@@ -59,10 +59,13 @@ export interface ToolRegistry {
 
   /**
    * Returns provider-facing definitions only (name, description, parameters).
-   * Excludes unavailable/unknown tools, sorts by name, and returns deep copies
-   * of the exported fields.
+   * Excludes unavailable/unknown tools and returns deep copies of the exported
+   * fields. Default order is by name; `registration` exposes append order so a
+   * newly disclosed tool never reorders existing definitions.
    */
-  definitions(): ToolDefinition[];
+  definitions(options?: {
+    order?: "name" | "registration";
+  }): ToolDefinition[];
 
   /**
    * Returns an independent registry containing the tools registered at this
@@ -174,7 +177,7 @@ function assertDefinition(tool: unknown): asserts tool is RegisteredTool {
       `Invalid tool name: ${String(tool.name)}`
     );
   }
-  if (!isNonEmptyString(tool.description)) {
+  if (!isNonEmptyString(tool.description) || tool.description.trim().length === 0) {
     throw invalidDefinition(`tool ${tool.name} must have a non-empty description`);
   }
   const schemaProblems = validateToolParameterSchema(tool.parameters);
@@ -232,14 +235,18 @@ function copyTool(tool: RegisteredTool): RegisteredTool {
   return { ...tool, permissions: [...tool.permissions] };
 }
 
-function cloneValue(value: unknown): unknown {
+/**
+ * Deep-copies a schema and sorts object keys. The provider sees the same bytes
+ * for every registration regardless of how a tool author wrote the literal.
+ */
+function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return value.map(cloneValue);
+    return value.map(canonicalize);
   }
   if (isPlainObject(value)) {
     const copy: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) {
-      copy[key] = cloneValue(item);
+    for (const key of Object.keys(value).sort()) {
+      copy[key] = canonicalize(value[key]);
     }
     return copy;
   }
@@ -250,7 +257,7 @@ function toDefinition(tool: RegisteredTool): ToolDefinition {
   return {
     name: tool.name,
     description: tool.description,
-    parameters: cloneValue(tool.parameters) as Record<string, unknown>,
+    parameters: canonicalize(tool.parameters) as Record<string, unknown>,
   };
 }
 
@@ -266,7 +273,11 @@ export function createToolRegistry(): ToolRegistry {
           `Tool already registered: ${tool.name}`
         );
       }
-      tools.set(tool.name, copyTool(tool));
+      tools.set(tool.name, {
+        ...copyTool(tool),
+        description: tool.description.trim(),
+        parameters: canonicalize(tool.parameters) as Record<string, unknown>,
+      });
     },
 
     unregister(name) {
@@ -282,14 +293,23 @@ export function createToolRegistry(): ToolRegistry {
       return [...tools.values()].map(copyTool);
     },
 
-    definitions() {
-      return [...tools.values()]
+    definitions(options = {}) {
+      const order = options.order ?? "name";
+      if (order !== "name" && order !== "registration") {
+        throw invalidDefinition("definitions order must be name or registration");
+      }
+      const ordered =
+        order === "name"
+          ? [...tools.values()].sort((a, b) =>
+              a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+            )
+          : [...tools.values()];
+      return ordered
         .filter(
           (tool) =>
             tool.availability === "available" ||
             tool.availability === "limited"
         )
-        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
         .map(toDefinition);
     },
 

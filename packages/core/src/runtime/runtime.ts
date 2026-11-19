@@ -9,15 +9,21 @@ import type {
   ToolResultPersistenceInput,
 } from "@ludens/core/agent/types.ts";
 import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import {
+  createTokenCalibrator,
+  type TokenCalibrator,
+} from "@ludens/core/context/token-calibration.ts";
 import type {
   ToolCall,
   ToolResult,
 } from "@ludens/core/protocol/message.ts";
 import { MAX_PROJECTION_ENTRIES } from "@ludens/core/context/projection.ts";
+import { createProjectionDecisionStore } from "@ludens/core/context/projection-decisions.ts";
 import type {
   ContextEngine,
   ContextFocus,
   ContextPorts,
+  ContextProjectionDecisionStore,
   ContextPromptSource,
   ContextRetrievalPlan,
   ContextSignal,
@@ -137,6 +143,10 @@ import {
   isRecord,
   isStringArray,
 } from "@ludens/core/protocol/guards.ts";
+import type {
+  ModelRequest,
+  TokenUsage,
+} from "@ludens/core/protocol/model.ts";
 import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import { createReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
 import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
@@ -300,6 +310,9 @@ interface SessionComposition {
   artifacts?: ArtifactRuntimeConfig;
   projection?: ProjectionRuntimeConfig;
 
+  /** First-seen projection decisions, kept for the composition lifetime. */
+  projectionDecisions?: ContextProjectionDecisionStore;
+
   /** Set only for the Run that currently owns this composition. */
   requestBuilder: AgentRequestBuilder | null;
 
@@ -428,6 +441,9 @@ interface CompositionContext {
   artifacts?: ArtifactRuntimeConfig;
   workspace?: WorkspaceRuntimeConfig;
   projection?: ProjectionRuntimeConfig;
+
+  /** Shared per-Session estimator correction learned from provider usage. */
+  tokenCalibrator: TokenCalibrator;
   workspaceFence?: <T>(
     sessionId: SessionId,
     task: () => Promise<T>
@@ -2243,6 +2259,7 @@ async function createSessionComposition(
         validateModelRequest,
         clock,
         generateMessageId: (prefix) => generateId(prefix),
+        tokenCalibration: context.tokenCalibrator,
         ...(projectionVerifier === undefined
           ? {}
           : { projectionVerifier }),
@@ -2458,7 +2475,10 @@ async function createSessionComposition(
       : { artifacts: context.artifacts }),
     ...(context.projection === undefined
       ? {}
-      : { projection: context.projection }),
+      : {
+          projection: context.projection,
+          projectionDecisions: createProjectionDecisionStore(),
+        }),
     extensions,
     ingresses,
     execution,
@@ -2531,6 +2551,7 @@ export function createMindRuntimeInst(
   const clock = options.clock ?? (() => Date.now());
   const generateId =
     options.generateId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
+  const tokenCalibrator = createTokenCalibrator();
 
   const resolvedSubagents: ResolvedSubagentOptions | undefined =
     options.subagents === undefined
@@ -3569,6 +3590,26 @@ export function createMindRuntimeInst(
     ...(hooks === undefined ? {} : { hooks }),
     ...(metrics === undefined ? {} : { metrics }),
     clock,
+    onUsage: ({
+      request,
+      usage,
+    }: {
+      request: ModelRequest;
+      usage: TokenUsage;
+    }) => {
+      const sessionId = request.metadata?.sessionId;
+      const estimatedInputTokens = request.metadata?.estimatedInputTokens;
+      if (
+        typeof sessionId === "string" &&
+        typeof estimatedInputTokens === "number"
+      ) {
+        tokenCalibrator.observe({
+          sessionId: sessionId as SessionId,
+          estimatedInputTokens,
+          reportedInputTokens: usage.inputTokens,
+        });
+      }
+    },
   };
   const events = wrapEventManager(
     createEventManager({
@@ -3711,6 +3752,7 @@ export function createMindRuntimeInst(
     prompts: pinnedPrompts,
     systemTools,
     pinnedTools,
+    tokenCalibrator,
     ...(resolvedToolPackages === undefined
       ? {}
       : { toolPackages: resolvedToolPackages }),
@@ -4190,8 +4232,8 @@ export function createMindRuntimeInst(
     list() {
       return activeToolView()?.list() ?? [];
     },
-    definitions() {
-      return activeToolView()?.definitions() ?? [];
+    definitions(options) {
+      return activeToolView()?.definitions(options) ?? [];
     },
     snapshot() {
       if (active === null) {
@@ -5266,7 +5308,14 @@ export function createMindRuntimeInst(
                       ...(composition.workspace === undefined
                         ? {}
                         : { workspace: composition.workspace.store }),
-                      options: composition.projection!,
+                      options: {
+                        ...composition.projection!,
+                        ...(composition.projectionDecisions === undefined
+                          ? {}
+                          : {
+                              decisions: composition.projectionDecisions,
+                            }),
+                      },
                       window: {
                         maxHistoryMessages:
                           profile.context.maxHistoryMessages,

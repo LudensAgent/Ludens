@@ -1,12 +1,14 @@
 /**
- * Real-provider prompt-cache smoke run (C0-4).
+ * Real-provider prompt-cache smoke run.
  *
  * Replays a reduced 12-call context script against a real OpenAI-compatible
  * provider and compares provider-reported cache-hit tokens with the offline
- * prefix prediction from the build trace. The full 10x6 script (tool package,
- * mindset switch, compaction) runs offline in `cache-replay.ts`; switching a
- * real session to a second model mid-run is not part of this smoke because
- * the available provider does not guarantee interchangeable models.
+ * prefix prediction from the build trace. It also exercises the C6 per-session
+ * token calibrator and reports the final factor. The full 10x6 script (tool
+ * package, mindset switch, compaction) runs offline in `cache-replay.ts`;
+ * switching a real session to a second model mid-run is not part of this
+ * smoke because the available provider does not guarantee interchangeable
+ * models.
  *
  * The API key is read from DEEPSEEK_API_KEY and is never printed. Optional
  * unit prices (USD per million tokens) may be provided through
@@ -18,6 +20,7 @@
 import { writeFile } from "node:fs/promises";
 
 import { createContextEngine } from "@ludens/core/context/context-engine.ts";
+import { createTokenCalibrator } from "@ludens/core/context/token-calibration.ts";
 import type { ContextProfile } from "@ludens/core/context/types.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
@@ -108,6 +111,7 @@ async function main(): Promise<void> {
       createdAt: clock(),
     },
   ]);
+  const calibrator = createTokenCalibrator();
   const engine = createContextEngine({
     sessions: manager,
     prompts: {
@@ -118,6 +122,7 @@ async function main(): Promise<void> {
     },
     validateModelRequest,
     tokenEstimator: estimator,
+    tokenCalibration: calibrator,
     clock,
     generateMessageId: (prefix) => `${prefix}_${++idSequence}`,
   });
@@ -146,6 +151,15 @@ async function main(): Promise<void> {
     const inputTokens = usage?.inputTokens ?? 0;
     const hitTokens = usage?.cacheReadTokens ?? 0;
     const missTokens = usage?.cacheMissTokens ?? 0;
+    const estimatedInputTokens =
+      result.request.metadata?.estimatedInputTokens;
+    if (typeof estimatedInputTokens === "number") {
+      calibrator.observe({
+        sessionId: session.id,
+        estimatedInputTokens,
+        reportedInputTokens: inputTokens,
+      });
+    }
     rows.push({
       call,
       note,
@@ -184,6 +198,7 @@ async function main(): Promise<void> {
   const markdown = renderReport({
     model,
     rows,
+    calibrationFactor: calibrator.factor(session.id),
     hitPrice: optionalPrice("DEEPSEEK_PRICE_INPUT_HIT_PER_M"),
     missPrice: optionalPrice("DEEPSEEK_PRICE_INPUT_MISS_PER_M"),
     outputPrice: optionalPrice("DEEPSEEK_PRICE_OUTPUT_PER_M"),
@@ -201,12 +216,13 @@ async function main(): Promise<void> {
 function renderReport(input: {
   model: string;
   rows: Row[];
+  calibrationFactor: number;
   hitPrice: number | undefined;
   missPrice: number | undefined;
   outputPrice: number | undefined;
 }): string {
   const lines: string[] = [];
-  lines.push("# Real-provider prompt-cache smoke (C0-4)");
+  lines.push("# Real-provider prompt-cache smoke");
   lines.push("");
   lines.push(`Model: \`${input.model}\`. Calls: ${input.rows.length}.`);
   lines.push("");
@@ -232,6 +248,9 @@ function renderReport(input: {
   );
   lines.push(
     `- Mean provider hit ratio (call 2+): ${percent(mean(steady.map((row) => row.actualRatio)))}.`
+  );
+  lines.push(
+    `- Final token calibration factor: ${input.calibrationFactor.toFixed(3)}.`
   );
   const totalInput = input.rows.reduce(
     (total, row) => total + row.providerInputTokens,

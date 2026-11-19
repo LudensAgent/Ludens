@@ -94,10 +94,6 @@ function budgetExceeded(
   throw new ToolPackageError("budget_exceeded", message, { details });
 }
 
-function compareIds(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
 export function validateToolDisclosureLimits(
   value: unknown
 ): ToolDisclosureLimits {
@@ -137,6 +133,11 @@ function withExposure(
   return {
     ...registry,
     exposure,
+    // Provider-facing order is append order: residents first, then packages
+    // in load order, so a newly loaded package never reorders old tools.
+    // Default is append order; an explicit order still wins.
+    definitions: (options) =>
+      registry.definitions({ order: options?.order ?? "registration" }),
     snapshot: () => withExposure(registry.snapshot(), exposure),
   };
 }
@@ -275,12 +276,12 @@ export function createToolExposureSnapshot(
     return true;
   };
 
-  const residents = [...new Set(rawInput.residentToolNames)].sort(compareIds);
+  const residents = [...new Set(rawInput.residentToolNames)];
   for (const name of residents) {
     addTool(name, "resident");
   }
 
-  const activeIds = [...new Set(rawInput.activePackageIds)].sort(compareIds);
+  const activeIds = [...new Set(rawInput.activePackageIds)];
   if (activeIds.length > limits.maxActivePackages) {
     budgetExceeded(
       `exposure has ${activeIds.length} active packages; limit is ${limits.maxActivePackages}`,
@@ -391,9 +392,7 @@ export function createToolExposureSnapshot(
   }
 
   const snapshotRegistry = createToolRegistry();
-  for (const [name, tool] of [...visible.entries()].sort(
-    ([left], [right]) => compareIds(left, right)
-  )) {
+  for (const tool of visible.values()) {
     snapshotRegistry.register(tool);
   }
   const schemaTokens = snapshotRegistry

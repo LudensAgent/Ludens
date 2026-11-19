@@ -17,7 +17,12 @@ import type {
   MindSession,
   TranscriptEntry,
 } from "@ludens/core/session/types.ts";
+import { createProjectionDecisionStore } from "@ludens/core/context/projection-decisions.ts";
 import { renderProjectedToolContent } from "@ludens/core/context/projection.ts";
+import type {
+  ContextProjectionDecisionStore,
+  ContextProjectionEntry,
+} from "@ludens/core/context/types.ts";
 import {
   buildProjectionPlan,
   ProjectionPlanLimitError,
@@ -864,4 +869,230 @@ test("a same-batch read and commit does not consume the new page", async () => {
   );
   assert.ok(later !== undefined);
   assert.equal(later.entries[0].consumedAfterSequence, 4);
+});
+
+function buildPlan(
+  entries: TranscriptEntry[],
+  workspace: WorkingContext | null,
+  decisions?: ContextProjectionDecisionStore
+) {
+  return buildProjectionPlan(
+    {
+      sessions: sessionsOf(entries),
+      workspace: workspaceStore(workspace),
+      options: {
+        minProjectedChars: 10,
+        maxEntries: 8,
+        ...(decisions === undefined ? {} : { decisions }),
+      },
+    },
+    SESSION
+  );
+}
+
+test("a first-seen distilled decision survives workspace revisions", async () => {
+  const message = toolMessage("msg_bulk", LARGE, { toolName: "test__bulk" });
+  const ref = refOf("msg_bulk", LARGE);
+  let workspace = workspaceOf(ref);
+  const decisions = createProjectionDecisionStore();
+  const build = () => buildPlan([entry(1, message)], workspace, decisions);
+
+  const first = await build();
+  const firstEntry = first?.entries[0];
+  assert.equal(firstEntry?.presentation, "distilled");
+  assert.equal(firstEntry?.workspaceRevision, 2);
+
+  workspace = workspaceOf(ref, {
+    revision: 3,
+    findings: [
+      ...workspaceOf(ref).findings,
+      {
+        id: "f2",
+        statement: "Another conclusion",
+        kind: "extracted",
+        evidenceRefs: [ref],
+        createdAt: 2,
+      },
+    ],
+  });
+  const second = await build();
+  const secondEntry = second?.entries[0];
+  assert.equal(secondEntry?.presentation, "distilled");
+  assert.deepEqual(secondEntry?.findings, firstEntry?.findings);
+  assert.equal(secondEntry?.workspaceRevision, 3);
+  assert.equal(
+    renderProjectedToolContent(secondEntry!, message),
+    renderProjectedToolContent(firstEntry!, message)
+  );
+});
+
+test("a first-seen reference decision does not flip to distilled", async () => {
+  const message = toolMessage("msg_bulk", LARGE, { toolName: "test__bulk" });
+  const ref = refOf("msg_bulk", LARGE);
+  let workspace = workspaceOf(ref, {
+    revision: 1,
+    findings: [],
+    constraints: [],
+    uncertainties: [],
+    releaseCandidates: [],
+  });
+  const decisions = createProjectionDecisionStore();
+  const build = () => buildPlan([entry(1, message)], workspace, decisions);
+
+  const first = await build();
+  assert.equal(first?.entries[0]?.presentation, "reference");
+
+  workspace = workspaceOf(ref);
+  const second = await build();
+  assert.equal(second?.entries[0]?.presentation, "reference");
+
+  const stateless = await buildPlan([entry(1, message)], workspace);
+  assert.equal(stateless?.entries[0]?.presentation, "distilled");
+});
+
+test("a frozen decision that no longer verifies is replaced", async () => {
+  const message = toolMessage("msg_bulk", LARGE, { toolName: "test__bulk" });
+  const ref = refOf("msg_bulk", LARGE);
+  let workspace = workspaceOf(ref);
+  const decisions = createProjectionDecisionStore();
+  const build = () => buildPlan([entry(1, message)], workspace, decisions);
+
+  const first = await build();
+  assert.equal(first?.entries[0]?.presentation, "distilled");
+
+  workspace = workspaceOf(ref, {
+    revision: 3,
+    findings: [],
+    constraints: [],
+    uncertainties: [],
+    releaseCandidates: [ref],
+  });
+  const second = await build();
+  assert.equal(second?.entries[0]?.presentation, "reference");
+});
+
+test("a frozen distilled decision falls back without an active workspace", async () => {
+  const message = toolMessage("msg_bulk", LARGE, { toolName: "test__bulk" });
+  const ref = refOf("msg_bulk", LARGE);
+  const decisions = createProjectionDecisionStore();
+  const first = await buildPlan([entry(1, message)], workspaceOf(ref), decisions);
+  assert.equal(first?.entries[0]?.presentation, "distilled");
+
+  const second = await buildPlan([entry(1, message)], null, decisions);
+  assert.equal(second?.entries[0]?.presentation, "reference");
+});
+
+test("a frozen distilled decision falls back when its release is withdrawn", async () => {
+  const message = toolMessage("msg_bulk", LARGE, { toolName: "test__bulk" });
+  const ref = refOf("msg_bulk", LARGE);
+  const decisions = createProjectionDecisionStore();
+  const first = await buildPlan([entry(1, message)], workspaceOf(ref), decisions);
+  assert.equal(first?.entries[0]?.presentation, "distilled");
+
+  const second = await buildPlan(
+    [entry(1, message)],
+    workspaceOf(ref, { revision: 3, releaseCandidates: [] }),
+    decisions
+  );
+  assert.equal(second?.entries[0]?.presentation, "reference");
+});
+
+test("a frozen page decision falls back when coverage is withdrawn", async () => {
+  const HASH = `sha256:${"d".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+  });
+  const entries = [
+    entry(1, commitAssistant("msg_commit_call_1", "call_1")),
+    entry(2, commitMessage("msg_commit_1", "wsp_1", "call_1")),
+    entry(3, page),
+    entry(4, commitAssistant("msg_commit_call_2", "call_2")),
+    entry(5, commitMessage("msg_commit_2", "wsp_1", "call_2")),
+  ];
+  const covered = workspaceOf(REF, {
+    coverage: {
+      reviewedRefs: [
+        { ref: REF, contentHash: HASH, ranges: [{ offset: 0, endOffset: 10 }] },
+      ],
+      omittedRefs: [],
+      unresolved: [],
+    },
+  });
+  const decisions = createProjectionDecisionStore();
+  const first = await buildPlan(entries, covered, decisions);
+  assert.equal(first?.entries[0]?.presentation, "distilled");
+
+  const withdrawn = workspaceOf(REF, {
+    revision: 3,
+    coverage: { reviewedRefs: [], omittedRefs: [], unresolved: [] },
+  });
+  const second = await buildPlan(entries, withdrawn, decisions);
+  assert.equal(second, undefined);
+});
+
+test("a frozen page reference refreshes its verification revision", async () => {
+  const HASH = `sha256:${"e".repeat(64)}`;
+  const REF = "ctx-artifact:page";
+  const pageContent = JSON.stringify({
+    artifactRef: REF,
+    contentHash: HASH,
+    page: { offset: 0, endOffset: 10, content: "x".repeat(2_000) },
+  });
+  const page = toolMessage("msg_page", pageContent, {
+    toolName: "context__read",
+    contextArtifactPage: true,
+    artifactId: REF,
+    contentHash: HASH,
+    pageOffset: 0,
+    pageEndOffset: 10,
+  });
+  const entries = [
+    entry(1, commitAssistant("msg_commit_call_1", "call_1")),
+    entry(2, commitMessage("msg_commit_1", "wsp_1", "call_1")),
+    entry(3, page),
+    entry(4, commitAssistant("msg_commit_call_2", "call_2")),
+    entry(5, commitMessage("msg_commit_2", "wsp_1", "call_2")),
+  ];
+  const coverage = {
+    reviewedRefs: [
+      { ref: REF, contentHash: HASH, ranges: [{ offset: 0, endOffset: 10 }] },
+    ],
+    omittedRefs: [],
+    unresolved: [],
+  };
+  const decisions = createProjectionDecisionStore();
+  const build = (revision: number) =>
+    buildPlan(
+      entries,
+      workspaceOf(REF, {
+        revision,
+        findings: [],
+        constraints: [],
+        coverage,
+      }),
+      decisions
+    );
+
+  const first = await build(2);
+  assert.equal(first?.entries[0]?.presentation, "reference");
+  assert.equal(first?.entries[0]?.workspaceRevision, 2);
+
+  const second = await build(3);
+  assert.equal(second?.entries[0]?.presentation, "reference");
+  assert.equal(second?.entries[0]?.workspaceRevision, 3);
+  assert.equal(
+    renderProjectedToolContent(second!.entries[0]!, page),
+    renderProjectedToolContent(first!.entries[0]!, page)
+  );
 });

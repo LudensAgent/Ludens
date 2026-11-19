@@ -771,22 +771,28 @@ test("multi-source, multi-page, conflicting evidence survives analysis and re-re
     toolMessage(provider, REQUEST_AFTER_QUERY_B, "call_query_b").content ?? "{}"
   ) as { presentation: string };
   assert.equal(afterQueryB.presentation, "reference", "B query is projected");
+  for (const [callId, beforeIndex] of [
+    ["call_query_a", REQUEST_AFTER_QUERY_A],
+    ["call_query_b", REQUEST_AFTER_QUERY_B],
+  ] as const) {
+    assert.equal(
+      toolMessage(provider, REQUEST_AFTER_COMMIT, callId).content,
+      toolMessage(provider, beforeIndex, callId).content,
+      `${callId} history bytes are unchanged by the workspace commit`
+    );
+  }
   for (const callId of ["call_query_a", "call_query_b"]) {
     const full = toolMessage(provider, REQUEST_AFTER_COMMIT, callId).content ?? "";
     const view = JSON.parse(full) as { presentation: string };
-    assert.equal(view.presentation, "distilled", callId);
+    // C4: A and B were first projected before the commit. Their reference
+    // decisions stay frozen so the commit cannot rewrite the cached history;
+    // the retained findings still reach the Agent through the workspace
+    // overview in the tail.
+    assert.equal(view.presentation, "reference", callId);
     assert.equal(full.includes(A_CONTENT), false, `${callId} hides A body`);
     assert.equal(full.includes(B_CONTENT), false, `${callId} hides B body`);
     assert.equal(full.includes(C_CONTENT), false, `${callId} hides C body`);
   }
-  const distilledA = JSON.parse(
-    toolMessage(provider, REQUEST_AFTER_COMMIT, "call_query_a").content ?? "{}"
-  ) as { findings: Array<{ id: string }>; workspaceRevision: number };
-  assert.deepEqual(
-    distilledA.findings.map((finding) => finding.id),
-    ["f_a"]
-  );
-  assert.equal(distilledA.workspaceRevision, 2);
   const partialC = toolMessage(provider, REQUEST_AFTER_COMMIT, "call_query_c").content ?? "";
   const partialView = JSON.parse(partialC) as { presentation: string };
   assert.equal(partialView.presentation, "reference");
@@ -821,7 +827,7 @@ test("multi-source, multi-page, conflicting evidence survives analysis and re-re
     const view = JSON.parse(
       toolMessage(provider, REQUEST_AFTER_REREAD, callId).content ?? "{}"
     ) as { presentation: string };
-    assert.equal(view.presentation, "distilled", callId);
+    assert.equal(view.presentation, "reference", callId);
   }
   const rereadRequest = provider.requests[REQUEST_AFTER_REREAD];
   const rereadResult = findToolMessage(
@@ -1189,9 +1195,12 @@ test("resource evidence feeds an authorized behavior and its terminal feedback",
   const feedbackText = requestTextOf(provider, REQUEST_FEEDBACK);
   assert.ok(feedbackText.includes(executionId));
   assert.ok(feedbackText.includes("fixture work completed"));
-  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("fixture__perform_work"), false);
-  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("resource__query"), false);
-  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("resource__read"), false);
+  // C3: disclosure is monotonic for the Session lifetime. Packages loaded in
+  // the first Run stay visible in the notice Run; loading is not a grant, and
+  // the access policy still gates every call.
+  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("fixture__perform_work"), true);
+  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("resource__query"), true);
+  assert.equal(toolNamesAt(provider, REQUEST_FEEDBACK).includes("resource__read"), true);
   for (const toolName of [
     "context__workspace",
     "context__read",

@@ -281,3 +281,190 @@ C2 的改动：
 - C2-1 要求「裁剪点记录在 Active Context 中」。实现改为**可复现的确定性重算**（transcript 序号 + 水位），不写入 Active Context：这样避免 P1 schema 变更和过期状态，trace 的 `unreadHistory` 记录实际起点。语义等价，属于实现方式差异。
 - C2-2 的「总预算不够就 compaction」：选择层对历史的按 token 裁剪属于**单次请求的省略**，不改写 Active Context；只有固定段、强制 focus/trigger 或最终组装超预算才抛 `budget_exhausted` 并走既有 autoCompact。这个区分已写入 ADR 0030。
 - 历史预算与检索解耦后，tail 未用完的份额不会回流给历史（保守），以保证裁剪点不依赖检索大小。
+
+## 7. C3 之后（工具列表稳定化）
+
+C3 的改动：
+
+- 工具披露在 Session 组合生命周期内单调：新 Run 继承之前 Run 已加载的包；
+  preload 在包未 active/retired 时每个 Run 重试；显式 unload 会把包标记为
+  retired，后续 preload 不复活。
+- provider 可见的工具顺序为「常驻 → 包按首次加载顺序 → manifest 顺序」；
+  `ToolRegistry` 默认名字排序保留，但暴露快照使用注册/追加顺序。
+- schema 键递归排序、描述去首尾空白；指纹增加 `toolNames` 与
+  `toolsChange: "append" | "reorder" | "modify" | "change"`。
+- seed 按当前 Run 的 `runLimits` 试算；超预算的包只跳过本次 Run，保留给预算
+  更大的后续 Run。
+
+### 7.1 离线回放
+
+`node bench/cache-replay.ts` 与 `--warmup 20` 的结果与 C2 相同：
+
+| 协议 | Run 内 | 跨 Run 首次 | 普通调用 |
+|---|---:|---:|---:|
+| 冷启动 | 81.4% | 66.2% | 85.2% |
+| 稳态 | 83.8% | 69.7% | 88.0% |
+
+bench 只驱动 Context Engine，不经过工具披露控制器，因此 C3 的改变不会体现在
+这些数值里。它的作用点是 Runtime 的跨 Run 工具列表：此前每次 `beginRun` 都会
+回到 preload，加载过的包在下一个 Run 消失；现在只追加、不回退。
+
+### 7.2 新的归因断言
+
+- 工具追加：`firstDivergent = "tools"` 且 `toolsChange = "append"`；
+- 工具重排：`firstDivergent = "tools"` 且 `toolsChange = "reorder"`；
+- 工具定义修改（同名同序、内容变化）：`firstDivergent = "tools"` 且
+  `toolsChange = "modify"`；
+- 工具增删/替换：`firstDivergent = "tools"` 且 `toolsChange = "change"`；
+- 工具不变：`firstDivergent = "none"`。
+
+### 7.3 跨 Run 的披露行为
+
+- 已加载包在后续 Run 继续可见；新包只追加，不重排。
+- 未注册、版本变化、工具不可用的包在 Run 起点被丢弃并写入 diagnostics。
+- 超出当前 Run `runLimits` 的包只跳过本次 Run，保留给预算更大的后续 Run。
+- 显式 unload 在当前组合生命周期内保持 retired；Session 还原会新建组合，
+  retired 状态不持久化（记录为限制）。
+
+### 7.4 限制
+
+- provider 的前缀缓存仍会在 tools 追加处断开（方案 a 的已知代价）；C3 避免的
+  是重排与跨 Run 回退，而不是让 tools 段完全不变。
+- 真实 provider 的工具列表命中率需要下一次 C6 冒烟时按 provider 报告值复核。
+
+## 8. C4 之后（投影粘性）
+
+C4 的改动：
+
+- Session 组合保存首次投影决定（最多 256 的 LRU；`get` 提升最近使用）；
+  reference 不再翻成 distilled，distilled 保留首次的 findings/constraints。
+- distilled 信封不再渲染 `workspaceRevision`；revision 只用于可信 verifier，
+  每次构建刷新但不改变渲染字节。页面 reference 也带 revision，同样刷新。
+- 决策在 workspace 不再支持时回退：workspace 消失、release 撤销、finding/
+  constraint/uncertainty 被移除或内容变化、页面 coverage 撤销。
+- verifier 与粘性决策共用 `context-state/projection-conclusions.ts` 的结论校验，
+  避免两套规则漂移。
+
+### 8.1 离线回放
+
+C0-3 的 bench 不驱动投影，结果仍为：
+
+| 协议 | Run 内 | 跨 Run 首次 | 普通调用 |
+|---|---:|---:|---:|
+| 冷启动 | 81.4% | 66.2% | 85.2% |
+| 稳态 | 83.8% | 69.7% | 88.0% |
+
+### 8.2 投影稳定性断言
+
+- 同一消息第一次投影为 reference 后，后续 workspace 提交不会把它改写为
+  distilled；历史段中该消息的渲染字节不变。
+- 第一次投影为 distilled 后，workspace revision 推进只刷新计划条目的
+  `workspaceRevision`，渲染内容与 findings 不变。
+- 页面 reference 在 revision 推进后刷新 revision，渲染字节不变，且不会触发
+  verifier 的 `revision_conflict`。
+- runtime 测试直接断言 commit 前后的工具消息 `content` 相等，即历史段字节
+  未变。
+- 只有在决策不再通过 verifier 规则时才会重新计算；回退本身会带来一次前缀
+  变化，这是正确性优先的例外。
+
+### 8.3 限制
+
+- 决定存在于当前组合内存；Session 还原会建立新组合，首次请求可能重新决定。
+- 计划在历史选择之前构建，因此未进入最终请求的消息也可能先冻结决定。
+- 本文件不使用字符数或 bench 数值宣称 provider 费用下降；真实命中率仍以
+  provider 报告的 cache-hit / miss token 为准，留待 C6 冒烟与 F4 Run 详情复核。
+
+## 9. C5 之后（检索快照）
+
+C5 的改动：
+
+- Context Engine 以 `sessionId + runId + JSON(retrievalPlan)` 为键缓存检索结果
+  （上限 64 条 LRU）；同一 Run 的后续模型调用复用，新 Run 或不同 plan 重新检索。
+- `trace.retrievalSnapshotStatus` 标记 `fresh` / `reused`；空 plan 不标记。
+  `context_build` metrics 增加 `retrievalFresh` / `retrievalReused` 计数。
+- 只有成功构建才写入快照；检索后失败/取消不会冻结结果。
+- bench 脚本不再在 Run 中途改变 retrieval epoch，报告改为
+  「one retrieval snapshot per Run」。
+
+### 9.1 离线回放
+
+检索桩在 Run 内返回稳定结果，因此复用不改变请求字节：
+
+| 协议 | Run 内 | 跨 Run 首次 | 普通调用 |
+|---|---:|---:|---:|
+| 冷启动 | 81.4% | 66.2% | 85.2% |
+| 稳态 | 83.8% | 69.7% | 88.0% |
+
+### 9.2 检索次数断言
+
+- 同一 Run、同一 plan 的第二次构建：port 只被调用一次，trace 为 `reused`，
+  且 tail 段哈希与首次相同。
+- 新 Run：重新检索，trace 为 `fresh`。
+- 同一 Run、不同 plan：重新检索，trace 为 `fresh`。
+- 空 plan：不报告 retrieval 状态，也不缓存。
+- 检索后构建失败（projection verifier 抛错）：不写入快照，下一次仍是 `fresh`。
+- 非法 plan（缺 sources / 非数组 sources / 非数组 requiredSources）：检索前返回
+  `invalid_request`，port 不被调用。
+- `retrievalFresh` / `retrievalReused` 两个 metric 计数分支都有测试。
+
+### 9.3 限制
+
+- 快照在 Engine 实例内，不跨进程持久化。
+- Run 内 transcript 搜索等依赖内容变化的结果不会刷新；新信息经 Agent 工具结果
+  进入历史。
+- tail 预算可能因 focus/trigger/open executions 增长而挤掉检索条目；检索源
+  不变，但 tail 字节可能变化。这是 tail 动态内容，不是重新检索。
+- 收益是减少重复检索与相关开销，不是直接提高前缀命中率；真实 provider 的
+  token 与费用仍需 C6 冒烟记录。
+
+## 10. C6 之后（provider 与心智策略）
+
+C6 的改动：
+
+- OpenAI 兼容 provider 支持可选的 `prompt_cache_key` / `user`（默认关闭），
+  并在 `capabilities` 中声明；请求无 session id 时省略。thinking 状态取
+  `request.reasoning ?? defaultReasoning`。示例运行器可用
+  `LUDENS_PROMPT_CACHE_KEY` / `LUDENS_PROMPT_CACHE_USER` 开启。
+- 按 Session 的 token 估算校准：provider-reported / **未缩放基础估算**的滑动
+  平均，因子范围 [1,4]，只采样大请求；Engine 用校准后的 estimator 做 build
+  预算，trace 记录 `tokenCalibration: { factor, estimatedInputTokens }`。
+- `context_build` metric 增加 `cacheBreak_<segment>`；advisor 增加
+  `cache_break_attribution`（排除 `none` 后，非 tail 段占实际 break ≥50% 时提示）。
+- 未新增 Anthropic provider，`cache_control` 未实现。
+
+### 10.1 真实 DeepSeek 冒烟（C6 复跑）
+
+脚本：`node bench/cache-smoke.ts --out evidence/cache-smoke-c6.md`，模型
+`deepseek-chat`，12 次调用；密钥从未写入日志或文档。
+
+| 指标 | 值 |
+|---|---:|
+| provider input tokens | 9,405 |
+| cache hit tokens | 7,167 |
+| cache miss tokens | 2,238 |
+| output tokens | 659 |
+| Call 2+ 实际命中率均值 | 74.7% |
+| 离线预测均值（Call 2+） | 57.5% |
+| 最终 token 校准因子 | 1.184 |
+
+- 与 C2 使用同一缩减剧本，input/hit/miss 总数一致；这说明 C3–C5 的改动不在
+  该剧本的请求路径上，而不是回退。C6 的 calibrator 在冒烟中运行并产生因子。
+- `prompt_cache_key` 在 DeepSeek 冒烟中保持关闭；该端点没有文档化的对应字段。
+- 未提供单价，因此不计算费用；可用 hit/miss/output token 与账户价目表换算。
+
+### 10.2 校准与 advisor
+
+- 校准只在 reported ≥1000 且 estimated ≥500 时更新；因子不会小于 1。
+- 校准比较的是**未缩放的基础估算**，不会把因子反馈进自身；影响选择与预算，
+  不改变 provider 报告值；compaction/摘要仍用基础 estimator。
+- advisor 的 `cache_break_attribution` 只是诊断：排除 `none` 后非 tail 段主导时
+  提示检查对应的 tools/history/model 变化，不进入 Agent prompt。
+
+### 10.3 限制
+
+- `promptCache` 默认关闭；示例运行器提供开启路径。字段兼容性以目标 provider
+  为准。
+- 校准因子在内存中，不跨进程持久化。
+- 真实冒烟未覆盖 C3 的跨 Run 工具披露、C4 的投影粘性与 C5 的 Run 内检索复用；
+  它们分别由工具/投影/检索的回归证据记录。
+- C1-5 的「Run 内世界变化，Agent 仍主动查询」A/B 仍留待 F4/F6 的真实模型验证。

@@ -119,8 +119,20 @@ workspace revision, and caller authorization.
   history message. Under the cache-ordered layout the rewrite only affects the
   history prefix from that message onward; dynamic context no longer sits
   before history, so a workspace revision alone does not invalidate the whole
-  history. The sticky-projection rule (C4) will replace the one-call change
-  with a first-seen-only decision.
+  history.
+- **Revision (2026-11-20, C4): sticky projections are implemented.** The
+  Session composition keeps a bounded first-seen decision per message. A
+  message projected as a reference stays a reference; a distilled view keeps
+  its retained findings even when the workspace advances. The rendered
+  distilled envelope no longer contains `workspaceRevision`; the revision
+  remains in the plan entry so the trusted verifier can bind it, and it is
+  refreshed on each build without changing the rendered bytes. A decision is
+  replaced only when the workspace no longer verifies it: missing or different
+  workspace, withdrawn release candidate, removed or changed finding/constraint
+  (statement, kind, evidence refs, evidence ranges, assumptions, applicability),
+  removed uncertainty, or withdrawn page coverage. Decisions are kept in a
+  bounded LRU for the composition lifetime; a restored Session starts a new
+  decision set.
 - The receipt binds source identity and workspace revision but does not hash
   the retained conclusion payload. The production plan is built and verified
   inside one trusted L7 call; an external caller that mutates its own plan
@@ -136,8 +148,13 @@ workspace revision, and caller authorization.
   revision, release candidates, retained conclusions, foreign session, and
   missing workspace rejection.
 - `packages/core/test/runtime/context-projection.test.ts`: reference view on
-  the next request, distilled view after a committed release candidate, focus
-  conclusions, projection-disabled rollback, restart re-read.
+  the next request, a first-seen reference staying a reference after a later
+  commit, focus conclusions, projection-disabled rollback, restart re-read.
+- `packages/core/test/runtime/projection-plan.test.ts`: first-seen distilled
+  and reference decisions, page revision refresh, and fallback when a decision
+  no longer verifies.
+- `packages/core/test/context/projection-decisions.test.ts`: LRU promotion and
+  bounded eviction.
 - `packages/core/test/context-state/workspace-overview.test.ts`: bounded
   findings with evidence refs.
 - `packages/core/test/context-state/artifact-access.test.ts`: verified page

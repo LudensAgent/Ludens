@@ -103,6 +103,51 @@ test("wrappers work with only hooks or only metrics", async () => {
   assert.equal(metrics.snapshot().usage.totalCalls, 1);
 });
 
+test("model wrapper reports usage to a local observer", async () => {
+  const seen: Array<NonNullable<ModelResponse["usage"]>> = [];
+  const provider: ModelProvider = {
+    id: "fake",
+    async generate() {
+      return makeResponse({
+        inputTokens: 100,
+        outputTokens: 10,
+        totalTokens: 110,
+      });
+    },
+  };
+  const wrapped = wrapModelProvider(provider, {
+    onUsage: ({ usage }) => seen.push(usage),
+  });
+  await wrapped.generate(makeRequest());
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.inputTokens, 100);
+
+  let called = 0;
+  const bare: ModelProvider = {
+    id: "fake",
+    async generate() {
+      return makeResponse();
+    },
+  };
+  await wrapModelProvider(bare, {
+    onUsage: () => {
+      called += 1;
+    },
+  }).generate(makeRequest("mc_2"));
+  assert.equal(called, 0);
+
+  const capable: ModelProvider = {
+    id: "fake",
+    capabilities: { promptCacheKey: true },
+    async generate() {
+      return makeResponse();
+    },
+  };
+  assert.deepEqual(wrapModelProvider(capable, {}).capabilities, {
+    promptCacheKey: true,
+  });
+});
+
 test("model metadata without a session passes through unobserved", async () => {
   const { hooks, metrics, received } = await captureContext();
   const provider: ModelProvider = {
@@ -358,6 +403,7 @@ test("context build cache attribution reaches the hook payload", async () => {
               model: "model_hash",
               system1: "system_hash",
               tools: "tools_hash",
+              toolNames: [],
               history: [],
             },
             previous: {

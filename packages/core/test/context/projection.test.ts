@@ -158,7 +158,7 @@ test("separates focus workspace tokens from observation tokens", async () => {
   }
 });
 
-test("distilled projection carries retained conclusions and workspace revision", async () => {
+test("distilled projection carries retained conclusions without the workspace revision", async () => {
   const harness = await createHarness();
   try {
     const result = await harness.engine.buildRequest(
@@ -193,7 +193,9 @@ test("distilled projection carries retained conclusions and workspace revision",
     const parsed = JSON.parse(projected.content ?? "") as Record<string, unknown>;
     assert.equal(parsed.presentation, "distilled");
     assert.equal(parsed.workspaceId, "wsp_1");
-    assert.equal(parsed.workspaceRevision, 4);
+    // The revision stays in the plan entry for verification; rendering it
+    // would rewrite the cached history on every workspace advance.
+    assert.equal(parsed.workspaceRevision, undefined);
     assert.deepEqual(parsed.findings, [
       {
         id: "finding_1",

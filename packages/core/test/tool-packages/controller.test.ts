@@ -21,6 +21,7 @@ import {
   type ToolDisclosureController,
   type ToolDisclosureLimits,
   type ToolDisclosureRunLimits,
+  type ToolPackageCatalog,
 } from "@ludens/core/tool-packages/index.ts";
 import {
   createAgentHarness,
@@ -103,6 +104,7 @@ function setup(options: {
   maxVisibleTools?: number;
   limits?: Partial<ToolDisclosureLimits>;
   runLimits?: ToolDisclosureRunLimits;
+  catalogWrapper?: (catalog: ToolPackageCatalog) => ToolPackageCatalog;
 } = {}) {
   const registry = createToolRegistry();
   for (const name of [
@@ -113,7 +115,7 @@ function setup(options: {
   ]) {
     registry.register(testTool({ name }));
   }
-  const catalog = createToolPackageCatalog([
+  const baseCatalog = createToolPackageCatalog([
     packageInput("alpha", ["alpha__tool", "shared__tool"]),
     packageInput("beta", ["beta__tool", "shared__tool"]),
     packageInput("missing", ["ghost__tool"]),
@@ -140,6 +142,10 @@ function setup(options: {
       ],
     },
   ]);
+  const catalog =
+    options.catalogWrapper === undefined
+      ? baseCatalog
+      : options.catalogWrapper(baseCatalog);
   const controller = createToolDisclosureController({
     registry,
     catalog,
@@ -213,8 +219,8 @@ test("load becomes visible only after the batch is committed", () => {
   });
 
   assert.deepEqual(names(controller), [
-    "alpha__tool",
     "resident__tool",
+    "alpha__tool",
     "shared__tool",
   ]);
   assert.deepEqual(controller.activePackageIds(RUN), ["alpha"]);
@@ -301,10 +307,10 @@ test("unload removes only tools no other source still exposes", () => {
     });
   }
   assert.deepEqual(names(controller), [
-    "alpha__tool",
-    "beta__tool",
     "resident__tool",
+    "alpha__tool",
     "shared__tool",
+    "beta__tool",
   ]);
 
   const unload = controller.prepareUnload(context(), "alpha");
@@ -322,11 +328,223 @@ test("unload removes only tools no other source still exposes", () => {
     results: [toolResult(call)],
   });
   assert.deepEqual(names(controller), [
-    "beta__tool",
     "resident__tool",
+    "beta__tool",
     "shared__tool",
   ]);
   assert.deepEqual(controller.activePackageIds(RUN), ["beta"]);
+});
+
+test("packages loaded in an earlier Run remain active and append", () => {
+  const { controller } = setup();
+  const alphaCall: ToolCall = {
+    id: "load_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareLoad(context({ toolCallId: alphaCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [alphaCall],
+    results: [toolResult(alphaCall)],
+  });
+
+  controller.endRun(RUN);
+  controller.beginRun({ sessionId: SESSION, runId: "run_next" });
+  assert.deepEqual(controller.activePackageIds("run_next"), ["alpha"]);
+  assert.deepEqual(names(controller), [
+    "resident__tool",
+    "alpha__tool",
+    "shared__tool",
+  ]);
+
+  const betaCall: ToolCall = {
+    id: "load_beta",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "beta" },
+  };
+  const betaContext = context({
+    runId: "run_next",
+    toolCallId: betaCall.id,
+  });
+  controller.prepareLoad(betaContext, "beta");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: "run_next",
+    calls: [betaCall],
+    results: [toolResult(betaCall)],
+  });
+  assert.deepEqual(names(controller), [
+    "resident__tool",
+    "alpha__tool",
+    "shared__tool",
+    "beta__tool",
+  ]);
+});
+
+test("an explicit unload stays retired across Runs and preloads", () => {
+  const { controller } = setup({ preloadedPackageIds: ["alpha"] });
+  const unloadCall: ToolCall = {
+    id: "unload_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.unload,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareUnload(context({ toolCallId: unloadCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [unloadCall],
+    results: [toolResult(unloadCall)],
+  });
+
+  controller.endRun(RUN);
+  controller.beginRun({ sessionId: SESSION, runId: "run_next" });
+  assert.deepEqual(controller.activePackageIds("run_next"), []);
+  assert.deepEqual(names(controller), ["resident__tool"]);
+});
+
+test("session packages with unavailable tools are dropped at Run start", () => {
+  const { controller, registry } = setup();
+  const loadCall: ToolCall = {
+    id: "load_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareLoad(context({ toolCallId: loadCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [loadCall],
+    results: [toolResult(loadCall)],
+  });
+
+  controller.endRun(RUN);
+  registry.unregister("alpha__tool");
+  controller.beginRun({ sessionId: SESSION, runId: "run_next" });
+  assert.deepEqual(controller.activePackageIds("run_next"), []);
+  assert.deepEqual(names(controller), ["resident__tool"]);
+  assert.ok(
+    (controller.currentSnapshot()?.exposure.diagnostics ?? []).some((line) =>
+      line.includes("tools unavailable")
+    )
+  );
+});
+
+test("session packages with a changed version are dropped at Run start", () => {
+  let mode: "ok" | "version" | "missing" = "ok";
+  const { controller } = setup({
+    catalogWrapper: (catalog) => ({
+      ...catalog,
+      get(packageId) {
+        const pkg = catalog.get(packageId);
+        if (packageId !== "alpha" || mode === "ok" || pkg === undefined) {
+          return pkg;
+        }
+        return mode === "missing"
+          ? undefined
+          : { ...pkg, manifest: { ...pkg.manifest, version: "2.0.0" } };
+      },
+    }),
+  });
+  const loadCall: ToolCall = {
+    id: "load_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareLoad(context({ toolCallId: loadCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [loadCall],
+    results: [toolResult(loadCall)],
+  });
+
+  controller.endRun(RUN);
+  mode = "version";
+  controller.beginRun({ sessionId: SESSION, runId: "run_next" });
+  assert.deepEqual(controller.activePackageIds("run_next"), []);
+  assert.ok(
+    (controller.currentSnapshot()?.exposure.diagnostics ?? []).some((line) =>
+      line.includes("version changed")
+    )
+  );
+});
+
+test("session packages with an unregistered id are dropped at Run start", () => {
+  let mode: "ok" | "missing" = "ok";
+  const { controller } = setup({
+    catalogWrapper: (catalog) => ({
+      ...catalog,
+      get(packageId) {
+        if (packageId === "alpha" && mode === "missing") {
+          return undefined;
+        }
+        return catalog.get(packageId);
+      },
+    }),
+  });
+  const loadCall: ToolCall = {
+    id: "load_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareLoad(context({ toolCallId: loadCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [loadCall],
+    results: [toolResult(loadCall)],
+  });
+
+  controller.endRun(RUN);
+  mode = "missing";
+  controller.beginRun({ sessionId: SESSION, runId: "run_next" });
+  assert.deepEqual(controller.activePackageIds("run_next"), []);
+  assert.ok(
+    (controller.currentSnapshot()?.exposure.diagnostics ?? []).some((line) =>
+      line.includes("no longer registered")
+    )
+  );
+});
+
+test("session packages that exceed a smaller Run budget wait for a later Run", () => {
+  const { controller } = setup();
+  const loadCall: ToolCall = {
+    id: "load_alpha",
+    name: TOOL_PACKAGE_TOOL_NAMES.load,
+    arguments: { packageId: "alpha" },
+  };
+  controller.prepareLoad(context({ toolCallId: loadCall.id }), "alpha");
+  controller.commitBatch({
+    sessionId: SESSION,
+    runId: RUN,
+    calls: [loadCall],
+    results: [toolResult(loadCall)],
+  });
+
+  controller.endRun(RUN);
+  controller.beginRun({
+    sessionId: SESSION,
+    runId: "run_small",
+    limits: { maxVisibleTools: 1 },
+  });
+  assert.deepEqual(controller.activePackageIds("run_small"), []);
+  assert.deepEqual(names(controller), ["resident__tool"]);
+  assert.ok(
+    (controller.currentSnapshot()?.exposure.diagnostics ?? []).some((line) =>
+      line.includes("budget_exceeded")
+    )
+  );
+
+  controller.endRun("run_small");
+  controller.beginRun({ sessionId: SESSION, runId: "run_large" });
+  assert.deepEqual(controller.activePackageIds("run_large"), ["alpha"]);
+  assert.deepEqual(names(controller), [
+    "resident__tool",
+    "alpha__tool",
+    "shared__tool",
+  ]);
 });
 
 test("load rejects missing tools, inactive unloads, and over-budget views", () => {
