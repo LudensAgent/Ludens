@@ -394,11 +394,23 @@ describe("validator full paths", () => {
         revision: "r",
         summary: "s",
         items: [
-          { subject: { id: "s" }, property: "p", state: { status: "known" }, ref: {} },
+          { subject: { id: "s" }, property: { namespace: "n", name: "p" }, state: { status: "known" }, ref: {} },
         ],
         diagnostics: { completeness: "complete" },
       }).items
     ).toHaveLength(1);
+
+    const objectProperty = parseWorld({
+      worldId: "w",
+      generation: "g",
+      revision: "r",
+      summary: "",
+      items: [{ property: { namespace: "gridworld", name: "position" } }],
+    });
+    expect(objectProperty.items[0]?.property).toEqual({
+      namespace: "gridworld",
+      name: "position",
+    });
 
     expect(
       parseSkill({

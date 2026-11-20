@@ -530,7 +530,10 @@ export interface ResourceDiagnosticsView {
 
 export interface WorldStateItemView {
   readonly subject?: Readonly<Record<string, unknown>>;
-  readonly property?: string;
+  readonly property?: {
+    readonly namespace: string;
+    readonly name: string;
+  };
   readonly state?: Readonly<Record<string, unknown>>;
   readonly ref?: unknown;
 }

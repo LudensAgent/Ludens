@@ -34,8 +34,14 @@ export interface SessionRoutesOptions {
   readonly catalog: AdapterCatalog;
   readonly dataDir: string;
   readonly clock?: () => number;
-  /** Called once after a Session becomes live (start/resume/restore). */
+  /**
+   * Called once a Session's runtime exists and before its Driver starts the
+   * opening Run. The observer subscription must be in place first, otherwise
+   * the first Run's model/context/execution facts are lost.
+   */
   readonly onSessionLive?: (sessionKey: string) => void | Promise<void>;
+  /** Called after a Session runtime is stopped or a failed start rolls back. */
+  readonly onSessionStopped?: (sessionKey: string) => void | Promise<void>;
   /** Called after every lifecycle transition with the committed state. */
   readonly onSessionState?: (
     state: SessionStateRecord,
@@ -121,6 +127,16 @@ export function createSessionRoutes(
     return record.coreSessionId;
   };
 
+  /** One Run view for the list and the detail route. */
+  const runView = <T extends object>(run: T, trigger: unknown) => ({
+    ...run,
+    trigger: trigger ?? null,
+    usage: {
+      available: false,
+      reason: "token and cache usage are projected per model call in F4-T4",
+    },
+  });
+
   const lifecycleRoute = (
     action: "start" | "pause" | "resume" | "stop"
   ): ControlRoute => ({
@@ -133,17 +149,18 @@ export function createSessionRoutes(
         if (action === "start") {
           const state = await service.start(sessionKey);
           try {
-            await driver.start(sessionKey);
+            await options.onSessionLive?.(sessionKey);
+            // The committed running state is published before the Driver
+            // starts, so clients see readiness before the first Run.
+            await options.onSessionState?.(state, "start");
+            await driver.start(sessionKey, { waitForFirstRun: false });
           } catch (error) {
             await service.stop(sessionKey).catch(() => undefined);
+            await Promise.resolve(
+              options.onSessionStopped?.(sessionKey)
+            ).catch(() => undefined);
             throw error;
           }
-          await Promise.resolve(options.onSessionLive?.(sessionKey)).catch(
-            () => undefined
-          );
-          void Promise.resolve(
-            options.onSessionState?.(state, "start")
-          ).catch(() => undefined);
           return { status: 200, body: state };
         }
         if (action === "pause") {
@@ -163,23 +180,25 @@ export function createSessionRoutes(
         if (action === "resume") {
           const state = await service.resume(sessionKey);
           try {
-            await driver.start(sessionKey);
+            await options.onSessionLive?.(sessionKey);
+            await options.onSessionState?.(state, "resume");
+            await driver.start(sessionKey, { waitForFirstRun: false });
           } catch (error) {
             await service
               .pause(sessionKey, { interrupt: true })
               .catch(() => undefined);
+            await Promise.resolve(
+              options.onSessionStopped?.(sessionKey)
+            ).catch(() => undefined);
             throw error;
           }
-          await Promise.resolve(options.onSessionLive?.(sessionKey)).catch(
-            () => undefined
-          );
-          void Promise.resolve(
-            options.onSessionState?.(state, "resume")
-          ).catch(() => undefined);
           return { status: 200, body: state };
         }
         await driver.stop(sessionKey);
         const state = await service.stop(sessionKey);
+        await Promise.resolve(options.onSessionStopped?.(sessionKey)).catch(
+          () => undefined
+        );
         void Promise.resolve(
           options.onSessionState?.(state, "stop")
         ).catch(() => undefined);
@@ -369,15 +388,9 @@ export function createSessionRoutes(
           const triggers = new Map(
             turns.map((turn) => [turn.id, turn.trigger])
           );
-          return list.map((run) => ({
-            ...run,
-            trigger: triggers.get(run.turnId) ?? null,
-            usage: {
-              available: false,
-              reason:
-                "token and cache usage are projected per model call in F4-T4",
-            },
-          }));
+          return list.map((run) =>
+            runView(run, triggers.get(run.turnId) ?? null)
+          );
         });
         const sorted = [...runs].sort(
           (left, right) => right.createdAt - left.createdAt
@@ -398,6 +411,9 @@ export function createSessionRoutes(
           if (run === null) {
             return { run: null, transcript: [], context: null };
           }
+          const turns = await session.sessions.listTurns(coreSessionId);
+          const trigger =
+            turns.find((turn) => turn.id === run.turnId)?.trigger ?? null;
           const transcript = await session.transcript.read(coreSessionId);
           const correlated = transcript.filter(
             (entry) =>
@@ -407,7 +423,9 @@ export function createSessionRoutes(
           const entries =
             correlated.length > 0 ? correlated : transcript.slice(-200);
           return {
-            run,
+            // The detail uses the same Run view as the list so a client can
+            // validate and render it without a second lookup.
+            run: runView(run, trigger),
             transcript: entries.slice(-200),
             transcriptScope: correlated.length > 0 ? "run" : "session_recent",
             context: await session.activeContext.load(coreSessionId),

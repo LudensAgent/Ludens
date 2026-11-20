@@ -35,10 +35,32 @@ describe("session event projection", () => {
 
     emit({ kind: "execution:progress", at: 4, payload: { executionId: "e1" } });
     emit({ kind: "execution:completed", at: 5, payload: { executionId: "e1" } });
-    emit({ kind: "observation_ingested", at: 6, payload: { accepted: 2 } });
+    emit({
+      kind: "observation_ingested",
+      at: 6,
+      payload: {
+        result: {
+          revision: "r1",
+          results: [
+            { observationId: "a", status: "accepted" },
+            { observationId: "b", status: "accepted" },
+          ],
+          diagnostics: { issues: [] },
+        },
+        batch: { cursor: "c1" },
+      },
+    });
     emit({ kind: "observation_rejected", at: 7, payload: { rejected: 1 } });
     emit({ kind: "observation_ingest_failed", at: 8, payload: { error: "x" } });
-    emit({ kind: "model:before", at: 9, payload: { model: "fast" } });
+    emit({
+      kind: "model:before",
+      at: 9,
+      payload: { model: "fast" },
+      eventId: "evt-1",
+      runId: "run-1",
+      turnId: "turn-1",
+      operationId: "call-1",
+    });
     emit({ kind: "model:after", at: 10, payload: { model: "fast" } });
     emit({ kind: "context:build_after", at: 11, payload: { truncated: false } });
     emit({ kind: "tool:batch_before", at: 12, payload: { callCount: 1 } });
@@ -64,6 +86,50 @@ describe("session event projection", () => {
       "event.decision",
       "skill.lifecycle",
     ]);
+
+    const firstIngest = hub.history({ sessionKey: "s1" })[2]!;
+    assert.deepEqual(firstIngest.data, {
+      revision: "r1",
+      accepted: 2,
+      duplicate: 0,
+      late: 0,
+      rejected: 0,
+      failed: 0,
+      conflicts: 0,
+      issueCodes: [],
+    });
+    assert.deepEqual(hub.history({ sessionKey: "s1" })[3]!.data, {
+      revision: null,
+      accepted: 0,
+      duplicate: 0,
+      late: 0,
+      rejected: 1,
+      failed: 0,
+      conflicts: 0,
+      issueCodes: [],
+      reason: null,
+    });
+    assert.deepEqual(hub.history({ sessionKey: "s1" })[4]!.data, {
+      revision: null,
+      accepted: 0,
+      duplicate: 0,
+      late: 0,
+      rejected: 0,
+      failed: 1,
+      conflicts: 0,
+      issueCodes: [],
+      error: "x",
+    });
+    const modelBefore = hub.history({ sessionKey: "s1" })[5]!;
+    assert.deepEqual(modelBefore.data, {
+      phase: "before",
+      model: "fast",
+      eventId: "evt-1",
+      runId: "run-1",
+      turnId: "turn-1",
+      operationId: "call-1",
+      ttftMs: null,
+    });
 
     await projector.publishState({ sessionKey: "s1", phase: "running" }, "start");
     await projector.publishState({ sessionKey: "s2", phase: "paused" }, "pause");
@@ -96,15 +162,18 @@ describe("session event projection", () => {
       kind: "observation_ingested",
       at: 1,
       payload: {
-        revision: "r1",
-        results: [
-          { observationId: "a", status: "accepted" },
-          { observationId: "b", status: "duplicate" },
-          { observationId: "c", status: "rejected" },
-        ],
-        diagnostics: {
-          issues: [{ code: "world_conflict" }, { code: "other" }],
+        result: {
+          revision: "r1",
+          results: [
+            { observationId: "a", status: "accepted" },
+            { observationId: "b", status: "duplicate" },
+            { observationId: "c", status: "rejected" },
+          ],
+          diagnostics: {
+            issues: [{ code: "world_conflict" }, { code: "other" }],
+          },
         },
+        batch: { cursor: "c1" },
       },
     });
     const ingest = noHealthHub.history({ sessionKey: "s1" })[0]!;
@@ -114,6 +183,7 @@ describe("session event projection", () => {
       duplicate: 1,
       late: 0,
       rejected: 1,
+      failed: 0,
       conflicts: 1,
       issueCodes: ["world_conflict", "other"],
     });
@@ -122,5 +192,78 @@ describe("session event projection", () => {
       "observed"
     );
     noHealth.close();
+  });
+
+  it("replays retained history once and skips duplicate sequences", () => {
+    const hub = createEventHub();
+    const history: SessionObserverEvent[] = [
+      {
+        kind: "observation_ingested",
+        at: 1,
+        sequence: 1,
+        payload: {
+          result: {
+            revision: "r1",
+            results: [{ observationId: "a", status: "accepted" }],
+            diagnostics: { issues: [] },
+          },
+          batch: {},
+        },
+      },
+      {
+        kind: "model:before",
+        at: 2,
+        sequence: 2,
+        payload: { model: "fast" },
+      },
+    ];
+    let listener: ((event: SessionObserverEvent) => void) | undefined;
+    const projector = createSessionEventProjector({ hub });
+    projector.observe("s1", {
+      subscribe(next) {
+        listener = next;
+        return () => undefined;
+      },
+      history: () => history,
+    });
+    listener?.({ ...history[1]!, sequence: 2 });
+    listener?.({ kind: "model:after", at: 3, sequence: 3, payload: {} });
+    const types = hub
+      .history({ sessionKey: "s1" })
+      .map((event) => event.type);
+    assert.deepEqual(types, ["world.ingest", "model.call", "model.call"]);
+    projector.close();
+  });
+
+  it("replaces a stale observer and detaches a stopped runtime", () => {
+    const hub = createEventHub();
+    const unsubscribed: string[] = [];
+    const observer = (id: string) => ({
+      subscribe(listener: (event: SessionObserverEvent) => void) {
+        void listener;
+        return () => {
+          unsubscribed.push(id);
+        };
+      },
+      history: () => [],
+    });
+    const projector = createSessionEventProjector({ hub });
+    const first = observer("first");
+    projector.observe("s1", first);
+    projector.observe("s1", first);
+    assert.deepEqual(unsubscribed, []);
+
+    const second = observer("second");
+    projector.observe("s1", second);
+    assert.deepEqual(unsubscribed, ["first"]);
+
+    projector.detach("s1");
+    assert.deepEqual(unsubscribed, ["first", "second"]);
+    projector.detach("s1");
+    assert.deepEqual(unsubscribed, ["first", "second"]);
+
+    projector.observe("s1", first);
+    projector.close();
+    assert.deepEqual(unsubscribed, ["first", "second", "first"]);
   });
 });

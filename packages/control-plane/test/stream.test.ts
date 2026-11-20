@@ -244,7 +244,12 @@ describe("SSE stream", { timeout: 30_000 }, () => {
       const first = await openStream(harness, firstTicket);
       let lastId: number;
       try {
-        await postJson(harness.url, "/api/v1/sessions/s1/start", {});
+        const startResponse = await postJson(
+          harness.url,
+          "/api/v1/sessions/s1/start",
+          {}
+        );
+        assert.equal(startResponse.status, 200);
         const state = await first.client.waitFor(
           (event) =>
             event.event === "session.state" &&
@@ -254,7 +259,12 @@ describe("SSE stream", { timeout: 30_000 }, () => {
       } finally {
         await first.client.close();
       }
-      await postJson(harness.url, "/api/v1/sessions/s1/pause", {});
+      const pausedResponse = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/pause",
+        {}
+      );
+      assert.equal(pausedResponse.status, 200);
       const secondTicket = await issueTicket(harness, ["s1"]);
       const second = await openStream(harness, secondTicket, {
         since: lastId,

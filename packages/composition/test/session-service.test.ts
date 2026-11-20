@@ -581,6 +581,55 @@ describe("SessionService", () => {
     });
   });
 
+  it("restarts a stopped Session with the same spec", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        const first = await createAndStart(fx);
+        const stopped = await fx.service.stop("session-1");
+        assert.equal(stopped.phase, "stopped");
+        const restarted = await fx.service.start("session-1");
+        assert.equal(restarted.phase, "running");
+        assert.notEqual(restarted.coreSessionId, first.coreSessionId);
+        assert.equal(restarted.lastError, undefined);
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("retries a failed start and clears the previous error", async () => {
+    let fail = true;
+    await fixture({
+      modelFor: () => {
+        if (fail) {
+          throw new Error("model factory failed");
+        }
+        return stopModel();
+      },
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await assert.rejects(
+          () => fx.service.start("session-1"),
+          /model factory failed/
+        );
+        const failed = await fx.service.get("session-1");
+        assert.equal(failed?.phase, "failed");
+        assert.match(failed?.lastError ?? "", /model factory failed/);
+
+        fail = false;
+        const restarted = await fx.service.start("session-1");
+        assert.equal(restarted.phase, "running");
+        assert.equal(restarted.lastError, undefined);
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("restores after a process restart and reports offline facts", async () => {
     await fixture().then(async (fx) => {
       try {
@@ -1525,7 +1574,7 @@ describe("SessionService", () => {
     });
   });
 
-  it("does not restart a failed Session and does not restore it", async () => {
+  it("starts a failed Session on request and does not restore it", async () => {
     await fixture().then(async (fx) => {
       try {
         await seedProfile(fx);
@@ -1557,14 +1606,12 @@ describe("SessionService", () => {
           offlineIntervals: [],
           briefDelivered: false,
         });
-        await expectServiceCode(
-          () => fx.service.start("session-1"),
-          "invalid_phase"
-        );
         assert.equal(
           (await fx.service.restore("session-1")).phase,
           "failed"
         );
+        const restarted = await fx.service.start("session-1");
+        assert.equal(restarted.phase, "running");
       } finally {
         await fx.cleanup();
       }

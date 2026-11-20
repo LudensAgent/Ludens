@@ -53,9 +53,13 @@ function context(
 }
 
 function build(options: {
-  readonly driverStart?: () => Promise<void>;
+  readonly driverStart?: (
+    sessionKey: string,
+    options?: { readonly waitForFirstRun?: boolean }
+  ) => Promise<void>;
   readonly activeRun?: { runId: string; turnId: string };
   readonly runs?: readonly unknown[];
+  readonly turns?: readonly unknown[];
   readonly catalogEntry?: boolean;
   readonly namespaces?: readonly string[];
   readonly specMissing?: boolean;
@@ -67,6 +71,12 @@ function build(options: {
   readonly workspaceValue?: unknown;
   readonly stateLastError?: string;
   readonly limits?: Record<string, unknown>;
+  readonly onSessionLive?: () => Promise<void>;
+  readonly onSessionStopped?: () => Promise<void>;
+  readonly onSessionState?: (
+    state: SessionStateRecord,
+    change: string
+  ) => void | Promise<void>;
 }) {
   const interruptCalls: string[] = [];
   const modeCalls: Array<{ mode: string; reason: string | undefined }> = [];
@@ -166,8 +176,19 @@ function build(options: {
       return options.workspaceValue ?? null;
     },
   } as unknown as SessionService;
+  let driverStartCalls = 0;
+  const driverStartOptions: Array<{ readonly waitForFirstRun?: boolean } | undefined> = [];
+  let detachCalls = 0;
   const driver = {
-    start: options.driverStart ?? (async () => undefined),
+    start:
+      options.driverStart ??
+      (async (
+        _key: string,
+        startOptions?: { readonly waitForFirstRun?: boolean }
+      ) => {
+        driverStartCalls += 1;
+        driverStartOptions.push(startOptions);
+      }),
     async stop() {
       return undefined;
     },
@@ -182,6 +203,9 @@ function build(options: {
           sessions: {
             async listRuns() {
               return options.runs ?? [];
+            },
+            async listTurns() {
+              return options.turns ?? [];
             },
             async listExecutions() {
               return executions;
@@ -235,6 +259,16 @@ function build(options: {
     stores,
     catalog,
     dataDir: ".",
+    ...(options.onSessionLive === undefined
+      ? {}
+      : { onSessionLive: options.onSessionLive }),
+    ...(options.onSessionState === undefined
+      ? {}
+      : { onSessionState: options.onSessionState }),
+    onSessionStopped: async () => {
+      detachCalls += 1;
+      await options.onSessionStopped?.();
+    },
   });
   const table = createRouteTable(routes);
   const handler = (method: string, path: string) => {
@@ -252,10 +286,77 @@ function build(options: {
     pauseCalls,
     runCalls,
     stopCalls: () => serviceStopCalls,
+    driverStartCalls: () => driverStartCalls,
+    driverStartOptions,
+    detachCalls: () => detachCalls,
   };
 }
 
 describe("session route edge cases", () => {
+  it("publishes readiness before starting the Driver without awaiting the first Run", async () => {
+    const order: string[] = [];
+    const harness = build({
+      onSessionLive: async () => {
+        order.push("live");
+      },
+      onSessionState: async () => {
+        order.push("state");
+      },
+      driverStart: async (_key, startOptions) => {
+        order.push(`driver:${startOptions?.waitForFirstRun}`);
+      },
+    });
+    const route = harness.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/start"
+    );
+    const result = await route.handler(context(route.params, {}));
+    assert.equal(result.status, 200);
+    assert.deepEqual(order, ["live", "state", "driver:false"]);
+  });
+
+  it("rolls back a start when the observer cannot be attached", async () => {
+    const harness = build({
+      onSessionLive: async () => {
+        throw new Error("no runtime observer");
+      },
+    });
+    const route = harness.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/start"
+    );
+    await assert.rejects(
+      async () => {
+        await route.handler(context(route.params, {}));
+      },
+      /no runtime observer/
+    );
+    assert.equal(harness.driverStartCalls(), 0);
+    assert.equal(harness.stopCalls(), 1);
+    assert.equal(harness.detachCalls(), 1);
+  });
+
+  it("rolls back a resume when the observer cannot be attached", async () => {
+    const harness = build({
+      onSessionLive: async () => {
+        throw new Error("no runtime observer");
+      },
+    });
+    const route = harness.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/resume"
+    );
+    await assert.rejects(
+      async () => {
+        await route.handler(context(route.params, {}));
+      },
+      /no runtime observer/
+    );
+    assert.equal(harness.driverStartCalls(), 0);
+    assert.deepEqual(harness.pauseCalls, [{ interrupt: true }]);
+    assert.equal(harness.detachCalls(), 1);
+  });
+
   it("paginates execution refs with journal records", async () => {
     const { handler } = build({});
     const route = handler("GET", "/api/v1/sessions/:sessionKey/executions");
@@ -442,6 +543,12 @@ describe("session route edge cases", () => {
           createdAt: 1,
         },
       ],
+      turns: [
+        {
+          id: "turn-1",
+          trigger: { type: "scheduled", reason: "session_start" },
+        },
+      ],
       transcript: [
         {
           sequence: 1,
@@ -466,6 +573,15 @@ describe("session route edge cases", () => {
     const body = result.body as Record<string, unknown>;
     assert.equal(body.transcriptScope, "run");
     assert.equal((body.transcript as unknown[]).length, 1);
+    assert.deepEqual((body.run as Record<string, unknown>).trigger, {
+      type: "scheduled",
+      reason: "session_start",
+    });
+    assert.equal(
+      ((body.run as Record<string, unknown>).usage as { available: boolean })
+        .available,
+      false
+    );
   });
 
   it("reports a missing package for the world view", async () => {

@@ -23,18 +23,11 @@ import {
   stepRows,
   uninstallSummary,
 } from "@ludens/console/pages/adapter-summary";
-import { useAction } from "@ludens/console/pages/use-action";
+import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
 import { Badge, PageHeader } from "@ludens/console/ui";
 import styles from "./management.module.css";
-
-function newWriteKey(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `console-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
 
 function ErrorNote({ error }: { error: unknown }) {
   return error === undefined ? null : (

@@ -186,7 +186,7 @@ export function sampleBodyFor(url: string, method: string): unknown {
   }
   if (path.includes("/sessions/")) {
     if (/\/(start|pause|resume|stop)$/.test(path)) return sessionStateSample;
-    if (path.endsWith("/sessions/alpha")) return sessionDetailSample;
+    if (path.split("/").length === 5) return sessionDetailSample;
   }
   if (path.endsWith("/adapters")) return { items: [] };
   if (path.includes("/adapters/")) return packageDetailSample;

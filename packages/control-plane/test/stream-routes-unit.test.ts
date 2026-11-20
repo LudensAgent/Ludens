@@ -41,6 +41,7 @@ function context(
 function fakeResponse(overrides: Record<string, unknown> = {}) {
   const state = {
     writeHeadCalls: 0,
+    flushHeadersCalls: 0,
     writes: [] as string[],
     ended: 0,
     destroyed: 0,
@@ -53,6 +54,9 @@ function fakeResponse(overrides: Record<string, unknown> = {}) {
     socket: null,
     writeHead() {
       state.writeHeadCalls += 1;
+    },
+    flushHeaders() {
+      state.flushHeadersCalls += 1;
     },
     write(chunk: string) {
       state.writes.push(chunk);
@@ -126,6 +130,7 @@ describe("stream route edges", () => {
     const slow = fakeResponse({ writableLength: 2_000_000 });
     const result = await handler(context(slow.response));
     assert.deepEqual(result, { status: 0, streaming: true });
+    assert.equal(slow.state.flushHeadersCalls, 1);
     hub.publish("session.state", { phase: "running" }, { sessionKey: "s1" });
     assert.equal(slow.state.destroyed, 1);
 

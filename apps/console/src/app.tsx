@@ -5,7 +5,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { SessionPreview } from "@ludens/console/examples";
 import {
   createApiClient,
   isApiError,
@@ -108,20 +107,16 @@ function pageTitle(view: View): string | undefined {
   return item === undefined ? undefined : t(item.labelKey);
 }
 
-function signedInContent(
-  view: View,
-  session: SessionPreview,
-  onSessionChange: (next: SessionPreview) => void
-) {
+function signedInContent(view: View) {
   switch (view.page) {
     case "overview":
-      return <OverviewPage session={session} />;
+      return <OverviewPage />;
     case "sessions":
       return view.id === "new"
         ? <NewSessionPage />
         : view.id
-          ? <SessionPage key={view.id} sessionKey={view.id} tab={view.tab} runId={view.runId} session={session} onChange={onSessionChange} />
-          : <SessionsPage session={session} />;
+          ? <SessionPage key={view.id} sessionKey={view.id} tab={view.tab} runId={view.runId} />
+          : <SessionsPage />;
     case "adapters":
       return <AdaptersPage packageId={view.id} />;
     case "models":
@@ -153,7 +148,6 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const { api, auth, stream } = backend;
   const hash = useSyncExternalStore(subscribeToRoute, currentHash);
   const authSnapshot = useSyncExternalStore(auth.subscribe, auth.getSnapshot);
-  const [session, setSession] = useState<SessionPreview>({ state: "running", interrupted: false });
   const [streamSession, setStreamSessionState] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeAttempt, setProbeAttempt] = useState(0);
@@ -214,6 +208,18 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
     }
     stream.start(streamSession === null ? [] : [streamSession]);
   }, [signedIn, stream, streamSession]);
+
+  useEffect(() => {
+    if (
+      view.page === "adapters" ||
+      view.page === "models" ||
+      view.page === "profiles" ||
+      view.page === "audit" ||
+      view.page === "missing"
+    ) {
+      setStreamSessionState(null);
+    }
+  }, [view.page]);
 
   useEffect(() => {
     if (signedIn && view.page === "login") {
@@ -305,7 +311,7 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
           </footer>
         </aside>
         <main className={styles.view} aria-label={label ?? t("nav.content")}>
-          <div className={styles.content}>{signedInContent(view, session, setSession)}</div>
+          <div className={styles.content}>{signedInContent(view)}</div>
         </main>
       </div>
     </ConsoleProvider>

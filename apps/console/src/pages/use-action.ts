@@ -7,6 +7,13 @@ export interface ActionController {
   clearError(): void;
 }
 
+export function newWriteKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `console-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
 /**
  * Tracks one operator write: in-flight state, the last failure, and a
  * duplicate-submit guard. The caller supplies the actual request so the

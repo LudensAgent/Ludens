@@ -118,7 +118,7 @@ describe("stream store", () => {
 
     expect(harness.ticketCalls).toEqual([["alpha", "beta"]]);
     expect(harness.urls[0]).toBe(
-      "/api/v1/stream?ticket=ticket-1&sessions=alpha%2Cbeta"
+      "/api/v1/stream?ticket=ticket-1&sessions=alpha%2Cbeta&since=0"
     );
     expect(harness.store.getSnapshot().sessionKeys).toEqual([
       "alpha",
@@ -275,7 +275,7 @@ describe("stream store", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(harness.ticketCalls).toHaveLength(2);
     expect(harness.urls[0]).toBe(
-      "/api/v1/stream?ticket=late&sessions=alpha"
+      "/api/v1/stream?ticket=late&sessions=alpha&since=0"
     );
   });
 
@@ -307,7 +307,7 @@ describe("stream store", () => {
       store.start(["alpha"]);
       await settle();
       expect(urls).toEqual([
-        "/api/v1/stream?ticket=browser-ticket&sessions=alpha",
+        "/api/v1/stream?ticket=browser-ticket&sessions=alpha&since=0",
       ]);
       store.stop();
     } finally {
@@ -346,7 +346,7 @@ describe("stream store", () => {
     expect(harness.store.getSnapshot().events).toEqual([]);
     expect(harness.store.getSnapshot().lastEventId).toBe(0);
     expect(harness.urls[1]).toBe(
-      "/api/v1/stream?ticket=ticket-2&sessions=beta"
+      "/api/v1/stream?ticket=ticket-2&sessions=beta&since=0"
     );
 
     first.emit("run.finished", 2, { runId: "run-1" });

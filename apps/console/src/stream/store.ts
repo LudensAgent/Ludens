@@ -357,9 +357,10 @@ export function createStreamStore(
     if (scope.length > 0) {
       params.set("sessions", scope.join(","));
     }
-    if (lastEventId > 0) {
-      params.set("since", String(lastEventId));
-    }
+    // A first connect asks for the retained history (`since=0`) so a reload
+    // can render facts already in the server ring buffer. Later reconnects
+    // resume from the last frame id.
+    params.set("since", String(lastEventId));
 
     let created: EventSourceLike;
     try {

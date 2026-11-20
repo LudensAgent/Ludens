@@ -163,6 +163,10 @@ export function createStreamRoutes(
           "x-accel-buffering": "no",
         });
         response.socket?.setNoDelay(true);
+        // Send the response headers immediately. Without this, the first
+        // keepalive comment (15 s by default) is what unblocks `fetch` and
+        // EventSource on a quiet stream.
+        response.flushHeaders();
 
         let closed = false;
         let unsubscribe: (() => void) | undefined;

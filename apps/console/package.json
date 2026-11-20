@@ -21,6 +21,9 @@
     "./examples": "./src/examples.ts",
     "./ui": "./src/ui.tsx",
     "./pages/adapter-summary": "./src/pages/adapter-summary.ts",
+    "./pages/connection-schema": "./src/pages/connection-schema.ts",
+    "./pages/session-draft": "./src/pages/session-draft.ts",
+    "./pages/session-selectors": "./src/pages/session-selectors.ts",
     "./pages/use-action": "./src/pages/use-action.ts",
     "./pages/*": "./src/pages/*.tsx",
     "./styles/*": "./src/styles/*"

@@ -310,9 +310,13 @@ export async function createControlPlaneApp(
     });
     const attachSession = async (sessionKey: string): Promise<void> => {
       const port = await sessions.driverPort(sessionKey);
-      if (port !== null) {
-        projector.observe(sessionKey, port.observer);
+      if (port === null) {
+        // A live Session without an observer cannot project its facts. Fail
+        // the lifecycle action instead of reporting a successful start that a
+        // console can never observe.
+        throw new Error(`session ${sessionKey} has no runtime observer`);
       }
+      projector.observe(sessionKey, port.observer);
     };
     const runEvents = createRunEventProjector({
       hub: events,
@@ -394,6 +398,7 @@ export async function createControlPlaneApp(
         dataDir: options.config.dataDir,
         clock,
         onSessionLive: attachSession,
+        onSessionStopped: (sessionKey) => projector.detach(sessionKey),
         onSessionState: (state, change) =>
           runEvents.observeState(state, change),
       }),

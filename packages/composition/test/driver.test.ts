@@ -471,11 +471,19 @@ describe("Session Driver", () => {
       await started(fx);
       await fx.driver.start("session-1");
       assert.equal(fx.requests.length, 2);
-      const scheduled = fx.timers[fx.timers.length - 1];
+      // Let any observer-driven tick settle, then invoke the live timer. A
+      // cancelled timer can remain in the recorded list.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const scheduled = [...fx.timers]
+        .reverse()
+        .find((entry) => !entry.cancelled);
       assert.ok(scheduled);
       fx.now.value = 2_000;
       scheduled.callback();
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const deadline = Date.now() + 2_000;
+      while (fx.requests.length < 3 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       assert.equal(fx.requests.length, 3);
       await fx.service.pause("session-1");
       await fx.driver.tick("session-1");
@@ -1144,6 +1152,420 @@ describe("Session Driver", () => {
       assert.equal(fx.driver.status("session-1")?.lastError, null);
     } finally {
       await fx.cleanup();
+    }
+  });
+
+  it("can return before the opening Run finishes", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fx = await fixture({
+      model: () => ({
+        id: "fake",
+        async generate(): Promise<ModelResponse> {
+          await gate;
+          return stopResponse();
+        },
+      }),
+    });
+    try {
+      await fx.service.createSession(spec());
+      await fx.service.start("session-1");
+      await fx.driver.start("session-1", { waitForFirstRun: false });
+      // The start receipt arrives while the opening Run is still blocked.
+      assert.equal(fx.driver.status("session-1")?.lastRunEndedAt, null);
+      release();
+      const deadline = Date.now() + 5_000;
+      while (
+        fx.driver.status("session-1")?.lastRunEndedAt === null &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.notEqual(fx.driver.status("session-1")?.lastRunEndedAt, null);
+      assert.equal(fx.driver.status("session-1")?.lastError, null);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("triggers one thinking Run per terminal execution fact", async () => {
+    let listener: ((event: {
+      kind: string;
+      at: number;
+      payload: unknown;
+    }) => void) | undefined;
+    const runInputs: unknown[] = [];
+    let openingDelivered = false;
+    const port = {
+      sessionId: "ses_1",
+      runtime: {
+        async run(input: unknown) {
+          runInputs.push(input);
+          return { status: "completed" };
+        },
+        async getSessionStatus() {
+          return { activeRun: undefined, openExecutionIds: [] };
+        },
+        async getPendingEventCount() {
+          return 0;
+        },
+      },
+      observer: {
+        subscribe(next: typeof listener) {
+          listener = next;
+          return () => undefined;
+        },
+        history: () => [],
+      },
+      drainSignals: () => [],
+    };
+    const service = {
+      async get() {
+        return { sessionKey: "s1", phase: "running" };
+      },
+      async spec() {
+        return {
+          grants: { allowedNamespaces: [] },
+          limits: {},
+          driver: { idleHeartbeatSeconds: 0 },
+        };
+      },
+      async driverPort() {
+        return port;
+      },
+      async openingRunInput() {
+        return openingDelivered
+          ? null
+          : { trigger: { type: "scheduled", reason: "session_start" } };
+      },
+      async markOpeningDelivered() {
+        openingDelivered = true;
+      },
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      async flushLearning() {},
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s1");
+      assert.equal(runInputs.length, 1);
+      listener?.({
+        kind: "execution:completed",
+        at: 2_000,
+        payload: {
+          executionId: "exec-1",
+          status: "completed",
+          summary: "moved east",
+        },
+      });
+      await driver.tick("s1");
+      assert.equal(runInputs.length, 2);
+      assert.deepEqual(
+        (runInputs[1] as { trigger: unknown }).trigger,
+        {
+          type: "execution_completed",
+          externalExecutionId: "exec-1",
+          result: {
+            executionId: "exec-1",
+            status: "completed",
+            summary: "moved east",
+          },
+        }
+      );
+      assert.equal(
+        (runInputs[1] as { signals: readonly { summary: string }[] }).signals[0]
+          ?.summary,
+        "exec-1 completed: moved east"
+      );
+      // The same execution fact is not a second thinking opportunity.
+      listener?.({
+        kind: "execution:completed",
+        at: 2_001,
+        payload: {
+          executionId: "exec-1",
+          status: "completed",
+          summary: "moved east",
+        },
+      });
+      await driver.tick("s1");
+      assert.equal(runInputs.length, 2);
+
+      // A cancellation is a fact-driven Run, not a fabricated failure.
+      listener?.({
+        kind: "execution:cancelled",
+        at: 2_002,
+        payload: {
+          executionId: "exec-2",
+          status: "cancelled",
+          summary: "cancelled by operator",
+        },
+      });
+      await driver.tick("s1");
+      assert.equal(runInputs.length, 3);
+      assert.deepEqual(
+        (runInputs[2] as { trigger: unknown }).trigger,
+        { type: "scheduled", reason: "execution_cancelled" }
+      );
+
+      listener?.({
+        kind: "execution:failed",
+        at: 2_003,
+        payload: {
+          executionId: "exec-3",
+          status: "failed",
+          summary: "adapter rejected the move",
+        },
+      });
+      await driver.tick("s1");
+      assert.equal(runInputs.length, 4);
+      assert.deepEqual(
+        (runInputs[3] as { trigger: unknown }).trigger,
+        {
+          type: "execution_failed",
+          externalExecutionId: "exec-3",
+          error: {
+            executionId: "exec-3",
+            status: "failed",
+            summary: "adapter rejected the move",
+          },
+        }
+      );
+    } finally {
+      await driver.stop("s1");
+    }
+  });
+
+  it("re-queues an execution fact when its Run throws", async () => {
+    let listener: ((event: {
+      kind: string;
+      at: number;
+      payload: unknown;
+    }) => void) | undefined;
+    const runInputs: unknown[] = [];
+    let openingDelivered = false;
+    let executionAttempts = 0;
+    const port = {
+      sessionId: "ses_1",
+      runtime: {
+        async run(input: { trigger: { type: string } }) {
+          runInputs.push(input);
+          if (input.trigger.type !== "scheduled") {
+            executionAttempts += 1;
+            if (executionAttempts === 1) {
+              throw new Error("runtime busy");
+            }
+          }
+          return { status: "completed" };
+        },
+        async getSessionStatus() {
+          return { activeRun: undefined, openExecutionIds: [] };
+        },
+        async getPendingEventCount() {
+          return 0;
+        },
+      },
+      observer: {
+        subscribe(next: typeof listener) {
+          listener = next;
+          return () => undefined;
+        },
+        history: () => [],
+      },
+      drainSignals: () => [],
+    };
+    const service = {
+      async get() {
+        return { sessionKey: "s1", phase: "running" };
+      },
+      async spec() {
+        return {
+          grants: { allowedNamespaces: [] },
+          limits: {},
+          driver: { idleHeartbeatSeconds: 0 },
+        };
+      },
+      async driverPort() {
+        return port;
+      },
+      async openingRunInput() {
+        return openingDelivered
+          ? null
+          : { trigger: { type: "scheduled", reason: "session_start" } };
+      },
+      async markOpeningDelivered() {
+        openingDelivered = true;
+      },
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      async flushLearning() {},
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s1");
+      assert.equal(runInputs.length, 1);
+      listener?.({
+        kind: "execution:completed",
+        at: 2_000,
+        payload: { executionId: "exec-1", status: "completed" },
+      });
+      await driver.tick("s1");
+      // The failed attempt is recorded, then the queued fact is retried.
+      assert.notEqual(driver.status("s1")?.lastError, null);
+      assert.equal(runInputs.length, 3);
+      assert.deepEqual(
+        (runInputs[2] as { trigger: unknown }).trigger,
+        {
+          type: "execution_completed",
+          externalExecutionId: "exec-1",
+          result: {
+            executionId: "exec-1",
+            status: "completed",
+            summary: "exec-1 completed",
+          },
+        }
+      );
+    } finally {
+      await driver.stop("s1");
+    }
+  });
+
+  it("replays terminal executions from observer history on attach", async () => {
+    const runInputs: unknown[] = [];
+    let openingDelivered = false;
+    const history = [
+      {
+        kind: "execution:completed",
+        at: 900,
+        payload: {
+          executionId: "exec-history",
+          status: "completed",
+          summary: "finished while paused",
+        },
+      },
+    ];
+    const port = {
+      sessionId: "ses_1",
+      runtime: {
+        async run(input: unknown) {
+          runInputs.push(input);
+          return { status: "completed" };
+        },
+        async getSessionStatus() {
+          return { activeRun: undefined, openExecutionIds: [] };
+        },
+        async getPendingEventCount() {
+          return 0;
+        },
+      },
+      observer: {
+        subscribe() {
+          return () => undefined;
+        },
+        history: () => history,
+      },
+      drainSignals: () => [],
+    };
+    const service = {
+      async get() {
+        return { sessionKey: "s1", phase: "running" };
+      },
+      async spec() {
+        return {
+          grants: { allowedNamespaces: [] },
+          limits: {},
+          driver: { idleHeartbeatSeconds: 0 },
+        };
+      },
+      async driverPort() {
+        return port;
+      },
+      async openingRunInput() {
+        return openingDelivered
+          ? null
+          : { trigger: { type: "scheduled", reason: "session_start" } };
+      },
+      async markOpeningDelivered() {
+        openingDelivered = true;
+      },
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      async flushLearning() {},
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s1");
+      await driver.tick("s1");
+      assert.equal(runInputs.length, 2);
+      assert.deepEqual(
+        (runInputs[1] as { trigger: unknown }).trigger,
+        {
+          type: "execution_completed",
+          externalExecutionId: "exec-history",
+          result: {
+            executionId: "exec-history",
+            status: "completed",
+            summary: "finished while paused",
+          },
+        }
+      );
+    } finally {
+      await driver.stop("s1");
     }
   });
 });
