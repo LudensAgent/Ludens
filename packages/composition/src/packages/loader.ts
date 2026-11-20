@@ -391,6 +391,7 @@ async function schemaPlan(
   readonly observation: readonly SchemaAssetPlan[];
   readonly events: readonly SchemaAssetPlan[];
   readonly eventTypes: ReadonlySet<string>;
+  readonly eventFields: ReadonlyMap<string, ReadonlyMap<string, string>>;
 }> {
   const read = async (
     assets: GamePackageManifest["assets"]["observationContracts"],
@@ -424,12 +425,33 @@ async function schemaPlan(
   );
   const events = await read(manifest.assets.eventContracts, "eventContracts");
   const eventTypes = new Set<string>();
+  const eventFields = new Map<string, Map<string, string>>();
   for (const asset of events) {
-    for (const type of eventTypesIn(asset.schema)) {
+    const types = eventTypesIn(asset.schema);
+    if (types.length === 0) {
+      continue;
+    }
+    const properties = isRecord(asset.schema.properties)
+      ? Object.entries(asset.schema.properties)
+      : [];
+    const fields = properties
+      .filter(([key]) => key !== "type" && key !== "eventType")
+      .map(([key, value]) => [
+        key,
+        isRecord(value) && typeof value.type === "string"
+          ? value.type
+          : "unknown",
+      ] as const);
+    for (const type of types) {
       eventTypes.add(type);
+      const known = eventFields.get(type) ?? new Map<string, string>();
+      for (const [field, fieldType] of fields) {
+        known.set(field, fieldType);
+      }
+      eventFields.set(type, known);
     }
   }
-  return { observation, events, eventTypes };
+  return { observation, events, eventTypes, eventFields };
 }
 
 /**
@@ -458,46 +480,106 @@ function eventTypesIn(schema: Readonly<Record<string, unknown>>): readonly strin
 
 function assertLearningSignals(
   module: GameAdapterModule,
-  eventTypes: ReadonlySet<string>
+  eventTypes: ReadonlySet<string>,
+  eventFields: ReadonlyMap<string, ReadonlyMap<string, string>>
 ): void {
   const signals = module.learningSignals;
   if (signals === undefined || signals.length === 0) {
     return;
   }
+  const allowed = new Set([
+    "eventType",
+    "category",
+    "severity",
+    "magnitudeField",
+    "factFields",
+  ]);
+  const seenTypes = new Set<string>();
   signals.forEach((signal, index) => {
     const path = `module.learningSignals[${index}]`;
     if (!isRecord(signal)) {
       return assetInvalid(path, "must be an object");
     }
     for (const key of Object.keys(signal)) {
-      if (key !== "category" && key !== "eventTypes" && key !== "description") {
+      if (!allowed.has(key)) {
         return assetInvalid(`${path}.${key}`, "is not a recognized field");
       }
     }
-    if (typeof signal.category !== "string" || signal.category.length === 0) {
-      return assetInvalid(`${path}.category`, "must be a non-empty string");
+    if (typeof signal.eventType !== "string" || signal.eventType.length === 0) {
+      return assetInvalid(`${path}.eventType`, "must be a non-empty string");
     }
-    if (
-      !Array.isArray(signal.eventTypes) ||
-      signal.eventTypes.length === 0 ||
-      !signal.eventTypes.every(
-        (type): type is string => typeof type === "string" && type.length > 0
-      )
-    ) {
-      return assetInvalid(`${path}.eventTypes`, "must be a non-empty string array");
+    if (!eventTypes.has(signal.eventType)) {
+      return assetInvalid(
+        `${path}.eventType`,
+        `"${signal.eventType}" is not declared by an event contract`
+      );
     }
-    if (new Set(signal.eventTypes).size !== signal.eventTypes.length) {
-      return assetInvalid(`${path}.eventTypes`, "must not contain duplicates");
+    if (seenTypes.has(signal.eventType)) {
+      return assetInvalid(
+        `${path}.eventType`,
+        `"${signal.eventType}" is declared more than once`
+      );
     }
-    if (typeof signal.description !== "string" || signal.description.length === 0) {
-      return assetInvalid(`${path}.description`, "must be a non-empty string");
+    seenTypes.add(signal.eventType);
+    if (signal.category !== "setback") {
+      return assetInvalid(`${path}.category`, "v1 only supports setback");
     }
-    for (const type of signal.eventTypes) {
-      if (!eventTypes.has(type)) {
-        assetInvalid(
-          `${path}.eventTypes`,
-          `"${type}" is not declared by an event contract`
+    if (signal.severity !== "notable" && signal.severity !== "severe") {
+      return assetInvalid(`${path}.severity`, "must be notable or severe");
+    }
+    const fields = eventFields.get(signal.eventType) ?? new Map<string, string>();
+    const magnitudeField = signal.magnitudeField;
+    if (magnitudeField !== undefined) {
+      if (
+        typeof magnitudeField !== "string" ||
+        magnitudeField.length === 0
+      ) {
+        return assetInvalid(
+          `${path}.magnitudeField`,
+          "must be a non-empty string"
         );
+      }
+      const magnitudeType = fields.get(magnitudeField);
+      if (magnitudeType !== "number" && magnitudeType !== "integer") {
+        return assetInvalid(
+          `${path}.magnitudeField`,
+          `"${magnitudeField}" must be a declared number field`
+        );
+      }
+    } else if (signal.severity === "notable") {
+      return assetInvalid(
+        `${path}.magnitudeField`,
+        "notable declarations require a magnitudeField"
+      );
+    }
+    if (signal.factFields !== undefined) {
+      if (
+        !Array.isArray(signal.factFields) ||
+        !signal.factFields.every(
+          (field): field is string =>
+            typeof field === "string" && field.length > 0
+        )
+      ) {
+        return assetInvalid(
+          `${path}.factFields`,
+          "must be an array of non-empty strings"
+        );
+      }
+      if (new Set(signal.factFields).size !== signal.factFields.length) {
+        return assetInvalid(`${path}.factFields`, "must not contain duplicates");
+      }
+      for (const field of signal.factFields) {
+        const fieldType = fields.get(field);
+        if (
+          fieldType !== "string" &&
+          fieldType !== "number" &&
+          fieldType !== "boolean"
+        ) {
+          return assetInvalid(
+            `${path}.factFields`,
+            `"${field}" must be a declared scalar field`
+          );
+        }
       }
     }
   });
@@ -720,7 +802,11 @@ export function createPackageLoader(
             ])
           )
         );
-        assertLearningSignals(module, schemas.eventTypes);
+        assertLearningSignals(
+          module,
+          schemas.eventTypes,
+          schemas.eventFields
+        );
         const installed = options?.installed;
         const approved =
           installed !== null &&

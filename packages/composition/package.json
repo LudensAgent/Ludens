@@ -15,6 +15,9 @@
     "./events": "./src/events.ts",
     "./grants": "./src/grants.ts",
     "./json-store": "./src/json-store.ts",
+    "./learning-detectors": "./src/learning-detectors.ts",
+    "./learning-signals": "./src/learning-signals.ts",
+    "./learning-tools": "./src/learning-tools.ts",
     "./lease": "./src/lease.ts",
     "./mode-defaults": "./src/mode-defaults.ts",
     "./observations": "./src/observations.ts",
@@ -27,6 +30,7 @@
     "./session-runtime": "./src/session-runtime.ts",
     "./session-service": "./src/session-service.ts",
     "./session-state": "./src/session-state.ts",
+    "./skill-lifecycle": "./src/skill-lifecycle.ts",
     "./skills": "./src/skills.ts",
     "./stores": "./src/stores.ts",
     "./wakeups": "./src/wakeups.ts"

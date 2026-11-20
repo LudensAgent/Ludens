@@ -126,10 +126,19 @@ export async function addIntegrityEntry(
   const bytes = await readFile(join(dir, "assets", relative));
   const path = join(dir, "assets", "ludens.game.json");
   const manifest = await readJson(path);
-  list(record(manifest.integrity).files).push({
+  const files = list(record(manifest.integrity).files);
+  const entry = {
     path: relative,
     sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
     bytes: bytes.byteLength,
-  });
+  };
+  const existing = files.findIndex(
+    (value) => record(value).path === relative
+  );
+  if (existing === -1) {
+    files.push(entry);
+  } else {
+    files[existing] = entry;
+  }
   await writeJson(path, manifest);
 }

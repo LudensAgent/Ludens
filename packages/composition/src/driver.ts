@@ -37,6 +37,7 @@ export type DriverServicePort = Pick<
   | "recordRunFinished"
   | "subscribeReflexTriggers"
   | "adapterHealth"
+  | "flushLearning"
 >;
 
 export interface SessionDriverOptions {
@@ -217,6 +218,7 @@ export function createSessionDriver(
     if (record.phase !== "running") {
       return;
     }
+    await options.service.flushLearning?.(sessionKey);
     const spec = await options.service.spec(sessionKey);
     const now = clock();
     const maxRuns =

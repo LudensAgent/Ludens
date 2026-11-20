@@ -42,6 +42,7 @@ import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelResponse } from "@ludens/core/protocol";
 import { REFERENCE } from "./packages-fixtures.ts";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import type { RegistryContext } from "@ludens/capabilities/registry";
 import {
   GRIDWORLD_BASE_SKILLS,
   gridworldBaseDefinitionFor,
@@ -2323,6 +2324,272 @@ describe("SessionService", () => {
           );
         }
         assert.equal(fx.service.standingOrderExecutor("missing"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("delivers a flagged learning opportunity through the next Run signals", async () => {
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "load-learning",
+            name: "system_tools__load",
+            arguments: { packageId: "learning" },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "flag-learning",
+            name: "learning__flag",
+            arguments: {
+              note: "target_unreachable repeated",
+              evidenceRefs: [{ type: "event", eventId: "event-1" }],
+            },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return responses.shift() ?? {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: "fast-model" },
+            };
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening !== null);
+        await port.runtime.run(opening);
+        fx.now.value += 181_000;
+        await fx.service.flushLearning!("session-1");
+        const signals = fx.service.drainSignals("session-1");
+        const learning = signals.filter(
+          (signal) => signal.source === "learning_opportunity"
+        );
+        assert.equal(learning.length, 1);
+        assert.ok(learning[0]!.summary.includes("agent_flagged"));
+        assert.ok(!learning[0]!.summary.toLowerCase().includes("should"));
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("delivers a gridworld trap setback as a deliberate wakeup and derives a candidate", async () => {
+    const move = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(move);
+    const base = withContentHash(gridworldBaseDefinitionFor(move.skillId));
+    const moveRef = {
+      namespace: base.namespace,
+      skillId: base.skillId,
+      version: base.version,
+      contentHash: base.contentHash,
+    };
+    const ir = {
+      format: "ludens.skill-ir",
+      schemaVersion: 1,
+      root: {
+        type: "sequence",
+        steps: [
+          {
+            type: "call",
+            callId: "first",
+            target: moveRef,
+            inputs: { target: { type: "literal", value: "east" } },
+          },
+          {
+            type: "call",
+            callId: "second",
+            target: moveRef,
+            inputs: { target: { type: "literal", value: "east" } },
+          },
+        ],
+      },
+      outputs: {
+        result: {
+          type: "ref",
+          source: "call",
+          callId: "second",
+          path: ["result"],
+        },
+      },
+    };
+    const derived = {
+      kind: "derived",
+      namespace: "gridworld",
+      skillId: "trap_survey",
+      version: "1.0.0",
+      gameVersionRequirement: {
+        type: "exact",
+        scheme: "gridworld.semver",
+        value: "1.0.0",
+      },
+      description: "Move east twice.",
+      inputContract: {
+        id: "ludens.gridworld.contract.target.input",
+        version: "1",
+      },
+      outputContract: {
+        id: "ludens.gridworld.contract.move.output",
+        version: "1",
+      },
+      execution: {
+        type: "derived",
+        artifact: {
+          id: "trap-survey",
+          version: "1",
+          content: JSON.stringify(ir),
+        },
+      },
+      dependencyRefs: [moveRef],
+      lineage: { relation: "derived-from", sources: [moveRef] },
+    };
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "move-into-trap",
+            name: "skill__execute",
+            arguments: { skill: moveRef, inputs: { target: "east" } },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "load-skill-access",
+            name: "system_tools__load",
+            arguments: { packageId: "skill-access" },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "derive-trap-survey",
+            name: "skill__manage",
+            arguments: {
+              op: "derive",
+              payload: {
+                definition: derived,
+                changeSummary: "two east moves",
+                mutationId: "derive-trap",
+                expectedRevision: 0,
+              },
+            },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return responses.shift() ?? {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: "fast-model" },
+            };
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            connection: {
+              seed: 0,
+              tokenCount: 0,
+              traps: [{ x: 2, y: 1 }],
+            },
+          })
+        );
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening !== null);
+        await port.runtime.run(opening);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await fx.service.flushLearning!("session-1");
+        const deadline = Date.now() + 8_000;
+        let observed = false;
+        let candidate = false;
+        const agent: RegistryContext = {
+          actorId: "agent",
+          source: "test",
+          permissions: ["registry.read", "registry.candidate.read"],
+          readableNamespaces: ["gridworld"],
+        };
+        while (Date.now() < deadline) {
+          await fx.service.flushLearning!("session-1");
+          await port.runtime
+            .processPendingEvents(port.sessionId)
+            .catch(() => undefined);
+          const transcript = await fx.stores.sessionStorage.read((stores) =>
+            stores.transcript.read(port.sessionId)
+          );
+          observed ||= transcript.some((entry) => {
+            const content = entry.message.content ?? "";
+            return (
+              content.includes("ludens.learning.opportunity") &&
+              content.includes('"kind":"setback"') &&
+              content.includes('"severity":"severe"')
+            );
+          });
+          const summaries = await fx.stores.registry.listAuthorized(
+            { namespaces: ["gridworld"], includeCandidates: true },
+            agent
+          );
+          candidate = summaries.some(
+            (entry) => entry.skillId === "trap_survey"
+          );
+          if (observed && candidate) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.equal(observed, true);
+        assert.equal(candidate, true);
       } finally {
         await fx.cleanup();
       }

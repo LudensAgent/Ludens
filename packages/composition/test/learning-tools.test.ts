@@ -1,0 +1,386 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  createInMemoryLearningOpportunityStore,
+  createLearningSignalHub,
+  type LearningSignal,
+} from "@ludens/composition/learning-signals";
+import type { RegisteredTool } from "@ludens/core/tools";
+import {
+  createLearningEventSource,
+  createLearningToolPackage,
+  createLearningTools,
+  LEARNING_EVENT_SOURCE_ID,
+  LEARNING_OPPORTUNITY_TOOL_NAMES,
+  learningContextSignals,
+} from "@ludens/composition/learning-tools";
+
+const START = Date.parse("2026-11-20T00:00:00.000Z");
+const TOOL_CONTEXT = {
+  sessionId: "ses_1",
+  turnId: "turn_1",
+  runId: "run_1",
+  toolCallId: "call_1",
+  signal: new AbortController().signal,
+};
+
+function call(
+  tool: RegisteredTool,
+  args: Record<string, unknown>
+): ReturnType<RegisteredTool["handler"]> {
+  return tool.handler(args, TOOL_CONTEXT as never);
+}
+
+function createHub(): ReturnType<typeof createLearningSignalHub> {
+  return createLearningSignalHub({
+    clock: () => START,
+    store: createInMemoryLearningOpportunityStore(),
+    limits: { batchMax: 4, batchWindowMs: 0 },
+  });
+}
+
+function toolsFor(hub: ReturnType<typeof createLearningSignalHub>) {
+  const tools = createLearningTools({
+    hub,
+    sessionKey: "session-1",
+    clock: () => START,
+  });
+  const opportunities = tools.find(
+    (tool) => tool.name === LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities
+  )!;
+  const flag = tools.find(
+    (tool) => tool.name === LEARNING_OPPORTUNITY_TOOL_NAMES.flag
+  )!;
+  return { tools, opportunities, flag };
+}
+
+function parseContent(result: { content: string }): Record<string, unknown> {
+  return JSON.parse(result.content) as Record<string, unknown>;
+}
+
+function assertFactOnly(text: string): void {
+  const lower = text.toLowerCase();
+  for (const word of [
+    "should",
+    "recommend",
+    "next step",
+    "you must",
+    "try to",
+    "consider",
+  ]) {
+    assert.ok(!lower.includes(word), `${word} in ${text}`);
+  }
+}
+
+describe("learning tools and delivery", () => {
+  it("flags a fact and lists/reads/updates the opportunity", async () => {
+    const hub = createHub();
+    const { opportunities, flag } = toolsFor(hub);
+    const flagged = await call(flag, {
+      note: "target_unreachable repeated",
+      evidenceRefs: [{ type: "event", eventId: "event-1" }],
+      remindInSeconds: 60,
+    });
+    assert.equal(flagged.status, "completed");
+    const created = parseContent(flagged);
+    assert.equal(created.kind, "agent_flagged");
+    assert.equal(created.status, "snoozed");
+
+    const listed = await call(opportunities, { op: "list" });
+    assert.equal(listed.status, "completed");
+    const listContent = parseContent(listed);
+    assert.equal((listContent.opportunities as unknown[]).length, 1);
+
+    const id = created.opportunityId as string;
+    const read = await call(opportunities, {
+      op: "read",
+      opportunityId: id,
+    });
+    assert.equal(read.status, "completed");
+    assert.equal(parseContent(read).opportunityId, id);
+
+    const snoozed = await call(opportunities, {
+      op: "snooze",
+      opportunityId: id,
+      until: new Date(START + 120_000).toISOString(),
+    });
+    assert.equal(snoozed.status, "completed");
+    assert.equal(parseContent(snoozed).status, "snoozed");
+
+    const dismissed = await call(opportunities, {
+      op: "dismiss",
+      opportunityId: id,
+      reason: "not relevant",
+    });
+    assert.equal(dismissed.status, "completed");
+    assert.equal(parseContent(dismissed).status, "dismissed");
+
+    const addressed = await call(opportunities, {
+      op: "mark_addressed",
+      opportunityId: id,
+      evidenceRef: { type: "memory_record", recordId: "lesson-1" },
+    });
+    assert.equal(addressed.status, "completed");
+    assert.equal(parseContent(addressed).status, "addressed");
+  });
+
+  it("accepts every evidence reference shape", async () => {
+    const hub = createHub();
+    const { opportunities } = toolsFor(hub);
+    const refs = [
+      { type: "execution", executionId: "e" },
+      { type: "event", eventId: "e" },
+      { type: "world_revision", revision: "r" },
+      { type: "registry_mutation", mutationId: "m" },
+      { type: "memory_record", recordId: "m" },
+    ];
+    for (const [index, evidenceRef] of refs.entries()) {
+      const created = await hub.flag("session-1", {
+        note: `fact ${index}`,
+        evidenceRefs: [{ type: "event", eventId: `e${index}` }],
+      });
+      const result = await call(opportunities, {
+        op: "mark_addressed",
+        opportunityId: created.opportunityId,
+        evidenceRef,
+      });
+      assert.equal(result.status, "completed", evidenceRef.type);
+    }
+    const created = await hub.flag("session-1", {
+      note: "invalid ref",
+      evidenceRefs: [{ type: "event", eventId: "e" }],
+    });
+    const invalid = await call(opportunities, {
+      op: "mark_addressed",
+      opportunityId: created.opportunityId,
+      evidenceRef: { type: "unknown", id: "x" },
+    });
+    assert.equal(invalid.status, "failed");
+    for (const evidenceRef of [
+      { type: "execution", executionId: "" },
+      { type: "event", eventId: "" },
+      { type: "world_revision", revision: "" },
+      { type: "registry_mutation", mutationId: "" },
+      { type: "memory_record", recordId: "" },
+    ]) {
+      assert.equal(
+        (await call(opportunities, {
+          op: "mark_addressed",
+          opportunityId: created.opportunityId,
+          evidenceRef,
+        })).status,
+        "failed"
+      );
+    }
+  });
+
+  it("rejects invalid tool arguments without changing state", async () => {
+    const hub = createHub();
+    const { opportunities, flag } = toolsFor(hub);
+    const cases: Record<string, unknown>[] = [
+      { op: "other" },
+      { op: "read" },
+      { op: "list", status: "bogus" },
+      { op: "list", limit: 1.5 },
+      { op: "read", opportunityId: "missing" },
+      { op: "snooze", opportunityId: "x", until: "not-a-date" },
+      { op: "snooze", opportunityId: "x" },
+      { op: "dismiss", opportunityId: "x", reason: "" },
+      { op: "mark_addressed", opportunityId: "x", evidenceRef: {} },
+    ];
+    for (const args of cases) {
+      const result = await call(opportunities, args);
+      assert.equal(result.status, "failed");
+    }
+    for (const args of [
+      { note: "", evidenceRefs: [{ type: "event", eventId: "e" }] },
+      { note: "x", evidenceRefs: [] },
+      { note: "x", evidenceRefs: [{}] },
+      { note: "x", evidenceRefs: [{ type: "event", eventId: "e" }], remindInSeconds: 0 },
+      { note: "x".repeat(201), evidenceRefs: [{ type: "event", eventId: "e" }] },
+      { note: "x", evidenceRefs: [{ type: "event", eventId: "e" }], remindInSeconds: 3_601 },
+    ]) {
+      const result = await call(flag, args);
+      assert.equal(result.status, "failed");
+    }
+    assert.deepEqual(await hub.list("session-1"), []);
+  });
+
+  it("delivers at most three fact-only tail signals plus a count", async () => {
+
+    const hub = createHub();
+    for (let index = 0; index < 4; index += 1) {
+      await hub.flag("session-1", {
+        note: `fact ${index}`,
+        evidenceRefs: [{ type: "event", eventId: `e${index}` }],
+      });
+    }
+    const delivered = await hub.drainPassive("session-1", START, 4);
+    assert.equal(delivered.length, 4);
+    const signals = learningContextSignals(delivered, () => START);
+    assert.equal(signals.length, 4);
+    for (const signal of signals.slice(0, 3)) {
+      assertFactOnly(signal.summary);
+      assert.equal(signal.source, "learning_opportunity");
+      assert.ok(signal.id.startsWith("learning:"));
+    }
+    const count = JSON.parse(signals[3]!.summary) as {
+      additionalOpportunities: number;
+    };
+    assert.equal(count.additionalOpportunities, 1);
+    assertFactOnly(signals[3]!.summary);
+  });
+
+  it("limits one passive drain without consuming the remainder", async () => {
+    const hub = createHub();
+    for (let index = 0; index < 4; index += 1) {
+      await hub.flag("session-1", {
+        note: `fact ${index}`,
+        evidenceRefs: [{ type: "event", eventId: `e${index}` }],
+      });
+    }
+    assert.equal(
+      (await hub.drainPassive("session-1", START, 3)).length,
+      3
+    );
+    assert.equal(
+      (await hub.list("session-1", { status: "open" })).length,
+      1
+    );
+  });
+
+  it("emits severe opportunities through the composition event source", async () => {
+    const hub = createHub();
+    hub.registerDetector({
+      id: "severe",
+      subscribes: ["session"],
+      onFact(fact): readonly LearningSignal[] {
+        return [
+          {
+            kind: "setback",
+            key: "severe-key",
+            severity: "severe",
+            facts: { eventType: "player.died" },
+            evidenceRefs: [{ type: "event", eventId: "e-1" }],
+            observedAt: new Date(fact.at).toISOString(),
+            source: "adapter_declared",
+          },
+        ];
+      },
+    });
+    await hub.observe("session-1", {
+      source: "session",
+      at: START,
+      data: null,
+    });
+    const wakeups = await hub.drainWakeups("session-1", START);
+    assert.equal(wakeups.length, 1);
+
+    const source = createLearningEventSource({
+      gameId: "gridworld",
+      clock: () => START,
+    });
+    const raw: unknown[] = [];
+    const unsubscribe = await source.source.subscribe((value) => {
+      raw.push(value);
+    });
+    assert.equal(source.emit(wakeups[0]!), true);
+    const normalizer = source.normalizerFor("ses_1" as never);
+    const signal = normalizer.normalize(raw[0]);
+    assert.ok(signal !== null && !Array.isArray(signal));
+    const gameSignal = signal as {
+      source: string;
+      sessionId: string;
+      category: string;
+      type: string;
+      urgency: string;
+      handlingHint: string;
+      summary: string;
+      sequence: number;
+    };
+    assert.equal(gameSignal.source, LEARNING_EVENT_SOURCE_ID);
+    assert.equal(gameSignal.sessionId, "ses_1");
+    assert.equal(gameSignal.category, "learning");
+    assert.equal(gameSignal.type, "ludens.learning.opportunity");
+    assert.equal(gameSignal.urgency, "critical");
+    assert.equal(gameSignal.handlingHint, "deliberate_wakeup");
+    assert.equal(gameSignal.sequence, 1);
+    assertFactOnly(gameSignal.summary);
+
+    unsubscribe();
+    assert.equal(source.emit(wakeups[0]!), false);
+    await source.source.subscribe(() => undefined);
+    const notable = structuredClone(wakeups[0]!);
+    (notable.opportunity as { severity: string }).severity = "notable";
+    assert.equal(source.emit(notable), true);
+    const notableSignal = source.normalizerFor("ses_1" as never).normalize({
+      deliverable: notable,
+    }) as { urgency: string } | null;
+    assert.equal(notableSignal?.urgency, "high");
+    const noSequence = source.normalizerFor("ses_1" as never).normalize({
+      deliverable: notable,
+      sequence: "not-a-number",
+    }) as { sequence: number } | null;
+    assert.equal(noSequence?.sequence, 0);
+    const noListener = createLearningEventSource({ gameId: "gridworld" });
+    assert.equal(noListener.emit(wakeups[0]!), false);
+    assert.equal(
+      noListener.normalizerFor("ses_1" as never).normalize(null),
+      null
+    );
+    assert.equal(
+      noListener.normalizerFor("ses_1" as never).normalize({
+        deliverable: null,
+      }),
+      null
+    );
+    assert.equal(
+      noListener.normalizerFor("ses_1" as never).normalize({
+        deliverable: {},
+      }),
+      null
+    );
+  });
+
+  it("uses the wall clock when none is injected", async () => {
+    const hub = createHub();
+    const tools = createLearningTools({ hub, sessionKey: "session-1" });
+    const flag = tools.find(
+      (tool) => tool.name === LEARNING_OPPORTUNITY_TOOL_NAMES.flag
+    )!;
+    const result = await call(flag, {
+      note: "clock",
+      evidenceRefs: [{ type: "event", eventId: "e" }],
+    });
+    assert.equal(result.status, "completed");
+  });
+
+  it("publishes a learning tool package", () => {
+    const pkg = createLearningToolPackage();
+    assert.equal(pkg.manifest.id, "learning");
+    assert.deepEqual(
+      [...pkg.manifest.toolNames].sort(),
+      Object.values(LEARNING_OPPORTUNITY_TOOL_NAMES).sort()
+    );
+  });
+
+  it("keeps a dismissed key silent during its cooldown", async () => {
+    const hub = createHub();
+    const { opportunities } = toolsFor(hub);
+    await hub.flag("session-1", {
+      note: "dismiss me",
+      evidenceRefs: [{ type: "event", eventId: "e" }],
+    });
+    const [created] = await hub.list("session-1");
+    await call(opportunities, {
+      op: "dismiss",
+      opportunityId: created!.opportunityId,
+      reason: "not useful",
+    });
+    assert.deepEqual(
+      await hub.drainPassive("session-1", START + 60_000, 4),
+      []
+    );
+  });
+});
