@@ -6,6 +6,7 @@
     "packages/capabilities",
     "packages/cognitive-resources",
     "packages/composition",
+    "packages/control-plane",
     "packages/core",
     "packages/execution",
     "packages/testing/gridworld-adapter"

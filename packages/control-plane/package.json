@@ -1,0 +1,40 @@
+{
+  "name": "@ludens/control-plane",
+  "version": "0.1.0",
+  "description": "Local HTTP/SSE control plane for Ludens: operator API, authentication, audit log and event projection.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./adapters-routes": "./src/adapters-routes.ts",
+    "./api-types": "./src/api-types.ts",
+    "./app": "./src/app.ts",
+    "./audit": "./src/audit.ts",
+    "./auth": "./src/auth.ts",
+    "./config": "./src/config.ts",
+    "./fs-errors": "./src/fs-errors.ts",
+    "./guards": "./src/guards.ts",
+    "./http": "./src/http.ts",
+    "./idempotency": "./src/idempotency.ts",
+    "./operations": "./src/operations.ts",
+    "./pagination": "./src/pagination.ts",
+    "./profile-routes": "./src/profile-routes.ts",
+    "./provider-routes": "./src/provider-routes.ts",
+    "./providers": "./src/providers.ts",
+    "./route-utils": "./src/route-utils.ts",
+    "./server": "./src/server.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@ludens/gridworld-adapter": "0.1.0",
+    "@types/node": "^24.19.2",
+    "typescript": "~5.9.2"
+  },
+  "dependencies": {
+    "@ludens/composition": "0.1.0",
+    "@ludens/core": "0.1.0"
+  }
+}
