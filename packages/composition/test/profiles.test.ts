@@ -240,6 +240,20 @@ describe("Agent Profile store", () => {
     });
   });
 
+  it("removes a profile and its secret with revision CAS", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir });
+      await store.create(profileDraft());
+      await store.setSecret("alpha", { apiKey: "profile-key" });
+      await expectCode("revision_conflict", () => store.remove("alpha", 2));
+      assert.notEqual(await store.getSecret("alpha"), null);
+      assert.equal(await store.remove("alpha", 1), true);
+      assert.equal(await store.get("alpha"), null);
+      assert.equal(await store.getSecret("alpha"), null);
+      assert.equal(await store.remove("alpha"), false);
+    });
+  });
+
   it("survives a store restart and fails closed on corrupt files", async () => {
     await withDataDir(async (dataDir) => {
       const first = createProfileStore({ dataDir, clock: () => CLOCK });

@@ -12,7 +12,7 @@
  */
 
 import type { Dirent } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ReasoningProfileTemplate } from "@ludens/core/reasoning";
@@ -469,7 +469,7 @@ export function validateAgentProfileDraft(
   };
 }
 
-function validateSecret(input: unknown): ProfileSecret {
+export function validateProfileSecret(input: unknown): ProfileSecret {
   if (!isRecord(input)) {
     invalid("profile secret must be an object");
   }
@@ -485,7 +485,7 @@ function validateSecret(input: unknown): ProfileSecret {
 
 function parseSecret(value: unknown, field: string): ProfileSecret {
   try {
-    return validateSecret(value);
+    return validateProfileSecret(value);
   } catch (error) {
     throw new CompositionStoreError(
       "corrupt",
@@ -873,6 +873,12 @@ export interface ProfileStore {
   list(): Promise<readonly AgentProfile[]>;
   setSecret(profileId: string, secret: ProfileSecret): Promise<void>;
   getSecret(profileId: string): Promise<ProfileSecret | null>;
+  /**
+   * Removes the Profile and its secret. Reference checks (for example, a
+   * Session pinning this Profile) belong to the owning composition/host; the
+   * store only enforces revision CAS when one is supplied.
+   */
+  remove(profileId: string, expectedRevision?: number): Promise<boolean>;
 }
 
 export function createProfileStore(
@@ -1003,8 +1009,10 @@ export function createProfileStore(
     },
     async setSecret(rawProfileId, secret) {
       const profileId = assertIdentifier(rawProfileId, "profileId");
-      const validated = validateSecret(secret);
-      await writeJsonAtomic(secretPathFor(profileId), validated);
+      const validated = validateProfileSecret(secret);
+      await writeJsonAtomic(secretPathFor(profileId), validated, {
+        mode: 0o600,
+      });
     },
     async getSecret(rawProfileId) {
       const profileId = assertIdentifier(rawProfileId, "profileId");
@@ -1012,6 +1020,29 @@ export function createProfileStore(
       return raw === undefined
         ? null
         : parseSecret(raw, `profile secret ${profileId}`);
+    },
+    remove(rawProfileId, expectedRevision) {
+      return queue.serialize(async () => {
+        const profileId = assertIdentifier(rawProfileId, "profileId");
+        const current = await get(profileId);
+        if (
+          current !== null &&
+          expectedRevision !== undefined &&
+          current.revision !== expectedRevision
+        ) {
+          throw new CompositionStoreError(
+            "revision_conflict",
+            `profile ${profileId} is at revision ${current.revision}`
+          );
+        }
+        // Remove the secret first; a stale key must not outlive its Profile.
+        await rm(secretPathFor(profileId), { force: true });
+        if (current === null) {
+          return false;
+        }
+        await rm(pathFor(profileId), { force: true });
+        return true;
+      });
     },
   };
 }

@@ -33,13 +33,18 @@ export async function readJsonFile(
 
 export async function writeJsonAtomic(
   path: string,
-  value: unknown
+  value: unknown,
+  options: { readonly mode?: number } = {}
 ): Promise<void> {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true });
   const text = JSON.stringify(value, null, 2);
   const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`;
-  const handle = await open(temporary, "w");
+  const handle = await open(
+    temporary,
+    "w",
+    options.mode === undefined ? 0o666 : options.mode
+  );
   try {
     await handle.writeFile(text, "utf8");
     await handle.sync();

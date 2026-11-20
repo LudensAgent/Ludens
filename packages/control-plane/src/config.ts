@@ -1,0 +1,305 @@
+/**
+ * Control-plane configuration.
+ *
+ * Precedence is explicit values > environment > `<dataDir>/config.json` >
+ * defaults, except for the two safety switches: remote binding and disabling
+ * authentication are explicit-only. The data directory can be isolated per
+ * deployment profile, as in `--data ./data/local` and `--data ./data/test`.
+ */
+
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+
+import { isMissingFileError } from "@ludens/control-plane/fs-errors";
+import { isRecord } from "@ludens/control-plane/guards";
+
+export const DEFAULT_CONTROL_HOST = "127.0.0.1";
+export const DEFAULT_CONTROL_PORT = 7777;
+export const DEFAULT_MAX_BODY_BYTES = 1_048_576;
+export const DEFAULT_IDEMPOTENCY_TTL_MS = 600_000;
+export const DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 1_000;
+export const DEFAULT_AUDIT_MAX_BYTES = 5_242_880;
+
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "::1",
+  "localhost",
+]);
+
+export class ControlPlaneConfigError extends Error {
+  readonly code: "invalid_config";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ControlPlaneConfigError";
+    this.code = "invalid_config";
+  }
+}
+
+export interface ControlPlaneConfig {
+  readonly dataDir: string;
+  readonly host: string;
+  readonly port: number;
+  readonly allowRemote: boolean;
+  readonly staticDir?: string;
+  readonly tokenFile: string;
+  readonly auditFile: string;
+  readonly maxBodyBytes: number;
+  readonly idempotencyTtlMs: number;
+  readonly idempotencyMaxEntries: number;
+  readonly auditMaxBytes: number;
+  /** When false, requests are not authenticated. Local development only. */
+  readonly requireToken: boolean;
+}
+
+interface FileConfig {
+  readonly host?: string;
+  readonly port?: number;
+  readonly staticDir?: string;
+  readonly maxBodyBytes?: number;
+  readonly idempotencyTtlMs?: number;
+  readonly idempotencyMaxEntries?: number;
+  readonly auditMaxBytes?: number;
+}
+
+const FILE_KEYS: ReadonlySet<string> = new Set([
+  "host",
+  "port",
+  "staticDir",
+  "maxBodyBytes",
+  "idempotencyTtlMs",
+  "idempotencyMaxEntries",
+  "auditMaxBytes",
+]);
+
+export interface LoadControlPlaneConfigInput {
+  readonly dataDir: string;
+  readonly host?: string;
+  readonly port?: number | string;
+  /** Explicit-only: never read from the config file or environment. */
+  readonly allowRemote?: boolean;
+  readonly staticDir?: string;
+  readonly maxBodyBytes?: number | string;
+  readonly idempotencyTtlMs?: number | string;
+  readonly idempotencyMaxEntries?: number | string;
+  readonly auditMaxBytes?: number | string;
+  /** Explicit-only: local development without a token. */
+  readonly requireToken?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Overrides the default `<dataDir>/config.json`. */
+  readonly filePath?: string;
+  /** Test seam: returns `null` when the file does not exist. */
+  readonly readFile?: (path: string) => Promise<string | null>;
+  readonly cwd?: string;
+}
+
+export interface LoadedControlPlaneConfig {
+  readonly config: ControlPlaneConfig;
+  readonly warnings: readonly string[];
+}
+
+function fail(message: string): never {
+  throw new ControlPlaneConfigError(message);
+}
+
+async function defaultReadFile(path: string): Promise<string | null> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function parseFileConfig(text: string, path: string): FileConfig {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    fail(`config file ${path} is not valid JSON`);
+  }
+  if (!isRecord(parsed)) {
+    fail(`config file ${path} must contain a JSON object`);
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!FILE_KEYS.has(key)) {
+      fail(`config file ${path} has an unknown field "${key}"`);
+    }
+  }
+  return parsed as FileConfig;
+}
+
+function integerValue(
+  value: unknown,
+  field: string,
+  minimum: number,
+  maximum: number
+): number {
+  const parsed =
+    typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+  if (
+    typeof parsed !== "number" ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < minimum ||
+    parsed > maximum
+  ) {
+    return fail(
+      `${field} must be an integer between ${minimum} and ${maximum}`
+    );
+  }
+  return parsed;
+}
+
+function stringValue(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return fail(`${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function envValue(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string
+): string | undefined {
+  const value = env[name];
+  return value === undefined || value.trim() === "" ? undefined : value;
+}
+
+function absolutePath(value: string, base: string): string {
+  return isAbsolute(value) ? value : resolve(base, value);
+}
+
+function limitValue(
+  explicit: number | string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+  envName: string,
+  file: number | undefined,
+  fallback: number,
+  field: string,
+  minimum: number,
+  maximum: number
+): number {
+  return integerValue(
+    explicit ?? envValue(env, envName) ?? file ?? fallback,
+    field,
+    minimum,
+    maximum
+  );
+}
+
+export async function loadControlPlaneConfig(
+  input: LoadControlPlaneConfigInput
+): Promise<LoadedControlPlaneConfig> {
+  if (typeof input !== "object" || input === null) {
+    fail("configuration input must be an object");
+  }
+  const cwd = input.cwd ?? process.cwd();
+  const dataDir = absolutePath(stringValue(input.dataDir, "dataDir"), cwd);
+  const filePath = input.filePath ?? join(dataDir, "config.json");
+  const raw = await (input.readFile ?? defaultReadFile)(filePath);
+  const file: FileConfig = raw === null ? {} : parseFileConfig(raw, filePath);
+  const env = input.env ?? process.env;
+
+  const host = stringValue(
+    input.host ??
+      envValue(env, "LUDENS_CONTROL_HOST") ??
+      file.host ??
+      DEFAULT_CONTROL_HOST,
+    "host"
+  );
+  const port = integerValue(
+    input.port ??
+      envValue(env, "LUDENS_CONTROL_PORT") ??
+      file.port ??
+      DEFAULT_CONTROL_PORT,
+    "port",
+    0,
+    65_535
+  );
+  const allowRemote = input.allowRemote ?? false;
+  const requireToken = input.requireToken ?? true;
+  const staticValue =
+    input.staticDir ?? envValue(env, "LUDENS_CONTROL_STATIC") ?? file.staticDir;
+  const maxBodyBytes = limitValue(
+    input.maxBodyBytes,
+    env,
+    "LUDENS_CONTROL_MAX_BODY_BYTES",
+    file.maxBodyBytes,
+    DEFAULT_MAX_BODY_BYTES,
+    "maxBodyBytes",
+    1_024,
+    64 * 1_024 * 1_024
+  );
+  const idempotencyTtlMs = limitValue(
+    input.idempotencyTtlMs,
+    env,
+    "LUDENS_CONTROL_IDEMPOTENCY_TTL_MS",
+    file.idempotencyTtlMs,
+    DEFAULT_IDEMPOTENCY_TTL_MS,
+    "idempotencyTtlMs",
+    1_000,
+    86_400_000
+  );
+  const idempotencyMaxEntries = limitValue(
+    input.idempotencyMaxEntries,
+    env,
+    "LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES",
+    file.idempotencyMaxEntries,
+    DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
+    "idempotencyMaxEntries",
+    1,
+    100_000
+  );
+  const auditMaxBytes = limitValue(
+    input.auditMaxBytes,
+    env,
+    "LUDENS_CONTROL_AUDIT_MAX_BYTES",
+    file.auditMaxBytes,
+    DEFAULT_AUDIT_MAX_BYTES,
+    "auditMaxBytes",
+    1_024,
+    1_073_741_824
+  );
+  if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
+    fail(
+      `host ${host} is not a loopback address; pass --allow-remote to bind it`
+    );
+  }
+  const warnings: string[] = [];
+  if (!LOOPBACK_HOSTS.has(host)) {
+    warnings.push(
+      `binding ${host}:${port}; put the control plane behind a TLS reverse proxy`
+    );
+  }
+  if (!requireToken) {
+    warnings.push(
+      "token authentication is disabled; only use this on a trusted local machine"
+    );
+  }
+  return {
+    config: {
+      dataDir,
+      host,
+      port,
+      allowRemote,
+      ...(staticValue === undefined
+        ? {}
+        : {
+            staticDir: absolutePath(
+              stringValue(staticValue, "staticDir"),
+              cwd
+            ),
+          }),
+      tokenFile: join(dataDir, "secrets", "console-token"),
+      auditFile: join(dataDir, "deployment", "audit.jsonl"),
+      maxBodyBytes,
+      idempotencyTtlMs,
+      idempotencyMaxEntries,
+      auditMaxBytes,
+      requireToken,
+    },
+    warnings,
+  };
+}
