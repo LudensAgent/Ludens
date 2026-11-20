@@ -1,10 +1,12 @@
 /**
  * Cognition wiring for one Session runtime.
  *
- * Memory and Knowledge are direct P3 context ports (on-demand retrieval).
- * World, Spatial, and Cognitive assets are P7 resource providers queried via
- * `resource__query`. Every source is wired exactly once. The trusted scope is
- * supplied here and never derived from model arguments.
+ * Memory and Knowledge are direct P3 context ports (on-demand retrieval) and
+ * are also exposed as read-only P7 resource providers through
+ * `resource__query`. World, Spatial, and Cognitive assets are P7 resource
+ * providers only. Each source is authorized once; the P3 ports and P7 views
+ * share that authorization. The trusted scope is supplied here and never
+ * derived from model arguments.
  */
 
 import { join } from "node:path";
@@ -62,9 +64,11 @@ import {
   createCognitiveResourceProvider,
   createCognitiveTools,
   createKnowledgeContextPort,
+  createKnowledgeResourceProvider,
   createLearningEvidenceBridge,
   createLearningTools,
   createMemoryContextPort,
+  createMemoryResourceProvider,
   createSpatialResourceProvider,
   createWorldStateResourceProvider,
   mapL3SpatialWorldBinding,
@@ -242,18 +246,33 @@ export async function createCognitionLayer(
     options.stores.knowledge,
     options.knowledgeDomains
   );
+  const memoryPort = createMemoryContextPort({
+    provider: memory,
+    scope: options.scope,
+  });
+  const knowledgePort = createKnowledgeContextPort({
+    provider: knowledge,
+    scope: options.scope,
+  });
   const contextPorts: ContextPorts = {
-    memory: createMemoryContextPort({
-      provider: memory,
-      scope: options.scope,
-    }),
-    knowledge: createKnowledgeContextPort({
-      provider: knowledge,
-      scope: options.scope,
-    }),
+    memory: memoryPort,
+    knowledge: knowledgePort,
   };
 
-  const providers: ResourceProvider[] = [];
+  // Read-only P7 views over the same authorized P3 ports. Automatic retrieval
+  // keeps using the ports; these providers only serve explicit queries.
+  const providers: ResourceProvider[] = [
+    createMemoryResourceProvider({
+      providerId: memory.identity.providerId,
+      version: memory.identity.implementationVersion,
+      port: memoryPort,
+    }),
+    createKnowledgeResourceProvider({
+      providerId: knowledge.identity.providerId,
+      version: knowledge.identity.implementationVersion,
+      port: knowledgePort,
+    }),
+  ];
   let worldProvider: WorldModelProvider | undefined;
   if (options.host.subscribeObservations !== undefined) {
     worldProvider = options.stores.openWorldProvider(

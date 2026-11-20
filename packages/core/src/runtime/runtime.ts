@@ -230,7 +230,10 @@ import {
 } from "@ludens/core/runtime/errors.ts";
 import type { MindRuntimeErrorCode } from "@ludens/core/runtime/errors.ts";
 import { CLEANUP_STEP_NAMES } from "@ludens/core/runtime/types.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
+import type {
+  ResourceBinding,
+  ResourceProvider,
+} from "@ludens/core/extensions/types.ts";
 import type {
   CreateMindSessionInput,
   MindRuntimeAdapterOptions,
@@ -1221,6 +1224,34 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
       );
     }
     if (
+      adapter.resourceOnlyProviders !== undefined &&
+      !Array.isArray(adapter.resourceOnlyProviders)
+    ) {
+      throw invalidConfiguration(
+        "adapter.resourceOnlyProviders must be an array"
+      );
+    }
+    if (adapter.resourceOnlyProviders !== undefined) {
+      // Provider shape is validated when each provider is registered; only
+      // compare usable ids here so malformed entries do not throw a TypeError.
+      const providerIds = (
+        providers: readonly ResourceProvider[] | undefined
+      ): string[] =>
+        (providers ?? []).flatMap((provider) =>
+          typeof provider?.id === "string" ? [provider.id] : []
+        );
+      const generalIds = new Set(providerIds(adapter.generalProviders));
+      if (
+        providerIds(adapter.resourceOnlyProviders).some((id) =>
+          generalIds.has(id)
+        )
+      ) {
+        throw invalidConfiguration(
+          "adapter.resourceOnlyProviders must not repeat a general provider"
+        );
+      }
+    }
+    if (
       adapter.adapterInitializeTimeoutMs !== undefined &&
       !isPositiveInteger(adapter.adapterInitializeTimeoutMs)
     ) {
@@ -1789,6 +1820,7 @@ async function createSessionComposition(
         binding,
         principalKey,
         generalProviders,
+        resourceOnlyProviders,
         adapterInitializeTimeoutMs,
       } = adapter;
       const ownedExtensions = createGameExtensionRegistry({
@@ -1805,9 +1837,20 @@ async function createSessionComposition(
         ...(adapterInitializeTimeoutMs === undefined
           ? {}
           : { adapterInitializeTimeoutMs }),
+        ...(resourceOnlyProviders === undefined
+          ? {}
+          : {
+              contextPortExcludedProviderIds: resourceOnlyProviders.flatMap(
+                (provider) =>
+                  typeof provider?.id === "string" ? [provider.id] : []
+              ),
+            }),
       });
       extensions = ownedExtensions;
       for (const provider of generalProviders ?? []) {
+        await ownedExtensions.registerProvider(provider);
+      }
+      for (const provider of resourceOnlyProviders ?? []) {
         await ownedExtensions.registerProvider(provider);
       }
       for (const tool of createResourceTools({

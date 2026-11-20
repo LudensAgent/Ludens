@@ -642,6 +642,14 @@ test("registry options and adapter manifests are validated", async () => {
       name: "invalid init timeout",
       options: { ...base, adapterInitializeTimeoutMs: 0 },
     },
+    {
+      name: "excluded provider ids is not an array",
+      options: { ...base, contextPortExcludedProviderIds: "memory_view" },
+    },
+    {
+      name: "excluded provider id is empty",
+      options: { ...base, contextPortExcludedProviderIds: [""] },
+    },
   ];
   for (const item of cases) {
     expectSyncError(
@@ -983,6 +991,58 @@ test("cleanup callbacks, unregisterProvider, and inactive unregistration work", 
     "inactive unregister cleanup"
   );
   await unregisterRegistry.registry.unregisterAdapter("missing");
+});
+
+test("resource-only providers stay queryable but out of automatic ports", async () => {
+  const tools = createToolRegistry();
+  let viewCalls = 0;
+  let coreCalls = 0;
+  const registry = createGameExtensionRegistry({
+    sessionId: "ses_1",
+    access: BOUND_ACCESS,
+    tools,
+    limits: TEST_LIMITS,
+    lifecycleGuard: allowGuard().guard,
+    clock: () => 1_000,
+    generateRequestId: () => "req_1",
+    contextPortExcludedProviderIds: ["memory_view"],
+  });
+  await registry.registerProvider(
+    memoryProvider({
+      id: "memory_view",
+      async search() {
+        viewCalls += 1;
+        return completeResult();
+      },
+    })
+  );
+  await registry.registerProvider(
+    memoryProvider({
+      id: "memory_core",
+      async search() {
+        coreCalls += 1;
+        return completeResult();
+      },
+    })
+  );
+
+  const ports = registry.getContextPorts();
+  assert.notEqual(ports.memory, undefined);
+  await ports.memory!.search({ query: "torch" });
+  assert.equal(coreCalls, 1);
+  assert.equal(
+    viewCalls,
+    0,
+    "excluded providers must not serve automatic retrieval"
+  );
+
+  const explicit = await registry.query(
+    { source: "memory", query: "torch" },
+    registry.createCallContext()
+  );
+  assert.equal(explicit.completeness, "complete");
+  assert.equal(viewCalls, 1, "explicit queries still reach resource-only providers");
+  assert.equal(coreCalls, 2);
 });
 
 test("read, capability listing, and gated query paths are usable", async () => {

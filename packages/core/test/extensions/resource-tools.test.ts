@@ -18,6 +18,7 @@ import type {
   ResourceQueryLimits,
 } from "@ludens/core/extensions/types.ts";
 import type { ContextEntry } from "@ludens/core/context/types.ts";
+import { createReferenceToolPackages } from "@ludens/core/tool-packages/index.ts";
 import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
 import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import { testContext, testTool, toolCall } from "../tools/helpers.ts";
@@ -633,9 +634,71 @@ test("world__status reads current world facts without a lexical query", async ()
         entries: [
           resourceEntry({
             id: "world_entry",
+            type: "state",
+            source: "world",
+            title:
+              "entity minecraft:entity:468 · minecraft:entity.distance",
+            content:
+              "entity minecraft:entity:468 · minecraft:entity.distance: 15.05 block",
+            freshness: "current",
+            references: ["res_reference"],
+            metadata: {
+              subject: {
+                kind: "entity",
+                entityId: "minecraft:entity:468",
+                nativeIdentity: { nativeEntityId: "468" },
+              },
+              property: {
+                namespace: "minecraft",
+                name: "entity.distance",
+              },
+              stateStatus: "known",
+              freshness: { status: "current", verifiedAt: 1_795_199_640_013 },
+              resourceRef: {
+                providerId: "world:sqlite",
+                resourceType: "world-state",
+                resourceId: "entity/distance",
+              },
+              resourceProviderId: "world:sqlite",
+              resourceKind: "worldState",
+            },
+          }),
+          resourceEntry({
+            id: "plain_entry",
             type: "observation",
             source: "world",
-            content: "position 0 64 0",
+            content: "plain world fact",
+          }),
+          resourceEntry({
+            id: "title_entry",
+            type: "state",
+            source: "world",
+            title:
+              "entity minecraft:entity:9 · minecraft:entity.health",
+            content:
+              "entity minecraft:entity:9 · minecraft:entity.health: 10",
+          }),
+          resourceEntry({
+            id: "named_entry",
+            type: "state",
+            source: "world",
+            content: "custom fact",
+            metadata: {
+              property: { name: "custom" },
+              stateStatus: "unknown",
+              freshness: { status: "current" },
+            },
+          }),
+          resourceEntry({
+            id: "stale_entry",
+            type: "state",
+            source: "world",
+            freshness: "unknown",
+            content: "stale fact",
+            metadata: {
+              stateStatus: "stale",
+              lastVerifiedAt: 1_234,
+            },
           }),
         ],
         issues: [
@@ -664,8 +727,55 @@ test("world__status reads current world facts without a lexical query", async ()
   assert.equal(seen?.query, "");
   assert.equal(seen?.limit, 12);
   const body = json(result.content);
-  assert.equal(entriesOf(body).length, 1);
-  assert.deepEqual(body.references, []);
+  assert.equal(body.source, "worldState");
+  const facts = body.facts as Array<Record<string, unknown>>;
+  assert.equal(facts.length, 5);
+  assert.deepEqual(facts[0], {
+    subject: "entity minecraft:entity:468",
+    property: "minecraft:entity.distance",
+    value: "15.05 block",
+    status: "known",
+    freshness: "current",
+    provenance: "source",
+    observedAt: 1_795_199_640_013,
+  });
+  assert.deepEqual(facts[1], {
+    value: "plain world fact",
+    freshness: "recent",
+    provenance: "source",
+  });
+  assert.deepEqual(facts[2], {
+    subject: "entity minecraft:entity:9",
+    property: "minecraft:entity.health",
+    value: "10",
+    freshness: "recent",
+    provenance: "source",
+  });
+  assert.deepEqual(facts[3], {
+    property: "custom",
+    value: "custom fact",
+    status: "unknown",
+    freshness: "recent",
+    provenance: "source",
+  });
+  assert.deepEqual(facts[4], {
+    value: "stale fact",
+    status: "stale",
+    freshness: "unknown",
+    provenance: "source",
+    observedAt: 1_234,
+  });
+  assert.equal(body.entries, undefined);
+  assert.equal(body.references, undefined);
+  assert.equal(
+    "id" in facts[0] ||
+      "sourceId" in facts[0] ||
+      "metadata" in facts[0] ||
+      "references" in facts[0] ||
+      "ref" in facts[0],
+    false,
+    "status facts must not carry the full resource identity surface"
+  );
   assert.equal((body.issues as unknown[]).length, 1);
   assert.equal(body.truncated, true);
   assert.equal(typeof body.nextCursor, "string");
@@ -736,6 +846,64 @@ test("world__status reads current world facts without a lexical query", async ()
   assert.equal(
     (overBudget.metadata as { errorCode?: string }).errorCode,
     "response_budget_exceeded",
+  );
+});
+
+test("compact world facts are much smaller than full entries", async () => {
+  const entries = Array.from({ length: 12 }, (_, index) =>
+    resourceEntry({
+      id: `world_entry_${index}`,
+      type: "state",
+      source: "world",
+      title: `entity minecraft:entity:${index} · minecraft:entity.health`,
+      content: `entity minecraft:entity:${index} · minecraft:entity.health: 20`,
+      freshness: "current",
+      metadata: {
+        subject: { kind: "entity", entityId: `minecraft:entity:${index}` },
+        property: { namespace: "minecraft", name: "entity.health" },
+        stateStatus: "known",
+        freshness: { status: "current", verifiedAt: 1_795_199_640_013 },
+        resourceRef: {
+          providerId: "world:sqlite",
+          resourceType: "world-state",
+          resourceId: `entity/${index}`,
+        },
+        nativeIdentity: { adapterId: "minecraft-mineflayer" },
+      },
+    })
+  );
+  const world: ResourceProvider = {
+    id: "world_x",
+    kind: "worldState",
+    scope: "general",
+    async getCurrentState() {
+      return completeResult({ entries });
+    },
+  };
+  const { dispatcher } = setup([world]);
+
+  const [compact] = await dispatcher.dispatch(
+    [toolCall("call_compact", WORLD_STATUS_TOOL_NAME, { limit: 12 })],
+    testContext()
+  );
+  const [full] = await dispatcher.dispatch(
+    [
+      toolCall("call_full", "resource__query", {
+        source: "worldState",
+        query: "",
+        limit: 12,
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(compact.status, "completed");
+  assert.equal(full.status, "completed");
+  const compactBytes = Buffer.byteLength(compact.content ?? "", "utf8");
+  const fullBytes = Buffer.byteLength(full.content ?? "", "utf8");
+  assert.ok(compactBytes < 4_000, `compact bytes ${compactBytes}`);
+  assert.ok(
+    compactBytes * 3 < fullBytes,
+    `compact ${compactBytes} bytes vs full ${fullBytes} bytes`
   );
 });
 
@@ -869,6 +1037,15 @@ test("resource tools declare bounded read-only contracts", () => {
   assert.equal(worldStatus !== undefined, true);
   assert.equal(worldStatus?.sideEffect, "none");
   assert.match(worldStatus?.description ?? "", /without a lexical query/);
+  assert.match(worldStatus?.description ?? "", /compact/);
+  const worldPackage = createReferenceToolPackages().find(
+    (item) => item.manifest.id === "world-status"
+  );
+  assert.match(worldPackage?.manifest.quickGuide ?? "", /compact/);
+  assert.match(
+    worldPackage?.manifest.quickGuide ?? "",
+    /resource__query/
+  );
 });
 
 test("handler failures become failed or cancelled tool results", async () => {

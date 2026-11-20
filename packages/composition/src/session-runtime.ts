@@ -663,6 +663,14 @@ export async function createSessionRuntime(
         ...(input.additionalResidentToolNames ?? []),
       ],
     };
+  // Memory/knowledge views serve explicit resource queries; automatic
+  // retrieval keeps using the caller's P3 ports.
+  const resourceOnlyProviders = cognition.providers.filter(
+    (provider) => provider.kind === "memory" || provider.kind === "knowledge"
+  );
+  const generalProviders = cognition.providers.filter(
+    (provider) => provider.kind !== "memory" && provider.kind !== "knowledge"
+  );
   const runtimeOptions = {
     model: input.model,
     storage: input.stores.sessionStorage,
@@ -674,8 +682,9 @@ export async function createSessionRuntime(
       principalKey: input.profileId,
       generalProviders: [
         skills.capabilityProvider,
-        ...cognition.providers,
+        ...generalProviders,
       ],
+      resourceOnlyProviders,
     },
     events: {
       sourcesForSession: (context: MindRuntimeSessionEventContext) => [

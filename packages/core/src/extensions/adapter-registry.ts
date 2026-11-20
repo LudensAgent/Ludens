@@ -142,6 +142,14 @@ export interface GameExtensionRegistryOptions {
   clock?: () => number;
   generateRequestId?: () => string;
   adapterInitializeTimeoutMs?: number;
+
+  /**
+   * Provider ids that stay in the explicit resource view but are excluded
+   * from automatic-retrieval ContextPorts. The composition uses this for
+   * read-only views over caller-supplied P3 ports.
+   */
+  contextPortExcludedProviderIds?: readonly string[];
+
   resolveCapability?: (
     descriptor: CapabilityDescriptor
   ) => CapabilityDescriptor;
@@ -334,6 +342,15 @@ export function createGameExtensionRegistry(
   if (!isPositiveInteger(initializeTimeoutMs)) {
     throw invalidExtensionInput(
       "adapterInitializeTimeoutMs must be a positive integer"
+    );
+  }
+  if (
+    options.contextPortExcludedProviderIds !== undefined &&
+    (!Array.isArray(options.contextPortExcludedProviderIds) ||
+      !options.contextPortExcludedProviderIds.every(isNonEmptyString))
+  ) {
+    throw invalidExtensionInput(
+      "contextPortExcludedProviderIds must be an array of non-empty strings"
     );
   }
 
@@ -1021,17 +1038,34 @@ export function createGameExtensionRegistry(
       contextPortsCache === null ||
       contextPortsCache.generation !== generation
     ) {
-      const pinnedProviders = view.providers;
+      const excluded = new Set(
+        options.contextPortExcludedProviderIds ?? []
+      );
+      const portProviders = view.providers.filter(
+        (provider) => !excluded.has(provider.id)
+      );
       contextPortsCache = {
         generation,
         ports: createContextPorts({
           service: gatedService,
           isAvailable: (source: ResourceKind): boolean =>
-            pinnedProviders.some(
+            portProviders.some(
               (provider) =>
                 provider.kind === source &&
                 providerMatchesAccess(access, provider)
             ),
+          ...(excluded.size === 0
+            ? {}
+            : {
+                providerIds: (source: ResourceKind): readonly string[] =>
+                  portProviders
+                    .filter(
+                      (provider) =>
+                        provider.kind === source &&
+                        providerMatchesAccess(access, provider)
+                    )
+                    .map((provider) => provider.id),
+              }),
         }),
       };
     }

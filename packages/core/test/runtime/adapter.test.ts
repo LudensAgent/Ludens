@@ -162,11 +162,35 @@ test("adapter knowledge, tools and initial context compose into a Run", async (t
       };
     },
   };
+  const resourceOnlyMemory = {
+    ...createExperienceMemoryProvider(),
+    id: "memory_view",
+    async search() {
+      return {
+        entries: [
+          {
+            id: "view_1",
+            type: "memory" as const,
+            source: "memory" as const,
+            content: "resource-only memory must not win",
+            createdAt: 1,
+            provenance: "source" as const,
+            freshness: "historical" as const,
+          },
+        ],
+        references: [],
+        completeness: "complete" as const,
+        issues: [],
+        truncated: false,
+      };
+    },
+  };
   const runtime = createMindRuntimeInst({
     ...harness.options,
     adapter: {
       ...harness.options.adapter!,
       generalProviders: [createExperienceMemoryProvider()],
+      resourceOnlyProviders: [resourceOnlyMemory],
       adapterInitializeTimeoutMs: 100,
     },
     context: {
@@ -205,6 +229,11 @@ test("adapter knowledge, tools and initial context compose into a Run", async (t
   assert.equal(
     before.adapterView?.providerIds.includes("experience_memory"),
     true
+  );
+  assert.equal(
+    before.adapterView?.providerIds.includes("memory_view"),
+    true,
+    "resource-only providers stay in the explicit resource view"
   );
   assert.equal(
     before.adapterView?.toolNames.includes("game__look"),
@@ -264,6 +293,15 @@ test("adapter knowledge, tools and initial context compose into a Run", async (t
     ),
     false,
     "adapter memory must take precedence over caller memory"
+  );
+  assert.equal(
+    request?.messages.some(
+      (message) =>
+        message.content?.includes("resource-only memory must not win") ===
+        true
+    ),
+    false,
+    "resource-only providers must not serve automatic retrieval"
   );
 
   const transcript = await harness.storage.read((stores) =>
@@ -642,6 +680,18 @@ test("adapter configuration is validated", async (t) => {
     {
       name: "general providers is not an array",
       adapter: { ...valid, generalProviders: {} },
+    },
+    {
+      name: "resource only providers is not an array",
+      adapter: { ...valid, resourceOnlyProviders: {} },
+    },
+    {
+      name: "resource only provider repeats a general provider",
+      adapter: {
+        ...valid,
+        generalProviders: [createWikiProvider()],
+        resourceOnlyProviders: [createWikiProvider()],
+      },
     },
     {
       name: "initialize timeout is invalid",
