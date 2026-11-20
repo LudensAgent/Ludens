@@ -347,6 +347,8 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 - 第 5 轮：Standards 与 Spec 均 PASS（活动 Run 先于 opening 检查、信号回填、覆盖数字与例外一致）。
 - 未采纳的建议与理由：`writeJsonAtomic` 与 F2 `state-store.ts` 的私有 `writeAtomic` 重复；统一会改动已提交的 F2 模块并扩大本批范围，记录为后续重构项。`profiles.ts` 中 Profile 与 Session 存储的脚手架相似；两者字段与不变量不同，暂不抽象。
 - 代码设计评估（`codebase-design`）：见 §7.5。
+- 第 5 轮：三路评审 PASS（类型化 notice outcome 确认，无遗留阻塞）。
+- 第 4 轮发现并修复：`onNotice` 增加类型化 `outcome`，服务按字段而非序列化文本控制唤醒；执行跟踪在 execute 包装层登记并带 pending 槽与 10 分钟 TTL；e2e 重新加入 Agent 工具路径。
 - 第 3 轮发现并修复：模板校验接受 `Date` / `Map` 等非纯 JSON 对象（现只接受纯对象/数组/原始值）；文档测试计数过期；重复 ENOENT 守卫与无效三元表达式。
 - 第 4 轮（最终）：Standards 轴指出 §7.2 覆盖率表缺少 `path-segments.ts` 行与测试清单；补齐后复验 PASS。Spec 轴确认 F3-T1 全部验收项满足，无阻塞项。
 - 最终结论：PASS。
@@ -478,3 +480,121 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 4. 超限时 Session 阶段保持 `running`，仅 Driver 停止发起 Run；`SessionService.pause` 会同时停止 ingress，不适合作为限额动作。
 
 验证：composition `typecheck` 通过；`npm test -w @ludens/composition` 480/480 通过。
+
+### 7.9 批次 4（F3-T4）记录
+
+状态：已完成（评审 3 轮，最终 PASS）。
+
+实施内容：
+
+1. core 最小接缝（公共合同变更，已按本阶段授权实施并记录）：
+   - `MindTrigger` 的 `scheduled` 增加可选 `mode`（Agent 自约唤醒时记录的档位），并在 session / context 校验中限定为 `fast` / `deliberate`；
+   - `MindRuntimeReasoningOptions.modeDefaults(trigger)`：由组合层提供**事实到默认档位**的映射；在 Agent 的 pending 请求之后、事件建议之前应用；返回值可声明 `source`（`runtime` / `event` / `agent`），供 ModePolicy 按现有规则处理；
+   - `user_input` trigger 增加可选 `opening`，区分「首个 Run」与后续操作员消息；
+   - `setNextRunMode` 记录一次性 operator override，抑制该次 Run 的默认档位与事件建议；事件建议也不会覆盖同一 Run 中已消费的 Agent 请求；
+   - 新增 `reasoning.onModeChange` 观察提交后的档位变化（审计与测试 seam）；`MindRun` 持久化 `modeDecisionSource`，可从 Session 记录读取每个 Run 的档位来源；
+   - `startRun` 从 Session 的 Run 记录统计连续失败次数并传给 ModePolicy；当默认档位与当前一致时仍执行一次事实评估，使连续失败阈值可以升档。
+2. `src/mode-defaults.ts`：
+   - `resolveModeDefaults(driverConfig)` 合并 `DEFAULT_MODE_DEFAULTS` 与 Session 覆盖；
+   - `defaultModeForTrigger` 的事实映射：`user_input(opening: true) → first_run`、其他 `user_input → operator_message`、执行完成/失败 → fast（`source: "event"`，保留 ModePolicy 的连续失败升级）、`agent_wakeup → trigger.mode`（`source: "agent"`，尊重 `honorAgentRequest` 与预算）或默认 fast、`idle_heartbeat → idle_heartbeat`、`session_start → first_run`；`game_event` 返回 undefined，交给适配器的 `EventHandling`。
+3. `session-service.ts`：按持久化 spec 构造 `reasoning.modeDefaults` 传给 Runtime；Driver 的 `agent_wakeup` trigger 带上 `wakeup.mode`。
+4. 常驻工具：默认 resident 列表收敛为 §3.4 的九项（含 `reasoning__request_mode`、`session__schedule_wakeup`）；`skill__manage` 移入按需包 `skill-access`，e2e 通过 `system_tools__load` 加载后执行管理。两种心智共享同一工具注册表与同一系统前缀。
+5. 测试：
+   - core：`event.test.ts` 新增「trigger 默认生效」「operator override 抑制默认」「非函数 modeDefaults 配置报错」「event 来源失败默认不强制降档」；
+   - composition：`mode-defaults.test.ts` 表驱动（含 opening / operator_message 覆盖、source）；Driver 测试覆盖首 Run deliberate、心跳 fast、Session 覆盖、Agent 自约（source `agent_request`）、operator 覆盖（source `manual`）、`lastModeDecision`、系统前缀与**完整工具定义**逐字一致。
+
+决策与限制：
+
+1. `user_input` 同时覆盖首个 Run 与操作员消息，默认 deliberate（§3.3 两行一致）。
+2. 适配器事件的档位仍由适配器的 `EventHandling` 提示决定；组合层不为事件猜测档位。
+3. 默认档位只影响「未显式选择」的 Run，不改变 Agent 的请求与 operator 的显式覆盖；不选择目标或策略。
+4. `modeDefaults` 是 core 运行入口的最小扩展；如果以后需要更复杂的事实映射，仍由组合层提供函数。
+5. **operator override 只在内存中保留一次 Run**：进程重启会丢失「抑制下一次默认」的标记，但已切换的档位仍持久化在 Session 中；`closeSession` 会清理该标记。记录为已知限制。
+
+覆盖率：
+
+| 模块 | 行 | 分支 | 函数 | 例外 |
+|---|---|---|---|---|
+| `mode-defaults.ts` | 100% | 100% | 100% | 无 |
+| `driver.ts` | 97.08% | 95.80% | 89.66% | 与批次 3 相同的防御 catch / observer 分支 |
+
+core 的 `startRun` 默认档位、`user_input.opening`、`scheduled.mode` 与非函数配置校验由 `event.test.ts` 的四个新用例覆盖；`ModeChangeRecord` 由组合层 `lastModeDecision` 暴露并测试。
+
+验证：根 `typecheck` 通过；core 2127/2127、composition 497/497 通过。
+
+### 7.10 评审记录（批次 4）
+
+- 必需 skill：`mattpocock/skills / code-review`（Standards + Spec）；条件 skill：`codebase-design`（core 公共合同与跨层默认档位）。
+- 第 1 轮发现并修复：`operator_message` 无调用路径（新增 `user_input.opening` 区分首 Run 与操作员消息）；`modeDefaults`/`onModeChange` 未做函数校验（`assertFunction`）；执行失败默认绕过 ModePolicy（改为 `source: "event"`）；Agent 自约档位绕过 agent 策略（`source: "agent"`）；事件建议可覆盖已消费的 Agent 请求（增加 gating）；operator override 未阻止事件建议；`manualModeOverrides` 未清理；`decisionSource` 无读取 seam（`onModeChange` + `MindRun.modeDecisionSource` + `lastModeDecision`）；resident 列表含 `skill__manage`（移入按需包，e2e 显式加载）；工具列表字节断言不完整（比较完整定义）。
+- 第 2 轮发现并修复：真实 `openingRunInput` 未设置 `opening`（已设置）；`recentFailures` 未传入 ModePolicy（从 Run 历史计算并传入）；默认与当前档位相同时仍执行一次事实评估，使连续失败可升档；operator override 的关闭清理。
+- 第 3 轮：Standards 与 Spec 均 PASS。
+- 设计评估（`codebase-design`）：确认 `modeDefaults(trigger)` 是正确接缝；组合层映射独立成模块；无策略泄漏。未采纳：`modeDecisionSource` 字面量联合在 core 多处重复；作为后续小型整理项。
+
+### 7.11 批次 5（F3-T5）记录
+
+状态：已完成（评审 5 轮，Standards + Spec + codebase-design 均 PASS）。
+
+实施内容：
+
+1. `src/reflex.ts`：
+   - `StandingOrder` 持久化在 `sessions/<sessionKey>/reflex.json`；**只有 Agent 工具**能创建（store `origin: "agent_tool"`，其他来源直接拒绝）；
+   - 条件 DSL：字段白名单 `type / source / category / urgency / timestamp`，操作符 `eq / ne / lt / gt / in / exists`；不接受 payload 字段；
+   - 工具 `reflex__set` / `reflex__clear` / `reflex__list`，带有效期、最大触发次数、冷却；
+   - 匹配与执行引擎：按信号 id 去重；每个信号对每个订单最多执行一次；执行期间不接受新的匹配信号（不级联；P5 仍照常把真实事件交给 Agent）；过期、上限、冷却都不执行；触发计数通过存储的原子 `recordTrigger` 更新；
+   - 通知：启动成功发 `standing_order_started`，未启动发 `standing_order_not_started`（含 code/reason），执行异常也作为 `not_started` 事实通知；L4 终态通过订阅发 `standing_order_finished`（completed/failed/cancelled），全部带 `actor: "agent_standing_order"`。
+2. `session-runtime.ts`：
+   - 新增只读 `onSignal` 观察器（与 P5 同一 normalizer，不建立第二条 ingress）；
+   - `standingOrderExecutor`：解析 exact SkillRef → 生成并持久化 L4 material → `l4.start`；material 持久化失败返回 `material_failed`，冲突返回 `duplicate_execution`，不重写订单；origin 的 turn/run 以 `agent_standing_order:` 前缀标记来源；
+   - `standingOrderResults`：只转发**本 Session** 的常备响应执行的 L4 终态事件（执行 id 带 Session 前缀）。
+3. `session-service.ts`：
+   - `spec.driver.reflexEnabled` 为 true 时创建 Reflex Store/工具/按需包 `reflex`，扩展 accessPolicy 允许三个工具；wakeup 工具与 reflex 工具合并注册（有共存断言）；
+   - 事件观察接入 Reflex engine；`onReflexTriggered` / `onReflexError` 由宿主接线；新增 `subscribeReflexTriggers` 供 Driver 组合层接线，Driver 在 `start` 时自动订阅并以 `notifyReflexResult`（trigger `scheduled / reflex_result`，默认 fast）转达结果；启动失败/被拒绝的通知立即触发，成功执行则等 L4 终态后触发；
+   - `standingOrderExecutor` 只允许执行**已记录、技能与输入完全匹配**的 Agent 订单，并校验 `triggerIndex === triggerCount + 1`、有效期、冷却与触发上限；任一不满足返回 `not_authorized`；
+   - 新增 `subscribeSignals` 只读 seam；单个订阅者异常不会打断 P5。
+4. 测试：`reflex.test.ts`（存储、条件、工具、匹配、引擎、拒绝/异常）、SessionService 端到端（真实 move 事件 → 订单执行 → notice）。
+
+决策与限制：
+
+1. **执行记录**：常备响应由 L4 直接执行，**不经过 P6 journal/notice**；执行证据来自 L4 状态/事件与 reflex store 的触发计数，结果以 `reflex_result` 事实 signal 通知 Agent，记账为 `agent_standing_order`（origin 前缀 + 通知 `actor`）。这是 F3-T5 的 v1 取舍；取消只覆盖「未来触发」（`reflex__clear` 不取消已开始的 L4 执行），若需要 P6 的取消/Notice 语义，再扩展执行通道，README 已把该扩展列为后续项。
+2. 常备响应默认关闭（`reflexEnabled`），不改变 Agent 的请求/操作员覆盖优先级。
+3. 条件只读事件事实，不解析文本、不产生新目标。v1 白名单是通用 `GameSignal` 字段（`type/source/category/urgency/timestamp`），不是适配器事件合同里的嵌套字段；字段级白名单留给 F3a/F6 的合同扩展。
+   事件 tap 在 P5 接收入口之前观察 stamped signal，因此 reflex 可能先看到随后被 P5 判定为 stale/duplicate 的信号；按 id 去重降低重放影响，但不改变 P5 自身判定。
+4. 循环：同一订单最多执行 `maxTriggers` 次；结果通知不会再触发订单。v1 没有额外的循环检测器；达到上限只是停止匹配，不修改订单，也不生成建议。
+
+覆盖率：
+
+| 模块 | 行 | 分支 | 函数 | 例外 |
+|---|---|---|---|---|
+| `reflex.ts` | 99.00% | 95.88% | 100% | 少量防御参数分支 |
+| `session-service.ts` | 97.50% | 95.18% | 92.00% | 宿主回调/异常归因与防御分支 |
+| `session-runtime.ts` | 96.21% | 95.04% | 84.85% | 新增 executor 行走过成功/冲突/不可用；剩余为 F1 已记录异常 |
+| `driver.ts` | 95.65% | 95.30% | 75.00% | 与批次 3 相同的防御 catch / observer 分支；新增订阅/时钟闭包未计入 |
+| `mode-defaults.ts` | 100% | 100% | 100% | 无 |
+
+验证：根 `typecheck` 通过；core 2127/2127、composition 513/513（连续 3 次稳定）通过。
+
+### 7.12 评审记录（批次 5）
+
+- 必需 skill：`mattpocock/skills / code-review`（Standards + Spec）；条件 skill：`codebase-design`。
+- 第 5 轮：三路评审 PASS（类型化 notice outcome 确认，无遗留阻塞）。
+- 第 4 轮发现并修复：`onNotice` 增加类型化 `outcome`，服务按字段而非序列化文本控制唤醒；执行跟踪在 execute 包装层登记并带 pending 槽与 10 分钟 TTL；e2e 重新加入 Agent 工具路径。
+- 第 3 轮发现并修复：活动常备执行改为按类型化结果在 execute 包装层登记（含 pending 槽），执行结束/TTL（10 分钟）自动清理，避免解析通知文本和快速终态竞态；e2e 重新加入并改为真实的 `system_tools__load` + `reflex__set` + `skill__execute` 路径；补充执行预算（过期/冷却/上限/过期索引）与 reflex 触发订阅测试；executor 测试事件类型改为不匹配以保证确定性。
+- 第 2 轮发现并修复：执行结果订阅按 Session 过滤（执行 id 带 Session 前缀），避免跨 Session 通知/唤醒；公开 executor 增加触发预算/有效期/冷却/上限校验；`subscribeReflexTriggers` 与 Driver 自动接线（成功执行等 terminal 再唤醒，失败立即唤醒）；e2e 改为模型通过 `system_tools__load` + `reflex__set` 注册、再用 `skill__execute` 触发真实事件，不再由测试直接写 store；稳定了 executor 测试（事件类型不匹配以避免竞态）。
+- 第 1 轮发现并修复：通知区分 acceptance/terminal（started/not_started/finished）；material 失败不再吞掉（`material_failed`）；公开 executor 增加订单授权校验（未记录/不匹配 → `not_authorized`）；工具注册重复键导致 wakeup 工具被覆盖（合并数组 + 共存断言）；execute 异常转为事实通知；取消/失败模式写入文档；执行 origin 加 `agent_standing_order` 前缀；`reflexCooldownSeconds` 接入默认冷却；触发计数原子化；信号 id 去重；监听者异常隔离；e2e 改为通过 Agent 工具创建订单；补充 fast Run 转达（`driver.notifyReflexResult` + `reflex_result` 默认档位）。
+- 未采纳/后续：适配器事件合同的字段级白名单（F3a/F6）；P6 journal/取消语义（后续执行通道扩展）；循环检测器（v1 仅上限停止）；真实 grant 拒绝的单测（由 L4 的 grant 测试覆盖，reflex 用注入结果验证通知路径）。
+
+### 7.13 阶段完成汇总（F3）
+
+- 批次 1：`feat(composition): add session profile and spec stores`（`207c48b`）
+- 批次 2：`feat(composition): manage session lifecycle and recovery`（`baa1e1e`）
+- 批次 3：`feat(composition): drive sessions from wakeups and heartbeats`（`8734540`）
+- 批次 4：`feat(composition): apply fact-derived reasoning modes`（`19258a5`）
+- 批次 5：`feat(composition): execute agent standing responses`（本批提交）
+
+验收结果：
+
+1. 自主性负向测试：Driver/组合层不调用 Skill、不创建 Run（除 Driver 的显式调度）；心跳事实逐字断言；brief 只交付一次；暂停/离线标为 unknown；限额只暂停 Driver。
+2. 双心智：事实默认档位、Agent/事件/操作员优先级、`modeDecisionSource` 可查、系统前缀与完整工具定义字节一致。
+3. 自驱：执行通知/游戏事件仍由 core P5/P6 负责；自约唤醒、心跳与退避、missed_while_offline、混合边界已覆盖。
+4. 常备响应：仅 Agent 工具创建；有效期/上限/冷却/原子计数；无级联；结果以 started/not_started/finished 事实通知；执行/通知/唤醒接线完成。
+5. 已知限制：暂停期间事件不入队；限额只统计 Driver Run；P6 取消/Notice 与适配器字段级白名单、循环检测器留待后续；operator override 内存一次性标记。

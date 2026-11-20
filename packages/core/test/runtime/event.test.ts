@@ -1612,3 +1612,178 @@ test("a shared adapter event source is bound and released per Session", async (t
   await runtimeB.closeSession(sessionB.id);
   assert.equal(fake.listenerCount(), 0);
 });
+
+test("trigger mode defaults apply before an event suggestion", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("default run"),
+    textResponse("override run"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst({
+    ...harness.options,
+    reasoning: {
+      ...(harness.options.reasoning ?? {}),
+      modeDefaults: (trigger) =>
+        trigger.type === "scheduled" && trigger.mode !== undefined
+          ? { mode: trigger.mode, reason: "trigger mode", source: "agent" }
+          : trigger.type === "user_input" && trigger.opening === true
+            ? { mode: "deliberate", reason: "opening" }
+            : undefined,
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_defaults",
+  });
+  const first = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "plan", opening: true },
+  });
+  assert.equal(first.status, "completed");
+  let records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
+  assert.equal(records.runs.at(-1)?.modeDecisionSource, "runtime");
+
+  const second = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "scheduled", reason: "agent_wakeup", mode: "fast" },
+  });
+  assert.equal(second.status, "completed");
+  records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "fast");
+  assert.equal(
+    records.runs.at(-1)?.modeDecisionSource,
+    "agent_request"
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("an operator override suppresses the trigger mode default", async (t) => {
+  const provider = createFakeProvider([textResponse("run")]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst({
+    ...harness.options,
+    reasoning: {
+      ...(harness.options.reasoning ?? {}),
+      modeDefaults: () => ({ mode: "deliberate", reason: "default" }),
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_override",
+  });
+  await runtime.setNextRunMode(session.id, "fast", "operator override");
+  const run = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "continue" },
+  });
+  assert.equal(run.status, "completed");
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "fast");
+  await runtime.closeSession(session.id);
+});
+
+test("mode defaults reject a non-function option", async (t) => {
+  const provider = createFakeProvider([]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  assert.throws(
+    () =>
+      createMindRuntimeInst({
+        ...harness.options,
+        reasoning: {
+          ...(harness.options.reasoning ?? {}),
+          modeDefaults: 1 as never,
+        },
+      }),
+    /reasoning\.modeDefaults must be a function/
+  );
+});
+
+test("an event-sourced default cannot force a fast downgrade on failure", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("opening"),
+    textResponse("failed run"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst({
+    ...harness.options,
+    reasoning: {
+      ...(harness.options.reasoning ?? {}),
+      modeDefaults: (trigger) => {
+        if (trigger.type === "user_input" && trigger.opening === true) {
+          return { mode: "deliberate", reason: "opening" };
+        }
+        if (trigger.type === "execution_failed") {
+          return { mode: "fast", reason: "failure", source: "event" };
+        }
+        return undefined;
+      },
+    },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_failure_mode",
+  });
+  await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "start", opening: true },
+  });
+  await runtime.run({
+    sessionId: session.id,
+    trigger: {
+      type: "execution_failed",
+      externalExecutionId: "exec-1",
+      error: { code: "x" },
+    },
+  });
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
+  await runtime.closeSession(session.id);
+});
+
+test("repeated failed runs escalate the event-sourced fast default", async (t) => {
+  const failing = {
+    id: "failing",
+    async generate(): Promise<never> {
+      throw new Error("provider failed");
+    },
+  };
+  const harness = await createRuntimeHarness(failing as never, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst({
+    ...harness.options,
+    reasoning: {
+      ...(harness.options.reasoning ?? {}),
+      modeDefaults: (trigger) =>
+        trigger.type === "execution_failed"
+          ? { mode: "fast", reason: "failure", source: "event" }
+          : undefined,
+    },
+  });
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_escalation",
+  });
+  for (let index = 0; index < 4; index += 1) {
+    await runtime
+      .run({
+        sessionId: session.id,
+        trigger: {
+          type: "execution_failed",
+          externalExecutionId: `exec-${index}`,
+          error: { code: "x" },
+        },
+      })
+      .catch(() => undefined);
+  }
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
+  await runtime.closeSession(session.id);
+});

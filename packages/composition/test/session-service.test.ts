@@ -41,6 +41,11 @@ import {
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelResponse } from "@ludens/core/protocol";
 import { REFERENCE } from "./packages-fixtures.ts";
+import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import {
+  GRIDWORLD_BASE_SKILLS,
+  gridworldBaseDefinitionFor,
+} from "@ludens/gridworld-adapter";
 
 const PACKAGE_ID = "ludens.gridworld";
 const OPERATOR: OperatorRef = { actorId: "operator", source: "test" };
@@ -175,6 +180,8 @@ async function fixture(
       scope: MemoryPartitionScope
     ) => import("@ludens/cognitive-resources/memory").MemoryProvider;
     readonly modelFor?: () => ModelProvider | Promise<ModelProvider>;
+    readonly onReflexTriggered?: (sessionKey: string) => void;
+    readonly onReflexError?: (sessionKey: string, error: unknown) => void;
     readonly bindingFor?: (input: {
       readonly adapterId: string;
       readonly worldKey: string;
@@ -275,6 +282,12 @@ async function fixture(
       ...(options.bindingFor === undefined
         ? {}
         : { bindingFor: options.bindingFor }),
+      ...(options.onReflexTriggered === undefined
+        ? {}
+        : { onReflexTriggered: options.onReflexTriggered }),
+      ...(options.onReflexError === undefined
+        ? {}
+        : { onReflexError: options.onReflexError }),
       ...(options.generateId === undefined
         ? {}
         : { generateId: options.generateId }),
@@ -2174,6 +2187,292 @@ describe("SessionService", () => {
         assert.equal((await fx.service.get("session-1"))?.phase, "failed");
         assert.equal(await fx.service.driverPort("session-1"), null);
         assert.equal(fx.hosts[0].readHealth().state, "disconnected");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("executes a recorded standing order through L4", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        const skill = GRIDWORLD_BASE_SKILLS.find(
+          (entry) => entry.skillId === "grid.move_step"
+        );
+        assert.ok(skill);
+        const definition = withContentHash(
+          gridworldBaseDefinitionFor(skill.skillId)
+        );
+        const skillRef = {
+          namespace: definition.namespace,
+          skillId: definition.skillId,
+          version: definition.version,
+          contentHash: definition.contentHash,
+        };
+        const reflexStore = (
+          await import("@ludens/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        const order = {
+          eventType: "never_matches",
+          conditions: [],
+          skill: skillRef,
+          inputs: { target: "east" },
+          createdAt: 1_000,
+          expiresAt: 100_000,
+          maxTriggers: 5,
+          cooldownSeconds: 0,
+          triggerCount: 0,
+        };
+        await reflexStore.create(
+          "session-1",
+          { id: "order-1", ...order },
+          "agent_tool"
+        );
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "order-2",
+            ...order,
+            skill: {
+              namespace: "missing",
+              skillId: "missing",
+              version: "1.0.0",
+              contentHash: "sha256:x",
+            },
+            inputs: {},
+          },
+          "agent_tool"
+        );
+        await fx.service.createSession(
+          spec({ driver: { reflexEnabled: true } })
+        );
+        await fx.service.start("session-1");
+        const executor = fx.service.standingOrderExecutor("session-1");
+        assert.ok(executor);
+        const result = await executor({
+          orderId: "order-1",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(result.ok, true);
+        let status = await fx.stores.l4.getStatus(result.executionId!);
+        const deadline = Date.now() + 2_000;
+        while (
+          status !== null &&
+          (status.status === "running" || status.status === "queued") &&
+          Date.now() < deadline
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          status = await fx.stores.l4.getStatus(result.executionId!);
+        }
+        assert.equal(status?.status, "completed");
+        const duplicate = await executor({
+          orderId: "order-1",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(duplicate.ok, false);
+        assert.equal(duplicate.code, "duplicate_execution");
+        const unavailable = await executor({
+          orderId: "order-2",
+          triggerIndex: 1,
+          skill: {
+            namespace: "missing",
+            skillId: "missing",
+            version: "1.0.0",
+            contentHash: "sha256:x",
+          },
+          inputs: {},
+        });
+        assert.equal(unavailable.ok, false);
+        assert.equal(unavailable.code, "skill_unavailable");
+        const unauthorized = await executor({
+          orderId: "missing-order",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(unauthorized.ok, false);
+        assert.equal(unauthorized.code, "not_authorized");
+        const budgetOrders = [
+          { id: "order-expired", expiresAt: 500, triggerCount: 0, maxTriggers: 5, cooldownSeconds: 0 },
+          { id: "order-cold", expiresAt: 100_000, triggerCount: 0, lastTriggeredAt: 1_000, maxTriggers: 5, cooldownSeconds: 60 },
+          { id: "order-max", expiresAt: 100_000, triggerCount: 1, maxTriggers: 1, cooldownSeconds: 0 },
+          { id: "order-stale", expiresAt: 100_000, triggerCount: 0, maxTriggers: 5, cooldownSeconds: 0 },
+        ];
+        for (const entry of budgetOrders) {
+          await reflexStore.create(
+            "session-1",
+            { ...order, ...entry },
+            "agent_tool"
+          );
+        }
+        for (const entry of budgetOrders) {
+          assert.equal(
+            (await executor({
+              orderId: entry.id,
+              triggerIndex: entry.id === "order-stale" ? 2 : 1,
+              skill: skillRef,
+              inputs: { target: "east" },
+            })).code,
+            "not_authorized",
+            entry.id
+          );
+        }
+        assert.equal(fx.service.standingOrderExecutor("missing"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("creates a standing order through Agent tools and executes it on a game event", async () => {
+    const triggered: string[] = [];
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(
+      gridworldBaseDefinitionFor(skill.skillId)
+    );
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "load-reflex",
+            name: "system_tools__load",
+            arguments: { packageId: "reflex" },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "set-reflex",
+            name: "reflex__set",
+            arguments: {
+              eventType: "entity_entered",
+              conditions: [],
+              skill: skillRef,
+              inputs: { target: "east" },
+              maxTriggers: 1,
+              cooldownSeconds: 0,
+            },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "move-once",
+            name: "skill__execute",
+            arguments: { skill: skillRef, inputs: { target: "east" } },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      onReflexTriggered: (key) => triggered.push(key),
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return responses.shift() ?? {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: "fast-model" },
+            };
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ driver: { reflexEnabled: true } })
+        );
+        await fx.service.start("session-1");
+        assert.equal(
+          typeof fx.service.subscribeReflexTriggers("missing", () => {}),
+          "function"
+        );
+        const unsubscribeReflex = fx.service.subscribeReflexTriggers(
+          "session-1",
+          (key) => triggered.push(`listener:${key}`)
+        );
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const run = await port.runtime.run({
+          trigger: { type: "user_input", content: "register and move" },
+        });
+        assert.equal(run.status, "completed");
+        const reflexStore = (
+          await import("@ludens/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        const deadline = Date.now() + 3_000;
+        let orders = await reflexStore.list("session-1");
+        while (orders[0]?.triggerCount !== 1 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          orders = await reflexStore.list("session-1");
+        }
+        assert.equal(orders.length, 1);
+        assert.equal(orders[0].triggerCount, 1);
+        assert.equal(triggered.includes("session-1"), true);
+        let notices = fx.service.drainSignals("session-1");
+        const hasBoth = (): boolean =>
+          notices.some((signal) =>
+            String(signal.summary).includes("standing_order_started")
+          ) &&
+          notices.some((signal) =>
+            String(signal.summary).includes("standing_order_finished")
+          ) &&
+          notices.some((signal) =>
+            String(signal.summary).includes("standing_order_finished")
+          );
+        const noticeDeadline = Date.now() + 3_000;
+        while (!hasBoth() && Date.now() < noticeDeadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          notices = [
+            ...notices,
+            ...fx.service.drainSignals("session-1"),
+          ];
+        }
+        assert.equal(hasBoth(), true);
+        assert.equal(
+          notices.every((signal) => signal.source === "reflex_result"),
+          true
+        );
+        assert.equal(triggered.includes("listener:session-1"), true);
+        unsubscribeReflex();
+        const executor = fx.service.standingOrderExecutor("session-1");
+        assert.ok(executor);
+        const unauthorized = await executor({
+          orderId: "missing-order",
+          triggerIndex: 1,
+          skill: skillRef,
+          inputs: { target: "east" },
+        });
+        assert.equal(unauthorized.ok, false);
+        assert.equal(unauthorized.code, "not_authorized");
       } finally {
         await fx.cleanup();
       }

@@ -936,6 +936,174 @@ describe("Session Driver", () => {
     }
   });
 
+  async function modeOf(fx: Fixture): Promise<string | undefined> {
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    const status = await port.runtime.getSessionStatus(port.sessionId);
+    return status.currentReasoningMode;
+  }
+
+  it("uses the trigger defaults for the two minds", async () => {
+    const fx = await fixture();
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      assert.equal(await modeOf(fx), "deliberate");
+      assert.equal(
+        fx.service.lastModeDecision("session-1")?.source,
+        "runtime"
+      );
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(await modeOf(fx), "fast");
+      assert.equal(
+        fx.service.lastModeDecision("session-1")?.source,
+        "runtime"
+      );
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("honours per-Session mode defaults and Agent wakeup modes", async () => {
+    const fx = await fixture();
+    try {
+      await started(
+        fx,
+        spec({
+          driver: {
+            idleHeartbeatSeconds: 1,
+            modeDefaults: { idle_heartbeat: "deliberate" },
+          },
+        })
+      );
+      await fx.driver.start("session-1");
+      await fx.wakeups.schedule("session-1", {
+        id: "w-mode",
+        at: 2_000,
+        scheduledAt: 1_500,
+        mode: "fast",
+      });
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(await modeOf(fx), "fast");
+      assert.equal(
+        fx.service.lastModeDecision("session-1")?.source,
+        "agent_request"
+      );
+      fx.now.value = 4_000;
+      await fx.driver.tick("session-1");
+      assert.equal(await modeOf(fx), "deliberate");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("keeps the system prefix and tools identical across the two minds", async () => {
+    const fx = await fixture();
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 2);
+
+      const systemOf = (index: number): string => {
+        const system = fx.requests[index].messages.find(
+          (message) => message.role === "system"
+        );
+        return JSON.stringify(system?.content ?? null);
+      };
+      const toolsOf = (index: number): string =>
+        JSON.stringify(fx.requests[index].tools);
+      assert.equal(systemOf(0), systemOf(1));
+      assert.equal(toolsOf(0), toolsOf(1));
+      assert.equal(
+        (fx.requests[0].tools.length > 0),
+        true
+      );
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("lets an operator override suppress the trigger default for one Run", async () => {
+    const fx = await fixture();
+    try {
+      await started(
+        fx,
+        spec({
+          driver: {
+            idleHeartbeatSeconds: 1,
+            modeDefaults: { idle_heartbeat: "deliberate" },
+          },
+        })
+      );
+      await fx.driver.start("session-1");
+      const port = await fx.service.driverPort("session-1");
+      assert.ok(port);
+      await port.runtime.setNextRunMode(port.sessionId, "fast", "probe");
+      assert.equal(
+        fx.service.lastModeDecision("session-1")?.source,
+        "manual"
+      );
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(await modeOf(fx), "fast");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("registers reflex tools and allows them when enabled", async () => {
+    const responses: ModelResponse[] = [
+      toolCall("load-reflex", "system_tools__load", { packageId: "reflex" }),
+      toolCall("list-reflex", "reflex__list", {}),
+      stopResponse(),
+    ];
+    let index = 0;
+    const fx = await fixture({
+      model: () => ({
+        id: "reflex-agent",
+        async generate(): Promise<ModelResponse> {
+          const response = responses[index] ?? stopResponse();
+          index += 1;
+          return response;
+        },
+      }),
+    });
+    try {
+      await started(fx, spec({ driver: { reflexEnabled: true } }));
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 3);
+      assert.match(requestText(fx, 0), /session__schedule_wakeup/);
+      assert.match(requestText(fx, 2), /reflex__list/);
+      assert.match(requestText(fx, 2), /orders/);
+      assert.equal(
+        requestText(fx, 2).includes("permission_denied"),
+        false
+      );
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("wakes a fast Run for a standing-order result", async () => {
+    const fx = await fixture();
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+      await fx.driver.notifyReflexResult("session-1");
+      assert.equal(fx.requests.length, 2);
+      assert.match(requestText(fx, 1), /reflex_result/);
+      assert.equal(await modeOf(fx), "fast");
+      await fx.driver.notifyReflexResult("missing");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("pauses scheduling while the Session is paused and resumes on tick", async () => {
     const fx = await fixture();
     try {

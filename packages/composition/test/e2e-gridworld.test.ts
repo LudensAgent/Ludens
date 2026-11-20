@@ -629,6 +629,9 @@ describe("gridworld end-to-end composition", () => {
       // tool. The derived trial is trusted composition evidence (the derived
       // Skill has not executed yet), per the batch-5 decision.
       responses.push(
+        toolCall("load-skill-access", "system_tools__load", {
+          packageId: "skill-access",
+        }),
         manage("record_trial", {
           executionId: baseExecutionId,
           ref: moveRef,
@@ -669,7 +672,7 @@ describe("gridworld end-to-end composition", () => {
         trigger: { type: "user_input", content: "Learn the two-step survey." },
       });
       assert.equal(learned.status, "completed");
-      assert.equal(learned.toolCallCount, 3);
+      assert.equal(learned.toolCallCount, 4);
       const afterLearning = await stores.sessionStorage.read(
         (sessionStores) =>
           sessionStores.transcript.read(handle!.sessionId)

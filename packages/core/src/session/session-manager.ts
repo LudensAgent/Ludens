@@ -142,8 +142,12 @@ export interface SessionManager {
   createRun(
     sessionId: SessionId,
     turnId: TurnId,
-    reasoningMode: ReasoningMode
+    reasoningMode: ReasoningMode,
+    modeDecisionSource?: MindRun["modeDecisionSource"]
   ): Promise<MindRun>;
+
+  /** Read-only Run facts in creation order. */
+  listRuns(sessionId: SessionId): Promise<MindRun[]>;
 
   /** Read-only Run fact used by composition-level reconciliation. */
   getRun(sessionId: SessionId, runId: RunId): Promise<MindRun | null>;
@@ -683,6 +687,12 @@ export function createSessionManager(
     ),
     ...(usedCheckpointId === undefined ? {} : { usedCheckpointId }),
   });
+
+  const listRuns = async (sessionId: SessionId): Promise<MindRun[]> => {
+    assertSessionId(sessionId);
+    requireLoaded(sessionId);
+    return storage.read((stores) => stores.sessions.listRuns(sessionId));
+  };
 
   const restore = async (sessionId: SessionId): Promise<RestoreResult> => {
     assertSessionId(sessionId);
@@ -1311,7 +1321,8 @@ export function createSessionManager(
   const createRun = async (
     sessionId: SessionId,
     turnId: TurnId,
-    reasoningMode: ReasoningMode
+    reasoningMode: ReasoningMode,
+    modeDecisionSource?: MindRun["modeDecisionSource"]
   ): Promise<MindRun> => {
     assertSessionId(sessionId);
     requireLoaded(sessionId);
@@ -1340,6 +1351,7 @@ export function createSessionManager(
         sessionId,
         turnId,
         reasoningMode: validatedMode,
+        ...(modeDecisionSource === undefined ? {} : { modeDecisionSource }),
         status: "queued",
         modelCallCount: 0,
         toolCallCount: 0,
@@ -1974,6 +1986,7 @@ export function createSessionManager(
     get,
     getByWorldSession,
     restore,
+    listRuns,
     suspend,
     close,
     appendMessages,

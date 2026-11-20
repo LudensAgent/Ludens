@@ -11,6 +11,7 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { sameMessageCopy } from "@ludens/core/session/checkpoint-manager.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
+import { isReasoningMode } from "@ludens/core/session/types.ts";
 import type {
   MindTrigger,
   TranscriptEntry,
@@ -129,6 +130,9 @@ function validateTrigger(trigger: unknown): asserts trigger is MindTrigger {
       if (!isNonEmptyString(trigger.content)) {
         throw invalidRequest("validation trigger.content is invalid");
       }
+      if (trigger.opening !== undefined && typeof trigger.opening !== "boolean") {
+        throw invalidRequest("validation trigger.opening is invalid");
+      }
       return;
     case "game_event":
       if (!isNonEmptyString(trigger.event)) {
@@ -146,6 +150,9 @@ function validateTrigger(trigger: unknown): asserts trigger is MindTrigger {
     case "scheduled":
       if (!isNonEmptyString(trigger.reason)) {
         throw invalidRequest("validation trigger.reason is invalid");
+      }
+      if (trigger.mode !== undefined && !isReasoningMode(trigger.mode)) {
+        throw invalidRequest("validation trigger.mode is invalid");
       }
       return;
     default:

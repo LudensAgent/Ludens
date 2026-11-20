@@ -1424,6 +1424,12 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
         );
       }
     }
+    if (reasoning.modeDefaults !== undefined) {
+      assertFunction(reasoning.modeDefaults, "reasoning.modeDefaults");
+    }
+    if (reasoning.onModeChange !== undefined) {
+      assertFunction(reasoning.onModeChange, "reasoning.onModeChange");
+    }
   }
 
   const observability = input.observability;
@@ -2883,9 +2889,10 @@ export function createMindRuntimeInst(
           failure
         )
       ),
-    createRun: (sessionId, turnId, mode) =>
+    listRuns: (sessionId) => rawSessions.listRuns(sessionId),
+    createRun: (sessionId, turnId, mode, modeDecisionSource) =>
       withLeaseWrite(sessionId, () =>
-        rawSessions.createRun(sessionId, turnId, mode)
+        rawSessions.createRun(sessionId, turnId, mode, modeDecisionSource)
       ),
     setReasoningMode: (sessionId, mode) =>
       withLeaseWrite(sessionId, () =>
@@ -2923,6 +2930,9 @@ export function createMindRuntimeInst(
     modes = createReasoningModeManager({
       sessions,
       profiles,
+      ...(options.reasoning?.onModeChange === undefined
+        ? {}
+        : { onModeChange: options.reasoning.onModeChange }),
       ...(options.reasoning?.policy === undefined
         ? {}
         : { policy: options.reasoning.policy }),
@@ -3065,6 +3075,8 @@ export function createMindRuntimeInst(
     ReturnType<typeof setTimeout>
   >();
   let lifecycleLock = false;
+  /** Explicit operator mode choices consumed by the next Run only. */
+  const manualModeOverrides = new Set<SessionId>();
   let runInProgress = false;
   let runCompletion: Promise<void> | null = null;
   let resolveRunCompletion: (() => void) | null = null;
@@ -5159,6 +5171,14 @@ export function createMindRuntimeInst(
         }
 
         await reconcilePendingCommits(composition, input.sessionId);
+        const runs = await sessions.listRuns(input.sessionId);
+        let recentFailures = 0;
+        for (let index = runs.length - 1; index >= 0; index -= 1) {
+          if (runs[index].status !== "failed") {
+            break;
+          }
+          recentFailures += 1;
+        }
 
         const existingTurn = input.wakeup?.existingTurn;
         const suggestedMode = input.wakeup?.suggestedMode;
@@ -5166,11 +5186,21 @@ export function createMindRuntimeInst(
         const eventRetrievalPlan = input.wakeup?.retrievalPlan;
 
         let mode = await modes.getMode(input.sessionId);
+        let modeDecisionSource:
+          | "agent_request"
+          | "event_suggestion"
+          | "runtime"
+          | "manual"
+          | "policy"
+          | undefined;
         const pending = await modes.peekPendingRequest(input.sessionId);
+        const hadPendingModeRequest = pending !== null;
+        const manualOverride = manualModeOverrides.delete(input.sessionId);
         if (pending !== null) {
           const decision = await modes.evaluate({
             currentMode: mode,
             trigger: input.trigger,
+            recentFailures,
             suggestedMode: pending.mode,
             suggestionSource: pending.source,
             suggestionReason: pending.reason,
@@ -5186,6 +5216,7 @@ export function createMindRuntimeInst(
               }
             );
             mode = decision.mode;
+            modeDecisionSource = decision.source;
           }
           // Only the successfully consumed request id is acknowledged. A
           // newer overwriting request stays pending for a future Run.
@@ -5195,10 +5226,71 @@ export function createMindRuntimeInst(
           );
         }
 
-        if (suggestedMode !== undefined) {
+        const defaultMode = options.reasoning?.modeDefaults?.(input.trigger);
+        if (
+          defaultMode !== undefined &&
+          !hadPendingModeRequest &&
+          !manualOverride &&
+          suggestedMode === undefined
+        ) {
+          const defaultSource = defaultMode.source ?? "runtime";
           const decision = await modes.evaluate({
             currentMode: mode,
             trigger: input.trigger,
+            recentFailures,
+            suggestedMode: defaultMode.mode,
+            suggestionSource: defaultSource,
+            ...(defaultMode.reason === undefined
+              ? {}
+              : { suggestionReason: defaultMode.reason }),
+          });
+          if (decision.changed) {
+            await modes.switchMode(
+              input.sessionId,
+              decision.mode,
+              decision.reason,
+              { source: decision.source }
+            );
+            mode = decision.mode;
+            modeDecisionSource = decision.source;
+          }
+        }
+
+        if (
+          defaultMode !== undefined &&
+          defaultMode.mode === mode &&
+          !hadPendingModeRequest &&
+          !manualOverride &&
+          suggestedMode === undefined
+        ) {
+          // The default matches the current mode; still let the factual
+          // policy escalate on repeated failures or stalled progress.
+          const policyDecision = await modes.evaluate({
+            currentMode: mode,
+            trigger: input.trigger,
+            recentFailures,
+          });
+          if (policyDecision.changed) {
+            await modes.switchMode(
+              input.sessionId,
+              policyDecision.mode,
+              policyDecision.reason,
+              { source: policyDecision.source }
+            );
+            mode = policyDecision.mode;
+            modeDecisionSource = policyDecision.source;
+          }
+        }
+
+        if (
+          suggestedMode !== undefined &&
+          !manualOverride &&
+          !hadPendingModeRequest
+        ) {
+          const decision = await modes.evaluate({
+            currentMode: mode,
+            trigger: input.trigger,
+            recentFailures,
             suggestedMode,
             suggestionSource: "event",
             ...(suggestionReason === undefined
@@ -5213,6 +5305,7 @@ export function createMindRuntimeInst(
               { source: decision.source }
             );
             mode = decision.mode;
+            modeDecisionSource = decision.source;
           }
         }
 
@@ -5361,7 +5454,8 @@ export function createMindRuntimeInst(
           run = await sessions.createRun(
             input.sessionId,
             turn.id,
-            mode
+            mode,
+            modeDecisionSource
           );
           if (input.trigger.type === "user_input") {
             await sessions.appendMessages(input.sessionId, [
@@ -5614,6 +5708,7 @@ export function createMindRuntimeInst(
         source: "manual",
         clearPendingRequest: true,
       });
+      manualModeOverrides.add(sessionId);
     });
 
   const deliverPendingNotices = (
@@ -5732,6 +5827,7 @@ export function createMindRuntimeInst(
         assertNotShutdown();
         await awaitDeliveryTail();
         const sessionId = assertSessionId(rawSessionId);
+        manualModeOverrides.delete(sessionId);
 
         const session = await sessions.get(sessionId);
         if (session === null) {

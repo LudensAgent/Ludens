@@ -75,7 +75,12 @@ export type ExecutionRefStatus =
   | "cancelled";
 
 export type MindTrigger =
-  | { type: "user_input"; content: string }
+  | {
+      type: "user_input";
+      content: string;
+      /** True for the Session's opening turn built from the operator brief. */
+      opening?: boolean;
+    }
   | { type: "game_event"; event: string; payload: unknown }
   | {
       type: "execution_completed";
@@ -87,7 +92,12 @@ export type MindTrigger =
       externalExecutionId: ExternalExecutionId;
       error: unknown;
     }
-  | { type: "scheduled"; reason: string };
+  | {
+      type: "scheduled";
+      reason: string;
+      /** Agent-requested mode for this wakeup, when one was recorded. */
+      mode?: ReasoningMode;
+    };
 
 export interface FailureInfo {
   message: string;
@@ -141,6 +151,13 @@ export interface MindRun {
   turnId: TurnId;
 
   reasoningMode: ReasoningMode;
+  /** Why this Run used that mode, when the decision came from a known source. */
+  modeDecisionSource?:
+    | "agent_request"
+    | "event_suggestion"
+    | "runtime"
+    | "manual"
+    | "policy";
   status: RunStatus;
 
   modelCallCount: number;
