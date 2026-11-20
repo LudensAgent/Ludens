@@ -204,6 +204,13 @@ export interface MindRuntimeAdapterOptions {
   /** General-scope providers committed with the adapter view. */
   generalProviders?: readonly ResourceProvider[];
 
+  /**
+   * Providers committed to the explicit resource view but excluded from
+   * adapter-derived automatic-retrieval ContextPorts. Use for read-only views
+   * over caller-supplied ports so P3 keeps using those ports.
+   */
+  resourceOnlyProviders?: readonly ResourceProvider[];
+
   adapterInitializeTimeoutMs?: number;
 }
 

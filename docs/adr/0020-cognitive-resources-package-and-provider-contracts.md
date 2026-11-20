@@ -351,6 +351,33 @@ Memory 与 L5.2 Knowledge 并行开发前冻结共享资源语义、Provider 接
 - **验证**：新增 parser 以行/函数 100%、分支 ≥95% 为目标；test-only consumers
   证明类型组合，不冒充后端或 L5.4/L5.5 完成。
 
+### 10. WP3 Read-only P7 View Addendum
+
+> 状态：2026-11-21 的增量修订，不重写 §6 历史。§6 的“绝不并存导致双重
+> 检索”仍适用于同一条消费路径；本节记录新增的只读显式查询路径。
+
+- **背景**：P3 自动检索需要 `MemoryPort`/`KnowledgePort`；P7
+  `resource__query` 只能看到已注册的 ResourceProvider。WP3 的目标是让
+  memory/knowledge 也能被 Agent 显式查询。
+- **决定**：组合层复用同一个已授权 provider 与 scope，构造只读 P7
+  `createMemoryResourceProvider`/`createKnowledgeResourceProvider`，与
+  P3 端口并存。两条路径不共享一次查询：P3 端口服务自动检索计划，P7
+  provider 只服务显式 `resource__query`/`resource__read`。
+- **自动检索保持原路径**：组合层通过 `adapter.resourceOnlyProviders`
+  注册这两个只读 provider，并让 registry 将它们从 adapter 自动检索
+  ContextPorts 排除；caller 提供的 P3 端口继续服务自动检索。显式
+  `resource__query` 仍能看到并查询这些 provider。排除按 provider id
+  生效，不改变其它 provider 的端口优先级。
+- **边界**：P7 view 不写 memory、不改检索计划、不扩大 scope、不提供
+  cursor 续页或 latest 读取；身份在 P7 接收边界只命名空间化一次；跨
+  provider 身份与非文档身份返回 `provider_invalid_result`。
+- **为何不原子替换**：P3 端口承载自动检索的选择与组装；P7 provider 只
+  暴露显式搜索/精确读取。当前没有等价的 P7 自动检索替代，原子替换会
+  删除现有自动检索路径。因此本批采用并存，而不是把 P7 provider 声称为
+  P3 端口的替代。
+- **验证**：WP3 provider 与 cognition 接线测试、`code-review` 双轴评审；
+  见 `docs/tasks/framework-integration/world-perception-gaps.md` §4 WP3。
+
 ## Alternatives Considered
 
 - **先在 Core 内模块化**：接线直接，但 Memory/Knowledge 容易依赖 Core

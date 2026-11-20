@@ -71,9 +71,10 @@ active release。模型没有跟随 cursor，把首页当成完整目录。
 |---|---|---|---|
 | WP1 | 世界查询分词与空匹配诊断 | 完成 | `80423d8` |
 | WP2 | capability__list 分页提示与默认页 | 完成 | 本批提交 |
-| WP3 | P7 memory/knowledge provider | 待实施（并行轨道） | — |
+| WP3 | P7 memory/knowledge provider | 完成 | 本批提交 |
 | WP4 | availability reason | 完成 | 本批提交 |
 | WP5 | world__status 只读工具 | 完成 | 本批提交 |
+| WP6 | world__status 紧凑事实输出 | 完成 | 本批提交 |
 
 **并行安排**：WP2 与 WP5 共用 `resource-tools.ts`、`reference.ts` 与
 `resource-tools.test.ts`，按顺序合并为一条轨道；WP3 只改新 provider 模块、
@@ -158,6 +159,58 @@ active release。模型没有跟随 cursor，把首页当成完整目录。
 **验收**：`resource__query {source:"memory"}` 能返回该 Session 的授权记忆；
 `source:"knowledge"` 能搜索并按引用精确读取；不写 memory、不改变 P3 检索计划。
 
+**实施记录（2026-11-21）**
+
+- 修改：
+  - 新增 `context-port-resource-provider.ts`：`createMemoryResourceProvider` /
+    `createKnowledgeResourceProvider` 把已授权的 P3 `MemoryPort` /
+    `KnowledgePort` 适配为只读 P7 provider。仅转发 query/limit（按本次
+    `maxItems` 收紧）/hints/signal，沿用 scope；不写 memory、不改检索计划、
+    不发明 cursor。
+  - 身份边界：P3 编码身份在返回前解包为带类型的 provider-local 文档 id
+    （`document:` / `section:` / `chunk:`）。解码身份中的 `resourceType` 是权威
+    值，不再按 key 文本猜测；不在 document/section/chunk 内的类型直接拒绝。
+    知识精确读取接受 typed provider-local 或查询响应中的 canonical 文档身份，
+    其他 Provider 身份报 `binding_mismatch`，非文档身份与不支持的资源类型报
+    `invalid_input`，`ref.section` 字段与带锚点的 `latest` 报
+    `unsupported_operation`（`documentId` 中的 `section:<key>` 仍是合法 section
+    资源身份）；未锚定读取仍拒绝。P3 无续页游标：显式 cursor 报
+    `unsupported_operation`，
+    后端 cursor 以 `cursor_not_supported` issue 表达，不伪造 `nextCursor`。
+    Memory 条目不暴露无法读取的合成文档 `sourceId` 或文档引用；evidence
+    reference ids 保留在 metadata，原 provider 身份保留在
+    `metadata.resourceRef.providerId`。
+  - 诊断与分页：P3 `failedProviderIds` / `notQueriedProviderIds` 中未被 issue
+    覆盖的项以 `provider_failed` / `provider_not_queried` 保留（归属到当前
+    provider，原 id 放进有界消息）；后端 cursor 以 `cursor_not_supported`
+    issue 表达，`truncated` 同时置位；显式 cursor 报 `unsupported_operation`。
+  - 精确读取：P3 结果可合法省略 revision；contentHash 已由 P3 校验时回显
+    请求的 revision，避免 P7 边界误报 `resource_version_changed`。
+  - `cognition.ts`：复用同一 P3 端口创建两个 P7 provider。`session-runtime.ts`
+    通过新的 `adapter.resourceOnlyProviders` 注册它们；Runtime 将它们保留在
+    显式资源视图，但从 adapter 自动检索端口排除。`context-router` 的
+    `providerIds` 过滤确保 P3 查询不会选中被排除的 provider，因此 caller 的
+    P3 端口继续服务自动检索。ADR 0020 增加 §10，记录只读 P7 显式查询视图与
+    P3 自动检索并存的边界（不是同一路径的双重检索）。
+- 测试：provider 22/22；`cognition` 7/7；core extensions 287/287；
+  `runtime/adapter` 17/17；composition 766/766；core 全量 2163/2163；core 与
+  composition `tsc --noEmit` 通过。新模块覆盖 100% 行 / 98.50% 分支 / 100%
+  函数；未覆盖分支为诊断 id 长度上限与“P3 精确读取结果缺少 contentHash”的
+  防御回退（P3 合同保证 contentHash 存在）。version-only / contentHash-only
+  读取路径均已覆盖。
+- 评审：`code-review`（Standards + Spec）8 轮。修复：取消分支与跨 provider
+  ref 未覆盖、迟到结果未验证、canonical 文档身份被二次嵌套、外来/非文档身份
+  被再次命名空间化、`section` 被静默丢弃、memory 暴露不可读的合成文档引用与
+  evidence 二次编码、解码类型被 key 文本覆盖（ADR 0020）、`latest`/cursor/
+  truncated 语义不明确、诊断 provider id 丢失与错误归属、revision 省略被误报
+  版本变化、P7 视图遮蔽 caller 自动检索端口、重复的 search 管线、手册错误码
+  与实现不一致、新配置校验分支未覆盖、malformed provider 触发 TypeError、
+  `ref.section` 与 `documentId` section 身份文档表述含混、version-only/
+  contentHash-only 读取路径未覆盖且覆盖说明不准确。
+- 保留：P3 端口无 cursor，因此不返回 `nextCursor`；memory 条目的证据引用不再
+  放进 entry references（那是文档连接），原 P3 reference ids 保留在
+  `metadata.evidenceReferenceIds`，不转成可读取的 DocumentReference。
+
 ### WP4 — availability reason
 
 **范围**
@@ -217,6 +270,45 @@ active release。模型没有跟随 cursor，把首页当成完整目录。
 - 保留：`createResourceTools` 的 `worldStateAvailable` 默认 false；直接调用者
   需显式传入，否则 fail-closed 为 unavailable。`hasProvider` 只表示已提交视图。
 
+### WP6 — world__status 紧凑事实输出
+
+**范围**
+
+- `world__status` 的模型可见输出改为紧凑事实：`subject`、`property`、
+  `value`、`status`、`freshness`、`provenance`、`observedAt`（可缺省）；不
+  返回 entry id、sourceId、metadata、references、ref。
+- 结果级保留 `source`、`completeness`、`issues`、`truncated`、`nextCursor`；
+  完整资源证据仍可用 `resource__query worldState` 获取。
+- 保留 12 条单页；紧凑后 12 条约 3.0KB，不再需要为预算缩减条数。
+- 测试：字段投影、无 metadata 时的回退、完整身份字段不出现、cursor/limit 行为
+  不变；工具描述与 quick guide 同步。
+
+**验收**：同样的 12 条世界事实不再包含不可读/重复身份字段；单条 tool result
+从约 20KB 降到约 3.0KB；`resource__query` 的完整输出不变。
+
+**实施记录（2026-11-21）**
+
+- 修改：`resource-tools.ts` 增加 world 状态专用 `serializedWorldStatus` 与
+  `compactWorldFact`；`completeQuery` 接受可选 serializer，`resource__query`
+  仍使用完整序列化。`world__status` 版本升至 1.1.0，描述说明完整证据需用
+  `resource__query`。`reference.ts` world-status quick guide 同步。
+- 实测同一条日志数据：12 条从 20,062 字节 / 约 9,340 tokens 降到 2,995 字节 /
+  约 1,575 tokens（含 provenance），约减少 85%；条数仍为 12，避免按存储顺序
+  缩减后丢失 `self.health` 等自身状态。
+- 测试：资源工具 19/19；core 全量 2164/2164；composition 766/766；core 与
+  composition `tsc --noEmit` 通过。覆盖有 metadata 与无 metadata 的投影、title fallback、
+  name-only property、stale 顶层 `lastVerifiedAt`、无可解析观测时间、
+  provenance、完整身份字段缺席、cursor 与 limit 行为不变；新增 12 条富条目
+  对比测试，要求紧凑输出 <4KB 且小于完整 `resource__query` 输出的 1/3；工具
+  描述与 world-status quick guide 的 compact/`resource__query` 文案有断言。
+  `resource-tools.ts` 覆盖 99.73% 行 / 95.51% 分支 / 100% 函数；未覆盖的
+  534–535 是 `capability__list` 的最终字节预算防御分支——资源层已先按同一预算
+  裁剪页面，该分支无法通过公开 seam 触发，作为已记录例外。
+- 评审：`code-review`（Standards + Spec）2 轮 PASS；修复了 stale
+  `observedAt`、fallback/边界测试、provenance 与文档数字。
+- 保留：position/block 等 `json ...` 值仍是类型标记而不是展开值；这是世界模型
+  投影内容的问题，不在本批改；条数与排序仍可后续调整。
+
 ## 5. 边界
 
 - 所有改动只提供事实、能力与反馈；不选择目标、不自动采集/移动/战斗。
@@ -233,3 +325,8 @@ active release。模型没有跟随 cursor，把首页当成完整目录。
   incompatible 仍用 `unavailableReason`；resolver 降级不保留旧原因。见 §4 WP4 记录。
 - 2026-11-21 完成 WP2 与 WP5。能力目录首页为 12 项并明确 cursor；新增只读
   `world__status`，按已提交 provider 视图决定可用性，支持 cursor 续读。见 §4 WP2/WP5 记录。
+- 2026-11-21 完成 WP3。memory/knowledge 以只读 P7 provider 接入
+  `resource__query`；身份解包与精确读取边界显式化，不暴露不可读文档引用。见
+  §4 WP3 记录。
+- 2026-11-21 完成 WP6。`world__status` 改为紧凑事实输出，12 条从约 20KB /
+  9.3k tokens 降到约 3.0KB / 1.6k tokens；完整证据仍走 `resource__query`。

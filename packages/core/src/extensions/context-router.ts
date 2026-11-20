@@ -21,6 +21,13 @@ export interface ContextPortsOptions {
    * explicitly undefined instead of becoming fake empty-success ports.
    */
   isAvailable?: (source: ResourceKind) => boolean;
+
+  /**
+   * Restricts automatic-retrieval queries to the providers of a source. Used
+   * to keep resource-only views out of P3 while explicit queries still see
+   * them. Omitting it queries every authorized provider of the source.
+   */
+  providerIds?: (source: ResourceKind) => readonly string[] | undefined;
 }
 
 function toDiagnostics(
@@ -67,7 +74,7 @@ function toDiagnostics(
 export function createContextPorts(
   options: ContextPortsOptions
 ): ContextPorts {
-  const { service, isAvailable } = options;
+  const { service, isAvailable, providerIds } = options;
   const available = (source: ResourceKind): boolean =>
     isAvailable === undefined ? true : isAvailable(source);
 
@@ -76,11 +83,15 @@ export function createContextPorts(
     request: ContextPortSearchRequest
   ): Promise<ContextPortResult> => {
     const call = service.createCallContext(request.signal);
+    const sourceProviderIds = providerIds?.(source);
     const result = await service.query(
       {
         source,
         query: request.query,
         ...(request.limit === undefined ? {} : { limit: request.limit }),
+        ...(sourceProviderIds === undefined
+          ? {}
+          : { providerIds: [...sourceProviderIds] }),
       },
       call
     );

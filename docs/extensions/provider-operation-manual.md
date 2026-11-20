@@ -123,12 +123,33 @@ interface CapabilityDescriptor {
 - `availability: "unknown"` 可带 `availabilityReason`，只说明缺少可信
   binding/安装证明或版本信息不足；它不会把技能升级为可执行，也不代表不可用。
 - `world__status` 是只读 P2 工具，等价于对 `worldState` 来源的一次无词项
-  查询；返回有界的当前事实、来源、时效和截断信息，不选择目标或执行动作。
-  没有 worldState provider 时工具标记为 unavailable，不暴露给模型。
+  查询，但返回紧凑事实：`subject`、`property`、`value`、`status`、
+  `freshness`、`provenance`、`observedAt`（可缺省）；结果级保留 `source`、
+  `completeness`、`issues`、`truncated`、`nextCursor`。不返回 entry id、
+  sourceId、metadata、references 或 ref；完整资源证据通过 `resource__query`
+  （`worldState`）获取。stale 事实的 `observedAt` 取自 metadata 顶层
+  `lastVerifiedAt`，没有数值时间时不伪造。
+  它不选择目标或执行动作；没有 worldState provider 时标记为 unavailable，
+  不暴露给模型。
 - Memory / Knowledge：组合层保留 P3 自动检索端口，并用只读 P7 provider
   （`createMemoryResourceProvider` / `createKnowledgeResourceProvider`）提供
   `resource__query` 的显式检索；两者共享同一授权 provider 与 scope，P7 不写入、
-  不改检索计划。知识精确读取必须带 version 或 contentHash 锚点。
+  不改检索计划。P3 端口无续页游标，所以这两个 P7 查询/读取是单页的：后端返回
+  cursor 时不伪造 `nextCursor`，而以 `cursor_not_supported` issue 说明无法续页；
+  查询或读取显式传入 cursor 报 `unsupported_operation`。P3 诊断中未被 issue
+  覆盖的失败/未查询子 provider 以 `provider_failed` / `provider_not_queried`
+  issue 保留（归属当前 provider，原 id 放在有界消息中）。知识读取只支持
+  `exact`，带锚点的 `latest` 报 `unsupported_operation`；必须带 version 或
+  contentHash 锚点。
+  `documentId` 可传 typed provider-local 值（如 `document:<key>`、`chunk:<key>`）
+  或查询响应中的 canonical 文档身份。解码身份中的 `resourceType` 优先于 key
+  文本；其他 Provider 的身份报 `binding_mismatch`，非文档身份和不支持的资源
+  类型报 `invalid_input`。请求的 `ref.section` 字段报 `unsupported_operation`
+  （P3 精确读取不提供章节切片）；`documentId` 中的 `section:<key>` 是合法的
+  section 资源身份，不是该字段。Memory 条目不暴露无法读取的文档引用或
+  sourceId；P3 evidence
+  reference ids 放在 entry metadata 的 `evidenceReferenceIds`，provider 身份保留
+  在 `metadata.resourceRef.providerId`。
 - 读到 Skill 不等于自动执行；执行由 Agent 选择 P2/P6 工具。
 
 ### L6.2 Skill Discovery Provider
@@ -238,6 +259,9 @@ P5 队列。
 - [ ] 为每个 Session/绑定创建一份 Registry；不要全局共享可变 live view。
 - [ ] 提供 `ResourceAccessContext`（含 binding）与 `ExtensionLifecycleGuard`。
 - [ ] 注册通用 Provider / Adapter，再 `activate`，再 `getContextPorts()`。
+- [ ] 只读显式查询视图若复用 caller 提供的 P3 端口，使用
+      `adapter.resourceOnlyProviders` 注册；它们仍可被 `resource__query`
+      查询，但不会遮蔽 caller 的自动检索端口。
 - [ ] 将 `createResourceTools({service: registry})` 注册到 P2 ToolRegistry。
 - [ ] P3 Context Engine 使用 `registry.getContextPorts()`。
 - [ ] P5 订阅/解绑使用组合层捕获的 Source/Normalizer；不要用 live getter

@@ -17,6 +17,7 @@ import {
 } from "@ludens/core/extensions/types.ts";
 import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
@@ -145,6 +146,120 @@ function serializedQueryResult(
   };
 }
 
+function metadataField(
+  metadata: Record<string, unknown> | undefined,
+  key: string
+): string | undefined {
+  const value = metadata?.[key];
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function worldSubject(entry: ContextEntry): string | undefined {
+  const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
+  const subject = metadata?.subject;
+  if (isRecord(subject)) {
+    const id =
+      metadataField(subject, "entityId") ??
+      metadataField(subject, "objectId");
+    if (id !== undefined) {
+      const kind = metadataField(subject, "kind");
+      return kind === undefined ? id : `${kind} ${id}`;
+    }
+  }
+  const title = entry.title;
+  if (title === undefined) {
+    return undefined;
+  }
+  const [subjectText] = title.split(" · ");
+  return subjectText === undefined || subjectText.length === 0
+    ? undefined
+    : subjectText;
+}
+
+function worldProperty(entry: ContextEntry): string | undefined {
+  const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
+  const property = metadata?.property;
+  if (isRecord(property)) {
+    const namespace = metadataField(property, "namespace");
+    const name = metadataField(property, "name");
+    if (namespace !== undefined && name !== undefined) {
+      return `${namespace}:${name}`;
+    }
+    if (name !== undefined) {
+      return name;
+    }
+  }
+  const title = entry.title;
+  if (title === undefined) {
+    return undefined;
+  }
+  const [, propertyText] = title.split(" · ");
+  return propertyText;
+}
+
+function worldValue(entry: ContextEntry): string {
+  const prefix = entry.title === undefined ? undefined : `${entry.title}: `;
+  return prefix !== undefined && entry.content.startsWith(prefix)
+    ? entry.content.slice(prefix.length)
+    : entry.content;
+}
+
+function worldObservedAt(
+  metadata: Record<string, unknown> | undefined
+): number | undefined {
+  const freshness = metadata?.freshness;
+  if (isRecord(freshness)) {
+    for (const key of ["verifiedAt", "recordedAt", "lastVerifiedAt"]) {
+      const value = freshness[key];
+      if (typeof value === "number") {
+        return value;
+      }
+    }
+  }
+  // Stale world facts keep their last verification time at the metadata top
+  // level instead of a freshness object.
+  const lastVerifiedAt = metadata?.lastVerifiedAt;
+  return typeof lastVerifiedAt === "number" ? lastVerifiedAt : undefined;
+}
+
+/**
+ * Compact world-status projection. World facts carry a large identity and
+ * evidence surface; a status overview only needs the fact, its state, and
+ * when it was observed. The full ResourceEntry remains available through a
+ * resource query for a specific world-state document.
+ */
+function compactWorldFact(entry: ContextEntry): Record<string, unknown> {
+  const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
+  const subject = worldSubject(entry);
+  const property = worldProperty(entry);
+  const status = metadataField(metadata, "stateStatus");
+  const observedAt = worldObservedAt(metadata);
+  return {
+    ...(subject === undefined ? {} : { subject }),
+    ...(property === undefined ? {} : { property }),
+    value: worldValue(entry),
+    ...(status === undefined ? {} : { status }),
+    freshness: entry.freshness,
+    provenance: entry.provenance,
+    ...(observedAt === undefined ? {} : { observedAt }),
+  };
+}
+
+function serializedWorldStatus(
+  result: ResourceQueryResult
+): Record<string, unknown> {
+  return {
+    source: "worldState",
+    facts: result.entries.map(compactWorldFact),
+    completeness: result.completeness,
+    issues: result.issues,
+    truncated: result.truncated,
+    ...(result.nextCursor === undefined
+      ? {}
+      : { nextCursor: result.nextCursor }),
+  };
+}
+
 const RESPONSE_BUDGET_ERROR = "response_budget_exceeded";
 
 function finalBudgetFailure(
@@ -251,11 +366,14 @@ async function completeQuery(
   input: ResourceQueryInput,
   toolName: string,
   service: ResourceService,
-  call: ResourceCallContext
+  call: ResourceCallContext,
+  serialize: (
+    result: ResourceQueryResult
+  ) => Record<string, unknown> = serializedQueryResult
 ): Promise<ToolHandlerResult> {
   try {
     const result = await service.query(input, call);
-    const content = JSON.stringify(serializedQueryResult(result));
+    const content = JSON.stringify(serialize(result));
     const overBudget = finalBudgetFailure(
       content,
       call.limits.maxResponseBytes,
@@ -458,7 +576,8 @@ async function handleWorldStatus(
     },
     WORLD_STATUS_TOOL_NAME,
     service,
-    service.createCallContext(context.signal)
+    service.createCallContext(context.signal),
+    serializedWorldStatus
   );
 }
 
@@ -597,14 +716,14 @@ export function createWorldStatusTool(options: {
   return {
     name: WORLD_STATUS_TOOL_NAME,
     description:
-      "Read the current bounded world-state facts for this session without a lexical query. When truncated, continue with the returned nextCursor. Returns observations with provenance, freshness, completeness and truncation; it does not choose goals or actions. Available only when the session has a world-state provider.",
+      "Read the current bounded world-state facts for this session without a lexical query. Each fact is compact: subject, property, value, state status, freshness, provenance and observation time when available. When truncated, continue with the returned nextCursor. Use resource__query for full entry evidence. Returns completeness and truncation; it does not choose goals or actions. Available only when the session has a world-state provider.",
     parameters: WORLD_STATUS_PARAMETERS,
     category: "information",
     executionMode: "immediate",
     sideEffect: "none",
     availability:
       options.worldStateAvailable === true ? "available" : "unavailable",
-    version: "1.0.0",
+    version: "1.1.0",
     permissions: [],
     handler: (args, context) => handleWorldStatus(args, context, service),
   };

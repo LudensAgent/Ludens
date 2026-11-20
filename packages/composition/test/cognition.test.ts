@@ -107,9 +107,35 @@ const TOOL_CONTEXT: ToolCallContext = {
 };
 
 describe("createCognitionLayer", () => {
-  it("filters knowledge domains and wires world, spatial and cognitive providers", async () => {
+  it("filters knowledge domains and wires memory, knowledge, world, spatial and cognitive providers", async () => {
     await withCognition(async (layer) => {
-      assert.equal(layer.providers.length, 3);
+      assert.equal(layer.providers.length, 5);
+      const memoryResource = layer.providers.find(
+        (provider) => provider.kind === "memory"
+      );
+      assert.ok(memoryResource !== undefined);
+      assert.equal(
+        memoryResource.id,
+        layer.memoryProvider.identity.providerId
+      );
+      assert.equal(memoryResource.scope, "general");
+      assert.equal(
+        memoryResource.version,
+        layer.memoryProvider.identity.implementationVersion
+      );
+      const knowledgeResource = layer.providers.find(
+        (provider) => provider.kind === "knowledge"
+      );
+      assert.ok(knowledgeResource !== undefined);
+      assert.equal(
+        knowledgeResource.id,
+        layer.knowledgeProvider.identity.providerId
+      );
+      assert.equal(knowledgeResource.scope, "general");
+      assert.equal(
+        knowledgeResource.version,
+        layer.knowledgeProvider.identity.implementationVersion
+      );
       const spatial = layer.providers.find(
         (provider) => provider.kind === "spatial"
       );
@@ -171,7 +197,17 @@ describe("createCognitionLayer", () => {
         knowledgeDomains: [],
         clock: () => 1_000,
       });
-      assert.equal(layer.providers.length, 2);
+      assert.equal(layer.providers.length, 4);
+      assert.deepEqual(
+        layer.providers
+          .filter(
+            (provider) =>
+              provider.kind === "memory" || provider.kind === "knowledge"
+          )
+          .map((provider) => provider.kind)
+          .sort(),
+        ["knowledge", "memory"]
+      );
       const result = await layer.contextPorts.knowledge!.search({
         query: "anything",
       });
@@ -301,7 +337,14 @@ describe("createCognitionLayer", () => {
         clock: () => 1_000,
       });
       assert.equal(layer.worldProvider, undefined);
-      assert.equal(layer.providers.length, 1);
+      assert.equal(layer.providers.length, 3);
+      assert.equal(
+        layer.providers.filter(
+          (provider) =>
+            provider.kind === "memory" || provider.kind === "knowledge"
+        ).length,
+        2
+      );
     } finally {
       await stores.close();
       await rm(dataDir, {

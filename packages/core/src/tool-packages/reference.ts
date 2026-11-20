@@ -131,7 +131,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["world", "observation", "resource"],
         toolNames: [WORLD_STATUS_TOOL_NAME],
         quickGuide:
-          "world__status reads current world-state facts without a lexical query; when truncated, continue with nextCursor. It is available only when the session has a world-state provider and does not choose goals or actions.",
+          "world__status reads compact current world-state facts (subject, property, value, status, freshness, provenance, observedAt when available) without a lexical query; when truncated, continue with nextCursor. Use resource__query for full entry evidence. It is available only when the session has a world-state provider and does not choose goals or actions.",
         documents: [],
       },
       documents: [],
