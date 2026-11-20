@@ -302,6 +302,22 @@ describe("session observatory", () => {
     expect(labels).not.toContain("删除");
   });
 
+  it("loads an LLM trace input and output on click", async () => {
+    const { services } = createServices();
+    await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
+    expect(container.textContent).toContain("调试记录（LLM 输入/输出）");
+    const entry = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.includes("fast-model") === true
+    );
+    expect(entry).toBeDefined();
+    act(() => entry!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await flush();
+    await flush();
+    expect(container.textContent).toContain("想法 / reasoning");
+    expect(container.textContent).toContain("Look around and decide.");
+    expect(container.textContent).toContain("The player is idle");
+  });
+
   it("returns to the current Run without keeping the historical run id", async () => {
     const { services } = createServices({
       respond: (path) => {

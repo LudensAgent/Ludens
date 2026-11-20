@@ -16,6 +16,7 @@ import type { SessionUpdate } from "@ludens/composition/session-service";
 import type { SessionDriver } from "@ludens/composition/driver";
 import { createReflexStore } from "@ludens/composition/reflex";
 import type { SessionService } from "@ludens/composition/session-service";
+import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 import type { SessionStateRecord } from "@ludens/composition/session-state";
 import type { DeploymentStores } from "@ludens/composition/stores";
 import { API_PREFIX } from "@ludens/control-plane/api-types";
@@ -63,6 +64,7 @@ const SESSION_UPDATE_FIELDS = new Set([
   "limits",
   "grants",
   "driver",
+  "debug",
   "profileId",
   "packageId",
   "worldKey",
@@ -349,6 +351,58 @@ export function createSessionRoutes(
           ).catch(() => undefined);
         });
         return { status: 200, body: { removed: true } };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/llm-traces`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const rawLimit = context.url.searchParams.get("limit");
+        const limit =
+          rawLimit === null ? undefined : Number(rawLimit);
+        if (
+          limit !== undefined &&
+          (!Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_limit",
+            "limit must be an integer between 1 and 200"
+          );
+        }
+        const recorder = createLlmTraceRecorder({
+          dataDir: options.dataDir,
+          sessionKey,
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
+        });
+        return {
+          status: 200,
+          body: { items: await recorder.list(limit) },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/llm-traces/:callId`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const callId = context.params["callId"]!;
+        if (!/^[A-Za-z0-9._-]{1,160}$/.test(callId)) {
+          throw new HttpError(400, "invalid_input", "invalid call id");
+        }
+        const recorder = createLlmTraceRecorder({
+          dataDir: options.dataDir,
+          sessionKey,
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
+        });
+        const detail = await recorder.read(callId);
+        if (detail === null) {
+          throw new HttpError(404, "not_found", "llm trace not found");
+        }
+        return { status: 200, body: detail };
       },
     },
     lifecycleRoute("start"),

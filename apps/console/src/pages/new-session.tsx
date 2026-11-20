@@ -60,6 +60,7 @@ export function NewSessionPage() {
   const [maxFailures, setMaxFailures] = useState("5");
   const [heartbeat, setHeartbeat] = useState("120");
   const [reflex, setReflex] = useState(false);
+  const [llmTrace, setLlmTrace] = useState(false);
   const [namespaces, setNamespaces] = useState("");
   const [schema, setSchema] = useState<ParsedConnectionSchema | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<unknown>(undefined);
@@ -269,6 +270,7 @@ export function NewSessionPage() {
       ...(failures === undefined ? {} : { maxConsecutiveFailedRuns: failures }),
       idleHeartbeatSeconds: Number(heartbeat),
       reflexEnabled: reflex,
+      ...(llmTrace ? { llmTrace: true } : {}),
       allowedNamespaces: splitNamespaces(namespaces),
     });
   };
@@ -657,6 +659,10 @@ export function NewSessionPage() {
               <input type="checkbox" checked={reflex} onChange={(event) => setReflex(event.currentTarget.checked)} />
               允许 Agent 登记常备响应（默认关闭）
             </label>
+            <label className={styles.check}>
+              <input type="checkbox" checked={llmTrace} onChange={(event) => setLlmTrace(event.currentTarget.checked)} />
+              记录 LLM 输入/输出调试文件（默认关闭；仅操作员本地可读）
+            </label>
           </div>
         )}
         {step === 3 && profile !== undefined && adapter !== undefined && (
@@ -673,6 +679,7 @@ export function NewSessionPage() {
               <dd className="mono">{maxRuns} / {maxTokens.trim() || "不设"} / {maxFailures.trim() || "不设"}</dd>
               <dt>空闲心跳</dt><dd className="mono">{heartbeat} 秒{heartbeat === "0" ? "（关闭）" : ""}</dd>
               <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
+              <dt>LLM 调试记录</dt><dd>{llmTrace ? "开启" : "关闭"}</dd>
               <dt>skill 授权</dt><dd>{splitNamespaces(namespaces).join(" · ") || "—"}</dd>
               <dt>连接参数</dt>
               <dd>

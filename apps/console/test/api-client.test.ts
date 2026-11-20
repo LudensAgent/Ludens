@@ -182,6 +182,25 @@ describe("api client", () => {
     });
   });
 
+
+  it("lists and reads LLM traces on demand", async () => {
+    const { calls, fetchImpl } = recorder((call) =>
+      jsonResponse(sampleBodyFor(call.url, call.init.method ?? "GET"))
+    );
+    const api = createApiClient({ fetch: fetchImpl });
+    const traces = await api.listLlmTraces("alpha", 20);
+    const detail = await api.getLlmTrace("alpha", "mcall_1");
+    expect(traces.items).toHaveLength(1);
+    expect(traces.items[0]!.callId).toBe("mcall_1");
+    expect(detail.summary.callId).toBe("mcall_1");
+    expect(calls[0]!.url).toBe(
+      "/api/v1/sessions/alpha/llm-traces?limit=20"
+    );
+    expect(calls[1]!.url).toBe(
+      "/api/v1/sessions/alpha/llm-traces/mcall_1"
+    );
+  });
+
   it("maps domain errors to ApiError with status, code and details", async () => {
     const { fetchImpl } = recorder(() =>
       jsonResponse(

@@ -387,6 +387,9 @@ export interface SessionSpecView {
   readonly grants: SessionGrantsView;
   readonly driver: DriverConfigView;
   readonly memoryPartition?: MemoryPartitionView;
+  readonly debug?: {
+    readonly llmTrace?: boolean;
+  };
   readonly createdAt?: string;
   readonly revision?: number;
 }
@@ -405,6 +408,28 @@ export interface ActiveRunView {
   readonly turnId?: string;
   readonly reasoningMode?: string;
   readonly status?: string;
+}
+
+export interface LlmTraceSummaryView {
+  readonly callId: string;
+  readonly at: string;
+  readonly atMs: number;
+  readonly model: string;
+  readonly messageCount: number;
+  readonly toolCount: number;
+  readonly maxOutputTokens: number;
+  readonly durationMs: number;
+  readonly status: "success" | "error" | "cancelled";
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+}
+
+export interface LlmTraceDetailView {
+  readonly summary: LlmTraceSummaryView;
+  readonly input: unknown;
+  readonly output: unknown;
 }
 
 export interface SessionDetailView {

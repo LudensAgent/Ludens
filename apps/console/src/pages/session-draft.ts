@@ -71,6 +71,8 @@ export interface SessionDraftInput {
   readonly maxConsecutiveFailedRuns?: number;
   readonly idleHeartbeatSeconds: number;
   readonly reflexEnabled: boolean;
+  /** Operator-only LLM input/output tracing; off by default. */
+  readonly llmTrace?: boolean;
   readonly allowedNamespaces: readonly string[];
 }
 
@@ -113,6 +115,7 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
       idleHeartbeatSeconds: input.idleHeartbeatSeconds,
       reflexEnabled: input.reflexEnabled,
     },
+    ...(input.llmTrace === true ? { debug: { llmTrace: true } } : {}),
   };
 }
 

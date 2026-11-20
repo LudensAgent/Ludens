@@ -24,6 +24,27 @@ const profile: AgentProfileView = {
 };
 
 describe("session draft", () => {
+
+  it("emits debug tracing only when explicitly enabled", () => {
+    const base = {
+      sessionKey: "session-1",
+      profile,
+      packageId: "pkg",
+      connection: { seed: 1 },
+      worldKey: "world-1",
+      objective: "",
+      notes: "",
+      maxRunsPerHour: 10,
+      idleHeartbeatSeconds: 120,
+      reflexEnabled: false,
+      allowedNamespaces: ["gridworld"],
+    };
+    expect(buildSessionSpec(base).debug).toBeUndefined();
+    expect(buildSessionSpec({ ...base, llmTrace: true }).debug).toEqual({
+      llmTrace: true,
+    });
+  });
+
   it("validates path-like identities", () => {
     const cases: readonly [string, string | undefined][] = [
       ["alpha", undefined],

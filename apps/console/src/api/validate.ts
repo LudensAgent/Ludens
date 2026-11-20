@@ -18,6 +18,8 @@ import type {
   HealthResponse,
   HealthSessionSummary,
   InstallPlanView,
+  LlmTraceDetailView,
+  LlmTraceSummaryView,
   MemoryPartitionView,
   PackageDetailView,
   PackageRecordView,
@@ -937,6 +939,23 @@ export function parseSessionSpec(
           }),
     },
     driver: parseDriverConfig(entry["driver"], `${path}.driver`),
+    ...(entry["debug"] === undefined
+      ? {}
+      : {
+          debug: (() => {
+            const debug = object(entry["debug"], `${path}.debug`);
+            return {
+              ...(debug["llmTrace"] === undefined
+                ? {}
+                : {
+                    llmTrace: boolean(
+                      debug["llmTrace"],
+                      `${path}.debug.llmTrace`
+                    ),
+                  }),
+            };
+          })(),
+        }),
     ...(entry["memoryPartition"] === undefined
       ? {}
       : {
@@ -1487,6 +1506,71 @@ export function parseAuditPage(value: unknown): AuditPageResponse {
     ...(entry["skipped"] === undefined
       ? {}
       : { skipped: number(entry["skipped"], "audit.skipped") }),
+  };
+}
+
+function traceStatus(value: unknown, path: string): "success" | "error" | "cancelled" {
+  const status = text(value, path);
+  if (status !== "success" && status !== "error" && status !== "cancelled") {
+    throw new TypeError(`${path} must be success, error or cancelled`);
+  }
+  return status;
+}
+
+export function parseLlmTraceSummary(
+  value: unknown,
+  path = "llmTrace"
+): LlmTraceSummaryView {
+  const entry = object(value, path);
+  return {
+    callId: text(entry["callId"], `${path}.callId`),
+    at: text(entry["at"], `${path}.at`),
+    atMs: number(entry["atMs"], `${path}.atMs`),
+    model: text(entry["model"], `${path}.model`),
+    messageCount: number(entry["messageCount"], `${path}.messageCount`),
+    toolCount: number(entry["toolCount"], `${path}.toolCount`),
+    maxOutputTokens: number(
+      entry["maxOutputTokens"],
+      `${path}.maxOutputTokens`
+    ),
+    durationMs: number(entry["durationMs"], `${path}.durationMs`),
+    status: traceStatus(entry["status"], `${path}.status`),
+    ...(entry["errorCode"] === undefined
+      ? {}
+      : { errorCode: text(entry["errorCode"], `${path}.errorCode`) }),
+    ...(entry["errorMessage"] === undefined
+      ? {}
+      : { errorMessage: text(entry["errorMessage"], `${path}.errorMessage`) }),
+    ...(entry["runId"] === undefined
+      ? {}
+      : { runId: text(entry["runId"], `${path}.runId`) }),
+    ...(entry["turnId"] === undefined
+      ? {}
+      : { turnId: text(entry["turnId"], `${path}.turnId`) }),
+  };
+}
+
+export function parseLlmTraceList(value: unknown): {
+  readonly items: readonly LlmTraceSummaryView[];
+} {
+  const entry = object(value, "llmTraces");
+  const items = entry["items"];
+  if (!Array.isArray(items)) {
+    throw new TypeError("llmTraces.items must be an array");
+  }
+  return {
+    items: items.map((item, index) =>
+      parseLlmTraceSummary(item, `llmTraces.items[${index}]`)
+    ),
+  };
+}
+
+export function parseLlmTraceDetail(value: unknown): LlmTraceDetailView {
+  const entry = object(value, "llmTraceDetail");
+  return {
+    summary: parseLlmTraceSummary(entry["summary"], "llmTraceDetail.summary"),
+    input: entry["input"],
+    output: entry["output"],
   };
 }
 

@@ -161,6 +161,7 @@ function SessionSettings({
   const [reflexEnabled, setReflexEnabled] = useState(
     spec?.driver.reflexEnabled ?? false
   );
+  const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
   const [notice, setNotice] = useState("");
   const action = useAction();
   if (spec === null) return null;
@@ -197,6 +198,7 @@ function SessionSettings({
           idleHeartbeatSeconds: Number(heartbeat),
           reflexEnabled,
         },
+        debug: { ...spec.debug, llmTrace },
       })
     );
     if (result !== undefined) {
@@ -264,6 +266,14 @@ function SessionSettings({
             onChange={(event) => setReflexEnabled(event.currentTarget.checked)}
           />
           启用常备响应（reflex）
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={llmTrace}
+            onChange={(event) => setLlmTrace(event.currentTarget.checked)}
+          />
+          记录 LLM 输入/输出调试文件（下次启动生效）
         </label>
         <div className="toolbar">
           <button className="button primary" type="submit" disabled={action.busy}>
@@ -705,7 +715,7 @@ export function SessionPage({
       ) : activeTab === "events" ? (
         <EventsTab live={live} />
       ) : activeTab === "llm" ? (
-        <LlmTab live={live} />
+        <LlmTab live={live} sessionKey={sessionKey} />
       ) : (
         <TimelineTab state={state} />
       )}
@@ -1091,12 +1101,256 @@ function EventsTab({ live }: { live: SessionLiveModel }) {
   );
 }
 
-function LlmTab({ live }: { live: SessionLiveModel }) {
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function toolCallRows(value: unknown): Array<{
+  readonly name: string;
+  readonly args: string;
+}> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((call) => {
+    const entry = recordOf(call);
+    if (entry === undefined) return [];
+    const name = textOf(entry["name"]);
+    if (name === undefined) return [];
+    const args = entry["arguments"];
+    return [
+      {
+        name,
+        args:
+          typeof args === "string"
+            ? args
+            : args === undefined
+              ? "—"
+              : JSON.stringify(args),
+      },
+    ];
+  });
+}
+
+function TraceMessages({ input }: { input: unknown }) {
+  const entry = recordOf(input);
+  const messages = Array.isArray(entry?.["messages"]) ? entry!["messages"] : [];
+  return (
+    <div className={styles.tracePane}>
+      <strong>输入 · {messages.length} 条消息</strong>
+      {messages.length === 0 && <p className="muted">请求中没有消息。</p>}
+      {messages.map((message, index) => {
+        const record = recordOf(message);
+        const role = textOf(record?.["role"]) ?? "unknown";
+        const content = textOf(record?.["content"]);
+        const reasoning = textOf(record?.["reasoningContent"]);
+        const calls = toolCallRows(record?.["toolCalls"]);
+        return (
+          <article
+            key={`${index}-${role}`}
+            className={styles.traceMessage}
+            aria-label={`输入消息 ${index + 1} ${role}`}
+          >
+            <div className={styles.traceRow}>
+              <Badge>{role}</Badge>
+              {record?.["toolCallId"] !== undefined && (
+                <span className="mono muted">
+                  tool {String(record["toolCallId"])}
+                </span>
+              )}
+            </div>
+            {reasoning !== undefined && (
+              <p className="muted">推理：{reasoning}</p>
+            )}
+            {content !== undefined && (
+              <pre className={styles.traceBody}>{content}</pre>
+            )}
+            {calls.map((call, callIndex) => (
+              <details key={`${call.name}-${callIndex}`}>
+                <summary>
+                  工具调用 <code>{call.name}</code>
+                </summary>
+                <pre className={styles.traceBody}>{call.args}</pre>
+              </details>
+            ))}
+            {content === undefined &&
+              reasoning === undefined &&
+              calls.length === 0 && (
+                <p className="muted">该消息没有文本或工具调用。</p>
+              )}
+          </article>
+        );
+      })}
+      {Array.isArray(entry?.["tools"]) && entry!["tools"].length > 0 && (
+        <details>
+          <summary>工具 schema（{entry!["tools"].length}）</summary>
+          <pre className={styles.traceBody}>
+            {JSON.stringify(entry!["tools"], null, 2)}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+function TraceOutput({ output }: { output: unknown }) {
+  const entry = recordOf(output);
+  const content = textOf(entry?.["content"]);
+  const reasoning = textOf(entry?.["reasoningContent"]);
+  const calls = toolCallRows(entry?.["toolCalls"]);
+  const finish = textOf(entry?.["finishReason"]);
+  const usage = recordOf(entry?.["usage"]);
+  const error = textOf(entry?.["error"]);
+  return (
+    <div className={styles.tracePane}>
+      <strong>输出</strong>
+      {error !== undefined && <pre className={styles.traceBody}>{error}</pre>}
+      {reasoning !== undefined && (
+        <article className={styles.traceMessage}>
+          <Badge>想法 / reasoning</Badge>
+          <pre className={styles.traceBody}>{reasoning}</pre>
+        </article>
+      )}
+      {content !== undefined && (
+        <article className={styles.traceMessage}>
+          <Badge>content</Badge>
+          <pre className={styles.traceBody}>{content}</pre>
+        </article>
+      )}
+      {calls.map((call, index) => (
+        <article key={`${call.name}-${index}`} className={styles.traceMessage}>
+          <Badge>tool</Badge> <code>{call.name}</code>
+          <pre className={styles.traceBody}>{call.args}</pre>
+        </article>
+      ))}
+      {(finish !== undefined || usage !== undefined) && (
+        <dl className={styles.facts}>
+          {finish !== undefined && (
+            <>
+              <dt>finishReason</dt>
+              <dd className="mono">{finish}</dd>
+            </>
+          )}
+          {usage !== undefined && (
+            <>
+              <dt>usage</dt>
+              <dd className="mono">{JSON.stringify(usage)}</dd>
+            </>
+          )}
+        </dl>
+      )}
+      {error === undefined &&
+        reasoning === undefined &&
+        content === undefined &&
+        calls.length === 0 && (
+          <p className="muted">该响应没有文本、推理或工具调用。</p>
+        )}
+    </div>
+  );
+}
+
+function LlmTracePanel({ sessionKey }: { sessionKey: string }) {
+  const { api } = useConsole();
+  const traces = useResource(
+    (signal) => api.listLlmTraces(sessionKey, 50, { signal }),
+    [sessionKey]
+  );
+  const [selected, setSelected] = useState<string | undefined>(undefined);
+  const detail = useResource(
+    (signal) =>
+      selected === undefined
+        ? Promise.resolve(undefined)
+        : api.getLlmTrace(sessionKey, selected, { signal }),
+    [sessionKey, selected]
+  );
+  const items = traces.data?.items ?? [];
+  return (
+    <div className="stack">
+      <div className={styles.sectionHead}>
+        <h3>调试记录（LLM 输入/输出）</h3>
+        <button className="button" type="button" onClick={traces.reload}>
+          刷新
+        </button>
+      </div>
+      <p className="muted">
+        仅在 Session 打开 <code>debug.llmTrace</code> 时记录；文件按调用分目录存放，点击条目按需读取。
+        未开启调试的 Session 没有记录。
+      </p>
+      <ErrorNote error={traces.error} />
+      {traces.loading && items.length === 0 && <p className="muted">正在读取…</p>}
+      {!traces.loading && items.length === 0 && (
+        <p className="muted">没有调试记录。</p>
+      )}
+      <ol className={styles.recordList}>
+        {items.map((item) => (
+          <li key={item.callId}>
+            <div className={styles.traceRow}>
+              <button
+                className={`button ${selected === item.callId ? styles.traceSelected : ""}`}
+                type="button"
+                aria-pressed={selected === item.callId}
+                onClick={() => setSelected(item.callId)}
+              >
+                <span className="mono">{formatTime(item.atMs)}</span>{" "}
+                · {item.model} · {item.messageCount} 条消息 / {item.toolCount} 个工具 ·{" "}
+                {formatDuration(item.durationMs)}
+              </button>
+              <Badge
+                tone={
+                  item.status === "success"
+                    ? "positive"
+                    : item.status === "cancelled"
+                      ? "warning"
+                      : "critical"
+                }
+              >
+                {item.status}
+              </Badge>
+            </div>
+            <small className="muted mono">
+              {item.callId}
+              {item.runId === undefined ? "" : ` · ${item.runId}`}
+              {item.errorMessage === undefined ? "" : ` · ${item.errorMessage}`}
+            </small>
+          </li>
+        ))}
+      </ol>
+      {selected !== undefined && (
+        <>
+          <ErrorNote error={detail.error} />
+          {detail.loading && detail.data === undefined && (
+            <p className="muted">正在读取调用详情…</p>
+          )}
+          {detail.data !== undefined &&
+            detail.data.summary.callId === selected && (
+            <div className={styles.traceSplit}>
+              <TraceMessages input={detail.data.input} />
+              <TraceOutput output={detail.data.output} />
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function LlmTab({
+  live,
+  sessionKey,
+}: {
+  live: SessionLiveModel;
+  sessionKey: string;
+}) {
   return (
     <section className="panel stack">
       <div className={styles.sectionHead}><h2>模型调用</h2><Badge>本次观察</Badge></div>
-      <p className="muted">有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。完整 Prompt 未提供按需读取。</p>
+      <p className="muted">有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。</p>
       <TokenTable live={live} />
+      <LlmTracePanel sessionKey={sessionKey} />
     </section>
   );
 }
