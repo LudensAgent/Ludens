@@ -8,6 +8,24 @@ async function settle(): Promise<void> {
 }
 
 describe("operation registry", () => {
+  it("times out waiting for an unfinished operation", async () => {
+    const registry = createOperationRegistry();
+    let release!: () => void;
+    registry.start({
+      kind: "package.install",
+      packageId: "pkg",
+      actor: "operator",
+      run: () =>
+        new Promise<void>((resolveRun) => {
+          release = resolveRun;
+        }),
+    });
+    assert.equal(await registry.waitForIdle(20), false);
+    release();
+    assert.equal(await registry.waitForIdle(1_000), true);
+    registry.close();
+  });
+
   it("records completion, failure and subscriptions", async () => {
     let now = 1_000;
     let counter = 0;

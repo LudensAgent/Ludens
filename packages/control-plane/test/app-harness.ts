@@ -2,7 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { GameAdapterModule } from "@ludens/composition/adapter-module";
 import type { LifecycleResult } from "@ludens/composition/packages";
+import type { SessionServiceOptions } from "@ludens/composition/session-service";
 import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
 import { createAuditLog, type AuditLog } from "@ludens/control-plane/audit";
 import { loadControlPlaneConfig } from "@ludens/control-plane/config";
@@ -34,6 +36,11 @@ export function errorCodeOf(body: unknown): string {
 export async function startApp(options: {
   readonly providerFetch?: typeof fetch;
   readonly clock?: () => number;
+  readonly modules?: readonly GameAdapterModule[];
+  readonly workspaceStoreFor?: SessionServiceOptions["workspaceStoreFor"];
+  readonly eventBufferSize?: number;
+  readonly streamHeartbeatMs?: number;
+  readonly runPollMs?: number;
 } = {}): Promise<AppHarness> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-app-"));
   const { config } = await loadControlPlaneConfig({
@@ -46,37 +53,31 @@ export async function startApp(options: {
   });
   const app = await createControlPlaneApp({
     config,
-    modules: [createGridworldAdapterModule()],
+    modules: options.modules ?? [createGridworldAdapterModule()],
     ...(options.providerFetch === undefined
       ? {}
       : { providerFetch: options.providerFetch }),
     ...(options.clock === undefined ? {} : { clock: options.clock }),
-    async onOperationFinished(record) {
-      const result = record.result as LifecycleResult | undefined;
-      await audit.append({
-        at: new Date(record.finishedAt ?? Date.now()).toISOString(),
-        actor: record.actor,
-        action: `operation ${record.kind}`,
-        target: record.packageId,
-        params: { operationId: record.operationId },
-        result: {
-          ok:
-            record.status === "completed" &&
-            (result === undefined || result.ok),
-          ...(record.status === "failed"
-            ? { code: "operation_failed" }
-            : result !== undefined && !result.ok
-              ? { code: result.code }
-              : {}),
-        },
-      });
-    },
+    ...(options.workspaceStoreFor === undefined
+      ? {}
+      : { workspaceStoreFor: options.workspaceStoreFor }),
+    ...(options.eventBufferSize === undefined
+      ? {}
+      : { eventBufferSize: options.eventBufferSize }),
+    ...(options.streamHeartbeatMs === undefined
+      ? {}
+      : { streamHeartbeatMs: options.streamHeartbeatMs }),
+    ...(options.runPollMs === undefined
+      ? {}
+      : { runPollMs: options.runPollMs }),
+    audit,
   });
   const server = createControlPlaneServer({
     config,
     token: TOKEN,
     routes: app.routes,
     audit,
+    streamTickets: app.streamTickets,
     health: () => app.health(),
   });
   const address = await server.start();

@@ -11,18 +11,26 @@
     "./app": "./src/app.ts",
     "./audit": "./src/audit.ts",
     "./auth": "./src/auth.ts",
+    "./cli": "./src/cli.ts",
     "./config": "./src/config.ts",
+    "./event-hub": "./src/event-hub.ts",
     "./fs-errors": "./src/fs-errors.ts",
     "./guards": "./src/guards.ts",
     "./http": "./src/http.ts",
     "./idempotency": "./src/idempotency.ts",
     "./operations": "./src/operations.ts",
+    "./operator-errors": "./src/operator-errors.ts",
     "./pagination": "./src/pagination.ts",
     "./profile-routes": "./src/profile-routes.ts",
     "./provider-routes": "./src/provider-routes.ts",
     "./providers": "./src/providers.ts",
     "./route-utils": "./src/route-utils.ts",
-    "./server": "./src/server.ts"
+    "./run-events": "./src/run-events.ts",
+    "./server": "./src/server.ts",
+    "./session-events": "./src/session-events.ts",
+    "./session-routes": "./src/session-routes.ts",
+    "./stream-routes": "./src/stream-routes.ts",
+    "./stream-tickets": "./src/stream-tickets.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -36,5 +44,8 @@
   "dependencies": {
     "@ludens/composition": "0.1.0",
     "@ludens/core": "0.1.0"
+  },
+  "bin": {
+    "ludens": "./src/cli.ts"
   }
 }

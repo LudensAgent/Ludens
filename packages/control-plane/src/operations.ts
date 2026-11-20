@@ -34,6 +34,8 @@ export interface OperationRegistry {
   get(operationId: string): OperationRecord | null;
   list(): readonly OperationRecord[];
   subscribe(listener: (record: OperationRecord) => void): () => void;
+  /** Resolves true when no operation is running, false on timeout. */
+  waitForIdle(timeoutMs: number): Promise<boolean>;
   close(): void;
 }
 
@@ -134,6 +136,21 @@ export function createOperationRegistry(
       return () => {
         listeners.delete(listener);
       };
+    },
+    async waitForIdle(timeoutMs) {
+      const deadline = clock() + timeoutMs;
+      for (;;) {
+        const running = [...records.values()].some(
+          (record) => record.status === "running"
+        );
+        if (!running) {
+          return true;
+        }
+        if (clock() >= deadline) {
+          return false;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     },
     close() {
       closed = true;

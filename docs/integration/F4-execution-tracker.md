@@ -104,10 +104,10 @@ skill/物品/传送、运行中热替换适配器、取消 Agent 正在执行的
 | 前置：F2 / F3 / F3a | 进行中 | F2 已完成（`a86121b`）；F3 已完成（`0d803bb`）；F3a 批次 1–4 进行中，等待提交 |
 | 批次 1 | 已完成 | 配置、鉴权、审计、幂等、HTTP 骨架与测试落地；4 轮双轴评审 + 安全差分 PASS；提交主题见 §7 |
 | 批次 2 | 已完成 | 组合根、适配器包/provider/档案路由、异步操作登记、分页；104/104 通过；双轴 + 安全评审 PASS；提交见 §7 |
-| 批次 3 | 待开始 | — |
-| 批次 4 | 待开始 | — |
-| 批次 5 | 待开始 | — |
-| 批次 6 | 待开始 | — |
+| 批次 3 | 已完成 | Session 路由、自驱接线、只读视图；129/129 通过；双轴 + 安全评审 PASS |
+| 批次 4 | 已完成 | SSE 事件环缓冲、ticket、SessionObserver 投影与 Run 事实轮询；151/151 通过；双轴 + 安全评审 PASS |
+| 批次 5 | 已完成 | CLI、安全锁回收、启动恢复、优雅关闭、supervisor；提交 `2376116`；182 用例通过（1 项 Windows 跳过） |
+| 批次 6 | 已完成 | API/操作手册、README 状态表；文档评审 3 轮后 PASS；与本状态同一提交 |
 
 ## 7. 记录
 
@@ -343,7 +343,8 @@ Code Review
 - 密钥文件以 0600 原子创建（`writeJsonAtomic` 增加 mode 选项）；删除
   顺序改为先删密钥再删资源，避免凭据复活。
 - `parseSecrets` 逐条校验；损坏的密钥条目 fail closed。
-- 异步操作完成通过 `onOperationFinished` 写入审计（actor、操作、结果）。
+- 异步操作完成通过组合根注入的 `audit` 接缝写入审计（actor、操作、结果）；
+  `onOperationFinished` 仅作为观察者接缝，不再承担审计写入。
 - 操作监听器异常隔离，避免观察者错误中断受理或产生未处理拒绝。
 - 使用 `createSerialQueue`、`optionalQueryRevision` 去重；移除未使用的
   `timeoutMs`；损坏存储测试改为表驱动。
@@ -357,6 +358,18 @@ Code Review
 - 列表使用 `offset:N` 游标；并发写入时页边界可能移动。
 - Provider/PATCH 的 revision CAS 与 `provider_in_use` 属硬化，超出
   §3.2 最低要求。
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design; differential-review
+- Reason for specialized review: new cross-layer Session control surface;
+  operator message injection and read-only data views
+- Review rounds: 2 (+ delta verification)
+- Findings fixed: 12
+- Remaining findings: none blocking; limitations recorded above
+- Final result: PASS
+```
 
 **评审结果**
 
@@ -380,5 +393,388 @@ Code Review
 - Review rounds: 2
 - Findings fixed: 11
 - Remaining findings: none blocking; deviations recorded above
+- Final result: PASS
+```
+
+### 批次 3（F4-T3）记录
+
+提交主题（预计）：`feat(control-plane): expose session routes and read-only views`
+
+**修改**
+
+- `src/session-routes.ts`：创建 / 列表 / 详情 / start / pause / resume /
+  stop / 操作员消息 / next-mode / interrupt；只读 runs、run 详情、
+  executions、world、skills、workspace、reflexes。
+  - 操作员消息以 `user_input` trigger 启动一个后台 Run，内容前缀
+    `[operator_message]`；不直接调用 skill、不写 Workspace。活动 Run
+    存在时返回 409 `run_active`；仅 `running` 阶段接受消息。
+  - 生命周期动作按 Session 串行化；pause 先由 `SessionService.pause`
+    决定等待或中断，再停 Driver；resume 的 Driver 启动失败会回退到
+    paused，start 失败会 stop。
+  - `interrupt` 只中断当前 Run，不取消正在执行的 skill。
+  - 详情包含 state（lastError 去除路径）、redacted spec、driver 状态、
+    当前心智、计数器与上限使用情况。
+  - runs 列表附加 turn trigger；token/cache 使用标记为在 F4-T4 由 SSE
+    投影。run 详情返回已提交 Run、transcript（无关联时回退最近会话
+    记录并标注 `transcriptScope`）与当前 context snapshot；逐 Run 的
+    context trace 在 F4-T4 由 SSE `context.built` 投影。
+  - executions 读取 Session 存储的 ExecutionRef 并合并 P6 Journal 记录。
+  - world 通过 `openWorldProvider` 以该 Session 的 trusted scope 读取。
+  - skills 通过 Registry `listAuthorized` 返回 base/derived 候选，并为
+    每个摘要附加 release 状态（只读；读取失败时为 null）。
+- `src/app.ts`：构建 `createSessionService` 与 `createSessionDriver`
+  （共享 wakeup store）；`modelFor` 使用 Profile secret，缺失时回退到
+  Provider Store 密钥；支持 profile baseUrl 覆盖、extraHeaders、deepseek
+  方言；openai 方言在请求启用 reasoning 但未给 effort 时使用 Provider
+  配置的 `reasoningEffort`（默认 medium）；缺失 provider 或 deepseek
+  无密钥时 fail closed。关闭时先停 Driver，再关 SessionService。
+- `src/providers.ts`：新增可选 `reasoningEffort` 配置。
+- `packages/composition/src/session-service.ts`：新增只读
+  `workspace(sessionKey)`，让 Workspace 路径配方留在 F3 内部。
+- 测试：`session-routes.test.ts`（gridworld 端到端 + provider 配置变体 +
+  并发 start）、`session-routes-unit.test.ts`（分页、缺失包/Run、
+  Driver 失败、run_active、默认原因、错误脱敏、skills releases、详情
+  计数、transcript turn 关联）、`negative-autonomy.test.ts`（路由表扫描 +
+  监视 SkillAdapterPort 零调用 + Workspace 写方法零调用）。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| `tsc --noEmit`（control-plane） | 通过 |
+| `node --test`（control-plane） | 129/129 通过 |
+| 覆盖率（control-plane src） | line 99.47% / branch 97.07% / funcs 96.54% |
+
+**覆盖率例外**
+
+- `app.ts` branch 92.59% / funcs 87.5%：装配失败/关闭 `.catch` 防御
+  回调；modelFor 的部分 reasoning 形态未全部组合。
+- `session-routes.ts` funcs 90.91%：生命周期失败后的 `.catch` 防御回调、
+  registry 读取失败回调等。
+- `audit.ts`/`auth.ts`/`http.ts`/`server.ts` 的既有例外不变。
+
+**已知限制**
+
+- F3 Driver 未向 F2 AdmissionGate 报告 `beginRun`/`endRun`；安装/卸载
+  闸门目前只能排空“0 个活动 Run”。这是 F2/F3 的既有接缝缺口，F4 不
+  擅自修改 F3 调度；记录为后续跨层修复项。
+- run 的 token/cache 使用未持久化为逐 Run 事实；列表标记为不可用，SSE
+  在 F4-T4 提供逐调用 usage。
+- 逐 Run 的上下文 trace 尚未持久化；run 详情返回当前 snapshot。
+- 服务层 `start` 未内部串行化；控制面路由已加 per-Session 锁，绕过 HTTP
+  直接调用服务不在本批范围。
+- 多个适配器共享同一 `worldKey` 时，`openWorldProvider` 以首个
+  trustedSourceIds 缓存；由 F1 存储层负责，本批记录为限制。
+- 负向测试：任一状态变更路由都不含 `skill__execute` / Workspace 写入；
+  监视端口断言生命周期与只读视图调用期间 base implementation 调用为 0，
+  Workspace 写方法调用为 0。
+
+**评审结果**
+
+- Standards：第 1 轮 FAIL（未校验 create body、pause-interrupt 被
+  Driver 等待阻塞、缺少负向路由/端口断言、文档错位且 modelFor 描述不实）
+  → 已修复 → 增量复验中发现 3 个收尾项 → 补齐 → 待最终确认。
+- Spec：第 1 轮 FAIL（消息未走 `user_input`、缺少强制负向测试、部分
+  视图缺字段）→ 已修复 → **增量复验 PASS**。
+- Security：`BATCH 3 SECURITY: PASS — no critical/high`；Provider 密钥
+  未接线、lastError 路径外泄、resume 崩溃清理等已修复，其余 LOW 记录 → **增量复验 PASS**。
+
+### 批次 4（F4-T4）记录
+
+提交主题（预计）：`feat(control-plane): project session events over SSE`
+
+**修改**
+
+- `src/event-hub.ts`：按 Session（和部署全局）维护有界环形缓冲；全局单调
+  事件 id；`Last-Event-ID` 重放；缓冲被裁剪时发 `gap`；订阅按 scope
+  过滤；scope 数量有上限。
+- `src/stream-tickets.ts`：一次性短期 ticket（默认 30 s），绑定 Session
+  集合，一次性兑换，带上限。
+- `src/stream-routes.ts`：
+  - `POST /stream-ticket`（Bearer）签发 ticket；未知 Session 404；
+    `sessions` 形状/数量校验。
+  - `GET /stream?ticket=...` 使用 ticket（不放 URL token），校验请求的
+    Session 子集；`Last-Event-ID`/`since` 重放；`gap` 事件；心跳；
+    慢客户端积压超限断开；保留 `event: gap` 与注释心跳。
+- `src/session-events.ts`：SessionObserver → SSE 事实投影：
+  `model.call`、`context.built`、`tool.batch`、`event.decision`、
+  `execution.progress/result`、`world.ingest`、`skill.lifecycle`；
+  `session.state` 与 `adapter.health` 由生命周期回调投影。
+- `src/app.ts`：创建事件 hub/ticket；启动时附加 SessionObserver；
+  每 500 ms 轮询已提交 Run 事实，投影 `run.started`/`run.finished`/
+  `model.output`（含最终 assistant 文本）与 `driver.tick`（scheduled
+  trigger）；操作登记表投影 `package.lifecycle` 与 `gate.state`。
+- `src/server.ts`：新增 `stream-ticket` 路由鉴权模式、`RequestContext`
+  的 response/ticket 字段、`streaming` 结果哨兵；Bearer 仍在其他 API
+  路径前置。
+- `src/session-routes.ts`：生命周期回调 `onSessionLive` /
+  `onSessionState`。
+- 测试：`event-hub.test.ts`、`stream.test.ts`（真实 HTTP SSE：事件、
+  重放、gap、ticket 复用/越权/非法游标）、`stream-routes-unit.test.ts`
+  （慢客户端、已结束响应、重复关闭）、`session-events.test.ts`
+  （全部投影分支）。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| `tsc --noEmit`（control-plane） | 通过 |
+| `node --test`（control-plane） | 151/151 通过 |
+| 覆盖率（control-plane src） | line 99.59% / branch 96.55% / funcs 94.12% |
+
+**覆盖率例外**
+
+- `app.ts` branch 91.67 / funcs 85.71：装配/关闭防御回调与 health 分支。
+- `run-events.ts` branch 92.68 / funcs 90.0：trigger 防御形态、存储读取
+  失败与未覆盖的防御回调（reentrancy 已覆盖）。
+- `stream-tickets.ts` branch 93.75%：`redeem` 中“已过期但未被 prune 删除”
+  的分支不可达（prune 先删）。
+- `session-events.ts` branch 96.43%；其余新模块 100% 行/函数。
+
+**已知限制**
+
+- Run 生命周期由 `run-events.ts` 轮询已提交事实投影（覆盖 Driver 直接
+  发起的 Run）；允许最多一个轮询间隔的延迟。轮询带重入保护、只处理活动
+  阶段、仅在终态变化时读取 transcript，并清理已消失的 Run 状态。
+- `driver.tick` 从 `scheduled` trigger 的 Run 事实派生；心跳未触发 Run 时
+  没有单独的 tick 事件（记录为限制）。
+- `model.call` 的 TTFT、`context.built` 的逐来源 trace、`tool.batch` 的
+  参数摘要不在 core hook 载荷中，显式输出 `ttftMs/perSourceTrace/
+  argumentSummaries: null`，待 core 扩展。
+- `world.ingest` 只投影 accepted/duplicate/late/rejected/conflict 计数与
+  issue code，不转发原始观察批次。
+- 初始世界观察在 Observer 附加前可能已被 ingest，首个 `world.ingest`
+  事件可能缺失；后续观察正常投影。
+- 一次性 ticket 意味着浏览器 EventSource 重连必须重新签发 ticket。
+- SSE 心跳默认 15 s；进程关闭时等待中的流最多延续一个心跳周期，F4-T5
+  将加入显式流关闭。
+- 并发流上限默认 64；ticket 上限 1000；环缓冲按事件数与 scope 数有界。
+- `skill.lifecycle` 事件由 F3a §3.5 要求进入 F4 SSE，属该合同的扩展。
+
+**评审结果**
+
+- Standards：第 1 轮 FAIL（原始世界批次入环、replay TDZ、轮询成本、
+  post-commit 500、tracker 覆盖数字）→ 已修复 → **增量复验 PASS**。
+- Spec：第 1 轮 FAIL（run 字段、TTFT/逐来源 trace/工具参数缺失、
+  `sessions=a,b`、快速 Run 丢 finished）→ 已修复/记录显式 null 与限制
+  → **增量复验 PASS**。
+- Security：`BATCH 4 SECURITY: PASS — no critical/high`；`__global__`
+  scope 冲突、轮询成本、错误原文/提示文本泄露、流数量无上限已修复 →
+  **增量复验 PASS**。
+
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design; differential-review
+- Reason for specialized review: new SSE subsystem and one-time ticket auth;
+  event data exposure and stream resource bounds
+- Review rounds: 2 (+ two delta verification rounds)
+- Findings fixed: 15
+- Remaining findings: none blocking; documented limitations above
+- Final result: PASS
+```
+
+### 批次 5（F4-T5）记录
+
+提交主题（预计）：`feat(control-plane): add serve CLI, recovery and supervisor`
+
+**修改**
+
+- `src/cli.ts`：
+  - `ludens serve --data <dir> --catalog <file> [--host] [--port] [--allow-remote]
+    [--static] [--no-auth] [--no-recover] [--no-reclaim-lock]
+    [--heartbeat-file]`；布尔标志拒绝内联值（`--no-auth=false` 不得静默
+    关闭鉴权）；`--port` 校验为 0–65535 的整数；
+  - catalog 只按操作员给出的路径显式 `import()`，只接受默认导出的非空
+    模块数组，不读取 manifest 路径、不运行时安装；
+  - 未显式 `--static` 时，若仓库内 `apps/console/dist` 存在则默认作为静态
+    控制台目录；不存在时保持纯 API；
+  - 首次启动生成/复用 console token（不输出 token 本身）；`--no-auth`
+    仅显式本地调试时关闭鉴权（偏离默认，须在操作手册标注）；
+  - 共享审计日志：HTTP 写请求与异步操作完成都写入同一 JSONL；
+  - `createControlPlaneApp` → `recoverSessions()` → HTTP 服务；恢复日志
+    逐 Session 报告成功/失败；
+  - stale registry lock 回收遵守存储层单写者契约：先获取
+    `<lock>.reclaim` 守卫（`wx`，10 s 过期，内容含 nonce），再对被检
+    文件执行 `rename` 到唯一临时路径，校验移动后的 inode/dev 与内容仍
+    等于检查时的快照；不一致时用硬链接无覆盖地恢复原锁。格式损坏、
+    PID 非安全整数、PID 存活或任何歧义一律 fail closed；守卫存在与文件
+    被并发替换的窗口通过 inode/内容校验避免误删新锁；
+  - heartbeat 初次写入失败使启动失败并回收资源；周期写入失败逐次写入
+    stderr，由 supervisor 的停滞检测重启；
+  - 启动在 audit/app/server 创建后任一环节失败时，逆序关闭 server、
+    app（释放 registry lock）、audit；
+  - SIGINT/SIGTERM：关闭 HTTP（先在途响应 drain，超时后销毁长连接）、
+    `app.close()`（gate close → 等待 Run/异步操作 → 关闭 Session →
+    关闭存储）、最后关闭审计；关闭流程对任一环节失败仍执行后续资源释放；
+  - Windows 的 SIGTERM 为 TerminateProcess，语义在限制中记录。
+- `src/app.ts`：
+  - `close()` 先 `gate.runExclusive` 关闭闸门并在有界时间内等待活动 Run
+    与异步操作，再关闭 Session/存储；闸门超时或首次关闭中途失败时允许
+    重试关闭，避免残留 registry lock；
+  - 新增 `states` 注入接缝（观察 recovering → running）与
+    `gateTimeoutMs`（关闭超时测试）；`audit` 注入保持。
+- `src/server.ts`：`close()` 先停止接受连接并 `closeIdleConnections()`，
+  允许在途响应在 `shutdownDrainMs`（默认 5 s）内完成，超时后
+  `closeAllConnections()` 销毁 SSE/长连接，再等待关闭完成。
+- `src/operations.ts`：新增 `waitForIdle(timeoutMs)`，关闭时等待在途包
+  操作结束。
+- `scripts/supervise.mjs`：
+  - 心跳停滞/缺失、退出码 75、非零退出、信号退出均重启；
+  - supervisor 主动重启时设置 `restarting`，因此 CLI 对 SIGTERM 的
+    优雅退出 0 不会被误判为“停止监督”；
+  - 重启退避 1 s 起指数增长至 30 s，稳定运行 60 s 后重置；
+  - SIGINT/SIGTERM：先 SIGTERM，宽限（默认 90 s，可
+    `--shutdown-grace-seconds` 配置）后 SIGKILL，再退出 0；有界预关闭预算
+    为 HTTP drain 5 s + 闸门 30 s + Driver 每 Session 最多 30 s + 异步
+    操作 10 s（约 75 s）；其后的 `sessions.close()`/`stores.close()` 无
+    超时，极端关闭可能超过 90 s 并被升级，下次启动回收 stale lock；
+  - 同时以 `exitCode` 与 `signalCode` 判定子进程已退出，避免 Windows
+    信号退出导致的重复重启。
+- `examples/control-plane/adapters.catalog.ts`：静态 gridworld catalog 示例。
+- 测试：`cli.test.ts`（真实进程：health、锁冲突、SIGKILL 后恢复与离线
+  区间）、`cli-main.test.ts`（安全 stale-lock 回收、守卫新鲜/过期/损坏/
+  目录、非法 PID、锁目录、启动失败资源回收、周期 heartbeat 失败、恢复
+  成功/失败日志）、`cli-args.test.ts`（参数校验、默认静态目录、main 错误
+  分支、shutdown/信号处理器）、`recovery.test.ts`（running/paused/
+  stopped/broken，并断言 `recovering` 先于 `running` 写入）、
+  `app-close.test.ts`（幂等关闭、关闭重试、闸门超时、构建失败释放存储）、
+  `supervisor.test.ts`（75、崩溃、心跳缺失、心跳停滞、SIGKILL 升级）、
+  `server.test.ts`（在途响应 drain 与超时销毁）。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| `tsc --noEmit`（control-plane） | 通过 |
+| `node --test`（control-plane） | 182 用例：181 通过，1 跳过（Windows SIGKILL 升级） |
+| 覆盖率（control-plane src） | line 99.06% / branch 95.75% / funcs 90.56% |
+| `cli.ts` | 93.77 / 88.76 / 64.29 |
+| `app.ts` | 100.00 / 90.83 / 85.19 |
+| `server.ts` | 97.71 / 98.16 / 96.55 |
+| `operations.ts` | 100.00 / 100.00 / 100.00 |
+
+**覆盖率例外**
+
+- `cli.ts` 101–114、130–131、143–145、185–186、191–192、214–215、221–222、239–240：
+  stale-lock 回收中只有并发替换/移动失败或守卫被并发接管的竞态窗口；已由
+  inode/内容校验与 fail-closed 处理，但无法在单进程测试中确定性注入。
+- `cli.ts` 483–484：heartbeat 定时器已建立后、返回前发生异常的防御清理；
+  当前调用路径在定时器建立后不再抛出。
+- `cli.ts` 531、537–539：信号回调转发与 `main` 的“保持服务”等待；前者已
+  通过 `createSignalHandlers`/`createShutdown` 单元覆盖，后者必须有真实
+  服务循环，仅子进程生命周期覆盖（V8 子进程覆盖率不合并）。
+- `app.ts` 剩余分支：闸门超时后关闭重试的错误传播与恢复报告的错误路径
+  属防御性分支；关闭主路径与重试路径已覆盖。
+- `server.ts` 611–626：`handle` 自身抛错的最后兜底（正常路由错误在
+  `mapError` 内处理），属防御性分支。
+
+**已知限制**
+
+- Windows 的 `child.kill("SIGTERM")`/Ctrl 关闭走 TerminateProcess，CLI 的
+  SIGTERM 处理只在 POSIX 语义下可验证；CLI 测试在 Windows 接受信号退出。
+- stale lock 回收只处理“JSON 中 PID 是安全整数且已死亡”的锁；格式损坏、
+  PID 存活、非普通文件、超过 4 KiB 或任何歧义一律 fail closed，由操作员
+  确认后手动删除。守卫与 inode/内容校验在正常路径上消除了误删新锁；
+  若守卫恰好在 10 s 过期、另一启动者同时替换锁定文件、且被移动的活锁
+  无法无覆盖恢复，则原持有者与新启动者可能同时认为持有锁（丢失锁窗口，
+  非正常路径）。此时应停止两个进程并检查 `.stale-*` 后人工恢复。
+  并发回收时未取得守卫的启动者 fail closed。
+- supervisor 的心跳来自 CLI 的 `--heartbeat-file`；未配置 heartbeat 时
+  只做崩溃/退出码重启。重启无次数上限，仅指数退避，持续崩溃由操作员
+  观察 stderr。
+- 单进程 v1：所有 Session 在同一进程中；远程部署/TLS 不在本阶段。
+- `recoverSessions` 逐 Session 恢复，失败会报告但不阻止其他 Session。
+- 本地信任模型：state/spec/provider 密钥文件按 0600 保存但不做完整性
+  校验；篡改后恢复会触发 Agent/适配器活动。`--no-recover` 是缓解手段。
+
+**评审**：
+
+- Standards：第 1 轮 FAIL（supervisor 心跳重启被 SIGTERM→0 抵消、
+  stale-lock read-then-delete 违反单写者契约、覆盖率声明不实、
+  recovering→running 未断言）→ 修复 → 2 轮增量复核
+  → **BATCH 5 STANDARDS: PASS**。剩余仅为非阻塞测试形态/类型断言小项。
+- Spec：第 1 轮 FAIL（关闸/在途操作、启动失败资源泄漏、恢复过渡、
+  静态控制台默认接线、`--no-auth` 偏离说明）→ 修复 → 2 轮增量复核
+  → **BATCH 5 SPEC: PASS**。关闭顺序、启动清理、恢复、静态目录与鉴权
+  均已复核。
+- Security：`BATCH 5 SECURITY: PASS — no critical/high`；Medium
+  stale-lock TOCTOU 已按存储契约重写（守卫 + rename + inode/内容校验 +
+  硬链接恢复），Low 项（布尔内联值、PID 校验、supervisor 退避/SIGKILL
+  升级、heartbeat 错误、关闭 finally、大文件读取上限）已修复 → 2 轮
+  增量复核 **PASS**。残余为本地信任模型下的窄竞态窗口，已记录。
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: differential-review
+- Reason for specialized review: local auth, stale registry lock/PID
+  handling, startup/shutdown resource release, supervisor signal handling
+- Review rounds: 4 (+ four delta verification rounds)
+- Findings fixed: 16
+- Remaining findings: none blocking; non-blocking test-shape smells and
+  documented local-trust/race limitations
+- Final result: PASS
+```
+
+
+### 批次 6（F4-T6）记录
+
+提交主题（预计）：`docs(control-plane): document the HTTP and SSE API`
+
+**修改**
+
+- 新增 `docs/extensions/control-plane-api.md`（英文操作手册）：
+  - 进程与配置：`ludens serve` 全部参数、配置优先级、环境变量、数据目录
+    文件、token/Host 校验、`--no-auth` 本地调试偏离、静态控制台默认目录、
+    恢复、锁冲突与 stale-lock 回收、SIGINT/SIGTERM 关闭顺序；
+  - 传输约定：Bearer 鉴权、`Idempotency-Key` 语义、`HEAD`、请求大小、
+    分页、错误信封、审计与脱敏、请求 ID；
+  - 全部端点：health、adapters（含 202 异步操作及可观察完成方式）、
+    providers、profiles、sessions（生命周期、operator message、next-mode、
+    interrupt、runs/run 详情、executions、world、skills、workspace、
+    reflexes），逐项列出参数、副作用、错误码与只读边界；
+  - SSE：ticket 交换、一次性/30 s/作用域、`Last-Event-ID` 补发、gap、
+    keepalive、并发上限、慢客户端断开，以及全部事件类型的数据模式；
+  - 恢复/关闭/supervisor 操作说明、已知限制（Windows SIGTERM、本地信任、
+    单进程 v1、极端关闭可能超过宽限）。
+- `docs/tasks/framework-integration/README.md`：F4 复审期间保持“进行中”，
+  评审 PASS 后在本提交内改为“已完成”，记录批次 1–5 提交与操作手册路径；
+  只暂存本任务的 F4 行，保留其他终端未提交的 F3a 修改。
+- 本 tracker：批次 5 状态/提交哈希、批次 6 记录。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| 文档端点与路由表交叉核对 | 40 个路由（health 1、adapters 9、providers 6、profiles 5、sessions 17、streams 2）逐项覆盖 |
+| SSE 事件类型与 `ControlEventType` 交叉核对 | 17 种（含 `gap`）全部列出 |
+| 错误码/鉴权/配置与源码抽查 | 已修正 reviewer 指出的 actor、重复 Session 码、provider revision、ticket、`context.built`、关闭预算等偏差；逐端点错误码见手册 §3 汇总表 |
+| 代码变更 | 无（仅文档）；批次 5 提交后工作树中本批次仅 README、API 手册与 tracker |
+
+**评审**
+
+- Standards：第 1 轮 FAIL（actor、重复 Session 码、provider revision、
+  `context.built`、关闭预算、Windows/本地信任缺失、tracker 验证声明不实
+  等）→ 修复 → 2 轮增量复核 → **BATCH 6 STANDARDS: PASS**。
+- Spec：第 1 轮 FAIL（逐端点错误码不完整、生命周期错误语义、ticket 示例、
+  SSE payload、关闭预算、代码变更披露）→ 修复 → 2 轮增量复核
+  → **BATCH 6 SPEC: PASS**。
+- 修复后复核：40 个路由、17 种 SSE 事件全部覆盖；provider check 成功/
+  失败结构、PUT 缺失资源码、Session start/resume 组装错误码、关闭预算
+  （约 75 s 有界预关闭 + 无界 Session/Store 关闭）与源码一致；tracker
+  验证声明改为按源码抽查，README/tracker 状态在本提交内一致。
+- 无代码变更：批次 5 提交后 supervisor 保持 90 s 默认，工作树无代码 diff。
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: none (documentation-only batch)
+- Reason for specialized review: not applicable
+- Review rounds: 3
+- Findings fixed: 16
+- Remaining findings: none blocking; summarized package.lifecycle result and
+  grouped lifecycle rows are non-blocking documentation simplifications
 - Final result: PASS
 ```

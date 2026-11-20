@@ -279,7 +279,7 @@ Worktree：
 | F2 | 已完成（本批提交） | `docs/integration/F2-execution-tracker.md` | D2 = A；操作手册 `docs/extensions/package-lifecycle-operation-manual.md`；批次 1–4 提交哈希见 tracker，批次 5 与本状态同一提交 |
 | F3 | 已完成 | `19258a5` | 批次 1–5 提交；详见 `docs/tasks/framework-integration/F3-session-service.md` §7 |
 | F3a | 未开始 | — | D5 技能生命周期 Hook |
-| F4 | 未开始 | — | D6 = 单进程 v1 |
+| F4 | 已完成（本批提交） | `f9ece43` | 批次 1–5：`f9ece43`、`7f5fdb1`、`f504352`、`f681348`、`2376116`；API/操作手册 `docs/extensions/control-plane-api.md`；D6 = 单进程 v1 |
 | F5 | 未开始 | — | D7 已采纳 |
 | F6 | 未开始 | — | — |
 | C0–C2 | 已完成 | `4eabcbc` | ADR 0030；基线见 `evidence/cache-baseline.md`；Run 内 90% 指标口径待负责人确认 |

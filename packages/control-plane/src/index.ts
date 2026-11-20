@@ -14,3 +14,5 @@ export * from "@ludens/control-plane/profile-routes";
 export * from "@ludens/control-plane/provider-routes";
 export * from "@ludens/control-plane/providers";
 export * from "@ludens/control-plane/server";
+export * from "@ludens/control-plane/session-events";
+export * from "@ludens/control-plane/session-routes";
