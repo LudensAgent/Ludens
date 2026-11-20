@@ -1,0 +1,124 @@
+# Minecraft 参考适配器部署手册（F6-T4）
+
+| 项目 | 内容 |
+|---|---|
+| 范围 | 把 `@ludens/minecraft-adapter` 作为静态链接模块加入控制面部署 |
+| 设计基线 | `docs/tasks/framework-integration/F6-adapter-injection-and-acceptance.md` F6-T4 |
+| 契约 | `docs/architecture/l3-composition-and-trust-boundary.md` §2–§4；`docs/architecture/l3-game-integration-package-spec.md` |
+| 适配器 | `E:/LudensAgent/curio-minecraft-adapter`（`feature/framework-integration`） |
+| 状态 | 代码接入与部署手册完成；真实服务器 E4 / 真实模型 E5 未运行（§6） |
+
+本手册描述操作者如何把 Minecraft 适配器装入一个**已有**的 Ludens
+部署，并在网页端完成安装、启用与新建 Session。它不规定 Agent 选择什么
+目标或策略，也不授予任何执行权限。
+
+> 安装、启用与新建 Session 都不会创建 grant，也不会自动启动 Run。
+> 只有操作者启动 Session 且 Agent 自己调用 `skill__execute` 时，适配器
+> 才执行动作。
+
+## 1. 信任边界
+
+- 适配器运行时是**随宿主构建静态 import 的 builtin 代码**。网页端不能
+  安装代码；新增模块需要修改依赖并重启（L3-E §4、D2 = A）。
+- `ludens.game.json` 只提供数据。manifest 不能声明自己可信；Loader 会
+  校验身份、路径、schema 与 integrity。
+- 适配器内部不注册 L6。Host 只接收组合层从 L6 注册结果构建的
+  可信 `BaseImplementationCatalogInput`。
+
+## 2. 构建适配器工件
+
+在 `E:/LudensAgent/curio-minecraft-adapter`：
+
+```bash
+# 1. 从固定 Ludens 提交生成五包契约工件（含 composition）。
+node scripts/build-contract-artifacts.mjs
+
+# 2. 编译并打包适配器。
+npm run build
+npm test
+npm run typecheck
+npm pack --pack-destination .
+```
+
+产物：`ludens-minecraft-adapter-0.1.0.tgz`。该 tarball 内的
+`dist/module.js`、`dist/operations/port.js` 与 `assets/ludens.game.json`
+即部署使用的工件。契约提交记录在
+`docs/tasks/minecraft-adapter-migration.md` §27.1。
+
+## 3. 把模块加入部署目录
+
+在部署目录（与 `@ludens/*` 包同一 `node_modules` 解析范围）：
+
+```bash
+npm install --save-exact <path-to>/ludens-minecraft-adapter-0.1.0.tgz
+```
+
+创建或修改部署的静态目录文件，例如：
+
+```ts
+// examples/control-plane/adapters.catalog.minecraft.ts is the template.
+import { defineAdapterCatalog } from "@ludens/composition/packages";
+import { minecraftAdapterModule } from "@ludens/minecraft-adapter/module";
+
+export default defineAdapterCatalog([minecraftAdapterModule]);
+```
+
+同一部署可以同时包含其它适配器；`moduleId` 必须唯一。
+
+## 4. 启动控制面
+
+```bash
+ludens serve --data <data-dir> --catalog <path>/adapters.catalog.minecraft.ts
+```
+
+启动时控制面会：
+
+1. 导入 catalog（静态模块）；
+2. 用 Package Loader 校验 `ludens.game.json`、资产路径与 integrity；
+3. 计算 module / manifest digest，写入目录视图。
+
+任一步失败时控制面抛出 `AdapterCatalogError`、在启动日志中报告并以非零
+状态退出；该进程内的目录页不会出现。修复 catalog 后重启。
+
+## 5. 网页端流程
+
+1. **预检/安装**：导入 34 篇知识、6 个数据合同、1 个事件合同
+   （`player.death`）与 3 个 base skill 声明。安装不创建 Session、不启动
+   Run、不授予 grant。
+2. **启用**：操作者写入 allowlist（`packageId + packageVersion + adapterId
+   + runtimeVersion + digest`）。
+3. **Agent 档案**：配置人格与 fast/deliberate 两套模型；不决定何时使用
+   哪套。
+4. **新建 Session**：选择已启用适配器，填写连接参数：
+
+   ```json
+   { "host": "127.0.0.1", "port": 25565, "username": "Ludens", "version": "1.20.1" }
+   ```
+
+   初始目标可选；它是建议，Agent 可以修改或放弃。
+5. **启动**：控制面创建 `MindRuntimeInst`，Host 打开连接、发布首份观察、
+   开启事件源。
+
+## 6. 验收状态与证据边界
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 模块身份、connectionSchema、Host/Lease | 通过 | 适配器 `test/module.test.ts`、`test/conformance.test.ts` |
+| 一致性套件 C1–C11 | 适用检查通过 | minecraft；C4 因现有 base skill 不报告进度而 skip |
+| 安装 / 启用 / 新建 Session（离线步骤） | 未在部署中执行 | 不连接游戏服务器；创建只校验 `connectionSchema`，启动才建立连接 |
+| Session 启动 / 真实连接 | 未执行 | 需要 Minecraft Java 1.20.1 / Java 17 测试服 |
+| E4 真实动作验证 | 未运行 | 见 F6-T5（由操作者执行） |
+| E5 真实模型自驱 | 未运行 | 见 F6-T6（由操作者执行） |
+
+「适配器测试通过」不等于「端到端验收通过」。真实服务器上的安装、连接、
+动作与恢复证据必须单独记录。
+
+## 7. 已知限制
+
+- 当前只声明 3 个 base skill（`block.mine`、`block.place`、`move.step`）；
+  navigation 与 capabilities 尚未作为 base skill 声明。
+- 现有 base skill 没有普通 progress reporter，因此 C4（进度回放）在
+  minecraft 上 skip；这不是通过。
+- 在线换 owner（同一 Session 热重连）由 Host 的 `reconnect()` 提供，
+  composition 何时调用它仍由部署的 supervisor 决定。
+- 离线期间的时间与变化标为 unknown，不写成 Agent 经历。

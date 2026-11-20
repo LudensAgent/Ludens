@@ -863,10 +863,24 @@ export class GridworldHost implements GameAdapterHost {
       (fault === "unknown" || fault === "disconnect") &&
       result.status === "completed"
     ) {
+      const detail =
+        fault === "disconnect"
+          ? "the connection ended before the outcome was confirmed"
+          : "the outcome could not be confirmed";
+      // An unconfirmed boundary must not keep the completed claim: the output
+      // is no longer trustworthy and the effect boundary is unknown.
       result = {
-        ...result,
+        operationId: result.operationId,
         status: "unknown",
-        summary: `${result.summary}; outcome was not confirmed before disconnect`,
+        summary: `${result.summary}; ${detail}`,
+        observedAt: result.observedAt,
+        evidence: result.evidence,
+        consumedEffects: result.consumedEffects,
+        effectsKnown: false,
+        error: {
+          code: "outcome_unconfirmed",
+          message: "the effect boundary was not confirmed",
+        },
       };
     }
 
