@@ -129,6 +129,7 @@ interface CapabilityDescriptor {
 const provider = createSkillCapabilityProvider({
   id: "skills",
   discovery,                         // 已绑定可信 RegistryContext
+  contractResolver,                  // 可选：可信契约查找，用于按需读取 inputContract
   executionToolName: "skill__execute", // 可信组合配置，不能从 skillId 猜测
   // compatibility: "compatible_or_unknown"（默认）或 "all"（诊断）
 });
@@ -150,6 +151,28 @@ const provider = createSkillCapabilityProvider({
   `decodeSkillDocumentId` 映射回四字段 `SkillRef`；P7 回传的 namespaced
   document/reference identity 会被解包，entry identity 与跨 provider
   identity 被拒绝。
+- 注入可信 `contractResolver` 后，精确读取可带 `section: "inputContract"`，
+  按该 Skill 文档声明的 `inputContract` 引用取回结构契约。返回内容逐层列出
+  必填/可选字段、嵌套对象、数组元素与 `maxItems`、额外字段规则，并标记
+  `Constraint source: trusted skill input contract`；该投影只描述契约形状，
+  不含枚举、范围、单位或操作建议。
+- 契约内容按 UTF-16 代码单元分页（不会拆分代理对）。单页上限为
+  `min(maxSummaryChars, 本次 read 的 maxReadChars, maxResponseBytes, 3000)`；
+  在代理对边界上最多多保留 1 个码元。`maxReadChars` 必须至少为 2，更小的
+  上限无法在不拆分代理对的情况下表示一页，读取返回 `invalid_input`。
+  极小的 `maxResponseBytes` 可能因响应序列化开销触发资源层截断并丢失
+  `nextCursor`；请使用默认值或保证预算足够覆盖单页与 metadata。
+  `truncated` + `nextCursor` 可继续读取，继续时必须重复
+  `section: "inputContract"`。cursor 绑定契约 id/version 与 Skill
+  contentHash；可信 resolver 必须保证同一 `(id, version)` 返回相同结构，
+  否则分页偏移可能失配。
+- `inputContract` section 仍以 Skill 的 `version` / `contentHash` 为锚；
+  契约缺失、身份不符或 resolver 失败返回 `provider_unavailable`，其他
+  section 返回 `unsupported_operation`。未注入 resolver 时整份文档读取
+  不会声明 `inputContractSection`；即使声明，它只表示该 Provider 支持
+  此 section，不表示当前文档的契约一定可读。
+- Adapter 的枚举/范围约束（例如方向枚举和距离范围）来自 Adapter 操作手册，
+  需由安装管线接入知识资产；Provider 不硬编码游戏规则。
 - 默认 `compatible_or_unknown` 过滤 incompatible；`all` 用于诊断。
   `completeness: "complete"` 只表示本页读取成功，不表示目录已穷尽。
 - 诊断消息有界，来源为可信的 in-repo Discovery 错误；不包含凭证、原始

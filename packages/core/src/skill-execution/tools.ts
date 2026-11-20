@@ -32,7 +32,27 @@ function bounded(content: string): string {
   return content.length <= 2_000 ? content : `${content.slice(0, 1_997)}...`;
 }
 
-function resolutionError(result: Exclude<ResolveResult, { status: "resolved" }>): ExecutionError {
+type ResolutionFailure = Exclude<ResolveResult, { status: "resolved" }>;
+
+/**
+ * The first diagnostic that belongs to the invocation inputs, rendered beside
+ * the stable error text. The Agent needs the field path to correct its input;
+ * the full diagnostic list stays in structured details.
+ */
+function inputDiagnosticSuffix(
+  diagnostics: ResolutionFailure["diagnostics"],
+): string {
+  const first = diagnostics.find(
+    (diagnostic) =>
+      diagnostic.path === "inputs" ||
+      diagnostic.path.startsWith("inputs."),
+  );
+  return first === undefined
+    ? ""
+    : ` at ${first.path}: ${first.message}`;
+}
+
+function resolutionError(result: ResolutionFailure): ExecutionError {
   const code =
     result.status === "denied"
       ? "permission_denied"
@@ -41,7 +61,7 @@ function resolutionError(result: Exclude<ResolveResult, { status: "resolved" }>)
         : "invalid_input";
   return new ExecutionError(
     code,
-    `skill resolution ${result.status}: ${result.code}`,
+    `skill resolution ${result.status}: ${result.code}${inputDiagnosticSuffix(result.diagnostics)}`,
     {
       details: {
         resolutionStatus: result.status,

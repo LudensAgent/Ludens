@@ -236,7 +236,7 @@ export function dataSchemaAtPath(
   return current;
 }
 
-function isOptional(
+export function isOptionalField(
   schema: Extract<SkillDataSchema, { type: "object" }>,
   name: string,
 ): boolean {
@@ -306,7 +306,7 @@ export function validateDataValue(
       for (const [name, fieldSchema] of Object.entries(schema.fields)) {
         const present = Object.hasOwn(value, name);
         if (!present) {
-          if (!isOptional(schema, name)) {
+          if (!isOptionalField(schema, name)) {
             throw failure("contract_mismatch", `${path}.${name}`, "is required");
           }
           continue;
@@ -364,14 +364,14 @@ export function assertSchemaAssignable(
     }
     for (const [name, fieldSchema] of Object.entries(expected.fields)) {
       const actualField = actualFields[name];
-      const expectedOptional = isOptional(expected, name);
+      const expectedOptional = isOptionalField(expected, name);
       if (actualField === undefined) {
         if (!expectedOptional) {
           throw failure("contract_mismatch", `${path}.${name}`, "is required");
         }
         continue;
       }
-      if (!expectedOptional && isOptional(actual, name)) {
+      if (!expectedOptional && isOptionalField(actual, name)) {
         throw failure(
           "contract_mismatch",
           `${path}.${name}`,
@@ -497,7 +497,7 @@ export function validateExpressionRecord(
   for (const [name, fieldSchema] of Object.entries(expected.fields)) {
     const expression = expressions[name];
     if (expression === undefined) {
-      if (!isOptional(expected, name)) {
+      if (!isOptionalField(expected, name)) {
         throw failure("contract_mismatch", `${path}.${name}`, "is required");
       }
       continue;
