@@ -227,3 +227,57 @@
 }
 .fieldError { color: var(--critical); }
 .usageDetails { grid-column: 1 / -1; }
+
+.traceSplit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: .85rem;
+  align-items: start;
+}
+
+.tracePane {
+  display: grid;
+  gap: .45rem;
+  align-content: start;
+  min-width: 0;
+}
+
+.traceMessage {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: .5rem .6rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.traceBody {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: .76rem;
+  max-height: 22rem;
+  overflow: auto;
+}
+
+.traceRow {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.traceRow button {
+  flex: 1;
+  text-align: left;
+  min-width: 0;
+}
+
+.traceSelected {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px) {
+  .traceSplit { grid-template-columns: minmax(0, 1fr); }
+}

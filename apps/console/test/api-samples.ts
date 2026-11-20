@@ -81,6 +81,46 @@ export const sessionDetailSample = {
   limits: { maxRunsPerHour: 120, maxTokensPerHour: null, maxCostPerDay: null },
 };
 
+export const llmTraceSummarySample = {
+  callId: "mcall_1",
+  at: "2026-11-21T00:00:00.000Z",
+  atMs: 1,
+  model: "fast-model",
+  messageCount: 2,
+  toolCount: 1,
+  maxOutputTokens: 256,
+  durationMs: 12,
+  status: "success",
+  runId: "run-1",
+  turnId: "turn-1",
+};
+
+export const llmTraceDetailSample = {
+  summary: llmTraceSummarySample,
+  input: {
+    requestId: "mcall_1",
+    model: "fast-model",
+    messages: [
+      { role: "system", content: "You are Curio." },
+      { role: "user", content: "Look around and decide." },
+    ],
+    tools: [{ name: "resource__query", description: "query", parameters: {} }],
+    maxOutputTokens: 256,
+  },
+  output: {
+    content: "I will check the world state first.",
+    reasoningContent: "The player is idle; inspect position before moving.",
+    toolCalls: [
+      {
+        id: "call-1",
+        name: "resource__query",
+        arguments: { source: "worldState", query: "position" },
+      },
+    ],
+    finishReason: "tool_calls",
+  },
+};
+
 export const runSample = {
   id: "run-1",
   turnId: "turn-1",
@@ -181,6 +221,12 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/executions")) return { items: [] };
   if (path.endsWith("/skills")) return { items: [] };
   if (path.endsWith("/reflexes")) return { items: [] };
+  if (/\/sessions\/[^/]+\/llm-traces$/.test(path)) {
+    return { items: [llmTraceSummarySample] };
+  }
+  if (/\/sessions\/[^/]+\/llm-traces\/[^/]+$/.test(path)) {
+    return llmTraceDetailSample;
+  }
   if (path.endsWith("/sessions")) {
     return method === "GET" ? { items: [] } : sessionStateSample;
   }

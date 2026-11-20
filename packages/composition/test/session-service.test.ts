@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -3225,6 +3225,58 @@ describe("SessionService", () => {
         assert.equal(await fx.service.spec("missing"), null);
         assert.equal(await fx.service.driverPort("missing"), null);
         assert.equal(await fx.service.driverPort("missing"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("records LLM traces only when the debug switch is enabled", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ debug: { llmTrace: true } }));
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const run = await port.runtime.run({
+          trigger: { type: "user_input", content: "Inspect the surroundings." },
+        });
+        assert.equal(run.status, "completed");
+        const traceRoot = join(
+          fx.dataDir,
+          "sessions",
+          "session-1",
+          "llm-traces"
+        );
+        const calls = await readdir(traceRoot);
+        assert.ok(calls.length > 0);
+        const files = await readdir(join(traceRoot, calls[0]!));
+        assert.deepEqual(files.sort(), [
+          "input.json",
+          "meta.json",
+          "output.json",
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "Inspect the surroundings." },
+        });
+        assert.equal(
+          existsSync(
+            join(fx.dataDir, "sessions", "session-1", "llm-traces")
+          ),
+          false
+        );
       } finally {
         await fx.cleanup();
       }

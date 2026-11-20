@@ -18,6 +18,8 @@ import type {
   ConnectionSchemaResponse,
   ExecutionView,
   HealthResponse,
+  LlmTraceDetailView,
+  LlmTraceSummaryView,
   PackageDetailView,
   Paginated,
   PlanOutcomeView,
@@ -38,6 +40,8 @@ import type {
 import { API_PREFIX } from "@ludens/console/api/contract";
 import {
   parseAuditPage,
+  parseLlmTraceDetail,
+  parseLlmTraceList,
   parseCatalogEntry,
   parseConnectionSchema,
   parseExecution,
@@ -124,7 +128,10 @@ export interface ProviderSecretInput {
 
 /** Mutable Session fields. Identity fields are fixed by the Session route. */
 export type SessionUpdateView = Partial<
-  Pick<SessionSpecView, "connection" | "brief" | "limits" | "grants" | "driver">
+  Pick<
+    SessionSpecView,
+    "connection" | "brief" | "limits" | "grants" | "driver" | "debug"
+  >
 >;
 
 export interface ApiClient {
@@ -246,6 +253,16 @@ export interface ApiClient {
     sessionKey: string,
     options?: WriteOptions
   ): Promise<{ readonly removed: boolean }>;
+  listLlmTraces(
+    sessionKey: string,
+    limit?: number,
+    options?: RequestOptions
+  ): Promise<{ readonly items: readonly LlmTraceSummaryView[] }>;
+  getLlmTrace(
+    sessionKey: string,
+    callId: string,
+    options?: RequestOptions
+  ): Promise<LlmTraceDetailView>;
   startSession(
     sessionKey: string,
     options?: WriteOptions
@@ -728,6 +745,24 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}`,
         parseRemoved,
         writeOptions(options)
+      );
+    },
+    listLlmTraces(sessionKey, limit, options) {
+      return request<{ items: readonly LlmTraceSummaryView[] }>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/llm-traces${
+          limit === undefined ? "" : `?limit=${limit}`
+        }`,
+        parseLlmTraceList,
+        readOptions(options)
+      );
+    },
+    getLlmTrace(sessionKey, callId, options) {
+      return request<LlmTraceDetailView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/llm-traces/${encodeURIComponent(callId)}`,
+        parseLlmTraceDetail,
+        readOptions(options)
       );
     },
     startSession(sessionKey, options) {

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import type { AdapterCatalog } from "@ludens/composition/packages";
@@ -74,6 +77,7 @@ function build(options: {
   readonly onSessionLive?: () => Promise<void>;
   readonly onSessionStopped?: () => Promise<void>;
   readonly updateSession?: (spec: unknown) => unknown;
+  readonly dataDir?: string;
   readonly updateResult?: SessionStateRecord;
   readonly deleteSession?: () => Promise<void>;
   readonly deleteFails?: boolean;
@@ -278,7 +282,7 @@ function build(options: {
     driver,
     stores,
     catalog,
-    dataDir: ".",
+    dataDir: options.dataDir ?? ".",
     ...(options.onSessionLive === undefined
       ? {}
       : { onSessionLive: options.onSessionLive }),
@@ -326,12 +330,20 @@ describe("session route edge cases", () => {
     const result = await route.handler(
       context(
         route.params,
-        { session: { limits: { maxRunsPerHour: 5 } } },
+        {
+          session: {
+            limits: { maxRunsPerHour: 5 },
+            debug: { llmTrace: true },
+          },
+        },
         "PUT"
       )
     );
     assert.equal(result.status, 200);
-    assert.deepEqual(received, { limits: { maxRunsPerHour: 5 } });
+    assert.deepEqual(received, {
+      limits: { maxRunsPerHour: 5 },
+      debug: { llmTrace: true },
+    });
   });
 
   it("sanitizes a preserved Session error on PUT", async () => {
@@ -844,5 +856,85 @@ describe("session route edge cases", () => {
     const pause = handler("POST", "/api/v1/sessions/:sessionKey/pause");
     await pause.handler(context(pause.params, undefined));
     assert.deepEqual(pauseCalls, [{ interrupt: false }]);
+  });
+});
+
+describe("LLM trace routes", () => {
+  it("lists and reads recorded traces on demand", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-trace-route-"));
+    try {
+      const callDir = join(dir, "sessions", "s1", "llm-traces", "mcall_1");
+      await mkdir(callDir, { recursive: true });
+      await writeFile(
+        join(callDir, "input.json"),
+        JSON.stringify({ messages: [{ role: "user", content: "hi" }], tools: [] })
+      );
+      await writeFile(
+        join(callDir, "output.json"),
+        JSON.stringify({ content: "hello", finishReason: "stop" })
+      );
+      await writeFile(
+        join(callDir, "meta.json"),
+        JSON.stringify({
+          callId: "mcall_1",
+          at: "2026-11-21T00:00:00.000Z",
+          atMs: 1,
+          model: "fast",
+          messageCount: 1,
+          toolCount: 0,
+          maxOutputTokens: 8,
+          durationMs: 2,
+          status: "success",
+        })
+      );
+      const harness = build({ dataDir: dir });
+      const listRoute = harness.handler(
+        "GET",
+        "/api/v1/sessions/s1/llm-traces"
+      );
+      const list = await listRoute.handler(
+        context(listRoute.params, undefined, "GET")
+      );
+      assert.equal(list.status, 200);
+      assert.equal(
+        (list.body as { items: readonly unknown[] }).items.length,
+        1
+      );
+      const detailRoute = harness.handler(
+        "GET",
+        "/api/v1/sessions/s1/llm-traces/mcall_1"
+      );
+      const detail = await detailRoute.handler(
+        context(detailRoute.params, undefined, "GET")
+      );
+      assert.equal(detail.status, 200);
+      assert.deepEqual(
+        (detail.body as { output: { content: string } }).output,
+        { content: "hello", finishReason: "stop" }
+      );
+      const missing = harness.handler(
+        "GET",
+        "/api/v1/sessions/s1/llm-traces/missing"
+      );
+      await assert.rejects(
+        async () => missing.handler(context(missing.params, undefined, "GET")),
+        (error: unknown) =>
+          (error as { status?: number }).status === 404
+      );
+      const badLimit = harness.handler(
+        "GET",
+        "/api/v1/sessions/s1/llm-traces"
+      );
+      await assert.rejects(
+        async () =>
+          badLimit.handler(
+            context(badLimit.params, undefined, "GET", "?limit=0")
+          ),
+        (error: unknown) =>
+          (error as { status?: number }).status === 400
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

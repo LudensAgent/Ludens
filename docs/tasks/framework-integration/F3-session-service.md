@@ -647,3 +647,19 @@ core 的 `startRun` 默认档位、`user_input.opening`、`scheduled.mode` 与�
 - 访问策略与常驻工具列表不变；Agent 仍通过既有 `resource__query {source:"spatial"}` / `resource__read {providerId:"minecraft-spatial-facts"}` 使用。
 - 测试：`adapter-module.test.ts` 覆盖正常、缺失 hook/facts、hook 不调用、畸形 answer/space/representation/target/source；覆盖率 `adapter-module.ts` 100/100/100。
 - 已知测试缺口：未有服务级集成测试断言 `assembleRuntime` 把 spatial 转发给 `createSessionRuntime`；解析器与运行时转发分别由单元测试和既有 session-runtime/cognition 测试覆盖，未在服务层重复。
+
+### 7.16 LLM 输入/输出调试记录（2026-11-21）
+
+- `SessionSpec.debug?: { llmTrace?: boolean }`，默认关闭；创建向导与 Session 设置均可开关，非活动 Session 可编辑。
+- 开启后 composition 用 `createLlmTraceRecorder` 包装该 Session 的 `ModelProvider`：每次 `generate()` 在
+  `sessions/<sessionKey>/llm-traces/<callId>/` 写入 `input.json`（精确 messages/tools/
+  maxOutputTokens/metadata）、`output.json`（content/reasoningContent/toolCalls/finishReason/usage）
+  与 `meta.json`（时间、模型、计数、耗时、运行关联、状态）。写文件失败不影响模型调用或游戏。
+- 读取按需：`GET /sessions/:key/llm-traces`（列表，`limit` 1–200）与
+  `GET /sessions/:key/llm-traces/:callId`（详情）；停止的 Session 也可读取历史。
+- 控制台 LLM 追踪页列出记录，点击后在下方左右两栏展示输入（消息、工具 schema）与输出
+  （reasoning/想法、content、toolCalls、finishReason、usage）。
+- 删除 Session 时 `sessions/<key>` 一并移除，调试文件不进入长期记忆或审计。
+- 测试：recorder 成功/失败/缺目录；Session 开启/关闭开关写入行为；路由列表/详情/404/非法 limit；控制台 API 与页面点击展开。
+- 实现取舍：同一 `requestId` 再次出现时使用 `<callId>-2` 目录，不覆盖旧记录；写入使用临时文件 + rename；输入写与模型调用并行，失败被吞掉。未设置文件大小上限：完整 prompt 可能较大，调试目录仅位于操作员本地数据目录，应限制访问权限。
+- 覆盖率：`llm-trace.ts` 行 98.37%、分支 92.66%、函数 94.74%；未覆盖为 trace 目录创建/rename 的非 EEXIST IO 防御分支与畸形 meta 的早退分支，属可记录例外。

@@ -259,8 +259,10 @@ revision-guarded.
 | GET | `/api/v1/sessions` | Paginated Session states |
 | POST | `/api/v1/sessions` | Create `{session: SessionSpec}` |
 | GET | `/api/v1/sessions/:sessionKey` | State, spec, Driver status, counters, limits |
-| PUT | `/api/v1/sessions/:sessionKey` | Edit a non-live Session `{revision?, session: {connection?, brief?, limits?, grants?, driver?}}` |
+| PUT | `/api/v1/sessions/:sessionKey` | Edit a non-live Session `{revision?, session: {connection?, brief?, limits?, grants?, driver?, debug?}}` |
 | DELETE | `/api/v1/sessions/:sessionKey` | Delete a non-live Session and its private data |
+| GET | `/api/v1/sessions/:sessionKey/llm-traces` | List recorded LLM debug calls (`limit` 1–200) |
+| GET | `/api/v1/sessions/:sessionKey/llm-traces/:callId` | Read one call's exact input/output on demand |
 | POST | `/api/v1/sessions/:sessionKey/start` | Start runtime and Driver |
 | POST | `/api/v1/sessions/:sessionKey/pause` | Pause; body `{interrupt?: boolean}` |
 | POST | `/api/v1/sessions/:sessionKey/resume` | Resume |
@@ -311,6 +313,8 @@ supplied `revision` that does not match the current spec (including a missing
 spec) returns `409 revision_conflict`; without a supplied revision a missing
 spec is `404 not_found`. A failed Session keeps its
 `lastError` after an edit.
+
+A Session spec may carry `debug.llmTrace: true` (editable while non-live). When enabled, the composition records each model call under `sessions/<sessionKey>/llm-traces/<callId>/input.json`, `output.json` and `meta.json`; recording is local observability only and never changes the prompt or gameplay. The trace routes are read-only and work for stopped Sessions; `limit` outside 1–200 is `400 invalid_limit`, an unknown call is `404 not_found`, and deletion removes the traces with the Session directory.
 
 Deleting a Session (`DELETE`, requires `Idempotency-Key`) is allowed only
 while it is `created`, `failed` or `stopped`. It removes the Session state,
@@ -409,6 +413,8 @@ above. Route-specific codes:
 | `GET/POST /providers`, `GET/PUT/DELETE /providers/:id`, `POST /providers/:id/check` | `400 invalid_input`, `409 already_exists` (create), `404 provider_not_found` (`GET`/`DELETE`/check), `404 not_found` (`PUT`), `409 revision_conflict` (supplied stale revision), `409 provider_in_use` (delete); check failures are `200 {ok:false,...}`, not HTTP errors |
 | `GET/POST /profiles`, `GET/PUT/DELETE /profiles/:id` | `400 invalid_input`, `409 already_exists` (create), `404 profile_not_found` (`GET`/`DELETE`), `404 not_found` (`PUT`), `409 revision_conflict`, `409 profile_in_use` (delete) |
 | `GET /sessions`, `POST /sessions`, `GET /sessions/:key` | `400 invalid_input`, `400 connection_invalid`, `404 profile_not_found`/`package_not_found`, `409 already_exists`, `409 package_not_enabled`, `409 profile_revision_mismatch` |
+| `GET /sessions/:key/llm-traces` | `400 invalid_limit`, `404 session_not_found` |
+| `GET /sessions/:key/llm-traces/:callId` | `400 invalid_input`, `404 session_not_found`/`not_found` |
 | `PUT /sessions/:key` | `400 invalid_body`, `400 invalid_input`, `400 invalid_configuration`, `400 connection_invalid`, `404 session_not_found`/`not_found` (missing spec)/`profile_not_found`/`package_not_found`, `409 invalid_phase`, `409 package_not_enabled`, `409 revision_conflict` |
 | `DELETE /sessions/:key` | `400 invalid_configuration`, `404 session_not_found`, `409 invalid_phase`; an already-absent Session is `404`, not a silent success |
 | `POST /sessions/:key/{start,pause,resume,stop}` | `404 session_not_found`, `409 invalid_phase`, `409 invalid_transition`, `409 session_not_live`, `409 run_active`; start/resume runtime assembly also `404 package_not_found`, `409 package_not_enabled`, `400 connection_invalid`, `500 activation_failed` |

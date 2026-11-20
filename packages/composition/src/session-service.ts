@@ -43,6 +43,7 @@ import {
   resolveModeDefaults,
 } from "@ludens/composition/mode-defaults";
 import { createLeaseManager } from "@ludens/composition/lease";
+import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createFileLearningOpportunityStore,
@@ -221,7 +222,10 @@ export interface SessionDriverPort {
  * that only edits namespaces.
  */
 export type SessionUpdate = Partial<
-  Pick<SessionSpec, "connection" | "brief" | "limits" | "grants" | "driver">
+  Pick<
+    SessionSpec,
+    "connection" | "brief" | "limits" | "grants" | "driver" | "debug"
+  >
 >;
 
 export interface SessionService {
@@ -576,6 +580,7 @@ export function createSessionService(
       readonly limits?: unknown;
       readonly grants?: unknown;
       readonly driver?: unknown;
+      readonly debug?: unknown;
       readonly profileId?: unknown;
       readonly packageId?: unknown;
       readonly worldKey?: unknown;
@@ -585,7 +590,8 @@ export function createSessionService(
       raw.brief === null ||
       raw.limits === null ||
       raw.grants === null ||
-      raw.driver === null
+      raw.driver === null ||
+      raw.debug === null
     ) {
       throw new SessionServiceError(
         "invalid_configuration",
@@ -703,6 +709,7 @@ export function createSessionService(
       limits: spec.limits,
       grants: spec.grants,
       driver: spec.driver,
+      ...(spec.debug === undefined ? {} : { debug: spec.debug }),
     });
     // An adoption is not an observation: keep `lastObservedAt` so the
     // offline interval still covers the real gap.
@@ -887,7 +894,17 @@ export function createSessionService(
       });
       const modeDefaults = resolveModeDefaults(spec.driver);
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
-      const model = await options.modelFor(profile, secret.apiKey);
+      const baseModel = await options.modelFor(profile, secret.apiKey);
+      // Operator debug tracing is local observability only. It is off unless
+      // the Session explicitly enabled it, and it never changes the prompt.
+      const model =
+        spec.debug?.llmTrace === true
+          ? createLlmTraceRecorder({
+              dataDir: options.dataDir,
+              sessionKey: record.sessionKey,
+              clock,
+            }).wrap(baseModel)
+          : baseModel;
       const grantRef = `session:${record.sessionKey}`;
       const binding: ExecutionBindingRef =
         options.bindingFor?.({
@@ -1558,6 +1575,11 @@ export function createSessionService(
           update.grants === undefined ? persisted.grants : update.grants,
         driver:
           update.driver === undefined ? persisted.driver : update.driver,
+        ...(update.debug === undefined
+          ? persisted.debug === undefined
+            ? {}
+            : { debug: persisted.debug }
+          : { debug: update.debug }),
       });
       // Editing settings does not erase why a previous start failed, and it is
       // not an observation of the game world.

@@ -148,6 +148,17 @@ export interface SessionSpec {
   readonly limits: SessionLimits;
   readonly grants: SessionGrants;
   readonly driver: DriverConfig;
+  /**
+   * Operator-only local debugging. Disabled by default; enabling it records
+   * exact model inputs/outputs for this Session. It never changes Agent
+   * behavior or grants.
+   */
+  readonly debug?: SessionDebugConfig;
+}
+
+export interface SessionDebugConfig {
+  /** Record exact LLM request/response files under the Session directory. */
+  readonly llmTrace?: boolean;
 }
 
 export interface PersistedSessionSpec extends SessionSpec {
@@ -699,6 +710,18 @@ function assertJsonConnection(value: unknown): unknown {
   return JSON.parse(text) as unknown;
 }
 
+function validateSessionDebug(value: unknown): SessionDebugConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) invalid("debug must be an object");
+  for (const key of Object.keys(value)) {
+    if (key !== "llmTrace") invalid(`debug.${key} is not supported`);
+  }
+  if (value.llmTrace !== undefined && typeof value.llmTrace !== "boolean") {
+    invalid("debug.llmTrace must be a boolean");
+  }
+  return value.llmTrace === undefined ? {} : { llmTrace: value.llmTrace };
+}
+
 export function validateSessionSpec(input: unknown): SessionSpec {
   if (!isRecord(input)) {
     invalid("session spec must be an object");
@@ -713,6 +736,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
   const worldKey = assertIdentifier(input.worldKey, "worldKey");
   const connection = assertJsonConnection(input.connection);
   const brief = validateBrief(input.brief);
+  const debug = validateSessionDebug(input.debug);
   return {
     sessionKey,
     profileId,
@@ -721,6 +745,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     connection,
     worldKey,
     ...(brief === undefined ? {} : { brief }),
+    ...(debug === undefined ? {} : { debug }),
     limits: validateLimits(input.limits),
     grants: validateGrants(input.grants),
     driver: validateDriverConfig(input.driver),
