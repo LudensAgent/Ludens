@@ -57,7 +57,15 @@ export interface DriverStatus {
 }
 
 export interface SessionDriver {
-  start(sessionKey: string): Promise<void>;
+  /**
+   * Starts the Driver. By default the opening Run is awaited. Callers that
+   * need an early start receipt can pass `waitForFirstRun: false`; the first
+   * Run then continues in the background after it has started.
+   */
+  start(
+    sessionKey: string,
+    options?: { readonly waitForFirstRun?: boolean }
+  ): Promise<void>;
   stop(sessionKey: string): Promise<void>;
   /** One deterministic evaluation, used by tests and by the timer. */
   tick(sessionKey: string): Promise<void>;
@@ -82,8 +90,25 @@ interface DriverSession {
   heartbeatIntervalMs: number;
   nextHeartbeatAt: number | null;
   pendingSignals: ContextSignal[];
+  pendingExecutions: PendingExecution[];
+  seenExecutionIds: Set<string>;
   runTimestamps: number[];
 }
+
+/** One terminal L4 execution waiting for the Agent's next thinking turn. */
+interface PendingExecution {
+  readonly kind:
+    | "execution_completed"
+    | "execution_failed"
+    | "execution_cancelled";
+  readonly executionId: string;
+  readonly status: string;
+  readonly summary: string;
+  readonly fact: Readonly<Record<string, unknown>>;
+}
+
+const MAX_PENDING_EXECUTIONS = 32;
+const MAX_SEEN_EXECUTIONS = 256;
 
 const defaultTimer: DriverTimer = {
   schedule(delayMs, callback) {
@@ -136,6 +161,8 @@ export function createSessionDriver(
       heartbeatIntervalMs: DEFAULT_IDLE_HEARTBEAT_SECONDS * 1_000,
       nextHeartbeatAt: null,
       pendingSignals: [],
+      pendingExecutions: [],
+      seenExecutionIds: new Set(),
       runTimestamps: [],
       tickChain: undefined,
       lastError: null,
@@ -252,6 +279,51 @@ export function createSessionDriver(
         }
         return;
       }
+    }
+
+    // A terminal L4 execution is a fact-derived thinking opportunity. It does
+    // not choose a goal: the Agent decides what, if anything, to do with it.
+    const execution = state.pendingExecutions.shift();
+    if (execution !== undefined) {
+      if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+        state.pendingExecutions.unshift(execution);
+        state.limited = true;
+        return;
+      }
+      state.limited = false;
+      try {
+        await runOnce(sessionKey, {
+          trigger:
+            execution.kind === "execution_completed"
+              ? {
+                  type: "execution_completed",
+                  externalExecutionId: execution.executionId,
+                  result: execution.fact,
+                }
+              : execution.kind === "execution_failed"
+                ? {
+                    type: "execution_failed",
+                    externalExecutionId: execution.executionId,
+                    error: execution.fact,
+                  }
+                : { type: "scheduled", reason: "execution_cancelled" },
+          signals: [
+            signal({
+              sessionKey,
+              kind: execution.kind,
+              source: "execution",
+              summary: `${execution.executionId} ${execution.status}: ${execution.summary}`,
+              createdAt: now,
+            }),
+          ],
+        });
+      } catch (error) {
+        // Keep the fact for a later bounded attempt; the seen set only
+        // suppresses duplicate observer events, not this queue.
+        state.pendingExecutions.unshift(execution);
+        throw error;
+      }
+      return;
     }
 
     const wakeup = await options.wakeups.read(sessionKey);
@@ -383,11 +455,16 @@ export function createSessionDriver(
               DEFAULT_IDLE_HEARTBEAT_SECONDS) * 1_000);
     }
     const wakeup = await options.wakeups.read(sessionKey);
+    // A terminal execution that arrived during an active Run should get its
+    // own thinking turn soon, not after a full idle heartbeat.
+    const executionDue =
+      state.pendingExecutions.length > 0 && !state.limited;
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     const heartbeatAt = state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY;
     const next = Math.min(wakeupAt, heartbeatAt);
-    const delay =
-      next === Number.POSITIVE_INFINITY
+    const delay = executionDue
+      ? 250
+      : next === Number.POSITIVE_INFINITY
         ? 30_000
         : Math.max(1_000, next - now);
     state.cancelTimer = timer.schedule(delay, () => {
@@ -440,8 +517,65 @@ export function createSessionDriver(
     );
   };
 
+  const ingestExecutionEvent = (
+    sessionKey: string,
+    state: DriverSession,
+    event: { readonly kind: string; readonly payload: unknown }
+  ): void => {
+    const payload =
+      typeof event.payload === "object" && event.payload !== null
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    const executionId =
+      typeof payload["executionId"] === "string"
+        ? payload["executionId"]
+        : undefined;
+    if (
+      executionId === undefined ||
+      state.seenExecutionIds.has(executionId)
+    ) {
+      return;
+    }
+    state.seenExecutionIds.add(executionId);
+    if (state.seenExecutionIds.size > MAX_SEEN_EXECUTIONS) {
+      const oldest = state.seenExecutionIds.values().next().value;
+      if (oldest !== undefined) {
+        state.seenExecutionIds.delete(oldest);
+      }
+    }
+    const kind =
+      event.kind === "execution:completed"
+        ? "execution_completed"
+        : event.kind === "execution:failed"
+          ? "execution_failed"
+          : "execution_cancelled";
+    const status =
+      typeof payload["status"] === "string"
+        ? payload["status"]
+        : event.kind.slice("execution:".length);
+    const summary =
+      typeof payload["summary"] === "string"
+        ? payload["summary"]
+        : `${executionId} ${status}`;
+    state.pendingExecutions.push({
+      kind,
+      executionId,
+      status,
+      summary,
+      fact: { executionId, status, summary },
+    });
+    if (state.pendingExecutions.length > MAX_PENDING_EXECUTIONS) {
+      state.pendingExecutions.shift();
+      state.lastError = "pending execution queue overflow; dropped oldest fact";
+    }
+    void tick(sessionKey).catch((error: unknown) => {
+      state.lastError =
+        error instanceof Error ? error.message : String(error);
+    });
+  };
+
   const implementation: SessionDriver = {
-    async start(sessionKey) {
+    async start(sessionKey, startOptions = {}) {
       const state = stateFor(sessionKey);
       if (state.active) {
         return;
@@ -494,15 +628,68 @@ export function createSessionDriver(
               state.lastError =
                 error instanceof Error ? error.message : String(error);
             });
+        } else if (
+          event.kind === "execution:completed" ||
+          event.kind === "execution:failed" ||
+          event.kind === "execution:cancelled"
+        ) {
+          ingestExecutionEvent(sessionKey, state, event);
         }
       });
+      // Replay retained terminal executions so a pause/resume or a late
+      // attach does not lose a fact the runtime already observed.
+      for (const event of port?.observer.history() ?? []) {
+        if (
+          event.kind === "execution:completed" ||
+          event.kind === "execution:failed" ||
+          event.kind === "execution:cancelled"
+        ) {
+          ingestExecutionEvent(sessionKey, state, event);
+        }
+      }
       await missedWakeup(sessionKey, startedAt);
       const record = await options.service.get(sessionKey);
-      if (record !== null && record.phase === "running") {
-        await tick(sessionKey);
-      } else {
+      if (record === null || record.phase !== "running") {
         await scheduleNext(sessionKey);
+        return;
       }
+      if (startOptions.waitForFirstRun === false) {
+        let settled = false;
+        const tickPromise = tick(sessionKey);
+        void tickPromise.then(
+          () => {
+            settled = true;
+          },
+          (error: unknown) => {
+            settled = true;
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          }
+        );
+        // Return once the runtime reports an active Run (or the Driver
+        // decided not to run). This closes the pause/stop race without
+        // waiting for the Run itself.
+        if (port === null) {
+          return;
+        }
+        const deadline = Date.now() + 2_000;
+        while (!settled && Date.now() < deadline) {
+          let status;
+          try {
+            status = await port.runtime.getSessionStatus(port.sessionId);
+          } catch (error) {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+            return;
+          }
+          if (status.activeRun !== undefined) {
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return;
+      }
+      await tick(sessionKey);
     },
     async stop(sessionKey) {
       const state = sessions.get(sessionKey);

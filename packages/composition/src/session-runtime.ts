@@ -133,6 +133,20 @@ export interface SessionObserverEvent {
   readonly kind: string;
   readonly at: number;
   readonly payload: unknown;
+  /**
+   * Correlation already present on the core hook envelope. These labels are
+   * copied unchanged so an external projection does not have to infer which
+   * Run or model call an observation belongs to.
+   */
+  readonly eventId?: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly operationId?: string;
+  /**
+   * Monotonic order assigned by the observer. A late subscriber can replay
+   * `history()` and skip events it already projected.
+   */
+  readonly sequence?: number;
 }
 
 export interface SessionObserver {
@@ -292,13 +306,19 @@ function createObserver(): {
     maxQueuedEvents: 256,
     maxHandlers: 4,
   });
+  let nextSequence = 0;
   const push = (event: SessionObserverEvent): void => {
-    history.push(event);
+    const sequenced =
+      event.sequence === undefined
+        ? { ...event, sequence: nextSequence + 1 }
+        : event;
+    nextSequence = Math.max(nextSequence, sequenced.sequence ?? nextSequence);
+    history.push(sequenced);
     if (history.length > 512) {
       history.shift();
     }
     for (const listener of listeners) {
-      listener(event);
+      listener(sequenced);
     }
   };
   hooks.register({
@@ -306,7 +326,17 @@ function createObserver(): {
     events: HOOK_EVENT_NAMES,
     timeoutMs: 1_000,
     handle: async (event) => {
-      push({ kind: event.event, at: event.occurredAt, payload: event.payload });
+      push({
+        kind: event.event,
+        at: event.occurredAt,
+        payload: event.payload,
+        eventId: event.eventId,
+        ...(event.runId === undefined ? {} : { runId: event.runId }),
+        ...(event.turnId === undefined ? {} : { turnId: event.turnId }),
+        ...(event.operationId === undefined
+          ? {}
+          : { operationId: event.operationId }),
+      });
     },
   });
   return {

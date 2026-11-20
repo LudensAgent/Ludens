@@ -9,6 +9,7 @@
  * opportunity, and the Agent decides what to do with it.
  */
 
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import type {
@@ -576,7 +577,8 @@ export function createSessionService(
 
   const assembleRuntime = async (
     record: SessionStateRecord,
-    spec: PersistedSessionSpec
+    spec: PersistedSessionSpec,
+    restarting = false
   ): Promise<LiveSession> => {
     if (
       record.profileId !== spec.profileId ||
@@ -644,7 +646,9 @@ export function createSessionService(
             host: hostInput,
           });
     const persistedGoal =
-      record.coreSessionId !== undefined || spec.brief?.goal === undefined
+      record.coreSessionId !== undefined ||
+      record.briefDelivered ||
+      spec.brief?.goal === undefined
         ? undefined
         : [
             `[operator_suggested] ${spec.brief.goal!.description}`,
@@ -908,7 +912,14 @@ export function createSessionService(
         profiles: buildModels(profile),
         session:
           record.coreSessionId === undefined
-            ? { worldSessionId: record.sessionKey }
+            ? {
+                // A restarted Session gets a fresh core world-session label:
+                // the previous core Session is closed and the runtime keeps
+                // its world-session identity reserved.
+                worldSessionId: restarting
+                  ? `${record.sessionKey}~${randomUUID()}`
+                  : record.sessionKey,
+              }
             : { sessionId: record.coreSessionId as SessionId },
         clock,
         ...(options.generateId === undefined
@@ -1276,8 +1287,21 @@ export function createSessionService(
 
     async start(sessionKey) {
       const record = await recordFor(sessionKey);
-      if (record.phase !== "created") {
+      // `failed` and `stopped` Sessions can be started again with the same
+      // spec (for example after an operator retries a failed start); a
+      // running, paused, degraded or recovering Session uses resume/restore.
+      if (
+        record.phase !== "created" &&
+        record.phase !== "failed" &&
+        record.phase !== "stopped"
+      ) {
         throw phaseError(sessionKey, record.phase);
+      }
+      if (live.has(sessionKey)) {
+        throw new SessionServiceError(
+          "invalid_configuration",
+          `session ${sessionKey} still has a live runtime`
+        );
       }
       const persisted = await options.specs.get(sessionKey);
       if (persisted === null) {
@@ -1286,10 +1310,17 @@ export function createSessionService(
           `session ${sessionKey} has no spec`
         );
       }
-      const starting = await save(record, { phase: "starting" });
+      const restarting = record.phase === "failed" || record.phase === "stopped";
+      const starting = await save(record, {
+        phase: "starting",
+        lastError: undefined,
+        // A stopped/failed runtime was closed; the next start gets a fresh
+        // core Session while keeping the same Session spec, world and memory.
+        ...(restarting ? { coreSessionId: undefined } : {}),
+      });
       let session: LiveSession;
       try {
-        session = await assembleRuntime(starting, persisted);
+        session = await assembleRuntime(starting, persisted, restarting);
       } catch (error) {
         await recordFailure(starting, error);
         throw error;
@@ -1298,6 +1329,7 @@ export function createSessionService(
       return save(starting, {
         phase: "running",
         coreSessionId: session.handle.sessionId,
+        lastError: undefined,
       });
     },
 

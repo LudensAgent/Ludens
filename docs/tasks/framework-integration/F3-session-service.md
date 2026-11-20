@@ -193,16 +193,35 @@ core 已经处理：执行通知唤醒（`scheduleExecutionNotice`）、事件�
 - trigger：`{ type: "scheduled", reason: "idle_heartbeat" }`。signal 只包含事实：`{ idleSeconds, lastRunEndedAt, pendingExecutions: 0, scheduledWakeup: null, adapterHealth }`。**不得包含**任何建议性文字（负向测试逐字断言）。
 - 速率上限：心跳之间的间隔按 1×、2×、4×… 指数退避，直到 `maxIdleHeartbeatSeconds`（默认 1800）；Agent 做出任何工具调用后重置。这样既避免 Agent「什么都不做」时持续烧 token，又不会让它永久停住。
 
+### 4.3.1 启动回执与执行完成触发（批次 6）
+
+- `start` 默认等待首轮 Run；控制面可传 `waitForFirstRun:false`。此时
+  Driver 在运行时报告 active Run、决定不运行或达到 2 秒就绪上限后返回，
+  首轮在后台继续。
+  这样暂停/停止不会命中「尚未出现 active Run」的窗口；返回上限 2 秒，
+  避免启动请求悬挂。控制面的启动回执是「运行时已建立、Driver 已就绪」，
+  不是「首轮已完成」。
+- L4 执行终态（`execution:completed` / `failed` / `cancelled`）由 Driver
+  转成一次有界 Run：completed/failed 使用 `execution_completed` /
+  `execution_failed` trigger；cancelled 使用 `scheduled / execution_cancelled`
+  并携带事实 signal，不伪装成失败。signal 只包含执行 id、状态与摘要。
+  同一执行只触发一次；触发 Run 抛错时事实重新入队，后续有界重试。
+- 这不是替代 core 的执行通知：core 的 notice 负责把终态事实交给 Agent；
+  Driver 只提供一次事实驱动的思考机会，让 Agent 读取结果并让外部引用
+  结算。Driver 不取消、不核对、不重试执行。
+
 ### 4.4 Session 状态机
 
 ```text
 created ─start─► starting ─ok─► running ◄──resume── paused
    │                │fail          │  │                ▲
    │                ▼              │  └──pause─────────┘
-   │             failed            │adapter disconnected
-   │                               ▼
-   │                         degraded (no new Runs; waits for host reconnect or operator)
-   └──────────────── stop (from any) ─► stopping ─► stopped
+   │             failed ─start─┐   │adapter disconnected
+   │                           │   ▼
+   │                     degraded (no new Runs; waits for host reconnect or operator)
+   └──────────────── stop (from any) ─► stopping ─► stopped ─start─┐
+                                                                  │
+                       created / failed / stopped ─start─► starting ┘
    process crash ─► (on restart) recovering ─► running | failed
 ```
 
@@ -372,13 +391,13 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 3. `src/base-implementations.ts`：从 F2 记录的 exact base 注册读取 `registrationId` / `providerRegistrationRevision` / `bindingKey` / 实现 id/version，生成只含身份的 `BaseSkillImplementation` 列表；占位 `invoke` 抛错，由适配器 Host 按 `bindingKey` 绑定。
 4. `src/session-service.ts`：
    - `createSession`：档案存在且 revision 匹配、包已启用、连接通过 schema、解析并持久化 `MemoryPartitionScope`、持久化可信世界身份；
-   - `start`：创建 Host 与 Runtime，`packages` 端口交给 F2 `resolveActivation` 做最终复核；失败时关闭 Host 并把阶段记为 `failed`；
+   - `start`：接受 `created` / `failed` / `stopped`。创建 Host 与 Runtime，`packages` 端口交给 F2 `resolveActivation` 做最终复核；失败时关闭 Host 并把阶段记为 `failed`。从 `failed` / `stopped` 重启会创建一个新的 core Session（`coreSessionId` 更新），沿用同一 spec、世界与记忆分区；`briefDelivered` 为真时不再注入初始目标。
    - `pause` / `resume`：等待或中断活动 Run，记录暂停区间，恢复时生成纯事实 signal（`session_paused`，`gameStateChange: unknown`）；
    - `stop`：进入 `stopping`，`closeSession` 后关闭 Runtime 与 Host，再进入 `stopped`；
    - `restore`：进程重启后按持久化 spec/分区/世界重建 Runtime，记录离线区间与 `session_offline` 事实 signal；原为 `paused` 的 Session 恢复后保持 `paused`；`failed` 不自动恢复；
    - `openingRunInput` / `markOpeningDelivered`：构造首个 Run 的 `user_input`（`[operator_brief]` / `[operator_suggested_goal]` / `[operator_constraint]`）与 `focus.goal.status = suggested`；交付后持久化标记，重启后不再注入；
    - `spec`：返回按适配器 `secretFields` 脱敏的连接读视图；模块缺失或连接不是对象时 fail closed，返回 `{ redacted: true }`；
-   - Workspace：仅在**首次启动**（尚无 core Session id）且 Workspace 没有活动条目时，把操作员建议目标写成来源为 `operator_suggested` 的摘要（含约束）；`restore` / `resume` 不重新写入，之后是否保留只由 Agent 的 Workspace 维护决定；
+   - Workspace：仅在**首次启动**（`briefDelivered` 为假且尚无 core Session id）且 Workspace 没有活动条目时，把操作员建议目标写成来源为 `operator_suggested` 的摘要（含约束）；`restore` / `resume` / 重启不重新写入，之后是否保留只由 Agent 的 Workspace 维护决定；
    - `driverPort`：仅在 `running` / `degraded` 阶段返回 `runtime` / `observer` / `drainSignals`；暂停、停止等阶段返回 `null`；
    - `checkHealth`：断线进入 `degraded` 并记录离线区间，恢复后回到 `running` 并生成 `adapter_health` 事实 signal；
    - `drainSignals`：交给 Driver 的待处理事实；不含任何建议或目标。
@@ -391,8 +410,8 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 3. **首个 Run 的 brief 注入属于 Driver**：SessionService 只提供状态与 Runtime；批次 3 的 Driver 负责首个 `user_input` 与 `focus.goal`。
 4. **世界身份来自可信钩子** `worldIdentityFor`（部署方按连接/存档提供），不接受模型输入。
 5. **执行绑定默认 `portId = "<adapterId>-port"`**，可由部署覆盖；Host 回显绑定，激活时校验一致。
-6. **`failed` 是终止态**：`start` 只接受 `created`；`restore` 不重启 `failed`。重试需要操作员新建 Session。
-7. **`worldSessionId` 使用 `sessionKey`**：core 对 `worldSessionId` 做唯一约束（含已关闭 Session），因此不能用 `worldKey`；同一世界的多个 Session 各自有唯一 `sessionKey`。世界身份仍由 `worldKey` / `worldId` / `generation` 记录。
+6. **`failed` / `stopped` 可由操作员重启**：`start` 接受 `created`、`failed`、`stopped`；`restore` 仍不自动重启 `failed`。重启保留同一 Session 记录、spec、世界与记忆分区，但会创建新的 core Session；已关闭 core Session 的 transcript 与 Workspace 不迁移，旧 Run 历史仍在存储中但不再出现在该 Session 的 Run 列表。需要延续原 core Session 的操作不走此路径。
+7. **`worldSessionId` 首次使用 `sessionKey`，重启使用唯一后缀**：core 对 `worldSessionId` 做唯一约束（含已关闭 Session），因此不能用 `worldKey`；首次启动使用 `sessionKey`，从 `failed` / `stopped` 重启使用 `sessionKey~<随机后缀>` 以避开已关闭 Session 的保留标识。世界身份仍由 `worldKey` / `worldId` / `generation` 记录。
 8. **Host 构造与目录布局可注入**：`hostFactory` / `hostDataDirFor` 供 F6 共享 Host 或调整目录；默认仍为每 Session 一个 Host、`adapters/<adapterId>/<sessionKey>/`。
 9. **暂停期间的事件（已知限制）**：暂停调用 core `suspendSession`，它会停止 ingress。v1 不额外建立第二条事件通道（那会绕过 L3-E §4.1 的 per-Session P5 绑定）。恢复时通过 `paused` / `offline` 事实说明暂停期间世界可能变化，要求 Agent 重新观察。这一偏差记入 §6 风险表。
 

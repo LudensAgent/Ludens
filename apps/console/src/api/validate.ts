@@ -1250,6 +1250,17 @@ export function parseExecution(value: unknown, path = "execution"): ExecutionVie
   };
 }
 
+function parseWorldProperty(
+  value: unknown,
+  path: string
+): { readonly namespace: string; readonly name: string } {
+  const entry = object(value, path);
+  return {
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    name: text(entry["name"], `${path}.name`),
+  };
+}
+
 export function parseWorld(value: unknown): WorldStateView {
   const entry = object(value, "world");
   return {
@@ -1264,7 +1275,12 @@ export function parseWorld(value: unknown): WorldStateView {
           : { subject: object(record["subject"], `${itemPath}.subject`) }),
         ...(record["property"] === undefined
           ? {}
-          : { property: text(record["property"], `${itemPath}.property`) }),
+          : {
+              property: parseWorldProperty(
+                record["property"],
+                `${itemPath}.property`
+              ),
+            }),
         ...(record["state"] === undefined
           ? {}
           : { state: object(record["state"], `${itemPath}.state`) }),

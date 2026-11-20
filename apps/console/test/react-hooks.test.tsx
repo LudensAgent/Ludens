@@ -3,7 +3,7 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useResource } from "@ludens/console/api/use-resource";
-import { useAction, type ActionController } from "@ludens/console/pages/use-action";
+import { newWriteKey, useAction, type ActionController } from "@ludens/console/pages/use-action";
 import { useConsole } from "@ludens/console/console-context";
 import {
   createStreamStore,
@@ -326,6 +326,16 @@ function ActionProbe({
 }
 
 describe("useAction", () => {
+  it("creates write keys with a fallback when randomUUID is unavailable", () => {
+    expect(newWriteKey()).toMatch(/^[0-9a-f-]{36}$/);
+    vi.stubGlobal("crypto", undefined);
+    try {
+      expect(newWriteKey()).toMatch(/^console-\d+-[0-9a-f]+$/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("tracks success, failure, duplicate submits and clearing", async () => {
     let controller: ActionController | undefined;
     act(() => {

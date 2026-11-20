@@ -27,6 +27,8 @@ export interface SessionEventProjectorOptions {
 
 export interface SessionEventProjector {
   observe(sessionKey: string, observer: SessionObserver): void;
+  /** Removes the subscription for a runtime that has stopped. */
+  detach(sessionKey: string): void;
   publishState(
     state: SessionStateFact,
     change: string
@@ -34,19 +36,52 @@ export interface SessionEventProjector {
   close(): void;
 }
 
+/** One shape for every world-ingest variant; absent facts stay zero/null. */
+const EMPTY_WORLD_INGEST = Object.freeze({
+  revision: null,
+  accepted: 0,
+  duplicate: 0,
+  late: 0,
+  rejected: 0,
+  failed: 0,
+  conflicts: 0,
+});
+
 function recordOf(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null
     ? (value as Record<string, unknown>)
     : {};
 }
 
+/**
+ * Copies the correlation labels already carried by the core hook envelope.
+ * Absent labels stay absent; the projection never fills them from a timer or
+ * from the most recent Run.
+ */
+function correlationOf(
+  event: SessionObserverEvent
+): Record<string, string> {
+  return {
+    ...(event.eventId === undefined ? {} : { eventId: event.eventId }),
+    ...(event.runId === undefined ? {} : { runId: event.runId }),
+    ...(event.turnId === undefined ? {} : { turnId: event.turnId }),
+    ...(event.operationId === undefined
+      ? {}
+      : { operationId: event.operationId }),
+  };
+}
+
 export function createSessionEventProjector(
   options: SessionEventProjectorOptions
 ): SessionEventProjector {
-  const observed = new Map<string, () => void>();
+  const observed = new Map<
+    string,
+    { readonly observer: SessionObserver; readonly unsubscribe: () => void }
+  >();
 
   const project = (sessionKey: string, event: SessionObserverEvent): void => {
     const payload = recordOf(event.payload);
+    const correlation = correlationOf(event);
     if (event.kind.startsWith("execution:")) {
       const type = event.kind.slice("execution:".length);
       options.hub.publish(
@@ -59,19 +94,22 @@ export function createSessionEventProjector(
       return;
     }
     if (event.kind === "observation_ingested") {
-      const results = Array.isArray(payload["results"])
-        ? (payload["results"] as Array<Record<string, unknown>>)
+      // The observer payload is `{result, batch}`; counts live in the result.
+      const result = recordOf(payload["result"]);
+      const results = Array.isArray(result["results"])
+        ? (result["results"] as Array<Record<string, unknown>>)
         : [];
       const count = (status: string): number =>
         results.filter((item) => item["status"] === status).length;
-      const diagnostics = recordOf(payload["diagnostics"]);
+      const diagnostics = recordOf(result["diagnostics"]);
       const issues = Array.isArray(diagnostics["issues"])
         ? (diagnostics["issues"] as Array<Record<string, unknown>>)
         : [];
       options.hub.publish(
         "world.ingest",
         {
-          revision: payload["revision"] ?? null,
+          ...EMPTY_WORLD_INGEST,
+          revision: result["revision"] ?? null,
           accepted: count("accepted"),
           duplicate: count("duplicate"),
           late: count("late"),
@@ -88,7 +126,12 @@ export function createSessionEventProjector(
     if (event.kind === "observation_rejected") {
       options.hub.publish(
         "world.ingest",
-        { accepted: 0, rejected: 1, reason: payload["reason"] ?? null },
+        {
+          ...EMPTY_WORLD_INGEST,
+          rejected: 1,
+          issueCodes: [],
+          reason: payload["reason"] ?? null,
+        },
         { sessionKey, at: event.at }
       );
       return;
@@ -97,8 +140,9 @@ export function createSessionEventProjector(
       options.hub.publish(
         "world.ingest",
         {
-          accepted: 0,
+          ...EMPTY_WORLD_INGEST,
           failed: 1,
+          issueCodes: [],
           error: sanitizeOperatorError(payload["error"]) ?? null,
         },
         { sessionKey, at: event.at }
@@ -111,6 +155,7 @@ export function createSessionEventProjector(
         {
           phase: event.kind === "model:before" ? "before" : "after",
           ...payload,
+          ...correlation,
           // Hook payloads do not measure time-to-first-token.
           ttftMs: null,
         },
@@ -121,7 +166,7 @@ export function createSessionEventProjector(
     if (event.kind === "context:build_after") {
       options.hub.publish(
         "context.built",
-        { ...payload, perSourceTrace: null },
+        { ...payload, ...correlation, perSourceTrace: null },
         { sessionKey, at: event.at }
       );
       return;
@@ -132,6 +177,7 @@ export function createSessionEventProjector(
         {
           phase: event.kind === "tool:batch_before" ? "before" : "after",
           ...payload,
+          ...correlation,
           // Tool arguments are not part of the bounded hook payload.
           argumentSummaries: null,
         },
@@ -140,14 +186,14 @@ export function createSessionEventProjector(
       return;
     }
     if (event.kind === "event:decision") {
-      options.hub.publish("event.decision", payload, {
+      options.hub.publish("event.decision", { ...payload, ...correlation }, {
         sessionKey,
         at: event.at,
       });
       return;
     }
     if (event.kind === "skill:lifecycle") {
-      options.hub.publish("skill.lifecycle", payload, {
+      options.hub.publish("skill.lifecycle", { ...payload, ...correlation }, {
         sessionKey,
         at: event.at,
       });
@@ -156,15 +202,53 @@ export function createSessionEventProjector(
 
   return {
     observe(sessionKey, observer) {
-      if (observed.has(sessionKey)) {
+      const current = observed.get(sessionKey);
+      if (current?.observer === observer) {
         return;
       }
-      observed.set(
-        sessionKey,
-        observer.subscribe((event) => {
-          project(sessionKey, event);
-        })
-      );
+      // A stopped/restarted Session gets a fresh runtime and observer. Replace
+      // the old subscription instead of keeping a dead one forever.
+      current?.unsubscribe();
+      // The runtime starts ingesting the first observation while it is being
+      // assembled, before this control plane can attach. Replay its retained
+      // history once; live events arriving during the replay are buffered and
+      // deduplicated by the observer sequence.
+      const history = observer.history();
+      let replaying = true;
+      let lastSequence = 0;
+      const buffered: SessionObserverEvent[] = [];
+      const accept = (event: SessionObserverEvent): void => {
+        if (event.sequence !== undefined) {
+          if (event.sequence <= lastSequence) {
+            return;
+          }
+          lastSequence = event.sequence;
+        }
+        project(sessionKey, event);
+      };
+      const unsubscribe = observer.subscribe((event) => {
+        if (replaying) {
+          buffered.push(event);
+          return;
+        }
+        accept(event);
+      });
+      for (const event of history) {
+        accept(event);
+      }
+      replaying = false;
+      for (const event of buffered) {
+        accept(event);
+      }
+      observed.set(sessionKey, { observer, unsubscribe });
+    },
+    detach(sessionKey) {
+      const current = observed.get(sessionKey);
+      if (current === undefined) {
+        return;
+      }
+      current.unsubscribe();
+      observed.delete(sessionKey);
     },
     async publishState(state, change) {
       options.hub.publish(
@@ -180,8 +264,8 @@ export function createSessionEventProjector(
       }
     },
     close() {
-      for (const unsubscribe of observed.values()) {
-        unsubscribe();
+      for (const entry of observed.values()) {
+        entry.unsubscribe();
       }
       observed.clear();
     },

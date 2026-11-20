@@ -136,9 +136,10 @@
   分页、只返回已脱敏条目），供审计页使用；F4 原有端点不变。
 - **已获批准的测试依赖**：`vitest`、`jsdom`、`@vitest/coverage-v8` 仅作为
   `apps/console` 的开发依赖，不进入生产包。
-- **投影缺口如实显示**：F4 的 `model.call` / `context.built` 事件不含
-  `runId`，`GET /runs` 的 `usage.available` 为 `false`，执行事件不含可关联
-  的世界观察。控制台不按时间窗口推断归属；相应位置显示「按本次观察的模型
-  调用」「未知 / 未关联」，并在执行跟踪文档中记录。
+- **投影缺口如实显示**：批次 5 起 F4 的 `model.call` / `context.built` 会
+  保留核心信封的 `runId` / `turnId` / `operationId`；缺少关联时控制台仍显示
+  「未知」，不按时间窗口推断。`GET /runs` 的 `usage.available` 仍为 `false`，
+  执行事件仍不含可关联的世界观察；相应位置显示「按本次观察的模型调用」
+  与「未知 / 未关联」。详见执行跟踪文档的批次 5 记录。
 - **工作区登记**：`apps/console` 已加入根 `workspaces`，与四个包共用同一
   `node_modules` 与 lockfile；其自带 lockfile 已移除。

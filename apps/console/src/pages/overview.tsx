@@ -1,9 +1,23 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react"
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import type {
+  PackageLifecycleEventView,
+  SessionStateView,
+} from "@ludens/control-plane/api-types";
+import { describeApiError } from "@ludens/console/api/errors";
+import { useResource } from "@ludens/console/api/use-resource";
+import { useConsole } from "@ludens/console/console-context";
 import {
-  exampleCacheRate, exampleRuns as runs, exampleRunStatus, exampleSessionStates, exampleTokenUsage, type SessionPreview,
-} from "@ludens/console/examples"
-import { Badge, PageHeader } from "@ludens/console/ui"
-import styles from "./overview.module.css"
+  liveActivity,
+  mergeRuns,
+  runDurations,
+  sessionPhase,
+  tokenSummary,
+} from "@ludens/console/pages/session-selectors";
+import { reduceSessionEvents } from "@ludens/console/stream/session-model";
+import { useGapReload } from "@ludens/console/stream/use-gap-reload";
+import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
+import { Badge, PageHeader } from "@ludens/console/ui";
+import styles from "./overview.module.css";
 
 const titles = {
   session: "当前 Session",
@@ -11,10 +25,10 @@ const titles = {
   usage: "Token / 缓存",
   latency: "Run 耗时",
   activity: "最近活动",
-}
+};
 
-type CardId = keyof typeof titles
-type Layout = { id: CardId; span: number }[]
+type CardId = keyof typeof titles;
+type Layout = { id: CardId; span: number }[];
 
 const defaultLayout: Layout = [
   { id: "session", span: 7 },
@@ -22,18 +36,27 @@ const defaultLayout: Layout = [
   { id: "usage", span: 7 },
   { id: "latency", span: 5 },
   { id: "activity", span: 12 },
-]
-const layoutKey = "ludens.console.overview"
-const dragType = "application/x-ludens-overview-card"
-const minSpan = 4
-const maxSpan = 12
-const sessionUrl = "#/sessions/brave-fox"
+];
+const layoutKey = "ludens.console.overview";
+const dragType = "application/x-ludens-overview-card";
+const minSpan = 4;
+const maxSpan = 12;
+const count = new Intl.NumberFormat("zh-CN");
+
+const modeLabels: Readonly<Record<string, string>> = {
+  fast: "快速心智",
+  deliberate: "深度心智",
+};
+
+function sessionUrl(key: string): string {
+  return `#/sessions/${encodeURIComponent(key)}`;
+}
 
 function readLayout() {
   try {
-    const stored = localStorage.getItem(layoutKey)
-    if (!stored) return defaultLayout
-    const preference: unknown = JSON.parse(stored)
+    const stored = localStorage.getItem(layoutKey);
+    if (!stored) return defaultLayout;
+    const preference: unknown = JSON.parse(stored);
     if (
       !preference ||
       typeof preference !== "object" ||
@@ -41,13 +64,13 @@ function readLayout() {
       preference.version !== 1 ||
       !("cards" in preference) ||
       !Array.isArray(preference.cards)
-    ) return defaultLayout
+    ) return defaultLayout;
 
-    const layout = new Map<CardId, Layout[number]>()
-    const entries: unknown[] = preference.cards
-    entries.forEach(entry => {
-      if (!entry || typeof entry !== "object" || !("id" in entry) || !("span" in entry)) return
-      const card = defaultLayout.find(candidate => candidate.id === entry.id)
+    const layout = new Map<CardId, Layout[number]>();
+    const entries: unknown[] = preference.cards;
+    entries.forEach((entry) => {
+      if (!entry || typeof entry !== "object" || !("id" in entry) || !("span" in entry)) return;
+      const card = defaultLayout.find((candidate) => candidate.id === entry.id);
       if (
         !card ||
         layout.has(card.id) ||
@@ -55,77 +78,81 @@ function readLayout() {
         !Number.isInteger(entry.span) ||
         entry.span < minSpan ||
         entry.span > maxSpan
-      ) return
-      layout.set(card.id, { id: card.id, span: entry.span })
-    })
-    return [...layout.values(), ...defaultLayout.filter(card => !layout.has(card.id))]
+      ) return;
+      layout.set(card.id, { id: card.id, span: entry.span });
+    });
+    return [...layout.values(), ...defaultLayout.filter((card) => !layout.has(card.id))];
   } catch {
-    return defaultLayout
+    return defaultLayout;
   }
 }
 
-const finishedRuns = runs.flatMap(run => run.duration === null ? [] : [{ ...run, duration: run.duration }])
-const latestRun = runs.at(-1)!
-const latestFinished = finishedRuns.at(-1)!
-const count = new Intl.NumberFormat("zh-CN")
-
-function RunChart({ kind }: { kind: "usage" | "latency" }) {
-  const usage = kind === "usage"
-  const unit = usage ? "输入 token" : "秒"
-  const rows = usage
-    ? runs.map(run => ({
-      id: run.id,
-      value: run.input,
-      hit: run.hits,
-      miss: run.input - run.hits,
-    }))
-    : finishedRuns.map(run => ({ id: run.id, value: run.duration, hit: run.duration, miss: 0 }))
-  const max = usage ? 2000 : 10
-
+function ChartFrame({
+  unit,
+  legend,
+  rows,
+  dataLabel,
+  empty,
+}: {
+  readonly unit: string;
+  readonly legend: readonly string[];
+  readonly rows: readonly {
+    readonly id: string;
+    readonly label?: string;
+    readonly value: number;
+    readonly hit?: number;
+    readonly miss?: number;
+  }[];
+  readonly dataLabel: string;
+  readonly empty: string;
+}) {
+  const max = Math.max(...rows.map((row) => row.value), 1);
   return (
     <>
       <div className={styles.legend}>
         <span>{unit}</span>
-        {usage && <>
-          <span><i className={styles.hitKey} aria-hidden="true" />缓存命中</span>
-          <span><i className={styles.missKey} aria-hidden="true" />缓存未命中</span>
-        </>}
+        {legend.map((item) => <span key={item}>{item}</span>)}
       </div>
-      <div className={styles.chart} aria-hidden="true">
-        <div className={styles.ticks}>
-          <span>{count.format(max)}</span>
-          <span>{count.format(max / 2)}</span>
-          <span>0</span>
-        </div>
-        <div className={styles.bars}>
-          {rows.map(row => (
-            <div className={styles.column} key={row.id}>
-              <div className={styles.barTrack} title={usage ? `${row.id} · ${row.value} token` : `${row.id} · ${row.value} 秒`}>
-                <span className={styles.hit} style={{ height: `${row.hit / max * 100}%` }} />
-                {usage && <span className={styles.miss} style={{ height: `${row.miss / max * 100}%` }} />}
+      {rows.length === 0 ? (
+        <p className="muted">{empty}</p>
+      ) : (
+        <div className={styles.chart} aria-hidden="true">
+          <div className={styles.ticks}>
+            <span>{count.format(max)}</span>
+            <span>{count.format(max / 2)}</span>
+            <span>0</span>
+          </div>
+          <div className={styles.bars}>
+            {rows.map((row) => (
+              <div className={styles.column} key={row.id}>
+                <div className={styles.barTrack} title={`${row.id} · ${row.value}`}>
+                  <span className={styles.hit} style={{ height: `${(row.hit ?? row.value) / max * 100}%` }} />
+                  {row.miss !== undefined && <span className={styles.miss} style={{ height: `${row.miss / max * 100}%` }} />}
+                </div>
+                <span className={styles.runTick}>{row.label ?? row.id}</span>
               </div>
-              <span className={styles.runTick}>{row.id}</span>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
-      </div>
+      )}
       <details className={styles.chartDetails}>
-        <summary>查看{usage ? "用量" : "耗时"}数据</summary>
+        <summary>查看{dataLabel}</summary>
         <div className="table-scroll">
-          <table className="data-table" aria-label={usage ? "按 Run 的 Token 与缓存" : "已完成 Run 的耗时"}>
+          <table className="data-table" aria-label={dataLabel}>
             <thead>
               <tr>
-                <th scope="col">Run</th>
-                <th scope="col">{unit}</th>
-                {usage && <><th scope="col">缓存命中</th><th scope="col">缓存未命中</th></>}
+                <th scope="col">样本</th><th scope="col">{unit}</th>
+                {legend.length > 0 && <><th scope="col">命中</th><th scope="col">未命中</th></>}
               </tr>
             </thead>
             <tbody>
-              {rows.map(row => (
+              {rows.map((row) => (
                 <tr key={row.id}>
-                  <th scope="row">{row.id}</th>
+                  <th scope="row">
+                    {row.label === undefined ? row.id : `${row.label} · ${row.id}`}
+                  </th>
                   <td>{count.format(row.value)}</td>
-                  {usage && <><td>{count.format(row.hit)}</td><td>{count.format(row.miss)}</td></>}
+                  {legend.length > 0 && <><td>{row.hit === undefined ? "未知" : count.format(row.hit)}</td><td>{row.miss === undefined ? "未知" : count.format(row.miss)}</td></>}
                 </tr>
               ))}
             </tbody>
@@ -133,155 +160,295 @@ function RunChart({ kind }: { kind: "usage" | "latency" }) {
         </div>
       </details>
     </>
-  )
+  );
 }
 
-export function OverviewPage({ session }: { session: SessionPreview }) {
-  const [saved, setSaved] = useState(readLayout)
-  const [draft, setDraft] = useState<Layout | null>(null)
-  const [selectedId, setSelectedId] = useState<CardId>("session")
-  const [feedback, setFeedback] = useState("")
-  const editButton = useRef<HTMLButtonElement>(null)
-  const cardSelect = useRef<HTMLSelectElement>(null)
-  const restoreEditFocus = useRef(false)
-  const editing = draft !== null
-  const layout = draft ?? saved
-  const selectedIndex = layout.findIndex(card => card.id === selectedId)
-  const selected = layout[selectedIndex]!
-  const state = exampleSessionStates[session.state]
+export function OverviewPage() {
+  const { api, stream, setStreamSession } = useConsole();
+  const snapshot = useStreamSnapshot(stream);
+  const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
+  const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
+  const [saved, setSaved] = useState(readLayout);
+  const [draft, setDraft] = useState<Layout | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<CardId>("session");
+  const [feedback, setFeedback] = useState("");
+  const editButton = useRef<HTMLButtonElement>(null);
+  const cardSelect = useRef<HTMLSelectElement>(null);
+  const restoreEditFocus = useRef(false);
+
+  const sessions = useResource((signal) => api.listSessions({ limit: 200 }, { signal }), []);
+  const adapters = useResource((signal) => api.listAdapters({ limit: 200 }, { signal }), []);
+  useGapReload(stream, () => {
+    sessions.reload();
+    adapters.reload();
+  });
+
+  const items = sessions.data?.items ?? [];
+  const selected: SessionStateView | undefined =
+    items.find((session) => session.sessionKey === selectedKey) ??
+    items.find((session) => session.phase === "running") ??
+    items[0];
+  const activeKey = selected?.sessionKey;
 
   useEffect(() => {
-    if (editing) {
-      cardSelect.current?.focus()
-    } else if (restoreEditFocus.current) {
-      restoreEditFocus.current = false
-      editButton.current?.focus()
+    setStreamSession(activeKey ?? null);
+  }, [activeKey, setStreamSession]);
+
+  const detail = useResource(
+    (signal) => activeKey === undefined ? Promise.resolve(null) : api.getSession(activeKey, { signal }),
+    [activeKey]
+  );
+  const runsRes = useResource(
+    (signal) => activeKey === undefined ? Promise.resolve(null) : api.listRuns(activeKey, { limit: 50 }, { signal }),
+    [activeKey]
+  );
+  useGapReload(stream, () => {
+    detail.reload();
+    runsRes.reload();
+  });
+
+  const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
+  const latestRun = runs[0];
+  const finished = runDurations(runs);
+  const latestFinished = finished[0];
+  const tokens = tokenSummary(live.modelCalls);
+  const activity = liveActivity(live);
+  const lifecycle = useMemo(() => {
+    const latest = new Map<string, PackageLifecycleEventView>();
+    for (const event of snapshot.events) {
+      if (event.type !== "package.lifecycle") continue;
+      const data = event.data as PackageLifecycleEventView;
+      if (typeof data.packageId === "string") latest.set(data.packageId, data);
     }
-  }, [editing])
+    return latest;
+  }, [snapshot.events]);
+  const state = detail.data === undefined || detail.data === null
+    ? selected
+    : live.phase === undefined
+      ? detail.data.state
+      : { ...detail.data.state, phase: live.phase };
+  const limits = detail.data?.limits ?? null;
+  const phase = sessionPhase(state?.phase ?? "unknown");
+  const adapterEntries = adapters.data?.items ?? [];
+  const edit = draft !== null;
+  const layout = draft ?? saved;
+
+  useEffect(() => {
+    if (edit) {
+      cardSelect.current?.focus();
+    } else if (restoreEditFocus.current) {
+      restoreEditFocus.current = false;
+      editButton.current?.focus();
+    }
+  }, [edit]);
 
   function moveCard(from: number, to: number) {
-    if (!draft || from < 0 || to < 0 || to >= draft.length || from === to) return
-    const next = [...draft]
-    const [card] = next.splice(from, 1)
-    if (!card) return
-    next.splice(to, 0, card)
-    setDraft(next)
-    setSelectedId(card.id)
-    setFeedback(`${titles[card.id]}移到第 ${to + 1} 位。`)
+    if (!draft || from < 0 || to < 0 || to >= draft.length || from === to) return;
+    const next = [...draft];
+    const [card] = next.splice(from, 1);
+    if (!card) return;
+    next.splice(to, 0, card);
+    setDraft(next);
+    setSelectedCardId(card.id);
+    setFeedback(`${titles[card.id]}移到第 ${to + 1} 位。`);
   }
 
   function resizeCard(change: number) {
-    if (!draft) return
-    const span = selected.span + change
-    if (span < minSpan || span > maxSpan) return
-    setDraft(draft.map(card => card.id === selectedId ? { ...card, span } : card))
-    setFeedback(`${titles[selectedId]}宽度为 ${span} 列。`)
+    if (!draft) return;
+    const selected = layout.find((card) => card.id === selectedCardId);
+    if (!selected) return;
+    const span = selected.span + change;
+    if (span < minSpan || span > maxSpan) return;
+    setDraft(draft.map((card) => card.id === selectedCardId ? { ...card, span } : card));
+    setFeedback(`${titles[selectedCardId]}宽度为 ${span} 列。`);
   }
 
   const cards = {
-    session: <>
-      <div className={styles.session}>
-        <strong>brave-fox</strong>
-        <Badge tone={state.tone} dot>{state.label}</Badge>
+    session: selected === undefined ? (
+      <div className="stack">
+        <p className="muted">尚未创建 Session。</p>
+        <a className={`button primary ${styles.cardLink}`} href="#/sessions/new">新建 Session</a>
       </div>
-      <div className={styles.sessionMeta}>
-        <span className="mono">gridworld</span><span aria-hidden="true">·</span><span className="mono">grid-lab-01</span>
-      </div>
-      <p className="muted"><span className="mono">Run {latestRun.id}</span> · 快速心智 · 事件建议</p>
-      <a className={`button text ${styles.cardLink}`} href={sessionUrl}>打开观察台 <span aria-hidden="true">↗</span></a>
-    </>,
+    ) : (
+      <>
+        <div className={styles.session}>
+          <strong>{selected.sessionKey}</strong>
+          <Badge tone={phase.tone} dot>{phase.label}</Badge>
+        </div>
+        <div className={styles.sessionMeta}>
+          <span className="mono">{selected.packageId}</span><span aria-hidden="true">·</span><span className="mono">{selected.worldKey}</span>
+        </div>
+        <p className="muted">档案 <span className="mono">{selected.profileId}</span>{detail.data?.spec?.brief?.goal === undefined ? "" : " · 有初始目标建议"}</p>
+        <p className="muted">
+          {latestRun === undefined
+            ? "尚无 Run"
+            : <><span className="mono">Run {latestRun.id}</span> · {modeLabels[latestRun.reasoningMode ?? ""] ?? "心智未知"} · {latestRun.modeDecisionSource ?? "来源未知"}</>}
+        </p>
+        <a className={`button text ${styles.cardLink}`} href={sessionUrl(selected.sessionKey)}>打开观察台 <span aria-hidden="true">↗</span></a>
+      </>
+    ),
     adapters: <>
-      <ul className={styles.rows}>
-        <li><span><strong>Gridworld</strong> <span className="muted mono">1.2.0</span></span><Badge tone="positive">已启用</Badge></li>
-        <li><span><strong>Minecraft</strong> <span className="muted mono">0.4.0</span></span><Badge>可安装</Badge></li>
-      </ul>
+      {adapterEntries.length === 0 ? (
+        <p className="muted">目录中没有游戏包。</p>
+      ) : (
+        <ul className={styles.rows}>
+          {adapterEntries.slice(0, 5).map((entry) => {
+            const active = lifecycle.get(entry.packageId);
+            return (
+              <li key={entry.packageId}>
+                <span><strong>{entry.gameId}</strong> <span className="muted mono">{entry.packageVersion}</span></span>
+                <Badge tone={entry.state === "enabled" ? "positive" : entry.state.includes("failed") ? "critical" : "neutral"}>
+                  {active === undefined || active.status === "completed" ? entry.state : `${active.kind} ${active.status}`}
+                </Badge>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       <a className={`button text ${styles.cardLink}`} href="#/adapters">管理适配器 <span aria-hidden="true">↗</span></a>
     </>,
     usage: <>
       <div className={styles.metrics}>
-        <p><strong>{count.format(exampleTokenUsage)}</strong> <span className="muted">/ 30,000 token · 本小时</span></p>
-        <p><strong>{exampleCacheRate}%</strong> <span className="muted">最近调用缓存命中</span></p>
+        <p><strong>{count.format(tokens.observedInput)}</strong> <span className="muted">输入 token · 本次观察</span></p>
+        <p>
+          <strong>{tokens.hitRate === undefined ? "未知" : `${(tokens.hitRate * 100).toFixed(1)}%`}</strong>
+          <span className="muted"> 本次观察缓存命中率</span>
+        </p>
       </div>
-      <RunChart kind="usage" />
+      <p className="muted">
+        部署每小时 token 上限 {limits?.maxTokensPerHour === null || limits === null ? "不设" : limits.maxTokensPerHour} · 与本次观察用量分开展示
+        {tokens.inputUnknown > 0 ? ` · ${tokens.inputUnknown} 次调用未上报输入 token` : ""}
+      </p>
+      <ChartFrame
+        unit="输入 token"
+        legend={tokens.cacheKnown ? ["缓存命中", "缓存未命中"] : []}
+        rows={tokens.samples.flatMap((sample) =>
+          sample.input === undefined
+            ? []
+            : [{
+                id: String(sample.id),
+                label: shortId(sample.at),
+                value: sample.input,
+                hit: tokens.cacheKnown ? sample.cacheRead : undefined,
+                miss: tokens.cacheKnown ? sample.cacheMiss : undefined,
+              }]
+        )}
+        dataLabel="用量数据"
+        empty="本次观察尚无模型调用。"
+      />
       <div className={styles.cardFoot}>
-        <span className="muted">本小时费用估算 <span className="mono">$0.12</span></span>
-        <a className="button text" href={`${sessionUrl}?tab=llm`}>LLM 追踪 <span aria-hidden="true">↗</span></a>
+        <span className="muted">{tokens.cacheKnown ? "缓存按本次观察调用统计" : "缓存字段未全部上报"} · 费用估算 · 暂无费用数据</span>
+        {activeKey !== undefined && <a className="button text" href={`${sessionUrl(activeKey)}?tab=llm`}>LLM 追踪 <span aria-hidden="true">↗</span></a>}
       </div>
     </>,
     latency: <>
       <div className={styles.metrics}>
-        <p><strong>{latestFinished.duration} s</strong> <span className="muted">最近完成 · {latestFinished.id}</span></p>
+        <p><strong>{latestFinished === undefined ? "—" : `${latestFinished.seconds.toFixed(1)} s`}</strong> <span className="muted">最近完成 · {latestFinished?.id ?? "暂无"}</span></p>
       </div>
-      <RunChart kind="latency" />
+      <ChartFrame
+        unit="秒"
+        legend={[]}
+        rows={finished.map((run, index) => ({
+          id: run.id,
+          label: `#${finished.length - index}`,
+          value: run.seconds,
+        }))}
+        dataLabel="耗时数据"
+        empty="暂无已完成的 Run。"
+      />
       <div className={styles.cardFoot}>
-        <span className="muted"><span className="mono">{latestRun.id}</span> {exampleRunStatus(session)}</span>
-        <a className="button text" href={sessionUrl}>Run 时间线 <span aria-hidden="true">↗</span></a>
+        <span className="muted">{latestRun === undefined ? "尚无 Run" : `${latestRun.id} ${latestRun.status}`}</span>
+        {activeKey !== undefined && <a className="button text" href={sessionUrl(activeKey)}>Run 时间线 <span aria-hidden="true">↗</span></a>}
       </div>
     </>,
     activity: <>
-      <ul className={styles.rows}>
-        <li><span><span className="mono">#42</span> Run 已开始</span><time className="muted mono">14:32:12</time></li>
-        <li><span><span className="mono">exec-17</span> 位置变化已观测</span><time className="muted mono">14:32:11</time></li>
-      </ul>
-      <a className={`button text ${styles.cardLink}`} href={`${sessionUrl}?tab=events`}>查看事件 <span aria-hidden="true">↗</span></a>
+      {activity.length === 0 ? (
+        <p className="muted">本次观察尚无活动事实。</p>
+      ) : (
+        <ul className={styles.rows}>
+          {activity.slice(0, 6).map((item) => (
+            <li key={item.key}>
+              <span><span className="muted">{item.source}</span> · {item.text}</span>
+              <time className="muted mono">{new Date(item.at).toLocaleTimeString("zh-CN")}</time>
+            </li>
+          ))}
+        </ul>
+      )}
+      {activeKey !== undefined && <a className={`button text ${styles.cardLink}`} href={`${sessionUrl(activeKey)}?tab=events`}>查看事件 <span aria-hidden="true">↗</span></a>}
     </>,
-  }
+  };
 
   return (
     <div className={styles.overview}>
       <PageHeader
         title="总览"
-        description="brave-fox · 本地示例数据"
-        actions={editing
-          ? <>
+        description={selected === undefined ? "尚未选择 Session" : `${selected.sessionKey} · ${selected.worldKey}`}
+        actions={edit ? (
+          <>
             <button type="button" className="button" onClick={() => {
-              setDraft(defaultLayout)
-              setFeedback("已恢复默认布局草稿。")
+              setDraft(defaultLayout);
+              setFeedback("已恢复默认布局草稿。");
             }}>恢复默认</button>
             <button type="button" className="button" onClick={() => {
-              restoreEditFocus.current = true
-              setDraft(null)
-              setFeedback("已取消布局更改。")
+              restoreEditFocus.current = true;
+              setDraft(null);
+              setFeedback("已取消布局更改。");
             }}>取消</button>
             <button type="button" className="button primary" onClick={() => {
               try {
-                localStorage.setItem(layoutKey, JSON.stringify({ version: 1, cards: draft }))
-                setFeedback("已保存布局。")
+                localStorage.setItem(layoutKey, JSON.stringify({ version: 1, cards: draft }));
+                setFeedback("已保存布局。");
               } catch {
-                setFeedback("布局已更新。浏览器存储不可用，刷新后将恢复已保存的布局。")
+                setFeedback("布局已更新。浏览器存储不可用，刷新后将恢复已保存的布局。");
               }
-              setSaved(draft)
-              restoreEditFocus.current = true
-              setDraft(null)
+              setSaved(draft);
+              restoreEditFocus.current = true;
+              setDraft(null);
             }}>保存布局</button>
           </>
-          : <>
+        ) : (
+          <>
+            {items.length > 0 && (
+              <select
+                aria-label="选择观察的 Session"
+                value={activeKey ?? ""}
+                onChange={(event) => setSelectedKey(event.currentTarget.value)}
+              >
+                {items.map((session) => (
+                  <option key={session.sessionKey} value={session.sessionKey}>{session.sessionKey}</option>
+                ))}
+              </select>
+            )}
             <button ref={editButton} type="button" className="button" onClick={() => {
-              setDraft(saved)
-              setFeedback("")
+              setDraft(saved);
+              setFeedback("");
             }}>编辑布局</button>
             <a className="button primary" href="#/sessions/new">新建 Session</a>
-          </>}
+          </>
+        )}
       />
-      {editing && (
+      {sessions.error !== undefined && <p className="note" role="alert">{describeApiError(sessions.error)}</p>}
+      {adapters.error !== undefined && <p className="note" role="alert">{describeApiError(adapters.error)}</p>}
+      {detail.error !== undefined && <p className="note" role="alert">{describeApiError(detail.error)}</p>}
+      {edit && (
         <section className={`panel ${styles.editor}`} aria-label="布局编辑">
           <label className="field">
             <span>卡片</span>
-            <select ref={cardSelect} value={selectedId} onChange={event => {
-              const card = layout.find(candidate => candidate.id === event.currentTarget.value)
-              if (card) setSelectedId(card.id)
+            <select ref={cardSelect} value={selectedCardId} onChange={(event) => {
+              const card = layout.find((candidate) => candidate.id === event.currentTarget.value);
+              if (card) setSelectedCardId(card.id);
             }}>
-              {layout.map(card => <option key={card.id} value={card.id}>{titles[card.id]}</option>)}
+              {layout.map((card) => <option key={card.id} value={card.id}>{titles[card.id]}</option>)}
             </select>
           </label>
           <div className="toolbar" role="group" aria-label="调整卡片顺序">
-            <button type="button" className="button" aria-disabled={selectedIndex === 0} onClick={() => moveCard(selectedIndex, selectedIndex - 1)}>前移</button>
-            <button type="button" className="button" aria-disabled={selectedIndex === layout.length - 1} onClick={() => moveCard(selectedIndex, selectedIndex + 1)}>后移</button>
+            <button type="button" className="button" aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === 0} onClick={() => moveCard(layout.findIndex((card) => card.id === selectedCardId), layout.findIndex((card) => card.id === selectedCardId) - 1)}>前移</button>
+            <button type="button" className="button" aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === layout.length - 1} onClick={() => moveCard(layout.findIndex((card) => card.id === selectedCardId), layout.findIndex((card) => card.id === selectedCardId) + 1)}>后移</button>
           </div>
           <div className={`toolbar ${styles.resizeControls}`} role="group" aria-label="调整卡片宽度">
-            <button type="button" className="button" aria-disabled={selected.span === minSpan} onClick={() => resizeCard(-1)}>缩窄</button>
-            <button type="button" className="button" aria-disabled={selected.span === maxSpan} onClick={() => resizeCard(1)}>加宽</button>
-            <span className="muted mono">{selected.span} 列</span>
+            <button type="button" className="button" aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? minSpan) === minSpan} onClick={() => resizeCard(-1)}>缩窄</button>
+            <button type="button" className="button" aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? maxSpan) === maxSpan} onClick={() => resizeCard(1)}>加宽</button>
+            <span className="muted mono">{layout.find((card) => card.id === selectedCardId)?.span ?? 0} 列</span>
           </div>
         </section>
       )}
@@ -292,30 +459,30 @@ export function OverviewPage({ session }: { session: SessionPreview }) {
             key={id}
             className={`panel ${styles.card}`}
             style={{ "--card-span": span } as CSSProperties}
-            data-selected={editing && id === selectedId}
-            onDragOver={event => {
-              if (!editing || !event.dataTransfer.types.includes(dragType)) return
-              event.preventDefault()
-              event.dataTransfer.dropEffect = "move"
+            data-selected={edit && id === selectedCardId}
+            onDragOver={(event) => {
+              if (!edit || !event.dataTransfer.types.includes(dragType)) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
             }}
-            onDrop={event => {
-              if (!editing || !event.dataTransfer.types.includes(dragType)) return
-              event.preventDefault()
-              const source = event.dataTransfer.getData(dragType)
-              moveCard(layout.findIndex(card => card.id === source), index)
+            onDrop={(event) => {
+              if (!edit || !event.dataTransfer.types.includes(dragType)) return;
+              event.preventDefault();
+              const source = event.dataTransfer.getData(dragType);
+              moveCard(layout.findIndex((card) => card.id === source), index);
             }}
           >
             <header className={styles.cardHeading}>
               <h2>{titles[id]}</h2>
-              {editing && <span
+              {edit && <span
                 className={styles.grip}
                 aria-hidden="true"
                 draggable
                 title="拖动调整顺序"
-                onDragStart={event => {
-                  event.dataTransfer.effectAllowed = "move"
-                  event.dataTransfer.setData(dragType, id)
-                  setSelectedId(id)
+                onDragStart={(event) => {
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData(dragType, id);
+                  setSelectedCardId(id);
                 }}
               >⠿</span>}
             </header>
@@ -324,5 +491,9 @@ export function OverviewPage({ session }: { session: SessionPreview }) {
         ))}
       </div>
     </div>
-  )
+  );
+}
+
+function shortId(at: number): string {
+  return new Date(at).toLocaleTimeString("zh-CN", { minute: "2-digit", second: "2-digit" });
 }

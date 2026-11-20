@@ -67,6 +67,28 @@ async function createSession(harness: AppHarness): Promise<void> {
   assert.equal(response.status, 201);
 }
 
+/** Waits until the opening Run has settled; start itself is now early. */
+async function waitForIdle(harness: AppHarness): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const response = await fetch(`${harness.url}/api/v1/sessions/s1`, {
+      headers: AUTH,
+    });
+    const body = (await response.json()) as {
+      state: { briefDelivered: boolean };
+      counters: { activeRun: unknown };
+    };
+    if (
+      body.counters.activeRun === null &&
+      body.state.briefDelivered === true
+    ) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("the opening Run did not settle");
+}
+
 describe("session routes", { timeout: 30_000 }, () => {
   it("creates, starts, pauses, resumes and stops a Session", async () => {
     const harness = await startApp({ providerFetch: MODEL_FETCH });
@@ -127,11 +149,9 @@ describe("session routes", { timeout: 30_000 }, () => {
         "/api/v1/sessions/s1/pause",
         { interrupt: true }
       );
-      assert.equal(paused.status, 200);
-      assert.equal(
-        ((await paused.json()) as Record<string, unknown>).phase,
-        "paused"
-      );
+      const pausedBody = (await paused.json()) as Record<string, unknown>;
+      assert.equal(paused.status, 200, JSON.stringify(pausedBody));
+      assert.equal(pausedBody.phase, "paused");
       const resumed = await postJson(
         harness.url,
         "/api/v1/sessions/s1/resume",
@@ -153,13 +173,16 @@ describe("session routes", { timeout: 30_000 }, () => {
         "stopped"
       );
 
-      const invalid = await postJson(
+      const restarted = await postJson(
         harness.url,
         "/api/v1/sessions/s1/start",
         {}
       );
-      assert.equal(invalid.status, 409);
-      assert.equal(errorCodeOf(await invalid.json()), "invalid_phase");
+      assert.equal(restarted.status, 200);
+      assert.equal(
+        ((await restarted.json()) as Record<string, unknown>).phase,
+        "running"
+      );
     } finally {
       await stopApp(harness);
     }
@@ -171,6 +194,7 @@ describe("session routes", { timeout: 30_000 }, () => {
       await prepare(harness);
       await createSession(harness);
       await postJson(harness.url, "/api/v1/sessions/s1/start", {});
+      await waitForIdle(harness);
 
       const interrupted = await postJson(
         harness.url,
@@ -227,6 +251,11 @@ describe("session routes", { timeout: 30_000 }, () => {
       assert.equal(runBody.run.id, runId);
       assert.ok(runBody.transcript.length > 0);
       assert.equal(runBody.contextTrace.available, false);
+      assert.equal(
+        (runBody.run.usage as { available: boolean }).available,
+        false
+      );
+      assert.ok(runBody.run.trigger !== undefined);
 
       const executions = await fetch(
         `${harness.url}/api/v1/sessions/s1/executions`,

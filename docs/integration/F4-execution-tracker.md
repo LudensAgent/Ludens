@@ -63,6 +63,8 @@
 | 批次 4 | F4-T4 | `stream.ts` 投影与环缓冲；ticket；补发/gap/慢客户端 | 真实 fetch SSE 客户端用例通过 |
 | 批次 5 | F4-T5 | CLI、数据目录锁、恢复、优雅关闭；`scripts/supervise.mjs` | 崩溃重启恢复用例；锁冲突退出 |
 | 批次 6 | F4-T6 | API 文档；README 阶段状态 | 文档与实现一致 |
+| 批次 7 | F4-T7 | SessionObserver 关联字段、订阅生命周期、观察历史补放、世界摄入计数、SSE 首包 | 真实 HTTP + SSE 的首轮 Run 可见：`world.ingest` 计数与世界实际摄入一致，`model.call` / `context.built` 带 Run 与调用 ID；停止后重启仍能投影 |
+| 批次 8 | F4-T8 | start/resume 早返回、就绪事件顺序、执行完成触发新 Run；真实 HTTP 早回执测试 | 启动回执早于首轮 Run 完成（样本中亦早于首个模型请求）；`session.state running` 先于 `run.started`；执行完成后 Session 可停止 |
 
 批次外事项（明确不做）：多用户 RBAC、远程部署、TLS 终止、直控
 skill/物品/传送、运行中热替换适配器、取消 Agent 正在执行的 skill。
@@ -108,6 +110,8 @@ skill/物品/传送、运行中热替换适配器、取消 Agent 正在执行的
 | 批次 4 | 已完成 | SSE 事件环缓冲、ticket、SessionObserver 投影与 Run 事实轮询；151/151 通过；双轴 + 安全评审 PASS |
 | 批次 5 | 已完成 | CLI、安全锁回收、启动恢复、优雅关闭、supervisor；提交 `2376116`；182 用例通过（1 项 Windows 跳过） |
 | 批次 6 | 已完成 | API/操作手册、README 状态表；文档评审 3 轮后 PASS；与本状态同一提交 |
+| 批次 7 | 已完成 | 运行事件投影修复（F4-T7）：先挂订阅再跑首轮、观察历史补放、世界摄入结构、Run/调用关联、SSE 首包；193 用例（192 通过，1 项 Windows 跳过）；四轮双轴评审 PASS |
+| 批次 8 | 已完成 | start/resume 早返回、就绪顺序、执行完成触发；195 用例（194 通过，1 项 Windows 跳过）、composition 638、console 208；三轮双轴评审 PASS |
 
 ## 7. 记录
 
@@ -778,3 +782,150 @@ Code Review
   grouped lifecycle rows are non-blocking documentation simplifications
 - Final result: PASS
 ```
+
+### 批次 7（F4-T7）记录
+
+**问题与根因**
+
+- 首轮 Run 的 `context.built` / `model.call` / 执行事件丢失：控制面在
+  `driver.start`（它会等待首轮 Run 结束）之后才订阅 SessionObserver。
+- 世界观察已经摄入 4 条，`world.ingest` 却显示 0：观察事件载荷是
+  `{result, batch}`，投影读取了不存在的顶层 `results`。
+- 历史 Run 关联缺失：SessionObserver 把核心 hook 信封压成
+  `{kind, at, payload}`，丢掉了 `runId` / `turnId` / `operationId`。
+- SSE 客户端要等 15 秒 keepalive 才拿到响应头：`writeHead` 未刷新。
+- 停止后重启：投影按 Session 去重且从不解除，新的 observer 无法替换。
+
+**修改**
+
+- `packages/composition/src/session-runtime.ts`：SessionObserver 事件保留
+  `eventId` / `runId` / `turnId` / `operationId`，并由 observer 分配单调
+  `sequence`。
+- `packages/control-plane/src/session-events.ts`：从
+  `payload.result.results` 统计世界摄入；转发关联字段；挂载时补放
+  observer 历史并按 `sequence` 去重；支持替换与 `detach`。
+- `packages/control-plane/src/session-routes.ts`：`onSessionLive` 在
+  `driver.start` 之前调用；停止或启动回滚时 `onSessionStopped` 解除订阅。
+- `packages/control-plane/src/app.ts`：接线 `onSessionStopped`。
+- `packages/control-plane/src/stream-routes.ts`：`flushHeaders()` 立即送出
+  响应头。
+- `apps/console`：`model.call` 保留 `runId` / `turnId` / `operationId`，优先按
+  `operationId` 配对，缺少关联时显示未知；LLM 表新增 Run / 调用 ID 列。
+- 测试：真实 HTTP + SSE 的 Gridworld 联调（首轮事件、世界摄入、SSE 首包、
+  停止后重启）；投影单元测试（历史补放、sequence 去重、替换/解除）。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| `npm test --workspace @ludens/control-plane` | 193 用例，192 通过，1 项 Windows 跳过 |
+| `npm test --workspace @ludens/composition` | 634/634 通过 |
+| `npm test --workspace @ludens/console` | 208/208 通过 |
+| `node scripts/console-smoke.mjs` | 首轮 `world.ingest accepted=4`；`model.before=1` / `model.after=1` / `context.built=1`；`runId` 与 `operationId` 一致；SSE 响应头立即返回（不再等 15 s keepalive） |
+| 分段耗时（自动冒烟，只读工具场景，单次样本） | 启动回执 1738 ms；首份观察 855 ms；首个模型请求 1300 ms；首条工具反馈 1357 ms；`run.finished` 1808 ms；首轮 2 次模型调用。启动回执仍晚于首轮反馈，说明 `start` 等待首轮 Run；尚未做 p95 |
+| 执行事件手工联调 | 脚本模型改为调用 `skill__execute` 时，`execution.progress` / `execution.result` 正常投影，首条执行反馈约 1446 ms；执行完成后 `stop` 返回 `409 session_busy`（外部执行通知待 Agent 核对），本批不修改该生命周期规则 |
+| 执行完成后的驱动缺口（新发现） | L4 执行完成不会触发 Driver 的新 Run；终态通知停在 `pending_wakeup`，在没有心跳/其他触发时 Session 无法停止。自动冒烟因此使用只读 `capability__list`，闭环仍可验证；该缺口留给优先项 2/3 |
+
+**遗留**
+
+- 启动时恢复：若订阅成功但 `driver.start` 失败，保留订阅（运行时可能仍存活），错误写入恢复报告；不在恢复路径自动 detach。
+- `start` 仍等待首轮 Run；优先项 2 处理。
+- Run 事实仍由 500 ms 轮询读取完整 Run/Turn；优先项 3 处理。
+- 世界观察与执行仍无 Run 关联字段；本批不推断。
+- L4 执行完成不会触发 Driver 的新 Run；终态通知停在 `pending_wakeup`，
+  无心跳/其他触发时 Session 无法停止（冒烟中执行后 `stop` 返回
+  `session_busy`）。属 Driver 触发与生命周期，记录给优先项 2/3。
+
+**评审**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: none
+- Reason for specialized review: not applicable (event projection/lifecycle
+  fix; no permission, sandbox, persistence-schema, or new module-boundary change)
+- Review rounds: 4 (Standards 4, Spec 4)
+- Findings fixed: 8 blocking (2 Standards hard: premature PASS claim,
+  positional correlation merge; 1 Standards hard: stale verification counts;
+  3 Spec missing/partial: segmented timing, unified world.ingest shape,
+  review status; 1 Spec wrong: unmatched explicit operationId merge;
+  1 failure-path test gap); plus attach fail-closed, shared issueCodes array,
+  docs consistency
+- Remaining findings: none blocking; pairing-loop duplication and the
+  cross-package correlation field copy are documented judgement calls
+- Final result: PASS
+```
+
+- Standards：第 1 轮 FAIL（状态提前宣称 PASS、显式 `operationId` 未命中时
+  按位置合并）→ 修复；第 2 轮 FAIL（验证计数 207/208 不一致）→ 修复；
+  第 3 轮 PASS；第 4 轮确认 resume 回滚测试后 PASS。
+- Spec：第 1 轮 FAIL（缺少分段耗时、世界摄入结构未统一、状态提前宣称、
+  显式 ID 未命中合并）→ 修复；第 2 轮 PASS；第 3、4 轮确认 PASS。
+- 拒绝/保留的判断项：配对循环的重复代码保留（两种匹配语义不同，抽取会
+  遮蔽差异）；关联字段跨包显式复制（避免新增共享类型耦合）；恢复路径在
+  订阅成功、Driver 启动失败时保留订阅（运行时可能仍存活），已记录。
+- 执行完成通知阻塞停止的发现未在本批修复：它属于 Driver 触发/生命周期，
+  记录在遗留项，交由优先项 2/3。
+
+### 批次 8（F4-T8 / F3 Driver：启动回执与执行完成触发）记录
+
+**修改**
+
+- `packages/composition/src/driver.ts`：`start` 支持
+  `waitForFirstRun:false`；在运行时报告 active Run、Driver 决定不运行或达到
+  2 秒就绪上限后返回，首轮在后台继续。订阅 L4 执行终态并以
+  `execution_completed` / `execution_failed` 触发一次有界 Run；取消使用
+  `scheduled / execution_cancelled`，不伪装成失败。同一执行只触发一次；
+  触发 Run 抛错时重新入队；挂载时补放 observer 历史中的执行终态。
+- `packages/control-plane/src/session-routes.ts`：就绪
+  `session.state` / `adapter.health` 在 `driver.start` 之前发布；start/
+  resume 使用早返回。start/resume 的投影错误会使动作失败并回滚；pause/
+  stop 的状态发布仍是尽力而为（与之前一致），差异已在此记录。
+- `scripts/console-smoke.mjs`：真实 `skill__execute` → 执行终态 →
+  执行完成触发第 2 个 Run → 脚本模型 `skill__status` 核对 → 停止成功；
+  记录分段耗时。
+- 测试：Driver 早返回/执行触发；控制面真实 HTTP 早回执；就绪事件顺序；
+  暂停/消息用例适配首轮后台完成。
+
+**验证**
+
+| 检查 | 结果 |
+|---|---|
+| `npm test --workspace @ludens/control-plane` | 195 用例，194 通过，1 项 Windows 跳过 |
+| `npm test --workspace @ludens/composition` | 638/638 通过 |
+| `node scripts/console-smoke.mjs` | 启动回执 1290 ms < `run.finished` 2845 ms；首份观察 897 ms；首个模型请求 1463 ms；首条执行反馈 1875 ms；第 2 个 Run 由执行完成触发；停止成功 |
+| 暂停竞态 | `start` 等到 active Run 出现、决定不运行或 2 秒上限才返回；暂停/消息测试先等首轮结束 |
+
+**遗留**
+
+- 进程启动仍先完成恢复再监听 HTTP；未改。
+- 启动阶段尚未在控制台做独立面板。
+- 单次样本，未做 p95。
+
+**评审**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design (interface/seam assessment)
+- Reason for specialized review: cross-layer Driver contract and start semantics
+- Review rounds: 3 (Standards 3, Spec 3)
+- Findings fixed: 2 Standards hard (thrown trigger Run lost the fact;
+  cancelled execution mislabeled as failure); 2 Spec blocking (smoke claimed
+  reconciliation in the wrong Run; start-receipt assertion only printed);
+  test gaps (failed/cancelled/requeue/history, real frame order); poll bound,
+  history replay, 250 ms retry, overflow visibility, docs consistency
+- Remaining findings: none blocking; duplicate test harnesses and the
+  bookkeeping-failure retry ambiguity are documented judgement calls
+- Final result: PASS
+```
+
+- Standards：第 1 轮 FAIL（触发 Run 抛错丢失事实、取消被报成失败）→ 修复；
+  第 2 轮 PASS；第 3 轮确认 250 ms、signal 关联、溢出错误后 PASS。
+- Spec：第 1 轮 FAIL（冒烟在错误的 Run 里核对状态；启动断言只打印）→
+  修复；第 2、3 轮 PASS。
+- `codebase-design`：`SessionDriver.start` 仅增加一个有名字的可选参数，
+  执行触发是 `tick` 背后的实现细节；无新模块边界，接口仍保持小而深。
+  结论：不需要拆分或新增 seam。
+- 判断项保留：三个 Driver 测试 harness 有重复（场景不同，未抽取）；
+  `recordRunFinished` 记账失败会重触发（有界）；溢出只记录 lastError。

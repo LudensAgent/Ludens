@@ -297,6 +297,29 @@ pause cannot wait for the active Run.
 SSE, not from this response. Errors: `409 invalid_phase`, `409 run_active`,
 `409 session_not_live`.
 
+`start` accepts a Session in `created`, `failed` or `stopped`. Starting a
+`failed`/`stopped` Session reuses its spec, world and memory partition but
+creates a fresh core Session; the transcript, Workspace and Run list of the
+closed core Session are not resumed, and a delivered operator brief is not
+injected again. Old Runs remain in storage but are not listed for the
+restarted Session.
+`restore` still does not revive `failed` Sessions.
+
+`start` and `resume` return after the runtime exists, the committed
+`session.state`/`adapter.health` facts are published, and the Driver has
+observed an active Run (for start, the opening Run), decided not to run, or
+reached its 2-second readiness bound. The response is a start receipt, not proof that the
+opening Run finished; completion is read from `/runs` or SSE. A Session whose
+runtime cannot expose its observer fails the action instead of returning an
+unobservable success.
+
+A terminal L4 execution makes the Driver start one bounded Run so the Agent can
+read the result and settle the terminal notice: `execution:completed` uses the
+`execution_completed` trigger, `execution:failed` uses `execution_failed`, and
+`execution:cancelled` uses a scheduled `execution_cancelled` trigger plus the
+factual signal (a cancellation is not reported as a failure). The control plane
+never cancels or resolves the execution on the Agent's behalf.
+
 `next-mode` affects only the next Run and errors with `400 invalid_input`
 (mode must be `fast`/`deliberate`), `409 session_not_live`, or `404
 session_not_found`. `interrupt` requires an active Run (`409 no_active_run`,
@@ -308,11 +331,13 @@ goal or changes the Agent's strategy.
 Read-only views never execute skills, write the Workspace, or drive the Agent.
 `runs` includes a `usage` object; token/cache usage is available per model
 call through SSE `model.call`. A Session without a core runtime returns empty
-`runs`/`executions` lists. `runs/:runId` returns `404 not_found` for an
-unknown Run, `transcriptScope` (`run` or `session_recent`), and explicitly
-marks unavailable context traces rather than fabricating them. `world`
-returns `404 package_not_found` if the Session's package left the catalog;
-the view comes from the local world store (not adapter health), and store
+`runs`/`executions` lists. `runs/:runId` returns the same enriched Run view
+as the list (`trigger` and the `usage` availability marker included),
+`transcriptScope` (`run` or `session_recent`), and explicitly marks
+unavailable context traces rather than fabricating them. `world` returns
+`404 package_not_found` if the Session's package left the catalog; each item's
+`property` is `{namespace,name}`; the view comes from the local world store
+(not adapter health), and store
 failures surface as the server's mapped 500/503 domain errors. `skills` is empty
 without granted namespaces. `world`, `skills`, and `workspace` return the
 adapter/registry/store facts with no write path.
@@ -419,6 +444,20 @@ streams (`429 too_many_streams`); a client more than 1 MB behind is
 disconnected; a destroyed socket unsubscribes immediately. The stream carries
 no credentials, prompts, or raw game batches.
 
+The response headers are flushed as soon as the stream is accepted; a quiet
+stream does not wait for the first keepalive comment. An observer subscription
+is attached before the opening Run, and the runtime's retained observer
+history is replayed once on attach (deduplicated by its monotonic sequence).
+This makes the first Run's `world.ingest`, `context.built`, `model.call`, and
+execution facts visible to a client that subscribed before `start`.
+
+SessionObserver-based events carry the correlation labels already present on
+the core hook envelope when they exist: `eventId`, `runId`, `turnId`, and
+`operationId`. The labels are copied unchanged; an absent label stays absent
+and is never inferred from time or from the latest Run. For a model call,
+`operationId` is the same model-call id that `context.built` reports as
+`modelCallId`, so a before/after pair can be matched exactly.
+
 ### Event types and payloads
 
 | `event` | Source | Data |
@@ -426,19 +465,19 @@ no credentials, prompts, or raw game batches.
 | `session.state` | Session actions/poller | `{sessionKey, phase, change}` |
 | `run.started` | Run fact poller | `{runId, turnId, trigger, reasoningMode, modeDecisionSource, startedAt}`; `trigger` is summarized (`{type:"scheduled", reason}`, `{type:"user_input", annotation:"operator_message"}`, etc.) |
 | `run.finished` | Run fact poller | `{runId, status, modelCallCount, toolCallCount, durationMs, failure}`; `failure` is `null` or `{code?, message}` with a sanitized message |
-| `model.call` | SessionObserver | `{phase:"before"\|"after", ...hookPayload, ttftMs:null}`; before: `{model, messageCount, toolCount, maxOutputTokens}`; after: `{model, durationMs, outcome}` (`outcome.value` has `finishReason`/provider `usage`) |
+| `model.call` | SessionObserver | `{phase:"before"\|"after", ...hookPayload, eventId?, runId?, turnId?, operationId?, ttftMs:null}`; before: `{model, messageCount, toolCount, maxOutputTokens}`; after: `{model, durationMs, outcome}` (`outcome.value` has `finishReason`/provider `usage`) |
 | `model.output` | Run fact poller | `{runId, content?, toolCalls:[{id,name}]}` for terminal Runs only |
-| `context.built` | SessionObserver | `{modelCallId, durationMs, outcome, perSourceTrace:null}`; `outcome.value` has `selectedEntryCount`, `documentRefCount`, optional `estimatedInputTokens`, cache-prefix estimate/break fields, `truncated` |
-| `tool.batch` | SessionObserver | before: `{phase:"before", callCount, toolNames, argumentSummaries:null}`; after: `{phase:"after", callCount, durationMs, statusCounts, argumentSummaries:null}` |
+| `context.built` | SessionObserver | `{modelCallId, durationMs, outcome, eventId?, runId?, turnId?, operationId?, perSourceTrace:null}`; `outcome.value` has `selectedEntryCount`, `documentRefCount`, optional `estimatedInputTokens`, cache-prefix estimate/break fields, `truncated` |
+| `tool.batch` | SessionObserver | before: `{phase:"before", callCount, toolNames, argumentSummaries:null}`; after: `{phase:"after", callCount, durationMs, statusCounts, argumentSummaries:null}`; correlation labels are included when present |
+| `event.decision` | SessionObserver | `{eventCount, eventIds, handling, urgency, wakeup, deferred}` plus correlation labels when present |
 | `execution.progress` | SessionObserver | `execution:*` observer payload including `executionId` (sequence/status/evidence/effects as provided); no additional facts are synthesized |
 | `execution.result` | SessionObserver | terminal `execution:*` observer payload (result status/evidence/effects as provided) |
-| `event.decision` | SessionObserver | `{eventCount, eventIds, handling, urgency, wakeup, deferred}` |
-| `world.ingest` | SessionObserver | `{revision, accepted, duplicate, late, rejected, conflicts, issueCodes}`; rejected/failed variants may carry `reason` or sanitized `error` |
+| `world.ingest` | SessionObserver | one shape for every variant: `{revision, accepted, duplicate, late, rejected, failed, conflicts, issueCodes}`; counts come from the ingested batch's `WorldIngestionResult.results`. A rejected/failed batch carries the same fields with its one item counted and an optional `reason` or sanitized `error`; `revision` is `null` when the batch did not produce one |
 | `driver.tick` | Run fact poller | `{type:"scheduled", reason}`; emitted only for Runs triggered by a scheduled wakeup, not for heartbeat-only ticks |
 | `package.lifecycle` | Operation registry | `{operationId, kind, packageId, actor, status, startedAt, finishedAt, error, result}`; `result` is `{ok, code, step}` or `null` |
 | `gate.state` | Admission gate | `{state, activeRuns}` |
 | `adapter.health` | Adapter host | `{state, since, detail?}` |
-| `skill.lifecycle` | F3a skill lifecycle | `{observationId, source, operation, ref, objectId, recordedAt, status, mutationId?, executionId?}` |
+| `skill.lifecycle` | F3a skill lifecycle | `{observationId, source, operation, ref, objectId, recordedAt, status, mutationId?, executionId?}` plus correlation labels when present |
 | `gap` | Stream | `{since, reason:"buffer_overflow"}` |
 
 All events are observations of committed facts or bounded hook projections;

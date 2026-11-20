@@ -280,7 +280,7 @@ Worktree：
 | F3 | 已完成 | `19258a5` | 批次 1–5 提交；详见 `docs/tasks/framework-integration/F3-session-service.md` §7 |
 | F3a | 未开始 | — | D5 技能生命周期 Hook |
 | F4 | 已完成（本批提交） | `f9ece43` | 批次 1–5：`f9ece43`、`7f5fdb1`、`f504352`、`f681348`、`2376116`；API/操作手册 `docs/extensions/control-plane-api.md`；D6 = 单进程 v1 |
-| F5 | 未开始 | — | D7 已采纳 |
+| F5 | 已完成 | `6cdc948`、`c73388d`、`2e45de2`、`cbf0a45`、`2c09f5d`、`d19db18`、本状态同一提交 | 批次 1–7：控制台、运行投影、启动回执与执行完成触发、T5 联调冒烟；验收记录见 `docs/integration/F5-execution-tracker.md` §8 |
 | F6 | 未开始 | — | — |
 | C0–C2 | 已完成 | `4eabcbc` | ADR 0030；基线见 `evidence/cache-baseline.md`；Run 内 90% 指标口径待负责人确认 |
 | C3 | 已完成 | `b131ab3` | 工具列表 Session 内单调加载 + schema 规范化 + append/reorder/modify/change 归因；ADR 0030 §9 |
