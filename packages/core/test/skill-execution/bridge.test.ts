@@ -5,8 +5,23 @@ import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
 } from "@ludens/capabilities/resolution/fixed-description";
-import type { ResolveResult } from "@ludens/capabilities/resolution";
+import {
+  createSkillResolver,
+  type ResolveResult,
+  type TrustedResolveEnvironment,
+} from "@ludens/capabilities/resolution";
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import {
+  createSkillRegistry,
+  type RegistryContext,
+  type SkillDefinitionInput,
+} from "@ludens/capabilities/registry";
+import { withContentHash } from "@ludens/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import type {
+  ContractDefinition,
+  SkillDataSchema,
+} from "@ludens/capabilities/validation/contracts";
 import type {
   AdapterOperationRequest,
   AdapterOperationResult,
@@ -161,7 +176,11 @@ function fixture(
     readonly invoke?: (
       request: AdapterOperationRequest,
     ) => Promise<AdapterOperationResult>;
-    readonly resolve?: () => Promise<ResolveResult>;
+    readonly resolve?: (
+      ref: SkillRef,
+      inputs: unknown,
+      env: TrustedResolveEnvironment,
+    ) => Promise<ResolveResult>;
     readonly environmentError?: Error;
     readonly grantAuthority?: SkillGrantAuthority;
     readonly storeCreateError?: Error;
@@ -1082,6 +1101,254 @@ test("resolution failures map to distinct bridge error codes", async () => {
     ).handler({ skill: REF, inputs: { target: "tree" } }, context());
     assert.equal(result.status, "failed", entry.label);
     assert.equal(result.metadata?.errorCode, entry.expected, entry.label);
+    await value.execution.shutdown();
+  }
+});
+
+const COORDINATE_SCHEMA: SkillDataSchema = {
+  type: "object",
+  fields: {
+    x: { type: "number" },
+    y: { type: "number" },
+    z: { type: "number" },
+  },
+};
+
+const DIAGNOSTIC_INPUT_SCHEMA: SkillDataSchema = {
+  type: "object",
+  fields: {
+    direction: { type: "string" },
+    distance: { type: "number" },
+    position: COORDINATE_SCHEMA,
+    waypoints: {
+      type: "array",
+      items: COORDINATE_SCHEMA,
+      maxItems: 2,
+    },
+  },
+  optional: ["position", "waypoints"],
+};
+
+/**
+ * A real L6.3 resolver over a registered base Skill. The environment supplied
+ * by the bridge fixture matches the registration and trusted scope, so input
+ * validation is the first failing stage for every table case.
+ */
+async function createInputDiagnosticSetup(): Promise<{
+  readonly ref: SkillRef;
+  readonly resolve: ReturnType<typeof createSkillResolver>["resolve"];
+  readonly close: () => Promise<void>;
+}> {
+  const registry = createSkillRegistry({
+    store: createMemoryRegistryStore(),
+    clock: () => "2026-11-21T00:00:00.000Z",
+    lockedClosureValidator: { validate: () => ({ status: "valid" }) },
+  });
+  await registry.open();
+  const definition: SkillDefinitionInput = {
+    kind: "base",
+    namespace: "example.game",
+    skillId: "gather",
+    version: "1.0.0",
+    gameVersionRequirement: {
+      type: "exact",
+      scheme: "example.semver",
+      value: "1.0.0",
+    },
+    description: "Gather one target.",
+    inputContract: { id: "example.gather.input", version: "1" },
+    outputContract: { id: "example.gather.output", version: "1" },
+    execution: {
+      type: "base",
+      contract: { id: "example.gather.exec", version: "1" },
+    },
+    dependencyRefs: [],
+    lineage: null,
+  };
+  const providerContext: RegistryContext = {
+    actorId: "provider-1",
+    source: "fixture",
+    permissions: ["registry.read", "registry.base.register"],
+    providerId: "provider-1",
+  };
+  await registry.registerBase(
+    {
+      definition,
+      providerRegistrationRevision: "1",
+      contract: { id: "example.gather.exec", version: "1" },
+      implementation: {
+        implementationId: "impl.gather",
+        implementationVersion: "1.0.0",
+        bindingKey: "binding.gather",
+      },
+      mutationId: "diagnostics-register",
+      expectedRevision: 0,
+    },
+    providerContext,
+  );
+  const hashed = withContentHash(definition);
+  const ref: SkillRef = {
+    namespace: hashed.namespace,
+    skillId: hashed.skillId,
+    version: hashed.version,
+    contentHash: hashed.contentHash,
+  };
+  const contracts = new Map<string, ContractDefinition>([
+    [
+      "example.gather.input@1",
+      {
+        ref: { id: "example.gather.input", version: "1" },
+        input: DIAGNOSTIC_INPUT_SCHEMA,
+        output: { type: "null" },
+      },
+    ],
+    [
+      "example.gather.output@1",
+      {
+        ref: { id: "example.gather.output", version: "1" },
+        input: { type: "null" },
+        output: { type: "null" },
+      },
+    ],
+  ]);
+  const resolver = createSkillResolver({
+    registry,
+    context: {
+      actorId: "reader-1",
+      source: "fixture",
+      permissions: ["registry.read"],
+    },
+    contractResolver: {
+      async resolve(contractRef) {
+        return (
+          contracts.get(`${contractRef.id}@${contractRef.version}`) ?? null
+        );
+      },
+    },
+  });
+  return { ref, resolve: resolver.resolve, close: () => registry.close() };
+}
+
+test("skill__execute reports the failing input path and reason", async () => {
+  const setup = await createInputDiagnosticSetup();
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly inputs: Record<string, unknown>;
+    readonly path: string;
+    readonly reason: string;
+  }> = [
+    {
+      label: "unknown field",
+      inputs: { bearing: 0, distance: 8 },
+      path: "inputs.bearing",
+      reason: "is not a contract field",
+    },
+    {
+      label: "missing required field",
+      inputs: {},
+      path: "inputs.direction",
+      reason: "is required",
+    },
+    {
+      label: "type error",
+      inputs: { direction: 8, distance: 4 },
+      path: "inputs.direction",
+      reason: "must be a string",
+    },
+    {
+      label: "nested field error",
+      inputs: {
+        direction: "north",
+        distance: 4,
+        position: { x: 1, y: "high", z: 0 },
+      },
+      path: "inputs.position.y",
+      reason: "must be a finite number",
+    },
+    {
+      label: "nested array item error",
+      inputs: {
+        direction: "north",
+        distance: 4,
+        waypoints: [
+          { x: 1, y: 2, z: 3 },
+          { x: 1 },
+        ],
+      },
+      path: "inputs.waypoints[1].y",
+      reason: "is required",
+    },
+    {
+      label: "root input limit",
+      inputs: {
+        direction: "north",
+        distance: 4,
+        padding: "x".repeat(65_000),
+      },
+      path: "inputs",
+      reason: "input exceeds the byte limit",
+    },
+  ];
+  try {
+    const value = fixture({ resolve: setup.resolve });
+    try {
+      const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+      for (const entry of cases) {
+        const result = await execute.handler(
+          { skill: setup.ref, inputs: entry.inputs },
+          context(),
+        );
+        assert.equal(result.status, "failed", entry.label);
+        assert.equal(result.metadata?.errorCode, "invalid_input", entry.label);
+        assert.equal(result.externalExecutionId, undefined, entry.label);
+        assert.ok(
+          String(result.content).includes(`${entry.path}: ${entry.reason}`),
+          `${entry.label}: ${String(result.content)}`,
+        );
+        assert.equal(value.invocations.length, 0, entry.label);
+        assert.equal(value.refs.length, 0, entry.label);
+      }
+    } finally {
+      await value.execution.shutdown();
+    }
+  } finally {
+    await setup.close();
+  }
+});
+
+test("skill__execute bounds an oversized input diagnostic", async () => {
+  const longPath = `inputs.${"segment".repeat(80)}`;
+  const value = fixture({
+    resolve: async () => ({
+      status: "invalid",
+      code: "contract_mismatch",
+      root: REF,
+      diagnostics: [
+        {
+          code: "contract_mismatch",
+          severity: "error",
+          path: longPath,
+          message: "is not a contract field ".repeat(40),
+        },
+      ],
+    }),
+  });
+  try {
+    const result = await tool(
+      value.tools,
+      SKILL_EXECUTE_TOOL_NAME,
+    ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+    assert.equal(result.status, "failed");
+    assert.equal(result.metadata?.errorCode, "invalid_input");
+    assert.ok(
+      String(result.content).startsWith(
+        "skill resolution invalid: contract_mismatch at inputs.segment",
+      ),
+    );
+    // The long-running tool visibly bounds errors at 500 characters plus the
+    // ellipsis that its summary helper appends.
+    assert.ok(String(result.content).length <= 503);
+  } finally {
     await value.execution.shutdown();
   }
 });

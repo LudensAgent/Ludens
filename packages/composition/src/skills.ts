@@ -138,6 +138,7 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
   const capabilityProvider = createSkillCapabilityProvider({
     id: "l6-skills",
     discovery,
+    contractResolver,
     executionToolName: "skill__execute",
     compatibility: "compatible_or_unknown",
     clock,

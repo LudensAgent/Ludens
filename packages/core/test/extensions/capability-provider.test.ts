@@ -19,6 +19,13 @@ import {
 } from "@ludens/capabilities/registry";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import {
+  validateDataValue,
+  type ContractDefinition,
+  type ContractResolver,
+  type SkillDataSchema,
+} from "@ludens/capabilities/validation/contracts";
+import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
 import { createCapabilityResolver } from "@ludens/core/extensions/capabilities.ts";
 import { createSkillCapabilityProvider } from "@ludens/core/extensions/capability-provider.ts";
 import {
@@ -42,6 +49,57 @@ import { resourceView, TEST_LIMITS } from "./resource-helpers.ts";
 
 const PROVIDER_ID = "fixture.skills";
 const TOOL_NAME = "fixture.skill.execute";
+
+const MOVE_INPUT_CONTRACT: ContractDefinition = {
+  ref: { id: "fixture.move.input", version: "1" },
+  input: {
+    type: "object",
+    fields: {
+      direction: { type: "string" },
+      distance: { type: "number" },
+      position: {
+        type: "object",
+        fields: {
+          x: { type: "number" },
+          y: { type: "number" },
+          z: { type: "number" },
+        },
+      },
+      waypoints: {
+        type: "array",
+        items: {
+          type: "object",
+          fields: {
+            x: { type: "number" },
+            y: { type: "number" },
+            z: { type: "number" },
+          },
+        },
+        maxItems: 16,
+      },
+    },
+    optional: ["waypoints"],
+  },
+  output: { type: "null" },
+};
+
+function resolverFor(
+  contracts: readonly ContractDefinition[],
+): ContractResolver {
+  const byKey = new Map(
+    contracts.map((contract) => [
+      `${contract.ref.id}@${contract.ref.version}`,
+      contract,
+    ]),
+  );
+  return {
+    async resolve(ref) {
+      return byKey.get(`${ref.id}@${ref.version}`) ?? null;
+    },
+  };
+}
+
+const MOVE_INPUT_SCHEMA: SkillDataSchema = MOVE_INPUT_CONTRACT.input;
 
 const providerContext: RegistryContext = {
   actorId: "provider-1",
@@ -633,6 +691,568 @@ test("P7 read refuses latest and mismatched anchors instead of falling back", as
     ),
     null,
     "entry identity is not a document identity",
+  );
+});
+
+function contractServiceFor(
+  discovery: SkillDiscovery,
+  options: {
+    readonly contractResolver?: ContractResolver;
+    readonly maxSummaryChars?: number;
+  } = {},
+) {
+  const provider = providerFor(discovery, {
+    ...(options.contractResolver === undefined
+      ? {}
+      : { contractResolver: options.contractResolver }),
+    ...(options.maxSummaryChars === undefined
+      ? {}
+      : { maxSummaryChars: options.maxSummaryChars }),
+  });
+  const service = serviceFor(provider);
+  return { provider, service, call: service.createCallContext() };
+}
+
+test("P7 reads the exact Skill input contract on demand", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const discovery = discoveryFor(fixture.registry, agentContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const { service, call } = contractServiceFor(discovery, {
+    contractResolver: resolverFor([MOVE_INPUT_CONTRACT]),
+  });
+  const page = await service.listCapabilities({}, call);
+  const move = descriptorNamed(page.items, "move");
+
+  const whole = await service.read(
+    { ref: move.documentRef!, mode: "exact" },
+    call,
+  );
+  assert.ok(whole !== null);
+  assert.equal(whole.entry.metadata?.inputContractSection, "inputContract");
+
+  const read = await service.read(
+    {
+      ref: { ...move.documentRef!, section: "inputContract" },
+      mode: "exact",
+    },
+    call,
+  );
+  assert.ok(read !== null);
+  assert.equal(read.ref.section, "inputContract");
+  assert.equal(read.ref.version, fixture.refs.base.version);
+  assert.equal(read.ref.contentHash, fixture.refs.base.contentHash);
+  assert.equal(read.truncated, false);
+  assert.deepEqual(read.entry.metadata?.contractRef, {
+    id: "fixture.move.input",
+    version: "1",
+  });
+  assert.equal(read.entry.metadata?.section, "inputContract");
+  assert.equal(read.references.length, 1);
+
+  const lines = read.entry.content.split("\n");
+  assert.deepEqual(lines.slice(0, 4), [
+    "Input contract fixture.move.input@1",
+    "Constraint source: trusted skill input contract",
+    "Root type: object",
+    "- direction: string (required)",
+  ]);
+  assert.ok(lines.includes("- distance: number (required)"));
+  assert.ok(lines.includes("- position: object (required)"));
+  assert.ok(lines.includes("  - x: number (required)"));
+  assert.ok(lines.includes("  - z: number (required)"));
+  assert.ok(
+    lines.includes("- waypoints: array<object> (optional, maxItems 16)"),
+  );
+  assert.ok(lines.includes("  - item: object"));
+  assert.ok(lines.includes("    - y: number (required)"));
+  assert.ok(lines.includes("    additional fields: rejected"));
+  assert.ok(lines.includes("additional fields: rejected"));
+
+  // The projection describes the same contract the resolver validates.
+  assert.doesNotThrow(() =>
+    validateDataValue(
+      MOVE_INPUT_SCHEMA,
+      {
+        direction: "north",
+        distance: 4,
+        position: { x: 1, y: 2, z: 3 },
+      },
+      "inputs",
+    ),
+  );
+  assert.throws(
+    () => validateDataValue(MOVE_INPUT_SCHEMA, { bearing: 0 }, "inputs"),
+    (error: unknown) =>
+      error instanceof SkillValidationFailure &&
+      error.diagnostic().path === "inputs.bearing",
+  );
+  assert.throws(
+    () => validateDataValue(MOVE_INPUT_SCHEMA, { direction: "north" }, "inputs"),
+    (error: unknown) =>
+      error instanceof SkillValidationFailure &&
+      error.diagnostic().path === "inputs.distance",
+  );
+});
+
+test("P7 input contract pages continue and reject bad cursors", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const discovery = discoveryFor(fixture.registry, agentContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const longFields: Record<string, SkillDataSchema> = Object.fromEntries(
+    Array.from({ length: 128 }, (_, index) => [
+      `field${String(index).padStart(3, "0")}`,
+      { type: "string" as const },
+    ]),
+  );
+  const longContract: ContractDefinition = {
+    ref: MOVE_INPUT_CONTRACT.ref,
+    input: { type: "object", fields: longFields },
+    output: { type: "null" },
+  };
+  const emojiField = "😀".repeat(20);
+  const emojiContract: ContractDefinition = {
+    ref: MOVE_INPUT_CONTRACT.ref,
+    input: { type: "object", fields: { [emojiField]: { type: "string" } } },
+    output: { type: "null" },
+  };
+  const paginationCases: ReadonlyArray<{
+    readonly label: string;
+    readonly contract: ContractDefinition;
+    readonly summaryChars: number;
+    readonly maxPage: number;
+    readonly expected: string;
+  }> = [
+    {
+      label: "small pages",
+      contract: MOVE_INPUT_CONTRACT,
+      summaryChars: 30,
+      maxPage: 30,
+      expected: "- direction: string (required)",
+    },
+    {
+      label: "long contract stays under the read bound",
+      contract: longContract,
+      summaryChars: 100_000,
+      maxPage: 3_000,
+      expected: "- field127: string (required)",
+    },
+    {
+      label: "surrogate-safe page boundaries",
+      contract: emojiContract,
+      summaryChars: 5,
+      maxPage: 5,
+      expected: emojiField,
+    },
+    {
+      label: "single-unit page carries a surrogate pair",
+      contract: emojiContract,
+      summaryChars: 1,
+      maxPage: 2,
+      expected: emojiField,
+    },
+  ];
+  const loneSurrogate =
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  for (const entry of paginationCases) {
+    const { service, call } = contractServiceFor(discovery, {
+      contractResolver: resolverFor([entry.contract]),
+      maxSummaryChars: entry.summaryChars,
+    });
+    const page = await service.listCapabilities({}, call);
+    const move = descriptorNamed(page.items, "move");
+    const pages: string[] = [];
+    let cursor: string | undefined;
+    let terminated = false;
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      const read = await service.read(
+        {
+          ref: { ...move.documentRef!, section: "inputContract" },
+          mode: "exact",
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        call,
+      );
+      assert.ok(read !== null, `${entry.label}: read`);
+      assert.equal(read.ref.section, "inputContract", `${entry.label}: section`);
+      assert.ok(
+        read.entry.content.length <= entry.maxPage,
+        `${entry.label}: page size`,
+      );
+      assert.doesNotMatch(
+        read.entry.content,
+        loneSurrogate,
+        `${entry.label}: surrogate`,
+      );
+      pages.push(read.entry.content);
+      if (read.nextCursor === undefined) {
+        assert.equal(read.truncated, false, `${entry.label}: final page`);
+        terminated = true;
+        break;
+      }
+      assert.equal(read.truncated, true, `${entry.label}: truncated page`);
+      cursor = read.nextCursor;
+    }
+    assert.ok(terminated, `${entry.label}: pagination terminated`);
+    assert.ok(pages.length >= 2, `${entry.label}: pagination`);
+    assert.ok(
+      pages.join("").includes(entry.expected),
+      `${entry.label}: content`,
+    );
+  }
+
+  const lowLimitProvider = providerFor(discovery, {
+    contractResolver: resolverFor([MOVE_INPUT_CONTRACT]),
+  });
+  const lowLimitService = createResourceService({
+    access: TEST_ACCESS,
+    view: () => resourceView([lowLimitProvider]),
+    limits: { ...TEST_LIMITS, maxReadChars: 20 },
+    clock: () => 1_000,
+    generateRequestId: () => "req-low-limit",
+  });
+  const lowLimitCall = lowLimitService.createCallContext();
+  const lowLimitPage = await lowLimitService.listCapabilities(
+    {},
+    lowLimitCall,
+  );
+  const lowLimitMove = descriptorNamed(lowLimitPage.items, "move");
+  const lowLimitPages: string[] = [];
+  let lowLimitCursor: string | undefined;
+  let lowLimitTerminated = false;
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    const read = await lowLimitService.read(
+      {
+        ref: { ...lowLimitMove.documentRef!, section: "inputContract" },
+        mode: "exact",
+        ...(lowLimitCursor === undefined
+          ? {}
+          : { cursor: lowLimitCursor }),
+      },
+      lowLimitCall,
+    );
+    assert.ok(read !== null);
+    assert.ok(read.entry.content.length <= 20);
+    lowLimitPages.push(read.entry.content);
+    if (read.nextCursor === undefined) {
+      assert.equal(read.truncated, false);
+      lowLimitTerminated = true;
+      break;
+    }
+    assert.equal(read.truncated, true);
+    lowLimitCursor = read.nextCursor;
+  }
+  assert.ok(lowLimitTerminated, "low-limit pagination terminated");
+  assert.ok(lowLimitPages.length >= 2);
+  assert.ok(
+    lowLimitPages.join("").includes("- direction: string (required)"),
+  );
+
+  const tooSmallProvider = providerFor(discovery, {
+    contractResolver: resolverFor([MOVE_INPUT_CONTRACT]),
+  });
+  const tooSmallService = createResourceService({
+    access: TEST_ACCESS,
+    view: () => resourceView([tooSmallProvider]),
+    limits: { ...TEST_LIMITS, maxReadChars: 1 },
+    clock: () => 1_000,
+    generateRequestId: () => "req-too-small",
+  });
+  await expectExtensionCode(
+    () =>
+      tooSmallService.read(
+        {
+          ref: { ...lowLimitMove.documentRef!, section: "inputContract" },
+          mode: "exact",
+        },
+        tooSmallService.createCallContext(),
+      ),
+    "invalid_input",
+    "read limit too small for contract paging",
+  );
+
+  const cursorService = contractServiceFor(discovery, {
+    contractResolver: resolverFor([MOVE_INPUT_CONTRACT]),
+  });
+  const cursorPage = await cursorService.service.listCapabilities(
+    {},
+    cursorService.call,
+  );
+  const cursorMove = descriptorNamed(cursorPage.items, "move");
+  const cursorRef = { ...cursorMove.documentRef!, section: "inputContract" };
+  const providerRead = cursorService.provider.read;
+  assert.ok(providerRead !== undefined);
+  const callContext = {
+    access: TEST_ACCESS,
+    generation: 1,
+    requestId: "req-cursor",
+    signal: new AbortController().signal,
+    limits: TEST_LIMITS,
+  };
+  const skillContentHash = cursorMove.documentRef!.contentHash;
+  const cursorFor = (
+    fields: Partial<{
+      readonly contractId: string;
+      readonly contractVersion: string;
+      readonly skillContentHash: string;
+      readonly offset: number;
+    }> = {},
+  ): string =>
+    JSON.stringify({
+      v: 1,
+      contractId: "fixture.move.input",
+      contractVersion: "1",
+      skillContentHash,
+      offset: 0,
+      ...fields,
+    });
+  const cursorCases: ReadonlyArray<{
+    readonly label: string;
+    readonly cursor: string;
+  }> = [
+    { label: "malformed cursor", cursor: "not-json" },
+    {
+      label: "cursor for another contract",
+      cursor: cursorFor({ contractId: "other" }),
+    },
+    {
+      label: "cursor for another Skill",
+      cursor: cursorFor({ skillContentHash: "sha256:other" }),
+    },
+    {
+      label: "unsafe cursor offset",
+      cursor: cursorFor({ offset: 9_007_199_254_740_993 }),
+    },
+    {
+      label: "negative cursor offset",
+      cursor: cursorFor({ offset: -1 }),
+    },
+    {
+      label: "out-of-range cursor offset",
+      cursor: cursorFor({ offset: 99_999 }),
+    },
+  ];
+  for (const entry of cursorCases) {
+    await expectExtensionCode(
+      () =>
+        providerRead(
+          { ref: cursorRef, mode: "exact", cursor: entry.cursor },
+          callContext,
+        ),
+      "invalid_input",
+      entry.label,
+    );
+  }
+  await expectExtensionCode(
+    () =>
+      providerRead(
+        {
+          ref: cursorMove.documentRef!,
+          mode: "exact",
+          cursor: cursorFor(),
+        },
+        callContext,
+      ),
+    "invalid_input",
+    "cursor without the inputContract section",
+  );
+
+  const emojiService = contractServiceFor(discovery, {
+    contractResolver: resolverFor([emojiContract]),
+    maxSummaryChars: 5,
+  });
+  const emojiPage = await emojiService.service.listCapabilities(
+    {},
+    emojiService.call,
+  );
+  const emojiMove = descriptorNamed(emojiPage.items, "move");
+  const emojiRead = emojiService.provider.read;
+  assert.ok(emojiRead !== undefined);
+  const emojiPrefix =
+    "Input contract fixture.move.input@1\n" +
+    "Constraint source: trusted skill input contract\n" +
+    "Root type: object\n- ";
+  await expectExtensionCode(
+    () =>
+      emojiRead(
+        {
+          ref: { ...emojiMove.documentRef!, section: "inputContract" },
+          mode: "exact",
+          cursor: cursorFor({ offset: emojiPrefix.length + 1 }),
+        },
+        callContext,
+      ),
+    "invalid_input",
+    "cursor inside a surrogate pair",
+  );
+});
+
+test("P7 input contract reads fail closed and keep the exact anchor", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const discovery = discoveryFor(fixture.registry, agentContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const normal = contractServiceFor(discovery, {
+    contractResolver: resolverFor([MOVE_INPUT_CONTRACT]),
+  });
+  const page = await normal.service.listCapabilities({}, normal.call);
+  const move = descriptorNamed(page.items, "move");
+  const harvest = descriptorNamed(page.items, "harvest");
+  const sectionRef = { ...move.documentRef!, section: "inputContract" };
+
+  const mismatched = contractServiceFor(discovery, {
+    contractResolver: {
+      async resolve(ref) {
+        return {
+          ref: { id: ref.id, version: "2" },
+          input: MOVE_INPUT_SCHEMA,
+          output: { type: "null" },
+        };
+      },
+    },
+  });
+  const noResolver = contractServiceFor(discovery);
+  const throwing = contractServiceFor(discovery, {
+    contractResolver: {
+      async resolve() {
+        throw new Error("contract source down");
+      },
+    },
+  });
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly action: () => Promise<unknown>;
+    readonly expected: ExtensionError["code"];
+  }> = [
+    {
+      label: "unsupported section",
+      action: () =>
+        normal.service.read(
+          {
+            ref: { ...move.documentRef!, section: "outputContract" },
+            mode: "exact",
+          },
+          normal.call,
+        ),
+      expected: "unsupported_operation",
+    },
+    {
+      label: "unavailable contract",
+      action: () =>
+        normal.service.read(
+          {
+            ref: { ...harvest.documentRef!, section: "inputContract" },
+            mode: "exact",
+          },
+          normal.call,
+        ),
+      expected: "provider_unavailable",
+    },
+    {
+      label: "mismatched contract identity",
+      action: () =>
+        mismatched.service.read(
+          { ref: sectionRef, mode: "exact" },
+          mismatched.call,
+        ),
+      expected: "provider_unavailable",
+    },
+    {
+      label: "no contract source",
+      action: () =>
+        noResolver.service.read(
+          { ref: sectionRef, mode: "exact" },
+          noResolver.call,
+        ),
+      expected: "provider_unavailable",
+    },
+    {
+      label: "resolver failure",
+      action: () =>
+        throwing.service.read(
+          { ref: sectionRef, mode: "exact" },
+          throwing.call,
+        ),
+      expected: "provider_unavailable",
+    },
+  ];
+  for (const entry of cases) {
+    await expectExtensionCode(entry.action, entry.expected, entry.label);
+  }
+
+  assert.equal(
+    await normal.service.read(
+      {
+        ref: {
+          ...move.documentRef!,
+          version: "9.9.9",
+          section: "inputContract",
+        },
+        mode: "exact",
+      },
+      normal.call,
+    ),
+    null,
+    "section read still requires the exact Skill anchor",
+  );
+
+  const noResolverRead = await noResolver.service.read(
+    { ref: move.documentRef!, mode: "exact" },
+    noResolver.call,
+  );
+  assert.equal(
+    noResolverRead?.entry.metadata?.inputContractSection,
+    undefined,
+    "the section is not advertised without a contract source",
+  );
+
+  const controller = new AbortController();
+  const cancelling = contractServiceFor(discovery, {
+    contractResolver: {
+      async resolve(ref) {
+        controller.abort();
+        return ref.id === MOVE_INPUT_CONTRACT.ref.id &&
+          ref.version === MOVE_INPUT_CONTRACT.ref.version
+          ? MOVE_INPUT_CONTRACT
+          : null;
+      },
+    },
+  });
+  await expectExtensionCode(
+    () =>
+      cancelling.service.read(
+        { ref: sectionRef, mode: "exact" },
+        cancelling.service.createCallContext(controller.signal),
+      ),
+    "cancelled",
+    "post-resolve cancellation",
+  );
+
+  const abortController = new AbortController();
+  const aborting = contractServiceFor(discovery, {
+    contractResolver: {
+      async resolve() {
+        abortController.abort();
+        throw new Error("resolver rejected after cancellation");
+      },
+    },
+  });
+  await expectExtensionCode(
+    () =>
+      aborting.service.read(
+        { ref: sectionRef, mode: "exact" },
+        aborting.service.createCallContext(abortController.signal),
+      ),
+    "cancelled",
+    "resolver rejection after cancellation",
   );
 });
 
@@ -1310,6 +1930,16 @@ test("provider calls preserve cancellation and validate trusted options", async 
           id: PROVIDER_ID,
           discovery: {} as never,
           executionToolName: TOOL_NAME,
+        }),
+    ],
+    [
+      "bad contract resolver",
+      () =>
+        createSkillCapabilityProvider({
+          id: PROVIDER_ID,
+          discovery: discoveryFor(fixture.registry, readerContext),
+          executionToolName: TOOL_NAME,
+          contractResolver: { resolve: 7 } as never,
         }),
     ],
     [

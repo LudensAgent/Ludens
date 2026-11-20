@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
 import { createSkillRegistry } from "@ludens/capabilities/registry";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
@@ -8,6 +9,7 @@ import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-s
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
 import { createSkillLayer } from "@ludens/composition/skills";
 import { createInMemoryExecutionMaterialStore } from "@ludens/execution";
+import { createResourceService } from "@ludens/core/extensions";
 import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management/tools.ts";
 
 const CONTRACTS: readonly ContractDefinition[] = [
@@ -129,6 +131,48 @@ describe("createSkillLayer", () => {
     assert.equal(resolved.status, "resolved");
     assert.equal(layer.managementTools[0]?.name, SKILL_MANAGE_TOOL_NAME);
     await registry.close();
+  });
+
+  it("serves the exact input contract through the configured contract source", async () => {
+    const { registry, layer, ref } = await createLayer();
+    try {
+      const service = createResourceService({
+        access: { sessionId: "session-1", principalKey: "agent-1" },
+        view: () => ({
+          generation: 1,
+          providers: [layer.capabilityProvider],
+          info: {
+            generation: 1,
+            sessionId: "session-1",
+            providerIds: [layer.capabilityProvider.id],
+            toolNames: [],
+            catalogRevision: "1",
+          },
+        }),
+        clock: () => 1_000,
+      });
+      const call = service.createCallContext();
+      const read = await service.read(
+        {
+          ref: {
+            providerId: layer.capabilityProvider.id,
+            documentId: encodeSkillDocumentId(ref),
+            version: ref.version,
+            contentHash: ref.contentHash,
+            section: "inputContract",
+          },
+          mode: "exact",
+        },
+        call,
+      );
+      assert.ok(read !== null);
+      assert.equal(read.ref.section, "inputContract");
+      assert.match(read.entry.content, /Input contract test\.input@1/);
+      assert.match(read.entry.content, /- value: string \(required\)/);
+      assert.match(read.entry.content, /additional fields: rejected/);
+    } finally {
+      await registry.close();
+    }
   });
 
   it("requires an explicit namespace scope", () => {

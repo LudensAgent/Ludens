@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { SkillKind, SkillRef } from "@ludens/capabilities/contracts";
+import type { ContractRef } from "@ludens/capabilities/registry";
 import {
   SKILL_COMPATIBILITY_MODES,
   SkillDiscoveryError,
@@ -12,6 +13,12 @@ import {
   type SkillDiscoveryIssue,
   type SkillDiscoveryItem,
 } from "@ludens/capabilities/discovery";
+import {
+  readContractDefinition,
+  type ContractDefinition,
+  type ContractResolver,
+} from "@ludens/capabilities/validation/contracts";
+import { describeDataSchema } from "@ludens/capabilities/validation/schema-description";
 import type {
   ContextEntry,
   DocumentReference,
@@ -51,6 +58,14 @@ const MAX_TOOL_NAME_CHARS = 200;
 const MAX_ISSUE_MESSAGE_CHARS = 300;
 const MAX_PAGE_ISSUES = 16;
 const TRUNCATION_MARKER = "\n[truncated]";
+const INPUT_CONTRACT_SECTION = "inputContract";
+
+/**
+ * A contract page also honors the call's `maxReadChars`; this constant keeps
+ * a page below the default read bound. If a page exceeded that bound, the
+ * resource layer would truncate it and drop the continuation cursor.
+ */
+const MAX_INPUT_CONTRACT_PAGE_CHARS = 3_000;
 
 export type SkillExecutionToolResolver = (
   ref: SkillRef,
@@ -62,6 +77,13 @@ export interface SkillCapabilityProviderOptions {
   readonly id: string;
 
   readonly discovery: SkillDiscovery;
+
+  /**
+   * Trusted contract lookup for on-demand `inputContract` section reads.
+   * Omitting it keeps whole-document reads only; the section then fails
+   * closed instead of fabricating a contract.
+   */
+  readonly contractResolver?: ContractResolver;
 
   /**
    * Trusted execution entry. A string is a composition-owned tool name; a
@@ -95,6 +117,7 @@ export interface SkillCapabilityProviderOptions {
 interface ProviderOptions {
   readonly id: string;
   readonly discovery: SkillDiscovery;
+  readonly contractResolver: ContractResolver | undefined;
   readonly executionToolName: string | SkillExecutionToolResolver;
   readonly compatibility: SkillCompatibilityMode;
   readonly scope: "general" | "adapter";
@@ -119,6 +142,120 @@ function bounded(
         : value.slice(0, maxChars),
     truncated: true,
   };
+}
+
+interface InputContractCursor {
+  readonly v: 1;
+  readonly contractId: string;
+  readonly contractVersion: string;
+  readonly skillContentHash: string;
+  readonly offset: number;
+}
+
+function invalidInputCursor(
+  message = "input contract cursor is invalid",
+): ExtensionError {
+  return new ExtensionError("invalid_input", message);
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Whether `index` falls between a high and low surrogate. */
+function insideSurrogatePair(text: string, index: number): boolean {
+  return (
+    index > 0 &&
+    index < text.length &&
+    isLowSurrogate(text.charCodeAt(index)) &&
+    isHighSurrogate(text.charCodeAt(index - 1))
+  );
+}
+
+/** Whether `offset` is a valid UTF-16 boundary (not inside a surrogate pair). */
+function isSurrogateBoundary(text: string, offset: number): boolean {
+  return !insideSurrogatePair(text, offset);
+}
+
+/** Page end that never splits a surrogate pair in trusted contract text. */
+function pageEnd(text: string, start: number, limit: number): number {
+  let end = Math.min(text.length, start + limit);
+  if (end < text.length && end > start) {
+    if (insideSurrogatePair(text, end)) {
+      end -= 1;
+    }
+    if (end === start) {
+      end = Math.min(text.length, start + 2);
+    }
+  }
+  return end;
+}
+
+function encodeInputContractCursor(
+  offset: number,
+  contractRef: ContractRef,
+  skillContentHash: string,
+): string {
+  const cursor: InputContractCursor = {
+    v: 1,
+    contractId: contractRef.id,
+    contractVersion: contractRef.version,
+    skillContentHash,
+    offset,
+  };
+  return JSON.stringify(cursor);
+}
+
+/**
+ * Decode a continuation cursor and bind it to the exact contract and Skill
+ * identity. Cursors are provider-local; the resource layer wraps them
+ * opaquely.
+ */
+function readInputContractOffset(
+  cursor: string | undefined,
+  contractRef: ContractRef,
+  skillContentHash: string,
+  total: number,
+): number {
+  if (cursor === undefined) {
+    return 0;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cursor);
+  } catch {
+    throw invalidInputCursor();
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.v !== 1 ||
+    typeof parsed.contractId !== "string" ||
+    typeof parsed.contractVersion !== "string" ||
+    typeof parsed.skillContentHash !== "string" ||
+    typeof parsed.offset !== "number" ||
+    !Number.isSafeInteger(parsed.offset)
+  ) {
+    throw invalidInputCursor();
+  }
+  if (
+    parsed.contractId !== contractRef.id ||
+    parsed.contractVersion !== contractRef.version
+  ) {
+    throw invalidInputCursor(
+      "input contract cursor belongs to another contract",
+    );
+  }
+  if (parsed.skillContentHash !== skillContentHash) {
+    throw invalidInputCursor("input contract cursor belongs to another Skill");
+  }
+  if (parsed.offset < 0 || parsed.offset > total) {
+    throw invalidInputCursor("input contract cursor is out of range");
+  }
+  return parsed.offset;
 }
 
 function descriptorId(ref: SkillRef): string {
@@ -424,6 +561,7 @@ function readOptions(value: unknown): ProviderOptions {
       ![
         "id",
         "discovery",
+        "contractResolver",
         "executionToolName",
         "compatibility",
         "scope",
@@ -448,6 +586,16 @@ function readOptions(value: unknown): ProviderOptions {
   ) {
     throw invalidExtensionInput(
       "capability provider requires a SkillDiscovery facade",
+    );
+  }
+  const contractResolver = value.contractResolver;
+  if (
+    contractResolver !== undefined &&
+    (!isRecord(contractResolver) ||
+      typeof contractResolver.resolve !== "function")
+  ) {
+    throw invalidExtensionInput(
+      "capability provider contractResolver must provide resolve",
     );
   }
   const tool = value.executionToolName;
@@ -511,6 +659,7 @@ function readOptions(value: unknown): ProviderOptions {
   return {
     id: identity.id,
     discovery: discovery as unknown as SkillDiscovery,
+    contractResolver: contractResolver as ContractResolver | undefined,
     executionToolName: tool as string | SkillExecutionToolResolver,
     compatibility: compatibility as SkillCompatibilityMode,
     scope: identity.scope,
@@ -532,12 +681,144 @@ function readOptions(value: unknown): ProviderOptions {
  * execution, prove a binding is installed, or turn a compatible version into
  * an executable capability. `ownerId` is the P7 provider identity by ADR
  * decision; the actual Registry owner is delivered in exact-read metadata.
+ * An exact read may request the `inputContract` section; its structural
+ * projection comes from the injected trusted contract resolver.
  */
 export function createSkillCapabilityProvider(
   options: SkillCapabilityProviderOptions,
 ): CapabilityProvider {
   const resolved = readOptions(options);
   const { id } = resolved;
+
+  /**
+   * Project one Skill's trusted input contract. The section is anchored to
+   * the exact visible Skill document; the contract itself has no content
+   * hash, so the Skill's version and hash remain the read anchor.
+   */
+  const readInputContract = async (
+    request: ResourceReadRequest,
+    call: ResourceCallContext,
+    local: string,
+    document: SkillDiscoveryDocument,
+  ): Promise<ResourceReadResult> => {
+    const resolver = resolved.contractResolver;
+    if (resolver === undefined) {
+      throw new ExtensionError(
+        "provider_unavailable",
+        "this capability provider has no trusted contract source",
+      );
+    }
+    if (call.limits.maxReadChars < 2) {
+      throw new ExtensionError(
+        "invalid_input",
+        "maxReadChars must be at least 2 to page contract text",
+      );
+    }
+    const contractRef = document.inputContract;
+    let contract: ContractDefinition;
+    try {
+      const value = await resolver.resolve(contractRef);
+      if (value === null) {
+        throw new ExtensionError(
+          "provider_unavailable",
+          `input contract ${contractRef.id}@${contractRef.version} is unavailable`,
+        );
+      }
+      contract = readContractDefinition(value, contractRef);
+    } catch (error) {
+      if (call.signal.aborted) {
+        throw new ExtensionError(
+          "cancelled",
+          "input contract read was cancelled",
+        );
+      }
+      if (isExtensionError(error)) {
+        throw error;
+      }
+      throw new ExtensionError(
+        "provider_unavailable",
+        bounded(errorMessage(error), MAX_ISSUE_MESSAGE_CHARS).text,
+        { cause: error },
+      );
+    }
+    ensureNotCancelled(call);
+
+    const text = [
+      `Input contract ${contract.ref.id}@${contract.ref.version}`,
+      "Constraint source: trusted skill input contract",
+      ...describeDataSchema(contract.input),
+    ].join("\n");
+    const offset = readInputContractOffset(
+      request.cursor,
+      contractRef,
+      document.ref.contentHash,
+      text.length,
+    );
+    if (!isSurrogateBoundary(text, offset)) {
+      throw invalidInputCursor();
+    }
+    const pageSize = Math.min(
+      resolved.maxSummaryChars,
+      call.limits.maxReadChars,
+      call.limits.maxResponseBytes,
+      MAX_INPUT_CONTRACT_PAGE_CHARS,
+    );
+    const end = pageEnd(text, offset, pageSize);
+    const content = text.slice(offset, end);
+    const truncated = end < text.length;
+    const createdAtProjected = document.createdAt === undefined;
+    const entry: ContextEntry = {
+      id: `${descriptorId(document.ref)}:${INPUT_CONTRACT_SECTION}`,
+      type: "skill",
+      source: "skill",
+      title: bounded(
+        `${document.ref.skillId} input contract`,
+        MAX_PROVIDER_NAME_CHARS,
+      ).text,
+      content,
+      createdAt: Math.max(
+        0,
+        Math.floor(document.createdAt ?? resolved.clock()),
+      ),
+      provenance: "source",
+      freshness: "unknown",
+      sourceId: local,
+      sourceVersion: document.ref.version,
+      contentHash: document.ref.contentHash,
+      metadata: {
+        section: INPUT_CONTRACT_SECTION,
+        skillRef: document.ref,
+        contractRef: contract.ref,
+        createdAtProjected,
+      },
+    };
+    return {
+      ref: {
+        providerId: id,
+        documentId: request.ref.documentId,
+        version: document.ref.version,
+        contentHash: document.ref.contentHash,
+        section: INPUT_CONTRACT_SECTION,
+      },
+      entry,
+      references: [
+        referenceOf(
+          document.ref,
+          `Skill ${document.ref.namespace}/${document.ref.skillId}@${document.ref.version}`,
+        ),
+      ],
+      truncated,
+      ...(truncated
+        ? {
+            nextCursor: encodeInputContractCursor(
+              end,
+              contractRef,
+              document.ref.contentHash,
+            ),
+          }
+        : {}),
+    };
+  };
 
   return {
     id,
@@ -642,6 +923,20 @@ export function createSkillCapabilityProvider(
           "capability documents require an exact version/contentHash anchor",
         );
       }
+      const section = request.ref.section;
+      if (section !== undefined && section !== INPUT_CONTRACT_SECTION) {
+        throw new ExtensionError(
+          "unsupported_operation",
+          `skill document section ${
+            bounded(section, MAX_ISSUE_MESSAGE_CHARS).text
+          } is not supported; supported section: ${INPUT_CONTRACT_SECTION}`,
+        );
+      }
+      if (section !== INPUT_CONTRACT_SECTION && request.cursor !== undefined) {
+        throw invalidInputCursor(
+          "an input contract cursor requires the inputContract section",
+        );
+      }
       const local = localDocumentId(request.ref.documentId, id);
       if (local === null) {
         return null;
@@ -683,6 +978,10 @@ export function createSkillCapabilityProvider(
         );
       }
 
+      if (section === INPUT_CONTRACT_SECTION) {
+        return readInputContract(request, call, local, document);
+      }
+
       const content = bounded(document.content, resolved.maxSummaryChars);
       const createdAtProjected = document.createdAt === undefined;
       const entry: ContextEntry = {
@@ -700,7 +999,12 @@ export function createSkillCapabilityProvider(
         sourceId: local,
         sourceVersion: document.ref.version,
         contentHash: document.ref.contentHash,
-        metadata: documentMetadata(document, createdAtProjected),
+        metadata: {
+          ...documentMetadata(document, createdAtProjected),
+          ...(resolved.contractResolver === undefined
+            ? {}
+            : { inputContractSection: INPUT_CONTRACT_SECTION }),
+        },
       };
       return {
         ref: {
