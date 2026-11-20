@@ -251,6 +251,17 @@ function parseRun(value: unknown, sessionId: SessionId): MindRun {
   } catch (error) {
     throw corrupt(`run ${raw.id}.reasoningMode is invalid`, error);
   }
+  const modeDecisionSource = raw.modeDecisionSource;
+  if (
+    modeDecisionSource !== undefined &&
+    modeDecisionSource !== "agent_request" &&
+    modeDecisionSource !== "event_suggestion" &&
+    modeDecisionSource !== "runtime" &&
+    modeDecisionSource !== "manual" &&
+    modeDecisionSource !== "policy"
+  ) {
+    throw corrupt(`run ${raw.id}.modeDecisionSource is invalid`);
+  }
   if (!isNonNegativeInteger(raw.modelCallCount)) {
     throw corrupt(`run ${raw.id}.modelCallCount is invalid`);
   }
@@ -272,6 +283,7 @@ function parseRun(value: unknown, sessionId: SessionId): MindRun {
     sessionId: raw.sessionId,
     turnId: raw.turnId,
     reasoningMode,
+    ...(modeDecisionSource === undefined ? {} : { modeDecisionSource }),
     status: raw.status,
     modelCallCount: raw.modelCallCount,
     toolCallCount: raw.toolCallCount,

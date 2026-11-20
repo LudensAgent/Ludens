@@ -75,7 +75,14 @@ export function validateMindTrigger(input: unknown): MindTrigger {
       if (!isNonEmptyString(input.content)) {
         throw invalidInput("user_input.content must be a non-empty string");
       }
-      return { type: "user_input", content: input.content };
+      if (input.opening !== undefined && typeof input.opening !== "boolean") {
+        throw invalidInput("user_input.opening must be a boolean");
+      }
+      return {
+        type: "user_input",
+        content: input.content,
+        ...(input.opening === undefined ? {} : { opening: input.opening }),
+      };
 
     case "game_event":
       if (!isNonEmptyString(input.event)) {
@@ -118,7 +125,14 @@ export function validateMindTrigger(input: unknown): MindTrigger {
       if (!isNonEmptyString(input.reason)) {
         throw invalidInput("scheduled.reason must be a non-empty string");
       }
-      return { type: "scheduled", reason: input.reason };
+      if (input.mode !== undefined && !isReasoningMode(input.mode)) {
+        throw invalidInput("scheduled.mode must be fast or deliberate");
+      }
+      return {
+        type: "scheduled",
+        reason: input.reason,
+        ...(input.mode === undefined ? {} : { mode: input.mode }),
+      };
 
     default:
       throw invalidInput("trigger.type is invalid");

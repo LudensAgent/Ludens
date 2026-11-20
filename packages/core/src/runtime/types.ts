@@ -50,6 +50,7 @@ import type { ModelProvider } from "@ludens/core/providers/model-provider.ts";
 import type { ModePolicy } from "@ludens/core/reasoning/policy.ts";
 import type { ModeRequestRateLimit } from "@ludens/core/reasoning/mode-manager.ts";
 import type {
+  ModeChangeRecord,
   ReasoningProfiles,
   ReasoningRequestStore,
 } from "@ludens/core/reasoning/types.ts";
@@ -219,6 +220,25 @@ export interface MindRuntimeReasoningOptions {
   pendingStore?: ReasoningRequestStore;
 
   requestRateLimit?: ModeRequestRateLimit;
+
+  /**
+   * Fact-derived default mode for a Run, evaluated after an Agent request and
+   * before an event suggestion. It must not choose goals or strategies; it
+   * only maps trigger facts to the default reasoning profile. An explicit
+   * operator override suppresses it for the next Run.
+   */
+  modeDefaults?: (trigger: MindTrigger) => {
+    readonly mode: ReasoningMode;
+    readonly reason?: string;
+    /**
+     * How the default participates in policy: `runtime` always applies,
+     * `event`/`agent` let ModePolicy honor or refuse the suggestion.
+     */
+    readonly source?: "runtime" | "event" | "agent";
+  } | undefined;
+
+  /** Observes committed mode changes (audit and test seam). */
+  onModeChange?: (record: ModeChangeRecord) => void;
 }
 
 export interface MindRuntimeEventSourceOptions {

@@ -1,0 +1,98 @@
+/**
+ * Fact-derived default reasoning mode per Run trigger (F3 §3.3, F3-T4).
+ *
+ * This module only maps trigger facts (and an Agent's own wakeup mode) to the
+ * default profile. The Agent can override it with `reasoning__request_mode`;
+ * an explicit operator override suppresses it for the next Run. It never
+ * chooses goals or strategy.
+ */
+
+import type { MindTrigger, ReasoningMode } from "@ludens/core/session";
+
+import {
+  DEFAULT_MODE_DEFAULTS,
+  type DriverConfig,
+  type ModeDefaultTrigger,
+} from "@ludens/composition/profiles";
+
+export type ModeDefaults = Readonly<Record<ModeDefaultTrigger, ReasoningMode>>;
+
+export function resolveModeDefaults(config?: DriverConfig): ModeDefaults {
+  return {
+    ...DEFAULT_MODE_DEFAULTS,
+    ...(config?.modeDefaults ?? {}),
+  };
+}
+
+/**
+ * Returns the default for a trigger, or undefined when the trigger is owned
+ * by another fact source (game events come from the adapter's event handling).
+ */
+export function defaultModeForTrigger(
+  trigger: MindTrigger,
+  defaults: ModeDefaults
+): {
+  readonly mode: ReasoningMode;
+  readonly reason: string;
+  readonly source?: "runtime" | "event" | "agent";
+} | undefined {
+  switch (trigger.type) {
+    case "user_input":
+      return trigger.opening === true
+        ? {
+            mode: defaults.first_run,
+            reason: "trigger default: first run",
+          }
+        : {
+            mode: defaults.operator_message,
+            reason: "trigger default: operator message",
+          };
+    case "execution_completed":
+      return {
+        mode: defaults.execution_completed,
+        reason: "trigger default: execution completed",
+        source: "event",
+      };
+    case "execution_failed":
+      return {
+        mode: defaults.execution_failed,
+        reason: "trigger default: execution failed",
+        source: "event",
+      };
+    case "game_event":
+      // The adapter's EventHandling suggestion is the fact source here.
+      return undefined;
+    case "scheduled":
+      if (trigger.reason === "agent_wakeup") {
+        return trigger.mode === undefined
+          ? {
+              mode: defaults.agent_wakeup,
+              reason: "trigger default: agent wakeup",
+            }
+          : {
+              mode: trigger.mode,
+              reason: "agent wakeup preference",
+              source: "agent",
+            };
+      }
+      if (trigger.reason === "idle_heartbeat") {
+        return {
+          mode: defaults.idle_heartbeat,
+          reason: "trigger default: idle heartbeat",
+        };
+      }
+      if (trigger.reason === "reflex_result") {
+        return {
+          mode: defaults.idle_heartbeat,
+          reason: "trigger default: standing order result",
+        };
+      }
+      if (trigger.reason === "session_start") {
+        return {
+          mode: defaults.first_run,
+          reason: "trigger default: first run",
+        };
+      }
+      return undefined;
+  }
+}

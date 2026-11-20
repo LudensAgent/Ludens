@@ -35,6 +35,7 @@ export type DriverServicePort = Pick<
   | "openingRunInput"
   | "markOpeningDelivered"
   | "recordRunFinished"
+  | "subscribeReflexTriggers"
   | "adapterHealth"
 >;
 
@@ -59,6 +60,8 @@ export interface SessionDriver {
   stop(sessionKey: string): Promise<void>;
   /** One deterministic evaluation, used by tests and by the timer. */
   tick(sessionKey: string): Promise<void>;
+  /** Wakes a fast Run to report a standing-order result (reflex). */
+  notifyReflexResult(sessionKey: string): Promise<void>;
   status(sessionKey: string): DriverStatus | null;
 }
 
@@ -68,6 +71,7 @@ interface DriverSession {
   cancelTimer?: () => void;
   unsubscribe?: () => void;
   unsubscribeObserver?: () => void;
+  unsubscribeReflex?: () => void;
   tickChain: Promise<void> | undefined;
   lastError: string | null;
   consecutiveFailures: number;
@@ -109,6 +113,13 @@ export function createSessionDriver(
   const clock = options.clock ?? Date.now;
   const timer = options.timer ?? defaultTimer;
   const sessions = new Map<string, DriverSession>();
+  const driverRef: SessionDriver = {
+    start: async () => undefined,
+    stop: async () => undefined,
+    tick: async () => undefined,
+    notifyReflexResult: async () => undefined,
+    status: () => null,
+  };
 
   const stateFor = (sessionKey: string): DriverSession => {
     const existing = sessions.get(sessionKey);
@@ -248,8 +259,8 @@ export function createSessionDriver(
         return;
       }
       state.limited = false;
-      // `wakeup.mode` is recorded for the F3-T4 mode-default seam; this batch
-      // does not select a reasoning mode itself.
+      // `wakeup.mode` is the Agent's recorded preference; the core default
+      // mapping routes it as an Agent suggestion.
       const signals: ContextSignal[] =
         wakeup.note === undefined
           ? []
@@ -263,7 +274,11 @@ export function createSessionDriver(
               },
             ];
       await runOnce(sessionKey, {
-        trigger: { type: "scheduled", reason: "agent_wakeup" },
+        trigger: {
+          type: "scheduled",
+          reason: "agent_wakeup",
+          ...(wakeup.mode === undefined ? {} : { mode: wakeup.mode }),
+        },
         signals,
       });
       {
@@ -423,7 +438,7 @@ export function createSessionDriver(
     );
   };
 
-  return {
+  const implementation: SessionDriver = {
     async start(sessionKey) {
       const state = stateFor(sessionKey);
       if (state.active) {
@@ -448,6 +463,17 @@ export function createSessionDriver(
         (await options.service.spec(sessionKey))?.driver
           .idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
       state.heartbeatIntervalMs = baseSeconds * 1_000;
+      state.unsubscribeReflex = options.service.subscribeReflexTriggers(
+        sessionKey,
+        () => {
+          void driverRef.notifyReflexResult(sessionKey).catch(
+            (error: unknown) => {
+              state.lastError =
+                error instanceof Error ? error.message : String(error);
+            }
+          );
+        }
+      );
       state.unsubscribeObserver = port?.observer.subscribe((event) => {
         if (event.kind === "tool:batch_after") {
           state.heartbeatIntervalMs = baseSeconds * 1_000;
@@ -488,9 +514,24 @@ export function createSessionDriver(
       state.unsubscribe = undefined;
       state.unsubscribeObserver?.();
       state.unsubscribeObserver = undefined;
+      state.unsubscribeReflex?.();
+      state.unsubscribeReflex = undefined;
       await state.running;
     },
     tick,
+    async notifyReflexResult(sessionKey) {
+      const state = sessions.get(sessionKey);
+      if (state === undefined || !state.active) {
+        return;
+      }
+      const record = await options.service.get(sessionKey);
+      if (record === null || record.phase !== "running") {
+        return;
+      }
+      await runOnce(sessionKey, {
+        trigger: { type: "scheduled", reason: "reflex_result" },
+      });
+    },
     status(sessionKey) {
       const state = sessions.get(sessionKey);
       if (state === undefined || !state.active) {
@@ -506,4 +547,6 @@ export function createSessionDriver(
       };
     },
   };
+  Object.assign(driverRef, implementation);
+  return driverRef;
 }

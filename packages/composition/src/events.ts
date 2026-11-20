@@ -60,6 +60,11 @@ export interface StampedSourceOptions {
   readonly environmentBindingId: string;
   /** Reports a signal that claimed a different trusted binding. */
   readonly onBindingViolation?: (signal: GameSignal) => void;
+  /**
+   * Read-only observer of normalized, stamped signals. It never creates a
+   * second ingress: P5 remains the only delivery path.
+   */
+  readonly onSignal?: (signal: GameSignal) => void;
 }
 
 export function stampedSourcesForSession(
@@ -85,11 +90,20 @@ export function stampedSourcesForSession(
       return null;
     }
     if (!Array.isArray(result)) {
-      return stampOne(result) ?? null;
+      const value = stampOne(result);
+      if (value !== undefined) {
+        input.onSignal?.(value);
+        return value;
+      }
+      return null;
     }
     const stamped = result.flatMap((signal) => {
       const value = stampOne(signal);
-      return value === undefined ? [] : [value];
+      if (value === undefined) {
+        return [];
+      }
+      input.onSignal?.(value);
+      return [value];
     });
     return stamped;
   };

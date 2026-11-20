@@ -35,12 +35,31 @@ import { resolveMemoryPartition } from "@ludens/composition/profiles";
 import { createPackageBaseImplementations } from "@ludens/composition/base-implementations";
 import { validateConnection } from "@ludens/composition/connection-schema";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
+import {
+  defaultModeForTrigger,
+  resolveModeDefaults,
+} from "@ludens/composition/mode-defaults";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
+import {
+  createToolAccessPolicy,
+  DEFAULT_ALLOWED_TOOLS,
+} from "@ludens/composition/access-policy";
+import {
+  REFLEX_TOOL_NAMES,
+  createReflexEngine,
+  createReflexStore,
+  createReflexTools,
+  type ReflexEngine,
+  type ReflexStore,
+} from "@ludens/composition/reflex";
+import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import {
   createSessionRuntime,
   type SessionObserver,
   type SessionRuntimeHandle,
+  type StandingOrderExecutionRequest,
+  type StandingOrderExecutionResult,
 } from "@ludens/composition/session-runtime";
 import {
   createSessionStateStore,
@@ -57,7 +76,9 @@ import {
   type WakeupStore,
 } from "@ludens/composition/wakeups";
 import type { ContextSignal } from "@ludens/core/context";
+import type { GameSignal } from "@ludens/core/events";
 import type { MindRuntimeRunInput } from "@ludens/core/runtime";
+import type { ModeChangeRecord } from "@ludens/core/reasoning";
 import {
   createFileWorkingContextPersistence,
   createWorkingContextStore,
@@ -128,6 +149,10 @@ export interface SessionServiceOptions {
   }) => Promise<GameAdapterHost>;
   /** Shared Agent wakeup store; a deployment-level one is created by default. */
   readonly wakeups?: WakeupStore;
+  /** Wakes the Driver after a standing order reports its result. */
+  readonly onReflexTriggered?: (sessionKey: string) => void;
+  /** Reports a reflex execution/matching failure without changing it. */
+  readonly onReflexError?: (sessionKey: string, error: unknown) => void;
   /** Injectable Workspace store; tests can force seeding failures. */
   readonly workspaceStoreFor?: (input: {
     readonly dataDir: string;
@@ -179,14 +204,32 @@ export interface SessionService {
   recordRunFinished(sessionKey: string): Promise<void>;
   /** Re-reads adapter health and applies degraded/recovery transitions. */
   checkHealth(sessionKey: string): Promise<SessionStateRecord>;
+  /** Last committed mode change for this Session, if any. */
+  lastModeDecision(sessionKey: string): ModeChangeRecord | null;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
+  /** Notifies the Driver when a standing-order result should be reported. */
+  subscribeReflexTriggers(
+    sessionKey: string,
+    listener: (sessionKey: string) => void
+  ): () => void;
+  /** Read-only normalized adapter signals for reflex/host observers. */
+  subscribeSignals(
+    sessionKey: string,
+    listener: (signal: GameSignal) => void
+  ): () => void;
   get(sessionKey: string): Promise<SessionStateRecord | null>;
   list(): Promise<readonly SessionStateRecord[]>;
   /** Operator read view with adapter-declared secret fields redacted. */
   spec(sessionKey: string): Promise<PersistedSessionSpec | null>;
   /** Controlled seam for the Driver; the Session phase still gates Runs. */
   driverPort(sessionKey: string): Promise<SessionDriverPort | null>;
+  /** Executes one Agent-authored standing order through L4 (reflex). */
+  standingOrderExecutor(
+    sessionKey: string
+  ): ((
+    request: StandingOrderExecutionRequest
+  ) => Promise<StandingOrderExecutionResult>) | null;
   close(): Promise<void>;
 }
 
@@ -197,6 +240,11 @@ interface LiveSession {
   readonly profile: AgentProfile;
   readonly module: CatalogAdapterPackage;
   readonly signals: ContextSignal[];
+  readonly signalListeners: Set<(signal: GameSignal) => void>;
+  readonly reflexTriggerListeners: Set<(sessionKey: string) => void>;
+  readonly activeStandingExecutions: Map<string, number>;
+  readonly reflexStore?: ReflexStore;
+  readonly reflexEngine?: ReflexEngine;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -261,6 +309,33 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function trackStandingExecution(
+  executions: Map<string, number>,
+  executionId: string,
+  now: number
+): void {
+  executions.set(executionId, now + 600_000);
+}
+
+function releaseStandingExecution(
+  executions: Map<string, number>,
+  executionId: string
+): void {
+  executions.delete(executionId);
+}
+
+function standingExecutionInFlight(
+  executions: Map<string, number>,
+  now: number
+): boolean {
+  for (const [id, expiresAt] of executions) {
+    if (expiresAt <= now) {
+      executions.delete(id);
+    }
+  }
+  return executions.size > 0;
+}
+
 function recordedAt(
   record: SessionStateRecord,
   patch: Partial<SessionStateRecord>,
@@ -292,6 +367,7 @@ export function createSessionService(
   const states =
     options.states ?? createSessionStateStore({ dataDir: options.dataDir });
   const live = new Map<string, LiveSession>();
+  const modeDecisions = new Map<string, ModeChangeRecord>();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
   const sleep =
     options.sleep ??
@@ -506,6 +582,7 @@ export function createSessionService(
         sourceId,
         sourceEpoch: facts.sourceEpoch,
       };
+      const modeDefaults = resolveModeDefaults(spec.driver);
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const model = await options.modelFor(profile, secret.apiKey);
       const grantRef = `session:${record.sessionKey}`;
@@ -522,6 +599,43 @@ export function createSessionService(
         dataDir: options.dataDir,
         sessionKey: record.sessionKey,
       });
+      const reflexEnabled = spec.driver.reflexEnabled === true;
+      const reflexStore = reflexEnabled
+        ? createReflexStore({ dataDir: options.dataDir })
+        : undefined;
+      const reflexTools =
+        reflexEnabled && reflexStore !== undefined
+          ? createReflexTools({
+              store: reflexStore,
+              sessionKey: record.sessionKey,
+              clock,
+              ...(spec.driver.reflexCooldownSeconds === undefined
+                ? {}
+                : {
+                    defaultCooldownSeconds:
+                      spec.driver.reflexCooldownSeconds,
+                  }),
+            })
+          : [];
+      const reflexPackage: ToolPackageInput | undefined = reflexEnabled
+        ? {
+            manifest: {
+              id: "reflex",
+              version: "1.0.0",
+              title: "Standing responses",
+              description:
+                "Register, list and clear your own event-triggered standing responses.",
+              toolNames: Object.values(REFLEX_TOOL_NAMES),
+              quickGuide:
+                "reflex__set records an event condition and one exact Skill; the system executes it and reports the result. It expires and has a trigger limit.",
+              documents: [],
+            },
+            documents: [],
+          }
+        : undefined;
+      const signalListeners = new Set<(signal: GameSignal) => void>();
+      const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
+      let reflexEngine: ReflexEngine | undefined;
       handle = await createSessionRuntime({
         module: moduleEntry.module,
         manifest: {
@@ -580,8 +694,43 @@ export function createSessionService(
               ? {}
               : { generateId: options.generateId }),
           }),
+          ...reflexTools,
         ],
         additionalResidentToolNames: [SCHEDULE_WAKEUP_TOOL_NAME],
+        ...(reflexPackage === undefined
+          ? {}
+          : { additionalToolPackages: [reflexPackage] }),
+        ...(reflexEnabled
+          ? {
+              accessPolicy: createToolAccessPolicy({
+                allowedTools: [
+                  ...DEFAULT_ALLOWED_TOOLS,
+                  ...Object.values(REFLEX_TOOL_NAMES),
+                ],
+              }),
+            }
+          : {}),
+        onSignal: (signal) => {
+          for (const listener of signalListeners) {
+            try {
+              listener(signal);
+            } catch (error) {
+              options.onReflexError?.(record.sessionKey, error);
+            }
+          }
+          if (reflexEngine !== undefined) {
+            void reflexEngine.handleSignal(signal).catch((error: unknown) => {
+              options.onReflexError?.(record.sessionKey, error);
+            });
+          }
+        },
+        reasoning: {
+          modeDefaults: (trigger) =>
+            defaultModeForTrigger(trigger, modeDefaults),
+          onModeChange: (record) => {
+            modeDecisions.set(record.sessionId, record);
+          },
+        },
         model,
         prompts: createCompositionPrompts(profile.persona),
         profiles: buildModels(profile),
@@ -604,13 +753,107 @@ export function createSessionService(
           });
         }
       }
+      const signals: ContextSignal[] = [];
+      const activeStandingExecutions = new Map<string, number>();
+      const trackStanding = (executionId: string): void =>
+        trackStandingExecution(activeStandingExecutions, executionId, clock());
+      const releaseStanding = (executionId: string): void =>
+        releaseStandingExecution(activeStandingExecutions, executionId);
+      const standingInFlight = (): boolean =>
+        standingExecutionInFlight(activeStandingExecutions, clock());
+      if (
+        reflexStore !== undefined &&
+        handle.standingOrderExecutor !== undefined
+      ) {
+        const executor = handle.standingOrderExecutor;
+        reflexEngine = createReflexEngine({
+          sessionKey: record.sessionKey,
+          store: reflexStore,
+          clock,
+          isExecutionInFlight: standingInFlight,
+          execute: async (order, triggerIndex) => {
+            const pendingId = `pending:${order.id}:${triggerIndex}`;
+            trackStanding(pendingId);
+            const result = await executor({
+              orderId: order.id,
+              triggerIndex,
+              skill: order.skill,
+              inputs: order.inputs,
+            });
+            releaseStanding(pendingId);
+            if (result.ok && result.executionId !== undefined) {
+              trackStanding(result.executionId);
+            }
+            return result.ok
+              ? {
+                  kind: "accepted" as const,
+                  ...(result.executionId === undefined
+                    ? {}
+                    : { executionId: result.executionId }),
+                  ...(result.status === undefined
+                    ? {}
+                    : { status: result.status }),
+                  ...(result.summary === undefined
+                    ? {}
+                    : { summary: result.summary }),
+                }
+              : {
+                  kind: "rejected" as const,
+                  ...(result.executionId === undefined
+                    ? {}
+                    : { executionId: result.executionId }),
+                  code: result.code ?? "rejected",
+                  reason: result.reason ?? "rejected",
+                };
+          },
+          onNotice: (notice) => {
+            signals.push(notice);
+            if (notice.outcome === "not_started") {
+              options.onReflexTriggered?.(record.sessionKey);
+              for (const listener of reflexTriggerListeners) {
+                listener(record.sessionKey);
+              }
+            }
+          },
+        });
+      }
+      if (
+        reflexEnabled &&
+        handle.standingOrderResults !== undefined
+      ) {
+        handle.standingOrderResults.subscribe((event) => {
+          releaseStanding(event.executionId);
+          signals.push({
+            id: `reflex:terminal:${event.executionId}:${event.revision}`,
+            kind: "event",
+            source: "reflex_result",
+            summary: JSON.stringify({
+              fact: "standing_order_finished",
+              actor: "agent_standing_order",
+              executionId: event.executionId,
+              status: event.status,
+              summary: event.summary,
+            }),
+            createdAt: event.occurredAt,
+          });
+          options.onReflexTriggered?.(record.sessionKey);
+          for (const listener of reflexTriggerListeners) {
+            listener(record.sessionKey);
+          }
+        });
+      }
       return {
         handle,
         host,
         spec,
         profile,
         module: moduleEntry,
-        signals: [],
+        signals,
+        signalListeners,
+        reflexTriggerListeners,
+        activeStandingExecutions,
+        ...(reflexStore === undefined ? {} : { reflexStore }),
+        ...(reflexEngine === undefined ? {} : { reflexEngine }),
       };
     } catch (error) {
       await handle?.close().catch(() => undefined);
@@ -857,6 +1100,7 @@ export function createSessionService(
       if (session !== undefined) {
         await runtimeOf(session).closeSession(session.handle.sessionId);
         await closeRuntime(session);
+        modeDecisions.delete(session.handle.sessionId);
         live.delete(sessionKey);
       }
       return save(stopping, { phase: "stopped" });
@@ -979,6 +1223,36 @@ export function createSessionService(
       return record;
     },
 
+    lastModeDecision(sessionKey) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return null;
+      }
+      return modeDecisions.get(session.handle.sessionId) ?? null;
+    },
+
+    subscribeReflexTriggers(sessionKey, listener) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return () => undefined;
+      }
+      session.reflexTriggerListeners.add(listener);
+      return () => {
+        session.reflexTriggerListeners.delete(listener);
+      };
+    },
+
+    subscribeSignals(sessionKey, listener) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return () => undefined;
+      }
+      session.signalListeners.add(listener);
+      return () => {
+        session.signalListeners.delete(listener);
+      };
+    },
+
     adapterHealth(sessionKey) {
       const session = live.get(sessionKey);
       return session === undefined ? null : session.host.readHealth();
@@ -1018,6 +1292,67 @@ export function createSessionService(
         }
       }
       return { ...persisted, connection };
+    },
+
+    standingOrderExecutor(sessionKey) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return null;
+      }
+      const executor = session.handle.standingOrderExecutor;
+      const store = session.reflexStore;
+      if (executor === undefined || store === undefined) {
+        return null;
+      }
+      return async (request) => {
+        const orders = await store.list(sessionKey);
+        const order = orders.find((entry) => entry.id === request.orderId);
+        if (
+          order === undefined ||
+          order.skill.namespace !== request.skill.namespace ||
+          order.skill.skillId !== request.skill.skillId ||
+          order.skill.version !== request.skill.version ||
+          order.skill.contentHash !== request.skill.contentHash ||
+          JSON.stringify(order.inputs) !== JSON.stringify(request.inputs)
+        ) {
+          return {
+            ok: false,
+            code: "not_authorized",
+            reason:
+              "only recorded Agent-authored standing orders can be executed",
+          };
+        }
+        const now = clock();
+        if (
+          request.triggerIndex !== order.triggerCount + 1 ||
+          order.triggerCount >= order.maxTriggers ||
+          now >= order.expiresAt ||
+          (order.lastTriggeredAt !== undefined &&
+            now <
+              order.lastTriggeredAt + order.cooldownSeconds * 1_000)
+        ) {
+          return {
+            ok: false,
+            code: "not_authorized",
+            reason:
+              "the standing order is expired, cooling down, or out of triggers",
+          };
+        }
+        const executions = session.activeStandingExecutions;
+        const pendingId = `pending:${request.orderId}:${request.triggerIndex}`;
+        trackStandingExecution(executions, pendingId, clock());
+        try {
+          const result = await executor(request);
+          releaseStandingExecution(executions, pendingId);
+          if (result.ok && result.executionId !== undefined) {
+            trackStandingExecution(executions, result.executionId, clock());
+          }
+          return result;
+        } catch (error) {
+          releaseStandingExecution(executions, pendingId);
+          throw error;
+        }
+      };
     },
 
     async driverPort(sessionKey) {
@@ -1074,7 +1409,11 @@ export function createSessionService(
         };
       }
       return {
-        trigger: { type: "user_input", content: lines.join("\n") },
+        trigger: {
+          type: "user_input",
+          content: lines.join("\n"),
+          opening: true,
+        },
         ...(brief.goal === undefined
           ? {}
           : {
@@ -1120,6 +1459,7 @@ export function createSessionService(
       closing = (async () => {
         for (const [sessionKey, session] of [...live.entries()]) {
           await closeRuntime(session);
+          modeDecisions.delete(session.handle.sessionId);
           live.delete(sessionKey);
           const record = await states.get(sessionKey);
           if (record !== null && record.phase !== "stopped") {

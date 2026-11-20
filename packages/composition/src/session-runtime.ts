@@ -37,6 +37,7 @@ import {
   createReferenceToolPackages,
 } from "@ludens/core/tool-packages";
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import type {
   BaseImplementationCatalogInput,
 } from "@ludens/composition/adapter-module";
@@ -45,6 +46,10 @@ import type {
   SkillGrantAuthority,
 } from "@ludens/execution";
 import type { ExecutionRuntime } from "@ludens/core/execution";
+import {
+  createExecutionMaterial,
+  deriveMaterialRef,
+} from "@ludens/execution";
 import type {
   WorldIngestionResult,
   WorldObservationBatch,
@@ -54,6 +59,9 @@ import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
 import type {
   ContextPromptSource,
 } from "@ludens/core/context";
+import type {
+  ToolPackageInput,
+} from "@ludens/core/tool-packages";
 import type {
   MindRuntimeContextStateOptions,
   MindRuntimeInst,
@@ -79,6 +87,7 @@ import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
 import { createSkillExecutionPort } from "@ludens/core/skill-execution";
 import { createSkillExecutionTools } from "@ludens/core/skill-execution";
 import type { SessionId } from "@ludens/core/protocol";
+import type { GameSignal } from "@ludens/core/events";
 import type {
   ActivationOutcome,
   PackageActivationInput,
@@ -129,11 +138,47 @@ export interface SessionObserver {
   history(): readonly SessionObserverEvent[];
 }
 
+export interface StandingOrderExecutionRequest {
+  readonly orderId: string;
+  readonly triggerIndex: number;
+  readonly skill: SkillRef;
+  readonly inputs: Readonly<Record<string, unknown>>;
+}
+
+export interface StandingOrderResultEvent {
+  readonly executionId: string;
+  readonly status: string;
+  readonly summary: string;
+  readonly occurredAt: number;
+  readonly revision: number;
+}
+
+export interface StandingOrderExecutionResult {
+  readonly ok: boolean;
+  readonly executionId?: string;
+  readonly status?: string;
+  readonly code?: string;
+  readonly reason?: string;
+  readonly summary?: string;
+}
+
 export interface SessionRuntimeHandle {
   readonly runtime: MindRuntimeInst;
   readonly sessionId: SessionId;
   readonly observer: SessionObserver;
   readonly restore?: MindRuntimeRestoreResult;
+  /**
+   * Executes one Agent-authored standing order through L4. It is not a P6
+   * tool call: the order is recorded by the reflex log and reported to the
+   * Agent with a factual notice.
+   */
+  standingOrderExecutor?: (
+    request: StandingOrderExecutionRequest
+  ) => Promise<StandingOrderExecutionResult>;
+  /** Terminal L4 results for executions started by standing orders. */
+  standingOrderResults?: {
+    subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
+  };
   close(): Promise<void>;
 }
 
@@ -189,6 +234,8 @@ export interface CreateSessionRuntimeInput {
   readonly allowedNamespaces?: readonly string[];
   /** Enabled-package activation recheck (F2-T4). */
   readonly packages?: PackageActivationPort;
+  /** Read-only observer of normalized adapter signals (reflex/host). */
+  readonly onSignal?: (signal: GameSignal) => void;
   /**
    * Trusted deployment-level knowledge domains (shared general knowledge).
    * They widen the domain universe but never the Skill namespace scope.
@@ -211,6 +258,8 @@ export interface CreateSessionRuntimeInput {
   readonly additionalTools?: readonly RegisteredTool[];
   /** Extra resident tool names merged into the default progressive view. */
   readonly additionalResidentToolNames?: readonly string[];
+  /** Extra on-demand tool packages merged into the default progressive view. */
+  readonly additionalToolPackages?: readonly ToolPackageInput[];
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
@@ -559,6 +608,7 @@ export async function createSessionRuntime(
         ...createReferenceToolPackages(),
         ...createCognitiveLearningToolPackages(),
         createSkillToolPackage(),
+        ...(input.additionalToolPackages ?? []),
       ],
       preloadedPackageIds: [],
       residentToolNames: [
@@ -566,10 +616,10 @@ export async function createSessionRuntime(
         "skill__status",
         "skill__cancel",
         "skill__result",
-        "skill__manage",
         "capability__list",
         "resource__query",
         "resource__read",
+        "reasoning__request_mode",
         ...(input.additionalResidentToolNames ?? []),
       ],
     };
@@ -599,6 +649,7 @@ export async function createSessionRuntime(
             at: clock(),
             payload: { eventId: signal.id, source: signal.source },
           }),
+        ...(input.onSignal === undefined ? {} : { onSignal: input.onSignal }),
       }),
       wakeupDelivery: input.stores.wakeupDelivery,
       onWakeupRunAccepted: (observation) =>
@@ -686,14 +737,119 @@ export async function createSessionRuntime(
       input.grants,
       sessionId
     );
+    const standingOrderExecutor = async (
+      request: StandingOrderExecutionRequest
+    ): Promise<StandingOrderExecutionResult> => {
+      const environment = await envFor();
+      const resolved = await skills.resolver.resolve(
+        request.skill,
+        request.inputs,
+        environment
+      );
+      if (resolved.status !== "resolved") {
+        return {
+          ok: false,
+          code: "skill_unavailable",
+          reason: resolved.status,
+        };
+      }
+      const snapshot = await lease.skillAdapterPort.getEnvironment();
+      const idempotencyKey = `standing:${request.orderId}:${request.triggerIndex}`;
+      const materialRef = deriveMaterialRef({ sessionId, idempotencyKey });
+      const material = createExecutionMaterial({
+        materialRef,
+        sessionId,
+        origin: {
+          sessionId,
+          turnId: `agent_standing_order:${request.orderId}`,
+          runId: `agent_standing_order:${request.orderId}:${request.triggerIndex}`,
+          toolCallId: idempotencyKey,
+        },
+        description: resolved.description,
+        binding: lease.skillAdapterPort.binding,
+        environment: snapshot,
+        clock,
+      });
+      let created;
+      try {
+        created = await input.stores.materialStore.create(material);
+      } catch (error) {
+        return {
+          ok: false,
+          code: "material_failed",
+          reason:
+            error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (created.kind === "conflict") {
+        return {
+          ok: false,
+          code: "duplicate_execution",
+          reason: "the standing-order execution already exists",
+        };
+      }
+      const executionId = `standing_${sessionId}_${request.orderId}_${request.triggerIndex}`;
+      const outcome = await input.stores.l4.start({
+        executionId,
+        materialRef,
+        adapter: lease.skillAdapterPort,
+        grantAuthority,
+      });
+      return outcome.kind === "rejected"
+        ? {
+            ok: false,
+            executionId,
+            code: outcome.code,
+            reason: outcome.reason,
+          }
+        : {
+            ok: true,
+            executionId,
+            status: outcome.status,
+            summary: outcome.summary,
+          };
+    };
+    const standingOrderListeners = new Set<
+      (event: StandingOrderResultEvent) => void
+    >();
+    const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
+      if (
+        !event.executionId.startsWith(`standing_${sessionId}_`) ||
+        (event.type !== "completed" &&
+          event.type !== "failed" &&
+          event.type !== "cancelled")
+      ) {
+        return;
+      }
+      for (const listener of standingOrderListeners) {
+        listener({
+          executionId: event.executionId,
+          status: event.status,
+          summary: event.summary,
+          occurredAt: event.occurredAt,
+          revision: event.revision,
+        });
+      }
+    });
     return {
       runtime: runtimeInstance,
       sessionId,
       observer: observer.observer,
+      standingOrderExecutor,
+      standingOrderResults: {
+        subscribe(listener) {
+          standingOrderListeners.add(listener);
+          return () => {
+            standingOrderListeners.delete(listener);
+          };
+        },
+      },
       ...(restored === undefined ? {} : { restore: restored }),
       async close() {
         stopObservations?.();
         stopExecution?.();
+        stopStandingOrderResults();
+        standingOrderListeners.clear();
         try {
           await runtimeInstance.shutdown();
         } finally {
