@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  SCHEDULE_WAKEUP_TOOL_NAME,
+  WakeupStoreError,
+  createScheduleWakeupTool,
+  createWakeupStore,
+} from "@ludens/composition/wakeups";
+
+async function withDir(
+  run: (dataDir: string) => Promise<void>
+): Promise<void> {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-wakeups-"));
+  try {
+    await run(dataDir);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}
+
+describe("wakeup store and tool", () => {
+  it("schedules, replaces, reads and clears one appointment", async () => {
+    await withDir(async (dataDir) => {
+      const store = createWakeupStore({ dataDir });
+      const notifications: string[] = [];
+      const unsubscribe = store.subscribe((key) => notifications.push(key));
+      assert.equal(await store.read("session-1"), null);
+      const first = {
+        id: "w1",
+        at: 2_000,
+        scheduledAt: 1_000,
+        mode: "fast" as const,
+        note: "check the grid",
+      };
+      assert.equal(await store.schedule("session-1", first), null);
+      assert.deepEqual(await store.read("session-1"), first);
+      const second = { id: "w2", at: 5_000, scheduledAt: 2_000 };
+      assert.deepEqual(await store.schedule("session-1", second), first);
+      assert.deepEqual(await store.read("session-1"), second);
+      await store.clear("session-1");
+      assert.equal(await store.read("session-1"), null);
+      unsubscribe();
+      assert.deepEqual(notifications, [
+        "session-1",
+        "session-1",
+        "session-1",
+      ]);
+    });
+  });
+
+  it("fails closed on corrupt records and invalid keys", async () => {
+    assert.throws(() => createWakeupStore({ dataDir: "" }), WakeupStoreError);
+    assert.throws(() => createWakeupStore(null as never), WakeupStoreError);
+    await withDir(async (dataDir) => {
+      const store = createWakeupStore({ dataDir });
+      assert.throws(() => store.read("../escape"), Error);
+      await mkdir(join(dataDir, "sessions", "session-1"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "wakeup.json"),
+        "{",
+        "utf8"
+      );
+      await assert.rejects(store.read("session-1"), (error: unknown) => {
+        assert.ok(error instanceof WakeupStoreError);
+        assert.equal(error.code, "corrupt");
+        return true;
+      });
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "wakeup.json"),
+        JSON.stringify({ id: "", at: 1, scheduledAt: 1 }),
+        "utf8"
+      );
+      await assert.rejects(store.read("session-1"), WakeupStoreError);
+      const badRecords = [
+        { id: "w", at: "now", scheduledAt: 1 },
+        { id: "w", at: 1, scheduledAt: "now" },
+        { id: "w", at: 1, scheduledAt: 1, mode: "deep" },
+        { id: "w", at: 1, scheduledAt: 1, note: 7 },
+        [],
+      ];
+      for (const [index, bad] of badRecords.entries()) {
+        await writeFile(
+          join(dataDir, "sessions", "session-1", "wakeup.json"),
+          JSON.stringify(bad),
+          "utf8"
+        );
+        await assert.rejects(
+          store.read("session-1"),
+          WakeupStoreError,
+          `bad wakeup[${index}]`
+        );
+      }
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "wakeup.json"),
+        "null",
+        "utf8"
+      );
+      assert.equal(await store.read("session-1"), null);
+      await mkdir(join(dataDir, "sessions", "session-2", "wakeup.json"), {
+        recursive: true,
+      });
+      await assert.rejects(store.read("session-2"), (error: unknown) => {
+        assert.equal((error as { code?: unknown }).code, "EISDIR");
+        return true;
+      });
+    });
+  });
+
+  it("records an Agent wakeup through the tool", async () => {
+    await withDir(async (dataDir) => {
+      const store = createWakeupStore({ dataDir });
+      let now = 10_000;
+      const tool = createScheduleWakeupTool({
+        store,
+        sessionKey: "session-1",
+        clock: () => now,
+        generateId: () => "wakeup-1",
+      });
+      assert.equal(tool.name, SCHEDULE_WAKEUP_TOOL_NAME);
+      const result = await tool.handler(
+        { afterSeconds: 30, mode: "deliberate", note: "remember" },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(result.status, "completed");
+      const scheduled = await store.read("session-1");
+      assert.deepEqual(scheduled, {
+        id: "wakeup-1",
+        at: 40_000,
+        scheduledAt: 10_000,
+        mode: "deliberate",
+        note: "remember",
+      });
+      now = 20_000;
+      const replaced = await tool.handler(
+        { afterSeconds: 5 },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(replaced.status, "completed");
+      assert.match(String(replaced.content), /wakeup-1/);
+    });
+  });
+
+  it("uses a generated id when none is injected", async () => {
+    await withDir(async (dataDir) => {
+      const store = createWakeupStore({ dataDir });
+      const tool = createScheduleWakeupTool({
+        store,
+        sessionKey: "session-1",
+        clock: () => 0,
+      });
+      const result = await tool.handler(
+        { afterSeconds: 1 },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(result.status, "completed");
+      const wakeup = await store.read("session-1");
+      assert.equal(typeof wakeup?.id, "string");
+      assert.equal((wakeup?.id.length ?? 0) > 0, true);
+    });
+  });
+
+  it("rejects invalid tool arguments", async () => {
+    await withDir(async (dataDir) => {
+      const tool = createScheduleWakeupTool({
+        store: createWakeupStore({ dataDir }),
+        sessionKey: "session-1",
+        clock: () => 0,
+      });
+      const cases: readonly Record<string, unknown>[] = [
+        { afterSeconds: 0 },
+        { afterSeconds: 3_601 },
+        { afterSeconds: 1.5 },
+        { afterSeconds: "1" },
+        { afterSeconds: 1, mode: "deep" },
+        { afterSeconds: 1, note: 7 },
+        { afterSeconds: 1, note: "x".repeat(2_001) },
+      ];
+      for (const [index, args] of cases.entries()) {
+        const result = await tool.handler(args as never, {
+          signal: new AbortController().signal,
+        } as never);
+        assert.equal(result.status, "failed", `case ${index}`);
+      }
+    });
+  });
+});

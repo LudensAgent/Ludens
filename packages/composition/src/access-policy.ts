@@ -18,6 +18,7 @@ import type {
   ToolAccessPolicy,
   ToolAccessRequest,
 } from "@ludens/core/tools";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_EXECUTE_TOOL_NAME,
@@ -29,6 +30,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   LEARNING_TOOL_NAMES.propose,
   LEARNING_TOOL_NAMES.review,
   "reasoning__request_mode",
+  SCHEDULE_WAKEUP_TOOL_NAME,
   "resource__query",
   "resource__read",
   "capability__list",
