@@ -232,3 +232,16 @@ C4 原实现会把 `unknown_operation` 当作失败；同时 `abort: after_start
 部署手册与模板目录已交付。安装 → 启用 → 新建 Session 是离线步骤
 （创建只校验 `connectionSchema`），但未在部署中实际执行；Session 启动
 才需要 E4 测试服，同样未执行。两者都不写成通过。
+
+### B18 扩展 Base 目录与空间接线（2026-11-20）
+
+| 项 | 结果 |
+|---|---|
+| 适配器提交 | `c854fce feat(base): publish the action, navigation and capability catalog`（独立仓 `curio-minecraft-adapter`） |
+| Ludens 提交 | `ba3d8d8 feat(composition): bind adapter spatial facts to session cognition` |
+| Base 目录 | 36 个声明 / 72 份合同；动作 18、导航 2、能力辅助 13；T3 既有 3 个保持 |
+| 安装 | 新数据目录（保留 profiles/providers/secrets）install → enable；`36 registration(s)`、`36 validation(s)`、`36 published, 0 reused`、73 contract refs；36 个 Base 全部 active |
+| 数据目录 | `ludens-minecraft-data-b18`（旧目录保留备份；无活动 Session） |
+| 空间 | `GameAdapterModule.spatialFor` + `host.spatialFacts` → P7 spatial provider；`resource__query {source:"spatial"}` / `resource__read`，无新工具名 |
+| E2 | 动作层 block.mine/look/move.step；容器层 item.toss；导航层 move.travel_to；能力层 block.place_torch（真实 L4 → 账本） |
+| 未运行 | E4 真实服务器动作、E5 真实模型自驱、导航/能力长操作实时 progress、其余技能逐个 E2 |

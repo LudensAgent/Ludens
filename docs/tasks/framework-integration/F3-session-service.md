@@ -638,3 +638,12 @@ core 的 `startRun` 默认档位、`user_input.opening`、`scheduled.mode` 与�
 - 共 6 轮：第 1 轮 Standards/第 1 轮 Spec 发现并修复接口契约、覆盖、revision 校验、离线区间、注入目录等问题；第 2–5 轮双轴 PASS 并完成非阻塞加固；第 6 轮文档/测试复核 PASS。
 - 最终覆盖：`session-service.ts` 96.15/91.49/89.36；`session-state.ts` 100/100/100；`profiles.ts` 100/99.71/100（唯一未覆盖为既有 `parseSecret` 异常分支）。
 - 结果：PASS，无遗留阻塞项。
+
+### 7.15 空间 Resource Provider 接线（2026-11-20）
+
+- `GameAdapterModule` 新增可选 `spatialFor({environment, world, dimension})`；`AdapterEnvironmentFacts` 新增可选 `dimension`。值与 target/limits 均由部署侧适配器提供，composition 不猜测。
+- `resolveAdapterSpatialOptions` 仅在模块提供 hook 且 `host.spatialFacts` 存在时解析；`representation`/`target`/`limits` 使用 L5 校验函数 fail closed。
+- `assembleRuntime` 将解析结果作为 `spatial` 传给 `createSessionRuntime`，由它转发 `createCognitionLayer`；缺失时不装配 P7 spatial provider，不伪造能力。
+- 访问策略与常驻工具列表不变；Agent 仍通过既有 `resource__query {source:"spatial"}` / `resource__read {providerId:"minecraft-spatial-facts"}` 使用。
+- 测试：`adapter-module.test.ts` 覆盖正常、缺失 hook/facts、hook 不调用、畸形 answer/space/representation/target/source；覆盖率 `adapter-module.ts` 100/100/100。
+- 已知测试缺口：未有服务级集成测试断言 `assembleRuntime` 把 spatial 转发给 `createSessionRuntime`；解析器与运行时转发分别由单元测试和既有 session-runtime/cognition 测试覆盖，未在服务层重复。

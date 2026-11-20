@@ -11,6 +11,7 @@
 
 import type { SessionId } from "@ludens/core/protocol";
 import type {
+  L3SpatialEnvironmentIdentity,
   GameAdapterManifest,
   GameAdapterPort,
 } from "@ludens/core/extensions";
@@ -19,7 +20,16 @@ import type {
   GameEventSource,
 } from "@ludens/core/events";
 import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
-import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
+import {
+  SPATIAL_REPRESENTATIONS,
+  parseSpatialReadTarget,
+  parseSpatialWorkLimits,
+  type SpatialFactsPort,
+  type SpatialReadTarget,
+  type SpatialScope,
+  type SpatialWorkLimits,
+} from "@ludens/cognitive-resources/spatial";
+import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
 import type {
   BaseSkillImplementation,
   ExecutionBindingRef,
@@ -96,6 +106,12 @@ export interface AdapterEnvironmentFacts {
   readonly gameVersion: string;
   readonly environmentRevision: string;
   readonly sourceEpoch: string;
+  /**
+   * Current adapter-side space (for example a dimension). Optional because
+   * not every game exposes one; composition never derives it from package
+   * data.
+   */
+  readonly dimension?: string;
 }
 
 export interface AdapterEventSource {
@@ -125,6 +141,22 @@ export interface GameAdapterHost {
   shutdown(): Promise<void>;
 }
 
+/**
+ * Deployment-owned binding for an adapter's spatial facts provider. The
+ * module supplies the trusted space/frame/source identity and the bounded read
+ * target; composition never derives them from package data or a model input.
+ */
+export interface AdapterSpatialOptions {
+  readonly space: {
+    readonly spaceId: string;
+    readonly representation: SpatialScope["representation"];
+    readonly frameRef: SpatialScope["frameRef"];
+  };
+  readonly target: SpatialReadTarget;
+  readonly limits?: SpatialWorkLimits;
+  readonly sourceProviderId: string;
+}
+
 export interface GameAdapterModule {
   readonly descriptor: {
     /** npm package name, for example "@ludens/gridworld-adapter". */
@@ -148,8 +180,73 @@ export interface GameAdapterModule {
   readonly connectionSchema: ConnectionSchema;
   /** Connection fields that must never be echoed or logged. */
   readonly secretFields?: readonly string[];
+  /**
+   * How composition should bind this module's trusted `host.spatialFacts` to
+   * one Session. Absent means the adapter exposes no spatial resource binding;
+   * a host without `spatialFacts` is never wired even when this is present.
+   */
+  readonly spatialFor?: (input: {
+    readonly environment: L3SpatialEnvironmentIdentity;
+    readonly world: AdapterHostInput["worldIdentity"];
+    readonly dimension?: string;
+  }) => AdapterSpatialOptions | undefined;
   createHost(input: AdapterHostInput): Promise<GameAdapterHost>;
   readonly learningSignals?: readonly LearningSignalDeclaration[];
+}
+
+/**
+ * Resolves the adapter's spatial binding for one Session. It returns options
+ * only when both the module supplies them and the host actually exposes
+ * `spatialFacts`; a malformed module answer is a defect and fails closed.
+ */
+export function resolveAdapterSpatialOptions(input: {
+  readonly module: Pick<GameAdapterModule, "spatialFor">;
+  readonly host: Pick<GameAdapterHost, "spatialFacts">;
+  readonly environment: L3SpatialEnvironmentIdentity;
+  readonly world: AdapterHostInput["worldIdentity"];
+  readonly dimension?: string;
+}): AdapterSpatialOptions | undefined {
+  if (input.host.spatialFacts === undefined) return undefined;
+  const factory = input.module.spatialFor;
+  if (factory === undefined) return undefined;
+  const value = factory({
+    environment: input.environment,
+    world: input.world,
+    ...(input.dimension === undefined ? {} : { dimension: input.dimension }),
+  });
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !isRecord(value.space) || !isRecord(value.target)) {
+    throw new TypeError("adapter spatialFor must return space and target objects");
+  }
+  const { space } = value;
+  if (
+    typeof space.spaceId !== "string" ||
+    space.spaceId.length === 0 ||
+    !SPATIAL_REPRESENTATIONS.includes(space.representation)
+  ) {
+    throw new TypeError("adapter spatialFor returned an invalid space/frame");
+  }
+  const frameRef = parseResourceRef(
+    space.frameRef,
+    "spatialFor.space.frameRef"
+  );
+  if (
+    typeof value.sourceProviderId !== "string" ||
+    value.sourceProviderId.length === 0
+  ) {
+    throw new TypeError("adapter spatialFor returned no sourceProviderId");
+  }
+  const target = parseSpatialReadTarget(value.target, "spatialFor.target");
+  const limits =
+    value.limits === undefined
+      ? undefined
+      : parseSpatialWorkLimits(value.limits, "spatialFor.limits");
+  return {
+    ...value,
+    space: { ...space, frameRef },
+    target,
+    ...(limits === undefined ? {} : { limits }),
+  };
 }
 
 /** Manifest identity fields the validator can reconcile without a loader. */

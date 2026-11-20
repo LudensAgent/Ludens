@@ -6,7 +6,7 @@
 | 设计基线 | `docs/tasks/framework-integration/F6-adapter-injection-and-acceptance.md` F6-T4 |
 | 契约 | `docs/architecture/l3-composition-and-trust-boundary.md` §2–§4；`docs/architecture/l3-game-integration-package-spec.md` |
 | 适配器 | `E:/LudensAgent/curio-minecraft-adapter`（`feature/framework-integration`） |
-| 状态 | 代码接入与部署手册完成；真实服务器 E4 / 真实模型 E5 未运行（§6） |
+| 状态 | 代码接入、36 Base 安装与启用完成；真实服务器 E4 / 真实模型 E5 与 Agent 自驱验证未运行（§6） |
 
 本手册描述操作者如何把 Minecraft 适配器装入一个**已有**的 Ludens
 部署，并在网页端完成安装、启用与新建 Session。它不规定 Agent 选择什么
@@ -82,8 +82,8 @@ ludens serve --data <data-dir> --catalog <path>/adapters.catalog.minecraft.ts
 
 ## 5. 网页端流程
 
-1. **预检/安装**：导入 34 篇知识、6 个数据合同、1 个事件合同
-   （`player.death`）与 3 个 base skill 声明。安装不创建 Session、不启动
+1. **预检/安装**：导入 34 篇知识、72 个数据合同、1 个事件合同
+   （`player.death`）与 36 个 base skill 声明。安装不创建 Session、不启动
    Run、不授予 grant。
 2. **启用**：操作者写入 allowlist（`packageId + packageVersion + adapterId
    + runtimeVersion + digest`）。
@@ -105,7 +105,8 @@ ludens serve --data <data-dir> --catalog <path>/adapters.catalog.minecraft.ts
 |---|---|---|
 | 模块身份、connectionSchema、Host/Lease | 通过 | 适配器 `test/module.test.ts`、`test/conformance.test.ts` |
 | 一致性套件 C1–C11 | 适用检查通过 | minecraft；C4 因现有 base skill 不报告进度而 skip |
-| 安装 / 启用 / 新建 Session（离线步骤） | 未在部署中执行 | 不连接游戏服务器；创建只校验 `connectionSchema`，启动才建立连接 |
+| 安装 / 启用（离线步骤） | 2026-11-20 执行 | 新数据目录（保留 profiles/providers/secrets）上 install → enable：`34 document(s)`、`36 registration(s)`、`36 validation(s)`、`36 published, 0 reused`、73 个 contract refs，`baseRegistrations` 36 个全部 `releaseStatus: active`；manifest digest `d7a592…` |
+| 新建 Session | 未执行 | 创建只校验 `connectionSchema`，启动才建立连接；由操作者完成 |
 | Session 启动 / 真实连接 | 未执行 | 需要 Minecraft Java 1.20.1 / Java 17 测试服 |
 | E4 真实动作验证 | 未运行 | 见 F6-T5（由操作者执行） |
 | E5 真实模型自驱 | 未运行 | 见 F6-T6（由操作者执行） |
@@ -115,10 +116,51 @@ ludens serve --data <data-dir> --catalog <path>/adapters.catalog.minecraft.ts
 
 ## 7. 已知限制
 
-- 当前只声明 3 个 base skill（`block.mine`、`block.place`、`move.step`）；
-  navigation 与 capabilities 尚未作为 base skill 声明。
+- 当前声明 36 个 base skill（B18）：既有 3 个 + 18 个动作原语 + `travel_to`/`explore_toward` + 13 个能力辅助（approach/descend/swim/pickup/hold/fish/excavate/place_torch/vehicle/portal/glide）。
 - 现有 base skill 没有普通 progress reporter，因此 C4（进度回放）在
   minecraft 上 skip；这不是通过。
 - 在线换 owner（同一 Session 热重连）由 Host 的 `reconnect()` 提供，
   composition 何时调用它仍由部署的 supervisor 决定。
 - 离线期间的时间与变化标为 unknown，不写成 Agent 经历。
+
+## 8. 空间认知 Resource Provider（2026-11-20）
+
+- `GameAdapterModule.spatialFor` 由适配器提供：space 使用会话当前的
+  `dimension`，frame 为 `minecraft:voxel-grid/v1`，source 为
+  `minecraft-spatial-facts`，读目标是部署配置的有界窗口
+  （`spatialReadWindow`，默认 `[-16,-64,-16]..[16,128,16]`）。
+- composition 仅在 `host.spatialFacts` 存在时装配 P7 spatial provider；
+  `spatial:false` 或缺少 hook 时不装配，不伪造能力。
+- Agent 使用既有工具，不需要新增 `spatial__*` 或修改 allowlist：
+
+  ```json
+  { "source": "spatial", "query": "..." }
+  ```
+
+  `resource__read` 使用 `providerId: "minecraft-spatial-facts"` 与
+  `documentId: "spatial:<id>"`。
+- 已知限制：L5.4 provider 的读目标是创建时固定的窗口，不能动态重定心；
+  窗口外的格不可通过该 provider 读取。需要更大/不同区域时由部署调整
+  `spatialReadWindow` 并重启。
+
+### 8.1 重装注意事项
+
+> 同版本 tarball 的 `manifestDigest` 变化时，旧 `packages.json` 记录会让 install 以
+> `registration_conflict` 拒绝；即使清掉旧记录，`disable_releases` 已把旧 release
+> 标为 `disabled`，reinstall 只能“reused”，不会重新发布，导致这 3 个 Base 不再可见。
+> 当前 registry 没有“enable release”反向操作。
+>
+> 本次采用的操作路径：新建数据目录，复制 `profiles/`、`providers.json`、`secrets/`，
+> 在新目录上重新 install → enable；得到 `36 published, 0 reused`，全部 active。
+> 旧目录 `E:/LudensAgent/ludens-minecraft-data` 保留为备份（无活动 Session）。
+> 后续若需原地升级，应提升这些 Skill 的版本或实现 release 重新发布/启用语义。
+
+历史尝试（已放弃，不要作为当前步骤）：
+
+1. disable → uninstall；确认 state 为 `available`；
+2. 停止控制面，删除 `deployment/packages.json` 中该包的旧记录（通过
+   `PackageStateStore.mutate` 递增 revision，不要手写 JSON）；
+3. 重启控制面，重新 install → enable。
+
+该路径得到 33 published / 3 reused，但 reuse 的 3 个 release 仍是
+`disabled`，因此不满足“36 个 Base 可用”。当前步骤以上方引用块为准。

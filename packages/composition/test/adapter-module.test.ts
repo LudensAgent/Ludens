@@ -10,7 +10,10 @@ import type {
   GameAdapterModule,
   GamePackageManifestIdentity,
 } from "@ludens/composition/adapter-module";
-import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import {
+  createAdapterModuleValidator,
+  resolveAdapterSpatialOptions,
+} from "@ludens/composition/adapter-module";
 import type { ExecutionBindingRef, SkillAdapterPort } from "@ludens/execution";
 
 const BINDING: ExecutionBindingRef = {
@@ -847,4 +850,208 @@ describe("createAdapterModuleValidator", () => {
       }
     });
   }
+});
+
+describe("resolveAdapterSpatialOptions", () => {
+  const ENVIRONMENT = {
+    packageId: "gridworld.pkg",
+    adapterId: "gridworld",
+    gameId: "gridworld",
+    worldKey: "world-1",
+    worldId: "world-1",
+    generation: "gen-1",
+    environmentBindingId: "env-binding-1",
+    sourceId: "gridworld-source",
+    sourceEpoch: "1",
+  };
+  const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
+  const FRAME = {
+    providerId: "gridworld.spatial",
+    resourceType: "spatial-frame",
+    resourceId: "grid/frame/v1",
+    revision: "v1",
+  };
+  const OPTIONS = {
+    space: { spaceId: "overworld", representation: "voxel-3d", frameRef: FRAME },
+    target: {
+      kind: "metric-window" as const,
+      bounds: {
+        kind: "bounds-3d" as const,
+        frameRef: FRAME,
+        min: [0, 0, 0] as const,
+        max: [1, 1, 1] as const,
+      },
+    },
+    sourceProviderId: "gridworld.spatial",
+  };
+  const HOST = {
+    spatialFacts: {
+      async describe() {
+        throw new Error("not used");
+      },
+      async readWindow() {
+        throw new Error("not used");
+      },
+      async validateRefs() {
+        throw new Error("not used");
+      },
+    },
+  } as unknown as Pick<GameAdapterHost, "spatialFacts">;
+
+  it("returns options only when the module supplies them and the host has facts", () => {
+    const seen: unknown[] = [];
+    assert.deepEqual(
+      resolveAdapterSpatialOptions({
+        module: {
+          spatialFor: (input) => {
+            seen.push(input);
+            return OPTIONS as never;
+          },
+        },
+        host: HOST,
+        environment: ENVIRONMENT,
+        world: WORLD,
+        dimension: "overworld",
+      }),
+      OPTIONS
+    );
+    assert.deepEqual(seen[0], {
+      environment: ENVIRONMENT,
+      world: WORLD,
+      dimension: "overworld",
+    });
+
+    assert.equal(
+      resolveAdapterSpatialOptions({
+        module: {},
+        host: HOST,
+        environment: ENVIRONMENT,
+        world: WORLD,
+      }),
+      undefined
+    );
+    assert.equal(
+      resolveAdapterSpatialOptions({
+        module: { spatialFor: () => OPTIONS as never },
+        host: { spatialFacts: undefined },
+        environment: ENVIRONMENT,
+        world: WORLD,
+      }),
+      undefined
+    );
+    assert.equal(
+      resolveAdapterSpatialOptions({
+        module: { spatialFor: () => undefined },
+        host: HOST,
+        environment: ENVIRONMENT,
+        world: WORLD,
+      }),
+      undefined
+    );
+  });
+
+  it("fails closed on a malformed module answer", () => {
+    const space = {
+      spaceId: "overworld",
+      representation: "voxel-3d",
+      frameRef: FRAME,
+    };
+    const cases: Array<[string, unknown, RegExp]> = [
+      ["answer", "not-an-object", /space and target objects/],
+      ["space", {}, /space and target objects|invalid space\/frame/],
+      [
+        "representation",
+        {
+          space: { ...space, representation: "flat" },
+          target: OPTIONS.target,
+          sourceProviderId: "gridworld.spatial",
+        },
+        /invalid space\/frame/,
+      ],
+      [
+        "target",
+        {
+          space,
+          target: { kind: "metric-window" },
+          sourceProviderId: "gridworld.spatial",
+        },
+        /bounds|metric-window/i,
+      ],
+      [
+        "source",
+        { space, target: OPTIONS.target, sourceProviderId: "" },
+        /no sourceProviderId/,
+      ],
+    ];
+    for (const [label, value, pattern] of cases) {
+      assert.throws(
+        () =>
+          resolveAdapterSpatialOptions({
+            module: { spatialFor: () => value as never },
+            host: HOST,
+            environment: ENVIRONMENT,
+            world: WORLD,
+          }),
+        pattern,
+        label
+      );
+    }
+  });
+
+  it("accepts declared limits and rejects malformed limits", () => {
+    const limits = {
+      maxElements: 100,
+      maxPartitions: 4,
+      maxGraphNodes: 10,
+      maxGraphEdges: 10,
+      maxRelationCandidates: 4,
+      maxSnapshotBytes: 1_000,
+      maxScratchBytes: 1_000,
+      maxResultBytes: 1_000,
+      maxModelCalls: 0,
+      remainingWallTimeMs: 1_000,
+    };
+    const accepted = resolveAdapterSpatialOptions({
+      module: {
+        spatialFor: () => ({ ...OPTIONS, limits }) as never,
+      },
+      host: HOST,
+      environment: ENVIRONMENT,
+      world: WORLD,
+    });
+    assert.deepEqual(accepted?.limits, limits);
+
+    assert.throws(
+      () =>
+        resolveAdapterSpatialOptions({
+          module: {
+            spatialFor: () =>
+              ({ ...OPTIONS, limits: { ...limits, extra: 1 } }) as never,
+          },
+          host: HOST,
+          environment: ENVIRONMENT,
+          world: WORLD,
+        }),
+      /extra|unsupported|unknown/i
+    );
+  });
+
+  it("does not call the module hook without host facts", () => {
+    let called = false;
+    assert.equal(
+      resolveAdapterSpatialOptions({
+        module: {
+          spatialFor: () => {
+            called = true;
+            return OPTIONS as never;
+          },
+        },
+        host: { spatialFacts: undefined },
+        environment: ENVIRONMENT,
+        world: WORLD,
+      }),
+      undefined
+    );
+    assert.equal(called, false);
+  });
 });
