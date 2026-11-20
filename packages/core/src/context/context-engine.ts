@@ -92,6 +92,7 @@ import type {
  */
 const MAX_TRACKED_CACHE_SESSIONS = 64;
 const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
+const MAX_TRACKED_HISTORY_STARTS = 64;
 
 /** Inserts or promotes an entry in a bounded least-recently-used map. */
 function rememberBounded<K, V>(
@@ -330,6 +331,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
   }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
   const cacheFingerprints = new Map<string, ContextCacheSegments>();
+  const historyStarts = new Map<string, string>();
 
   return {
     async buildRequest(
@@ -602,6 +604,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           : applyProjectionPlan(groups, input.projection, buildEstimator);
       const effectiveGroups = projection?.groups ?? groups;
 
+      const previousHistoryStart = historyStarts.get(sessionId);
       const selection = selectContext({
         profile: input.profile,
         trigger: input.trigger,
@@ -613,6 +616,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         retrievedEntries: extraction.entries,
         estimator: buildEstimator,
         fixedTokens,
+        ...(previousHistoryStart === undefined
+          ? {}
+          : { previousHistoryStartGroupId: previousHistoryStart }),
         now,
       });
 
@@ -935,6 +941,19 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           retrievalKey,
           { planKey, result: retrieval },
           MAX_TRACKED_RETRIEVAL_SNAPSHOTS
+        );
+      }
+      // The token boundary is in-memory. After a restart the first build
+      // recomputes it from the full candidates by trimming to the low
+      // watermark; later builds hold the returned start.
+      if (selection.historyStartGroupId === undefined) {
+        historyStarts.delete(sessionId);
+      } else {
+        rememberBounded(
+          historyStarts,
+          sessionId,
+          selection.historyStartGroupId,
+          MAX_TRACKED_HISTORY_STARTS
         );
       }
 

@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **Partially implemented**。KA1 / KA2（结构契约）/ KB4 已完成；真实 provider 冒烟与饱和样本已完成；Adapter 语义约束、B-1 决策与 B-2/B-3 待后续 |
+| 状态 | **Partially implemented**。KA1 / KA2（结构契约）/ KB1 / KB4 已完成；真实 provider 冒烟、饱和样本与滞回前后对比已完成；Adapter 语义约束与 B-2/B-3 待后续 |
 | 证据会话 | `curio-test-01-2854`（核心会话 `ses_b32b34b2-04c9-466d-b663-0e4c91f1b04f`） |
 | 数据目录 | `E:/LudensAgent/ludens-minecraft-data-b18`，运行时契约来自 Ludens 安装的 `@ludens/minecraft-adapter` |
 | 相关文档 | [ADR 0030](../../adr/0030-cache-ordered-request-layout.md)、[上下文缓存优化](core-context-cache-optimization.md)、[F6 集成验收](F6-adapter-injection-and-acceptance.md) |
@@ -126,7 +126,7 @@
 |---|---|---|
 | D-A | 按需契约的投影内容和 Adapter 约束来源 | **部分已定**：结构契约、分页与引用已按精确技能入口实现（KA2）；Adapter 枚举/范围来源仍需安装管线或契约资产扩展 |
 | D-B | `l6-skills` 的 section 公开约定 | **已定**：`inputContract` 为支持 section，其他 section 返回 `unsupported_operation`；版本/hash/引用校验沿用资源层 |
-| D-C | 是否引入 token 滞回及其默认水位 | **证据已齐，待批准**。饱和剧本 5 次调用每次 `over_limit` 裁剪、起点前移 2 条、`history@0`、cache read 全为 0；追加式剧本 cache read 从第 3 次命中。建议高水位=历史池、低水位=80% 历史池，保持组边界；需比较历史保留量与费用后再定 |
+| D-C | 是否引入 token 滞回及其默认水位 | **已定并实施**：高水位=历史池，低水位=80% 历史池，保持组边界；饱和 5 次对比 0.7/0.8/0.9 加权为 76.9% / 77.4% / 58.2%，0.8 保留更多历史且命中接近 0.7，故选 0.8。离线非饱和剧本估算前缀下降约 4–5 个百分点，作为取舍记录 |
 | D-D | 是否调整 `reasoningContent` 回放 | 单独验证 ADR 0001 涉及的带工具多轮路径 |
 
 ## 6. 变更记录
@@ -139,17 +139,18 @@
 - 2026-11-21 完成 KB4（B-4）。`context:build_after` 与 `llm-traces` 现可逐次对齐模型、Run、调用 ID、usage、首个差异段和历史起点/裁剪原因。随后按代码设计复核把五个平铺的 history 字段合并为 `ContextHistoryTrace` 对象。
 - 2026-11-21 使用真实 `deepseek-chat` 完成 B-4 冒烟：4 次历史滑动 + 4 次历史追加 + 12 次追加式缓存冒烟，验证 `requestId`/usage 对齐与滑动/追加两种前缀行为。见 `evidence/kb4-provider-attribution.md`、`evidence/kb4-provider-cache.md`。
 - 2026-11-21 完成饱和样本：deliberate 48k 预算、80/56 条数水位、100 条种子、5 次调用；每次 token 裁剪使 `history@0`、cache read 为 0。B-1 的滞回水位作为 D-C 待批准。见 `evidence/kb4-provider-saturation.md`。
+- 2026-11-21 完成 KB1（B-1 token 滞回）。选择器在历史池高水位/80% 低水位之间保持最旧可选历史组，engine 按 Session 保存边界并确定性回退；真实饱和前后加权 cache read 0.0% → 73.1%，0.7/0.8/0.9 低水位对比后选 0.8。ADR 0031 记录决策与限制，见 `evidence/kb1-token-hysteresis.md`。
 
 ## 7. 实施批次与进度
 
-执行顺序按 §4：`KA1 → KA2 → KB4`。每个批次独立实现、验证、评审、提交；KB1–KB3 不在本轮完成范围内。
+执行顺序按 §4：`KA1 → KA2 → KB4 → KB1`。每个批次独立实现、验证、评审、提交；KB2/KB3 不在本轮完成范围内。
 
 | 批次 | 范围 | 状态 | 提交 |
 |---|---|---|---|
 | KA1 | A-1 技能解析字段诊断 | 完成 | 本批提交 |
 | KA2 | A-2 + A-3 按需输入契约与 section 语义 | 完成（结构契约；Adapter 语义受限项未覆盖） | 本批提交 |
-| KB4 | B-4 逐次调用归因 | 完成（离线 + 真实 provider 冒烟 + 饱和样本；B-1 待决策） | 本批提交 |
-| KB1 | B-1 token 滞回 | 待决定（依赖 KB4 的饱和样本） | — |
+| KB4 | B-4 逐次调用归因 | 完成（离线 + 真实 provider 冒烟 + 饱和样本；B-1 已由 KB1 完成） | 本批提交 |
+| KB1 | B-1 token 滞回 | 完成（前后对比：0.0% → 73.1%） | 本批提交 |
 | KB2 / KB3 | B-2 / B-3 | 待评估（依赖可比较基线） | — |
 
 ### KA1 — 技能解析字段诊断
@@ -250,4 +251,36 @@
 - 评审：`code-review`（Standards + Spec）3 轮。修复：hook 缺历史计数与分原因计数、`callId` 目录冲突破坏关联、usage 未校验、裁剪原因字符串过宽、摘要首条消息序列错配、失败路径测试缺口。
 - 真实 provider：使用 `.env` 的 `DEEPSEEK_API_KEY` 跑了 4 次历史滑动、4 次历史追加和 12 次追加式缓存冒烟。`requestId` 与模型调用 ID 全部对齐，`meta.json` usage 与 `output.json` 一致；滑动场景 `history@0` 且 cache read 为 0，追加场景加权 cache read 23.3%，12 次冒烟第 2 次及以后 provider 命中均值 74.7%。见 `evidence/kb4-provider-attribution.md`、`evidence/kb4-provider-cache.md`。
 - 饱和样本：deliberate、48,000 token 预算、条数水位 80/56、100 条种子、5 次调用。每次 `over_limit` 裁剪使历史起点前移 2 条，首个差异段均为 `history@0`，provider cache read 全为 0（0 / 114,705）。见 `evidence/kb4-provider-saturation.md`。
-- 保留：B-1 的 token 滞回水位待批准（D-C）；费用未计算（无单价）；B-2/B-3 待可比较基线。
+- 保留：费用未计算（无单价）；B-2/B-3 待可比较基线；token 滞回已比较 0.7/0.8/0.9 低水位。
+
+### KB1 — token 滞回
+
+**修改范围**
+
+- `context/types.ts`：`ContextSelectionRequest.previousHistoryStartGroupId` 与 `ContextSelectionResult.historyStartGroupId`。
+- `selector.ts`：高水位为历史池，低水位为历史池的 80%；上一次的最旧可选历史组仍在计数窗口内时从该组恢复，更旧的组继续排除；保留集合再次超过高水位时才裁到低水位；边界缺失、过期或计数窗口前移时回退到计数窗口内的完整候选集。
+- `context-engine.ts`：按 Session 保存最旧可选历史组（最多 64 个，只在成功构建后更新）；重启后第一次构建按同一确定性规则重算。
+- `evidence/kb1-token-hysteresis.md`：记录设计、离线基准、真实饱和前后对比与取舍。
+- `docs/adr/0031-token-hysteresis-for-history.md`：记录上下文、决策、备选、后果与验证；ADR 0030 §8 的窗口起点说明同步限定为“相同输入 + 相同边界状态”。
+
+**验收**
+
+- 首次越过 token 高水位裁到低水位；随后追加少量消息保持起点；再次越过高水位才移动。
+- 保持整组工具调用与结果、当前 Turn 和必需动态内容；检索不参与历史裁剪；硬预算在开销变化时仍成立。
+- 真实饱和剧本的 `history@0` 次数、输入 token、cache read/miss 与历史保留量可对比；离线非饱和剧本的估算前缀变化已记录。
+
+**验证**
+
+- 选择器表驱动用例覆盖首次裁到低水位、追加保持、再次越界移动、过期边界回退、计数窗口优先、固定开销增大后从边界重裁、pinned 组共存与无可选历史；engine 测试覆盖两次构建间的保持/移动，以及新建 engine（无内存边界）的确定性重算。
+- core 全量测试 2136/2136、core `tsc --noEmit` 通过。覆盖率：`selector.ts` 行/分支/函数 100% / 98.05% / 100%；`context-engine.ts` 94.58% / 91.11% / 75.51%，未覆盖行为既有错误、检索与 diagnostic 分支。
+- 离线 `bench:cache`：Run 内 79.7%、普通 Run 内 83.2%、跨 Run 首次 65.4%，相对基线下降约 4–5 点。
+- 真实饱和前后：加权 cache read 0.0% → 73.1%；历史起点保持 6 次调用后移动一次。
+- 低水位对比（5 次真实饱和调用）：0.7 保留 36–44 条、76.9%；0.8 保留 42–50 条、77.4%；0.9 保留 47–51 条、58.2%（第 4 次移动）。因此默认 0.8。
+
+**评审**
+
+- `code-review`（Standards + Spec）2 轮与 `codebase-design` 通过。第 1 轮修复：ADR 0031/0030 漂移、覆盖数字、文档矛盾、确定性限定、表驱动标签与固定开销/恢复/pinned/空历史用例、低水位 0.7/0.8/0.9 对比；第 2 轮修复投影变化规则与剩余状态行，复核通过。
+
+**保留**
+
+- 固定开销增大时更旧历史不会自动回流（单向滞回）；边界仅在内存，跨进程恢复未验证；费用未计算；Agent 取证充分性未在真实游戏验证；B-2/B-3 待后续。
