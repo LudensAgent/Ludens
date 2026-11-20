@@ -122,6 +122,11 @@ export interface ProviderSecretInput {
   readonly apiKey?: string;
 }
 
+/** Mutable Session fields. Identity fields are fixed by the Session route. */
+export type SessionUpdateView = Partial<
+  Pick<SessionSpecView, "connection" | "brief" | "limits" | "grants" | "driver">
+>;
+
 export interface ApiClient {
   health(options?: RequestOptions): Promise<HealthResponse>;
 
@@ -231,6 +236,16 @@ export interface ApiClient {
     sessionKey: string,
     options?: RequestOptions
   ): Promise<SessionDetailView>;
+  updateSession(
+    sessionKey: string,
+    revision: number | undefined,
+    session: SessionUpdateView,
+    options?: WriteOptions
+  ): Promise<SessionStateView>;
+  deleteSession(
+    sessionKey: string,
+    options?: WriteOptions
+  ): Promise<{ readonly removed: boolean }>;
   startSession(
     sessionKey: string,
     options?: WriteOptions
@@ -691,6 +706,28 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}`,
         parseSessionDetail,
         readOptions(options)
+      );
+    },
+    updateSession(sessionKey, revision, session, options) {
+      return request<SessionStateView>(
+        "PUT",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}`,
+        parseSessionState,
+        {
+          ...writeOptions(options),
+          body: {
+            ...(revision === undefined ? {} : { revision }),
+            session,
+          },
+        }
+      );
+    },
+    deleteSession(sessionKey, options) {
+      return request<{ removed: boolean }>(
+        "DELETE",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}`,
+        parseRemoved,
+        writeOptions(options)
       );
     },
     startSession(sessionKey, options) {

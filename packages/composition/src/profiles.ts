@@ -1068,6 +1068,8 @@ export interface SessionSpecStore {
   ): Promise<PersistedSessionSpec>;
   get(sessionKey: string): Promise<PersistedSessionSpec | null>;
   list(): Promise<readonly PersistedSessionSpec[]>;
+  /** Removes the persisted spec file; false when it was already absent. */
+  remove(sessionKey: string): Promise<boolean>;
 }
 
 export function createSessionSpecStore(
@@ -1174,6 +1176,17 @@ export function createSessionSpecStore(
           createdAt: current.createdAt,
           revision: current.revision + 1,
         });
+      });
+    },
+    remove(rawSessionKey) {
+      return queue.serialize(async () => {
+        const sessionKey = assertIdentifier(rawSessionKey, "sessionKey");
+        const current = await get(sessionKey);
+        if (current === null) {
+          return false;
+        }
+        await rm(pathFor(sessionKey), { force: true });
+        return true;
       });
     },
     get,

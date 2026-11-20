@@ -10,6 +10,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import type {
@@ -212,8 +213,33 @@ export interface SessionDriverPort {
   drainSignals(): readonly ContextSignal[];
 }
 
+/**
+ * Operator edit patch for a non-live Session. Identity fields (key, package,
+ * world, Profile) are absent by design; omitted mutable fields keep their
+ * persisted value, so a redacted connection is never written back by a client
+ * that only edits namespaces.
+ */
+export type SessionUpdate = Partial<
+  Pick<SessionSpec, "connection" | "brief" | "limits" | "grants" | "driver">
+>;
+
 export interface SessionService {
   createSession(spec: SessionSpec): Promise<SessionStateRecord>;
+  /**
+   * Operator edit of a stopped/created/failed Session. `profileId`,
+   * `packageId` and `worldKey` are immutable; the latest Profile revision is
+   * adopted, and `connection`, `brief`, `limits`, `grants` and `driver` may
+   * change. A live Session must be stopped first.
+   */
+  updateSession(
+    sessionKey: string,
+    patch: SessionUpdate
+  ): Promise<SessionStateRecord>;
+  /**
+   * Deletes a stopped/created/failed Session's state, spec, workspace and
+   * adapter-private data. Audit and long-term memory are retained.
+   */
+  deleteSession(sessionKey: string): Promise<void>;
   start(sessionKey: string): Promise<SessionStateRecord>;
   pause(sessionKey: string, options?: PauseOptions): Promise<SessionStateRecord>;
   resume(sessionKey: string): Promise<SessionStateRecord>;
@@ -501,6 +527,85 @@ export function createSessionService(
   ): Promise<SessionStateRecord> =>
     states.save(recordedAt(record, patch, clock()));
 
+  /** A configuration change is not an observation; keep `lastObservedAt`. */
+  const saveChange = (
+    record: SessionStateRecord,
+    patch: Partial<SessionStateRecord> = {}
+  ): Promise<SessionStateRecord> =>
+    states.save({ ...record, ...patch, updatedAt: clock() });
+
+  /**
+   * Operator edits only apply to a Session without a runtime. The phase check
+   * comes first; the live check stays as a state-consistency guard.
+   */
+  const assertOperatorMutable = (
+    sessionKey: string,
+    record: SessionStateRecord,
+    action: string
+  ): void => {
+    if (
+      record.phase !== "created" &&
+      record.phase !== "failed" &&
+      record.phase !== "stopped"
+    ) {
+      throw new SessionServiceError(
+        "invalid_phase",
+        `session ${sessionKey} is ${record.phase}; stop it before ${action}`
+      );
+    }
+    if (live.has(sessionKey)) {
+      throw new SessionServiceError(
+        "invalid_configuration",
+        `session ${sessionKey} still has a live runtime`
+      );
+    }
+  };
+
+  /**
+   * Validates the runtime shape of an operator patch once: identity fields may
+   * be resent unchanged but never changed, and explicit null is not "keep".
+   */
+  const readSessionUpdatePatch = (
+    record: SessionStateRecord,
+    patch: SessionUpdate
+  ): SessionUpdate => {
+    const raw = patch as {
+      readonly connection?: unknown;
+      readonly brief?: unknown;
+      readonly limits?: unknown;
+      readonly grants?: unknown;
+      readonly driver?: unknown;
+      readonly profileId?: unknown;
+      readonly packageId?: unknown;
+      readonly worldKey?: unknown;
+    };
+    if (
+      raw.connection === null ||
+      raw.brief === null ||
+      raw.limits === null ||
+      raw.grants === null ||
+      raw.driver === null
+    ) {
+      throw new SessionServiceError(
+        "invalid_configuration",
+        "mutable Session fields must be omitted, not null"
+      );
+    }
+    if (
+      (raw.profileId !== undefined &&
+        raw.profileId !== record.profileId) ||
+      (raw.packageId !== undefined &&
+        raw.packageId !== record.packageId) ||
+      (raw.worldKey !== undefined && raw.worldKey !== record.worldKey)
+    ) {
+      throw new SessionServiceError(
+        "invalid_configuration",
+        "profileId, packageId and worldKey cannot change; create a new Session instead"
+      );
+    }
+    return patch;
+  };
+
   const recordFailure = (
     record: SessionStateRecord,
     error: unknown
@@ -524,6 +629,95 @@ export function createSessionService(
       );
     }
     return profile;
+  };
+
+  const samePartition = (
+    left: SessionStateRecord["memoryPartition"],
+    right: ReturnType<typeof resolveMemoryPartition>
+  ): boolean => {
+    if (left.kind !== right.kind || left.profileId !== right.profileId) {
+      return false;
+    }
+    if (left.kind === "world" && right.kind === "world") {
+      return left.worldKey === right.worldKey;
+    }
+    return true;
+  };
+
+  /**
+   * The Profile an existing Session may adopt. The memory partition stays
+   * pinned to the one resolved at creation, so a memory-scope change still
+   * needs a new Session.
+   */
+  const profileForAdoption = async (
+    record: SessionStateRecord
+  ): Promise<AgentProfile> => {
+    const profile = await options.profiles.get(record.profileId);
+    if (profile === null) {
+      throw new SessionServiceError(
+        "profile_not_found",
+        `profile ${record.profileId} does not exist`
+      );
+    }
+    const partition = resolveMemoryPartition(profile, record.worldKey);
+    if (!samePartition(record.memoryPartition, partition)) {
+      throw new SessionServiceError(
+        "invalid_configuration",
+        `profile ${record.profileId} changed memoryScope; create a new Session instead`
+      );
+    }
+    return profile;
+  };
+
+  /**
+   * An operator Profile edit is a direct upgrade for the next start/resume.
+   * The Session adopts the latest revision; the memory partition stays pinned,
+   * so a memory-scope change still needs a new Session. A running Session
+   * keeps the Profile it started with until it is stopped and started again.
+   *
+   * `persistState` is false on the resume path: the state must not claim the
+   * new revision while the old-Profile runtime is still live. The caller saves
+   * the adopted record after the runtime has been rebuilt.
+   */
+  const adoptLatestProfile = async (
+    record: SessionStateRecord,
+    spec: PersistedSessionSpec,
+    adoption: { readonly persistState?: boolean } = {}
+  ): Promise<{ record: SessionStateRecord; spec: PersistedSessionSpec }> => {
+    const profile = await profileForAdoption(record);
+    if (
+      profile.revision === record.profileRevision &&
+      profile.revision === spec.profileRevision
+    ) {
+      return { record, spec };
+    }
+    const nextSpec = await options.specs.update(record.sessionKey, spec.revision, {
+      sessionKey: spec.sessionKey,
+      profileId: spec.profileId,
+      profileRevision: profile.revision,
+      packageId: spec.packageId,
+      connection: spec.connection,
+      worldKey: spec.worldKey,
+      ...(spec.brief === undefined ? {} : { brief: spec.brief }),
+      limits: spec.limits,
+      grants: spec.grants,
+      driver: spec.driver,
+    });
+    // An adoption is not an observation: keep `lastObservedAt` so the
+    // offline interval still covers the real gap.
+    const nextRecord = {
+      ...record,
+      profileRevision: profile.revision,
+      lastError: undefined,
+      updatedAt: clock(),
+    };
+    return {
+      record:
+        adoption.persistState === false
+          ? nextRecord
+          : await states.save(nextRecord),
+      spec: nextSpec,
+    };
   };
 
   const packageRecord = async (
@@ -1285,8 +1479,103 @@ export function createSessionService(
       });
     },
 
-    async start(sessionKey) {
+    async updateSession(sessionKey, patch) {
       const record = await recordFor(sessionKey);
+      assertOperatorMutable(sessionKey, record, "editing its settings");
+      const update = readSessionUpdatePatch(record, patch);
+      const persisted = await options.specs.get(sessionKey);
+      if (persisted === null) {
+        throw new SessionServiceError(
+          "not_found",
+          `session ${sessionKey} has no spec`
+        );
+      }
+      const profile = await profileForAdoption(record);
+      await assertEnabled(record.packageId);
+      const entry = options.catalog.get(record.packageId);
+      if (entry === undefined) {
+        throw new SessionServiceError(
+          "package_not_found",
+          `package ${record.packageId} is not linked in the adapter catalog`
+        );
+      }
+      // Omitted fields keep their persisted value. In particular, the
+      // redacted connection returned to the console must never be written
+      // back over the stored one.
+      const connection =
+        update.connection === undefined
+          ? persisted.connection
+          : update.connection;
+      try {
+        validateConnection(entry.module.connectionSchema, connection);
+      } catch (error) {
+        throw new SessionServiceError(
+          "connection_invalid",
+          error instanceof Error ? error.message : String(error)
+        );
+      }
+      const world = options.worldIdentityFor({
+        worldKey: record.worldKey,
+        connection,
+        profileId: record.profileId,
+      });
+      if (
+        world.worldKey !== record.world.worldKey ||
+        world.worldId !== record.world.worldId ||
+        world.generation !== record.world.generation
+      ) {
+        throw new SessionServiceError(
+          "connection_invalid",
+          "the connection resolves to a different trusted world identity; create a new Session"
+        );
+      }
+      const brief =
+        update.brief === undefined ? persisted.brief : update.brief;
+      await options.specs.update(sessionKey, persisted.revision, {
+        sessionKey,
+        profileId: record.profileId,
+        profileRevision: profile.revision,
+        packageId: record.packageId,
+        connection,
+        worldKey: record.worldKey,
+        ...(brief === undefined ? {} : { brief }),
+        limits:
+          update.limits === undefined ? persisted.limits : update.limits,
+        grants:
+          update.grants === undefined ? persisted.grants : update.grants,
+        driver:
+          update.driver === undefined ? persisted.driver : update.driver,
+      });
+      // Editing settings does not erase why a previous start failed, and it is
+      // not an observation of the game world.
+      return saveChange(record, { profileRevision: profile.revision });
+    },
+
+    async deleteSession(sessionKey) {
+      const record = await recordFor(sessionKey);
+      assertOperatorMutable(sessionKey, record, "deleting");
+      const entry = options.catalog.get(record.packageId);
+      await options.specs.remove(sessionKey);
+      await states.remove(sessionKey);
+      await rm(join(options.dataDir, "sessions", sessionKey), {
+        recursive: true,
+        force: true,
+      });
+      if (entry !== undefined) {
+        // Mirror runtime assembly so an injected Host layout is cleaned too.
+        const adapterDir =
+          options.hostDataDirFor?.({
+            adapterId: entry.adapterId,
+            worldKey: record.world.worldKey,
+            sessionKey,
+          }) ??
+          join(options.dataDir, "adapters", entry.adapterId, sessionKey);
+        await rm(adapterDir, { recursive: true, force: true });
+      }
+    },
+
+    async start(sessionKey) {
+      let record = await recordFor(sessionKey);
       // `failed` and `stopped` Sessions can be started again with the same
       // spec (for example after an operator retries a failed start); a
       // running, paused, degraded or recovering Session uses resume/restore.
@@ -1303,13 +1592,16 @@ export function createSessionService(
           `session ${sessionKey} still has a live runtime`
         );
       }
-      const persisted = await options.specs.get(sessionKey);
+      let persisted = await options.specs.get(sessionKey);
       if (persisted === null) {
         throw new SessionServiceError(
           "not_found",
           `session ${sessionKey} has no spec`
         );
       }
+      const adopted = await adoptLatestProfile(record, persisted);
+      record = adopted.record;
+      persisted = adopted.spec;
       const restarting = record.phase === "failed" || record.phase === "stopped";
       const starting = await save(record, {
         phase: "starting",
@@ -1353,19 +1645,40 @@ export function createSessionService(
       if (record.phase !== "paused") {
         throw phaseError(sessionKey, record.phase);
       }
-      const persisted = await options.specs.get(sessionKey);
+      let persisted = await options.specs.get(sessionKey);
       if (persisted === null) {
         throw new SessionServiceError(
           "not_found",
           `session ${sessionKey} has no spec`
         );
       }
+      const pinnedRevision = record.profileRevision;
+      // Do not persist the adopted revision while the old-Profile runtime is
+      // still live: close it first, then record `recovering` with the new
+      // revision and rebuild. A failed rebuild is recorded as `failed`.
+      const adopted = await adoptLatestProfile(record, persisted, {
+        persistState: false,
+      });
+      record = adopted.record;
+      persisted = adopted.spec;
+      const upgraded = record.profileRevision !== pinnedRevision;
       const now = clock();
       const offline: TimeInterval = {
         from: record.lastObservedAt ?? record.updatedAt,
         to: now,
       };
       let session = live.get(sessionKey);
+      if (session !== undefined && upgraded) {
+        // The live runtime was assembled with the old Profile. Persisting the
+        // new revision without rebuilding would claim a Profile the Session
+        // is not actually using. `closeRuntime` releases the lease and
+        // discards the instance; the core Session stays reserved because the
+        // rebuilt runtime reuses the same session id (unlike `stop`, which
+        // closes the core Session).
+        await closeRuntime(session);
+        live.delete(sessionKey);
+        session = undefined;
+      }
       if (session === undefined) {
         record = await save(record, { phase: "recovering" });
         try {
@@ -1429,7 +1742,7 @@ export function createSessionService(
     },
 
     async restore(sessionKey) {
-      const record = await recordFor(sessionKey);
+      let record = await recordFor(sessionKey);
       if (
         record.phase === "created" ||
         record.phase === "failed" ||
@@ -1441,13 +1754,16 @@ export function createSessionService(
       if (live.has(sessionKey)) {
         return record;
       }
-      const persisted = await options.specs.get(sessionKey);
+      let persisted = await options.specs.get(sessionKey);
       if (persisted === null) {
         throw new SessionServiceError(
           "not_found",
           `session ${sessionKey} has no spec`
         );
       }
+      const adopted = await adoptLatestProfile(record, persisted);
+      record = adopted.record;
+      persisted = adopted.spec;
       const recovering = await save(record, { phase: "recovering" });
       let session: LiveSession;
       try {

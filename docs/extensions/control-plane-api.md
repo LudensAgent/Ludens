@@ -259,6 +259,8 @@ revision-guarded.
 | GET | `/api/v1/sessions` | Paginated Session states |
 | POST | `/api/v1/sessions` | Create `{session: SessionSpec}` |
 | GET | `/api/v1/sessions/:sessionKey` | State, spec, Driver status, counters, limits |
+| PUT | `/api/v1/sessions/:sessionKey` | Edit a non-live Session `{revision?, session: {connection?, brief?, limits?, grants?, driver?}}` |
+| DELETE | `/api/v1/sessions/:sessionKey` | Delete a non-live Session and its private data |
 | POST | `/api/v1/sessions/:sessionKey/start` | Start runtime and Driver |
 | POST | `/api/v1/sessions/:sessionKey/pause` | Pause; body `{interrupt?: boolean}` |
 | POST | `/api/v1/sessions/:sessionKey/resume` | Resume |
@@ -290,6 +292,36 @@ and roll back on failure. Pause is service-first so it owns the
 wait-or-interrupt decision. Lifecycle errors include `409 invalid_phase`,
 `409 invalid_transition`, `409 session_not_live`, and `409 run_active` when a
 pause cannot wait for the active Run.
+
+Editing a Session (`PUT`) is allowed only while it is `created`, `failed` or
+`stopped`. `profileId`, `packageId` and `worldKey` are immutable; they may be
+resent with their current values but any other value is
+`400 invalid_configuration`, and unknown fields are `400 invalid_input`. The
+latest Profile revision is adopted, so an operator persona/model edit applies
+on the next start without recreating the Session. `brief`, `limits`, `grants`
+and `driver` may change; each supplied object replaces the persisted one
+wholesale (clients that edit one field should resend the merged object), and
+explicit `null` for a mutable field is rejected rather than treated as "keep". `connection` is
+optional: omitting it keeps the persisted value (secret fields are never
+echoed, so a client that only edits namespaces must not resend the mask). A supplied connection is validated
+against the package schema and the trusted `worldIdentityFor` hook; a
+connection that resolves to a different world is `400 connection_invalid`. A
+Profile edit that changes `memoryScope` still requires a new Session. A
+supplied `revision` that does not match the current spec (including a missing
+spec) returns `409 revision_conflict`; without a supplied revision a missing
+spec is `404 not_found`. A failed Session keeps its
+`lastError` after an edit.
+
+Deleting a Session (`DELETE`, requires `Idempotency-Key`) is allowed only
+while it is `created`, `failed` or `stopped`. It removes the Session state,
+spec, workspace and, when the package is still in the catalog, the
+adapter-private directory. The adapter directory follows the configured Host
+layout (`hostDataDirFor`) and defaults to `adapters/<adapterId>/<key>`; the
+Session workspace lives under `sessions/<key>`. A deployment that injects a
+custom `workspaceStoreFor` owns cleanup of that store. An orphaned adapter
+directory whose package left the catalog is left for the operator. The audit log and
+long-term memory are retained. The operation is irreversible; the console asks
+for confirmation before sending it. Response: `{removed:true}`.
 
 `messages` requires a running Session with no active Run; it enqueues a
 `user_input` Run annotated `[operator_message] ...` and returns `202
@@ -377,6 +409,8 @@ above. Route-specific codes:
 | `GET/POST /providers`, `GET/PUT/DELETE /providers/:id`, `POST /providers/:id/check` | `400 invalid_input`, `409 already_exists` (create), `404 provider_not_found` (`GET`/`DELETE`/check), `404 not_found` (`PUT`), `409 revision_conflict` (supplied stale revision), `409 provider_in_use` (delete); check failures are `200 {ok:false,...}`, not HTTP errors |
 | `GET/POST /profiles`, `GET/PUT/DELETE /profiles/:id` | `400 invalid_input`, `409 already_exists` (create), `404 profile_not_found` (`GET`/`DELETE`), `404 not_found` (`PUT`), `409 revision_conflict`, `409 profile_in_use` (delete) |
 | `GET /sessions`, `POST /sessions`, `GET /sessions/:key` | `400 invalid_input`, `400 connection_invalid`, `404 profile_not_found`/`package_not_found`, `409 already_exists`, `409 package_not_enabled`, `409 profile_revision_mismatch` |
+| `PUT /sessions/:key` | `400 invalid_body`, `400 invalid_input`, `400 invalid_configuration`, `400 connection_invalid`, `404 session_not_found`/`not_found` (missing spec)/`profile_not_found`/`package_not_found`, `409 invalid_phase`, `409 package_not_enabled`, `409 revision_conflict` |
+| `DELETE /sessions/:key` | `400 invalid_configuration`, `404 session_not_found`, `409 invalid_phase`; an already-absent Session is `404`, not a silent success |
 | `POST /sessions/:key/{start,pause,resume,stop}` | `404 session_not_found`, `409 invalid_phase`, `409 invalid_transition`, `409 session_not_live`, `409 run_active`; start/resume runtime assembly also `404 package_not_found`, `409 package_not_enabled`, `400 connection_invalid`, `500 activation_failed` |
 | `POST /sessions/:key/messages` | `404 session_not_found`, `409 invalid_phase`, `409 run_active`, `409 session_not_live`, `400 invalid_input` |
 | `POST /sessions/:key/next-mode` | `404 session_not_found`, `400 invalid_input`, `409 session_not_live` |

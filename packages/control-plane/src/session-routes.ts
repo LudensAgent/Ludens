@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import type { RegistryContext } from "@ludens/capabilities/registry";
 import type { AdapterCatalog } from "@ludens/composition/packages";
 import type { SessionSpec } from "@ludens/composition/profiles";
+import type { SessionUpdate } from "@ludens/composition/session-service";
 import type { SessionDriver } from "@ludens/composition/driver";
 import { createReflexStore } from "@ludens/composition/reflex";
 import type { SessionService } from "@ludens/composition/session-service";
@@ -23,6 +24,7 @@ import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
 import { paginate } from "@ludens/control-plane/pagination";
 import {
   objectBody,
+  optionalRevision,
   pageInput,
   requiredString,
 } from "@ludens/control-plane/route-utils";
@@ -50,6 +52,21 @@ export interface SessionRoutesOptions {
 }
 
 export { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+
+/**
+ * Mutable Session fields plus the identity fields the operator may resend
+ * unchanged. Unknown fields are rejected instead of silently ignored.
+ */
+const SESSION_UPDATE_FIELDS = new Set([
+  "connection",
+  "brief",
+  "limits",
+  "grants",
+  "driver",
+  "profileId",
+  "packageId",
+  "worldKey",
+]);
 
 function publicState(record: SessionStateRecord): SessionStateRecord {
   const { lastError, ...rest } = record;
@@ -272,6 +289,66 @@ export function createSessionRoutes(
                   },
           },
         };
+      },
+    },
+    {
+      method: "PUT",
+      path: `${API_PREFIX}/sessions/:sessionKey`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const body = objectBody(context.body);
+        const spec = objectBody(body["session"]);
+        const unknown = Object.keys(spec).filter(
+          (field) => !SESSION_UPDATE_FIELDS.has(field)
+        );
+        if (unknown.length > 0) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            `unknown session fields: ${unknown.join(", ")}`
+          );
+        }
+        const expected = optionalRevision(body["revision"]);
+        const state = await serializeSession(sessionKey, async () => {
+          if (expected !== undefined) {
+            const current = await service.spec(sessionKey);
+            if (current?.revision !== expected) {
+              throw new HttpError(
+                409,
+                "revision_conflict",
+                `session ${sessionKey} is at revision ${current?.revision ?? "missing"}`
+              );
+            }
+          }
+          const next = await service.updateSession(
+            sessionKey,
+            spec as SessionUpdate
+          );
+          void Promise.resolve(
+            options.onSessionState?.(next, "update")
+          ).catch(() => undefined);
+          return next;
+        });
+        return { status: 200, body: publicState(state) };
+      },
+    },
+    {
+      method: "DELETE",
+      path: `${API_PREFIX}/sessions/:sessionKey`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        await serializeSession(sessionKey, async () => {
+          // The service validates phase/live state first; a refused delete
+          // must not stop the Driver or detach observers as a side effect.
+          await service.deleteSession(sessionKey);
+          await driver.stop(sessionKey).catch(() => undefined);
+          await Promise.resolve(
+            options.onSessionStopped?.(sessionKey)
+          ).catch(() => undefined);
+        });
+        return { status: 200, body: { removed: true } };
       },
     },
     lifecycleRoute("start"),

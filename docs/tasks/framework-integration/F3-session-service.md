@@ -386,7 +386,7 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 
 实施内容：
 
-1. `src/session-state.ts`：`sessions/<sessionKey>/state.json` 保存状态机阶段（含 `stopping`）、core Session id、创建时解析的分区与世界、`lastObservedAt`、`pausedIntervals`、`offlineIntervals`、`briefDelivered`。保存时禁止改变档案 revision、包、世界与分区身份。读取失败时校验分区/世界/路径身份，不一致报 `corrupt`。
+1. `src/session-state.ts`：`sessions/<sessionKey>/state.json` 保存状态机阶段（含 `stopping`）、core Session id、创建时解析的分区与世界、`lastObservedAt`、`pausedIntervals`、`offlineIntervals`、`briefDelivered`。保存时禁止改变包、世界与分区身份；档案 revision 是版本 pin，只允许 SessionService 在启动/恢复采用最新档案或操作员显式编辑时更新。读取失败时校验分区/世界/路径身份，不一致报 `corrupt`。
 2. `src/connection-schema.ts`：最小 schema 校验（type/properties/required/additionalProperties/enum/min/max/minLength/maxLength/items），在创建 Session 时拒绝非法连接；未知关键字直接拒绝，避免模块依赖未实现的校验语义。
 3. `src/base-implementations.ts`：从 F2 记录的 exact base 注册读取 `registrationId` / `providerRegistrationRevision` / `bindingKey` / 实现 id/version，生成只含身份的 `BaseSkillImplementation` 列表；占位 `invoke` 抛错，由适配器 Host 按 `bindingKey` 绑定。
 4. `src/session-service.ts`：
@@ -406,7 +406,7 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 本批决策：
 
 1. **每个 Session 一个 Host**，适配器私有目录为 `adapters/<adapterId>/<sessionKey>/`。F2 §3.4 只规定 `adapters/<adapterId>/`；再分一层避免同适配器多 Session 共享 ledger/cache 时互相干扰。这是 v1 取舍，F6 若需要共享连接再评估 Host 复用。
-2. **档案 revision 固定**：Session 绑定创建时的 `profileRevision`；档案更新后已存在的 Session 拒绝 `start` / `resume` / `restore`，操作员需新建 Session。这样人格段在整个 Session 生命周期内稳定，符合 §2.1 的缓存前提。
+2. **档案 revision 可显式升级**：Session 创建时记录 `profileRevision`；操作员编辑档案后，下一次 `start` / `resume` / `restore` 采用最新 revision，并把新 revision 写回 state 与 spec（`adoptLatestProfile`）。`resume` 先关闭旧档案 runtime，再写入 `recovering`（含新 revision）并重建；旧 runtime 不可能在 state 宣称新档案时仍在运行，重建失败则记为 `failed`。`updateSession` 也可显式编辑非活动 Session 的命名空间、连接、brief、limits、grants 与 driver。运行中的 Session 仍使用启动时的档案，直到停止并重新启动；`memoryScope` 变化仍要求新建 Session，因为记忆分区在创建时固定。这样人格段在一次运行内稳定，符合 §2.1 的缓存前提，同时不迫使操作员为每次档案修订新建 Session。非活动 Session 可被删除（二次确认），审计与长期记忆保留。
 3. **首个 Run 的 brief 注入属于 Driver**：SessionService 只提供状态与 Runtime；批次 3 的 Driver 负责首个 `user_input` 与 `focus.goal`。
 4. **世界身份来自可信钩子** `worldIdentityFor`（部署方按连接/存档提供），不接受模型输入。
 5. **执行绑定默认 `portId = "<adapterId>-port"`**，可由部署覆盖；Host 回显绑定，激活时校验一致。
@@ -417,13 +417,14 @@ created ─start─► starting ─ok─► running ◄──resume── paused
 
 验证：
 
-- composition `typecheck` 通过；`npm test -w @ludens/composition` 449/449 通过。
+- composition `typecheck` 通过；本批修订后 `npm test -w @ludens/composition` 752/752 通过（复测）。
 - 覆盖率：
 
 | 模块 | 行 | 分支 | 函数 | 例外 |
 |---|---|---|---|---|
-| `session-service.ts` | 100% | 97.19% | 92.31% | 未计入的是低层回调（2 个 `host.shutdown().catch(() => undefined)`、默认 `workspaceStoreFor` / `sleep` 闭包与 lcov 对嵌套闭包的归因）；其余分支为 signal 中 `to === undefined`、非 `Error` 抛出与 `lastError` 缺省的防御分支 |
+| `session-service.ts` | 96.15% | 91.49% | 89.36% | 未计入的是低层回调（2 个 `host.shutdown().catch(() => undefined)`、默认 `workspaceStoreFor` / `sleep` 闭包与 lcov 对嵌套闭包的归因）；其余为防御/边界分支，包括本批的 `live` 守卫（phase 校验在前，公共路径不可达）、`updateSession` 的 `package_not_found`（静态部署目录在 Session 生命周期内不会消失）、`currentProfile` 的 `profile_not_found` / `profile_revision_mismatch`（采用与装配之间档案再次变更的竞态），以及既有 signal 缺省、非 `Error` 抛出、`lastError` 缺省与执行/订阅闭包等未计入行 |
 | `session-state.ts` | 100% | 100% | 100% | 无 |
+| `profiles.ts`（`SessionSpecStore.remove`） | 100% | 99.71% | 100% | 唯一的未覆盖分支是既有 `parseSecret` 的读取异常分支（`profiles.ts:492`），不在本批新增路径；`remove` 的两个分支均已覆盖 |
 | `connection-schema.ts` | 100% | 100% | 100% | 无 |
 | `base-implementations.ts` | 100% | 100% | 100% | 无 |
 
@@ -617,3 +618,23 @@ core 的 `startRun` 默认档位、`user_input.opening`、`scheduled.mode` 与�
 3. 自驱：执行通知/游戏事件仍由 core P5/P6 负责；自约唤醒、心跳与退避、missed_while_offline、混合边界已覆盖。
 4. 常备响应：仅 Agent 工具创建；有效期/上限/冷却/原子计数；无级联；结果以 started/not_started/finished 事实通知；执行/通知/唤醒接线完成。
 5. 已知限制：暂停期间事件不入队；限额只统计 Driver Run；P6 取消/Notice 与适配器字段级白名单、循环检测器留待后续；operator override 内存一次性标记。
+
+### 7.14 操作员 Session 管理修订记录（2026-11-20）
+
+触发：操作员要求档案编辑不再强制新建 Session，Session 的命名空间/连接/limits/driver 可编辑，非活动 Session 可删除（控制台二次确认）。
+
+实施：
+
+1. `adoptLatestProfile`：`start` / `resume` / `restore` 与 `updateSession` 采用最新档案 revision；保持记忆分区 pin；采用不是观察，不推进 `lastObservedAt`。`resume` 先关闭旧档案 runtime，再写 `recovering` 并重建；重建失败记 `failed`。
+2. `updateSession` / `deleteSession`：仅 `created` / `failed` / `stopped`；身份字段不可变；连接缺省保留持久值并按 schema 与 `worldIdentityFor` 复核；显式 `null` 拒绝；编辑不抹除 `lastError`；删除清理 state/spec/workspace 与按 `hostDataDirFor` 解析的适配器目录。
+3. 控制面：`PUT /api/v1/sessions/:key`（未知字段 400、revision 守卫、`publicState` 脱敏）与 `DELETE`（先服务校验，拒绝时不停 Driver）。
+4. 控制台：非活动 Session 的设置面板与删除按钮；连接框默认留空避免回写 `***`；删除走二次确认对话框。
+5. 测试：取消/拒绝、离线区间、不同世界身份、内存分区变化、注入 Host 目录、spec/profile 缺失、空连接、停止态更新、控制台提交与对话框。
+
+评审：
+
+- 必需 skill：`mattpocock/skills / code-review`（Standards + Spec 两轴）。
+- 条件 skill：`codebase-design`（公共 HTTP/服务契约与跨层 Session 状态）；`diagnosing-bugs`、`differential-review` 不适用（非根因排查、非权限/迁移/高风险安全改动）。
+- 共 6 轮：第 1 轮 Standards/第 1 轮 Spec 发现并修复接口契约、覆盖、revision 校验、离线区间、注入目录等问题；第 2–5 轮双轴 PASS 并完成非阻塞加固；第 6 轮文档/测试复核 PASS。
+- 最终覆盖：`session-service.ts` 96.15/91.49/89.36；`session-state.ts` 100/100/100；`profiles.ts` 100/99.71/100（唯一未覆盖为既有 `parseSecret` 异常分支）。
+- 结果：PASS，无遗留阻塞项。

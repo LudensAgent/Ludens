@@ -131,6 +131,57 @@ describe("api client", () => {
     expect(calls[1]!.url).toBe("/api/v1/profiles/alpha?revision=1");
   });
 
+  it("updates a Session spec with PUT and deletes the Session with DELETE", async () => {
+    const { calls, fetchImpl } = recorder((call) =>
+      jsonResponse(
+        call.init.method === "DELETE"
+          ? { removed: true }
+          : sampleBodyFor(call.url, call.init.method ?? "PUT")
+      )
+    );
+    const api = createApiClient({
+      fetch: fetchImpl,
+      generateIdempotencyKey: () => "session-edit-key",
+    });
+    const session = {
+      connection: { seed: 1 },
+      limits: { maxRunsPerHour: 10 },
+      grants: { allowedNamespaces: ["gridworld"] },
+      driver: { idleHeartbeatSeconds: 120 },
+    };
+    const state = await api.updateSession("alpha", 3, session);
+    const removed = await api.deleteSession("alpha");
+
+    expect(state.sessionKey).toBe("alpha");
+    expect(removed.removed).toBe(true);
+    expect(calls[0]!.init.method).toBe("PUT");
+    expect(calls[0]!.url).toBe("/api/v1/sessions/alpha");
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+      revision: 3,
+      session,
+    });
+    expect(calls[1]!.init.method).toBe("DELETE");
+    expect(calls[1]!.url).toBe("/api/v1/sessions/alpha");
+    const headers = calls[1]!.init.headers as Record<string, string>;
+    expect(headers["idempotency-key"]).toBe("session-edit-key");
+  });
+
+  it("omits an absent Session revision from the PUT body", async () => {
+    const { calls, fetchImpl } = recorder((call) =>
+      jsonResponse(sampleBodyFor(call.url, call.init.method ?? "PUT"))
+    );
+    const api = createApiClient({
+      fetch: fetchImpl,
+      generateIdempotencyKey: () => "session-edit-key",
+    });
+    await api.updateSession("alpha", undefined, {
+      limits: { maxRunsPerHour: 4 },
+    });
+    expect(JSON.parse(String(calls[0]!.init.body))).toEqual({
+      session: { limits: { maxRunsPerHour: 4 } },
+    });
+  });
+
   it("maps domain errors to ApiError with status, code and details", async () => {
     const { fetchImpl } = recorder(() =>
       jsonResponse(

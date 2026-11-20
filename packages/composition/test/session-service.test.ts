@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -1023,7 +1024,7 @@ describe("SessionService", () => {
     });
   });
 
-  it("fails a start after the pinned Profile revision changes", async () => {
+  it("adopts the latest Profile revision on start after an operator edit", async () => {
     await fixture().then(async (fx) => {
       try {
         await seedProfile(fx);
@@ -1039,11 +1040,425 @@ describe("SessionService", () => {
           },
           memoryScope: "per_world",
         });
-        await expectServiceCode(
-          () => fx.service.start("session-1"),
-          "profile_revision_mismatch"
+        const started = await fx.service.start("session-1");
+        assert.equal(started.phase, "running");
+        assert.equal(started.profileRevision, 2);
+        assert.equal((await fx.service.spec("session-1"))?.profileRevision, 2);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("updates a non-live Session's namespaces, connection and limits", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        const updated = await fx.service.updateSession(
+          "session-1",
+          spec({
+            grants: { allowedNamespaces: ["gridworld", "other"] },
+            connection: { seed: 7, tokenCount: 1 },
+            limits: { maxRunsPerHour: 99 },
+            driver: { idleHeartbeatSeconds: 60, reflexEnabled: false },
+          })
         );
-        assert.equal((await fx.service.get("session-1"))?.phase, "failed");
+        assert.equal(updated.phase, "created");
+        assert.equal(updated.profileRevision, 1);
+        const persisted = await fx.service.spec("session-1");
+        assert.equal(persisted?.revision, 2);
+        assert.deepEqual(persisted?.grants.allowedNamespaces, [
+          "gridworld",
+          "other",
+        ]);
+        assert.deepEqual(persisted?.connection, { seed: 7, tokenCount: 1 });
+        assert.equal(persisted?.limits.maxRunsPerHour, 99);
+        assert.equal(persisted?.driver.idleHeartbeatSeconds, 60);
+        assert.equal(persisted?.driver.reflexEnabled, false);
+
+        await expectServiceCode(
+          () =>
+            fx.service.updateSession(
+              "session-1",
+              spec({ profileId: "beta" })
+            ),
+          "invalid_configuration"
+        );
+        await expectServiceCode(
+          () =>
+            fx.service.updateSession(
+              "session-1",
+              spec({ worldKey: "world-2" })
+            ),
+          "invalid_configuration"
+        );
+
+        // Omitting the connection keeps the persisted one, so a client that
+        // only edits namespaces never writes back a redacted mask.
+        const kept = await fx.service.updateSession("session-1", {
+          grants: { allowedNamespaces: ["gridworld"] },
+        });
+        assert.equal(kept.phase, "created");
+        assert.deepEqual((await fx.service.spec("session-1"))?.connection, {
+          seed: 7,
+          tokenCount: 1,
+        });
+
+        await expectServiceCode(
+          () =>
+            fx.service.updateSession("session-1", {
+              connection: { seed: "invalid" },
+            }),
+          "connection_invalid"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects null mutable fields and keeps a failed Session's error", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        const created = await fx.service.createSession(spec());
+        const service = fx.service;
+        const invalidPatches = [
+          { connection: null },
+          { brief: null },
+          { limits: null },
+          { grants: null },
+          { driver: null },
+          { packageId: "other-package" },
+        ];
+        for (const patch of invalidPatches) {
+          await expectServiceCode(
+            () =>
+              service.updateSession(
+                "session-1",
+                patch as unknown as Parameters<typeof service.updateSession>[1]
+              ),
+            "invalid_configuration",
+            JSON.stringify(patch)
+          );
+        }
+        await fx.states.save({
+          ...created,
+          phase: "failed",
+          lastError: "model_unavailable",
+        });
+        const updated = await fx.service.updateSession("session-1", {
+          limits: { maxRunsPerHour: 9 },
+        });
+        assert.equal(updated.lastError, "model_unavailable");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("adopts a newer Profile revision while editing settings", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "per_world",
+        });
+        const updated = await fx.service.updateSession("session-1", {
+          limits: { maxRunsPerHour: 6 },
+        });
+        assert.equal(updated.profileRevision, 2);
+        assert.equal((await fx.service.spec("session-1"))?.profileRevision, 2);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("updates a stopped Session after the runtime is closed", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.stop("session-1");
+        const updated = await fx.service.updateSession("session-1", {
+          limits: { maxRunsPerHour: 7 },
+        });
+        assert.equal(updated.phase, "stopped");
+        assert.equal(
+          (await fx.service.spec("session-1"))?.limits.maxRunsPerHour,
+          7
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects editing a Session whose Profile is gone", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.profiles.remove("alpha");
+        await expectServiceCode(
+          () => fx.service.updateSession("session-1", { limits: {} }),
+          "profile_not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects editing a Session whose spec is missing", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.specs.remove("session-1");
+        await expectServiceCode(
+          () => fx.service.updateSession("session-1", { limits: {} }),
+          "not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("refuses to resume when the Profile changed memory scope", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.pause("session-1");
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "shared_across_worlds",
+        });
+        await expectServiceCode(
+          () => fx.service.resume("session-1"),
+          "invalid_configuration"
+        );
+        assert.equal((await fx.service.get("session-1"))?.phase, "paused");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects a connection edit that resolves to a different trusted world", async () => {
+    await fixture({
+      worldIdentityFor: ({ worldKey, connection }) => ({
+        worldKey,
+        worldId:
+          (connection as { seed?: number } | undefined)?.seed === 0
+            ? worldKey
+            : `${worldKey}-other`,
+        generation: "gen-1",
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await expectServiceCode(
+          () =>
+            fx.service.updateSession("session-1", {
+              connection: { seed: 7, tokenCount: 1 },
+            }),
+          "connection_invalid"
+        );
+        assert.deepEqual((await fx.service.spec("session-1"))?.connection, {
+          seed: 0,
+          tokenCount: 2,
+        });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("refuses a Profile edit that changes the pinned memory scope", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "shared_across_worlds",
+        });
+        await expectServiceCode(
+          () =>
+            fx.service.updateSession("session-1", {
+              grants: { allowedNamespaces: ["gridworld"] },
+            }),
+          "invalid_configuration"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rebuilds a paused runtime when it adopts a newer Profile", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const before = await fx.service.get("session-1");
+        const hostsBefore = fx.hosts.length;
+        fx.now.value = 2_000;
+        await fx.service.pause("session-1");
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "per_world",
+        });
+        fx.now.value = 3_000;
+        const resumed = await fx.service.resume("session-1");
+        assert.equal(resumed.phase, "running");
+        assert.equal(resumed.profileRevision, 2);
+        // The Session keeps its identity, but the runtime is re-assembled so
+        // the new Profile (persona, models) is actually in effect. Deferring
+        // the revision write must not fabricate a new observation timestamp.
+        assert.equal(fx.hosts.length, hostsBefore + 1);
+        assert.equal(resumed.coreSessionId, before?.coreSessionId);
+        assert.deepEqual(resumed.offlineIntervals, [{ from: 2_000, to: 3_000 }]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("restores after a Profile upgrade with the real offline interval", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.close();
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "per_world",
+        });
+        fx.now.value = 3_000;
+        const next = fx.newService();
+        fx.service = next;
+        const restored = await next.restore("session-1");
+        assert.equal(restored.profileRevision, 2);
+        assert.deepEqual(restored.offlineIntervals, [
+          { from: 1_000, to: 3_000 },
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("deletes the injected adapter data directory", async () => {
+    const hostRoot = await mkdtemp(join(tmpdir(), "ludens-host-"));
+    await fixture({
+      hostDataDirFor: ({ sessionKey }) => join(hostRoot, sessionKey),
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.stop("session-1");
+        const adapterDir = join(hostRoot, "session-1");
+        await mkdir(adapterDir, { recursive: true });
+        await fx.service.deleteSession("session-1");
+        assert.equal(existsSync(adapterDir), false);
+      } finally {
+        await fx.cleanup();
+        await rm(hostRoot, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("rejects editing or deleting a Session with a live runtime", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await expectServiceCode(
+          () => fx.service.updateSession("session-1", spec()),
+          "invalid_phase"
+        );
+        await expectServiceCode(
+          () => fx.service.deleteSession("session-1"),
+          "invalid_phase"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("deletes a stopped Session and its private files", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.stop("session-1");
+        const adapterId = fx.catalog.list()[0]?.adapterId;
+        assert.ok(adapterId);
+        const adapterDir = join(
+          fx.dataDir,
+          "adapters",
+          adapterId,
+          "session-1"
+        );
+        await mkdir(adapterDir, { recursive: true });
+        await fx.service.deleteSession("session-1");
+        assert.equal(await fx.service.get("session-1"), null);
+        assert.equal(await fx.service.spec("session-1"), null);
+        assert.equal(
+          (await fx.service.list()).some(
+            (entry) => entry.sessionKey === "session-1"
+          ),
+          false
+        );
+        assert.equal(
+          existsSync(join(fx.dataDir, "sessions", "session-1")),
+          false
+        );
+        assert.equal(existsSync(adapterDir), false);
+        assert.equal(await fx.states.remove("session-1"), false);
+        assert.equal(await fx.specs.remove("session-1"), false);
+        await expectServiceCode(
+          () => fx.service.deleteSession("session-1"),
+          "not_found"
+        );
       } finally {
         await fx.cleanup();
       }

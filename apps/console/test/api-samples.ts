@@ -184,6 +184,10 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/sessions")) {
     return method === "GET" ? { items: [] } : sessionStateSample;
   }
+  if (/\/sessions\/[^/]+$/.test(path)) {
+    if (method === "PUT") return sessionStateSample;
+    if (method === "DELETE") return { removed: true };
+  }
   if (path.includes("/sessions/")) {
     if (/\/(start|pause|resume|stop)$/.test(path)) return sessionStateSample;
     if (path.split("/").length === 5) return sessionDetailSample;
