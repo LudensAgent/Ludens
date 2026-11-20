@@ -86,9 +86,13 @@ function ConnectionStatus() {
   const { stream } = useConsole();
   const snapshot = useStreamSnapshot(stream);
   return (
-    <p className={styles.connection} data-status={snapshot.status}>
+    <p
+      className={styles.connection}
+      data-status={snapshot.status}
+      title={t(streamLabels[snapshot.status])}
+    >
       <span className={styles.previewDot} aria-hidden="true" />
-      {t(streamLabels[snapshot.status])}
+      <span className={styles.railText}>{t(streamLabels[snapshot.status])}</span>
     </p>
   );
 }
@@ -97,7 +101,7 @@ function Brand() {
   return (
     <a className={styles.brand} href="#/overview" aria-label="Ludens 总览">
       <img className={styles.logo} src={logoUrl} width={32} height={32} alt="" />
-      <span className={styles.wordmark}>Ludens</span>
+      <span className={`${styles.wordmark} ${styles.railText}`}>Ludens</span>
     </a>
   );
 }
@@ -151,8 +155,11 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const [streamSession, setStreamSessionState] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeAttempt, setProbeAttempt] = useState(0);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const view = resolveView(hash);
   const label = pageTitle(view);
+  const railToggleLabel = t(railCollapsed ? "nav.expandRail" : "nav.collapseRail");
+  const modeLabel = t(authSnapshot.kind === "local" ? "mode.local" : "mode.token");
   const signedIn =
     authSnapshot.kind === "local" || authSnapshot.kind === "token";
 
@@ -282,9 +289,25 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
 
   return (
     <ConsoleProvider services={services}>
-      <div className={styles.shell}>
-        <aside className={styles.sidebar}>
-          <Brand />
+      <div
+        className={styles.shell}
+        data-collapsed={railCollapsed ? "true" : undefined}
+      >
+        <aside id="console-sidebar" className={styles.sidebar}>
+          <div className={styles.sidebarHead}>
+            <Brand />
+            <button
+              type="button"
+              className={styles.railToggle}
+              aria-controls="console-sidebar"
+              aria-expanded={!railCollapsed}
+              aria-label={railToggleLabel}
+              title={railToggleLabel}
+              onClick={() => setRailCollapsed((collapsed) => !collapsed)}
+            >
+              <span className={styles.railToggleIcon} aria-hidden="true" />
+            </button>
+          </div>
           <nav className={styles.navigation} aria-label={t("nav.label")}>
             {menu.map(item => (
               <a
@@ -292,20 +315,28 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
                 href={`#/${item.page}`}
                 aria-current={view.page === item.page ? "page" : undefined}
                 className={styles.navLink}
+                title={railCollapsed ? t(item.labelKey) : undefined}
               >
                 <span className={`${styles.icon} ${item.icon}`} aria-hidden="true" />
-                {t(item.labelKey)}
+                <span className={styles.navLabel}>{t(item.labelKey)}</span>
               </a>
             ))}
           </nav>
           <footer className={styles.sidebarFooter}>
             <ConnectionStatus />
-            <p className="muted">
-              {t(authSnapshot.kind === "local" ? "mode.local" : "mode.token")}
+            <p className={`muted ${styles.modeLine}`} title={modeLabel}>
+              <span className={styles.railText}>{modeLabel}</span>
             </p>
             {authSnapshot.kind === "token" && (
-              <button className="button text" type="button" onClick={signOut}>
-                {t("action.signOut")}
+              <button
+                className="button text"
+                type="button"
+                title={railCollapsed ? t("action.signOut") : undefined}
+                aria-label={t("action.signOut")}
+                onClick={signOut}
+              >
+                <span className={styles.railGlyph} aria-hidden="true">⏻</span>
+                <span className={styles.railText}>{t("action.signOut")}</span>
               </button>
             )}
           </footer>

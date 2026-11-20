@@ -1,7 +1,13 @@
 .shell {
+  --rail-motion: 260ms cubic-bezier(.4, 0, .2, 1);
   display: grid;
-  grid-template-columns: clamp(156px, 15vw, 208px) minmax(0, 1fr);
+  grid-template-columns: clamp(203px, 19.5vw, 270px) minmax(0, 1fr);
   min-height: 100dvh;
+  transition: grid-template-columns var(--rail-motion);
+}
+
+.shell[data-collapsed="true"] {
+  grid-template-columns: 5rem minmax(0, 1fr);
 }
 
 .sidebar {
@@ -11,19 +17,57 @@
   flex-direction: column;
   gap: 21px;
   height: 100dvh;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 18px 12px 12px;
   border-inline-end: 1px solid var(--nav-border);
   background: var(--nav);
   color: var(--nav-ink);
+  transition: padding var(--rail-motion);
 }
+
+.shell[data-collapsed="true"] .sidebar { padding-inline: 8px; }
+
+.sidebarHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.railToggle {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--nav-border);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+
+.railToggle:hover { background: var(--nav-selected); color: var(--ink); }
+
+.railToggleIcon {
+  width: 8px;
+  height: 8px;
+  border-left: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform var(--rail-motion);
+}
+
+.shell[data-collapsed="true"] .railToggleIcon { transform: rotate(225deg); }
 
 .brand {
   display: flex;
   align-items: center;
   align-self: flex-start;
   gap: 8px;
-  width: max-content;
+  min-width: 0;
   max-width: 100%;
   min-height: 40px;
   padding-inline: 8px;
@@ -32,9 +76,29 @@
   font-size: 22px;
   letter-spacing: -.06em;
   text-decoration: none;
+  transition: gap var(--rail-motion), padding var(--rail-motion);
 }
 
+.shell[data-collapsed="true"] .sidebarHead { gap: 4px; }
+.shell[data-collapsed="true"] .brand { gap: 0; padding-inline: 0; }
+
 .logo { display: block; flex: none; }
+
+/* Text fades out and collapses its track while the rail narrows. */
+.railText,
+.navLabel {
+  display: inline-block;
+  max-width: 12rem;
+  overflow: hidden;
+  opacity: 1;
+  white-space: nowrap;
+  transition: max-width var(--rail-motion), opacity 180ms ease;
+}
+
+.shell[data-collapsed="true"] :is(.railText, .navLabel) {
+  max-width: 0;
+  opacity: 0;
+}
 
 .navigation { display: grid; gap: 4px; }
 .navLink {
@@ -47,6 +111,13 @@
   border-radius: 6px;
   color: inherit;
   text-decoration: none;
+  transition: gap var(--rail-motion), padding var(--rail-motion);
+}
+
+.shell[data-collapsed="true"] .navLink {
+  justify-content: center;
+  gap: 0;
+  padding-inline: 0;
 }
 .navLink:hover, .navLink[aria-current="page"] { background: var(--nav-selected); color: var(--ink); }
 .navLink[aria-current="page"] { box-shadow: inset 2px 0 0 var(--accent); font-weight: 680; }
@@ -71,6 +142,19 @@
 }
 .sidebarFooter { display: grid; gap: 8px; }
 .sidebarFooter p { display: flex; align-items: center; gap: 6px; }
+.shell[data-collapsed="true"] .sidebarFooter { padding-inline: 0; }
+.shell[data-collapsed="true"] .sidebarFooter p { justify-content: center; gap: 0; }
+/* The icon-only rail keeps the connection dot and sign-out icon, not this line. */
+.shell[data-collapsed="true"] .modeLine { display: none; }
+.shell[data-collapsed="true"] .sidebarFooter :global(.button) {
+  justify-self: center;
+  min-height: 26px;
+  padding: 2px 6px;
+}
+
+/* Icon shown only while the rail text is hidden. */
+.railGlyph { display: none; font-size: .95rem; line-height: 1; }
+.shell[data-collapsed="true"] .railGlyph { display: inline; }
 .connection[data-status="open"] .previewDot { color: var(--positive); }
 .connection[data-status="connecting"] .previewDot,
 .connection[data-status="reconnecting"] .previewDot,
@@ -78,7 +162,7 @@
 .connection[data-status="unauthorized"] .previewDot,
 .connection[data-status="failed"] .previewDot { color: var(--critical); }
 .connection[data-status="idle"] .previewDot { color: var(--muted); }
-.sidebarFooter .button { justify-self: start; min-height: 30px; padding: 2px 8px; font-size: 12px; }
+.sidebarFooter :global(.button) { justify-self: start; min-height: 30px; padding: 2px 8px; font-size: 12px; }
 .previewDot {
   flex: 0 0 auto;
   width: 7px;
@@ -104,20 +188,47 @@
 .gateCard h1 { font-size: 1.35rem; }
 
 .view { min-width: 0; container-type: inline-size; }
-.content { max-width: 1440px; margin-inline: auto; padding: 26px clamp(14px, 3vw, 36px) 34px; }
+.content { margin-inline: auto; padding: 26px clamp(14px, 3vw, 36px) 34px; }
 
 @media (max-width: 690px) {
-  .shell { grid-template-columns: 64px minmax(0, 1fr); }
-  .sidebar { gap: 14px; padding: 9px 5px; }
+  .shell,
+  .shell[data-collapsed="true"] { grid-template-columns: 64px minmax(0, 1fr); }
+  .shell .railToggle { display: none; }
+  .sidebarHead { justify-content: center; }
+  .sidebar,
+  .shell[data-collapsed="true"] .sidebar { gap: 14px; padding: 9px 5px; }
   .sidebar .brand { align-self: center; min-height: 38px; padding: 0; }
   .sidebar .wordmark { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .navLink { flex-direction: column; justify-content: center; gap: 3px; min-height: 44px; padding: 4px 1px; font-size: 11px; text-align: center; }
+  /* The rail width is fixed below this breakpoint, so keep every label readable. */
+  .shell[data-collapsed="true"] :is(.railText, .navLabel) { max-width: 12rem; opacity: 1; }
+  .shell[data-collapsed="true"] .navLink { justify-content: center; gap: 3px; padding: 4px 1px; }
+  .shell[data-collapsed="true"] .railGlyph { display: none; }
+  .shell[data-collapsed="true"] .modeLine { display: block; }
+  .shell[data-collapsed="true"] .sidebarFooter p { gap: 3px; }
+  .shell[data-collapsed="true"] .sidebarFooter :global(.button) { min-height: 30px; padding: 2px 8px; }
   .sidebarFooter { padding-inline: 0; text-align: center; font-size: 10px; }
   .sidebarFooter p { justify-content: center; gap: 3px; }
   .previewDot { width: 5px; height: 5px; }
   .content { padding: 17px 12px 24px; }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .shell,
+  .sidebar,
+  .brand,
+  .navLink,
+  .railToggleIcon,
+  .railText,
+  .navLabel {
+    transition: none;
+  }
+}
+
 @media (pointer: coarse) {
   .navLink { min-height: 44px; }
+  /* Keep the compact rail look while restoring touch-sized targets. */
+  .railToggle { position: relative; }
+  .railToggle::after { content: ""; position: absolute; inset: -9px; }
+  .shell[data-collapsed="true"] .sidebarFooter :global(.button) { min-height: 44px; }
 }

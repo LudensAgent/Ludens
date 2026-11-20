@@ -135,6 +135,44 @@ describe("console shell", () => {
     expect(container.textContent).not.toContain("退出登录");
   });
 
+  it("collapses and restores the navigation rail without dropping its labels", async () => {
+    const backend = createBackend((url) =>
+      url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+    );
+    await render(backend);
+
+    const toggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-controls="console-sidebar"]'
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle!.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[data-collapsed="true"]')).toBeNull();
+
+    await act(async () => {
+      toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+
+    expect(toggle!.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle!.getAttribute("aria-label")).toBe("展开侧边栏");
+    expect(container.querySelector('[data-collapsed="true"]')).not.toBeNull();
+    // Nav labels stay in the DOM so links keep their accessible name; CSS
+    // collapses them visually rather than removing them.
+    const overviewLink = [...container.querySelectorAll("nav a")].find(
+      (link) => link.getAttribute("href") === "#/overview"
+    );
+    expect(overviewLink?.textContent).toContain("总览");
+
+    await act(async () => {
+      toggle!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+
+    expect(toggle!.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle!.getAttribute("aria-label")).toBe("收起侧边栏");
+    expect(container.querySelector('[data-collapsed="true"]')).toBeNull();
+  });
+
   it("shows the token login only after a 401 probe", async () => {
     const backend = createBackend((url) =>
       url.endsWith("/health")
