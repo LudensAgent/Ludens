@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import { createSerialQueue } from "@ludens/composition/packages/serialize";
-import { ProviderError } from "@ludens/core/protocol";
+import { ProviderError, type ReasoningEffort } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
 import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
 
@@ -41,6 +41,8 @@ export interface ProviderConfig {
   readonly kind: ProviderKind;
   readonly baseUrl: string;
   readonly extraHeaders?: Readonly<Record<string, string>>;
+  /** Filled in when a request enables reasoning without an explicit effort. */
+  readonly reasoningEffort?: ReasoningEffort;
   readonly createdAt: string;
   readonly revision: number;
 }
@@ -50,6 +52,7 @@ export interface ProviderDraft {
   readonly kind: ProviderKind;
   readonly baseUrl: string;
   readonly extraHeaders?: Readonly<Record<string, string>>;
+  readonly reasoningEffort?: ReasoningEffort;
 }
 
 export interface ProviderSecret {
@@ -182,11 +185,21 @@ function validateDraft(value: unknown): ProviderDraft {
     invalid("baseUrl must not embed credentials; use apiKey");
   }
   const extraHeaders = validateHeaders(value.extraHeaders);
+  const reasoningEffort = value.reasoningEffort;
+  if (
+    reasoningEffort !== undefined &&
+    !["low", "medium", "high", "max"].includes(String(reasoningEffort))
+  ) {
+    invalid("reasoningEffort must be low, medium, high or max");
+  }
   return {
     providerId,
     kind: kind as ProviderKind,
     baseUrl,
     ...(extraHeaders === undefined ? {} : { extraHeaders }),
+    ...(reasoningEffort === undefined
+      ? {}
+      : { reasoningEffort: reasoningEffort as ReasoningEffort }),
   };
 }
 

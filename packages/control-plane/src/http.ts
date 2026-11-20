@@ -8,7 +8,11 @@
  */
 
 import { readFile, realpath, stat } from "node:fs/promises";
-import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import type {
+  IncomingHttpHeaders,
+  IncomingMessage,
+  ServerResponse,
+} from "node:http";
 import { extname, join, normalize, resolve, sep } from "node:path";
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
@@ -24,6 +28,8 @@ export interface HttpResult {
   readonly status: number;
   readonly body?: unknown;
   readonly headers?: Readonly<Record<string, string>>;
+  /** The handler owns the response (SSE); the server writes nothing more. */
+  readonly streaming?: boolean;
 }
 
 export class HttpError extends Error {
@@ -97,6 +103,7 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   session_busy: 409,
   sessions_active: 409,
   run_active: 409,
+  no_active_run: 409,
   package_not_enabled: 409,
   gate_closed: 409,
   provider_in_use: 409,
@@ -174,6 +181,10 @@ export interface RequestContext {
   readonly headers: IncomingHttpHeaders;
   readonly requestId: string;
   readonly actor: string;
+  /** Present for routes that take over the response (SSE). */
+  readonly response?: ServerResponse;
+  /** Session scope redeemed from a stream ticket. */
+  readonly streamTicket?: { readonly sessions: readonly string[] };
 }
 
 export type RouteHandler = (
@@ -184,6 +195,11 @@ export interface ControlRoute {
   readonly method: HttpMethod;
   /** Segments starting with `:` capture a decoded path parameter. */
   readonly path: string;
+  /**
+   * Defaults to `bearer`. `stream-ticket` is only for the SSE endpoint: the
+   * one-time ticket is redeemed by the server before the handler runs.
+   */
+  readonly auth?: "bearer" | "stream-ticket";
   readonly handler: RouteHandler;
 }
 

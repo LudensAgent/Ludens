@@ -1,0 +1,585 @@
+/**
+ * Session routes and read-only operator views (F4-T3).
+ *
+ * Lifecycle calls delegate to F3's SessionService and SessionDriver. The
+ * read-only views read committed facts (Session storage, P6 journal, World,
+ * Registry, Workspace, reflex store). No route executes a Skill, writes the
+ * Workspace, changes a goal, or grants anything.
+ */
+
+import { randomUUID } from "node:crypto";
+
+import type { RegistryContext } from "@ludens/capabilities/registry";
+import type { AdapterCatalog } from "@ludens/composition/packages";
+import type { SessionSpec } from "@ludens/composition/profiles";
+import type { SessionDriver } from "@ludens/composition/driver";
+import { createReflexStore } from "@ludens/composition/reflex";
+import type { SessionService } from "@ludens/composition/session-service";
+import type { SessionStateRecord } from "@ludens/composition/session-state";
+import type { DeploymentStores } from "@ludens/composition/stores";
+import { API_PREFIX } from "@ludens/control-plane/api-types";
+import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
+import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+import { paginate } from "@ludens/control-plane/pagination";
+import {
+  objectBody,
+  pageInput,
+  requiredString,
+} from "@ludens/control-plane/route-utils";
+
+export interface SessionRoutesOptions {
+  readonly service: SessionService;
+  readonly driver: SessionDriver;
+  readonly stores: DeploymentStores;
+  readonly catalog: AdapterCatalog;
+  readonly dataDir: string;
+  readonly clock?: () => number;
+  /** Called once after a Session becomes live (start/resume/restore). */
+  readonly onSessionLive?: (sessionKey: string) => void | Promise<void>;
+  /** Called after every lifecycle transition with the committed state. */
+  readonly onSessionState?: (
+    state: SessionStateRecord,
+    change: string
+  ) => void | Promise<void>;
+}
+
+export { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+
+function publicState(record: SessionStateRecord): SessionStateRecord {
+  const { lastError, ...rest } = record;
+  const safe = sanitizeOperatorError(lastError);
+  return safe === undefined ? rest : { ...rest, lastError: safe };
+}
+
+function publicDriverError(value: unknown): string | null {
+  return sanitizeOperatorError(value) ?? null;
+}
+
+function reasonText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value
+    : undefined;
+}
+
+export function createSessionRoutes(
+  options: SessionRoutesOptions
+): readonly ControlRoute[] {
+  const { service, driver, stores, catalog, dataDir } = options;
+  const clock = options.clock ?? Date.now;
+  const lifecycleLocks = new Map<string, Promise<unknown>>();
+
+  /** Serializes lifecycle actions per Session; a double start cannot race. */
+  const serializeSession = <T>(
+    sessionKey: string,
+    action: () => Promise<T>
+  ): Promise<T> => {
+    const previous = lifecycleLocks.get(sessionKey) ?? Promise.resolve();
+    const run = previous.then(action, action);
+    const settled = run.then(
+      () => undefined,
+      () => undefined
+    );
+    lifecycleLocks.set(sessionKey, settled);
+    void settled.finally(() => {
+      if (lifecycleLocks.get(sessionKey) === settled) {
+        lifecycleLocks.delete(sessionKey);
+      }
+    });
+    return run;
+  };
+
+  const requireSession = async (
+    sessionKey: string
+  ): Promise<SessionStateRecord> => {
+    const record = await service.get(sessionKey);
+    if (record === null) {
+      throw new HttpError(404, "session_not_found", "session not found");
+    }
+    return record;
+  };
+
+  const requireLive = async (sessionKey: string) => {
+    const port = await service.driverPort(sessionKey);
+    if (port === null) {
+      throw new HttpError(
+        409,
+        "session_not_live",
+        "session has no live runtime"
+      );
+    }
+    return port;
+  };
+
+  const requireCoreId = (record: SessionStateRecord): string => {
+    if (record.coreSessionId === undefined) {
+      throw new HttpError(
+        409,
+        "session_not_live",
+        "session has no core runtime id"
+      );
+    }
+    return record.coreSessionId;
+  };
+
+  const lifecycleRoute = (
+    action: "start" | "pause" | "resume" | "stop"
+  ): ControlRoute => ({
+    method: "POST",
+    path: `${API_PREFIX}/sessions/:sessionKey/${action}`,
+    handler: async (context) => {
+      const sessionKey = context.params["sessionKey"]!;
+      await requireSession(sessionKey);
+      return serializeSession(sessionKey, async () => {
+        if (action === "start") {
+          const state = await service.start(sessionKey);
+          try {
+            await driver.start(sessionKey);
+          } catch (error) {
+            await service.stop(sessionKey).catch(() => undefined);
+            throw error;
+          }
+          await Promise.resolve(options.onSessionLive?.(sessionKey)).catch(
+            () => undefined
+          );
+          void Promise.resolve(
+            options.onSessionState?.(state, "start")
+          ).catch(() => undefined);
+          return { status: 200, body: state };
+        }
+        if (action === "pause") {
+          const body =
+            context.body === undefined ? {} : objectBody(context.body);
+          // Service.pause owns the wait/interrupt decision; stopping the
+          // Driver first would wait for the active Run to finish.
+          const state = await service.pause(sessionKey, {
+            interrupt: body["interrupt"] === true,
+          });
+          await driver.stop(sessionKey);
+          void Promise.resolve(
+            options.onSessionState?.(state, "pause")
+          ).catch(() => undefined);
+          return { status: 200, body: state };
+        }
+        if (action === "resume") {
+          const state = await service.resume(sessionKey);
+          try {
+            await driver.start(sessionKey);
+          } catch (error) {
+            await service
+              .pause(sessionKey, { interrupt: true })
+              .catch(() => undefined);
+            throw error;
+          }
+          await Promise.resolve(options.onSessionLive?.(sessionKey)).catch(
+            () => undefined
+          );
+          void Promise.resolve(
+            options.onSessionState?.(state, "resume")
+          ).catch(() => undefined);
+          return { status: 200, body: state };
+        }
+        await driver.stop(sessionKey);
+        const state = await service.stop(sessionKey);
+        void Promise.resolve(
+          options.onSessionState?.(state, "stop")
+        ).catch(() => undefined);
+        return { status: 200, body: state };
+      });
+    },
+  });
+
+  return [
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions`,
+      handler: async (context) => ({
+        status: 200,
+        body: paginate((await service.list()).map(publicState), pageInput(context.url)),
+      }),
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions`,
+      handler: async (context) => {
+        const body = objectBody(context.body);
+        const spec = objectBody(body["session"]);
+        const state = await service.createSession(
+          spec as unknown as SessionSpec
+        );
+        void Promise.resolve(
+          options.onSessionState?.(state, "create")
+        ).catch(() => undefined);
+        return { status: 201, body: state };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        const spec = await service.spec(sessionKey);
+        const port = await service.driverPort(sessionKey);
+        const runtimeStatus =
+          port === null
+            ? null
+            : await port.runtime.getSessionStatus(port.sessionId);
+        const driverStatus = driver.status(sessionKey);
+        return {
+          status: 200,
+          body: {
+            state: publicState(state),
+            spec,
+            driver:
+              driverStatus === null
+                ? null
+                : {
+                    ...driverStatus,
+                    lastError: publicDriverError(driverStatus.lastError),
+                  },
+            mode: runtimeStatus?.currentReasoningMode ?? null,
+            counters: {
+              runsThisWindow: driverStatus?.runsThisWindow ?? 0,
+              activeRun: runtimeStatus?.activeRun ?? null,
+              openExecutions: runtimeStatus?.openExecutionIds.length ?? 0,
+            },
+            limits:
+              spec === null
+                ? null
+                : {
+                    maxRunsPerHour: spec.limits.maxRunsPerHour ?? 120,
+                    maxTokensPerHour: spec.limits.maxTokensPerHour ?? null,
+                    maxCostPerDay: spec.limits.maxCostPerDay ?? null,
+                  },
+          },
+        };
+      },
+    },
+    lifecycleRoute("start"),
+    lifecycleRoute("pause"),
+    lifecycleRoute("resume"),
+    lifecycleRoute("stop"),
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions/:sessionKey/messages`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        if (state.phase !== "running") {
+          throw new HttpError(
+            409,
+            "invalid_phase",
+            `session ${sessionKey} is ${state.phase}`
+          );
+        }
+        const body = objectBody(context.body);
+        const content = requiredString(body["content"], "content");
+        const port = await requireLive(sessionKey);
+        const status = await port.runtime.getSessionStatus(port.sessionId);
+        if (status.activeRun !== undefined) {
+          throw new HttpError(
+            409,
+            "run_active",
+            "the session is already running a Run"
+          );
+        }
+        const annotation = `[operator_message] ${content}`;
+        void port.runtime
+          .run({
+            sessionId: port.sessionId,
+            trigger: { type: "user_input", content: annotation },
+          })
+          .catch(() => undefined);
+        return {
+          status: 202,
+          body: {
+            accepted: true,
+            trigger: "user_input",
+            annotation: "operator_message",
+            note: "the Run result is observable via runs and SSE",
+          },
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions/:sessionKey/next-mode`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const body = objectBody(context.body);
+        const mode = body["mode"];
+        if (mode !== "fast" && mode !== "deliberate") {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "mode must be fast or deliberate"
+          );
+        }
+        const port = await requireLive(sessionKey);
+        await port.runtime.setNextRunMode(
+          port.sessionId,
+          mode,
+          reasonText(body["reason"]) ?? "operator_override"
+        );
+        return { status: 200, body: { mode } };
+      },
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions/:sessionKey/interrupt`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const port = await requireLive(sessionKey);
+        const body =
+          context.body === undefined ? {} : objectBody(context.body);
+        const status = await port.runtime.getSessionStatus(port.sessionId);
+        if (status.activeRun === undefined) {
+          throw new HttpError(
+            409,
+            "no_active_run",
+            "the session has no active Run to interrupt"
+          );
+        }
+        await port.runtime.interruptRun(
+          port.sessionId,
+          status.activeRun.runId,
+          reasonText(body["reason"]) ?? "operator_interrupt"
+        );
+        return {
+          status: 200,
+          body: { interrupted: true, runId: status.activeRun.runId },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/runs`,
+      handler: async (context) => {
+        const state = await requireSession(context.params["sessionKey"]!);
+        if (state.coreSessionId === undefined) {
+          return { status: 200, body: { items: [] } };
+        }
+        const runs = await stores.sessionStorage.read(async (session) => {
+          const list = await session.sessions.listRuns(state.coreSessionId!);
+          const turns = await session.sessions.listTurns(
+            state.coreSessionId!
+          );
+          const triggers = new Map(
+            turns.map((turn) => [turn.id, turn.trigger])
+          );
+          return list.map((run) => ({
+            ...run,
+            trigger: triggers.get(run.turnId) ?? null,
+            usage: {
+              available: false,
+              reason:
+                "token and cache usage are projected per model call in F4-T4",
+            },
+          }));
+        });
+        const sorted = [...runs].sort(
+          (left, right) => right.createdAt - left.createdAt
+        );
+        return { status: 200, body: paginate(sorted, pageInput(context.url)) };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/runs/:runId`,
+      handler: async (context) => {
+        const state = await requireSession(context.params["sessionKey"]!);
+        const coreSessionId = requireCoreId(state);
+        const runId = context.params["runId"]!;
+        const read = await stores.sessionStorage.read(async (session) => {
+          const runs = await session.sessions.listRuns(coreSessionId);
+          const run = runs.find((entry) => entry.id === runId) ?? null;
+          if (run === null) {
+            return { run: null, transcript: [], context: null };
+          }
+          const transcript = await session.transcript.read(coreSessionId);
+          const correlated = transcript.filter(
+            (entry) =>
+              entry.message.metadata?.runId === runId ||
+              entry.message.metadata?.turnId === run.turnId
+          );
+          const entries =
+            correlated.length > 0 ? correlated : transcript.slice(-200);
+          return {
+            run,
+            transcript: entries.slice(-200),
+            transcriptScope: correlated.length > 0 ? "run" : "session_recent",
+            context: await session.activeContext.load(coreSessionId),
+          };
+        });
+        if (read.run === null) {
+          throw new HttpError(404, "not_found", "run not found");
+        }
+        return {
+          status: 200,
+          body: {
+            run: read.run,
+            transcript: read.transcript,
+            transcriptScope: read.transcriptScope,
+            contextSnapshot: read.context,
+            contextTrace: {
+              available: false,
+              reason:
+                "per-Run context traces are projected by SSE context.built in F4-T4",
+            },
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/executions`,
+      handler: async (context) => {
+        const state = await requireSession(context.params["sessionKey"]!);
+        if (state.coreSessionId === undefined) {
+          return { status: 200, body: { items: [] } };
+        }
+        const refs = await stores.sessionStorage.read((session) =>
+          session.sessions.listExecutions(state.coreSessionId!)
+        );
+        const sorted = [...refs].sort(
+          (left, right) => right.startedAt - left.startedAt
+        );
+        const page = paginate(sorted, pageInput(context.url));
+        const items = await Promise.all(
+          page.items.map(async (ref) => ({
+            ref,
+            journal: await stores.journal.get(ref.externalExecutionId),
+          }))
+        );
+        return {
+          status: 200,
+          body: {
+            items,
+            ...(page.nextCursor === undefined
+              ? {}
+              : { nextCursor: page.nextCursor }),
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/world`,
+      handler: async (context) => {
+        const state = await requireSession(context.params["sessionKey"]!);
+        const entry = catalog.get(state.packageId);
+        if (entry === undefined) {
+          throw new HttpError(
+            404,
+            "package_not_found",
+            "the Session package is no longer in the catalog"
+          );
+        }
+        const provider = stores.openWorldProvider(state.worldKey, {
+          trustedSourceIds: [entry.adapterId],
+        });
+        const result = await provider.getCurrent(
+          {
+            world: {
+              worldId: state.world.worldId,
+              generation: state.world.generation,
+              adapterId: entry.adapterId,
+              gameId: entry.gameId,
+            },
+          },
+          { scope: { type: "agent", agentId: state.sessionKey } }
+        );
+        return { status: 200, body: result };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/skills`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const spec = await service.spec(sessionKey);
+        const namespaces = spec?.grants.allowedNamespaces ?? [];
+        if (namespaces.length === 0) {
+          return { status: 200, body: { items: [] } };
+        }
+        const registryContext: RegistryContext = {
+          actorId: "control-plane",
+          source: "control-plane",
+          permissions: ["registry.read", "registry.candidate.read"],
+          readableNamespaces: [...namespaces],
+        };
+        const summaries = await stores.registry.listAuthorized(
+          { namespaces: [...namespaces], includeCandidates: true },
+          registryContext
+        );
+        const page = paginate(summaries, pageInput(context.url));
+        const items = await Promise.all(
+          page.items.map(async (summary) => {
+            const view = await stores.registry
+              .getExact(
+                {
+                  namespace: summary.namespace,
+                  skillId: summary.skillId,
+                  version: summary.version,
+                  contentHash: summary.contentHash,
+                },
+                registryContext
+              )
+              .catch(() => null);
+            return {
+              ...summary,
+              releases:
+                view === null
+                  ? null
+                  : view.releases.map((release) => ({
+                      releaseId: release.releaseId,
+                      status: release.status,
+                      publishedAt: release.publishedAt,
+                    })),
+            };
+          })
+        );
+        return {
+          status: 200,
+          body: {
+            items,
+            ...(page.nextCursor === undefined
+              ? {}
+              : { nextCursor: page.nextCursor }),
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/workspace`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        return {
+          status: 200,
+          body: { workspace: await service.workspace(sessionKey) },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/reflexes`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        await requireSession(sessionKey);
+        const store = createReflexStore({ dataDir });
+        return {
+          status: 200,
+          body: paginate(
+            await store.list(sessionKey),
+            pageInput(context.url)
+          ),
+        };
+      },
+    },
+  ];
+}

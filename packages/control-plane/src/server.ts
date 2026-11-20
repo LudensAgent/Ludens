@@ -42,6 +42,7 @@ import {
   createIdempotencyStore,
   type IdempotencyStore,
 } from "@ludens/control-plane/idempotency";
+import type { StreamTicketStore } from "@ludens/control-plane/stream-tickets";
 
 const REQUEST_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const AUDIT_FAILED_HEADER = "x-ludens-audit-failed";
@@ -57,10 +58,13 @@ export interface ControlPlaneServerOptions {
     | Record<string, unknown>;
   readonly audit?: AuditLog;
   readonly idempotency?: IdempotencyStore;
+  readonly streamTickets?: StreamTicketStore;
   readonly version?: string;
   readonly clock?: () => number;
   readonly generateId?: (prefix: string) => string;
   readonly onError?: (error: unknown) => void;
+  /** How long close() lets in-flight responses finish; defaults to 5000 ms. */
+  readonly shutdownDrainMs?: number;
 }
 
 export interface ServerAddress {
@@ -398,7 +402,12 @@ export function createControlPlaneServer(
       return;
     }
 
-    if (!authenticated) {
+    // The SSE endpoint authenticates with a one-time ticket redeemed by the
+    // route; every other API route requires the bearer token before matching.
+    const ticketPath =
+      pathname === `${API_PREFIX}/stream` &&
+      url.searchParams.has("ticket");
+    if (!authenticated && !ticketPath) {
       await respond(
         {
           status: 401,
@@ -444,6 +453,29 @@ export function createControlPlaneServer(
     auditContext.action = `${method} ${route.path}`;
     auditContext.target =
       Object.values(match.params).join("/") || pathname;
+
+    let ticketScope: { readonly sessions: readonly string[] } | undefined;
+    if ((route.auth ?? "bearer") === "stream-ticket") {
+      const ticket = url.searchParams.get("ticket");
+      const sessions =
+        ticket === null
+          ? null
+          : (options.streamTickets?.redeem(ticket) ?? null);
+      if (sessions === null) {
+        await respond(
+          {
+            status: 401,
+            body: errorBody(
+              "invalid_ticket",
+              "a valid one-time stream ticket is required"
+            ),
+          },
+          { actor: actorFor(false) }
+        );
+        return;
+      }
+      ticketScope = { sessions };
+    }
 
     let body: unknown;
     let rawBody = "";
@@ -549,10 +581,17 @@ export function createControlPlaneServer(
         headers: request.headers,
         requestId,
         actor,
+        response,
+        ...(ticketScope === undefined
+          ? {}
+          : { streamTicket: ticketScope }),
       });
     } catch (error) {
       options.onError?.(error);
       result = mapError(error);
+    }
+    if (result.streaming === true) {
+      return;
     }
     await respond(result);
   };
@@ -630,10 +669,25 @@ export function createControlPlaneServer(
         server = undefined;
         address = undefined;
         if (active !== undefined) {
-          await new Promise<void>((resolve) => {
+          const drained = new Promise<void>((resolve) => {
             active.close(() => resolve());
-            active.closeAllConnections();
           });
+          // Keep-alive idle sockets would otherwise hold close() open.
+          active.closeIdleConnections();
+          const timedOut = await Promise.race([
+            drained.then(() => false),
+            new Promise<boolean>((resolve) => {
+              setTimeout(
+                () => resolve(true),
+                options.shutdownDrainMs ?? 5_000
+              ).unref?.();
+            }),
+          ]);
+          if (timedOut) {
+            // SSE and other long-lived responses cannot drain synchronously.
+            active.closeAllConnections();
+          }
+          await drained;
         }
         if (ownsAudit) {
           await audit.close();

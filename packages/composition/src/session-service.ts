@@ -109,6 +109,7 @@ import {
   createWorkingContextStore,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
+import type { WorkingContext } from "@ludens/core/context-state/workspace-types.ts";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
   buildReasoningProfiles,
@@ -255,6 +256,8 @@ export interface SessionService {
   list(): Promise<readonly SessionStateRecord[]>;
   /** Operator read view with adapter-declared secret fields redacted. */
   spec(sessionKey: string): Promise<PersistedSessionSpec | null>;
+  /** Active Workspace for a live or persisted Session, read-only. */
+  workspace(sessionKey: string): Promise<WorkingContext | null>;
   /** Controlled seam for the Driver; the Session phase still gates Runs. */
   driverPort(sessionKey: string): Promise<SessionDriverPort | null>;
   /** Executes one Agent-authored standing order through L4 (reflex). */
@@ -1579,6 +1582,18 @@ export function createSessionService(
         }
       }
       return { ...persisted, connection };
+    },
+
+    async workspace(sessionKey) {
+      const record = await states.get(sessionKey);
+      if (record === null || record.coreSessionId === undefined) {
+        return null;
+      }
+      const store = workspaceStoreFor({
+        dataDir: options.dataDir,
+        sessionKey,
+      });
+      return store.getActive(record.coreSessionId);
     },
 
     standingOrderExecutor(sessionKey) {

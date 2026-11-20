@@ -63,7 +63,9 @@ describe("provider store", () => {
       const updated = await store.update("openai", 1, draft({
         baseUrl: "https://other.test/v1",
         extraHeaders: { "x-team": "alpha" },
+        reasoningEffort: "high",
       }));
+      assert.equal(updated.reasoningEffort, "high");
       assert.equal(updated.revision, 2);
       assert.equal(updated.baseUrl, "https://other.test/v1");
       assert.deepEqual(updated.extraHeaders, { "x-team": "alpha" });
@@ -127,6 +129,10 @@ describe("provider store", () => {
             draft({ extraHeaders: { "x-a": "v".repeat(5_000) } })
           ),
         () => store.create(draft({ baseUrl: 42 })),
+        () =>
+          store.create(
+            draft({ reasoningEffort: "extreme" as never })
+          ),
       ];
       for (const [index, run] of cases.entries()) {
         await assert.rejects(run, (error: unknown) => {

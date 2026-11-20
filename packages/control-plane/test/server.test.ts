@@ -58,6 +58,7 @@ async function start(
     readonly audit?: AuditLog;
     readonly idempotency?: IdempotencyStore;
     readonly onError?: (error: unknown) => void;
+    readonly shutdownDrainMs?: number;
   } = {}
 ): Promise<Harness> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-control-"));
@@ -82,6 +83,9 @@ async function start(
       ? {}
       : { idempotency: options.idempotency }),
     ...(options.onError === undefined ? {} : { onError: options.onError }),
+    ...(options.shutdownDrainMs === undefined
+      ? {}
+      : { shutdownDrainMs: options.shutdownDrainMs }),
   });
   const address = await server.start();
   return { server, url: address.url, dataDir };
@@ -109,6 +113,96 @@ async function post(
 }
 
 describe("control-plane server", () => {
+  it("drains an in-flight response before closing", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const entered = new Promise<void>((resolveEntered) => {
+      started = resolveEntered;
+    });
+    const slowRoute: ControlRoute = {
+      method: "GET",
+      path: "/api/v1/_test/slow",
+      handler: async () => {
+        started();
+        await new Promise<void>((resolveRelease) => {
+          release = resolveRelease;
+        });
+        return { status: 200, body: { ok: true } };
+      },
+    };
+    const harness = await start({
+      requireToken: false,
+      routes: [slowRoute],
+      shutdownDrainMs: 5_000,
+    });
+    try {
+      const pending = fetch(`${harness.url}/api/v1/_test/slow`);
+      await entered;
+      const closing = harness.server.close();
+      release();
+      const response = await pending;
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true });
+      await closing;
+    } finally {
+      await harness.server.close().catch(() => undefined);
+      await rm(harness.dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a generic 500 when a handler throws", async () => {
+    const errors: unknown[] = [];
+    const failing: ControlRoute = {
+      method: "GET",
+      path: "/api/v1/_test/fail",
+      handler: () => {
+        throw new Error("boom");
+      },
+    };
+    const harness = await start({
+      requireToken: false,
+      routes: [failing],
+      onError: (error) => errors.push(error),
+    });
+    try {
+      const response = await fetch(`${harness.url}/api/v1/_test/fail`);
+      assert.equal(response.status, 500);
+      assert.equal(errorCode(await response.json()), "internal_error");
+      assert.equal(errors.length, 1);
+    } finally {
+      await stop(harness);
+    }
+  });
+
+  it("destroys in-flight responses after the drain timeout", async () => {
+    const slowRoute: ControlRoute = {
+      method: "GET",
+      path: "/api/v1/_test/never",
+      handler: async () => {
+        await new Promise(() => undefined);
+        return { status: 200, body: {} };
+      },
+    };
+    const harness = await start({
+      requireToken: false,
+      routes: [slowRoute],
+      shutdownDrainMs: 10,
+    });
+    try {
+      const pending = fetch(`${harness.url}/api/v1/_test/never`).catch(
+        (error: unknown) => error
+      );
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+      const startedAt = Date.now();
+      await harness.server.close();
+      assert.ok(Date.now() - startedAt < 2_000);
+      assert.ok((await pending) instanceof Error);
+    } finally {
+      await harness.server.close().catch(() => undefined);
+      await rm(harness.dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("authenticates API requests", async () => {
     const harness = await start();
     try {

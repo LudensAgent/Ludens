@@ -1,0 +1,600 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import type { AdapterCatalog } from "@ludens/composition/packages";
+import type { SessionDriver } from "@ludens/composition/driver";
+import type { SessionService } from "@ludens/composition/session-service";
+import type { SessionStateRecord } from "@ludens/composition/session-state";
+import type { DeploymentStores } from "@ludens/composition/stores";
+import {
+  createRouteTable,
+  HttpError,
+  type RequestContext,
+} from "@ludens/control-plane/http";
+import {
+  createSessionRoutes,
+  sanitizeOperatorError,
+} from "@ludens/control-plane/session-routes";
+
+const STATE: SessionStateRecord = {
+  sessionKey: "s1",
+  phase: "running",
+  coreSessionId: "ses_1",
+  profileId: "alpha",
+  profileRevision: 1,
+  packageId: "pkg",
+  worldKey: "w",
+  memoryPartition: { kind: "world", profileId: "alpha", worldKey: "w" },
+  world: { worldKey: "w", worldId: "w", generation: "g" },
+  createdAt: 1,
+  updatedAt: 1,
+  pausedIntervals: [],
+  offlineIntervals: [],
+  briefDelivered: false,
+};
+
+function context(
+  params: Record<string, string>,
+  body: unknown,
+  method = "POST",
+  search = ""
+): RequestContext {
+  return {
+    method: method as RequestContext["method"],
+    pathname: "/api/v1/sessions/s1",
+    url: new URL(`http://localhost/api/v1/sessions/s1${search}`),
+    params,
+    body,
+    rawBody: body === undefined ? "" : JSON.stringify(body),
+    headers: {},
+    requestId: "req",
+    actor: "operator",
+  };
+}
+
+function build(options: {
+  readonly driverStart?: () => Promise<void>;
+  readonly activeRun?: { runId: string; turnId: string };
+  readonly runs?: readonly unknown[];
+  readonly catalogEntry?: boolean;
+  readonly namespaces?: readonly string[];
+  readonly specMissing?: boolean;
+  readonly skillSummaries?: readonly Record<string, unknown>[];
+  readonly skillLookupFails?: boolean;
+  readonly transcript?: readonly unknown[];
+  readonly mode?: string;
+  readonly driverStatus?: Record<string, unknown> | null;
+  readonly workspaceValue?: unknown;
+  readonly stateLastError?: string;
+  readonly limits?: Record<string, unknown>;
+}) {
+  const interruptCalls: string[] = [];
+  const modeCalls: Array<{ mode: string; reason: string | undefined }> = [];
+  const pauseCalls: Array<{ interrupt: boolean }> = [];
+  const runCalls: Array<Record<string, unknown>> = [];
+  let serviceStopCalls = 0;
+  const port = {
+    sessionId: "ses_1",
+    runtime: {
+      async getSessionStatus() {
+        return {
+          activeRun: options.activeRun,
+          openExecutionIds: [],
+          ...(options.mode === undefined
+            ? {}
+            : { currentReasoningMode: options.mode }),
+        };
+      },
+      async setNextRunMode(
+        _id: string,
+        mode: string,
+        reason: string
+      ) {
+        modeCalls.push({ mode, reason });
+      },
+      async interruptRun(_id: string, runId: string) {
+        interruptCalls.push(runId);
+      },
+      async run(input: Record<string, unknown>) {
+        runCalls.push(input);
+        return { status: "completed" };
+      },
+    },
+  };
+  const executions = [
+    {
+      externalExecutionId: "exec-1",
+      sessionId: "ses_1",
+      turnId: "turn-1",
+      runId: "run-1",
+      toolCallId: "call-1",
+      capability: "skill",
+      status: "completed",
+      startedAt: 1,
+      updatedAt: 2,
+    },
+    {
+      externalExecutionId: "exec-2",
+      sessionId: "ses_1",
+      turnId: "turn-2",
+      runId: "run-2",
+      toolCallId: "call-2",
+      capability: "skill",
+      status: "completed",
+      startedAt: 3,
+      updatedAt: 4,
+    },
+  ];
+  const service = {
+    async get() {
+      return options.stateLastError === undefined
+        ? STATE
+        : { ...STATE, lastError: options.stateLastError };
+    },
+    async list() {
+      return [STATE];
+    },
+    async spec() {
+      return options.specMissing === true
+        ? null
+        : {
+            grants: { allowedNamespaces: options.namespaces ?? [] },
+            limits: options.limits ?? {},
+          };
+    },
+    async driverPort() {
+      return port;
+    },
+    async start() {
+      return STATE;
+    },
+    async pause(_key: string, pauseOptions: { interrupt: boolean }) {
+      pauseCalls.push({ interrupt: pauseOptions.interrupt });
+      return STATE;
+    },
+    async resume() {
+      return STATE;
+    },
+    async stop() {
+      serviceStopCalls += 1;
+      return STATE;
+    },
+    async createSession() {
+      return STATE;
+    },
+    async workspace() {
+      return options.workspaceValue ?? null;
+    },
+  } as unknown as SessionService;
+  const driver = {
+    start: options.driverStart ?? (async () => undefined),
+    async stop() {
+      return undefined;
+    },
+    status() {
+      return options.driverStatus ?? null;
+    },
+  } as unknown as SessionDriver;
+  const stores = {
+    sessionStorage: {
+      async read(work: (value: unknown) => Promise<unknown>) {
+        return work({
+          sessions: {
+            async listRuns() {
+              return options.runs ?? [];
+            },
+            async listExecutions() {
+              return executions;
+            },
+          },
+          transcript: {
+            async read() {
+              return options.transcript ?? [];
+            },
+          },
+          activeContext: { async load() { return null; } },
+        });
+      },
+    },
+    journal: {
+      async get(executionId: string) {
+        return { executionId };
+      },
+    },
+    openWorldProvider() {
+      return { async getCurrent() { return { worldId: "w" }; } };
+    },
+    registry: {
+      async listAuthorized() {
+        return options.skillSummaries ?? [];
+      },
+      async getExact() {
+        if (options.skillLookupFails === true) {
+          throw new Error("registry read failed");
+        }
+        return {
+          releases: [
+            {
+              releaseId: "rel-1",
+              status: "active",
+              publishedAt: "2026-01-01T00:00:00.000Z",
+            },
+          ],
+        };
+      },
+    },
+  } as unknown as DeploymentStores;
+  const catalog = {
+    get() {
+      return options.catalogEntry === false ? undefined : { adapterId: "a", gameId: "g" };
+    },
+  } as unknown as AdapterCatalog;
+  const routes = createSessionRoutes({
+    service,
+    driver,
+    stores,
+    catalog,
+    dataDir: ".",
+  });
+  const table = createRouteTable(routes);
+  const handler = (method: string, path: string) => {
+    const match = table.match(method as never, path);
+    assert.equal(match.kind, "matched", `${method} ${path}`);
+    if (match.kind !== "matched") {
+      throw new Error("route missing");
+    }
+    return { handler: match.route.handler, params: match.params };
+  };
+  return {
+    handler,
+    interruptCalls,
+    modeCalls,
+    pauseCalls,
+    runCalls,
+    stopCalls: () => serviceStopCalls,
+  };
+}
+
+describe("session route edge cases", () => {
+  it("paginates execution refs with journal records", async () => {
+    const { handler } = build({});
+    const route = handler("GET", "/api/v1/sessions/:sessionKey/executions");
+    const first = await route.handler(
+      context(route.params, undefined, "GET", "?limit=1")
+    );
+    const firstBody = first.body as {
+      items: Array<Record<string, unknown>>;
+      nextCursor?: string;
+    };
+    assert.equal(firstBody.items.length, 1);
+    assert.equal(typeof firstBody.nextCursor, "string");
+    const second = await route.handler(
+      context(
+        route.params,
+        undefined,
+        "GET",
+        `?limit=1&cursor=${firstBody.nextCursor}`
+      )
+    );
+    const secondBody = second.body as {
+      items: Array<Record<string, unknown>>;
+    };
+    assert.equal(secondBody.items.length, 1);
+    assert.notDeepEqual(
+      firstBody.items[0]!["journal"],
+      secondBody.items[0]!["journal"]
+    );
+  });
+
+  it("returns releases or null when Registry detail is unavailable", async () => {
+    const summary = {
+      kind: "base",
+      namespace: "gridworld",
+      skillId: "grid.move_step",
+      version: "1.0.0",
+      contentHash: "sha256:" + "a".repeat(64),
+    };
+    const available = build({
+      namespaces: ["gridworld"],
+      skillSummaries: [summary],
+    });
+    const route = available.handler(
+      "GET",
+      "/api/v1/sessions/:sessionKey/skills"
+    );
+    const withReleases = await route.handler(
+      context(route.params, undefined, "GET")
+    );
+    const first = (withReleases.body as {
+      items: Array<Record<string, unknown>>;
+    }).items[0]!;
+    assert.deepEqual(first["releases"], [
+      {
+        releaseId: "rel-1",
+        status: "active",
+        publishedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const failing = build({
+      namespaces: ["gridworld"],
+      skillSummaries: [summary],
+      skillLookupFails: true,
+    });
+    const failingRoute = failing.handler(
+      "GET",
+      "/api/v1/sessions/:sessionKey/skills"
+    );
+    const withoutReleases = await failingRoute.handler(
+      context(failingRoute.params, undefined, "GET")
+    );
+    assert.equal(
+      (withoutReleases.body as {
+        items: Array<Record<string, unknown>>;
+      }).items[0]!["releases"],
+      null
+    );
+  });
+
+  it("enriches Session detail with mode, counters, limits and redaction", async () => {
+    const { handler } = build({
+      mode: "fast",
+      stateLastError: String.raw`failed at C:\secret\state.json`,
+      limits: {
+        maxRunsPerHour: 5,
+        maxTokensPerHour: 100,
+        maxCostPerDay: 2,
+      },
+      driverStatus: {
+        active: true,
+        limited: false,
+        lastRunEndedAt: null,
+        pendingMissedWakeups: 1,
+        runsThisWindow: 2,
+        lastError: "failed at /var/lib/ludens/run.json",
+      },
+    });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey");
+    const result = await route.handler(
+      context(route.params, undefined, "GET")
+    );
+    const body = result.body as Record<string, unknown>;
+    assert.equal(body.mode, "fast");
+    assert.deepEqual(body.counters, {
+      runsThisWindow: 2,
+      activeRun: null,
+      openExecutions: 0,
+    });
+    assert.deepEqual(body.limits, {
+      maxRunsPerHour: 5,
+      maxTokensPerHour: 100,
+      maxCostPerDay: 2,
+    });
+    assert.equal(
+      (body.state as Record<string, unknown>).lastError,
+      "failed at [path]"
+    );
+    assert.equal(
+      (body.driver as Record<string, unknown>).lastError,
+      "failed at [path]"
+    );
+  });
+
+  it("returns an active Workspace through the Session service", async () => {
+    const workspace = { workspaceId: "w", revision: 1 };
+    const { handler } = build({ workspaceValue: workspace });
+    const route = handler(
+      "GET",
+      "/api/v1/sessions/:sessionKey/workspace"
+    );
+    const result = await route.handler(
+      context(route.params, undefined, "GET")
+    );
+    assert.deepEqual(result.body, { workspace });
+  });
+
+  it("paginates Skill summaries", async () => {
+    const summary = (skillId: string) => ({
+      kind: "base",
+      namespace: "gridworld",
+      skillId,
+      version: "1.0.0",
+      contentHash: "sha256:" + "a".repeat(64),
+    });
+    const { handler } = build({
+      namespaces: ["gridworld"],
+      skillSummaries: [summary("a"), summary("b")],
+    });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey/skills");
+    const result = await route.handler(
+      context(route.params, undefined, "GET", "?limit=1")
+    );
+    const body = result.body as {
+      items: unknown[];
+      nextCursor?: string;
+    };
+    assert.equal(body.items.length, 1);
+    assert.equal(typeof body.nextCursor, "string");
+  });
+
+  it("returns null limits when the Session spec is unavailable", async () => {
+    const { handler } = build({ specMissing: true });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey");
+    const result = await route.handler(
+      context(route.params, undefined, "GET")
+    );
+    const body = result.body as Record<string, unknown>;
+    assert.equal(body.limits, null);
+    assert.equal(body.mode, null);
+  });
+
+  it("correlates transcript entries by turn id", async () => {
+    const { handler } = build({
+      runs: [
+        {
+          id: "run-1",
+          sessionId: "ses_1",
+          turnId: "turn-1",
+          reasoningMode: "fast",
+          status: "completed",
+          modelCallCount: 1,
+          toolCallCount: 0,
+          createdAt: 1,
+        },
+      ],
+      transcript: [
+        {
+          sequence: 1,
+          message: {
+            id: "msg-1",
+            role: "user",
+            content: "hi",
+            createdAt: 1,
+            metadata: { turnId: "turn-1" },
+          },
+          appendedAt: 1,
+        },
+      ],
+    });
+    const route = handler(
+      "GET",
+      "/api/v1/sessions/:sessionKey/runs/:runId"
+    );
+    const result = await route.handler(
+      context({ ...route.params, runId: "run-1" }, undefined, "GET")
+    );
+    const body = result.body as Record<string, unknown>;
+    assert.equal(body.transcriptScope, "run");
+    assert.equal((body.transcript as unknown[]).length, 1);
+  });
+
+  it("reports a missing package for the world view", async () => {
+    const { handler } = build({ catalogEntry: false });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey/world");
+    await assert.rejects(
+      async () => route.handler(context(route.params, undefined, "GET")),
+      (error: unknown) =>
+        error instanceof HttpError && error.code === "package_not_found"
+    );
+  });
+
+  it("returns 404 for a run that does not exist", async () => {
+    const { handler } = build({ runs: [] });
+    const route = handler(
+      "GET",
+      "/api/v1/sessions/:sessionKey/runs/:runId"
+    );
+    await assert.rejects(
+      async () =>
+        route.handler(
+          context(
+            { ...route.params, runId: "missing" },
+            undefined,
+            "GET"
+          )
+        ),
+      (error: unknown) =>
+        error instanceof HttpError && error.code === "not_found"
+    );
+  });
+
+  it("stops the Session when driver startup fails", async () => {
+    const built = build({
+      driverStart: async () => {
+        throw new Error("driver failed");
+      },
+    });
+    const route = built.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/start"
+    );
+    await assert.rejects(
+      async () => route.handler(context(route.params, undefined)),
+      /driver failed/
+    );
+    assert.equal(built.stopCalls(), 1);
+  });
+
+  it("interrupts an active Run with the default reason", async () => {
+    const { handler, interruptCalls } = build({
+      activeRun: { runId: "run-1", turnId: "turn-1" },
+    });
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/interrupt");
+    const result = await route.handler(context(route.params, undefined));
+    assert.deepEqual(interruptCalls, ["run-1"]);
+    assert.deepEqual(result.body, { interrupted: true, runId: "run-1" });
+  });
+
+  it("rejects a message while another Run is active", async () => {
+    const { handler } = build({
+      activeRun: { runId: "run-1", turnId: "turn-1" },
+    });
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+    await assert.rejects(
+      async () => route.handler(context(route.params, { content: "hi" })),
+      (error: unknown) =>
+        error instanceof HttpError && error.code === "run_active"
+    );
+  });
+
+  it("delivers operator messages as user_input Runs", async () => {
+    const { handler, runCalls } = build({});
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+    const result = await route.handler(
+      context(route.params, { content: "hello" })
+    );
+    assert.equal(runCalls.length, 1);
+    const trigger = runCalls[0]!["trigger"] as Record<string, unknown>;
+    assert.equal(trigger["type"], "user_input");
+    assert.match(String(trigger["content"]), /^\[operator_message\] hello/);
+    assert.deepEqual(result.body, {
+      accepted: true,
+      trigger: "user_input",
+      annotation: "operator_message",
+      note: "the Run result is observable via runs and SSE",
+    });
+  });
+
+  it("pauses a resumed Session when the Driver cannot restart", async () => {
+    const { handler, pauseCalls } = build({
+      driverStart: async () => {
+        throw new Error("driver failed");
+      },
+    });
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/resume");
+    await assert.rejects(
+      async () => route.handler(context(route.params, undefined)),
+      /driver failed/
+    );
+    assert.deepEqual(pauseCalls, [{ interrupt: true }]);
+  });
+
+  it("sanitizes filesystem paths and newlines in operator errors", () => {
+    assert.equal(
+      sanitizeOperatorError("ENOENT C:\\secret\\file.txt"),
+      "ENOENT [path]"
+    );
+    assert.equal(
+      sanitizeOperatorError("failed at /var/lib/ludens/session.json"),
+      "failed at [path]"
+    );
+    assert.equal(
+      sanitizeOperatorError("line one\nline two"),
+      "line one line two"
+    );
+    assert.equal(sanitizeOperatorError(undefined), undefined);
+    assert.equal(sanitizeOperatorError("x".repeat(400))?.length, 300);
+  });
+
+  it("uses default reasons and pause options", async () => {
+    const { handler, modeCalls, pauseCalls } = build({});
+    const mode = handler("POST", "/api/v1/sessions/:sessionKey/next-mode");
+    await mode.handler(
+      context(mode.params, { mode: "fast", reason: "" })
+    );
+    assert.deepEqual(modeCalls, [{ mode: "fast", reason: "operator_override" }]);
+    const pause = handler("POST", "/api/v1/sessions/:sessionKey/pause");
+    await pause.handler(context(pause.params, undefined));
+    assert.deepEqual(pauseCalls, [{ interrupt: false }]);
+  });
+});

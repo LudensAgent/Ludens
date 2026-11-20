@@ -9,7 +9,11 @@
 
 import { join } from "node:path";
 
-import type { GameAdapterModule } from "@ludens/composition/adapter-module";
+import type {
+  AdapterWorldIdentity,
+  GameAdapterModule,
+} from "@ludens/composition/adapter-module";
+import { createSessionDriver, type SessionDriver } from "@ludens/composition/driver";
 import {
   createAdapterCatalog,
   createAdmissionGate,
@@ -22,9 +26,15 @@ import {
 import {
   createProfileStore,
   createSessionSpecStore,
+  type AgentProfile,
   type ProfileStore,
   type SessionSpecStore,
 } from "@ludens/composition/profiles";
+import {
+  createSessionService,
+  type SessionService,
+  type SessionServiceOptions,
+} from "@ludens/composition/session-service";
 import {
   createSessionStateStore,
   type SessionStateStore,
@@ -33,7 +43,12 @@ import {
   createDeploymentStores,
   type DeploymentStores,
 } from "@ludens/composition/stores";
+import { createWakeupStore } from "@ludens/composition/wakeups";
+import type { ModelProvider } from "@ludens/core/providers";
+import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
 import type { ControlPlaneConfig } from "@ludens/control-plane/config";
+import type { AuditLog } from "@ludens/control-plane/audit";
+import { createEventHub, type EventHub } from "@ludens/control-plane/event-hub";
 import { createAdapterRoutes } from "@ludens/control-plane/adapters-routes";
 import type { ControlRoute } from "@ludens/control-plane/http";
 import {
@@ -45,10 +60,22 @@ import { createProfileRoutes } from "@ludens/control-plane/profile-routes";
 import { createProviderRoutes } from "@ludens/control-plane/provider-routes";
 import {
   createProviderStore,
+  ProviderStoreError,
   type ProviderStore,
 } from "@ludens/control-plane/providers";
+import { createSessionEventProjector } from "@ludens/control-plane/session-events";
+import { createSessionRoutes } from "@ludens/control-plane/session-routes";
+import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
+import { createRunEventProjector } from "@ludens/control-plane/run-events";
+import { createStreamRoutes } from "@ludens/control-plane/stream-routes";
+import {
+  createStreamTicketStore,
+  type StreamTicketStore,
+} from "@ludens/control-plane/stream-tickets";
 
 const CLOSED_PHASES: ReadonlySet<string> = new Set(["stopped", "failed"]);
+const SHUTDOWN_RUN_TIMEOUT_MS = 30_000;
+const SHUTDOWN_OPERATION_TIMEOUT_MS = 10_000;
 
 export interface CreateControlPlaneAppOptions {
   readonly config: ControlPlaneConfig;
@@ -61,6 +88,20 @@ export interface CreateControlPlaneAppOptions {
   readonly generateId?: (prefix: string) => string;
   /** Receives settled operation records for auditing/observability. */
   readonly onOperationFinished?: (record: OperationRecord) => Promise<void>;
+  /** Test/composition seam for the per-Session Workspace store. */
+  readonly workspaceStoreFor?: SessionServiceOptions["workspaceStoreFor"];
+  /** SSE ring size per scope; defaults to 2000. */
+  readonly eventBufferSize?: number;
+  /** SSE keepalive interval; defaults to 15000 ms. */
+  readonly streamHeartbeatMs?: number;
+  /** Run-status projection poll interval; defaults to 500 ms. */
+  readonly runPollMs?: number;
+  /** Shared operator audit log; operation completions are appended here. */
+  readonly audit?: AuditLog;
+  /** Test seam for observing Session state transitions during recovery. */
+  readonly states?: SessionStateStore;
+  /** Admission-gate drain timeout; defaults to the gate's own default. */
+  readonly gateTimeoutMs?: number;
 }
 
 export interface ControlPlaneApp {
@@ -74,6 +115,18 @@ export interface ControlPlaneApp {
   readonly states: SessionStateStore;
   readonly providers: ProviderStore;
   readonly operations: OperationRegistry;
+  readonly sessions: SessionService;
+  readonly driver: SessionDriver;
+  readonly events: EventHub;
+  readonly streamTickets: StreamTicketStore;
+  /** Restores Sessions whose last phase was running/paused/degraded. */
+  recoverSessions(): Promise<
+    readonly {
+      readonly sessionKey: string;
+      readonly phase?: string;
+      readonly error?: string;
+    }[]
+  >;
   health(): Promise<Record<string, unknown>>;
   close(): Promise<void>;
 }
@@ -93,7 +146,11 @@ export async function createControlPlaneApp(
       path: join(options.config.dataDir, "deployment", "packages.json"),
     });
     await stateStore.open();
-    const gate = createAdmissionGate();
+    const gate = createAdmissionGate(
+      options.gateTimeoutMs === undefined
+        ? {}
+        : { timeoutMs: options.gateTimeoutMs }
+    );
     const profiles = createProfileStore({
       dataDir: options.config.dataDir,
       clock,
@@ -102,7 +159,9 @@ export async function createControlPlaneApp(
       dataDir: options.config.dataDir,
       clock,
     });
-    const states = createSessionStateStore({ dataDir: options.config.dataDir });
+    const states =
+      options.states ??
+      createSessionStateStore({ dataDir: options.config.dataDir });
     const providers = createProviderStore({
       dataDir: options.config.dataDir,
       ...(generateId === undefined ? {} : { generateId }),
@@ -152,6 +211,167 @@ export async function createControlPlaneApp(
       clock,
     });
 
+    const wakeups = createWakeupStore({ dataDir: options.config.dataDir });
+    const events = createEventHub({
+      bufferSize: options.eventBufferSize ?? 2_000,
+      clock,
+    });
+    const streamTickets = createStreamTicketStore({ clock });
+    const modelFor = async (
+      profile: AgentProfile,
+      apiKey?: string
+    ): Promise<ModelProvider> => {
+      const providerId = profile.models.provider.providerId;
+      const configured = providers.get(providerId);
+      if (configured === null) {
+        throw new ProviderStoreError(
+          "not_found",
+          `provider ${providerId} is not configured`
+        );
+      }
+      // The Profile secret overrides the deployment-level Provider credential.
+      const key = apiKey ?? (await providers.secret(providerId))?.apiKey;
+      if (configured.kind === "deepseek" && key === undefined) {
+        throw new ProviderStoreError(
+          "invalid_input",
+          "deepseek providers require an apiKey"
+        );
+      }
+      const provider = createOpenAiCompatibleProvider({
+        id: providerId,
+        baseUrl: profile.models.provider.baseUrl ?? configured.baseUrl,
+        ...(key === undefined ? {} : { apiKey: key }),
+        ...(configured.extraHeaders === undefined
+          ? {}
+          : { extraHeaders: { ...configured.extraHeaders } }),
+        reasoningDialect:
+          configured.kind === "deepseek" ? "deepseek" : "openai",
+        defaultReasoning: { enabled: false },
+        ...(options.providerFetch === undefined
+          ? {}
+          : { fetch: options.providerFetch }),
+      });
+      // The deliberate template enables reasoning without an effort; an
+      // OpenAI-compatible wire call requires one. The operator can override
+      // the default through the Provider configuration.
+      return {
+        id: provider.id,
+        async generate(request, signal) {
+          const reasoning =
+            request.reasoning?.enabled === true &&
+            request.reasoning.effort === undefined
+              ? {
+                  ...request.reasoning,
+                  effort: configured.reasoningEffort ?? "medium",
+                }
+              : request.reasoning;
+          return provider.generate(
+            reasoning === request.reasoning
+              ? request
+              : { ...request, reasoning },
+            signal
+          );
+        },
+      };
+    };
+    const worldIdentityFor = (input: {
+      readonly worldKey: string;
+    }): AdapterWorldIdentity => ({
+      worldKey: input.worldKey,
+      worldId: input.worldKey,
+      generation: "default",
+    });
+    const sessions = createSessionService({
+      dataDir: options.config.dataDir,
+      stores,
+      profiles,
+      specs,
+      states,
+      catalog,
+      lifecycle,
+      modelFor,
+      worldIdentityFor,
+      wakeups,
+      clock,
+      ...(generateId === undefined ? {} : { generateId }),
+      ...(options.workspaceStoreFor === undefined
+        ? {}
+        : { workspaceStoreFor: options.workspaceStoreFor }),
+    });
+    const driver = createSessionDriver({
+      service: sessions,
+      wakeups,
+      clock,
+    });
+    const projector = createSessionEventProjector({
+      hub: events,
+      adapterHealth: (sessionKey) => sessions.adapterHealth(sessionKey),
+    });
+    const attachSession = async (sessionKey: string): Promise<void> => {
+      const port = await sessions.driverPort(sessionKey);
+      if (port !== null) {
+        projector.observe(sessionKey, port.observer);
+      }
+    };
+    const runEvents = createRunEventProjector({
+      hub: events,
+      states,
+      stores,
+      clock,
+      ...(options.runPollMs === undefined ? {} : { pollMs: options.runPollMs }),
+      adapterHealth: (sessionKey) => sessions.adapterHealth(sessionKey),
+    });
+    runEvents.start();
+    operations.subscribe((record) => {
+      const result =
+        typeof record.result === "object" && record.result !== null
+          ? (record.result as Record<string, unknown>)
+          : null;
+      if (options.audit !== undefined && record.status !== "running") {
+        void options.audit
+          .append({
+            at: new Date(record.finishedAt ?? clock()).toISOString(),
+            actor: record.actor,
+            action: `operation ${record.kind}`,
+            target: record.packageId,
+            params: { operationId: record.operationId },
+            result: {
+              ok:
+                record.status === "completed" &&
+                (result === null || result["ok"] !== false),
+              ...(record.status === "failed"
+                ? { code: "operation_failed" }
+                : result !== null && result["ok"] === false
+                  ? { code: String(result["code"] ?? "operation_failed") }
+                  : {}),
+            },
+          })
+          .catch(() => undefined);
+      }
+      events.publish("package.lifecycle", {
+        operationId: record.operationId,
+        kind: record.kind,
+        packageId: record.packageId,
+        actor: record.actor,
+        status: record.status,
+        startedAt: record.startedAt,
+        finishedAt: record.finishedAt ?? null,
+        error: sanitizeOperatorError(record.error) ?? null,
+        result:
+          result === null
+            ? null
+            : {
+                ok: result["ok"] ?? null,
+                code: result["ok"] === false ? result["code"] ?? null : null,
+                step: result["step"] ?? null,
+              },
+      });
+      events.publish("gate.state", {
+        state: gate.state(),
+        activeRuns: gate.activeRuns(),
+      });
+    });
+
     const routes: ControlRoute[] = [
       ...createAdapterRoutes({ lifecycle, catalog, operations }),
       ...createProviderRoutes({
@@ -162,6 +382,25 @@ export async function createControlPlaneApp(
           : { fetch: options.providerFetch }),
       }),
       ...createProfileRoutes({ profiles, specs, states }),
+      ...createSessionRoutes({
+        service: sessions,
+        driver,
+        stores,
+        catalog,
+        dataDir: options.config.dataDir,
+        clock,
+        onSessionLive: attachSession,
+        onSessionState: (state, change) =>
+          runEvents.observeState(state, change),
+      }),
+      ...createStreamRoutes({
+        hub: events,
+        tickets: streamTickets,
+        sessions,
+        ...(options.streamHeartbeatMs === undefined
+          ? {}
+          : { heartbeatMs: options.streamHeartbeatMs }),
+      }),
     ];
 
     let closed = false;
@@ -176,6 +415,46 @@ export async function createControlPlaneApp(
       states,
       providers,
       operations,
+      sessions,
+      driver,
+      events,
+      streamTickets,
+      async recoverSessions() {
+        const report: Array<{
+          sessionKey: string;
+          phase?: string;
+          error?: string;
+        }> = [];
+        for (const record of await states.list()) {
+          if (
+            record.phase !== "running" &&
+            record.phase !== "paused" &&
+            record.phase !== "degraded" &&
+            record.phase !== "recovering"
+          ) {
+            continue;
+          }
+          try {
+            const state = await sessions.restore(record.sessionKey);
+            runEvents.observeState(state, "recover");
+            if (state.phase === "running") {
+              await attachSession(record.sessionKey);
+              await driver.start(record.sessionKey);
+            }
+            report.push({
+              sessionKey: record.sessionKey,
+              phase: state.phase,
+            });
+          } catch (error) {
+            report.push({
+              sessionKey: record.sessionKey,
+              error:
+                error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        return report;
+      },
       async health() {
         const records = await states.list();
         return {
@@ -195,8 +474,59 @@ export async function createControlPlaneApp(
           return;
         }
         closed = true;
-        operations.close();
-        await stores.close();
+        runEvents.close();
+        projector.close();
+        let closeTask: Promise<void> | undefined;
+        const closeOnce = async (): Promise<void> => {
+          if (closeTask === undefined) {
+            closeTask = (async () => {
+              try {
+                const records = await states.list();
+                await Promise.all(
+                  records.map(async (record) => {
+                    await Promise.race([
+                      driver.stop(record.sessionKey),
+                      new Promise<void>((resolve) => {
+                        setTimeout(
+                          resolve,
+                          SHUTDOWN_RUN_TIMEOUT_MS
+                        ).unref?.();
+                      }),
+                    ]).catch(() => undefined);
+                  })
+                );
+                const idle = await operations.waitForIdle(
+                  SHUTDOWN_OPERATION_TIMEOUT_MS
+                );
+                if (idle) {
+                  operations.close();
+                }
+              } finally {
+                try {
+                  await sessions.close();
+                } finally {
+                  await stores.close();
+                }
+              }
+            })();
+          }
+          try {
+            await closeTask;
+          } catch (error) {
+            // Allow a retry when the first attempt stopped part-way.
+            closeTask = undefined;
+            throw error;
+          }
+        };
+        try {
+          // Closing the gate first stops new Runs while active Runs drain.
+          await gate.runExclusive(closeOnce);
+        } catch {
+          // A gate timeout must not leave stores open during shutdown.
+          await closeOnce();
+        } finally {
+          operations.close();
+        }
       },
     };
   } catch (error) {
