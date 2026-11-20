@@ -27,8 +27,11 @@ export function resolveCapabilityAvailability(
   if (registered && authorized) {
     return descriptor;
   }
+  // The reason explains an unknown availability. A resolver downgrade has a
+  // concrete reason instead, so the old explanation must not linger.
+  const { availabilityReason: _availabilityReason, ...rest } = descriptor;
   return {
-    ...descriptor,
+    ...rest,
     availability: "unavailable",
     unavailableReason:
       descriptor.unavailableReason ??

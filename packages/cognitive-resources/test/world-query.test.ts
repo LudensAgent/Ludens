@@ -82,6 +82,19 @@ test("current query returns bounded state, refs and summaries", async () => {
   );
   assert.equal(mana.items.length, 1);
 
+  const multiWord = await provider.getCurrent(
+    { world: WORLD, text: "current health status" },
+    WORLD_CONTEXT,
+  );
+  assert.equal(multiWord.items.length, 1);
+  assert.equal(multiWord.items[0]?.property.name, "health");
+
+  const noMatch = await provider.getCurrent(
+    { world: WORLD, text: "goals dreams" },
+    WORLD_CONTEXT,
+  );
+  assert.equal(noMatch.items.length, 0);
+
   const firstPage = await provider.getCurrent(
     { world: WORLD, limit: 1 },
     WORLD_CONTEXT,
@@ -1300,4 +1313,47 @@ test("current query scopes to one entity and property", async () => {
       : undefined,
     "player-2",
   );
+});
+
+test("natural-language world queries match literal property terms", async () => {
+  const { provider } = setupQuery();
+  await provider.ingest(
+    batch([
+      assertion({
+        observationId: "position",
+        property: { namespace: "minecraft", name: "self.position" },
+        value: { type: "string", value: "0 64 0" },
+      }),
+      assertion({
+        observationId: "inventory",
+        property: { namespace: "minecraft", name: "inventory.empty_slots" },
+        value: { type: "number", value: 3 },
+      }),
+    ]),
+    WORLD_CONTEXT,
+  );
+
+  const natural = await provider.getCurrent(
+    {
+      world: WORLD,
+      text: "current player state position inventory goals",
+    },
+    WORLD_CONTEXT,
+  );
+  assert.deepEqual(
+    natural.items.map((item) => item.property.name).sort(),
+    ["inventory.empty_slots", "self.position"],
+  );
+
+  const short = await provider.getCurrent(
+    { world: WORLD, text: "a" },
+    WORLD_CONTEXT,
+  );
+  assert.equal(short.items.length, 0);
+
+  const punctuated = await provider.getCurrent(
+    { world: WORLD, text: "self.position." },
+    WORLD_CONTEXT,
+  );
+  assert.equal(punctuated.items.length, 1);
 });

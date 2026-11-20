@@ -1085,6 +1085,17 @@ export function parseCapabilityDescriptor(
         "capability descriptor.unavailableReason is invalid"
       );
     }
+    if (
+      value.availabilityReason !== undefined &&
+      (typeof value.availabilityReason !== "string" ||
+        value.availabilityReason.length > MAX_ISSUE_MESSAGE_CHARS ||
+        value.availability !== "unknown")
+    ) {
+      throw invalidResult(
+        label,
+        "capability descriptor.availabilityReason is invalid"
+      );
+    }
     const documentRef =
       value.documentRef === undefined
         ? undefined
@@ -1118,6 +1129,9 @@ export function parseCapabilityDescriptor(
       ...(value.unavailableReason === undefined
         ? {}
         : { unavailableReason: value.unavailableReason as string }),
+      ...(value.availabilityReason === undefined
+        ? {}
+        : { availabilityReason: value.availabilityReason as string }),
     };
   });
 }

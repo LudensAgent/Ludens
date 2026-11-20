@@ -41,6 +41,7 @@ import type {
 import {
   decodeResourceIdentity,
   encodeDocumentIdentity,
+  parseCapabilityDescriptor,
 } from "@ludens/core/extensions/validation.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
 
@@ -1277,6 +1278,21 @@ test("P7 availability reflects compatibility and registered tool state", async (
     ["unknown", "unknown"],
     "compatible does not become executable",
   );
+  assert.ok(
+    compatiblePage.items.every(
+      (item) =>
+        item.availabilityReason?.includes(
+          "no trusted execution binding proof",
+        ) === true,
+    ),
+    "compatible descriptors explain why availability is unknown",
+  );
+  assert.ok(
+    compatiblePage.items.every(
+      (item) => item.unavailableReason === undefined,
+    ),
+    "compatible descriptors do not claim unavailability",
+  );
 
   const mismatchedProvider = providerFor(
     discoveryFor(fixture.registry, readerContext, {
@@ -1301,8 +1317,10 @@ test("P7 availability reflects compatibility and registered tool state", async (
     mismatchedPage.items.every(
       (item) =>
         item.availability === "unavailable" &&
-        item.unavailableReason?.includes("game-version") === true,
+        item.unavailableReason?.includes("game-version") === true &&
+        item.availabilityReason === undefined,
     ),
+    "incompatible descriptors keep unavailableReason and claim no availability reason",
   );
 
   const defaultMismatched = serviceFor(
@@ -1329,8 +1347,36 @@ test("P7 availability reflects compatibility and registered tool state", async (
   );
   assert.ok(
     unknownPage.items.every(
-      (item) => item.availability === "unknown",
+      (item) =>
+        item.availability === "unknown" &&
+        item.availabilityReason?.includes(
+          "actual game version is unavailable",
+        ) === true,
     ),
+    "unknown compatibility states the missing evidence",
+  );
+
+  const schemeMismatch = serviceFor(
+    providerFor(
+      discoveryFor(fixture.registry, readerContext, {
+        scheme: "other-build",
+        value: "r1",
+      }),
+    ),
+  );
+  const schemeMismatchPage = await schemeMismatch.listCapabilities(
+    {},
+    schemeMismatch.createCallContext(),
+  );
+  assert.ok(
+    schemeMismatchPage.items.every(
+      (item) =>
+        item.availability === "unknown" &&
+        item.availabilityReason?.includes(
+          "game-version schemes do not match",
+        ) === true,
+    ),
+    "a scheme mismatch states the fact without upgrading availability",
   );
 
   const tools = {
@@ -1353,7 +1399,13 @@ test("P7 availability reflects compatibility and registered tool state", async (
     registered.createCallContext(),
   );
   assert.ok(
-    registeredPage.items.every((item) => item.availability === "unknown"),
+    registeredPage.items.every(
+      (item) =>
+        item.availability === "unknown" &&
+        item.availabilityReason?.includes(
+          "no trusted execution binding proof",
+        ) === true,
+    ),
     "a registered tool alone does not prove binding availability",
   );
 
@@ -1374,8 +1426,10 @@ test("P7 availability reflects compatibility and registered tool state", async (
     missingPage.items.every(
       (item) =>
         item.availability === "unavailable" &&
-        item.unavailableReason?.includes("not available") === true,
+        item.unavailableReason?.includes("not available") === true &&
+        item.availabilityReason === undefined,
     ),
+    "a resolver downgrade replaces the unknown-availability reason",
   );
 });
 
@@ -2086,6 +2140,103 @@ test("provider calls preserve cancellation and validate trusted options", async 
       (error: unknown) =>
         isExtensionError(error) && error.code === "invalid_input",
       label,
+    );
+  }
+});
+
+test("availabilityReason is optional, bounded, and preserved by validation", () => {
+  const provider = {
+    id: PROVIDER_ID,
+    kind: "capability",
+    scope: "general",
+    async search() {
+      return {
+        entries: [],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+  } as CapabilityProvider;
+  const descriptor: Record<string, unknown> = {
+    id: "descriptor-1",
+    ownerId: PROVIDER_ID,
+    name: "move",
+    description: "Move.",
+    kind: "skill",
+    availability: "unknown",
+    usage: { type: "guide" },
+  };
+  const reason =
+    "the game-version requirement matches, but no trusted execution binding proof is available in this session";
+
+  const parsed = parseCapabilityDescriptor(provider, {
+    ...descriptor,
+    availabilityReason: reason,
+  });
+  assert.equal(parsed.availability, "unknown");
+  assert.equal(parsed.availabilityReason, reason);
+  assert.equal(parsed.unavailableReason, undefined);
+
+  const boundary = parseCapabilityDescriptor(provider, {
+    ...descriptor,
+    availabilityReason: "x".repeat(2_000),
+  });
+  assert.equal(boundary.availabilityReason?.length, 2_000);
+
+  const invalid: ReadonlyArray<{ label: string; value: unknown }> = [
+    { label: "non-string availability reason", value: 1 },
+    {
+      label: "oversized availability reason",
+      value: "x".repeat(2_001),
+    },
+  ];
+  for (const entry of invalid) {
+    assert.throws(
+      () =>
+        parseCapabilityDescriptor(provider, {
+          ...descriptor,
+          availabilityReason: entry.value,
+        }),
+      (error: unknown) =>
+        isExtensionError(error) &&
+        error.code === "provider_invalid_result" &&
+        error.message.includes("availabilityReason"),
+      entry.label,
+    );
+  }
+
+  const wrongAvailability: ReadonlyArray<{
+    readonly label: string;
+    readonly value: Record<string, unknown>;
+  }> = [
+    {
+      label: "availability reason on an available descriptor",
+      value: {
+        ...descriptor,
+        availability: "available",
+        availabilityReason: reason,
+      },
+    },
+    {
+      label: "availability reason alongside an unavailable reason",
+      value: {
+        ...descriptor,
+        availability: "unavailable",
+        unavailableReason: "tool missing",
+        availabilityReason: reason,
+      },
+    },
+  ];
+  for (const entry of wrongAvailability) {
+    assert.throws(
+      () => parseCapabilityDescriptor(provider, entry.value),
+      (error: unknown) =>
+        isExtensionError(error) &&
+        error.code === "provider_invalid_result" &&
+        error.message.includes("availabilityReason"),
+      entry.label,
     );
   }
 });

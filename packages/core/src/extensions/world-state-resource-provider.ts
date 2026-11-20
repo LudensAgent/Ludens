@@ -72,8 +72,42 @@ export function createWorldStateResourceProvider(
         signal: call.signal,
       };
       let result: WorldStateQueryResult;
+      let diagnostics: WorldStateQueryResult["diagnostics"];
       try {
         result = await options.provider.getCurrent(input, context);
+        diagnostics = result.diagnostics;
+        if (
+          result.items.length === 0 &&
+          text.length > 0 &&
+          request.cursor === undefined &&
+          result.nextCursor === undefined &&
+          diagnostics.nextCursor === undefined
+        ) {
+          // Distinguish "the lexical filter matched nothing" from "the world
+          // has no facts". The probe is bounded and returns no content; it is
+          // skipped for continuation pages, where an empty page is not a
+          // query mismatch.
+          // A diagnostic probe must not turn a successful empty query into a
+          // provider failure; the primary result remains authoritative.
+          const probe = await options.provider
+            .getCurrent({ world: options.world, limit: 1 }, context)
+            .catch(() => null);
+          if (probe !== null && probe.items.length > 0) {
+            diagnostics = {
+              ...diagnostics,
+              issues: [
+                ...diagnostics.issues,
+                {
+                  providerId: options.provider.identity.providerId,
+                  code: "query_no_match",
+                  retryable: false,
+                  message:
+                    "the query text matched no world-state fact; unfiltered current facts exist",
+                },
+              ],
+            };
+          }
+        }
       } catch (error) {
         throw mapDomainProviderError(
           error,
@@ -81,8 +115,7 @@ export function createWorldStateResourceProvider(
         );
       }
       const createdAt = clock();
-      const nextCursor =
-        result.nextCursor ?? result.diagnostics.nextCursor;
+      const nextCursor = result.nextCursor ?? diagnostics.nextCursor;
       return {
         entries: result.items.map((item) => {
           assertProviderResourceRef(
@@ -92,14 +125,14 @@ export function createWorldStateResourceProvider(
           return worldStateEntryFromDomain(item, createdAt);
         }),
         references: [],
-        completeness: result.diagnostics.completeness,
-        issues: result.diagnostics.issues.map((issue) => ({
+        completeness: diagnostics.completeness,
+        issues: diagnostics.issues.map((issue) => ({
           providerId: issue.providerId,
           code: issue.code,
           retryable: issue.retryable,
           message: issue.message,
         })),
-        truncated: result.diagnostics.truncated,
+        truncated: diagnostics.truncated,
         ...(nextCursor === undefined ? {} : { nextCursor }),
       };
     },

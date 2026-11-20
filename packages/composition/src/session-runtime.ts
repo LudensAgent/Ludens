@@ -82,6 +82,7 @@ import type {
 } from "@ludens/core/tools";
 import {
   deriveExecutionBindingKey,
+  WORLD_STATUS_TOOL_NAME,
   type L3SpatialEnvironmentIdentity,
   type ResourceBinding,
 } from "@ludens/core/extensions";
@@ -657,6 +658,7 @@ export async function createSessionRuntime(
         "capability__list",
         "resource__query",
         "resource__read",
+        WORLD_STATUS_TOOL_NAME,
         "reasoning__request_mode",
         ...(input.additionalResidentToolNames ?? []),
       ],

@@ -1,3 +1,4 @@
+import { WORLD_STATUS_TOOL_NAME } from "@ludens/core/extensions/resource-tools.ts";
 import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
 
 /**
@@ -94,7 +95,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["capability", "skill", "guide"],
         toolNames: ["capability__list", "resource__read"],
         quickGuide:
-          "capability__list returns bounded capability metadata and cursors. A usage type of guide is documentation, not an executable function. relatedTools and executionToolName are hints; use a real registered tool only after checking that it is visible and authorized. Read bodies through resource__read.",
+          "capability__list returns one bounded page of capability metadata. When truncated is true, follow nextCursor before concluding the catalog is exhausted. A usage type of guide is documentation, not an executable function. relatedTools and executionToolName are hints; use a real registered tool only after checking that it is visible and authorized. Read bodies through resource__read.",
         documents: [
           { id: "boundaries", title: "Capability boundaries" },
         ],
@@ -119,6 +120,21 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
           ],
         },
       ],
+    },
+    {
+      manifest: {
+        id: "world-status",
+        version: "1.0.0",
+        title: "World status access",
+        description:
+          "Read bounded current world-state facts through the read-only world__status tool.",
+        tags: ["world", "observation", "resource"],
+        toolNames: [WORLD_STATUS_TOOL_NAME],
+        quickGuide:
+          "world__status reads current world-state facts without a lexical query; when truncated, continue with nextCursor. It is available only when the session has a world-state provider and does not choose goals or actions.",
+        documents: [],
+      },
+      documents: [],
     },
   ];
 }

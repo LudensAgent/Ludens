@@ -15,6 +15,8 @@ import {
   latestAssertionPerSource,
   projectWorldState,
   projectionChangeKind,
+  worldProjectionQueryTerms,
+  worldProjectionTextMatches,
   worldStateSignature,
 } from "@ludens/cognitive-resources/world/projection";
 import {
@@ -395,4 +397,40 @@ test("change kinds describe discovery, conflict and correction", () => {
     projectionChangeKind(known, known, "assertion"),
     "property_changed",
   );
+});
+
+test("world lexical queries tokenize and keep dotted literals", () => {
+  const record = previous({
+    status: "known",
+    value: { type: "number", value: 1 },
+    origin: "observed",
+    freshness: { status: "unknown" },
+    confidence: { kind: "unknown" },
+    evidenceRefs: [],
+    assertions: [],
+  });
+  assert.deepEqual(worldProjectionQueryTerms("current player-1 status"), [
+    "current",
+    "player-1",
+    "status",
+  ]);
+  assert.deepEqual(worldProjectionQueryTerms("self.position"), [
+    "self.position",
+  ]);
+  assert.deepEqual(worldProjectionQueryTerms("health."), ["health"]);
+  assert.deepEqual(worldProjectionQueryTerms("health health mana"), [
+    "health",
+    "mana",
+  ]);
+  assert.equal(
+    worldProjectionQueryTerms(
+      "one two three four five six seven eight nine ten",
+    ).length,
+    8,
+  );
+  assert.deepEqual(worldProjectionQueryTerms("  a  "), []);
+  assert.equal(worldProjectionTextMatches(record, ""), true);
+  assert.equal(worldProjectionTextMatches(record, "current player-1"), true);
+  assert.equal(worldProjectionTextMatches(record, "goals dreams"), false);
+  assert.equal(worldProjectionTextMatches(record, "a"), false);
 });

@@ -702,6 +702,139 @@ test("P7 world-state provider returns a valid resource result and forwards curso
   );
 });
 
+test("P7 world-state provider explains an empty lexical match", async () => {
+  const captured = {
+    inputs: [] as WorldStateQuery[],
+    contexts: [] as WorldModelCallContext[],
+  };
+  const base = fakeDomainProvider(queryResult([]), captured);
+  const provider = createWorldStateResourceProvider({
+    provider: {
+      ...base,
+      async getCurrent(input, context) {
+        captured.inputs.push(input);
+        captured.contexts.push(context);
+        return input.text === undefined
+          ? queryResult([
+              stateItem({
+                status: "known",
+                value: { type: "number", value: 1 },
+                origin: "observed",
+                freshness: { status: "unknown" },
+                confidence: { kind: "unknown" },
+                evidenceRefs: [],
+                assertions: [],
+              }),
+            ])
+          : queryResult([]);
+      },
+    },
+    world: WORLD,
+    scope: SCOPE,
+    clock: () => 1_700,
+  });
+  const call = {
+    access: TEST_ACCESS,
+    generation: 1,
+    requestId: "req-empty",
+    signal: new AbortController().signal,
+    limits: {
+      maxProviders: 4,
+      maxConcurrent: 2,
+      maxItems: 12,
+      maxContentChars: 8_000,
+      maxResponseBytes: 32_000,
+      maxReadChars: 4_000,
+      timeoutMs: 1_000,
+    },
+  };
+  const result = await provider.getCurrentState(
+    { query: "current player state" },
+    call,
+  );
+  assert.equal(result.entries.length, 0);
+  const noMatch = result.issues.find(
+    (issue) => issue.code === "query_no_match",
+  );
+  assert.ok(noMatch !== undefined);
+  assert.match(noMatch.message, /matched no world-state fact/);
+  assert.doesNotMatch(noMatch.message, /use a literal/);
+  assert.deepEqual(
+    captured.inputs.map((input) => input.text),
+    ["current player state", undefined],
+  );
+
+  // A continuation page that is empty is not evidence that the text matched
+  // nothing, so the provider must not probe or add the issue.
+  const paged = await provider.getCurrentState(
+    { query: "current player state", cursor: "cursor-1" },
+    call,
+  );
+  assert.equal(
+    paged.issues.some((issue) => issue.code === "query_no_match"),
+    false,
+  );
+  assert.equal(captured.inputs.length, 3);
+  assert.equal(captured.inputs[2]?.cursor, "cursor-1");
+
+  const emptyWorld = createWorldStateResourceProvider({
+    provider: fakeDomainProvider(queryResult([])),
+    world: WORLD,
+    scope: SCOPE,
+  });
+  const noFacts = await emptyWorld.getCurrentState(
+    { query: "current player state" },
+    call,
+  );
+  assert.equal(
+    noFacts.issues.some((issue) => issue.code === "query_no_match"),
+    false,
+  );
+
+  const probeFailure = createWorldStateResourceProvider({
+    provider: {
+      ...fakeDomainProvider(queryResult([])),
+      async getCurrent(input) {
+        if (input.text !== undefined) {
+          return queryResult([]);
+        }
+        throw new DomainProviderError("provider_unavailable", "probe down");
+      },
+    },
+    world: WORLD,
+    scope: SCOPE,
+  });
+  const degraded = await probeFailure.getCurrentState(
+    { query: "current player state" },
+    call,
+  );
+  assert.equal(degraded.entries.length, 0);
+  assert.equal(
+    degraded.issues.some((issue) => issue.code === "query_no_match"),
+    false,
+  );
+
+  const diagnosticCursor = createWorldStateResourceProvider({
+    provider: fakeDomainProvider(
+      queryResult([], {
+        ...EMPTY_DIAGNOSTICS,
+        nextCursor: "cursor-2",
+      }),
+    ),
+    world: WORLD,
+    scope: SCOPE,
+  });
+  const continued = await diagnosticCursor.getCurrentState(
+    { query: "current player state" },
+    call,
+  );
+  assert.equal(
+    continued.issues.some((issue) => issue.code === "query_no_match"),
+    false,
+  );
+  assert.equal(continued.nextCursor, "cursor-2");
+});
+
 test("world state flows from intake through P3 and P7", async () => {
   const provider = createWorldModelProvider({
     store: createSqliteWorldStore({

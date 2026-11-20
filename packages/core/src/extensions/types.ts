@@ -289,6 +289,13 @@ export interface CapabilityDescriptor {
 
   /** Why the descriptor is unavailable in this view. */
   unavailableReason?: string;
+
+  /**
+   * Fact-only explanation of why availability is not proven, for example a
+   * matching game version without trusted execution-binding evidence in this
+   * session. It never upgrades availability or grants execution.
+   */
+  availabilityReason?: string;
 }
 
 export interface CapabilityPage {

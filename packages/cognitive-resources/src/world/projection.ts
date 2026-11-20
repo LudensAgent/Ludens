@@ -321,14 +321,42 @@ export function worldProjectionSearchText(
     .toLowerCase();
 }
 
+const MAX_QUERY_TERMS = 8;
+const MIN_TERM_CHARS = 2;
+
+/**
+ * Split a lexical world query into distinct lower-case terms. Dots, colons,
+ * underscores, and hyphens stay inside a term so `self.position`,
+ * `minecraft:self`, and `player-1` remain exact literals; leading/trailing
+ * punctuation is stripped so `health.` matches. Terms shorter than two
+ * characters are ignored and at most eight distinct terms are kept. An empty
+ * result means the query had no usable term.
+ */
+export function worldProjectionQueryTerms(text: string): string[] {
+  const terms = text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}_.:-]+/u)
+    .map((term) => term.replace(/^[_.:-]+|[_.:-]+$/gu, ""))
+    .filter((term) => term.length >= MIN_TERM_CHARS);
+  return [...new Set(terms)].slice(0, MAX_QUERY_TERMS);
+}
+
 export function worldProjectionTextMatches(
   record: WorldProjectionRecord,
   text: string | undefined,
 ): boolean {
-  return (
-    text === undefined ||
-    worldProjectionSearchText(record).includes(text.toLowerCase())
-  );
+  if (text === undefined) {
+    return true;
+  }
+  if (text.trim().length === 0) {
+    return true;
+  }
+  const terms = worldProjectionQueryTerms(text);
+  if (terms.length === 0) {
+    return false;
+  }
+  const searchText = worldProjectionSearchText(record);
+  return terms.some((term) => searchText.includes(term));
 }
 
 /** Origins that may be used as a query filter for this state, without rank. */

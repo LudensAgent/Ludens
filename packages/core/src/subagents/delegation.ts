@@ -666,7 +666,12 @@ export function createDelegatedResearchResources(
   });
   const service = createGuardedService(innerService, inactiveReason);
   const availableChildTools = new Map(
-    createResourceTools({ service }).map((tool) => [tool.name, tool])
+    createResourceTools({
+      service,
+      worldStateAvailable: providers.some(
+        (provider) => provider.kind === "worldState",
+      ),
+    }).map((tool) => [tool.name, tool])
   );
 
   const requested = new Set(requestedToolNames ?? grant.toolNames);

@@ -4,10 +4,13 @@ import type {
 } from "@ludens/core/context/types.ts";
 import { isExtensionError } from "@ludens/core/extensions/errors.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
-import type { CapabilityPage } from "@ludens/core/extensions/types.ts";
 import {
+  DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_KINDS,
+  type CapabilityPage,
+  type ResourceCallContext,
   type ResourceKind,
+  type ResourceQueryInput,
   type ResourceQueryResult,
   type ResourceReadResult,
   type ResourceRef,
@@ -22,9 +25,25 @@ import type {
 
 export interface ResourceToolsOptions {
   service: ResourceService;
+
+  /**
+   * Whether the current committed view contains a worldState provider. The
+   * world-status tool is registered but unavailable when it does not.
+   */
+  worldStateAvailable?: boolean;
 }
 
 const MAX_TOOL_MESSAGE_CHARS = 400;
+
+/**
+ * Capability catalogs are paginated. A larger first page makes the catalog
+ * less likely to be mistaken for its first few entries while staying within
+ * the default resource `maxItems`.
+ */
+const CAPABILITY_DEFAULT_PAGE_SIZE = DEFAULT_RESOURCE_QUERY_LIMITS.maxItems;
+
+export const WORLD_STATUS_TOOL_NAME = "world__status";
+const WORLD_STATUS_LIMIT = DEFAULT_RESOURCE_QUERY_LIMITS.maxItems;
 
 function bounded(message: string): string {
   return message.length <= MAX_TOOL_MESSAGE_CHARS
@@ -228,23 +247,19 @@ function wrongSession(
   };
 }
 
-async function handleQuery(
-  args: Record<string, unknown>,
-  context: ToolCallContext,
-  service: ResourceService
+async function completeQuery(
+  input: ResourceQueryInput,
+  toolName: string,
+  service: ResourceService,
+  call: ResourceCallContext
 ): Promise<ToolHandlerResult> {
-  const mismatch = wrongSession(context, service, "resource__query");
-  if (mismatch !== undefined) {
-    return mismatch;
-  }
-  const call = service.createCallContext(context.signal);
   try {
-    const result = await service.query(queryArgs(args), call);
+    const result = await service.query(input, call);
     const content = JSON.stringify(serializedQueryResult(result));
     const overBudget = finalBudgetFailure(
       content,
       call.limits.maxResponseBytes,
-      "resource__query"
+      toolName
     );
     if (overBudget !== undefined) {
       return overBudget;
@@ -253,7 +268,7 @@ async function handleQuery(
       status: "completed",
       content,
       metadata: {
-        toolName: "resource__query",
+        toolName,
         generation: call.generation,
         completeness: result.completeness,
         entryCount: result.entries.length,
@@ -263,8 +278,25 @@ async function handleQuery(
       },
     };
   } catch (error) {
-    return failureResult(error, "resource__query");
+    return failureResult(error, toolName);
   }
+}
+
+async function handleQuery(
+  args: Record<string, unknown>,
+  context: ToolCallContext,
+  service: ResourceService
+): Promise<ToolHandlerResult> {
+  const mismatch = wrongSession(context, service, "resource__query");
+  if (mismatch !== undefined) {
+    return mismatch;
+  }
+  return completeQuery(
+    queryArgs(args),
+    "resource__query",
+    service,
+    service.createCallContext(context.signal)
+  );
 }
 
 async function handleRead(
@@ -364,7 +396,10 @@ async function handleCapabilityList(
         ...(Array.isArray(args.tags)
           ? { tags: args.tags as string[] }
           : {}),
-        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+        limit:
+          typeof args.limit === "number"
+            ? args.limit
+            : CAPABILITY_DEFAULT_PAGE_SIZE,
         ...(typeof args.cursor === "string"
           ? { cursor: args.cursor }
           : {}),
@@ -394,6 +429,51 @@ async function handleCapabilityList(
     return failureResult(error, "capability__list");
   }
 }
+
+async function handleWorldStatus(
+  args: Record<string, unknown>,
+  context: ToolCallContext,
+  service: ResourceService
+): Promise<ToolHandlerResult> {
+  const mismatch = wrongSession(context, service, WORLD_STATUS_TOOL_NAME);
+  if (mismatch !== undefined) {
+    return mismatch;
+  }
+  const requested =
+    typeof args.limit === "number" && Number.isInteger(args.limit)
+      ? args.limit
+      : WORLD_STATUS_LIMIT;
+  const limit = Math.min(
+    WORLD_STATUS_LIMIT,
+    Math.max(1, requested)
+  );
+  return completeQuery(
+    {
+      source: "worldState",
+      query: "",
+      limit,
+      ...(typeof args.cursor === "string"
+        ? { cursor: args.cursor }
+        : {}),
+    },
+    WORLD_STATUS_TOOL_NAME,
+    service,
+    service.createCallContext(context.signal)
+  );
+}
+
+const WORLD_STATUS_PARAMETERS: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: WORLD_STATUS_LIMIT,
+    },
+    cursor: { type: "string", maxLength: 64_000 },
+  },
+  additionalProperties: false,
+};
 
 const QUERY_PARAMETERS: Record<string, unknown> = {
   type: "object",
@@ -487,7 +567,7 @@ export function createResourceTools(
     {
       name: "capability__list",
       description:
-        "List bounded capability metadata (guides and executables) from the current capability catalog. Bodies remain available through resource__read.",
+        "List capability metadata (guides and executables) from the current capability catalog. Returns one bounded page; when the result has truncated:true, follow nextCursor before treating the page as the full catalog. Bodies remain available through resource__read.",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",
@@ -498,5 +578,34 @@ export function createResourceTools(
       handler: (args, context) =>
         handleCapabilityList(args, context, service),
     },
+    createWorldStatusTool({
+      service,
+      worldStateAvailable: options.worldStateAvailable,
+    }),
   ];
+}
+
+/**
+ * Build the read-only world-status tool separately so a runtime can register
+ * it after adapter activation, when the committed provider view is known.
+ */
+export function createWorldStatusTool(options: {
+  service: ResourceService;
+  worldStateAvailable?: boolean;
+}): RegisteredTool {
+  const service = options.service;
+  return {
+    name: WORLD_STATUS_TOOL_NAME,
+    description:
+      "Read the current bounded world-state facts for this session without a lexical query. When truncated, continue with the returned nextCursor. Returns observations with provenance, freshness, completeness and truncation; it does not choose goals or actions. Available only when the session has a world-state provider.",
+    parameters: WORLD_STATUS_PARAMETERS,
+    category: "information",
+    executionMode: "immediate",
+    sideEffect: "none",
+    availability:
+      options.worldStateAvailable === true ? "available" : "unavailable",
+    version: "1.0.0",
+    permissions: [],
+    handler: (args, context) => handleWorldStatus(args, context, service),
+  };
 }

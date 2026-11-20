@@ -3,7 +3,10 @@
  * the list fail closed; the policy never changes a tool or its arguments.
  */
 
-import { COGNITIVE_TOOL_NAMES } from "@ludens/core/extensions";
+import {
+  COGNITIVE_TOOL_NAMES,
+  WORLD_STATUS_TOOL_NAME,
+} from "@ludens/core/extensions";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state";
 import { LEARNING_TOOL_NAMES } from "@ludens/core/extensions";
 import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management";
@@ -37,6 +40,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   "resource__query",
   "resource__read",
   "capability__list",
+  WORLD_STATUS_TOOL_NAME,
   CONTEXT_STATE_TOOL_NAMES.read,
   CONTEXT_STATE_TOOL_NAMES.workspace,
   CONTEXT_STATE_TOOL_NAMES.commit,

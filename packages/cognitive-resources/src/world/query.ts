@@ -74,8 +74,12 @@ export interface WorldStateQuery {
   readonly locationRefs?: readonly ResourceRef[];
 
   /**
-   * Bounded lexical filter over subject ids, property keys and summary text.
-   * It is not semantic search and never expands the trusted scope.
+   * Bounded lexical filter over subject ids and property keys. The text is
+   * split into distinct terms; a record matches when any term occurs in its
+   * search text. Terms shorter than 2 characters are ignored and at most 8
+   * distinct terms are used. Empty or whitespace-only text matches all; a
+   * non-empty text with no usable term matches none. It is not semantic
+   * search and never expands the trusted scope.
    */
   readonly text?: string;
 
