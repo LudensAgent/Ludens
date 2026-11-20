@@ -62,6 +62,7 @@ import {
 import {
   compareWorldObservationOrder,
   worldProjectionOrigins,
+  worldProjectionQueryTerms,
   worldProjectionSearchText,
 } from "@ludens/cognitive-resources/world/projection";
 import {
@@ -320,10 +321,17 @@ function projectionFilters(
     );
   }
   if (query.text !== undefined) {
-    filters.push({
-      sql: "instr(search_text, ?) > 0",
-      params: [query.text.toLowerCase()],
-    });
+    const terms = worldProjectionQueryTerms(query.text);
+    if (terms.length > 0) {
+      filters.push({
+        sql: `(${terms
+          .map(() => "instr(search_text, ?) > 0")
+          .join(" OR ")})`,
+        params: terms,
+      });
+    } else if (query.text.trim().length > 0) {
+      filters.push(NO_MATCH);
+    }
   }
   if (query.origins !== undefined) {
     filters.push(

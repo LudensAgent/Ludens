@@ -118,6 +118,17 @@ interface CapabilityDescriptor {
 - tool Skill 必须指向当前 P2 工具视图；工具缺失/不可用时 P7 降级为
   `unavailable` 并保留原因。可用性仍受 P2 AccessPolicy 约束。
 - `capability__list` 只返回轻量元数据；正文通过 `resource__read` 读取。
+  它是分页投影：未显式 `limit` 时请求 12 项首页；`truncated: true` 表示还有
+  下一页，调用方应继续携带 `nextCursor`，不要把首页当作完整目录。
+- `availability: "unknown"` 可带 `availabilityReason`，只说明缺少可信
+  binding/安装证明或版本信息不足；它不会把技能升级为可执行，也不代表不可用。
+- `world__status` 是只读 P2 工具，等价于对 `worldState` 来源的一次无词项
+  查询；返回有界的当前事实、来源、时效和截断信息，不选择目标或执行动作。
+  没有 worldState provider 时工具标记为 unavailable，不暴露给模型。
+- Memory / Knowledge：组合层保留 P3 自动检索端口，并用只读 P7 provider
+  （`createMemoryResourceProvider` / `createKnowledgeResourceProvider`）提供
+  `resource__query` 的显式检索；两者共享同一授权 provider 与 scope，P7 不写入、
+  不改检索计划。知识精确读取必须带 version 或 contentHash 锚点。
 - 读到 Skill 不等于自动执行；执行由 Agent 选择 P2/P6 工具。
 
 ### L6.2 Skill Discovery Provider

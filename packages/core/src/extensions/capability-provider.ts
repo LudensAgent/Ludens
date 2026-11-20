@@ -56,7 +56,16 @@ const MAX_DESCRIPTOR_DESCRIPTION_CHARS = 2_000;
 const MAX_ENTRY_CONTENT_CHARS = 100_000;
 const MAX_TOOL_NAME_CHARS = 200;
 const MAX_ISSUE_MESSAGE_CHARS = 300;
+const MAX_AVAILABILITY_REASON_CHARS = 300;
 const MAX_PAGE_ISSUES = 16;
+
+const NO_BINDING_PROOF =
+  "no trusted execution binding proof is available in this session";
+
+type KnownCompatibility = Exclude<
+  SkillDiscoveryItem["compatibility"],
+  { status: "incompatible" }
+>;
 const TRUNCATION_MARKER = "\n[truncated]";
 const INPUT_CONTRACT_SECTION = "inputContract";
 
@@ -400,10 +409,23 @@ function entryOf(
   };
 }
 
+function availabilityReasonOf(match: KnownCompatibility): string {
+  if (match.status === "compatible") {
+    return `the game-version requirement matches, but ${NO_BINDING_PROOF}`;
+  }
+  return match.reason === "version_scheme_mismatch"
+    ? `the game-version schemes do not match, so compatibility is unknown, and ${NO_BINDING_PROOF}`
+    : `the actual game version is unavailable, so compatibility is unknown, and ${NO_BINDING_PROOF}`;
+}
+
 function availabilityOf(
   item: SkillDiscoveryItem,
-): Pick<CapabilityDescriptor, "availability" | "unavailableReason"> {
-  if (item.compatibility.status === "incompatible") {
+): Pick<
+  CapabilityDescriptor,
+  "availability" | "unavailableReason" | "availabilityReason"
+> {
+  const compatibility = item.compatibility;
+  if (compatibility.status === "incompatible") {
     return {
       availability: "unavailable",
       unavailableReason:
@@ -412,8 +434,15 @@ function availabilityOf(
   }
   // Compatible is not executable. Without a trusted binding/installation
   // proof in L6.2, both compatible and unknown stay unknown; P7's resolver may
-  // only downgrade a tool-backed descriptor, never upgrade it.
-  return { availability: "unknown" };
+  // only downgrade a tool-backed descriptor, never upgrade it. The reason
+  // states the missing evidence as a fact; it suggests no next step.
+  return {
+    availability: "unknown",
+    availabilityReason: bounded(
+      availabilityReasonOf(compatibility),
+      MAX_AVAILABILITY_REASON_CHARS,
+    ).text,
+  };
 }
 
 function toolNameOf(
@@ -464,6 +493,9 @@ function descriptorOf(
     ...(availability.unavailableReason === undefined
       ? {}
       : { unavailableReason: availability.unavailableReason }),
+    ...(availability.availabilityReason === undefined
+      ? {}
+      : { availabilityReason: availability.availabilityReason }),
   };
 }
 

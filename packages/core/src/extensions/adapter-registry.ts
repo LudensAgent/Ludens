@@ -167,6 +167,9 @@ export interface GameExtensionRegistry extends ResourceService {
    */
   getActive(): ExtensionViewInfo | null;
 
+  /** Whether the committed view contains a provider of this kind. */
+  hasProvider(kind: ResourceKind): boolean;
+
   getContextPorts(): ContextPorts;
 
   getEventSource(): GameEventSource | null;
@@ -1104,6 +1107,10 @@ export function createGameExtensionRegistry(
     },
     getActive() {
       return committed ? view.info : null;
+    },
+
+    hasProvider(kind) {
+      return view.providers.some((provider) => provider.kind === kind);
     },
 
     getContextPorts() {

@@ -7,7 +7,10 @@ import {
 } from "@ludens/core/extensions/capabilities.ts";
 import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import { createResourceService } from "@ludens/core/extensions/resources.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import {
+  createResourceTools,
+  WORLD_STATUS_TOOL_NAME,
+} from "@ludens/core/extensions/resource-tools.ts";
 import type { ResourceView } from "@ludens/core/extensions/resources.ts";
 import type {
   CognitiveProvider,
@@ -68,7 +71,12 @@ function setup(
 ) {
   const service = serviceFor(providers, limits);
   const registry = createToolRegistry();
-  for (const tool of createResourceTools({ service })) {
+  for (const tool of createResourceTools({
+    service,
+    worldStateAvailable: providers.some(
+      (provider) => provider.kind === "worldState",
+    ),
+  })) {
     registry.register(tool);
   }
   const dispatcher = createToolDispatcher({ registry });
@@ -586,6 +594,151 @@ test("cancelled tool calls are reported without fabricating results", async () =
   );
 });
 
+test("capability__list requests a multi-item page and names pagination", async () => {
+  let seenLimit: number | undefined;
+  const capability = capabilityProvider({
+    async list(input) {
+      seenLimit = input.limit;
+      return { items: [], truncated: false };
+    },
+  });
+  const { registry, dispatcher } = setup([capability]);
+  assert.match(
+    registry.get("capability__list")?.description ?? "",
+    /nextCursor/,
+  );
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_page", "capability__list", {})],
+    testContext(),
+  );
+  assert.equal(result.status, "completed");
+  assert.equal(seenLimit, 12);
+});
+
+test("world__status reads current world facts without a lexical query", async () => {
+  let seen:
+    | { query: string; limit?: number; cursor?: string }
+    | undefined;
+  const world: ResourceProvider = {
+    id: "world_1",
+    kind: "worldState",
+    scope: "general",
+    async getCurrentState(request) {
+      seen = {
+        query: request.query,
+        ...(request.limit === undefined ? {} : { limit: request.limit }),
+        ...(request.cursor === undefined ? {} : { cursor: request.cursor }),
+      };
+      return completeResult({
+        entries: [
+          resourceEntry({
+            id: "world_entry",
+            type: "observation",
+            source: "world",
+            content: "position 0 64 0",
+          }),
+        ],
+        issues: [
+          {
+            providerId: "world_1",
+            code: "world_partial",
+            retryable: true,
+            message: "more state exists",
+          },
+        ],
+        truncated: true,
+        nextCursor: "provider-1",
+      });
+    },
+  };
+  const { dispatcher, registry } = setup([world]);
+  assert.equal(
+    registry.get(WORLD_STATUS_TOOL_NAME)?.availability,
+    "available",
+  );
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_world", WORLD_STATUS_TOOL_NAME, {})],
+    testContext(),
+  );
+  assert.equal(result.status, "completed");
+  assert.equal(seen?.query, "");
+  assert.equal(seen?.limit, 12);
+  const body = json(result.content);
+  assert.equal(entriesOf(body).length, 1);
+  assert.deepEqual(body.references, []);
+  assert.equal((body.issues as unknown[]).length, 1);
+  assert.equal(body.truncated, true);
+  assert.equal(typeof body.nextCursor, "string");
+  assert.match(
+    (result.metadata as { toolName?: string }).toolName ?? "",
+    /^world__status$/,
+  );
+
+  const [continued] = await dispatcher.dispatch(
+    [
+      toolCall("call_world_page", WORLD_STATUS_TOOL_NAME, {
+        cursor: body.nextCursor,
+      }),
+    ],
+    testContext(),
+  );
+  assert.equal(continued.status, "completed");
+  assert.equal(seen?.cursor, "provider-1");
+
+  const [limited] = await dispatcher.dispatch(
+    [toolCall("call_world_2", WORLD_STATUS_TOOL_NAME, { limit: 1 })],
+    testContext(),
+  );
+  assert.equal(limited.status, "completed");
+  assert.equal(seen?.limit, 1);
+
+  const [clamped] = await dispatcher.dispatch(
+    [toolCall("call_world_3", WORLD_STATUS_TOOL_NAME, { limit: 100 })],
+    testContext(),
+  );
+  assert.equal(clamped.status, "completed");
+  assert.equal(seen?.limit, 12);
+
+  const missing = setup([]);
+  assert.equal(
+    missing.registry.get(WORLD_STATUS_TOOL_NAME)?.availability,
+    "unavailable",
+  );
+  const [failed] = await missing.dispatcher.dispatch(
+    [toolCall("call_world_missing", WORLD_STATUS_TOOL_NAME, {})],
+    testContext(),
+  );
+  assert.equal(failed.status, "failed");
+  assert.equal(
+    (failed.metadata as { errorCode?: string }).errorCode,
+    "unavailable",
+  );
+
+  const [foreign] = await dispatcher.dispatch(
+    [toolCall("call_world_foreign", WORLD_STATUS_TOOL_NAME, {})],
+    { ...testContext(), sessionId: "ses_other" },
+  );
+  assert.equal(foreign.status, "failed");
+  assert.equal(
+    (foreign.metadata as { errorCode?: string }).errorCode,
+    "resource_access_denied",
+  );
+
+  const { dispatcher: tiny } = setup([world], {
+    ...TEST_LIMITS,
+    maxResponseBytes: 1,
+  });
+  const [overBudget] = await tiny.dispatch(
+    [toolCall("call_world_over", WORLD_STATUS_TOOL_NAME, {})],
+    testContext(),
+  );
+  assert.equal(overBudget.status, "failed");
+  assert.equal(
+    (overBudget.metadata as { errorCode?: string }).errorCode,
+    "response_budget_exceeded",
+  );
+});
+
 test("capability__list separates guides from executable skills", async () => {
   const capability = capabilityProvider({
     async list() {
@@ -712,6 +865,10 @@ test("resource tools declare bounded read-only contracts", () => {
   assert.equal(readProperties.providerId.maxLength, 2_000);
   assert.equal(readProperties.cursor.maxLength, 64_000);
   assert.equal(registry.get("capability__list") !== undefined, true);
+  const worldStatus = registry.get("world__status");
+  assert.equal(worldStatus !== undefined, true);
+  assert.equal(worldStatus?.sideEffect, "none");
+  assert.match(worldStatus?.description ?? "", /without a lexical query/);
 });
 
 test("handler failures become failed or cancelled tool results", async () => {

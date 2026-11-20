@@ -121,7 +121,11 @@ import {
   type GameExtensionRegistry,
 } from "@ludens/core/extensions/adapter-registry.ts";
 import { isExtensionError } from "@ludens/core/extensions/errors.ts";
-import { createResourceTools } from "@ludens/core/extensions/resource-tools.ts";
+import {
+  createResourceTools,
+  createWorldStatusTool,
+  WORLD_STATUS_TOOL_NAME,
+} from "@ludens/core/extensions/resource-tools.ts";
 import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
 import { createHookManager } from "@ludens/core/hooks/manager.ts";
 import type { HookManager } from "@ludens/core/hooks/types.ts";
@@ -1808,11 +1812,22 @@ async function createSessionComposition(
       }
       for (const tool of createResourceTools({
         service: ownedExtensions,
+        worldStateAvailable: false,
       })) {
-        tools.register(tool);
+        if (tool.name !== WORLD_STATUS_TOOL_NAME) {
+          tools.register(tool);
+        }
       }
       await ownedExtensions.registerAdapter(gameAdapter);
       await ownedExtensions.activate(gameAdapter.manifest.adapterId);
+      // The world-status tool is registered after activation so its
+      // availability reflects the committed provider view.
+      tools.register(
+        createWorldStatusTool({
+          service: ownedExtensions,
+          worldStateAvailable: ownedExtensions.hasProvider("worldState"),
+        }),
+      );
       adapterInitialContext =
         await gameAdapter.getInitialContext?.();
       if (adapterInitialContext !== undefined) {

@@ -313,7 +313,7 @@ test("SQLite list filters, pagination and tracked identities", async () => {
     );
 
     const subjects = await store.transaction((tx) =>
-      tx.listProjections({ partition: PARTITION, limit: 10 }),
+      tx.listProjections({ partition: PARTITION, text: "", limit: 10 }),
     );
     assert.equal(
       new Set(subjects.records.map((record) => worldSubjectId(record.subject)))
@@ -321,18 +321,28 @@ test("SQLite list filters, pagination and tracked identities", async () => {
       2,
     );
 
-    const filtered = await store.transaction((tx) =>
-      tx.listProjections({
+    const filtered = await store.transaction((tx) => ({
+      matched: tx.listProjections({
         partition: PARTITION,
         subjects: [SUBJECT],
         properties: [PROPERTY],
-        text: "player-1",
+        text: "current player state position inventory goals",
         origins: ["observed"],
         statuses: ["known"],
         limit: 10,
       }),
-    );
-    assert.equal(filtered.records.length, 1);
+      unmatched: tx.listProjections({
+        partition: PARTITION,
+        subjects: [SUBJECT],
+        properties: [PROPERTY],
+        text: "goals dreams",
+        origins: ["observed"],
+        statuses: ["known"],
+        limit: 10,
+      }),
+    }));
+    assert.equal(filtered.matched.records.length, 1);
+    assert.equal(filtered.unmatched.records.length, 0);
 
     const unknown = await store.transaction((tx) =>
       tx.listProjections({
@@ -606,7 +616,7 @@ test("SQLite conflict and stale origins are filterable", async () => {
     const noText = await store.transaction((tx) =>
       tx.listProjections({
         partition: PARTITION,
-        text: "no-match",
+        text: "a",
         limit: 10,
       }),
     );
