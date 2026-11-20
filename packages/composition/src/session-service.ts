@@ -13,12 +13,13 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type {
-  AdapterHealth,
-  AdapterHostInput,
-  AdapterWorldIdentity,
-  GameAdapterHost,
-  GameAdapterModule,
+import {
+  resolveAdapterSpatialOptions,
+  type AdapterHealth,
+  type AdapterHostInput,
+  type AdapterWorldIdentity,
+  type GameAdapterHost,
+  type GameAdapterModule,
 } from "@ludens/composition/adapter-module";
 import type {
   AdapterCatalog,
@@ -873,6 +874,17 @@ export function createSessionService(
         sourceId,
         sourceEpoch: facts.sourceEpoch,
       };
+      // The adapter owns its space/frame/target binding; composition only
+      // forwards it when the host actually exposes spatial facts.
+      const spatial = resolveAdapterSpatialOptions({
+        module: moduleEntry.module,
+        host,
+        environment,
+        world: record.world,
+        ...(facts.dimension === undefined
+          ? {}
+          : { dimension: facts.dimension }),
+      });
       const modeDefaults = resolveModeDefaults(spec.driver);
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const model = await options.modelFor(profile, secret.apiKey);
@@ -1002,6 +1014,7 @@ export function createSessionService(
         stores: options.stores,
         world: record.world,
         environment,
+        ...(spatial === undefined ? {} : { spatial }),
         binding,
         baseImplementations,
         contracts: plan.plan.contracts.map((entry) => entry.definition),
