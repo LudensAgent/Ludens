@@ -901,19 +901,21 @@ function WorldPanel({
             <dt>完整性</dt><dd>{world.diagnostics?.completeness ?? "未知"}</dd>
           </dl>
           {rows.length > 0 && (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead><tr><th scope="col">对象</th><th scope="col">属性</th><th scope="col">状态</th><th scope="col">值</th></tr></thead>
-                <tbody>
-                  {rows.slice(0, 8).map((row) => (
-                    <tr key={row.key}>
-                      <td className="mono">{row.subject}</td><td>{row.property}</td>
-                      <td>{row.status}</td><td className="mono">{row.value || "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ul className={styles.worldList} aria-label="世界对象">
+              {rows.slice(0, 8).map((row) => (
+                <li key={row.key} className={styles.worldItem}>
+                  <div className={styles.worldItemHead}>
+                    <code><span className={styles.srOnly}>对象 </span>{row.subject}</code>
+                    <span className={styles.worldStatus}>
+                      <span className={styles.srOnly}>状态 </span>
+                      <Badge tone={row.status === "unknown" ? "neutral" : "info"}>{row.status}</Badge>
+                    </span>
+                  </div>
+                  <span className={styles.worldProperty}><span className={styles.srOnly}>属性 </span>{row.property}</span>
+                  <span className={styles.worldValue}><span className={styles.srOnly}>值 </span>{row.value === "" ? "—" : row.value}</span>
+                </li>
+              ))}
+            </ul>
           )}
           <p className="muted">新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。</p>
         </>
@@ -1285,7 +1287,7 @@ function LlmTracePanel({ sessionKey }: { sessionKey: string }) {
       {!traces.loading && items.length === 0 && (
         <p className="muted">没有调试记录。</p>
       )}
-      <ol className={styles.recordList}>
+      <ol className={styles.traceList}>
         {items.map((item) => (
           <li key={item.callId}>
             <div className={styles.traceRow}>
@@ -1322,7 +1324,7 @@ function LlmTracePanel({ sessionKey }: { sessionKey: string }) {
       {selected !== undefined && (
         <>
           <ErrorNote error={detail.error} />
-          {detail.loading && detail.data === undefined && (
+          {detail.loading && detail.data?.summary.callId !== selected && (
             <p className="muted">正在读取调用详情…</p>
           )}
           {detail.data !== undefined &&

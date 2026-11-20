@@ -72,7 +72,7 @@
 
 .observer {
   display: grid;
-  grid-template-columns: minmax(9.25rem, .72fr) minmax(16rem, 2.05fr) minmax(12rem, 1.05fr);
+  grid-template-columns: minmax(10rem, 13rem) minmax(20rem, 2.2fr) minmax(16rem, 1.2fr);
   align-items: start;
   gap: .75rem;
 }
@@ -159,6 +159,73 @@
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 
+.recordList {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recordList li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding-block: 5px;
+}
+
+.recordList li + li { border-block-start: 1px solid var(--line); }
+.recordList code { overflow-wrap: anywhere; }
+
+/* World facts stay legible in the narrow observer column. */
+.worldList {
+  display: grid;
+  gap: .4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.worldItem {
+  display: grid;
+  gap: .2rem;
+  min-width: 0;
+  padding: .5rem .55rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.worldItemHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.worldItemHead code { min-width: 0; overflow-wrap: anywhere; }
+
+/* Status labels keep their word intact; the head wraps the badge if needed. */
+.worldStatus { flex: 0 0 auto; max-width: 100%; }
+.worldStatus :global(.badge) { overflow-wrap: anywhere; }
+.worldProperty { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.worldValue { font-family: var(--mono, ui-monospace, monospace); font-size: .8rem; overflow-wrap: anywhere; }
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .progress { width: 100%; height: .55rem; accent-color: var(--accent); }
 
 .usage {
@@ -228,10 +295,27 @@
 .fieldError { color: var(--critical); }
 .usageDetails { grid-column: 1 / -1; }
 
+.traceList {
+  display: grid;
+  gap: .4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.traceList > li {
+  display: grid;
+  gap: .2rem;
+  min-width: 0;
+  padding-block: .35rem;
+}
+
+.traceList > li + li { border-block-start: 1px solid var(--line); }
+
 .traceSplit {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: .85rem;
+  gap: 1rem;
   align-items: start;
 }
 
@@ -256,21 +340,26 @@
   overflow-wrap: anywhere;
   font-family: var(--mono, ui-monospace, monospace);
   font-size: .76rem;
-  max-height: 22rem;
+  /* Give long prompts and responses room before falling back to scrolling. */
+  max-height: clamp(18rem, 55vh, 48rem);
   overflow: auto;
 }
 
 .traceRow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: .5rem;
   min-width: 0;
 }
 
 .traceRow button {
-  flex: 1;
-  text-align: left;
+  flex: 1 1 18rem;
+  justify-content: flex-start;
   min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
 }
 
 .traceSelected {

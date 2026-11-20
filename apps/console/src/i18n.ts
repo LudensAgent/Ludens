@@ -14,6 +14,8 @@ export const messages = {
   "nav.audit": "审计",
   "nav.label": "控制台主导航",
   "nav.content": "控制台内容",
+  "nav.collapseRail": "收起侧边栏",
+  "nav.expandRail": "展开侧边栏",
 
   "connection.idle": "未连接",
   "connection.connecting": "连接中",

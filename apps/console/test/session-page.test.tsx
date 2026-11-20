@@ -171,6 +171,56 @@ describe("session observatory", () => {
     expect(stream.getSnapshot().events.length).toBeGreaterThan(0);
   });
 
+  it("renders world facts as labeled rows instead of a squeezed table", async () => {
+    const { services } = createServices({
+      respond: (path, method) => {
+        if (path.endsWith("/world")) {
+          return {
+            worldId: "world",
+            generation: "default",
+            revision: "r7",
+            summary: "测试世界",
+            items: [
+              {
+                subject: { id: "player" },
+                property: { namespace: "game", name: "status" },
+                state: { status: "alive", value: "healthy" },
+              },
+              {
+                subject: { id: "door" },
+                property: { namespace: "game", name: "lock" },
+                state: { status: "unknown" },
+              },
+              ...Array.from({ length: 8 }, (_, index) => ({
+                subject: { id: `item-${index}` },
+                property: { namespace: "game", name: "index" },
+                state: { status: "known", value: String(index) },
+              })),
+            ],
+          };
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+
+    const list = container.querySelector('[aria-label="世界对象"]');
+    expect(list).not.toBeNull();
+    expect(list!.textContent).toContain("player");
+    expect(list!.textContent).toContain("game.status");
+    expect(list!.textContent).toContain("alive");
+    expect(list!.textContent).toContain("healthy");
+    expect(list!.textContent).toContain("unknown");
+    // Screen readers receive the former table headers as field labels.
+    expect(list!.textContent).toContain("状态 alive");
+    expect(list!.textContent).toContain("属性 game.status");
+    // Missing values keep the unknown placeholder instead of disappearing.
+    expect(list!.textContent).toContain("—");
+    // The panel caps the list at eight rows.
+    expect(list!.textContent).toContain("item-5");
+    expect(list!.textContent).not.toContain("item-6");
+  });
+
   it("edits a non-live Session and deletes it after confirmation", async () => {
     const calls: Array<{ path: string; method: string }> = [];
     const { services } = createServices({
@@ -302,6 +352,7 @@ describe("session observatory", () => {
     expect(labels).not.toContain("删除");
   });
 
+
   it("loads an LLM trace input and output on click", async () => {
     const { services } = createServices();
     await render(<SessionPage sessionKey="alpha" tab="llm" />, services);
@@ -310,9 +361,11 @@ describe("session observatory", () => {
       (button) => button.textContent?.includes("fast-model") === true
     );
     expect(entry).toBeDefined();
+    expect(entry!.getAttribute("aria-pressed")).toBe("false");
     act(() => entry!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
     await flush();
     await flush();
+    expect(entry!.getAttribute("aria-pressed")).toBe("true");
     expect(container.textContent).toContain("想法 / reasoning");
     expect(container.textContent).toContain("Look around and decide.");
     expect(container.textContent).toContain("The player is idle");
