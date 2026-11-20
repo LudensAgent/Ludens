@@ -182,6 +182,35 @@ async function withRuntime(
 }
 
 describe("createSessionRuntime", () => {
+  it("subscribes composition-owned additional event sources", async () => {
+    await withRuntime(async (input) => {
+      let subscribed = false;
+      const handle = await createSessionRuntime({
+        ...input,
+        additionalSources: () => [
+          {
+            source: {
+              id: "test-learning-source",
+              async subscribe() {
+                subscribed = true;
+                return () => undefined;
+              },
+            },
+            normalizer: { normalize: () => null },
+          },
+        ],
+      });
+      try {
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "observe" },
+        });
+        assert.equal(subscribed, true);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("assembles the runtime and rejects model-supplied grant fields", async () => {
     await withRuntime(async (input) => {
       const handle = await createSessionRuntime(input);

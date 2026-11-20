@@ -377,7 +377,7 @@ describe("package lifecycle", () => {
         ]
       );
       assert.equal(record.knowledgeDomains.length, 1);
-      assert.equal(record.contractRefs.length, 7);
+      assert.equal(record.contractRefs.length, 8);
       assert.equal(record.baseRegistrations.length, 3);
       assert.ok(
         record.baseRegistrations.every(
@@ -2176,6 +2176,7 @@ async function richPackage(): Promise<{
     dir,
     module: {
       ...REFERENCE,
+      learningSignals: undefined,
       descriptor: {
         moduleId: "@ludens/gridworld-rich",
         adapterId: "gridworld-rich",
@@ -2289,6 +2290,7 @@ async function alternatePackage(
     dir,
     module: {
       ...REFERENCE,
+      learningSignals: undefined,
       descriptor: {
         moduleId: "@ludens/gridworld-alt",
         adapterId: "gridworld-alt",

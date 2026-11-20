@@ -139,7 +139,7 @@ describe("gridworld adapter module", () => {
       GRIDWORLD_MANIFEST.assets.skills.base.length,
       3
     );
-    assert.equal(GRIDWORLD_MANIFEST.integrity.files.length, 12);
+    assert.equal(GRIDWORLD_MANIFEST.integrity.files.length, 13);
     const description = gridworldBaseDefinition("move_step").description;
     assert.match(description, /Move the agent/);
     assert.doesNotMatch(description, /should|goal|route|first/i);
@@ -500,6 +500,49 @@ describe("gridworld observation and event facts", () => {
     stop();
     unsubscribe?.();
     assert.equal(batches.length, 3);
+  });
+
+  it("emits a declared trap setback when the agent enters a trap cell", async () => {
+    const { module, host } = await createHost({
+      seed: 0,
+      tokenCount: 0,
+      traps: [{ x: 2, y: 1 }],
+    });
+    const signals: GameSignal[] = [];
+    const stop = await host.eventSource!.source.subscribe((raw) => {
+      const normalized = host
+        .eventSource!.createNormalizer("session-1")
+        .normalize(raw);
+      if (Array.isArray(normalized)) {
+        signals.push(...normalized);
+      } else if (normalized !== null) {
+        signals.push(normalized);
+      }
+    });
+    const lease = host.openLease(BINDING);
+    await invoke(host, lease, GRIDWORLD_BASE_BINDINGS.move, {
+      target: "east",
+    });
+    stop();
+    const trap = signals.find((signal) => signal.type === "trap_triggered");
+    assert.ok(trap !== undefined);
+    assert.deepEqual(trap.payload, {
+      cell: { x: 2, y: 1 },
+      cause: "trap_cell",
+      damage: 1,
+    });
+    assert.deepEqual(module.learningSignals, [
+      {
+        eventType: "trap_triggered",
+        category: "setback",
+        severity: "severe",
+        factFields: ["cause", "damage"],
+      },
+    ]);
+    await assert.rejects(
+      () => createHost({ traps: [{ x: 99, y: 1 }] }),
+      /traps\[0\]/
+    );
   });
 
   it("serves bounded spatial facts", async () => {

@@ -799,6 +799,21 @@ describe("Session Driver", () => {
     }
   });
 
+  it("flushes learning before scheduling a Run", async () => {
+    const fx = await fixture();
+    try {
+      await started(fx);
+      let calls = 0;
+      fx.service.flushLearning = async () => {
+        calls += 1;
+      };
+      await fx.driver.start("session-1");
+      assert.ok(calls > 0);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("records a tool-observer tick failure without losing the run", async () => {
     const fx = await fixture({
       model: () => ({
@@ -814,7 +829,13 @@ describe("Session Driver", () => {
     try {
       await started(fx);
       await fx.driver.start("session-1").catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const deadline = Date.now() + 2_000;
+      while (
+        fx.driver.status("session-1")?.lastError == null &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       assert.notEqual(fx.driver.status("session-1")?.lastError, null);
     } finally {
       await fx.cleanup();

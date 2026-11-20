@@ -253,6 +253,11 @@ export const GRIDWORLD_INTEGRITY_FILES = [
     sha256: "sha256:b7677aac155595cf5586909171d631e85e556b28adf3d3ff40c1107ecbc9e82a",
     bytes: 869,
   },
+  {
+    path: "events/trap.schema.json",
+    sha256: "sha256:fb60926c0e2762665bc6dec3b8509898bb1d0920b8b04be4707d86aada52630e",
+    bytes: 314,
+  },
 ] as const;
 
 export const GRIDWORLD_MANIFEST = {
@@ -305,7 +310,13 @@ export const GRIDWORLD_MANIFEST = {
       derived: [],
     },
     observationContracts: [],
-    eventContracts: [],
+    eventContracts: [
+      {
+        id: "ludens.gridworld.event.trap",
+        version: "1",
+        path: "events/trap.schema.json",
+      },
+    ],
   },
   integrity: {
     algorithm: "sha256",

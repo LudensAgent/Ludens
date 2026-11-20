@@ -65,6 +65,8 @@ import type {
 import type {
   MindRuntimeContextStateOptions,
   MindRuntimeInst,
+  MindRuntimeSessionEventContext,
+  MindRuntimeSessionEventSource,
   MindRuntimeInstOptions,
   MindRuntimeLeaseOptions,
   MindRuntimeReasoningOptions,
@@ -166,6 +168,8 @@ export interface SessionRuntimeHandle {
   readonly runtime: MindRuntimeInst;
   readonly sessionId: SessionId;
   readonly observer: SessionObserver;
+  /** Appends one read-only observation to the Session observer stream. */
+  record(event: SessionObserverEvent): void;
   readonly restore?: MindRuntimeRestoreResult;
   /**
    * Executes one Agent-authored standing order through L4. It is not a P6
@@ -260,6 +264,10 @@ export interface CreateSessionRuntimeInput {
   readonly additionalResidentToolNames?: readonly string[];
   /** Extra on-demand tool packages merged into the default progressive view. */
   readonly additionalToolPackages?: readonly ToolPackageInput[];
+  /** Extra composition-owned P5 sources appended to the adapter source. */
+  readonly additionalSources?: (
+    context: MindRuntimeSessionEventContext
+  ) => readonly MindRuntimeSessionEventSource[];
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
@@ -568,11 +576,11 @@ export async function createSessionRuntime(
         worldId: input.world.worldId,
         generation: input.world.generation,
       },
-    onIngested: (result: WorldIngestionResult) =>
+    onIngested: (result: WorldIngestionResult, batch: WorldObservationBatch) =>
       observer.push({
         kind: "observation_ingested",
         at: clock(),
-        payload: result,
+        payload: { result, batch },
       }),
     onError: (error: unknown, batch: WorldObservationBatch) =>
       observer.push({
@@ -638,19 +646,24 @@ export async function createSessionRuntime(
       ],
     },
     events: {
-      sourcesForSession: stampedSourcesForSession({
-        ...(input.host.eventSource === undefined
-          ? {}
-          : { eventSource: input.host.eventSource }),
-        environmentBindingId,
-        onBindingViolation: (signal) =>
-          observer.push({
-            kind: "event_binding_violation",
-            at: clock(),
-            payload: { eventId: signal.id, source: signal.source },
-          }),
-        ...(input.onSignal === undefined ? {} : { onSignal: input.onSignal }),
-      }),
+      sourcesForSession: (context: MindRuntimeSessionEventContext) => [
+        ...stampedSourcesForSession({
+          ...(input.host.eventSource === undefined
+            ? {}
+            : { eventSource: input.host.eventSource }),
+          environmentBindingId,
+          onBindingViolation: (signal) =>
+            observer.push({
+              kind: "event_binding_violation",
+              at: clock(),
+              payload: { eventId: signal.id, source: signal.source },
+            }),
+          ...(input.onSignal === undefined
+            ? {}
+            : { onSignal: input.onSignal }),
+        })(context),
+        ...(input.additionalSources?.(context) ?? []),
+      ],
       wakeupDelivery: input.stores.wakeupDelivery,
       onWakeupRunAccepted: (observation) =>
         observer.push({
@@ -835,6 +848,7 @@ export async function createSessionRuntime(
       runtime: runtimeInstance,
       sessionId,
       observer: observer.observer,
+      record: (event) => observer.push(event),
       standingOrderExecutor,
       standingOrderResults: {
         subscribe(listener) {

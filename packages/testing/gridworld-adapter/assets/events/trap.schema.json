@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gridworld trap event",
+  "type": "object",
+  "properties": {
+    "type": { "enum": ["trap_triggered"] },
+    "cell": { "type": "object" },
+    "cause": { "type": "string" },
+    "damage": { "type": "number" }
+  },
+  "required": ["type"]
+}

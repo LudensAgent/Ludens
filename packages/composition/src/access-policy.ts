@@ -14,6 +14,7 @@ import {
   SKILL_STATUS_TOOL_NAME,
 } from "@ludens/core/skill-execution";
 import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages";
+import { LEARNING_OPPORTUNITY_TOOL_NAMES } from "@ludens/composition/learning-tools";
 import type {
   ToolAccessPolicy,
   ToolAccessRequest,
@@ -29,6 +30,8 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   COGNITIVE_TOOL_NAMES.analyze,
   LEARNING_TOOL_NAMES.propose,
   LEARNING_TOOL_NAMES.review,
+  LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
+  LEARNING_OPPORTUNITY_TOOL_NAMES.flag,
   "reasoning__request_mode",
   SCHEDULE_WAKEUP_TOOL_NAME,
   "resource__query",

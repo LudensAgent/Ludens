@@ -95,6 +95,8 @@ export interface GridworldConnection {
    * caller processes its acceptance. It never changes gameplay outcomes.
    */
   readonly operationDelayMs?: number;
+  /** Trap cells; entering one emits `trap_triggered`. */
+  readonly traps?: readonly { readonly x: number; readonly y: number }[];
 }
 
 export type GridworldFault =
@@ -108,6 +110,7 @@ const CONNECTION_KEYS = new Set([
   "tokenCount",
   "fault",
   "operationDelayMs",
+  "traps",
 ]);
 const FAULTS = new Set(["failed", "unknown", "timeout", "disconnect"]);
 
@@ -152,6 +155,32 @@ function readConnection(value: unknown): GridworldConnection {
       "gridworld connection.operationDelayMs must be an integer between 0 and 60000"
     );
   }
+  const rawTraps = record.traps;
+  let traps: readonly { x: number; y: number }[] | undefined;
+  if (rawTraps !== undefined) {
+    if (!Array.isArray(rawTraps)) {
+      throw new Error("gridworld connection.traps must be an array");
+    }
+    traps = rawTraps.map((entry, index) => {
+      if (
+        typeof entry !== "object" ||
+        entry === null ||
+        typeof (entry as { x?: unknown }).x !== "number" ||
+        typeof (entry as { y?: unknown }).y !== "number" ||
+        !Number.isSafeInteger((entry as { x: number }).x) ||
+        !Number.isSafeInteger((entry as { y: number }).y) ||
+        (entry as { x: number }).x < 0 ||
+        (entry as { y: number }).y < 0 ||
+        (entry as { x: number }).x >= GRIDWORLD_WIDTH ||
+        (entry as { y: number }).y >= GRIDWORLD_HEIGHT
+      ) {
+        throw new Error(`gridworld connection.traps[${index}] is invalid`);
+      }
+      const x = (entry as { x: number }).x;
+      const y = (entry as { y: number }).y;
+      return { x, y };
+    });
+  }
   const fault = record.fault;
   if (fault !== undefined && (typeof fault !== "string" || !FAULTS.has(fault))) {
     throw new Error(
@@ -163,6 +192,7 @@ function readConnection(value: unknown): GridworldConnection {
     ...(tokenCount === undefined ? {} : { tokenCount }),
     ...(fault === undefined ? {} : { fault: fault as GridworldFault }),
     ...(operationDelayMs === undefined ? {} : { operationDelayMs }),
+    ...(traps === undefined ? {} : { traps }),
   };
 }
 
@@ -173,6 +203,7 @@ interface GridworldState {
   agent: { x: number; y: number };
   inventory: Record<string, number>;
   readonly tokens: Map<string, { x: number; y: number }>;
+  readonly traps: ReadonlySet<string>;
   revision: number;
   sourceEpoch: string;
 }
@@ -206,6 +237,9 @@ function createState(connection: GridworldConnection): GridworldState {
     agent: { x: 1, y: 1 },
     inventory: {},
     tokens,
+    traps: new Set(
+      (connection.traps ?? []).map((trap) => cellKey(trap.x, trap.y))
+    ),
     revision: 0,
     sourceEpoch: "epoch-gridworld-1",
   };
@@ -319,7 +353,7 @@ function observationBatch(
 }
 
 interface RawEvent {
-  readonly type: "entity_entered" | "item_changed";
+  readonly type: "entity_entered" | "item_changed" | "trap_triggered";
   readonly summary: string;
   readonly payload: Record<string, unknown>;
 }
@@ -410,7 +444,7 @@ export class GridworldHost implements GameAdapterHost {
         gameVersion: GRIDWORLD_GAME_VERSION.value,
         extensionVersion: GRIDWORLD_RUNTIME_VERSION,
         capabilities: ["skill", "observation", "spatial", "event"],
-        eventTypes: ["entity_entered", "item_changed"],
+        eventTypes: ["entity_entered", "item_changed", "trap_triggered"],
       },
       getResourceProviders: () => [],
       getInitialContext: async () => ({
@@ -741,6 +775,17 @@ export class GridworldHost implements GameAdapterHost {
             summary: `agent entered cell ${x},${y}`,
             payload: { entityId: "agent", x, y, direction: target },
           });
+          if (this.state.traps.has(cellKey(x, y))) {
+            this.emit({
+              type: "trap_triggered",
+              summary: `agent triggered a trap at ${x},${y}`,
+              payload: {
+                cell: { x, y },
+                cause: "trap_cell",
+                damage: 1,
+              },
+            });
+          }
           this.publishObservations();
           result = base("completed", `moved ${target}`, {
             output: { result: `moved:${target}` },
@@ -882,7 +927,9 @@ export class GridworldHost implements GameAdapterHost {
       readonly sourceEpoch?: unknown;
     };
     if (
-      (event.type !== "entity_entered" && event.type !== "item_changed") ||
+      (event.type !== "entity_entered" &&
+        event.type !== "item_changed" &&
+        event.type !== "trap_triggered") ||
       typeof event.summary !== "string"
     ) {
       return null;
@@ -1027,9 +1074,29 @@ export function createGridworldAdapterModule(): GameAdapterModule {
           minimum: 0,
           maximum: 60_000,
         },
+        traps: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "integer", minimum: 0, maximum: 7 },
+              y: { type: "integer", minimum: 0, maximum: 7 },
+            },
+            required: ["x", "y"],
+            additionalProperties: false,
+          },
+        },
       },
       additionalProperties: false,
     },
+    learningSignals: [
+      {
+        eventType: "trap_triggered",
+        category: "setback",
+        severity: "severe",
+        factFields: ["cause", "damage"],
+      },
+    ],
     async createHost(input) {
       return new GridworldHost(input, readConnection(input.connection));
     },

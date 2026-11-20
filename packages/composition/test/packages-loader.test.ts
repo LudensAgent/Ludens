@@ -114,7 +114,7 @@ describe("package loader", () => {
     assert.equal(plan.baseSkills[0]?.definition.kind, "base");
     assert.match(plan.moduleDigest, /^sha256:[0-9a-f]{64}$/);
     assert.match(plan.manifestDigest, /^sha256:[0-9a-f]{64}$/);
-    assert.deepEqual(plan.integrity, { files: 12, verified: 12 });
+    assert.deepEqual(plan.integrity, { files: 13, verified: 13 });
     assert.deepEqual(plan.allowlist, { runtimeTrusted: true, approved: false });
 
     await t.test("digests are stable across plans", async () => {
@@ -336,6 +336,7 @@ describe("package loader", () => {
       );
       const outcome = await createPackageLoader().plan({
         ...REFERENCE,
+        learningSignals: undefined,
         descriptor: {
           moduleId: "@ludens/minimal",
           adapterId: "minimal",
@@ -1240,16 +1241,25 @@ describe("package loader", () => {
   it("validates learning signal declarations", async (t) => {
     const addEventContract = async (
       dir: string,
-      eventType: string | null
+      eventType: string | null,
+      fields: readonly (string | { name: string; type: string })[] = []
     ): Promise<void> => {
       await mkdir(join(dir, "assets", "events"), { recursive: true });
       const schema = {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         type: "object",
-        properties:
-          eventType === null
+        properties: {
+          ...(eventType === null
             ? { kind: { type: "string" } }
-            : { type: { enum: [eventType] } },
+            : { type: { enum: [eventType] } }),
+          ...Object.fromEntries(
+            fields.map((field) =>
+              typeof field === "string"
+                ? [field, { type: "string" }]
+                : [field.name, { type: field.type }]
+            )
+          ),
+        },
       };
       await writeFile(
         join(dir, "assets", "events", "trap.schema.json"),
@@ -1277,9 +1287,103 @@ describe("package loader", () => {
         {
           learningSignals: [
             {
+              eventType: "trap.entered",
               category: "setback",
-              eventTypes: ["trap.entered"],
-              description: "The agent entered a trap cell.",
+              severity: "severe",
+            },
+          ],
+        }
+      );
+    });
+
+    await t.test("accepts declared event fields", async () => {
+      await withPackage(
+        (dir) =>
+          addEventContract(dir, "trap.entered", [
+            { name: "cell", type: "string" },
+            { name: "damage", type: "number" },
+          ]),
+        async (module) => {
+          const outcome = await createPackageLoader().plan(module);
+          assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        },
+        {
+          learningSignals: [
+            {
+              eventType: "trap.entered",
+              category: "setback",
+              severity: "notable",
+              magnitudeField: "damage",
+              factFields: ["cell"],
+            },
+          ],
+        }
+      );
+    });
+
+    await t.test("accepts an event schema without a type enum", async () => {
+      await withPackage(
+        (dir) => addEventContract(dir, null),
+        async (module) => {
+          const outcome = await createPackageLoader().plan(module);
+          assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        },
+        { learningSignals: undefined }
+      );
+    });
+
+    await t.test("rejects non-number magnitude and non-scalar fact fields", async (t) => {
+      const cases: readonly unknown[][] = [
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "notable",
+            magnitudeField: "label",
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            factFields: ["blob"],
+          },
+        ],
+      ];
+      for (const [index, signal] of cases.entries()) {
+        await t.test(`type mismatch #${index}`, async () => {
+          await withPackage(
+            (dir) =>
+              addEventContract(dir, "x", [
+                { name: "label", type: "string" },
+                { name: "blob", type: "object" },
+              ]),
+            (module) =>
+              expectFailure(module, "asset_invalid", /learningSignals/),
+            { learningSignals: signal as never }
+          );
+        });
+      }
+    });
+
+    await t.test("accepts an integer magnitude field", async () => {
+      await withPackage(
+        (dir) =>
+          addEventContract(dir, "trap.entered", [
+            { name: "damage", type: "integer" },
+          ]),
+        async (module) => {
+          const outcome = await createPackageLoader().plan(module);
+          assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        },
+        {
+          learningSignals: [
+            {
+              eventType: "trap.entered",
+              category: "setback",
+              severity: "notable",
+              magnitudeField: "damage",
             },
           ],
         }
@@ -1294,9 +1398,9 @@ describe("package loader", () => {
         {
           learningSignals: [
             {
+              eventType: "other.event",
               category: "setback",
-              eventTypes: ["other.event"],
-              description: "The agent reported a setback.",
+              severity: "severe",
             },
           ],
         }
@@ -1309,9 +1413,9 @@ describe("package loader", () => {
         {
           learningSignals: [
             {
+              eventType: "trap.entered",
               category: "setback",
-              eventTypes: ["trap.entered"],
-              description: "The agent reported a setback.",
+              severity: "severe",
             },
           ],
         }
@@ -1320,24 +1424,85 @@ describe("package loader", () => {
 
     await t.test("rejects malformed declarations", async (t) => {
       const signals: readonly unknown[] = [
-        [{ category: "", eventTypes: ["x"], description: "d" }],
-        [{ category: "setback", eventTypes: [], description: "d" }],
-        [{ category: "setback", eventTypes: ["x", "x"], description: "d" }],
-        [{ category: "setback", eventTypes: ["x"], description: "" }],
+        [{}],
+        [{ eventType: "", category: "setback", severity: "severe" }],
+        [{ eventType: "x", category: "other", severity: "severe" }],
+        [{ eventType: "x", category: "setback", severity: "notable" }],
         [
           {
+            eventType: "x",
             category: "setback",
-            eventTypes: ["x"],
-            description: "d",
+            severity: "severe",
+            magnitudeField: "missing",
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            factFields: ["missing"],
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            factFields: ["cell", "cell"],
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
             advice: "go left",
           },
+        ],
+        [{ eventType: "x", category: "setback", severity: "info" }],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            magnitudeField: 1,
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            magnitudeField: "",
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            factFields: "cell",
+          },
+        ],
+        [
+          {
+            eventType: "x",
+            category: "setback",
+            severity: "severe",
+            factFields: [1],
+          },
+        ],
+        [
+          { eventType: "x", category: "setback", severity: "severe" },
+          { eventType: "x", category: "setback", severity: "severe" },
         ],
         ["not an object"],
       ];
       for (const [index, signal] of signals.entries()) {
         await t.test(`malformed declaration #${index}`, async () => {
           await withPackage(
-            (dir) => addEventContract(dir, "x"),
+            (dir) => addEventContract(dir, "x", ["cell"]),
             (module) =>
               expectFailure(module, "asset_invalid", /learningSignals/),
             { learningSignals: signal as never }

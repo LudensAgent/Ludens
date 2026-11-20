@@ -1,0 +1,1492 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  createEffectRevertedDetector,
+  createGenericLearningDetectorRegistrations,
+  createRecurringFailureDetector,
+  createRepeatedSuccessSequenceDetector,
+  createSetbackDetector,
+  createSkillThrashDetector,
+  LEARNING_WINDOW_MS,
+  type ExecutionFactData,
+  type ExecutionPerformer,
+  type ExecutionStatus,
+  type GameEventFactData,
+  type SetbackDeclaration,
+  type WorldChangeFactData,
+} from "@ludens/composition/learning-detectors";
+import type {
+  LearningDetector,
+  LearningDetectorContext,
+  LearningFact,
+  LearningSignal,
+} from "@ludens/composition/learning-signals";
+import type { SkillRef } from "@ludens/capabilities/contracts";
+
+const START = Date.parse("2026-11-20T00:00:00.000Z");
+const MINUTE = 60_000;
+const REF_A: SkillRef = {
+  namespace: "n",
+  skillId: "a",
+  version: "1",
+  contentHash: "ha",
+};
+const REF_B: SkillRef = {
+  namespace: "n",
+  skillId: "b",
+  version: "1",
+  contentHash: "hb",
+};
+
+function context(onlineAt: number): LearningDetectorContext {
+  return { sessionKey: "s", onlineAt, wallAt: START + onlineAt };
+}
+
+function executionFact(
+  at: number,
+  data: Partial<ExecutionFactData> & {
+    executionId: string;
+    skillRef: SkillRef;
+    runId: string;
+  }
+): LearningFact {
+  return {
+    source: "execution",
+    at,
+    data: {
+      inputSignature: "same",
+      status: "completed" as ExecutionStatus,
+      performedBy: "agent_tool" as ExecutionPerformer,
+      worldChanged: true,
+      ...data,
+    } satisfies ExecutionFactData,
+  };
+}
+
+function sessionFact(at: number, runId: string): LearningFact {
+  return { source: "session", at, data: { kind: "run_finished", runId } };
+}
+
+function worldFact(at: number, data: WorldChangeFactData): LearningFact {
+  return { source: "world_ingest", at, data };
+}
+
+function eventFact(at: number, data: GameEventFactData): LearningFact {
+  return { source: "event", at, data };
+}
+
+function feedRun(
+  detector: LearningDetector,
+  input: {
+    runId: string;
+    at: number;
+    signature: string;
+    refs: readonly SkillRef[];
+    worldChanged?: boolean;
+    status?: ExecutionStatus;
+    performedBy?: ExecutionPerformer;
+  }
+): LearningSignal[] {
+  const signals: LearningSignal[] = [];
+  input.refs.forEach((ref, index) => {
+    signals.push(
+      ...detector.onFact(
+        executionFact(input.at + index, {
+          executionId: `${input.runId}-${index}`,
+          skillRef: ref,
+          runId: input.runId,
+          inputSignature: `${input.signature}-${index}`,
+          ...(input.worldChanged === undefined
+            ? {}
+            : { worldChanged: input.worldChanged }),
+          ...(input.status === undefined ? {} : { status: input.status }),
+          ...(input.performedBy === undefined
+            ? {}
+            : { performedBy: input.performedBy }),
+        }),
+        context(input.at + index)
+      )
+    );
+  });
+  signals.push(
+    ...detector.onFact(
+      sessionFact(input.at + 100, input.runId),
+      context(input.at + 100)
+    )
+  );
+  return signals;
+}
+
+function failure(
+  detector: LearningDetector,
+  input: {
+    executionId: string;
+    at: number;
+    ref?: SkillRef;
+    errorCode?: string;
+    status?: ExecutionStatus;
+  }
+): LearningSignal[] {
+  return [
+    ...detector.onFact(
+      executionFact(input.at, {
+        executionId: input.executionId,
+        skillRef: input.ref ?? REF_A,
+        runId: "run",
+        status: input.status ?? "failed",
+        worldChanged: false,
+        errorCode: input.errorCode ?? "target_unreachable",
+      }),
+      context(input.at)
+    ),
+  ];
+}
+
+describe("learning detectors", () => {
+  it("detects the same successful sequence three times with World evidence", () => {
+    const detector = createRepeatedSuccessSequenceDetector();
+    const signals = [
+      ...feedRun(detector, {
+        runId: "r1",
+        at: 0,
+        signature: "s",
+        refs: [REF_A, REF_B],
+      }),
+      ...feedRun(detector, {
+        runId: "r2",
+        at: MINUTE,
+        signature: "s",
+        refs: [REF_A, REF_B],
+      }),
+      ...feedRun(detector, {
+        runId: "r3",
+        at: 2 * MINUTE,
+        signature: "s",
+        refs: [REF_A, REF_B],
+      }),
+    ];
+    assert.equal(signals.length, 1);
+    const signal = signals[0]!;
+    assert.equal(signal.kind, "repeated_success_sequence");
+    assert.equal(signal.severity, "notable");
+    assert.equal(signal.facts.sequenceLength, 2);
+    assert.equal(signal.facts.repetitions, 3);
+    assert.equal(signal.evidenceRefs.length, 6);
+    assert.deepEqual(signal.relatedSkills, [REF_A, REF_B]);
+  });
+
+  it("rejects repeated sequences without evidence or with failed steps", () => {
+    const cases: {
+      name: string;
+      run: (detector: LearningDetector, runId: string, at: number) => LearningSignal[];
+    }[] = [
+      {
+        name: "missing World change",
+        run: (detector, runId, at) =>
+          feedRun(detector, {
+            runId,
+            at,
+            signature: "s",
+            refs: [REF_A, REF_B],
+            worldChanged: false,
+          }),
+      },
+      {
+        name: "failed step",
+        run: (detector, runId, at) =>
+          feedRun(detector, {
+            runId,
+            at,
+            signature: "s",
+            refs: [REF_A, REF_B],
+            status: "failed",
+          }),
+      },
+      {
+        name: "one step",
+        run: (detector, runId, at) =>
+          feedRun(detector, {
+            runId,
+            at,
+            signature: "s",
+            refs: [REF_A],
+          }),
+      },
+      {
+        name: "seven steps",
+        run: (detector, runId, at) =>
+          feedRun(detector, {
+            runId,
+            at,
+            signature: "s",
+            refs: [REF_A, REF_B, REF_A, REF_B, REF_A, REF_B, REF_A],
+          }),
+      },
+      {
+        name: "standing order",
+        run: (detector, runId, at) =>
+          feedRun(detector, {
+            runId,
+            at,
+            signature: "s",
+            refs: [REF_A, REF_B],
+            performedBy: "agent_standing_order",
+          }),
+      },
+    ];
+    for (const entry of cases) {
+      const detector = createRepeatedSuccessSequenceDetector();
+      const signals = [
+        ...entry.run(detector, "r1", 0),
+        ...entry.run(detector, "r2", MINUTE),
+        ...entry.run(detector, "r3", 2 * MINUTE),
+      ];
+      assert.deepEqual(signals, [], entry.name);
+    }
+
+    const detector = createRepeatedSuccessSequenceDetector();
+    const signals = [
+      ...feedRun(detector, {
+        runId: "r1",
+        at: 0,
+        signature: "one",
+        refs: [REF_A, REF_B],
+      }),
+      ...feedRun(detector, {
+        runId: "r2",
+        at: MINUTE,
+        signature: "two",
+        refs: [REF_A, REF_B],
+      }),
+      ...feedRun(detector, {
+        runId: "r3",
+        at: 2 * MINUTE,
+        signature: "three",
+        refs: [REF_A, REF_B],
+      }),
+    ];
+    assert.deepEqual(signals, []);
+  });
+
+  it("restores the repeated sequence window", () => {
+    const first = createRepeatedSuccessSequenceDetector();
+    feedRun(first, { runId: "r1", at: 0, signature: "s", refs: [REF_A, REF_B] });
+    feedRun(first, {
+      runId: "r2",
+      at: MINUTE,
+      signature: "s",
+      refs: [REF_A, REF_B],
+    });
+    const second = createRepeatedSuccessSequenceDetector();
+    second.restore!(first.snapshot!());
+    const signals = feedRun(second, {
+      runId: "r3",
+      at: 2 * MINUTE,
+      signature: "s",
+      refs: [REF_A, REF_B],
+    });
+    assert.equal(signals.length, 1);
+  });
+
+  it("detects recurring failures and excludes cancelled or invalid inputs", () => {
+    const detector = createRecurringFailureDetector();
+    assert.deepEqual(failure(detector, { executionId: "e1", at: 0 }), []);
+    assert.deepEqual(
+      failure(detector, { executionId: "e2", at: MINUTE }),
+      []
+    );
+    const signals = failure(detector, {
+      executionId: "e3",
+      at: 2 * MINUTE,
+    });
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.kind, "recurring_failure");
+    assert.equal(signals[0]!.facts.occurrences, 3);
+    assert.equal(signals[0]!.relatedSkills?.[0]?.skillId, "a");
+
+    const ignored = createRecurringFailureDetector();
+    for (let index = 0; index < 3; index += 1) {
+      assert.deepEqual(
+        failure(ignored, {
+          executionId: `c${index}`,
+          at: index * MINUTE,
+          status: "cancelled",
+        }),
+        []
+      );
+      assert.deepEqual(
+        failure(ignored, {
+          executionId: `i${index}`,
+          at: index * MINUTE,
+          errorCode: "invalid_arguments",
+        }),
+        []
+      );
+    }
+
+    const differentCodes = createRecurringFailureDetector();
+    failure(differentCodes, { executionId: "x1", at: 0, errorCode: "x" });
+    failure(differentCodes, { executionId: "x2", at: 1, errorCode: "x" });
+    assert.deepEqual(
+      failure(differentCodes, {
+        executionId: "y1",
+        at: 2,
+        errorCode: "y",
+      }),
+      []
+    );
+
+    const outside = createRecurringFailureDetector();
+    failure(outside, { executionId: "o1", at: 0 });
+    failure(outside, { executionId: "o2", at: 10 * MINUTE });
+    assert.deepEqual(
+      failure(outside, {
+        executionId: "o3",
+        at: LEARNING_WINDOW_MS + MINUTE,
+      }),
+      []
+    );
+  });
+
+  it("restores recurring failure windows", () => {
+    const first = createRecurringFailureDetector();
+    failure(first, { executionId: "e1", at: 0 });
+    failure(first, { executionId: "e2", at: MINUTE });
+    const second = createRecurringFailureDetector();
+    second.restore!(first.snapshot!());
+    assert.equal(
+      failure(second, { executionId: "e3", at: 2 * MINUTE }).length,
+      1
+    );
+  });
+
+  it("detects an effect reverted twice when the forward change came from an execution", () => {
+    const detector = createEffectRevertedDetector();
+    const change = (
+      at: number,
+      previousValue: string,
+      value: string,
+      executionId?: string
+    ): LearningFact =>
+      worldFact(at, {
+        subjectKey: "agent",
+        propertyKey: "position",
+        previousValue,
+        value,
+        ...(executionId === undefined ? {} : { executionId }),
+        revision: `r${at}`,
+      });
+    assert.deepEqual(detector.onFact(change(0, "A", "B", "e1"), context(0)), []);
+    assert.deepEqual(detector.onFact(change(MINUTE, "B", "A"), context(MINUTE)), []);
+    assert.deepEqual(
+      detector.onFact(change(2 * MINUTE, "A", "B", "e2"), context(2 * MINUTE)),
+      []
+    );
+    const signals = detector.onFact(
+      change(3 * MINUTE, "B", "A"),
+      context(3 * MINUTE)
+    );
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.kind, "effect_reverted");
+    assert.equal(signals[0]!.facts.reverts, 2);
+    assert.ok(
+      signals[0]!.evidenceRefs.some(
+        (ref) => ref.type === "execution" && ref.executionId === "e1"
+      )
+    );
+
+    const uncorrelated = createEffectRevertedDetector();
+    uncorrelated.onFact(change(0, "A", "B"), context(0));
+    uncorrelated.onFact(change(MINUTE, "B", "A"), context(MINUTE));
+    uncorrelated.onFact(change(2 * MINUTE, "A", "B"), context(2 * MINUTE));
+    assert.deepEqual(
+      uncorrelated.onFact(change(3 * MINUTE, "B", "A"), context(3 * MINUTE)),
+      []
+    );
+  });
+
+  it("restores reverted windows", () => {
+    const first = createEffectRevertedDetector();
+    const change = (
+      at: number,
+      previousValue: string,
+      value: string,
+      executionId?: string
+    ): LearningFact =>
+      worldFact(at, {
+        subjectKey: "agent",
+        propertyKey: "position",
+        previousValue,
+        value,
+        ...(executionId === undefined ? {} : { executionId }),
+      });
+    first.onFact(change(0, "A", "B", "e1"), context(0));
+    first.onFact(change(MINUTE, "B", "A"), context(MINUTE));
+    const second = createEffectRevertedDetector();
+    second.restore!(first.snapshot!());
+    second.onFact(change(2 * MINUTE, "A", "B", "e2"), context(2 * MINUTE));
+    assert.equal(
+      second.onFact(change(3 * MINUTE, "B", "A"), context(3 * MINUTE)).length,
+      1
+    );
+  });
+
+  it("detects alternating skill thrash once per Run and pair", () => {
+    const detector = createSkillThrashDetector();
+    const step = (index: number, ref: SkillRef): readonly LearningSignal[] =>
+      detector.onFact(
+        executionFact(index, {
+          executionId: `e${index}`,
+          skillRef: ref,
+          runId: "r",
+        }),
+        context(index)
+      );
+    assert.deepEqual(step(0, REF_A), []);
+    assert.deepEqual(step(1, REF_B), []);
+    assert.deepEqual(step(2, REF_A), []);
+    const signals = step(3, REF_B);
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.kind, "skill_thrash");
+    assert.equal(signals[0]!.facts.transitions, 3);
+    assert.deepEqual(step(4, REF_A), []);
+    assert.deepEqual(step(5, REF_B), []);
+
+    const notAlternating = createSkillThrashDetector();
+    const step2 = (index: number, ref: SkillRef): readonly LearningSignal[] =>
+      notAlternating.onFact(
+        executionFact(index, {
+          executionId: `e${index}`,
+          skillRef: ref,
+          runId: "r",
+        }),
+        context(index)
+      );
+    step2(0, REF_A);
+    step2(1, REF_B);
+    step2(2, REF_A);
+    assert.deepEqual(step2(3, REF_A), []);
+
+    const failed = createSkillThrashDetector();
+    const failedStep = (index: number, ref: SkillRef): readonly LearningSignal[] =>
+      failed.onFact(
+        executionFact(index, {
+          executionId: `f${index}`,
+          skillRef: ref,
+          runId: "r",
+          status: "failed",
+          worldChanged: false,
+        }),
+        context(index)
+      );
+    failedStep(0, REF_A);
+    failedStep(1, REF_B);
+    failedStep(2, REF_A);
+    assert.equal(failedStep(3, REF_B).length, 1);
+
+    const cancelled = createSkillThrashDetector();
+    const cancelledStep = (
+      index: number,
+      ref: SkillRef
+    ): readonly LearningSignal[] =>
+      cancelled.onFact(
+        executionFact(index, {
+          executionId: `c${index}`,
+          skillRef: ref,
+          runId: "r",
+          status: "cancelled",
+        }),
+        context(index)
+      );
+    cancelledStep(0, REF_A);
+    cancelledStep(1, REF_B);
+    cancelledStep(2, REF_A);
+    assert.deepEqual(cancelledStep(3, REF_B), []);
+  });
+
+  it("restores thrash state", () => {
+    const first = createSkillThrashDetector();
+    for (const [index, ref] of [REF_A, REF_B, REF_A].entries()) {
+      first.onFact(
+        executionFact(index, {
+          executionId: `e${index}`,
+          skillRef: ref,
+          runId: "r",
+        }),
+        context(index)
+      );
+    }
+    const second = createSkillThrashDetector();
+    second.restore!(first.snapshot!());
+    assert.equal(
+      second.onFact(
+        executionFact(3, {
+          executionId: "e3",
+          skillRef: REF_B,
+          runId: "r",
+        }),
+        context(3)
+      ).length,
+      1
+    );
+  });
+
+  it("reports declared severe setbacks immediately", () => {
+    const declarations: SetbackDeclaration[] = [
+      {
+        eventType: "player.died",
+        category: "setback",
+        severity: "severe",
+        factFields: ["cause", "dimension"],
+      },
+      {
+        eventType: "health.changed",
+        category: "setback",
+        severity: "notable",
+        magnitudeField: "healthLost",
+        factFields: ["source"],
+      },
+    ];
+    const detector = createSetbackDetector({ declarations });
+    const signals = detector.onFact(
+      eventFact(0, {
+        eventId: "e1",
+        type: "player.died",
+        fields: { cause: "fall", dimension: "overworld", extra: "ignored" },
+      }),
+      context(0)
+    );
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.severity, "severe");
+    assert.equal(signals[0]!.source, "adapter_declared");
+    assert.deepEqual(signals[0]!.facts, {
+      eventType: "player.died",
+      cause: "fall",
+      dimension: "overworld",
+    });
+    assert.deepEqual(signals[0]!.evidenceRefs, [
+      { type: "event", eventId: "e1" },
+    ]);
+  });
+
+  it("uses the pain meter for notable setbacks", () => {
+    const declarations: SetbackDeclaration[] = [
+      {
+        eventType: "health.changed",
+        category: "setback",
+        severity: "notable",
+        magnitudeField: "healthLost",
+        factFields: ["source"],
+      },
+    ];
+    const detector = createSetbackDetector({ declarations });
+    const feed = (at: number, healthLost: unknown): readonly LearningSignal[] =>
+      detector.onFact(
+        eventFact(at, {
+          eventId: `e${at}`,
+          type: "health.changed",
+          fields: { healthLost, source: "mob" },
+        }),
+        context(at)
+      );
+    for (let index = 0; index < 4; index += 1) {
+      assert.deepEqual(feed(index, 10), []);
+    }
+    const spike = feed(4, 100);
+    assert.equal(spike.length, 1);
+    assert.equal(spike[0]!.severity, "notable");
+    assert.equal(spike[0]!.facts.magnitude, 100);
+    assert.equal(spike[0]!.facts.source, "mob");
+    assert.ok((spike[0]!.facts.baseline as number) > 0);
+
+    const flat = createSetbackDetector({ declarations });
+    const feedFlat = (at: number, healthLost: unknown): readonly LearningSignal[] =>
+      flat.onFact(
+        eventFact(at, {
+          eventId: `f${at}`,
+          type: "health.changed",
+          fields: { healthLost },
+        }),
+        context(at)
+      );
+    for (let index = 0; index < 4; index += 1) {
+      feedFlat(index, 10);
+    }
+    assert.deepEqual(feedFlat(4, 11), []);
+    assert.deepEqual(feedFlat(5, "not-a-number"), []);
+
+    // A notable declaration without a magnitude cannot feed the pain meter;
+    // F3a-T5 rejects it at install time.
+    const withoutMagnitude = createSetbackDetector({
+      declarations: [
+        {
+          eventType: "hunger.high",
+          category: "setback",
+          severity: "notable",
+        },
+      ],
+    });
+    assert.deepEqual(
+      withoutMagnitude.onFact(
+        eventFact(0, {
+          eventId: "h1",
+          type: "hunger.high",
+          fields: {},
+        }),
+        context(0)
+      ),
+      []
+    );
+  });
+
+  it("ignores undeclared or malformed events", () => {
+    const detector = createSetbackDetector({
+      declarations: [
+        {
+          eventType: "player.died",
+          category: "setback",
+          severity: "severe",
+        },
+      ],
+    });
+    assert.deepEqual(
+      detector.onFact(
+        eventFact(0, { eventId: "e1", type: "unknown", fields: {} }),
+        context(0)
+      ),
+      []
+    );
+    assert.deepEqual(
+      detector.onFact(
+        { source: "event", at: 0, data: null },
+        context(0)
+      ),
+      []
+    );
+    assert.deepEqual(
+      detector.onFact(
+        { source: "event", at: 0, data: { eventId: "e", type: "player.died" } },
+        context(0)
+      ),
+      []
+    );
+  });
+
+  it("restores setback pain baselines", () => {
+    const declarations: SetbackDeclaration[] = [
+      {
+        eventType: "health.changed",
+        category: "setback",
+        severity: "notable",
+        magnitudeField: "healthLost",
+      },
+    ];
+    const first = createSetbackDetector({ declarations });
+    for (let index = 0; index < 4; index += 1) {
+      first.onFact(
+        eventFact(index, {
+          eventId: `e${index}`,
+          type: "health.changed",
+          fields: { healthLost: 10 },
+        }),
+        context(index)
+      );
+    }
+    const second = createSetbackDetector({ declarations });
+    second.restore!(first.snapshot!());
+    assert.equal(
+      second.onFact(
+        eventFact(4, {
+          eventId: "e4",
+          type: "health.changed",
+          fields: { healthLost: 100 },
+        }),
+        context(4)
+      ).length,
+      1
+    );
+  });
+
+  it("ignores malformed execution and world facts", () => {
+    const valid = {
+      executionId: "e",
+      skillRef: REF_A,
+      runId: "r",
+      inputSignature: "s",
+      status: "completed",
+      performedBy: "agent_tool",
+      worldChanged: true,
+    };
+    const malformed: LearningFact[] = [
+      { source: "world_ingest", at: 0, data: null },
+      { source: "execution", at: 0, data: null },
+      { source: "execution", at: 0, data: { ...valid, performedBy: "bad" } },
+      { source: "execution", at: 0, data: { ...valid, errorCode: 1 } },
+      { source: "execution", at: 0, data: { ...valid, skillRef: {} } },
+      { source: "execution", at: 0, data: { ...valid, status: "unknown" } },
+      { source: "execution", at: 0, data: { ...valid, inputSignature: "" } },
+      { source: "session", at: 0, data: null },
+      { source: "session", at: 0, data: { kind: "other" } },
+    ];
+    const detectors = [
+      createRepeatedSuccessSequenceDetector(),
+      createRecurringFailureDetector(),
+      createSkillThrashDetector(),
+    ];
+    for (const detector of detectors) {
+      for (const fact of malformed) {
+        assert.deepEqual(detector.onFact(fact, context(0)), [], detector.id);
+      }
+    }
+
+    const effect = createEffectRevertedDetector();
+    assert.deepEqual(
+      effect.onFact({ source: "execution", at: 0, data: null }, context(0)),
+      []
+    );
+    assert.deepEqual(
+      effect.onFact({ source: "world_ingest", at: 0, data: null }, context(0)),
+      []
+    );
+    assert.deepEqual(
+      effect.onFact(
+        worldFact(0, {
+          subjectKey: 1 as never,
+          propertyKey: "p",
+          previousValue: 0,
+          value: 1,
+        }),
+        context(0)
+      ),
+      []
+    );
+    assert.deepEqual(
+      effect.onFact(
+        worldFact(0, {
+          subjectKey: "s",
+          propertyKey: "p",
+          previousValue: 0,
+          value: 1,
+          executionId: 1 as never,
+        }),
+        context(0)
+      ),
+      []
+    );
+    assert.deepEqual(
+      effect.onFact(
+        worldFact(0, {
+          subjectKey: "s",
+          propertyKey: "p",
+          previousValue: 0,
+          value: 1,
+          revision: 1 as never,
+        }),
+        context(0)
+      ),
+      []
+    );
+
+    const setback = createSetbackDetector({
+      declarations: [
+        { eventType: "player.died", category: "setback", severity: "severe" },
+      ],
+    });
+    for (const data of [
+      null,
+      { eventId: 1, type: "player.died", fields: {} },
+      { eventId: "e", type: 1, fields: {} },
+      { eventId: "e", type: "player.died", fields: "no" },
+    ]) {
+      assert.deepEqual(
+        setback.onFact({ source: "event", at: 0, data }, context(0)),
+        []
+      );
+    }
+  });
+
+  it("prunes old successful sequences and closes a run when the next starts", () => {
+    const detector = createRepeatedSuccessSequenceDetector();
+    feedRun(detector, {
+      runId: "r1",
+      at: 0,
+      signature: "s",
+      refs: [REF_A, REF_B],
+    });
+    feedRun(detector, {
+      runId: "r2",
+      at: 20 * MINUTE,
+      signature: "s",
+      refs: [REF_A, REF_B],
+    });
+    const signals = feedRun(detector, {
+      runId: "r3",
+      at: 41 * MINUTE,
+      signature: "s",
+      refs: [REF_A, REF_B],
+    });
+    assert.deepEqual(signals, []);
+
+    const boundary = createRepeatedSuccessSequenceDetector();
+    boundary.onFact(
+      executionFact(0, { executionId: "a0", skillRef: REF_A, runId: "r1" }),
+      context(0)
+    );
+    boundary.onFact(
+      executionFact(1, { executionId: "a1", skillRef: REF_B, runId: "r1" }),
+      context(1)
+    );
+    boundary.onFact(
+      executionFact(2, { executionId: "b0", skillRef: REF_A, runId: "r2" }),
+      context(2)
+    );
+    boundary.onFact(
+      executionFact(3, { executionId: "b1", skillRef: REF_B, runId: "r2" }),
+      context(3)
+    );
+    assert.deepEqual(boundary.onFact(sessionFact(4, "r2"), context(4)), []);
+
+    const brokenStart = createRepeatedSuccessSequenceDetector();
+    brokenStart.onFact(
+      executionFact(0, { executionId: "c0", skillRef: REF_A, runId: "r1" }),
+      context(0)
+    );
+    brokenStart.onFact(
+      executionFact(1, { executionId: "c1", skillRef: REF_B, runId: "r1" }),
+      context(1)
+    );
+    assert.deepEqual(
+      brokenStart.onFact(
+        executionFact(2, {
+          executionId: "c2",
+          skillRef: REF_A,
+          runId: "r2",
+          status: "failed",
+          worldChanged: false,
+        }),
+        context(2)
+      ),
+      []
+    );
+    assert.deepEqual(
+      brokenStart.onFact(sessionFact(3, "r2"), context(3)),
+      []
+    );
+  });
+
+  it("bounds fact fields and unique Skills", () => {
+    const declaration: SetbackDeclaration = {
+      eventType: "player.died",
+      category: "setback",
+      severity: "severe",
+      factFields: [
+        "cause",
+        "flag",
+        "count",
+        ...Array.from({ length: 20 }, (_, index) => `field${index}`),
+      ],
+    };
+    const detector = createSetbackDetector({ declarations: [declaration] });
+    const signals = detector.onFact(
+      eventFact(0, {
+        eventId: "e",
+        type: "player.died",
+        fields: {
+          cause: "x".repeat(300),
+          flag: true,
+          count: 5,
+          ...Object.fromEntries(
+            Array.from({ length: 20 }, (_, index) => [`field${index}`, index])
+          ),
+        },
+      }),
+      context(0)
+    );
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]!.facts.cause, "x".repeat(200));
+    assert.equal(signals[0]!.facts.flag, true);
+    assert.equal(signals[0]!.facts.count, 5);
+    assert.ok(Object.keys(signals[0]!.facts).length <= 16);
+
+    const refs = [
+      REF_A,
+      REF_B,
+      { ...REF_A, skillId: "c" },
+      { ...REF_A, skillId: "d" },
+    ];
+    const repeated = createRepeatedSuccessSequenceDetector();
+    for (const runId of ["r1", "r2", "r3"]) {
+      refs.forEach((ref, index) => {
+        repeated.onFact(
+          executionFact(index, {
+            executionId: `${runId}-${index}`,
+            skillRef: ref,
+            runId,
+          }),
+          context(index)
+        );
+      });
+    }
+    const final = repeated.onFact(sessionFact(4, "r3"), context(4));
+    assert.equal(final.length, 1);
+    assert.equal(final[0]!.relatedSkills?.length, 3);
+  });
+
+  it("rejects malformed detector snapshot entries", () => {
+    const repeated = createRepeatedSuccessSequenceDetector();
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: "r",
+          steps: [{ skillRef: {}, inputSignature: "s", executionId: "e" }],
+          broken: false,
+          window: [],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: null,
+          steps: [],
+          broken: false,
+          window: [
+            { signature: "s", at: 0, executionIds: [], skills: [{}] },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () => repeated.restore!({ runId: 1, steps: [], window: [] }),
+      Error
+    );
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: null,
+          steps: [{ skillRef: REF_A, inputSignature: 1, executionId: "e" }],
+          window: [],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: null,
+          steps: [],
+          broken: false,
+          window: [
+            { signature: "s", at: 0, executionIds: [1], skills: [] },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: null,
+          steps: [],
+          broken: false,
+          window: [
+            { signature: 1, at: 0, executionIds: [], skills: [] },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        repeated.restore!({
+          runId: null,
+          steps: [],
+          broken: false,
+          window: [
+            { signature: "s", at: "x", executionIds: [], skills: [] },
+          ],
+        }),
+      Error
+    );
+    const recurring = createRecurringFailureDetector();
+    assert.throws(() => recurring.restore!({ entries: [null] }), Error);
+    assert.throws(
+      () =>
+        recurring.restore!({
+          entries: [
+            { key: "k", skillRef: {}, errorCode: "e", ats: [], executionIds: [] },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        recurring.restore!({
+          entries: [
+            {
+              key: "k",
+              skillRef: REF_A,
+              errorCode: 1,
+              ats: [],
+              executionIds: [],
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        recurring.restore!({
+          entries: [
+            {
+              key: "k",
+              skillRef: REF_A,
+              errorCode: "e",
+              ats: ["bad"],
+              executionIds: [],
+            },
+          ],
+        }),
+      Error
+    );
+    const effect = createEffectRevertedDetector();
+    assert.throws(() => effect.restore!({ entries: [null] }), Error);
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: [{ value: 1, at: "bad" }],
+              reverts: [],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    const thrash = createSkillThrashDetector();
+    assert.throws(() => thrash.restore!({ runs: [null] }), Error);
+    assert.throws(
+      () =>
+        thrash.restore!({
+          runs: [
+            {
+              key: "r",
+              steps: [{ skillRef: {}, executionId: "e" }],
+              emitted: [],
+              lastAt: 0,
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        thrash.restore!({
+          runs: [{ key: "r", steps: [], emitted: [], lastAt: "bad" }],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        thrash.restore!({
+          runs: [{ key: "r", steps: [], emitted: [1], lastAt: 0 }],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        thrash.restore!({
+          runs: [{ key: "r", steps: [null], emitted: [], lastAt: 0 }],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: [{ value: 1, at: 0, executionId: 1 }],
+              reverts: [],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: [{ value: 1, at: "bad", executionId: "e" }],
+              reverts: [],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: [null],
+              reverts: [],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: null,
+              reverts: [],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        effect.restore!({
+          entries: [
+            {
+              key: "k",
+              values: [],
+              reverts: ["bad"],
+              executionIds: [],
+              revisions: [],
+            },
+          ],
+        }),
+      Error
+    );
+    const setback = createSetbackDetector({ declarations: [] });
+    assert.throws(() => setback.restore!({ entries: [null] }), Error);
+    assert.throws(
+      () =>
+        setback.restore!({
+          entries: [{ key: "k", count: -1, mean: 0, variance: 0 }],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        setback.restore!({
+          entries: [{ key: "k", count: 0, mean: "x", variance: 0 }],
+        }),
+      Error
+    );
+    assert.throws(
+      () =>
+        setback.restore!({
+          entries: [{ key: "k", count: 0, mean: 0, variance: -1 }],
+        }),
+      Error
+    );
+  });
+
+  it("bounds strings and derived setback facts", () => {
+    const long = "x".repeat(300);
+    const recurring = createRecurringFailureDetector();
+    let recurringSignal: readonly LearningSignal[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      recurringSignal = failure(recurring, {
+        executionId: `e${index}`,
+        at: index,
+        errorCode: long,
+      });
+    }
+    assert.equal(recurringSignal[0]!.facts.errorCode, long.slice(0, 200));
+
+    const thrash = createSkillThrashDetector();
+    let thrashSignal: readonly LearningSignal[] = [];
+    for (const [index, ref] of [REF_A, REF_B, REF_A, REF_B].entries()) {
+      thrashSignal = thrash.onFact(
+        executionFact(index, {
+          executionId: `t${index}`,
+          skillRef: ref,
+          runId: long,
+        }),
+        context(index)
+      );
+    }
+    assert.equal(thrashSignal[0]!.facts.run, long.slice(0, 200));
+
+    const effect = createEffectRevertedDetector();
+    const change = (
+      at: number,
+      previousValue: string,
+      value: string,
+      executionId?: string
+    ): LearningFact =>
+      worldFact(at, {
+        subjectKey: long,
+        propertyKey: "p",
+        previousValue,
+        value,
+        ...(executionId === undefined ? {} : { executionId }),
+      });
+    effect.onFact(change(0, "A", "B", "e1"), context(0));
+    effect.onFact(change(1, "B", "A"), context(1));
+    effect.onFact(change(2, "A", "B", "e2"), context(2));
+    const effectSignal = effect.onFact(change(3, "B", "A"), context(3));
+    assert.equal(effectSignal[0]!.facts.subject, long.slice(0, 200));
+
+    const factFields = Array.from(
+      { length: 15 },
+      (_, index) => `field${index}`
+    );
+    const setback = createSetbackDetector({
+      declarations: [
+        {
+          eventType: "health.changed",
+          category: "setback",
+          severity: "notable",
+          magnitudeField: "healthLost",
+          factFields,
+        },
+      ],
+    });
+    let setbackSignal: readonly LearningSignal[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      setbackSignal = setback.onFact(
+        eventFact(index, {
+          eventId: `s${index}`,
+          type: "health.changed",
+          fields: {
+            healthLost: index === 4 ? 100 : 10,
+            ...Object.fromEntries(
+              factFields.map((field) => [field, field])
+            ),
+          },
+        }),
+        context(index)
+      );
+    }
+    assert.equal(setbackSignal.length, 1);
+    assert.equal(setbackSignal[0]!.facts.magnitude, 100);
+    assert.ok(Object.keys(setbackSignal[0]!.facts).length <= 16);
+  });
+
+  it("compares structured World values structurally", () => {
+    const detector = createEffectRevertedDetector();
+    const change = (
+      at: number,
+      previousValue: unknown,
+      value: unknown,
+      executionId?: string
+    ): LearningFact =>
+      worldFact(at, {
+        subjectKey: "agent",
+        propertyKey: "position",
+        previousValue,
+        value,
+        ...(executionId === undefined ? {} : { executionId }),
+      });
+    detector.onFact(change(0, { x: 1 }, { x: 2 }, "e1"), context(0));
+    detector.onFact(change(1, { x: 2 }, { x: 1 }), context(1));
+    detector.onFact(change(2, { x: 1 }, { x: 2 }, "e2"), context(2));
+    assert.equal(
+      detector.onFact(change(3, { x: 2 }, { x: 1 }), context(3)).length,
+      1
+    );
+
+    const cyclicLeft: Record<string, unknown> = {};
+    cyclicLeft.self = cyclicLeft;
+    const cyclicRight: Record<string, unknown> = {};
+    cyclicRight.self = cyclicRight;
+    assert.deepEqual(
+      detector.onFact(change(4, cyclicLeft, { x: 1 }, "e3"), context(4)),
+      []
+    );
+    assert.deepEqual(
+      detector.onFact(change(5, { x: 1 }, cyclicRight), context(5)),
+      []
+    );
+  });
+
+  it("caps the number of tracked detector keys", () => {
+    const recurring = createRecurringFailureDetector();
+    for (let index = 0; index < 257; index += 1) {
+      recurring.onFact(
+        executionFact(0, {
+          executionId: `e${index}`,
+          skillRef: { ...REF_A, skillId: `s${index}` },
+          runId: "r",
+          status: "failed",
+          worldChanged: false,
+          errorCode: "code",
+        }),
+        context(0)
+      );
+    }
+    const snapshot = recurring.snapshot!() as { entries: unknown[] };
+    assert.equal(snapshot.entries.length, 256);
+  });
+
+  it("caps the emitted thrash pairs per Run", () => {
+    const thrash = createSkillThrashDetector();
+    let index = 0;
+    for (let pair = 0; pair < 17; pair += 1) {
+      const a = { ...REF_A, skillId: `a${pair}` };
+      const b = { ...REF_B, skillId: `b${pair}` };
+      for (const ref of [a, b, a, b]) {
+        thrash.onFact(
+          executionFact(index, {
+            executionId: `e${index}`,
+            skillRef: ref,
+            runId: "r",
+          }),
+          context(index)
+        );
+        index += 1;
+      }
+    }
+    const snapshot = thrash.snapshot!() as { runs: { emitted: string[] }[] };
+    assert.equal(snapshot.runs[0]!.emitted.length, 16);
+  });
+
+  it("prunes detector state outside the online window", () => {
+    const recurring = createRecurringFailureDetector();
+    recurring.onFact(
+      executionFact(0, {
+        executionId: "e1",
+        skillRef: REF_A,
+        runId: "r",
+        status: "failed",
+        worldChanged: false,
+        errorCode: "code",
+      }),
+      context(0)
+    );
+    recurring.onFact(
+      executionFact(LEARNING_WINDOW_MS + MINUTE, {
+        executionId: "e2",
+        skillRef: REF_B,
+        runId: "r",
+        status: "failed",
+        worldChanged: false,
+        errorCode: "code",
+      }),
+      context(LEARNING_WINDOW_MS + MINUTE)
+    );
+    assert.equal(
+      (recurring.snapshot!() as { entries: unknown[] }).entries.length,
+      1
+    );
+
+    const thrash = createSkillThrashDetector();
+    thrash.onFact(
+      executionFact(0, {
+        executionId: "t1",
+        skillRef: REF_A,
+        runId: "r1",
+      }),
+      context(0)
+    );
+    thrash.onFact(
+      executionFact(LEARNING_WINDOW_MS + MINUTE, {
+        executionId: "t2",
+        skillRef: REF_B,
+        runId: "r2",
+      }),
+      context(LEARNING_WINDOW_MS + MINUTE)
+    );
+    assert.equal(
+      (thrash.snapshot!() as { runs: unknown[] }).runs.length,
+      1
+    );
+
+    const effect = createEffectRevertedDetector();
+    effect.onFact(
+      worldFact(0, {
+        subjectKey: "a",
+        propertyKey: "p",
+        previousValue: 0,
+        value: 1,
+      }),
+      context(0)
+    );
+    effect.onFact(
+      worldFact(LEARNING_WINDOW_MS + MINUTE, {
+        subjectKey: "b",
+        propertyKey: "p",
+        previousValue: 0,
+        value: 1,
+      }),
+      context(LEARNING_WINDOW_MS + MINUTE)
+    );
+    assert.equal(
+      (effect.snapshot!() as { entries: unknown[] }).entries.length,
+      1
+    );
+  });
+
+  it("provides stable registrations and rejects malformed snapshots", () => {
+    const registrations = createGenericLearningDetectorRegistrations();
+    assert.deepEqual(
+      registrations.map((entry) => entry.id),
+      ["repeated-success-sequence", "recurring-failure", "skill-thrash"]
+    );
+    const withWorld = createGenericLearningDetectorRegistrations({
+      worldCapable: true,
+    });
+    assert.deepEqual(
+      withWorld.map((entry) => entry.id),
+      [
+        "repeated-success-sequence",
+        "recurring-failure",
+        "effect-reverted",
+        "skill-thrash",
+      ]
+    );
+    const withSetbacks = createGenericLearningDetectorRegistrations({
+      worldCapable: true,
+      setbacks: [
+        { eventType: "player.died", category: "setback", severity: "severe" },
+      ],
+    });
+    assert.deepEqual(
+      withSetbacks.map((entry) => entry.id),
+      [
+        "repeated-success-sequence",
+        "recurring-failure",
+        "effect-reverted",
+        "skill-thrash",
+        "setback",
+      ]
+    );
+    assert.deepEqual(
+      withSetbacks.map((entry) => entry.create("session").id),
+      withSetbacks.map((entry) => entry.id)
+    );
+
+    const detectors = [
+      createRepeatedSuccessSequenceDetector(),
+      createRecurringFailureDetector(),
+      createEffectRevertedDetector(),
+      createSkillThrashDetector(),
+      createSetbackDetector({ declarations: [] }),
+    ];
+    for (const detector of detectors) {
+      assert.throws(() => detector.restore!(null), Error, detector.id);
+      assert.throws(() => detector.restore!([]), Error, detector.id);
+    }
+  });
+});

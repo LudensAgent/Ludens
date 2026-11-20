@@ -42,6 +42,31 @@ import {
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
+  createFileLearningOpportunityStore,
+  createLearningSignalHub,
+  type LearningDeliverable,
+  type LearningSignalHub,
+} from "@ludens/composition/learning-signals";
+import {
+  createGenericLearningDetectorRegistrations,
+  type SetbackDeclaration,
+} from "@ludens/composition/learning-detectors";
+import {
+  createRegistryLearningDetectorRegistrations,
+  createSkillLifecycleReader,
+  type SkillLifecycleReader,
+} from "@ludens/composition/skill-lifecycle";
+import {
+  createLearningEventSource,
+  createLearningToolPackage,
+  createLearningTools,
+  learningContextSignals,
+  LEARNING_TAIL_DRAIN_LIMIT,
+  type LearningEventSource,
+} from "@ludens/composition/learning-tools";
+import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import type { RegistryContext } from "@ludens/capabilities/registry";
+import {
   createToolAccessPolicy,
   DEFAULT_ALLOWED_TOOLS,
 } from "@ludens/composition/access-policy";
@@ -169,6 +194,8 @@ export interface SessionServiceOptions {
   readonly generateId?: (prefix: string) => string;
   /** Bound for waiting on an active Run before pausing. Defaults to 30 s. */
   readonly pauseTimeoutMs?: number;
+  /** Reports a learning fact/delivery failure without changing the Run. */
+  readonly onLearningError?: (sessionKey: string, error: unknown) => void;
 }
 
 export interface PauseOptions {
@@ -208,6 +235,12 @@ export interface SessionService {
   lastModeDecision(sessionKey: string): ModeChangeRecord | null;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
+  /**
+   * Polls registry lifecycle facts, drains passive opportunities into the
+   * next Run's signal queue, and emits severe opportunities. Called by the
+   * Driver before deciding whether to run.
+   */
+  flushLearning?(sessionKey: string): Promise<void>;
   /** Notifies the Driver when a standing-order result should be reported. */
   subscribeReflexTriggers(
     sessionKey: string,
@@ -233,8 +266,19 @@ export interface SessionService {
   close(): Promise<void>;
 }
 
+interface LearningRuntime {
+  readonly hub: LearningSignalHub;
+  readonly eventSource: LearningEventSource;
+  readonly reader?: SkillLifecycleReader;
+  readonly observationValues: Map<string, unknown>;
+  readonly executionWorldStart: Map<string, number>;
+  observationCount: number;
+  pendingWakeups: LearningDeliverable[];
+}
+
 interface LiveSession {
   readonly handle: SessionRuntimeHandle;
+  readonly learning?: LearningRuntime;
   readonly host: GameAdapterHost;
   readonly spec: PersistedSessionSpec;
   readonly profile: AgentProfile;
@@ -347,6 +391,52 @@ function recordedAt(
     updatedAt: at,
     lastObservedAt: at,
   };
+}
+
+function isStandingOrderOrigin(toolCallId: string | undefined): boolean {
+  return (
+    toolCallId?.startsWith("agent_standing_order:") === true ||
+    toolCallId?.startsWith("standing:") === true
+  );
+}
+
+function readSetbackDeclarations(value: unknown): SetbackDeclaration[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const declarations: SetbackDeclaration[] = [];
+  for (const entry of value) {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      (entry as { readonly category?: unknown }).category !== "setback" ||
+      typeof (entry as { readonly eventType?: unknown }).eventType !==
+        "string" ||
+      ((entry as { readonly severity?: unknown }).severity !== "notable" &&
+        (entry as { readonly severity?: unknown }).severity !== "severe")
+    ) {
+      continue;
+    }
+    const record = entry as {
+      readonly eventType: string;
+      readonly category: "setback";
+      readonly severity: "notable" | "severe";
+      readonly magnitudeField?: string;
+      readonly factFields?: readonly string[];
+    };
+    declarations.push({
+      eventType: record.eventType,
+      category: "setback",
+      severity: record.severity,
+      ...(record.magnitudeField === undefined
+        ? {}
+        : { magnitudeField: record.magnitudeField }),
+      ...(record.factFields === undefined
+        ? {}
+        : { factFields: record.factFields }),
+    });
+  }
+  return declarations;
 }
 
 export function createSessionService(
@@ -633,6 +723,64 @@ export function createSessionService(
             documents: [],
           }
         : undefined;
+      const setbacks = readSetbackDeclarations(
+        moduleEntry.module.learningSignals
+      );
+      const learningHub = createLearningSignalHub({
+        clock,
+        store: createFileLearningOpportunityStore({
+          dataDir: options.dataDir,
+        }),
+      });
+      for (const registration of [
+        ...createGenericLearningDetectorRegistrations({
+          worldCapable: host.subscribeObservations !== undefined,
+          ...(setbacks.length === 0 ? {} : { setbacks }),
+        }),
+        ...createRegistryLearningDetectorRegistrations(),
+      ]) {
+        learningHub.registerDetector(registration);
+      }
+      const learningEventSource = createLearningEventSource({
+        gameId: moduleEntry.gameId,
+        clock,
+      });
+      const learningNamespaces = [...spec.grants.allowedNamespaces];
+      const learningReader =
+        learningNamespaces.length === 0
+          ? undefined
+          : createSkillLifecycleReader({
+              registry: options.stores.registry,
+              context: {
+                actorId: "composition-learning",
+                source: "composition",
+                permissions: [
+                  "registry.read",
+                  "registry.candidate.read",
+                  "registry.evidence.validation",
+                  "registry.evidence.trial",
+                ],
+                readableNamespaces: learningNamespaces,
+              },
+              namespaces: learningNamespaces,
+              clock,
+              maxRefs: 32,
+            });
+      const learningTools = createLearningTools({
+        hub: learningHub,
+        sessionKey: record.sessionKey,
+        clock,
+      });
+      const learningPackage = createLearningToolPackage();
+      const learning: LearningRuntime = {
+        hub: learningHub,
+        eventSource: learningEventSource,
+        ...(learningReader === undefined ? {} : { reader: learningReader }),
+        observationValues: new Map(),
+        executionWorldStart: new Map(),
+        observationCount: 0,
+        pendingWakeups: [],
+      };
       const signalListeners = new Set<(signal: GameSignal) => void>();
       const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
       let reflexEngine: ReflexEngine | undefined;
@@ -695,11 +843,19 @@ export function createSessionService(
               : { generateId: options.generateId }),
           }),
           ...reflexTools,
+          ...learningTools,
         ],
         additionalResidentToolNames: [SCHEDULE_WAKEUP_TOOL_NAME],
-        ...(reflexPackage === undefined
-          ? {}
-          : { additionalToolPackages: [reflexPackage] }),
+        additionalToolPackages: [
+          ...(reflexPackage === undefined ? [] : [reflexPackage]),
+          learningPackage,
+        ],
+        additionalSources: (context) => [
+          {
+            source: learning.eventSource.source,
+            normalizer: learning.eventSource.normalizerFor(context.sessionId),
+          },
+        ],
         ...(reflexEnabled
           ? {
               accessPolicy: createToolAccessPolicy({
@@ -711,6 +867,19 @@ export function createSessionService(
             }
           : {}),
         onSignal: (signal) => {
+          void learning.hub
+            .observe(record.sessionKey, {
+              source: "event",
+              at: clock(),
+              data: {
+                eventId: signal.id,
+                type: signal.type,
+                fields: isRecord(signal.payload) ? signal.payload : {},
+              },
+            })
+            .catch((error: unknown) =>
+              options.onLearningError?.(record.sessionKey, error)
+            );
           for (const listener of signalListeners) {
             try {
               listener(signal);
@@ -842,6 +1011,123 @@ export function createSessionService(
           }
         });
       }
+      const reportLearningError = (error: unknown): void => {
+        options.onLearningError?.(record.sessionKey, error);
+      };
+      const emitExecutionFact = async (payload: unknown): Promise<void> => {
+        if (!isRecord(payload) || typeof payload.executionId !== "string") {
+          return;
+        }
+        const executionId = payload.executionId;
+        const material =
+          await options.stores.materialStore.findByExecutionId(executionId);
+        if (material === null) {
+          return;
+        }
+        const statusRecord = await options.stores.l4
+          .getStatus(executionId)
+          .catch(() => null);
+        const start = learning.executionWorldStart.get(executionId);
+        learning.executionWorldStart.delete(executionId);
+        const status =
+          payload.type === "completed"
+            ? "completed"
+            : payload.type === "failed"
+              ? "failed"
+              : "cancelled";
+        await learning.hub.observe(record.sessionKey, {
+          source: "execution",
+          at: clock(),
+          data: {
+            executionId,
+            skillRef: material.description.root,
+            runId: material.origin?.runId ?? "unknown",
+            inputSignature: canonicalizeJson(material.description.inputs),
+            status,
+            performedBy: isStandingOrderOrigin(material.origin?.toolCallId)
+              ? "agent_standing_order"
+              : "agent_tool",
+            worldChanged:
+              start !== undefined && learning.observationCount > start,
+            ...(statusRecord?.error?.code === undefined
+              ? {}
+              : { errorCode: statusRecord.error.code }),
+          },
+        });
+      };
+      handle.observer.subscribe((event) => {
+        if (event.kind === "observation_ingested") {
+          const payload = event.payload as {
+            result?: {
+              results?: readonly { readonly status?: string }[];
+              revision?: string;
+            };
+            batch?: {
+              observations?: readonly {
+                readonly kind?: string;
+                readonly subject?: unknown;
+                readonly property?: unknown;
+                readonly value?: unknown;
+              }[];
+            };
+          };
+          if (
+            (payload.result?.results ?? []).some(
+              (entry) => entry.status === "accepted"
+            )
+          ) {
+            learning.observationCount += 1;
+          }
+          const revision = payload.result?.revision;
+          for (const observation of payload.batch?.observations ?? []) {
+            if (observation.kind !== "assertion") {
+              continue;
+            }
+            const subjectKey = canonicalizeJson(observation.subject);
+            const propertyKey = canonicalizeJson(observation.property);
+            const key = `${subjectKey}|${propertyKey}`;
+            const previousValue = learning.observationValues.get(key);
+            learning.observationValues.set(key, observation.value);
+            if (previousValue === undefined) {
+              continue;
+            }
+            void learning.hub
+              .observe(record.sessionKey, {
+                source: "world_ingest",
+                at: clock(),
+                data: {
+                  subjectKey,
+                  propertyKey,
+                  previousValue,
+                  value: observation.value,
+                  ...(revision === undefined ? {} : { revision }),
+                },
+              })
+              .catch(reportLearningError);
+          }
+          return;
+        }
+        if (event.kind === "execution:progress") {
+          const payload = event.payload as { readonly executionId?: unknown };
+          if (
+            typeof payload.executionId === "string" &&
+            !learning.executionWorldStart.has(payload.executionId)
+          ) {
+            learning.executionWorldStart.set(
+              payload.executionId,
+              learning.observationCount
+            );
+          }
+          return;
+        }
+        if (
+          event.kind === "execution:completed" ||
+          event.kind === "execution:failed" ||
+          event.kind === "execution:cancelled"
+        ) {
+          void emitExecutionFact(event.payload).catch(reportLearningError);
+        }
+      });
       return {
         handle,
         host,
@@ -852,6 +1138,7 @@ export function createSessionService(
         signalListeners,
         reflexTriggerListeners,
         activeStandingExecutions,
+        learning,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
       };
@@ -1439,6 +1726,56 @@ export function createSessionService(
         lastRunEndedAt: clock(),
         updatedAt: clock(),
       });
+      const session = live.get(sessionKey);
+      if (session?.learning !== undefined) {
+        await session.learning.hub.observe(sessionKey, {
+          source: "session",
+          at: clock(),
+          data: { kind: "run_finished", runId: `run-${clock()}` },
+        });
+      }
+    },
+
+    async flushLearning(sessionKey) {
+      const session = live.get(sessionKey);
+      const learning = session?.learning;
+      if (session === undefined || learning === undefined) {
+        return;
+      }
+      try {
+        if (learning.reader !== undefined) {
+          const result = await learning.reader.poll();
+          for (const observation of result.observations) {
+            session.handle.record({
+              kind: "skill:lifecycle",
+              at: clock(),
+              payload: observation,
+            });
+          }
+          for (const fact of result.facts) {
+            await learning.hub.observe(sessionKey, fact);
+          }
+        }
+        const passive = await learning.hub.drainPassive(
+          sessionKey,
+          clock(),
+          LEARNING_TAIL_DRAIN_LIMIT
+        );
+        session.signals.push(...learningContextSignals(passive, clock));
+        const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
+        const pending = [...learning.pendingWakeups];
+        learning.pendingWakeups = [];
+        for (const delivery of [...wakeups, ...pending]) {
+          if (!learning.eventSource.emit(delivery)) {
+            learning.pendingWakeups.push(delivery);
+            if (learning.pendingWakeups.length > 32) {
+              learning.pendingWakeups.shift();
+            }
+          }
+        }
+      } catch (error) {
+        options.onLearningError?.(sessionKey, error);
+      }
     },
 
     async markOpeningDelivered(sessionKey) {

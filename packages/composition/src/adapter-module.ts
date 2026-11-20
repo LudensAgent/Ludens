@@ -30,13 +30,20 @@ import type {
 export type ConnectionSchema = Readonly<Record<string, unknown>>;
 
 /**
- * Data-only mapping of adapter events to generic learning-signal categories
- * (F3a). It never supplies a lesson, a skill, or a next action.
+ * Data-only mapping of one adapter event type to a generic learning-signal
+ * category (F3a). It never supplies a lesson, a skill, or a next action.
+ *
+ * `eventType` and every referenced field must be declared by the package's
+ * event contract. v1 supports only the `setback` category.
  */
 export interface LearningSignalDeclaration {
-  readonly category: string;
-  readonly eventTypes: readonly string[];
-  readonly description: string;
+  readonly eventType: string;
+  readonly category: "setback";
+  readonly severity: "notable" | "severe";
+  /** Numeric field feeding the pain meter. Required for `notable`. */
+  readonly magnitudeField?: string;
+  /** Event fields copied into bounded signal facts. */
+  readonly factFields?: readonly string[];
 }
 
 export interface AdapterWorldIdentity {

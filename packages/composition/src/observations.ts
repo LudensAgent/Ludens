@@ -21,7 +21,10 @@ export interface ObservationFeedOptions {
   /** Trusted environment the batch must belong to. */
   readonly expectedAdapterId: string;
   readonly world: { readonly worldId: string; readonly generation: string };
-  readonly onIngested?: (result: WorldIngestionResult) => void;
+  readonly onIngested?: (
+    result: WorldIngestionResult,
+    batch: WorldObservationBatch
+  ) => void;
   readonly onError?: (error: unknown, batch: WorldObservationBatch) => void;
   readonly onRejected?: (
     reason: string,
@@ -58,7 +61,7 @@ export function startObservationFeed(
     void options.provider
       .ingest(batch, { scope: options.scope })
       .then(
-        (result) => options.onIngested?.(result),
+        (result) => options.onIngested?.(result, batch),
         (error) => options.onError?.(error, batch)
       );
   });
