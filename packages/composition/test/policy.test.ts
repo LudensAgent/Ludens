@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { createToolAccessPolicy, DEFAULT_ALLOWED_TOOLS } from "@ludens/composition/access-policy";
+import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
 import {
   createSessionGrantAuthority,
   type SessionGrantConfig,
@@ -215,6 +216,14 @@ describe("createToolAccessPolicy", () => {
       context: {} as never,
     });
     assert.deepEqual(allow, { allowed: true });
+    assert.equal(DEFAULT_ALLOWED_TOOLS.includes(SCHEDULE_WAKEUP_TOOL_NAME), true);
+    assert.deepEqual(
+      await policy.check({
+        tool: { name: SCHEDULE_WAKEUP_TOOL_NAME } as never,
+        context: {} as never,
+      }),
+      { allowed: true }
+    );
     const deny = await policy.check({
       tool: { name: "unknown__tool" } as never,
       context: {} as never,

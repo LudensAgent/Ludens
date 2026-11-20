@@ -1,0 +1,953 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  MAX_CONSTRAINTS,
+  CompositionStoreError,
+  createProfileStore,
+  createSessionSpecStore,
+  resolveMemoryPartition,
+  validateSessionSpec,
+  type AgentProfileDraft,
+  type SessionSpec,
+  type SessionSpecStore,
+} from "@ludens/composition/profiles";
+import type { MemoryPartitionScope } from "@ludens/composition/stores";
+
+const CLOCK = Date.UTC(2026, 10, 20, 0, 0, 0);
+
+function profileDraft(
+  overrides: Partial<AgentProfileDraft> = {}
+): AgentProfileDraft {
+  return {
+    profileId: "alpha",
+    displayName: "Alpha",
+    persona: "I am curious and careful.",
+    models: {
+      provider: { providerId: "openai-compatible", baseUrl: "https://example.test/v1" },
+      fast: "fast-model",
+      deliberate: "deliberate-model",
+    },
+    memoryScope: "per_world",
+    ...overrides,
+  };
+}
+
+function sessionSpec(overrides: Partial<SessionSpec> = {}): SessionSpec {
+  return {
+    sessionKey: "session-1",
+    profileId: "alpha",
+    profileRevision: 1,
+    packageId: "ludens.gridworld",
+    connection: { seed: 7 },
+    worldKey: "world-1",
+    limits: {},
+    grants: { allowedNamespaces: ["gridworld"] },
+    driver: {},
+    ...overrides,
+  };
+}
+
+async function withDataDir(
+  run: (dataDir: string) => Promise<void>
+): Promise<void> {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-profiles-"));
+  try {
+    await run(dataDir);
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}
+
+async function createSession(
+  store: SessionSpecStore,
+  overrides: Partial<SessionSpec> = {}
+) {
+  const spec = sessionSpec(overrides);
+  return store.create(spec, {
+    profileId: spec.profileId,
+    memoryScope: "per_world",
+    revision: spec.profileRevision,
+  });
+}
+
+async function expectCode(
+  code: CompositionStoreError["code"],
+  run: () => Promise<unknown>,
+  label?: string
+): Promise<void> {
+  await assert.rejects(run, (error: unknown) => {
+    assert.ok(
+      error instanceof CompositionStoreError,
+      `expected CompositionStoreError, got ${String(error)}`
+    );
+    assert.equal(error.code, code);
+    return true;
+  }, label);
+}
+
+function expectInvalid(
+  run: () => Promise<unknown>,
+  label?: string
+): Promise<void> {
+  return expectCode("invalid_input", run, label);
+}
+
+describe("Agent Profile store", () => {
+  it("creates, reads, updates and lists profiles", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const created = await store.create(profileDraft());
+      assert.equal(created.revision, 1);
+      assert.equal(created.createdAt, new Date(CLOCK).toISOString());
+      assert.deepEqual(await store.get("alpha"), created);
+
+      const updated = await store.update("alpha", 1, {
+        ...profileDraft(),
+        persona: "I am patient.",
+      });
+      assert.equal(updated.revision, 2);
+      assert.equal(updated.persona, "I am patient.");
+      assert.deepEqual(await store.list(), [updated]);
+    });
+  });
+
+  it("keeps persona text byte-for-byte and rejects malformed text", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const persona = "  I value evidence.é你好🙂  ";
+      const created = await store.create(
+        profileDraft({ profileId: "alpha", persona, locale: "zh-CN" })
+      );
+      assert.equal(created.persona, persona);
+      assert.equal(created.locale, "zh-CN");
+
+      const invalidPersonas = [
+        "a".repeat(16_001),
+        `before${String.fromCharCode(0xd800)}after`,
+        `before${String.fromCharCode(0xdc00)}after`,
+        `nul${String.fromCharCode(0)}byte`,
+      ];
+      for (const [index, value] of invalidPersonas.entries()) {
+        await expectInvalid(
+          () =>
+            store.create(profileDraft({ profileId: "beta", persona: value })),
+          `invalid persona[${index}]`
+        );
+      }
+      await assert.rejects(
+        readFile(join(dataDir, "profiles", "beta.json"), "utf8"),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, "ENOENT");
+          return true;
+        }
+      );
+    });
+  });
+
+  it("fails closed on duplicate ids, case collisions and revision conflicts", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      await store.create(profileDraft());
+      await expectCode("already_exists", () => store.create(profileDraft()));
+      await expectInvalid(() =>
+        store.create(profileDraft({ profileId: "ALPHA" }))
+      );
+      await expectCode("revision_conflict", () =>
+        store.update("alpha", 99, profileDraft())
+      );
+      await assert.rejects(
+        store.update("alpha", 1, profileDraft({ profileId: "other" })),
+        CompositionStoreError
+      );
+      await expectCode("not_found", () =>
+        store.update("missing", 1, profileDraft({ profileId: "missing" }))
+      );
+    });
+  });
+
+  it("validates provider and model configuration", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const invalid: AgentProfileDraft[] = [
+        profileDraft({ displayName: " " }),
+        profileDraft({ locale: "" }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            provider: { providerId: "x", baseUrl: "ftp://example.test" },
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            provider: { providerId: "x", baseUrl: "not a url" },
+          },
+        }),
+        profileDraft({
+          models: { ...profileDraft().models, fast: "" },
+        }),
+        profileDraft({
+          models: { ...profileDraft().models, deliberate: "" },
+        }),
+        profileDraft({
+          memoryScope: "world" as never,
+        }),
+      ];
+      for (const [index, draft] of invalid.entries()) {
+        await expectInvalid(
+          () => store.create(draft),
+          `invalid profile[${index}]`
+        );
+      }
+      const cyclic: Record<string, unknown> = {};
+      cyclic.self = cyclic;
+      await expectInvalid(() =>
+        store.create(
+          profileDraft({
+            models: {
+              ...profileDraft().models,
+              fastTemplate: cyclic as never,
+            },
+          })
+        )
+      );
+    });
+  });
+
+  it("stores secrets outside the profile read model", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      await store.create(profileDraft());
+      await store.setSecret("alpha", { apiKey: "sk-secret" });
+      assert.deepEqual(await store.getSecret("alpha"), {
+        apiKey: "sk-secret",
+      });
+      const onDisk = await readFile(
+        join(dataDir, "profiles", "alpha.json"),
+        "utf8"
+      );
+      assert.equal(onDisk.includes("sk-secret"), false);
+      const secretOnDisk = await readFile(
+        join(dataDir, "secrets", "profiles", "alpha.json"),
+        "utf8"
+      );
+      assert.equal(secretOnDisk.includes("sk-secret"), true);
+      assert.equal(await store.getSecret("missing"), null);
+    });
+  });
+
+  it("survives a store restart and fails closed on corrupt files", async () => {
+    await withDataDir(async (dataDir) => {
+      const first = createProfileStore({ dataDir, clock: () => CLOCK });
+      const created = await first.create(profileDraft());
+      const second = createProfileStore({ dataDir });
+      assert.deepEqual(await second.get("alpha"), created);
+
+      await writeFile(
+        join(dataDir, "profiles", "alpha.json"),
+        "{ not json",
+        "utf8"
+      );
+      await expectCode("corrupt", () => second.get("alpha"));
+      await expectCode("corrupt", () => second.list());
+
+      await writeFile(
+        join(dataDir, "profiles", "alpha.json"),
+        JSON.stringify({ ...created, revision: 0 }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => second.get("alpha"));
+      await writeFile(
+        join(dataDir, "profiles", "alpha.json"),
+        JSON.stringify({ ...created, displayName: 7 }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => second.get("alpha"));
+      await writeFile(
+        join(dataDir, "profiles", "null.json"),
+        "null",
+        "utf8"
+      );
+      await expectCode("corrupt", () => second.get("null"));
+      await rm(join(dataDir, "profiles", "null.json"));
+      await writeFile(
+        join(dataDir, "profiles", "alpha.json"),
+        JSON.stringify(created),
+        "utf8"
+      );
+      await mkdir(join(dataDir, "profiles", "nested"));
+      await writeFile(join(dataDir, "profiles", "notes.md"), "x", "utf8");
+      assert.equal((await second.list()).length, 1);
+    });
+  });
+
+  it("rejects malformed profile, secret and template shapes", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const invalid: unknown[] = [
+        null,
+        profileDraft({ profileId: "beta", displayName: 7 as never }),
+        profileDraft({ locale: "x".repeat(65) }),
+        profileDraft({ models: null as never }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            provider: null as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            provider: { providerId: "" },
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: "text" as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: { toJSON: () => 5 } as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: { maxModelCalls: Number.POSITIVE_INFINITY } as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: { stamp: new Date(0) } as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: { boxed: new Map([["k", 1]]) } as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            fastTemplate: (() => {
+              const root: Record<string, unknown> = {};
+              let cursor = root;
+              for (let depth = 0; depth < 20; depth += 1) {
+                const next: Record<string, unknown> = {};
+                cursor.next = next;
+                cursor = next;
+              }
+              return root;
+            })() as never,
+          },
+        }),
+        profileDraft({
+          models: {
+            ...profileDraft().models,
+            deliberateTemplate: null as never,
+          },
+        }),
+      ];
+      for (const [index, draft] of invalid.entries()) {
+        await expectInvalid(
+          () => store.create(draft as AgentProfileDraft),
+          `invalid profile shape[${index}]`
+        );
+      }
+      await assert.rejects(
+        readFile(join(dataDir, "profiles", "beta.json"), "utf8"),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, "ENOENT");
+          return true;
+        }
+      );
+      await expectInvalid(() => store.setSecret("alpha", null as never));
+      await expectInvalid(() =>
+        store.setSecret("alpha", { apiKey: 7 as never })
+      );
+      await store.setSecret("alpha", {});
+      assert.deepEqual(await store.getSecret("alpha"), {});
+      await writeFile(
+        join(dataDir, "secrets", "profiles", "alpha.json"),
+        JSON.stringify({ apiKey: 5 }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => store.getSecret("alpha"));
+      const minimal = await store.create(
+        profileDraft({
+          profileId: "minimal",
+          models: {
+            provider: { providerId: "openai-compatible" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+            fastTemplate: {
+              maxModelCalls: 2,
+              nested: { flag: true, items: [1, null, "x"] },
+            } as never,
+            deliberateTemplate: {},
+          },
+        })
+      );
+      assert.deepEqual(minimal.models.provider, {
+        providerId: "openai-compatible",
+      });
+      assert.deepEqual(minimal.models.fastTemplate, {
+        maxModelCalls: 2,
+        nested: { flag: true, items: [1, null, "x"] },
+      });
+    });
+  });
+
+  it("rejects an empty dataDir", () => {
+    assert.throws(
+      () => createProfileStore({ dataDir: "" }),
+      CompositionStoreError
+    );
+    assert.throws(
+      () => createProfileStore(null as never),
+      CompositionStoreError
+    );
+    assert.throws(
+      () => createSessionSpecStore(null as never),
+      CompositionStoreError
+    );
+  });
+});
+
+describe("Memory partition resolution", () => {
+  const cases: ReadonlyArray<{
+    profileId: string;
+    memoryScope: "per_world" | "shared_across_worlds";
+    worldKey: string;
+    expected: ReturnType<typeof resolveMemoryPartition>;
+  }> = [
+    {
+      profileId: "alpha",
+      memoryScope: "per_world",
+      worldKey: "world-1",
+      expected: { kind: "world", profileId: "alpha", worldKey: "world-1" },
+    },
+    {
+      profileId: "alpha",
+      memoryScope: "per_world",
+      worldKey: "world-2",
+      expected: { kind: "world", profileId: "alpha", worldKey: "world-2" },
+    },
+    {
+      profileId: "alpha",
+      memoryScope: "shared_across_worlds",
+      worldKey: "world-1",
+      expected: { kind: "shared", profileId: "alpha" },
+    },
+    {
+      profileId: "alpha",
+      memoryScope: "shared_across_worlds",
+      worldKey: "world-2",
+      expected: { kind: "shared", profileId: "alpha" },
+    },
+    {
+      profileId: "beta",
+      memoryScope: "shared_across_worlds",
+      worldKey: "world-1",
+      expected: { kind: "shared", profileId: "beta" },
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(`${testCase.memoryScope} ${testCase.profileId}/${testCase.worldKey}`, () => {
+      assert.deepEqual(
+        resolveMemoryPartition(
+          {
+            profileId: testCase.profileId,
+            memoryScope: testCase.memoryScope,
+          },
+          testCase.worldKey
+        ),
+        testCase.expected
+      );
+    });
+  }
+
+  it("isolates worlds under per_world and shares under shared", () => {
+    const worldA = resolveMemoryPartition(
+      { profileId: "alpha", memoryScope: "per_world" },
+      "world-1"
+    );
+    const worldB = resolveMemoryPartition(
+      { profileId: "alpha", memoryScope: "per_world" },
+      "world-2"
+    );
+    assert.notDeepEqual(worldA, worldB);
+    const sharedA = resolveMemoryPartition(
+      { profileId: "alpha", memoryScope: "shared_across_worlds" },
+      "world-1"
+    );
+    const sharedB = resolveMemoryPartition(
+      { profileId: "alpha", memoryScope: "shared_across_worlds" },
+      "world-2"
+    );
+    assert.deepEqual(sharedA, sharedB);
+  });
+
+  it("rejects unsafe identifiers", () => {
+    const unsafe = [
+      "",
+      "..",
+      "a/b",
+      "a\\b",
+      "a:b",
+      "CON",
+      "name.",
+      "name ",
+      `nul${String.fromCharCode(0)}`,
+      "a".repeat(129),
+    ];
+    for (const [index, value] of unsafe.entries()) {
+      assert.throws(
+        () =>
+          resolveMemoryPartition(
+            { profileId: "alpha", memoryScope: "per_world" },
+            value
+          ),
+        CompositionStoreError,
+        `unsafe worldKey[${index}]`
+      );
+      assert.throws(
+        () =>
+          resolveMemoryPartition(
+            { profileId: value, memoryScope: "per_world" },
+            "world-1"
+          ),
+        CompositionStoreError,
+        `unsafe profileId[${index}]`
+      );
+    }
+    assert.throws(
+      () =>
+        resolveMemoryPartition(
+          { profileId: "alpha", memoryScope: "nope" as never },
+          "world-1"
+        ),
+      CompositionStoreError
+    );
+  });
+});
+
+describe("Session Spec store", () => {
+  it("creates, reads, updates, lists and restarts", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      const created = await createSession(store);
+      assert.equal(created.revision, 1);
+      assert.deepEqual(await store.get("session-1"), created);
+
+      const updated = await store.update("session-1", 1, {
+        ...sessionSpec(),
+        brief: { goal: { description: "Look around." } },
+      });
+      assert.equal(updated.revision, 2);
+      assert.deepEqual(await store.list(), [updated]);
+
+      const restarted = createSessionSpecStore({ dataDir });
+      assert.deepEqual(await restarted.get("session-1"), updated);
+    });
+  });
+
+  it("rejects duplicate, colliding and stale session keys", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      await createSession(store);
+      await expectCode("already_exists", () => createSession(store));
+      await expectInvalid(() =>
+        createSession(store, { sessionKey: "SESSION-1" })
+      );
+      await expectCode("revision_conflict", () =>
+        store.update("session-1", 5, sessionSpec())
+      );
+      await expectInvalid(() =>
+        store.update("session-1", 1, sessionSpec({ profileId: "beta" }))
+      );
+      await expectInvalid(() =>
+        store.update("session-1", 1, sessionSpec({ worldKey: "world-2" }))
+      );
+      await assert.rejects(
+        store.update("session-1", 1, sessionSpec({ sessionKey: "other" })),
+        CompositionStoreError
+      );
+      await expectCode("not_found", () =>
+        store.update("missing", 1, sessionSpec({ sessionKey: "missing" }))
+      );
+    });
+  });
+
+  it("persists the resolved partition and survives Profile edits", async () => {
+    await withDataDir(async (dataDir) => {
+      const profiles = createProfileStore({ dataDir, clock: () => CLOCK });
+      await profiles.create(profileDraft({ profileId: "alpha" }));
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      const partition: MemoryPartitionScope = {
+        kind: "world",
+        profileId: "alpha",
+        worldKey: "world-1",
+      };
+      const created = await store.create(sessionSpec(), {
+        profileId: "alpha",
+        memoryScope: "per_world",
+        revision: 1,
+      });
+      assert.deepEqual(created.memoryPartition, partition);
+
+      await profiles.update("alpha", 1, {
+        ...profileDraft({ profileId: "alpha" }),
+        memoryScope: "shared_across_worlds",
+      });
+      const restarted = createSessionSpecStore({ dataDir });
+      assert.deepEqual((await restarted.get("session-1"))?.memoryPartition, partition);
+
+      await expectInvalid(() =>
+        store.create(sessionSpec({ sessionKey: "session-2" }), {
+          profileId: "beta",
+          memoryScope: "per_world",
+          revision: 1,
+        })
+      );
+      await expectInvalid(() =>
+        store.create(sessionSpec({ sessionKey: "session-3" }), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 2,
+        })
+      );
+      const shared = await store.create(
+        sessionSpec({ sessionKey: "session-5" }),
+        {
+          profileId: "alpha",
+          memoryScope: "shared_across_worlds",
+          revision: 1,
+        }
+      );
+      assert.deepEqual(shared.memoryPartition, {
+        kind: "shared",
+        profileId: "alpha",
+      });
+    });
+  });
+
+  it("rejects records stored under a different identity", async () => {
+    await withDataDir(async (dataDir) => {
+      const profiles = createProfileStore({ dataDir, clock: () => CLOCK });
+      await profiles.create(profileDraft());
+      const profilePath = join(dataDir, "profiles", "alpha.json");
+      const stored = JSON.parse(await readFile(profilePath, "utf8"));
+      await writeFile(
+        profilePath,
+        JSON.stringify({ ...stored, profileId: "beta" }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => profiles.get("alpha"));
+      await expectCode("corrupt", () => profiles.list());
+
+      const sessions = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      await createSession(sessions);
+      const specPath = join(dataDir, "sessions", "session-1", "spec.json");
+      const persisted = JSON.parse(await readFile(specPath, "utf8"));
+      await writeFile(
+        specPath,
+        JSON.stringify({ ...persisted, sessionKey: "other" }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => sessions.get("session-1"));
+      await expectCode("corrupt", () => sessions.list());
+    });
+  });
+
+  it("validates brief, limits, grants and driver config", () => {
+    const valid: SessionSpec[] = [
+      sessionSpec({
+        brief: {
+          goal: { description: "Explore.", constraints: ["stay safe"] },
+          note: "Operator note.",
+        },
+        limits: {
+          maxRunsPerHour: 10,
+          maxTokensPerHour: 1_000,
+          maxCostPerDay: 5,
+          maxConsecutiveFailedRuns: 2,
+          maxPendingEvents: 8,
+        },
+        grants: {
+          allowedNamespaces: ["gridworld"],
+          effectLimits: { moves: 10 },
+        },
+        driver: {
+          idleHeartbeatSeconds: 0,
+          maxIdleHeartbeatSeconds: 60,
+          modeDefaults: { first_run: "deliberate" },
+          reflexEnabled: true,
+          reflexCooldownSeconds: 0,
+        },
+      }),
+      sessionSpec({ brief: {}, limits: {}, driver: {} }),
+      sessionSpec({ grants: { allowedNamespaces: [] } }),
+    ];
+    for (const spec of valid) {
+      assert.deepEqual(validateSessionSpec(spec), spec);
+    }
+
+    const invalid: unknown[] = [
+      sessionSpec({ brief: { goal: { description: " " } } }),
+      sessionSpec({
+        brief: {
+          goal: {
+            description: "x",
+            constraints: Array.from(
+              { length: MAX_CONSTRAINTS + 1 },
+              (_, index) => `c${index}`
+            ),
+          },
+        },
+      }),
+      sessionSpec({ brief: { note: "x".repeat(4_001) } }),
+      sessionSpec({ limits: { maxRunsPerHour: 0 } }),
+      sessionSpec({ limits: { maxCostPerDay: 1.5 } }),
+      sessionSpec({
+        grants: {
+          allowedNamespaces: ["gridworld"],
+          effectLimits: { moves: 0 },
+        },
+      }),
+      sessionSpec({
+        driver: {
+          idleHeartbeatSeconds: 120,
+          maxIdleHeartbeatSeconds: 60,
+        },
+      }),
+      sessionSpec({
+        driver: { modeDefaults: { unknown: "fast" } } as never,
+      }),
+      sessionSpec({
+        driver: { modeDefaults: { first_run: "deep" as never } },
+      }),
+      sessionSpec({ driver: { reflexEnabled: "yes" as never } }),
+      sessionSpec({ driver: { idleHeartbeatSeconds: -1 } }),
+      sessionSpec({ profileRevision: 0 }),
+      sessionSpec({ profileId: "../escape" }),
+      sessionSpec({ worldKey: "CON" }),
+      sessionSpec({
+        connection: { bytes: "x".repeat(20_000) },
+      }),
+    ];
+    for (const [index, spec] of invalid.entries()) {
+      assert.throws(
+        () => validateSessionSpec(spec),
+        CompositionStoreError,
+        `invalid session spec[${index}]`
+      );
+    }
+
+    const moreInvalid: unknown[] = [
+      null,
+      sessionSpec({ brief: null as never }),
+      sessionSpec({ brief: { goal: null as never } }),
+      sessionSpec({
+        brief: {
+          goal: {
+            description: "x",
+            constraints: "not-an-array" as never,
+          },
+        },
+      }),
+      sessionSpec({
+        brief: {
+          goal: { description: "x", constraints: [7] as never },
+        },
+      }),
+      sessionSpec({ limits: null as never }),
+      sessionSpec({ limits: { maxTokensPerHour: 0 } }),
+      sessionSpec({ limits: { maxPendingEvents: 1.5 } }),
+      sessionSpec({ grants: null as never }),
+      sessionSpec({
+        grants: {
+          allowedNamespaces: ["gridworld"],
+          effectLimits: "none" as never,
+        },
+      }),
+      sessionSpec({
+        grants: {
+          allowedNamespaces: ["gridworld"],
+          effectLimits: { "": 1 },
+        },
+      }),
+      sessionSpec({ driver: null as never }),
+      sessionSpec({
+        driver: { modeDefaults: "fast" as never },
+      }),
+      sessionSpec({
+        driver: { maxIdleHeartbeatSeconds: 0 },
+      }),
+      sessionSpec({
+        driver: { maxIdleHeartbeatSeconds: 1.5 },
+      }),
+      sessionSpec({ connection: undefined }),
+      sessionSpec({ sessionKey: "" }),
+      sessionSpec({ packageId: ".." }),
+    ];
+    for (const [index, spec] of moreInvalid.entries()) {
+      assert.throws(
+        () => validateSessionSpec(spec),
+        CompositionStoreError,
+        `invalid session shape[${index}]`
+      );
+    }
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    assert.throws(
+      () => validateSessionSpec(sessionSpec({ connection: cyclic })),
+      CompositionStoreError
+    );
+  });
+
+  it("fails closed on corrupt session files and empty dataDir", async () => {
+    assert.throws(
+      () => createSessionSpecStore({ dataDir: "" }),
+      CompositionStoreError
+    );
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      await createSession(store);
+      const revisionZero = {
+        ...sessionSpec(),
+        createdAt: new Date(CLOCK).toISOString(),
+        revision: 0,
+      };
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "spec.json"),
+        JSON.stringify(revisionZero),
+        "utf8"
+      );
+      await expectCode("corrupt", () => store.get("session-1"));
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "spec.json"),
+        JSON.stringify({ sessionKey: "session-1" }),
+        "utf8"
+      );
+      await expectCode("corrupt", () => store.get("session-1"));
+      const persisted = {
+        ...sessionSpec(),
+        memoryPartition: {
+          kind: "world",
+          profileId: "alpha",
+          worldKey: "world-1",
+        },
+      };
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "spec.json"),
+        JSON.stringify(persisted),
+        "utf8"
+      );
+      await expectCode("corrupt", () => store.get("session-1"));
+      const base = {
+        ...sessionSpec(),
+        createdAt: new Date(CLOCK).toISOString(),
+        revision: 1,
+      };
+      const partitionCases: readonly [unknown, string][] = [
+        [{ kind: "shared", profileId: "alpha" }, "shared"],
+        [{ kind: "world", profileId: "beta", worldKey: "world-1" }, "profile"],
+        [{ kind: "world", profileId: "alpha", worldKey: "world-2" }, "world"],
+        [{ kind: "other", profileId: "alpha" }, "kind"],
+        [null, "object"],
+      ];
+      for (const [memoryPartition, label] of partitionCases) {
+        await writeFile(
+          join(dataDir, "sessions", "session-1", "spec.json"),
+          JSON.stringify({ ...base, memoryPartition }),
+          "utf8"
+        );
+        if (label === "shared") {
+          assert.deepEqual(
+            (await store.get("session-1"))?.memoryPartition,
+            memoryPartition
+          );
+        } else {
+          await expectCode(
+            "corrupt",
+            () => store.get("session-1"),
+            `partition ${label}`
+          );
+        }
+      }
+      await writeFile(
+        join(dataDir, "sessions", "session-1", "spec.json"),
+        "null",
+        "utf8"
+      );
+      await expectCode("corrupt", () => store.get("session-1"));
+    });
+  });
+
+  it("propagates unexpected directory read failures", async () => {
+    await withDataDir(async (dataDir) => {
+      await writeFile(join(dataDir, "sessions"), "not a directory", "utf8");
+      await writeFile(join(dataDir, "profiles"), "not a directory", "utf8");
+      await assert.rejects(
+        createSessionSpecStore({ dataDir }).list(),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, "ENOTDIR");
+          return true;
+        }
+      );
+      await assert.rejects(
+        createProfileStore({ dataDir }).list(),
+        (error: unknown) => {
+          assert.equal((error as { code?: unknown }).code, "ENOTDIR");
+          return true;
+        }
+      );
+    });
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir });
+      await mkdir(join(dataDir, "sessions", "session-1", "spec.json"), {
+        recursive: true,
+      });
+      await assert.rejects(store.get("session-1"), (error: unknown) => {
+        assert.equal((error as { code?: unknown }).code, "EISDIR");
+        return true;
+      });
+    });
+  });
+
+  it("returns empty lists when no directories exist yet", async () => {
+    await withDataDir(async (dataDir) => {
+      assert.deepEqual(
+        await createSessionSpecStore({ dataDir }).list(),
+        []
+      );
+      assert.deepEqual(await createProfileStore({ dataDir }).list(), []);
+    });
+  });
+
+  it("ignores non-spec directories and files when listing", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createSessionSpecStore({ dataDir, clock: () => CLOCK });
+      await createSession(store);
+      await mkdir(join(dataDir, "sessions", "empty"), { recursive: true });
+      await writeFile(
+        join(dataDir, "sessions", "ignored.txt"),
+        "x",
+        "utf8"
+      );
+      assert.equal((await store.list()).length, 1);
+    });
+  });
+});

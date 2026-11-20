@@ -67,6 +67,7 @@ import { createMindRuntimeInst } from "@ludens/core/runtime";
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ReasoningProfiles } from "@ludens/core/reasoning";
 import type {
+  RegisteredTool,
   ToolAccessPolicy,
 } from "@ludens/core/tools";
 import {
@@ -202,6 +203,14 @@ export interface CreateSessionRuntimeInput {
   readonly spatial?: CognitionSpatialOptions;
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
   readonly accessPolicy?: ToolAccessPolicy;
+  /**
+   * Composition-owned tools registered before the runtime starts (for
+   * example the Agent's wakeup scheduler). They never bypass the access
+   * policy and are disclosed like any other tool.
+   */
+  readonly additionalTools?: readonly RegisteredTool[];
+  /** Extra resident tool names merged into the default progressive view. */
+  readonly additionalResidentToolNames?: readonly string[];
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
@@ -561,6 +570,7 @@ export async function createSessionRuntime(
         "capability__list",
         "resource__query",
         "resource__read",
+        ...(input.additionalResidentToolNames ?? []),
       ],
     };
   const runtimeOptions = {
@@ -628,7 +638,11 @@ export async function createSessionRuntime(
         }),
     },
     tools: {
-      initial: [...skills.managementTools, ...cognition.tools],
+      initial: [
+        ...skills.managementTools,
+        ...cognition.tools,
+        ...(input.additionalTools ?? []),
+      ],
       accessPolicy:
         input.accessPolicy ?? createToolAccessPolicy(),
     },

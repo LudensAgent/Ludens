@@ -1,0 +1,1182 @@
+/**
+ * Agent Profile and Session Spec stores (F3-T1).
+ *
+ * A Profile describes who the Agent is: persona, models for the fast and
+ * deliberate minds, and the Memory partition scope. A Session Spec binds one
+ * Profile revision to an enabled game package, a world, optional operator
+ * suggestions and safety limits.
+ *
+ * Validation happens once at this boundary. Persona and goal text are checked
+ * for length and encoding only; they are never rewritten. Secrets live in a
+ * separate directory and are never part of a Profile read model.
+ */
+
+import type { Dirent } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+
+import type { ReasoningProfileTemplate } from "@ludens/core/reasoning";
+import type { ReasoningMode } from "@ludens/core/session";
+import {
+  assertNoCaseCollision,
+  assertSafePathSegment,
+} from "@ludens/composition/path-segments";
+import type { MemoryPartitionScope } from "@ludens/composition/stores";
+import { createSerialQueue } from "@ludens/composition/packages/serialize";
+import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
+
+export const MAX_PERSONA_CHARS = 16_000;
+export const MAX_DISPLAY_NAME_CHARS = 200;
+export const MAX_GOAL_CHARS = 4_000;
+export const MAX_CONSTRAINT_CHARS = 1_000;
+export const MAX_BRIEF_NOTE_CHARS = 4_000;
+export const MAX_CONSTRAINTS = 32;
+export const MAX_CONNECTION_BYTES = 16_384;
+
+export type MemoryScope = "per_world" | "shared_across_worlds";
+
+export interface ProviderConfigRef {
+  readonly providerId: string;
+  readonly baseUrl?: string;
+}
+
+export interface AgentProfileModels {
+  readonly provider: ProviderConfigRef;
+  /** Model id for the fast mind. */
+  readonly fast: string;
+  /** Model id for the deliberate mind. */
+  readonly deliberate: string;
+  /** Optional overrides of DEFAULT_FAST_REASONING_TEMPLATE. */
+  readonly fastTemplate?: Partial<ReasoningProfileTemplate>;
+  /** Optional overrides of DEFAULT_DELIBERATE_REASONING_TEMPLATE. */
+  readonly deliberateTemplate?: Partial<ReasoningProfileTemplate>;
+}
+
+export interface AgentProfile {
+  readonly profileId: string;
+  readonly displayName: string;
+  /** Identity and temperament only; never parsed or rewritten by the framework. */
+  readonly persona: string;
+  readonly locale?: string;
+  readonly models: AgentProfileModels;
+  readonly memoryScope: MemoryScope;
+  readonly createdAt: string;
+  readonly revision: number;
+}
+
+export type AgentProfileDraft = Omit<
+  AgentProfile,
+  "createdAt" | "revision"
+>;
+
+/** Provider credential kept apart from the profile read model. */
+export interface ProfileSecret {
+  readonly apiKey?: string;
+}
+
+export interface SessionGoal {
+  readonly description: string;
+  readonly constraints?: readonly string[];
+}
+
+/**
+ * Operator-provided opening context. It is a suggestion: the Agent may adopt,
+ * rewrite, shelve or abandon every part of it.
+ */
+export interface SessionBrief {
+  readonly goal?: SessionGoal;
+  readonly note?: string;
+}
+
+export interface SessionLimits {
+  /** Defaults to 120. */
+  readonly maxRunsPerHour?: number;
+  /** Optional deployment ceiling. */
+  readonly maxTokensPerHour?: number;
+  /** Optional deployment ceiling. */
+  readonly maxCostPerDay?: number;
+  /** Consecutive failed Runs (runtime errors, not gameplay failures). */
+  readonly maxConsecutiveFailedRuns?: number;
+  /** Queue bound for passive events; oldest are dropped and reported. */
+  readonly maxPendingEvents?: number;
+}
+
+export interface SessionGrants {
+  readonly allowedNamespaces: readonly string[];
+  /** Per-Session effect budget by effect key. */
+  readonly effectLimits?: Readonly<Record<string, number>>;
+}
+
+export const MODE_DEFAULT_TRIGGERS = [
+  "first_run",
+  "execution_completed",
+  "execution_failed",
+  "operator_message",
+  "agent_wakeup",
+  "idle_heartbeat",
+] as const;
+
+export type ModeDefaultTrigger = (typeof MODE_DEFAULT_TRIGGERS)[number];
+
+export interface DriverConfig {
+  /** Idle heartbeat interval in seconds; 0 disables it. Defaults to 120. */
+  readonly idleHeartbeatSeconds?: number;
+  /** Backoff ceiling in seconds. Defaults to 1800. */
+  readonly maxIdleHeartbeatSeconds?: number;
+  /** Fact-derived default mode per trigger. Game events come from the adapter. */
+  readonly modeDefaults?: Readonly<
+    Partial<Record<ModeDefaultTrigger, ReasoningMode>>
+  >;
+  /** D9 standing responses; default off per Session. */
+  readonly reflexEnabled?: boolean;
+  /** Minimum delay between two standing-order triggers. Defaults to 5. */
+  readonly reflexCooldownSeconds?: number;
+}
+
+export interface SessionSpec {
+  /** Control-plane identity; stored as one directory under `sessions/`. */
+  readonly sessionKey: string;
+  readonly profileId: string;
+  readonly profileRevision: number;
+  /** Must be enabled in the F2 package lifecycle at start time. */
+  readonly packageId: string;
+  /** Validated by the adapter module's connection schema before use. */
+  readonly connection: unknown;
+  /** Operator-declared stable world/save identity. */
+  readonly worldKey: string;
+  readonly brief?: SessionBrief;
+  readonly limits: SessionLimits;
+  readonly grants: SessionGrants;
+  readonly driver: DriverConfig;
+}
+
+export interface PersistedSessionSpec extends SessionSpec {
+  /**
+   * Partition resolved from the trusted Profile revision when the Session was
+   * created. Later Profile edits never migrate or merge it, and restarts use
+   * this persisted value instead of re-resolving the current Profile.
+   */
+  readonly memoryPartition: MemoryPartitionScope;
+  readonly createdAt: string;
+  readonly revision: number;
+}
+
+export const DEFAULT_SESSION_LIMITS = Object.freeze({
+  maxRunsPerHour: 120,
+  maxConsecutiveFailedRuns: 5,
+  maxPendingEvents: 256,
+});
+
+export const DEFAULT_IDLE_HEARTBEAT_SECONDS = 120;
+export const DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS = 1_800;
+export const DEFAULT_REFLEX_COOLDOWN_SECONDS = 5;
+
+export const DEFAULT_MODE_DEFAULTS: Readonly<
+  Record<ModeDefaultTrigger, ReasoningMode>
+> = Object.freeze({
+  first_run: "deliberate",
+  execution_completed: "fast",
+  execution_failed: "fast",
+  operator_message: "deliberate",
+  agent_wakeup: "fast",
+  idle_heartbeat: "fast",
+});
+
+export class CompositionStoreError extends Error {
+  readonly code:
+    | "invalid_input"
+    | "not_found"
+    | "already_exists"
+    | "revision_conflict"
+    | "corrupt";
+
+  constructor(
+    code: CompositionStoreError["code"],
+    message: string
+  ) {
+    super(message);
+    this.name = "CompositionStoreError";
+    this.code = code;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+async function readState(
+  path: string,
+  label: string
+): Promise<unknown | undefined> {
+  try {
+    return await readJsonFile(path);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      throw new CompositionStoreError("corrupt", `${label} is not valid JSON`);
+    }
+    throw error;
+  }
+}
+
+function invalid(message: string): never {
+  throw new CompositionStoreError("invalid_input", message);
+}
+
+function assertNoCollidingSegment(
+  directory: string,
+  value: string,
+  field: string,
+  suffix = ""
+): void {
+  try {
+    assertNoCaseCollision(directory, value, field, suffix);
+  } catch (error) {
+    invalid(error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Rejects lone UTF-16 surrogates and NUL so persisted text round-trips
+ * byte-for-byte through JSON and every downstream consumer.
+ */
+function assertWellFormed(value: string, field: string): void {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0) {
+      invalid(`${field} must not contain NUL`);
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        invalid(`${field} contains an unpaired surrogate`);
+      }
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      invalid(`${field} contains an unpaired surrogate`);
+    }
+  }
+}
+
+function assertText(
+  value: unknown,
+  field: string,
+  maxLength: number,
+  options: { readonly allowEmpty: boolean }
+): string {
+  if (typeof value !== "string") {
+    invalid(`${field} must be a string`);
+  }
+  if (!options.allowEmpty && value.trim().length === 0) {
+    invalid(`${field} must not be empty`);
+  }
+  if (value.length > maxLength) {
+    invalid(`${field} must be at most ${maxLength} characters`);
+  }
+  assertWellFormed(value, field);
+  return value;
+}
+
+function assertIdentifier(value: unknown, field: string): string {
+  if (typeof value !== "string") {
+    invalid(`${field} must be a string`);
+  }
+  try {
+    return assertSafePathSegment(value, field);
+  } catch (error) {
+    invalid(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function assertPositiveInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    invalid(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function assertStringArray(
+  value: unknown,
+  field: string,
+  maxEntries: number,
+  maxLength: number
+): readonly string[] {
+  if (!Array.isArray(value)) {
+    invalid(`${field} must be an array`);
+  }
+  if (value.length > maxEntries) {
+    invalid(`${field} must contain at most ${maxEntries} entries`);
+  }
+  return value.map((entry, index) =>
+    assertText(entry, `${field}[${index}]`, maxLength, { allowEmpty: false })
+  );
+}
+
+function validateProvider(value: unknown): ProviderConfigRef {
+  if (!isRecord(value)) {
+    invalid("models.provider must be an object");
+  }
+  const providerId = assertText(
+    value.providerId,
+    "models.provider.providerId",
+    256,
+    { allowEmpty: false }
+  );
+  if (value.baseUrl === undefined) {
+    return { providerId };
+  }
+  const baseUrl = assertText(
+    value.baseUrl,
+    "models.provider.baseUrl",
+    2_048,
+    { allowEmpty: false }
+  );
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return invalid("models.provider.baseUrl must be an absolute URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    invalid("models.provider.baseUrl must use http or https");
+  }
+  return { providerId, baseUrl };
+}
+
+/**
+ * Accepts only plain JSON values. Functions, symbols, undefined, non-finite
+ * numbers and cycles are rejected instead of silently dropped by a
+ * JSON round-trip, so the persisted template is exactly the validated input.
+ */
+function assertJsonValue(value: unknown, field: string, depth: number): void {
+  if (depth > 16) {
+    invalid(`${field} is nested too deeply`);
+  }
+  if (value === null) {
+    return;
+  }
+  if (
+    typeof value === "boolean" ||
+    typeof value === "string"
+  ) {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      invalid(`${field} must not contain non-finite numbers`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) =>
+      assertJsonValue(entry, `${field}[${index}]`, depth + 1)
+    );
+    return;
+  }
+  if (isRecord(value)) {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      invalid(`${field} must contain only plain JSON objects`);
+    }
+    for (const [key, entry] of Object.entries(value)) {
+      assertJsonValue(entry, `${field}.${key}`, depth + 1);
+    }
+    return;
+  }
+  invalid(`${field} must contain only JSON values`);
+}
+
+function validateTemplate(
+  value: unknown,
+  field: string
+): Partial<ReasoningProfileTemplate> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    return invalid(`${field} must be an object`);
+  }
+  assertJsonValue(value, field, 0);
+  // Deep semantic validation belongs to buildReasoningProfiles; this store
+  // only guarantees that a persisted template can be read back unchanged.
+  return structuredClone(value) as Partial<ReasoningProfileTemplate>;
+}
+
+export function validateAgentProfileDraft(
+  input: unknown
+): AgentProfileDraft {
+  if (!isRecord(input)) {
+    invalid("profile must be an object");
+  }
+  const profileId = assertIdentifier(input.profileId, "profileId");
+  const displayName = assertText(
+    input.displayName,
+    "displayName",
+    MAX_DISPLAY_NAME_CHARS,
+    { allowEmpty: false }
+  );
+  const persona = assertText(input.persona, "persona", MAX_PERSONA_CHARS, {
+    allowEmpty: true,
+  });
+  const locale =
+    input.locale === undefined
+      ? undefined
+      : assertText(input.locale, "locale", 64, { allowEmpty: false });
+  if (!isRecord(input.models)) {
+    invalid("models must be an object");
+  }
+  const fast = assertText(input.models.fast, "models.fast", 256, {
+    allowEmpty: false,
+  });
+  const deliberate = assertText(
+    input.models.deliberate,
+    "models.deliberate",
+    256,
+    { allowEmpty: false }
+  );
+  const fastTemplate = validateTemplate(
+    input.models.fastTemplate,
+    "models.fastTemplate"
+  );
+  const deliberateTemplate = validateTemplate(
+    input.models.deliberateTemplate,
+    "models.deliberateTemplate"
+  );
+  const memoryScope = input.memoryScope;
+  if (memoryScope !== "per_world" && memoryScope !== "shared_across_worlds") {
+    invalid("memoryScope must be per_world or shared_across_worlds");
+  }
+  return {
+    profileId,
+    displayName,
+    persona,
+    ...(locale === undefined ? {} : { locale }),
+    models: {
+      provider: validateProvider(input.models.provider),
+      fast,
+      deliberate,
+      ...(fastTemplate === undefined ? {} : { fastTemplate }),
+      ...(deliberateTemplate === undefined ? {} : { deliberateTemplate }),
+    },
+    memoryScope,
+  };
+}
+
+function validateSecret(input: unknown): ProfileSecret {
+  if (!isRecord(input)) {
+    invalid("profile secret must be an object");
+  }
+  if (input.apiKey === undefined) {
+    return {};
+  }
+  return {
+    apiKey: assertText(input.apiKey, "secret.apiKey", 16_384, {
+      allowEmpty: true,
+    }),
+  };
+}
+
+function parseSecret(value: unknown, field: string): ProfileSecret {
+  try {
+    return validateSecret(value);
+  } catch (error) {
+    throw new CompositionStoreError(
+      "corrupt",
+      `${field} is invalid: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+function validateLimits(value: unknown): SessionLimits {
+  if (!isRecord(value)) {
+    invalid("limits must be an object");
+  }
+  const maxRunsPerHour =
+    value.maxRunsPerHour === undefined
+      ? undefined
+      : assertPositiveInteger(value.maxRunsPerHour, "limits.maxRunsPerHour");
+  const maxTokensPerHour =
+    value.maxTokensPerHour === undefined
+      ? undefined
+      : assertPositiveInteger(
+          value.maxTokensPerHour,
+          "limits.maxTokensPerHour"
+        );
+  const maxCostPerDay =
+    value.maxCostPerDay === undefined
+      ? undefined
+      : assertPositiveInteger(value.maxCostPerDay, "limits.maxCostPerDay");
+  const maxConsecutiveFailedRuns =
+    value.maxConsecutiveFailedRuns === undefined
+      ? undefined
+      : assertPositiveInteger(
+          value.maxConsecutiveFailedRuns,
+          "limits.maxConsecutiveFailedRuns"
+        );
+  const maxPendingEvents =
+    value.maxPendingEvents === undefined
+      ? undefined
+      : assertPositiveInteger(
+          value.maxPendingEvents,
+          "limits.maxPendingEvents"
+        );
+  return {
+    ...(maxRunsPerHour === undefined ? {} : { maxRunsPerHour }),
+    ...(maxTokensPerHour === undefined ? {} : { maxTokensPerHour }),
+    ...(maxCostPerDay === undefined ? {} : { maxCostPerDay }),
+    ...(maxConsecutiveFailedRuns === undefined
+      ? {}
+      : { maxConsecutiveFailedRuns }),
+    ...(maxPendingEvents === undefined ? {} : { maxPendingEvents }),
+  };
+}
+
+function validateBrief(value: unknown): SessionBrief | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    invalid("brief must be an object");
+  }
+  let goal: SessionGoal | undefined;
+  if (value.goal !== undefined) {
+    if (!isRecord(value.goal)) {
+      invalid("brief.goal must be an object");
+    }
+    goal = {
+      description: assertText(
+        value.goal.description,
+        "brief.goal.description",
+        MAX_GOAL_CHARS,
+        { allowEmpty: false }
+      ),
+      ...(value.goal.constraints === undefined
+        ? {}
+        : {
+            constraints: assertStringArray(
+              value.goal.constraints,
+              "brief.goal.constraints",
+              MAX_CONSTRAINTS,
+              MAX_CONSTRAINT_CHARS
+            ),
+          }),
+    };
+  }
+  const note =
+    value.note === undefined
+      ? undefined
+      : assertText(value.note, "brief.note", MAX_BRIEF_NOTE_CHARS, {
+          allowEmpty: false,
+        });
+  return {
+    ...(goal === undefined ? {} : { goal }),
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
+function validateGrants(value: unknown): SessionGrants {
+  if (!isRecord(value)) {
+    invalid("grants must be an object");
+  }
+  const allowedNamespaces = assertStringArray(
+    value.allowedNamespaces,
+    "grants.allowedNamespaces",
+    64,
+    128
+  );
+  if (value.effectLimits === undefined) {
+    return { allowedNamespaces };
+  }
+  if (!isRecord(value.effectLimits)) {
+    invalid("grants.effectLimits must be an object");
+  }
+  const effectLimits: Record<string, number> = {};
+  for (const [key, amount] of Object.entries(value.effectLimits)) {
+    assertText(key, "grants.effectLimits key", 128, { allowEmpty: false });
+    effectLimits[key] = assertPositiveInteger(
+      amount,
+      `grants.effectLimits.${key}`
+    );
+  }
+  return { allowedNamespaces, effectLimits };
+}
+
+function validateDriverConfig(value: unknown): DriverConfig {
+  if (!isRecord(value)) {
+    invalid("driver must be an object");
+  }
+  const seconds = (field: string, allowZero: boolean): number | undefined => {
+    const raw = value[field];
+    if (raw === undefined) {
+      return undefined;
+    }
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      (allowZero ? raw < 0 : raw < 1)
+    ) {
+      invalid(
+        `driver.${field} must be a ${allowZero ? "non-negative" : "positive"} integer`
+      );
+    }
+    return raw;
+  };
+  const idleHeartbeatSeconds = seconds("idleHeartbeatSeconds", true);
+  const maxIdleHeartbeatSeconds = seconds("maxIdleHeartbeatSeconds", false);
+  if (
+    idleHeartbeatSeconds !== undefined &&
+    maxIdleHeartbeatSeconds !== undefined &&
+    idleHeartbeatSeconds > maxIdleHeartbeatSeconds
+  ) {
+    invalid(
+      "driver.idleHeartbeatSeconds must not exceed maxIdleHeartbeatSeconds"
+    );
+  }
+  let modeDefaults:
+    | Readonly<Partial<Record<ModeDefaultTrigger, ReasoningMode>>>
+    | undefined;
+  if (value.modeDefaults !== undefined) {
+    if (!isRecord(value.modeDefaults)) {
+      invalid("driver.modeDefaults must be an object");
+    }
+    const defaults: Partial<Record<ModeDefaultTrigger, ReasoningMode>> = {};
+    for (const [key, mode] of Object.entries(value.modeDefaults)) {
+      if (!(MODE_DEFAULT_TRIGGERS as readonly string[]).includes(key)) {
+        invalid(`driver.modeDefaults.${key} is not a known trigger`);
+      }
+      if (mode !== "fast" && mode !== "deliberate") {
+        invalid(`driver.modeDefaults.${key} must be fast or deliberate`);
+      }
+      defaults[key as ModeDefaultTrigger] = mode;
+    }
+    modeDefaults = defaults;
+  }
+  const reflexEnabled =
+    value.reflexEnabled === undefined
+      ? undefined
+      : (() => {
+          if (typeof value.reflexEnabled !== "boolean") {
+            return invalid("driver.reflexEnabled must be a boolean");
+          }
+          return value.reflexEnabled;
+        })();
+  const reflexCooldownSeconds = seconds("reflexCooldownSeconds", true);
+  return {
+    ...(idleHeartbeatSeconds === undefined ? {} : { idleHeartbeatSeconds }),
+    ...(maxIdleHeartbeatSeconds === undefined
+      ? {}
+      : { maxIdleHeartbeatSeconds }),
+    ...(modeDefaults === undefined ? {} : { modeDefaults }),
+    ...(reflexEnabled === undefined ? {} : { reflexEnabled }),
+    ...(reflexCooldownSeconds === undefined
+      ? {}
+      : { reflexCooldownSeconds }),
+  };
+}
+
+function assertJsonConnection(value: unknown): unknown {
+  let text: string;
+  try {
+    text = JSON.stringify(value);
+  } catch {
+    invalid("connection must be JSON-serializable");
+  }
+  if (text === undefined) {
+    invalid("connection must be a JSON value");
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_CONNECTION_BYTES) {
+    invalid(
+      `connection must be at most ${MAX_CONNECTION_BYTES} bytes when serialized`
+    );
+  }
+  return JSON.parse(text) as unknown;
+}
+
+export function validateSessionSpec(input: unknown): SessionSpec {
+  if (!isRecord(input)) {
+    invalid("session spec must be an object");
+  }
+  const sessionKey = assertIdentifier(input.sessionKey, "sessionKey");
+  const profileId = assertIdentifier(input.profileId, "profileId");
+  const profileRevision = assertPositiveInteger(
+    input.profileRevision,
+    "profileRevision"
+  );
+  const packageId = assertIdentifier(input.packageId, "packageId");
+  const worldKey = assertIdentifier(input.worldKey, "worldKey");
+  const connection = assertJsonConnection(input.connection);
+  const brief = validateBrief(input.brief);
+  return {
+    sessionKey,
+    profileId,
+    profileRevision,
+    packageId,
+    connection,
+    worldKey,
+    ...(brief === undefined ? {} : { brief }),
+    limits: validateLimits(input.limits),
+    grants: validateGrants(input.grants),
+    driver: validateDriverConfig(input.driver),
+  };
+}
+
+/**
+ * Maps the profile's Memory scope to the F1 partition key. Only trusted
+ * configuration participates: model arguments and Session Briefs never
+ * select or widen the scope.
+ */
+export function resolveMemoryPartition(
+  profile: Pick<AgentProfile, "profileId" | "memoryScope">,
+  worldKey: string
+): MemoryPartitionScope {
+  if (
+    typeof profile !== "object" ||
+    profile === null ||
+    (profile.memoryScope !== "per_world" &&
+      profile.memoryScope !== "shared_across_worlds")
+  ) {
+    invalid("profile.memoryScope must be per_world or shared_across_worlds");
+  }
+  const profileId = assertIdentifier(profile.profileId, "profileId");
+  const key = assertIdentifier(worldKey, "worldKey");
+  return profile.memoryScope === "per_world"
+    ? { kind: "world", profileId, worldKey: key }
+    : { kind: "shared", profileId };
+}
+
+function parseProfile(
+  value: unknown,
+  field: string
+): AgentProfile {
+  if (!isRecord(value)) {
+    throw new CompositionStoreError("corrupt", `${field} is not an object`);
+  }
+  const draft = (() => {
+    try {
+      return validateAgentProfileDraft(value);
+    } catch (error) {
+      throw new CompositionStoreError(
+        "corrupt",
+        `${field} is invalid: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  })();
+  if (
+    typeof value.createdAt !== "string" ||
+    !Number.isSafeInteger(value.revision) ||
+    (value.revision as number) < 1
+  ) {
+    throw new CompositionStoreError(
+      "corrupt",
+      `${field} must carry createdAt and a positive revision`
+    );
+  }
+  return {
+    ...draft,
+    createdAt: value.createdAt,
+    revision: value.revision as number,
+  };
+}
+
+/**
+ * The persisted partition is trusted configuration. It must describe the same
+ * Profile and world as the spec; a mismatch means the file is corrupt rather
+ * than a reason to silently re-resolve a different partition.
+ */
+function validatePersistedPartition(
+  spec: SessionSpec,
+  value: unknown,
+  field: string
+): MemoryPartitionScope {
+  if (!isRecord(value)) {
+    invalid(`${field} must be an object`);
+  }
+  const profileId = assertIdentifier(value.profileId, `${field}.profileId`);
+  if (profileId !== spec.profileId) {
+    invalid(`${field}.profileId must match profileId`);
+  }
+  if (value.kind === "shared") {
+    return { kind: "shared", profileId };
+  }
+  if (value.kind === "world") {
+    const worldKey = assertIdentifier(value.worldKey, `${field}.worldKey`);
+    if (worldKey !== spec.worldKey) {
+      invalid(`${field}.worldKey must match worldKey`);
+    }
+    return { kind: "world", profileId, worldKey };
+  }
+  invalid(`${field}.kind must be world or shared`);
+}
+
+function parseSessionSpec(
+  value: unknown,
+  field: string
+): PersistedSessionSpec {
+  if (!isRecord(value)) {
+    throw new CompositionStoreError("corrupt", `${field} is not an object`);
+  }
+  const parsed = (() => {
+    try {
+      const spec = validateSessionSpec(value);
+      const memoryPartition = validatePersistedPartition(
+        spec,
+        value.memoryPartition,
+        "memoryPartition"
+      );
+      return { spec, memoryPartition };
+    } catch (error) {
+      throw new CompositionStoreError(
+        "corrupt",
+        `${field} is invalid: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  })();
+  const { spec, memoryPartition } = parsed;
+  if (
+    typeof value.createdAt !== "string" ||
+    !Number.isSafeInteger(value.revision) ||
+    (value.revision as number) < 1
+  ) {
+    throw new CompositionStoreError(
+      "corrupt",
+      `${field} must carry createdAt and a positive revision`
+    );
+  }
+  return {
+    ...spec,
+    memoryPartition,
+    createdAt: value.createdAt,
+    revision: value.revision as number,
+  };
+}
+
+export interface ProfileStoreOptions {
+  readonly dataDir: string;
+  readonly clock?: () => number;
+}
+
+export interface ProfileStore {
+  create(draft: AgentProfileDraft): Promise<AgentProfile>;
+  update(
+    profileId: string,
+    expectedRevision: number,
+    draft: AgentProfileDraft
+  ): Promise<AgentProfile>;
+  get(profileId: string): Promise<AgentProfile | null>;
+  list(): Promise<readonly AgentProfile[]>;
+  setSecret(profileId: string, secret: ProfileSecret): Promise<void>;
+  getSecret(profileId: string): Promise<ProfileSecret | null>;
+}
+
+export function createProfileStore(
+  options: ProfileStoreOptions
+): ProfileStore {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.dataDir !== "string" ||
+    options.dataDir.length === 0
+  ) {
+    throw new CompositionStoreError(
+      "invalid_input",
+      "profile store requires a non-empty dataDir"
+    );
+  }
+  const clock = options.clock ?? Date.now;
+  const profilesDir = join(options.dataDir, "profiles");
+  const secretsDir = join(options.dataDir, "secrets", "profiles");
+  const queue = createSerialQueue();
+
+  const pathFor = (profileId: string): string =>
+    join(profilesDir, `${profileId}.json`);
+  const secretPathFor = (profileId: string): string =>
+    join(secretsDir, `${profileId}.json`);
+
+  const get = async (rawProfileId: string): Promise<AgentProfile | null> => {
+    const profileId = assertIdentifier(rawProfileId, "profileId");
+    const raw = await readState(pathFor(profileId), `profile ${profileId}`);
+    if (raw === undefined) {
+      return null;
+    }
+    const profile = parseProfile(raw, `profile ${profileId}`);
+    if (profile.profileId !== profileId) {
+      throw new CompositionStoreError(
+        "corrupt",
+        `profile file ${profileId} contains profileId ${profile.profileId}`
+      );
+    }
+    return profile;
+  };
+
+  const write = async (profile: AgentProfile): Promise<AgentProfile> => {
+    await writeJsonAtomic(pathFor(profile.profileId), profile);
+    return profile;
+  };
+
+  return {
+    create(draft) {
+      return queue.serialize(async () => {
+        const validated = validateAgentProfileDraft(draft);
+        assertNoCollidingSegment(
+          profilesDir,
+          validated.profileId,
+          "profileId",
+          ".json"
+        );
+        const existing = await readState(pathFor(validated.profileId), `profile ${validated.profileId}`);
+        if (existing !== undefined) {
+          throw new CompositionStoreError(
+            "already_exists",
+            `profile ${validated.profileId} already exists`
+          );
+        }
+        return write({
+          ...validated,
+          createdAt: new Date(clock()).toISOString(),
+          revision: 1,
+        });
+      });
+    },
+    update(profileId, expectedRevision, draft) {
+      return queue.serialize(async () => {
+        const validated = validateAgentProfileDraft(draft);
+        if (validated.profileId !== profileId) {
+          invalid("profileId must not change");
+        }
+        const current = await get(profileId);
+        if (current === null) {
+          throw new CompositionStoreError(
+            "not_found",
+            `profile ${profileId} does not exist`
+          );
+        }
+        if (current.revision !== expectedRevision) {
+          throw new CompositionStoreError(
+            "revision_conflict",
+            `profile ${profileId} is at revision ${current.revision}`
+          );
+        }
+        return write({
+          ...validated,
+          createdAt: current.createdAt,
+          revision: current.revision + 1,
+        });
+      });
+    },
+    get,
+    async list() {
+      let entries: Dirent[];
+      try {
+        entries = await readdir(profilesDir, { withFileTypes: true });
+      } catch (error) {
+        if (isEnoent(error)) {
+          return [];
+        }
+        throw error;
+      }
+      const profiles: AgentProfile[] = [];
+      for (const entry of entries.sort((left, right) =>
+        left.name.localeCompare(right.name)
+      )) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) {
+          continue;
+        }
+        const raw = await readState(join(profilesDir, entry.name), `profile file ${entry.name}`);
+        const profile = parseProfile(raw, `profile file ${entry.name}`);
+        const fileId = entry.name.slice(0, -".json".length);
+        if (profile.profileId !== fileId) {
+          throw new CompositionStoreError(
+            "corrupt",
+            `profile file ${entry.name} contains profileId ${profile.profileId}`
+          );
+        }
+        profiles.push(profile);
+      }
+      return profiles;
+    },
+    async setSecret(rawProfileId, secret) {
+      const profileId = assertIdentifier(rawProfileId, "profileId");
+      const validated = validateSecret(secret);
+      await writeJsonAtomic(secretPathFor(profileId), validated);
+    },
+    async getSecret(rawProfileId) {
+      const profileId = assertIdentifier(rawProfileId, "profileId");
+      const raw = await readState(secretPathFor(profileId), `profile secret ${profileId}`);
+      return raw === undefined
+        ? null
+        : parseSecret(raw, `profile secret ${profileId}`);
+    },
+  };
+}
+
+export interface SessionSpecStoreOptions {
+  readonly dataDir: string;
+  readonly clock?: () => number;
+}
+
+export interface SessionSpecStore {
+  /**
+   * Persists the spec together with the partition resolved from the trusted
+   * Profile. The partition is never accepted from model arguments or briefs.
+   */
+  create(
+    spec: SessionSpec,
+    profile: Pick<AgentProfile, "profileId" | "memoryScope" | "revision">
+  ): Promise<PersistedSessionSpec>;
+  update(
+    sessionKey: string,
+    expectedRevision: number,
+    spec: SessionSpec
+  ): Promise<PersistedSessionSpec>;
+  get(sessionKey: string): Promise<PersistedSessionSpec | null>;
+  list(): Promise<readonly PersistedSessionSpec[]>;
+}
+
+export function createSessionSpecStore(
+  options: SessionSpecStoreOptions
+): SessionSpecStore {
+  if (
+    typeof options !== "object" ||
+    options === null ||
+    typeof options.dataDir !== "string" ||
+    options.dataDir.length === 0
+  ) {
+    throw new CompositionStoreError(
+      "invalid_input",
+      "session spec store requires a non-empty dataDir"
+    );
+  }
+  const clock = options.clock ?? Date.now;
+  const sessionsDir = join(options.dataDir, "sessions");
+  const queue = createSerialQueue();
+
+  const pathFor = (sessionKey: string): string =>
+    join(sessionsDir, sessionKey, "spec.json");
+
+  const get = async (
+    rawSessionKey: string
+  ): Promise<PersistedSessionSpec | null> => {
+    const sessionKey = assertIdentifier(rawSessionKey, "sessionKey");
+    const raw = await readState(pathFor(sessionKey), `session spec ${sessionKey}`);
+    if (raw === undefined) {
+      return null;
+    }
+    const spec = parseSessionSpec(raw, `session spec ${sessionKey}`);
+    if (spec.sessionKey !== sessionKey) {
+      throw new CompositionStoreError(
+        "corrupt",
+        `session spec ${sessionKey} contains sessionKey ${spec.sessionKey}`
+      );
+    }
+    return spec;
+  };
+
+  const write = async (
+    spec: PersistedSessionSpec
+  ): Promise<PersistedSessionSpec> => {
+    await writeJsonAtomic(pathFor(spec.sessionKey), spec);
+    return spec;
+  };
+
+  return {
+    create(spec, profile) {
+      return queue.serialize(async () => {
+        const validated = validateSessionSpec(spec);
+        if (profile.profileId !== validated.profileId) {
+          invalid("profileId must match the Profile");
+        }
+        if (profile.revision !== validated.profileRevision) {
+          invalid("profileRevision must match the Profile revision");
+        }
+        const partition = resolveMemoryPartition(profile, validated.worldKey);
+        assertNoCollidingSegment(sessionsDir, validated.sessionKey, "sessionKey");
+        const existing = await readState(pathFor(validated.sessionKey), `session spec ${validated.sessionKey}`);
+        if (existing !== undefined) {
+          throw new CompositionStoreError(
+            "already_exists",
+            `session ${validated.sessionKey} already exists`
+          );
+        }
+        return write({
+          ...validated,
+          memoryPartition: partition,
+          createdAt: new Date(clock()).toISOString(),
+          revision: 1,
+        });
+      });
+    },
+    update(sessionKey, expectedRevision, spec) {
+      return queue.serialize(async () => {
+        const validated = validateSessionSpec(spec);
+        if (validated.sessionKey !== sessionKey) {
+          invalid("sessionKey must not change");
+        }
+        const current = await get(sessionKey);
+        if (current === null) {
+          throw new CompositionStoreError(
+            "not_found",
+            `session ${sessionKey} does not exist`
+          );
+        }
+        if (current.revision !== expectedRevision) {
+          throw new CompositionStoreError(
+            "revision_conflict",
+            `session ${sessionKey} is at revision ${current.revision}`
+          );
+        }
+        if (
+          validated.profileId !== current.profileId ||
+          validated.worldKey !== current.worldKey
+        ) {
+          invalid("profileId and worldKey must not change");
+        }
+        return write({
+          ...validated,
+          memoryPartition: current.memoryPartition,
+          createdAt: current.createdAt,
+          revision: current.revision + 1,
+        });
+      });
+    },
+    get,
+    async list() {
+      let entries: Dirent[];
+      try {
+        entries = await readdir(sessionsDir, { withFileTypes: true });
+      } catch (error) {
+        if (isEnoent(error)) {
+          return [];
+        }
+        throw error;
+      }
+      const specs: PersistedSessionSpec[] = [];
+      for (const entry of entries.sort((left, right) =>
+        left.name.localeCompare(right.name)
+      )) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const sessionKey = entry.name;
+        const raw = await readState(pathFor(sessionKey), `session spec ${sessionKey}`);
+        if (raw !== undefined) {
+          const spec = parseSessionSpec(raw, `session spec ${sessionKey}`);
+          if (spec.sessionKey !== sessionKey) {
+            throw new CompositionStoreError(
+              "corrupt",
+              `session spec ${sessionKey} contains sessionKey ${spec.sessionKey}`
+            );
+          }
+          specs.push(spec);
+        }
+      }
+      return specs;
+    },
+  };
+}

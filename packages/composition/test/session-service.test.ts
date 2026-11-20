@@ -1,0 +1,2205 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import {
+  createAdapterCatalog,
+  createPackageLifecycle,
+  createPackageStateStore,
+  type AdapterCatalog,
+  type OperatorRef,
+  type PackageLifecycle,
+} from "@ludens/composition/packages";
+import type { GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { MemoryPartitionScope } from "@ludens/composition/stores";
+import { createDeploymentStores } from "@ludens/composition/stores";
+import {
+  createProfileStore,
+  createSessionSpecStore,
+  type ProfileStore,
+  type SessionSpec,
+  type SessionSpecStore,
+} from "@ludens/composition/profiles";
+import {
+  createSessionService,
+  SessionServiceError,
+  type SessionService,
+} from "@ludens/composition/session-service";
+import {
+  createSessionStateStore,
+  type SessionStateRecord,
+  type SessionStateStore,
+} from "@ludens/composition/session-state";
+import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
+import {
+  createFileWorkingContextPersistence,
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state";
+import type { ModelProvider } from "@ludens/core/providers";
+import type { ModelResponse } from "@ludens/core/protocol";
+import { REFERENCE } from "./packages-fixtures.ts";
+
+const PACKAGE_ID = "ludens.gridworld";
+const OPERATOR: OperatorRef = { actorId: "operator", source: "test" };
+
+function stopResponse(): ModelResponse {
+  return {
+    finishReason: "stop",
+    content: "done",
+    metadata: { providerId: "fake", model: "fast-model" },
+  };
+}
+
+async function waitForActiveRun(
+  fx: Fixture,
+  timeoutMs = 2_000
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const port = await fx.service.driverPort("session-1");
+    assert.ok(port);
+    const status = await port.runtime.getSessionStatus(port.sessionId);
+    if (status.activeRun !== undefined) {
+      return;
+    }
+    if (Date.now() > deadline) {
+      throw new Error("timed out waiting for an active Run");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function stopModel(): ModelProvider {
+  return {
+    id: "fake",
+    async generate(): Promise<ModelResponse> {
+      return stopResponse();
+    },
+  };
+}
+
+function observableModule(
+  hosts: GameAdapterHost[],
+  options: {
+    readonly stripEventSource?: boolean;
+    readonly corruptEnvironmentFacts?: boolean;
+    readonly secretFields?: readonly string[];
+    readonly onBaseInvoke?: () => void;
+  } = {}
+): GameAdapterModule {
+  return {
+    ...REFERENCE,
+    ...(options.secretFields === undefined
+      ? {}
+      : { secretFields: options.secretFields }),
+    async createHost(input) {
+      const host = await REFERENCE.createHost(input);
+      hosts.push(host);
+      return new Proxy(host, {
+        get(target, property, receiver) {
+          if (property === "eventSource" && options.stripEventSource === true) {
+            return undefined;
+          }
+          if (
+            property === "readEnvironmentIdentity" &&
+            options.corruptEnvironmentFacts === true
+          ) {
+            return async () => ({
+              ...(await target.readEnvironmentIdentity()),
+              gameId: "other-game",
+            });
+          }
+          if (property === "openLease") {
+            return (binding: Parameters<GameAdapterHost["openLease"]>[0]) => {
+              const lease = target.openLease(binding);
+              if (options.onBaseInvoke === undefined) {
+                return lease;
+              }
+              const port = lease.skillAdapterPort;
+              return {
+                ...lease,
+                skillAdapterPort: {
+                  ...port,
+                  async getBaseImplementation(identity: never) {
+                    const implementation = await port.getBaseImplementation(
+                      identity
+                    );
+                    if (implementation === null) {
+                      return null;
+                    }
+                    return {
+                      ...implementation,
+                      async invoke(request: never) {
+                        options.onBaseInvoke?.();
+                        return implementation.invoke(request);
+                      },
+                    };
+                  },
+                },
+              };
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+}
+
+interface Fixture {
+  readonly dir: string;
+  readonly dataDir: string;
+  readonly stores: Awaited<ReturnType<typeof createDeploymentStores>>;
+  readonly lifecycle: PackageLifecycle;
+  readonly catalog: AdapterCatalog;
+  readonly profiles: ProfileStore;
+  readonly specs: SessionSpecStore;
+  readonly states: SessionStateStore;
+  readonly hosts: GameAdapterHost[];
+  readonly now: { value: number };
+  readonly skillCalls: { count: number };
+  setModel(factory: () => ModelProvider | Promise<ModelProvider>): void;
+  service: SessionService;
+  cleanup(): Promise<void>;
+  newService(): SessionService;
+}
+
+async function fixture(
+  options: {
+    readonly enable?: boolean;
+    readonly memoryProvider?: (
+      scope: MemoryPartitionScope
+    ) => import("@ludens/cognitive-resources/memory").MemoryProvider;
+    readonly modelFor?: () => ModelProvider | Promise<ModelProvider>;
+    readonly bindingFor?: (input: {
+      readonly adapterId: string;
+      readonly worldKey: string;
+      readonly sessionKey: string;
+    }) => { readonly portId: string; readonly scopeId: string };
+    readonly worldIdentityFor?: (input: {
+      readonly worldKey: string;
+      readonly connection: unknown;
+      readonly profileId: string;
+    }) => { readonly worldKey: string; readonly worldId: string; readonly generation: string };
+    readonly generateId?: (prefix: string) => string;
+    readonly stripEventSource?: boolean;
+    readonly corruptEnvironmentFacts?: boolean;
+    readonly secretFields?: readonly string[];
+    readonly observeSkillCalls?: boolean;
+    readonly hostFactory?: (input: {
+      readonly module: GameAdapterModule;
+      readonly host: unknown;
+    }) => Promise<GameAdapterHost>;
+    readonly hostDataDirFor?: (input: {
+      readonly adapterId: string;
+      readonly worldKey: string;
+      readonly sessionKey: string;
+    }) => string;
+    readonly lifecycle?: (real: PackageLifecycle) => PackageLifecycle;
+  } = {}
+): Promise<Fixture> {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
+  const dataDir = join(dir, "data");
+  const stores = await createDeploymentStores({
+    dataDir,
+    ...(options.memoryProvider === undefined
+      ? {}
+      : { memoryProvider: options.memoryProvider }),
+  });
+  const hosts: GameAdapterHost[] = [];
+  const skillCalls = { count: 0 };
+  const catalog = await createAdapterCatalog([
+    observableModule(hosts, {
+      ...(options.stripEventSource === undefined
+        ? {}
+        : { stripEventSource: options.stripEventSource }),
+      ...(options.secretFields === undefined
+        ? {}
+        : { secretFields: options.secretFields }),
+      ...(options.corruptEnvironmentFacts === undefined
+        ? {}
+        : { corruptEnvironmentFacts: options.corruptEnvironmentFacts }),
+      ...(options.observeSkillCalls === true
+        ? { onBaseInvoke: () => (skillCalls.count += 1) }
+        : {}),
+    }),
+  ]);
+  const stateStore = createPackageStateStore({
+    path: join(dataDir, "deployment", "packages.json"),
+  });
+  await stateStore.open();
+  const realLifecycle = createPackageLifecycle({
+    catalog,
+    stateStore,
+    stores: { registry: stores.registry, knowledge: stores.knowledge },
+    providerIdFor: () => PACKAGE_ID,
+  });
+  const lifecycle =
+    options.lifecycle === undefined
+      ? realLifecycle
+      : options.lifecycle(realLifecycle);
+  const installed = await lifecycle.install(PACKAGE_ID, OPERATOR);
+  assert.equal(installed.ok, true);
+  if (options.enable !== false) {
+    const enabled = await realLifecycle.enable(PACKAGE_ID, OPERATOR);
+    assert.equal(enabled.ok, true);
+  }
+  const profiles = createProfileStore({ dataDir });
+  const specs = createSessionSpecStore({ dataDir });
+  const states = createSessionStateStore({ dataDir });
+  const now = { value: 1_000 };
+  let modelFactory = options.modelFor ?? (() => stopModel());
+  const makeService = (): SessionService =>
+    createSessionService({
+      dataDir,
+      stores,
+      profiles,
+      specs,
+      states,
+      catalog,
+      lifecycle,
+      modelFor: () => modelFactory(),
+      worldIdentityFor:
+        options.worldIdentityFor ??
+        (({ worldKey }) => ({
+          worldKey,
+          worldId: worldKey,
+          generation: "gen-1",
+        })),
+      clock: () => now.value,
+      pauseTimeoutMs: 500,
+      ...(options.bindingFor === undefined
+        ? {}
+        : { bindingFor: options.bindingFor }),
+      ...(options.generateId === undefined
+        ? {}
+        : { generateId: options.generateId }),
+      ...(options.hostFactory === undefined
+        ? {}
+        : {
+            hostFactory: (input: {
+              module: GameAdapterModule;
+              host: import("@ludens/composition/adapter-module").AdapterHostInput;
+            }) => options.hostFactory!(input),
+          }),
+      ...(options.hostDataDirFor === undefined
+        ? {}
+        : { hostDataDirFor: options.hostDataDirFor }),
+    });
+  const result: Fixture = {
+    dir,
+    dataDir,
+    stores,
+    lifecycle,
+    catalog,
+    profiles,
+    specs,
+    states,
+    hosts,
+    now,
+    skillCalls,
+    setModel(factory) {
+      modelFactory = factory;
+    },
+    service: makeService(),
+    newService: makeService,
+    async cleanup() {
+      await result.service.close();
+      await stores.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+  return result;
+}
+
+async function seedProfile(fx: Fixture, memoryScope: "per_world" | "shared_across_worlds" = "per_world"): Promise<void> {
+  await fx.profiles.create({
+    profileId: "alpha",
+    displayName: "Alpha",
+    persona: "I am careful.",
+    models: {
+      provider: { providerId: "fake" },
+      fast: "fast-model",
+      deliberate: "deliberate-model",
+    },
+    memoryScope,
+  });
+}
+
+function spec(overrides: Partial<SessionSpec> = {}): SessionSpec {
+  return {
+    sessionKey: "session-1",
+    profileId: "alpha",
+    profileRevision: 1,
+    packageId: PACKAGE_ID,
+    connection: { seed: 0, tokenCount: 2 },
+    worldKey: "world-1",
+    limits: {},
+    grants: { allowedNamespaces: ["gridworld"] },
+    driver: {},
+    ...overrides,
+  };
+}
+
+async function expectServiceCode(
+  run: () => Promise<unknown>,
+  code: SessionServiceError["code"],
+  label?: string
+): Promise<void> {
+  await assert.rejects(run, (error: unknown) => {
+    assert.ok(error instanceof SessionServiceError, String(error));
+    assert.equal(error.code, code);
+    return true;
+  }, label);
+}
+
+async function createAndStart(fx: Fixture): Promise<SessionStateRecord> {
+  await seedProfile(fx);
+  await fx.service.createSession(spec());
+  return fx.service.start("session-1");
+}
+
+describe("SessionService", () => {
+  it("creates a Session with the resolved partition and world", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        const created = await fx.service.createSession(spec());
+        assert.equal(created.phase, "created");
+        assert.deepEqual(created.memoryPartition, {
+          kind: "world",
+          profileId: "alpha",
+          worldKey: "world-1",
+        });
+        assert.deepEqual(created.world, {
+          worldKey: "world-1",
+          worldId: "world-1",
+          generation: "gen-1",
+        });
+        const persisted = await fx.specs.get("session-1");
+        assert.deepEqual(persisted?.memoryPartition, created.memoryPartition);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects unknown profiles, revision mismatches, disabled packages and invalid connections", async () => {
+    await fixture({ enable: false }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await expectServiceCode(
+          () => fx.service.createSession(spec()),
+          "package_not_enabled"
+        );
+        await expectServiceCode(
+          () =>
+            fx.service.createSession(
+              spec({ profileId: "missing", profileRevision: 1 })
+            ),
+          "profile_not_found"
+        );
+        await expectServiceCode(
+          () =>
+            fx.service.createSession(
+              spec({ profileRevision: 2 })
+            ),
+          "profile_revision_mismatch"
+        );
+        await expectServiceCode(
+          () =>
+            fx.service.createSession(
+              spec({ connection: { seed: "x" } })
+            ),
+          "package_not_enabled"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await expectServiceCode(
+          () => fx.service.createSession(spec({ connection: { seed: "x" } })),
+          "connection_invalid"
+        );
+        await expectServiceCode(
+          () => fx.service.createSession(spec({ connection: { extra: 1 } })),
+          "connection_invalid"
+        );
+        await expectServiceCode(
+          () =>
+            fx.service.createSession(
+              spec({ profileId: "missing", profileRevision: 1 })
+            ),
+          "profile_not_found"
+        );
+        await expectServiceCode(
+          () => fx.service.createSession(spec({ profileRevision: 2 })),
+          "profile_revision_mismatch"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("starts the runtime and refuses a second start", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        const running = await createAndStart(fx);
+        assert.equal(running.phase, "running");
+        assert.equal(typeof running.coreSessionId, "string");
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+        assert.notEqual(
+          (await fx.service.driverPort("session-1"))?.observer,
+          null
+        );
+        assert.equal((await fx.service.spec("session-1"))?.sessionKey, "session-1");
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "invalid_phase"
+        );
+        await expectServiceCode(
+          () => fx.service.start("missing"),
+          "not_found"
+        );
+        await expectServiceCode(
+          () => fx.service.pause("missing"),
+          "not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("passes the persisted partition to the injected Memory factory", async () => {
+    const scopes: MemoryPartitionScope[] = [];
+    await fixture({
+      memoryProvider: (scope) => {
+        scopes.push(scope);
+        return {
+          identity: {
+            domain: "memory",
+            providerId: "spy",
+            contractVersion: CONTRACT_VERSION,
+          },
+          async store() {
+            throw new Error("not used");
+          },
+          async health() {
+            return { status: "ok" };
+          },
+        } as never;
+      },
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        assert.deepEqual(scopes, [
+          { kind: "world", profileId: "alpha", worldKey: "world-1" },
+        ]);
+        const persisted = await fx.service.get("session-1");
+        assert.deepEqual(persisted?.memoryPartition, scopes[0]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("pauses and resumes with time facts", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        const paused = await fx.service.pause("session-1");
+        assert.equal(paused.phase, "paused");
+        assert.deepEqual(paused.pausedIntervals, [{ from: 2_000 }]);
+
+        fx.now.value = 3_000;
+        const resumed = await fx.service.resume("session-1");
+        assert.equal(resumed.phase, "running");
+        assert.deepEqual(resumed.pausedIntervals, [
+          { from: 2_000, to: 3_000 },
+        ]);
+        const signals = fx.service.drainSignals("session-1");
+        assert.equal(signals.length, 2);
+        const pausedSignal = signals.find(
+          (signal) => signal.source === "session_paused"
+        );
+        assert.ok(pausedSignal);
+        const facts = JSON.parse(pausedSignal.summary) as Record<string, unknown>;
+        assert.equal(facts.fact, "session_was_paused");
+        assert.equal(facts.gameStateChange, "unknown");
+        assert.equal(fx.service.drainSignals("session-1").length, 0);
+        assert.equal(fx.service.drainSignals("missing").length, 0);
+        await expectServiceCode(
+          () => fx.service.resume("session-1"),
+          "invalid_phase"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("stops the Session and releases the runtime", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const stopped = await fx.service.stop("session-1");
+        assert.equal(stopped.phase, "stopped");
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        assert.equal((await fx.service.stop("session-1")).phase, "stopped");
+        assert.equal(
+          (await fx.service.restore("session-1")).phase,
+          "stopped"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("restores after a process restart and reports offline facts", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        const running = await createAndStart(fx);
+        fx.now.value = 5_000;
+        await fx.service.close();
+        fx.now.value = 9_000;
+        const next = fx.newService();
+        fx.service = next;
+        const restored = await next.restore("session-1");
+        assert.equal(restored.phase, "running");
+        assert.equal(restored.coreSessionId, running.coreSessionId);
+        assert.deepEqual(restored.offlineIntervals, [
+          { from: 5_000, to: 9_000 },
+        ]);
+        const signals = next.drainSignals("session-1");
+        assert.equal(signals.length, 1);
+        assert.equal(signals[0].source, "session_offline");
+        assert.match(signals[0].summary, /gameStateChange/);
+        assert.equal(signals[0].summary.includes("wait"), false);
+        assert.deepEqual(restored.memoryPartition, running.memoryPartition);
+        assert.equal((await next.restore("session-1")).phase, "running");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("keeps a restored paused Session paused until resumed", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        await fx.service.pause("session-1");
+        await fx.service.close();
+        fx.now.value = 4_000;
+        const next = fx.newService();
+        fx.service = next;
+        const restored = await next.restore("session-1");
+        assert.equal(restored.phase, "paused");
+        const resumed = await next.resume("session-1");
+        assert.equal(resumed.phase, "running");
+        assert.deepEqual(resumed.pausedIntervals, [
+          { from: 2_000, to: 4_000 },
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("enters degraded on adapter disconnection and recovers", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const host = fx.hosts[0] as GameAdapterHost & {
+          shutdown(): Promise<void>;
+          reconnect(): void;
+        };
+        await host.shutdown();
+        fx.now.value = 2_500;
+        const degraded = await fx.service.checkHealth("session-1");
+        assert.equal(degraded.phase, "degraded");
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+        assert.equal(degraded.offlineIntervals.length, 1);
+        host.reconnect();
+        const recovered = await fx.service.checkHealth("session-1");
+        assert.equal(recovered.phase, "running");
+        const signals = fx.service.drainSignals("session-1");
+        assert.equal(signals[0].source, "adapter_health");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("fails closed when runtime construction fails and releases the host", async () => {
+    await fixture({
+      modelFor: () => {
+        throw new Error("model factory failed");
+      },
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await assert.rejects(
+          () => fx.service.start("session-1"),
+          /model factory failed/
+        );
+        const failed = await fx.service.get("session-1");
+        assert.equal(failed?.phase, "failed");
+        assert.match(failed?.lastError ?? "", /model factory failed/);
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        assert.equal(fx.hosts[0].readHealth().state, "disconnected");
+        await expectServiceCode(
+          () => fx.service.pause("session-1"),
+          "invalid_phase"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects invalid service options and uses a custom binding", async () => {
+    assert.throws(
+      () => createSessionService(null as never),
+      SessionServiceError
+    );
+    assert.throws(
+      () => createSessionService({ dataDir: "" } as never),
+      SessionServiceError
+    );
+    await fixture({
+      bindingFor: ({ worldKey }) => ({
+        portId: "custom-port",
+        scopeId: worldKey,
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            grants: {
+              allowedNamespaces: ["gridworld"],
+              effectLimits: { moves: 2 },
+            },
+          })
+        );
+        const started = await fx.service.start("session-1");
+        assert.equal(started.phase, "running");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("fails closed when the pinned Profile or spec disappears", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec({ profileId: "ghost" }), {
+          profileId: "ghost",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "ghost",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "ghost",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "profile_not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "not_found"
+        );
+        const current = await fx.service.get("session-1");
+        assert.ok(current);
+        await fx.states.save({
+          ...current,
+          phase: "running",
+          coreSessionId: "core-x",
+        });
+        await expectServiceCode(
+          () => fx.service.restore("session-1"),
+          "not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("refuses to pause a Session whose runtime is not live", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.close();
+        const next = fx.newService();
+        fx.service = next;
+        await expectServiceCode(
+          () => next.pause("session-1"),
+          "session_not_live"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("interrupts an active Run on request", async () => {
+    await fixture({
+      modelFor: () => ({
+        id: "hanging",
+        generate: () => new Promise<ModelResponse>(() => undefined),
+      }),
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const runtime = (await fx.service.driverPort("session-1"))?.runtime;
+        assert.ok(runtime);
+        const run = runtime.run({
+          trigger: { type: "user_input", content: "work" },
+        });
+        await waitForActiveRun(fx);
+        const paused = await fx.service.pause("session-1", {
+          interrupt: true,
+        });
+        assert.equal(paused.phase, "paused");
+        const result = await run;
+        assert.notEqual(result.status, "completed");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("reports run_active when an active Run outlives the pause deadline", async () => {
+    await fixture({
+      modelFor: () => ({
+        id: "slow",
+        generate: () =>
+          new Promise<ModelResponse>((resolve) =>
+            setTimeout(() => resolve(stopResponse()), 100)
+          ),
+      }),
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const runtime = (await fx.service.driverPort("session-1"))?.runtime;
+        assert.ok(runtime);
+        const run = runtime
+          .run({ trigger: { type: "user_input", content: "work" } })
+          .catch(() => undefined);
+        await waitForActiveRun(fx);
+        const pause = fx.service.pause("session-1");
+        setTimeout(() => {
+          fx.now.value += 1_000;
+        }, 20);
+        await expectServiceCode(() => pause, "run_active");
+        await run;
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("records a restore failure when the runtime cannot be re-created", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.close();
+        fx.setModel(() => {
+          throw new Error("restore model failed");
+        });
+        const next = fx.newService();
+        fx.service = next;
+        await expectServiceCode(
+          () => next.restore("session-1"),
+          "restore_failed"
+        );
+        assert.equal((await next.get("session-1"))?.phase, "failed");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("records a resume failure when the runtime cannot be re-created", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        await fx.service.pause("session-1");
+        await fx.service.close();
+        fx.setModel(() => {
+          throw new Error("resume model failed");
+        });
+        const next = fx.newService();
+        fx.service = next;
+        await assert.rejects(
+          () => next.resume("session-1"),
+          /resume model failed/
+        );
+        assert.equal((await next.get("session-1"))?.phase, "failed");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("returns unchanged state from health checks that do not apply", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        const created = await fx.service.createSession(spec());
+        assert.equal(
+          (await fx.service.checkHealth("session-1")).phase,
+          created.phase
+        );
+        await fx.service.start("session-1");
+        assert.equal(
+          (await fx.service.checkHealth("session-1")).phase,
+          "running"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects packages outside the catalog and mismatched world identities", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await expectServiceCode(
+          () => fx.service.createSession(spec({ packageId: "ludens.other" })),
+          "package_not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture({
+      worldIdentityFor: ({ worldKey }) => ({
+        worldKey: `${worldKey}-other`,
+        worldId: worldKey,
+        generation: "gen-1",
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await expectServiceCode(
+          () => fx.service.createSession(spec()),
+          "connection_invalid"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("fails a start after the pinned Profile revision changes", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.profiles.update("alpha", 1, {
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Changed.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "per_world",
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "profile_revision_mismatch"
+        );
+        assert.equal((await fx.service.get("session-1"))?.phase, "failed");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("resumes a paused Session without an in-process runtime", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        await fx.service.pause("session-1");
+        await fx.service.close();
+        fx.now.value = 3_000;
+        const next = fx.newService();
+        fx.service = next;
+        const resumed = await next.resume("session-1");
+        assert.equal(resumed.phase, "running");
+        assert.deepEqual(resumed.pausedIntervals, [
+          { from: 2_000, to: 3_000 },
+        ]);
+        assert.equal(resumed.offlineIntervals.length, 1);
+        const opening = await next.openingRunInput("session-1");
+        assert.equal(opening?.signals?.length, 2);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("allows concurrent close calls", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await Promise.all([fx.service.close(), fx.service.close()]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("uses profile templates, a shared partition and a custom id source", async () => {
+    await fixture({
+      generateId: (prefix) => `${prefix}-fixed`,
+      stripEventSource: true,
+    }).then(async (fx) => {
+      try {
+        await fx.profiles.create({
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Shared.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+            fastTemplate: { maxModelCalls: 3 },
+            deliberateTemplate: { maxModelCalls: 4 },
+          },
+          memoryScope: "shared_across_worlds",
+        });
+        await fx.service.createSession(spec());
+        const started = await fx.service.start("session-1");
+        assert.equal(started.phase, "running");
+        assert.deepEqual(started.memoryPartition, {
+          kind: "shared",
+          profileId: "alpha",
+        });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("fails closed through defensive lifecycle seams", async () => {
+    await fixture({
+      lifecycle: (real) => ({
+        ...real,
+        async inspect(packageId: string) {
+          const detail = await real.inspect(packageId);
+          return { ...detail, record: null };
+        },
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "package_not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+
+    await fixture({
+      lifecycle: (real) => ({
+        ...real,
+        async listCatalog() {
+          const entries = await real.listCatalog();
+          return entries.map((entry) => ({
+            ...entry,
+            packageId: "ludens.ghost",
+          }));
+        },
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await expectServiceCode(
+          () => fx.service.createSession(spec({ packageId: "ludens.ghost" })),
+          "package_not_found"
+        );
+        await fx.specs.create(spec({ packageId: "ludens.ghost" }), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: "ludens.ghost",
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "package_not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+
+    await fixture({
+      lifecycle: (real) => ({
+        ...real,
+        async plan() {
+          return {
+            ok: false as const,
+            code: "digest_mismatch" as const,
+            step: "precheck" as const,
+            reason: "changed",
+          };
+        },
+      }),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "activation_failed"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("restores without a previous observation timestamp", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "running",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 2,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        fx.now.value = 3_000;
+        const restored = await fx.service.restore("session-1");
+        assert.deepEqual(restored.offlineIntervals, [
+          { from: 2, to: 3_000 },
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("degrades without a previous observation timestamp", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const current = await fx.service.get("session-1");
+        assert.ok(current);
+        const { lastObservedAt, ...withoutObservation } = current;
+        void lastObservedAt;
+        await fx.states.save(withoutObservation);
+        const host = fx.hosts[0] as GameAdapterHost & {
+          shutdown(): Promise<void>;
+        };
+        await host.shutdown();
+        const degraded = await fx.service.checkHealth("session-1");
+        assert.equal(degraded.phase, "degraded");
+        assert.equal(degraded.offlineIntervals[0].from, current.updatedAt);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects resume when the spec is missing", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "paused",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [{ from: 1 }],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.resume("session-1"),
+          "not_found"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("uses the default clock, state store and pause timeout", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        const defaults = createSessionService({
+          dataDir: fx.dataDir,
+          stores: fx.stores,
+          profiles: fx.profiles,
+          specs: fx.specs,
+          catalog: fx.catalog,
+          lifecycle: fx.lifecycle,
+          modelFor: () => stopModel(),
+          worldIdentityFor: ({ worldKey }) => ({
+            worldKey,
+            worldId: worldKey,
+            generation: "gen-1",
+          }),
+        });
+        fx.service = defaults;
+        await defaults.createSession(spec());
+        assert.equal((await defaults.start("session-1")).phase, "running");
+        const paused = await defaults.pause("session-1");
+        assert.equal(paused.phase, "paused");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("records non-Error start failures as text", async () => {
+    await fixture({
+      modelFor: () => {
+        throw "string model failure";
+      },
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await assert.rejects(
+          () => fx.service.start("session-1"),
+          (error: unknown) => error === "string model failure"
+        );
+        assert.equal(
+          (await fx.service.get("session-1"))?.lastError,
+          "string model failure"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("records non-Error restore and resume failures as text", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.close();
+        fx.setModel(() => {
+          throw "string restore failure";
+        });
+        const next = fx.newService();
+        fx.service = next;
+        await assert.rejects(
+          () => next.restore("session-1"),
+          (error: unknown) =>
+            error instanceof SessionServiceError &&
+            error.code === "restore_failed" &&
+            error.message === "string restore failure"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        await fx.service.pause("session-1");
+        await fx.service.close();
+        fx.setModel(() => {
+          throw "string resume failure";
+        });
+        const next = fx.newService();
+        fx.service = next;
+        await assert.rejects(
+          () => next.resume("session-1"),
+          (error: unknown) => error === "string resume failure"
+        );
+        assert.equal(
+          (await next.get("session-1"))?.lastError,
+          "string resume failure"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("builds the operator brief once and never re-injects it", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            brief: {
+              note: "Operator context.",
+              goal: {
+                description: "Explore north.",
+                constraints: ["stay in bounds"],
+              },
+            },
+          })
+        );
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening);
+        assert.equal(opening.trigger.type, "user_input");
+        if (opening.trigger.type === "user_input") {
+          assert.match(opening.trigger.content, /\[operator_brief\]/);
+          assert.match(
+            opening.trigger.content,
+            /\[operator_suggested_goal\] Explore north\./
+          );
+          assert.match(
+            opening.trigger.content,
+            /\[operator_constraint\] stay in bounds/
+          );
+        }
+        assert.equal(opening.focus?.goal?.status, "suggested");
+        await fx.service.markOpeningDelivered("session-1");
+        await fx.service.markOpeningDelivered("session-1");
+        assert.equal(await fx.service.openingRunInput("session-1"), null);
+        await fx.service.close();
+        const next = fx.newService();
+        fx.service = next;
+        assert.equal(await next.openingRunInput("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("opens without a brief using a factual scheduled trigger", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening);
+        assert.deepEqual(opening.trigger, {
+          type: "scheduled",
+          reason: "session_start",
+        });
+        const noteOnly = await fx.service.openingRunInput("session-1");
+        assert.deepEqual(noteOnly?.trigger, opening.trigger);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("redacts adapter-declared secret connection fields in the read view", async () => {
+    await fixture({ secretFields: ["seed"] }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ connection: { seed: 7 } }));
+        const view = await fx.service.spec("session-1");
+        assert.deepEqual(view?.connection, { seed: "***" });
+        const stored = await fx.specs.get("session-1");
+        assert.deepEqual(stored?.connection, { seed: 7 });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("never creates a Run or invokes a skill while managing a Session", async () => {
+    await fixture({ observeSkillCalls: true }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const status = await port.runtime.getSessionStatus(port.sessionId);
+        assert.equal(status.activeRun, undefined);
+        assert.equal(fx.skillCalls.count, 0);
+        await fx.service.pause("session-1");
+        assert.equal(fx.skillCalls.count, 0);
+        await fx.service.resume("session-1");
+        assert.equal(fx.skillCalls.count, 0);
+        await fx.service.close();
+        assert.equal(fx.skillCalls.count, 0);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("waits for an active Run to finish before pausing", async () => {
+    await fixture({
+      modelFor: () => ({
+        id: "short",
+        generate: () =>
+          new Promise<ModelResponse>((resolve) =>
+            setTimeout(() => resolve(stopResponse()), 20)
+          ),
+      }),
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const run = port.runtime.run({
+          trigger: { type: "user_input", content: "work" },
+        });
+        await waitForActiveRun(fx);
+        const paused = await fx.service.pause("session-1");
+        assert.equal(paused.phase, "paused");
+        const result = await run;
+        assert.equal(result.status, "completed");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("refreshes the observation point on a healthy check", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        const healthy = await fx.service.checkHealth("session-1");
+        assert.equal(healthy.lastObservedAt, 2_000);
+        const host = fx.hosts[0] as GameAdapterHost & {
+          shutdown(): Promise<void>;
+        };
+        await host.shutdown();
+        fx.now.value = 3_000;
+        const degraded = await fx.service.checkHealth("session-1");
+        assert.deepEqual(degraded.offlineIntervals, [{ from: 2_000 }]);
+        const reconnectable = fx.hosts[0] as GameAdapterHost & {
+          reconnect(): void;
+        };
+        reconnectable.reconnect();
+        fx.now.value = 4_000;
+        const recovered = await fx.service.checkHealth("session-1");
+        assert.deepEqual(recovered.offlineIntervals, [
+          { from: 2_000, to: 4_000 },
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("does not restart a failed Session and does not restore it", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "failed",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 2,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "invalid_phase"
+        );
+        assert.equal(
+          (await fx.service.restore("session-1")).phase,
+          "failed"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("uses injected host construction and data directory seams", async () => {
+    let hostModule: GameAdapterModule | undefined;
+    let hostDir: string | undefined;
+    await fixture({
+      hostDataDirFor: ({ adapterId, sessionKey }) => {
+        hostDir = join(adapterId, sessionKey);
+        return hostDir;
+      },
+      hostFactory: async ({ module, host }) => {
+        hostModule = module;
+        return REFERENCE.createHost(
+          host as import("@ludens/composition/adapter-module").AdapterHostInput
+        );
+      },
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        assert.equal(hostModule?.descriptor.moduleId, REFERENCE.descriptor.moduleId);
+        assert.equal(hostDir, join("gridworld", "session-1"));
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("returns unchanged state from repeated health checks once degraded", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const host = fx.hosts[0] as GameAdapterHost & {
+          shutdown(): Promise<void>;
+        };
+        await host.shutdown();
+        assert.equal(
+          (await fx.service.checkHealth("session-1")).phase,
+          "degraded"
+        );
+        assert.equal(
+          (await fx.service.checkHealth("session-1")).phase,
+          "degraded"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects a start whose state contradicts its persisted spec", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-2",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-2",
+          },
+          world: {
+            worldKey: "world-2",
+            worldId: "world-2",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "invalid_configuration"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("returns no opening input without a spec or with an empty brief", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        assert.equal(await fx.service.openingRunInput("session-1"), null);
+        await fx.specs.create(spec({ brief: {} }), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.deepEqual(opening?.trigger, {
+          type: "scheduled",
+          reason: "session_start",
+        });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("opens with a note only or a goal without constraints", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ brief: { note: "Just context." } })
+        );
+        const noteOnly = await fx.service.openingRunInput("session-1");
+        assert.equal(noteOnly?.focus, undefined);
+        if (noteOnly?.trigger.type !== "user_input") {
+          assert.fail("expected a user_input trigger");
+        }
+        assert.match(noteOnly.trigger.content, /\[operator_brief\] Just context\./);
+        assert.equal(
+          noteOnly.trigger.content.includes("operator_suggested_goal"),
+          false
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            brief: { goal: { description: "Explore east." } },
+          })
+        );
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.deepEqual(opening?.focus?.goal, {
+          id: "operator-brief:session-1",
+          description: "Explore east.",
+          status: "suggested",
+        });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("resumes using the last save time when no observation was recorded", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "paused",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 2,
+          pausedIntervals: [{ from: 1, to: 2 }],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        fx.now.value = 5_000;
+        const resumed = await fx.service.resume("session-1");
+        assert.equal(resumed.phase, "running");
+        assert.deepEqual(resumed.offlineIntervals, [
+          { from: 2, to: 5_000 },
+        ]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("seeds the Workspace with the operator-suggested goal", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            brief: {
+              goal: {
+                description: "Explore north.",
+                constraints: ["stay in bounds"],
+              },
+            },
+          })
+        );
+        const started = await fx.service.start("session-1");
+        assert.ok(started.coreSessionId);
+        const store = createWorkingContextStore({
+          persistence: createFileWorkingContextPersistence({
+            dataDir: join(
+              fx.dataDir,
+              "sessions",
+              "session-1",
+              "workspace"
+            ),
+          }),
+          clock: () => fx.now.value,
+        });
+        const active = await store.getActive(
+          started.coreSessionId as never
+        );
+        assert.ok(active);
+        assert.match(active.summary, /\[operator_suggested\] Explore north\./);
+        assert.match(active.summary, /\[operator_constraint\] stay in bounds/);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("rejects a state partition that diverges from the persisted spec", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "created",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: { kind: "shared", profileId: "alpha" },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 1,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        await expectServiceCode(
+          () => fx.service.start("session-1"),
+          "invalid_configuration"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("passes a shared partition to the injected Memory factory", async () => {
+    const scopes: MemoryPartitionScope[] = [];
+    await fixture({
+      memoryProvider: (scope) => {
+        scopes.push(scope);
+        return {
+          identity: {
+            domain: "memory",
+            providerId: "spy",
+            contractVersion: CONTRACT_VERSION,
+          },
+          async store() {
+            throw new Error("not used");
+          },
+          async health() {
+            return { status: "ok" };
+          },
+        } as never;
+      },
+    }).then(async (fx) => {
+      try {
+        await fx.profiles.create({
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "Shared.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+          },
+          memoryScope: "shared_across_worlds",
+        });
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        assert.deepEqual(scopes, [{ kind: "shared", profileId: "alpha" }]);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("fails closed when the adapter module is missing from the catalog", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ connection: { seed: 7 } }));
+        await fx.service.close();
+        const hidden = { ...fx.catalog, get: () => undefined };
+        const next = createSessionService({
+          dataDir: fx.dataDir,
+          stores: fx.stores,
+          profiles: fx.profiles,
+          specs: fx.specs,
+          catalog: hidden,
+          lifecycle: fx.lifecycle,
+          modelFor: () => stopModel(),
+          worldIdentityFor: ({ worldKey }) => ({
+            worldKey,
+            worldId: worldKey,
+            generation: "gen-1",
+          }),
+          clock: () => fx.now.value,
+        });
+        fx.service = next;
+        const view = await next.spec("session-1");
+        assert.deepEqual(view?.connection, { redacted: true });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("runs two Sessions that share one world key", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.createSession(spec({ sessionKey: "session-2" }));
+        const first = await fx.service.start("session-1");
+        const second = await fx.service.start("session-2");
+        assert.equal(first.phase, "running");
+        assert.equal(second.phase, "running");
+        assert.notEqual(first.coreSessionId, second.coreSessionId);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("does not restore a Session that was stopping", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec(), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        await fx.states.create({
+          sessionKey: "session-1",
+          phase: "stopping",
+          coreSessionId: "core-x",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-1",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-1",
+          },
+          world: {
+            worldKey: "world-1",
+            worldId: "world-1",
+            generation: "gen-1",
+          },
+          createdAt: 1,
+          updatedAt: 2,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: false,
+        });
+        assert.equal(
+          (await fx.service.restore("session-1")).phase,
+          "stopping"
+        );
+        assert.equal(await fx.service.driverPort("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("redacts a non-object connection read view", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.specs.create(spec({ connection: "raw-secret" }), {
+          profileId: "alpha",
+          memoryScope: "per_world",
+          revision: 1,
+        });
+        const view = await fx.service.spec("session-1");
+        assert.deepEqual(view?.connection, { redacted: true });
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("gates the Driver port on the Session phase", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+        await fx.service.pause("session-1");
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        await fx.service.resume("session-1");
+        assert.notEqual(await fx.service.driverPort("session-1"), null);
+        await fx.service.stop("session-1");
+        assert.equal(await fx.service.driverPort("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("does not re-seed the Workspace brief after a restart", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ brief: { goal: { description: "Explore north." } } })
+        );
+        const started = await fx.service.start("session-1");
+        await fx.service.markOpeningDelivered("session-1");
+        await fx.service.close();
+        const next = fx.newService();
+        fx.service = next;
+        await next.restore("session-1");
+        const store = createWorkingContextStore({
+          persistence: createFileWorkingContextPersistence({
+            dataDir: join(
+              fx.dataDir,
+              "sessions",
+              "session-1",
+              "workspace"
+            ),
+          }),
+          clock: () => fx.now.value,
+        });
+        const list = await store.list(started.coreSessionId as never);
+        assert.equal(list.length, 1);
+        const active = await store.getActive(started.coreSessionId as never);
+        assert.match(active?.summary ?? "", /\[operator_suggested\] Explore north\./);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("closes the runtime when Workspace seeding fails", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ brief: { goal: { description: "Explore." } } })
+        );
+        const failing = createSessionService({
+          dataDir: fx.dataDir,
+          stores: fx.stores,
+          profiles: fx.profiles,
+          specs: fx.specs,
+          catalog: fx.catalog,
+          lifecycle: fx.lifecycle,
+          modelFor: () => stopModel(),
+          worldIdentityFor: ({ worldKey }) => ({
+            worldKey,
+            worldId: worldKey,
+            generation: "gen-1",
+          }),
+          clock: () => fx.now.value,
+          workspaceStoreFor: () => {
+            const real = createWorkingContextStore({
+              persistence: createInMemoryWorkingContextPersistence(),
+              clock: () => fx.now.value,
+            });
+            return {
+              ...real,
+              async create() {
+                throw new Error("workspace seed failed");
+              },
+            };
+          },
+        });
+        fx.service = failing;
+        await assert.rejects(
+          () => failing.start("session-1"),
+          /workspace seed failed/
+        );
+        assert.equal((await failing.get("session-1"))?.phase, "failed");
+        assert.equal(await failing.driverPort("session-1"), null);
+        assert.equal(fx.hosts[0].readHealth().state, "disconnected");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("does not advance the observation point when marking the brief delivered", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        fx.now.value = 2_000;
+        await fx.service.markOpeningDelivered("session-1");
+        assert.equal(
+          (await fx.service.get("session-1"))?.lastObservedAt,
+          1_000
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("keeps an existing active Workspace instead of re-seeding", async () => {
+    let created = 0;
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ brief: { goal: { description: "Explore." } } })
+        );
+        const withStore = createSessionService({
+          dataDir: fx.dataDir,
+          stores: fx.stores,
+          profiles: fx.profiles,
+          specs: fx.specs,
+          catalog: fx.catalog,
+          lifecycle: fx.lifecycle,
+          modelFor: () => stopModel(),
+          worldIdentityFor: ({ worldKey }) => ({
+            worldKey,
+            worldId: worldKey,
+            generation: "gen-1",
+          }),
+          clock: () => fx.now.value,
+          workspaceStoreFor: () => {
+            const real = createWorkingContextStore({
+              persistence: createInMemoryWorkingContextPersistence(),
+              clock: () => fx.now.value,
+            });
+            return {
+              ...real,
+              async getActive() {
+                return { summary: "agent-owned" } as never;
+              },
+              async create(input: never) {
+                created += 1;
+                return real.create(input);
+              },
+            };
+          },
+        });
+        fx.service = withStore;
+        await withStore.start("session-1");
+        assert.equal(created, 0);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("releases the lease when activation fails after acquisition", async () => {
+    await fixture({ corruptEnvironmentFacts: true }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await assert.rejects(() => fx.service.start("session-1"));
+        assert.equal((await fx.service.get("session-1"))?.phase, "failed");
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        assert.equal(fx.hosts[0].readHealth().state, "disconnected");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("reports invalid phases for restore and close is idempotent", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        assert.equal((await fx.service.restore("session-1")).phase, "created");
+        await fx.service.close();
+        await fx.service.close();
+        assert.equal((await fx.service.get("session-1"))?.phase, "created");
+        assert.deepEqual(
+          (await fx.service.list()).map((entry) => entry.sessionKey),
+          ["session-1"]
+        );
+        assert.equal(await fx.service.get("missing"), null);
+        assert.equal(await fx.service.spec("missing"), null);
+        assert.equal(await fx.service.driverPort("missing"), null);
+        assert.equal(await fx.service.driverPort("missing"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+});

@@ -9,7 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, type Dirent } from "node:fs";
+import type { Dirent } from "node:fs";
 import { access, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -50,6 +50,16 @@ import {
   type ExecutionMaterialStore,
   type SkillExecutionRuntime,
 } from "@ludens/execution";
+import {
+  assertNoCaseCollision,
+  assertSafePathSegment,
+  invalidPath,
+} from "@ludens/composition/path-segments";
+
+export {
+  assertNoCaseCollision,
+  assertSafePathSegment,
+} from "@ludens/composition/path-segments";
 
 /**
  * Resolved Memory partition. F3 maps the profile's memoryScope to one of
@@ -100,64 +110,8 @@ export interface DeploymentStores {
   close(): Promise<void>;
 }
 
-const WINDOWS_RESERVED =
-  /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-
-function invalidPath(field: string, reason: string): never {
-  throw new Error(`${field} ${reason}`);
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function assertSafePathSegment(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    return invalidPath(field, "must be a non-empty string");
-  }
-  if (value.length > 128) {
-    return invalidPath(field, "must be at most 128 characters");
-  }
-  if (
-    value === "." ||
-    value === ".." ||
-    /[/\\:\u0000-\u001f]/.test(value) ||
-    /[. ]$/.test(value) ||
-    WINDOWS_RESERVED.test(value)
-  ) {
-    return invalidPath(
-      field,
-      "contains a reserved, separator or Windows-normalized character"
-    );
-  }
-  return value;
-}
-
-/**
- * Rejects an on-disk sibling that differs only by case. The in-memory map
- * catches collisions created in this process; this check catches partitions
- * created by an earlier process.
- */
-export function assertNoCaseCollision(
-  directory: string,
-  value: string,
-  field: string,
-  suffix = ""
-): void {
-  if (!existsSync(directory)) {
-    return;
-  }
-  const folded = value.toLowerCase();
-  const clash = readdirSync(directory).find((entry) => {
-    if (!entry.endsWith(suffix)) {
-      return false;
-    }
-    const name = suffix.length === 0 ? entry : entry.slice(0, -suffix.length);
-    return name !== value && name.toLowerCase() === folded;
-  });
-  if (clash !== undefined) {
-    invalidPath(field, `collides case-insensitively with "${clash}"`);
-  }
 }
 
 async function readDirectory(root: string): Promise<readonly Dirent[]> {
