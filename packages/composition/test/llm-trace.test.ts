@@ -12,6 +12,15 @@ import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 
 const NOW = 1_700_000_000_000;
 
+const USAGE = {
+  inputTokens: 10,
+  outputTokens: 4,
+  totalTokens: 14,
+  cacheReadTokens: 6,
+  cacheMissTokens: 4,
+  cacheWriteTokens: 1,
+} as const;
+
 function response(): ModelResponse {
   return {
     content: "I will inspect the area.",
@@ -25,7 +34,7 @@ function response(): ModelResponse {
       },
     ],
     finishReason: "tool_calls",
-    usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 },
+    usage: USAGE,
     metadata: { providerId: "fake", model: "fast", requestId: "mcall_1" },
   };
 }
@@ -92,6 +101,7 @@ describe("LLM trace recorder", () => {
       assert.equal(summaries.length, 1);
       assert.deepEqual(summaries[0], {
         callId: "mcall_1",
+        requestId: "mcall_1",
         at: new Date(NOW).toISOString(),
         atMs: NOW,
         model: "fast-model",
@@ -102,6 +112,7 @@ describe("LLM trace recorder", () => {
         status: "success",
         runId: "run-1",
         turnId: "turn-1",
+        usage: USAGE,
       });
 
       const detail = await recorder.read("mcall_1");
@@ -115,6 +126,45 @@ describe("LLM trace recorder", () => {
         response().reasoningContent
       );
       assert.equal(await recorder.read("../escape"), null);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits usage from meta when the provider does not report it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-llm-trace-"));
+    try {
+      const recorder = createLlmTraceRecorder({
+        dataDir: dir,
+        sessionKey: "session-1",
+        clock: () => NOW,
+      });
+      const { usage: _usage, ...withoutUsage } = response();
+      const wrapped = recorder.wrap(provider(async () => withoutUsage));
+      await wrapped.generate({
+        requestId: "mcall_no_usage",
+        model: "fast",
+        messages: [],
+        tools: [],
+        maxOutputTokens: 8,
+      });
+      const summary = (await recorder.list(1))[0];
+      assert.equal(summary?.requestId, "mcall_no_usage");
+      assert.equal(summary?.usage, undefined);
+      const meta = JSON.parse(
+        await readFile(
+          join(
+            dir,
+            "sessions",
+            "session-1",
+            "llm-traces",
+            "mcall_no_usage",
+            "meta.json"
+          ),
+          "utf8"
+        )
+      );
+      assert.equal(meta.usage, undefined);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -248,10 +298,17 @@ describe("LLM trace isolation and edge cases", () => {
       };
       await success.generate(request);
       await success.generate(request);
-      const ids = (await recorder.list(10))
-        .map((entry) => entry.callId)
-        .filter((id) => id.startsWith("mcall_dup"));
-      assert.deepEqual(ids.sort(), ["mcall_dup", "mcall_dup-2"]);
+      const summaries = (await recorder.list(10)).filter((entry) =>
+        entry.callId.startsWith("mcall_dup")
+      );
+      assert.deepEqual(
+        summaries.map((entry) => entry.callId).sort(),
+        ["mcall_dup", "mcall_dup-2"]
+      );
+      assert.ok(
+        summaries.every((entry) => entry.requestId === "mcall_dup"),
+        "collision-renamed ids keep the original model call id"
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -274,6 +331,44 @@ describe("LLM trace isolation and edge cases", () => {
         join(root, "half", "meta.json"),
         JSON.stringify({
           callId: "half",
+          at: "2026-11-21T00:00:00.000Z",
+          atMs: 1,
+          model: "fast",
+          messageCount: 0,
+          toolCount: 0,
+          maxOutputTokens: 1,
+          durationMs: 1,
+          status: "success",
+        })
+      );
+      for (const [directory, usage] of [
+        ["bad-usage", { inputTokens: "many" }],
+        ["bad-usage-array", []],
+      ] as const) {
+        await mkdir(join(root, directory), { recursive: true });
+        await writeFile(
+          join(root, directory, "meta.json"),
+          JSON.stringify({
+            callId: directory,
+            requestId: `mcall_${directory}`,
+            at: "2026-11-21T00:00:00.000Z",
+            atMs: 1,
+            model: "fast",
+            messageCount: 0,
+            toolCount: 0,
+            maxOutputTokens: 1,
+            durationMs: 1,
+            status: "success",
+            usage,
+          })
+        );
+      }
+      await mkdir(join(root, "bad-request"), { recursive: true });
+      await writeFile(
+        join(root, "bad-request", "meta.json"),
+        JSON.stringify({
+          callId: "bad-request",
+          requestId: 7,
           at: "2026-11-21T00:00:00.000Z",
           atMs: 1,
           model: "fast",

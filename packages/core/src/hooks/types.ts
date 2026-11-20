@@ -8,7 +8,10 @@ import type {
   FinishReason,
   TokenUsage,
 } from "@ludens/core/protocol/model.ts";
-import type { ContextCacheSegmentKind } from "@ludens/core/context/types.ts";
+import type {
+  ContextCacheSegmentKind,
+  ContextHistoryTrace,
+} from "@ludens/core/context/types.ts";
 
 /**
  * Lifecycle observation points. Hooks only observe; they never approve tools,
@@ -96,6 +99,9 @@ export interface ContextBuildValue {
 
   /** History index behind `cacheBreak: "history"`, when known. */
   cacheBreakIndex?: number;
+
+  /** History window and trim evidence, mirrored from the build trace. */
+  history?: ContextHistoryTrace;
 
   truncated: boolean;
 }

@@ -513,6 +513,19 @@ export type ContextSelectionDropReason =
   | "max_history"
   | "incomplete";
 
+/**
+ * Reasons a whole history group can be dropped for. Dynamic-entry reasons
+ * (`duplicate`, `max_dynamic_entries`) never apply to a group.
+ */
+export const CONTEXT_HISTORY_TRIM_REASONS = [
+  "incomplete",
+  "max_history",
+  "over_limit",
+] as const;
+
+export type ContextHistoryTrimReasonKind =
+  (typeof CONTEXT_HISTORY_TRIM_REASONS)[number];
+
 export interface ContextAssemblyRequest {
   sessionId: SessionId;
   turnId: TurnId;
@@ -682,7 +695,7 @@ export interface ContextSelectionResult {
   selectedGroupIds: string[];
   droppedGroups: Array<{
     groupId: string;
-    reason: ContextSelectionDropReason;
+    reason: ContextHistoryTrimReasonKind;
   }>;
 
   dynamicTokens: number;
@@ -875,6 +888,25 @@ export interface ContextRetrievalResult {
 /** Whether a build retrieved fresh context or reused its Run snapshot. */
 export type RetrievalSnapshotStatus = "fresh" | "reused";
 
+/** One recorded reason for trimming history, with the messages it removed. */
+export interface ContextHistoryTrimReason {
+  readonly reason: ContextHistoryTrimReasonKind;
+  readonly messageCount: number;
+}
+
+/**
+ * History window evidence for cache attribution: where the loaded history
+ * starts and what this build trimmed. Diagnostic only; never part of the
+ * provider request.
+ */
+export interface ContextHistoryTrace {
+  readonly firstMessageId?: MessageId;
+  readonly firstTranscriptSequence?: TranscriptSequence;
+  readonly messageCount: number;
+  readonly trimmedMessageCount: number;
+  readonly trimReasons?: readonly ContextHistoryTrimReason[];
+}
+
 export interface ContextBuildTrace {
   sessionId: SessionId;
   turnId: TurnId;
@@ -928,6 +960,9 @@ export interface ContextBuildTrace {
 
   /** Prompt-cache attribution; never part of the provider request. */
   cache?: ContextCacheTrace;
+
+  /** History window and trim evidence; never part of the provider request. */
+  history?: ContextHistoryTrace;
 
   builtAt: number;
   durationMs: number;

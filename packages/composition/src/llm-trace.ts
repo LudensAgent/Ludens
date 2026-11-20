@@ -16,10 +16,19 @@ import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import type {
+  ModelRequest,
+  ModelResponse,
+  TokenUsage,
+} from "@ludens/core/protocol";
 
 export interface LlmTraceSummary {
+  /** Trace directory identity; suffixed when request ids collide. */
   readonly callId: string;
+
+  /** Original ModelRequest.requestId, the model call id used for joins. */
+  readonly requestId?: string;
+
   readonly at: string;
   readonly atMs: number;
   readonly model: string;
@@ -32,6 +41,9 @@ export interface LlmTraceSummary {
   readonly errorMessage?: string;
   readonly runId?: string;
   readonly turnId?: string;
+
+  /** Provider-reported usage; absent when the call failed or omitted it. */
+  readonly usage?: TokenUsage;
 }
 
 export interface LlmTraceDetail {
@@ -79,6 +91,25 @@ function turnIdOf(request: ModelRequest): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+function isTokenUsage(value: unknown): value is TokenUsage {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  const count = (item: unknown): boolean =>
+    typeof item === "number" && Number.isInteger(item) && item >= 0;
+  return (
+    count(record.inputTokens) &&
+    count(record.outputTokens) &&
+    count(record.totalTokens) &&
+    (record.cacheReadTokens === undefined ||
+      count(record.cacheReadTokens)) &&
+    (record.cacheMissTokens === undefined ||
+      count(record.cacheMissTokens)) &&
+    (record.cacheWriteTokens === undefined || count(record.cacheWriteTokens))
+  );
+}
+
 function summaryOf(value: unknown): LlmTraceSummary | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return null;
@@ -93,6 +124,9 @@ function summaryOf(value: unknown): LlmTraceSummary | null {
     typeof record.toolCount !== "number" ||
     typeof record.maxOutputTokens !== "number" ||
     typeof record.durationMs !== "number" ||
+    (record.requestId !== undefined &&
+      typeof record.requestId !== "string") ||
+    (record.usage !== undefined && !isTokenUsage(record.usage)) ||
     (record.status !== "success" &&
       record.status !== "error" &&
       record.status !== "cancelled")
@@ -195,6 +229,7 @@ export function createLlmTraceRecorder(
           const directory = claimed?.directory ?? join(root, callId);
           const base = {
             callId,
+            requestId: requested,
             at: new Date(atMs).toISOString(),
             atMs,
             model: request.model,
@@ -242,6 +277,9 @@ export function createLlmTraceRecorder(
                 ...base,
                 durationMs: Math.max(0, clock() - started),
                 status: "success",
+                ...(response.usage === undefined
+                  ? {}
+                  : { usage: response.usage }),
               });
             } catch {
               // See above.

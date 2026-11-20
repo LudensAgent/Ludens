@@ -73,6 +73,8 @@ import type {
   ContextBuildResult,
   ContextBuildTrace,
   ContextEngine,
+  ContextHistoryTrace,
+  ContextHistoryTrimReasonKind,
   ContextEngineDeps,
   ContextEntry,
   ContextRetrievalResult,
@@ -795,6 +797,52 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         tracker.recordRetrieval(trace);
       }
 
+      const droppedById = new Map(
+        selection.droppedGroups.map((item) => [item.groupId, item.reason]),
+      );
+      const trimCounts = new Map<ContextHistoryTrimReasonKind, number>();
+      for (const group of groups) {
+        const reason = droppedById.get(group.id);
+        if (reason === undefined) {
+          continue;
+        }
+        trimCounts.set(
+          reason,
+          (trimCounts.get(reason) ?? 0) + group.messages.length,
+        );
+      }
+      const sequenceById = new Map<string, number>();
+      for (const item of active.items) {
+        if (item.transcriptSequence !== undefined) {
+          sequenceById.set(item.message.id, item.transcriptSequence);
+        }
+      }
+      for (const entry of tail) {
+        sequenceById.set(entry.message.id, entry.sequence);
+      }
+      const firstHistoryMessage = selection.history[0];
+      const firstHistorySequence =
+        firstHistoryMessage === undefined
+          ? undefined
+          : sequenceById.get(firstHistoryMessage.id);
+      const historyTrace: ContextHistoryTrace = {
+        ...(firstHistoryMessage === undefined
+          ? {}
+          : { firstMessageId: firstHistoryMessage.id }),
+        ...(firstHistorySequence === undefined
+          ? {}
+          : { firstTranscriptSequence: firstHistorySequence }),
+        messageCount: selection.history.length,
+        trimmedMessageCount: selection.trimmedMessageIds.length,
+        ...(trimCounts.size === 0
+          ? {}
+          : {
+              trimReasons: [...trimCounts.entries()].map(
+                ([reason, messageCount]) => ({ reason, messageCount }),
+              ),
+            }),
+      };
+
       const builtAt = clock();
       const baseTrace: Omit<
         ContextBuildTrace,
@@ -813,6 +861,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         activeContextVersion: active.version,
         transcriptAnchor: active.transcriptAnchor,
         ...(unreadHistory === undefined ? {} : { unreadHistory }),
+        history: historyTrace,
         ...(retrievalSnapshotStatus === undefined
           ? {}
           : { retrievalSnapshotStatus }),
