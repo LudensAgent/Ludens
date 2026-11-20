@@ -70,6 +70,18 @@ afterEach(() => {
   container.remove();
 });
 
+function setValue(
+  input: HTMLInputElement | HTMLTextAreaElement,
+  value: string
+): void {
+  const prototype =
+    input instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 async function flush(): Promise<void> {
   await act(async () => {
     await Promise.resolve();
@@ -81,12 +93,14 @@ async function flush(): Promise<void> {
 function createServices(options: {
   readonly onSource?: (source: FakeSource) => void;
   readonly respond?: (path: string, method: string) => unknown;
+  readonly onCall?: (path: string, method: string, init?: RequestInit) => void;
 } = {}): { services: ConsoleServices; stream: StreamStore } {
   const api = createApiClient({
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       const path = url.split("?", 2)[0] ?? "";
       const method = init?.method ?? "GET";
+      options.onCall?.(path, method, init);
       const body = options.respond === undefined
         ? sampleBodyFor(path, method)
         : options.respond(path, method);
@@ -155,6 +169,137 @@ describe("session observatory", () => {
 
     expect(container.textContent).toContain("run-live");
     expect(stream.getSnapshot().events.length).toBeGreaterThan(0);
+  });
+
+  it("edits a non-live Session and deletes it after confirmation", async () => {
+    const calls: Array<{ path: string; method: string }> = [];
+    const { services } = createServices({
+      onCall: (path, method) => {
+        calls.push({ path, method });
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+    expect(container.textContent).toContain("Session 设置（停止后可编辑）");
+
+    const button = (label: string): HTMLButtonElement | undefined =>
+      Array.from(container.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent === label
+      );
+    act(() => button("删除")!.click());
+    await flush();
+    expect(container.textContent).toContain("删除 alpha？");
+    act(() => button("确认删除")!.click());
+    await flush();
+
+    expect(
+      calls.filter(
+        (call) =>
+          call.method === "DELETE" && call.path === "/api/v1/sessions/alpha"
+      )
+    ).toHaveLength(1);
+  });
+
+  it("submits edited Session settings without a redacted connection", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (
+          method === "PUT" &&
+          path === "/api/v1/sessions/alpha" &&
+          init?.body !== undefined
+        ) {
+          bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        }
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+    const form = container.querySelector("details form")!;
+    const input = form.querySelector("input") as HTMLInputElement;
+    act(() => setValue(input, "gridworld, minecraft.java"));
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true })
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(bodies).toHaveLength(1);
+    const session = bodies[0]!.session as Record<string, unknown>;
+    expect("connection" in session).toBe(false);
+    expect(
+      (session.grants as { allowedNamespaces: readonly string[] })
+        .allowedNamespaces
+    ).toEqual(["gridworld", "minecraft.java"]);
+  });
+
+  it("rejects an invalid connection edit without writing", async () => {
+    const calls: string[] = [];
+    const { services } = createServices({
+      onCall: (_path, method) => calls.push(method),
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+    const form = container.querySelector("details form")!;
+    const textarea = form.querySelector("textarea") as HTMLTextAreaElement;
+    act(() => setValue(textarea, "{not json"));
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true })
+      );
+    });
+    await flush();
+
+    expect(container.textContent).toContain("连接参数必须是合法 JSON");
+    expect(calls).not.toContain("PUT");
+  });
+
+  it("treats a cleared connection box as keep-the-stored-value", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const { services } = createServices({
+      onCall: (path, method, init) => {
+        if (
+          method === "PUT" &&
+          path === "/api/v1/sessions/alpha" &&
+          init?.body !== undefined
+        ) {
+          bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        }
+      },
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+    const form = container.querySelector("details form")!;
+    const textarea = form.querySelector("textarea") as HTMLTextAreaElement;
+    act(() => setValue(textarea, "{not json"));
+    act(() => setValue(textarea, ""));
+    act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true })
+      );
+    });
+    await flush();
+    await flush();
+
+    expect(bodies).toHaveLength(1);
+    const session = bodies[0]!.session as Record<string, unknown>;
+    expect("connection" in session).toBe(false);
+  });
+
+  it("hides Session settings and deletion while the Session is running", async () => {
+    const { services } = createServices({
+      respond: (path, method) =>
+        path === "/api/v1/sessions/alpha" && method === "GET"
+          ? {
+              ...sessionDetailSample,
+              state: { ...sessionStateSample, phase: "running" },
+            }
+          : sampleBodyFor(path, method),
+    });
+    await render(<SessionPage sessionKey="alpha" />, services);
+    expect(container.textContent).not.toContain("Session 设置（停止后可编辑）");
+    const labels = Array.from(container.querySelectorAll("button")).map(
+      (candidate) => candidate.textContent
+    );
+    expect(labels).not.toContain("删除");
   });
 
   it("returns to the current Run without keeping the historical run id", async () => {

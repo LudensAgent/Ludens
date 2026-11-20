@@ -9,7 +9,7 @@
  */
 
 import type { Dirent } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { AdapterWorldIdentity } from "@ludens/composition/adapter-module";
@@ -256,6 +256,8 @@ export interface SessionStateStore {
   get(sessionKey: string): Promise<SessionStateRecord | null>;
   save(record: SessionStateRecord): Promise<SessionStateRecord>;
   list(): Promise<readonly SessionStateRecord[]>;
+  /** Removes the persisted state file; false when it was already absent. */
+  remove(sessionKey: string): Promise<boolean>;
 }
 
 export function createSessionStateStore(
@@ -334,9 +336,10 @@ export function createSessionStateStore(
             `session state ${record.sessionKey} does not exist`
           );
         }
+        // `profileRevision` is a version pin, not Session identity: an
+        // operator Profile edit may be adopted on the next start/resume.
         if (
           current.profileId !== record.profileId ||
-          current.profileRevision !== record.profileRevision ||
           current.packageId !== record.packageId ||
           current.worldKey !== record.worldKey ||
           current.world.worldId !== record.world.worldId ||
@@ -351,6 +354,17 @@ export function createSessionStateStore(
           invalid("persisted Session identity and partition must not change");
         }
         return write(record);
+      });
+    },
+    remove(rawSessionKey) {
+      return queue.serialize(async () => {
+        const sessionKey = assertKey(rawSessionKey);
+        const current = await get(sessionKey);
+        if (current === null) {
+          return false;
+        }
+        await rm(pathFor(sessionKey), { force: true });
+        return true;
       });
     },
     async list() {

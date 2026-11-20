@@ -73,6 +73,11 @@ function build(options: {
   readonly limits?: Record<string, unknown>;
   readonly onSessionLive?: () => Promise<void>;
   readonly onSessionStopped?: () => Promise<void>;
+  readonly updateSession?: (spec: unknown) => unknown;
+  readonly updateResult?: SessionStateRecord;
+  readonly deleteSession?: () => Promise<void>;
+  readonly deleteFails?: boolean;
+  readonly specRevision?: number;
   readonly onSessionState?: (
     state: SessionStateRecord,
     change: string
@@ -83,6 +88,7 @@ function build(options: {
   const pauseCalls: Array<{ interrupt: boolean }> = [];
   const runCalls: Array<Record<string, unknown>> = [];
   let serviceStopCalls = 0;
+  let serviceDeleteCalls = 0;
   const port = {
     sessionId: "ses_1",
     runtime: {
@@ -150,6 +156,7 @@ function build(options: {
         : {
             grants: { allowedNamespaces: options.namespaces ?? [] },
             limits: options.limits ?? {},
+            revision: options.specRevision ?? 1,
           };
     },
     async driverPort() {
@@ -172,11 +179,23 @@ function build(options: {
     async createSession() {
       return STATE;
     },
+    async updateSession(_key: string, next: unknown) {
+      await Promise.resolve(options.updateSession?.(next));
+      return options.updateResult ?? STATE;
+    },
+    async deleteSession() {
+      if (options.deleteFails === true) {
+        throw new Error("invalid_phase");
+      }
+      serviceDeleteCalls += 1;
+      await options.deleteSession?.();
+    },
     async workspace() {
       return options.workspaceValue ?? null;
     },
   } as unknown as SessionService;
   let driverStartCalls = 0;
+  let driverStopCalls = 0;
   const driverStartOptions: Array<{ readonly waitForFirstRun?: boolean } | undefined> = [];
   let detachCalls = 0;
   const driver = {
@@ -190,6 +209,7 @@ function build(options: {
         driverStartOptions.push(startOptions);
       }),
     async stop() {
+      driverStopCalls += 1;
       return undefined;
     },
     status() {
@@ -286,13 +306,125 @@ function build(options: {
     pauseCalls,
     runCalls,
     stopCalls: () => serviceStopCalls,
+    deleteCalls: () => serviceDeleteCalls,
     driverStartCalls: () => driverStartCalls,
+    driverStopCalls: () => driverStopCalls,
     driverStartOptions,
     detachCalls: () => detachCalls,
   };
 }
 
 describe("session route edge cases", () => {
+  it("updates a Session spec through PUT", async () => {
+    let received: unknown;
+    const harness = build({
+      updateSession: (spec) => {
+        received = spec;
+      },
+    });
+    const route = harness.handler("PUT", "/api/v1/sessions/:sessionKey");
+    const result = await route.handler(
+      context(
+        route.params,
+        { session: { limits: { maxRunsPerHour: 5 } } },
+        "PUT"
+      )
+    );
+    assert.equal(result.status, 200);
+    assert.deepEqual(received, { limits: { maxRunsPerHour: 5 } });
+  });
+
+  it("sanitizes a preserved Session error on PUT", async () => {
+    const harness = build({
+      updateResult: {
+        ...STATE,
+        phase: "failed",
+        lastError: "start failed at C:\\Users\\operator\\state.json\nretry",
+      },
+    });
+    const route = harness.handler("PUT", "/api/v1/sessions/:sessionKey");
+    const result = await route.handler(
+      context(
+        route.params,
+        { session: { limits: { maxRunsPerHour: 5 } } },
+        "PUT"
+      )
+    );
+    const lastError = (result.body as { lastError?: string }).lastError ?? "";
+    assert.equal(lastError.includes("\n"), false);
+    assert.equal(lastError.includes("[path]"), true);
+  });
+
+  it("rejects unknown Session fields and malformed revisions", async () => {
+    const harness = build({});
+    const route = harness.handler("PUT", "/api/v1/sessions/:sessionKey");
+    const invalid = (error: unknown): boolean =>
+      (error as { status?: number }).status === 400 &&
+      (error as { code?: string }).code === "invalid_input";
+    await assert.rejects(
+      async () =>
+        route.handler(
+          context(
+            route.params,
+            { session: { profileRevision: 2 } },
+            "PUT"
+          )
+        ),
+      invalid
+    );
+    await assert.rejects(
+      async () =>
+        route.handler(
+          context(
+            route.params,
+            { revision: Number.NaN, session: { limits: {} } },
+            "PUT"
+          )
+        ),
+      invalid
+    );
+  });
+
+  it("deletes a Session through DELETE", async () => {
+    const harness = build({ deleteSession: async () => undefined });
+    const route = harness.handler("DELETE", "/api/v1/sessions/:sessionKey");
+    const result = await route.handler(
+      context(route.params, undefined, "DELETE")
+    );
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, { removed: true });
+    assert.equal(harness.deleteCalls(), 1);
+  });
+
+  it("rejects a stale Session spec revision before updating", async () => {
+    const harness = build({ specRevision: 2 });
+    const route = harness.handler("PUT", "/api/v1/sessions/:sessionKey");
+    await assert.rejects(
+      async () =>
+        route.handler(
+          context(
+            route.params,
+            { revision: 1, session: { limits: { maxRunsPerHour: 5 } } },
+            "PUT"
+          )
+        ),
+      (error: unknown) =>
+        (error as { status?: number }).status === 409 &&
+        (error as { code?: string }).code === "revision_conflict"
+    );
+  });
+
+  it("does not stop the Driver when a delete is refused", async () => {
+    const harness = build({ deleteFails: true });
+    const route = harness.handler("DELETE", "/api/v1/sessions/:sessionKey");
+    await assert.rejects(
+      async () => route.handler(context(route.params, undefined, "DELETE")),
+      /invalid_phase/
+    );
+    assert.equal(harness.driverStopCalls(), 0);
+    assert.equal(harness.deleteCalls(), 0);
+  });
+
   it("publishes readiness before starting the Driver without awaiting the first Run", async () => {
     const order: string[] = [];
     const harness = build({

@@ -3,6 +3,7 @@ import type {
   AgentProfileView,
   CatalogEntryView,
   RunDetailView,
+  SessionDetailView,
   SessionStateView,
   SkillSummaryView,
   StandingOrderView,
@@ -30,6 +31,7 @@ import {
   type ExecutionSummary,
   type RunSummary,
 } from "@ludens/console/pages/session-selectors";
+import { splitNamespaces } from "@ludens/console/pages/session-draft";
 import { useAction } from "@ludens/console/pages/use-action";
 import {
   reduceSessionEvents,
@@ -121,6 +123,157 @@ function ConfirmDialog({
 function ErrorNote({ error }: { error: unknown }) {
   return error === undefined ? null : (
     <p className="note" role="alert">{describeApiError(error)}</p>
+  );
+}
+
+/**
+ * Operator edit for a stopped/created/failed Session. Identity fields
+ * (profile, package, world) stay fixed; the namespace grant, connection and
+ * limits can be corrected without recreating the Session.
+ */
+function SessionSettings({
+  sessionKey,
+  detail,
+  onSaved,
+}: {
+  sessionKey: string;
+  detail: SessionDetailView;
+  onSaved: () => void;
+}) {
+  const { api } = useConsole();
+  const spec = detail.spec;
+  const [namespaces, setNamespaces] = useState(
+    (spec?.grants.allowedNamespaces ?? []).join(", ")
+  );
+  // Never prefill the redacted connection: resubmitting the mask would
+  // overwrite the stored secret. An empty box means "keep the stored value".
+  const [connection, setConnection] = useState("");
+  const [connectionEdited, setConnectionEdited] = useState(false);
+  const [maxRuns, setMaxRuns] = useState(
+    String(spec?.limits.maxRunsPerHour ?? 120)
+  );
+  const [maxConsecutive, setMaxConsecutive] = useState(
+    String(spec?.limits.maxConsecutiveFailedRuns ?? 5)
+  );
+  const [heartbeat, setHeartbeat] = useState(
+    String(spec?.driver.idleHeartbeatSeconds ?? 120)
+  );
+  const [reflexEnabled, setReflexEnabled] = useState(
+    spec?.driver.reflexEnabled ?? false
+  );
+  const [notice, setNotice] = useState("");
+  const action = useAction();
+  if (spec === null) return null;
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    // An emptied box means "keep the stored connection" even after editing.
+    const sendConnection =
+      connectionEdited && connection.trim().length > 0;
+    let parsedConnection: unknown;
+    if (sendConnection) {
+      try {
+        parsedConnection = JSON.parse(connection);
+      } catch {
+        setNotice("连接参数必须是合法 JSON。");
+        return;
+      }
+    }
+    const result = await action.run(() =>
+      api.updateSession(sessionKey, spec.revision, {
+        // Secret fields are never echoed; an untouched connection keeps the
+        // stored value instead of writing back the redacted mask.
+        ...(sendConnection ? { connection: parsedConnection } : {}),
+        limits: {
+          ...spec.limits,
+          maxRunsPerHour: Number(maxRuns),
+          maxConsecutiveFailedRuns: Number(maxConsecutive),
+        },
+        grants: {
+          ...spec.grants,
+          allowedNamespaces: splitNamespaces(namespaces),
+        },
+        driver: {
+          ...spec.driver,
+          idleHeartbeatSeconds: Number(heartbeat),
+          reflexEnabled,
+        },
+      })
+    );
+    if (result !== undefined) {
+      setNotice("Session 设置已更新；下次启动使用新设置。");
+      onSaved();
+    }
+  };
+  return (
+    <details>
+      <summary>Session 设置（停止后可编辑）</summary>
+      <form className="stack" onSubmit={(event) => void save(event)}>
+        <label>
+          Skill 命名空间（逗号分隔）
+          <input
+            value={namespaces}
+            onChange={(event) => setNamespaces(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          连接参数（JSON；不修改则保持原值）
+          <textarea
+            rows={5}
+            placeholder="留空表示保持当前连接；修改时必须填写完整 JSON。"
+            value={connection}
+            onChange={(event) => {
+              setConnectionEdited(true);
+              setConnection(event.currentTarget.value);
+            }}
+          />
+        </label>
+        <p className="muted">
+          敏感字段不会回显。留空表示保留服务端已存值；填写时会整体替换连接。
+        </p>
+        <label>
+          每小时 Run 上限
+          <input
+            type="number"
+            min={1}
+            value={maxRuns}
+            onChange={(event) => setMaxRuns(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          连续失败上限
+          <input
+            type="number"
+            min={1}
+            value={maxConsecutive}
+            onChange={(event) => setMaxConsecutive(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          空闲心跳（秒，0 表示关闭）
+          <input
+            type="number"
+            min={0}
+            value={heartbeat}
+            onChange={(event) => setHeartbeat(event.currentTarget.value)}
+          />
+        </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={reflexEnabled}
+            onChange={(event) => setReflexEnabled(event.currentTarget.checked)}
+          />
+          启用常备响应（reflex）
+        </label>
+        <div className="toolbar">
+          <button className="button primary" type="submit" disabled={action.busy}>
+            保存设置
+          </button>
+        </div>
+        {notice !== "" && <p className="note" role="status">{notice}</p>}
+        <ErrorNote error={action.error} />
+      </form>
+    </details>
   );
 }
 
@@ -240,7 +393,9 @@ export function SessionPage({
   const snapshot = useStreamSnapshot(stream);
   const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
   const [notice, setNotice] = useState("");
-  const [confirmation, setConfirmation] = useState<"stop" | "interrupt" | null>(null);
+  const [confirmation, setConfirmation] = useState<
+    "stop" | "interrupt" | "delete" | null
+  >(null);
   const [message, setMessage] = useState("");
   const [nextMode, setNextMode] = useState<"fast" | "deliberate">("fast");
   const lifecycle = useAction();
@@ -333,6 +488,11 @@ export function SessionPage({
         : { ...detail.data.state, phase: live.phase };
   const phaseValue = state?.phase ?? "unknown";
   const phase = sessionPhase(phaseValue);
+  // Settings and deletion are operator actions on a non-live Session.
+  const settingsEditable =
+    phaseValue === "created" ||
+    phaseValue === "failed" ||
+    phaseValue === "stopped";
   const currentRun = runs.find((run) => run.id === activeRunId) ?? runs[0];
   const mode = detail.data?.mode ?? currentRun?.reasoningMode;
   const modeSource =
@@ -408,6 +568,9 @@ export function SessionPage({
           )}
           <button className="button danger" type="button" disabled={phaseValue === "stopped" || lifecycle.busy} onClick={() => setConfirmation("stop")}>停止</button>
           <button className="button" type="button" disabled={activeRunId === undefined || lifecycle.busy} onClick={() => setConfirmation("interrupt")}>中断 Run</button>
+          {settingsEditable && (
+            <button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => setConfirmation("delete")}>删除</button>
+          )}
         </>}
       />
       {detail.error !== undefined && <p className="note" role="alert">{describeApiError(detail.error)}</p>}
@@ -423,6 +586,13 @@ export function SessionPage({
         )}
         {live.malformedEvents > 0 && <Badge tone="warning">忽略 {live.malformedEvents} 个格式不符事件</Badge>}
       </div>
+      {detail.data !== undefined && settingsEditable && (
+        <SessionSettings
+          sessionKey={sessionKey}
+          detail={detail.data}
+          onSaved={refresh}
+        />
+      )}
       <p className={styles.notice} role="status">{notice}</p>
       <ErrorNote error={lifecycle.error} />
       <nav className={styles.tabs} aria-label="观察台视图">
@@ -630,14 +800,34 @@ export function SessionPage({
 
       {confirmation !== null && (
         <ConfirmDialog
-          title={confirmation === "stop" ? `停止 ${sessionKey}？` : "中断当前 Run？"}
-          confirmLabel={confirmation === "stop" ? "确认停止" : "确认中断"}
+          title={
+            confirmation === "stop"
+              ? `停止 ${sessionKey}？`
+              : confirmation === "delete"
+                ? `删除 ${sessionKey}？`
+                : "中断当前 Run？"
+          }
+          confirmLabel={
+            confirmation === "stop"
+              ? "确认停止"
+              : confirmation === "delete"
+                ? "确认删除"
+                : "确认中断"
+          }
           onClose={() => setConfirmation(null)}
           onConfirm={() => {
             const action = confirmation;
             setConfirmation(null);
             if (action === "stop") {
               void runAction(() => api.stopSession(sessionKey), "停止请求已被接受。");
+            } else if (action === "delete") {
+              void runAction(async () => {
+                const result = await api.deleteSession(sessionKey);
+                if (result.removed) {
+                  window.location.hash = "#/sessions";
+                }
+                return result;
+              }, "Session 已删除。");
             } else {
               void runAction(() => api.interruptSession(sessionKey, "operator_interrupt"), "中断请求已被接受。");
             }
@@ -645,7 +835,9 @@ export function SessionPage({
         >
           {confirmation === "stop"
             ? "停止会关闭 Session 的当前运行时；已创建的 Session 记录保留。"
-            : "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。"}
+            : confirmation === "delete"
+              ? "删除会移除 Session 状态、配置、工作区与适配器私有数据；审计与长期记忆保留。此操作不可撤销。"
+              : "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。"}
         </ConfirmDialog>
       )}
     </div>
