@@ -418,6 +418,13 @@ test("context build cache attribution reaches the hook payload", async () => {
             totalTokens: 50,
             cacheablePrefixRatio: 0.8,
           },
+          history: {
+            firstMessageId: "msg_first",
+            firstTranscriptSequence: 3,
+            messageCount: 4,
+            trimmedMessageCount: 1,
+            trimReasons: [{ reason: "over_limit", messageCount: 1 }],
+          },
         },
       };
     },
@@ -449,6 +456,13 @@ test("context build cache attribution reaches the hook payload", async () => {
       estimatedCacheablePrefixTokens: 40,
       cacheBreak: "history",
       cacheBreakIndex: 1,
+      history: {
+        firstMessageId: "msg_first",
+        firstTranscriptSequence: 3,
+        messageCount: 4,
+        trimmedMessageCount: 1,
+        trimReasons: [{ reason: "over_limit", messageCount: 1 }],
+      },
       truncated: true,
     },
   });

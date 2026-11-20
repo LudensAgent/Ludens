@@ -6,7 +6,10 @@ import {
   isPositiveInteger,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
-import { CONTEXT_CACHE_SEGMENT_KINDS } from "@ludens/core/context/types.ts";
+import {
+  CONTEXT_CACHE_SEGMENT_KINDS,
+  CONTEXT_HISTORY_TRIM_REASONS,
+} from "@ludens/core/context/types.ts";
 import {
   HookError,
   isHookEventName,
@@ -223,12 +226,31 @@ const CONTEXT_VALUE_KEYS: ReadonlySet<string> = new Set([
   "estimatedCacheablePrefixTokens",
   "cacheBreak",
   "cacheBreakIndex",
+  "history",
   "truncated",
 ]);
 
 const CACHE_BREAK_KINDS: ReadonlySet<string> = new Set(
   CONTEXT_CACHE_SEGMENT_KINDS
 );
+
+/** History selection reasons the context build may report. */
+const HISTORY_TRIM_REASONS: ReadonlySet<string> = new Set(
+  CONTEXT_HISTORY_TRIM_REASONS,
+);
+
+const HISTORY_TRIM_REASON_KEYS: ReadonlySet<string> = new Set([
+  "reason",
+  "messageCount",
+]);
+
+const CONTEXT_HISTORY_KEYS: ReadonlySet<string> = new Set([
+  "firstMessageId",
+  "firstTranscriptSequence",
+  "messageCount",
+  "trimmedMessageCount",
+  "trimReasons",
+]);
 
 const COMPACTION_VALUE_KEYS: ReadonlySet<string> = new Set([
   "checkpointId",
@@ -356,6 +378,34 @@ function isStringArray(value: unknown): boolean {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
+function isHistoryTrimReasons(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (item: unknown) =>
+        isPlainObject(item) &&
+        hasOnlyKeys(item, HISTORY_TRIM_REASON_KEYS) &&
+        typeof item.reason === "string" &&
+        HISTORY_TRIM_REASONS.has(item.reason) &&
+        isCount(item.messageCount),
+    )
+  );
+}
+
+function isContextHistoryValue(value: unknown): boolean {
+  return (
+    isPlainObject(value) &&
+    hasOnlyKeys(value, CONTEXT_HISTORY_KEYS) &&
+    (value.firstMessageId === undefined ||
+      typeof value.firstMessageId === "string") &&
+    (value.firstTranscriptSequence === undefined ||
+      isCount(value.firstTranscriptSequence)) &&
+    isCount(value.messageCount) &&
+    isCount(value.trimmedMessageCount) &&
+    (value.trimReasons === undefined || isHistoryTrimReasons(value.trimReasons))
+  );
+}
+
 function hasOnlyKeys(
   value: Record<string, unknown>,
   allowed: ReadonlySet<string>
@@ -421,7 +471,8 @@ function isContextSuccess(value: unknown): boolean {
     (value.cacheBreak === undefined ||
       (typeof value.cacheBreak === "string" &&
         CACHE_BREAK_KINDS.has(value.cacheBreak))) &&
-    (value.cacheBreakIndex === undefined || isCount(value.cacheBreakIndex))
+    (value.cacheBreakIndex === undefined || isCount(value.cacheBreakIndex)) &&
+    (value.history === undefined || isContextHistoryValue(value.history))
   );
 }
 

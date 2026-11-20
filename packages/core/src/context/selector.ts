@@ -14,6 +14,7 @@ import type {
   ContextEntryOrigin,
   ContextExternalExecutionFact,
   ContextFocus,
+  ContextHistoryTrimReasonKind,
   ContextMessageGroup,
   ContextSelectionDropReason,
   ContextSelectionRequest,
@@ -685,7 +686,7 @@ export function selectContext(
       pinnedCount
   );
   const pinnedIds = new Set(pinnedGroups.map((group) => group.id));
-  const droppedGroups = new Map<string, ContextSelectionDropReason>();
+  const droppedGroups = new Map<string, ContextHistoryTrimReasonKind>();
   const candidates: ContextMessageGroup[] = [];
   let candidateCount = 0;
   let countStopped = false;
@@ -747,7 +748,7 @@ export function selectContext(
     0
   );
 
-  const trimOldest = (reason: ContextSelectionDropReason): void => {
+  const trimOldest = (reason: ContextHistoryTrimReasonKind): void => {
     // selectedOptional is newest-first; the oldest selected group is last.
     const candidate = selectedOptional[selectedOptional.length - 1]!;
     selectedOptional = selectedOptional.slice(0, -1);

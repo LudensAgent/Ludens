@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **In progress**。已完成原会话和实现复核；按 §7 批次推进 |
+| 状态 | **Partially implemented**。KA1 / KA2（结构契约）/ KB4 已完成；真实 provider 冒烟与饱和样本已完成；Adapter 语义约束、B-1 决策与 B-2/B-3 待后续 |
 | 证据会话 | `curio-test-01-2854`（核心会话 `ses_b32b34b2-04c9-466d-b663-0e4c91f1b04f`） |
 | 数据目录 | `E:/LudensAgent/ludens-minecraft-data-b18`，运行时契约来自 Ludens 安装的 `@ludens/minecraft-adapter` |
 | 相关文档 | [ADR 0030](../../adr/0030-cache-ordered-request-layout.md)、[上下文缓存优化](core-context-cache-optimization.md)、[F6 集成验收](F6-adapter-injection-and-acceptance.md) |
@@ -124,9 +124,9 @@
 
 | ID | 决策 | 依据 |
 |---|---|---|
-| D-A | 按需契约的投影内容和 Adapter 约束来源 | 按精确技能引用读取。实现前确定公开返回结构、分页边界及兼容性 |
-| D-B | `l6-skills` 的 section 公开约定 | 在现有精确读取入口区分已支持 section 和 `unsupported_operation`，验证引用贯通 |
-| D-C | 是否引入 token 滞回及其默认水位 | 等 B-4 的饱和样本。用同一剧本比较历史保留、缓存及费用后决定 |
+| D-A | 按需契约的投影内容和 Adapter 约束来源 | **部分已定**：结构契约、分页与引用已按精确技能入口实现（KA2）；Adapter 枚举/范围来源仍需安装管线或契约资产扩展 |
+| D-B | `l6-skills` 的 section 公开约定 | **已定**：`inputContract` 为支持 section，其他 section 返回 `unsupported_operation`；版本/hash/引用校验沿用资源层 |
+| D-C | 是否引入 token 滞回及其默认水位 | **证据已齐，待批准**。饱和剧本 5 次调用每次 `over_limit` 裁剪、起点前移 2 条、`history@0`、cache read 全为 0；追加式剧本 cache read 从第 3 次命中。建议高水位=历史池、低水位=80% 历史池，保持组边界；需比较历史保留量与费用后再定 |
 | D-D | 是否调整 `reasoningContent` 回放 | 单独验证 ADR 0001 涉及的带工具多轮路径 |
 
 ## 6. 变更记录
@@ -136,6 +136,9 @@
 - 2026-11-21 补充 §7 实施批次与进度。批次按 A-1 → A-2/A-3 → B-4 推进；B-1/B-2/B-3 保持待决定或待评估。
 - 2026-11-21 完成 KA1（A-1）。`skill__execute` 现会在错误文本中给出首条输入诊断的字段路径和原因；聚焦测试、类型检查和两轮 `code-review` 通过。
 - 2026-11-21 完成 KA2（A-2 + A-3 的结构契约部分）。`l6-skills` 的精确读取支持 `section: "inputContract"`，按可信契约投影字段结构并分页；不支持 section 显式拒绝；Adapter 八方位/距离范围仍为未覆盖受限项。真实安装包资产验证见 `evidence/ka2-contract-read.md`。
+- 2026-11-21 完成 KB4（B-4）。`context:build_after` 与 `llm-traces` 现可逐次对齐模型、Run、调用 ID、usage、首个差异段和历史起点/裁剪原因。随后按代码设计复核把五个平铺的 history 字段合并为 `ContextHistoryTrace` 对象。
+- 2026-11-21 使用真实 `deepseek-chat` 完成 B-4 冒烟：4 次历史滑动 + 4 次历史追加 + 12 次追加式缓存冒烟，验证 `requestId`/usage 对齐与滑动/追加两种前缀行为。见 `evidence/kb4-provider-attribution.md`、`evidence/kb4-provider-cache.md`。
+- 2026-11-21 完成饱和样本：deliberate 48k 预算、80/56 条数水位、100 条种子、5 次调用；每次 token 裁剪使 `history@0`、cache read 为 0。B-1 的滞回水位作为 D-C 待批准。见 `evidence/kb4-provider-saturation.md`。
 
 ## 7. 实施批次与进度
 
@@ -145,7 +148,7 @@
 |---|---|---|---|
 | KA1 | A-1 技能解析字段诊断 | 完成 | 本批提交 |
 | KA2 | A-2 + A-3 按需输入契约与 section 语义 | 完成（结构契约；Adapter 语义受限项未覆盖） | 本批提交 |
-| KB4 | B-4 逐次调用归因 | 待实施 | — |
+| KB4 | B-4 逐次调用归因 | 完成（离线 + 真实 provider 冒烟 + 饱和样本；B-1 待决策） | 本批提交 |
 | KB1 | B-1 token 滞回 | 待决定（依赖 KB4 的饱和样本） | — |
 | KB2 / KB3 | B-2 / B-3 | 待评估（依赖可比较基线） | — |
 
@@ -223,7 +226,7 @@
 - `packages/core/src/context/context-engine.ts`：从选择结果确定性计算上述归因。
 - `packages/core/src/hooks/types.ts`、`manager.ts`、`wrappers.ts`：`context:build_after` 的 `ContextBuildValue` 增加对应可选字段并纳入白名单校验。
 - `packages/composition/src/llm-trace.ts`：`meta.json` 与 `LlmTraceSummary` 增加 provider usage 摘要（input / output / total / cache read / cache miss / cache write），便于逐次对齐。
-- 证据文档：说明按 `modelCallId` 关联 `context:build_after` 与 `llm-traces/<callId>/` 的方法、缺失样本判定和加权比例复算口径。
+- 证据文档：说明按 `meta.json` 的 `requestId`（等于 `modelCallId`）关联 `context:build_after` 与 `llm-traces/<callId>/` 的方法、缺失样本判定和加权比例复算口径。
 
 **验收**
 
@@ -233,3 +236,18 @@
 **测试 seam**：`buildRequest` 的 `trace.history`；`context:build_after` hook 载荷；`createLlmTraceRecorder` 的 `meta.json` / `list`。
 
 **完成条件**：测试通过；`npm run typecheck` 通过；`code-review` 无未解决实质问题；进度表更新。
+
+**实施记录（2026-11-21）**
+
+- 修改：
+  - `context/types.ts`：`ContextBuildTrace.history` 记录首条历史消息、其转录序列、历史/裁剪消息数与分原因消息数；导出 `CONTEXT_HISTORY_TRIM_REASONS` / `ContextHistoryTrimReasonKind`，并把 selector 的 `droppedGroups` 收窄到这三种原因。
+  - `context-engine.ts`：从 `active.items` 与 `tail` 建立消息到转录序列的映射，确保序列与首条历史消息同一 ID；首条是摘要时省略序列；分原因计数从 `droppedGroups` 确定性计算。
+  - `hooks/types.ts`、`manager.ts`、`wrappers.ts`：`ContextBuildValue` 增加可选的 `history` 归因对象（复用 `ContextHistoryTrace`）；manager 白名单只接受三种历史裁剪原因并拒绝多余字段。
+  - `composition/src/llm-trace.ts`：`meta.json` 与 `LlmTraceSummary` 增加 `requestId`（原始模型调用 ID，目录冲突加后缀后仍可关联）和成功调用的 `usage`；`summaryOf` 校验 usage 形状，损坏 trace 被跳过。
+  - 证据：`evidence/kb4-call-attribution.md` 记录关联键、缺失样本判定、加权比例复算与离线验证。
+- 测试：core 聚焦 94/94（engine / manager / wrappers-edge / selector）；composition `llm-trace` 8/8；core 与 composition `tsc --noEmit` 通过。
+- 覆盖率：`llm-trace.ts` 行 99.13% / 分支 94.49% / 函数 95.24%；未覆盖的 168（非 EEXIST 目录声明）与 303–304（错误写入保护）为既有防御分支。context-engine 新增代码由 engine 测试覆盖。
+- 评审：`code-review`（Standards + Spec）3 轮。修复：hook 缺历史计数与分原因计数、`callId` 目录冲突破坏关联、usage 未校验、裁剪原因字符串过宽、摘要首条消息序列错配、失败路径测试缺口。
+- 真实 provider：使用 `.env` 的 `DEEPSEEK_API_KEY` 跑了 4 次历史滑动、4 次历史追加和 12 次追加式缓存冒烟。`requestId` 与模型调用 ID 全部对齐，`meta.json` usage 与 `output.json` 一致；滑动场景 `history@0` 且 cache read 为 0，追加场景加权 cache read 23.3%，12 次冒烟第 2 次及以后 provider 命中均值 74.7%。见 `evidence/kb4-provider-attribution.md`、`evidence/kb4-provider-cache.md`。
+- 饱和样本：deliberate、48,000 token 预算、条数水位 80/56、100 条种子、5 次调用。每次 `over_limit` 裁剪使历史起点前移 2 条，首个差异段均为 `history@0`，provider cache read 全为 0（0 / 114,705）。见 `evidence/kb4-provider-saturation.md`。
+- 保留：B-1 的 token 滞回水位待批准（D-C）；费用未计算（无单价）；B-2/B-3 待可比较基线。

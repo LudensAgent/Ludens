@@ -729,6 +729,24 @@ export function wrapContextEngine(
                     cacheBreakIndex:
                       result.trace.cache.previous.firstDivergentHistoryIndex,
                   }),
+              ...(result.trace.history === undefined
+                ? {}
+                : {
+                    history: {
+                      ...result.trace.history,
+                      ...(result.trace.history.trimReasons === undefined
+                        ? {}
+                        : {
+                            trimReasons:
+                              result.trace.history.trimReasons.map(
+                                ({ reason, messageCount }) => ({
+                                  reason,
+                                  messageCount,
+                                }),
+                              ),
+                          }),
+                    },
+                  }),
               truncated,
             },
           },

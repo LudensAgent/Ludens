@@ -1120,6 +1120,216 @@ test("context, compaction, and cancelled outcomes follow their schemas", async (
       },
     },
     {
+      name: "context history first message is not a string",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              firstMessageId: 7,
+              messageCount: 1,
+              trimmedMessageCount: 0,
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history sequence is negative",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              firstTranscriptSequence: -1,
+              messageCount: 1,
+              trimmedMessageCount: 0,
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history trimmed count is negative",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: { messageCount: 1, trimmedMessageCount: -1 },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history trim reasons are not records",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              messageCount: 1,
+              trimmedMessageCount: 0,
+              trimReasons: ["over_limit"],
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history trim reason is unknown",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              messageCount: 1,
+              trimmedMessageCount: 0,
+              trimReasons: [{ reason: "bogus", messageCount: 1 }],
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history trim reason count is negative",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              messageCount: 1,
+              trimmedMessageCount: 0,
+              trimReasons: [{ reason: "over_limit", messageCount: -1 }],
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history trim reason has an extra key",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              messageCount: 1,
+              trimmedMessageCount: 0,
+              trimReasons: [
+                { reason: "over_limit", messageCount: 1, extra: true },
+              ],
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history message count is negative",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: { messageCount: -1, trimmedMessageCount: 0 },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history is missing the message count",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: { trimmedMessageCount: 0 },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
+      name: "context history has an extra key",
+      event: "context:build_after",
+      payload: {
+        modelCallId: "mc_1",
+        durationMs: 2,
+        outcome: {
+          outcome: "success",
+          value: {
+            modelCallId: "mc_1",
+            selectedEntryCount: 1,
+            documentRefCount: 0,
+            history: {
+              messageCount: 1,
+              trimmedMessageCount: 0,
+              extra: true,
+            },
+            truncated: false,
+          },
+        },
+      },
+    },
+    {
       name: "compaction negative tokens",
       event: "context:after_compact",
       payload: {

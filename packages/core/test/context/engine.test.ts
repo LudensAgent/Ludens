@@ -565,10 +565,50 @@ test("engine bounds the empty-active transcript window and records unread histor
       fromSequence: 1,
       toSequence: 4,
     });
+    assert.deepEqual(result.trace.history, {
+      firstMessageId: "m5",
+      firstTranscriptSequence: 5,
+      messageCount: 2,
+      trimmedMessageCount: 0,
+    });
     const ids = result.request.messages.map((message) => message.id);
     assert.ok(ids.includes("m5"));
     assert.ok(ids.includes("m6"));
     assert.equal(ids.includes("m1"), false);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("engine records history trim reasons for cache attribution", async () => {
+  const harness = await createHarness({
+    messages: [
+      user("m1", "older"),
+      assistant("m2", "ack"),
+      user("m3", "go"),
+      assistant("m4", "done"),
+      user("m5", "go"),
+      assistant("m6", "done"),
+    ],
+  });
+  try {
+    const result = await harness.engine.buildRequest(
+      buildInput(harness.session.id, {
+        profile: profile({ maxInputTokens: 15 }),
+      })
+    );
+    assert.ok(result.trimmedMessageIds.length > 0);
+    assert.equal(
+      result.trace.history?.trimmedMessageCount,
+      result.trimmedMessageIds.length,
+    );
+    assert.deepEqual(result.trace.history?.trimReasons, [
+      {
+        reason: "over_limit",
+        messageCount: result.trimmedMessageIds.length,
+      },
+    ]);
+    assert.notEqual(result.trace.history?.firstMessageId, "m1");
   } finally {
     await harness.cleanup();
   }
