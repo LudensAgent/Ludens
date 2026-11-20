@@ -7,6 +7,7 @@ import { selectContext } from "@ludens/core/context/selector.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
 import type {
   ContextEntry,
+  ContextMessageGroup,
   ContextProfile,
   ContextSelectionRequest,
 } from "@ludens/core/context/types.ts";
@@ -268,15 +269,17 @@ test("selection respects the hard input budget at group boundaries", () => {
     })
   );
 
-  // Scheduled trigger costs 11 tokens; the remaining 4 hold the newest three
-  // single-message groups. The oldest two-token group is trimmed whole.
+  // The first crossing trims to the low watermark (80% of the history pool),
+  // so both oldest single-message groups are dropped whole instead of only
+  // the two-token group.
   assert.deepEqual(
     result.history.map((message) => message.id),
-    ["msg_a1", "msg_u2", "msg_a2"]
+    ["msg_u2", "msg_a2"]
   );
-  assert.deepEqual(result.trimmedMessageIds, ["msg_u1"]);
+  assert.deepEqual(result.trimmedMessageIds, ["msg_u1", "msg_a1"]);
   assert.deepEqual(result.droppedGroups, [
     { groupId: "group:seq:1", reason: "over_limit" },
+    { groupId: "group:seq:2", reason: "over_limit" },
   ]);
 
   expectContextError(
@@ -310,6 +313,147 @@ test("selection respects the hard input budget at group boundaries", () => {
     "budget_exhausted",
     "pinned turn plus trigger over budget"
   );
+});
+
+function tokenGroup(sequence: number, tokens: number): ContextMessageGroup {
+  return {
+    id: `group:seq:${sequence}`,
+    messages: [
+      { id: `msg_g${sequence}`, role: "user", content: "", createdAt: 1 },
+    ],
+    tokenCount: tokens,
+    importance: 1,
+    freshness: "recent",
+    pinned: false,
+    complete: true,
+    firstSequence: sequence,
+    lastSequence: sequence,
+  };
+}
+
+test("token hysteresis trims to the low watermark and holds the boundary", () => {
+  const groups = Array.from({ length: 13 }, (_, index) =>
+    tokenGroup(index + 1, 100)
+  );
+  const wide = profile({ maxInputTokens: 1000 });
+  const pinned = { ...tokenGroup(0, 50), pinned: true };
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly groups: ContextMessageGroup[];
+    readonly profile: ContextProfile;
+    readonly previous?: string;
+    readonly fixedTokens?: number;
+    readonly start: string | undefined;
+    readonly messages: readonly string[];
+    readonly trimmed?: number;
+  }> = [
+    {
+      label: "first crossing trims to the low watermark",
+      groups: groups.slice(0, 10),
+      profile: wide,
+      start: "group:seq:6",
+      messages: ["msg_g6", "msg_g7", "msg_g8", "msg_g9", "msg_g10"],
+    },
+    {
+      label: "a small append holds the boundary",
+      groups: groups.slice(0, 11),
+      profile: wide,
+      previous: "group:seq:6",
+      start: "group:seq:6",
+      messages: [
+        "msg_g6",
+        "msg_g7",
+        "msg_g8",
+        "msg_g9",
+        "msg_g10",
+        "msg_g11",
+      ],
+      trimmed: 5,
+    },
+    {
+      label: "crossing the high watermark again moves the boundary",
+      groups,
+      profile: wide,
+      previous: "group:seq:6",
+      start: "group:seq:9",
+      messages: ["msg_g9", "msg_g10", "msg_g11", "msg_g12", "msg_g13"],
+    },
+    {
+      label: "a stale boundary falls back to the count window",
+      groups: groups.slice(0, 10),
+      profile: wide,
+      previous: "group:seq:99",
+      start: "group:seq:6",
+      messages: ["msg_g6", "msg_g7", "msg_g8", "msg_g9", "msg_g10"],
+    },
+    {
+      label: "the count window wins when it moves past the boundary",
+      groups: groups.slice(0, 11),
+      profile: profile({ maxInputTokens: 1000, maxHistoryMessages: 5 }),
+      previous: "group:seq:6",
+      start: "group:seq:7",
+      messages: ["msg_g7", "msg_g8", "msg_g9", "msg_g10", "msg_g11"],
+    },
+    {
+      label: "fixed overhead growth trims from the carried boundary",
+      groups: groups.slice(0, 11),
+      profile: wide,
+      previous: "group:seq:6",
+      fixedTokens: 200,
+      start: "group:seq:8",
+      messages: ["msg_g8", "msg_g9", "msg_g10", "msg_g11"],
+    },
+    {
+      label: "pinned groups stay while the optional boundary holds",
+      groups: [pinned, ...groups.slice(0, 11)],
+      profile: wide,
+      previous: "group:seq:6",
+      start: "group:seq:6",
+      messages: [
+        "msg_g0",
+        "msg_g6",
+        "msg_g7",
+        "msg_g8",
+        "msg_g9",
+        "msg_g10",
+        "msg_g11",
+      ],
+    },
+    {
+      label: "no optional history omits the boundary",
+      groups: [{ ...tokenGroup(1, 100), complete: false }],
+      profile: wide,
+      start: undefined,
+      messages: [],
+    },
+  ];
+  for (const entry of cases) {
+    const result = selectContext(
+      request({
+        groups: entry.groups,
+        profile: entry.profile,
+        ...(entry.previous === undefined
+          ? {}
+          : { previousHistoryStartGroupId: entry.previous }),
+        ...(entry.fixedTokens === undefined
+          ? {}
+          : { fixedTokens: entry.fixedTokens }),
+      })
+    );
+    assert.equal(result.historyStartGroupId, entry.start, entry.label);
+    assert.deepEqual(
+      result.history.map((message) => message.id),
+      entry.messages,
+      entry.label
+    );
+    if (entry.trimmed !== undefined) {
+      assert.equal(
+        result.trimmedMessageIds.length,
+        entry.trimmed,
+        entry.label
+      );
+    }
+  }
 });
 
 test("signals are selected newest-first within the optional cap", () => {

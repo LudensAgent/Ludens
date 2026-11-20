@@ -35,6 +35,13 @@ const FRESHNESS_RANK = {
   unknown: 0,
 } as const;
 
+/**
+ * After the retained history exceeds its high token watermark, trim down to
+ * this share of the history pool. The headroom keeps the start stable across
+ * small appends instead of moving it on every call.
+ */
+const HISTORY_RETAIN_TOKEN_RATIO = 0.8;
+
 function invalid(message: string): ContextError {
   return new ContextError("invalid_context", message);
 }
@@ -742,11 +749,38 @@ export function selectContext(
     0,
     remainingAfterMandatory - optionalTailLimit
   );
-  let selectedOptional = [...optionalGroups];
+  const lowHistoryPool = Math.floor(
+    historyPool * HISTORY_RETAIN_TOKEN_RATIO
+  );
+
+  // Resume from the previous token boundary when it is still inside the
+  // count window. Older groups stay dropped until the retained set exceeds
+  // the high watermark again.
+  const previousStartIndex =
+    request.previousHistoryStartGroupId === undefined
+      ? -1
+      : optionalGroups.findIndex(
+          (group) => group.id === request.previousHistoryStartGroupId
+        );
+  // A missing or stale boundary (restart, compaction, count-window move)
+  // falls back to the full count-limited window.
+  const boundaryIndex =
+    previousStartIndex < 0
+      ? optionalGroups.length - 1
+      : previousStartIndex;
+  let selectedOptional =
+    boundaryIndex < 0 ? [] : optionalGroups.slice(0, boundaryIndex + 1);
   let historyTokens = selectedOptional.reduce(
     (total, group) => total + group.tokenCount,
     0
   );
+  for (
+    let index = boundaryIndex + 1;
+    index < optionalGroups.length;
+    index += 1
+  ) {
+    droppedGroups.set(optionalGroups[index].id, "over_limit");
+  }
 
   const trimOldest = (reason: ContextHistoryTrimReasonKind): void => {
     // selectedOptional is newest-first; the oldest selected group is last.
@@ -756,9 +790,12 @@ export function selectContext(
     droppedGroups.set(candidate.id, reason);
   };
 
-  // Drop history that cannot fit. Retrieval never participates here.
-  while (historyTokens > historyPool && selectedOptional.length > 0) {
-    trimOldest("over_limit");
+  // Token hysteresis: trim to the low watermark only after the retained
+  // window exceeds the high watermark. Retrieval never participates here.
+  if (historyTokens > historyPool) {
+    while (historyTokens > lowHistoryPool && selectedOptional.length > 0) {
+      trimOldest("over_limit");
+    }
   }
 
   const selectedOptionalIds = new Set(
@@ -798,6 +835,12 @@ export function selectContext(
       )
       .flatMap((group) => group.messages.map((message) => message.id)),
     selectedGroupIds,
+    ...(selectedOptional.length === 0
+      ? {}
+      : {
+          historyStartGroupId:
+            selectedOptional[selectedOptional.length - 1]!.id,
+        }),
     droppedGroups: [...droppedGroups.entries()].map(
       ([groupId, reason]) => ({ groupId, reason })
     ),

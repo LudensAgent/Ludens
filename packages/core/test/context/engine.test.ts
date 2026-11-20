@@ -580,6 +580,79 @@ test("engine bounds the empty-active transcript window and records unread histor
   }
 });
 
+test("engine holds the token history boundary across builds", async () => {
+  const messages: MindMessage[] = Array.from({ length: 20 }, (_, index) =>
+    assistant(`h${index}`, "x".repeat(40))
+  );
+  const harness = await createHarness({ messages });
+  const buildProfile = {
+    ...profile({ maxInputTokens: 300 }),
+    maxHistoryMessages: 30,
+  };
+  try {
+    const input = (callId: string) =>
+      buildInput(harness.session.id, {
+        modelCallId: callId,
+        profile: buildProfile,
+        trigger: { type: "scheduled", reason: "tick" },
+      });
+
+    const first = await harness.engine.buildRequest(input("mcall_h1"));
+    assert.equal(first.trace.history?.firstMessageId, "h5");
+    assert.equal(first.trace.history?.messageCount, 15);
+
+    await harness.manager.appendMessages(harness.session.id, [
+      assistant("h20", "x".repeat(40)),
+    ]);
+    const held = await harness.engine.buildRequest(input("mcall_h2"));
+    assert.equal(held.trace.history?.firstMessageId, "h5");
+    assert.equal(held.trace.history?.messageCount, 16);
+
+    await harness.manager.appendMessages(
+      harness.session.id,
+      Array.from({ length: 8 }, (_, index) =>
+        assistant(`h${21 + index}`, "x".repeat(40))
+      )
+    );
+    const moved = await harness.engine.buildRequest(input("mcall_h3"));
+    assert.equal(moved.trace.history?.firstMessageId, "h14");
+    assert.equal(moved.trace.history?.messageCount, 15);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a new engine recomputes the token boundary after recovery", async () => {
+  const messages: MindMessage[] = Array.from({ length: 20 }, (_, index) =>
+    assistant(`h${index}`, "x".repeat(40))
+  );
+  const harness = await createHarness({ messages });
+  const buildProfile = {
+    ...profile({ maxInputTokens: 300 }),
+    maxHistoryMessages: 30,
+  };
+  try {
+    const input = (callId: string) =>
+      buildInput(harness.session.id, {
+        modelCallId: callId,
+        profile: buildProfile,
+        trigger: { type: "scheduled", reason: "tick" },
+      });
+
+    const first = await harness.engine.buildRequest(input("mcall_r1"));
+    assert.equal(first.trace.history?.firstMessageId, "h5");
+
+    const recovered = createEngine(harness.manager);
+    const rebuilt = await recovered.buildRequest(input("mcall_r2"));
+    assert.equal(rebuilt.trace.history?.firstMessageId, "h5");
+
+    const held = await harness.engine.buildRequest(input("mcall_r3"));
+    assert.equal(held.trace.history?.firstMessageId, "h5");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("engine records history trim reasons for cache attribution", async () => {
   const harness = await createHarness({
     messages: [

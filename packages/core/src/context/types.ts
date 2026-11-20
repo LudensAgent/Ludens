@@ -502,6 +502,13 @@ export interface ContextSelectionRequest {
   /** Estimated tokens already reserved by System, Runtime, and Tools. */
   fixedTokens: number;
 
+  /**
+   * Oldest optional history group retained by the previous build. When it is
+   * still inside the count window, token trimming resumes from it instead of
+   * reconsidering the full candidate history.
+   */
+  previousHistoryStartGroupId?: string;
+
   /** Deterministic time used for focus entries. */
   now: number;
 }
@@ -697,6 +704,12 @@ export interface ContextSelectionResult {
     groupId: string;
     reason: ContextHistoryTrimReasonKind;
   }>;
+
+  /**
+   * Oldest selected optional history group. The engine carries it to the next
+   * build so token hysteresis can hold the history start across calls.
+   */
+  historyStartGroupId?: string;
 
   dynamicTokens: number;
   historyTokens: number;
