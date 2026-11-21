@@ -16,20 +16,45 @@ import {
 } from "@ludens/capabilities/validation/diagnostics";
 import { deepFreeze } from "@ludens/capabilities/registry/identity";
 
+/**
+ * Semantic facts the closed structure cannot express. All fields are
+ * optional; a contract without them keeps its previous meaning. They are
+ * enforced by the same validator that reads the structure, so the Agent and
+ * the execution path never see two different legality rules.
+ */
+export interface SkillScalarConstraints {
+  /** Allowed primitive values, in a stable display order. */
+  readonly enum?: readonly (string | number | boolean | null)[];
+  /** The value must be a mathematical integer. Number fields only. */
+  readonly integer?: boolean;
+  /** Inclusive lower bound. Number fields only. */
+  readonly minimum?: number;
+  /** Inclusive upper bound. Number fields only. */
+  readonly maximum?: number;
+  /** Unit label such as `rad`, `block`, or `ms`. Number fields only. */
+  readonly unit?: string;
+  /** Short factual note; never guidance or a next step. */
+  readonly description?: string;
+}
+
+export type SkillScalarSchema = SkillScalarConstraints & {
+  readonly type: "string" | "number" | "boolean" | "null";
+};
+
 export type SkillDataSchema =
-  | {
-      readonly type: "string" | "number" | "boolean" | "null";
-    }
+  | SkillScalarSchema
   | {
       readonly type: "array";
       readonly items: SkillDataSchema;
       readonly maxItems?: number;
+      readonly description?: string;
     }
   | {
       readonly type: "object";
       readonly fields: Readonly<Record<string, SkillDataSchema>>;
       readonly optional?: readonly string[];
       readonly additional?: boolean;
+      readonly description?: string;
     };
 
 export interface ContractDefinition {
@@ -52,6 +77,9 @@ export interface ContractResolver {
 
 const MAX_SCHEMA_DEPTH = 16;
 const MAX_SCHEMA_FIELDS = 128;
+const MAX_ENUM_VALUES = 64;
+const MAX_SCHEMA_DESCRIPTION_CHARS = 200;
+const MAX_SCHEMA_UNIT_CHARS = 64;
 const MAX_INPUT_CONSTRAINTS = 32;
 const MAX_INPUT_CONSTRAINT_FIELD_CHARS = 128;
 const MAX_INPUT_CONSTRAINT_TEXT_CHARS = 300;
@@ -92,6 +120,179 @@ function assertKnownKeys(
   }
 }
 
+function readDescription(
+  object: Record<string, unknown>,
+  path: string,
+): { readonly description?: string } {
+  const description = object.description;
+  if (description === undefined) {
+    return {};
+  }
+  if (
+    typeof description !== "string" ||
+    description.trim().length === 0 ||
+    description.length > MAX_SCHEMA_DESCRIPTION_CHARS
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.description`,
+      "must be a bounded non-empty string",
+    );
+  }
+  return { description };
+}
+
+function valueMatchesType(
+  value: unknown,
+  type: "string" | "number" | "boolean" | "null",
+): boolean {
+  switch (type) {
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "null":
+      return value === null;
+  }
+}
+
+function readScalarConstraints(
+  object: Record<string, unknown>,
+  type: "string" | "number" | "boolean" | "null",
+  path: string,
+): SkillScalarConstraints {
+  const description = readDescription(object, path);
+  const enumValues = object.enum;
+  let parsedEnum: readonly (string | number | boolean | null)[] | undefined;
+  if (enumValues !== undefined) {
+    if (
+      !Array.isArray(enumValues) ||
+      enumValues.length === 0 ||
+      enumValues.length > MAX_ENUM_VALUES
+    ) {
+      throw failure(
+        "validation_unavailable",
+        `${path}.enum`,
+        `must be a non-empty array of at most ${MAX_ENUM_VALUES} values`,
+      );
+    }
+    const seen = new Set<string>();
+    for (const [index, candidate] of enumValues.entries()) {
+      if (!valueMatchesType(candidate, type)) {
+        throw failure(
+          "validation_unavailable",
+          `${path}.enum[${index}]`,
+          `must match type ${type}`,
+        );
+      }
+      const key = `${typeof candidate}:${String(candidate)}`;
+      if (seen.has(key)) {
+        throw failure(
+          "validation_unavailable",
+          `${path}.enum[${index}]`,
+          "must not repeat a value",
+        );
+      }
+      seen.add(key);
+    }
+    parsedEnum = [...enumValues] as (string | number | boolean | null)[];
+  }
+
+  if (type !== "number") {
+    if (
+      object.integer !== undefined ||
+      object.minimum !== undefined ||
+      object.maximum !== undefined ||
+      object.unit !== undefined
+    ) {
+      throw failure(
+        "validation_unavailable",
+        path,
+        "integer, minimum, maximum and unit are only supported for number fields",
+      );
+    }
+    return {
+      ...description,
+      ...(parsedEnum === undefined ? {} : { enum: parsedEnum }),
+    };
+  }
+
+  if (object.integer !== undefined && typeof object.integer !== "boolean") {
+    throw failure(
+      "validation_unavailable",
+      `${path}.integer`,
+      "must be a boolean",
+    );
+  }
+  const minimum = object.minimum;
+  if (
+    minimum !== undefined &&
+    (typeof minimum !== "number" || !Number.isFinite(minimum))
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.minimum`,
+      "must be a finite number",
+    );
+  }
+  const maximum = object.maximum;
+  if (
+    maximum !== undefined &&
+    (typeof maximum !== "number" || !Number.isFinite(maximum))
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.maximum`,
+      "must be a finite number",
+    );
+  }
+  if (
+    minimum !== undefined &&
+    maximum !== undefined &&
+    minimum > maximum
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.minimum`,
+      "must not exceed maximum",
+    );
+  }
+  const unit = object.unit;
+  if (
+    unit !== undefined &&
+    (typeof unit !== "string" ||
+      unit.trim().length === 0 ||
+      unit.length > MAX_SCHEMA_UNIT_CHARS)
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.unit`,
+      "must be a bounded non-empty string",
+    );
+  }
+  if (
+    object.integer === true &&
+    parsedEnum !== undefined &&
+    parsedEnum.some((value) => !Number.isInteger(value))
+  ) {
+    throw failure(
+      "validation_unavailable",
+      `${path}.enum`,
+      "integer fields require integer enum values",
+    );
+  }
+  return {
+    ...description,
+    ...(parsedEnum === undefined ? {} : { enum: parsedEnum }),
+    ...(object.integer === true ? { integer: true } : {}),
+    ...(minimum === undefined ? {} : { minimum }),
+    ...(maximum === undefined ? {} : { maximum }),
+    ...(unit === undefined ? {} : { unit }),
+  };
+}
+
 function readDataSchema(
   value: unknown,
   path: string,
@@ -108,11 +309,23 @@ function readDataSchema(
     type === "boolean" ||
     type === "null"
   ) {
-    assertKnownKeys(object, ["type"], path);
-    return { type };
+    assertKnownKeys(
+      object,
+      [
+        "type",
+        "enum",
+        "integer",
+        "minimum",
+        "maximum",
+        "unit",
+        "description",
+      ],
+      path,
+    );
+    return { type, ...readScalarConstraints(object, type, path) };
   }
   if (type === "array") {
-    assertKnownKeys(object, ["type", "items", "maxItems"], path);
+    assertKnownKeys(object, ["type", "items", "maxItems", "description"], path);
     const maxItems = object.maxItems;
     if (
       maxItems !== undefined &&
@@ -130,12 +343,13 @@ function readDataSchema(
       type: "array",
       items: readDataSchema(object.items, `${path}.items`, depth + 1),
       ...(maxItems === undefined ? {} : { maxItems }),
+      ...readDescription(object, path),
     };
   }
   if (type === "object") {
     assertKnownKeys(
       object,
-      ["type", "fields", "optional", "additional"],
+      ["type", "fields", "optional", "additional", "description"],
       path,
     );
     const fields = readRecord(object.fields, `${path}.fields`);
@@ -191,6 +405,7 @@ function readDataSchema(
       ...(object.additional === undefined
         ? {}
         : { additional: object.additional as boolean }),
+      ...readDescription(object, path),
     };
   }
   throw failure(
@@ -328,6 +543,66 @@ export function isOptionalField(
   return schema.optional?.includes(name) === true;
 }
 
+/**
+ * Stable, unambiguous rendering of enum values. JSON encoding keeps strings
+ * that contain separators distinct; callers may cap the displayed count.
+ */
+export function formatEnumValues(
+  values: readonly (string | number | boolean | null)[],
+  maxValues: number,
+): string {
+  const shown = values.slice(0, maxValues).map((value) => JSON.stringify(value));
+  return values.length > maxValues
+    ? `${shown.join(", ")}, ...`
+    : shown.join(", ");
+}
+
+function validateScalarConstraints(
+  schema: SkillScalarSchema,
+  value: unknown,
+  path: string,
+): void {
+  if (
+    schema.enum !== undefined &&
+    !schema.enum.some((candidate) => Object.is(candidate, value))
+  ) {
+    throw failure(
+      "contract_mismatch",
+      path,
+      `must be one of: ${formatEnumValues(schema.enum, 16)}`,
+    );
+  }
+  if (schema.type !== "number") {
+    return;
+  }
+  if (
+    schema.integer === true &&
+    !Number.isInteger(value as number)
+  ) {
+    throw failure("contract_mismatch", path, "must be an integer");
+  }
+  if (
+    schema.minimum !== undefined &&
+    (value as number) < schema.minimum
+  ) {
+    throw failure(
+      "contract_mismatch",
+      path,
+      `must be at least ${schema.minimum}`,
+    );
+  }
+  if (
+    schema.maximum !== undefined &&
+    (value as number) > schema.maximum
+  ) {
+    throw failure(
+      "contract_mismatch",
+      path,
+      `must be at most ${schema.maximum}`,
+    );
+  }
+}
+
 /** Validate one concrete invocation value against a contract schema. */
 export function validateDataValue(
   schema: SkillDataSchema,
@@ -339,21 +614,25 @@ export function validateDataValue(
       if (value !== null) {
         throw failure("contract_mismatch", path, "must be null");
       }
+      validateScalarConstraints(schema, value, path);
       return;
     case "string":
       if (typeof value !== "string") {
         throw failure("contract_mismatch", path, "must be a string");
       }
+      validateScalarConstraints(schema, value, path);
       return;
     case "number":
       if (typeof value !== "number" || !Number.isFinite(value)) {
         throw failure("contract_mismatch", path, "must be a finite number");
       }
+      validateScalarConstraints(schema, value, path);
       return;
     case "boolean":
       if (typeof value !== "boolean") {
         throw failure("contract_mismatch", path, "must be a boolean");
       }
+      validateScalarConstraints(schema, value, path);
       return;
     case "array": {
       if (!Array.isArray(value)) {
@@ -400,6 +679,95 @@ export function validateDataValue(
       }
       return;
     }
+  }
+}
+
+function numericEnumBound(
+  schema: SkillScalarSchema,
+  bound: "minimum" | "maximum",
+): number | undefined {
+  if (schema.enum === undefined) {
+    return undefined;
+  }
+  const values = schema.enum.filter(
+    (value): value is number => typeof value === "number",
+  );
+  if (values.length === 0) {
+    return undefined;
+  }
+  return bound === "minimum" ? Math.min(...values) : Math.max(...values);
+}
+
+/**
+ * A scalar value is assignable only when every constraint the expected
+ * contract enforces is provable from the actual schema. An unconstrained
+ * actual value cannot stand in for a constrained expected value.
+ */
+function assertScalarAssignable(
+  actual: SkillScalarSchema,
+  expected: SkillScalarSchema,
+  path: string,
+): void {
+  if (expected.enum !== undefined) {
+    if (actual.enum === undefined) {
+      throw failure(
+        "contract_mismatch",
+        path,
+        "is not provably one of the allowed values",
+      );
+    }
+    for (const value of actual.enum) {
+      if (!expected.enum.some((candidate) => Object.is(candidate, value))) {
+        throw failure(
+          "contract_mismatch",
+          path,
+          "may take a value outside the allowed set",
+        );
+      }
+    }
+  }
+  if (expected.integer === true) {
+    const provablyInteger =
+      actual.integer === true ||
+      (actual.enum !== undefined &&
+        actual.enum.every(
+          (value) =>
+            typeof value === "number" && Number.isInteger(value),
+        ));
+    if (!provablyInteger) {
+      throw failure("contract_mismatch", path, "is not provably an integer");
+    }
+  }
+  if (expected.minimum !== undefined) {
+    const actualMinimum =
+      actual.minimum ?? numericEnumBound(actual, "minimum");
+    if (actualMinimum === undefined || actualMinimum < expected.minimum) {
+      throw failure(
+        "contract_mismatch",
+        path,
+        `may be below the minimum ${expected.minimum}`,
+      );
+    }
+  }
+  if (expected.maximum !== undefined) {
+    const actualMaximum =
+      actual.maximum ?? numericEnumBound(actual, "maximum");
+    if (actualMaximum === undefined || actualMaximum > expected.maximum) {
+      throw failure(
+        "contract_mismatch",
+        path,
+        `may exceed the maximum ${expected.maximum}`,
+      );
+    }
+  }
+  if (expected.unit !== undefined && actual.unit !== expected.unit) {
+    throw failure(
+      "contract_mismatch",
+      path,
+      actual.unit === undefined
+        ? `does not prove the expected unit ${expected.unit}`
+        : `unit ${actual.unit} does not match ${expected.unit}`,
+    );
   }
 }
 
@@ -465,7 +833,13 @@ export function assertSchemaAssignable(
       }
       assertSchemaAssignable(actualField, fieldSchema, `${path}.${name}`);
     }
+    return;
   }
+  assertScalarAssignable(
+    actual as SkillScalarSchema,
+    expected as SkillScalarSchema,
+    path,
+  );
 }
 
 export interface DataFlowScope {
@@ -484,15 +858,26 @@ export function expressionSchema(
     case "literal": {
       const value = expression.value;
       if (value === null) {
-        return { type: "null" };
+        return { type: "null", enum: [null] };
       }
       if (typeof value === "number") {
         if (!Number.isFinite(value)) {
           throw failure("dataflow_invalid", path, "literal number must be finite");
         }
-        return { type: "number" };
+        // A literal proves its own enum, integrality and exact bounds, so a
+        // constrained target contract can accept it.
+        return {
+          type: "number",
+          enum: [value],
+          minimum: value,
+          maximum: value,
+          ...(Number.isInteger(value) ? { integer: true } : {}),
+        };
       }
-      return { type: typeof value } as SkillDataSchema;
+      return {
+        type: typeof value,
+        enum: [value],
+      } as SkillDataSchema;
     }
     case "ref": {
       if (expression.source === "input") {

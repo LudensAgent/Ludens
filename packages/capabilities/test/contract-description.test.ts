@@ -141,6 +141,101 @@ test("describeDataSchema renders the trusted contract structure", () => {
   }
 });
 
+test("describeDataSchema renders a constrained scalar root", () => {
+  assert.deepEqual(
+    describeDataSchema({
+      type: "number",
+      enum: [1, 2],
+      integer: true,
+      minimum: 1,
+      maximum: 2,
+      unit: "block",
+      description: "steps",
+    }),
+    [
+      "Root type: number (integer; unit block; range [1, 2]; one of: 1, 2)",
+      "Description: steps",
+    ],
+  );
+});
+
+test("describeDataSchema renders a bounded array root", () => {
+  assert.deepEqual(
+    describeDataSchema({
+      type: "array",
+      items: { type: "string" },
+      maxItems: 3,
+    }),
+    ["Root type: array<string> (maxItems 3)", "- item: string"],
+  );
+});
+
+test("describeDataSchema renders scalar constraints and descriptions", () => {
+  const schema: SkillDataSchema = {
+    type: "object",
+    description: "bounded probe",
+    fields: {
+      direction: {
+        type: "string",
+        enum: ["N", "S"],
+        description: "compass direction",
+      },
+      distance: {
+        type: "number",
+        integer: true,
+        minimum: 1,
+        maximum: 8,
+        unit: "block",
+      },
+      notes: {
+        type: "array",
+        items: { type: "number", minimum: 0, maximum: 5, unit: "block" },
+        maxItems: 2,
+        description: "optional notes",
+      },
+    },
+  };
+  assert.deepEqual(describeDataSchema(schema), [
+    "Root type: object",
+    "Description: bounded probe",
+    '- direction: string (required; one of: "N", "S"; compass direction)',
+    "- distance: number (required; integer; unit block; range [1, 8])",
+    "- notes: array<number> (required, maxItems 2; optional notes)",
+    "  - item: number (unit block; range [0, 5])",
+    "additional fields: rejected",
+  ]);
+
+  // The exact contract read discloses every allowed value; only the listing
+  // signature is capped.
+  const manyValues = Array.from({ length: 20 }, (_, index) => `v${index}`);
+  const manySchema: SkillDataSchema = {
+    type: "object",
+    fields: { mode: { type: "string", enum: manyValues } },
+  };
+  const lines = describeDataSchema(manySchema);
+  assert.ok(lines.some((line) => line.includes('"v19"')));
+  assert.equal(lines.some((line) => line.includes("...")), false);
+
+  // Nested array bounds stay visible on the item line.
+  const nestedArrays: SkillDataSchema = {
+    type: "object",
+    fields: {
+      grid: {
+        type: "array",
+        items: { type: "array", items: { type: "number" }, maxItems: 4 },
+        maxItems: 2,
+      },
+    },
+  };
+  assert.deepEqual(describeDataSchema(nestedArrays), [
+    "Root type: object",
+    "- grid: array<array<number>> (required, maxItems 2)",
+    "  - item: array<number> (maxItems 4)",
+    "    - item: number",
+    "additional fields: rejected",
+  ]);
+});
+
 test("describeSignature renders a compact one-line contract summary", () => {
   const signatureCases: ReadonlyArray<{
     readonly id: string;
@@ -178,6 +273,48 @@ test("describeSignature renders a compact one-line contract summary", () => {
         optional: ["tags"],
       },
       expected: "name: string, tags?: array<number>[max 2], nested: object",
+    },
+    {
+      id: "constrained scalars",
+      schema: {
+        type: "object",
+        fields: {
+          direction: { type: "string", enum: ["N", "S"] },
+          distance: {
+            type: "number",
+            integer: true,
+            minimum: 1,
+            maximum: 8,
+            unit: "block",
+          },
+        },
+      },
+      expected: 'direction: string {"N"|"S"}, distance: int block [1,8]',
+    },
+    {
+      id: "long enum is capped in the signature",
+      schema: {
+        type: "object",
+        fields: {
+          mode: {
+            type: "string",
+            enum: Array.from({ length: 10 }, (_, index) => `v${index}`),
+          },
+        },
+      },
+      expected:
+        'mode: string {"v0"|"v1"|"v2"|"v3"|"v4"|"v5"|"v6"|"v7"|...}',
+    },
+    {
+      id: "open bounds",
+      schema: {
+        type: "object",
+        fields: {
+          lower: { type: "number", minimum: 1 },
+          upper: { type: "number", maximum: 8 },
+        },
+      },
+      expected: "lower: number [1,inf], upper: number [-inf,8]",
     },
   ];
   for (const entry of signatureCases) {
