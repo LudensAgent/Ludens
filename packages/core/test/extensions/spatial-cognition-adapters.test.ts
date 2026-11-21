@@ -14,6 +14,7 @@ import {
   type SpatialCognitionProvider,
   type SpatialProjection,
   type SpatialQuery,
+  type SpatialReadTarget,
   type SpatialResult,
   type SpatialScope,
 } from "@ludens/cognitive-resources/spatial";
@@ -398,4 +399,202 @@ test("domain errors map to extension errors and never become empty success", asy
     (error: unknown) =>
       error instanceof Error && error.message.includes("scope mismatch"),
   );
+});
+
+test("P7 spatial provider resolves dynamic target and summarizes observed materials", async () => {
+  let step = 0;
+  const observedTargets: SpatialReadTarget[] = [];
+  const provider: SpatialCognitionProvider = {
+    ...fakeProvider(resultFor()),
+    async query(query) {
+      if ("target" in query) {
+        observedTargets.push(query.target);
+      }
+      return resultFor();
+    },
+  };
+  let factsMode: "normal" | "empty" | "fail" | "denied" | "abort" | "truncated" = "normal";
+  const facts = {
+    async readWindow(
+      query: { readonly target: SpatialReadTarget },
+      call: { readonly signal?: AbortSignal },
+    ) {
+      if (factsMode === "fail") {
+        throw new Error("transient facts error");
+      }
+      if (factsMode === "denied") {
+        throw new DomainProviderError("permission_denied", "forbidden spatial window");
+      }
+      if (factsMode === "abort") {
+        assert.equal(call.signal?.aborted, true);
+        throw new DomainProviderError("cancelled", "caller aborted");
+      }
+      assert.deepEqual(query.target, observedTargets.at(-1));
+      return {
+        snapshot: {
+          scope: SCOPE,
+          revision: "r1",
+          sourceEpoch: "epoch-1",
+          elements:
+            factsMode === "empty"
+              ? [{ partitionId: "p0", coordinates: [1, 1], state: "empty" as const, material: "void" }]
+              : [
+                  { partitionId: "p0", coordinates: [1, 1], state: "empty" as const, material: "void" },
+                  { partitionId: "p0", coordinates: [12, 12], state: "occupied" as const, material: "timber_pillar" },
+                  { partitionId: "p0", coordinates: [11, 11], state: "partial" as const, material: "timber_pillar" },
+                  { partitionId: "p0", coordinates: [10, 10], state: "occupied" as const, material: "turf_tile" },
+                  { partitionId: "p0", coordinates: [10, 11], state: "occupied" as const, material: "   " },
+                  { partitionId: "p0", coordinates: [10], state: "occupied" as const, material: "malformed_coord" },
+                ],
+          partitions: [],
+          interfaces: [],
+          coverage: PROJECTION.coverage,
+          truncated: factsMode === "truncated",
+        },
+        diagnostics: DIAGNOSTICS,
+      };
+    },
+  };
+  const resourceProvider = createSpatialResourceProvider({
+    provider,
+    scope: SCOPE,
+    resourceScope: RESOURCE_SCOPE,
+    target: TARGET,
+    resolveTarget: () => ({
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-2d",
+        frameRef: FRAME_REF,
+        min: [step * 10, step * 10],
+        max: [step * 10 + 4, step * 10 + 4],
+      },
+    }),
+    facts,
+    limits: SPATIAL_DEFAULT_LIMITS,
+    clock: () => 50,
+  });
+  const service = createResourceService({
+    access: TEST_ACCESS,
+    view: () => resourceView([resourceProvider]),
+  });
+
+  step = 1;
+  const matched = await service.query(
+    { source: "spatial", query: "timber pillar", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(matched.entries.length, 1);
+  const content = matched.entries[0]!.content;
+  assert.match(content, /window=\[10,10\]\.\.\[14,14\] observedCells=6 nonEmpty=3/);
+  assert.match(content, /matching materials:\n- timber_pillar \(2\): \(12,12\), \(11,11\)\[stale\]/);
+  assert.match(content, /observed materials \(2 kinds\):/);
+  assert.doesNotMatch(content, /\bvoid\b/);
+  assert.doesNotMatch(content, /malformed_coord/);
+
+  step = 2;
+  factsMode = "empty";
+  const empty = await service.query(
+    { source: "spatial", query: "granite", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.match(empty.entries[0]!.content, /observed materials: none in current window/);
+
+  step = 3;
+  factsMode = "fail";
+  const fallback = await service.query(
+    { source: "spatial", query: "granite", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(fallback.entries.length, 1);
+  assert.equal(fallback.completeness, "partial");
+  assert.ok(
+    fallback.issues.some((issue) => issue.code === "spatial.facts_read_failed"),
+    "non-cancellation facts read failure must be surfaced in issues",
+  );
+  assert.equal(observedTargets.length, 3);
+  assert.deepEqual(
+    observedTargets[2]?.kind === "metric-window" ? observedTargets[2].bounds.min : null,
+    [30, 30],
+  );
+  assert.doesNotMatch(fallback.entries[0]!.content, /observed materials/);
+
+  step = 4;
+  factsMode = "truncated";
+  const truncatedResult = await service.query(
+    { source: "spatial", query: "timber", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(truncatedResult.truncated, true);
+
+  step = 5;
+  factsMode = "denied";
+  await assert.rejects(
+    resourceProvider.query(
+      { query: "timber", limit: 4 },
+      service.createCallContext(),
+    ),
+    (error: unknown) =>
+      error instanceof ExtensionError && error.code === "resource_access_denied",
+  );
+
+  step = 6;
+  factsMode = "abort";
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    resourceProvider.query(
+      { query: "timber", limit: 4 },
+      { ...service.createCallContext(), signal: controller.signal },
+    ),
+    (error: unknown) => error instanceof ExtensionError && error.code === "cancelled",
+  );
+
+  // Verify bounds-3d uses axis-agnostic 3D Euclidean distance and propagates char truncation.
+  const scope3d: SpatialScope = { ...SCOPE, representation: "voxel-3d" };
+  const target3d: SpatialReadTarget = {
+    kind: "metric-window",
+    bounds: {
+      kind: "bounds-3d",
+      frameRef: FRAME_REF,
+      min: [0, 0, 0],
+      max: [4, 4, 4],
+    },
+  };
+  const provider3d = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()),
+    scope: scope3d,
+    resourceScope: RESOURCE_SCOPE,
+    target: target3d,
+    facts: {
+      async readWindow() {
+        return {
+          snapshot: {
+            scope: scope3d,
+            revision: "r1",
+            sourceEpoch: "epoch-1",
+            elements: [
+              { partitionId: "p0", coordinates: [2, 12, 2], state: "occupied" as const, material: "ore_vein" },
+              { partitionId: "p0", coordinates: [3, 2, 2], state: "occupied" as const, material: "ore_vein" },
+              { partitionId: "p0", coordinates: [2, 2], state: "occupied" as const, material: "short_coord" },
+            ],
+            partitions: [],
+            interfaces: [],
+            coverage: PROJECTION.coverage,
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    maxContentChars: 360,
+    clock: () => 60,
+  });
+  const res3d = await provider3d.query(
+    { query: "ore", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(res3d.truncated, true);
+  assert.match(res3d.entries[0]!.content, /\(3,2,2\), \(2,12,2\)/);
+  assert.doesNotMatch(res3d.entries[0]!.content, /short_coord/);
 });

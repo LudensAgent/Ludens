@@ -14,11 +14,9 @@
  * and short-lived protocol sound clues. The generic adapter package still
  * defaults every sampler to off; other games and deployments are unaffected.
  *
- * The P7 spatial resource is available only when the deployment declares an
- * explicit world generation (`LUDENS_WORLD_GENERATION` or the `worldGeneration`
- * control-plane config field). The implicit `default` generation is never
- * treated as a declared generation, so without it the adapter still samples
- * and stores facts privately but the Session exposes no spatial resource.
+ * The P7 spatial resource binds to the Session's world generation (including
+ * `default`) once the adapter reports an observed dimension. The wider read
+ * window covers nearby terrain and trees around the player's live feet.
  */
 
 import { defineAdapterCatalog } from "@ludens/composition/packages";
@@ -29,5 +27,9 @@ export default defineAdapterCatalog([
     visibility: {},
     entities: {},
     sound: {},
+    spatialReadWindow: {
+      min: [-24, -32, -24],
+      max: [24, 64, 24],
+    },
   }),
 ]);

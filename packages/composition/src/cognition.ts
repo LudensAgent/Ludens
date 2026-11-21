@@ -92,6 +92,8 @@ export interface CognitionSpatialOptions {
     readonly frameRef: SpatialScope["frameRef"];
   };
   readonly target: SpatialReadTarget;
+  /** Optional live target resolver evaluated on each spatial query. */
+  readonly resolveTarget?: () => SpatialReadTarget;
   readonly limits?: SpatialWorkLimits;
   readonly sourceProviderId: string;
   /**
@@ -362,7 +364,7 @@ export async function createCognitionLayer(
         spatial.binding ??
         mapL3SpatialWorldBinding(options.environment, {
           sourceProviderId: spatial.sourceProviderId,
-          allowDefaultGeneration: false,
+          allowDefaultGeneration: true,
         }),
       clock,
     });
@@ -376,6 +378,10 @@ export async function createCognitionLayer(
         scope: spatialTargetScope(options.environment, spatial),
         resourceScope: options.scope,
         target: spatial.target,
+        ...(spatial.resolveTarget === undefined
+          ? {}
+          : { resolveTarget: spatial.resolveTarget }),
+        facts: bridge,
         limits: spatial.limits ?? SPATIAL_DEFAULT_LIMITS,
         clock,
       })
