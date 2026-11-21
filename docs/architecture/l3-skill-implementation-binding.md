@@ -493,6 +493,15 @@ Adapter 内部维护一个精确目录。查找键必须是完整的五字段 id
 `:110`–`:121`）只做领域校验：expected/observed 结构化核验，返回
 valid/summary/evidence；不是目标完成判定。
 
+`validateInputs`（可选；`AdapterInputValidationRequest` /
+`AdapterInputValidationResult`）是接纳前的只读输入检查。它只能读取
+输入并返回 `valid` 与带字段路径的 `issues`；不得调用实现、分配
+operation、预留 effect 或写状态。L6 解析通过后、P6 分配执行 ID 之前调用；
+拒绝时同步返回 `invalid_input`，不生成执行、material 或 journal 记录。
+派生技能的根不是 Base，此检查跳过；其子调用在解释阶段计算，并由 Adapter
+在 `invoke` 前按自身规则复核。接纳后的 invoke 路径必须重新校验，不能依赖
+预校验结果。
+
 ---
 
 ## 7. 版本矩阵

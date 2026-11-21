@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β1（K1）已完成（Ludens 侧），β2–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α、β1（K1）、β2（K2）已完成（Ludens 侧），β3–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -313,6 +313,7 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 补 §7 实施计划。按 α/β/γ/δ 拆成可独立验证和提交的批次，标明每个条目的仓库归属；Adapter 仓条目受阻时在 Ludens 仓保留可验证部分并记录待验证项。
 - 2026-11-21 实施批次 α。P0、K3、K1′（Ludens 投影机制）、S3（离线新鲜度）已完成并验证；前置提交 `811cb4f` 承载原有 `minecraft-autonomy-fix` 改动。验证、评审与遗留项见 §7.7。
 - 2026-11-21 实施 β1（K1）。契约 DSL 支持可选语义约束，validator、分配性、字面量推导、结构投影与列表签名同步支持；ADR 0032 记录决策。Adapter 资产迁入与一致性测试仍待 Adapter 仓。
+- 2026-11-21 实施 β2（K2）。Adapter 端口新增只读 `validateInputs`；`skill__execute` 在 P6 接纳前校验 Base 根输入，拒绝时不分配执行 ID、不写 journal、不唤起。
 
 ---
 
@@ -375,7 +376,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 | 批次 | 状态 | 说明 |
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
-| β | 进行中 | β1（K1）已完成；β2、β3 待开始 |
+| β | 进行中 | β1（K1）、β2（K2）已完成；β3 待开始 |
 | γ | 待开始 | 前置：α |
 | δ | 待开始 | 前置：β、γ |
 
@@ -468,3 +469,42 @@ Code Review
 
 - Adapter 契约资产迁入与「契约 vs 读取器」一致性测试在 Adapter 仓完成前保持待验证；K1′ 投影机制在迁移完成前继续可用。
 - 重放 57 个已接纳的 `invalid_input` 需要真实 Adapter 资产；Ludens 侧已保证契约可表达的越界输入在 L6 解析阶段同步失败，不分配执行 ID。
+
+#### β2（2026-11-21）：K2 接纳前只读校验
+
+**实际修改。**
+
+- `packages/execution/src/contracts.ts`：`SkillAdapterPort` 增加可选 `validateInputs`，请求携带 Base 实现身份、输入和取消信号；结果只包含 `valid` 与带字段路径的 `issues`。合同明确它不得调用实现、分配 operation、预留 effect 或写状态。
+- `packages/execution/src/index.ts`：导出新的请求/结果/问题类型。
+- `packages/core/src/skill-execution/tools.ts`：L6 解析成功、确认不存在同幂等键的既有 material 之后，对 Base 根调用 `validateInputs`；拒绝时抛出 `invalid_input`，内容包含首个字段路径与原因，并附有界问题列表。重复请求直接复用既有执行，不重新校验。派生根跳过（子调用输入在解释阶段计算）。固定闭包缺少根节点时 fail closed。
+- `docs/architecture/l3-skill-implementation-binding.md`：记录 `validateInputs` 的只读边界、调用位置、派生根边界和接纳后必须重新校验。
+
+**验证。**
+
+- `node --test packages/core/test/runtime/live-skill-execution.test.ts`：31/31 通过。新增两个用例通过 `skill__execute` 公开入口验证：
+  - 无效 Base 根输入同步失败，`externalExecutionId` 为空，`journalExecutionIds` 为 0，Adapter 未被调用，模型请求数仍为 2（没有额外 Turn/Run/唤起）；随后合法输入正常执行并产生一个执行 ID。
+  - 派生根不被预校验（`validateInputs` 调用数为 0），执行仍通过 L4 解释并产生一个执行 ID。
+- `npm test --workspace @ludens/core`：2172/2172 通过；`@ludens/execution`：154/154；`@ludens/composition`：769/769。
+- `npm run typecheck`：全部 workspace 通过。
+- 覆盖率（`packages/core/src/skill-execution/tools.ts`，`live-skill-execution` + `skill-execution` 定向用例）：96.88% 行 / 90.18% 分支 / 94.74% 函数。未覆盖项为：固定闭包缺少根节点的防御分支、非对象输入的防御分支、以及既有 `snapshotContent` 的 progress 渲染（由其他 runtime 用例覆盖）。新增校验函数的主要路径均有正反用例。
+
+**评审。**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: exported SkillAdapterPort contract and shared request/result types
+- Review rounds: 2
+- Findings fixed: 9
+- Remaining findings: none (two defensive branches documented)
+- Final result: PASS
+```
+
+- 第 1 轮：导出新公共类型、修正历史消息元数据断言、补充派生根用例、Turn/Run 计数断言、重复请求的校验顺序、架构文档措辞、覆盖率与评审记录。
+- 第 2 轮：上述修复验证通过；补做 `codebase-design`：`validateInputs` 是既有 Adapter 端口上的可选能力，与 `validate` / `getOperationStatus` 等同级；接口只增加一个方法和小类型，core 不依赖 Adapter 内部；调用点位于 material/P6 接纳之前，派生根边界明确。结论为内聚、最小、无多余抽象。
+
+**遗留 / 待验证。**
+
+- Adapter 侧实现 `validateInputs`（Minecraft 读取器）属 Adapter 仓；在该实现落地前，契约可表达的越界输入仍由 K1 的 L6 解析拦截，Adapter 专有的跨字段/世界事实检查暂不预校验。
+- 57 个历史 `invalid_input` 的真实重放需要 Adapter 资产；Ludens 侧已保证命中该接缝的输入不产生执行 ID。

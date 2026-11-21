@@ -27,6 +27,10 @@ import {
   waitForInvocation,
   waitForTerminal,
 } from "../fixtures/live-skill-test-helpers.ts";
+import type {
+  AdapterInputValidationRequest,
+  SkillAdapterPort,
+} from "@ludens/execution";
 
 test("resource query/read and skill__manage inspect use the real P7 path", async () => {
   const catalog = await createLiveSkillCatalog();
@@ -1415,6 +1419,149 @@ test("a three-call Derived Skill reports the remaining path after a grant stop",
       "the not-yet-attempted third call must be reported",
     );
     assert.equal(composition.adapter.invocations.length, 1);
+  } finally {
+    await composition.shutdown();
+  }
+});
+
+test("adapter input validation rejects before reserving an execution", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const adapter = createControlledAdapter();
+  const validations: AdapterInputValidationRequest[] = [];
+  const adapterPort: SkillAdapterPort = {
+    ...adapter.port,
+    async validateInputs(request) {
+      validations.push(request);
+      return request.inputs.target === "invalid"
+        ? {
+            valid: false,
+            issues: [
+              { path: "inputs.target", message: "target is not reachable" },
+            ],
+          }
+        : { valid: true, issues: [] };
+    },
+  };
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall(
+        "call_rejected",
+        "skill__execute",
+        executeArgs(catalog.baseRef, { target: "invalid" }),
+      ),
+    ]),
+    textResponse("done"),
+    toolResponse([
+      toolCall(
+        "call_valid",
+        "skill__execute",
+        executeArgs(catalog.baseRef, { target: "oak" }),
+      ),
+    ]),
+    textResponse("done"),
+  );
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    adapter,
+    adapterPort,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-k2",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "try invalid inputs" },
+    });
+    const rejected = await toolResult(
+      composition,
+      session.id,
+      "call_rejected",
+    );
+    assert.equal(rejected.metadata?.toolResultStatus, "failed");
+    assert.equal(metadataValue(rejected, "errorCode"), "invalid_input");
+    assert.match(rejected.content ?? "", /inputs\.target/);
+    assert.match(rejected.content ?? "", /target is not reachable/);
+    assert.equal(
+      metadataValue(rejected, "externalExecutionId"),
+      undefined,
+    );
+    assert.equal(composition.journalExecutionIds.length, 0);
+    assert.equal(adapter.invocations.length, 0);
+    // The rejected call does not add a Turn, a Run, or a wakeup: one user
+    // input Run makes exactly two model calls (tool call and stop).
+    assert.equal(provider.requests.length, 2);
+    assert.equal(validations.length, 1);
+    assert.deepEqual({ ...validations[0]?.inputs }, { target: "invalid" });
+    assert.equal(
+      typeof validations[0]?.implementation.implementationId,
+      "string",
+    );
+
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "try valid inputs" },
+    });
+    const valid = await toolResult(composition, session.id, "call_valid");
+    assert.equal(valid.metadata?.toolResultStatus, "running");
+    const executionId = metadataValue(valid, "externalExecutionId");
+    assert.equal(typeof executionId, "string");
+    assert.equal(validations.length, 2);
+    await waitForTerminal(composition, executionId as string);
+    assert.equal(composition.journalExecutionIds.length, 1);
+    assert.equal(adapter.invocations.length, 1);
+  } finally {
+    await composition.shutdown();
+  }
+});
+
+test("adapter input validation is skipped for a derived root", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const adapter = createControlledAdapter();
+  let validationCalls = 0;
+  const adapterPort: SkillAdapterPort = {
+    ...adapter.port,
+    async validateInputs() {
+      validationCalls += 1;
+      return {
+        valid: false,
+        issues: [{ path: "inputs.target", message: "must not be consulted" }],
+      };
+    },
+  };
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall(
+        "call_derived",
+        "skill__execute",
+        executeArgs(catalog.derivedRef, { target: "oak" }),
+      ),
+    ]),
+    textResponse("done"),
+  );
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    adapter,
+    adapterPort,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-k2-derived",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "run the derived Skill" },
+    });
+    const result = await toolResult(composition, session.id, "call_derived");
+    assert.equal(result.metadata?.toolResultStatus, "running");
+    const executionId = metadataValue(result, "externalExecutionId");
+    assert.equal(typeof executionId, "string");
+    // The root is derived; its child inputs are computed during interpretation.
+    assert.equal(validationCalls, 0);
+    await waitForTerminal(composition, executionId as string);
+    assert.equal(composition.journalExecutionIds.length, 1);
+    assert.ok(adapter.invocations.length > 0);
   } finally {
     await composition.shutdown();
   }
