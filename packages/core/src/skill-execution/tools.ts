@@ -345,15 +345,18 @@ export function createSkillExecutionTools(
     prepare: (
       request: Parameters<ExecutionRuntime["start"]>[0],
       signal?: AbortSignal,
-    ) => Promise<string>,
+    ) => Promise<{
+      readonly request: Parameters<ExecutionRuntime["start"]>[0];
+      readonly idempotencyKey: string;
+    }>,
   ): Pick<ExecutionRuntime, "start" | "getStatus"> => ({
     async start(request, access, signal) {
-      const idempotencyKey = await prepare(request, signal);
+      const prepared = await prepare(request, signal);
       return options.execution.start(
         {
-          ...request,
+          ...prepared.request,
           capability,
-          idempotencyKey,
+          idempotencyKey: prepared.idempotencyKey,
         },
         access,
         signal,
@@ -364,13 +367,30 @@ export function createSkillExecutionTools(
     },
   });
 
+  const resolveSkillHandle =
+    options.handles === undefined
+      ? undefined
+      : (handle: string) => options.handles?.resolveSkillRef(handle);
+
   const prepareSingle = async (
     request: Parameters<ExecutionRuntime["start"]>[0],
     signal?: AbortSignal,
-  ): Promise<string> => {
-    const args = readSkillStartArguments(request.arguments);
-    return prepareMaterial(
-      request,
+  ): Promise<{
+    readonly request: Parameters<ExecutionRuntime["start"]>[0];
+    readonly idempotencyKey: string;
+  }> => {
+    const args = readSkillStartArguments(request.arguments, resolveSkillHandle);
+    // Resolve short Session handles once at the tool boundary so P6 journal
+    // records, idempotency keys, and durable recovery see canonical SkillRefs.
+    const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
+      ...request,
+      arguments: {
+        skill: args.skill,
+        inputs: args.inputs,
+      },
+    };
+    const idempotencyKey = await prepareMaterial(
+      canonicalRequest,
       args.skill,
       async (env) => {
         const resolved = await options.resolve.resolve(
@@ -385,14 +405,35 @@ export function createSkillExecutionTools(
       },
       signal,
     );
+    return { request: canonicalRequest, idempotencyKey };
   };
 
   const prepareSequence = async (
     request: Parameters<ExecutionRuntime["start"]>[0],
     signal?: AbortSignal,
-  ): Promise<string> => {
-    const args = readSkillSequenceArguments(request.arguments);
+  ): Promise<{
+    readonly request: Parameters<ExecutionRuntime["start"]>[0];
+    readonly idempotencyKey: string;
+  }> => {
+    const args = readSkillSequenceArguments(
+      request.arguments,
+      resolveSkillHandle,
+    );
     const first = args.steps[0]!;
+    const rawSteps = request.arguments.steps as readonly Record<
+      string,
+      unknown
+    >[];
+    const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
+      ...request,
+      arguments: {
+        ...request.arguments,
+        steps: rawSteps.map((step, index) => ({
+          ...step,
+          skill: args.steps[index]!.skill,
+        })),
+      },
+    };
     const plan: SequencePlan = {
       planId: sequencePlanId(args),
       steps: args.steps.map((step) => ({
@@ -404,8 +445,8 @@ export function createSkillExecutionTools(
           : { condition: step.condition }),
       })),
     };
-    return prepareMaterial(
-      request,
+    const idempotencyKey = await prepareMaterial(
+      canonicalRequest,
       first.skill,
       async (env) => {
         const budget = tightenedBudget(env.budget, args.limits);
@@ -420,6 +461,7 @@ export function createSkillExecutionTools(
       },
       signal,
     );
+    return { request: canonicalRequest, idempotencyKey };
   };
 
   const execute = createLongRunningToolHandler({
@@ -617,22 +659,27 @@ export function createSkillExecutionTools(
     {
       name: SKILL_EXECUTE_TOOL_NAME,
       description:
-        "Start exactly one pinned Skill execution through the trusted bridge. The payload carries the exact SkillRef and inputs only.",
+        "Start exactly one pinned Skill execution through the trusted bridge. Pass the short skill handle (sk_N) from capability__list or an exact SkillRef object, plus inputs.",
       parameters: {
         type: "object",
         properties: {
           skill: {
-            type: "object",
             description:
-              "Exact SkillRef: namespace, skillId, version, contentHash. Use the skillRef object returned by capability__list; never reconstruct it from a document id.",
-            properties: {
-              namespace: { type: "string" },
-              skillId: { type: "string" },
-              version: { type: "string" },
-              contentHash: { type: "string" },
-            },
-            required: ["namespace", "skillId", "version", "contentHash"],
-            additionalProperties: false,
+              "Short skill handle from capability__list (e.g. \"sk_1\") or an exact SkillRef object {namespace, skillId, version, contentHash}.",
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  namespace: { type: "string" },
+                  skillId: { type: "string" },
+                  version: { type: "string" },
+                  contentHash: { type: "string" },
+                },
+                required: ["namespace", "skillId", "version", "contentHash"],
+                additionalProperties: false,
+              },
+            ],
           },
           inputs: {
             type: "object",
@@ -652,7 +699,7 @@ export function createSkillExecutionTools(
       timeoutMs: 30_000,
       validateArguments: (args) => {
         try {
-          readSkillStartArguments(args);
+          readSkillStartArguments(args, resolveSkillHandle);
           return [];
         } catch (error) {
           return [
@@ -671,7 +718,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered pinned Skills once. Step: {id, skill: exact SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for a prior output; false/unknown when stops later steps. status/result/cancel use the execution id.",
+        "Run 1-16 ordered pinned Skills once. Step: {id, skill: sk_N handle or exact SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for a prior output; false/unknown when stops later steps. status/result/cancel use the execution id.",
       // The payload is structured and bounded by the argument parser; keeping
       // the model-visible schema open avoids spending the tool-schema budget
       // on a second copy of the step contract. validateArguments still rejects
@@ -687,7 +734,7 @@ export function createSkillExecutionTools(
       timeoutMs: 30_000,
       validateArguments: (args) => {
         try {
-          readSkillSequenceArguments(args);
+          readSkillSequenceArguments(args, resolveSkillHandle);
           return [];
         } catch (error) {
           return [

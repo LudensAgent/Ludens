@@ -870,7 +870,7 @@ export async function createSessionRuntime(
     execution: {
       journal: input.stores.journal,
       port: executionPort,
-      tools: (executionRuntime: ExecutionRuntime) =>
+      tools: (executionRuntime: ExecutionRuntime, { handles }) =>
         createSkillExecutionTools({
           execution: executionRuntime,
           runtime: input.stores.l4,
@@ -886,6 +886,7 @@ export async function createSessionRuntime(
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
+          handles,
           clock,
         }),
     },

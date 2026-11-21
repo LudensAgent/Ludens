@@ -1165,12 +1165,13 @@ export async function createLiveComposition(
     execution: {
       journal: recordedJournal.journal,
       port,
-      tools: (executionRuntime: ExecutionRuntime) => {
+      tools: (executionRuntime: ExecutionRuntime, { handles }) => {
         return createSkillExecutionTools({
           execution: executionRuntime,
           runtime: l4,
           materialStore,
           adapter: adapterPort,
+          handles,
           resolve: {
             resolve: (ref, inputs, env) =>
               resolver.resolve(ref, inputs, env),

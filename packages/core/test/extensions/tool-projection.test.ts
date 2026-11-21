@@ -1,0 +1,664 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type {
+  ContextEntry,
+  DocumentReference,
+} from "@ludens/core/context/types.ts";
+import {
+  createToolHandleStore,
+  DEFAULT_MAX_HANDLES_PER_KIND,
+  projectCapabilityPage,
+  projectQueryResult,
+  projectReadResult,
+  projectWorldStatus,
+  resolveCursorInput,
+} from "@ludens/core/extensions/tool-projection.ts";
+import { encodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+
+const SAMPLE_SKILL_REF: SkillRef = {
+  namespace: "minecraft.java",
+  skillId: "block.mine",
+  version: "1.0.0",
+  contentHash: `sha256:${"a".repeat(64)}`,
+};
+const SAMPLE_DEP_REF: SkillRef = {
+  namespace: "minecraft.java",
+  skillId: "move.step",
+  version: "1.0.0",
+  contentHash: `sha256:${"b".repeat(64)}`,
+};
+const SAMPLE_SKILL_DOC_ID = encodeSkillDocumentId(SAMPLE_SKILL_REF);
+const DOC_IDENTITY = encodeResourceIdentity({
+  kind: "document",
+  providerId: "l6-skills",
+  key: SAMPLE_SKILL_DOC_ID,
+});
+const ENTRY_IDENTITY = encodeResourceIdentity({
+  kind: "entry",
+  providerId: "l6-skills",
+  key: "entry_1",
+});
+const REF_IDENTITY = encodeResourceIdentity({
+  kind: "reference",
+  providerId: "l6-skills",
+  key: "ref_1",
+});
+const SPATIAL_SOURCE_IDENTITY = encodeResourceIdentity({
+  kind: "document",
+  providerId: "mc-spatial",
+  key: "mc-spatial",
+});
+const COGNITIVE_SOURCE_IDENTITY = encodeResourceIdentity({
+  kind: "document",
+  providerId: "cog",
+  key: "cog",
+});
+const WORLD_SOURCE_IDENTITY = encodeResourceIdentity({
+  kind: "document",
+  providerId: "mc-world",
+  key: "mc-world",
+});
+
+test("ToolHandleStore deduplicates, isolates versions, evicts LRU, and fails closed on unknown or cross-kind handles", () => {
+  assert.equal(DEFAULT_MAX_HANDLES_PER_KIND, 512);
+  assert.throws(
+    () => createToolHandleStore({ maxEntriesPerKind: 0 }),
+    RangeError,
+  );
+  assert.throws(
+    () => createToolHandleStore({ maxEntriesPerKind: 1.5 }),
+    RangeError,
+  );
+
+  const store = createToolHandleStore({ maxEntriesPerKind: 2 });
+  const refA = {
+    providerId: "l6-skills",
+    documentId: SAMPLE_SKILL_DOC_ID,
+    version: "1.0.0",
+    contentHash: SAMPLE_SKILL_REF.contentHash,
+  };
+  const refAOtherVersion = { ...refA, version: "2.0.0" };
+  const refB = { providerId: "knowledge", documentId: "mining", section: "top" };
+  const refC = { providerId: "knowledge", documentId: "crafting" };
+
+  const hA = store.projectDocumentRef(refA);
+  assert.equal(hA, "doc_1");
+  assert.equal(store.projectDocumentRef({ ...refA }), "doc_1");
+  const hA2 = store.projectDocumentRef(refAOtherVersion);
+  assert.equal(hA2, "doc_2");
+
+  // Mutating caller input or resolved output must not corrupt the store.
+  const resolvedA = store.resolveDocumentRef("doc_1");
+  assert.deepEqual(resolvedA, refA);
+  if (resolvedA !== undefined) {
+    (resolvedA as { providerId: string }).providerId = "mutated";
+  }
+  assert.equal(store.resolveDocumentRef("doc_1")?.providerId, "l6-skills");
+
+  // Resolve refreshed doc_1, so inserting refB evicts doc_2 (LRU) rather than doc_1.
+  const hB = store.projectDocumentRef(refB);
+  assert.equal(hB, "doc_3");
+  assert.equal(store.resolveDocumentRef("doc_2"), undefined);
+  assert.deepEqual(store.resolveDocumentRef("doc_1"), refA);
+  assert.deepEqual(store.resolveDocumentRef("doc_3"), refB);
+
+  // Inserting refC evicts doc_1 now that doc_3 was most recently touched.
+  const hC = store.projectDocumentRef(refC);
+  assert.equal(hC, "doc_4");
+  assert.equal(store.resolveDocumentRef("doc_1"), undefined);
+  assert.deepEqual(store.resolveDocumentRef("doc_4"), refC);
+
+  // Unknown, malformed, and cross-kind handles fail closed.
+  const invalidDocHandles = ["doc_0", "doc_99", "cur_1", "sk_1", "", "doc_1x"];
+  for (const bad of invalidDocHandles) {
+    assert.equal(store.resolveDocumentRef(bad), undefined, bad);
+  }
+
+  // Cursors and skills have independent bounded maps and fail closed on cross-kind lookups.
+  const cur1 = store.projectCursor("ccur_long_base64_cursor_1");
+  const cur2 = store.projectCursor("ccur_long_base64_cursor_2");
+  assert.equal(cur1, "cur_1");
+  assert.equal(store.projectCursor("ccur_long_base64_cursor_1"), "cur_1");
+  assert.equal(store.resolveCursor("cur_1"), "ccur_long_base64_cursor_1");
+  assert.equal(store.resolveCursor("cur_99"), undefined);
+  const cur3 = store.projectCursor("qcur_long_base64_cursor_3");
+  assert.equal(cur3, "cur_3");
+  assert.equal(store.resolveCursor(cur2), undefined);
+
+  const sk1 = store.projectSkillRef(SAMPLE_SKILL_REF);
+  assert.equal(sk1, "sk_1");
+  assert.deepEqual(store.resolveSkillRef("sk_1"), SAMPLE_SKILL_REF);
+  assert.equal(store.resolveSkillRef("sk_99"), undefined);
+  assert.equal(store.resolveSkillRef("doc_4"), undefined);
+
+  // resolveCursorInput resolves valid cur_N, rejects cross-kind/unknown handles, and passes raw cursors.
+  assert.deepEqual(resolveCursorInput(undefined, store), { ok: true });
+  assert.deepEqual(resolveCursorInput("cur_1", store), {
+    ok: true,
+    cursor: "ccur_long_base64_cursor_1",
+  });
+  assert.deepEqual(resolveCursorInput("ccur_legacy_raw", store), {
+    ok: true,
+    cursor: "ccur_legacy_raw",
+  });
+  for (const rejected of ["cur_99", "doc_4", "sk_1"]) {
+    const result = resolveCursorInput(rejected, store);
+    assert.equal(result.ok, false, rejected);
+  }
+});
+
+test("L5/L6 projections strip opaque Base64/hash plumbing while preserving facts, L5 citation refs, and readable handles", () => {
+  const store = createToolHandleStore();
+  interface EntryCase {
+    readonly name: string;
+    readonly entry: ContextEntry;
+    readonly expectedRef?: {
+      readonly providerId: string;
+      readonly documentId: string;
+      readonly version?: string;
+      readonly section?: string;
+      readonly contentHash?: string;
+    };
+    readonly expectedSkill?: SkillRef;
+    readonly expectedMetadata?: Record<string, unknown>;
+    readonly expectedReferences?: readonly string[];
+  }
+
+  const cases: readonly EntryCase[] = [
+    {
+      name: "knowledge entry projects document sourceId, keeps human skill.* label, and strips opaque tokens",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "knowledge",
+        source: "knowledge",
+        sourceId: DOC_IDENTITY,
+        sourceVersion: "1.0.0",
+        title: "Mining mechanics",
+        content: "Stone requires a pickaxe.",
+        createdAt: 1_000,
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+        provenance: "source",
+        freshness: "recent",
+        references: [DOC_IDENTITY, "observation:1"],
+        metadata: {
+          provenance: { kind: "authoritative", recordedAt: 1_000 },
+          category: "mechanics",
+          topicLabel: "skill.combat",
+          noteTag: "res_human_note",
+          opaqueNoise: ENTRY_IDENTITY,
+          opaqueCursor: "qcur_opaque_token",
+          opaqueSkillDoc: SAMPLE_SKILL_DOC_ID,
+          opaqueList: [ENTRY_IDENTITY, REF_IDENTITY],
+        },
+      },
+      expectedRef: {
+        providerId: "l6-skills",
+        documentId: SAMPLE_SKILL_DOC_ID,
+        version: "1.0.0",
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+      },
+      expectedMetadata: {
+        category: "mechanics",
+        topicLabel: "skill.combat",
+        noteTag: "res_human_note",
+      },
+      expectedReferences: ["observation:1"],
+    },
+    {
+      name: "skill entry projects metadata.skillRef to sk_N and strips raw skillRef/dependencyRefs hashes",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "skill",
+        source: "skill",
+        sourceId: DOC_IDENTITY,
+        sourceVersion: "1.0.0",
+        title: "block.mine",
+        content: "Mine one block.",
+        createdAt: 1_500,
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+        provenance: "source",
+        freshness: "current",
+        metadata: {
+          resourceProviderId: "l6-skills",
+          documentId: SAMPLE_SKILL_DOC_ID,
+          skillRef: SAMPLE_SKILL_REF,
+          dependencyRefs: [SAMPLE_DEP_REF],
+          lineage: { relation: "derived_from", sources: [SAMPLE_DEP_REF] },
+          availability: "available",
+        },
+      },
+      expectedRef: {
+        providerId: "l6-skills",
+        documentId: SAMPLE_SKILL_DOC_ID,
+        version: "1.0.0",
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+      },
+      expectedSkill: SAMPLE_SKILL_REF,
+      expectedMetadata: {
+        resourceProviderId: "l6-skills",
+        availability: "available",
+      },
+    },
+    {
+      name: "spatial overview prefers metadata.spatialReadRef over namespaced sourceId and keeps spatialRef",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "state",
+        source: "spatial",
+        sourceId: SPATIAL_SOURCE_IDENTITY,
+        title: "Spatial overview: overworld",
+        content: "freeRegions=2\nobjects=3",
+        createdAt: 2_000,
+        provenance: "summary",
+        freshness: "current",
+        synthetic: true,
+        metadata: {
+          spatialRef: {
+            providerId: "mc-spatial",
+            resourceType: "spatial_projection",
+            resourceId: "proj_1",
+            revision: "rev-3",
+          },
+          spatialReadRef: {
+            providerId: "mc-spatial",
+            documentId: "spatial:proj_1",
+            version: "rev-3",
+            section: "overview",
+            contentHash: "sha256:spatial",
+          },
+          validity: "current",
+          coverageComplete: false,
+        },
+      },
+      expectedRef: {
+        providerId: "mc-spatial",
+        documentId: "spatial:proj_1",
+        version: "rev-3",
+        section: "overview",
+        contentHash: "sha256:spatial",
+      },
+      expectedMetadata: {
+        spatialRef: {
+          providerId: "mc-spatial",
+          resourceType: "spatial_projection",
+          resourceId: "proj_1",
+          revision: "rev-3",
+        },
+        validity: "current",
+        coverageComplete: false,
+      },
+    },
+    {
+      name: "cognitive summary prefers metadata.cognitiveReadRef over namespaced sourceId, keeps cognitiveRef, and strips evidenceReferences",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "state",
+        source: "cognitive",
+        sourceId: COGNITIVE_SOURCE_IDENTITY,
+        sourceVersion: "1",
+        title: "Gather wood",
+        content: "asset=goal\nstatus=active",
+        createdAt: 3_000,
+        provenance: "summary",
+        freshness: "unknown",
+        metadata: {
+          cognitiveRef: {
+            providerId: "cog",
+            resourceType: "goal",
+            resourceId: "g1",
+            revision: "1",
+          },
+          cognitiveReadRef: {
+            providerId: "cog",
+            documentId: "cognitive:goal:g1",
+            version: "1",
+          },
+          evidenceReferences: [
+            { providerId: "cog", resourceType: "memory", resourceId: "m1" },
+          ],
+          assetType: "goal",
+          status: "active",
+        },
+      },
+      expectedRef: {
+        providerId: "cog",
+        documentId: "cognitive:goal:g1",
+        version: "1",
+      },
+      expectedMetadata: {
+        cognitiveRef: {
+          providerId: "cog",
+          resourceType: "goal",
+          resourceId: "g1",
+          revision: "1",
+        },
+        assetType: "goal",
+        status: "active",
+      },
+    },
+    {
+      name: "memory entry omits ref when not document-backed and keeps resourceRef for learning__propose",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "memory",
+        source: "memory",
+        sourceId: encodeResourceIdentity({
+          kind: "document",
+          providerId: "memory_1",
+          key: "memory_1",
+        }),
+        title: "episodic",
+        content: "Found oak trees north of spawn.",
+        createdAt: 4_000,
+        expiresAt: 9_000,
+        provenance: "source",
+        freshness: "recent",
+        references: [REF_IDENTITY],
+        metadata: {
+          resourceRef: {
+            providerId: "memory_1",
+            resourceType: "memory",
+            resourceId: "m1",
+            revision: "1",
+          },
+          confidence: 0.9,
+          claim: "oak trees north",
+        },
+      },
+      expectedMetadata: {
+        resourceRef: {
+          providerId: "memory_1",
+          resourceType: "memory",
+          resourceId: "m1",
+          revision: "1",
+        },
+        confidence: 0.9,
+        claim: "oak trees north",
+      },
+    },
+    {
+      name: "worldState entry with namespaced sourceId emits no bogus ref",
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "state",
+        source: "world",
+        sourceId: WORLD_SOURCE_IDENTITY,
+        content: "self.health = 20",
+        createdAt: 4_500,
+        provenance: "source",
+        freshness: "current",
+      },
+    },
+    {
+      name: "malformed spatialReadRef and malformed skillRef omit handles and strip empty metadata",
+      entry: {
+        id: "spatial:mc-spatial:bad",
+        type: "state",
+        source: "spatial",
+        sourceId: SPATIAL_SOURCE_IDENTITY,
+        content: "partial",
+        createdAt: 5_000,
+        provenance: "summary",
+        freshness: "unknown",
+        metadata: {
+          spatialReadRef: { providerId: "mc-spatial", documentId: "" },
+          skillRef: { namespace: "mc", skillId: "" },
+          evidenceRefs: [ENTRY_IDENTITY],
+          emptySlot: undefined,
+        },
+      },
+    },
+  ];
+
+  for (const item of cases) {
+    const queryProjected = projectQueryResult(
+      {
+        entries: [item.entry],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      },
+      store,
+    );
+    const projected = (
+      queryProjected.entries as Array<Record<string, unknown>>
+    )[0]!;
+    const json = JSON.stringify(projected);
+    assert.equal(
+      json.includes("res_Wy"),
+      false,
+      `${item.name}: leaked encoded res_`,
+    );
+    assert.equal(
+      json.includes("skill.Wy"),
+      false,
+      `${item.name}: leaked encoded skill.`,
+    );
+    assert.equal(
+      json.includes("sha256:"),
+      false,
+      `${item.name}: leaked sha256:`,
+    );
+    assert.equal("id" in projected, false, item.name);
+    assert.equal("sourceId" in projected, false, item.name);
+    assert.equal("contentHash" in projected, false, item.name);
+    assert.deepEqual(projected.metadata, item.expectedMetadata, item.name);
+    assert.deepEqual(projected.references, item.expectedReferences, item.name);
+    if (item.expectedRef === undefined) {
+      assert.equal(projected.ref, undefined, item.name);
+    } else {
+      assert.match(String(projected.ref), /^doc_[1-9]\d*$/, item.name);
+      assert.deepEqual(
+        store.resolveDocumentRef(String(projected.ref)),
+        item.expectedRef,
+        item.name,
+      );
+    }
+    if (item.expectedSkill === undefined) {
+      assert.equal(projected.skill, undefined, item.name);
+    } else {
+      assert.match(String(projected.skill), /^sk_[1-9]\d*$/, item.name);
+      assert.deepEqual(
+        store.resolveSkillRef(String(projected.skill)),
+        item.expectedSkill,
+        item.name,
+      );
+    }
+  }
+});
+
+test("query, read, capability, and world status projections emit only short handles", () => {
+  const store = createToolHandleStore();
+  const canonicalRef: DocumentReference = {
+    id: DOC_IDENTITY,
+    source: "skill",
+    documentId: DOC_IDENTITY,
+    version: "1.0.0",
+    section: "inputContract",
+    contentHash: SAMPLE_SKILL_REF.contentHash,
+    summary: "Mine a target block",
+  };
+  const nonCanonicalRef: DocumentReference = {
+    id: "plain_ref",
+    source: "knowledge",
+    documentId: "plain_doc",
+    contentHash: "",
+    summary: "Plain guide",
+  };
+
+  const queryProjected = projectQueryResult(
+    {
+      entries: [
+        {
+          id: ENTRY_IDENTITY,
+          type: "skill",
+          source: "skill",
+          sourceId: DOC_IDENTITY,
+          sourceVersion: "1.0.0",
+          title: "block.mine",
+          content: "Mine one block.",
+          createdAt: 1_000,
+          contentHash: SAMPLE_SKILL_REF.contentHash,
+          provenance: "source",
+          freshness: "current",
+        },
+      ],
+      references: [canonicalRef, nonCanonicalRef],
+      completeness: "complete",
+      issues: [],
+      truncated: true,
+      nextCursor: "qcur_opaque_base64_cursor",
+    },
+    store,
+  );
+  const queryJson = JSON.stringify(queryProjected);
+  assert.equal(queryJson.includes("res_Wy"), false);
+  assert.equal(queryJson.includes("qcur_"), false);
+  assert.equal(queryJson.includes("sha256:"), false);
+  assert.equal(queryProjected.nextCursor, "cur_1");
+  assert.equal(store.resolveCursor("cur_1"), "qcur_opaque_base64_cursor");
+  const refs = queryProjected.references as Array<Record<string, unknown>>;
+  assert.match(String(refs[0]?.ref), /^doc_[1-9]\d*$/);
+  assert.equal(refs[1]?.documentId, "plain_doc");
+
+  const readProjected = projectReadResult(
+    {
+      ref: {
+        providerId: "l6-skills",
+        documentId: SAMPLE_SKILL_DOC_ID,
+        version: "1.0.0",
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+      },
+      entry: {
+        id: ENTRY_IDENTITY,
+        type: "skill",
+        source: "skill",
+        sourceId: DOC_IDENTITY,
+        sourceVersion: "1.0.0",
+        content: "Input schema: { x, y, z }",
+        createdAt: 1_000,
+        contentHash: SAMPLE_SKILL_REF.contentHash,
+        provenance: "source",
+        freshness: "current",
+      },
+      references: [canonicalRef],
+      truncated: true,
+      nextCursor: "rcur_opaque_base64_cursor",
+    },
+    store,
+  );
+  const readJson = JSON.stringify(readProjected);
+  assert.equal("requestedRef" in readProjected, false);
+  assert.equal(readJson.includes("sha256:"), false);
+  assert.equal(readJson.includes("rcur_"), false);
+  assert.equal(readProjected.version, "1.0.0");
+  assert.match(String(readProjected.ref), /^doc_[1-9]\d*$/);
+  assert.equal(readProjected.nextCursor, "cur_2");
+  assert.equal(store.resolveCursor("cur_2"), "rcur_opaque_base64_cursor");
+
+  const capProjected = projectCapabilityPage(
+    {
+      items: [
+        {
+          id: ENTRY_IDENTITY,
+          ownerId: "l6-skills",
+          providerId: "l6-skills",
+          name: "block.mine",
+          description: "Mine one block.",
+          signature: "block.mine(x: number, y: number, z: number)",
+          kind: "skill",
+          availability: "available",
+          version: "1.0.0",
+          tags: ["gathering"],
+          documentRef: {
+            providerId: "l6-skills",
+            documentId: SAMPLE_SKILL_DOC_ID,
+            version: "1.0.0",
+            contentHash: SAMPLE_SKILL_REF.contentHash,
+          },
+          skillRef: SAMPLE_SKILL_REF,
+          usage: { type: "tool", executionToolName: "skill__execute" },
+        },
+        {
+          id: "guide_1",
+          ownerId: "l6-skills",
+          name: "survival_guide",
+          description: "General notes.",
+          kind: "tool",
+          availability: "unavailable",
+          tags: [],
+          usage: { type: "guide", relatedTools: ["resource__read"] },
+          unavailableReason: "not_bound",
+          availabilityReason: "missing adapter binding",
+        },
+      ],
+      completeness: "complete",
+      issues: [],
+      truncated: true,
+      nextCursor: "ccur_opaque_base64_cursor",
+    },
+    store,
+  );
+  const capJson = JSON.stringify(capProjected);
+  assert.equal(capJson.includes("skill.Wy"), false);
+  assert.equal(capJson.includes("sha256:"), false);
+  assert.equal(capJson.includes("ccur_"), false);
+  assert.equal(capJson.includes("res_Wy"), false);
+  const items = capProjected.items as Array<Record<string, unknown>>;
+  assert.equal(items[0]?.doc, readProjected.ref);
+  assert.equal(items[0]?.skill, "sk_1");
+  assert.deepEqual(store.resolveSkillRef("sk_1"), SAMPLE_SKILL_REF);
+  assert.equal(items[1]?.tags, undefined);
+  assert.equal(items[1]?.unavailableReason, "not_bound");
+  assert.equal(items[1]?.availabilityReason, "missing adapter binding");
+  assert.equal(capProjected.nextCursor, "cur_3");
+  assert.equal(store.resolveCursor("cur_3"), "ccur_opaque_base64_cursor");
+
+  const worldProjected = projectWorldStatus(
+    {
+      entries: [
+        {
+          id: ENTRY_IDENTITY,
+          type: "state",
+          source: "world",
+          title: "self · health",
+          content: "self · health: 20",
+          createdAt: 5_000,
+          provenance: "source",
+          freshness: "current",
+          metadata: {
+            subject: { kind: "self" },
+            property: { namespace: "minecraft", name: "health" },
+            stateStatus: "known",
+            freshness: { status: "current", verifiedAt: 4_900 },
+          },
+        },
+      ],
+      references: [],
+      completeness: "complete",
+      issues: [],
+      truncated: true,
+      nextCursor: "qcur_world_next",
+    },
+    store,
+  );
+  const worldJson = JSON.stringify(worldProjected);
+  assert.equal(worldJson.includes("qcur_"), false);
+  assert.equal(worldProjected.nextCursor, "cur_4");
+  assert.equal(store.resolveCursor("cur_4"), "qcur_world_next");
+  assert.deepEqual(worldProjected.facts, [
+    {
+      subject: "self",
+      property: "minecraft:health",
+      value: "20",
+      status: "known",
+      freshness: "current",
+      provenance: "source",
+      observedAt: 4_900,
+    },
+  ]);
+});

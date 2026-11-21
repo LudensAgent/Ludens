@@ -21,7 +21,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["resource", "knowledge", "memory", "capability"],
         toolNames: ["resource__query", "resource__read"],
         quickGuide:
-          "resource__query takes a source (memory, knowledge, cognitive, worldState, capability), a query, and optional providerIds, limit, and cursor. resource__read takes providerId and documentId plus optional version, section, contentHash, mode, and cursor. Results are bounded; follow nextCursor for more pages. Discovery and package loading do not authorize execution.",
+          "resource__query takes a source (memory, knowledge, cognitive, worldState, capability), query, and optional providerIds, limit, cursor. resource__read takes ref (\"doc_N\") or providerId+documentId plus optional version, section, contentHash, mode, cursor. Follow nextCursor (\"cur_N\") for more pages. Discovery does not authorize execution.",
         documents: [
           { id: "query", title: "Querying resources" },
           { id: "read", title: "Reading a reference" },
@@ -43,7 +43,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
               id: "outputs",
               title: "References and cursors",
               content:
-                "References identify a providerId and documentId. They are metadata, not proof of availability. When truncated is true, pass nextCursor to continue. An empty result does not authorize querying every provider.",
+                "References carry a short ref handle (doc_N) for resource__read. They are metadata, not proof of availability. When truncated is true, pass nextCursor (cur_N) to continue. An empty result does not authorize querying every provider.",
             },
           ],
         },
@@ -55,7 +55,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
               id: "exact",
               title: "Exact and latest reads",
               content:
-                "Pass providerId and documentId from a discovered reference. Supply version or contentHash for an exact read; mode defaults to exact when either is present, otherwise latest. A missing version returns failure rather than silently reading latest.",
+                "Pass ref (short doc_N handle) from a discovered reference, or explicit providerId and documentId. Supply version or contentHash for an exact read; mode defaults to exact when either is present, otherwise latest. A missing version returns failure rather than silently reading latest.",
             },
             {
               id: "sections",
@@ -95,7 +95,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["capability", "skill", "guide"],
         toolNames: ["capability__list", "resource__read"],
         quickGuide:
-          "capability__list returns one bounded page of capability metadata. When truncated is true, follow nextCursor before concluding the catalog is exhausted. A usage type of guide is documentation, not an executable function. relatedTools and executionToolName are hints; use a real registered tool only after checking that it is visible and authorized. Read bodies through resource__read.",
+          "capability__list returns bounded capability items with short handles (doc: \"doc_N\" for resource__read, skill: \"sk_N\" for skill__execute). Follow nextCursor (\"cur_N\") when truncated. usage.type \"guide\" is documentation, not executable. Check a referenced tool is visible and authorized before calling it. Read bodies via resource__read.",
         documents: [
           { id: "boundaries", title: "Capability boundaries" },
         ],

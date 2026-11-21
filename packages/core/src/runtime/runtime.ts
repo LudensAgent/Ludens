@@ -129,6 +129,9 @@ import {
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions/resource-tools.ts";
 import {
+  createToolHandleStore,
+} from "@ludens/core/extensions/tool-projection.ts";
+import {
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
@@ -1881,6 +1884,7 @@ async function createSessionComposition(
 
   // K4: one Session-scoped record of exact Skill contracts the Agent read.
   const skillUsage = createSkillUsageLedger();
+  const toolHandles = createToolHandleStore();
   let extensions: GameExtensionRegistry | null = null;
   let adapterInitialContext: AdapterInitialContext | undefined;
   let adapterInitialContextAt: number | undefined;
@@ -1929,6 +1933,7 @@ async function createSessionComposition(
         service: ownedExtensions,
         worldStateAvailable: false,
         skillUsage,
+        handles: toolHandles,
       })) {
         if (tool.name !== WORLD_STATUS_TOOL_NAME) {
           tools.register(tool);
@@ -1942,6 +1947,7 @@ async function createSessionComposition(
         createWorldStatusTool({
           service: ownedExtensions,
           worldStateAvailable: ownedExtensions.hasProvider("worldState"),
+          handles: toolHandles,
         }),
       );
       adapterInitialContext =
@@ -2056,7 +2062,9 @@ async function createSessionComposition(
           : { versionGuard: context.execution.versionGuard }),
       });
       addNoticeSource(journal);
-      for (const tool of context.execution.tools?.(execution) ?? []) {
+      for (const tool of context.execution.tools?.(execution, {
+        handles: toolHandles,
+      }) ?? []) {
         registerComposedTool(tool);
       }
     } else if (context.execution !== undefined) {

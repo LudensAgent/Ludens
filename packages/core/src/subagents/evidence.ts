@@ -40,6 +40,7 @@ export interface EvidenceLedger {
     toolName: string;
     toolCallId: string;
     content: string;
+    metadata?: Record<string, unknown>;
     args: Record<string, unknown>;
   }): string[];
 
@@ -110,27 +111,34 @@ function readReferences(
   return found;
 }
 
-/** Uses the resolved ref from the Tool Result, never model-supplied arguments. */
-function resolvedRef(value: unknown): ResourceRef | undefined {
-  if (!isRecord(value) || !isRecord(value.ref)) {
+/** Extracts a validated `ResourceRef` from runtime metadata or Tool Result JSON. */
+function parseResourceRef(value: unknown): ResourceRef | undefined {
+  if (!isRecord(value)) {
     return undefined;
   }
-  const ref = value.ref;
   if (
-    !isNonEmptyString(ref.providerId) ||
-    !isNonEmptyString(ref.documentId)
+    !isNonEmptyString(value.providerId) ||
+    !isNonEmptyString(value.documentId)
   ) {
     return undefined;
   }
   return {
-    providerId: ref.providerId,
-    documentId: ref.documentId,
-    ...(isNonEmptyString(ref.version) ? { version: ref.version } : {}),
-    ...(isNonEmptyString(ref.section) ? { section: ref.section } : {}),
-    ...(isNonEmptyString(ref.contentHash)
-      ? { contentHash: ref.contentHash }
+    providerId: value.providerId,
+    documentId: value.documentId,
+    ...(isNonEmptyString(value.version) ? { version: value.version } : {}),
+    ...(isNonEmptyString(value.section) ? { section: value.section } : {}),
+    ...(isNonEmptyString(value.contentHash)
+      ? { contentHash: value.contentHash }
       : {}),
   };
+}
+
+/** Uses the resolved ref from runtime metadata or Tool Result, never model arguments. */
+function resolvedRef(value: unknown): ResourceRef | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  return parseResourceRef(value.ref);
 }
 
 function observedAt(value: unknown): number | undefined {
@@ -255,8 +263,18 @@ export function createEvidenceLedger(
       } catch {
         parsed = undefined;
       }
-      const ref = resolvedRef(parsed);
+      // Prefer runtime-only `ResourceToolResultMetadata` (resolvedRef/references)
+      // when present, falling back to unprojected JSON content for custom tools.
+      const refFromMetadata = isRecord(input.metadata)
+        ? parseResourceRef(input.metadata.resolvedRef)
+        : undefined;
+      const ref = refFromMetadata ?? resolvedRef(parsed);
       const observed = observedAt(parsed);
+      const metadataReferences = readReferences(input.metadata, maxReferences);
+      const extractedReferences =
+        metadataReferences.length > 0
+          ? metadataReferences
+          : readReferences(parsed, maxReferences);
       const receipt = buildReceipt({
         source: "tool_result",
         exposure: exposureFor(input.toolName),
@@ -268,7 +286,7 @@ export function createEvidenceLedger(
       });
       pending.set(input.toolCallId, {
         receipt,
-        references: readReferences(parsed, maxReferences),
+        references: extractedReferences,
       });
       issued += 1;
       return [receipt.id];
@@ -349,6 +367,9 @@ export function attachEvidence(
           toolName: tool.name,
           toolCallId: context.toolCallId,
           content: result.content,
+          ...(result.metadata === undefined
+            ? {}
+            : { metadata: result.metadata }),
           args,
         });
         return {

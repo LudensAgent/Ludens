@@ -1,0 +1,587 @@
+/**
+ * Session-scoped short handles and LLM-facing payload projection for L5/L6
+ * resource and capability tools.
+ *
+ * Providers and `ResourceService` retain exact cryptographic/versioned
+ * identities and stateless cursors. This module sits at the tool seam to:
+ * 1. Map verbose opaque Base64/hash handles (`documentRef`, `skillRef`,
+ *    pagination cursors) to short deterministic Session handles (`doc_N`,
+ *    `sk_N`, `cur_N`) and resolve them back losslessly on subsequent tool calls.
+ * 2. Strip machine-only envelope plumbing (`res_...` entry/source ids,
+ *    encoded `skill.<b64>` ids, duplicated `contentHash`, raw `skillRef` /
+ *    `dependencyRefs`) before tool results enter the LLM context, while
+ *    preserving human/agent-meaningful facts, `sourceVersion`, provenance,
+ *    freshness, timestamps, L5 domain citation refs (`resourceRef`,
+ *    `cognitiveRef`, `spatialRef`), and readable short handles.
+ *
+ * Unknown, evicted, cross-kind, or foreign-session handles always fail closed;
+ * this module never guesses a target, widens scope, or alters provider order.
+ */
+
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import { decodeSkillDocumentId } from "@ludens/capabilities/discovery";
+import type {
+  ContextEntry,
+  DocumentReference,
+} from "@ludens/core/context/types.ts";
+import type {
+  CapabilityPage,
+  ResourceQueryResult,
+  ResourceReadResult,
+  ResourceRef,
+} from "@ludens/core/extensions/types.ts";
+import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
+import {
+  metadataField,
+  worldObservedAt,
+  worldProperty,
+  worldSubject,
+  worldValue,
+} from "@ludens/core/extensions/world-facts.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
+
+export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
+
+const DOC_HANDLE_PATTERN = /^doc_[1-9]\d*$/;
+const CURSOR_HANDLE_PATTERN = /^cur_[1-9]\d*$/;
+const SKILL_HANDLE_PATTERN = /^sk_[1-9]\d*$/;
+
+const OPAQUE_CURSOR_PREFIXES = ["qcur_", "ccur_", "rcur_"] as const;
+
+/** Sources whose `entry.sourceId` encodes a readable document identity. */
+const DOCUMENT_BACKED_ENTRY_SOURCES: ReadonlySet<string> = new Set([
+  "knowledge",
+  "skill",
+]);
+
+/**
+ * Metadata keys carrying internal provider/storage plumbing that either
+ * duplicate top-level fields or embed raw machine references already projected
+ * as short handles. L5 domain citation refs (`resourceRef`, `cognitiveRef`,
+ * `spatialRef`) are intentionally retained for `cognitive__analyze` and
+ * `learning__propose`.
+ */
+const INTERNAL_METADATA_KEYS: ReadonlySet<string> = new Set([
+  "spatialReadRef",
+  "cognitiveReadRef",
+  "skillRef",
+  "dependencyRefs",
+  "lineage",
+  "provenance",
+  "contentHash",
+  "sourceId",
+  "evidenceRefs",
+  "evidenceReferences",
+]);
+
+export interface ToolHandleStoreOptions {
+  /** Maximum distinct handles retained per kind (`doc`, `cur`, `sk`). */
+  readonly maxEntriesPerKind?: number;
+}
+
+export interface ToolHandleStore {
+  projectDocumentRef(ref: ResourceRef): string;
+  resolveDocumentRef(handle: string): ResourceRef | undefined;
+  projectCursor(cursor: string): string;
+  resolveCursor(handle: string): string | undefined;
+  projectSkillRef(ref: SkillRef): string;
+  resolveSkillRef(handle: string): SkillRef | undefined;
+}
+
+function isDocumentHandle(value: string): boolean {
+  return DOC_HANDLE_PATTERN.test(value);
+}
+
+function isCursorHandle(value: string): boolean {
+  return CURSOR_HANDLE_PATTERN.test(value);
+}
+
+function isSkillHandle(value: string): boolean {
+  return SKILL_HANDLE_PATTERN.test(value);
+}
+
+function isOpaqueMachineToken(value: unknown): boolean {
+  if (typeof value !== "string" || value.length === 0) {
+    return false;
+  }
+  if (OPAQUE_CURSOR_PREFIXES.some((prefix) => value.startsWith(prefix))) {
+    return true;
+  }
+  if (value.startsWith("res_") && decodeResourceIdentity(value) !== null) {
+    return true;
+  }
+  if (value.startsWith("skill.") && decodeSkillDocumentId(value) !== null) {
+    return true;
+  }
+  return false;
+}
+
+function createBoundedHandleMap<T>(
+  prefix: string,
+  maxEntries: number,
+  clone: (value: T) => T,
+): {
+  project(key: string, value: T): string;
+  resolve(handle: string): T | undefined;
+} {
+  const byKey = new Map<string, string>();
+  const byHandle = new Map<string, { readonly key: string; readonly value: T }>();
+  let nextId = 1;
+
+  return {
+    project(key: string, value: T): string {
+      const existing = byKey.get(key);
+      if (existing !== undefined) {
+        const record = byHandle.get(existing);
+        if (record !== undefined) {
+          // Refresh insertion order for LRU eviction.
+          byHandle.delete(existing);
+          byHandle.set(existing, record);
+          return existing;
+        }
+        byKey.delete(key);
+      }
+      if (byHandle.size >= maxEntries) {
+        const oldest = byHandle.keys().next().value;
+        if (oldest !== undefined) {
+          const evicted = byHandle.get(oldest);
+          byHandle.delete(oldest);
+          if (evicted !== undefined) {
+            byKey.delete(evicted.key);
+          }
+        }
+      }
+      const handle = `${prefix}${nextId}`;
+      nextId += 1;
+      const stored = clone(value);
+      byKey.set(key, handle);
+      byHandle.set(handle, { key, value: stored });
+      return handle;
+    },
+
+    resolve(handle: string): T | undefined {
+      const record = byHandle.get(handle);
+      if (record === undefined) {
+        return undefined;
+      }
+      byHandle.delete(handle);
+      byHandle.set(handle, record);
+      return clone(record.value);
+    },
+  };
+}
+
+function cloneResourceRef(ref: ResourceRef): ResourceRef {
+  return {
+    providerId: ref.providerId,
+    documentId: ref.documentId,
+    ...(ref.version === undefined ? {} : { version: ref.version }),
+    ...(ref.section === undefined ? {} : { section: ref.section }),
+    ...(ref.contentHash === undefined ? {} : { contentHash: ref.contentHash }),
+  };
+}
+
+function cloneSkillRef(ref: SkillRef): SkillRef {
+  return {
+    namespace: ref.namespace,
+    skillId: ref.skillId,
+    version: ref.version,
+    contentHash: ref.contentHash,
+  };
+}
+
+function resourceRefKey(ref: ResourceRef): string {
+  return JSON.stringify([
+    ref.providerId,
+    ref.documentId,
+    ref.version ?? null,
+    ref.section ?? null,
+    ref.contentHash ?? null,
+  ]);
+}
+
+function skillRefKey(ref: SkillRef): string {
+  return JSON.stringify([
+    ref.namespace,
+    ref.skillId,
+    ref.version,
+    ref.contentHash,
+  ]);
+}
+
+/** Creates a bounded, Session-scoped bidirectional handle store. */
+export function createToolHandleStore(
+  options: ToolHandleStoreOptions = {},
+): ToolHandleStore {
+  const maxEntries = options.maxEntriesPerKind ?? DEFAULT_MAX_HANDLES_PER_KIND;
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    throw new RangeError("maxEntriesPerKind must be a positive safe integer");
+  }
+
+  const documents = createBoundedHandleMap<ResourceRef>(
+    "doc_",
+    maxEntries,
+    cloneResourceRef,
+  );
+  const cursors = createBoundedHandleMap<string>(
+    "cur_",
+    maxEntries,
+    (value) => value,
+  );
+  const skills = createBoundedHandleMap<SkillRef>(
+    "sk_",
+    maxEntries,
+    cloneSkillRef,
+  );
+
+  return {
+    projectDocumentRef(ref: ResourceRef): string {
+      return documents.project(resourceRefKey(ref), ref);
+    },
+    resolveDocumentRef(handle: string): ResourceRef | undefined {
+      return isDocumentHandle(handle) ? documents.resolve(handle) : undefined;
+    },
+    projectCursor(cursor: string): string {
+      return cursors.project(cursor, cursor);
+    },
+    resolveCursor(handle: string): string | undefined {
+      return isCursorHandle(handle) ? cursors.resolve(handle) : undefined;
+    },
+    projectSkillRef(ref: SkillRef): string {
+      return skills.project(skillRefKey(ref), ref);
+    },
+    resolveSkillRef(handle: string): SkillRef | undefined {
+      return isSkillHandle(handle) ? skills.resolve(handle) : undefined;
+    },
+  };
+}
+
+/**
+ * Resolves a tool `cursor` argument at the tool boundary. Short cursor handles
+ * (`cur_N`) resolve through the Session store, cross-kind handles (`doc_N`,
+ * `sk_N`) fail closed, and raw legacy cursors pass through to `ResourceService`.
+ */
+export function resolveCursorInput(
+  raw: unknown,
+  handles: ToolHandleStore,
+):
+  | { readonly ok: true; readonly cursor?: string }
+  | { readonly ok: false; readonly message: string } {
+  if (typeof raw !== "string") {
+    return { ok: true };
+  }
+  if (isDocumentHandle(raw) || isSkillHandle(raw)) {
+    return {
+      ok: false,
+      message: `Handle ${raw} is not a pagination cursor; pass nextCursor (cur_N) from a previous page.`,
+    };
+  }
+  if (!isCursorHandle(raw)) {
+    return { ok: true, cursor: raw };
+  }
+  const resolved = handles.resolveCursor(raw);
+  if (resolved === undefined) {
+    return {
+      ok: false,
+      message: `Unknown or expired cursor handle ${raw}; rerun the query or list to obtain a current cursor.`,
+    };
+  }
+  return { ok: true, cursor: resolved };
+}
+
+function documentRefFromIdentity(encodedId: string): ResourceRef | undefined {
+  const decoded = decodeResourceIdentity(encodedId);
+  if (decoded === null || decoded.kind !== "document") {
+    return undefined;
+  }
+  return {
+    providerId: decoded.providerId,
+    documentId: decoded.key,
+  };
+}
+
+function readRefFromRecord(value: unknown): ResourceRef | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const providerId = value.providerId;
+  const documentId = value.documentId;
+  if (
+    typeof providerId !== "string" ||
+    providerId.length === 0 ||
+    typeof documentId !== "string" ||
+    documentId.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    providerId,
+    documentId,
+    ...(typeof value.version === "string" && value.version.length > 0
+      ? { version: value.version }
+      : {}),
+    ...(typeof value.section === "string" && value.section.length > 0
+      ? { section: value.section }
+      : {}),
+    ...(typeof value.contentHash === "string" && value.contentHash.length > 0
+      ? { contentHash: value.contentHash }
+      : {}),
+  };
+}
+
+function readSkillRefFromRecord(value: unknown): SkillRef | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const { namespace, skillId, version, contentHash } = value;
+  if (
+    typeof namespace !== "string" ||
+    namespace.length === 0 ||
+    typeof skillId !== "string" ||
+    skillId.length === 0 ||
+    typeof version !== "string" ||
+    version.length === 0 ||
+    typeof contentHash !== "string" ||
+    contentHash.length === 0
+  ) {
+    return undefined;
+  }
+  return { namespace, skillId, version, contentHash };
+}
+
+function readableRefForEntry(entry: ContextEntry): ResourceRef | undefined {
+  // Explicit read refs from spatial/cognitive adapters take precedence over
+  // `entry.sourceId`, which `ResourceService` namespaces as a document identity
+  // even when the provider sets `sourceId: providerId`.
+  if (isRecord(entry.metadata)) {
+    const explicit =
+      readRefFromRecord(entry.metadata.spatialReadRef) ??
+      readRefFromRecord(entry.metadata.cognitiveReadRef);
+    if (explicit !== undefined) {
+      return explicit;
+    }
+  }
+  if (
+    DOCUMENT_BACKED_ENTRY_SOURCES.has(entry.source) &&
+    entry.sourceId !== undefined
+  ) {
+    const decoded = documentRefFromIdentity(entry.sourceId);
+    if (decoded !== undefined) {
+      return {
+        ...decoded,
+        ...(entry.sourceVersion === undefined
+          ? {}
+          : { version: entry.sourceVersion }),
+        ...(entry.contentHash === undefined
+          ? {}
+          : { contentHash: entry.contentHash }),
+      };
+    }
+  }
+  return undefined;
+}
+
+function projectMetadata(
+  metadata: ContextEntry["metadata"],
+): Record<string, unknown> | undefined {
+  if (!isRecord(metadata)) {
+    return undefined;
+  }
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (value === undefined || INTERNAL_METADATA_KEYS.has(key)) {
+      continue;
+    }
+    if (isOpaqueMachineToken(value)) {
+      continue;
+    }
+    if (
+      Array.isArray(value) &&
+      value.length > 0 &&
+      value.every(isOpaqueMachineToken)
+    ) {
+      continue;
+    }
+    filtered[key] = value;
+  }
+  return Object.keys(filtered).length === 0 ? undefined : filtered;
+}
+
+function projectContextEntry(
+  entry: ContextEntry,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  const readableRef = readableRefForEntry(entry);
+  const skillRef = isRecord(entry.metadata)
+    ? readSkillRefFromRecord(entry.metadata.skillRef)
+    : undefined;
+  const metadata = projectMetadata(entry.metadata);
+  const readableRefs = entry.references?.filter(
+    (item) => !isOpaqueMachineToken(item),
+  );
+  return {
+    type: entry.type,
+    source: entry.source,
+    ...(entry.sourceVersion === undefined
+      ? {}
+      : { sourceVersion: entry.sourceVersion }),
+    ...(entry.title === undefined ? {} : { title: entry.title }),
+    content: entry.content,
+    createdAt: entry.createdAt,
+    freshness: entry.freshness,
+    provenance: entry.provenance,
+    ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
+    ...(readableRefs === undefined || readableRefs.length === 0
+      ? {}
+      : { references: readableRefs }),
+    ...(entry.synthetic === undefined ? {} : { synthetic: entry.synthetic }),
+    ...(readableRef === undefined
+      ? {}
+      : { ref: handles.projectDocumentRef(readableRef) }),
+    ...(skillRef === undefined
+      ? {}
+      : { skill: handles.projectSkillRef(skillRef) }),
+    ...(metadata === undefined ? {} : { metadata }),
+  };
+}
+
+function projectDocumentReference(
+  reference: DocumentReference,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  const decoded = documentRefFromIdentity(reference.documentId);
+  if (decoded !== undefined) {
+    const ref: ResourceRef = {
+      ...decoded,
+      ...(reference.version === undefined ? {} : { version: reference.version }),
+      ...(reference.section === undefined ? {} : { section: reference.section }),
+      ...(reference.contentHash.length === 0
+        ? {}
+        : { contentHash: reference.contentHash }),
+    };
+    return {
+      ref: handles.projectDocumentRef(ref),
+      ...(reference.summary === undefined ? {} : { summary: reference.summary }),
+      ...(reference.version === undefined ? {} : { version: reference.version }),
+      ...(reference.section === undefined ? {} : { section: reference.section }),
+    };
+  }
+  return {
+    source: reference.source,
+    documentId: reference.documentId,
+    ...(reference.summary === undefined ? {} : { summary: reference.summary }),
+    ...(reference.version === undefined ? {} : { version: reference.version }),
+    ...(reference.section === undefined ? {} : { section: reference.section }),
+  };
+}
+
+/** Projects a `resource__query` response with short handles and filtered entries. */
+export function projectQueryResult(
+  result: ResourceQueryResult,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  return {
+    entries: result.entries.map((entry) => projectContextEntry(entry, handles)),
+    references: result.references.map((reference) =>
+      projectDocumentReference(reference, handles),
+    ),
+    completeness: result.completeness,
+    issues: result.issues,
+    truncated: result.truncated,
+    ...(result.nextCursor === undefined
+      ? {}
+      : { nextCursor: handles.projectCursor(result.nextCursor) }),
+  };
+}
+
+/** Projects a `resource__read` response without echoing redundant ref copies. */
+export function projectReadResult(
+  result: ResourceReadResult,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  return {
+    ref: handles.projectDocumentRef(result.ref),
+    ...(result.ref.version === undefined ? {} : { version: result.ref.version }),
+    entry: projectContextEntry(result.entry, handles),
+    references: result.references.map((reference) =>
+      projectDocumentReference(reference, handles),
+    ),
+    truncated: result.truncated,
+    ...(result.nextCursor === undefined
+      ? {}
+      : { nextCursor: handles.projectCursor(result.nextCursor) }),
+  };
+}
+
+/** Projects a `capability__list` page into concise model-facing items and short handles. */
+export function projectCapabilityPage(
+  page: CapabilityPage,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  return {
+    items: page.items.map((item) => ({
+      name: item.name,
+      description: item.description,
+      ...(item.signature === undefined ? {} : { signature: item.signature }),
+      kind: item.kind,
+      availability: item.availability,
+      ...(item.version === undefined ? {} : { version: item.version }),
+      ...(item.tags === undefined || item.tags.length === 0
+        ? {}
+        : { tags: [...item.tags] }),
+      ...(item.documentRef === undefined
+        ? {}
+        : { doc: handles.projectDocumentRef(item.documentRef) }),
+      ...(item.skillRef === undefined
+        ? {}
+        : { skill: handles.projectSkillRef(item.skillRef) }),
+      usage: item.usage,
+      ...(item.unavailableReason === undefined
+        ? {}
+        : { unavailableReason: item.unavailableReason }),
+      ...(item.availabilityReason === undefined
+        ? {}
+        : { availabilityReason: item.availabilityReason }),
+    })),
+    completeness: page.completeness,
+    issues: page.issues,
+    truncated: page.truncated,
+    ...(page.nextCursor === undefined
+      ? {}
+      : { nextCursor: handles.projectCursor(page.nextCursor) }),
+  };
+}
+
+function compactWorldFact(entry: ContextEntry): Record<string, unknown> {
+  const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
+  const subject = worldSubject(entry);
+  const property = worldProperty(entry);
+  const status = metadataField(metadata, "stateStatus");
+  const observedAt = worldObservedAt(metadata);
+  return {
+    ...(subject === undefined ? {} : { subject }),
+    ...(property === undefined ? {} : { property }),
+    value: worldValue(entry),
+    ...(status === undefined ? {} : { status }),
+    freshness: entry.freshness,
+    provenance: entry.provenance,
+    ...(observedAt === undefined ? {} : { observedAt }),
+  };
+}
+
+/** Projects a `world__status` response with compact facts and short cursor handles. */
+export function projectWorldStatus(
+  result: ResourceQueryResult,
+  handles: ToolHandleStore,
+): Record<string, unknown> {
+  return {
+    source: "worldState",
+    facts: result.entries.map(compactWorldFact),
+    completeness: result.completeness,
+    issues: result.issues,
+    truncated: result.truncated,
+    ...(result.nextCursor === undefined
+      ? {}
+      : { nextCursor: handles.projectCursor(result.nextCursor) }),
+  };
+}
