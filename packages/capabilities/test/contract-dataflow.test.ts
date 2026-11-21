@@ -840,3 +840,156 @@ test("conditions are typed and reject unknown shapes", () => {
     "object comparison",
   );
 });
+
+test("expression records interpret numeric literals in target contract units while still checking reference units", () => {
+  const moveStepSchema: SkillDataSchema = {
+    type: "object",
+    fields: {
+      distance: {
+        type: "number",
+        integer: true,
+        minimum: 1,
+        maximum: 8,
+        unit: "block",
+      },
+      maxDurationMs: {
+        type: "number",
+        integer: true,
+        minimum: 100,
+        maximum: 30_000,
+        unit: "ms",
+      },
+      offset: {
+        type: "object",
+        fields: {
+          dx: { type: "number", unit: "block" },
+        },
+      },
+      waypoints: {
+        type: "array",
+        maxItems: 2,
+        items: { type: "number", unit: "block" },
+      },
+    },
+    optional: ["offset", "waypoints"],
+  };
+
+  const flow = scope({
+    calls: new Map<string, SkillDataSchema>([
+      [
+        "step_unitless",
+        { type: "object", fields: { count: { type: "number", integer: true, minimum: 1, maximum: 8 } } },
+      ],
+      [
+        "step_ms",
+        { type: "object", fields: { elapsed: { type: "number", integer: true, minimum: 1, maximum: 8, unit: "ms" } } },
+      ],
+      [
+        "step_block",
+        { type: "object", fields: { moved: { type: "number", integer: true, minimum: 1, maximum: 8, unit: "block" } } },
+      ],
+    ]),
+  });
+
+  // Valid numeric literals (top-level, nested object, and array) satisfy target units.
+  validateExpressionRecord(
+    {
+      distance: { type: "literal", value: 3 },
+      maxDurationMs: { type: "literal", value: 2000 },
+      offset: { type: "object", fields: { dx: { type: "literal", value: 1.5 } } },
+      waypoints: {
+        type: "array",
+        items: [
+          { type: "literal", value: 1 },
+          { type: "literal", value: 2 },
+        ],
+      },
+    },
+    moveStepSchema,
+    flow,
+    "steps[0].inputs",
+  );
+
+  // Valid $from reference with matching unit also succeeds.
+  validateExpressionRecord(
+    {
+      distance: ref("call", ["moved"], "step_block"),
+      maxDurationMs: { type: "literal", value: 2000 },
+    },
+    moveStepSchema,
+    flow,
+    "steps[1].inputs",
+  );
+
+  const rejectedCases: readonly {
+    readonly name: string;
+    readonly inputs: Readonly<Record<string, SkillValueExpression>>;
+    readonly pattern: RegExp;
+  }[] = [
+    {
+      name: "numeric literal above maximum still fails",
+      inputs: {
+        distance: { type: "literal", value: 12 },
+        maxDurationMs: { type: "literal", value: 2000 },
+      },
+      pattern: /maximum 8/,
+    },
+    {
+      name: "non-integer numeric literal still fails integer check",
+      inputs: {
+        distance: { type: "literal", value: 2.5 },
+        maxDurationMs: { type: "literal", value: 2000 },
+      },
+      pattern: /integer/,
+    },
+    {
+      name: "unitless $from reference still fails unit proof",
+      inputs: {
+        distance: ref("call", ["count"], "step_unitless"),
+        maxDurationMs: { type: "literal", value: 2000 },
+      },
+      pattern: /expected unit block/,
+    },
+    {
+      name: "mismatched $from unit still fails",
+      inputs: {
+        distance: ref("call", ["elapsed"], "step_ms"),
+        maxDurationMs: { type: "literal", value: 2000 },
+      },
+      pattern: /unit ms does not match block/,
+    },
+    {
+      name: "array literal exceeding maxItems still fails",
+      inputs: {
+        distance: { type: "literal", value: 3 },
+        maxDurationMs: { type: "literal", value: 2000 },
+        waypoints: {
+          type: "array",
+          items: [
+            { type: "literal", value: 1 },
+            { type: "literal", value: 2 },
+            { type: "literal", value: 3 },
+          ],
+        },
+      },
+      pattern: /bounded by 2/,
+    },
+  ];
+  for (const entry of rejectedCases) {
+    assert.throws(
+      () =>
+        validateExpressionRecord(
+          entry.inputs,
+          moveStepSchema,
+          flow,
+          "steps[0].inputs",
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof SkillValidationFailure, entry.name);
+        assert.equal(error.code, "contract_mismatch", entry.name);
+        assert.match(error.message, entry.pattern, entry.name);
+        return true;
+      },
+    );
+  }
+});

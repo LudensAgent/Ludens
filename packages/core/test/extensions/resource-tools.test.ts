@@ -346,7 +346,16 @@ test("records only completed Skill contract reads for the session", async () => 
     ["completed", "completed", "failed"]
   );
   assert.deepEqual(ledger.snapshot("ses_test"), [
-    { ref: skillRef, signature: "observe(target: string)" },
+    {
+      ref: skillRef,
+      docRef: {
+        providerId: "capability_1",
+        documentId: "skill-doc",
+        version: "1.0.0",
+        contentHash: "sha256:a",
+      },
+      signature: "observe(target: string)",
+    },
   ]);
 
   // A response that exceeds the byte budget is not delivered, so it is not
@@ -1835,9 +1844,13 @@ test("short handles round-trip across capability__list and resource__read, and u
   );
 
   const callsBeforeInvalid = providerCalls;
-  const invalidCases: ReadonlyArray<readonly [string, string, Record<string, unknown>]> = [
-    ["unknown doc handle via ref", "resource__read", { ref: "doc_99" }],
-    ["unknown doc handle via documentRef", "resource__read", { documentRef: "doc_99" }],
+  const invalidCases: ReadonlyArray<
+    readonly [string, string, Record<string, unknown>, RegExp?]
+  > = [
+    ["unknown doc handle via ref", "resource__read", { ref: "doc_99" }, /handles reset across restarts/],
+    ["unknown doc handle via documentRef", "resource__read", { documentRef: "doc_99" }, /handles reset across restarts/],
+    ["cross-kind skill handle on read", "resource__read", { ref: "sk_1" }, /skill execution handle for skill__execute/],
+    ["cross-kind cursor handle on read", "resource__read", { ref: "cur_1" }, /pagination cursor/],
     ["unknown cursor on read", "resource__read", { ref: "doc_1", cursor: "cur_99" }],
     ["cross-kind doc handle as cursor on read", "resource__read", { ref: "doc_1", cursor: "doc_1" }],
     ["cross-kind skill handle as cursor on query", "resource__query", { source: "capability", query: "explore", cursor: "sk_1" }],
@@ -1849,7 +1862,7 @@ test("short handles round-trip across capability__list and resource__read, and u
     ["unknown cursor on capability__list", "capability__list", { cursor: "cur_99" }],
     ["unknown cursor on world__status", WORLD_STATUS_TOOL_NAME, { cursor: "cur_99" }],
   ];
-  for (const [label, toolName, args] of invalidCases) {
+  for (const [label, toolName, args, pattern] of invalidCases) {
     const [failed] = await dispatcher.dispatch(
       [toolCall(`bad_${label}`, toolName, args)],
       testContext(),
@@ -1860,6 +1873,9 @@ test("short handles round-trip across capability__list and resource__read, and u
       "invalid_input",
       label,
     );
+    if (pattern !== undefined) {
+      assert.match(failed.content, pattern, label);
+    }
   }
   assert.equal(
     providerCalls,

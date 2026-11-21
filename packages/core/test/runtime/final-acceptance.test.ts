@@ -40,8 +40,9 @@ import { createRuntimeHarness, waitFor } from "./helpers.ts";
 const A_CONTENT = `A_RULE_V1 the walkway is open. ${"alpha ".repeat(300)}A_RULE_END`;
 const B_CONTENT = `B_RULE_V2 the walkway is closed for repairs. ${"beta ".repeat(220)}B_RULE_END`;
 const C_CONTENT = `C_ESTIMATE the walkway is probably passable. ${"gamma ".repeat(220)}C_ESTIMATE_END`;
-// Pinned from the reviewed projected fixture; guards the exact stored artifact body.
-const A_ARTIFACT_LENGTH = 2_224;
+// Pinned from the reviewed projected fixture; guards the exact stored artifact body
+// (includes two boot-scoped doc_<4hex>_N handles).
+const A_ARTIFACT_LENGTH = 2_234;
 
 const executionBinding: ExecutionBinding = {
   portId: "port_s2",
@@ -883,8 +884,8 @@ test("multi-source, multi-page, conflicting evidence survives analysis and re-re
     }>;
   };
   const parsedB = JSON.parse(rawB) as typeof parsedA;
-  assert.match(parsedA.entries[0]?.ref ?? "", /^doc_\d+$/);
-  assert.match(parsedB.entries[0]?.ref ?? "", /^doc_\d+$/);
+  assert.match(parsedA.entries[0]?.ref ?? "", /^doc_[0-9a-f]{4}_\d+$/);
+  assert.match(parsedB.entries[0]?.ref ?? "", /^doc_[0-9a-f]{4}_\d+$/);
   assert.notEqual(parsedA.entries[0]?.ref, parsedB.entries[0]?.ref);
   assert.equal(parsedA.entries[0]?.metadata.resourceProviderId, "manual_a");
   assert.equal(parsedB.entries[0]?.metadata.resourceProviderId, "manual_b");

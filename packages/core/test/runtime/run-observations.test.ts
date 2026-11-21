@@ -311,7 +311,7 @@ test("observation source failures, invalid entries and duplicate ids are skipped
             entitySignal(),
             entitySignal(),
             soundSignal(),
-            { id: "", kind: "observation", summary: "bad", createdAt: 1 },
+            { id: "", kind: "observation", summary: "invalid-observation-entry", createdAt: 1 },
           ];
         },
       },
@@ -327,7 +327,11 @@ test("observation source failures, invalid entries and duplicate ids are skipped
           1,
           "invalid/duplicate: sound once"
         );
-        assert.equal(occurrences(text, "bad"), 0, "invalid: skipped");
+        assert.equal(
+          occurrences(text, "invalid-observation-entry"),
+          0,
+          "invalid: skipped"
+        );
       },
     },
     {

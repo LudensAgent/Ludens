@@ -9,6 +9,10 @@ import {
 } from "@ludens/capabilities/resolution";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
 import {
+  isCursorHandle,
+  isDocumentHandle,
+} from "@ludens/core/extensions/tool-projection.ts";
+import {
   isNonEmptyString,
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
@@ -31,9 +35,28 @@ function readSkillRef(
         return resolved;
       }
     }
+    const boundedHandle = value.slice(0, 64);
+    if (isDocumentHandle(value)) {
+      throw new ExecutionError(
+        "invalid_input",
+        `handle ${boundedHandle} is a document handle for resource__read, not a skill handle (sk_...) for skill__execute`,
+      );
+    }
+    if (isCursorHandle(value)) {
+      throw new ExecutionError(
+        "invalid_input",
+        `handle ${boundedHandle} is a pagination cursor, not a skill handle (sk_...) for skill__execute`,
+      );
+    }
+    if (value.trimStart().startsWith("{")) {
+      throw new ExecutionError(
+        "invalid_input",
+        "skill must be a short skill handle (sk_...) or a SkillRef JSON object, not a JSON-encoded string",
+      );
+    }
     throw new ExecutionError(
       "invalid_input",
-      "skill handle is unknown or expired; call capability__list to obtain a current skill handle",
+      `skill handle ${boundedHandle} is unknown or expired (handles reset across restarts); call capability__list to obtain a current skill handle`,
     );
   }
   if (!isRecord(value)) {

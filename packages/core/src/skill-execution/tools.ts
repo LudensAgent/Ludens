@@ -31,6 +31,7 @@ import {
   readSkillSequenceArguments,
   readSkillStartArguments,
   type SkillSequenceArguments,
+  type SkillSequenceStepArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
 import {
   SKILL_CANCEL_TOOL_NAME,
@@ -47,22 +48,51 @@ function bounded(content: string): string {
 
 type ResolutionFailure = Exclude<ResolveResult, { status: "resolved" }>;
 
+const SEQUENCE_STEP_PATH = /^(?:ir\.root\.)?steps\[(\d+)\](?:\.then)?(?:\.(.*))?$/;
+
+function formatSkillLabel(ref: SkillRef): string {
+  return `${ref.namespace}/${ref.skillId}@${ref.version}`;
+}
+
 /**
- * The first diagnostic that belongs to the invocation inputs, rendered beside
- * the stable error text. The Agent needs the field path to correct its input;
- * the full diagnostic list stays in structured details.
+ * The first diagnostic that explains why resolution failed (preferring input
+ * or sequence-step input errors, then falling back to the first diagnostic).
+ * Normalizes internal IR step paths back to `steps[i]...` and locates the
+ * owning sequence step so the Agent can see which step, field, and Skill failed.
  */
-function inputDiagnosticSuffix(
+function resolutionDiagnosticDetail(
   diagnostics: ResolutionFailure["diagnostics"],
-): string {
-  const first = diagnostics.find(
-    (diagnostic) =>
-      diagnostic.path === "inputs" ||
-      diagnostic.path.startsWith("inputs."),
-  );
-  return first === undefined
-    ? ""
-    : ` at ${first.path}: ${first.message}`;
+  steps?: readonly SkillSequenceStepArguments[],
+): {
+  readonly suffix: string;
+  readonly step?: SkillSequenceStepArguments;
+} {
+  const first =
+    diagnostics.find(
+      (diagnostic) =>
+        diagnostic.path === "inputs" ||
+        diagnostic.path.startsWith("inputs.") ||
+        diagnostic.path.includes(".inputs"),
+    ) ?? diagnostics[0];
+  if (first === undefined) {
+    return { suffix: "" };
+  }
+  const match =
+    steps === undefined ? null : SEQUENCE_STEP_PATH.exec(first.path);
+  if (match !== null) {
+    const index = Number(match[1]);
+    const step = steps?.[index];
+    const rest = match[2];
+    const displayPath =
+      rest === undefined || rest.length === 0
+        ? `steps[${index}]`
+        : `steps[${index}].${rest}`;
+    return {
+      suffix: ` at ${displayPath}: ${first.message}`,
+      ...(step === undefined ? {} : { step }),
+    };
+  }
+  return { suffix: ` at ${first.path}: ${first.message}` };
 }
 
 /**
@@ -117,29 +147,49 @@ async function validateAdapterInputs(
     return;
   }
   const first = result.issues[0];
+  const skillLabel = formatSkillLabel(root);
   throw new ExecutionError(
     "invalid_input",
     first === undefined
-      ? "the Adapter rejected the Skill inputs"
-      : `the Adapter rejected inputs at ${first.path}: ${first.message}`,
-    { details: { issues: result.issues.slice(0, 8) } },
+      ? `the Adapter rejected the Skill inputs for ${skillLabel}`
+      : `the Adapter rejected inputs for ${skillLabel} at ${first.path}: ${first.message}`,
+    { details: { issues: result.issues.slice(0, 8), skill: skillLabel } },
   );
 }
 
-function resolutionError(result: ResolutionFailure): ExecutionError {
+function resolutionError(
+  result: ResolutionFailure,
+  context?: {
+    readonly skill?: SkillRef;
+    readonly steps?: readonly SkillSequenceStepArguments[];
+  },
+): ExecutionError {
   const code =
     result.status === "denied"
       ? "permission_denied"
       : result.status === "stale"
         ? "stale_decision"
         : "invalid_input";
+  const detail = resolutionDiagnosticDetail(result.diagnostics, context?.steps);
+  const resolvedRef =
+    detail.step?.skill ?? context?.skill ?? result.root ?? undefined;
+  const targetNote =
+    detail.step !== undefined
+      ? ` (step "${detail.step.callId}", skill: ${formatSkillLabel(detail.step.skill)})`
+      : resolvedRef !== undefined
+        ? ` (skill: ${formatSkillLabel(resolvedRef)})`
+        : "";
   return new ExecutionError(
     code,
-    `skill resolution ${result.status}: ${result.code}${inputDiagnosticSuffix(result.diagnostics)}`,
+    `skill resolution ${result.status}: ${result.code}${detail.suffix}${targetNote}`,
     {
       details: {
         resolutionStatus: result.status,
         resolutionCode: result.code,
+        ...(resolvedRef === undefined
+          ? {}
+          : { skill: formatSkillLabel(resolvedRef) }),
+        ...(detail.step === undefined ? {} : { stepId: detail.step.callId }),
         diagnostics: result.diagnostics.slice(0, 8),
       },
     },
@@ -399,7 +449,7 @@ export function createSkillExecutionTools(
           env,
         );
         if (resolved.status !== "resolved") {
-          throw resolutionError(resolved);
+          throw resolutionError(resolved, { skill: args.skill });
         }
         return resolved.description;
       },
@@ -455,7 +505,7 @@ export function createSkillExecutionTools(
           budget === env.budget ? env : { ...env, budget },
         );
         if (resolved.status !== "resolved") {
-          throw resolutionError(resolved);
+          throw resolutionError(resolved, { steps: args.steps });
         }
         return resolved.description;
       },
@@ -562,7 +612,17 @@ export function createSkillExecutionTools(
           };
         }
         if (outcome.kind === "already_terminal") {
-          return snapshotContent(outcome.snapshot);
+          const snap = snapshotContent(outcome.snapshot);
+          return {
+            ...snap,
+            content: bounded(
+              `Execution ${outcome.snapshot.executionId} is already ${outcome.snapshot.status} and cannot be cancelled. ${outcome.snapshot.summary}`,
+            ),
+            metadata: {
+              ...snap.metadata,
+              cancelState: "already_terminal",
+            },
+          };
         }
         if (outcome.kind === "unconfirmed") {
           return {
@@ -659,13 +719,13 @@ export function createSkillExecutionTools(
     {
       name: SKILL_EXECUTE_TOOL_NAME,
       description:
-        "Start exactly one pinned Skill execution through the trusted bridge. Pass the short skill handle (sk_N) from capability__list or an exact SkillRef object, plus inputs.",
+        "Start one pinned Skill execution. Pass skill (sk_... handle or exact SkillRef) and inputs.",
       parameters: {
         type: "object",
         properties: {
           skill: {
             description:
-              "Short skill handle from capability__list (e.g. \"sk_1\") or an exact SkillRef object {namespace, skillId, version, contentHash}.",
+              "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}.",
             oneOf: [
               { type: "string" },
               {
@@ -683,7 +743,7 @@ export function createSkillExecutionTools(
           },
           inputs: {
             type: "object",
-            description: "Validated invocation inputs for this Skill.",
+            description: "Skill inputs.",
           },
         },
         required: ["skill", "inputs"],
@@ -718,12 +778,21 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered pinned Skills once. Step: {id, skill: sk_N handle or exact SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for a prior output; false/unknown when stops later steps. status/result/cancel use the execution id.",
-      // The payload is structured and bounded by the argument parser; keeping
-      // the model-visible schema open avoids spending the tool-schema budget
-      // on a second copy of the step contract. validateArguments still rejects
-      // unknown fields and invalid references synchronously.
-      parameters: { type: "object" },
+        "Run 1-16 ordered Skills. Step: {id, skill: sk_... or SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for prior output; false/unknown when stops.",
+      parameters: {
+        type: "object",
+        properties: {
+          steps: {
+            type: "array",
+            minItems: 1,
+            maxItems: 16,
+            items: { type: "object" },
+          },
+          limits: { type: "object" },
+        },
+        required: ["steps"],
+        additionalProperties: false,
+      },
       category: "capability",
       executionMode: "long_running",
       sideEffect: "external",

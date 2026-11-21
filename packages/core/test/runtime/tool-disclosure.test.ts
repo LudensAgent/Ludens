@@ -987,10 +987,19 @@ test("progressive keeps the default request bounded and the same knowledge resul
         progressiveTranscript,
         TOOL_PACKAGE_TOOL_NAMES.discover
       );
+      const normalizeScopedHandles = (content: string | undefined): string =>
+        (content ?? "").replace(/\b(doc|cur|sk)_[0-9a-f]{4}_(\d+)\b/g, "$1_<scope>_$2");
       assert.match(allQuery?.content ?? "", /furnace/);
-      assert.equal(progressiveQuery?.content, allQuery?.content);
+      assert.match(allQuery?.content ?? "", /\bdoc_[0-9a-f]{4}_1\b/);
+      assert.equal(
+        normalizeScopedHandles(progressiveQuery?.content),
+        normalizeScopedHandles(allQuery?.content)
+      );
       assert.match(allRead?.content ?? "", /Version 2 rule/);
-      assert.equal(progressiveRead?.content, allRead?.content);
+      assert.equal(
+        normalizeScopedHandles(progressiveRead?.content),
+        normalizeScopedHandles(allRead?.content)
+      );
 
       t.diagnostic(
         JSON.stringify({

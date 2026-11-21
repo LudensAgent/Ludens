@@ -29,6 +29,11 @@ export * from "@ludens/core/extensions/resource-tools.ts";
 export {
   createToolHandleStore,
   DEFAULT_MAX_HANDLES_PER_KIND,
+  DEFAULT_RECENT_SKILL_MAPPINGS,
+  isCursorHandle,
+  isDocumentHandle,
+  isSkillHandle,
+  type ActiveSkillHandleMapping,
   type ToolHandleStore,
   type ToolHandleStoreOptions,
 } from "@ludens/core/extensions/tool-projection.ts";

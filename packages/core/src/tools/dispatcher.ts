@@ -465,10 +465,18 @@ export function createToolDispatcher(
 
     const tool = activeRegistry.get(call.name);
     if (tool === undefined) {
+      const hasSkillExecute = activeRegistry.get("skill__execute") !== undefined;
+      const hasCapabilityList =
+        activeRegistry.get("capability__list") !== undefined;
+      const skillHint = hasSkillExecute
+        ? hasCapabilityList
+          ? " (Game Skills are not standalone tools; invoke them through skill__execute with a skill handle from capability__list)"
+          : " (Game Skills are not standalone tools; invoke them through skill__execute)"
+        : "";
       return failedResult(
         call.id,
         "unknown_tool",
-        `Unknown tool: ${call.name}`,
+        `Unknown tool: ${call.name}${skillHint}`,
         undefined,
         callMetadata(call, startedAt)
       );

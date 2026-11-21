@@ -133,6 +133,7 @@ import {
   type ToolHandleStore,
 } from "@ludens/core/extensions/tool-projection.ts";
 import {
+  activeSkillHandlesSignal,
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
@@ -1887,7 +1888,11 @@ async function createSessionComposition(
 
   // K4: one Session-scoped record of exact Skill contracts the Agent read.
   const skillUsage = createSkillUsageLedger();
-  const toolHandles = createToolHandleStore();
+  // Scope handles to this composition instance so restored Sessions never
+  // silently collide with short handles printed before a process restart.
+  const toolHandles = createToolHandleStore({
+    scopeTag: randomUUID().slice(0, 4),
+  });
   let extensions: GameExtensionRegistry | null = null;
   let adapterInitialContext: AdapterInitialContext | undefined;
   let adapterInitialContextAt: number | undefined;
@@ -5588,10 +5593,18 @@ export function createMindRuntimeInst(
               presentSignalIds.add(signal.id);
               mergedSignals.push(signal);
             }
+            const now = clock();
             const usage = composition.skillUsage.signal(
               resolution.sessionId,
-              clock(),
+              now,
               composition.toolHandles
+            );
+            const activeHandles = activeSkillHandlesSignal(
+              composition.toolHandles,
+              now,
+              composition.skillUsage
+                .snapshot(resolution.sessionId)
+                .map((entry) => entry.ref)
             );
             const snapshotOptions = options.stateSnapshot;
             const snapshot = await readStateSnapshotSignal({
@@ -5633,7 +5646,7 @@ export function createMindRuntimeInst(
                   })
                 );
               },
-              now: clock(),
+              now,
               ...(snapshotOptions?.declaration === undefined
                 ? {}
                 : { declaration: snapshotOptions.declaration }),
@@ -5647,6 +5660,7 @@ export function createMindRuntimeInst(
             return [
               ...mergedSignals,
               ...(usage === undefined ? [] : [usage]),
+              ...(activeHandles === undefined ? [] : [activeHandles]),
               ...(snapshot === undefined ? [] : [snapshot]),
             ];
           },

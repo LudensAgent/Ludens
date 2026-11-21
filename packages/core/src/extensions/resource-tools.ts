@@ -3,6 +3,8 @@ import type { ResourceService } from "@ludens/core/extensions/resources.ts";
 import type { SkillUsageLedger } from "@ludens/core/extensions/skill-usage.ts";
 import {
   createToolHandleStore,
+  isCursorHandle,
+  isSkillHandle,
   projectCapabilityPage,
   projectQueryResult,
   projectReadResult,
@@ -198,11 +200,13 @@ function refFromArgs(
   if (handleArg !== undefined) {
     const resolved = handles.resolveDocumentRef(handleArg);
     if (resolved === undefined) {
+      const message = isSkillHandle(handleArg)
+        ? `Handle ${bounded(handleArg)} is a skill execution handle for skill__execute, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
+        : isCursorHandle(handleArg)
+          ? `Handle ${bounded(handleArg)} is a pagination cursor, not a document handle for resource__read; pass ref (doc_...) from capability__list or resource__query.`
+          : `Unknown or expired document handle ${bounded(handleArg)} (handles reset across restarts); query or list resources again to obtain a current handle.`;
       return {
-        error: invalidInputResult(
-          `Unknown or expired document handle ${bounded(handleArg)}; query or list resources again to obtain a current handle.`,
-          "resource__read",
-        ),
+        error: invalidInputResult(message, "resource__read"),
       };
     }
     return {
@@ -383,7 +387,7 @@ async function handleRead(
     if (overBudget !== undefined) {
       return overBudget;
     }
-    skillUsage?.record(context.sessionId, result.entry);
+    skillUsage?.record(context.sessionId, result.entry, result.ref);
     const runtimeMetadata: ResourceToolResultMetadata = {
       resolvedRef: result.ref,
       ...(result.references.length === 0
@@ -605,7 +609,7 @@ export function createResourceTools(
     {
       name: "capability__list",
       description:
-        "List capability metadata (guides and executables). Skill items carry skill (sk_N for skill__execute), ref (doc_N for resource__read; section \"inputContract\" for inputs), and availability. Request a small limit (<=8) and follow nextCursor (cur_N) when truncated:true. Query matches skill id, description, or exact namespace (multi-term matches rank by coverage).",
+        "List guides and Skills. Invoke skills via skill__execute({ skill, inputs }), not as standalone tools. Items carry skill (sk_...) and ref (doc_... for resource__read; section \"inputContract\"). Page with limit (<=8) and nextCursor (cur_...). Query matches skill id, description, or exact namespace.",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",

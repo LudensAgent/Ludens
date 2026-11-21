@@ -41,10 +41,12 @@ import {
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
+export const DEFAULT_RECENT_SKILL_MAPPINGS = 12;
 
-const DOC_HANDLE_PATTERN = /^doc_[1-9]\d*$/;
-const CURSOR_HANDLE_PATTERN = /^cur_[1-9]\d*$/;
-const SKILL_HANDLE_PATTERN = /^sk_[1-9]\d*$/;
+const SCOPE_TAG_PATTERN = /^[0-9a-z]{2,8}$/;
+const DOC_HANDLE_PATTERN = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
+const CURSOR_HANDLE_PATTERN = /^cur_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
+const SKILL_HANDLE_PATTERN = /^sk_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
 
 const OPAQUE_CURSOR_PREFIXES = ["qcur_", "ccur_", "rcur_"] as const;
 
@@ -77,6 +79,18 @@ const INTERNAL_METADATA_KEYS: ReadonlySet<string> = new Set([
 export interface ToolHandleStoreOptions {
   /** Maximum distinct handles retained per kind (`doc`, `cur`, `sk`). */
   readonly maxEntriesPerKind?: number;
+  /**
+   * Optional short instance tag (2-8 lowercase alphanumeric chars) embedded in
+   * emitted handles (`sk_<tag>_1`, `doc_<tag>_1`, `cur_<tag>_1`) so handles
+   * from a prior process boot never silently collide on a restored Session.
+   */
+  readonly scopeTag?: string;
+}
+
+export interface ActiveSkillHandleMapping {
+  readonly skillHandle: string;
+  readonly documentHandle?: string;
+  readonly skillRef: SkillRef;
 }
 
 export interface ToolHandleStore {
@@ -86,17 +100,45 @@ export interface ToolHandleStore {
   resolveCursor(handle: string): string | undefined;
   projectSkillRef(ref: SkillRef): string;
   resolveSkillRef(handle: string): SkillRef | undefined;
+  /** Associates an already-projected Skill with its base document ref for compact recall. */
+  rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void;
+  /** Most recently active Skill handle mappings still live in this store. */
+  recentSkillMappings(limit?: number): readonly ActiveSkillHandleMapping[];
 }
 
-function isDocumentHandle(value: string): boolean {
+export function baseDocumentRef(
+  ref: ResourceRef | undefined,
+): ResourceRef | undefined {
+  if (
+    ref === undefined ||
+    typeof ref.providerId !== "string" ||
+    ref.providerId.length === 0 ||
+    typeof ref.documentId !== "string" ||
+    ref.documentId.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    providerId: ref.providerId,
+    documentId: ref.documentId,
+    ...(typeof ref.version === "string" && ref.version.length > 0
+      ? { version: ref.version }
+      : {}),
+    ...(typeof ref.contentHash === "string" && ref.contentHash.length > 0
+      ? { contentHash: ref.contentHash }
+      : {}),
+  };
+}
+
+export function isDocumentHandle(value: string): boolean {
   return DOC_HANDLE_PATTERN.test(value);
 }
 
-function isCursorHandle(value: string): boolean {
+export function isCursorHandle(value: string): boolean {
   return CURSOR_HANDLE_PATTERN.test(value);
 }
 
-function isSkillHandle(value: string): boolean {
+export function isSkillHandle(value: string): boolean {
   return SKILL_HANDLE_PATTERN.test(value);
 }
 
@@ -123,6 +165,12 @@ function createBoundedHandleMap<T>(
 ): {
   project(key: string, value: T): string;
   resolve(handle: string): T | undefined;
+  peekHandleByKey(key: string): string | undefined;
+  recentEntries(limit: number): readonly {
+    readonly handle: string;
+    readonly key: string;
+    readonly value: T;
+  }[];
 } {
   const byKey = new Map<string, string>();
   const byHandle = new Map<string, { readonly key: string; readonly value: T }>();
@@ -167,6 +215,32 @@ function createBoundedHandleMap<T>(
       byHandle.delete(handle);
       byHandle.set(handle, record);
       return clone(record.value);
+    },
+
+    peekHandleByKey(key: string): string | undefined {
+      const handle = byKey.get(key);
+      return handle !== undefined && byHandle.has(handle) ? handle : undefined;
+    },
+
+    recentEntries(limit: number) {
+      if (limit <= 0 || byHandle.size === 0) {
+        return [];
+      }
+      const all = [...byHandle.entries()];
+      const result: {
+        readonly handle: string;
+        readonly key: string;
+        readonly value: T;
+      }[] = [];
+      for (
+        let index = all.length - 1;
+        index >= 0 && result.length < limit;
+        index -= 1
+      ) {
+        const [handle, record] = all[index]!;
+        result.push({ handle, key: record.key, value: clone(record.value) });
+      }
+      return result;
     },
   };
 }
@@ -217,22 +291,30 @@ export function createToolHandleStore(
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
     throw new RangeError("maxEntriesPerKind must be a positive safe integer");
   }
+  const scopeTag = options.scopeTag;
+  if (scopeTag !== undefined && !SCOPE_TAG_PATTERN.test(scopeTag)) {
+    throw new RangeError(
+      "scopeTag must be 2-8 lowercase ASCII alphanumeric characters",
+    );
+  }
+  const tagSegment = scopeTag === undefined ? "" : `${scopeTag}_`;
 
   const documents = createBoundedHandleMap<ResourceRef>(
-    "doc_",
+    `doc_${tagSegment}`,
     maxEntries,
     cloneResourceRef,
   );
   const cursors = createBoundedHandleMap<string>(
-    "cur_",
+    `cur_${tagSegment}`,
     maxEntries,
     (value) => value,
   );
   const skills = createBoundedHandleMap<SkillRef>(
-    "sk_",
+    `sk_${tagSegment}`,
     maxEntries,
     cloneSkillRef,
   );
+  const skillDocKeys = new Map<string, string>();
 
   return {
     projectDocumentRef(ref: ResourceRef): string {
@@ -252,6 +334,36 @@ export function createToolHandleStore(
     },
     resolveSkillRef(handle: string): SkillRef | undefined {
       return isSkillHandle(handle) ? skills.resolve(handle) : undefined;
+    },
+    rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void {
+      const normalized = baseDocumentRef(documentRef);
+      if (normalized === undefined) {
+        return;
+      }
+      const key = skillRefKey(skillRef);
+      const docKey = resourceRefKey(normalized);
+      skillDocKeys.delete(key);
+      skillDocKeys.set(key, docKey);
+      if (skillDocKeys.size > maxEntries) {
+        const oldest = skillDocKeys.keys().next().value;
+        if (oldest !== undefined) {
+          skillDocKeys.delete(oldest);
+        }
+      }
+    },
+    recentSkillMappings(
+      limit = DEFAULT_RECENT_SKILL_MAPPINGS,
+    ): readonly ActiveSkillHandleMapping[] {
+      return skills.recentEntries(limit).map((entry) => {
+        const docKey = skillDocKeys.get(entry.key);
+        const documentHandle =
+          docKey === undefined ? undefined : documents.peekHandleByKey(docKey);
+        return {
+          skillHandle: entry.handle,
+          ...(documentHandle === undefined ? {} : { documentHandle }),
+          skillRef: entry.value,
+        };
+      });
     },
   };
 }
@@ -419,6 +531,15 @@ function projectContextEntry(
   const readableRefs = entry.references?.filter(
     (item) => !isOpaqueMachineToken(item),
   );
+  const projectedRef =
+    readableRef === undefined
+      ? undefined
+      : handles.projectDocumentRef(readableRef);
+  const projectedSkill =
+    skillRef === undefined ? undefined : handles.projectSkillRef(skillRef);
+  if (skillRef !== undefined && readableRef !== undefined) {
+    handles.rememberSkillDocument(skillRef, readableRef);
+  }
   return {
     type: entry.type,
     source: entry.source,
@@ -435,12 +556,8 @@ function projectContextEntry(
       ? {}
       : { references: readableRefs }),
     ...(entry.synthetic === undefined ? {} : { synthetic: entry.synthetic }),
-    ...(readableRef === undefined
-      ? {}
-      : { ref: handles.projectDocumentRef(readableRef) }),
-    ...(skillRef === undefined
-      ? {}
-      : { skill: handles.projectSkillRef(skillRef) }),
+    ...(projectedRef === undefined ? {} : { ref: projectedRef }),
+    ...(projectedSkill === undefined ? {} : { skill: projectedSkill }),
     ...(metadata === undefined ? {} : { metadata }),
   };
 }
@@ -519,30 +636,39 @@ export function projectCapabilityPage(
   handles: ToolHandleStore,
 ): Record<string, unknown> {
   return {
-    items: page.items.map((item) => ({
-      name: item.name,
-      description: item.description,
-      ...(item.signature === undefined ? {} : { signature: item.signature }),
-      kind: item.kind,
-      availability: item.availability,
-      ...(item.version === undefined ? {} : { version: item.version }),
-      ...(item.tags === undefined || item.tags.length === 0
-        ? {}
-        : { tags: [...item.tags] }),
-      ...(item.documentRef === undefined
-        ? {}
-        : { ref: handles.projectDocumentRef(item.documentRef) }),
-      ...(item.skillRef === undefined
-        ? {}
-        : { skill: handles.projectSkillRef(item.skillRef) }),
-      usage: item.usage,
-      ...(item.unavailableReason === undefined
-        ? {}
-        : { unavailableReason: item.unavailableReason }),
-      ...(item.availabilityReason === undefined
-        ? {}
-        : { availabilityReason: item.availabilityReason }),
-    })),
+    items: page.items.map((item) => {
+      const ref =
+        item.documentRef === undefined
+          ? undefined
+          : handles.projectDocumentRef(item.documentRef);
+      const skill =
+        item.skillRef === undefined
+          ? undefined
+          : handles.projectSkillRef(item.skillRef);
+      if (item.skillRef !== undefined && item.documentRef !== undefined) {
+        handles.rememberSkillDocument(item.skillRef, item.documentRef);
+      }
+      return {
+        name: item.name,
+        description: item.description,
+        ...(item.signature === undefined ? {} : { signature: item.signature }),
+        kind: item.kind,
+        availability: item.availability,
+        ...(item.version === undefined ? {} : { version: item.version }),
+        ...(item.tags === undefined || item.tags.length === 0
+          ? {}
+          : { tags: [...item.tags] }),
+        ...(ref === undefined ? {} : { ref }),
+        ...(skill === undefined ? {} : { skill }),
+        usage: item.usage,
+        ...(item.unavailableReason === undefined
+          ? {}
+          : { unavailableReason: item.unavailableReason }),
+        ...(item.availabilityReason === undefined
+          ? {}
+          : { availabilityReason: item.availabilityReason }),
+      };
+    }),
     completeness: page.completeness,
     issues: page.issues,
     truncated: page.truncated,
