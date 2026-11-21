@@ -89,11 +89,20 @@ test("a read Skill contract persists once in the runtime context", async () => {
     });
     const read = await toolResult(composition, session, "call_read");
     assert.equal(read.metadata?.toolResultStatus, "completed");
+    const readPayload = JSON.parse(read.content ?? "{}") as {
+      entry?: { skill?: string };
+    };
+    const skillHandle = readPayload.entry?.skill;
+    assert.ok(
+      skillHandle !== undefined && /^sk_\d+$/.test(skillHandle),
+      "resource__read must project the skill handle"
+    );
 
-    const refLine = `${LIVE_NAMESPACE}/${LIVE_BASE_SKILL_ID}@${catalog.baseRef.version} #${catalog.baseRef.contentHash}`;
+    const refLine = `${skillHandle} (${LIVE_NAMESPACE}/${LIVE_BASE_SKILL_ID}@${catalog.baseRef.version})`;
     const context = runtimeContextOf(provider.requests.at(-1));
     assert.match(context, /Skill contracts read in this Session/);
     assert.equal(countOf(context, refLine), 1);
+    assert.equal(context.includes("sha256:"), false);
     assert.match(context, /observe\(target: string\)/);
 
     // A later Run repeats the same exact read; the tail still lists one entry.

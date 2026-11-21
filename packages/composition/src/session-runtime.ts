@@ -440,11 +440,13 @@ export async function createSessionRuntime(
   // The adapter-owned spatial space can only be resolved from the dimension
   // the host observed. The implicit "default" generation is never treated as
   // an operator-declared generation, so it never binds a production space.
+  const hasAdapterSpatialHooks =
+    input.host.spatialFacts !== undefined &&
+    input.module.spatialFor !== undefined;
   const wantsSpatialBinding =
     input.spatial === undefined &&
     input.world.generation !== "default" &&
-    input.host.spatialFacts !== undefined &&
-    input.module.spatialFor !== undefined;
+    hasAdapterSpatialHooks;
   try {
     if (
       input.environment.adapterId !== input.module.descriptor.adapterId ||
@@ -701,6 +703,20 @@ export async function createSessionRuntime(
   };
 
   const observer = observerState;
+  if (
+    input.world.generation === "default" &&
+    (input.spatial !== undefined || hasAdapterSpatialHooks)
+  ) {
+    observer.push({
+      kind: "spatial_binding_skipped",
+      at: clock(),
+      payload: {
+        reason: "implicit_default_generation",
+        worldKey: input.world.worldKey,
+        generation: input.world.generation,
+      },
+    });
+  }
   if (cognition.worldProvider !== undefined) {
     stopObservations = startObservationFeed({
       host: input.host,
@@ -753,10 +769,10 @@ export async function createSessionRuntime(
         createSkillToolPackage(),
         ...(input.additionalToolPackages ?? []),
       ],
-      // The Skill bridge is how every registered Base Skill is invoked. Its
-      // quick guide explains capability__list -> skill__execute, which the
-      // resident tool names alone do not.
-      preloadedPackageIds: ["skill-access"],
+      // The Skill and resource access quick guides explain resident tool usage
+      // (capability__list -> skill__execute, resource__query including spatial
+      // when available, and resource__read with short handles).
+      preloadedPackageIds: ["skill-access", "resource-access"],
       residentToolNames: [
         "skill__execute",
         "skill__sequence",

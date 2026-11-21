@@ -130,6 +130,7 @@ import {
 } from "@ludens/core/extensions/resource-tools.ts";
 import {
   createToolHandleStore,
+  type ToolHandleStore,
 } from "@ludens/core/extensions/tool-projection.ts";
 import {
   createSkillUsageLedger,
@@ -309,6 +310,8 @@ interface SessionComposition {
   session: MindSession;
   /** K4: exact Skill contracts this Session already read. */
   skillUsage: SkillUsageLedger;
+  /** Session-scoped short handle table shared across resource and Skill tools. */
+  toolHandles: ToolHandleStore;
   tools: ToolRegistry;
   dispatcher: ToolDispatcher;
   engine: ContextEngine;
@@ -2639,6 +2642,7 @@ async function createSessionComposition(
             : { adapterInitialContextAt }),
         }),
     skillUsage,
+    toolHandles,
     requestBuilder: null,
     async stopIngressSteps(skip, wait) {
       const completed: CleanupStepName[] = [];
@@ -5506,59 +5510,52 @@ export function createMindRuntimeInst(
                   composition.session.createdAt,
               };
         // Dynamic observations are read from already-completed in-memory
-        // facts once per Run. Manual runs, Driver runs, and P5 wakeup runs all
-        // pass through this seam. A failing source is reported and skipped; it
-        // never blocks the Run.
-        const reportObservationError = (error: unknown): void => {
+        // facts before each Model Call within manual, Driver, and P5 wakeup
+        // Runs so mid-Run actions (such as turning or moving) reflect fresh
+        // observations and expired clues stop replaying. A failing source is
+        // reported and skipped; it never blocks the Run.
+        const reportObservationError = (
+          error: unknown,
+          sessionId: string
+        ): void => {
           try {
             options.events?.onError?.(error, {
               kind: "run_observations",
-              sessionId: input.sessionId,
+              sessionId,
             });
           } catch {
             // Diagnostics must not change the Run outcome.
           }
         };
         const observationSource = options.runObservations;
-        const observedSignals: ContextSignal[] =
-          observationSource === undefined
-            ? []
-            : (() => {
-                try {
-                  return observationSource.read({
-                    sessionId: input.sessionId,
-                  }).flatMap((value, index) => {
-                    try {
-                      return [
-                        parseContextSignal(
-                          value,
-                          `runObservations[${index}]`
-                        ),
-                      ];
-                    } catch (error) {
-                      reportObservationError(error);
-                      return [];
-                    }
-                  });
-                } catch (error) {
-                  reportObservationError(error);
-                  return [];
-                }
-              })();
-        const mergedSignals: ContextSignal[] = [
+        const baseSignals: ContextSignal[] = [
           ...(initialSignal === undefined ? [] : [initialSignal]),
           ...input.signals,
         ];
-        const presentSignalIds = new Set(
-          mergedSignals.map((signal) => signal.id)
-        );
-        for (const signal of observedSignals) {
-          // One piece of evidence must not appear twice in the same request.
-          if (presentSignalIds.has(signal.id)) continue;
-          presentSignalIds.add(signal.id);
-          mergedSignals.push(signal);
-        }
-        const signals = mergedSignals;
+        const readObservedSignals = (
+          sessionId: string
+        ): readonly ContextSignal[] => {
+          if (observationSource === undefined) {
+            return [];
+          }
+          try {
+            return observationSource
+              .read({ sessionId })
+              .flatMap((value, index) => {
+                try {
+                  return [
+                    parseContextSignal(value, `runObservations[${index}]`),
+                  ];
+                } catch (error) {
+                  reportObservationError(error, sessionId);
+                  return [];
+                }
+              });
+          } catch (error) {
+            reportObservationError(error, sessionId);
+            return [];
+          }
+        };
         const requestBuilder = createContextAgentRequestBuilder({
           engine: composition.engine,
           model: profile.model,
@@ -5581,9 +5578,20 @@ export function createMindRuntimeInst(
                 );
           },
           signals: async (resolution) => {
+            const mergedSignals: ContextSignal[] = [...baseSignals];
+            const presentSignalIds = new Set(
+              mergedSignals.map((signal) => signal.id)
+            );
+            for (const signal of readObservedSignals(resolution.sessionId)) {
+              // One piece of evidence must not appear twice in the same request.
+              if (presentSignalIds.has(signal.id)) continue;
+              presentSignalIds.add(signal.id);
+              mergedSignals.push(signal);
+            }
             const usage = composition.skillUsage.signal(
               resolution.sessionId,
               clock(),
+              composition.toolHandles
             );
             const snapshotOptions = options.stateSnapshot;
             const snapshot = await readStateSnapshotSignal({
@@ -5637,7 +5645,7 @@ export function createMindRuntimeInst(
                 : { signal: resolution.signal }),
             });
             return [
-              ...signals,
+              ...mergedSignals,
               ...(usage === undefined ? [] : [usage]),
               ...(snapshot === undefined ? [] : [snapshot]),
             ];

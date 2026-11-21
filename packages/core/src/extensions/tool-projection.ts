@@ -531,7 +531,7 @@ export function projectCapabilityPage(
         : { tags: [...item.tags] }),
       ...(item.documentRef === undefined
         ? {}
-        : { doc: handles.projectDocumentRef(item.documentRef) }),
+        : { ref: handles.projectDocumentRef(item.documentRef) }),
       ...(item.skillRef === undefined
         ? {}
         : { skill: handles.projectSkillRef(item.skillRef) }),

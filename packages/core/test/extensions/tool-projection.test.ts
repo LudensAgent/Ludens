@@ -609,7 +609,8 @@ test("query, read, capability, and world status projections emit only short hand
   assert.equal(capJson.includes("ccur_"), false);
   assert.equal(capJson.includes("res_Wy"), false);
   const items = capProjected.items as Array<Record<string, unknown>>;
-  assert.equal(items[0]?.doc, readProjected.ref);
+  assert.equal(items[0]?.ref, readProjected.ref);
+  assert.equal("doc" in (items[0] ?? {}), false);
   assert.equal(items[0]?.skill, "sk_1");
   assert.deepEqual(store.resolveSkillRef("sk_1"), SAMPLE_SKILL_REF);
   assert.equal(items[1]?.tags, undefined);

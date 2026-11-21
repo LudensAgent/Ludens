@@ -483,9 +483,10 @@ export interface MindRuntimeInstOptions {
   adapter?: MindRuntimeAdapterOptions;
 
   /**
-   * Optional trusted bridge for per-Run dynamic observations. Called once at
-   * Run admission for manual, Driver, and wakeup Runs. Its signals share the
-   * existing dynamic-context budget and never replace caller signals.
+   * Optional trusted bridge for dynamic observations. Read before each Model
+   * Call in manual, Driver, and wakeup Runs so mid-Run state changes refresh
+   * and expired observations stop replaying. Its signals share the existing
+   * dynamic-context budget and never replace caller signals.
    */
   runObservations?: MindRuntimeRunObservationSource;
 

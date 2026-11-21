@@ -9,6 +9,7 @@ import {
 import {
   compareCodePoints,
   compareSkillRefs,
+  searchRank,
 } from "@ludens/capabilities/discovery/matching";
 import { decodeSkillDocumentId } from "@ludens/capabilities/discovery/projection";
 import {
@@ -1348,4 +1349,83 @@ test("an empty catalog with a concurrent mutation is partial, not a failure", as
   assert.equal(page.truncated, true);
   assert.equal(page.nextCursor, undefined);
   assert.equal(page.issues[0]?.code, "catalog_changed");
+});
+
+test("searchRank excludes non-exact namespace substrings and ranks multi-term queries by skillId and coverage", () => {
+  const hash = `sha256:${"a".repeat(64)}`;
+  const catalog = [
+    {
+      ref: { namespace: "minecraft.java", skillId: "anvil.operate", version: "0.1.0", contentHash: hash },
+      description: "Operate an anvil block to rename or combine items.",
+    },
+    {
+      ref: { namespace: "minecraft.java", skillId: "block.mine", version: "0.1.0", contentHash: hash },
+      description: "Break a target block in reach.",
+    },
+    {
+      ref: { namespace: "minecraft.java", skillId: "block.place", version: "0.1.0", contentHash: hash },
+      description: "Place a held block at a target face.",
+    },
+    {
+      ref: { namespace: "minecraft.java", skillId: "move.step", version: "0.1.0", contentHash: hash },
+      description: "Walk one step forward.",
+    },
+    {
+      ref: { namespace: "minecraft.java", skillId: "x", version: "0.1.0", contentHash: hash },
+      description: "Harvest crops with short id guard.",
+    },
+    {
+      ref: { namespace: "minecraft.java", skillId: "wood.harvest", version: "0.1.0", contentHash: hash },
+      description: "Gather lumber.",
+    },
+  ] as const;
+
+  const ranked = (query: string): string[] =>
+    catalog
+      .map((skill) => ({ skill, rank: searchRank(skill, query.toLowerCase()) }))
+      .filter((entry): entry is { skill: (typeof catalog)[number]; rank: number } => entry.rank !== null)
+      .sort((left, right) => left.rank - right.rank || compareSkillRefs(left.skill.ref, right.skill.ref))
+      .map((entry) => entry.skill.ref.skillId);
+
+  const cases: readonly { readonly name: string; readonly query: string; readonly expected: readonly string[] }[] = [
+    {
+      name: "namespace substring does not match unrelated skills",
+      query: "mine",
+      expected: ["block.mine"],
+    },
+    {
+      name: "exact namespace still matches the full namespace at rank 2",
+      query: "minecraft.java",
+      expected: ["anvil.operate", "block.mine", "block.place", "move.step", "wood.harvest", "x"],
+    },
+    {
+      name: "multi-term query ranks full skillId match first",
+      query: "block.mine mine block",
+      expected: ["block.mine", "block.place", "anvil.operate"],
+    },
+    {
+      name: "partial multi-term query ranks by skillId coverage ahead of description-only",
+      query: "block.mine harvest wood",
+      expected: ["block.mine", "wood.harvest", "block.place", "anvil.operate", "x"],
+    },
+    {
+      name: "substring match in skillId ranks in tier 4 without namespace leakage",
+      query: "oper",
+      expected: ["anvil.operate"],
+    },
+    {
+      name: "single-character fallback tokens are ignored in partial queries",
+      query: "x zzz",
+      expected: [],
+    },
+    {
+      name: "single-character skillId does not earn fullSkillIdMatch bonus in tier 5 fallback",
+      query: "x harvest zzz",
+      expected: ["wood.harvest", "x"],
+    },
+  ];
+
+  for (const entry of cases) {
+    assert.deepEqual(ranked(entry.query), entry.expected, entry.name);
+  }
 });

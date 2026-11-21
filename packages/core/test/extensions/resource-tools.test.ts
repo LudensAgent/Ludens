@@ -1294,9 +1294,42 @@ test("handler failures become failed or cancelled tool results", async () => {
   );
   assert.equal(listResult.status, "failed");
   assert.equal(
-    (listResult.metadata as { errorCode?: string }).errorCode,
+    (listResult.metadata as { errorCode?: string; retryable?: boolean })
+      .errorCode,
     "provider_unavailable"
   );
+  assert.equal(
+    (listResult.metadata as { retryable?: boolean }).retryable,
+    true
+  );
+
+  for (const [code, message] of [
+    ["invalid_input", "cursor does not match query"],
+    ["stale_resource_view", "catalog changed; query again"],
+  ] as const) {
+    const clientFailure = capabilityProvider({
+      async list() {
+        throw new ExtensionError(code, message);
+      },
+    });
+    const run = setup([clientFailure]);
+    const [result] = await run.dispatcher.dispatch(
+      [toolCall(`call_${code}`, "capability__list", {})],
+      testContext()
+    );
+    assert.equal(result.status, "failed", code);
+    assert.equal(
+      (result.metadata as { errorCode?: string }).errorCode,
+      code,
+      `${code}: errorCode`
+    );
+    assert.equal(
+      (result.metadata as { retryable?: boolean }).retryable,
+      false,
+      `${code}: non-retryable`
+    );
+    assert.match(result.content, new RegExp(message), `${code}: message`);
+  }
 });
 
 test("capability availability preserves an existing reason and limited tools", () => {
@@ -1765,7 +1798,8 @@ test("short handles round-trip across capability__list and resource__read, and u
   const item = (
     json(listed.content).items as Array<Record<string, unknown>>
   )[0];
-  assert.equal(item?.doc, "doc_1");
+  assert.equal(item?.ref, "doc_1");
+  assert.equal("doc" in (item ?? {}), false);
   assert.equal(item?.skill, "sk_1");
   assert.deepEqual(handles.resolveSkillRef("sk_1"), skillRef);
 

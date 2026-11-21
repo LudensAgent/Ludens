@@ -324,16 +324,64 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("resolves spatialFor only for a declared generation", async () => {
-    for (const [generation, expectedCalls] of [
-      ["default", 0],
-      ["gen-declared", 1],
+  it("resolves spatialFor only for a declared generation and records skip on default", async () => {
+    for (const [label, generation, explicitSpatial, expectedCalls, expectedSkipped] of [
+      ["adapter hooks on default", "default", false, 0, 1],
+      ["explicit spatial on default", "default", true, 0, 1],
+      ["adapter hooks on declared", "gen-declared", false, 1, 0],
     ] as const) {
       await withRuntime(
         async (input) => {
           let spatialForCalls = 0;
+          const host: GameAdapterHost = Object.create(input.host);
+          if (!explicitSpatial) {
+            Object.defineProperty(host, "spatialFacts", {
+              value: {
+                async describe() {
+                  throw new Error("not used");
+                },
+                async readWindow() {
+                  throw new Error("not used");
+                },
+                async validateRefs() {
+                  throw new Error("not used");
+                },
+              },
+            });
+          }
           const handle = await createSessionRuntime({
             ...input,
+            host,
+            leaseManager: createLeaseManager(host),
+            ...(explicitSpatial
+              ? {
+                  spatial: {
+                    sourceProviderId: "test-spatial",
+                    space: {
+                      spaceId: "overworld",
+                      representation: "voxel-3d" as const,
+                      frameRef: {
+                        providerId: "test-spatial",
+                        resourceType: "spatial-frame",
+                        resourceId: "overworld",
+                      },
+                    },
+                    target: {
+                      kind: "metric-window" as const,
+                      bounds: {
+                        kind: "bounds-3d" as const,
+                        frameRef: {
+                          providerId: "test-spatial",
+                          resourceType: "spatial-frame",
+                          resourceId: "overworld",
+                        },
+                        min: [0, 0, 0] as const,
+                        max: [1, 1, 1] as const,
+                      },
+                    },
+                  },
+                }
+              : {}),
             module: {
               ...input.module,
               spatialFor: () => {
@@ -345,7 +393,18 @@ describe("createSessionRuntime", () => {
           try {
             // The implicit default is never promoted to a declared
             // generation; an explicit generation reaches the adapter hook.
-            assert.equal(spatialForCalls, expectedCalls, generation);
+            assert.equal(spatialForCalls, expectedCalls, label);
+            const skipped = handle.observer
+              .history()
+              .filter((event) => event.kind === "spatial_binding_skipped");
+            assert.equal(skipped.length, expectedSkipped, `${label}: skipped events`);
+            if (expectedSkipped > 0) {
+              assert.deepEqual(skipped[0]?.payload, {
+                reason: "implicit_default_generation",
+                worldKey: WORLD.worldKey,
+                generation: "default",
+              });
+            }
           } finally {
             await handle.close();
           }
@@ -522,6 +581,13 @@ describe("createSessionRuntime", () => {
           assert.match(
             context,
             /- position: \{x: 2, y: 1\} \(observedAt 1000\)/
+          );
+          const fullPrompt = (requests[0]?.messages ?? [])
+            .map((message) => message.content ?? "")
+            .join("\n");
+          assert.match(
+            fullPrompt,
+            /\[resource-access@[\s\S]*source "spatial"/
           );
         } finally {
           await handle.close();
