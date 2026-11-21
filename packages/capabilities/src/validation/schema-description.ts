@@ -8,8 +8,10 @@
  */
 
 import {
+  formatEnumValues,
   isOptionalField,
   type SkillDataSchema,
+  type SkillScalarSchema,
 } from "@ludens/capabilities/validation/contracts";
 
 const INDENT = "  ";
@@ -45,6 +47,44 @@ function additionalFieldsRule(
   }`;
 }
 
+const MAX_SIGNATURE_ENUM_VALUES = 8;
+
+function scalarConstraintHints(
+  schema: SkillScalarSchema,
+  includeDescription = true,
+): string[] {
+  const hints: string[] = [];
+  if (schema.type === "number") {
+    if (schema.integer === true) {
+      hints.push("integer");
+    }
+    if (schema.unit !== undefined) {
+      hints.push(`unit ${schema.unit}`);
+    }
+    if (schema.minimum !== undefined || schema.maximum !== undefined) {
+      hints.push(
+        `range [${schema.minimum ?? "-inf"}, ${schema.maximum ?? "inf"}]`,
+      );
+    }
+  }
+  if (schema.enum !== undefined) {
+    // The exact contract read discloses every allowed value; the listing
+    // signature is the only capping projection.
+    hints.push(`one of: ${formatEnumValues(schema.enum, schema.enum.length)}`);
+  }
+  if (includeDescription && schema.description !== undefined) {
+    hints.push(schema.description);
+  }
+  return hints;
+}
+
+function fieldConstraintHints(schema: SkillDataSchema): string[] {
+  if (schema.type === "array" || schema.type === "object") {
+    return schema.description === undefined ? [] : [schema.description];
+  }
+  return scalarConstraintHints(schema);
+}
+
 function describeObject(
   schema: Extract<SkillDataSchema, { type: "object" }>,
   indent: string,
@@ -52,11 +92,14 @@ function describeObject(
 ): void {
   for (const [name, field] of Object.entries(schema.fields)) {
     const requirement = isOptionalField(schema, name) ? "optional" : "required";
+    const hints = fieldConstraintHints(field)
+      .map((hint) => `; ${hint}`)
+      .join("");
     lines.push(
       `${indent}- ${name}: ${typeLabel(field)} (${requirement}${maxItemsHint(
         field,
         "field",
-      )})`,
+      )}${hints})`,
     );
     describeNested(field, `${indent}${INDENT}`, lines);
   }
@@ -76,11 +119,16 @@ function describeNested(
   if (schema.type !== "array") {
     return;
   }
+  const itemParts = [
+    ...(schema.items.type === "array" && schema.items.maxItems !== undefined
+      ? [`maxItems ${schema.items.maxItems}`]
+      : []),
+    ...fieldConstraintHints(schema.items),
+  ];
   lines.push(
-    `${indent}- item: ${typeLabel(schema.items)}${maxItemsHint(
-      schema.items,
-      "block",
-    )}`,
+    `${indent}- item: ${typeLabel(schema.items)}${
+      itemParts.length === 0 ? "" : ` (${itemParts.join("; ")})`
+    }`,
   );
   if (schema.items.type === "object") {
     describeObject(schema.items, `${indent}${INDENT}`, lines);
@@ -95,8 +143,17 @@ function describeNested(
  * the extra-field rule for every object.
  */
 export function describeDataSchema(schema: SkillDataSchema): string[] {
+  const rootHints =
+    schema.type === "array" || schema.type === "object"
+      ? []
+      : scalarConstraintHints(schema, false);
   const lines = [
-    `Root type: ${typeLabel(schema)}${maxItemsHint(schema, "block")}`,
+    `Root type: ${typeLabel(schema)}${maxItemsHint(schema, "block")}${
+      rootHints.length === 0 ? "" : ` (${rootHints.join("; ")})`
+    }`,
+    ...(schema.description === undefined
+      ? []
+      : [`Description: ${schema.description}`]),
   ];
   describeNested(schema, "", lines);
   return lines;
@@ -109,7 +166,27 @@ function signatureType(schema: SkillDataSchema): string {
     }`;
   }
   // A nested object stays compact here; its fields are in the exact contract.
-  return schema.type === "object" ? "object" : schema.type;
+  if (schema.type === "object") {
+    return "object";
+  }
+  const base = schema.type === "number" && schema.integer === true
+    ? "int"
+    : schema.type;
+  const unit = schema.unit === undefined ? "" : ` ${schema.unit}`;
+  const range =
+    schema.minimum === undefined && schema.maximum === undefined
+      ? ""
+      : ` [${schema.minimum ?? "-inf"},${schema.maximum ?? "inf"}]`;
+  const values =
+    schema.enum === undefined
+      ? ""
+      : ` {${schema.enum
+          .slice(0, MAX_SIGNATURE_ENUM_VALUES)
+          .map((value) => JSON.stringify(value))
+          .join("|")}${
+          schema.enum.length > MAX_SIGNATURE_ENUM_VALUES ? "|..." : ""
+        }}`;
+  return `${base}${unit}${range}${values}`;
 }
 
 /**

@@ -833,6 +833,58 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
   );
 });
 
+test("P7 listing and the exact contract share scalar constraints", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const discovery = discoveryFor(fixture.registry, agentContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+  const constrained: ContractDefinition = {
+    ref: MOVE_INPUT_CONTRACT.ref,
+    input: {
+      type: "object",
+      fields: {
+        direction: { type: "string", enum: ["N", "S"] },
+        distance: {
+          type: "number",
+          integer: true,
+          minimum: 1,
+          maximum: 8,
+          unit: "block",
+          description: "one step",
+        },
+      },
+    },
+    output: { type: "null" },
+  };
+  const { service, call } = contractServiceFor(discovery, {
+    contractResolver: resolverFor([constrained]),
+  });
+  const page = await service.listCapabilities({}, call);
+  const move = descriptorNamed(page.items, "move");
+  assert.equal(
+    move.signature,
+    'move(direction: string {"N"|"S"}, distance: int block [1,8])',
+  );
+
+  const read = await service.read(
+    {
+      ref: { ...move.documentRef!, section: "inputContract" },
+      mode: "exact",
+    },
+    call,
+  );
+  assert.ok(read !== null);
+  const lines = read.entry.content.split("\n");
+  assert.ok(lines.includes('- direction: string (required; one of: "N", "S")'));
+  assert.ok(
+    lines.includes(
+      "- distance: number (required; integer; unit block; range [1, 8]; one step)",
+    ),
+  );
+});
+
 test("P7 listing retries a failed contract resolution and bounds a long signature", async (t) => {
   const fixture = await createFixture();
   t.after(() => fixture.registry.close());

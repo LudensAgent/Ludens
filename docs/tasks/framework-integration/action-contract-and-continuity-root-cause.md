@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 已完成（Ludens 侧），β–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β1（K1）已完成（Ludens 侧），β2–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -297,7 +297,7 @@ ses_34f99073 是一段典型样本：
 
 | ID | 决策 | 结论 | 落地要求 |
 |---|---|---|---|
-| D1 | `SkillDataSchema` 增加 `enum`、`integer`、`minimum` / `maximum`、`unit`、`description` | **采纳**。语义约束是事实，必须与校验同源 | 新增 ADR，说明旧契约兼容（新字段全部可选）；validator 与 `describeDataSchema` 同步支持；Adapter 契约资产迁入规则，并补契约与读取器一致性测试 |
+| D1 | `SkillDataSchema` 增加 `enum`、`integer`、`minimum` / `maximum`、`unit`、`description` | **采纳**。语义约束是事实，必须与校验同源 | 新增 [ADR 0032](../../adr/0032-skill-input-contract-constraints.md)，说明旧契约兼容（新字段全部可选）；validator 与 `describeDataSchema` 同步支持；Adapter 契约资产迁入规则，并补契约与读取器一致性测试 |
 | D2 | 在 P6 接纳前增加只读的 `validateInputs` 预校验接缝 | **采纳**。只读、无副作用，不改变接纳后的重新校验 | 预校验失败不分配执行 ID、不写 journal、不唤起；接纳后仍在副作用前重新校验 |
 | D3 | 短动作同步窗口（P1） | **采纳**。默认 1500 ms，由 profile 配置 | 修订 ADR 0008，补充"窗口内终态视为同步结果"的证据语义；P6 journal 照常记录 `settled`，取消与超时语义不变 |
 | D4 | 空闲续接（P5） | **采纳**。提供显式 `continue` 语义，默认短心跳 10 s | 仍受 `maxRunsPerHour` 约束；Agent 显式等待时以 Agent 的 wakeup 为准 |
@@ -312,6 +312,7 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 D1–D6 按建议批准。更新状态、§4 各项标注与 §5 决策表，β、γ 批次的批准前置条件已解除。本轮仍只改文档。
 - 2026-11-21 补 §7 实施计划。按 α/β/γ/δ 拆成可独立验证和提交的批次，标明每个条目的仓库归属；Adapter 仓条目受阻时在 Ludens 仓保留可验证部分并记录待验证项。
 - 2026-11-21 实施批次 α。P0、K3、K1′（Ludens 投影机制）、S3（离线新鲜度）已完成并验证；前置提交 `811cb4f` 承载原有 `minecraft-autonomy-fix` 改动。验证、评审与遗留项见 §7.7。
+- 2026-11-21 实施 β1（K1）。契约 DSL 支持可选语义约束，validator、分配性、字面量推导、结构投影与列表签名同步支持；ADR 0032 记录决策。Adapter 资产迁入与一致性测试仍待 Adapter 仓。
 
 ---
 
@@ -351,6 +352,8 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 
 **范围。** K1（Ludens 侧 DSL、validator、投影）、K2（只读预校验接缝，Ludens 侧）、P1、P5、P6。实施前新增 D1 的 ADR 并修订 ADR 0008。
 
+执行上拆成三个可独立验证和提交的子批次：**β1**（K1 与 ADR 0032）、**β2**（K2 与执行端口接缝）、**β3**（P1/P5/P6 与 ADR 0008 修订）。三者的验收标准仍按上表合并考核。
+
 | 条目 | 具体修改 | 验收 |
 |---|---|---|
 | K1 | `SkillDataSchema` 增加可选 `enum`、`integer`、`minimum`、`maximum`、`unit`、`description`；validator 执行前校验；`describeDataSchema` 与签名同步渲染 | 旧契约兼容；越界在同步路径返回字段级原因；Adapter 资产迁入后的一致性测试 |
@@ -372,7 +375,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 | 批次 | 状态 | 说明 |
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
-| β | 待开始 | 前置：D1 ADR、ADR 0008 修订 |
+| β | 进行中 | β1（K1）已完成；β2、β3 待开始 |
 | γ | 待开始 | 前置：α |
 | δ | 待开始 | 前置：β、γ |
 
@@ -430,3 +433,38 @@ Code Review
 - K1′ 目前只接受顶层字段约束；`target.x`、`waypoints[0].x` 这类嵌套约束由 K1 的结构化字段承载。Adapter 契约资产迁入与读取器一致性测试在 Adapter 仓完成前保持待验证。
 - S3 的「`world__status` 首页优先列出自身事实」推迟到 γ 的 P2 状态快照；当前生产装配未使用 `createWorldStateContextPort`，不存在 P3/P7 新鲜度分歧。
 - S1（Adapter 维度上报）与 S2/S4/K5 属 Adapter 仓；该仓当前有未提交工作，本批不修改。
+
+#### β1（2026-11-21）：K1 契约语义约束
+
+**决策记录。** 新增 [ADR 0032](../../adr/0032-skill-input-contract-constraints.md)。约束是事实，与结构契约同源；新字段全部可选，旧契约与旧 Adapter 资产保持有效。
+
+**实际修改（Ludens）。**
+
+- `packages/capabilities/src/validation/contracts.ts`：
+  - `SkillDataSchema` 标量分支增加可选 `enum`、`integer`、`minimum`、`maximum`、`unit`、`description`；数组与对象分支只接受 `description`。
+  - 契约读取校验约束自身：枚举非空、去重、类型匹配、上限 64；`integer`/范围/单位只允许数字字段；范围有限且 `minimum <= maximum`；文本有界。
+  - `validateDataValue` 执行前校验枚举成员、整数性和上下界，失败保留字段路径与 `contract_mismatch`。
+  - `assertSchemaAssignable` 要求目标约束可被实际 schema 证明：枚举子集、整数性、上下界（含枚举推导）和单位一致。
+  - `expressionSchema` 的字面量携带精确枚举、边界和整数性，使派生技能的字面量输入可以满足受约束的契约。
+- `packages/capabilities/src/validation/schema-description.ts`：`describeDataSchema` 在字段行、标量根行、根的说明行和数组元素行追加约束与说明，精确读取披露全部枚举值；`describeSignature` 渲染 `int`、单位、范围和紧凑枚举（最多 8 项，其余以 `|...` 标记并引导读取完整契约），并保持长度上限。
+- `packages/core/src/extensions/capability-provider.ts`：列表签名与 `inputContract` 投影都从同一 schema 渲染。
+- 评审修复：单位在目标契约声明时必须可证明（缺失单位不再被接受）；整数性可从全整数枚举推导；枚举渲染统一使用 JSON 编码避免分隔符歧义；枚举/边界/单位分配性均有正反用例。
+
+**验证。**
+
+- `npm test --workspace @ludens/capabilities`：257/257 通过。
+- `packages/core/test/extensions/capability-provider.test.ts`：17/17 通过，新增「列表签名与精确契约共享约束」用例。
+- `npm test --workspace @ludens/core`：2168/2168 通过；`@ludens/composition`：767/767 通过。
+- `npm run typecheck`：全部 workspace 通过。
+- 覆盖率（capabilities）：`contracts.ts` 100% 行 / 99.38% 分支 / 100% 函数；`schema-description.ts` 100% / 97.65% / 100%。未覆盖分支为防御性回退（重复/空枚举、未知类型分支），已由正反用例覆盖主要路径。
+
+**评审。**
+
+- `code-review` 双轴两轮；修复：字面量枚举与边界推导、整数性从枚举推导、单位可证明性、精确字段路径与消息断言、完整枚举披露、数组元素约束渲染、根说明行、标量根约束渲染、共享枚举格式化、未覆盖函数/分支用例。
+- `codebase-design`：约束是合同上的事实，格式化和校验同源；没有新增游戏专属逻辑或第二套寻址（嵌套约束由字段 schema 承载）。
+- Review rounds: 2；Findings fixed: 12；Remaining findings: none；Final result: PASS。
+
+**遗留 / 待验证。**
+
+- Adapter 契约资产迁入与「契约 vs 读取器」一致性测试在 Adapter 仓完成前保持待验证；K1′ 投影机制在迁移完成前继续可用。
+- 重放 57 个已接纳的 `invalid_input` 需要真实 Adapter 资产；Ludens 侧已保证契约可表达的越界输入在 L6 解析阶段同步失败，不分配执行 ID。

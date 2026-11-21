@@ -105,6 +105,51 @@ test("contract definitions validate exact refs and schemas", () => {
     count: "integer, 0 <= count <= 64",
   });
 
+  const scalarConstrained: SkillDataSchema = {
+    type: "object",
+    fields: {
+      direction: {
+        type: "string",
+        enum: ["N", "S"],
+        description: "compass direction",
+      },
+      distance: {
+        type: "number",
+        integer: true,
+        minimum: 1,
+        maximum: 8,
+        unit: "block",
+      },
+    },
+  };
+  const parsedScalar = readContractDefinition(
+    { ref, input: scalarConstrained, output: stringSchema },
+    ref,
+  );
+  readContractDefinition(
+    { ref, input: { type: "boolean", enum: [true, false] }, output: stringSchema },
+    ref,
+  );
+  readContractDefinition(
+    { ref, input: { type: "null", enum: [null] }, output: stringSchema },
+    ref,
+  );
+  assert.equal(parsedScalar.input.type, "object");
+  if (parsedScalar.input.type === "object") {
+    assert.deepEqual({ ...parsedScalar.input.fields.direction }, {
+      type: "string",
+      enum: ["N", "S"],
+      description: "compass direction",
+    });
+    assert.deepEqual({ ...parsedScalar.input.fields.distance }, {
+      type: "number",
+      integer: true,
+      minimum: 1,
+      maximum: 8,
+      unit: "block",
+    });
+  }
+
   const constraintWideFields = Object.fromEntries(
     Array.from({ length: 33 }, (_, index) => [
       `field${index}`,
@@ -140,6 +185,18 @@ test("contract definitions validate exact refs and schemas", () => {
     ["constraint field name empty", { ref, input: { type: "object", fields: { "": stringSchema } }, output: stringSchema, inputConstraints: { "": "x" } }, "validation_unavailable"],
     ["constraint text not a string", { ref, input: objectSchema, output: stringSchema, inputConstraints: { name: 1 } }, "validation_unavailable"],
     ["constraint text too long", { ref, input: objectSchema, output: stringSchema, inputConstraints: { name: "x".repeat(301) } }, "validation_unavailable"],
+    ["empty enum", { ref, input: { type: "string", enum: [] }, output: stringSchema }, "validation_unavailable"],
+    ["duplicate enum", { ref, input: { type: "string", enum: ["a", "a"] }, output: stringSchema }, "validation_unavailable"],
+    ["enum type mismatch", { ref, input: { type: "string", enum: [1] }, output: stringSchema }, "validation_unavailable"],
+    ["enum too long", { ref, input: { type: "string", enum: Array.from({ length: 65 }, (_, i) => `v${i}`) }, output: stringSchema }, "validation_unavailable"],
+    ["integer on string", { ref, input: { type: "string", integer: true }, output: stringSchema }, "validation_unavailable"],
+    ["non-finite minimum", { ref, input: { type: "number", minimum: Number.POSITIVE_INFINITY }, output: stringSchema }, "validation_unavailable"],
+    ["non-finite maximum", { ref, input: { type: "number", maximum: Number.NaN }, output: stringSchema }, "validation_unavailable"],
+    ["non-boolean integer", { ref, input: { type: "number", integer: "yes" }, output: stringSchema }, "validation_unavailable"],
+    ["minimum above maximum", { ref, input: { type: "number", minimum: 2, maximum: 1 }, output: stringSchema }, "validation_unavailable"],
+    ["empty unit", { ref, input: { type: "number", unit: "  " }, output: stringSchema }, "validation_unavailable"],
+    ["empty description", { ref, input: { type: "boolean", description: "  " }, output: stringSchema }, "validation_unavailable"],
+    ["integer enum with fraction", { ref, input: { type: "number", integer: true, enum: [1.5] }, output: stringSchema }, "validation_unavailable"],
   ];
   for (const [label, value, code] of cases) {
     expectFailure(
@@ -270,6 +327,139 @@ test("concrete input values are validated without coercion", () => {
   );
 });
 
+test("scalar constraints validate values and stay provable", () => {
+  const constrained: SkillDataSchema = {
+    type: "object",
+    fields: {
+      direction: { type: "string", enum: ["N", "NE", "E"] },
+      pitch: {
+        type: "number",
+        unit: "rad",
+        minimum: -1.5708,
+        maximum: 1.5708,
+      },
+      count: { type: "number", integer: true, minimum: 1, maximum: 8 },
+      label: { type: "string", description: "free text" },
+    },
+  };
+  validateDataValue(
+    constrained,
+    { direction: "N", pitch: 0.5, count: 3, label: "x" },
+    "inputs",
+  );
+  const invalid: Array<[string, unknown, string, RegExp]> = [
+    [
+      "enum member",
+      { direction: "S", pitch: 0, count: 1, label: "x" },
+      "inputs.direction",
+      /must be one of/,
+    ],
+    [
+      "below minimum",
+      { direction: "N", pitch: -2, count: 1, label: "x" },
+      "inputs.pitch",
+      /must be at least -1\.5708/,
+    ],
+    [
+      "above maximum",
+      { direction: "N", pitch: 2, count: 1, label: "x" },
+      "inputs.pitch",
+      /must be at most 1\.5708/,
+    ],
+    [
+      "non-integer",
+      { direction: "N", pitch: 0, count: 1.5, label: "x" },
+      "inputs.count",
+      /must be an integer/,
+    ],
+  ];
+  for (const [label, value, path, message] of invalid) {
+    assert.throws(
+      () => validateDataValue(constrained, value, "inputs"),
+      (error: unknown) => {
+        assert.ok(error instanceof SkillValidationFailure, label);
+        const diagnostic = error.diagnostic();
+        assert.equal(diagnostic.path, path, label);
+        assert.match(diagnostic.message, message, label);
+        return true;
+      },
+      label,
+    );
+  }
+
+  assertSchemaAssignable(
+    {
+      type: "number",
+      enum: [3],
+      minimum: 3,
+      maximum: 3,
+      integer: true,
+    },
+    { type: "number", integer: true, minimum: 1, maximum: 8 },
+    "n",
+  );
+  // An integer-valued enum proves integrality and its bounds without explicit
+  // constraints.
+  assertSchemaAssignable(
+    { type: "number", enum: [3] },
+    { type: "number", integer: true, minimum: 1, maximum: 8 },
+    "n",
+  );
+  assertSchemaAssignable(
+    { type: "number", unit: "rad" },
+    { type: "number", unit: "rad" },
+    "n",
+  );
+  assertSchemaAssignable(
+    { type: "string", enum: ["N", "S"] },
+    { type: "string", enum: ["N", "S", "E"] },
+    "s",
+  );
+  expectFailure(
+    () =>
+      assertSchemaAssignable(
+        { type: "string", enum: ["N", "W"] },
+        { type: "string", enum: ["N", "S"] },
+        "s",
+      ),
+    "contract_mismatch",
+    "enum outside the allowed set",
+  );
+  const unprovable: Array<[string, SkillDataSchema, SkillDataSchema]> = [
+    ["integer", numberSchema, { type: "number", integer: true }],
+    ["enum", stringSchema, { type: "string", enum: ["a"] }],
+    [
+      "upper bound",
+      { type: "number", minimum: 0, maximum: 10 },
+      { type: "number", maximum: 8 },
+    ],
+    [
+      "unit",
+      { type: "number", unit: "deg" },
+      { type: "number", unit: "rad" },
+    ],
+    ["missing unit", { type: "number" }, { type: "number", unit: "rad" }],
+    [
+      "enum below bound",
+      { type: "number", enum: [0] },
+      { type: "number", minimum: 1 },
+    ],
+    ["missing lower bound", { type: "number" }, { type: "number", minimum: 1 }],
+    [
+      "enum without numeric members cannot prove a bound",
+      { type: "number", enum: ["x"] },
+      { type: "number", minimum: 1 },
+    ],
+  ];
+  for (const [label, actual, expected] of unprovable) {
+    expectFailure(
+      () => assertSchemaAssignable(actual, expected, "n"),
+      "contract_mismatch",
+      label,
+    );
+  }
+});
+
 test("schema assignability checks arrays, objects, and extras", () => {
   assertSchemaAssignable(stringSchema, stringSchema, "s");
   assertSchemaAssignable(
@@ -386,19 +576,27 @@ test("expression types resolve input, item, call, object, and array values", () 
   );
   assert.deepEqual(
     expressionSchema({ type: "literal", value: null }, flow, "e"),
-    { type: "null" },
+    { type: "null", enum: [null] },
   );
+  // A literal proves its own value, exact bounds and integrality so it can
+  // satisfy a constrained target contract.
   assert.deepEqual(
     expressionSchema({ type: "literal", value: 1 }, flow, "e"),
-    numberSchema,
+    {
+      type: "number",
+      enum: [1],
+      minimum: 1,
+      maximum: 1,
+      integer: true,
+    },
   );
   assert.deepEqual(
     expressionSchema({ type: "literal", value: "x" }, flow, "e"),
-    stringSchema,
+    { type: "string", enum: ["x"] },
   );
   assert.deepEqual(
     expressionSchema({ type: "literal", value: true }, flow, "e"),
-    booleanSchema,
+    { type: "boolean", enum: [true] },
   );
   const objectExpression = expressionSchema(
     {
