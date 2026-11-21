@@ -90,25 +90,8 @@ interface DriverSession {
   heartbeatIntervalMs: number;
   nextHeartbeatAt: number | null;
   pendingSignals: ContextSignal[];
-  pendingExecutions: PendingExecution[];
-  seenExecutionIds: Set<string>;
   runTimestamps: number[];
 }
-
-/** One terminal L4 execution waiting for the Agent's next thinking turn. */
-interface PendingExecution {
-  readonly kind:
-    | "execution_completed"
-    | "execution_failed"
-    | "execution_cancelled";
-  readonly executionId: string;
-  readonly status: string;
-  readonly summary: string;
-  readonly fact: Readonly<Record<string, unknown>>;
-}
-
-const MAX_PENDING_EXECUTIONS = 32;
-const MAX_SEEN_EXECUTIONS = 256;
 
 const defaultTimer: DriverTimer = {
   schedule(delayMs, callback) {
@@ -161,8 +144,6 @@ export function createSessionDriver(
       heartbeatIntervalMs: DEFAULT_IDLE_HEARTBEAT_SECONDS * 1_000,
       nextHeartbeatAt: null,
       pendingSignals: [],
-      pendingExecutions: [],
-      seenExecutionIds: new Set(),
       runTimestamps: [],
       tickChain: undefined,
       lastError: null,
@@ -281,51 +262,6 @@ export function createSessionDriver(
       }
     }
 
-    // A terminal L4 execution is a fact-derived thinking opportunity. It does
-    // not choose a goal: the Agent decides what, if anything, to do with it.
-    const execution = state.pendingExecutions.shift();
-    if (execution !== undefined) {
-      if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
-        state.pendingExecutions.unshift(execution);
-        state.limited = true;
-        return;
-      }
-      state.limited = false;
-      try {
-        await runOnce(sessionKey, {
-          trigger:
-            execution.kind === "execution_completed"
-              ? {
-                  type: "execution_completed",
-                  externalExecutionId: execution.executionId,
-                  result: execution.fact,
-                }
-              : execution.kind === "execution_failed"
-                ? {
-                    type: "execution_failed",
-                    externalExecutionId: execution.executionId,
-                    error: execution.fact,
-                  }
-                : { type: "scheduled", reason: "execution_cancelled" },
-          signals: [
-            signal({
-              sessionKey,
-              kind: execution.kind,
-              source: "execution",
-              summary: `${execution.executionId} ${execution.status}: ${execution.summary}`,
-              createdAt: now,
-            }),
-          ],
-        });
-      } catch (error) {
-        // Keep the fact for a later bounded attempt; the seen set only
-        // suppresses duplicate observer events, not this queue.
-        state.pendingExecutions.unshift(execution);
-        throw error;
-      }
-      return;
-    }
-
     const wakeup = await options.wakeups.read(sessionKey);
     if (wakeup !== null && wakeup.at <= now) {
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
@@ -402,7 +338,6 @@ export function createSessionDriver(
         state.lastRunEndedAt === null
           ? null
           : new Date(state.lastRunEndedAt).toISOString(),
-      pendingExecutions: 0,
       scheduledWakeup: null,
       adapterHealth: health,
     };
@@ -455,18 +390,11 @@ export function createSessionDriver(
               DEFAULT_IDLE_HEARTBEAT_SECONDS) * 1_000);
     }
     const wakeup = await options.wakeups.read(sessionKey);
-    // A terminal execution that arrived during an active Run should get its
-    // own thinking turn soon, not after a full idle heartbeat.
-    const executionDue =
-      state.pendingExecutions.length > 0 && !state.limited;
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     const heartbeatAt = state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY;
     const next = Math.min(wakeupAt, heartbeatAt);
-    const delay = executionDue
-      ? 250
-      : next === Number.POSITIVE_INFINITY
-        ? 30_000
-        : Math.max(1_000, next - now);
+    const delay =
+      next === Number.POSITIVE_INFINITY ? 30_000 : Math.max(1_000, next - now);
     state.cancelTimer = timer.schedule(delay, () => {
       void tick(sessionKey).catch((error: unknown) => {
         state.lastError = error instanceof Error ? error.message : String(error);
@@ -515,63 +443,6 @@ export function createSessionDriver(
         createdAt: clock(),
       })
     );
-  };
-
-  const ingestExecutionEvent = (
-    sessionKey: string,
-    state: DriverSession,
-    event: { readonly kind: string; readonly payload: unknown }
-  ): void => {
-    const payload =
-      typeof event.payload === "object" && event.payload !== null
-        ? (event.payload as Record<string, unknown>)
-        : {};
-    const executionId =
-      typeof payload["executionId"] === "string"
-        ? payload["executionId"]
-        : undefined;
-    if (
-      executionId === undefined ||
-      state.seenExecutionIds.has(executionId)
-    ) {
-      return;
-    }
-    state.seenExecutionIds.add(executionId);
-    if (state.seenExecutionIds.size > MAX_SEEN_EXECUTIONS) {
-      const oldest = state.seenExecutionIds.values().next().value;
-      if (oldest !== undefined) {
-        state.seenExecutionIds.delete(oldest);
-      }
-    }
-    const kind =
-      event.kind === "execution:completed"
-        ? "execution_completed"
-        : event.kind === "execution:failed"
-          ? "execution_failed"
-          : "execution_cancelled";
-    const status =
-      typeof payload["status"] === "string"
-        ? payload["status"]
-        : event.kind.slice("execution:".length);
-    const summary =
-      typeof payload["summary"] === "string"
-        ? payload["summary"]
-        : `${executionId} ${status}`;
-    state.pendingExecutions.push({
-      kind,
-      executionId,
-      status,
-      summary,
-      fact: { executionId, status, summary },
-    });
-    if (state.pendingExecutions.length > MAX_PENDING_EXECUTIONS) {
-      state.pendingExecutions.shift();
-      state.lastError = "pending execution queue overflow; dropped oldest fact";
-    }
-    void tick(sessionKey).catch((error: unknown) => {
-      state.lastError =
-        error instanceof Error ? error.message : String(error);
-    });
   };
 
   const implementation: SessionDriver = {
@@ -628,25 +499,12 @@ export function createSessionDriver(
               state.lastError =
                 error instanceof Error ? error.message : String(error);
             });
-        } else if (
-          event.kind === "execution:completed" ||
-          event.kind === "execution:failed" ||
-          event.kind === "execution:cancelled"
-        ) {
-          ingestExecutionEvent(sessionKey, state, event);
         }
+        // A terminal execution is delivered once by the P6 Notice Bridge:
+        // it persists the notice, publishes the observation, and starts the
+        // wakeup Run itself. The Driver must not turn the same observer event
+        // into a second thinking opportunity.
       });
-      // Replay retained terminal executions so a pause/resume or a late
-      // attach does not lose a fact the runtime already observed.
-      for (const event of port?.observer.history() ?? []) {
-        if (
-          event.kind === "execution:completed" ||
-          event.kind === "execution:failed" ||
-          event.kind === "execution:cancelled"
-        ) {
-          ingestExecutionEvent(sessionKey, state, event);
-        }
-      }
       await missedWakeup(sessionKey, startedAt);
       const record = await options.service.get(sessionKey);
       if (record === null || record.phase !== "running") {

@@ -1,0 +1,432 @@
+# Minecraft 技能契约错配与行动连贯性：根因分析与改进方案
+
+| 项目 | 内容 |
+|---|---|
+| 记录日期 | 2026-11-21（Asia/Shanghai） |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 已完成（Ludens 侧），β–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
+| 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
+| 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
+| 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
+
+本文回答两个问题：
+
+1. 渐进披露的技能契约为什么与运行时校验对不上，导致 Agent 无法正常移动。
+2. 与旧 Curio 相比，Ludens 中 Agent 的行动连贯性为什么差这么多。
+
+方案按 AGENTS.md 的分层给出。每项都标明它属于事实、能力还是执行辅助。目标、方法、顺序与资源投入仍由 Agent 决定。
+
+---
+
+## 0. 摘要
+
+### 0.1 一句话结论
+
+- **契约问题。** Agent 能读到的契约只有字段名和类型。真正决定"合法"的枚举、单位、范围和整数要求，写在 Adapter 的命令式读取器里，并且只在执行被 P6 接纳之后才校验。Adapter 其实已经为每个模板写好了 `inputConstraints`，生产路径却没有任何调用方把它们送到 Agent 面前。结果是 Agent 只能靠失败的执行逐个试出合法值。每次试错都要花掉一整轮 Turn。
+- **连贯性问题。** 旧 Curio 一次 LLM 决策提交一个多步 Activity，外加一个预排的 `next`。思考与身体并行，单步失败先在本地恢复。Ludens 现在对每一个原子动作都要走一遍完整流程：Run 交接结束 → 终态通知 → 新 Turn → 重建上下文 → 重新发现技能和契约 → 再调用 LLM。叠加上下文里没有当前状态快照、同一终态被唤起两次、空闲心跳 120 秒、deliberate 模式粘滞等问题，执行时间只占会话时间的 **0.6%**。
+
+### 0.2 关键数字
+
+| 指标 | `ses_91c12944`（180.7 min） | `ses_34f99073`（9.4 min，最新） |
+|---|---|---|
+| 技能执行次数 / 执行实际耗时 | 143 次 / **69.1 s**（占 0.6%） | 9 次 / 3.6 s |
+| LLM 调用次数 / 总耗时 | 515 次 / **10,341 s**（占 95%） | 68 次 / 168 s |
+| 单次 LLM 调用中位耗时 / 输入 token | 18.5 s / 37.8k（reasoning 开启，输出约 3k） | 2.0 s / 12.3k |
+| 相邻两次执行间隔（中位 / p90） | 40.8 s / 155 s | 11.1 s / 282 s |
+| 每个 `skill__execute` 前的 assistant 消息数（中位 / 均值） | 2 / 3.2 | 3 / 6.2 |
+| Turn 总数 / 其中重复唤起 | 208 / **73**（`execution_*` 第二路，payload 被省略） | 16 / 4 |
+| 等待空闲心跳的时间 | — | **362 s**，占 64% |
+| 位移结果 | 06:40 至 10:47 一直被困在 (-804, 89, -168) 附近约 1 格范围内 | 0 次移动 |
+
+### 0.3 根因总表（按对连贯性的影响排序）
+
+| ID | 根因 | 归属层 | 影响 |
+|---|---|---|---|
+| R1 | 每个 `skill__execute` 返回 `running` 后，Run 都以 `external_handoff` 结束，即使动作只持续 300 ms | Core Agent Loop / P6 | 每个原子动作至少多出 1 个 Turn，以及 2–3 次 LLM 调用 |
+| C1 | 契约 DSL 只有结构。语义约束放在 Adapter 读取器里，不可披露 | L6 契约 / Adapter | 57 次接纳后的 `invalid_input`（占全部 210 次执行的 27%） |
+| C2 | Adapter 的 `inputConstraints` 已存在，但没有生产调用方 | Adapter / Composition | Agent 读不到已经写好的约束 |
+| C3 | 语义校验发生在 P6 接纳之后，结果走异步失败通知 | L4 / Adapter 端口 | 一次参数笔误要花掉一整轮 Turn |
+| R2 | 同一终态经 P6 通知和 Driver 观察者两路唤起 | Composition Driver | 35% 的 Turn 属于重复唤起 |
+| R3 | 上下文没有当前状态快照，`world__status` 还把数小时前的事实标为 `current` | Context / World State | 每次行动前都要查询，并且被旧事实误导 |
+| R4 | 空间感知缺失：`dimension` 未上报，读窗固定在世界原点 ±16 | Adapter / Composition | 看不到方块，找不到目标，`move.travel_to` 使用 0 次 |
+| C4/C5 | 契约读取入口难用（25% 的 `resource__read` 因锚点失败），fast 历史窗口只有 20 条 | Core Resources / Context | 每次行动前平均 1.9 次发现或读契约 |
+| R5 | 文本收尾后的 Turn 要等 120 s 空闲心跳才继续 | Driver | 最新会话 64% 的时间在空等 |
+| R6 | Agent 请求 deliberate 后一直保持 deliberate，事件触发也不回落 | Reasoning mode | 单次调用 18.5 s |
+
+---
+
+## 1. 证据范围与方法
+
+- 读取了 b19 数据目录中全部 27 个核心会话的 `turns.jsonl`、`runs.jsonl`、`executions.jsonl`、`transcript.jsonl` 和 `p6-journal/*.json`，以及 `curio-test-01-2854/llm-traces` 下的 995 次调用（`meta.json` / `input.json` / `output.json`）。
+- 执行结果按 `p6-journal` 的 `lastKnown.summary` 归类，技能 ID 通过 `toolCallId` 关联到 transcript 中的 `skill__execute` 参数。
+- 位置序列取自 `deployment/materials/*.json` 中移动类技能回执的脚位。
+- 时间均为本地时间（UTC+8）。trace 的 `at` 字段是 UTC。
+- 临时分析脚本放在仓库外的 `E:/LudensAgent/_analysis/`（`timeline.py`、`execstats.py`、`gaps.py`、`between.py`），不随本文提交。复现时把会话目录作为参数传入即可。
+- 本次分析没有启动 Minecraft，也没有发起模型调用。
+
+---
+
+## 2. 问题一：渐进披露的契约与运行时校验不一致
+
+### 2.1 现象
+
+全部 b19 会话中，**已被接纳**、随后又被 Adapter 以 `invalid_input` 拒绝的执行共 57 次，占 210 次执行的 27%。下表按字段列出可归类的 54 次（journal 中每条摘要出现两次，已去重）：
+
+| 被拒字段与 Adapter 规则 | 次数 | Agent 读到的契约 |
+|---|---|---|
+| `direction` 必须是 `N, NE, E, SE, S, SW, W, NW` 之一（`move.step`、`move.explore_toward`、`block.excavate`） | 21 | `direction: string` |
+| `block.excavate` 的 `mode` 必须是 `tunnel` 或 `stairs` | 11 | `mode: string` |
+| `look` 的 `pitch` 是弧度，范围 ±π/2；`yaw` 范围 ±4π | 6 + 2 | `pitch: number` |
+| `arrival.kind` 必须是 `exact`、`near` 或 `reach-block` | 4 | `kind: string` |
+| `target.x`、`waypoints[0].x` 必须是整数坐标 | 3 + 1 | `x: number` |
+| `timeoutMs` 必须是 1–8000 的整数 | 3 | `timeoutMs: number` |
+| `target.kind` 必须是 `cell`、`feet` 或 `entity` | 2 | `kind: string` |
+| `maxDrop` 必须是 1–16 的整数 | 1 | `maxDrop: number` |
+
+执行前就被结构校验拒绝的（`contract_mismatch` 和 `skill_not_found`）共约 30 次，其中多数是猜错字段名，例如 `distanceBlocks`、`radius`、`maxSeconds`、`boundary`。
+
+读契约本身也很费劲：
+
+- 242 次 `resource__read` 中，**61 次**（25%）失败，报错为 `capability documents require an exact version/contentHash anchor`。
+- 5 次失败是因为传了 `maxChars`。
+- 若干次是 Agent 自己拼出的 `documentId`，返回 not found。
+- 2 次请求了 `section: unknownFrontierPolicy`，Agent 想读单个字段的说明。
+
+ses_34f99073 是一段典型样本：
+
+- 12:34:18 执行 `look {pitch:30}`，被接纳后失败。
+- 12:34:19 产生一个 `game_event` Turn。
+- 12:34:21 改成 `pitch 0.5236`，执行成功。
+- 12:34:37 又来一个重复的 `execution_failed` Turn。
+- 12:43:22 同一会话里再次执行 `look {pitch:-85}`，又失败。12:34 时学到的"弧度"这条约束已经被挤出了历史窗口。
+
+### 2.2 根因链
+
+**C1 · 契约 DSL 只能表达结构，语义规则写在命令式代码里**
+
+- `SkillDataSchema` 只有 `string | number | boolean | null | array(maxItems) | object(optional, additional)` 这几种。它没有 enum、整数、范围、单位，也没有字段说明（[contracts.ts:19](../../../packages/capabilities/src/validation/contracts.ts#L19)）。
+- 契约投影只描述结构（[schema-description.ts](../../../packages/capabilities/src/validation/schema-description.ts)，[capability-provider.ts:885](../../../packages/core/src/extensions/capability-provider.ts#L885)）。
+- Adapter 的契约资产因此只能写成 `"pitch": {"type": "number"}`，见 `curio-minecraft-adapter/assets/contracts/minecraft-java-1.20.1/look.input.contract.json`。
+- 真正的合法性判断在 Adapter 的读取器里，例如 `src/base/input.ts:122`（整数坐标）、`:166`（枚举）、`src/base/templates.ts:266`（八方位）、`src/base/capability-templates.ts:271/893`。
+
+于是同一份输入有两个校验源。Agent 只能看到其中较宽松的那一个。
+
+**C2 · Adapter 已有语义约束，但没有接到 Agent 能读到的地方**
+
+- Adapter 模板里已经有 `inputConstraints`。例如 `look` 写的是 `yaw: "finite radians"`、`pitch: "radians in [-PI/2, PI/2]"`、`timeoutMs: TIMEOUT(8_000)`，见 `src/base/action-templates.ts:1179`。类型定义在 `src/base/templates.ts:99-115`，注释原话是 "constraints the closed L6 schema cannot express"。
+- 这些约束只会经 `planMinecraftBaseManuals()`（`src/base/manual.ts:202`）进入 B11 操作手册。在 Adapter 和 Ludens 两个仓库里，这个函数**都没有生产调用方**，只在 `src/base/index.ts` 导出。
+- 部署后的 `knowledge.sqlite` 只有 34 篇百科文档，一篇操作手册都没有。
+- 约束是自由文本，已经和读取器不一致：`look.yaw` 写的是 "finite radians"，读取器实际要求 ±4π。
+
+**C3 · 语义校验在 P6 接纳之后执行，一次笔误要花掉一整轮 Turn**
+
+- Adapter 端口在 `invoke()` 里才调用 `validateInputs`，见 `curio-minecraft-adapter/src/operations/port.ts:164-187`。到这一步时，Ludens 已经分配了执行 ID，P6 已经接纳了这次执行。
+- 所以 `skill__execute` 同步返回的是 "is running"，Run 随即以 `external_handoff` 结束（见 R1）。
+- 300 ms 后失败作为终态通知到达，又要经两路唤起（见 R2）。
+- 一个本可以当场返回的字段错误，就这样变成"结束 Run → 新 Turn → 重建上下文 → 至少 1–2 次 LLM 调用"。b19 会话中这类往返共 57 次。
+
+**C4 · 契约读取入口的锚点规则与列表返回的形状不一致**
+
+- `capability__list` 的每一项都给出 `documentRef: {providerId, documentId, version, contentHash}`。
+- `resource__read` 却要求把 `version` 和 `contentHash` 拆成平铺参数。没有拆出来时，模式默认成 `latest`（[resource-tools.ts:431-438](../../../packages/core/src/extensions/resource-tools.ts#L431)），技能 provider 遇到 `latest` 直接拒绝（[capability-provider.ts:1071](../../../packages/core/src/extensions/capability-provider.ts#L1071)）。
+- 实际上 `documentId` 本身就是 `skill.base64(["ns","id","ver","sha256:…"])`，锚点已经编码在里面，要求再传一遍纯属冗余。
+- 61 次失败都是这一个原因。
+
+**C5 · 读到的契约留不住**
+
+- fast profile 的历史窗口是 `maxHistoryMessages 20 / historyRetainMessages 12`，见 [context/types.ts:73](../../../packages/core/src/context/types.ts#L73) 和 profile `curio-test-01.json`。
+- 每次工具调用和它的结果各占一条消息，所以大约 6–8 步之前读到的契约就会被裁掉。
+- 上下文里也没有专门承载"本会话已确认的契约"的位置。
+- 结果：ses_91 的 150 次 `skill__execute` 伴随 124 次 `capability__list` 和 154 次 `resource__read`。每次行动前平均要发现或读契约 1.9 次，大部分是重复读取。
+
+**C6 · 跨来源的标识格式没有对齐**
+
+- 世界事实里实体写作 `minecraft:entity:16369`，而 `item.pickup.entityId` 要求 `number`。
+- 单元格目标要求整数，脚位却是连续坐标。`walk.waypoints` 技能入口拒绝小数，底层动作却接受。
+- 这类"值从哪里来、要怎么转换"的语义，现在没有任何披露。
+
+### 2.3 与"不能正常移动"直接相关、但不属于契约的阻塞
+
+即便契约全部正确，以下问题仍会让移动失败。它们需要在同一批验收中一起处理：
+
+| ID | 现象 | 根因与证据 |
+|---|---|---|
+| S1 | 22 次 `resource__query {source:"spatial"}` 返回 `provider_not_found` | `Host.readEnvironmentIdentity()` 不上报 `dimension`，所以 `spatialFor` 返回 `undefined`（`curio-minecraft-adapter/src/module.ts:1658`，[adapter-module.ts:209](../../../packages/composition/src/adapter-module.ts#L209)）。Adapter 工作区已有未提交的修复 `docs/tasks/environment-dimension-fix.md` |
+| S2 | 修复 S1 之后，读窗仍然覆盖不到角色所在区域 | `DEFAULT_SPATIAL_READ_WINDOW` 是绝对坐标 `[-16,-64,-16]..[16,128,16]`（`src/module.ts:420`），角色却在 x≈-804、z≈-168 |
+| S3 | `item.pickup` 有 15 次 `drop_not_observed` | `world__status` 把 7 小时前（离线区间之前）观测到的掉落物标为 `freshness: current`，Agent 据此去捡已经消失的物品 |
+| S4 | `move.step` 有 15 次 `edge` 停在 0.10 格、16 次 `blocked`；`move.travel_to` 使用 0 次 | 没有空间事实，Agent 无法给出目标坐标，只能用 1–3 格的盲走步。回执没有落点几何，Agent 判断不了是真悬崖还是可以下的台阶。角色在 06:40 至 10:47 一直困在约 1 格范围内（见移动回执位置序列） |
+
+---
+
+## 3. 问题二：行动连贯性
+
+### 3.1 时间都花在哪里
+
+- **ses_91c12944（deliberate 为主）。** Turn 忙碌时间 10,692 s，占会话跨度 10,842 s 的 98.6%。其中 LLM 调用 10,341 s，技能执行只有 69 s。会话在第一次 `reasoning__request_mode` 之后一直保持 `currentReasoningMode: deliberate`，runs 记录里 1563 条是 deliberate、23 条是 fast。每次调用约输出 3k token 的 reasoning，所以中位耗时 18.5 s。
+- **ses_34f99073（fast）。** Turn 忙碌只有 199 s，但有 362 s 在等 3 次 `idle_heartbeat`。Agent 以总结文本收尾、没有发起执行之后，Driver 要等 120 s 才给下一次思考机会。
+- **每个动作的固定开销。** 每个 `skill__execute` 之前中位要 2 条、均值 3.2 条 assistant 消息。典型序列是：读终态或 `skill__result` → `world__status` / `capability__list` / `resource__read` → `skill__execute`。
+
+### 3.2 与旧 Curio 的机制对比
+
+| 维度 | 旧 Curio（`E:/Repos/MinecraftLLM`） | Ludens 当前 | 差距带来的后果 |
+|---|---|---|---|
+| 一次决策提交多少 | 一个 Activity，含 1–6 步并可重复（`repeat ≤ 12`），外加预排的 `next`（`src/mind/prompt.ts:241-253`，`activity.ts:649`） | `skill__execute` 每次只能启动一个技能（工具描述原文 "Start exactly one pinned Skill execution"） | 每个原子动作都要一次 LLM 往返 |
+| 动作粒度 | 常用技能本身就是长委托：`travel_to` 最长 600 s，`gather` 可达 32 个，`explore_toward` 16–512 格（`src/skills/movement/travel-to.ts:95-112`） | 有 `move.travel_to`，但没有空间事实就无法使用，实际都在用 `move.step` | 一次执行平均 0.5 s，之后跟着几十秒思考 |
+| 思考与身体 | 思考异步进行（`mind.ts:2065+`），身体不等。快结束时预先思考下一步（`mind.ts:259, 608-613`）。决策落地后立即 `kick()`（`mind.ts:2308`） | 动作被接纳后 Run 结束；终态到达后才开始新 Turn | 动作和思考严格串行 |
+| 下一步如何启动 | 步骤成功后 `nextStep()` 直接派发，不调用 LLM（`activity.ts:730-748`，`mind.ts:750-783`） | 每一步都要等 LLM | 零中间调用的路径不存在 |
+| 失败处理 | 先本地处理：可选步骤跳过、有证据变化时有界重试、调用已学到的恢复技能，最后才重新规划（`activity.ts:942-1157`，`mind.ts:1729-1816`） | 每次失败都唤起 Agent 两次 | 失败越多越慢 |
+| 每次调用携带的感知 | 完整快照：身边方块、出口、生物、资源方向与距离、身体、背包、当前 Activity、此刻原因（`prompt.ts:904-1013, 1386-1401`） | 只有触发事件，而且 "Payload omitted"。位置、背包和周边都要用工具查 | 每次行动前要做 1–3 次查询 |
+| 参数披露 | 每个技能有 `argsDoc` 和 `validate()`，写明枚举、单位和范围（`src/skills/types.ts:134-160`）。常用动作放在系统提示里，其余按名称查询 | 结构契约要按需读取，语义约束不可见 | 只能靠失败来学习 |
+| 空闲时 | 跑 `glance` 填充动作（`mind.ts:975-987`）；没有活动时立即思考（`mind.ts:591-595`） | 等 120 s 心跳 | 空等 |
+
+旧 Curio 自己也遇到过"工作 8 秒、站着想 9 秒"的问题，后来通过预排 `next` 解决（README.md:212、233）。它在 2026-11-13 的日志中，相邻 Activity 启动间隔中位 17 s，平均每个 Activity 2 步。Ludens 现在的单动作间隔为 40.8 s，而一个动作只相当于旧实现的一个步骤。
+
+### 3.3 根因
+
+**R1 · Run 在每个 `running` 结果上交接结束，没有"短动作同步完成"的路径**
+
+- [agent-loop.ts:873-889](../../../packages/core/src/agent/agent-loop.ts#L873) 的逻辑是：只要工具批次里有任何 `running` 结果，Run 就以 `external_handoff` 结束。
+- `look`、`move.step`、`block.mine` 的实际耗时是 0.2–0.7 s，比一次 LLM 调用短一个数量级，但同样要走 "结束 Run → P6 终态 → 唤起 → 新 Turn"。
+- 新 Turn 的上下文只剩历史窗口。Run 内的工作状态（刚读的契约、刚确认的位置）要么已被裁掉，要么得重新确认。
+
+**R2 · 同一终态被唤起两次**
+
+- P6 Notice Bridge 通过 `wakeup-delivery` 产生 `game_event / execution_*` Turn，消息里带完整摘要。
+- 与此同时，Driver 的 `ingestExecutionEvent` 把同一事件压入 `pendingExecutions`，见 [driver.ts:520-575](../../../packages/composition/src/driver.ts#L520) 和 [driver.ts:284-321](../../../packages/composition/src/driver.ts#L284)，再产生 `execution_failed` / `execution_completed` Turn。这一路的 payload 在上下文里显示为 "Payload omitted"。
+- ses_91 中 208 个 Turn 有 73 个来自第二路。Agent 在输出里多次写出"重复信号，不再回应"，但每次重复仍要花 1 次以上的 LLM 调用和缓存。
+- [动作连贯性方案](../minecraft-action-continuity.md) 批次一已经列出这一项，本文把它提到第一优先级。
+
+**R3 · 每次调用都缺少当前状态快照，已有的事实还会误导**
+
+- `runtime_context` 里只有工具指引和触发事件，没有自身位置、生命、饱食度、背包、手持物、周边方块，也没有正在进行的执行。
+- `world__status` 首页先列出 7 小时前观测到的实体，并标为 `current`。自身事实要翻到第 2 页以后，还要 `context__read` 才能看全。ses_34 在 12:39 用了 4 次调用才拼出背包和饱食度。
+
+**R4 · 没有空间事实，只能盲走一步**
+
+- 原因同 S1、S2。`block.mine` 要求"已观测到的方块和精确坐标"，`move.travel_to` 要求目标坐标，这两个前提在会话里都无法满足。
+- Agent 退回到 `move.step` 和 `block.excavate` 试探。每次失败只得到 `edge`、`blocked` 或 `headroom_blocked`，没有周边几何可以据此修正。
+
+**R5 · 空闲心跳太长，又没有"继续"的表达方式**
+
+- `spec.driver.idleHeartbeatSeconds = 120`。
+- Agent 以文本收尾、没有挂起执行时，Driver 只能等心跳。Agent 有 `session__schedule_wakeup`，但它要自己估一个延迟（ses_34 里选了 60 s），而且没有"立即继续"的语义。
+
+**R6 · 推理模式粘滞，上下文偏大**
+
+- ses_91 在第一次 `reasoning__request_mode` 之后一直是 deliberate：64k 输入预算、reasoning 开启、输出约 3k token。
+- `execution_failed` 的 trigger 默认是 fast（[profiles.ts:190](../../../packages/composition/src/profiles.ts#L190)），但会话级的 `currentReasoningMode` 覆盖了它。
+- 此外，能力列表单页有 4.5–4.9k token（见已知问题文档）。重复列出这些页面会继续推高输入。
+
+---
+
+## 4. 改进方案
+
+### 4.1 设计原则
+
+- 框架提供事实、能力和执行辅助：约束、状态、回执和预校验。Agent 决定做什么、按什么顺序、投入多少。
+- "零中间 LLM 调用"只适用于 **Agent 自己提交**的序列或续接，系统不替 Agent 选择下一步。
+- 所有新增的上下文内容都是动态事实，放在 user message 的 `runtime_context` 里，系统提示保持稳定（AGENTS.md §5）。
+
+### 4.2 契约（K 系列）
+
+| ID | 方案 | 层 / 性质 | 验收 |
+|---|---|---|---|
+| **K1** | **把语义约束做成可声明、可校验的单一来源。** 给 `SkillDataSchema` 的标量加可选字段：`enum`、`integer`、`minimum` / `maximum`、`unit`（例如 `rad`、`block`、`ms`）、`description`（短句，只写事实）。L6 validator 在执行前校验这些字段，`describeDataSchema` 负责渲染。Adapter 把读取器里的规则迁入契约资产，读取器保留作为纵深防御，并加一组**契约与读取器一致性测试**：对每个模板，用契约给出的边界值和越界值驱动读取器，断言两者判断一致 | L6 公共合同 + Adapter 资产；事实 / 约束。**已批准**（D1） | §2.1 表中全部字段都能从 `inputContract` 读到。越界值在 `skill__execute` 同步返回字段级原因，不产生执行 ID。一致性测试覆盖全部 36 个 Base 模板 |
+| K1′ | （K1 获批前的过渡方案）在 `l6-skills` 的 `inputContract` 投影里附加 Adapter 的 `inputConstraints`，标注 `Constraint source: adapter semantic constraint`。它们来自可信包，按精确 SkillRef 绑定。同时修正 `look.yaw` 这类已经与读取器不一致的文本 | Composition / Adapter；事实 | 读到的约束与读取器的一致性测试通过。K1 落地后移除 |
+| **K2** | **把语义校验前移到接纳之前。** `skill__execute` 在 P6 接纳前，通过执行端口的只读 `validateInputs` 接缝调用 Adapter 已有的校验，失败时同步返回 `invalid_input` 和字段路径。这一步不分配执行 ID，不唤起，也不写 journal | L4/P6 端口合同；约束。**已批准**（D2） | 重放 §2.1 的 57 个输入：全部在同一个 Run 内同步拒绝，Turn 数和 Run 数都不增加。已接纳的执行在副作用发生前仍由 Adapter 重新校验 |
+| **K3** | **让读取入口直接接受列表返回的形状。** `resource__read` 接受 `documentRef` 对象原样传入。`documentId` 可以解码出锚点时直接按 exact 读取。报错文本给出正确的调用形状。`capability__list` 的每个技能项增加一行签名，例如 `look(yaw: number rad [-4π,4π], pitch: number rad [-π/2,π/2], timeoutMs?: int ms [1,8000])`，有长度上限，超长时标记截断并引导读取完整契约 | Core Resources；能力。签名扩展属于已知问题文档里的 A-4，现在有证据支持启用 | 重放 61 次锚点失败的请求，全部成功。列表单页 token 增量控制在 15% 以内（按 provider 上报值） |
+| **K4** | **在会话内保留已确认的契约。** `runtime_context` 增加一个动态段"本会话已用技能"，最多 N 项（建议 8）：精确 SkillRef 加签名行，按 `contentHash` 去重，最近使用的排前 | Context；事实 | 同一技能、同一哈希在会话内的重复 `resource__read` 次数降到 ≤ 0.2 次 / 行动 |
+| **K5** | **对齐跨来源的标识格式。** 世界事实为实体提供与技能入参同型的 `entityId` 字段，或者技能接受 `minecraft:entity:N` 形式的引用。契约中注明坐标是整数格还是连续脚位 | Adapter；事实 | 从 `world__status` 读到的实体可以直接用作 `item.pickup` 和 `move.approach` 的输入 |
+
+### 4.3 感知前提（S 系列，与 K 同批验收）
+
+| ID | 方案 | 层 / 性质 |
+|---|---|---|
+| S1 | 合入 Adapter 的 `environment-dimension-fix`，让 `resource__query {source:"spatial"}` 有可用的 provider | Adapter；能力 |
+| S2 | 空间读窗改为相对最近一次观测到的脚位，或者在绑定时按当前脚位设定，并报告窗外和未加载。对应动作连贯性方案批次一的"当前事实" | Adapter / Composition；事实 |
+| S3 | 事实新鲜度考虑在线区间：观测时间早于最近一次离线区间的事实标为 `stale` 或 `unknown`。`world__status` 首页优先列出自身事实 | Cognitive Resources；事实 |
+| S4 | `edge`、`blocked` 回执附带最后确认的脚位、前方格的支撑与净空，以及落差 | Adapter；证据 |
+
+### 4.4 连贯性（P 系列）
+
+| ID | 方案 | 层 / 性质 | 预期收益 |
+|---|---|---|---|
+| **P0** | **终态只唤起一次。** Driver 不再为 P6 已经通知过的终态另起 Turn：要么只保留 P6 这一路，要么用同一个 `executionId + revision` 去重。`unknown` 仍按非终态处理（按动作连贯性方案批次一的约定） | Composition；修复 | Turn 数减少约 35% |
+| **P1** | **短动作在同一 Run 内完成。** `skill__execute` 被接纳后，在一个有界窗口内（默认 1500 ms，由 profile 配置）等待终态。窗口内拿到终态就把结果作为本次工具结果返回，Run 继续，不交接，也不发唤起通知（P6 journal 照常记录 `settled`）。超过窗口才按现有方式交接。取消与超时语义不变 | Core Agent Loop + P6；执行辅助。**已批准**（D3），实施时修订 ADR 0008 的交接约定 | `look`、`move.step`、`block.mine` 这类动作的 Turn 开销降到 0。单动作间隔预计从约 40 s 降到 1 次 LLM 调用的耗时 |
+| **P2** | **每次调用附带当前状态快照。** `runtime_context` 增加有界的事实段：自身脚位、维度、生命、饱食度、手持物、背包摘要、视野内的近处实体（前 N 个）、正在运行的执行及其状态、最近 3 次执行的结论。每项都带 `observedAt` 和在线状态。快照只陈述事实，不给建议，总量 ≤ 600 token；字段由 Adapter 的能力声明决定，不支持的游戏不显示对应字段 | Context / World State；事实。**已批准**（D6） | 每次行动前的查询从 1–3 次降到 0–1 次 |
+| **P3** | **Agent 提交的一次性顺序与续接。** 即动作连贯性方案批次二的顺序入口，再加一个可选的 `next`：Agent 提交的后续委托在前一个委托成功、并且满足它自己声明的前置条件时直接派发；条件为假、未知或失败时停止，并唤起 Agent | L6 + L4；执行辅助（内容由 Agent 编写）。合同按批次二确认 | 成功路径上，步骤之间 LLM 调用为 0 |
+| **P4** | **执行快结束时提前唤起，让思考与执行重叠。** 长委托（`move.travel_to`、`move.explore_toward`）在剩余预算或进度越过阈值时发一次 `important_event` 级别的进度通知。Agent 可以借此提前规划或提交 `next`，也可以忽略。这对应旧 Curio 的 near-end pre-think | P6 / Adapter；事实（进度） | 长委托结束后的空窗被下一次思考覆盖 |
+| **P5** | **空闲续接的语义。** Agent 结束 Turn 时可以用显式的 `continue` 语义表达"继续"。没有挂起执行、也没有显式等待时，Driver 用 10 s 的短心跳（受 `maxRunsPerHour` 约束）代替 120 s。Agent 显式等待时，以 Agent 的 wakeup 为准 | Driver；节奏。**已批准**（D4） | ses_34 中 64% 的空等基本消除 |
+| **P6** | **推理模式回落。** `reasoning__request_mode` 的作用域默认限于当前 Turn。执行事件触发的 Turn 回到 trigger 默认模式，Agent 可以显式续期 | Reasoning；节奏。**已批准**（D5） | 执行反馈类调用的耗时从约 18 s 回到约 2–4 s |
+
+**不采纳的做法。** 系统在失败后自动重试、自动选择替代技能、在空闲时自行安排活动，这些都属于策略，违反 AGENTS.md §2。旧 Curio 的规则型 habit 活动和 filler `glance` 不迁移。本地恢复只能以 Agent 编写的派生技能形式出现。
+
+### 4.5 实施批次
+
+与 [动作连贯性方案](../minecraft-action-continuity.md) 的关系：本文的 P0、K 系列和 S 系列细化了它的批次一；P3 就是它的批次二；它的批次三（Adapter 滚动路线）不变。P1、P2、P4、P5、P6 是新增内容。
+
+| 批次 | 内容 | 依赖 | 说明 |
+|---|---|---|---|
+| **α 快速修复** | P0、K3（读取入口）、K1′、S1、S3 | 无合同变更（K1′ 只扩展投影文本） | 预计直接消除约 35% 的 Turn 和 25% 的读取失败，并让约束可见 |
+| **β 合同变更** | K1、K2、P1、P5、P6 | D1–D5 已批准；实施前提交 D1 的新 ADR 与 ADR 0008 修订 | 消除"试错式学参数"和"短动作交接"两大开销 |
+| **γ 上下文** | P2、K4、S2、S4、K5 | α；D6 已批准 | 让 Agent 不需要查询就能行动 |
+| **δ 编排** | P3、P4，以及动作连贯性方案的批次三 | β、γ | 达到旧 Curio 的多步委托能力，同时保留 Agent 的完整决定权 |
+
+### 4.6 验收指标
+
+用同一地图、同一出生点、同一模型（`deepseek-flash`）和同一 profile，跑两段 30 分钟自驱会话，分别对应改动前后，开启 `debug.llmTrace`。
+
+| 指标 | 当前基线 | α 后目标 | δ 后目标 |
+|---|---|---|---|
+| 接纳后的 `invalid_input` / 100 次执行 | 27 | ≤ 10 | 0（K2 之后应为 0） |
+| 重复唤起的 Turn | 35% | 0 | 0 |
+| `resource__read` 锚点失败 | 25% | 0 | 0 |
+| 每次行动前的发现或读契约次数 | 1.9 | ≤ 1.0 | ≤ 0.3 |
+| 每个 `skill__execute` 之前的 LLM 调用数（中位） | 2–3 | 2 | ≤ 1（Agent 提交的序列内为 0） |
+| 执行间隔中位 | 40.8 s（deliberate）/ 11.1 s（fast） | ≤ 10 s | ≤ 3 s |
+| 执行耗时占会话跨度 | 0.6% | — | ≥ 20% |
+| 等待空闲心跳的时间占比 | 64% | — | ≤ 5% |
+| `move.travel_to` 使用次数，以及实测位移 | 0 / 困在约 1 格范围 | — | ≥ 1 / 位移可以用回执和观察核对 |
+
+每项都要同时核对游戏进展证据：位置、方块和背包回读。调用数变少但游戏没有进展，不算通过。
+
+---
+
+## 5. 已批准决策
+
+2026-11-21，D1–D6 全部按建议采纳。
+
+| ID | 决策 | 结论 | 落地要求 |
+|---|---|---|---|
+| D1 | `SkillDataSchema` 增加 `enum`、`integer`、`minimum` / `maximum`、`unit`、`description` | **采纳**。语义约束是事实，必须与校验同源 | 新增 ADR，说明旧契约兼容（新字段全部可选）；validator 与 `describeDataSchema` 同步支持；Adapter 契约资产迁入规则，并补契约与读取器一致性测试 |
+| D2 | 在 P6 接纳前增加只读的 `validateInputs` 预校验接缝 | **采纳**。只读、无副作用，不改变接纳后的重新校验 | 预校验失败不分配执行 ID、不写 journal、不唤起；接纳后仍在副作用前重新校验 |
+| D3 | 短动作同步窗口（P1） | **采纳**。默认 1500 ms，由 profile 配置 | 修订 ADR 0008，补充"窗口内终态视为同步结果"的证据语义；P6 journal 照常记录 `settled`，取消与超时语义不变 |
+| D4 | 空闲续接（P5） | **采纳**。提供显式 `continue` 语义，默认短心跳 10 s | 仍受 `maxRunsPerHour` 约束；Agent 显式等待时以 Agent 的 wakeup 为准 |
+| D5 | `reasoning__request_mode` 的作用域（P6） | **采纳**。默认限于当前 Turn，Agent 可以续期 | 执行事件触发的 Turn 回到 trigger 默认模式 |
+| D6 | 状态快照（P2）的字段与上限 | **采纳**。≤ 600 token，字段由 Adapter 的能力声明决定 | 不支持的游戏不显示对应字段，不为凑齐 schema 伪造能力（AGENTS.md §4） |
+
+---
+
+## 6. 变更记录
+
+- 2026-11-21 创建。基于 b19 会话日志、LLM trace、执行回执，以及 Adapter 和 Ludens 源码完成根因分析，并与旧 Curio 的机制做了对照。本轮只新增文档。
+- 2026-11-21 D1–D6 按建议批准。更新状态、§4 各项标注与 §5 决策表，β、γ 批次的批准前置条件已解除。本轮仍只改文档。
+- 2026-11-21 补 §7 实施计划。按 α/β/γ/δ 拆成可独立验证和提交的批次，标明每个条目的仓库归属；Adapter 仓条目受阻时在 Ludens 仓保留可验证部分并记录待验证项。
+- 2026-11-21 实施批次 α。P0、K3、K1′（Ludens 投影机制）、S3（离线新鲜度）已完成并验证；前置提交 `811cb4f` 承载原有 `minecraft-autonomy-fix` 改动。验证、评审与遗留项见 §7.7。
+
+---
+
+## 7. 实施计划与进度
+
+### 7.1 仓库归属
+
+本计划涉及两个仓库。Ludens 仓实现框架合同、执行路径、上下文投影和组合接线；`curio-minecraft-adapter` 仓实现 Minecraft 感知、动作语义约束和导航控制。
+
+| 条目 | 主要仓库 | 备注 |
+|---|---|---|
+| P0、K3、K4、P1、P2、P5、P6 | Ludens | 框架与组合行为 |
+| K1 | Ludens（合同 DSL、validator、投影）+ Adapter（契约资产迁入） | 两仓分别验收 |
+| K2 | Ludens（执行端口接缝）+ Adapter（只读校验入口） | 两仓分别验收 |
+| K1′ | Ludens（投影机制）+ Adapter（`inputConstraints` 资产） | 过渡方案，K1 落地后移除 |
+| S1、S2、S4、K5 | Adapter | 需要 Adapter 仓的连接、空间与观察改动 |
+| S3 | Ludens（离线区间新鲜度、`world__status` 投影） | 自身事实优先与 P2 的状态快照一起验证 |
+| P3、P4 | Ludens（L6/L4/P6）+ Adapter（长委托进度） | P3 用批次二合同 |
+
+Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake.ts`、`src/actions/primitives.ts` 等）。在另一贡献者提交前，本计划只读取、不修改该仓；对应条目在进度表中标记为「Adapter 待提交」。
+
+### 7.2 批次 α：快速修复
+
+**范围。** P0、K3、K1′ 的 Ludens 侧、S3 的离线新鲜度。无公共合同破坏性变更；K1′ 只新增可选字段。
+
+| 条目 | 具体修改 | 验收 | 仓库 |
+|---|---|---|---|
+| P0 | 移除 Driver 对 `execution:completed/failed/cancelled` 观察事件的二次唤起（含历史回放与 `pendingExecutions`）。终态只由 P6 Notice Bridge 交付；`unknown` 仍是非终态 | 同一执行终态只产生一个决策 Run；Driver 的负向测试证明观察事件不会自行发起 Run，也不选择目标 | Ludens |
+| K3 | `resource__read` 接受 `capability__list` 返回的 `documentRef` 对象；capability provider 在 `documentId` 已编码精确锚点时按 exact 读取；错误文本给出正确调用形状；`capability__list` 每项增加有界 `signature` | 重放锚点失败请求全部成功；越界/缺锚点的错误可读；签名长度有界，列表页 token 增量在真实会话中复核 | Ludens |
+| K1′ | 合同资产可选 `inputConstraints`；`inputContract` 投影追加 `Constraint source: adapter semantic constraint` 行；字段名必须存在于输入结构 | 投影包含约束文本且顺序稳定；Adapter 资产迁入与读取器一致性测试在 Adapter 仓完成前记为待验证 | Ludens + Adapter |
+| S3 | 世界事实按最近一次已结束的离线区间起点判断：早于该起点的 `known` 事实投影为 `stale`（`reason: offline_gap`），保留 `lastVerifiedAt` | 离线前观测的掉落物在重连后不再是 `current`；在线期间观测的事实保持 `current`；暂停/恢复与进程重启两条路径各自验证 | Ludens |
+| S1 | 合入 Adapter 的维度上报修复 | 空间 provider 可用 | Adapter |
+
+**α 完成条件。** 上述 Ludens 部分实现并通过定向测试与 `code-review`；Adapter 部分有明确待验证记录；文档进度同步。
+
+### 7.3 批次 β：合同变更
+
+**范围。** K1（Ludens 侧 DSL、validator、投影）、K2（只读预校验接缝，Ludens 侧）、P1、P5、P6。实施前新增 D1 的 ADR 并修订 ADR 0008。
+
+| 条目 | 具体修改 | 验收 |
+|---|---|---|
+| K1 | `SkillDataSchema` 增加可选 `enum`、`integer`、`minimum`、`maximum`、`unit`、`description`；validator 执行前校验；`describeDataSchema` 与签名同步渲染 | 旧契约兼容；越界在同步路径返回字段级原因；Adapter 资产迁入后的一致性测试 |
+| K2 | 执行端口增加只读 `validateInputs`；`skill__execute` 在接纳前预校验，失败不分配执行 ID、不写 journal、不唤起 | 重放 57 个无效输入，Turn/Run 数不增加 |
+| P1 | `skill__execute` 接纳后在 profile 配置的窗口（默认 1500 ms）等待终态，窗口内作为同步工具结果返回 | 短动作 Turn 开销为 0；超时与取消语义不变 |
+| P5 | 显式 `continue` 语义与 10 s 短心跳，仍受 `maxRunsPerHour` 约束 | 空等占比下降，且心跳文本只含事实 |
+| P6 | `reasoning__request_mode` 默认只作用于当前 Turn，可显式续期 | 执行事件触发的 Turn 回到 trigger 默认模式 |
+
+### 7.4 批次 γ：上下文
+
+**范围。** P2、K4、S3 的自身事实优先、S2/S4/K5 的 Adapter 侧。P2 的动态状态快照取代在 `world__status` 首页做启发式排序。
+
+### 7.5 批次 δ：编排
+
+**范围。** P3、P4 与动作连贯性方案批次三。P3 合同按批次二确认，步骤间不做 LLM 调用，失败与未知状态停止派发。
+
+### 7.6 进度
+
+| 批次 | 状态 | 说明 |
+|---|---|---|
+| α | 已完成（Ludens 侧）；Adapter 项待验证 | 前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
+| β | 待开始 | 前置：D1 ADR、ADR 0008 修订 |
+| γ | 待开始 | 前置：α |
+| δ | 待开始 | 前置：β、γ |
+
+### 7.7 批次记录
+
+#### α（2026-11-21）
+
+**前置提交。** `811cb4f fix(minecraft): restore capability availability and execution facts`。工作区原有 19 个文件的未提交改动（来自 `minecraft-autonomy-fix.md`）先经定向测试、全 workspace 类型检查，再单独提交，避免与本批混杂。
+
+**实际修改（Ludens）。**
+
+- P0：`packages/composition/src/driver.ts` 移除观察事件触发的终态二次唤起（`pendingExecutions`、`seenExecutionIds`、`ingestExecutionEvent`、观察历史回放与 250 ms 加速）；终态只经 P6 Notice Bridge。心跳事实里不再保留已死的 `pendingExecutions` 字段。
+- K3：`resource__read` 接受 `capability__list` 的 `documentRef` 原样传入，同时保留平铺 `providerId`/`documentId`；capability provider 对 `documentId` 中已编码的精确锚点直接按 exact 读取；与编码身份不符的 version/contentHash 返回 `resource_version_changed` 并给出 `documentRef` 调用形状；`capability__list` 新增有界 `signature`（结构字段、类型、可选性、数组上限，≤300 字符，超长以 `(truncated; read inputContract)` 结尾）。工具 schema 用开放对象承载 `documentRef`，避免推高工具 schema 预算；列表中的契约解析并发进行，解析失败不缓存，读取完成后再检查取消。
+- K1′（机制）：合同资产新增可选 `inputConstraints`；只有存在于输入结构的顶层字段才被接受；`inputContract` 投影在结构行后追加 `Constraint source: adapter semantic constraint` 与按字段名排序的约束文本。
+- S3（离线新鲜度）：`createWorldStateResourceProvider` 接受每次读取时解析的 `offlineSince`；早于最近一次已结束离线区间起点的 `known` 事实投影为 `stale`（`reason: offline_gap`），保留 `lastVerifiedAt`；无断言时退回状态自身的验证时间（与 cognitive-resources 共用 `latestAssertionTime`）。`session-service` 从当前持久化记录解析离线起点（只取已结束区间），经 `session-runtime`、`cognition` 传入。`recordRunFinished` 现在把 Run 结束记为最后一次在线观测点，使进程重启后的离线区间起点晚于本次运行中观测的事实。
+
+**验证。**
+
+- `npm run typecheck`：8 个 workspace 全部通过。
+- `npm test --workspace @ludens/core`：2166/2166 通过。
+- `npm test --workspace @ludens/composition`：765/765 通过。
+- `npm test --workspace @ludens/capabilities`：252/252 通过。
+- 定向：`packages/core/test/extensions/*.test.ts`（290）、`packages/core/test/runtime/live-skill-execution.test.ts`、`packages/capabilities/test/contract-dataflow.test.ts`、`packages/composition/test/driver.test.ts`、`session-service.test.ts`。
+- 新增/更新的关键用例：Driver 负向测试（观察终态不发起 Run）；capability 列表签名与 `documentRef` 读取；编码 `documentId` 的 latest 读取；锚点不匹配的可读错误；契约解析失败后可重试且长签名截断有指引；`inputConstraints` 投影与非法约束；离线前后 `world__status` 的 `known → stale` 转变（暂停/恢复、进程重启、开放区间被忽略、无断言退回验证时间四条路径）；核心 runtime 的 encoded-anchor 行为更新。
+
+**评审。**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: new shared/public contract fields (ContractDefinition.inputConstraints, CapabilityDescriptor.signature, SkillDiscoveryItem.inputContract, OfflineSinceResolver) and cross-layer wiring
+- Review rounds: 4
+- Findings fixed: 28
+- Remaining findings: none
+- Final result: PASS
+```
+
+- 第 1 轮（双轴）：P0 满足；K3/K1′/S3 实现正确。修复错位注释、S3 组合接线缺失测试、契约解析失败被永久缓存、离线时间只取断言、开放离线区间被当作已结束、心跳死字段、重复三元表达式、重复离线类型。
+- 第 2 轮（双轴）：新增取消后复查、并发签名解析、共享 `latestAssertionTime`、契约解析失败不缓存、锚点不匹配可读错误、签名截断指引、`recordRunFinished` 记录在线观测点；补暂停/恢复、进程重启、开放区间、无断言、解析重试、长签名测试。
+- 第 3 轮（双轴）：验证上述修复；补约束解析边界用例、`describeSignature` 非对象/无上限数组用例、离线验证时间的 current/historical/stale 回退用例；修正文档状态与变更记录。
+- 第 4 轮（双轴）：错误文本给出 `documentRef` 对象形状并有文本断言；进程重启用例显式调用 `recordRunFinished` 并断言 `lastObservedAt`；签名截断不拆分代理对。双轴均给出 PASS。
+- `codebase-design`：接口增量都是单个可选事实，没有新增第二套寻址或游戏专属逻辑；`OfflineSinceResolver` 由组合层注入，core 不依赖会话存储；`inputConstraints` 是过渡事实，K1 落地后移除。结论为职责内聚、依赖方向正确、无多余抽象。
+
+**覆盖率（改动模块）。**
+
+- capabilities：`contracts.ts` 100% 行 / 100% 分支 / 100% 函数；`schema-description.ts` 100% / 100% / 100%；`discovery/projection.ts` 100% / 98.92% / 100%。
+- core extensions：`capability-provider.ts` 98.57% / 97.15% / 100%；`resource-tools.ts` 99.74% / 95.83% / 100%；`cognitive-resource-mapping.ts` 100% / 98.35% / 100%；`world-state-resource-provider.ts` 100% / 100% / 100%；`validation.ts` 98.45% / 98.92% / 100%。
+- composition：`driver.ts` 93.99% / 93.83% / 74.36%；`cognition.ts` 95.12% / 79.25% / 84.62%；`session-runtime.ts` 96.57% / 93.53% / 86.84%；`session-service.ts` 96.26% / 90.59% / 89.58%。
+- 未覆盖项均为原有的防御与错误路径（如执行绑定校验分支、旧 profile 采用、工具 schema 失败分支）；本批新增和修改的分支有定向用例。
+
+**遗留 / 待验证。**
+
+- K3 的列表页 token 增量（≤15%）与 61 次锚点失败重放需要在真实会话按 provider 上报值复核；α 的签名只含结构，语义约束经 `inputContract` 精确读取，K1 再并入签名。锚点不匹配与缺锚点的错误文本已有定向测试，真实会话复读待做。
+- K1′ 目前只接受顶层字段约束；`target.x`、`waypoints[0].x` 这类嵌套约束由 K1 的结构化字段承载。Adapter 契约资产迁入与读取器一致性测试在 Adapter 仓完成前保持待验证。
+- S3 的「`world__status` 首页优先列出自身事实」推迟到 γ 的 P2 状态快照；当前生产装配未使用 `createWorldStateContextPort`，不存在 P3/P7 新鲜度分歧。
+- S1（Adapter 维度上报）与 S2/S4/K5 属 Adapter 仓；该仓当前有未提交工作，本批不修改。

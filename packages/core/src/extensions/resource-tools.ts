@@ -331,15 +331,39 @@ function queryArgs(
   };
 }
 
-function refFromArgs(args: Record<string, unknown>): ResourceRef {
+/**
+ * Accept either the flat `providerId`/`documentId` form or the `documentRef`
+ * object returned by `capability__list` as-is. Explicit flat fields win so a
+ * caller can add a section or override an anchor without rebuilding the ref.
+ */
+function stringField(
+  args: Record<string, unknown>,
+  nested: Record<string, unknown> | undefined,
+  key: string
+): string | undefined {
+  const value = args[key];
+  if (typeof value === "string") {
+    return value;
+  }
+  const nestedValue = nested?.[key];
+  return typeof nestedValue === "string" ? nestedValue : undefined;
+}
+
+function refFromArgs(args: Record<string, unknown>): ResourceRef | undefined {
+  const nested = isRecord(args.documentRef) ? args.documentRef : undefined;
+  const providerId = stringField(args, nested, "providerId");
+  const documentId = stringField(args, nested, "documentId");
+  if (providerId === undefined || documentId === undefined) {
+    return undefined;
+  }
+  const version = stringField(args, nested, "version");
+  const contentHash = stringField(args, nested, "contentHash");
   return {
-    providerId: args.providerId as string,
-    documentId: args.documentId as string,
-    ...(typeof args.version === "string" ? { version: args.version } : {}),
+    providerId,
+    documentId,
+    ...(version === undefined ? {} : { version }),
     ...(typeof args.section === "string" ? { section: args.section } : {}),
-    ...(typeof args.contentHash === "string"
-      ? { contentHash: args.contentHash }
-      : {}),
+    ...(contentHash === undefined ? {} : { contentHash }),
   };
 }
 
@@ -428,6 +452,17 @@ async function handleRead(
   }
   const call = service.createCallContext(context.signal);
   const ref = refFromArgs(args);
+  if (ref === undefined) {
+    return {
+      status: "failed",
+      content:
+        "resource__read requires either documentRef {providerId, documentId, version?, contentHash?} from capability__list or providerId plus documentId",
+      metadata: {
+        toolName: "resource__read",
+        errorCode: "invalid_input",
+      },
+    };
+  }
   const anchored =
     ref.version !== undefined || ref.contentHash !== undefined;
   const mode =
@@ -619,6 +654,9 @@ const READ_PARAMETERS: Record<string, unknown> = {
   properties: {
     providerId: { type: "string", maxLength: 2_000 },
     documentId: { type: "string", maxLength: 2_000 },
+    // Accepted as-is from capability__list; the flat fields stay for explicit
+    // reads. The object is intentionally open so its schema costs no budget.
+    documentRef: { type: "object" },
     version: { type: "string", maxLength: 2_000 },
     section: { type: "string", maxLength: 2_000 },
     contentHash: { type: "string", maxLength: 2_000 },
@@ -628,7 +666,6 @@ const READ_PARAMETERS: Record<string, unknown> = {
     },
     cursor: { type: "string", maxLength: 64_000 },
   },
-  required: ["providerId", "documentId"],
   additionalProperties: false,
 };
 
@@ -673,7 +710,7 @@ export function createResourceTools(
     {
       name: "resource__read",
       description:
-        "Read one previously discovered document or skill section by providerId and documentId. Defaults to exact when version or contentHash is provided, otherwise latest; an explicit mode always wins.",
+        "Read one discovered document or Skill section. Pass documentRef from capability__list unchanged, or providerId plus documentId. A capability documentId encodes its exact anchor. Add section: \"inputContract\" for a Skill's input fields.",
       parameters: READ_PARAMETERS,
       category: "knowledge",
       executionMode: "immediate",

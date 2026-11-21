@@ -355,6 +355,23 @@ function intervalEnd(
   );
 }
 
+/**
+ * A fact observed before the most recent ended offline interval could not be
+ * observed during that gap. Reads project it as stale instead of current. An
+ * open interval describes the present, not a completed gap.
+ */
+function latestOfflineStart(
+  intervals: readonly TimeInterval[]
+): number | undefined {
+  for (let index = intervals.length - 1; index >= 0; index -= 1) {
+    const interval = intervals[index];
+    if (interval !== undefined && interval.to !== undefined) {
+      return interval.from;
+    }
+  }
+  return undefined;
+}
+
 function sessionFactSignal(input: {
   readonly sessionKey: string;
   readonly kind: "offline" | "paused" | "reconnected";
@@ -1027,6 +1044,12 @@ export function createSessionService(
           game: { gameId: moduleEntry.gameId },
         },
         gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
+        offlineSince: async () => {
+          const current = await states.get(record.sessionKey);
+          return current === null
+            ? undefined
+            : latestOfflineStart(current.offlineIntervals);
+        },
         host,
         leaseManager: createLeaseManager(host),
         stores: options.stores,
@@ -2126,11 +2149,11 @@ export function createSessionService(
 
     async recordRunFinished(sessionKey) {
       const record = await recordFor(sessionKey);
-      await states.save({
-        ...record,
-        lastRunEndedAt: clock(),
-        updatedAt: clock(),
-      });
+      // A finished Run is the last point at which the Session is known to
+      // have been online and observing. Later offline intervals start here,
+      // so facts observed during the Run stay current until re-observation.
+      const at = clock();
+      await states.save(recordedAt(record, { lastRunEndedAt: at }, at));
       const session = live.get(sessionKey);
       if (session?.learning !== undefined) {
         await session.learning.hub.observe(sessionKey, {

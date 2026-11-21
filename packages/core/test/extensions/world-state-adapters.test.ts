@@ -726,6 +726,110 @@ test("P7 world-state provider returns a valid resource result and forwards curso
   );
 });
 
+test("facts observed before the latest offline gap project as stale", async () => {
+  const known = stateItem({
+    status: "known",
+    value: { type: "number", value: 20, unit: "hp" },
+    origin: "observed",
+    freshness: { status: "recent", verifiedAt: 1_000 },
+    confidence: { kind: "numeric", value: 0.9 },
+    evidenceRefs: [],
+    assertions: [
+      assertionRef("obs-1", "observed", {
+        type: "number",
+        value: 20,
+        unit: "hp",
+      }),
+    ],
+  });
+  const call = {
+    access: TEST_ACCESS,
+    generation: 1,
+    requestId: "req-offline",
+    signal: new AbortController().signal,
+    limits: {
+      maxProviders: 4,
+      maxConcurrent: 2,
+      maxItems: 12,
+      maxContentChars: 8_000,
+      maxResponseBytes: 32_000,
+      maxReadChars: 4_000,
+      timeoutMs: 1_000,
+    },
+  };
+  const readAt = async (offlineSince: number | undefined) => {
+    const provider = createWorldStateResourceProvider({
+      provider: fakeDomainProvider(queryResult([known])),
+      world: WORLD,
+      scope: SCOPE,
+      clock: () => 1_700,
+      ...(offlineSince === undefined
+        ? {}
+        : { offlineSince: () => offlineSince }),
+    });
+    const result = await provider.getCurrentState({ query: "" }, call);
+    assert.equal(result.entries.length, 1);
+    return result.entries[0]!;
+  };
+
+  const stale = await readAt(1_001);
+  assert.equal(stale.freshness, "unknown");
+  assert.equal(stale.metadata?.stateStatus, "stale");
+  assert.equal(stale.metadata?.reason, "offline_gap");
+  assert.equal(stale.metadata?.lastVerifiedAt, 1_000);
+  assert.match(stale.content, /20 hp/);
+
+  const current = await readAt(999);
+  assert.equal(current.freshness, "recent");
+  assert.equal(current.metadata?.stateStatus, "known");
+
+  const noGap = await readAt(undefined);
+  assert.equal(noGap.freshness, "recent");
+  assert.equal(noGap.metadata?.stateStatus, "known");
+
+  // A projected known state without assertions still states when it was
+  // verified; a gap after that time makes it stale for every freshness form
+  // that carries a verification time.
+  const fallbackFreshness = [
+    { status: "recent", verifiedAt: 1_000 },
+    { status: "current", verifiedAt: 1_000 },
+    { status: "historical", recordedAt: 1_000 },
+    { status: "stale", lastVerifiedAt: 1_000 },
+  ] as const;
+  for (const freshness of fallbackFreshness) {
+    const withoutAssertions = createWorldStateResourceProvider({
+      provider: fakeDomainProvider(
+        queryResult([
+          stateItem({
+            status: "known",
+            value: { type: "number", value: 1 },
+            origin: "observed",
+            freshness,
+            confidence: { kind: "unknown" },
+            evidenceRefs: [],
+            assertions: [],
+          }),
+        ])
+      ),
+      world: WORLD,
+      scope: SCOPE,
+      clock: () => 1_700,
+      offlineSince: () => 1_001,
+    });
+    const fallback = await withoutAssertions.getCurrentState(
+      { query: "" },
+      call
+    );
+    assert.equal(
+      fallback.entries[0]?.metadata?.stateStatus,
+      "stale",
+      freshness.status
+    );
+    assert.equal(fallback.entries[0]?.metadata?.reason, "offline_gap");
+    assert.equal(fallback.entries[0]?.metadata?.lastVerifiedAt, 1_000);
+  }
+});
+
 test("P7 world-state provider explains an empty lexical match", async () => {
   const captured = {
     inputs: [] as WorldStateQuery[],

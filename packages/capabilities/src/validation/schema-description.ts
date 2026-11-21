@@ -101,3 +101,33 @@ export function describeDataSchema(schema: SkillDataSchema): string[] {
   describeNested(schema, "", lines);
   return lines;
 }
+
+function signatureType(schema: SkillDataSchema): string {
+  if (schema.type === "array") {
+    return `array<${signatureType(schema.items)}>${
+      schema.maxItems === undefined ? "" : `[max ${schema.maxItems}]`
+    }`;
+  }
+  // A nested object stays compact here; its fields are in the exact contract.
+  return schema.type === "object" ? "object" : schema.type;
+}
+
+/**
+ * One-line field signature for a trusted input contract. It is derived from
+ * the same schema the validator uses and keeps only what a caller needs to
+ * choose a Skill and its top-level fields. Nested structures collapse to
+ * `object`; the exact contract read remains authoritative.
+ */
+export function describeSignature(schema: SkillDataSchema): string {
+  if (schema.type !== "object") {
+    return signatureType(schema);
+  }
+  return Object.entries(schema.fields)
+    .map(
+      ([name, field]) =>
+        `${name}${isOptionalField(schema, name) ? "?" : ""}: ${signatureType(
+          field,
+        )}`,
+    )
+    .join(", ");
+}

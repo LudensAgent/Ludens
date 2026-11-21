@@ -78,6 +78,7 @@ const MAX_CURSOR_CHARS = 2_000;
 const MAX_CAPABILITY_ITEMS = 256;
 const MAX_DESCRIPTOR_NAME_CHARS = 200;
 const MAX_DESCRIPTOR_DESCRIPTION_CHARS = 2_000;
+const MAX_DESCRIPTOR_SIGNATURE_CHARS = 400;
 const MAX_ISSUES_PER_RESULT = 16;
 const MAX_IDENTITY_FIELD_CHARS = 2_000;
 const MAX_ISSUE_CODE_CHARS = 200;
@@ -1088,6 +1089,16 @@ export function parseCapabilityDescriptor(
         "capability descriptor.description is too long"
       );
     }
+    if (
+      value.signature !== undefined &&
+      (!isNonEmptyString(value.signature) ||
+        value.signature.length > MAX_DESCRIPTOR_SIGNATURE_CHARS)
+    ) {
+      throw invalidResult(
+        label,
+        "capability descriptor.signature must be a bounded non-empty string"
+      );
+    }
     if (value.tags !== undefined) {
       if (
         !Array.isArray(value.tags) ||
@@ -1167,6 +1178,9 @@ export function parseCapabilityDescriptor(
       providerId: provider.id,
       name: value.name as string,
       description: value.description as string,
+      ...(value.signature === undefined
+        ? {}
+        : { signature: value.signature as string }),
       kind: value.kind as CapabilityDescriptor["kind"],
       availability: value.availability as ToolAvailability,
       ...(value.version === undefined

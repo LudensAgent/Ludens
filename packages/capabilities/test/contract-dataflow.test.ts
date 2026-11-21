@@ -86,6 +86,40 @@ test("contract definitions validate exact refs and schemas", () => {
   );
   assert.equal(valid.ref.id, "fixture.contract");
   assert.equal(valid.input.type, "object");
+  assert.equal(valid.inputConstraints, undefined);
+
+  const constrained = readContractDefinition(
+    {
+      ref,
+      input: objectSchema,
+      output: stringSchema,
+      inputConstraints: {
+        name: "non-empty text",
+        count: "integer, 0 <= count <= 64",
+      },
+    },
+    ref,
+  );
+  assert.deepEqual({ ...constrained.inputConstraints }, {
+    name: "non-empty text",
+    count: "integer, 0 <= count <= 64",
+  });
+
+  const constraintWideFields = Object.fromEntries(
+    Array.from({ length: 33 }, (_, index) => [
+      `field${index}`,
+      stringSchema,
+    ]),
+  );
+  const constraintWideSchema: SkillDataSchema = {
+    type: "object",
+    fields: constraintWideFields,
+  };
+  const longField = "x".repeat(129);
+  const longNameSchema: SkillDataSchema = {
+    type: "object",
+    fields: { [longField]: stringSchema },
+  };
 
   const cases: Array<[string, unknown, string]> = [
     ["non-object", [], "validation_unavailable"],
@@ -96,6 +130,16 @@ test("contract definitions validate exact refs and schemas", () => {
     ["bad optional", { ref, input: { type: "object", fields: { a: stringSchema }, optional: ["b"] }, output: stringSchema }, "validation_unavailable"],
     ["bad additional", { ref, input: { type: "object", fields: {}, additional: 1 }, output: stringSchema }, "validation_unavailable"],
     ["bad maxItems", { ref, input: { type: "array", items: stringSchema, maxItems: 0 }, output: stringSchema }, "validation_unavailable"],
+    ["constraint on unknown field", { ref, input: objectSchema, output: stringSchema, inputConstraints: { missing: "x" } }, "validation_unavailable"],
+    ["constraint text empty", { ref, input: objectSchema, output: stringSchema, inputConstraints: { name: "  " } }, "validation_unavailable"],
+    ["constraint on non-object input", { ref, input: stringSchema, output: stringSchema, inputConstraints: { name: "x" } }, "validation_unavailable"],
+    ["unknown contract field", { ref, input: objectSchema, output: stringSchema, inputConstraint: {} }, "validation_unavailable"],
+    ["constraints not an object", { ref, input: objectSchema, output: stringSchema, inputConstraints: [] }, "validation_unavailable"],
+    ["too many constraints", { ref, input: constraintWideSchema, output: stringSchema, inputConstraints: Object.fromEntries(Object.keys(constraintWideFields).map((key) => [key, "x"])) }, "validation_unavailable"],
+    ["constraint field name too long", { ref, input: longNameSchema, output: stringSchema, inputConstraints: { [longField]: "x" } }, "validation_unavailable"],
+    ["constraint field name empty", { ref, input: { type: "object", fields: { "": stringSchema } }, output: stringSchema, inputConstraints: { "": "x" } }, "validation_unavailable"],
+    ["constraint text not a string", { ref, input: objectSchema, output: stringSchema, inputConstraints: { name: 1 } }, "validation_unavailable"],
+    ["constraint text too long", { ref, input: objectSchema, output: stringSchema, inputConstraints: { name: "x".repeat(301) } }, "validation_unavailable"],
   ];
   for (const [label, value, code] of cases) {
     expectFailure(

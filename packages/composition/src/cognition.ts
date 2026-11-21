@@ -76,7 +76,10 @@ import {
   type LearningEvidenceReader,
 } from "@ludens/core/extensions";
 import type { ContextPorts } from "@ludens/core/context";
-import type { ResourceProvider } from "@ludens/core/extensions";
+import type {
+  OfflineSinceResolver,
+  ResourceProvider,
+} from "@ludens/core/extensions";
 import type { RegisteredTool } from "@ludens/core/tools";
 
 export interface CognitionSpatialOptions {
@@ -105,6 +108,11 @@ export interface CognitionOptions {
   readonly spatial?: CognitionSpatialOptions;
   /** Trusted module states supplied by the caller; never inferred here. */
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
+  /**
+   * Start of the Session's most recent offline interval, resolved per read.
+   * World facts verified before it are projected as stale.
+   */
+  readonly offlineSince?: OfflineSinceResolver;
   readonly clock?: () => number;
 }
 
@@ -291,6 +299,9 @@ export async function createCognitionLayer(
         world: worldIdentity,
         scope: options.scope,
         clock,
+        ...(options.offlineSince === undefined
+          ? {}
+          : { offlineSince: options.offlineSince }),
       })
     );
   }

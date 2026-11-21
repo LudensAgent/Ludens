@@ -609,6 +609,7 @@ export function toDiscoveryItem(
     candidate: candidateOf(entry),
     owner: ownerOf(entry),
     documentId: encodeSkillDocumentId(entry.ref),
+    inputContract: entry.definition.inputContract,
     ...(createdAt === undefined ? {} : { createdAt }),
   };
 }
