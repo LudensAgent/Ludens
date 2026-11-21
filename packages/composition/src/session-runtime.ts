@@ -759,6 +759,7 @@ export async function createSessionRuntime(
       preloadedPackageIds: ["skill-access"],
       residentToolNames: [
         "skill__execute",
+        "skill__sequence",
         "skill__status",
         "skill__cancel",
         "skill__result",
@@ -878,6 +879,8 @@ export async function createSessionRuntime(
           resolve: {
             resolve: (ref, inputs, env) =>
               skills.resolver.resolve(ref, inputs, env),
+            resolveSequence: (plan, env) =>
+              skills.resolver.resolveSequence(plan, env),
           },
           environmentFor: envFor,
           ...(input.shortActionWaitMs === undefined

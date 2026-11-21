@@ -11,6 +11,7 @@ export {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
 } from "@ludens/core/skill-execution/types.ts";
 export type {
@@ -22,9 +23,13 @@ export type {
 } from "@ludens/core/skill-execution/types.ts";
 export {
   canonicalJson,
+  readSkillSequenceArguments,
   readSkillStartArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
 export type {
+  SkillSequenceArguments,
+  SkillSequenceLimits,
+  SkillSequenceStepArguments,
   SkillStartArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
 export {

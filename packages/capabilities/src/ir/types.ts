@@ -91,6 +91,13 @@ export interface SkillIfNode {
   readonly then: SkillIrNode;
   readonly else?: SkillIrNode;
   readonly unknown?: SkillIrNode;
+  /**
+   * Stop the enclosing sequence when the condition is false. Defaults to
+   * continuing with the next sequence step.
+   */
+  readonly onFalse?: "continue" | "stop";
+  /** Stop the enclosing sequence when the condition is unknown. */
+  readonly onUnknown?: "continue" | "stop";
 }
 
 export interface SkillForeachNode {

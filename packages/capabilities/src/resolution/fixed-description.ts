@@ -23,7 +23,10 @@ import type {
 import type { SkillIrDocument, SkillIrNode } from "@ludens/capabilities/ir/types";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
 import type { ContractRef } from "@ludens/capabilities/registry";
-import { deepFreeze } from "@ludens/capabilities/registry/identity";
+import {
+  deepFreeze,
+  skillRefKey,
+} from "@ludens/capabilities/registry/identity";
 import type {
   SkillClosureNode,
   SkillClosureResult,
@@ -250,6 +253,207 @@ export function computeFixedDescriptionFingerprint(
  * description except itself; inputs/environment/grant/budget are invocation
  * data and never enter a SkillDefinition or content hash.
  */
+export const SEQUENCE_NAMESPACE = "ludens.sequence" as const;
+export const SEQUENCE_VALIDATOR_ID = "ludens.sequence" as const;
+export const SEQUENCE_VALIDATOR_VERSION = "1" as const;
+
+export interface BuildSequenceFixedDescriptionInput {
+  readonly planId: string;
+  readonly ir: SkillIrDocument;
+  readonly closures: readonly Extract<SkillClosureResult, { status: "valid" }>[];
+  readonly inputs: unknown;
+  readonly environment: {
+    readonly actualGameVersion: GameVersion;
+    readonly environmentRevision: string;
+    readonly allowedNamespaces: readonly string[];
+  };
+  readonly authorization: {
+    readonly grantRef: string;
+    readonly allowedNamespaces: readonly string[];
+  };
+  readonly budgetRequest: StaticBudgetRequest;
+  readonly budgetGrant: StaticBudgetGrant;
+  readonly maxDepth: number;
+  readonly callSites: number;
+}
+
+function sequenceHash(value: unknown): string {
+  return createHash("sha256")
+    .update(canonicalizeJson(value, "sequence"), "utf8")
+    .digest("hex");
+}
+
+/**
+ * Build the fixed description for a trusted one-shot sequence. The root is a
+ * synthetic derived node whose IR calls exact, already-resolved Skills; every
+ * step closure passed namespace, version, binding and contract validation
+ * before this builder is called.
+ */
+export function buildSequenceFixedDescription(
+  input: BuildSequenceFixedDescriptionInput,
+): FixedExecutionDescription {
+  const root: SkillRef = {
+    namespace: SEQUENCE_NAMESPACE,
+    skillId: input.planId,
+    version: "1",
+    contentHash: `sha256:${sequenceHash(input.ir)}`,
+  };
+  const requirement: GameVersionRequirement = {
+    type: "exact",
+    scheme: input.environment.actualGameVersion.scheme,
+    value: input.environment.actualGameVersion.value,
+  };
+  const rootNode: FixedExecutionNode = {
+    ref: root,
+    kind: "derived",
+    gameVersionRequirement: requirement,
+    versionMatch: { status: "compatible" },
+    derived: {
+      artifactId: `${SEQUENCE_NAMESPACE}/${input.planId}`,
+      artifactVersion: "1",
+      irSchemaVersion: input.ir.schemaVersion,
+      ir: input.ir,
+      maxDepth: input.maxDepth,
+      callSites: input.callSites,
+    },
+  };
+
+  const seen = new Set<string>([skillRefKey(root)]);
+  const nodes: FixedExecutionNode[] = [rootNode];
+  const order: SkillRef[] = [root];
+  const edges: { from: SkillRef; to: SkillRef }[] = [];
+  const edgeKeys = new Set<string>();
+  const addEdge = (from: SkillRef, to: SkillRef): void => {
+    const key = `${skillRefKey(from)}->${skillRefKey(to)}`;
+    if (edgeKeys.has(key)) {
+      return;
+    }
+    edgeKeys.add(key);
+    edges.push({ from, to });
+  };
+  for (const closure of input.closures) {
+    for (const node of closure.nodes) {
+      if (seen.has(skillRefKey(node.ref))) {
+        continue;
+      }
+      seen.add(skillRefKey(node.ref));
+      nodes.push(fixedNode(node));
+    }
+    for (const ref of closure.order) {
+      if (!order.some((entry) => skillRefKey(entry) === skillRefKey(ref))) {
+        order.push(ref);
+      }
+    }
+    for (const edge of closure.edges) {
+      addEdge(edge.from, edge.to);
+    }
+    addEdge(root, closure.root);
+  }
+
+  // The synthetic root is trusted composition, not a Skill the session grant
+  // must cover; only the real step namespaces are required.
+  const requiredNamespaces = [
+    ...new Set(
+      nodes
+        .map((node) => node.ref.namespace)
+        .filter((namespace) => namespace !== SEQUENCE_NAMESPACE),
+    ),
+  ].sort();
+  const body = {
+    format: FIXED_EXECUTION_FORMAT,
+    schemaVersion: FIXED_EXECUTION_SCHEMA_VERSION,
+    root,
+    closureFingerprint: `sha256:${sequenceHash({
+      root,
+      closures: input.closures.map((closure) => closure.fingerprint),
+      ir: input.ir,
+    })}`,
+    order,
+    nodes,
+    edges,
+    inputs: input.inputs,
+    environment: input.environment,
+    authorization: {
+      grantRef: input.authorization.grantRef,
+      requiredNamespaces,
+      allowedNamespaces: [...input.authorization.allowedNamespaces],
+    },
+    budget: {
+      // L4 checks the request against the exact fixed node count; step
+      // closures may share dependencies, so the deduplicated count wins.
+      request: { ...input.budgetRequest, closureNodes: nodes.length },
+      granted: input.budgetGrant,
+    },
+    validator: {
+      validatorId: SEQUENCE_VALIDATOR_ID,
+      validatorVersion: SEQUENCE_VALIDATOR_VERSION,
+    },
+  };
+  return deepFreeze({
+    ...body,
+    fingerprint: computeFixedDescriptionFingerprint(body),
+  });
+}
+
+export interface SequenceStepMatchInput {
+  readonly callId: string;
+  readonly ref: SkillRef;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly condition?: unknown;
+}
+
+/**
+ * Verify a sequence start request against the fixed description. This lives
+ * beside the synthetic-root builder so the IR layout knowledge stays in one
+ * module; Core compares the result instead of reconstructing the layout.
+ */
+export function sequenceMatchesDescription(
+  steps: readonly SequenceStepMatchInput[],
+  description: FixedExecutionDescription,
+): boolean {
+  if (description.root.namespace !== SEQUENCE_NAMESPACE) {
+    return false;
+  }
+  const rootNode = description.nodes.find(
+    (node) =>
+      canonicalizeJson(node.ref, "sequence") ===
+      canonicalizeJson(description.root, "sequence"),
+  );
+  if (rootNode?.kind !== "derived") {
+    return false;
+  }
+  const root = rootNode.derived.ir.root;
+  if (root.type !== "sequence" || root.steps.length !== steps.length) {
+    return false;
+  }
+  return steps.every((step, index) => {
+    const node = root.steps[index]!;
+    const call =
+      node.type === "call"
+        ? node
+        : node.type === "if"
+          ? node.then
+          : undefined;
+    if (call?.type !== "call") {
+      return false;
+    }
+    const condition = node.type === "if" ? node.condition : undefined;
+    const conditionsMatch =
+      condition === undefined
+        ? step.condition === undefined
+        : step.condition !== undefined &&
+          canonicalizeJson(condition, "sequence") ===
+            canonicalizeJson(step.condition, "sequence");
+    return (
+      canonicalizeJson(call.target, "sequence") ===
+        canonicalizeJson(step.ref, "sequence") &&
+      canonicalizeJson(call.inputs, "sequence") ===
+        canonicalizeJson(step.inputs, "sequence") &&
+      conditionsMatch
+    );
+  });
+}
+
 export function buildFixedDescription(
   input: BuildFixedDescriptionInput,
 ): FixedExecutionDescription {
