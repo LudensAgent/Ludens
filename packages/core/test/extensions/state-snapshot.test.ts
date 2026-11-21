@@ -268,7 +268,11 @@ test("a snapshot over the character budget says it was truncated", () => {
 });
 
 function service(
-  query: () => Promise<ResourceQueryResult>
+  query: (request: {
+    readonly source: string;
+    readonly query: string;
+    readonly limit?: number;
+  }) => Promise<ResourceQueryResult>
 ): ResourceService {
   return {
     access: { sessionId: "ses_1", principalKey: "user_1" },
@@ -287,7 +291,7 @@ function service(
         timeoutMs: 10_000,
       },
     }),
-    query,
+    query: query as ResourceService["query"],
     read: async () => null,
     listCapabilities: async () => {
       throw new Error("not used");
@@ -439,4 +443,213 @@ test("unknown executions render as concluded facts instead of running", () => {
     signal?.summary ?? "",
     /- last: skill__execute unknown \(observedAt 1500\)/,
   );
+});
+
+test("reader filters worldState by declared fields and handles truncated selfSubject fallback", async () => {
+  interface FallbackCase {
+    readonly name: string;
+    readonly declaration?: StateSnapshotDeclaration;
+    readonly primaryEntries: readonly ContextEntry[];
+    readonly truncated: boolean;
+    readonly fallback?: (controller: AbortController) => Promise<ResourceQueryResult>;
+    readonly expectedQueries: readonly string[];
+    readonly expectedSummary?: readonly RegExp[];
+    readonly expectUndefined?: boolean;
+  }
+
+  const cases: readonly FallbackCase[] = [
+    {
+      name: "omitted declaration queries worldState with empty query string",
+      primaryEntries: [fact(SELF, "self.health", "20")],
+      truncated: false,
+      expectedQueries: [""],
+      expectedSummary: [/object minecraft:player · minecraft:self\.health: 20/],
+    },
+    {
+      name: "oversized declared field query falls back to empty query string",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "p".repeat(260),
+          health: "   ",
+        },
+      },
+      primaryEntries: [fact(SELF, "p".repeat(260), "ok")],
+      truncated: true,
+      expectedQueries: [""],
+      expectedSummary: [/- position: ok/],
+    },
+    {
+      name: "truncated primary missing self field queries selfSubject and deduplicates shared ids",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+          health: "self.health",
+        },
+      },
+      primaryEntries: [
+        fact({ kind: "entity", id: "minecraft:entity:1" }, "self.health", "10"),
+        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+        fact(SELF, "self.health", "20"),
+      ],
+      truncated: true,
+      fallback: async () => ({
+        entries: [
+          fact(SELF, "self.health", "20"),
+          fact(SELF, "self.position", "{x: -804.3, y: 90, z: -167.37}"),
+        ],
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      }),
+      expectedQueries: [
+        "self.position environment.dimension self.health",
+        "minecraft:player",
+      ],
+      expectedSummary: [
+        /- position: \{x: -804\.3, y: 90, z: -167\.37\}/,
+        /- dimension: overworld/,
+        /- health: 20/,
+      ],
+    },
+    {
+      name: "non-truncated primary missing a self field skips fallback",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+          health: "self.health",
+        },
+      },
+      primaryEntries: [fact(SELF, "self.health", "20")],
+      truncated: false,
+      expectedQueries: ["self.position self.health"],
+      expectedSummary: [/- health: 20/],
+    },
+    {
+      name: "truncated primary missing only a world-scoped field skips fallback",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+        },
+      },
+      primaryEntries: [fact(SELF, "self.position", "{x: 1, y: 64, z: 2}")],
+      truncated: true,
+      expectedQueries: ["self.position environment.dimension"],
+      expectedSummary: [/- position: \{x: 1, y: 64, z: 2\}/],
+    },
+    {
+      name: "blank selfSubject id skips fallback on truncation",
+      declaration: {
+        selfSubject: { kind: "object", id: "   " },
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+        },
+      },
+      primaryEntries: [
+        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+      ],
+      truncated: true,
+      expectedQueries: ["self.position environment.dimension"],
+      expectedSummary: [/- dimension: overworld/],
+    },
+    {
+      name: "truncated primary with all self fields present skips fallback",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+          health: "self.position",
+        },
+      },
+      primaryEntries: [
+        fact(SELF, "self.position", "{x: 1, y: 64, z: 2}"),
+        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+      ],
+      truncated: true,
+      expectedQueries: ["self.position environment.dimension"],
+      expectedSummary: [/- position: \{x: 1, y: 64, z: 2\}/, /- dimension: overworld/],
+    },
+    {
+      name: "fallback failure preserves primary facts without reporting world unavailable",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+          dimension: "environment.dimension",
+        },
+      },
+      primaryEntries: [
+        fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+      ],
+      truncated: true,
+      fallback: async () => {
+        throw new Error("fallback timeout");
+      },
+      expectedQueries: ["self.position environment.dimension", "minecraft:player"],
+      expectedSummary: [/- dimension: overworld/],
+    },
+    {
+      name: "caller abort during fallback suppresses the snapshot",
+      declaration: {
+        selfSubject: SELF,
+        fields: {
+          position: "self.position",
+        },
+      },
+      primaryEntries: [],
+      truncated: true,
+      fallback: async (controller) => {
+        controller.abort();
+        throw new Error("aborted");
+      },
+      expectedQueries: ["self.position", "minecraft:player"],
+      expectUndefined: true,
+    },
+  ];
+
+  for (const item of cases) {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const signal = await readStateSnapshotSignal({
+      service: service(async (request) => {
+        assert.equal(request.source, "worldState", item.name);
+        assert.equal(request.limit, 12, item.name);
+        calls.push(request.query);
+        if (calls.length === 1) {
+          return {
+            entries: [...item.primaryEntries],
+            references: [],
+            completeness: item.truncated ? "partial" : "complete",
+            issues: [],
+            truncated: item.truncated,
+          };
+        }
+        assert.ok(item.fallback !== undefined, `${item.name}: unexpected fallback query`);
+        return item.fallback(controller);
+      }),
+      ...(item.declaration === undefined ? {} : { declaration: item.declaration }),
+      online: async () => true,
+      executions: async () => [],
+      signal: controller.signal,
+      now: 2_000,
+    });
+    assert.deepEqual(calls, item.expectedQueries, item.name);
+    if (item.expectUndefined) {
+      assert.equal(signal, undefined, item.name);
+      continue;
+    }
+    const summary = signal?.summary ?? "";
+    assert.equal(summary.includes("world facts: unavailable"), false, item.name);
+    for (const pattern of item.expectedSummary ?? []) {
+      assert.match(summary, pattern, item.name);
+    }
+  }
 });

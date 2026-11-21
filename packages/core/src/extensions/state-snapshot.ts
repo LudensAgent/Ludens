@@ -33,6 +33,7 @@ const estimator = createTokenEstimator();
 /** Reserve for the rendered id, title and wrapper around the summary. */
 const ENTRY_OVERHEAD_TOKENS = 16;
 const MAX_VALUE_CHARS = 240;
+const MAX_SNAPSHOT_QUERY_CHARS = 256;
 const MAX_FALLBACK_FACTS = 6;
 const MAX_RUNNING_EXECUTIONS = 5;
 const MAX_NON_RUNNING_EXECUTIONS = 3;
@@ -217,16 +218,51 @@ export interface StateSnapshotReadInput {
   readonly now: number;
 }
 
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function declaredFieldQuery(
+  declaration: StateSnapshotDeclaration | undefined,
+): string {
+  const fields = declaration?.fields;
+  if (fields === undefined) {
+    return "";
+  }
+  const unique = new Set(
+    STATE_SNAPSHOT_FIELDS.map((slot) => fields[slot]?.trim()).filter(
+      (property): property is string =>
+        property !== undefined && property.length > 0,
+    ),
+  );
+  const query = [...unique].join(" ");
+  return query.length <= MAX_SNAPSHOT_QUERY_CHARS ? query : "";
+}
+
+function hasMissingSelfField(
+  facts: readonly ContextEntry[],
+  fields: NonNullable<StateSnapshotDeclaration["fields"]>,
+  self: NonNullable<StateSnapshotDeclaration["selfSubject"]>,
+): boolean {
+  return STATE_SNAPSHOT_FIELDS.some((slot) => {
+    if (WORLD_SCOPED_FIELDS.has(slot)) {
+      return false;
+    }
+    const property = fields[slot];
+    return (
+      property !== undefined &&
+      property.trim().length > 0 &&
+      fieldFact(facts, slot, property, self) === undefined
+    );
+  });
+}
+
 /**
  * Reads one bounded snapshot for a Model Call. The world-state query is
  * deadline-bounded; execution and online reads are local and re-check
  * cancellation. A slow or failing provider never blocks the call: its absence
  * is reported as an availability fact.
  */
-function isAborted(signal: AbortSignal | undefined): boolean {
-  return signal?.aborted === true;
-}
-
 export async function readStateSnapshotSignal(
   input: StateSnapshotReadInput,
 ): Promise<ContextSignal | undefined> {
@@ -245,12 +281,46 @@ export async function readStateSnapshotSignal(
       const result = await input.service.query(
         {
           source: "worldState",
-          query: "",
+          query: declaredFieldQuery(input.declaration),
           limit: STATE_SNAPSHOT_QUERY_LIMIT,
         },
         input.service.createCallContext(signal),
       );
       facts = result.entries;
+      const fields = input.declaration?.fields;
+      const self = input.declaration?.selfSubject;
+      const selfQuery = self?.id.trim();
+      if (
+        result.truncated &&
+        fields !== undefined &&
+        self !== undefined &&
+        selfQuery !== undefined &&
+        selfQuery.length > 0 &&
+        selfQuery.length <= MAX_SNAPSHOT_QUERY_CHARS &&
+        !isAborted(signal) &&
+        hasMissingSelfField(facts, fields, self)
+      ) {
+        const selfResult = await input.service
+          .query(
+            {
+              source: "worldState",
+              query: selfQuery,
+              limit: STATE_SNAPSHOT_QUERY_LIMIT,
+            },
+            input.service.createCallContext(signal),
+          )
+          .catch(() => undefined);
+        if (isAborted(input.signal)) {
+          return undefined;
+        }
+        if (selfResult !== undefined) {
+          const seen = new Set(facts.map((entry) => entry.id));
+          facts = [
+            ...facts,
+            ...selfResult.entries.filter((entry) => !seen.has(entry.id)),
+          ];
+        }
+      }
     } catch (error) {
       if (isAborted(input.signal)) {
         return undefined;
