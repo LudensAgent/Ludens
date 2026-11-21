@@ -19,6 +19,12 @@ export const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 600_000;
 export const DEFAULT_IDEMPOTENCY_MAX_ENTRIES = 1_000;
 export const DEFAULT_AUDIT_MAX_BYTES = 5_242_880;
+/**
+ * The implicit generation used when a deployment does not declare one.
+ * Spatial production bindings fail closed on this value; it is never a
+ * substitute for an operator-declared world generation.
+ */
+export const DEFAULT_WORLD_GENERATION = "default";
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "127.0.0.1",
@@ -48,6 +54,13 @@ export interface ControlPlaneConfig {
   readonly idempotencyTtlMs: number;
   readonly idempotencyMaxEntries: number;
   readonly auditMaxBytes: number;
+  /**
+   * Operator-declared world generation for Sessions created by this
+   * deployment. Spatial production bindings reject the implicit
+   * `default` value, so a deployment that exposes spatial facts must declare
+   * the save/reset generation here.
+   */
+  readonly worldGeneration: string;
   /** When false, requests are not authenticated. Local development only. */
   readonly requireToken: boolean;
 }
@@ -60,6 +73,7 @@ interface FileConfig {
   readonly idempotencyTtlMs?: number;
   readonly idempotencyMaxEntries?: number;
   readonly auditMaxBytes?: number;
+  readonly worldGeneration?: string;
 }
 
 const FILE_KEYS: ReadonlySet<string> = new Set([
@@ -70,6 +84,7 @@ const FILE_KEYS: ReadonlySet<string> = new Set([
   "idempotencyTtlMs",
   "idempotencyMaxEntries",
   "auditMaxBytes",
+  "worldGeneration",
 ]);
 
 export interface LoadControlPlaneConfigInput {
@@ -83,6 +98,8 @@ export interface LoadControlPlaneConfigInput {
   readonly idempotencyTtlMs?: number | string;
   readonly idempotencyMaxEntries?: number | string;
   readonly auditMaxBytes?: number | string;
+  /** Operator-declared world generation; defaults to the implicit value. */
+  readonly worldGeneration?: string;
   /** Explicit-only: local development without a token. */
   readonly requireToken?: boolean;
   readonly env?: Readonly<Record<string, string | undefined>>;
@@ -262,6 +279,13 @@ export async function loadControlPlaneConfig(
     1_024,
     1_073_741_824
   );
+  const worldGeneration = stringValue(
+    input.worldGeneration ??
+      envValue(env, "LUDENS_WORLD_GENERATION") ??
+      file.worldGeneration ??
+      DEFAULT_WORLD_GENERATION,
+    "worldGeneration"
+  );
   if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
     fail(
       `host ${host} is not a loopback address; pass --allow-remote to bind it`
@@ -298,6 +322,7 @@ export async function loadControlPlaneConfig(
       idempotencyTtlMs,
       idempotencyMaxEntries,
       auditMaxBytes,
+      worldGeneration,
       requireToken,
     },
     warnings,

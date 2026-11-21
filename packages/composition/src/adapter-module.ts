@@ -28,6 +28,7 @@ import {
   type SpatialReadTarget,
   type SpatialScope,
   type SpatialWorkLimits,
+  type SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial";
 import { parseResourceRef } from "@ludens/cognitive-resources/contracts/validation";
 import type {
@@ -112,6 +113,12 @@ export interface AdapterEnvironmentFacts {
    * data.
    */
   readonly dimension?: string;
+  /**
+   * The epoch the adapter's own spatial store fences reads with, when it
+   * differs from the event-source epoch. Optional and adapter-owned:
+   * composition uses it only for the trusted P7 spatial scope.
+   */
+  readonly spatialSourceEpoch?: string;
 }
 
 export interface AdapterEventSource {
@@ -127,6 +134,34 @@ export interface AdapterLease {
   readonly skillAdapterPort: SkillAdapterPort;
 }
 
+/**
+ * One bounded, already-observed fact exposed to the next Run.
+ *
+ * It is evidence, not a goal, plan, or action. Composition maps it to a
+ * generic `observation` ContextSignal; the adapter keeps every game-specific
+ * detail behind this neutral shape.
+ */
+export interface AdapterRunObservation {
+  /** Unique within the observation set returned for one Run. */
+  readonly id: string;
+  /** Bounded natural-language evidence summary. */
+  readonly summary: string;
+  /** Time of the newest underlying observation (Unix milliseconds). */
+  readonly observedAt: number;
+  /** Optional source label; composition defaults it to the adapter id. */
+  readonly source?: string;
+}
+
+/**
+ * Adapter-owned spatial identity captured in one read. `scope` is what the
+ * adapter accepts in a P7 query; `binding` is what it validates that scope
+ * against. They must come from the same adapter session/epoch.
+ */
+export interface AdapterSpatialIdentity {
+  readonly scope: SpatialScope;
+  readonly binding: SpatialWorldBinding;
+}
+
 export interface GameAdapterHost {
   /** One lease per MindRuntimeInst; initialize/shutdown are ref-counted. */
   openLease(binding: ExecutionBindingRef): AdapterLease;
@@ -136,7 +171,26 @@ export interface GameAdapterHost {
   subscribeObservations?(
     listener: (batch: WorldObservationBatch) => void
   ): () => void;
+  /**
+   * Optional trusted per-Run observation bridge.
+   *
+   * Composition reads it synchronously once at Run admission, including for
+   * wakeup Runs, from already-completed in-memory facts. Implementations must
+   * return only fresh, in-scope, bounded evidence; they must not trigger a
+   * scan, await I/O, choose goals, or mutate state. Stale, out-of-scope,
+   * unavailable, and empty evidence must be omitted rather than returned as
+   * a current fact.
+   */
+  readRunObservations?(): readonly AdapterRunObservation[];
   readEnvironmentIdentity(): Promise<AdapterEnvironmentFacts>;
+  /**
+   * Optional read-only identity of the adapter's spatial facts for one space.
+   * The scope and binding are captured together so composition echoes the
+   * adapter-owned session token, epoch, and version fields that the adapter
+   * itself validates. Absent means composition derives the trusted L3 scope
+   * and binding.
+   */
+  readSpatialIdentity?(spaceId: string): AdapterSpatialIdentity | undefined;
   readHealth(): AdapterHealth;
   shutdown(): Promise<void>;
 }
@@ -457,6 +511,24 @@ function checkHost(host: GameAdapterHost): AdapterModuleValidation | undefined {
     return failure(
       "invalid_host",
       "host.subscribeObservations must be a function"
+    );
+  }
+  if (
+    host.readRunObservations !== undefined &&
+    !isFunction(host.readRunObservations)
+  ) {
+    return failure(
+      "invalid_host",
+      "host.readRunObservations must be a function"
+    );
+  }
+  if (
+    host.readSpatialIdentity !== undefined &&
+    !isFunction(host.readSpatialIdentity)
+  ) {
+    return failure(
+      "invalid_host",
+      "host.readSpatialIdentity must be a function"
     );
   }
   return undefined;

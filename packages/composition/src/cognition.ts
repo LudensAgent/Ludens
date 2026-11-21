@@ -42,6 +42,7 @@ import {
   type SpatialReadTarget,
   type SpatialScope,
   type SpatialWorkLimits,
+  type SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial";
 import type {
   WorldIdentity,
@@ -88,6 +89,17 @@ export interface CognitionSpatialOptions {
   readonly target: SpatialReadTarget;
   readonly limits?: SpatialWorkLimits;
   readonly sourceProviderId: string;
+  /**
+   * Adapter-owned scope identity, when the adapter exposes one. It carries
+   * the adapter's own session/epoch fields that composition cannot derive
+   * from package data. Absent means composition builds the trusted L3 scope.
+   */
+  readonly scope?: SpatialScope;
+  /**
+   * Adapter-owned world binding that the adapter validates every read
+   * against. Absent means composition maps the trusted L3 identity.
+   */
+  readonly binding?: SpatialWorldBinding;
 }
 
 export interface CognitionOptions {
@@ -299,10 +311,14 @@ export async function createCognitionLayer(
     const spatial = options.spatial;
     const bridge = createSpatialFactsBridge({
       port: options.host.spatialFacts,
-      binding: mapL3SpatialWorldBinding(options.environment, {
-        sourceProviderId: spatial.sourceProviderId,
-        allowDefaultGeneration: false,
-      }),
+      // The adapter validates its own binding; echo it when supplied. The L3
+      // mapping remains the fallback for adapters without a native binding.
+      binding:
+        spatial.binding ??
+        mapL3SpatialWorldBinding(options.environment, {
+          sourceProviderId: spatial.sourceProviderId,
+          allowDefaultGeneration: false,
+        }),
       clock,
     });
     const spatialProvider = createSpatialCognitionProvider({
@@ -504,6 +520,9 @@ function spatialTargetScope(
   environment: L3SpatialEnvironmentIdentity,
   spatial: CognitionSpatialOptions
 ): SpatialScope {
+  if (spatial.scope !== undefined) {
+    return spatial.scope;
+  }
   return {
     worldId: environment.worldId,
     generation: environment.generation,

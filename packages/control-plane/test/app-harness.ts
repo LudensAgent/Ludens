@@ -41,12 +41,16 @@ export async function startApp(options: {
   readonly eventBufferSize?: number;
   readonly streamHeartbeatMs?: number;
   readonly runPollMs?: number;
+  readonly worldGeneration?: string;
 } = {}): Promise<AppHarness> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-app-"));
   const { config } = await loadControlPlaneConfig({
     dataDir,
     port: 0,
     readFile: async () => null,
+    ...(options.worldGeneration === undefined
+      ? {}
+      : { worldGeneration: options.worldGeneration }),
   });
   const audit = createAuditLog({
     filePath: join(dataDir, "deployment", "audit.jsonl"),
