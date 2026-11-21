@@ -1336,6 +1336,12 @@ export function createSkillExecutionRuntime(
       ) {
         return;
       }
+      if (
+        event.important !== undefined &&
+        typeof event.important !== "boolean"
+      ) {
+        return;
+      }
       lastProgressSequence = event.sequence;
       seenProgress.add(event.eventId);
       seenProgressOrder.push(event.eventId);
@@ -1352,29 +1358,37 @@ export function createSkillExecutionRuntime(
         (progressRevisions.get(record.executionId) ?? 0) + 1,
       );
       progressRevisions.set(record.executionId, revision);
+      // Only ordinary progress events may carry progress evidence; an
+      // important milestone is a standalone notice, so it keeps just the
+      // bounded summary and execution identity.
+      const important = event.important === true;
       notify({
         eventId: `progress:${record.executionId}:${event.eventId}`,
         executionId: record.executionId,
         revision,
         occurredAt: event.occurredAt,
-        type: "progress",
+        type: important ? "important_event" : "progress",
         summary: boundedProgressSummary(event.summary),
         status: record.material.report.status,
         resultRefs: resultRefsFor(record.material),
-        progress: {
-          operationId,
-          callId,
-          path,
-          operationSequence: event.sequence,
-          operationEventId: event.eventId,
-          environmentRevision: event.environmentRevision,
-          ...(event.stage === undefined
-            ? {}
-            : { stage: event.stage }),
-          ...(event.fraction === undefined
-            ? {}
-            : { fraction: event.fraction }),
-        },
+        ...(important
+          ? {}
+          : {
+              progress: {
+                operationId,
+                callId,
+                path,
+                operationSequence: event.sequence,
+                operationEventId: event.eventId,
+                environmentRevision: event.environmentRevision,
+                ...(event.stage === undefined
+                  ? {}
+                  : { stage: event.stage }),
+                ...(event.fraction === undefined
+                  ? {}
+                  : { fraction: event.fraction }),
+              },
+            }),
       });
     };
 

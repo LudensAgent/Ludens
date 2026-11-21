@@ -195,6 +195,16 @@ export interface AdapterOperationProgress {
   readonly stage?: string;
   /** Optional; finite and within [0, 1] when present. */
   readonly fraction?: number;
+  /**
+   * A bounded, factual milestone the Agent may choose to act on before the
+   * operation ends (for example a long delegation near its time budget). It
+   * is not a completion claim and does not change the operation. L4 routes
+   * each marked event as a standalone `important_event` notice; an adapter
+   * should report at most one important milestone per operation. The notice
+   * carries only the bounded summary: an important event's `stage` and
+   * `fraction` remain in the adapter's own record.
+   */
+  readonly important?: boolean;
   readonly summary: string;
 }
 

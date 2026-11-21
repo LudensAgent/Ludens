@@ -88,6 +88,50 @@ async function runProgressFixture(
   return { store, runtime, adapter, executionId, events };
 }
 
+test("an important adapter progress event is routed as important_event", async () => {
+  const fixture = await runProgressFixture(derivedFixedDescription(), {
+    progress: {
+      onInvoke: (operationId) => [
+        progressEvent(operationId, 1, {
+          important: true,
+          stage: "near_end",
+          fraction: 0.6,
+          summary: "the delegation is still running near its time budget",
+        }),
+      ],
+    },
+  });
+  try {
+    await waitForStatus(fixture.runtime, fixture.executionId, "completed");
+    const operationId = fixture.adapter.invocations[0]!;
+    const important = fixture.events.filter(
+      (event) => event.type === "important_event",
+    );
+    assert.equal(important.length, 1);
+    assert.equal(
+      important[0]?.summary,
+      "the delegation is still running near its time budget",
+    );
+    assert.equal(
+      important[0]?.progress,
+      undefined,
+      "only ordinary progress events carry progress evidence",
+    );
+    assert.equal(important[0]?.status, "running");
+    assert.equal(
+      fixture.events.some(
+        (event) =>
+          event.type === "progress" &&
+          event.progress?.operationEventId === `${operationId}:1`
+      ),
+      false,
+      "an important milestone is not also reported as ordinary progress"
+    );
+  } finally {
+    await fixture.runtime.shutdown();
+  }
+});
+
 test("adapter progress is associated with the pending base call", async () => {
   const fixture = await runProgressFixture(derivedFixedDescription(), {
     progress: {
@@ -175,6 +219,10 @@ test("stale, duplicate, foreign and environment-mismatched progress is rejected"
         progressEvent(operationId, 5, {
           eventId: "stable-5",
           fraction: 1.5,
+        }),
+        progressEvent(operationId, 6, {
+          eventId: "stable-6",
+          important: "yes" as unknown as boolean,
         }),
         progressEvent(operationId, 3, { eventId: "stable-3" }),
       ],

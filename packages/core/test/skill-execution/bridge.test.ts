@@ -23,6 +23,7 @@ import type {
   SkillDataSchema,
 } from "@ludens/capabilities/validation/contracts";
 import type {
+  AdapterOperationProgress,
   AdapterOperationRequest,
   AdapterOperationResult,
   BaseImplementationIdentity,
@@ -200,6 +201,9 @@ function fixture(
       readonly effectKey: string;
       readonly amount: number;
     }[];
+    readonly progress?: (
+      operationId: string,
+    ) => readonly AdapterOperationProgress[];
   } = {},
 ): Fixture {
   const baseStore = createInMemoryExecutionMaterialStore();
@@ -228,8 +232,16 @@ function fixture(
   });
   const invocations: string[] = [];
   const adapterEffects = options.adapterEffects;
+  const progressListeners = new Map<
+    string,
+    (event: AdapterOperationProgress) => void
+  >();
   const adapter: SkillAdapterPort = {
     binding: { portId: "port.test", scopeId: "scope.test" },
+    subscribeOperationProgress(operationId, listener) {
+      progressListeners.set(operationId, listener);
+      return () => progressListeners.delete(operationId);
+    },
     async getEnvironment() {
       if (options.environmentError !== undefined) {
         throw options.environmentError;
@@ -249,6 +261,10 @@ function fixture(
           : { declareEffects: () => [...adapterEffects] }),
         invoke: async (request) => {
           invocations.push(request.operationId);
+          const listener = progressListeners.get(request.operationId);
+          for (const event of options.progress?.(request.operationId) ?? []) {
+            listener?.(event);
+          }
           return (options.invoke ?? completedResult)(request);
         },
       };
@@ -409,6 +425,68 @@ async function waitForStatus(
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("an important adapter milestone reaches the control journal as a notice", async () => {
+  const value = fixture({
+    progress: (operationId) => [
+      {
+        operationId,
+        sequence: 1,
+        eventId: `${operationId}:1`,
+        occurredAt: 3_500,
+        environmentRevision: "env-r1",
+        stage: "near_end",
+        summary: "the delegation is still running near its time budget",
+        important: true,
+      },
+      {
+        operationId,
+        sequence: 2,
+        eventId: `${operationId}:2`,
+        occurredAt: 3_600,
+        environmentRevision: "env-r1",
+        summary: "ordinary progress after the milestone",
+      },
+    ],
+  });
+  const result = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+    { skill: REF, inputs: { target: "tree" } },
+    context(),
+  );
+  const executionId = result.externalExecutionId!;
+  await waitForStatus(value, executionId, "completed");
+  let notices: ExecutionControlRecord["notifications"] = [];
+  const deadline = Date.now() + 2_000;
+  while (Date.now() <= deadline) {
+    const record = await value.journal.get(executionId);
+    notices = record?.notifications ?? [];
+    if (notices.some((entry) => entry.notice.type === "important_event")) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(
+    notices.some((entry) => entry.notice.type === "important_event"),
+    "timed out waiting for the important notice",
+  );
+  const important = notices.filter(
+    (entry) => entry.notice.type === "important_event",
+  );
+  assert.equal(important.length, 1);
+  assert.equal(
+    important[0]?.notice.summary,
+    "the delegation is still running near its time budget",
+  );
+  assert.equal(important[0]?.notice.executionId, executionId);
+  assert.equal(
+    notices.filter((entry) => entry.notice.type === "completed").length,
+    1,
+  );
+  // One important milestone plus the terminal notice: the ordinary progress
+  // event created no control notice.
+  assert.equal(notices.length, 2);
+  await value.execution.shutdown();
+});
 
 test("stable tools resolve, persist material before P6, and report", async () => {
   const value = fixture();
