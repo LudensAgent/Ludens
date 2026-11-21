@@ -557,6 +557,15 @@ export function createReasoningModeManager(
     ) {
       throw invalidReasoningInput("mode request.runId must be a non-empty string");
     }
+    if (
+      rawInput.scope !== undefined &&
+      rawInput.scope !== "turn" &&
+      rawInput.scope !== "session"
+    ) {
+      throw invalidReasoningInput(
+        "mode request.scope must be turn or session"
+      );
+    }
 
     await requireSession(sessionId);
 
@@ -577,6 +586,7 @@ export function createReasoningModeManager(
         mode: rawInput.mode,
         reason,
         source: rawInput.source,
+        scope: rawInput.scope ?? "turn",
         ...(rawInput.turnId === undefined ? {} : { turnId: rawInput.turnId }),
         ...(rawInput.runId === undefined ? {} : { runId: rawInput.runId }),
         requestedAt: now,

@@ -286,6 +286,11 @@ export interface CreateSessionRuntimeInput {
    * world read. Facts observed before it are stale until re-observed.
    */
   readonly offlineSince?: OfflineSinceResolver;
+  /**
+   * Bounded wait for a short Skill execution's terminal state. Omitted keeps
+   * the immediate P6 handoff.
+   */
+  readonly shortActionWaitMs?: number;
   readonly accessPolicy?: ToolAccessPolicy;
   /**
    * Composition-owned tools registered before the runtime starts (for
@@ -860,6 +865,9 @@ export async function createSessionRuntime(
               skills.resolver.resolve(ref, inputs, env),
           },
           environmentFor: envFor,
+          ...(input.shortActionWaitMs === undefined
+            ? {}
+            : { terminalWaitMs: input.shortActionWaitMs }),
           clock,
         }),
     },

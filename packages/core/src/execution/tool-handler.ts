@@ -19,10 +19,31 @@ import type {
 } from "@ludens/core/tools/types.ts";
 
 const MAX_SUMMARY_CHARS = 500;
+const TERMINAL_POLL_MS = 25;
+/** Keep the wait below the default 30 s tool timeout to leave margin. */
+const MAX_TERMINAL_WAIT_MS = 20_000;
+
+function terminalWaitMsOf(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(Math.floor(value), MAX_TERMINAL_WAIT_MS);
+}
 
 export interface LongRunningToolHandlerOptions {
-  /** Only the start handoff is used; the handler never polls or cancels. */
-  runtime: Pick<ExecutionRuntime, "start">;
+  /**
+   * Start is always required. `getStatus` is only used inside the bounded
+   * synchronous window; the handler never cancels or chooses a next action.
+   */
+  runtime: Pick<ExecutionRuntime, "start"> &
+    Partial<Pick<ExecutionRuntime, "getStatus">>;
+
+  /**
+   * Bounded wait for a terminal snapshot after acceptance. Within the window a
+   * terminal state is returned in this tool result and the P6 notice settles
+   * as already reported. `0` keeps the immediate handoff behavior.
+   */
+  terminalWaitMs?: number;
 
   /**
    * Registered tool name. It is also the execution capability so P1 cold
@@ -134,8 +155,8 @@ function failedFromError(error: ExecutionError): ToolHandlerResult {
 
 /**
  * Starts one Adapter execution and reports the observed facts as the Tool
- * Result. The handler does not poll, wait for completion, cancel, or choose
- * another method.
+ * Result. It waits only inside the configured bounded window, never cancels,
+ * never retries, and never chooses another method.
  */
 export function createLongRunningToolHandler(
   options: LongRunningToolHandlerOptions
@@ -174,6 +195,62 @@ export function createLongRunningToolHandler(
     }
 
     if (result.kind === "accepted") {
+      const waitMs = terminalWaitMsOf(options.terminalWaitMs);
+      if (
+        waitMs > 0 &&
+        options.runtime.getStatus !== undefined &&
+        (result.snapshot.status === "queued" ||
+          result.snapshot.status === "running")
+      ) {
+        const access = {
+          sessionId: context.sessionId,
+          actor: options.actor ?? "agent",
+        };
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+          if (context.signal?.aborted === true) {
+            // The caller only stops waiting; P6/L4 owns the cancellation
+            // outcome through the same signal.
+            return acceptedResult(result.snapshot);
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, TERMINAL_POLL_MS)
+          );
+          let snapshot: ExecutionSnapshot | null;
+          try {
+            // The read itself is bounded by the remaining window; a slow
+            // status query must not extend the wait past the deadline.
+            snapshot = await Promise.race([
+              options.runtime.getStatus(
+                result.snapshot.executionId,
+                access,
+                context.signal
+              ),
+              new Promise<null>((resolve) =>
+                setTimeout(
+                  () => resolve(null),
+                  Math.max(0, deadline - Date.now())
+                )
+              ),
+            ]);
+          } catch {
+            // The execution was accepted; a failed read is not a failed
+            // action. Keep the running handoff and let P6 notify later.
+            return acceptedResult(result.snapshot);
+          }
+          if (snapshot === null) {
+            return acceptedResult(result.snapshot);
+          }
+          // `unknown` is not terminal; keep waiting until the deadline.
+          if (
+            snapshot.status === "completed" ||
+            snapshot.status === "failed" ||
+            snapshot.status === "cancelled"
+          ) {
+            return acceptedResult(snapshot);
+          }
+        }
+      }
       return acceptedResult(result.snapshot);
     }
     return unconfirmedStart(

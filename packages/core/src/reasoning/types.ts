@@ -142,11 +142,21 @@ export interface ModeSwitchResult {
   requestId?: string;
 }
 
+export const MODE_REQUEST_SCOPES = ["turn", "session"] as const;
+
+/**
+ * `turn` (default) applies the requested mode to the Run that consumes the
+ * request and restores the previous mode when that Run ends. `session` keeps
+ * the mode for subsequent Runs until another request or switch.
+ */
+export type ModeRequestScope = (typeof MODE_REQUEST_SCOPES)[number];
+
 export interface ModeRequestInput {
   sessionId: SessionId;
   mode: ReasoningMode;
   reason: string;
   source: Extract<ModeSuggestionSource, "agent" | "runtime">;
+  scope?: ModeRequestScope;
   turnId?: TurnId;
   runId?: RunId;
 }

@@ -4,6 +4,8 @@ import {
   isReasoningError,
 } from "@ludens/core/reasoning/errors.ts";
 import type { ReasoningModeManager } from "@ludens/core/reasoning/mode-manager.ts";
+import { MODE_REQUEST_SCOPES } from "@ludens/core/reasoning/types.ts";
+import type { ModeRequestScope } from "@ludens/core/reasoning/types.ts";
 import { REASONING_MODES } from "@ludens/core/session/types.ts";
 import type { ReasoningMode } from "@ludens/core/session/types.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
@@ -38,8 +40,9 @@ export function createReasoningModeRequestTool(
   return {
     name: options.name ?? REASONING_MODE_REQUEST_TOOL_NAME,
     description:
-      "Request that the next reasoning Run use fast or deliberate mode. " +
-      "This records a request only; it does not switch the current Run or create a new Run.",
+      "Request that a future reasoning Run use fast or deliberate mode. " +
+      "scope=turn (default) applies it to the Run that consumes it and then restores the previous mode; " +
+      "scope=session keeps it for later Runs. This records a request only; it does not switch the current Run or create a new Run.",
     parameters: {
       type: "object",
       properties: {
@@ -48,6 +51,7 @@ export function createReasoningModeRequestTool(
           type: "string",
           description: "Short, auditable reason for the request.",
         },
+        scope: { type: "string", enum: [...MODE_REQUEST_SCOPES] },
       },
       required: ["mode", "reason"],
       additionalProperties: false,
@@ -75,6 +79,9 @@ export function createReasoningModeRequestTool(
           mode: args.mode as ReasoningMode,
           reason: args.reason as string,
           source: "agent",
+          ...(args.scope === undefined
+            ? {}
+            : { scope: args.scope as ModeRequestScope }),
           turnId: context.turnId,
           runId: context.runId,
         });
@@ -94,8 +101,9 @@ export function createReasoningModeRequestTool(
         return {
           status: "completed",
           content:
-            `Reasoning mode request recorded: ${result.mode}. ` +
-            "A later Run may consume it; the current Run is unchanged.",
+            `Reasoning mode request recorded: ${result.mode} (scope ${
+              (args.scope as string | undefined) ?? "turn"
+            }). A later Run may consume it; the current Run is unchanged.`,
           metadata: {
             requestId: result.requestId,
             mode: result.mode,

@@ -52,6 +52,12 @@ export interface SkillExecutionToolOptions {
   ) => Promise<TrustedResolveEnvironment>;
   readonly expectedEffects?: readonly AdapterEffectDeclaration[];
   readonly actor?: ExecutionActor;
+  /**
+   * Bounded synchronous window for short actions. A terminal snapshot inside
+   * the window is returned in the `skill__execute` tool result; otherwise the
+   * existing P6 handoff and notice path applies. `0` disables the wait.
+   */
+  readonly terminalWaitMs?: number;
   readonly clock?: () => number;
 }
 

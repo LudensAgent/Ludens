@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  DEFAULT_IDLE_HEARTBEAT_SECONDS,
+  DEFAULT_SHORT_ACTION_WAIT_MS,
   MAX_CONSTRAINTS,
   CompositionStoreError,
   createProfileStore,
@@ -684,6 +686,11 @@ describe("Session Spec store", () => {
     });
   });
 
+  it("uses a short idle heartbeat and a bounded short-action wait", () => {
+    assert.equal(DEFAULT_IDLE_HEARTBEAT_SECONDS, 10);
+    assert.equal(DEFAULT_SHORT_ACTION_WAIT_MS, 1_500);
+  });
+
   it("validates brief, limits, grants and driver config", () => {
     const valid: SessionSpec[] = [
       sessionSpec({
@@ -705,6 +712,7 @@ describe("Session Spec store", () => {
         driver: {
           idleHeartbeatSeconds: 0,
           maxIdleHeartbeatSeconds: 60,
+          shortActionWaitMs: 1_500,
           modeDefaults: { first_run: "deliberate" },
           reflexEnabled: true,
           reflexCooldownSeconds: 0,
@@ -753,6 +761,9 @@ describe("Session Spec store", () => {
       }),
       sessionSpec({ driver: { reflexEnabled: "yes" as never } }),
       sessionSpec({ driver: { idleHeartbeatSeconds: -1 } }),
+      sessionSpec({ driver: { shortActionWaitMs: -1 } }),
+      sessionSpec({ driver: { shortActionWaitMs: 1.5 } }),
+      sessionSpec({ driver: { shortActionWaitMs: 20_001 } }),
       sessionSpec({ profileRevision: 0 }),
       sessionSpec({ profileId: "../escape" }),
       sessionSpec({ worldKey: "CON" }),

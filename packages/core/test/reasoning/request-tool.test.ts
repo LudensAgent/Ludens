@@ -122,10 +122,32 @@ test("request tool records a pending request without switching", async () => {
         mode: "deliberate",
         reason: "plan the next step",
         source: "agent",
+        scope: "turn",
         turnId: h.turn.id,
         runId: h.run.id,
         requestedAt: 2000,
       }
+    );
+
+    const [sessionScoped] = await h.dispatcher.dispatch(
+      [
+        {
+          id: "call_2",
+          name: "reasoning__request_mode",
+          arguments: {
+            mode: "fast",
+            reason: "stay fast",
+            scope: "session",
+          },
+        },
+      ],
+      h.context
+    );
+    assert.equal(sessionScoped.status, "completed");
+    assert.match(sessionScoped.content, /scope session/);
+    assert.equal(
+      (await h.manager.peekPendingRequest(h.session.id))?.scope,
+      "session"
     );
   } finally {
     await h.cleanup();

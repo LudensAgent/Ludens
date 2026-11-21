@@ -3519,4 +3519,106 @@ describe("SessionService", () => {
     });
   });
 
+  it("returns a short execution terminal state inside the driver window", async () => {
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(
+      gridworldBaseDefinitionFor(skill.skillId)
+    );
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "move-short",
+            name: "skill__execute",
+            arguments: { skill: skillRef, inputs: { target: "east" } },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "scripted",
+          async generate(): Promise<ModelResponse> {
+            return (
+              responses.shift() ?? {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: "fast-model" },
+              }
+            );
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ driver: { shortActionWaitMs: 1_500 } })
+        );
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "move east" },
+        });
+        const record = await fx.service.get("session-1");
+        assert.ok(record?.coreSessionId);
+        const entries = await fx.stores.sessionStorage.read((stores) =>
+          stores.transcript.read(record.coreSessionId!)
+        );
+        const toolMessage = entries.find(
+          (entry) =>
+            entry.message.role === "tool" &&
+            entry.message.toolCallId === "move-short"
+        );
+        assert.ok(toolMessage);
+        const metadata = toolMessage.message.metadata as
+          | Record<string, unknown>
+          | undefined;
+        assert.equal(
+          metadata?.toolResultStatus,
+          "completed",
+          "the short execution completed inside the window"
+        );
+        assert.equal(
+          typeof metadata?.externalExecutionId,
+          "string"
+        );
+        const executionId = metadata?.externalExecutionId as string;
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const journal = await fx.stores.journal.get(executionId);
+          if (journal?.notifications[0]?.stage === "settled") {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        const journal = await fx.stores.journal.get(executionId);
+        assert.equal(journal?.lastKnown?.status, "completed");
+        assert.equal(
+          journal?.notifications[0]?.stage,
+          "settled",
+          "the returned terminal fact is not delivered twice"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
 });

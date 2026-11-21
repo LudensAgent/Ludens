@@ -143,6 +143,14 @@ describe("wakeup store and tool", () => {
       );
       assert.equal(replaced.status, "completed");
       assert.match(String(replaced.content), /wakeup-1/);
+
+      // Stored as soon as the Driver can take it, not a user-visible delay.
+      const continued = await tool.handler(
+        { afterSeconds: 0 },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(continued.status, "completed");
+      assert.equal((await store.read("session-1"))?.at, 20_000);
     });
   });
 
@@ -173,7 +181,6 @@ describe("wakeup store and tool", () => {
         clock: () => 0,
       });
       const cases: readonly Record<string, unknown>[] = [
-        { afterSeconds: 0 },
         { afterSeconds: 3_601 },
         { afterSeconds: 1.5 },
         { afterSeconds: "1" },

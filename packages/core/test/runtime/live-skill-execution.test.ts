@@ -1566,3 +1566,60 @@ test("adapter input validation is skipped for a derived root", async () => {
     await composition.shutdown();
   }
 });
+
+test("short executions complete inside the synchronous window", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const provider = createQueuedProvider();
+  provider.push(
+    toolResponse([
+      toolCall(
+        "call_fast",
+        "skill__execute",
+        executeArgs(catalog.baseRef),
+      ),
+    ]),
+    textResponse("done"),
+  );
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    shortActionWaitMs: 1_500,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-p1",
+    });
+    await runWhenIdle(composition, {
+      trigger: { type: "user_input", content: "observe once" },
+    });
+    const result = await toolResult(composition, session.id, "call_fast");
+    // The terminal fact is in this tool result; no handoff Run is needed.
+    assert.equal(result.metadata?.toolResultStatus, "completed");
+    assert.equal(metadataValue(result, "executionStatus"), "completed");
+    assert.equal(
+      typeof metadataValue(result, "externalExecutionId"),
+      "string"
+    );
+    assert.equal(composition.journalExecutionIds.length, 1);
+    const executionId = metadataValue(
+      result,
+      "externalExecutionId"
+    ) as string;
+    // P6 recorded the terminal state and settled the notice without a wakeup.
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const record = await composition.journal.get(executionId);
+      if (record?.notifications[0]?.stage === "settled") {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const record = await composition.journal.get(executionId);
+    assert.equal(record?.lastKnown?.status, "completed");
+    assert.equal(record?.notifications[0]?.stage, "settled");
+    // One user input Run: tool call and stop. A terminal-notice wakeup would
+    // have added another model call.
+    assert.equal(provider.requests.length, 2);
+  } finally {
+    await composition.shutdown();
+  }
+});

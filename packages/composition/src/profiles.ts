@@ -119,10 +119,16 @@ export const MODE_DEFAULT_TRIGGERS = [
 export type ModeDefaultTrigger = (typeof MODE_DEFAULT_TRIGGERS)[number];
 
 export interface DriverConfig {
-  /** Idle heartbeat interval in seconds; 0 disables it. Defaults to 120. */
+  /** Idle heartbeat interval in seconds; 0 disables it. Defaults to 10. */
   readonly idleHeartbeatSeconds?: number;
   /** Backoff ceiling in seconds. Defaults to 1800. */
   readonly maxIdleHeartbeatSeconds?: number;
+  /**
+   * Bounded wait for a short Skill execution's terminal state. A terminal
+   * result inside the window is returned directly by `skill__execute`;
+   * 0 disables the wait. Defaults to 1500 ms; the profile caps it at 20 s, below the tool timeout.
+   */
+  readonly shortActionWaitMs?: number;
   /** Fact-derived default mode per trigger. Game events come from the adapter. */
   readonly modeDefaults?: Readonly<
     Partial<Record<ModeDefaultTrigger, ReasoningMode>>
@@ -178,7 +184,13 @@ export const DEFAULT_SESSION_LIMITS = Object.freeze({
   maxPendingEvents: 256,
 });
 
-export const DEFAULT_IDLE_HEARTBEAT_SECONDS = 120;
+/**
+ * Short idle heartbeat: a text-only Run without a pending execution or an
+ * Agent wakeup gets another thinking opportunity soon. Run limits and the
+ * doubling backoff still bound the rate.
+ */
+export const DEFAULT_IDLE_HEARTBEAT_SECONDS = 10;
+export const DEFAULT_SHORT_ACTION_WAIT_MS = 1_500;
 export const DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS = 1_800;
 export const DEFAULT_REFLEX_COOLDOWN_SECONDS = 5;
 
@@ -641,6 +653,23 @@ function validateDriverConfig(value: unknown): DriverConfig {
   };
   const idleHeartbeatSeconds = seconds("idleHeartbeatSeconds", true);
   const maxIdleHeartbeatSeconds = seconds("maxIdleHeartbeatSeconds", false);
+  const shortActionWaitMs = (() => {
+    const raw = value.shortActionWaitMs;
+    if (raw === undefined) {
+      return undefined;
+    }
+    if (
+      typeof raw !== "number" ||
+      !Number.isSafeInteger(raw) ||
+      raw < 0 ||
+      raw > 20_000
+    ) {
+      invalid(
+        "driver.shortActionWaitMs must be an integer between 0 and 20000"
+      );
+    }
+    return raw;
+  })();
   if (
     idleHeartbeatSeconds !== undefined &&
     maxIdleHeartbeatSeconds !== undefined &&
@@ -684,6 +713,7 @@ function validateDriverConfig(value: unknown): DriverConfig {
     ...(maxIdleHeartbeatSeconds === undefined
       ? {}
       : { maxIdleHeartbeatSeconds }),
+    ...(shortActionWaitMs === undefined ? {} : { shortActionWaitMs }),
     ...(modeDefaults === undefined ? {} : { modeDefaults }),
     ...(reflexEnabled === undefined ? {} : { reflexEnabled }),
     ...(reflexCooldownSeconds === undefined

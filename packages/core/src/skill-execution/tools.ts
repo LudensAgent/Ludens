@@ -301,7 +301,7 @@ export function createSkillExecutionTools(
     return idempotencyKey;
   };
 
-  const preparingRuntime: Pick<ExecutionRuntime, "start"> = {
+  const preparingRuntime: Pick<ExecutionRuntime, "start" | "getStatus"> = {
     async start(request, access, signal) {
       const idempotencyKey = await prepareMaterial(request, signal);
       return options.execution.start(
@@ -314,11 +314,17 @@ export function createSkillExecutionTools(
         signal,
       );
     },
+    getStatus(executionId, access, signal) {
+      return options.execution.getStatus(executionId, access, signal);
+    },
   };
 
   const execute = createLongRunningToolHandler({
     runtime: preparingRuntime,
     toolName: SKILL_EXECUTE_TOOL_NAME,
+    ...(options.terminalWaitMs === undefined
+      ? {}
+      : { terminalWaitMs: options.terminalWaitMs }),
     actor,
   });
 

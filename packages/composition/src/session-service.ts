@@ -34,7 +34,10 @@ import type {
   SessionSpec,
   SessionSpecStore,
 } from "@ludens/composition/profiles";
-import { resolveMemoryPartition } from "@ludens/composition/profiles";
+import {
+  DEFAULT_SHORT_ACTION_WAIT_MS,
+  resolveMemoryPartition,
+} from "@ludens/composition/profiles";
 import { createPackageBaseImplementations } from "@ludens/composition/base-implementations";
 import { validateConnection } from "@ludens/composition/connection-schema";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
@@ -1044,6 +1047,8 @@ export function createSessionService(
           game: { gameId: moduleEntry.gameId },
         },
         gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
+        shortActionWaitMs:
+          spec.driver.shortActionWaitMs ?? DEFAULT_SHORT_ACTION_WAIT_MS,
         offlineSince: async () => {
           const current = await states.get(record.sessionKey);
           return current === null
