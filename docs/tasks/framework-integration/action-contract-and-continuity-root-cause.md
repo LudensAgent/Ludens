@@ -380,7 +380,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
 | γ | 阻塞 | P2 的字段声明与 S2/S4/K5 依赖 Adapter 仓；该仓仍有未提交工作。K4 可在 Ludens 单独推进 |
-| δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；P3 是一次性顺序的公开合同变更，方案要求先确认 |
+| δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；动作连贯性批次三 A7a/A7b/A7c 已完成（Adapter `2aa45be`、`9126c03`、`d54c073`；E4 A7-only 7/0），跨混合移动类型的单一控制租约仍为遗留；P3 是一次性顺序的公开合同变更，方案要求先确认 |
 
 ### 7.7 批次记录
 
@@ -600,3 +600,38 @@ Code Review
 - 真实会话中 Agent 在委托结束前收到并使用该通知的收益需 E4 实测。
 - `drive_vehicle` 的扩展是否保留由后续验收决定。
 - Adapter 测试工件需从本提交重建后才包含 `important` 字段；重建与实际复跑结果见 Adapter 仓台账。
+
+#### A7a（2026-11-21）：滚动步行窗口
+
+**提交。** Adapter `2aa45be feat(adapter): roll verified walk windows without releasing control`。
+
+**范围。** 同高直行与安全转弯的跨窗口滚动；公开技能契约不变（内部 `MinecraftWalkContinuationRequest` 仅由导航执行器使用）。
+
+**实现。** 原语在行走期间准备下一已验窗口，保持一个控制租约；未读路点 ≤8 时请求下一窗口。窗口末端先停止前进输入，再在同一个租约内最多等待 500 ms；就绪窗口重新按下前进并继续，否则以 `next_window_not_ready` 停在最后确认路点；非法窗口以 `next_window_invalid` 停止。协调器从保留路线准备并验证下一窗口，检查允许手段、环境身份、路线连续性、探索走廊和距离预算，按实测检查点推进游标并计费滚动距离；飞行中的准备在下一段前中止并等待（含抛错路径）。
+
+**验证。** Adapter typecheck 通过；1213/1213。新增原语用例覆盖滚动、行走中准备、三窗口连续、转弯、迟到、非法/空窗口、拒绝与行动后 settle；协调器覆盖 20 格直行、重锚定脚位与滚动距离计费；覆盖率与例外见 Adapter 台账。
+
+**评审。** 2 轮双轴 + `codebase-design`，PASS。首轮修复：等待期间前进键被按住（改为先停输入，仅在真实接续时重按）、单动作只滚动一个窗口（改为从每窗口计划末端链接）、连续性检查隐式（补允许手段/环境身份/路线/走廊/预算检查）、停止原因优先级、抛错跳过中止等待、验证异常被吞、滚动段偏差被丢弃、公开请求被扩宽。
+
+**遗留。** A7b：台阶/跳跃/下落与基于实测速度的制动；A7c：E4 固定测试服对照。滚动窗口绕过转角对角合成（已记录，A7b 可结合 E4 决定是否恢复）。
+
+#### A7b（2026-11-21）：速度制动与落地证据
+
+**提交。** Adapter `9126c03 feat(adapter): brake with measured speed and record landings`。
+
+- 步行滚动循环读取实测水平速度；下一窗口仍 pending 且距已验证链末端小于 4 tick 的行程时，先停止前进输入并进入有界等待；速度不可读时使用 0.75 格保守余量；制动距离按剩余路点路径计算而非直线距离。
+- `press_keys` 增加具名 `self.landing` 回读（最终脚位、`onGround`、支撑状态）；`walk` 与 `move_step` 的位置回读同步携带这些字段，walk 在回读时采样速度。空中且不在目标格的落地判定为 `landing_unconfirmed`，不再误判为 `deviation`，进度不会在确认落地前推进。
+- 验证：Adapter typecheck 通过；1215/1215；覆盖率与例外见 Adapter 台账。
+- 遗留：台阶、跳跃、下落仍作为步行窗口之后的独立有界动作执行；跨混合移动类型的单一控制租约需要复合移动原语，留待 A7c 实服证据后决定。
+
+#### A7c（2026-11-21）：真实服务器导航证据
+
+**提交。** Adapter `d54c073 feat(adapter): pass real-server rolling navigation scenarios`。
+
+**E4 运行。** 归档 JDK 17 + vanilla Minecraft 1.20.1；一次同运行时的完整基线跑通既有生命周期/B05 场景 28/28（证据 `e4-a7.json`）。A7-only 导航场景 7/0 通过，证据见 Adapter 台账与 `_a7-e4/evidence/e4-a7-final3.json`。
+
+**实测。** 直行约 35 格 `ARRIVED`（2 段/2 动作，约 8.3 s，首段 walk 在 21/32 路点 `time_limit` 后继续，段间间隙 3 ms）；窄 1 格转弯 `ARRIVED`（2/2，约 6.0 s，间隙 2 ms）；台阶上下 `ARRIVED`（6 段/8 动作，含 `step` 与 `drop`，最大间隙 111 ms）；1 格跳跃缺口 `ARRIVED`（`walk+jump+walk`，2 格已验证跳跃，最大间隙 109 ms）；台沿下落 `ARRIVED`（`walk+drop+walk+walk`，最大间隙 330 ms）；路中取消 `CANCELLED`（约 1.2 s，动作被中止为 partial/aborted，记录最后实测脚位、`onGround` 与支撑）。
+
+**E4 暴露并修复。** 搜索的跳跃模型接受 4 格/对角/小数跳跃，而执行器上限为 2 格；现统一为 1–2 格单轴整数（epsilon 判定）并共享常量。台阶/下落/跳跃测量在分类前等待 `onGround` **且** 落点位于一格近邻容差（水平 0.75、垂直 0.5）内，避免尚未跌落时误判 deviation；近邻落点被接受后下一段从实测脚位重新锚定——这是“确认落地”，不是精确格确认。动作超时现在映射为 `TIMEOUT/action_timeout`，不再与用户取消混淆。按动作原语上限裁剪超时（导航 look 8 s；move_step 8 s、press_keys/walk 15 s），避免较大的 `perSegmentTimeoutMs` 被动作拒绝。
+
+**未证明。** 滚动窗口执行期间的断线/离线与授权边界变化（单元与生命周期测试覆盖原语，未覆盖滚动委托）；跨混合移动类型的单一控制租约仍为遗留；真实模型 E5 不在本批。
