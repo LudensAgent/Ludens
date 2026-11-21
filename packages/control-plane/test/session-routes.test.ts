@@ -188,6 +188,22 @@ describe("session routes", { timeout: 30_000 }, () => {
     }
   });
 
+  it("uses the operator-declared world generation for new Sessions", async () => {
+    const harness = await startApp({
+      providerFetch: MODEL_FETCH,
+      worldGeneration: "declared-generation-1",
+    });
+    try {
+      await prepare(harness);
+      await createSession(harness);
+      const records = await harness.app.states.list();
+      assert.equal(records.length, 1);
+      assert.equal(records[0]?.world.generation, "declared-generation-1");
+    } finally {
+      await stopApp(harness);
+    }
+  });
+
   it("delivers operator messages and exposes read-only views", async () => {
     const harness = await startApp({ providerFetch: MODEL_FETCH });
     try {

@@ -187,6 +187,26 @@ export interface MindRuntimeContextStateWorkspaceOptions {
   limits?: Partial<WorkingContextLimits>;
 }
 
+/**
+ * Optional trusted source of dynamic per-Run observations.
+ *
+ * The runtime reads it synchronously once at Run admission, from
+ * already-completed in-memory facts. It must not trigger observation work,
+ * await I/O, choose goals, or mutate runtime state. Signals returned here are
+ * merged into the same bounded dynamic context as caller signals; a failure
+ * is reported and never blocks the Run.
+ */
+export interface MindRuntimeRunObservationSource {
+  /**
+   * Returns candidate signals. The runtime re-validates every value with the
+   * public ContextSignal parser at the Run boundary, so a malformed producer
+   * cannot inject untyped context or fail the Run.
+   */
+  read(context: {
+    readonly sessionId: SessionId;
+  }): readonly unknown[];
+}
+
 export interface MindRuntimeAdapterOptions {
   /**
    * Borrowed game adapter. The runtime owns registration/activation and
@@ -442,6 +462,13 @@ export interface MindRuntimeInstOptions {
 
   /** Optional game adapter and its trusted resource binding. */
   adapter?: MindRuntimeAdapterOptions;
+
+  /**
+   * Optional trusted bridge for per-Run dynamic observations. Called once at
+   * Run admission for manual, Driver, and wakeup Runs. Its signals share the
+   * existing dynamic-context budget and never replace caller signals.
+   */
+  runObservations?: MindRuntimeRunObservationSource;
 
   /** Event sources, wakeup policy and ingress diagnostics. */
   events?: MindRuntimeEventOptions;

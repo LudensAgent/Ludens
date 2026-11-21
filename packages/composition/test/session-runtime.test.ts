@@ -46,19 +46,21 @@ const IDENTITIES = new Map<string, BaseImplementationIdentity>(
 const BINDING = { portId: "gridworld-port", scopeId: "world-1" };
 const WORLD = { worldKey: "world-1", worldId: "world-1", generation: "gen-1" };
 
-function environment(): L3SpatialEnvironmentIdentity {
+function environment(
+  world: typeof WORLD = WORLD
+): L3SpatialEnvironmentIdentity {
   return {
     packageId: "ludens.gridworld",
     adapterId: "gridworld",
     gameId: "gridworld",
-    worldKey: WORLD.worldKey,
-    worldId: WORLD.worldId,
-    generation: WORLD.generation,
+    worldKey: world.worldKey,
+    worldId: world.worldId,
+    generation: world.generation,
     environmentBindingId: deriveEnvironmentBindingId({
       packageId: "ludens.gridworld",
       adapterId: "gridworld",
       gameId: "gridworld",
-      world: WORLD,
+      world,
     }),
     sourceId: "gridworld-events",
     sourceEpoch: "epoch-gridworld-1",
@@ -103,7 +105,8 @@ function modelProvider(): ModelProvider {
 }
 
 async function withRuntime(
-  run: (input: CreateSessionRuntimeInput) => Promise<void>
+  run: (input: CreateSessionRuntimeInput) => Promise<void>,
+  world: typeof WORLD = WORLD
 ): Promise<void> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-session-"));
   const stores = await createDeploymentStores({ dataDir });
@@ -111,7 +114,7 @@ async function withRuntime(
   const host = await module.createHost({
     connection: { seed: 0, tokenCount: 2 },
     dataDir: join(dataDir, "adapter"),
-    worldIdentity: WORLD,
+    worldIdentity: world,
     baseImplementations: {
       entries: createGridworldImplementations((bindingKey) => {
         const identity = IDENTITIES.get(bindingKey);
@@ -137,8 +140,8 @@ async function withRuntime(
       host,
       leaseManager,
       stores,
-      world: WORLD,
-      environment: environment(),
+      world,
+      environment: environment(world),
       binding: BINDING,
       baseImplementations: {
         entries: createGridworldImplementations((bindingKey) => {
@@ -313,6 +316,37 @@ describe("createSessionRuntime", () => {
       assert.ok(second.restore !== undefined);
       await second.close();
     });
+  });
+
+  it("resolves spatialFor only for a declared generation", async () => {
+    for (const [generation, expectedCalls] of [
+      ["default", 0],
+      ["gen-declared", 1],
+    ] as const) {
+      await withRuntime(
+        async (input) => {
+          let spatialForCalls = 0;
+          const handle = await createSessionRuntime({
+            ...input,
+            module: {
+              ...input.module,
+              spatialFor: () => {
+                spatialForCalls += 1;
+                return undefined;
+              },
+            },
+          });
+          try {
+            // The implicit default is never promoted to a declared
+            // generation; an explicit generation reaches the adapter hook.
+            assert.equal(spatialForCalls, expectedCalls, generation);
+          } finally {
+            await handle.close();
+          }
+        },
+        { ...WORLD, generation }
+      );
+    }
   });
 
   it("fails closed when the adapter environment is not trusted", async () => {
