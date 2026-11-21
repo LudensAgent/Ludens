@@ -6,20 +6,39 @@ import type {
   SessionStateView,
   WorldStateView,
 } from "@ludens/control-plane/api-types";
-import type { LiveModelCall, LiveRun } from "@ludens/console/stream/session-model";
+import type {
+  LiveModelCall,
+  LiveRun,
+  LiveToolBatch,
+} from "@ludens/console/stream/session-model";
 import {
+  formatIsoTime,
+  formatTime,
+  shortTime,
+} from "@ludens/console/format";
+import {
+  compactRunId,
   contextSnapshotSummary,
   executionEvidence,
+  extractExecutionSummary,
+  formatDuration,
+  formatIntervalDuration,
+  formatJsonSafe,
+  formatWorldValue,
   liveActivity,
   mergeExecutions,
   mergeRuns,
   runDurations,
   sessionTimeline,
-  formatDuration,
+  statusTone,
+  summarizeToolBatches,
+  summarizeToolRecord,
   tokenSummary,
   transcriptInputSummary,
   transcriptOutput,
   transcriptToolCalls,
+  transcriptToolExecutions,
+  triggerText,
   worldRows,
 } from "@ludens/console/pages/session-selectors";
 import { reduceSessionEvents } from "@ludens/console/stream/session-model";
@@ -633,5 +652,465 @@ describe("session facts", () => {
     expect(activity[0]).toMatchObject({ at: 30, source: "event" });
     expect(activity[1]).toMatchObject({ at: 20, source: "world" });
     expect(activity[2]).toMatchObject({ at: 10, source: "run" });
+  });
+
+  it("pairs transcript tool calls with tool results and execution journals", () => {
+    const executions = mergeExecutions(
+      [
+        {
+          ref: {
+            externalExecutionId: "exec-1",
+            runId: "run-1",
+            toolCallId: "call-1",
+            capability: "move_to",
+            status: "completed",
+            startedAt: 10,
+            updatedAt: 25,
+          },
+          journal: {
+            phase: "terminal",
+            capability: "move_to",
+            lastKnown: { pos: [1, 2, 3] },
+            lastIssue: { code: "blocked", message: "obstacle" },
+            progressHistory: [{ stage: "walk" }],
+          },
+        },
+      ],
+      {
+        "exec-1": {
+          executionId: "exec-1",
+          status: "completed",
+          resultRefs: ["ref-a"],
+        },
+      }
+    );
+
+    expect(executions[0]).toMatchObject({
+      toolCallId: "call-1",
+      journalPhase: "terminal",
+      lastKnown: { pos: [1, 2, 3] },
+      lastIssue: { code: "blocked", message: "obstacle" },
+      resultRefs: ["ref-a"],
+    });
+
+    const detail = {
+      run: restRun(),
+      transcriptScope: "run",
+      contextSnapshot: null,
+      contextTrace: { available: false, reason: "x" },
+      transcript: [
+        {
+          sequence: 1,
+          appendedAt: 10,
+          message: {
+            role: "assistant",
+            content: "walking",
+            toolCalls: [
+              { id: "call-1", name: "move_to", arguments: { x: 1, y: 2 } },
+              { id: "call-2", name: "check_bag" },
+            ],
+          },
+        },
+        {
+          sequence: 2,
+          appendedAt: 20,
+          message: {
+            role: "tool",
+            toolCallId: "call-1",
+            content: '{"ok":true,"arrived":true}',
+          },
+        },
+        {
+          sequence: 3,
+          appendedAt: 21,
+          message: {
+            role: "tool",
+            toolCallId: "call-2",
+            content: '{"ok":false,"error":"empty"}',
+          },
+        },
+        {
+          sequence: 4,
+          appendedAt: 22,
+          message: {
+            role: "tool",
+            toolCallId: "call-orphan",
+            content: "plain text output",
+          },
+        },
+      ],
+    } satisfies RunDetailView;
+
+    const paired = transcriptToolExecutions(detail, executions);
+    expect(paired).toHaveLength(3);
+    expect(paired[0]).toMatchObject({
+      id: "call-1",
+      name: "move_to",
+      arguments: { x: 1, y: 2 },
+      resultContent: '{"ok":true,"arrived":true}',
+      status: "completed",
+      source: "transcript",
+    });
+    expect(paired[0]?.execution?.executionId).toBe("exec-1");
+    expect(paired[1]).toMatchObject({
+      id: "call-2",
+      name: "check_bag",
+      status: "failed",
+    });
+    expect(paired[2]).toMatchObject({
+      id: "call-orphan",
+      name: "tool",
+      resultContent: "plain text output",
+      status: "returned",
+    });
+
+    const liveFallback = transcriptToolExecutions(undefined, [], [
+      { id: "live-1", name: "scan" },
+      { id: "live-2", name: "wait" },
+    ]);
+    expect(liveFallback).toEqual([
+      { id: "live-1", name: "scan", status: "unknown", source: "live" },
+      { id: "live-2", name: "wait", status: "unknown", source: "live" },
+    ]);
+
+    const pendingExec = transcriptToolExecutions(
+      undefined,
+      [{ executionId: "e-q", toolCallId: "q-1", status: "queued", source: "rest" }],
+      [{ id: "q-1", name: "queued_op" }]
+    );
+    expect(pendingExec[0]?.status).toBe("pending");
+
+    const malformedToolJson = transcriptToolExecutions(
+      {
+        run: restRun(),
+        transcriptScope: "run",
+        contextSnapshot: null,
+        contextTrace: { available: false, reason: "x" },
+        transcript: [
+          { sequence: 1, appendedAt: 1, message: { role: "tool", toolCallId: "bad-json", content: "{not json}" } },
+          { sequence: 2, appendedAt: 2, message: { role: "tool", toolCallId: "plain-obj", content: '{"note":"hi"}' } },
+          { sequence: 3, appendedAt: 3, message: { role: "tool", toolCallId: "err-obj", content: '{"error":"boom"}' } },
+        ],
+      },
+      []
+    );
+    expect(malformedToolJson.map((item) => item.status)).toEqual(["returned", "returned", "failed"]);
+
+    // executionEvidence accepts ExecutionSummary directly without { ref } wrapping.
+    const directEvidence = executionEvidence(executions[0], undefined, 99);
+    expect(directEvidence.map((row) => row.status)).toEqual([
+      "done",
+      "done",
+      "done",
+      "unknown",
+    ]);
+  });
+
+  it("formats JSON safely, formats times, maps tones/triggers and computes interval durations", () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic["self"] = cyclic;
+    expect(formatJsonSafe(undefined)).toEqual({ text: "", isJson: false });
+    expect(formatJsonSafe('{"a":1}')).toEqual({ text: '{\n  "a": 1\n}', isJson: true });
+    expect(formatJsonSafe("{bad}")).toEqual({ text: "{bad}", isJson: false });
+    expect(formatJsonSafe("{bad")).toEqual({ text: "{bad", isJson: false });
+    expect(formatJsonSafe("plain")).toEqual({ text: "plain", isJson: false });
+    expect(formatJsonSafe({ ok: true })).toEqual({ text: '{\n  "ok": true\n}', isJson: true });
+    expect(formatJsonSafe(cyclic).isJson).toBe(false);
+
+    expect(formatTime(undefined)).toBe("—");
+    expect(formatTime(1_000)).not.toBe("—");
+    expect(shortTime(undefined)).toBe("—");
+    expect(shortTime(1_000)).not.toBe("—");
+    expect(formatIsoTime("not-a-date")).toBe("not-a-date");
+    expect(formatIsoTime("2026-11-20T00:00:00.000Z")).not.toBe("2026-11-20T00:00:00.000Z");
+
+    expect(statusTone("completed")).toBe("positive");
+    expect(statusTone("running")).toBe("info");
+    expect(statusTone("returned")).toBe("info");
+    expect(statusTone("interrupted")).toBe("critical");
+    expect(statusTone("queued")).toBe("warning");
+    expect(statusTone(undefined)).toBe("neutral");
+
+    expect(triggerText({ trigger: null })).toBe("trigger 未记录");
+    expect(triggerText({ trigger: { type: "scheduled", reason: "idle" } })).toBe("scheduled · idle");
+    expect(triggerText({ trigger: { type: "game_event", event: {} } })).toBe("game_event · game_event");
+    expect(triggerText({ trigger: { type: "manual" } })).toBe("manual");
+
+    expect(formatIntervalDuration(0, undefined)).toBe("进行中 / 结束未知");
+    expect(formatIntervalDuration(0, 500)).toBe("500 ms");
+    expect(formatIntervalDuration(0, 12_000)).toBe("12 秒");
+    expect(formatIntervalDuration(0, 120_000)).toBe("2 分钟");
+    expect(formatIntervalDuration(0, 125_000)).toBe("2 分 5 秒");
+    expect(formatIntervalDuration(0, 3_600_000)).toBe("1 小时");
+    expect(formatIntervalDuration(0, 3_900_000)).toBe("1 小时 5 分");
+  });
+
+  it.each<{
+    label: string;
+    batches: readonly LiveToolBatch[];
+    expected: ReturnType<typeof summarizeToolBatches>;
+  }>([
+    {
+      label: "empty batches returns null",
+      batches: [],
+      expected: null,
+    },
+    {
+      label: "mixed failed and completed omits zeros and yields warning tone",
+      batches: [
+        {
+          id: 1,
+          at: 10,
+          phase: "after" as const,
+          callCount: 1,
+          toolNames: ["a"],
+          durationMs: 400,
+          statusCounts: { completed: 0, failed: 1, running: 0 },
+          paired: true,
+        },
+        {
+          id: 2,
+          at: 20,
+          phase: "after" as const,
+          toolNames: ["b", "c"],
+          durationMs: 100,
+          statusCounts: { completed: 2, failed: 0 },
+          paired: true,
+        },
+      ],
+      expected: {
+        batchCount: 2,
+        totalCalls: 3,
+        totalDurationMs: 500,
+        hasDuration: true,
+        statusCounts: { failed: 1, completed: 2 },
+        tone: "warning",
+      },
+    },
+    {
+      label: "in-progress running batch yields info tone rather than positive",
+      batches: [
+        {
+          id: 1,
+          at: 10,
+          phase: "after" as const,
+          toolNames: ["a"],
+          statusCounts: { running: 1 },
+          paired: true,
+        },
+      ],
+      expected: {
+        batchCount: 1,
+        totalCalls: 1,
+        totalDurationMs: 0,
+        hasDuration: false,
+        statusCounts: { running: 1 },
+        tone: "info",
+      },
+    },
+    {
+      label: "all-completed batch yields positive tone",
+      batches: [
+        {
+          id: 1,
+          at: 10,
+          phase: "after" as const,
+          toolNames: ["a"],
+          statusCounts: { completed: 1 },
+          paired: true,
+        },
+      ],
+      expected: {
+        batchCount: 1,
+        totalCalls: 1,
+        totalDurationMs: 0,
+        hasDuration: false,
+        statusCounts: { completed: 1 },
+        tone: "positive",
+      },
+    },
+    {
+      label: "unpaired batch with no status counts yields neutral tone",
+      batches: [
+        {
+          id: 1,
+          at: 10,
+          phase: "before" as const,
+          toolNames: ["a"],
+          paired: false,
+        },
+      ],
+      expected: {
+        batchCount: 1,
+        totalCalls: 1,
+        totalDurationMs: 0,
+        hasDuration: false,
+        statusCounts: {},
+        tone: "neutral",
+      },
+    },
+  ])("summarizeToolBatches: $label", ({ batches, expected }) => {
+    expect(summarizeToolBatches(batches)).toEqual(expected);
+  });
+
+  it.each([
+    { label: "undefined execution", input: undefined, expected: undefined },
+    {
+      label: "trimmed live summary",
+      input: { executionId: "e1", summary: "  done  ", source: "live" as const },
+      expected: "done",
+    },
+    {
+      label: "persisted journal lastKnown.summary",
+      input: {
+        executionId: "e2",
+        lastKnown: { summary: "from journal" },
+        source: "rest" as const,
+      },
+      expected: "from journal",
+    },
+    {
+      label: "missing summary",
+      input: { executionId: "e3", source: "rest" as const },
+      expected: undefined,
+    },
+  ])("extractExecutionSummary: $label", ({ input, expected }) => {
+    expect(extractExecutionSummary(input)).toBe(expected);
+  });
+
+  it.each([
+    {
+      label: "skillRef.skillId with execution issue",
+      record: {
+        id: "c1",
+        name: "skill__execute",
+        arguments: { skillRef: { skillId: "move.approach" } },
+        execution: {
+          executionId: "e1",
+          lastIssue: { code: "blocked", message: "wall ahead" },
+          source: "rest" as const,
+        },
+        status: "failed" as const,
+        source: "transcript" as const,
+      },
+      expected: { argHint: "move.approach", outcomePreview: "blocked: wall ahead" },
+    },
+    {
+      label: "whitespace-only skillRef.skillId omitted",
+      record: {
+        id: "c1b",
+        name: "skill__execute",
+        arguments: { skillRef: { skillId: "   " } },
+        status: "unknown" as const,
+        source: "transcript" as const,
+      },
+      expected: {},
+    },
+    {
+      label: "providerId arg with JSON summary result",
+      record: {
+        id: "c2",
+        name: "resource__read",
+        arguments: { providerId: "l6-skills" },
+        resultContent: '{"summary":"loaded contract"}',
+        status: "returned" as const,
+        source: "transcript" as const,
+      },
+      expected: { argHint: "l6-skills", outcomePreview: "loaded contract" },
+    },
+    {
+      label: "multiline plain text result",
+      record: {
+        id: "c3",
+        name: "skill__execute",
+        resultContent: "plain text result\nsecond line",
+        status: "returned" as const,
+        source: "transcript" as const,
+      },
+      expected: { outcomePreview: "plain text result second line" },
+    },
+    {
+      label: "malformed JSON result falls back to raw preview",
+      record: {
+        id: "c4",
+        name: "skill__execute",
+        resultContent: "{bad json}",
+        status: "returned" as const,
+        source: "transcript" as const,
+      },
+      expected: { outcomePreview: "{bad json}" },
+    },
+  ])("summarizeToolRecord: $label", ({ record, expected }) => {
+    expect(summarizeToolRecord(record)).toEqual(expected);
+  });
+
+  it.each([
+    { label: "string envelope", raw: '{"type":"string","value":"spider"}', expected: "spider" },
+    {
+      label: "number envelope with unit",
+      raw: '{"type":"number","value":13.4552,"unit":"block"}',
+      expected: "13.46 block",
+    },
+    { label: "integer envelope", raw: '{"type":"number","value":20}', expected: "20" },
+    { label: "boolean true", raw: '{"type":"boolean","value":true}', expected: "true" },
+    { label: "boolean false", raw: '{"type":"boolean","value":false}', expected: "false" },
+    {
+      label: "pure vec3 json envelope",
+      raw: '{"type":"json","value":{"x":-802.69,"y":78,"z":-161.29}}',
+      expected: "(-802.7, 78, -161.3)",
+    },
+    {
+      label: "vec3 with extra keys preserves all fields",
+      raw: { type: "json", value: { x: 1, y: 2, z: 3, yaw: 90 } },
+      expected: '{"x":1,"y":2,"z":3,"yaw":90}',
+    },
+    {
+      label: "non-finite vec3 coordinate avoids tuple format",
+      raw: { type: "json", value: { x: Number.NaN, y: 2, z: 3 } },
+      expected: '{"x":null,"y":2,"z":3}',
+    },
+    {
+      label: "array json envelope unwraps value",
+      raw: { type: "json", value: ["a", "b"] },
+      expected: '["a","b"]',
+    },
+    { label: "generic json object envelope", raw: '{"type":"json","value":{"a":1}}', expected: '{"a":1}' },
+    { label: "undefined value", raw: undefined, expected: "" },
+    { label: "malformed JSON string", raw: "{broken", expected: "{broken" },
+    { label: "plain string", raw: "healthy", expected: "healthy" },
+  ])("formatWorldValue: $label", ({ raw, expected }) => {
+    expect(formatWorldValue(raw)).toBe(expected);
+  });
+
+  it("unwraps >120-char typed observation envelopes in worldRows and compacts long run ids", () => {
+    const wrappedWorld = worldRows({
+      worldId: "w",
+      generation: "g",
+      revision: "r",
+      summary: "",
+      items: [
+        {
+          subject: { id: "entity:1" },
+          property: { namespace: "obs", name: "position" },
+          state: {
+            status: "known",
+            value: {
+              type: "json",
+              schemaId: "generic.vec3.v1.with.very.long.schema.name.over.120.chars",
+              value: {
+                x: -802.6999999880791,
+                y: 78.10000002384186,
+                z: -161.2999995672213,
+              },
+            },
+          },
+        },
+      ],
+    });
+    expect(wrappedWorld[0]?.value).toBe("(-802.7, 78.1, -161.3)");
+    expect(compactRunId("run-1")).toBe("run-1");
+    expect(compactRunId("run_91d46291-cca5-498b-928c-f06110fb9ba3")).toBe(
+      "run_91d46291…9ba3"
+    );
   });
 });

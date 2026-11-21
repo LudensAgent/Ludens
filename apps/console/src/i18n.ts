@@ -16,6 +16,10 @@ export const messages = {
   "nav.content": "控制台内容",
   "nav.collapseRail": "收起侧边栏",
   "nav.expandRail": "展开侧边栏",
+  "theme.label": "外观主题",
+  "theme.system": "跟随系统",
+  "theme.light": "浅色",
+  "theme.dark": "深色",
 
   "connection.idle": "未连接",
   "connection.connecting": "连接中",

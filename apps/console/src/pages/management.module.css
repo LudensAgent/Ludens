@@ -1,8 +1,8 @@
 .split {
   display: grid;
-  grid-template-columns: minmax(230px, 0.9fr) minmax(0, 1.35fr);
+  grid-template-columns: minmax(260px, 0.85fr) minmax(0, 1.45fr);
   align-items: start;
-  gap: 12px;
+  gap: 14px;
 }
 
 .section {
@@ -13,19 +13,16 @@
 }
 
 .section h2,
-.section p,
-.dialog h2 {
+.section p {
   margin: 0;
 }
 
-.section h2,
-.dialog h2 {
+.section h2 {
   font-size: 1rem;
   line-height: 1.35;
 }
 
-.panelHeader,
-.profileList li {
+.panelHeader {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
@@ -34,20 +31,41 @@
 }
 
 .panelHeader h2 {
-  font-size: 0.95rem;
+  font-size: 0.96rem;
 }
 
 .profileList {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.profileList li + li {
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+.profileChoice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--fill-subtle);
+  color: var(--ink);
+  text-decoration: none;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.profileChoice:hover {
+  border-color: var(--line-strong);
+  background: var(--fill-hover);
+}
+
+.profileChoice[aria-current="page"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .selectedRow {
@@ -56,7 +74,8 @@
 
 .rowLink {
   color: var(--accent-ink);
-  font-weight: 650;
+  font-weight: 600;
+  text-decoration: none;
   text-underline-offset: 0.22em;
 }
 
@@ -66,7 +85,7 @@
 
 .secondary {
   display: block;
-  font-size: 0.75rem;
+  font-size: 0.76rem;
   font-weight: 400;
   margin-block-start: 2px;
 }
@@ -80,7 +99,7 @@
 
 .facts dt {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: 0.76rem;
   margin-bottom: 3px;
 }
 
@@ -95,7 +114,7 @@
 
 .details {
   border-block: 1px solid var(--line);
-  padding-block: 9px;
+  padding-block: 10px;
 }
 
 .details summary {
@@ -131,7 +150,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px 10px;
-  padding-block: 5px;
+  padding-block: 6px;
 }
 
 .recordList li + li {
@@ -142,39 +161,9 @@
   overflow-wrap: anywhere;
 }
 
-.dialog {
-  width: min(540px, calc(100% - 28px));
-  max-height: calc(100% - 28px);
-  overflow: auto;
-  padding: 20px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel);
-  color: var(--ink);
-}
-
-.dialog[open] {
-  display: grid;
-  gap: 14px;
-}
-
-.dialog::backdrop {
-  background: rgb(15 29 53 / 0.48);
-}
-
-.dialog p {
-  margin: 0;
-}
-
-.dialogActions {
-  justify-content: flex-end;
-  border-top: 1px solid var(--line);
-  padding-top: 13px;
-}
-
 .progress {
   width: 100%;
-  height: 10px;
+  height: 9px;
   accent-color: var(--accent);
 }
 
@@ -187,28 +176,40 @@
   padding: 10px 12px;
   width: 100%;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel);
+  border-radius: 8px;
+  background: var(--fill-subtle);
   color: var(--ink);
   text-align: start;
   font: inherit;
   cursor: pointer;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
+}
+
+.choice:hover {
+  border-color: var(--line-strong);
+  background: var(--fill-hover);
 }
 
 .choice[data-selected="true"] {
   border-color: var(--accent);
   background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .minds {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 14px;
+}
+
+.mind {
+  margin: 0;
 }
 
 .mind legend {
   font-weight: 650;
-  padding-inline: 5px;
+  padding-inline: 6px;
+  color: var(--ink-secondary);
 }
 
 .mind legend span {
@@ -221,6 +222,7 @@
   width: fit-content;
   align-items: center;
   gap: 8px;
+  cursor: pointer;
 }
 
 .checkbox input {
@@ -228,11 +230,28 @@
   accent-color: var(--accent);
 }
 
+.auditFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.searchInput {
+  max-width: 320px;
+}
+
+.paramDetails summary {
+  color: var(--accent-ink);
+  font-size: 12px;
+}
+
 .auditFooter {
   justify-content: space-between;
 }
 
-@media (max-width: 920px) {
+@media (max-width: 960px) {
   .split {
     grid-template-columns: minmax(0, 1fr);
   }

@@ -1,0 +1,328 @@
+import { useState, type FormEvent } from "react";
+import type { SessionDetailView } from "@ludens/control-plane/api-types";
+import { useConsole } from "@ludens/console/console-context";
+import { parseIntegerInput, splitNamespaces } from "@ludens/console/pages/session-draft";
+import { useAction } from "@ludens/console/pages/use-action";
+import { Badge, ErrorNote, Modal } from "@ludens/console/ui";
+import styles from "./sessions.module.css";
+
+/**
+ * Modal dialog for inspecting or editing Session configuration.
+ *
+ * Editing is allowed only while the Session is non-live (`created`, `failed`,
+ * or `stopped`). Redacted connection secrets are never prefilled: leaving the
+ * connection box blank preserves the stored value on the server, and after a
+ * successful write the plaintext connection draft is cleared immediately.
+ */
+export function SessionSettingsModal({
+  sessionKey,
+  detail,
+  editable,
+  onSaved,
+  onClose,
+}: {
+  readonly sessionKey: string;
+  readonly detail: SessionDetailView;
+  readonly editable: boolean;
+  readonly onSaved: () => void;
+  readonly onClose: () => void;
+}) {
+  const { api } = useConsole();
+  const spec = detail.spec;
+  const [namespaces, setNamespaces] = useState(
+    (spec?.grants.allowedNamespaces ?? []).join(", ")
+  );
+  // Never prefill the redacted connection: resubmitting a mask would overwrite
+  // the stored secret. An empty box means "keep the stored value".
+  const [connection, setConnection] = useState("");
+  const [connectionEdited, setConnectionEdited] = useState(false);
+  const [maxRuns, setMaxRuns] = useState(
+    String(spec?.limits.maxRunsPerHour ?? 120)
+  );
+  const [maxConsecutive, setMaxConsecutive] = useState(
+    String(spec?.limits.maxConsecutiveFailedRuns ?? 5)
+  );
+  const [heartbeat, setHeartbeat] = useState(
+    String(spec?.driver.idleHeartbeatSeconds ?? 120)
+  );
+  const [reflexEnabled, setReflexEnabled] = useState(
+    spec?.driver.reflexEnabled ?? false
+  );
+  const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
+  const [notice, setNotice] = useState("");
+  const [validationError, setValidationError] = useState("");
+  const action = useAction();
+
+  if (spec === null) {
+    return (
+      <Modal
+        title="Session 设置"
+        subtitle={sessionKey}
+        size="sm"
+        closeLabel="关闭"
+        onClose={onClose}
+      >
+        <p className="muted">控制面未返回该 Session 的配置规格。</p>
+      </Modal>
+    );
+  }
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editable) return;
+    setValidationError("");
+    setNotice("");
+
+    const runsParsed = parseIntegerInput(maxRuns, {
+      label: "每小时 Run 上限",
+      minimum: 1,
+    });
+    if (runsParsed.error !== undefined || runsParsed.value === undefined) {
+      setValidationError(runsParsed.error ?? "每小时 Run 上限不合法。");
+      return;
+    }
+    const consecutiveParsed = parseIntegerInput(maxConsecutive, {
+      label: "连续失败上限",
+      minimum: 1,
+    });
+    if (consecutiveParsed.error !== undefined || consecutiveParsed.value === undefined) {
+      setValidationError(consecutiveParsed.error ?? "连续失败上限不合法。");
+      return;
+    }
+    const heartbeatParsed = parseIntegerInput(heartbeat, {
+      label: "空闲心跳",
+      minimum: 0,
+    });
+    if (heartbeatParsed.error !== undefined || heartbeatParsed.value === undefined) {
+      setValidationError(heartbeatParsed.error ?? "空闲心跳不合法。");
+      return;
+    }
+
+    const sendConnection = connectionEdited && connection.trim().length > 0;
+    let parsedConnection: Record<string, unknown> | undefined;
+    if (sendConnection) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(connection);
+      } catch {
+        setValidationError("连接参数必须是合法 JSON。");
+        return;
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        setValidationError("连接参数必须是 JSON 对象。");
+        return;
+      }
+      parsedConnection = parsed as Record<string, unknown>;
+    }
+
+    const result = await action.run(() =>
+      api.updateSession(sessionKey, spec.revision, {
+        ...(parsedConnection === undefined ? {} : { connection: parsedConnection }),
+        limits: {
+          ...spec.limits,
+          maxRunsPerHour: runsParsed.value,
+          maxConsecutiveFailedRuns: consecutiveParsed.value,
+        },
+        grants: {
+          ...spec.grants,
+          allowedNamespaces: splitNamespaces(namespaces),
+        },
+        driver: {
+          ...spec.driver,
+          idleHeartbeatSeconds: heartbeatParsed.value,
+          reflexEnabled,
+        },
+        debug: { ...spec.debug, llmTrace },
+      })
+    );
+    if (result !== undefined) {
+      setConnection("");
+      setConnectionEdited(false);
+      setNotice("Session 设置已更新；下次启动使用新设置。");
+      onSaved();
+    }
+  };
+
+  if (!editable) {
+    return (
+      <Modal
+        title="Session 配置（只读）"
+        subtitle={`${sessionKey} · revision ${spec.revision ?? "—"}`}
+        size="md"
+        closeLabel="关闭"
+        onClose={onClose}
+      >
+        <p className="note" data-tone="warning">
+          Session 当前处于活动状态；请先停止 Session 后再编辑设置。
+        </p>
+        <dl className={styles.facts}>
+          <dt>档案</dt>
+          <dd className="mono">
+            {spec.profileId} (rev {spec.profileRevision})
+          </dd>
+          <dt>适配器 / 世界</dt>
+          <dd className="mono">
+            {spec.packageId} · {spec.worldKey}
+          </dd>
+          <dt>Skill 命名空间</dt>
+          <dd>
+            {spec.grants.allowedNamespaces.length === 0
+              ? "—"
+              : spec.grants.allowedNamespaces.map((ns) => (
+                  <code key={ns} style={{ marginInlineEnd: 6 }}>
+                    {ns}
+                  </code>
+                ))}
+          </dd>
+          <dt>每小时 Run 上限</dt>
+          <dd className="mono">{spec.limits.maxRunsPerHour ?? "—"}</dd>
+          <dt>每小时 Token 上限</dt>
+          <dd className="mono">{spec.limits.maxTokensPerHour ?? "不设上限"}</dd>
+          <dt>连续失败上限</dt>
+          <dd className="mono">{spec.limits.maxConsecutiveFailedRuns ?? "—"}</dd>
+          <dt>空闲心跳</dt>
+          <dd className="mono">{spec.driver.idleHeartbeatSeconds ?? 0} 秒</dd>
+          <dt>常备响应（reflex）</dt>
+          <dd>
+            <Badge tone={spec.driver.reflexEnabled ? "info" : "neutral"}>
+              {spec.driver.reflexEnabled ? "已启用" : "关闭"}
+            </Badge>
+          </dd>
+          <dt>LLM 调试追踪</dt>
+          <dd>
+            <Badge tone={spec.debug?.llmTrace ? "positive" : "neutral"}>
+              {spec.debug?.llmTrace ? "已开启" : "关闭"}
+            </Badge>
+          </dd>
+        </dl>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal
+      title="Session 设置"
+      subtitle={`${sessionKey} · 身份字段固定，其余参数下次启动生效`}
+      size="lg"
+      closeLabel="取消"
+      onClose={onClose}
+      footer={
+        <button
+          className="button primary"
+          type="submit"
+          form="session-settings-form"
+          disabled={action.busy}
+        >
+          {action.busy ? "保存中…" : "保存设置"}
+        </button>
+      }
+    >
+      <form
+        id="session-settings-form"
+        className="stack"
+        onSubmit={(event) => void save(event)}
+        noValidate
+      >
+        <div className={styles.settingsGroup}>
+          <h3>运行约束与心跳</h3>
+          <div className="form-grid">
+            <label className="field">
+              <span>每小时 Run 上限</span>
+              <input
+                type="number"
+                required
+                min={1}
+                step={1}
+                value={maxRuns}
+                onChange={(event) => setMaxRuns(event.currentTarget.value)}
+              />
+            </label>
+            <label className="field">
+              <span>连续失败上限</span>
+              <input
+                type="number"
+                required
+                min={1}
+                step={1}
+                value={maxConsecutive}
+                onChange={(event) => setMaxConsecutive(event.currentTarget.value)}
+              />
+            </label>
+            <label className="field">
+              <span>空闲心跳（秒，0 表示关闭）</span>
+              <input
+                type="number"
+                required
+                min={0}
+                step={1}
+                value={heartbeat}
+                onChange={(event) => setHeartbeat(event.currentTarget.value)}
+              />
+            </label>
+            <label className="field">
+              <span>Skill 命名空间（逗号分隔）</span>
+              <input
+                value={namespaces}
+                onChange={(event) => setNamespaces(event.currentTarget.value)}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className={styles.settingsGroup}>
+          <h3>连接参数</h3>
+          <label className="field">
+            <span>连接参数 JSON（留空保持当前值）</span>
+            <textarea
+              rows={4}
+              placeholder="留空表示保持当前连接；修改时必须填写完整 JSON 对象。"
+              value={connection}
+              onChange={(event) => {
+                setConnectionEdited(true);
+                setConnection(event.currentTarget.value);
+                if (validationError !== "") setValidationError("");
+              }}
+            />
+            <small className="muted">
+              敏感字段不会回显。留空表示保留服务端已存值；填写时会整体替换连接并在保存后清空输入框。
+            </small>
+          </label>
+        </div>
+
+        <div className={styles.settingsGroup}>
+          <h3>Driver 与调试开关</h3>
+          <div className="stack-sm">
+            <label className={styles.check}>
+              <input
+                type="checkbox"
+                checked={reflexEnabled}
+                onChange={(event) => setReflexEnabled(event.currentTarget.checked)}
+              />
+              启用常备响应（reflex）
+            </label>
+            <label className={styles.check}>
+              <input
+                type="checkbox"
+                checked={llmTrace}
+                onChange={(event) => setLlmTrace(event.currentTarget.checked)}
+              />
+              记录 LLM 输入/输出调试文件（下次启动生效）
+            </label>
+          </div>
+        </div>
+
+        {validationError !== "" && (
+          <p className="note" role="alert">
+            {validationError}
+          </p>
+        )}
+        {notice !== "" && (
+          <p className="note" data-tone="positive" role="status">
+            {notice}
+          </p>
+        )}
+        <ErrorNote error={action.error} />
+      </form>
+    </Modal>
+  );
+}

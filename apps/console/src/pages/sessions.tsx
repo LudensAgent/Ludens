@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import type {
   AgentProfileView,
   CatalogEntryView,
   RunDetailView,
-  SessionDetailView,
   SessionStateView,
   SkillSummaryView,
   StandingOrderView,
@@ -11,27 +10,33 @@ import type {
   WorldStateView,
 } from "@ludens/control-plane/api-types";
 import { isApiError } from "@ludens/console/api/client";
-import { describeApiError } from "@ludens/console/api/errors";
 import { useResource } from "@ludens/console/api/use-resource";
 import { useConsole } from "@ludens/console/console-context";
+import { formatTime, shortTime } from "@ludens/console/format";
+import { SessionLlmPanel } from "@ludens/console/pages/session-llm-panel";
 import {
-  contextSnapshotSummary,
-  executionEvidence,
+  ExecutionJournalView,
+  SessionRunDetail,
+} from "@ludens/console/pages/session-run-detail";
+import { SessionSettingsModal } from "@ludens/console/pages/session-settings-modal";
+import {
+  MODE_LABELS,
+  SOURCE_LABELS,
+  compactRunId,
+  extractExecutionSummary,
   formatDuration,
+  formatIntervalDuration,
   mergeExecutions,
   mergeRuns,
   sessionPhase,
   sessionTimeline,
+  statusTone,
   tokenSummary,
-  transcriptInputSummary,
-  transcriptOutput,
-  transcriptToolCalls,
+  triggerText,
   worldRows,
-  type EvidenceRow,
   type ExecutionSummary,
   type RunSummary,
 } from "@ludens/console/pages/session-selectors";
-import { splitNamespaces } from "@ludens/console/pages/session-draft";
 import { useAction } from "@ludens/console/pages/use-action";
 import {
   reduceSessionEvents,
@@ -39,281 +44,35 @@ import {
 } from "@ludens/console/stream/session-model";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { Badge, PageHeader } from "@ludens/console/ui";
+import {
+  Badge,
+  EmptyState,
+  ErrorNote,
+  Modal,
+  PageHeader,
+} from "@ludens/console/ui";
 import styles from "./sessions.module.css";
 
 export { NewSessionPage } from "@ludens/console/pages/new-session";
 
 const tabs = [
-  ["overview", "概览"],
-  ["skills", "技能"],
-  ["events", "事件"],
+  ["overview", "观察台"],
+  ["workspace", "工作区与 Driver"],
   ["llm", "LLM 追踪"],
+  ["skills", "技能"],
+  ["events", "实时事件"],
   ["timeline", "时间线"],
 ] as const;
 
-const modeLabels: Readonly<Record<string, string>> = {
-  fast: "快速心智",
-  deliberate: "深度心智",
-};
-
-const sourceLabels: Readonly<Record<string, string>> = {
-  agent_request: "Agent 请求",
-  event_suggestion: "事件建议",
-  runtime: "运行时",
-  manual: "操作员覆盖",
-  policy: "策略",
-};
-
-function formatTime(value: number | undefined): string {
-  return value === undefined ? "—" : new Date(value).toLocaleString("zh-CN");
-}
-
-function shortTime(value: number | undefined): string {
-  return value === undefined
-    ? "—"
-    : new Date(value).toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
-}
-
-function triggerText(run: RunSummary): string {
-  const trigger = run.trigger;
-  if (trigger === null || trigger === undefined) return "trigger 未记录";
-  const extra =
-    trigger.reason ??
-    trigger.annotation ??
-    trigger.externalExecutionId ??
-    (trigger.event === undefined ? undefined : "game_event");
-  return extra === undefined ? trigger.type : `${trigger.type} · ${String(extra)}`;
-}
-
-function ConfirmDialog({
-  title,
-  children,
-  confirmLabel,
-  onConfirm,
-  onClose,
-}: {
-  title: string;
-  children: ReactNode;
-  confirmLabel: string;
-  onConfirm: () => void;
-  onClose: () => void;
-}) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current;
-    if (element && !element.open) element.showModal();
-  }, [title]);
-  return (
-    <dialog ref={dialog} className={styles.dialog} aria-label={title} onClose={onClose}>
-      <h2>{title}</h2>
-      <p>{children}</p>
-      <div className="toolbar">
-        <button className="button" type="button" onClick={onClose}>取消</button>
-        <button className="button danger" type="button" onClick={onConfirm}>{confirmLabel}</button>
-      </div>
-    </dialog>
-  );
-}
-
-function ErrorNote({ error }: { error: unknown }) {
-  return error === undefined ? null : (
-    <p className="note" role="alert">{describeApiError(error)}</p>
-  );
-}
-
-/**
- * Operator edit for a stopped/created/failed Session. Identity fields
- * (profile, package, world) stay fixed; the namespace grant, connection and
- * limits can be corrected without recreating the Session.
- */
-function SessionSettings({
-  sessionKey,
-  detail,
-  onSaved,
-}: {
-  sessionKey: string;
-  detail: SessionDetailView;
-  onSaved: () => void;
-}) {
-  const { api } = useConsole();
-  const spec = detail.spec;
-  const [namespaces, setNamespaces] = useState(
-    (spec?.grants.allowedNamespaces ?? []).join(", ")
-  );
-  // Never prefill the redacted connection: resubmitting the mask would
-  // overwrite the stored secret. An empty box means "keep the stored value".
-  const [connection, setConnection] = useState("");
-  const [connectionEdited, setConnectionEdited] = useState(false);
-  const [maxRuns, setMaxRuns] = useState(
-    String(spec?.limits.maxRunsPerHour ?? 120)
-  );
-  const [maxConsecutive, setMaxConsecutive] = useState(
-    String(spec?.limits.maxConsecutiveFailedRuns ?? 5)
-  );
-  const [heartbeat, setHeartbeat] = useState(
-    String(spec?.driver.idleHeartbeatSeconds ?? 120)
-  );
-  const [reflexEnabled, setReflexEnabled] = useState(
-    spec?.driver.reflexEnabled ?? false
-  );
-  const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
-  const [notice, setNotice] = useState("");
-  const action = useAction();
-  if (spec === null) return null;
-  const save = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    // An emptied box means "keep the stored connection" even after editing.
-    const sendConnection =
-      connectionEdited && connection.trim().length > 0;
-    let parsedConnection: unknown;
-    if (sendConnection) {
-      try {
-        parsedConnection = JSON.parse(connection);
-      } catch {
-        setNotice("连接参数必须是合法 JSON。");
-        return;
-      }
-    }
-    const result = await action.run(() =>
-      api.updateSession(sessionKey, spec.revision, {
-        // Secret fields are never echoed; an untouched connection keeps the
-        // stored value instead of writing back the redacted mask.
-        ...(sendConnection ? { connection: parsedConnection } : {}),
-        limits: {
-          ...spec.limits,
-          maxRunsPerHour: Number(maxRuns),
-          maxConsecutiveFailedRuns: Number(maxConsecutive),
-        },
-        grants: {
-          ...spec.grants,
-          allowedNamespaces: splitNamespaces(namespaces),
-        },
-        driver: {
-          ...spec.driver,
-          idleHeartbeatSeconds: Number(heartbeat),
-          reflexEnabled,
-        },
-        debug: { ...spec.debug, llmTrace },
-      })
-    );
-    if (result !== undefined) {
-      setNotice("Session 设置已更新；下次启动使用新设置。");
-      onSaved();
-    }
-  };
-  return (
-    <details>
-      <summary>Session 设置（停止后可编辑）</summary>
-      <form className="stack" onSubmit={(event) => void save(event)}>
-        <label>
-          Skill 命名空间（逗号分隔）
-          <input
-            value={namespaces}
-            onChange={(event) => setNamespaces(event.currentTarget.value)}
-          />
-        </label>
-        <label>
-          连接参数（JSON；不修改则保持原值）
-          <textarea
-            rows={5}
-            placeholder="留空表示保持当前连接；修改时必须填写完整 JSON。"
-            value={connection}
-            onChange={(event) => {
-              setConnectionEdited(true);
-              setConnection(event.currentTarget.value);
-            }}
-          />
-        </label>
-        <p className="muted">
-          敏感字段不会回显。留空表示保留服务端已存值；填写时会整体替换连接。
-        </p>
-        <label>
-          每小时 Run 上限
-          <input
-            type="number"
-            min={1}
-            value={maxRuns}
-            onChange={(event) => setMaxRuns(event.currentTarget.value)}
-          />
-        </label>
-        <label>
-          连续失败上限
-          <input
-            type="number"
-            min={1}
-            value={maxConsecutive}
-            onChange={(event) => setMaxConsecutive(event.currentTarget.value)}
-          />
-        </label>
-        <label>
-          空闲心跳（秒，0 表示关闭）
-          <input
-            type="number"
-            min={0}
-            value={heartbeat}
-            onChange={(event) => setHeartbeat(event.currentTarget.value)}
-          />
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={reflexEnabled}
-            onChange={(event) => setReflexEnabled(event.currentTarget.checked)}
-          />
-          启用常备响应（reflex）
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={llmTrace}
-            onChange={(event) => setLlmTrace(event.currentTarget.checked)}
-          />
-          记录 LLM 输入/输出调试文件（下次启动生效）
-        </label>
-        <div className="toolbar">
-          <button className="button primary" type="submit" disabled={action.busy}>
-            保存设置
-          </button>
-        </div>
-        {notice !== "" && <p className="note" role="status">{notice}</p>}
-        <ErrorNote error={action.error} />
-      </form>
-    </details>
-  );
-}
-
-function EvidenceList({ rows }: { rows: readonly EvidenceRow[] }) {
-  return (
-    <ol className={styles.evidence} aria-label="执行证据">
-      {rows.map((row) => (
-        <li key={row.key} data-pending={row.status === "pending" ? "true" : undefined}>
-          <span aria-hidden="true">
-            {row.status === "done" ? "✓" : row.status === "pending" ? "○" : "?"}
-          </span>
-          <div>
-            <strong>{row.label}</strong>
-            <small>{row.detail}</small>
-            <small>
-              {row.source === "execution" ? "执行运行时" : "世界模型"}
-              {row.at === undefined ? "" : ` · ${shortTime(row.at)}`}
-            </small>
-          </div>
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 export function SessionsPage() {
   const { api, stream, setStreamSession } = useConsole();
+  const [query, setQuery] = useState("");
+  const [phaseFilter, setPhaseFilter] = useState<"all" | "active" | "stopped" | "failed">("all");
+
   useEffect(() => {
     setStreamSession(null);
   }, [setStreamSession]);
+
   const sessions = useResource(
     (signal) => api.listSessions({ limit: 200 }, { signal }),
     []
@@ -322,62 +81,201 @@ export function SessionsPage() {
   const adapters = useResource((signal) => api.listAdapters({ limit: 200 }, { signal }), []);
   useGapReload(stream, sessions.reload);
 
-  const profileNames = new Map(
-    (profiles.data?.items ?? []).map((profile: AgentProfileView) => [
-      profile.profileId,
-      profile.displayName,
-    ])
+  const profileNames = useMemo(
+    () =>
+      new Map(
+        (profiles.data?.items ?? []).map((profile: AgentProfileView) => [
+          profile.profileId,
+          profile.displayName,
+        ])
+      ),
+    [profiles.data]
   );
-  const games = new Map(
-    (adapters.data?.items ?? []).map((entry: CatalogEntryView) => [
-      entry.packageId,
-      entry.gameId,
-    ])
+  const games = useMemo(
+    () =>
+      new Map(
+        (adapters.data?.items ?? []).map((entry: CatalogEntryView) => [
+          entry.packageId,
+          entry.gameId,
+        ])
+      ),
+    [adapters.data]
   );
   const items = sessions.data?.items ?? [];
 
+  const counts = useMemo(() => {
+    let active = 0;
+    let failed = 0;
+    for (const s of items) {
+      if (s.phase === "running" || s.phase === "starting" || s.phase === "paused" || s.phase === "recovering") {
+        active += 1;
+      } else if (s.phase === "failed" || s.phase === "degraded") {
+        failed += 1;
+      }
+    }
+    return { total: items.length, active, failed };
+  }, [items]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return items.filter((session) => {
+      if (phaseFilter === "active") {
+        if (!["running", "starting", "paused", "recovering"].includes(session.phase)) return false;
+      } else if (phaseFilter === "stopped") {
+        if (session.phase !== "stopped" && session.phase !== "created") return false;
+      } else if (phaseFilter === "failed") {
+        if (session.phase !== "failed" && session.phase !== "degraded") return false;
+      }
+      if (q.length === 0) return true;
+      const profileName = profileNames.get(session.profileId) ?? session.profileId;
+      const game = games.get(session.packageId) ?? session.packageId;
+      return (
+        session.sessionKey.toLowerCase().includes(q) ||
+        profileName.toLowerCase().includes(q) ||
+        game.toLowerCase().includes(q) ||
+        session.worldKey.toLowerCase().includes(q)
+      );
+    });
+  }, [items, phaseFilter, query, profileNames, games]);
+
   return (
-    <div className="stack">
+    <div className="stack view-enter">
       <PageHeader
         title="Session"
         description="查看 Session 状态、所属世界与最近运行。"
-        actions={<>
-          <button className="button" type="button" onClick={sessions.reload} disabled={sessions.loading}>刷新</button>
-          <a className="button primary" href="#/sessions/new">新建 Session</a>
-        </>}
+        actions={
+          <>
+            <button
+              className="button"
+              type="button"
+              onClick={sessions.reload}
+              disabled={sessions.loading}
+            >
+              刷新
+            </button>
+            <a className="button primary" href="#/sessions/new">
+              新建 Session
+            </a>
+          </>
+        }
       />
-      {sessions.error !== undefined && (
-        <p className="note" role="alert">{describeApiError(sessions.error)}</p>
-      )}
-      <section className="panel" aria-label="Session 列表">
+      <ErrorNote error={sessions.error} />
+
+      <section className="panel stack" aria-label="Session 列表">
+        <div className={styles.listToolbar}>
+          <input
+            type="search"
+            aria-label="搜索 Session"
+            placeholder="搜索 Session / 档案 / 适配器 / 世界…"
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            className={styles.searchInput}
+          />
+          <div className="filter-pills" role="group" aria-label="按状态筛选 Session">
+            {(
+              [
+                ["all", `全部 (${counts.total})`],
+                ["active", `活动 (${counts.active})`],
+                ["stopped", "未运行"],
+                ["failed", `异常 (${counts.failed})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className="filter-pill"
+                aria-pressed={phaseFilter === key}
+                onClick={() => setPhaseFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {sessions.loading && sessions.data === undefined ? (
           <p className="muted" role="status">正在读取 Session…</p>
         ) : items.length === 0 ? (
-          <p className="muted">尚未创建 Session。<a href="#/sessions/new">新建 Session</a></p>
+          <EmptyState
+            title="尚未创建 Session"
+            description="选择一个 Agent 档案和已启用的游戏适配器即可创建新的自主 Session。"
+            action={
+              <a className="button primary" href="#/sessions/new">
+                新建 Session
+              </a>
+            }
+          />
+        ) : filtered.length === 0 ? (
+          <EmptyState
+            title="没有匹配的 Session"
+            action={
+              <button
+                className="button sm"
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setPhaseFilter("all");
+                }}
+              >
+                重置筛选
+              </button>
+            }
+          />
         ) : (
           <div className="table-scroll">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th scope="col">Session</th><th scope="col">档案</th><th scope="col">适配器</th>
-                  <th scope="col">世界标识</th><th scope="col">状态</th><th scope="col">更新时间</th>
+                  <th scope="col">Session</th>
+                  <th scope="col">档案</th>
+                  <th scope="col">适配器</th>
+                  <th scope="col">世界标识</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">更新时间</th>
+                  <th scope="col">快捷入口</th>
                 </tr>
               </thead>
               <tbody>
-                {items.map((session: SessionStateView) => {
+                {filtered.map((session: SessionStateView) => {
                   const phase = sessionPhase(session.phase);
+                  const url = `#/sessions/${encodeURIComponent(session.sessionKey)}`;
                   return (
                     <tr key={session.sessionKey}>
                       <th scope="row">
-                        <a className="mono" href={`#/sessions/${encodeURIComponent(session.sessionKey)}`}>
+                        <a className="mono" href={url}>
                           {session.sessionKey} ↗
                         </a>
+                        {session.lastError !== undefined && (
+                          <div className={styles.tableSubError}>{session.lastError}</div>
+                        )}
                       </th>
                       <td>{profileNames.get(session.profileId) ?? session.profileId}</td>
-                      <td><code>{games.get(session.packageId) ?? session.packageId}</code></td>
-                      <td><code>{session.worldKey}</code></td>
-                      <td><Badge tone={phase.tone} dot>{phase.label}</Badge></td>
+                      <td>
+                        <code>{games.get(session.packageId) ?? session.packageId}</code>
+                      </td>
+                      <td>
+                        <code>{session.worldKey}</code>
+                      </td>
+                      <td>
+                        <Badge
+                          tone={phase.tone}
+                          dot
+                          live={session.phase === "running"}
+                        >
+                          {phase.label}
+                        </Badge>
+                      </td>
                       <td className="mono">{formatTime(session.updatedAt)}</td>
+                      <td>
+                        <div className="toolbar">
+                          <a className="button sm text" href={url}>
+                            观察台
+                          </a>
+                          <a className="button sm text" href={`${url}?tab=llm`}>
+                            LLM
+                          </a>
+                        </div>
+                      </td>
                     </tr>
                   );
                 })}
@@ -406,6 +304,9 @@ export function SessionPage({
   const [confirmation, setConfirmation] = useState<
     "stop" | "interrupt" | "delete" | null
   >(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [runFilter, setRunFilter] = useState<"all" | "running" | "failed">("all");
+  const [dockTab, setDockTab] = useState<"world" | "executions">("world");
   const [message, setMessage] = useState("");
   const [nextMode, setNextMode] = useState<"fast" | "deliberate">("fast");
   const lifecycle = useAction();
@@ -454,7 +355,15 @@ export function SessionPage({
     skillsRes.reload();
     workspaceRes.reload();
     reflexesRes.reload();
-  }, [detail.reload, runsRes.reload, executionsRes.reload, worldRes.reload, skillsRes.reload, workspaceRes.reload, reflexesRes.reload]);
+  }, [
+    detail.reload,
+    runsRes.reload,
+    executionsRes.reload,
+    worldRes.reload,
+    skillsRes.reload,
+    workspaceRes.reload,
+    reflexesRes.reload,
+  ]);
   useGapReload(stream, refresh);
 
   const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
@@ -463,7 +372,6 @@ export function SessionPage({
     live.runs.find((run) => run.status === "running")?.id;
   const selectedRunId = runId ?? activeRunId ?? runs[0]?.id;
   const selectedRun = runs.find((run) => run.id === selectedRunId);
-  const liveRun = live.runs.find((run) => run.id === selectedRunId);
 
   const runDetail = useResource(
     async (signal): Promise<RunDetailView | null> => {
@@ -478,16 +386,22 @@ export function SessionPage({
     [sessionKey, selectedRunId]
   );
 
+  // `useResource` retains the previous payload while a new run loads; only
+  // attribute a RunDetailView to the currently selected Run.
+  const matchedRunDetail: RunDetailView | undefined =
+    runDetail.data !== undefined &&
+    runDetail.data !== null &&
+    runDetail.data.run.id === selectedRunId
+      ? runDetail.data
+      : undefined;
+
   const executions = mergeExecutions(executionsRes.data?.items ?? [], live.executions);
   const resolvedRun: RunSummary | undefined =
     selectedRun ??
-    (runDetail.data === undefined || runDetail.data === null
+    (matchedRunDetail === undefined
       ? undefined
-      : mergeRuns([runDetail.data.run], [])[0]);
-  const runExecutions = executions.filter(
-    (execution) => execution.runId === selectedRunId
-  );
-  const evidenceExecution: ExecutionSummary | undefined = runExecutions[0];
+      : mergeRuns([matchedRunDetail.run], [])[0]);
+
   const lastWorldIngestAt = live.worldIngests.at(-1)?.at;
   const tokens = tokenSummary(live.modelCalls);
   const state: SessionStateView | undefined =
@@ -498,7 +412,6 @@ export function SessionPage({
         : { ...detail.data.state, phase: live.phase };
   const phaseValue = state?.phase ?? "unknown";
   const phase = sessionPhase(phaseValue);
-  // Settings and deletion are operator actions on a non-live Session.
   const settingsEditable =
     phaseValue === "created" ||
     phaseValue === "failed" ||
@@ -516,27 +429,49 @@ export function SessionPage({
   const reflexes = reflexesRes.data?.items ?? [];
   const world = worldRes.data;
   const activeTab = tabs.find(([id]) => id === tab)?.[0] ?? "overview";
-  const partition = state === undefined
-    ? "未知"
-    : state.memoryPartition.kind === "shared"
-      ? `${state.memoryPartition.profileId} / 跨世界共享`
-      : `${state.memoryPartition.profileId} / ${state.memoryPartition.worldKey}`;
+  const partition =
+    state === undefined
+      ? "未知"
+      : state.memoryPartition.kind === "shared"
+        ? `${state.memoryPartition.profileId} / 跨世界共享`
+        : `${state.memoryPartition.profileId} / ${state.memoryPartition.worldKey}`;
 
-  const runAction = async (task: () => Promise<unknown>, message: string) => {
+  const visibleRuns = useMemo(() => {
+    if (runFilter === "running") return runs.filter((r) => r.status === "running");
+    if (runFilter === "failed") {
+      return runs.filter((r) => r.status === "failed" || r.status === "interrupted");
+    }
+    return runs;
+  }, [runs, runFilter]);
+
+  const liveEventCount =
+    live.eventDecisions.length +
+    live.worldIngests.length +
+    live.toolBatches.length +
+    live.contextBuilds.length +
+    live.skillEvents.length;
+
+  const runAction = async (
+    task: () => Promise<unknown>,
+    feedback: string,
+    shouldRefresh = true
+  ) => {
     const result = await lifecycle.run(task);
     if (result !== undefined) {
-      setNotice(message);
+      setNotice(feedback);
     }
-    // Refresh even after a failure: the request may have been accepted before
-    // the response was lost.
-    refresh();
+    if (shouldRefresh) {
+      refresh();
+    }
   };
 
   const submitMessage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const content = message.trim();
     if (content.length === 0) return;
-    const result = await messaging.run(() => api.sendSessionMessage(sessionKey, content));
+    const result = await messaging.run(() =>
+      api.sendSessionMessage(sessionKey, content)
+    );
     if (result !== undefined) {
       setMessage("");
       setNotice("操作员消息已受理；结果可通过 Run 时间线查看。");
@@ -550,266 +485,516 @@ export function SessionPage({
       api.setNextMode(sessionKey, nextMode, "operator_override")
     );
     if (result !== undefined) {
-      setNotice(`下一次 Run 的心智覆盖已设置为 ${modeLabels[nextMode]}（一次性）。`);
+      setNotice(
+        `下一次 Run 的心智覆盖已设置为 ${MODE_LABELS[nextMode]}（一次性）。`
+      );
     }
   };
 
   const tabHref = (id: string): string => {
     const params = new URLSearchParams({ tab: id });
-    if (selectedRunId !== undefined) params.set("run", selectedRunId);
+    if (selectedRunId !== undefined && id !== "llm") {
+      params.set("run", selectedRunId);
+    }
     return `#/sessions/${encodeURIComponent(sessionKey)}?${params.toString()}`;
   };
 
   return (
-    <div className="stack">
-      <a className={styles.back} href="#/sessions">← Session 列表</a>
+    <div className="stack view-enter">
       <PageHeader
+        eyebrow={
+          <a className={styles.back} href="#/sessions">
+            ← Session 列表
+          </a>
+        }
         title={`${sessionKey} @ ${state?.packageId ?? "unknown"}`}
-        description={state === undefined ? "正在读取 Session…" : `${state.worldKey} · ${formatTime(state.updatedAt)}`}
-        actions={<>
-          {(phaseValue === "created" || phaseValue === "failed" || phaseValue === "stopped") && (
-            <button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void runAction(() => api.startSession(sessionKey), "启动请求已被接受。")}>启动</button>
-          )}
-          {(phaseValue === "running" || phaseValue === "degraded") && (
-            <button className="button" type="button" disabled={lifecycle.busy} onClick={() => void runAction(() => api.pauseSession(sessionKey, false), "暂停请求已被接受。")}>暂停</button>
-          )}
-          {phaseValue === "paused" && (
-            <button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void runAction(() => api.resumeSession(sessionKey), "恢复请求已被接受。")}>恢复</button>
-          )}
-          <button className="button danger" type="button" disabled={phaseValue === "stopped" || lifecycle.busy} onClick={() => setConfirmation("stop")}>停止</button>
-          <button className="button" type="button" disabled={activeRunId === undefined || lifecycle.busy} onClick={() => setConfirmation("interrupt")}>中断 Run</button>
-          {settingsEditable && (
-            <button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => setConfirmation("delete")}>删除</button>
-          )}
-        </>}
+        description={
+          state === undefined
+            ? "正在读取 Session…"
+            : `${state.worldKey} · 更新于 ${formatTime(state.updatedAt)}`
+        }
+        actions={
+          <>
+            {settingsEditable && (
+              <button
+                className="button primary"
+                type="button"
+                disabled={lifecycle.busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.startSession(sessionKey),
+                    "启动请求已被接受。"
+                  )
+                }
+              >
+                启动
+              </button>
+            )}
+            {(phaseValue === "running" || phaseValue === "degraded") && (
+              <button
+                className="button"
+                type="button"
+                disabled={lifecycle.busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.pauseSession(sessionKey, false),
+                    "暂停请求已被接受。"
+                  )
+                }
+              >
+                暂停
+              </button>
+            )}
+            {phaseValue === "paused" && (
+              <button
+                className="button primary"
+                type="button"
+                disabled={lifecycle.busy}
+                onClick={() =>
+                  void runAction(
+                    () => api.resumeSession(sessionKey),
+                    "恢复请求已被接受。"
+                  )
+                }
+              >
+                恢复
+              </button>
+            )}
+            {activeRunId !== undefined && (
+              <button
+                className="button"
+                type="button"
+                disabled={lifecycle.busy}
+                onClick={() => setConfirmation("interrupt")}
+              >
+                中断 Run
+              </button>
+            )}
+            <button
+              className="button danger"
+              type="button"
+              disabled={phaseValue === "stopped" || phaseValue === "created" || lifecycle.busy}
+              onClick={() => setConfirmation("stop")}
+            >
+              停止
+            </button>
+            {detail.data !== undefined && (
+              <button
+                className="button"
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+              >
+                {settingsEditable ? "Session 设置" : "查看配置"}
+              </button>
+            )}
+            <button
+              className="button"
+              type="button"
+              onClick={refresh}
+              disabled={detail.loading}
+            >
+              刷新
+            </button>
+            {settingsEditable && (
+              <button
+                className="button danger"
+                type="button"
+                disabled={lifecycle.busy}
+                onClick={() => setConfirmation("delete")}
+              >
+                删除
+              </button>
+            )}
+          </>
+        }
       />
-      {detail.error !== undefined && <p className="note" role="alert">{describeApiError(detail.error)}</p>}
+
+      <ErrorNote error={detail.error} />
+
+      {/* Session Meta Strip */}
       <div className={styles.meta}>
-        <Badge tone={phase.tone} dot>{phase.label}</Badge>
-        {mode !== undefined && <Badge tone="info">{modeLabels[mode] ?? mode}</Badge>}
-        {modeSource !== null && <span className="muted">来源 {sourceLabels[modeSource] ?? modeSource} <code>{modeSource}</code></span>}
-        <span className="muted">记忆分区 <code>{partition}</code></span>
+        <Badge tone={phase.tone} dot live={phaseValue === "running"}>
+          {phase.label}
+        </Badge>
+        {mode !== undefined && (
+          <Badge tone="info">{MODE_LABELS[mode] ?? mode}</Badge>
+        )}
+        {modeSource !== null && (
+          <span className="muted">
+            来源 {SOURCE_LABELS[modeSource] ?? modeSource} <code>{modeSource}</code>
+          </span>
+        )}
+        <span className="muted">
+          记忆分区 <code>{partition}</code>
+        </span>
+        {detail.data?.spec?.debug?.llmTrace === true && (
+          <Badge tone="positive">LLM 调试已开</Badge>
+        )}
         {live.adapterHealth !== undefined && (
-          <Badge tone={live.adapterHealth.state === "ready" ? "positive" : "warning"}>
+          <Badge
+            tone={live.adapterHealth.state === "ready" ? "positive" : "warning"}
+            dot
+          >
             适配器 {live.adapterHealth.state}
           </Badge>
         )}
-        {live.malformedEvents > 0 && <Badge tone="warning">忽略 {live.malformedEvents} 个格式不符事件</Badge>}
+        {live.malformedEvents > 0 && (
+          <Badge tone="warning">忽略 {live.malformedEvents} 个格式不符事件</Badge>
+        )}
       </div>
-      {detail.data !== undefined && settingsEditable && (
-        <SessionSettings
-          sessionKey={sessionKey}
-          detail={detail.data}
-          onSaved={refresh}
-        />
+
+      {notice !== "" && (
+        <div className={styles.noticeBanner} role="status">
+          <span>{notice}</span>
+          <button
+            className="button sm text"
+            type="button"
+            onClick={() => setNotice("")}
+          >
+            关闭
+          </button>
+        </div>
       )}
-      <p className={styles.notice} role="status">{notice}</p>
       <ErrorNote error={lifecycle.error} />
+
+      {/* Navigation Tabs */}
       <nav className={styles.tabs} aria-label="观察台视图">
-        {tabs.map(([id, label]) => (
-          <a key={id} href={tabHref(id)} aria-current={id === activeTab ? "page" : undefined}>{label}</a>
-        ))}
+        {tabs.map(([id, label]) => {
+          const count =
+            id === "skills"
+              ? skills.length
+              : id === "events"
+                ? liveEventCount
+                : id === "llm"
+                  ? tokens.samples.length
+                  : undefined;
+          const hasDriverIssue =
+            id === "workspace" &&
+            (detail.data?.driver?.lastError !== null &&
+              detail.data?.driver?.lastError !== undefined);
+          return (
+            <a
+              key={id}
+              href={tabHref(id)}
+              aria-current={id === activeTab ? "page" : undefined}
+            >
+              <span>{label}</span>
+              {count !== undefined && count > 0 && (
+                <span className={styles.tabCount}>{count}</span>
+              )}
+              {hasDriverIssue && (
+                <>
+                  <span className={styles.tabAlertDot} aria-hidden="true" />
+                  <span className={styles.srOnly}>（Driver 异常）</span>
+                </>
+              )}
+            </a>
+          );
+        })}
       </nav>
 
+      {/* Active Tab Content */}
       {activeTab === "overview" ? (
-        <div className={styles.observer}>
-          <nav className={`panel ${styles.rail}`} aria-label="Run 时间线">
-            <div className={styles.sectionHead}><h2>Run 时间线</h2><span className="mono muted">最近 50</span></div>
-            {runs.length === 0 && <p className="muted">尚无 Run 记录。</p>}
-            {runs.map((run) => (
-              <a
-                key={run.id}
-                className={styles.runPick}
-                href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(run.id)}`}
-                aria-current={run.id === selectedRunId ? "true" : undefined}
-              >
-                <span>
-                  <strong className="mono">#{run.id}</strong>
-                  <time className="mono muted">{shortTime(run.startedAt ?? run.createdAt)}</time>
-                </span>
-                <span>
-                  <Badge tone={run.status === "running" ? "positive" : run.status === "failed" ? "critical" : "neutral"}>{run.status}</Badge>
-                  <small className="muted">{run.reasoningMode === "deliberate" ? "深度" : "快速"} · {run.modeDecisionSource === null || run.modeDecisionSource === undefined ? "来源未知" : sourceLabels[run.modeDecisionSource] ?? run.modeDecisionSource}</small>
-                </span>
-                <code>{triggerText(run)}</code>
-              </a>
-            ))}
-          </nav>
+        <div className="stack view-enter">
+          {/* Compact 4-Metric KPI Strip */}
+          <section className={styles.kpiGrid} aria-label="Session 关键指标">
+            <div className={`panel ${styles.kpiCard}`}>
+              <span className="muted">本次观察输入 token</span>
+              <strong className="mono">
+                {tokens.observedInput.toLocaleString("zh-CN")}
+              </strong>
+              <small className="muted">
+                {tokens.cacheKnown && tokens.hitRate !== undefined
+                  ? `缓存命中 ${(tokens.hitRate * 100).toFixed(1)}%`
+                  : "缓存命中率未知"}
+                {" · "}
+                <a href={tabHref("llm")}>LLM 追踪 ↗</a>
+              </small>
+            </div>
+            <div className={`panel ${styles.kpiCard}`}>
+              <span className="muted">窗口 Run / 未处理执行</span>
+              <strong className="mono">
+                {detail.data?.counters.runsThisWindow ?? "—"}
+                <small className="muted">
+                  {" "}
+                  / {detail.data?.limits?.maxRunsPerHour ?? "—"}
+                </small>
+              </strong>
+              <small className="muted">
+                未处理执行 {detail.data?.counters.openExecutions ?? "—"} · 心跳{" "}
+                {live.heartbeats.length} 次
+              </small>
+            </div>
+            <div className={`panel ${styles.kpiCard}`}>
+              <span className="muted">世界模型状态</span>
+              <strong className="mono">
+                {world === undefined ? "—" : `rev ${world.revision}`}
+              </strong>
+              <small className="muted">
+                {world === undefined
+                  ? "尚未加载"
+                  : `${world.items.length} 条目 · ${world.diagnostics?.completeness ?? "完整性未知"}`}
+              </small>
+            </div>
+            <div className={`panel ${styles.kpiCard}`}>
+              <span className="muted">工作区与目标</span>
+              <strong>
+                {workspace === null ? "无活动工作区" : workspace.lifecycle ?? "活动中"}
+              </strong>
+              <small className="muted">
+                {detail.data?.spec?.brief?.goal?.description !== undefined
+                  ? detail.data.spec.brief.goal.description.slice(0, 32)
+                  : workspace?.summary?.slice(0, 32) ?? "点击工作区查看详情"}
+                {" · "}
+                <a href={tabHref("workspace")}>工作区 ↗</a>
+              </small>
+            </div>
+          </section>
 
-          <article className="panel stack" aria-label={resolvedRun === undefined ? "Run" : `Run ${resolvedRun.id}`}>
-            {resolvedRun === undefined ? (
-              <p className="muted">尚未选择 Run。</p>
-            ) : (
-              <>
-                <div className={styles.sectionHead}>
-                  <h2>{activeRunId === resolvedRun.id ? "当前 Run" : "历史 Run"} <code>#{resolvedRun.id}</code></h2>
-                  <Badge tone={resolvedRun.status === "running" ? "positive" : resolvedRun.status === "failed" ? "critical" : "neutral"}>{resolvedRun.status}</Badge>
-                </div>
-                <p className="muted">触发 <code>{triggerText(resolvedRun)}</code></p>
-                {selectedRunId !== (activeRunId ?? runs[0]?.id) && (
-                  <a
-                    className={styles.inline}
-                    href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview`}
+          {/* Full-Width 3-Column Observatory Cockpit */}
+          <div className={styles.cockpit}>
+            <nav className={`panel ${styles.rail}`} aria-label="Run 时间线">
+              <div className={styles.sectionHead}>
+                <h2>Run 时间线</h2>
+                <span className="mono muted">{runs.length} 条</span>
+              </div>
+              <div className="filter-pills" role="group" aria-label="筛选 Run">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["running", "运行中"],
+                    ["failed", "异常"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="filter-pill"
+                    aria-pressed={runFilter === key}
+                    onClick={() => setRunFilter(key)}
                   >
-                    回到当前 Run ↗
-                  </a>
-                )}
-                <ContextFacts detail={runDetail.data ?? undefined} />
-                <details className={styles.disclosure} open>
-                  <summary>模型输入摘要与输出</summary>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className={styles.railList}>
+                {visibleRuns.length === 0 && (
                   <p className="muted">
-                    输入摘要 · {transcriptInputSummary(runDetail.data ?? undefined) ?? "控制面未提供模型输入摘要"}
+                    {runs.length === 0 ? "尚无 Run 记录。" : "没有符合筛选条件的 Run。"}
                   </p>
-                  <p>{transcriptOutput(runDetail.data ?? undefined) ?? liveRun?.output ?? "尚未提供输出"}</p>
-                  <p className="muted">推理摘要 · 控制面未提供结构化 reasoning 摘要；见 LLM 追踪。</p>
-                </details>
-                <div className="stack">
-                  <div className={styles.sectionHead}><h3>工具调用</h3><Badge>{runExecutions.length} 个执行</Badge></div>
-                  {(transcriptToolCalls(runDetail.data ?? undefined).length === 0 && (liveRun?.toolCalls ?? []).length === 0) ? (
-                    <p className="muted">本次 Run 没有工具调用记录。</p>
-                  ) : (
-                    <ul className={styles.recordList}>
-                      {transcriptToolCalls(runDetail.data ?? undefined).map((call) => (
-                        <li key={call.id}><code>{call.name}</code><span className="mono muted">{call.id}</span></li>
-                      ))}
-                      {transcriptToolCalls(runDetail.data ?? undefined).length === 0 && (liveRun?.toolCalls ?? []).map((call) => (
-                        <li key={call.id}><code>{call.name}</code><span className="mono muted">{call.id} · 实时</span></li>
-                      ))}
-                    </ul>
-                  )}
-                  <p className="muted">工具参数未由控制面投影；控制台不显示未经脱敏的参数。</p>
-                </div>
-                <div className="stack">
-                  <div className={styles.sectionHead}><h3>执行证据</h3><Badge>{evidenceExecution === undefined ? "无关联执行" : evidenceExecution.executionId}</Badge></div>
-                  <EvidenceList
-                    rows={executionEvidence(
-                      evidenceExecution === undefined
-                        ? undefined
-                        : {
-                            ref: {
-                              ...(evidenceExecution.status === undefined ? {} : { status: evidenceExecution.status }),
-                              ...(evidenceExecution.startedAt === undefined ? {} : { startedAt: evidenceExecution.startedAt }),
-                              ...(evidenceExecution.updatedAt === undefined ? {} : { updatedAt: evidenceExecution.updatedAt }),
-                            },
-                          },
-                      evidenceExecution === undefined ? undefined : live.executions[evidenceExecution.executionId],
-                      lastWorldIngestAt
-                    )}
-                  />
-                  {evidenceExecution === undefined && Object.keys(live.executions).length > 0 && (
-                    <p className="note">已收到执行事件，但事件未携带 Run 关联；无法把实时执行附着到本次 Run。</p>
-                  )}
-                </div>
-                {runDetail.error !== undefined && <p className="note" role="alert">{describeApiError(runDetail.error)}</p>}
-              </>
-            )}
-          </article>
+                )}
+                {visibleRuns.map((run) => (
+                  <a
+                    key={run.id}
+                    className={styles.runPick}
+                    href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(run.id)}`}
+                    aria-current={run.id === selectedRunId ? "true" : undefined}
+                    title={run.id}
+                  >
+                    <span className={styles.runPickRow}>
+                      <strong className={`mono ${styles.runPickId}`}>
+                        #{compactRunId(run.id)}
+                      </strong>
+                      <time className="mono muted">
+                        {shortTime(run.startedAt ?? run.createdAt)}
+                      </time>
+                    </span>
+                    <span className={styles.runPickRow}>
+                      <Badge
+                        tone={
+                          run.status === "running"
+                            ? "positive"
+                            : run.status === "failed" || run.status === "interrupted"
+                              ? "critical"
+                              : "neutral"
+                        }
+                        dot={run.status === "running"}
+                        live={run.status === "running"}
+                      >
+                        {run.status}
+                      </Badge>
+                      <small className="muted">
+                        {run.reasoningMode === "deliberate"
+                          ? "深度"
+                          : run.reasoningMode === "fast"
+                            ? "快速"
+                            : "心智未知"}
+                        {run.toolCallCount !== undefined && run.toolCallCount > 0
+                          ? ` · ${run.toolCallCount} 工具`
+                          : ""}
+                        {run.durationMs !== undefined && run.durationMs !== null
+                          ? ` · ${formatDuration(run.durationMs)}`
+                          : ""}
+                      </small>
+                    </span>
+                    <code className={styles.runTrigger}>{triggerText(run)}</code>
+                  </a>
+                ))}
+              </div>
+            </nav>
 
-          <aside className="stack" aria-label="最新世界观测与执行">
-            <WorldPanel world={world} lastIngestAt={lastWorldIngestAt} />
-            <ExecutionPanel executions={executions} />
-          </aside>
+            <div className={styles.centerColumn}>
+              <SessionRunDetail
+                key={selectedRunId ?? "none"}
+                sessionKey={sessionKey}
+                resolvedRun={resolvedRun}
+                activeRunId={activeRunId}
+                latestRunId={runs[0]?.id}
+                runDetail={matchedRunDetail}
+                runDetailLoading={runDetail.loading}
+                runDetailError={runDetail.error}
+                live={live}
+                executions={executions}
+              />
+
+              {/* Sleek Operator Interaction Bar docked directly under the Run */}
+              <section className="panel stack-sm" aria-label="操作员输入">
+                <form className={styles.compose} onSubmit={submitMessage}>
+                  <label className="field">
+                    <span>操作员消息</span>
+                    <input
+                      name="message"
+                      value={message}
+                      onChange={(event) => setMessage(event.currentTarget.value)}
+                      placeholder={
+                        phaseValue !== "running"
+                          ? "Session 未在运行中，启动后可发送建议"
+                          : activeRunId !== undefined
+                            ? "当前有 Run 正在执行，结束后可发送建议"
+                            : "输入给 Agent 的建议（Agent 可采纳、修改或忽略）"
+                      }
+                      required
+                      disabled={
+                        phaseValue !== "running" ||
+                        activeRunId !== undefined ||
+                        messaging.busy
+                      }
+                      autoComplete="off"
+                    />
+                  </label>
+                  <button
+                    className="button primary"
+                    type="submit"
+                    disabled={
+                      phaseValue !== "running" ||
+                      activeRunId !== undefined ||
+                      messaging.busy
+                    }
+                  >
+                    {messaging.busy ? "发送中…" : "发送"}
+                  </button>
+                </form>
+                <div className={styles.composeFoot}>
+                  <small className="muted">
+                    操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。
+                  </small>
+                  <details className={styles.inlineDetails}>
+                    <summary>高级 · 下一次 Run 心智覆盖</summary>
+                    <form className={styles.compose} onSubmit={submitMode}>
+                      <label className="field">
+                        <span>心智覆盖</span>
+                        <select
+                          value={nextMode}
+                          onChange={(event) =>
+                            setNextMode(
+                              event.currentTarget.value === "deliberate"
+                                ? "deliberate"
+                                : "fast"
+                            )
+                          }
+                          disabled={phaseValue !== "running"}
+                        >
+                          <option value="fast">快速</option>
+                          <option value="deliberate">深度</option>
+                        </select>
+                      </label>
+                      <button
+                        className="button"
+                        type="submit"
+                        disabled={phaseValue !== "running" || modeAction.busy}
+                      >
+                        设置一次
+                      </button>
+                    </form>
+                    <small className="muted">
+                      仅影响下一次 Run，来源标为 <code>manual</code>。
+                    </small>
+                    <ErrorNote error={modeAction.error} />
+                  </details>
+                </div>
+                <ErrorNote error={messaging.error} />
+              </section>
+            </div>
+
+            {/* Right Live Context Dock: World State & Executions always beside the Run */}
+            <aside className={`panel ${styles.contextDock}`} aria-label="最新世界观测与执行">
+              <div className={styles.dockHead}>
+                <div className="segmented" role="group" aria-label="右侧面板切换">
+                  <button
+                    type="button"
+                    aria-pressed={dockTab === "world"}
+                    onClick={() => setDockTab("world")}
+                  >
+                    世界 / 自身 ({world?.items.length ?? 0})
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={dockTab === "executions"}
+                    onClick={() => setDockTab("executions")}
+                  >
+                    执行记录 ({executions.length})
+                  </button>
+                </div>
+              </div>
+              <div className={styles.dockBody}>
+                {dockTab === "world" ? (
+                  <WorldPanel world={world} lastIngestAt={lastWorldIngestAt} />
+                ) : (
+                  <ExecutionPanel executions={executions} sessionKey={sessionKey} />
+                )}
+              </div>
+            </aside>
+          </div>
         </div>
+      ) : activeTab === "workspace" ? (
+        <WorkspaceTab
+          workspace={workspace}
+          error={workspaceRes.error}
+          brief={detail.data?.spec?.brief}
+          driver={detail.data?.driver ?? null}
+          counters={detail.data?.counters}
+          heartbeats={live.heartbeats}
+          reflexes={reflexes}
+        />
       ) : activeTab === "skills" ? (
         <SkillsTab skills={skills} error={skillsRes.error} />
       ) : activeTab === "events" ? (
         <EventsTab live={live} />
       ) : activeTab === "llm" ? (
-        <LlmTab live={live} sessionKey={sessionKey} />
+        <SessionLlmPanel
+          live={live}
+          sessionKey={sessionKey}
+          runId={runId}
+          maxTokensPerHour={detail.data?.limits?.maxTokensPerHour}
+        />
       ) : (
         <TimelineTab state={state} />
       )}
 
-      <section className={`panel ${styles.usage}`} aria-label="Token 与缓存">
-        <div>
-          <span className="muted">本次观察输入 token</span>
-          <strong className="mono">
-            {tokens.observedInput.toLocaleString("zh-CN")}{" "}
-            <small className="muted">
-              {detail.data?.limits === null || detail.data?.limits === undefined || detail.data.limits.maxTokensPerHour === null
-                ? "不设上限"
-                : `· 部署上限 ${detail.data.limits.maxTokensPerHour} / 小时`}
-            </small>
-          </strong>
-        </div>
-        <figure>
-          <figcaption>{tokens.cacheKnown && tokens.hitRate !== undefined ? `缓存命中率 ${(tokens.hitRate * 100).toFixed(1)}% · 本次观察` : "缓存命中率 · 缓存未知"}</figcaption>
-          <TokenSparkline samples={tokens.samples.flatMap((sample) => sample.input === undefined ? [] : [sample.input])} />
-        </figure>
-        {tokens.inputUnknown > 0 && (
-          <span className="muted">{tokens.inputUnknown} 次调用未上报输入 token</span>
-        )}
-        <a className={styles.inline} href={tabHref("llm")}>查看 LLM 追踪 ↗</a>
-        <details className={styles.usageDetails}>
-          <summary>查看本次观察的调用数据</summary>
-          <p className="muted">有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。</p>
-          <TokenTable live={live} />
-        </details>
-      </section>
+      {/* Session Settings Modal */}
+      {settingsOpen && detail.data !== undefined && (
+        <SessionSettingsModal
+          sessionKey={sessionKey}
+          detail={detail.data}
+          editable={settingsEditable}
+          onSaved={refresh}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
-      <section className="panel stack" aria-label="Agent 工作区与 Driver">
-        <div className={styles.sectionHead}>
-          <h2>Agent 工作区与 Driver</h2><Badge>只读</Badge>
-        </div>
-        <WorkspacePanel workspace={workspace} error={workspaceRes.error} brief={detail.data?.spec?.brief} />
-        <details className={styles.disclosure}>
-          <summary>Driver 与常备响应</summary>
-          <dl className={styles.facts}>
-            <dt>本次观察心跳</dt>
-            <dd>{live.heartbeats.length} 次</dd>
-            <dt>最近心跳</dt>
-            <dd className="mono">{shortTime(live.heartbeats.at(-1)?.at)}</dd>
-            <dt>最近限额窗口 Run</dt>
-            <dd className="mono">{detail.data?.counters.runsThisWindow ?? "—"}</dd>
-            <dt>未处理执行</dt>
-            <dd className="mono">{detail.data?.counters.openExecutions ?? "—"}</dd>
-            <dt>待处理唤醒</dt>
-            <dd className="mono">{detail.data?.driver?.pendingMissedWakeups ?? "—"}</dd>
-            <dt>限速状态</dt>
-            <dd>{detail.data?.driver?.limited === true ? "是" : "否"}</dd>
-            <dt>Driver 最近错误</dt>
-            <dd>{detail.data?.driver?.lastError ?? "无"}</dd>
-            <dt>常备响应</dt>
-            <dd>{reflexes.length === 0 ? "无" : reflexes.map((order: StandingOrderView) => <code key={order.id}>{order.id}</code>)}</dd>
-          </dl>
-          <p className="muted">心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。常备响应由 Agent 登记、系统代为执行；默认关闭。</p>
-        </details>
-      </section>
-
-      <section className="panel stack" aria-label="操作员输入">
-        <form className={styles.compose} onSubmit={submitMessage}>
-          <label className="field">操作员消息
-            <input
-              name="message"
-              value={message}
-              onChange={(event) => setMessage(event.currentTarget.value)}
-              placeholder="输入给 Agent 的建议"
-              required
-              disabled={phaseValue !== "running" || activeRunId !== undefined || messaging.busy}
-              autoComplete="off"
-            />
-          </label>
-          <button className="button primary" type="submit" disabled={phaseValue !== "running" || activeRunId !== undefined || messaging.busy}>发送</button>
-        </form>
-        <p className="muted">操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。</p>
-        <ErrorNote error={messaging.error} />
-        <details className={styles.disclosure}>
-          <summary>高级 · 下一次 Run 的心智覆盖</summary>
-          <form className={styles.compose} onSubmit={submitMode}>
-            <label className="field">心智覆盖
-              <select value={nextMode} onChange={(event) => setNextMode(event.currentTarget.value === "deliberate" ? "deliberate" : "fast")} disabled={phaseValue !== "running"}>
-                <option value="fast">快速</option><option value="deliberate">深度</option>
-              </select>
-            </label>
-            <button className="button" type="submit" disabled={phaseValue !== "running" || modeAction.busy}>设置一次</button>
-          </form>
-          <p className="muted">仅影响下一次 Run，来源标为 <code>manual</code>。</p>
-          <ErrorNote error={modeAction.error} />
-        </details>
-      </section>
-
+      {/* Lifecycle Confirmation Modal */}
       {confirmation !== null && (
-        <ConfirmDialog
+        <Modal
           title={
             confirmation === "stop"
               ? `停止 ${sessionKey}？`
@@ -817,61 +1002,58 @@ export function SessionPage({
                 ? `删除 ${sessionKey}？`
                 : "中断当前 Run？"
           }
-          confirmLabel={
-            confirmation === "stop"
-              ? "确认停止"
-              : confirmation === "delete"
-                ? "确认删除"
-                : "确认中断"
-          }
+          size="sm"
+          closeLabel="取消"
           onClose={() => setConfirmation(null)}
-          onConfirm={() => {
-            const action = confirmation;
-            setConfirmation(null);
-            if (action === "stop") {
-              void runAction(() => api.stopSession(sessionKey), "停止请求已被接受。");
-            } else if (action === "delete") {
-              void runAction(async () => {
-                const result = await api.deleteSession(sessionKey);
-                if (result.removed) {
-                  window.location.hash = "#/sessions";
+          footer={
+            <button
+              className="button danger"
+              type="button"
+              onClick={() => {
+                const action = confirmation;
+                setConfirmation(null);
+                if (action === "stop") {
+                  void runAction(
+                    () => api.stopSession(sessionKey),
+                    "停止请求已被接受。"
+                  );
+                } else if (action === "delete") {
+                  void (async () => {
+                    const result = await lifecycle.run(() =>
+                      api.deleteSession(sessionKey)
+                    );
+                    if (result?.removed) {
+                      window.location.hash = "#/sessions";
+                      return;
+                    }
+                    refresh();
+                  })();
+                } else {
+                  void runAction(
+                    () =>
+                      api.interruptSession(sessionKey, "operator_interrupt"),
+                    "中断请求已被接受。"
+                  );
                 }
-                return result;
-              }, "Session 已删除。");
-            } else {
-              void runAction(() => api.interruptSession(sessionKey, "operator_interrupt"), "中断请求已被接受。");
-            }
-          }}
+              }}
+            >
+              {confirmation === "stop"
+                ? "确认停止"
+                : confirmation === "delete"
+                  ? "确认删除"
+                  : "确认中断"}
+            </button>
+          }
         >
-          {confirmation === "stop"
-            ? "停止会关闭 Session 的当前运行时；已创建的 Session 记录保留。"
-            : confirmation === "delete"
-              ? "删除会移除 Session 状态、配置、工作区与适配器私有数据；审计与长期记忆保留。此操作不可撤销。"
-              : "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。"}
-        </ConfirmDialog>
+          <p>
+            {confirmation === "stop"
+              ? "停止会关闭 Session 的当前运行时；已创建的 Session 记录保留。"
+              : confirmation === "delete"
+                ? "删除会移除 Session 状态、配置、工作区与适配器私有数据；审计与长期记忆保留。此操作不可撤销。"
+                : "中断只作用于当前 Run；已在执行的 skill 继续按自身状态报告。"}
+          </p>
+        </Modal>
       )}
-    </div>
-  );
-}
-
-function ContextFacts({ detail }: { detail: RunDetailView | undefined }) {
-  const context = contextSnapshotSummary(detail?.contextSnapshot);
-  return (
-    <div className={styles.meta} aria-label="上下文追踪">
-      {context === null || context === undefined ? (
-        <Badge>上下文快照不可用</Badge>
-      ) : (
-        <>
-          {context.itemCount !== undefined && <Badge tone="positive">条目 {context.itemCount}</Badge>}
-          {context.documentCount !== undefined && <Badge>文档 {context.documentCount}</Badge>}
-          {context.tokenCount !== undefined && <Badge>输入约 {context.tokenCount} t</Badge>}
-          {context.budgetTokens !== undefined && <Badge>预算 {context.budgetTokens} t</Badge>}
-        </>
-      )}
-      {detail?.contextTrace.available === false && (
-        <span className="muted">来源 trace：{detail.contextTrace.reason}</span>
-      )}
-      {detail === undefined && <span className="muted">Run 详情尚未持久化。</span>}
     </div>
   );
 }
@@ -883,562 +1065,781 @@ function WorldPanel({
   readonly world: WorldStateView | undefined;
   readonly lastIngestAt: number | undefined;
 }) {
+  const [query, setQuery] = useState("");
+  const [showAll, setShowAll] = useState(false);
   const rows = worldRows(world);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (q.length === 0) return rows;
+    return rows.filter(
+      (row) =>
+        row.subject.toLowerCase().includes(q) ||
+        row.property.toLowerCase().includes(q) ||
+        row.value.toLowerCase().includes(q) ||
+        row.status.toLowerCase().includes(q)
+    );
+  }, [rows, query]);
+  const displayed = showAll ? filtered : filtered.slice(0, 8);
+
   return (
-    <section className="panel stack">
+    <section className="stack-sm">
       <div className={styles.sectionHead}>
-        <h2>世界 / 自身</h2>
-        <Badge>{lastIngestAt === undefined ? "本次观察未收到" : `观测 ${shortTime(lastIngestAt)}`}</Badge>
+        <h3>世界 / 自身</h3>
+        <Badge tone={lastIngestAt === undefined ? "neutral" : "positive"}>
+          {lastIngestAt === undefined
+            ? "本次观察未收到"
+            : `观测 ${shortTime(lastIngestAt)}`}
+        </Badge>
       </div>
       {world === undefined ? (
         <p className="muted">世界视图尚未加载或不可用。</p>
       ) : (
         <>
-          <p>{world.summary || "世界摘要为空。"}</p>
-          <dl className={styles.facts}>
-            <dt>Revision</dt><dd className="mono">{world.revision}</dd>
-            <dt>条目</dt><dd>{world.items.length}</dd>
-            <dt>完整性</dt><dd>{world.diagnostics?.completeness ?? "未知"}</dd>
-          </dl>
-          {rows.length > 0 && (
+          <p className="muted">{world.summary || "世界摘要为空。"}</p>
+          <div className={styles.meta}>
+            <Badge>rev {world.revision}</Badge>
+            <Badge>{world.items.length} 条目</Badge>
+            <Badge>{world.diagnostics?.completeness ?? "完整性未知"}</Badge>
+          </div>
+          {rows.length > 4 && (
+            <input
+              type="search"
+              aria-label="筛选世界对象"
+              placeholder="筛选对象 / 属性 / 值…"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+            />
+          )}
+          {displayed.length > 0 && (
             <ul className={styles.worldList} aria-label="世界对象">
-              {rows.slice(0, 8).map((row) => (
+              {displayed.map((row) => (
                 <li key={row.key} className={styles.worldItem}>
                   <div className={styles.worldItemHead}>
-                    <code><span className={styles.srOnly}>对象 </span>{row.subject}</code>
+                    <code>
+                      <span className={styles.srOnly}>对象 </span>
+                      {row.subject}
+                    </code>
                     <span className={styles.worldStatus}>
                       <span className={styles.srOnly}>状态 </span>
-                      <Badge tone={row.status === "unknown" ? "neutral" : "info"}>{row.status}</Badge>
+                      <Badge tone={row.status === "unknown" ? "neutral" : "info"}>
+                        {row.status}
+                      </Badge>
                     </span>
                   </div>
-                  <span className={styles.worldProperty}><span className={styles.srOnly}>属性 </span>{row.property}</span>
-                  <span className={styles.worldValue}><span className={styles.srOnly}>值 </span>{row.value === "" ? "—" : row.value}</span>
+                  <div className={styles.worldKV}>
+                    <span className={styles.worldProperty}>
+                      <span className={styles.srOnly}>属性 </span>
+                      {row.property}
+                    </span>
+                    <span className={styles.worldValue}>
+                      <span className={styles.srOnly}>值 </span>
+                      {row.value === "" ? "—" : row.value}
+                    </span>
+                  </div>
                 </li>
               ))}
             </ul>
           )}
-          <p className="muted">新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。</p>
+          {filtered.length > 8 && (
+            <button
+              className="button sm text"
+              type="button"
+              onClick={() => setShowAll((current) => !current)}
+            >
+              {showAll ? "收起列表" : `显示全部 ${filtered.length} 条`}
+            </button>
+          )}
+          <small className="muted">
+            新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。
+          </small>
         </>
       )}
     </section>
   );
 }
 
-function ExecutionPanel({ executions }: { readonly executions: readonly ExecutionSummary[] }) {
+function ExecutionPanel({
+  executions,
+  sessionKey,
+}: {
+  readonly executions: readonly ExecutionSummary[];
+  readonly sessionKey: string;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const displayed = showAll ? executions : executions.slice(0, 12);
+
   return (
-    <section className="panel stack">
-      <h2>执行</h2>
+    <section className="stack-sm">
+      <div className={styles.sectionHead}>
+        <h3>执行记录</h3>
+        <Badge>{executions.length} 条</Badge>
+      </div>
       {executions.length === 0 ? (
         <p className="muted">尚无执行记录。</p>
       ) : (
-        <ul className={styles.recordList}>
-          {executions.slice(0, 8).map((execution) => (
-            <li key={execution.executionId}>
-              <code>{execution.executionId}</code>
-              <span>
-                <Badge tone={execution.status === "completed" ? "positive" : execution.status === "failed" || execution.status === "cancelled" ? "critical" : "info"}>
-                  {execution.status ?? "未知"}
-                </Badge>
-                {execution.runId !== undefined && <span className="muted mono">Run {execution.runId}</span>}
-              </span>
-              {execution.summary !== undefined && <small className="muted">{execution.summary}</small>}
-              {execution.fraction !== undefined && (
-                <span className="stack">
-                  <progress className={styles.progress} value={execution.fraction} max={1} aria-label={`${execution.executionId} 执行进度`} />
-                  <small className="muted">{Math.round(execution.fraction * 100)}%{execution.stage === undefined ? "" : ` · ${execution.stage}`}</small>
-                </span>
-              )}
-            </li>
-          ))}
-        </ul>
+        <div className="stack-sm">
+          {displayed.map((execution) => {
+            const summaryPreview = extractExecutionSummary(execution);
+            return (
+              <details
+                key={execution.executionId}
+                className={styles.execCard}
+                open={execution.lastIssue !== undefined || execution.status === "running"}
+              >
+                <summary className={styles.execCardHead}>
+                  <div className={styles.execHeadMain}>
+                    <div className={styles.traceRow}>
+                      <Badge
+                        tone={statusTone(execution.status)}
+                        dot
+                        live={execution.status === "running"}
+                      >
+                        {execution.status ?? "未知"}
+                      </Badge>
+                      <code>{execution.capability ?? execution.executionId}</code>
+                    </div>
+                    <span className="mono muted">
+                      {shortTime(
+                        execution.occurredAt ?? execution.updatedAt ?? execution.startedAt
+                      )}
+                    </span>
+                  </div>
+                  {summaryPreview !== undefined && (
+                    <div className={styles.execHeadPreview}>{summaryPreview}</div>
+                  )}
+                </summary>
+
+                <div className={styles.execCardBody}>
+                  <div className={`${styles.traceRow} muted`}>
+                    <span className="mono">{execution.executionId}</span>
+                    {execution.runId !== undefined && (
+                      <a
+                        className="mono"
+                        title={execution.runId}
+                        href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(execution.runId)}`}
+                      >
+                        查看 Run {compactRunId(execution.runId)} ↗
+                      </a>
+                    )}
+                    {execution.toolCallId !== undefined && (
+                      <span className="mono">· tool {execution.toolCallId}</span>
+                    )}
+                    {execution.journalPhase !== undefined && (
+                      <span>· phase {execution.journalPhase}</span>
+                    )}
+                  </div>
+                  <ExecutionJournalView execution={execution} showEmptyNote />
+                </div>
+              </details>
+            );
+          })}
+          {executions.length > 12 && (
+            <button
+              className="button sm text"
+              type="button"
+              onClick={() => setShowAll((current) => !current)}
+            >
+              {showAll ? "收起执行列表" : `显示全部 ${executions.length} 条`}
+            </button>
+          )}
+        </div>
       )}
-      <p className="muted">实时执行事件不带 Run 关联；只有持久化执行记录能附着到 Run。</p>
+      <small className="muted">
+        实时执行事件不带 Run 关联；只有持久化执行记录能附着到 Run。
+      </small>
     </section>
   );
 }
 
-function TokenSparkline({ samples }: { readonly samples: readonly number[] }) {
-  if (samples.length === 0) {
-    return <p className="muted">本次观察尚未收到模型调用用量。</p>;
-  }
-  const max = Math.max(...samples, 1);
-  const points = samples
-    .map((value, index) => `${4 + index * (112 / Math.max(samples.length - 1, 1))},${26 - (value / max) * 22}`)
-    .join(" ");
+function WorkspaceTab({
+  workspace,
+  error,
+  brief,
+  driver,
+  counters,
+  heartbeats,
+  reflexes,
+}: {
+  readonly workspace: WorkingContextView | null;
+  readonly error: unknown;
+  readonly brief:
+    | { readonly goal?: { readonly description: string }; readonly note?: string }
+    | undefined;
+  readonly driver: {
+    readonly active: boolean;
+    readonly limited: boolean;
+    readonly pendingMissedWakeups: number;
+    readonly runsThisWindow: number;
+    readonly lastError: string | null;
+  } | null;
+  readonly counters:
+    | { readonly runsThisWindow: number; readonly openExecutions: number }
+    | undefined;
+  readonly heartbeats: SessionLiveModel["heartbeats"];
+  readonly reflexes: readonly StandingOrderView[];
+}) {
   return (
-    <svg viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">
-      <polyline points={points} />
-    </svg>
-  );
-}
+    <div className={`${styles.bottomGrid} view-enter`}>
+      <section className="panel stack" aria-label="Agent 工作区">
+        <div className={styles.sectionHead}>
+          <h2>Agent 工作区</h2>
+          <Badge>只读</Badge>
+        </div>
+        <ErrorNote error={error} />
+        {brief?.goal !== undefined && (
+          <p className="note">
+            初始目标建议（来源 <code>operator_suggested</code>）：
+            {brief.goal.description}
+          </p>
+        )}
+        {brief?.note !== undefined && (
+          <p className="muted">操作员备注：{brief.note}</p>
+        )}
+        {workspace === null ? (
+          <EmptyState
+            title="没有活动的 Agent 工作区"
+            description="Agent 创建或更新工作区后，其摘要、发现、约束与冲突将在此只读展示。"
+          />
+        ) : (
+          <>
+            <p>{workspace.summary ?? "工作区暂无摘要。"}</p>
+            <dl className={styles.facts}>
+              <dt>Workspace</dt>
+              <dd className="mono">{workspace.workspaceId}</dd>
+              <dt>Revision</dt>
+              <dd className="mono">{workspace.revision}</dd>
+              <dt>生命周期</dt>
+              <dd>{workspace.lifecycle ?? "未知"}</dd>
+              <dt>任务引用</dt>
+              <dd className="mono">{workspace.taskRef ?? "—"}</dd>
+            </dl>
+            {workspace.findings !== undefined && workspace.findings.length > 0 && (
+              <details className={styles.disclosure} open>
+                <summary>发现 ({workspace.findings.length})</summary>
+                <ul className={styles.recordList}>
+                  {workspace.findings.map((finding, index) => (
+                    <li key={index}>
+                      <span>{finding.statement}</span>
+                      <Badge>{finding.kind ?? "unknown"}</Badge>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {workspace.constraints !== undefined &&
+              workspace.constraints.length > 0 && (
+                <details className={styles.disclosure} open>
+                  <summary>约束 ({workspace.constraints.length})</summary>
+                  <ul className={styles.recordList}>
+                    {workspace.constraints.map((constraint, index) => (
+                      <li key={index}>{constraint.text}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            {workspace.uncertainties !== undefined &&
+              workspace.uncertainties.length > 0 && (
+                <details className={styles.disclosure}>
+                  <summary>不确定项 ({workspace.uncertainties.length})</summary>
+                  <ul className={styles.recordList}>
+                    {workspace.uncertainties.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            {workspace.conflicts !== undefined &&
+              workspace.conflicts.length > 0 && (
+                <details className={styles.disclosure}>
+                  <summary>冲突 ({workspace.conflicts.length})</summary>
+                  <ul className={styles.recordList}>
+                    {workspace.conflicts.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+          </>
+        )}
+      </section>
 
-function TokenTable({ live }: { readonly live: SessionLiveModel }) {
-  const tokens = tokenSummary(live.modelCalls);
-  if (tokens.samples.length === 0) {
-    return <p className="muted">本次观察尚无模型调用。</p>;
-  }
-  return (
-    <div className="table-scroll">
-      <table className="data-table">
-        <thead><tr><th scope="col">调用</th><th scope="col">Run / 调用 ID</th><th scope="col">模型</th><th scope="col">输入</th><th scope="col">缓存命中</th><th scope="col">输出</th><th scope="col">耗时</th><th scope="col">TTFT</th><th scope="col">结束原因</th></tr></thead>
-        <tbody>
-          {tokens.samples.map((sample) => (
-            <tr key={sample.id}>
-              <td className="mono">{shortTime(sample.at)}</td>
-              <td className="mono">
-                {sample.runId === undefined && sample.operationId === undefined
-                  ? "未知"
-                  : (
-                    <>
-                      {sample.runId === undefined ? "未知 Run" : sample.runId}
-                      {sample.operationId === undefined ? "" : ` · ${sample.operationId}`}
-                    </>
-                  )}
-              </td>
-              <td className="mono">{sample.model ?? "—"}</td>
-              <td className="mono">{sample.input ?? "未知"}</td>
-              <td className="mono">{sample.cacheRead ?? "未知"}</td>
-              <td className="mono">{sample.output ?? "未知"}</td>
-              <td className="mono">{formatDuration(live.modelCalls.find((call) => call.id === sample.id)?.durationMs)}</td>
-              <td className="mono">未提供</td>
-              <td className="mono">{sample.finishReason ?? "—"}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <section className="panel stack" aria-label="Driver 与常备响应">
+        <div className={styles.sectionHead}>
+          <h2>Driver 与常备响应</h2>
+          <Badge tone={driver?.limited ? "warning" : driver?.active ? "positive" : "neutral"}>
+            {driver?.limited ? "限速中" : driver?.active ? "运行中" : "空闲"}
+          </Badge>
+        </div>
+        {driver?.lastError !== null && driver?.lastError !== undefined && (
+          <p className="note" role="alert">
+            Driver 最近错误：{driver.lastError}
+          </p>
+        )}
+        <dl className={styles.facts}>
+          <dt>本次观察心跳</dt>
+          <dd>{heartbeats.length} 次</dd>
+          <dt>最近心跳</dt>
+          <dd className="mono">{shortTime(heartbeats.at(-1)?.at)}</dd>
+          <dt>最近限额窗口 Run</dt>
+          <dd className="mono">{counters?.runsThisWindow ?? "—"}</dd>
+          <dt>未处理执行</dt>
+          <dd className="mono">{counters?.openExecutions ?? "—"}</dd>
+          <dt>待处理唤醒</dt>
+          <dd className="mono">{driver?.pendingMissedWakeups ?? "—"}</dd>
+          <dt>限速状态</dt>
+          <dd>{driver?.limited === true ? "是" : "否"}</dd>
+        </dl>
+        <div className="stack-sm">
+          <h3>常备响应（Reflex）</h3>
+          {reflexes.length === 0 ? (
+            <p className="muted">当前无已登记的常备响应。</p>
+          ) : (
+            <ul className={styles.recordList}>
+              {reflexes.map((order) => (
+                <li key={order.id}>
+                  <div>
+                    <code>{order.id}</code>
+                    <div className="muted">事件 {order.eventType}</div>
+                  </div>
+                  <Badge>
+                    触发 {order.triggerCount}/{order.maxTriggers}
+                  </Badge>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <small className="muted">
+          心跳计数仅统计本次观察实际收到的事件；断流缺口不补造。常备响应由 Agent 登记、系统代为执行；默认关闭。
+        </small>
+      </section>
     </div>
   );
 }
 
-function SkillsTab({ skills, error }: { skills: readonly SkillSummaryView[]; error: unknown }) {
+function SkillsTab({
+  skills,
+  error,
+}: {
+  readonly skills: readonly SkillSummaryView[];
+  readonly error: unknown;
+}) {
+  const [query, setQuery] = useState("");
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (q.length === 0) return skills;
+    return skills.filter((skill) =>
+      `${skill.namespace}.${skill.skillId}@${skill.version}`
+        .toLowerCase()
+        .includes(q) || (skill.kind?.toLowerCase().includes(q) ?? false)
+    );
+  }, [skills, query]);
+
   return (
-    <section className="panel stack">
-      <div className={styles.sectionHead}><h2>可见 Skill</h2><Badge>只读</Badge></div>
+    <section className="panel stack view-enter">
+      <div className={styles.sectionHead}>
+        <h2>可见 Skill</h2>
+        <div className="toolbar">
+          <Badge>{skills.length} 个</Badge>
+          <Badge>只读</Badge>
+        </div>
+      </div>
       <ErrorNote error={error} />
+      {skills.length > 0 && (
+        <input
+          type="search"
+          aria-label="筛选技能"
+          placeholder="搜索命名空间 / 技能名称 / 类型…"
+          value={query}
+          onChange={(event) => setQuery(event.currentTarget.value)}
+          className={styles.searchInput}
+        />
+      )}
       {skills.length === 0 ? (
-        <p className="muted">该 Session 没有可见的 skill；检查命名空间授权或包状态。</p>
+        <EmptyState
+          title="没有可见的 Skill"
+          description="请检查该 Session 的命名空间授权或对应适配器包状态。"
+        />
+      ) : filtered.length === 0 ? (
+        <p className="muted">没有匹配当前搜索条件的技能。</p>
       ) : (
         <div className="table-scroll">
           <table className="data-table">
-            <thead><tr><th scope="col">技能</th><th scope="col">来源</th><th scope="col">状态</th><th scope="col">发布历史</th></tr></thead>
+            <thead>
+              <tr>
+                <th scope="col">技能</th>
+                <th scope="col">来源</th>
+                <th scope="col">状态</th>
+                <th scope="col">发布历史</th>
+              </tr>
+            </thead>
             <tbody>
-              {skills.map((skill) => (
+              {filtered.map((skill) => (
                 <tr key={`${skill.namespace}.${skill.skillId}@${skill.version}`}>
-                  <th scope="row"><code>{skill.namespace}.{skill.skillId}@{skill.version}</code></th>
-                  <td>{skill.kind ?? "unknown"}</td>
-                  <td>{skill.candidateRevision === undefined ? "已发布" : `候选 revision ${skill.candidateRevision}`}</td>
-                  <td>{skill.releases === null ? "未知" : skill.releases.length === 0 ? "无" : skill.releases.map((release) => <code key={release.releaseId}>{release.status}</code>)}</td>
+                  <th scope="row">
+                    <code>
+                      {skill.namespace}.{skill.skillId}@{skill.version}
+                    </code>
+                  </th>
+                  <td>
+                    <Badge tone={skill.kind === "base" ? "info" : "neutral"}>
+                      {skill.kind ?? "unknown"}
+                    </Badge>
+                  </td>
+                  <td>
+                    <Badge
+                      tone={skill.candidateRevision === undefined ? "positive" : "warning"}
+                    >
+                      {skill.candidateRevision === undefined
+                        ? "已发布"
+                        : `候选 rev ${skill.candidateRevision}`}
+                    </Badge>
+                  </td>
+                  <td>
+                    {skill.releases === null ? (
+                      "未知"
+                    ) : skill.releases.length === 0 ? (
+                      "无"
+                    ) : (
+                      <div className={styles.traceRow}>
+                        {skill.releases.map((release) => (
+                          <code key={release.releaseId}>{release.status}</code>
+                        ))}
+                      </div>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-      <p className="muted">验证、试验与发布历史按控制面已公开的只读字段展示。知识可见域未由控制面在此单独公开；以启用包的知识域为准。</p>
+      <small className="muted">
+        验证、试验与发布历史按控制面已公开的只读字段展示。知识可见域未由控制面在此单独公开；以启用包的知识域为准。
+      </small>
     </section>
   );
 }
 
-function EventsTab({ live }: { live: SessionLiveModel }) {
+function EventsTab({ live }: { readonly live: SessionLiveModel }) {
+  const [category, setCategory] = useState<
+    "all" | "decision" | "world" | "tool" | "context" | "skill"
+  >("all");
+
+  const decisions = [...live.eventDecisions].reverse();
+  const ingests = [...live.worldIngests].reverse();
+  const toolBatches = [...live.toolBatches].reverse();
+  const contextBuilds = [...live.contextBuilds].reverse();
+  const skills = [...live.skillEvents].reverse();
+
   return (
-    <div className="stack">
-      <p className="muted">控制面投影只包含事件处理决定与世界摄入事实；原始游戏事件不进入控制台投影。</p>
-      <section className="panel stack">
-        <h2>游戏事件处理决定</h2>
-        {live.eventDecisions.length === 0 ? <p className="muted">本次观察未收到事件处理决定。</p> : (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead><tr><th scope="col">时间</th><th scope="col">事件数</th><th scope="col">处理</th><th scope="col">唤醒</th><th scope="col">延迟</th></tr></thead>
-              <tbody>
-                {live.eventDecisions.map((decision, index) => (
-                  <tr key={`${decision.at}-${index}`}>
-                    <td className="mono">{shortTime(decision.at)}</td>
-                    <td>{decision.eventCount}</td>
-                    <td><code>{decision.handling}</code> · {decision.urgency ?? "未知"}</td>
-                    <td>{decision.wakeup === undefined ? "未知" : decision.wakeup ? "是" : "否"}</td>
-                    <td>{decision.deferred === undefined ? "未知" : decision.deferred ? "是" : "否"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-      <section className="panel stack">
-        <h2>世界观察摄入</h2>
-        {live.worldIngests.length === 0 ? <p className="muted">本次观察未收到世界观察。</p> : (
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead><tr><th scope="col">时间</th><th scope="col">接受</th><th scope="col">拒绝</th><th scope="col">冲突</th><th scope="col">问题</th></tr></thead>
-              <tbody>
-                {live.worldIngests.map((ingest) => (
-                  <tr key={ingest.id}>
-                    <td className="mono">{shortTime(ingest.at)}</td>
-                    <td>{ingest.accepted ?? "未知"}</td>
-                    <td>{ingest.rejected ?? "未知"}</td>
-                    <td>{ingest.conflicts ?? "未知"}</td>
-                    <td className="mono">{ingest.issueCodes.join(", ") || "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-      <section className="panel stack">
-        <h2>技能生命周期</h2>
-        {live.skillEvents.length === 0 ? <p className="muted">本次观察未收到技能生命周期事件。</p> : (
-          <ul className={styles.recordList}>
-            {live.skillEvents.map((skill, index) => (
-              <li key={`${skill.observationId ?? skill.executionId ?? index}`}>
-                <span>{skill.operation ?? "更新"} · {skill.source ?? "unknown"}</span>
-                <Badge>{skill.status ?? "unknown"}</Badge>
-                <span className="muted mono">{formatTime(skill.recordedAt)}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    </div>
-  );
-}
-
-function recordOf(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function textOf(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function toolCallRows(value: unknown): Array<{
-  readonly name: string;
-  readonly args: string;
-}> {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((call) => {
-    const entry = recordOf(call);
-    if (entry === undefined) return [];
-    const name = textOf(entry["name"]);
-    if (name === undefined) return [];
-    const args = entry["arguments"];
-    return [
-      {
-        name,
-        args:
-          typeof args === "string"
-            ? args
-            : args === undefined
-              ? "—"
-              : JSON.stringify(args),
-      },
-    ];
-  });
-}
-
-function TraceMessages({ input }: { input: unknown }) {
-  const entry = recordOf(input);
-  const messages = Array.isArray(entry?.["messages"]) ? entry!["messages"] : [];
-  return (
-    <div className={styles.tracePane}>
-      <strong>输入 · {messages.length} 条消息</strong>
-      {messages.length === 0 && <p className="muted">请求中没有消息。</p>}
-      {messages.map((message, index) => {
-        const record = recordOf(message);
-        const role = textOf(record?.["role"]) ?? "unknown";
-        const content = textOf(record?.["content"]);
-        const reasoning = textOf(record?.["reasoningContent"]);
-        const calls = toolCallRows(record?.["toolCalls"]);
-        return (
-          <article
-            key={`${index}-${role}`}
-            className={styles.traceMessage}
-            aria-label={`输入消息 ${index + 1} ${role}`}
-          >
-            <div className={styles.traceRow}>
-              <Badge>{role}</Badge>
-              {record?.["toolCallId"] !== undefined && (
-                <span className="mono muted">
-                  tool {String(record["toolCallId"])}
-                </span>
-              )}
-            </div>
-            {reasoning !== undefined && (
-              <p className="muted">推理：{reasoning}</p>
-            )}
-            {content !== undefined && (
-              <pre className={styles.traceBody}>{content}</pre>
-            )}
-            {calls.map((call, callIndex) => (
-              <details key={`${call.name}-${callIndex}`}>
-                <summary>
-                  工具调用 <code>{call.name}</code>
-                </summary>
-                <pre className={styles.traceBody}>{call.args}</pre>
-              </details>
-            ))}
-            {content === undefined &&
-              reasoning === undefined &&
-              calls.length === 0 && (
-                <p className="muted">该消息没有文本或工具调用。</p>
-              )}
-          </article>
-        );
-      })}
-      {Array.isArray(entry?.["tools"]) && entry!["tools"].length > 0 && (
-        <details>
-          <summary>工具 schema（{entry!["tools"].length}）</summary>
-          <pre className={styles.traceBody}>
-            {JSON.stringify(entry!["tools"], null, 2)}
-          </pre>
-        </details>
-      )}
-    </div>
-  );
-}
-
-function TraceOutput({ output }: { output: unknown }) {
-  const entry = recordOf(output);
-  const content = textOf(entry?.["content"]);
-  const reasoning = textOf(entry?.["reasoningContent"]);
-  const calls = toolCallRows(entry?.["toolCalls"]);
-  const finish = textOf(entry?.["finishReason"]);
-  const usage = recordOf(entry?.["usage"]);
-  const error = textOf(entry?.["error"]);
-  return (
-    <div className={styles.tracePane}>
-      <strong>输出</strong>
-      {error !== undefined && <pre className={styles.traceBody}>{error}</pre>}
-      {reasoning !== undefined && (
-        <article className={styles.traceMessage}>
-          <Badge>想法 / reasoning</Badge>
-          <pre className={styles.traceBody}>{reasoning}</pre>
-        </article>
-      )}
-      {content !== undefined && (
-        <article className={styles.traceMessage}>
-          <Badge>content</Badge>
-          <pre className={styles.traceBody}>{content}</pre>
-        </article>
-      )}
-      {calls.map((call, index) => (
-        <article key={`${call.name}-${index}`} className={styles.traceMessage}>
-          <Badge>tool</Badge> <code>{call.name}</code>
-          <pre className={styles.traceBody}>{call.args}</pre>
-        </article>
-      ))}
-      {(finish !== undefined || usage !== undefined) && (
-        <dl className={styles.facts}>
-          {finish !== undefined && (
-            <>
-              <dt>finishReason</dt>
-              <dd className="mono">{finish}</dd>
-            </>
-          )}
-          {usage !== undefined && (
-            <>
-              <dt>usage</dt>
-              <dd className="mono">{JSON.stringify(usage)}</dd>
-            </>
-          )}
-        </dl>
-      )}
-      {error === undefined &&
-        reasoning === undefined &&
-        content === undefined &&
-        calls.length === 0 && (
-          <p className="muted">该响应没有文本、推理或工具调用。</p>
-        )}
-    </div>
-  );
-}
-
-function LlmTracePanel({ sessionKey }: { sessionKey: string }) {
-  const { api } = useConsole();
-  const traces = useResource(
-    (signal) => api.listLlmTraces(sessionKey, 50, { signal }),
-    [sessionKey]
-  );
-  const [selected, setSelected] = useState<string | undefined>(undefined);
-  const detail = useResource(
-    (signal) =>
-      selected === undefined
-        ? Promise.resolve(undefined)
-        : api.getLlmTrace(sessionKey, selected, { signal }),
-    [sessionKey, selected]
-  );
-  const items = traces.data?.items ?? [];
-  return (
-    <div className="stack">
-      <div className={styles.sectionHead}>
-        <h3>调试记录（LLM 输入/输出）</h3>
-        <button className="button" type="button" onClick={traces.reload}>
-          刷新
-        </button>
+    <div className="stack view-enter">
+      <div className={styles.listToolbar}>
+        <div className="filter-pills" role="group" aria-label="按事件类别筛选">
+          {(
+            [
+              ["all", "全部类别"],
+              ["decision", `事件决定 (${decisions.length})`],
+              ["world", `世界摄入 (${ingests.length})`],
+              ["tool", `工具批次 (${toolBatches.length})`],
+              ["context", `上下文构建 (${contextBuilds.length})`],
+              ["skill", `技能 (${skills.length})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className="filter-pill"
+              aria-pressed={category === key}
+              onClick={() => setCategory(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <small className="muted">按最新时间倒序展示；原始游戏事件不进入控制台投影。</small>
       </div>
-      <p className="muted">
-        仅在 Session 打开 <code>debug.llmTrace</code> 时记录；文件按调用分目录存放，点击条目按需读取。
-        未开启调试的 Session 没有记录。
-      </p>
-      <ErrorNote error={traces.error} />
-      {traces.loading && items.length === 0 && <p className="muted">正在读取…</p>}
-      {!traces.loading && items.length === 0 && (
-        <p className="muted">没有调试记录。</p>
+
+      {(category === "all" || category === "tool") && (
+        <section className="panel stack">
+          <div className={styles.sectionHead}>
+            <h2>工具执行批次</h2>
+            <Badge>{toolBatches.length}</Badge>
+          </div>
+          {toolBatches.length === 0 ? (
+            <p className="muted">本次观察未收到工具批次事件。</p>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">Run</th>
+                    <th scope="col">工具</th>
+                    <th scope="col">耗时</th>
+                    <th scope="col">状态统计</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {toolBatches.map((batch) => (
+                    <tr key={batch.id}>
+                      <td className="mono">{shortTime(batch.at)}</td>
+                      <td className="mono">{batch.runId ?? "未知"}</td>
+                      <td>
+                        {batch.toolNames.length === 0
+                          ? `${batch.callCount ?? "?"} 个调用`
+                          : batch.toolNames.map((name, i) => (
+                              <code key={`${name}-${i}`} style={{ marginInlineEnd: 4 }}>
+                                {name}
+                              </code>
+                            ))}
+                      </td>
+                      <td className="mono">{formatDuration(batch.durationMs)}</td>
+                      <td>
+                        {batch.statusCounts === undefined ? (
+                          <Badge tone={batch.paired ? "neutral" : "info"}>
+                            {batch.paired ? "已完成" : "执行中"}
+                          </Badge>
+                        ) : (
+                          <div className={styles.traceRow}>
+                            {Object.entries(batch.statusCounts).map(([k, v]) => (
+                              <Badge
+                                key={k}
+                                tone={k === "error" || k === "failed" ? "critical" : "positive"}
+                              >
+                                {k}: {v}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       )}
-      <ol className={styles.traceList}>
-        {items.map((item) => (
-          <li key={item.callId}>
-            <div className={styles.traceRow}>
-              <button
-                className={`button ${selected === item.callId ? styles.traceSelected : ""}`}
-                type="button"
-                aria-pressed={selected === item.callId}
-                onClick={() => setSelected(item.callId)}
-              >
-                <span className="mono">{formatTime(item.atMs)}</span>{" "}
-                · {item.model} · {item.messageCount} 条消息 / {item.toolCount} 个工具 ·{" "}
-                {formatDuration(item.durationMs)}
-              </button>
-              <Badge
-                tone={
-                  item.status === "success"
-                    ? "positive"
-                    : item.status === "cancelled"
-                      ? "warning"
-                      : "critical"
-                }
-              >
-                {item.status}
-              </Badge>
+
+      {(category === "all" || category === "decision") && (
+        <section className="panel stack">
+          <div className={styles.sectionHead}>
+            <h2>游戏事件处理决定</h2>
+            <Badge>{decisions.length}</Badge>
+          </div>
+          {decisions.length === 0 ? (
+            <p className="muted">本次观察未收到事件处理决定。</p>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">事件数</th>
+                    <th scope="col">处理</th>
+                    <th scope="col">唤醒</th>
+                    <th scope="col">延迟</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {decisions.map((decision, index) => (
+                    <tr key={`${decision.at}-${index}`}>
+                      <td className="mono">{shortTime(decision.at)}</td>
+                      <td>{decision.eventCount}</td>
+                      <td>
+                        <code>{decision.handling}</code> · {decision.urgency ?? "未知"}
+                      </td>
+                      <td>
+                        {decision.wakeup === undefined
+                          ? "未知"
+                          : decision.wakeup
+                            ? "是"
+                            : "否"}
+                      </td>
+                      <td>
+                        {decision.deferred === undefined
+                          ? "未知"
+                          : decision.deferred
+                            ? "是"
+                            : "否"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <small className="muted mono">
-              {item.callId}
-              {item.runId === undefined ? "" : ` · ${item.runId}`}
-              {item.errorMessage === undefined ? "" : ` · ${item.errorMessage}`}
-            </small>
-          </li>
-        ))}
-      </ol>
-      {selected !== undefined && (
-        <>
-          <ErrorNote error={detail.error} />
-          {detail.loading && detail.data?.summary.callId !== selected && (
-            <p className="muted">正在读取调用详情…</p>
           )}
-          {detail.data !== undefined &&
-            detail.data.summary.callId === selected && (
-            <div className={styles.traceSplit}>
-              <TraceMessages input={detail.data.input} />
-              <TraceOutput output={detail.data.output} />
+        </section>
+      )}
+
+      {(category === "all" || category === "world") && (
+        <section className="panel stack">
+          <div className={styles.sectionHead}>
+            <h2>世界观察摄入</h2>
+            <Badge>{ingests.length}</Badge>
+          </div>
+          {ingests.length === 0 ? (
+            <p className="muted">本次观察未收到世界观察。</p>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">接受</th>
+                    <th scope="col">拒绝</th>
+                    <th scope="col">冲突</th>
+                    <th scope="col">问题</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ingests.map((ingest) => (
+                    <tr key={ingest.id}>
+                      <td className="mono">{shortTime(ingest.at)}</td>
+                      <td>{ingest.accepted ?? "未知"}</td>
+                      <td>{ingest.rejected ?? "未知"}</td>
+                      <td>{ingest.conflicts ?? "未知"}</td>
+                      <td className="mono">{ingest.issueCodes.join(", ") || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
-        </>
+        </section>
+      )}
+
+      {(category === "all" || category === "context") && (
+        <section className="panel stack">
+          <div className={styles.sectionHead}>
+            <h2>上下文构建</h2>
+            <Badge>{contextBuilds.length}</Badge>
+          </div>
+          {contextBuilds.length === 0 ? (
+            <p className="muted">本次观察未收到上下文构建事件。</p>
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">Run</th>
+                    <th scope="col">条目 / 文档</th>
+                    <th scope="col">估算 Token</th>
+                    <th scope="col">耗时</th>
+                    <th scope="col">截断</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {contextBuilds.map((item) => (
+                    <tr key={item.id}>
+                      <td className="mono">{shortTime(item.at)}</td>
+                      <td className="mono">{item.runId ?? "未知"}</td>
+                      <td className="mono">
+                        {item.selectedEntryCount ?? "—"} / {item.documentRefCount ?? "—"}
+                      </td>
+                      <td className="mono">
+                        {item.estimatedInputTokens === undefined
+                          ? "—"
+                          : item.estimatedInputTokens.toLocaleString("zh-CN")}
+                      </td>
+                      <td className="mono">{formatDuration(item.durationMs)}</td>
+                      <td>
+                        {item.truncated === true ? (
+                          <Badge tone="warning">已截断</Badge>
+                        ) : item.truncated === false ? (
+                          "否"
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {(category === "all" || category === "skill") && (
+        <section className="panel stack">
+          <div className={styles.sectionHead}>
+            <h2>技能生命周期</h2>
+            <Badge>{skills.length}</Badge>
+          </div>
+          {skills.length === 0 ? (
+            <p className="muted">本次观察未收到技能生命周期事件。</p>
+          ) : (
+            <ul className={styles.recordList}>
+              {skills.map((skill, index) => (
+                <li
+                  key={`${skill.observationId ?? skill.executionId ?? "skill"}-${skill.recordedAt ?? 0}-${index}`}
+                >
+                  <span>
+                    {skill.operation ?? "更新"} · {skill.source ?? "unknown"}
+                  </span>
+                  <div className={styles.traceRow}>
+                    <Badge>{skill.status ?? "unknown"}</Badge>
+                    <span className="muted mono">{formatTime(skill.recordedAt)}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
       )}
     </div>
   );
 }
 
-function LlmTab({
-  live,
-  sessionKey,
-}: {
-  live: SessionLiveModel;
-  sessionKey: string;
-}) {
-  return (
-    <section className="panel stack">
-      <div className={styles.sectionHead}><h2>模型调用</h2><Badge>本次观察</Badge></div>
-      <p className="muted">有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。</p>
-      <TokenTable live={live} />
-      <LlmTracePanel sessionKey={sessionKey} />
-    </section>
-  );
-}
-
-function TimelineTab({ state }: { state: SessionStateView | undefined }) {
+function TimelineTab({ state }: { readonly state: SessionStateView | undefined }) {
   const timeline = sessionTimeline(state);
   return (
-    <section className="panel stack">
-      <div className={styles.sectionHead}><h2>时间线</h2><Badge>服务端记录</Badge></div>
+    <section className="panel stack view-enter">
+      <div className={styles.sectionHead}>
+        <h2>在线与中断时间线</h2>
+        <Badge>服务端记录</Badge>
+      </div>
       <dl className={styles.facts}>
-        <dt>创建</dt><dd className="mono">{formatTime(timeline.createdAt)}</dd>
-        <dt>最近观察</dt><dd className="mono">{formatTime(timeline.lastObservedAt)}</dd>
+        <dt>创建时间</dt>
+        <dd className="mono">{formatTime(timeline.createdAt)}</dd>
+        <dt>最近观察</dt>
+        <dd className="mono">{formatTime(timeline.lastObservedAt)}</dd>
       </dl>
       {timeline.intervals.length === 0 ? (
-        <p className="muted">没有记录的暂停或离线区间。</p>
+        <EmptyState
+          title="没有记录的暂停或离线区间"
+          description="在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。"
+        />
       ) : (
-        <ul className={styles.recordList}>
+        <ol className={styles.timelineList}>
           {timeline.intervals.map((interval, index) => (
-            <li key={`${interval.kind}-${interval.from}-${index}`}>
-              <span>{interval.label}</span>
-              <span className="mono muted">{formatTime(interval.from)} → {formatTime(interval.to)}</span>
+            <li
+              key={`${interval.kind}-${interval.from}-${index}`}
+              className={styles.timelineItem}
+              data-kind={interval.kind}
+            >
+              <div className={styles.sectionHead}>
+                <Badge tone={interval.kind === "paused" ? "warning" : "neutral"} dot>
+                  {interval.label}
+                </Badge>
+                <span className="mono muted">
+                  {formatIntervalDuration(interval.from, interval.to)}
+                </span>
+              </div>
+              <div className="mono">
+                {formatTime(interval.from)} → {formatTime(interval.to)}
+              </div>
               <small className="muted">{interval.note}</small>
             </li>
           ))}
-        </ul>
+        </ol>
       )}
-      <p className="muted">在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。</p>
+      <small className="muted">
+        在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。
+      </small>
     </section>
-  );
-}
-
-function WorkspacePanel({
-  workspace,
-  error,
-  brief,
-}: {
-  readonly workspace: WorkingContextView | null;
-  readonly error: unknown;
-  readonly brief: { readonly goal?: { readonly description: string }; readonly note?: string } | undefined;
-}) {
-  return (
-    <div className="stack">
-      <ErrorNote error={error} />
-      {brief?.goal !== undefined && (
-        <p className="muted">
-          初始目标建议（来源 <code>operator_suggested</code>）：{brief.goal.description}
-        </p>
-      )}
-      {brief?.note !== undefined && <p className="muted">操作员备注：{brief.note}</p>}
-      {workspace === null ? (
-        <p className="muted">没有活动的 Agent 工作区。</p>
-      ) : (
-        <>
-          <p>{workspace.summary ?? "工作区暂无摘要。"}</p>
-          <dl className={styles.facts}>
-            <dt>Workspace</dt><dd className="mono">{workspace.workspaceId}</dd>
-            <dt>Revision</dt><dd className="mono">{workspace.revision}</dd>
-            <dt>生命周期</dt><dd>{workspace.lifecycle ?? "未知"}</dd>
-            <dt>任务引用</dt><dd className="mono">{workspace.taskRef ?? "—"}</dd>
-          </dl>
-          {workspace.findings !== undefined && workspace.findings.length > 0 && (
-            <details className={styles.disclosure}>
-              <summary>发现</summary>
-              <ul className={styles.recordList}>
-                {workspace.findings.map((finding, index) => (
-                  <li key={index}><span>{finding.statement}</span><Badge>{finding.kind ?? "unknown"}</Badge></li>
-                ))}
-              </ul>
-            </details>
-          )}
-          {workspace.constraints !== undefined && workspace.constraints.length > 0 && (
-            <details className={styles.disclosure}>
-              <summary>约束</summary>
-              <ul className={styles.recordList}>
-                {workspace.constraints.map((constraint, index) => <li key={index}>{constraint.text}</li>)}
-              </ul>
-            </details>
-          )}
-          {workspace.uncertainties !== undefined && workspace.uncertainties.length > 0 && (
-            <details className={styles.disclosure}><summary>不确定项</summary><ul>{workspace.uncertainties.map((item) => <li key={item}>{item}</li>)}</ul></details>
-          )}
-          {workspace.conflicts !== undefined && workspace.conflicts.length > 0 && (
-            <details className={styles.disclosure}><summary>冲突</summary><ul>{workspace.conflicts.map((item) => <li key={item}>{item}</li>)}</ul></details>
-          )}
-        </>
-      )}
-    </div>
   );
 }

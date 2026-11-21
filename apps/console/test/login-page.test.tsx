@@ -173,4 +173,19 @@ describe("login page", () => {
     expect(harness.container.textContent).toContain("控制面内部错误");
     expect(harness.container.textContent).toContain("internal_error");
   });
+
+  it("toggles token visibility on button click", () => {
+    harness = renderLogin(200, healthSample);
+    const input = harness.container.querySelector("input")!;
+    const toggle = Array.from(harness.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "显示"
+    );
+    expect(toggle).toBeDefined();
+    expect(input.type).toBe("password");
+    act(() => toggle!.click());
+    expect(input.type).toBe("text");
+    expect(toggle!.textContent).toBe("隐藏");
+    act(() => toggle!.click());
+    expect(input.type).toBe("password");
+  });
 });

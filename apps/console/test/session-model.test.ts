@@ -512,4 +512,88 @@ describe("session live model", () => {
     expect(model.heartbeats).toHaveLength(200);
     expect(model.heartbeats[0]?.id).toBe(51);
   });
+
+  it("projects tool.batch pairing and context.built events", () => {
+    const model = reduce([
+      frame(1, "context.built", {
+        runId: "run-1",
+        turnId: "turn-1",
+        modelCallId: "mc-1",
+        durationMs: 14,
+        selectedEntryCount: 12,
+        documentRefCount: 2,
+        estimatedInputTokens: 900,
+        truncated: true,
+        perSourceTrace: null,
+      }),
+      frame(2, "context.built", "bad"),
+      frame(3, "tool.batch", {
+        phase: "before",
+        runId: "run-1",
+        operationId: "op-1",
+        callCount: 2,
+        toolNames: ["move", "scan"],
+        argumentSummaries: null,
+      }),
+      frame(4, "tool.batch", {
+        phase: "after",
+        runId: "run-1",
+        operationId: "op-1",
+        durationMs: 42,
+        statusCounts: { ok: 1, error: 1 },
+        argumentSummaries: null,
+      }),
+      frame(5, "tool.batch", {
+        phase: "before",
+        callCount: 1,
+        toolNames: ["look"],
+        argumentSummaries: null,
+      }),
+      frame(6, "tool.batch", {
+        phase: "after",
+        durationMs: 11,
+        statusCounts: { ok: 1 },
+        argumentSummaries: null,
+      }),
+      frame(7, "tool.batch", {
+        phase: "after",
+        operationId: "unmatched",
+        durationMs: 9,
+        argumentSummaries: null,
+      }),
+      frame(8, "tool.batch", { phase: "invalid" }),
+    ]);
+
+    expect(model.contextBuilds).toHaveLength(1);
+    expect(model.contextBuilds[0]).toMatchObject({
+      runId: "run-1",
+      modelCallId: "mc-1",
+      durationMs: 14,
+      selectedEntryCount: 12,
+      documentRefCount: 2,
+      estimatedInputTokens: 900,
+      truncated: true,
+    });
+    expect(model.toolBatches).toHaveLength(3);
+    expect(model.toolBatches[0]).toMatchObject({
+      operationId: "op-1",
+      paired: true,
+      callCount: 2,
+      toolNames: ["move", "scan"],
+      durationMs: 42,
+      statusCounts: { ok: 1, error: 1 },
+    });
+    expect(model.toolBatches[1]).toMatchObject({
+      paired: true,
+      toolNames: ["look"],
+      durationMs: 11,
+      statusCounts: { ok: 1 },
+    });
+    expect(model.toolBatches[2]).toMatchObject({
+      operationId: "unmatched",
+      paired: true,
+      durationMs: 9,
+    });
+    expect(model.malformedEvents).toBe(2);
+  });
 });
