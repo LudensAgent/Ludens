@@ -1043,6 +1043,7 @@ export async function createLiveComposition(
   const capabilityProvider = createSkillCapabilityProvider({
     id: "live-skills",
     discovery: catalog.discovery,
+    contractResolver: catalog.contractResolver,
     executionToolName: "skill__execute",
     compatibility: "compatible_or_unknown",
     clock,

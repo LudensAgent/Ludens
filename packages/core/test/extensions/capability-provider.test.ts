@@ -754,6 +754,7 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
   );
   assert.ok(whole !== null);
   assert.equal(whole.entry.metadata?.inputContractSection, "inputContract");
+  assert.equal(whole.entry.metadata?.signature, move.signature);
 
   const read = await service.read(
     {
@@ -772,6 +773,7 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
     version: "1",
   });
   assert.equal(read.entry.metadata?.section, "inputContract");
+  assert.equal(read.entry.metadata?.signature, move.signature);
   assert.equal(read.references.length, 1);
 
   const lines = read.entry.content.split("\n");
@@ -806,6 +808,47 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
     "move(direction: string, distance: number, position: object, waypoints?: array<object>[max 16])",
   );
   assert.ok(move.signature.length <= 300);
+
+  // Without a trusted contract source the read stays valid and omits only
+  // the signature; it never fabricates one.
+  const withoutContracts = contractServiceFor(discovery);
+  const barePage = await withoutContracts.service.listCapabilities(
+    {},
+    withoutContracts.call,
+  );
+  const bareMove = descriptorNamed(barePage.items, "move");
+  const bare = await withoutContracts.service.read(
+    { ref: bareMove.documentRef!, mode: "exact" },
+    withoutContracts.call,
+  );
+  assert.ok(bare !== null);
+  assert.equal(bare.entry.metadata?.signature, undefined);
+
+  // A missing or failing trusted resolution omits the signature; the exact
+  // read itself still succeeds.
+  for (const noSignature of [
+    resolverFor([]),
+    {
+      async resolve(): Promise<never> {
+        throw new Error("trusted contract source unavailable");
+      },
+    },
+  ]) {
+    const unresolved = contractServiceFor(discovery, {
+      contractResolver: noSignature,
+    });
+    const unresolvedPage = await unresolved.service.listCapabilities(
+      {},
+      unresolved.call,
+    );
+    const unresolvedMove = descriptorNamed(unresolvedPage.items, "move");
+    const unresolvedRead = await unresolved.service.read(
+      { ref: unresolvedMove.documentRef!, mode: "exact" },
+      unresolved.call,
+    );
+    assert.ok(unresolvedRead !== null);
+    assert.equal(unresolvedRead.entry.metadata?.signature, undefined);
+  }
 
   // The projection describes the same contract the resolver validates.
   assert.doesNotThrow(() =>

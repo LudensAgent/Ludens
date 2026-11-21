@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4/P2/S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4 已完成，P2/S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -316,7 +316,8 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 实施 β2（K2）。Adapter 端口新增只读 `validateInputs`；`skill__execute` 在 P6 接纳前校验 Base 根输入，拒绝时不分配执行 ID、不写 journal、不唤起。
 - 2026-11-21 实施 β3（P1/P5/P6）。短动作有界同步窗口、10 s 短心跳与 `afterSeconds: 0` 续接、推理模式请求默认只作用于消费它的 Run。ADR 0008 补充 P1 证据语义。
 - 2026-11-21 β 完成。γ 的 P2 字段声明与 S2/S4/K5 需要 Adapter 仓先把当前未提交的观察/空间工作提交；δ 的 P3 一次性顺序合同按方案要求先确认。本轮停止于此并记录阻塞，不修改 Adapter 仓。
-- 2026-11-21 γ 解除阻塞：Adapter A0–A7（含观察/空间/滚动导航）已提交。`session-runtime.test.ts` 新增用例验证 `createSessionRuntime` 内 `initialize` → 环境身份读取（测试注入 dimension，用于观察顺序）→ `spatialFor` 的顺序。`session-service` 在创建租约前仍会解析一次；未 initialize 的 Minecraft 此时返回 `undefined`，最终解析发生在 initialize 之后，生产装配顺序与真实脚位锚点待实服 E2/E4 确认。Adapter 侧 `spatialFor` 的脚位相对窗界由 A3 模块测试覆盖；`readWindow` 的覆盖缺口由空间读取测试覆盖（陈旧证据折叠为 `unobserved`，该分支尚无测试）。S4/K5 Adapter 侧已实现。K4、P2、S3 自身事实优先待推进。
+- 2026-11-21 γ 解除阻塞：Adapter A0–A7（含观察/空间/滚动导航）已提交。`session-runtime.test.ts` 新增用例验证 `createSessionRuntime` 内 `initialize` → 环境身份读取（测试注入 dimension，用于观察顺序）→ `spatialFor` 的顺序。`session-service` 在创建租约前仍会解析一次；未 initialize 的 Minecraft 此时返回 `undefined`，最终解析发生在 initialize 之后，生产装配顺序与真实脚位锚点待实服 E2/E4 确认。Adapter 侧 `spatialFor` 的脚位相对窗界由 A3 模块测试覆盖；`readWindow` 的覆盖缺口由空间读取测试覆盖（陈旧证据折叠为 `unobserved`，该分支尚无测试）。S4/K5 Adapter 侧已实现。
+- 2026-11-21 实施 γ1（K4）。会话级账本记录 Agent 已成功读取的精确 Skill 契约；每次 Model Call 的 `runtime_context` 尾部注入一个有界 signal（最多 8 项、精确 SkillRef + ≤300 字符签名、按精确契约去重、最近在前）。P2、S3 待推进。
 
 ---
 
@@ -380,7 +381,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
-| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4、P2、S3 自身事实优先待推进 |
+| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4 已完成；P2、S3 自身事实优先待推进 |
 | δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；动作连贯性批次三 A7a/A7b/A7c 已完成（Adapter `2aa45be`、`9126c03`、`d54c073`；E4 A7-only 7/0），跨混合移动类型的单一控制租约仍为遗留；P3 是一次性顺序的公开合同变更，方案要求先确认 |
 
 ### 7.7 批次记录
@@ -636,3 +637,44 @@ Code Review
 **E4 暴露并修复。** 搜索的跳跃模型接受 4 格/对角/小数跳跃，而执行器上限为 2 格；现统一为 1–2 格单轴整数（epsilon 判定）并共享常量。台阶/下落/跳跃测量在分类前等待 `onGround` **且** 落点位于一格近邻容差（水平 0.75、垂直 0.5）内，避免尚未跌落时误判 deviation；近邻落点被接受后下一段从实测脚位重新锚定——这是“确认落地”，不是精确格确认。动作超时现在映射为 `TIMEOUT/action_timeout`，不再与用户取消混淆。按动作原语上限裁剪超时（导航 look 8 s；move_step 8 s、press_keys/walk 15 s），避免较大的 `perSegmentTimeoutMs` 被动作拒绝。
 
 **未证明。** 滚动窗口执行期间的断线/离线与授权边界变化（单元与生命周期测试覆盖原语，未覆盖滚动委托）；跨混合移动类型的单一控制租约仍为遗留；真实模型 E5 不在本批。
+
+#### γ1（2026-11-21）：K4 会话已读技能
+
+**实际修改。**
+
+- `packages/core/src/extensions/skill-usage.ts`：会话级账本记录 Agent 已成功读取的精确 Skill 契约（`SkillRef` + 有界签名）；按精确 `SkillRef`（含 `contentHash`）去重，最近读取在前，最多 8 项；`snapshot` 返回副本；非字符串或超过 300 字符的签名被省略而不是截断或信任。段标题使用 “read”，因为一次读取只证明契约已获取，不证明技能已执行。
+- `packages/core/src/extensions/capability-provider.ts`：列表与完整文档读取共用按契约引用缓存的签名解析；`inputContract` 分节读取直接从已解析的契约计算签名。完整文档读取和 `inputContract` 分节读取都在 metadata 中附带 ≤300 字符签名；无信任契约源、解析为空或失败时省略签名，绝不伪造；签名解析后重新检查取消。
+- `packages/core/src/extensions/resource-tools.ts`：`resource__read` 只在响应已交付（成功且未超预算）后记录；失败、非 Skill、超预算读取不记录。
+- `packages/core/src/runtime/runtime.ts`：每个 Session 组合持有一个账本；每次 Model Call 通过 `signals` 解析器注入 `session.skill-contracts-read` 动态段。账本只写事实，不触发读取、执行或选择。
+- 测试：账本表驱动（忽略非 Skill/畸形 ref、去重与顺序、上限 8、会话隔离、信号渲染、非法签名省略）；工具接缝（成功/知识/缺失/超预算）；provider 签名（有 resolver、无 resolver、解析空、解析抛错）；运行时公共入口（读取后下一 Model Call 的 `runtime_context` 含精确 SkillRef 与签名，重复读取仍只出现一次）。
+
+**验证。**
+
+- `node --test packages/core/test/extensions/skill-usage.test.ts packages/core/test/extensions/resource-tools.test.ts packages/core/test/extensions/capability-provider.test.ts packages/core/test/runtime/skill-usage-context.test.ts`：44/44 通过。
+- `npm test -w @ludens/core`：2186/2186 通过。
+- `npm run typecheck -w @ludens/core`：通过。
+- 覆盖率（定向）：`skill-usage.ts` 100% 行 / 100% 分支 / 100% 函数；`capability-provider.ts` 98.59% / 96.84% / 100%；`resource-tools.ts` 99.74% / 95.83% / 100%。剩余未覆盖为既有防御分支（如列表超预算）。
+- 提示成本：段最多 8 项，每项签名 ≤300 字符；精确 ref 的长度由可信 provider 的名称/版本/hash 上限约束，账本不另外截断 ref。尾部是临时 user 消息，不改变缓存前缀；若尾部预算不足，选择器会整体丢弃该 signal，而不是挤占历史。
+
+**评审。**
+
+```text
+Code Review (K4)
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: none (internal ledger and additive read metadata; no public contract or module-boundary change)
+- Reason for specialized review: not applicable
+- Review rounds: 2
+- Findings fixed: 8
+- Remaining findings: none blocking; documented residuals below
+- Final result: PASS
+```
+
+- 第 1 轮（Standards + Spec）：修复段标题与信号的证据语义（read 而非 confirmed）、复用 `skillRefKey` 去重、在账本边界拒绝非字符串/超长签名、`snapshot` 返回副本、签名解析后重查取消，并补测超预算读取不记录、非法签名省略、resolver 为空/抛错时无签名。
+- 第 2 轮（Standards + Spec）：确认上述修复；命名、去重键与 token 成本的遗留按下方记录处理。
+
+**遗留 / 待验证。**
+
+- 验收指标「同一技能、同一哈希在会话内的重复 `resource__read` ≤0.2 次 / 行动」是回放指标，需要真实模型会话（E5）；本批只证明事实存在、精确、有界、去重。
+- 子代理委派在子会话中构建自己的资源工具，不写入父会话账本；父会话不会得到子会话读取的契约签名。若需要，可后续把父账本注入委派工具，属于跨会话边界变更。
+- 去重键为精确 `SkillRef`（namespace/skillId/version/contentHash），比「按 contentHash」更严格；同一哈希的不同版本各占一项。
+- 段是单个 signal，若尾部预算不足会被整体丢弃；这是上下文选择器的既有行为，不改变历史预算。

@@ -4,6 +4,7 @@ import type {
 } from "@ludens/core/context/types.ts";
 import { isExtensionError } from "@ludens/core/extensions/errors.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+import type { SkillUsageLedger } from "@ludens/core/extensions/skill-usage.ts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_KINDS,
@@ -32,6 +33,13 @@ export interface ResourceToolsOptions {
    * world-status tool is registered but unavailable when it does not.
    */
   worldStateAvailable?: boolean;
+
+  /**
+   * Session-scoped record of exact Skill contracts the Agent read. It feeds
+   * the bounded runtime fact that saves a repeated contract read; it never
+   * changes what the tool returns.
+   */
+  skillUsage?: SkillUsageLedger;
 }
 
 const MAX_TOOL_MESSAGE_CHARS = 400;
@@ -444,7 +452,8 @@ async function handleQuery(
 async function handleRead(
   args: Record<string, unknown>,
   context: ToolCallContext,
-  service: ResourceService
+  service: ResourceService,
+  skillUsage: SkillUsageLedger | undefined
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "resource__read");
   if (mismatch !== undefined) {
@@ -502,6 +511,7 @@ async function handleRead(
     if (overBudget !== undefined) {
       return overBudget;
     }
+    skillUsage?.record(context.sessionId, result.entry);
     return {
       status: "completed",
       content,
@@ -718,7 +728,8 @@ export function createResourceTools(
       availability: "available",
       version: "1.0.0",
       permissions: [],
-      handler: (args, context) => handleRead(args, context, service),
+      handler: (args, context) =>
+        handleRead(args, context, service, options.skillUsage),
     },
     {
       name: "capability__list",
