@@ -24,13 +24,20 @@ import {
 import {
   spatialOverviewEntry,
 } from "@ludens/core/extensions/spatial-context-adapter.ts";
-import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import type {
-  SpatialCognitionProvider,
-  SpatialReadTarget,
-  SpatialResult,
-  SpatialScope,
-  SpatialWorkLimits,
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import {
+  isDomainProviderError,
+  type ResourceScope,
+} from "@ludens/cognitive-resources/contracts";
+import {
+  deriveSpatialReadLimits,
+  type SpatialCognitionProvider,
+  type SpatialElementFact,
+  type SpatialFactsPort,
+  type SpatialReadTarget,
+  type SpatialResult,
+  type SpatialScope,
+  type SpatialWorkLimits,
 } from "@ludens/cognitive-resources/spatial";
 
 export interface SpatialResourceProviderOptions {
@@ -38,10 +45,139 @@ export interface SpatialResourceProviderOptions {
   readonly scope: SpatialScope;
   readonly resourceScope: ResourceScope;
   readonly target: SpatialReadTarget;
+  /** Optional dynamic target resolver (e.g. following the actor's live position). */
+  readonly resolveTarget?: () => SpatialReadTarget;
+  /** Optional read-only facts port for bounded observed material/coordinate lookup. */
+  readonly facts?: Pick<SpatialFactsPort, "readWindow">;
   readonly limits: SpatialWorkLimits;
   readonly actorId?: string;
   readonly clock?: () => number;
   readonly maxContentChars?: number;
+}
+
+const DEFAULT_FACTS_MAX_CHARS = 4_000;
+const MAX_MATCHED_MATERIALS = 8;
+const MAX_MATCHED_COORDS_PER_MATERIAL = 6;
+const MAX_SUMMARY_MATERIALS = 16;
+const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
+
+interface ObservedMaterialGroup {
+  readonly material: string;
+  count: number;
+  readonly samples: {
+    readonly coords: readonly number[];
+    readonly distSq: number;
+    readonly stale: boolean;
+  }[];
+}
+
+function queryTokens(query: string): readonly string[] {
+  const raw = query
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((token) => token.length >= 2);
+  return [...new Set(raw)];
+}
+
+function formatCoords(coords: readonly number[], stale: boolean): string {
+  return `(${coords.join(",")})${stale ? "[stale]" : ""}`;
+}
+
+function formatMaterialGroup(
+  group: ObservedMaterialGroup,
+  maxSamples: number,
+  prefix: string,
+): string {
+  const coords = group.samples
+    .slice(0, maxSamples)
+    .map((sample) => formatCoords(sample.coords, sample.stale))
+    .join(", ");
+  return `- ${group.material} (${group.count}): ${prefix}${coords}`;
+}
+
+function summarizeObservedMaterials(
+  elements: readonly SpatialElementFact[],
+  target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
+  query: string,
+  coverageComplete: boolean,
+): string | undefined {
+  if (target.bounds.kind !== "bounds-3d" && target.bounds.kind !== "bounds-2d") {
+    return undefined;
+  }
+  const dimensions = target.bounds.kind === "bounds-3d" ? 3 : 2;
+  const min = target.bounds.min;
+  const max = target.bounds.max;
+  const center = Array.from(
+    { length: dimensions },
+    (_, axis) => (min[axis]! + max[axis]!) / 2,
+  );
+
+  const groups = new Map<string, ObservedMaterialGroup>();
+  let nonEmptyCount = 0;
+  for (const element of elements) {
+    if (element.state === "empty" || element.material === undefined) continue;
+    const material = element.material.trim();
+    if (material.length === 0) continue;
+    const coords = element.coordinates;
+    if (coords.length < dimensions) continue;
+    nonEmptyCount += 1;
+    let distSq = 0;
+    for (let axis = 0; axis < dimensions; axis += 1) {
+      const delta = coords[axis]! - center[axis]!;
+      distSq += delta * delta;
+    }
+    const stale = element.state === "partial";
+    let group = groups.get(material);
+    if (group === undefined) {
+      group = { material, count: 0, samples: [] };
+      groups.set(material, group);
+    }
+    group.count += 1;
+    group.samples.push({ coords, distSq, stale });
+  }
+
+  const lines: string[] = [
+    `window=[${min.join(",")}]..[${max.join(",")}] observedCells=${elements.length} nonEmpty=${nonEmptyCount} coverage=${coverageComplete ? "complete" : "partial"}`,
+  ];
+  if (groups.size === 0) {
+    lines.push("observed materials: none in current window");
+    return lines.join("\n");
+  }
+
+  for (const group of groups.values()) {
+    group.samples.sort((a, b) => {
+      if (a.stale !== b.stale) return a.stale ? 1 : -1;
+      return a.distSq - b.distSq;
+    });
+  }
+
+  const tokens = queryTokens(query);
+  if (tokens.length > 0) {
+    const matched = [...groups.values()]
+      .filter((group) => {
+        const lower = group.material.toLowerCase();
+        return tokens.some((token) => lower.includes(token));
+      })
+      .sort((a, b) => (a.samples[0]?.distSq ?? 0) - (b.samples[0]?.distSq ?? 0))
+      .slice(0, MAX_MATCHED_MATERIALS);
+    if (matched.length > 0) {
+      lines.push("matching materials:");
+      for (const group of matched) {
+        lines.push(formatMaterialGroup(group, MAX_MATCHED_COORDS_PER_MATERIAL, ""));
+      }
+    }
+  }
+
+  const ranked = [...groups.values()]
+    .sort((a, b) => (a.samples[0]?.distSq ?? 0) - (b.samples[0]?.distSq ?? 0))
+    .slice(0, MAX_SUMMARY_MATERIALS);
+  lines.push(`observed materials (${groups.size} kinds):`);
+  for (const group of ranked) {
+    lines.push(
+      formatMaterialGroup(group, MAX_SUMMARY_COORDS_PER_MATERIAL, "nearest "),
+    );
+  }
+  return lines.join("\n");
 }
 
 function detailFreshness(value: unknown): ContextEntry["freshness"] {
@@ -96,16 +232,18 @@ export function createSpatialResourceProvider(
     version: options.provider.identity.implementationVersion,
 
     async query(
-      _request: ResourceSearchRequest,
+      request: ResourceSearchRequest,
       call: ResourceCallContext,
     ): Promise<ResourceQueryResult> {
+      let target: SpatialReadTarget;
       let result: SpatialResult;
       try {
+        target = options.resolveTarget?.() ?? options.target;
         result = await options.provider.query(
           {
             operation: "overview",
             scope: options.scope,
-            target: options.target,
+            target,
             views: ["geometry", "topology", "organization"],
             evidenceUse: "current-assessment",
             detail: "summary",
@@ -126,23 +264,104 @@ export function createSpatialResourceProvider(
           options.provider.identity.providerId,
         );
       }
-      const entry = spatialOverviewEntry(
+      const maxChars =
+        options.maxContentChars ??
+        (options.facts !== undefined ? DEFAULT_FACTS_MAX_CHARS : undefined);
+      let entry = spatialOverviewEntry(
         result,
         options.provider.identity.providerId,
         clock(),
-        options.maxContentChars,
+        maxChars,
       );
+      let completeness = result.diagnostics.completeness;
+      let factsTruncated = false;
+      const extraIssues: {
+        readonly providerId: string;
+        readonly code: string;
+        readonly retryable: boolean;
+        readonly message: string;
+      }[] = [];
+      if (
+        entry !== undefined &&
+        options.facts !== undefined &&
+        target.kind === "metric-window" &&
+        (options.scope.representation === "voxel-3d" ||
+          options.scope.representation === "grid-2d")
+      ) {
+        try {
+          const readLimits = deriveSpatialReadLimits(options.limits);
+          const snapshotResult = await options.facts.readWindow(
+            {
+              scope: options.scope,
+              target,
+              fields: ["occupancy", "material"],
+              limits: readLimits,
+            },
+            {
+              scope: options.resourceScope,
+              spatialScope: options.scope,
+              ...(options.actorId === undefined
+                ? {}
+                : { actorId: options.actorId }),
+              signal: call.signal,
+            },
+          );
+          if (snapshotResult.snapshot.truncated) {
+            factsTruncated = true;
+          }
+          const materialSummary = summarizeObservedMaterials(
+            snapshotResult.snapshot.elements,
+            target,
+            request.query ?? "",
+            snapshotResult.snapshot.coverage.complete,
+          );
+          if (materialSummary !== undefined) {
+            const combined = `${entry.content}\n${materialSummary}`;
+            const bounded = boundedDetail(
+              combined,
+              maxChars ?? DEFAULT_FACTS_MAX_CHARS,
+            );
+            if (bounded.truncated) {
+              factsTruncated = true;
+            }
+            entry = { ...entry, content: bounded.content };
+          }
+        } catch (error) {
+          if (
+            call.signal?.aborted ||
+            (isDomainProviderError(error) &&
+              (error.code === "permission_denied" || error.code === "cancelled"))
+          ) {
+            throw mapDomainProviderError(
+              error,
+              options.provider.identity.providerId,
+            );
+          }
+          completeness = "partial";
+          extraIssues.push({
+            providerId: options.provider.identity.providerId,
+            code: isDomainProviderError(error)
+              ? error.code
+              : "spatial.facts_read_failed",
+            retryable: isDomainProviderError(error) ? error.retryable : true,
+            message: errorMessage(error),
+          });
+        }
+      }
       return {
         entries: entry === undefined ? [] : [entry],
         references: [],
-        completeness: result.diagnostics.completeness,
-        issues: result.diagnostics.issues.map((issue) => ({
-          providerId: issue.providerId,
-          code: issue.code,
-          retryable: issue.retryable,
-          message: issue.message,
-        })),
-        truncated: result.diagnostics.truncated,
+        completeness,
+        issues: [
+          ...result.diagnostics.issues.map((issue) => ({
+            providerId: issue.providerId,
+            code: issue.code,
+            retryable: issue.retryable,
+            message: issue.message,
+          })),
+          ...extraIssues,
+        ],
+        truncated: result.diagnostics.truncated || factsTruncated,
         ...(result.diagnostics.nextCursor === undefined
           ? {}
           : { nextCursor: result.diagnostics.nextCursor }),

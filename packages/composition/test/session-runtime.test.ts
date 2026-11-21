@@ -22,6 +22,8 @@ import {
   GRIDWORLD_BASE_SKILLS,
   GRIDWORLD_CONTRACTS,
   GRIDWORLD_MANIFEST,
+  GRIDWORLD_SPATIAL_FRAME,
+  GRIDWORLD_SPATIAL_SPACE,
 } from "@ludens/gridworld-adapter";
 import type { BaseImplementationIdentity } from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
@@ -324,11 +326,11 @@ describe("createSessionRuntime", () => {
     });
   });
 
-  it("resolves spatialFor only for a declared generation and records skip on default", async () => {
-    for (const [label, generation, explicitSpatial, expectedCalls, expectedSkipped] of [
-      ["adapter hooks on default", "default", false, 0, 1],
-      ["explicit spatial on default", "default", true, 0, 1],
-      ["adapter hooks on declared", "gen-declared", false, 1, 0],
+  it("resolves spatialFor for both default and declared generations when adapter exposes spatial hooks", async () => {
+    for (const [label, generation, explicitSpatial, expectedCalls] of [
+      ["adapter hooks on default", "default", false, 1],
+      ["explicit spatial on default", "default", true, 0],
+      ["adapter hooks on declared", "gen-declared", false, 1],
     ] as const) {
       await withRuntime(
         async (input) => {
@@ -391,20 +393,7 @@ describe("createSessionRuntime", () => {
             },
           });
           try {
-            // The implicit default is never promoted to a declared
-            // generation; an explicit generation reaches the adapter hook.
             assert.equal(spatialForCalls, expectedCalls, label);
-            const skipped = handle.observer
-              .history()
-              .filter((event) => event.kind === "spatial_binding_skipped");
-            assert.equal(skipped.length, expectedSkipped, `${label}: skipped events`);
-            if (expectedSkipped > 0) {
-              assert.deepEqual(skipped[0]?.payload, {
-                reason: "implicit_default_generation",
-                worldKey: WORLD.worldKey,
-                generation: "default",
-              });
-            }
           } finally {
             await handle.close();
           }
@@ -646,5 +635,190 @@ describe("createSessionRuntime", () => {
         /binding id does not match/
       );
     });
+  });
+
+  it("applies default (30/60s) and explicit wakeupRateLimit overrides", async () => {
+    for (const [label, wakeupRateLimit, expectedRuns] of [
+      ["default allows >4 wakeups per minute", undefined, 5],
+      ["explicit override caps wakeups", { windowMs: 60_000, maxWakeups: 2 }, 2],
+    ] as const) {
+      await withRuntime(async (input) => {
+        let emitRaw: ((raw: unknown) => void) | undefined;
+        let modelCalls = 0;
+        let now = 1_000;
+        const handle = await createSessionRuntime({
+          ...input,
+          clock: () => now,
+          ...(wakeupRateLimit === undefined ? {} : { wakeupRateLimit }),
+          model: {
+            id: "fake",
+            async generate() {
+              modelCalls += 1;
+              return {
+                finishReason: "stop",
+                content: `run-${modelCalls}`,
+                metadata: { providerId: "fake", model: "fast-model" },
+              };
+            },
+          },
+          additionalSources: (context) => [
+            {
+              source: {
+                id: "test-wakeup-source",
+                async subscribe(listener) {
+                  emitRaw = listener;
+                  return () => {
+                    emitRaw = undefined;
+                  };
+                },
+              },
+              normalizer: {
+                normalize(raw) {
+                  const seq = Number(raw);
+                  return {
+                    id: `sig-${seq}`,
+                    sessionId: context.sessionId,
+                    gameId: "gridworld",
+                    source: "test-wakeup-source",
+                    category: "test",
+                    type: `ping_${seq}`,
+                    urgency: "high",
+                    handlingHint: "fast_wakeup",
+                    summary: `ping ${seq}`,
+                    timestamp: now,
+                    payload: {},
+                    evidence: { source: "game_event" },
+                  };
+                },
+              },
+            },
+          ],
+        });
+        try {
+          let finishedWakeups = 0;
+          const stopObs = handle.observer.subscribe((event) => {
+            if (event.kind === "wakeup_run_finished") {
+              finishedWakeups += 1;
+            }
+          });
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "start" },
+          });
+          modelCalls = 0;
+          assert.ok(emitRaw !== undefined, `${label}: additional source subscribed`);
+          for (let i = 1; i <= 5; i += 1) {
+            now += 500;
+            const beforeFinished = finishedWakeups;
+            emitRaw!(i);
+            const deadline = Date.now() + 250;
+            while (finishedWakeups === beforeFinished && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+          }
+          stopObs();
+          assert.equal(modelCalls, expectedRuns, label);
+        } finally {
+          await handle.close();
+        }
+      });
+    }
+  });
+
+  it("re-evaluates module.spatialFor dynamically on each spatial query", async () => {
+    await withRuntime(
+      async (input) => {
+        let step = 0;
+        const readMins: number[][] = [];
+        const baseFacts = input.host.spatialFacts!;
+        const host: GameAdapterHost = Object.create(input.host);
+        Object.defineProperty(host, "spatialFacts", {
+          value: {
+            describe: baseFacts.describe.bind(baseFacts),
+            validateRefs: baseFacts.validateRefs.bind(baseFacts),
+            async readWindow(
+              request: Parameters<typeof baseFacts.readWindow>[0],
+              context: Parameters<typeof baseFacts.readWindow>[1],
+            ) {
+              if (request.target.kind === "metric-window") {
+                readMins.push([...request.target.bounds.min]);
+              }
+              return baseFacts.readWindow(request, context);
+            },
+          },
+        });
+        let turn = 0;
+        const handle = await createSessionRuntime({
+          ...input,
+          host,
+          leaseManager: createLeaseManager(host),
+          module: {
+            ...input.module,
+            spatialFor: () => ({
+              sourceProviderId: "gridworld.spatial",
+              space: GRIDWORLD_SPATIAL_SPACE,
+              target: {
+                kind: "metric-window" as const,
+                bounds: {
+                  kind: "bounds-3d" as const,
+                  frameRef: GRIDWORLD_SPATIAL_FRAME,
+                  min: [step, 0, 0] as const,
+                  max: [step + 2, 0, 2] as const,
+                },
+              },
+            }),
+          },
+          profiles: buildReasoningProfiles({
+            provider: "fake",
+            models: { fast: "fast-model", deliberate: "deliberate-model" },
+            fast: { ...DEFAULT_FAST_REASONING_TEMPLATE, maxModelCalls: 4 },
+            deliberate: {
+              ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+              maxModelCalls: 4,
+            },
+          }),
+          model: {
+            id: "fake",
+            async generate() {
+              turn += 1;
+              if (turn <= 2) {
+                step = turn;
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [
+                    {
+                      id: `spatial-q-${turn}`,
+                      name: "resource__query",
+                      arguments: { source: "spatial", query: "scan" },
+                    },
+                  ],
+                  metadata: { providerId: "fake", model: "fast-model" },
+                };
+              }
+              return {
+                finishReason: "stop",
+                content: "scanned twice",
+                metadata: { providerId: "fake", model: "fast-model" },
+              };
+            },
+          },
+        });
+        try {
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "scan twice" },
+          });
+          assert.ok(
+            readMins.some((min) => min[0] === 1),
+            `expected first dynamic window min[0]=1, got ${JSON.stringify(readMins)}`
+          );
+          assert.ok(
+            readMins.some((min) => min[0] === 2),
+            `expected second dynamic window min[0]=2, got ${JSON.stringify(readMins)}`
+          );
+        } finally {
+          await handle.close();
+        }
+      },
+      { ...WORLD, generation: "default" }
+    );
   });
 });

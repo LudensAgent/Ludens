@@ -96,7 +96,7 @@ import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
 import { createSkillExecutionPort } from "@ludens/core/skill-execution";
 import { createSkillExecutionTools } from "@ludens/core/skill-execution";
 import type { SessionId } from "@ludens/core/protocol";
-import type { GameSignal } from "@ludens/core/events";
+import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
 import type {
   ActivationOutcome,
   PackageActivationInput,
@@ -306,6 +306,8 @@ export interface CreateSessionRuntimeInput {
   readonly additionalSources?: (
     context: MindRuntimeSessionEventContext
   ) => readonly MindRuntimeSessionEventSource[];
+  /** Optional per-Session wakeup rate limit; defaults to 30 wakeups per 60s. */
+  readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   readonly contextState?: MindRuntimeContextStateOptions;
   readonly reasoning?: MindRuntimeReasoningOptions;
@@ -437,16 +439,14 @@ export async function createSessionRuntime(
   }
   let environmentBindingId = "";
   let environmentFacts: AdapterEnvironmentFacts;
-  // The adapter-owned spatial space can only be resolved from the dimension
-  // the host observed. The implicit "default" generation is never treated as
-  // an operator-declared generation, so it never binds a production space.
+  // The adapter-owned spatial space is resolved from the dimension the host
+  // observed. Both explicit generations and the implicit "default" generation
+  // bind when the adapter exposes spatialFacts and spatialFor.
   const hasAdapterSpatialHooks =
     input.host.spatialFacts !== undefined &&
     input.module.spatialFor !== undefined;
   const wantsSpatialBinding =
-    input.spatial === undefined &&
-    input.world.generation !== "default" &&
-    hasAdapterSpatialHooks;
+    input.spatial === undefined && hasAdapterSpatialHooks;
   try {
     if (
       input.environment.adapterId !== input.module.descriptor.adapterId ||
@@ -511,21 +511,19 @@ export async function createSessionRuntime(
     sourceEpoch:
       environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
   };
+  const resolveDynamicSpatialOptions = () =>
+    resolveAdapterSpatialOptions({
+      module: input.module,
+      host: input.host,
+      environment: spatialEnvironment,
+      world: input.world,
+      ...(environmentFacts.dimension === undefined
+        ? {}
+        : { dimension: environmentFacts.dimension }),
+    });
   const spatial =
-    input.world.generation === "default"
-      ? undefined
-      : (input.spatial ??
-        (wantsSpatialBinding
-          ? resolveAdapterSpatialOptions({
-              module: input.module,
-              host: input.host,
-              environment: spatialEnvironment,
-              world: input.world,
-              ...(environmentFacts.dimension === undefined
-                ? {}
-                : { dimension: environmentFacts.dimension }),
-            })
-          : undefined));
+    input.spatial ??
+    (wantsSpatialBinding ? resolveDynamicSpatialOptions() : undefined);
   const cognitionEnvironment =
     spatial === undefined ? input.environment : spatialEnvironment;
   // Echo the adapter-owned spatial scope when it exposes one; this carries
@@ -657,6 +655,12 @@ export async function createSessionRuntime(
       : {
           spatial: {
             ...spatial,
+            ...(wantsSpatialBinding
+              ? {
+                  resolveTarget: () =>
+                    resolveDynamicSpatialOptions()?.target ?? spatial.target,
+                }
+              : {}),
             ...(spatialIdentity === undefined
               ? {}
               : {
@@ -706,20 +710,6 @@ export async function createSessionRuntime(
   };
 
   const observer = observerState;
-  if (
-    input.world.generation === "default" &&
-    (input.spatial !== undefined || hasAdapterSpatialHooks)
-  ) {
-    observer.push({
-      kind: "spatial_binding_skipped",
-      at: clock(),
-      payload: {
-        reason: "implicit_default_generation",
-        worldKey: input.world.worldKey,
-        generation: input.world.generation,
-      },
-    });
-  }
   if (cognition.worldProvider !== undefined) {
     stopObservations = startObservationFeed({
       host: input.host,
@@ -848,6 +838,10 @@ export async function createSessionRuntime(
       resourceOnlyProviders,
     },
     events: {
+      wakeupRateLimit: input.wakeupRateLimit ?? {
+        windowMs: 60_000,
+        maxWakeups: 30,
+      },
       sourcesForSession: (context: MindRuntimeSessionEventContext) => [
         ...stampedSourcesForSession({
           ...(input.host.eventSource === undefined
