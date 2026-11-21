@@ -605,7 +605,7 @@ export function createResourceTools(
     {
       name: "capability__list",
       description:
-        "List capability metadata (guides and executables). Skill items carry skill (sk_N for skill__execute), doc (doc_N for resource__read; section \"inputContract\" for inputs), and availability. Request a small limit (<=8) and follow nextCursor (cur_N) when truncated:true. Query matches id, namespace, and description (all-term matches rank first).",
+        "List capability metadata (guides and executables). Skill items carry skill (sk_N for skill__execute), ref (doc_N for resource__read; section \"inputContract\" for inputs), and availability. Request a small limit (<=8) and follow nextCursor (cur_N) when truncated:true. Query matches skill id, description, or exact namespace (multi-term matches rank by coverage).",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",

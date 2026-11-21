@@ -7,6 +7,7 @@ import {
   createSkillUsageLedger,
   SKILL_USAGE_LIMIT,
 } from "@ludens/core/extensions/skill-usage.ts";
+import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 
 function ref(
   skillId: string,
@@ -138,4 +139,38 @@ test("isolates sessions and renders one bounded runtime signal", () => {
     source: "skill",
     createdAt: 1_234,
   });
+});
+
+test("projects skill contracts onto Session sk_N handles without sha256 noise", () => {
+  const ledger = createSkillUsageLedger();
+  const handles = createToolHandleStore();
+  const ayeV1 = ref("aye", "sha256:a1");
+  const ayeV2 = ref("aye", "sha256:a2");
+  const bee = ref("bee", "sha256:b", "2.0.0");
+  // Pre-register ayeV1 as sk_1 to verify the ledger reuses existing handles.
+  const preProjected = handles.projectSkillRef(ayeV1);
+  assert.equal(preProjected, "sk_1");
+
+  ledger.record("ses_1", skillEntry(ayeV1, "aye(x: int)"));
+  ledger.record("ses_1", skillEntry(bee));
+  ledger.record("ses_1", skillEntry(ayeV2));
+
+  const signal = ledger.signal("ses_1", 2_345, handles);
+  assert.deepEqual(signal, {
+    id: "session.skill-contracts-read",
+    kind: "observation",
+    summary: [
+      "Skill contracts read in this Session (use sk_N in skill__execute; most recent first):",
+      "- sk_2 (game/aye@1.0.0)",
+      "- sk_3 (game/bee@2.0.0)",
+      "- sk_1 (game/aye@1.0.0)",
+      "  aye(x: int)",
+    ].join("\n"),
+    source: "skill",
+    createdAt: 2_345,
+  });
+  assert.equal(signal?.summary.includes("sha256:"), false);
+  assert.deepEqual(handles.resolveSkillRef("sk_1"), ayeV1);
+  assert.deepEqual(handles.resolveSkillRef("sk_2"), ayeV2);
+  assert.deepEqual(handles.resolveSkillRef("sk_3"), bee);
 });

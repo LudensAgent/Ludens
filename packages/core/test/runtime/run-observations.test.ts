@@ -17,6 +17,7 @@ import { createMindRuntimeInst } from "@ludens/core/runtime";
 import {
   createFakeProvider,
   textResponse,
+  toolResponse,
 } from "../agent/helpers.ts";
 import { createRuntimeHarness, waitFor } from "./helpers.ts";
 
@@ -183,8 +184,99 @@ test("dynamic observations reach every manual and wakeup Run once", async (t) =>
     1,
     "wakeup: sound once"
   );
-  // Exactly one read per Run: deliberate, fast, and the P5 wakeup.
-  assert.equal(calls.length, 3, "one observation read per Run");
+  // Exactly one read per Model Call: deliberate, fast, and the P5 wakeup.
+  assert.equal(calls.length, 3, "one observation read per Model Call");
+
+  await runtime.closeSession(session.id);
+});
+
+test("dynamic observations refresh before each Model Call within one Run", async (t) => {
+  let frame = 0;
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_look",
+        name: "world__look",
+        arguments: {},
+      },
+    ]),
+    textResponse("saw the sheep after turning"),
+  ]);
+  const calls: string[] = [];
+  const observations: MindRuntimeRunObservationSource = {
+    read(context) {
+      calls.push(context.sessionId);
+      if (frame === 0) {
+        return [entitySignal(), soundSignal()];
+      }
+      return [
+        {
+          id: "minecraft:entities:2",
+          kind: "observation",
+          summary: "Seen entities: sheep",
+          source: "minecraft-mineflayer",
+          createdAt: 2_000,
+        },
+      ];
+    },
+  };
+  const harness = await createRuntimeHarness(provider, profiles, {
+    runObservations: observations,
+    tools: {
+      initial: [
+        {
+          name: "world__look",
+          description: "Turn to observe another direction.",
+          parameters: { type: "object", properties: {}, additionalProperties: false },
+          category: "information",
+          executionMode: "immediate",
+          sideEffect: "none",
+          availability: "available",
+          version: "1.0.0",
+          permissions: [],
+          handler: async () => {
+            frame = 1;
+            return { status: "completed", content: "turned" };
+          },
+        },
+      ],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_observations_refresh",
+  });
+  const result = await runtime.run({
+    trigger: { type: "user_input", content: "turn and look around" },
+  });
+  assert.equal(result.status, "completed", result.endReason);
+  assert.equal(provider.requests.length, 2, "two model calls in one Run");
+  assert.equal(calls.length, 2, "one observation read per Model Call");
+
+  const firstCallText = requestText(provider.requests, 0);
+  assert.equal(occurrences(firstCallText, "Seen entities: cow"), 1);
+  assert.equal(occurrences(firstCallText, "Heard protocol sounds: ghast"), 1);
+  assert.equal(occurrences(firstCallText, "Seen entities: sheep"), 0);
+
+  const secondCallText = requestText(provider.requests, 1);
+  assert.equal(
+    occurrences(secondCallText, "Seen entities: sheep"),
+    1,
+    "fresh observation reaches the second Model Call"
+  );
+  assert.equal(
+    occurrences(secondCallText, "Seen entities: cow"),
+    0,
+    "replaced observation does not replay on the second Model Call"
+  );
+  assert.equal(
+    occurrences(secondCallText, "Heard protocol sounds: ghast"),
+    0,
+    "expired sound does not replay on the second Model Call"
+  );
 
   await runtime.closeSession(session.id);
 });

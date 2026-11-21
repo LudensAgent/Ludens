@@ -48,15 +48,41 @@ export interface SearchableSkill {
   readonly description: string;
 }
 
+const MIN_DESCRIPTION_FALLBACK_TOKEN = 5;
+
+interface TierRankInput {
+  readonly tier: 3 | 4 | 5;
+  readonly fullSkillIdMatch: boolean;
+  readonly idHits: number;
+  readonly matchedHits: number;
+  readonly queryCount: number;
+}
+
+function tierRank(input: TierRankInput): number {
+  const bonus =
+    ((input.fullSkillIdMatch ? 4 : 0) +
+      (2 * input.idHits) / input.queryCount +
+      input.matchedHits / input.queryCount) /
+    8;
+  return input.tier + (1 - bonus) * 0.5;
+}
+
 /**
  * Return a match rank for one Skill, or `null` when the query does not match.
- * Ranks: 1 exact skillId, 2 exact namespace, 3 every query token is a complete
- * description token, 4 other stable-field substring/token match, 5 a partial
- * token match. An empty query matches everything at rank 0.
+ * Lower values rank first:
+ * - 0: empty query
+ * - 1: exact `skillId`
+ * - 2: exact `namespace`
+ * - [3, 3.5]: every query token matches a complete `skillId` or description token
+ * - [4, 4.5]: substring or all-token substring match in `skillId` + description
+ * - [5, 5.5]: partial token fallback (`skillId` token >= 2 chars or description
+ *   token >= 5 chars)
  *
- * A natural-language query rarely contains every token of a Skill's
- * description. Full matches stay ahead, but one shared token is enough for a
- * candidate so a descriptive query does not return an empty catalog page.
+ * Non-exact namespace substrings are intentionally excluded from ranks 3-5 so
+ * a word such as "mine" does not match every Skill in a "mineworld.game"
+ * namespace and create empty continuation pages. Within tiers 3-5, multi-term
+ * queries rank deterministically by full `skillId` match, `skillId` token
+ * coverage, and total matched token coverage before tie-breaking by `SkillRef`.
  */
 export function searchRank(
   skill: SearchableSkill,
@@ -65,7 +91,8 @@ export function searchRank(
   if (normalizedQuery.length === 0) {
     return 0;
   }
-  if (skill.ref.skillId.toLowerCase() === normalizedQuery) {
+  const skillIdLower = skill.ref.skillId.toLowerCase();
+  if (skillIdLower === normalizedQuery) {
     return 1;
   }
   if (skill.ref.namespace.toLowerCase() === normalizedQuery) {
@@ -77,39 +104,76 @@ export function searchRank(
     return null;
   }
 
-  const descriptionTokens = tokens(skill.description);
-  if (queryTokens.every((token) => descriptionTokens.has(token))) {
-    return 3;
-  }
-
-  const identityText =
-    `${skill.ref.namespace} ${skill.ref.skillId}`.toLowerCase();
-  const combinedText = `${identityText} ${skill.description.toLowerCase()}`;
-  if (
-    skill.description.toLowerCase().includes(normalizedQuery) ||
-    identityText.includes(normalizedQuery) ||
-    queryTokens.every((token) => combinedText.includes(token))
-  ) {
-    return 4;
-  }
-
-  // Namespace tokens are intentionally excluded here: a generic namespace
-  // word such as "game" would otherwise pull every Skill of that game into any
-  // query that happens to mention it. A skill-id token is a strong signal at
-  // any length; a description token must be specific enough to avoid common
-  // words that appear across the catalog.
+  const queryTokenSet = new Set(queryTokens);
   const skillIdTokens = tokens(skill.ref.skillId);
-  const MIN_DESCRIPTION_FALLBACK_TOKEN = 5;
+  const descriptionTokens = tokens(skill.description);
+  const fullSkillIdMatch =
+    skillIdTokens.size > 0 &&
+    [...skillIdTokens].every((token) => queryTokenSet.has(token));
+
+  let idHits = 0;
+  let exactHits = 0;
+  for (const token of queryTokens) {
+    const inId = skillIdTokens.has(token);
+    if (inId) {
+      idHits += 1;
+    }
+    if (inId || descriptionTokens.has(token)) {
+      exactHits += 1;
+    }
+  }
+  if (exactHits === queryTokens.length) {
+    return tierRank({
+      tier: 3,
+      fullSkillIdMatch,
+      idHits,
+      matchedHits: exactHits,
+      queryCount: queryTokens.length,
+    });
+  }
+
+  const descriptionLower = skill.description.toLowerCase();
+  const skillText = `${skillIdLower} ${descriptionLower}`;
   if (
-    [...queryTokens].some(
-      (token) =>
-        token.length >= 2 &&
-        (skillIdTokens.has(token) ||
-          (token.length >= MIN_DESCRIPTION_FALLBACK_TOKEN &&
-            descriptionTokens.has(token))),
-    )
+    skillIdLower.includes(normalizedQuery) ||
+    descriptionLower.includes(normalizedQuery) ||
+    queryTokens.every((token) => skillText.includes(token))
   ) {
-    return 5;
+    return tierRank({
+      tier: 4,
+      fullSkillIdMatch,
+      idHits,
+      matchedHits: exactHits,
+      queryCount: queryTokens.length,
+    });
+  }
+
+  let fallbackIdHits = 0;
+  let fallbackMatchedHits = 0;
+  for (const token of queryTokens) {
+    if (token.length < 2) {
+      continue;
+    }
+    const inId = skillIdTokens.has(token);
+    const inDescription =
+      token.length >= MIN_DESCRIPTION_FALLBACK_TOKEN &&
+      descriptionTokens.has(token);
+    if (inId) {
+      fallbackIdHits += 1;
+    }
+    if (inId || inDescription) {
+      fallbackMatchedHits += 1;
+    }
+  }
+  if (fallbackMatchedHits > 0) {
+    return tierRank({
+      tier: 5,
+      fullSkillIdMatch:
+        fullSkillIdMatch && fallbackIdHits === skillIdTokens.size,
+      idHits: fallbackIdHits,
+      matchedHits: fallbackMatchedHits,
+      queryCount: queryTokens.length,
+    });
   }
 
   return null;

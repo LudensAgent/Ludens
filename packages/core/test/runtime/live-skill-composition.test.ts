@@ -255,6 +255,7 @@ test("MindRuntime shares Session short handles across capability__list, resource
         items: Array<{
           name?: string;
           kind?: string;
+          ref?: string;
           doc?: string;
           skill?: string;
         }>;
@@ -264,8 +265,9 @@ test("MindRuntime shares Session short handles across capability__list, resource
           item.kind === "skill" &&
           (item.name ?? "").includes(LIVE_BASE_SKILL_ID),
       );
-      assert.ok(baseItem?.doc && baseItem?.skill, "base skill handles missing");
-      assert.match(baseItem.doc, /^doc_\d+$/);
+      assert.ok(baseItem?.ref && baseItem?.skill, "base skill handles missing");
+      assert.equal("doc" in baseItem, false);
+      assert.match(baseItem.ref, /^doc_\d+$/);
       assert.match(baseItem.skill, /^sk_\d+$/);
       assert.doesNotMatch(
         lastTool.content ?? "",
@@ -274,7 +276,7 @@ test("MindRuntime shares Session short handles across capability__list, resource
       );
       return toolResponse([
         toolCall("call_read", "resource__read", {
-          ref: baseItem.doc,
+          ref: baseItem.ref,
           mode: "exact",
         }),
         toolCall("call_exec", "skill__execute", {

@@ -21,7 +21,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["resource", "knowledge", "memory", "capability"],
         toolNames: ["resource__query", "resource__read"],
         quickGuide:
-          "resource__query takes a source (memory, knowledge, cognitive, worldState, capability), query, and optional providerIds, limit, cursor. resource__read takes ref (\"doc_N\") or providerId+documentId plus optional version, section, contentHash, mode, cursor. Follow nextCursor (\"cur_N\") for more pages. Discovery does not authorize execution.",
+          "resource__query takes a source (memory, knowledge, cognitive, worldState, spatial, capability), query, and optional providerIds, limit, cursor. Use source \"spatial\" for observed spatial facts when a spatial provider is available in this Session. resource__read takes ref (\"doc_N\") or providerId+documentId plus optional version, section, contentHash, mode, cursor. Follow nextCursor (\"cur_N\") for more pages. Discovery does not authorize execution.",
         documents: [
           { id: "query", title: "Querying resources" },
           { id: "read", title: "Reading a reference" },
@@ -95,7 +95,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["capability", "skill", "guide"],
         toolNames: ["capability__list", "resource__read"],
         quickGuide:
-          "capability__list returns bounded capability items with short handles (doc: \"doc_N\" for resource__read, skill: \"sk_N\" for skill__execute). Follow nextCursor (\"cur_N\") when truncated. usage.type \"guide\" is documentation, not executable. Check a referenced tool is visible and authorized before calling it. Read bodies via resource__read.",
+          "capability__list returns bounded capability items with short handles (ref: \"doc_N\" for resource__read, skill: \"sk_N\" for skill__execute). Follow nextCursor (\"cur_N\") when truncated. usage.type \"guide\" is documentation, not executable. Check a referenced tool is visible and authorized before calling it. Read bodies via resource__read.",
         documents: [
           { id: "boundaries", title: "Capability boundaries" },
         ],

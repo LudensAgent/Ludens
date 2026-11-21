@@ -1566,3 +1566,155 @@ test("the service never emits a cursor larger than it accepts", async () => {
   assert.equal(second.entries.length, 32);
   assert.equal(second.nextCursor, undefined);
 });
+
+test("all-provider client/cursor failures propagate their real error code instead of provider_unavailable", async () => {
+  const cases: readonly {
+    readonly name: string;
+    readonly codes: readonly ("invalid_input" | "stale_resource_view" | "provider_unavailable")[];
+    readonly expectedCode: "invalid_input" | "stale_resource_view" | "provider_unavailable";
+    readonly expectedMessage?: RegExp;
+  }[] = [
+    {
+      name: "single invalid_input",
+      codes: ["invalid_input"],
+      expectedCode: "invalid_input",
+      expectedMessage: /bad cursor 0/,
+    },
+    {
+      name: "multiple invalid_input",
+      codes: ["invalid_input", "invalid_input"],
+      expectedCode: "invalid_input",
+      expectedMessage: /input or cursor is invalid/,
+    },
+    {
+      name: "single stale_resource_view",
+      codes: ["stale_resource_view"],
+      expectedCode: "stale_resource_view",
+      expectedMessage: /bad cursor 0/,
+    },
+    {
+      name: "multiple stale_resource_view",
+      codes: ["stale_resource_view", "stale_resource_view"],
+      expectedCode: "stale_resource_view",
+      expectedMessage: /stale view/,
+    },
+    {
+      name: "mixed invalid_input and stale_resource_view",
+      codes: ["invalid_input", "stale_resource_view"],
+      expectedCode: "invalid_input",
+      expectedMessage: /invalid or stale/,
+    },
+    {
+      name: "mixed invalid_input and provider_unavailable stays provider_unavailable",
+      codes: ["invalid_input", "provider_unavailable"],
+      expectedCode: "provider_unavailable",
+    },
+  ];
+
+  for (const entry of cases) {
+    const capProviders = entry.codes.map((code, index) =>
+      capabilityProvider({
+        id: `cap_${index}`,
+        async list() {
+          throw new ExtensionError(code, `bad cursor ${index}`);
+        },
+        async search() {
+          throw new ExtensionError(code, `bad cursor ${index}`);
+        },
+      })
+    );
+    const { service } = makeService(capProviders);
+    const listError = await expectResourceError(
+      service.listCapabilities({}, service.createCallContext()),
+      entry.expectedCode,
+      `listCapabilities: ${entry.name}`
+    );
+    if (entry.expectedMessage !== undefined) {
+      assert.match(listError.message, entry.expectedMessage, `listCapabilities: ${entry.name}`);
+    }
+    const queryError = await expectResourceError(
+      service.query(
+        { source: "capability", query: "mine" },
+        service.createCallContext()
+      ),
+      entry.expectedCode,
+      `query: ${entry.name}`
+    );
+    if (entry.expectedMessage !== undefined) {
+      assert.match(queryError.message, entry.expectedMessage, `query: ${entry.name}`);
+    }
+  }
+});
+
+test("capabilityMatches honors exact namespace and whitespace queries without matching namespace substrings", async () => {
+  const hash = `sha256:${"b".repeat(64)}`;
+  const provider = capabilityProvider({
+    async list() {
+      return {
+        items: [
+          {
+            id: "block_mine",
+            ownerId: "capability_1",
+            name: "block.mine",
+            description: "Break a target block.",
+            kind: "skill" as const,
+            availability: "available" as const,
+            skillRef: {
+              namespace: "minecraft.java",
+              skillId: "block.mine",
+              version: "0.1.0",
+              contentHash: hash,
+            },
+            usage: { type: "tool" as const, executionToolName: "skill__execute" },
+          },
+          {
+            id: "move_step",
+            ownerId: "capability_1",
+            name: "move.step",
+            description: "Walk forward.",
+            kind: "skill" as const,
+            availability: "available" as const,
+            skillRef: {
+              namespace: "minecraft.java",
+              skillId: "move.step",
+              version: "0.1.0",
+              contentHash: hash,
+            },
+            usage: { type: "tool" as const, executionToolName: "skill__execute" },
+          },
+        ],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+  });
+  const { service } = makeService([provider]);
+
+  const byExactNamespace = await service.listCapabilities(
+    { query: "minecraft.java" },
+    service.createCallContext()
+  );
+  assert.deepEqual(
+    byExactNamespace.items.map((item) => item.name),
+    ["block.mine", "move.step"]
+  );
+
+  const byMine = await service.listCapabilities(
+    { query: "mine" },
+    service.createCallContext()
+  );
+  assert.deepEqual(
+    byMine.items.map((item) => item.name),
+    ["block.mine"]
+  );
+
+  const byWhitespace = await service.listCapabilities(
+    { query: "   " },
+    service.createCallContext()
+  );
+  assert.deepEqual(
+    byWhitespace.items.map((item) => item.name),
+    ["block.mine", "move.step"]
+  );
+});

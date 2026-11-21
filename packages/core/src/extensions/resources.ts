@@ -209,6 +209,43 @@ function failureIssue(
   );
 }
 
+function allProvidersFailedError(
+  failed: readonly { readonly issue: ResourceIssue }[],
+  fallbackMessage: string
+): ExtensionError {
+  const issues = boundedIssueList(failed.map((item) => item.issue));
+  const codes = new Set(failed.map((item) => item.issue.code));
+  if (codes.size === 1) {
+    const [onlyCode] = codes;
+    if (
+      onlyCode === "invalid_input" ||
+      onlyCode === "stale_resource_view"
+    ) {
+      const message =
+        failed.length === 1
+          ? failed[0].issue.message
+          : onlyCode === "invalid_input"
+            ? "request input or cursor is invalid"
+            : "request cursor belongs to a stale view; query again";
+      return new ExtensionError(onlyCode, message, { details: { issues } });
+    }
+  } else if (
+    codes.size > 1 &&
+    [...codes].every(
+      (code) => code === "invalid_input" || code === "stale_resource_view"
+    )
+  ) {
+    return new ExtensionError(
+      "invalid_input",
+      "request cursor is invalid or stale",
+      { details: { issues } }
+    );
+  }
+  return new ExtensionError("provider_unavailable", fallbackMessage, {
+    details: { issues },
+  });
+}
+
 function createDeadline(call: ResourceCallContext): Deadline {
   const controller = new AbortController();
   let callerAborted = false;
@@ -679,6 +716,16 @@ function capabilityMatches(
     }
   }
   if (query !== undefined && query.length > 0) {
+    const normalized = query.trim().toLowerCase();
+    if (normalized.length === 0) {
+      return true;
+    }
+    if (
+      descriptor.skillRef !== undefined &&
+      descriptor.skillRef.namespace.toLowerCase() === normalized
+    ) {
+      return true;
+    }
     const haystack = [
       descriptor.id,
       descriptor.name,
@@ -687,16 +734,15 @@ function capabilityMatches(
     ]
       .join(" ")
       .toLowerCase();
-    if (haystack.includes(query.toLowerCase())) {
+    if (haystack.includes(normalized)) {
       return true;
     }
     // A provider may already have filtered before paging. Re-applying the
     // whole query as a substring would drop every multi-term match, so the
     // aggregate filter uses the same any-token rule as discovery fallback.
-    const terms = query
-      .toLowerCase()
-      .match(/[\p{L}\p{N}]+/gu)
-      ?.filter((term) => term.length >= 2) ?? [];
+    const terms =
+      normalized.match(/[\p{L}\p{N}]+/gu)?.filter((term) => term.length >= 2) ??
+      [];
     return terms.some((term) => haystack.includes(term));
   }
   return true;
@@ -863,14 +909,9 @@ export function createResourceService(
       ).length;
 
       if (ok.length === 0 && skippedByCursor < selected.length) {
-        throw new ExtensionError(
-          "provider_unavailable",
-          `all ${parsedInput.source} providers failed`,
-          {
-            details: {
-              issues: boundedIssueList(failed.map((item) => item.issue)),
-            },
-          }
+        throw allProvidersFailedError(
+          failed,
+          `all ${parsedInput.source} providers failed`
         );
       }
 
@@ -1487,15 +1528,7 @@ export function createResourceService(
           outcome.kind === "failed"
       );
       if (ok.length === 0 && failed.length > 0) {
-        throw new ExtensionError(
-          "provider_unavailable",
-          "all capability providers failed",
-          {
-            details: {
-              issues: boundedIssueList(failed.map((item) => item.issue)),
-            },
-          }
-        );
+        throw allProvidersFailedError(failed, "all capability providers failed");
       }
 
       const effectiveQuery = parsedInput.query ?? cursor?.query;

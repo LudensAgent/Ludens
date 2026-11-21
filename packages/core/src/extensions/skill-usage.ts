@@ -4,6 +4,7 @@ import type {
   ContextEntry,
   ContextSignal,
 } from "@ludens/core/context/types.ts";
+import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 import {
   isNonEmptyString,
   isRecord,
@@ -32,8 +33,16 @@ export interface SkillUsageLedger {
   record(sessionId: string, entry: ContextEntry): void;
   /** Entries for one Session, most recently read first. */
   snapshot(sessionId: string): readonly SkillUsageEntry[];
-  /** Bounded runtime fact for the next Model Call, or undefined when empty. */
-  signal(sessionId: string, createdAt: number): ContextSignal | undefined;
+  /**
+   * Bounded runtime fact for the next Model Call, or undefined when empty.
+   * When a Session `ToolHandleStore` is supplied, entries project onto `sk_N`
+   * handles without raw SHA-256 hash noise.
+   */
+  signal(
+    sessionId: string,
+    createdAt: number,
+    handles?: ToolHandleStore,
+  ): ContextSignal | undefined;
 }
 
 function usageOf(entry: ContextEntry): SkillUsageEntry | undefined {
@@ -63,8 +72,14 @@ function usageOf(entry: ContextEntry): SkillUsageEntry | undefined {
   };
 }
 
-function renderLine(entry: SkillUsageEntry): string {
-  const ref = `${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} #${entry.ref.contentHash}`;
+function renderLine(
+  entry: SkillUsageEntry,
+  handles: ToolHandleStore | undefined,
+): string {
+  const ref =
+    handles === undefined
+      ? `${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} #${entry.ref.contentHash}`
+      : `${handles.projectSkillRef(entry.ref)} (${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version})`;
   return entry.signature === undefined
     ? `- ${ref}`
     : `- ${ref}\n  ${entry.signature}`;
@@ -89,17 +104,21 @@ export function createSkillUsageLedger(): SkillUsageLedger {
     snapshot(sessionId) {
       return [...(sessions.get(sessionId) ?? [])];
     },
-    signal(sessionId, createdAt) {
+    signal(sessionId, createdAt, handles) {
       const entries = sessions.get(sessionId);
       if (entries === undefined || entries.length === 0) {
         return undefined;
       }
+      const header =
+        handles === undefined
+          ? "Skill contracts read in this Session (exact ref; most recent first):"
+          : "Skill contracts read in this Session (use sk_N in skill__execute; most recent first):";
       return {
         id: "session.skill-contracts-read",
         kind: "observation",
         summary: [
-          "Skill contracts read in this Session (exact ref; most recent first):",
-          ...entries.map(renderLine),
+          header,
+          ...entries.map((entry) => renderLine(entry, handles)),
         ].join("\n"),
         source: "skill",
         createdAt,
