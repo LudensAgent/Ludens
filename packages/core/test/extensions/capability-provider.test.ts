@@ -82,6 +82,10 @@ const MOVE_INPUT_CONTRACT: ContractDefinition = {
     optional: ["waypoints"],
   },
   output: { type: "null" },
+  inputConstraints: {
+    direction: "one of the eight compass directions",
+    distance: "blocks, 0 < distance <= 8",
+  },
 };
 
 function resolverFor(
@@ -465,6 +469,11 @@ test("P7 list projects exact Skill facts without conflating identities", async (
 
   const move = descriptorNamed(page.items, "move");
   assert.equal(move.kind, "skill");
+  assert.equal(
+    move.signature,
+    undefined,
+    "no signature without a trusted contract source",
+  );
   assert.deepEqual(
     decodeSkillDocumentId(move.documentRef!.documentId),
     fixture.refs.base,
@@ -614,7 +623,7 @@ test("P7 exact read returns the document, evidence, and dependency references", 
   assert.equal(namespaced?.ref.contentHash, fixture.refs.derived.contentHash);
 });
 
-test("P7 read refuses latest and mismatched anchors instead of falling back", async (t) => {
+test("P7 read resolves an encoded document id and rejects mismatched anchors", async (t) => {
   const fixture = await createFixture();
   t.after(() => fixture.registry.close());
   const service = serviceFor(
@@ -629,38 +638,50 @@ test("P7 read refuses latest and mismatched anchors instead of falling back", as
   const page = await service.listCapabilities({}, call);
   const harvest = descriptorNamed(page.items, "harvest");
 
+  // The opaque document id already encodes the exact version and hash, so a
+  // latest-mode read of that id names the same exact document.
+  const latest = await service.read(
+    { ref: harvest.documentRef!, mode: "latest" },
+    call,
+  );
+  assert.equal(latest?.ref.version, fixture.refs.derived.version);
+  assert.equal(
+    latest?.ref.contentHash,
+    fixture.refs.derived.contentHash,
+  );
+  await assert.rejects(
+    () =>
+      service.read(
+        {
+          ref: { ...harvest.documentRef!, version: "9.9.9" },
+          mode: "exact",
+        },
+        call,
+      ),
+    (error: unknown) => {
+      assert.ok(isExtensionError(error), "version anchor mismatch: type");
+      assert.equal(error.code, "resource_version_changed");
+      assert.match(
+        error.message,
+        /documentRef \{providerId, documentId, version, contentHash\}/,
+        "the error states the usable call shape",
+      );
+      return true;
+    },
+  );
   await expectExtensionCode(
     () =>
       service.read(
-        { ref: harvest.documentRef!, mode: "latest" },
+        {
+          ref: {
+            ...harvest.documentRef!,
+            contentHash: `sha256:${"f".repeat(64)}`,
+          },
+          mode: "exact",
+        },
         call,
       ),
-    "unsupported_operation",
-    "latest read",
-  );
-  assert.equal(
-    await service.read(
-      {
-        ref: { ...harvest.documentRef!, version: "9.9.9" },
-        mode: "exact",
-      },
-      call,
-    ),
-    null,
-    "version anchor mismatch",
-  );
-  assert.equal(
-    await service.read(
-      {
-        ref: {
-          ...harvest.documentRef!,
-          contentHash: `sha256:${"f".repeat(64)}`,
-        },
-        mode: "exact",
-      },
-      call,
-    ),
-    null,
+    "resource_version_changed",
     "content hash mismatch",
   );
   assert.equal(
@@ -771,6 +792,20 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
   assert.ok(lines.includes("    - y: number (required)"));
   assert.ok(lines.includes("    additional fields: rejected"));
   assert.ok(lines.includes("additional fields: rejected"));
+  // Adapter semantic constraints are projected next to the structure they
+  // constrain, in a stable field order.
+  assert.ok(
+    lines.includes("Constraint source: adapter semantic constraint"),
+  );
+  assert.ok(
+    lines.includes("- direction: one of the eight compass directions"),
+  );
+  assert.ok(lines.includes("- distance: blocks, 0 < distance <= 8"));
+  assert.deepEqual(
+    move.signature,
+    "move(direction: string, distance: number, position: object, waypoints?: array<object>[max 16])",
+  );
+  assert.ok(move.signature.length <= 300);
 
   // The projection describes the same contract the resolver validates.
   assert.doesNotThrow(() =>
@@ -796,6 +831,61 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
       error instanceof SkillValidationFailure &&
       error.diagnostic().path === "inputs.distance",
   );
+});
+
+test("P7 listing retries a failed contract resolution and bounds a long signature", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const discovery = discoveryFor(fixture.registry, readerContext, {
+    scheme: "fixture-build",
+    value: "r1",
+  });
+
+  let failMoveOnce = true;
+  const flaky: ContractResolver = {
+    async resolve(ref) {
+      if (ref.id !== MOVE_INPUT_CONTRACT.ref.id) {
+        return null;
+      }
+      if (failMoveOnce) {
+        failMoveOnce = false;
+        throw new Error("transient contract read");
+      }
+      return MOVE_INPUT_CONTRACT;
+    },
+  };
+  const retried = contractServiceFor(discovery, { contractResolver: flaky });
+  const first = await retried.service.listCapabilities({}, retried.call);
+  assert.equal(
+    descriptorNamed(first.items, "move").signature,
+    undefined,
+    "a failed resolution is not cached or reported as a signature",
+  );
+  const second = await retried.service.listCapabilities({}, retried.call);
+  assert.equal(
+    descriptorNamed(second.items, "move").signature,
+    "move(direction: string, distance: number, position: object, waypoints?: array<object>[max 16])",
+  );
+
+  const longFields: Record<string, SkillDataSchema> = Object.fromEntries(
+    Array.from({ length: 40 }, (_, index) => [
+      `field_${String(index).padStart(2, "0")}_with_a_long_name`,
+      { type: "string" as const },
+    ]),
+  );
+  const longContract: ContractDefinition = {
+    ref: MOVE_INPUT_CONTRACT.ref,
+    input: { type: "object", fields: longFields },
+    output: { type: "null" },
+  };
+  const truncated = contractServiceFor(discovery, {
+    contractResolver: resolverFor([longContract]),
+  });
+  const page = await truncated.service.listCapabilities({}, truncated.call);
+  const move = descriptorNamed(page.items, "move");
+  assert.ok(move.signature !== undefined);
+  assert.ok(move.signature.length <= 300);
+  assert.match(move.signature, /\(truncated; read inputContract\)$/);
 });
 
 test("P7 input contract pages continue and reject bad cursors", async (t) => {
@@ -1189,19 +1279,20 @@ test("P7 input contract reads fail closed and keep the exact anchor", async (t) 
     await expectExtensionCode(entry.action, entry.expected, entry.label);
   }
 
-  assert.equal(
-    await normal.service.read(
-      {
-        ref: {
-          ...move.documentRef!,
-          version: "9.9.9",
-          section: "inputContract",
+  await expectExtensionCode(
+    () =>
+      normal.service.read(
+        {
+          ref: {
+            ...move.documentRef!,
+            version: "9.9.9",
+            section: "inputContract",
+          },
+          mode: "exact",
         },
-        mode: "exact",
-      },
-      normal.call,
-    ),
-    null,
+        normal.call,
+      ),
+    "resource_version_changed",
     "section read still requires the exact Skill anchor",
   );
 

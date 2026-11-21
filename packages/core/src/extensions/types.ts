@@ -198,6 +198,15 @@ export interface CognitiveProvider
   ): Promise<ResourceReadResult | null>;
 }
 
+/**
+ * Resolves the start of the Session's most recent ended offline interval.
+ * Absent or `undefined` means no offline gap is known for the Session.
+ */
+export type OfflineSinceResolver = () =>
+  | number
+  | undefined
+  | Promise<number | undefined>;
+
 export interface WorldModelProvider
   extends ResourceProviderIdentity<"worldState"> {
   getCurrentState(
@@ -288,6 +297,14 @@ export interface CapabilityDescriptor {
 
   /** Bounded guidance about when to use it. */
   description: string;
+
+  /**
+   * Compact one-line structural signature of a Skill's input contract. It
+   * states field names, types and optionality only; semantic constraints are
+   * read through the exact `inputContract` section. Absent when the trusted
+   * contract is unavailable.
+   */
+  signature?: string;
 
   kind: "skill" | "tool" | "api";
   availability: ToolAvailability;

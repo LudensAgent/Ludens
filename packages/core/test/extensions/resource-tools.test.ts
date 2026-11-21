@@ -226,6 +226,55 @@ test("resource__read preserves entry evidence and validity fields", async () => 
   assert.equal(entry.expiresAt, 8_888);
 });
 
+test("resource__read accepts a documentRef object unchanged", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const knowledge = knowledgeProvider({
+    async read(request) {
+      seen.push(request.ref as unknown as Record<string, unknown>);
+      return {
+        ref: {
+          providerId: "knowledge_1",
+          documentId: "rules",
+          version: "2",
+          contentHash: "sha256:abc",
+        },
+        entry: knowledgeEntry({
+          id: "rules",
+          sourceId: "rules",
+          content: "Rule text",
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const { dispatcher } = setup([knowledge]);
+  const documentRef = {
+    providerId: "knowledge_1",
+    documentId: "rules",
+    version: "2",
+    contentHash: "sha256:abc",
+  };
+  const [result] = await dispatcher.dispatch(
+    [toolCall("call_1", "resource__read", { documentRef })],
+    testContext()
+  );
+  assert.equal(result.status, "completed", result.content);
+  assert.deepEqual(seen[0], documentRef);
+  const body = json(result.content);
+  assert.deepEqual(body.requestedRef, documentRef);
+
+  const [missing] = await dispatcher.dispatch(
+    [toolCall("call_2", "resource__read", {})],
+    testContext()
+  );
+  assert.equal(missing.status, "failed");
+  assert.match(
+    missing.content,
+    /documentRef \{providerId, documentId, version\?, contentHash\?\}/,
+  );
+});
+
 test("final serialized responses obey the response byte budget", async () => {
   const knowledge = knowledgeProvider({
     async search() {

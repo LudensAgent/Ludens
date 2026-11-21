@@ -36,6 +36,14 @@ export interface ContractDefinition {
   readonly ref: ContractRef;
   readonly input: SkillDataSchema;
   readonly output: SkillDataSchema;
+  /**
+   * Optional semantic constraints supplied by the trusted adapter for
+   * top-level input fields. The closed structural schema cannot express an
+   * enum, unit, range or integer requirement; these are facts the adapter
+   * enforces. They are projected next to the structure and never replace the
+   * Adapter's own validation.
+   */
+  readonly inputConstraints?: Readonly<Record<string, string>>;
 }
 
 export interface ContractResolver {
@@ -44,6 +52,9 @@ export interface ContractResolver {
 
 const MAX_SCHEMA_DEPTH = 16;
 const MAX_SCHEMA_FIELDS = 128;
+const MAX_INPUT_CONSTRAINTS = 32;
+const MAX_INPUT_CONSTRAINT_FIELD_CHARS = 128;
+const MAX_INPUT_CONSTRAINT_TEXT_CHARS = 300;
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -190,6 +201,70 @@ function readDataSchema(
 }
 
 /**
+ * Read optional adapter-supplied semantic constraints. Every named field must
+ * exist in the structural input schema, so a constraint can never describe a
+ * field the caller cannot pass.
+ */
+function readInputConstraints(
+  value: unknown,
+  input: SkillDataSchema,
+): Readonly<Record<string, string>> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (input.type !== "object") {
+    throw failure(
+      "validation_unavailable",
+      "contract.inputConstraints",
+      "requires an object input schema",
+    );
+  }
+  const object = readRecord(value, "contract.inputConstraints");
+  const keys = Object.keys(object);
+  if (keys.length > MAX_INPUT_CONSTRAINTS) {
+    throw failure(
+      "validation_unavailable",
+      "contract.inputConstraints",
+      "has too many fields",
+    );
+  }
+  const constraints: Record<string, string> = Object.create(null);
+  for (const key of keys) {
+    if (
+      key.length === 0 ||
+      key.length > MAX_INPUT_CONSTRAINT_FIELD_CHARS
+    ) {
+      throw failure(
+        "validation_unavailable",
+        `contract.inputConstraints.${key}`,
+        "field name is empty or too long",
+      );
+    }
+    if (input.fields[key] === undefined) {
+      throw failure(
+        "validation_unavailable",
+        `contract.inputConstraints.${key}`,
+        "names a field that is not in the input schema",
+      );
+    }
+    const text = object[key];
+    if (
+      typeof text !== "string" ||
+      text.trim().length === 0 ||
+      text.length > MAX_INPUT_CONSTRAINT_TEXT_CHARS
+    ) {
+      throw failure(
+        "validation_unavailable",
+        `contract.inputConstraints.${key}`,
+        "must be a bounded non-empty string",
+      );
+    }
+    constraints[key] = text;
+  }
+  return constraints;
+}
+
+/**
  * Validate a resolver-returned definition against the requested exact ref.
  * Malformed or mismatched trusted contracts are unavailable, not "valid".
  */
@@ -198,7 +273,11 @@ export function readContractDefinition(
   expected: ContractRef,
 ): ContractDefinition {
   const object = readRecord(value, "contract");
-  assertKnownKeys(object, ["ref", "input", "output"], "contract");
+  assertKnownKeys(
+    object,
+    ["ref", "input", "output", "inputConstraints"],
+    "contract",
+  );
   const refObject = readRecord(object.ref, "contract.ref");
   assertKnownKeys(refObject, ["id", "version"], "contract.ref");
   if (
@@ -211,10 +290,16 @@ export function readContractDefinition(
       "resolved contract does not match the requested exact ref",
     );
   }
+  const input = readDataSchema(object.input, "contract.input", 0);
+  const inputConstraints = readInputConstraints(
+    object.inputConstraints,
+    input,
+  );
   return deepFreeze({
     ref: { id: expected.id, version: expected.version },
-    input: readDataSchema(object.input, "contract.input", 0),
+    input,
     output: readDataSchema(object.output, "contract.output", 0),
+    ...(inputConstraints === undefined ? {} : { inputConstraints }),
   });
 }
 

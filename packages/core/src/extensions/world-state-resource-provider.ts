@@ -8,6 +8,7 @@
  */
 
 import type {
+  OfflineSinceResolver,
   ResourceCallContext,
   ResourceQueryResult,
   ResourceSearchRequest,
@@ -18,6 +19,7 @@ import {
   mapDomainProviderError,
   worldFactScopeForAdapter,
   worldStateEntryFromDomain,
+  worldStateWithOfflineFreshness,
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
 import type {
@@ -39,6 +41,13 @@ export interface WorldStateResourceProviderOptions {
   readonly scope: ResourceScope;
   readonly actorId?: string;
   readonly clock?: () => number;
+
+  /**
+   * Start of the most recent offline interval, resolved per read. A `known`
+   * fact verified before that instant is projected as stale because it could
+   * not be observed during the gap. Absent means no offline fact is known.
+   */
+  readonly offlineSince?: OfflineSinceResolver;
 }
 
 export function createWorldStateResourceProvider(
@@ -73,9 +82,14 @@ export function createWorldStateResourceProvider(
       };
       let result: WorldStateQueryResult;
       let diagnostics: WorldStateQueryResult["diagnostics"];
+      let offlineSince: number | undefined;
       try {
         result = await options.provider.getCurrent(input, context);
         diagnostics = result.diagnostics;
+        offlineSince =
+          options.offlineSince === undefined
+            ? undefined
+            : await options.offlineSince();
         if (
           result.items.length === 0 &&
           text.length > 0 &&
@@ -122,7 +136,10 @@ export function createWorldStateResourceProvider(
             item.ref,
             options.provider.identity.providerId,
           );
-          return worldStateEntryFromDomain(item, createdAt);
+          return worldStateEntryFromDomain(
+            worldStateWithOfflineFreshness(item, offlineSince),
+            createdAt,
+          );
         }),
         references: [],
         completeness: diagnostics.completeness,

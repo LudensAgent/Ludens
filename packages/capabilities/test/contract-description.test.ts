@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
-import { describeDataSchema } from "@ludens/capabilities/validation/schema-description";
+import {
+  describeDataSchema,
+  describeSignature,
+} from "@ludens/capabilities/validation/schema-description";
 
 interface DescriptionCase {
   readonly id: string;
@@ -135,5 +138,49 @@ const cases: readonly DescriptionCase[] = [
 test("describeDataSchema renders the trusted contract structure", () => {
   for (const entry of cases) {
     assert.deepEqual(describeDataSchema(entry.schema), entry.expected, entry.id);
+  }
+});
+
+test("describeSignature renders a compact one-line contract summary", () => {
+  const signatureCases: ReadonlyArray<{
+    readonly id: string;
+    readonly schema: SkillDataSchema;
+    readonly expected: string;
+  }> = [
+    {
+      id: "primitive root",
+      schema: { type: "number" },
+      expected: "number",
+    },
+    {
+      id: "unbounded array root",
+      schema: { type: "array", items: { type: "string" } },
+      expected: "array<string>",
+    },
+    {
+      id: "bounded array root",
+      schema: { type: "array", items: { type: "string" }, maxItems: 3 },
+      expected: "array<string>[max 3]",
+    },
+    {
+      id: "flat fields",
+      schema: {
+        type: "object",
+        fields: {
+          name: { type: "string" },
+          tags: {
+            type: "array",
+            items: { type: "number" },
+            maxItems: 2,
+          },
+          nested: { type: "object", fields: { x: { type: "number" } } },
+        },
+        optional: ["tags"],
+      },
+      expected: "name: string, tags?: array<number>[max 2], nested: object",
+    },
+  ];
+  for (const entry of signatureCases) {
+    assert.equal(describeSignature(entry.schema), entry.expected, entry.id);
   }
 });

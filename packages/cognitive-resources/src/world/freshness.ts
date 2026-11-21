@@ -59,6 +59,17 @@ function ruleMatches(
 }
 
 /**
+ * Observation time of the active state. The last accepted assertion carries
+ * the source time; an empty assertion list yields `undefined`.
+ */
+export function latestAssertionTime(
+  state: Extract<WorldKnowledgeState<WorldPropertyValue>, { status: "known" }>,
+): number | undefined {
+  const latest = state.assertions[state.assertions.length - 1];
+  return latest?.observedAt ?? latest?.assertedAt ?? latest?.recordedAt;
+}
+
+/**
  * Returns `null` for states that have no freshness dimension (conflict,
  * unknown, unavailable). `known` becomes `current` or `stale`; an already
  * stale projection remains stale.
@@ -82,8 +93,7 @@ export function evaluateWorldFreshness(
   }
 
   const latest = state.assertions[state.assertions.length - 1];
-  const verifiedAt =
-    latest?.observedAt ?? latest?.assertedAt ?? latest?.recordedAt;
+  const verifiedAt = latestAssertionTime(state);
   if (verifiedAt === undefined) {
     return { status: "unknown" };
   }

@@ -144,6 +144,14 @@ export interface SkillDiscoveryItem {
   readonly documentId: string;
 
   /**
+   * Exact input contract ref for this definition. Optional so an existing
+   * discovery implementation remains valid; the bundled projection always
+   * supplies it, which lets a listing render a compact input signature
+   * without an extra document read.
+   */
+  readonly inputContract?: ContractRef;
+
+  /**
    * Epoch milliseconds from the release/candidate record. Absent when no
    * record exists or the stored timestamp is invalid; absence is not 1970.
    */

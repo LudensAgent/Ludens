@@ -85,6 +85,7 @@ import {
   deriveExecutionBindingKey,
   WORLD_STATUS_TOOL_NAME,
   type L3SpatialEnvironmentIdentity,
+  type OfflineSinceResolver,
   type ResourceBinding,
 } from "@ludens/core/extensions";
 import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
@@ -276,6 +277,11 @@ export interface CreateSessionRuntimeInput {
   readonly profiles: ReasoningProfiles;
   readonly spatial?: CognitionSpatialOptions;
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
+  /**
+   * Start of the most recent offline interval for this Session, resolved per
+   * world read. Facts observed before it are stale until re-observed.
+   */
+  readonly offlineSince?: OfflineSinceResolver;
   readonly accessPolicy?: ToolAccessPolicy;
   /**
    * Composition-owned tools registered before the runtime starts (for
@@ -590,6 +596,9 @@ export async function createSessionRuntime(
     ...(input.cognitiveStates === undefined
       ? {}
       : { cognitiveStates: input.cognitiveStates }),
+    ...(input.offlineSince === undefined
+      ? {}
+      : { offlineSince: input.offlineSince }),
     clock,
   });
 

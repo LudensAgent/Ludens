@@ -18,7 +18,10 @@ import {
   type ContractDefinition,
   type ContractResolver,
 } from "@ludens/capabilities/validation/contracts";
-import { describeDataSchema } from "@ludens/capabilities/validation/schema-description";
+import {
+  describeDataSchema,
+  describeSignature,
+} from "@ludens/capabilities/validation/schema-description";
 import type {
   ContextEntry,
   DocumentReference,
@@ -57,6 +60,7 @@ const MAX_ENTRY_CONTENT_CHARS = 100_000;
 const MAX_TOOL_NAME_CHARS = 200;
 const MAX_ISSUE_MESSAGE_CHARS = 300;
 const MAX_AVAILABILITY_REASON_CHARS = 300;
+const MAX_SIGNATURE_CHARS = 300;
 const MAX_PAGE_ISSUES = 16;
 
 const NO_BINDING_PROOF =
@@ -508,10 +512,24 @@ function toolNameOf(
   return value;
 }
 
+const SIGNATURE_TRUNCATION = " ...(truncated; read inputContract)";
+
+function signatureText(skillId: string, params: string): string {
+  const text = `${skillId}(${params})`;
+  if (text.length <= MAX_SIGNATURE_CHARS) {
+    return text;
+  }
+  const limit = MAX_SIGNATURE_CHARS - SIGNATURE_TRUNCATION.length;
+  // Never split a surrogate pair in a Skill or field name.
+  const end = isSurrogateBoundary(text, limit) ? limit : limit - 1;
+  return `${text.slice(0, end)}${SIGNATURE_TRUNCATION}`;
+}
+
 function descriptorOf(
   item: SkillDiscoveryItem,
   toolName: string,
   options: ProviderOptions,
+  signature?: string,
 ): CapabilityDescriptor {
   const availability = availabilityOf(item, options);
   return {
@@ -524,6 +542,7 @@ function descriptorOf(
       options.maxDescriptionChars,
     ).text,
     kind: "skill",
+    ...(signature === undefined ? {} : { signature }),
     // Exact identity for `skill__execute`; the opaque document id alone is
     // not a usable ref because the namespace and hash are encoded inside it.
     skillRef: {
@@ -829,6 +848,45 @@ export function createSkillCapabilityProvider(
   const { id } = resolved;
 
   /**
+   * Bounded structural signature per input contract. Contracts are immutable
+   * trusted assets, so the parameter text is cached by exact contract ref; the
+   * Skill id is prepended per item. A missing or malformed contract omits only
+   * the signature: the exact `inputContract` read remains authoritative and
+   * reports its own unavailability.
+   */
+  const signatureParams = new Map<string, string>();
+  const signatureOf = async (
+    item: SkillDiscoveryItem,
+  ): Promise<string | undefined> => {
+    const resolver = resolved.contractResolver;
+    const ref = item.inputContract;
+    if (resolver === undefined || ref === undefined) {
+      return undefined;
+    }
+    const key = `${ref.id}@${ref.version}`;
+    let params = signatureParams.get(key);
+    if (params === undefined) {
+      try {
+        const value = await resolver.resolve(ref);
+        if (value === null) {
+          // Availability can change when the trusted catalog changes, so a
+          // missing contract is not cached as a permanent fact.
+          return undefined;
+        }
+        params = describeSignature(readContractDefinition(value, ref).input);
+        signatureParams.set(key, params);
+      } catch {
+        // A transient resolver failure is not cached; the next listing may
+        // succeed, and the exact contract read reports its own error.
+        return undefined;
+      }
+    }
+    return params === undefined
+      ? undefined
+      : signatureText(item.ref.skillId, params);
+  };
+
+  /**
    * Project one Skill's trusted input contract. The section is anchored to
    * the exact visible Skill document; the contract itself has no content
    * hash, so the Skill's version and hash remain the read anchor.
@@ -881,10 +939,19 @@ export function createSkillCapabilityProvider(
     }
     ensureNotCancelled(call);
 
+    const constraints = contract.inputConstraints;
     const text = [
       `Input contract ${contract.ref.id}@${contract.ref.version}`,
       "Constraint source: trusted skill input contract",
       ...describeDataSchema(contract.input),
+      ...(constraints === undefined
+        ? []
+        : [
+            "Constraint source: adapter semantic constraint",
+            ...Object.keys(constraints)
+              .sort()
+              .map((field) => `- ${field}: ${constraints[field]}`),
+          ]),
     ].join("\n");
     const offset = readInputContractOffset(
       request.cursor,
@@ -1033,15 +1100,25 @@ export function createSkillCapabilityProvider(
       }
       ensureNotCancelled(call);
 
+      // Resolve the page's contracts together; contract refs are unique per
+      // Skill and the page is already bounded. A late abort is re-checked
+      // before any descriptor is returned.
+      const signatures = await Promise.all(
+        page.items.map((item) => signatureOf(item)),
+      );
+      ensureNotCancelled(call);
+
       const items: CapabilityDescriptor[] = [];
       let skipped = false;
-      for (const item of page.items) {
+      for (const [index, item] of page.items.entries()) {
         const toolName = toolNameOf(item, resolved);
         if (toolName === undefined) {
           skipped = true;
           continue;
         }
-        items.push(descriptorOf(item, toolName, resolved));
+        items.push(
+          descriptorOf(item, toolName, resolved, signatures[index]),
+        );
       }
       // Keep the skip explanation ahead of provider issues so the bounded
       // issue list cannot drop the reason an item is missing.
@@ -1069,12 +1146,6 @@ export function createSkillCapabilityProvider(
       call: ResourceCallContext,
     ): Promise<ResourceReadResult | null> {
       ensureNotCancelled(call);
-      if (request.mode !== "exact") {
-        throw new ExtensionError(
-          "unsupported_operation",
-          "capability documents require an exact version/contentHash anchor",
-        );
-      }
       const section = request.ref.section;
       if (section !== undefined && section !== INPUT_CONTRACT_SECTION) {
         throw new ExtensionError(
@@ -1097,13 +1168,24 @@ export function createSkillCapabilityProvider(
       if (ref === null) {
         return null;
       }
+      // A capability document id encodes the exact namespace, skill id,
+      // version and content hash. When the caller passes it back unchanged,
+      // that encoded identity is the anchor, so a `latest` read resolves to
+      // the same exact document. A caller that supplies a different flat
+      // version/hash still fails the identity check below.
       if (
         (request.ref.version !== undefined &&
           request.ref.version !== ref.version) ||
         (request.ref.contentHash !== undefined &&
           request.ref.contentHash !== ref.contentHash)
       ) {
-        return null;
+        // The document id names one exact revision. A different flat anchor
+        // asks for a document that id cannot identify, so report the mismatch
+        // and the usable shape instead of a bare "not found".
+        throw new ExtensionError(
+          "resource_version_changed",
+          "the requested version/contentHash does not match the exact identity encoded in documentId; pass documentRef {providerId, documentId, version, contentHash} from capability__list unchanged",
+        );
       }
 
       let document: SkillDiscoveryDocument | null;

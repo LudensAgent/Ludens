@@ -36,6 +36,7 @@ import type {
 } from "@ludens/cognitive-resources/knowledge";
 import type { MemoryRecordSummary } from "@ludens/cognitive-resources/memory";
 import {
+  latestAssertionTime,
   normalizeWorldFactScope,
   worldSubjectId,
   worldPropertyKeyText,
@@ -510,6 +511,48 @@ function worldStateMetadata(
             : { lastKnown: state.lastKnown }),
         }
       : {}),
+  };
+}
+
+/**
+ * Facts verified before the most recent offline interval cannot be proven to
+ * have stayed true while the Agent was not observing. The domain state is
+ * preserved by projecting a stale view: a fact is never deleted, and the last
+ * verified time stays explicit.
+ */
+export function worldStateWithOfflineFreshness(
+  item: WorldStateItem,
+  offlineSince: number | undefined,
+): WorldStateItem {
+  if (offlineSince === undefined || item.state.status !== "known") {
+    return item;
+  }
+  const state = item.state;
+  // The last assertion carries the observation time; a projected state with
+  // no assertion still states its own verification time.
+  const verifiedAt =
+    latestAssertionTime(state) ??
+    (state.freshness.status === "current" ||
+    state.freshness.status === "recent"
+      ? state.freshness.verifiedAt
+      : state.freshness.status === "historical"
+        ? state.freshness.recordedAt
+        : state.freshness.status === "stale"
+          ? state.freshness.lastVerifiedAt
+          : undefined);
+  if (verifiedAt === undefined || verifiedAt >= offlineSince) {
+    return item;
+  }
+  return {
+    ...item,
+    state: {
+      status: "stale",
+      lastKnown: state.value,
+      lastVerifiedAt: verifiedAt,
+      reason: "offline_gap",
+      origin: state.origin,
+      evidenceRefs: state.evidenceRefs,
+    },
   };
 }
 

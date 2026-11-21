@@ -378,6 +378,109 @@ async function createAndStart(fx: Fixture): Promise<SessionStateRecord> {
   return fx.service.start("session-1");
 }
 
+function alternatingWorldStatusModel(state: { calls: number }): ModelProvider {
+  return {
+    id: "world-status",
+    async generate(): Promise<ModelResponse> {
+      state.calls += 1;
+      if (state.calls % 2 === 0) {
+        return stopResponse();
+      }
+      return {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: `world-status-${state.calls}`,
+            name: "world__status",
+            arguments: {},
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      };
+    },
+  };
+}
+
+async function ingestOfflineProbe(
+  fx: Fixture,
+  observedAt: number
+): Promise<void> {
+  const world = {
+    worldId: "world-1",
+    generation: "gen-1",
+    adapterId: "gridworld",
+    gameId: "gridworld",
+  };
+  const provider = fx.stores.openWorldProvider("world-1", {
+    trustedSourceIds: ["gridworld"],
+  });
+  const result = await provider.ingest(
+    {
+      world,
+      observations: [
+        {
+          kind: "assertion",
+          observationId: "obs-offline-probe",
+          world,
+          subject: {
+            kind: "entity",
+            worldId: "world-1",
+            generation: "gen-1",
+            entityId: "offline-probe",
+          },
+          property: { namespace: "fixture", name: "offline_probe" },
+          origin: "observed",
+          observedAt,
+          recordedAt: observedAt,
+          source: {
+            kind: "direct_observation",
+            recordedAt: observedAt,
+            sourceId: "gridworld",
+          },
+          evidenceRefs: [],
+          value: { type: "number", value: 20, unit: "hp" },
+          confidence: { kind: "numeric", value: 0.9 },
+        },
+      ],
+    },
+    { scope: { type: "agent", agentId: "session-1" } }
+  );
+  assert.equal(result.results[0]?.status, "accepted");
+}
+
+async function worldStatusFacts(
+  fx: Fixture
+): Promise<Array<Array<Record<string, unknown>>>> {
+  const record = await fx.service.get("session-1");
+  assert.ok(record?.coreSessionId);
+  const entries = await fx.stores.sessionStorage.read((stores) =>
+    stores.transcript.read(record!.coreSessionId!)
+  );
+  return entries
+    .filter(
+      (entry) =>
+        entry.message.role === "tool" &&
+        (entry.message.metadata as { toolName?: unknown } | undefined)
+          ?.toolName === "world__status"
+    )
+    .map(
+      (entry) =>
+        (
+          JSON.parse(entry.message.content as string) as {
+            facts: Array<Record<string, unknown>>;
+          }
+        ).facts
+    );
+}
+
+function offlineProbeFact(
+  facts: readonly Record<string, unknown>[]
+): Record<string, unknown> | undefined {
+  return facts.find((item) =>
+    String(item.property ?? "").includes("fixture:offline_probe")
+  );
+}
+
 describe("SessionService", () => {
   it("creates a Session with the resolved partition and world", async () => {
     await fixture().then(async (fx) => {
@@ -3282,4 +3385,138 @@ describe("SessionService", () => {
       }
     });
   });
+  it("marks world facts observed before a pause as stale after resume", async () => {
+    const modelState = { calls: 0 };
+    await fixture({
+      modelFor: () => alternatingWorldStatusModel(modelState),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        const observedAt = fx.now.value;
+        await ingestOfflineProbe(fx, observedAt);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "observe" },
+        });
+        // A one-millisecond pause still starts the offline interval after the
+        // observation, which is what the freshness check uses. Keep the clock
+        // close so the core Session lease TTL is not exceeded.
+        fx.now.value += 1;
+        await fx.service.pause("session-1");
+        fx.now.value += 1;
+        await fx.service.resume("session-1");
+        const resumed = await fx.service.driverPort("session-1");
+        assert.ok(resumed);
+        await resumed.runtime.run({
+          trigger: { type: "user_input", content: "observe again" },
+        });
+
+        const facts = await worldStatusFacts(fx);
+        assert.equal(facts.length, 2, "world__status ran before and after");
+        const beforeGap = offlineProbeFact(facts[0] ?? []);
+        const afterGap = offlineProbeFact(facts[1] ?? []);
+        assert.ok(beforeGap, "the ingested fact is projected");
+        assert.equal(beforeGap!.status, "known");
+        assert.notEqual(beforeGap!.freshness, "unknown");
+        assert.ok(afterGap, "the ingested fact survives the gap");
+        assert.equal(afterGap!.status, "stale");
+        assert.equal(afterGap!.freshness, "unknown");
+        assert.equal(afterGap!.observedAt, observedAt);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("ignores an open offline interval when projecting world facts", async () => {
+    const modelState = { calls: 0 };
+    await fixture({
+      modelFor: () => alternatingWorldStatusModel(modelState),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        const observedAt = fx.now.value;
+        await ingestOfflineProbe(fx, observedAt);
+        const record = await fx.service.get("session-1");
+        assert.ok(record);
+        await fx.states.save({
+          ...record,
+          offlineIntervals: [{ from: observedAt + 1 }],
+        });
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "observe" },
+        });
+        const [facts] = await worldStatusFacts(fx);
+        const fact = offlineProbeFact(facts ?? []);
+        assert.ok(fact);
+        assert.equal(
+          fact!.status,
+          "known",
+          "an open interval is the present, not a completed gap"
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("marks facts observed before a process restart as stale after restore", async () => {
+    const modelState = { calls: 0 };
+    await fixture({
+      modelFor: () => alternatingWorldStatusModel(modelState),
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(spec());
+        await fx.service.start("session-1");
+        const observedAt = fx.now.value;
+        await ingestOfflineProbe(fx, observedAt);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "observe" },
+        });
+        // The Driver records the end of a Run as an observation point. A
+        // restart gap that starts there must be later than the fact observed
+        // during the Run.
+        fx.now.value += 1;
+        await fx.service.recordRunFinished("session-1");
+        assert.equal(
+          (await fx.service.get("session-1"))?.lastObservedAt,
+          fx.now.value
+        );
+        fx.now.value += 1;
+        await fx.service.close();
+        const restored = fx.newService();
+        fx.service = restored;
+        await restored.restore("session-1");
+        const nextPort = await restored.driverPort("session-1");
+        assert.ok(nextPort);
+        await nextPort.runtime.run({
+          trigger: { type: "user_input", content: "observe again" },
+        });
+
+        const facts = await worldStatusFacts(fx);
+        assert.equal(facts.length, 2);
+        const before = offlineProbeFact(facts[0] ?? []);
+        const after = offlineProbeFact(facts[1] ?? []);
+        assert.ok(before);
+        assert.ok(after);
+        assert.equal(before!.status, "known");
+        assert.equal(after!.status, "stale");
+        assert.equal(after!.freshness, "unknown");
+      } finally {
+        await fx.service.close();
+        await fx.cleanup();
+      }
+    });
+  });
+
 });

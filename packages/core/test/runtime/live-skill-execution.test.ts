@@ -121,10 +121,16 @@ test("resource query/read and skill__manage inspect use the real P7 path", async
       session.id,
       "call_latest_read",
     );
+    // The capability document id already encodes the exact version and hash,
+    // so a latest-mode read of it resolves to the same exact document.
     assert.equal(
       latestRead.metadata?.toolResultStatus,
-      "failed",
-      "latest cannot replace an exact reference",
+      "completed",
+      "an encoded document id is its own exact anchor",
+    );
+    assert.match(
+      latestRead.content ?? "",
+      new RegExp(LIVE_BASE_SKILL_ID),
     );
     const cross = await toolResult(
       composition,
