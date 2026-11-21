@@ -54,7 +54,8 @@ interface StartCall {
 }
 
 function fakeRuntime(
-  start: (request: ExecutionStartRequest) => Promise<ExecutionStartResult>
+  start: (request: ExecutionStartRequest) => Promise<ExecutionStartResult>,
+  getStatus?: () => Promise<ExecutionSnapshot>
 ): { runtime: ExecutionRuntime; calls: StartCall[] } {
   const calls: StartCall[] = [];
   return {
@@ -65,6 +66,9 @@ function fakeRuntime(
         return start(request);
       },
       async getStatus() {
+        if (getStatus !== undefined) {
+          return getStatus();
+        }
         throw new ExecutionError("unsupported", "not used");
       },
       async getProgress() {
@@ -193,6 +197,78 @@ test("long-running handler reports accepted states as observed facts", async () 
       result.metadata?.executionStatus,
       testCase.snapshot.status,
       testCase.name
+    );
+  }
+});
+
+test("bounded wait returns a terminal snapshot and skips unknown", async () => {
+  const statuses = [snapshot("unknown"), snapshot("completed")];
+  const { runtime } = fakeRuntime(
+    async () => acceptedResult(snapshot("running")),
+    async () => statuses.shift() ?? snapshot("completed")
+  );
+  const handler = createLongRunningToolHandler({
+    runtime,
+    toolName: "test__long",
+    terminalWaitMs: 500,
+  });
+  const result = await handler({}, handlerContext());
+  assert.equal(result.status, "completed");
+  assert.equal(result.metadata?.executionStatus, "completed");
+});
+
+test("bounded wait returns the accepted snapshot on deadline, abort, or read failure", async () => {
+  const running = snapshot("running");
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly getStatus: () => Promise<ExecutionSnapshot>;
+    readonly signal?: AbortSignal;
+    readonly waitMs: number;
+  }> = [
+    {
+      name: "deadline",
+      getStatus: async () => running,
+      waitMs: 30,
+    },
+    {
+      name: "status failure",
+      getStatus: async () => {
+        throw new ExecutionError("unsupported", "status unavailable");
+      },
+      waitMs: 500,
+    },
+    {
+      name: "abort",
+      getStatus: async () => running,
+      signal: (() => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), 10);
+        return controller.signal;
+      })(),
+      waitMs: 500,
+    },
+  ];
+  for (const entry of cases) {
+    const { runtime } = fakeRuntime(
+      async () => acceptedResult(running),
+      entry.getStatus
+    );
+    const handler = createLongRunningToolHandler({
+      runtime,
+      toolName: "test__long",
+      terminalWaitMs: entry.waitMs,
+    });
+    const result = await handler(
+      {},
+      handlerContext(
+        entry.signal === undefined ? {} : { signal: entry.signal }
+      )
+    );
+    assert.equal(result.status, "running", entry.name);
+    assert.equal(
+      result.metadata?.executionStatus,
+      "running",
+      entry.name
     );
   }
 });

@@ -116,3 +116,22 @@ P1 Session、P2 Agent Loop、P5 Event Manager 已就绪；P6 不得把执行生�
   100% functions. The only uncovered line is the pre-existing port-event
   retry-exhaust fallback in `handlePortEvent`. Details:
   `docs/tasks/mind-runtime-finalization.md`.
+
+## P1 Update (2026-11-21)
+
+短动作的交接改为有界同步等待，证据语义不变。
+
+- `skill__execute` 在 P6 接纳之后、由 Session 的 `driver.shortActionWaitMs`
+  （默认 1500 ms，0 关闭）限定一个只读等待窗口。窗口内读取到的终态作为本次
+  Tool Result 返回；窗口外仍按原有 handoff：Tool Result 报 running，Run 结束。
+- 窗口内终态不跳过 P6：Journal 仍记录该次执行与终态；Notice Bridge 通过
+  receipt barrier 看到终态已在 Tool Result 中报告，将 notice 标记 settled，
+  不重复 Observation/Wakeup。窗口外终态仍经正常 Notice 交付并唤起一次 Run。
+- 等待只轮询 `getStatus`，不取消、不重试、不选择下一步。`unknown` 不是终态，
+  继续等待到窗口结束。Tool Call 的取消与超时语义与 P1 之前一致：取消信号仍经
+  P6 start 转发给 L4，正在执行的 Adapter operation 按既有规则停止或保持
+  unknown；窗口只影响本次 Tool Result 的时机。handler 在窗口内被取消时返回
+  接纳快照，但 dispatcher 的取消/超时结果优先。窗口必须小于工具超时；本仓库
+  默认 30 s 超时，profile 上限为 20 s。
+- 结果仍区分请求被接受、执行开始、执行完成、世界变化被观察与目标达成；
+  Tool Result 中的 `executionStatus` 是 P6 观察到的终态，不是目标完成声明。

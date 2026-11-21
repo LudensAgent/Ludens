@@ -817,6 +817,7 @@ test("records pending requests without switching or creating runs", async () => 
       mode: "deliberate",
       reason: "plan the next step",
       source: "agent",
+      scope: "turn",
       turnId: "turn_1",
       runId: "run_1",
       requestedAt: 1000,
@@ -940,6 +941,16 @@ test("rejects malformed mode requests", async () => {
           mode: "fast",
           reason: "x",
           source: "manual",
+        },
+      },
+      {
+        name: "invalid scope",
+        input: {
+          sessionId: h.session.id,
+          mode: "fast",
+          reason: "x",
+          source: "agent",
+          scope: "forever",
         },
       },
       {

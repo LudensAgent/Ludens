@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α、β1（K1）、β2（K2）已完成（Ludens 侧），β3–δ 待实施**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）。γ 受 Adapter 仓阻塞，δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -314,6 +314,8 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 实施批次 α。P0、K3、K1′（Ludens 投影机制）、S3（离线新鲜度）已完成并验证；前置提交 `811cb4f` 承载原有 `minecraft-autonomy-fix` 改动。验证、评审与遗留项见 §7.7。
 - 2026-11-21 实施 β1（K1）。契约 DSL 支持可选语义约束，validator、分配性、字面量推导、结构投影与列表签名同步支持；ADR 0032 记录决策。Adapter 资产迁入与一致性测试仍待 Adapter 仓。
 - 2026-11-21 实施 β2（K2）。Adapter 端口新增只读 `validateInputs`；`skill__execute` 在 P6 接纳前校验 Base 根输入，拒绝时不分配执行 ID、不写 journal、不唤起。
+- 2026-11-21 实施 β3（P1/P5/P6）。短动作有界同步窗口、10 s 短心跳与 `afterSeconds: 0` 续接、推理模式请求默认只作用于消费它的 Run。ADR 0008 补充 P1 证据语义。
+- 2026-11-21 β 完成。γ 的 P2 字段声明与 S2/S4/K5 需要 Adapter 仓先把当前未提交的观察/空间工作提交；δ 的 P3 一次性顺序合同按方案要求先确认。本轮停止于此并记录阻塞，不修改 Adapter 仓。
 
 ---
 
@@ -375,10 +377,10 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 
 | 批次 | 状态 | 说明 |
 |---|---|---|
-| α | 已完成（Ludens 侧）；Adapter 项待验证 | 前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
-| β | 进行中 | β1（K1）、β2（K2）已完成；β3 待开始 |
-| γ | 待开始 | 前置：α |
-| δ | 待开始 | 前置：β、γ |
+| α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
+| β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
+| γ | 阻塞 | P2 的字段声明与 S2/S4/K5 依赖 Adapter 仓；该仓仍有未提交工作。K4 可在 Ludens 单独推进 |
+| δ | 待 P3 合同确认 | P3 是一次性顺序的公开合同变更，方案要求先确认；P4 属 Adapter 侧 |
 
 ### 7.7 批次记录
 
@@ -508,3 +510,48 @@ Code Review
 
 - Adapter 侧实现 `validateInputs`（Minecraft 读取器）属 Adapter 仓；在该实现落地前，契约可表达的越界输入仍由 K1 的 L6 解析拦截，Adapter 专有的跨字段/世界事实检查暂不预校验。
 - 57 个历史 `invalid_input` 的真实重放需要 Adapter 资产；Ludens 侧已保证命中该接缝的输入不产生执行 ID。
+
+#### β3（2026-11-21）：P1 同步窗口、P5 短心跳与续接、P6 模式作用域
+
+**实际修改。**
+
+- P1：`packages/core/src/execution/tool-handler.ts` 在 P6 接纳后增加有界只读等待窗口（25 ms 轮询 `getStatus`）。窗口内终态作为本次 Tool Result 返回；窗口外维持 handoff。`unknown` 不是终态，继续等待；每次状态读取与剩余窗口竞速，慢查询不能延长窗口。等待只读取状态，不取消、不重试、不选择下一步；Tool Call 的取消/超时仍按既有语义经 P6 转发给 L4，窗口只影响本次 Tool Result 的时机。等待值在 handler 内校验并截断到 20 s（低于默认 30 s 工具超时），非有限值按 0 处理。`SkillExecutionToolOptions` 增加 `terminalWaitMs`；`packages/composition/src/profiles.ts` 增加 `driver.shortActionWaitMs`（0–20000，默认 1500），经 `session-service`、`session-runtime` 传入 `skill__execute`。`docs/adr/0008-execution-runtime-p6.md` 增加 P1 修订，说明 Journal/Notice 仍记录终态、窗口内 notice 标记 settled、证据语义不变。
+- P5：`DEFAULT_IDLE_HEARTBEAT_SECONDS` 改为 10；`session__schedule_wakeup` 接受 `afterSeconds: 0` 表示尽快续接（显式续接与立即 wakeup 使用同一事实入口，不新增工具与 schema 预算），仍受 `maxRunsPerHour` 与 Driver 的 1 s 定时下限约束。Agent 显式预约的 wakeup 仍优先于心跳。
+- P6：`reasoning__request_mode` 增加可选 `scope`（`turn` 默认，`session` 显式续期）。运行期在消费请求并切换模式时记录切换前模式；该 Run 结束（成功、失败或中断）后在 `finally` 中恢复，不再因 shutdown/lifecycle lock 跳过（恢复失败记诊断）。恢复的是消费前的模式；下一次 Run 再按自身 trigger 默认与策略决定，因此执行事件触发的 Run 回到自身默认模式。
+
+**验证。**
+
+- `packages/core/test/runtime/live-skill-execution.test.ts`：32/32 通过。新增「短动作在有界窗口内完成」：Tool Result 直接为 `completed`，仅一个执行 ID；Journal `lastKnown` 为 completed，notice 为 settled，模型请求数仍为 2（没有额外唤起）。
+- `packages/composition/test/driver.test.ts`：新增 turn/session 两种作用域用例，分别验证只影响消费 Run 与跨 Run 保留。
+- `packages/core/test/runtime/run.test.ts`：更新 turn-scope 行为；新增 session-scope 持久、执行触发器回到 trigger 默认、消费 Run 失败后仍恢复三个用例。
+- `packages/core/test/execution/handoff.test.ts`：窗口内 completed、`unknown` 继续等待、deadline、显式取消、状态读取失败五条路径。
+- `packages/core/test/reasoning/manager.test.ts`、`request-tool.test.ts`：请求默认 `scope: turn`，显式 `session` 生效，非法 scope 拒绝。
+- `packages/composition/test/session-service.test.ts`：从 `driver.shortActionWaitMs` 配置经 Session 装配到 `skill__execute` 的端到端用例；终态 Tool Result、Journal completed、notice settled。
+- `packages/composition/test/wakeups.test.ts`：`afterSeconds: 0` 生成 `at == now` 的续接；非法参数表更新。
+- `packages/composition/test/profiles.test.ts`：默认 10 s 心跳、1500 ms 窗口，窗口范围校验。
+- `npm test --workspace @ludens/core`：2178/2178；`@ludens/composition`：773/773；`@ludens/execution`：154/154；`npm run typecheck`：全部 workspace 通过。
+- 覆盖率（定向）：`tool-handler.ts` 99.23% 行 / 98.48% 分支 / 100% 函数；`mode-manager.ts` 98.42% / 97.87% / 100%；`request-tool.ts` 100% / 100% / 100%；`profiles.ts` 99.84% / 98.65% / 100%；`wakeups.ts` 100% / 98.67% / 100%。未覆盖项为既有防御/错误分支。
+
+**评审。**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: public Session driver config and cross-layer execution/notice semantics
+- Review rounds: 3
+- Findings fixed: 14
+- Remaining findings: none
+- Final result: PASS
+```
+
+- 第 1 轮：`unknown` 误当终态、慢状态读取可超出窗口、等待值未校验、profile 上限高于工具超时、缺少配置端到端与取消/超时/读取失败用例、turn-scope 恢复被 shutdown/lock 跳过、缺少执行触发器与失败 Run 用例、若干文档声明无证据。
+- 第 2 轮：修正取消/超时语义（信号仍经 P6 转发到 L4，dispatcher 结果优先），等待上限降到 20 s，补齐通知 settled/Journal completed 断言，填写评审记录。
+- 第 3 轮：双轴确认修复；`codebase-design` 认定新增配置与作用域都是既有接口上的小事实，无新模块边界或游戏专属逻辑。
+
+**遗留 / 待验证。**
+
+- P1/P5 的预期收益（执行间隔、空闲占比）需在真实会话按 trace 统计；本批只验证了系统行为。
+- Driver 的 1 s 定时下限意味着 `afterSeconds: 0` 的续接最多延迟约 1 s。
+- 短动作窗口默认 1500 ms 是操作者配置；若某类动作经常在该窗口外完成，P6 的原有通知路径仍保证一次唤起。
+- 分支在实施期间收到另一并行会话的提交（`9284b16`、`abf33b2`，观察信号与空间身份）；本批只按显式路径提交自己的文件，并在合并后的 HEAD 上重跑了上述检查。

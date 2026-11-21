@@ -5205,6 +5205,9 @@ export function createMindRuntimeInst(
       if (lifecycleLock) {
         throw sessionChanging(input.sessionId);
       }
+      // A turn-scoped reasoning request is restored when this Run ends. It is
+      // declared outside the setup block so the Run cleanup can see it.
+      let turnScopedModeRestore: ReasoningMode | undefined;
       const composition = requireComposition(input.sessionId);
       runInProgress = true;
       const completion = new Promise<void>((resolve) => {
@@ -5264,6 +5267,7 @@ export function createMindRuntimeInst(
             suggestionReason: pending.reason,
           });
           if (decision.changed) {
+            const previousMode = mode;
             await modes.switchMode(
               input.sessionId,
               decision.mode,
@@ -5273,6 +5277,9 @@ export function createMindRuntimeInst(
                 requestId: pending.id,
               }
             );
+            if (pending.scope !== "session") {
+              turnScopedModeRestore = previousMode;
+            }
             mode = decision.mode;
             modeDecisionSource = decision.source;
           }
@@ -5665,6 +5672,24 @@ export function createMindRuntimeInst(
       } finally {
         input.signal?.removeEventListener("abort", onAbort);
         activeRun = null;
+        if (
+          turnScopedModeRestore !== undefined &&
+          active?.session.id === input.sessionId
+        ) {
+          try {
+            await modes.switchMode(
+              input.sessionId,
+              turnScopedModeRestore,
+              "turn-scoped reasoning mode expired",
+              { source: "runtime" }
+            );
+          } catch (error) {
+            options.events?.onError?.(error, {
+              kind: "reasoning_mode_restore",
+              sessionId: input.sessionId,
+            });
+          }
+        }
         if (run !== undefined) {
           composition.disclosure?.endRun(run.id);
         }

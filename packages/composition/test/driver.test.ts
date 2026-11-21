@@ -1130,6 +1130,93 @@ describe("Session Driver", () => {
     }
   });
 
+  it("applies an Agent mode request to one Run by default", async () => {
+    const responses: ModelResponse[] = [
+      toolCall("mode-turn", "reasoning__request_mode", {
+        mode: "fast",
+        reason: "short feedback loop",
+        scope: "turn",
+      }),
+      stopResponse(),
+      stopResponse(),
+    ];
+    let index = 0;
+    const fx = await fixture({
+      model: () => ({
+        id: "scripted",
+        async generate(): Promise<ModelResponse> {
+          const response = responses[index] ?? stopResponse();
+          index += 1;
+          return response;
+        },
+      }),
+    });
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 2);
+      // The opening Run uses the session_start default (deliberate).
+      assert.equal(await modeOf(fx), "deliberate");
+      await fx.wakeups.schedule("session-1", {
+        id: "w-mode-turn",
+        at: 2_000,
+        scheduledAt: 1_500,
+      });
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 3);
+      assert.equal(fx.requests[2]?.model, "fast-model");
+      // The turn scope expired with the Run.
+      assert.equal(await modeOf(fx), "deliberate");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("keeps a session-scoped Agent mode request across Runs", async () => {
+    const responses: ModelResponse[] = [
+      toolCall("mode-session", "reasoning__request_mode", {
+        mode: "fast",
+        reason: "stay fast",
+        scope: "session",
+      }),
+      stopResponse(),
+      stopResponse(),
+      stopResponse(),
+    ];
+    let index = 0;
+    const fx = await fixture({
+      model: () => ({
+        id: "scripted",
+        async generate(): Promise<ModelResponse> {
+          const response = responses[index] ?? stopResponse();
+          index += 1;
+          return response;
+        },
+      }),
+    });
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 2);
+      await fx.wakeups.schedule("session-1", {
+        id: "w-mode-session",
+        at: 2_000,
+        scheduledAt: 1_500,
+      });
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests[2]?.model, "fast-model");
+      assert.equal(await modeOf(fx), "fast");
+      fx.now.value = 3_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests[3]?.model, "fast-model");
+      assert.equal(await modeOf(fx), "fast");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("registers reflex tools and allows them when enabled", async () => {
     const responses: ModelResponse[] = [
       toolCall("load-reflex", "system_tools__load", { packageId: "reflex" }),

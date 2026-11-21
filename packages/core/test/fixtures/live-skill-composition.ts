@@ -969,6 +969,11 @@ export interface LiveCompositionOptions {
   readonly toolPackages?: MindRuntimeToolPackageOptions;
   /** Narrow the trusted resolve budget without changing the Skill content. */
   readonly budget?: TrustedResolveEnvironment["budget"];
+  /**
+   * Bounded synchronous wait for a short execution. Omitted keeps the
+   * immediate handoff used by most harness tests.
+   */
+  readonly shortActionWaitMs?: number;
   /** Wall clock. Recovery must use real time across processes. */
   readonly clock?: () => number;
   readonly provider?: FakeProvider;
@@ -1166,6 +1171,9 @@ export async function createLiveComposition(
                   : { budget: options.budget },
               ),
             ),
+          ...(options.shortActionWaitMs === undefined
+            ? {}
+            : { terminalWaitMs: options.shortActionWaitMs }),
           clock,
         });
       },

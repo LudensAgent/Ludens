@@ -106,7 +106,7 @@ test("a direct Run completes Model -> Tool -> Result -> Model", async (t) => {
   await runtime.closeSession(session.id);
 });
 
-test("a pending mode request affects only the next Run", async (t) => {
+test("a turn-scoped mode request affects only the consuming Run", async (t) => {
   const provider = createFakeProvider([
     toolResponse([
       {
@@ -144,9 +144,11 @@ test("a pending mode request affects only the next Run", async (t) => {
   });
   assert.equal(second.status, "completed");
   assert.equal(provider.requests[2]?.model, "deliberate-model");
+  // The default scope ends with the Run that consumed the request and
+  // restores the mode that was in effect before it (the fast default).
   assert.equal(
     (await runtime.getSessionStatus(session.id)).currentReasoningMode,
-    "deliberate"
+    "fast"
   );
 
   const third = await runtime.run({
@@ -155,10 +157,127 @@ test("a pending mode request affects only the next Run", async (t) => {
   assert.equal(third.status, "completed");
   assert.equal(
     provider.requests[3]?.model,
-    "deliberate-model",
-    "the consumed pending request must not repeat"
+    "fast-model",
+    "a turn-scoped request must not repeat"
   );
 
+  await runtime.closeSession(session.id);
+});
+
+test("a session-scoped mode request persists across Runs", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode",
+        name: "reasoning__request_mode",
+        arguments: {
+          mode: "deliberate",
+          reason: "stay deliberate",
+          scope: "session",
+        },
+      },
+    ]),
+    textResponse("fast run complete"),
+    textResponse("deliberate run complete"),
+    textResponse("still deliberate"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_request_session",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "start" } });
+  await runtime.run({ trigger: { type: "user_input", content: "plan" } });
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).currentReasoningMode,
+    "deliberate"
+  );
+  await runtime.run({ trigger: { type: "user_input", content: "continue" } });
+  assert.equal(provider.requests[3]?.model, "deliberate-model");
+
+  await runtime.closeSession(session.id);
+});
+
+test("an execution trigger returns to its trigger default after a turn request", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode",
+        name: "reasoning__request_mode",
+        arguments: { mode: "deliberate", reason: "plan ahead" },
+      },
+    ]),
+    textResponse("fast run complete"),
+    textResponse("deliberate on completion"),
+    textResponse("fast on failure"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_execution_trigger",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "start" } });
+  await runtime.run({
+    trigger: {
+      type: "execution_completed",
+      externalExecutionId: "exec_1",
+      result: {},
+    },
+  });
+  assert.equal(provider.requests[2]?.model, "deliberate-model");
+  await runtime.run({
+    trigger: {
+      type: "execution_failed",
+      externalExecutionId: "exec_2",
+      error: {},
+    },
+  });
+  assert.equal(
+    provider.requests[3]?.model,
+    "fast-model",
+    "the next trigger applies its own default mode"
+  );
+  await runtime.closeSession(session.id);
+});
+
+test("restores a turn-scoped mode when the consuming Run fails", async (t) => {
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_mode",
+        name: "reasoning__request_mode",
+        arguments: { mode: "deliberate", reason: "plan ahead" },
+      },
+    ]),
+    textResponse("fast run complete"),
+    () => {
+      throw new Error("provider down");
+    },
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles);
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({
+    worldSessionId: "world_mode_failed_run",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "start" } });
+  const failed = await runtime.run({
+    trigger: { type: "user_input", content: "plan" },
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(
+    (await runtime.getSessionStatus(session.id)).currentReasoningMode,
+    "fast"
+  );
   await runtime.closeSession(session.id);
 });
 

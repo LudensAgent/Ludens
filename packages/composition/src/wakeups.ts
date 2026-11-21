@@ -184,11 +184,11 @@ export function createScheduleWakeupTool(
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
-      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. A later wakeup replaces the previous one.",
+      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one.",
     parameters: {
       type: "object",
       properties: {
-        afterSeconds: { type: "integer", minimum: 1, maximum: 3_600 },
+        afterSeconds: { type: "integer", minimum: 0, maximum: 3_600 },
         mode: { type: "string", enum: ["fast", "deliberate"] },
         note: {
           type: "string",
@@ -211,12 +211,12 @@ export function createScheduleWakeupTool(
       if (
         typeof afterSeconds !== "number" ||
         !Number.isSafeInteger(afterSeconds) ||
-        afterSeconds < 1 ||
+        afterSeconds < 0 ||
         afterSeconds > 3_600
       ) {
         return {
           status: "failed",
-          content: "afterSeconds must be an integer between 1 and 3600.",
+          content: "afterSeconds must be an integer between 0 and 3600.",
           metadata: { errorCode: "invalid_arguments" },
         };
       }
