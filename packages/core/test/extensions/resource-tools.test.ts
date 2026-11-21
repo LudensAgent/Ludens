@@ -11,6 +11,10 @@ import {
   createResourceTools,
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions/resource-tools.ts";
+import {
+  createSkillUsageLedger,
+  type SkillUsageLedger,
+} from "@ludens/core/extensions/skill-usage.ts";
 import type { ResourceView } from "@ludens/core/extensions/resources.ts";
 import type {
   CognitiveProvider,
@@ -24,6 +28,7 @@ import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import { testContext, testTool, toolCall } from "../tools/helpers.ts";
 import {
   capabilityDescriptor,
+  capabilityEntry,
   capabilityProvider,
   completeResult,
   documentReference,
@@ -68,7 +73,8 @@ function entriesOf(value: Record<string, unknown>): Array<
 
 function setup(
   providers: ResourceProvider[],
-  limits: ResourceQueryLimits = TEST_LIMITS
+  limits: ResourceQueryLimits = TEST_LIMITS,
+  skillUsage?: SkillUsageLedger
 ) {
   const service = serviceFor(providers, limits);
   const registry = createToolRegistry();
@@ -77,6 +83,7 @@ function setup(
     worldStateAvailable: providers.some(
       (provider) => provider.kind === "worldState",
     ),
+    ...(skillUsage === undefined ? {} : { skillUsage }),
   })) {
     registry.register(tool);
   }
@@ -273,6 +280,96 @@ test("resource__read accepts a documentRef object unchanged", async () => {
     missing.content,
     /documentRef \{providerId, documentId, version\?, contentHash\?\}/,
   );
+});
+
+test("records only completed Skill contract reads for the session", async () => {
+  const ledger = createSkillUsageLedger();
+  const skillRef = {
+    namespace: "game",
+    skillId: "observe",
+    version: "1.0.0",
+    contentHash: "sha256:a",
+  };
+  const capability = capabilityProvider({
+    async read(request) {
+      if (request.ref.documentId !== "skill-doc") {
+        return null;
+      }
+      return {
+        ref: {
+          providerId: "capability_1",
+          documentId: "skill-doc",
+          version: "1.0.0",
+          contentHash: "sha256:a",
+        },
+        entry: capabilityEntry({
+          id: "skill-doc",
+          content: "Skill body",
+          metadata: {
+            skillRef,
+            signature: "observe(target: string)",
+          },
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const knowledge = knowledgeProvider({
+    async read() {
+      return {
+        ref: { providerId: "knowledge_1", documentId: "rules" },
+        entry: knowledgeEntry({ id: "rules", content: "Rule text" }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const { dispatcher } = setup([capability, knowledge], TEST_LIMITS, ledger);
+  const results = await dispatcher.dispatch(
+    [
+      toolCall("call_skill", "resource__read", {
+        providerId: "capability_1",
+        documentId: "skill-doc",
+      }),
+      toolCall("call_knowledge", "resource__read", {
+        providerId: "knowledge_1",
+        documentId: "rules",
+      }),
+      toolCall("call_missing", "resource__read", {
+        providerId: "capability_1",
+        documentId: "missing",
+      }),
+    ],
+    testContext()
+  );
+  assert.deepEqual(
+    results.map((result) => result.status),
+    ["completed", "completed", "failed"]
+  );
+  assert.deepEqual(ledger.snapshot("ses_test"), [
+    { ref: skillRef, signature: "observe(target: string)" },
+  ]);
+
+  // A response that exceeds the byte budget is not delivered, so it is not
+  // recorded as a contract the Agent can reuse.
+  const tightLedger = createSkillUsageLedger();
+  const tight = setup(
+    [capability],
+    { ...TEST_LIMITS, maxResponseBytes: 16 },
+    tightLedger
+  );
+  const [overBudget] = await tight.dispatcher.dispatch(
+    [
+      toolCall("call_over_budget", "resource__read", {
+        providerId: "capability_1",
+        documentId: "skill-doc",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(overBudget.status, "failed");
+  assert.deepEqual(tightLedger.snapshot("ses_test"), []);
 });
 
 test("final serialized responses obey the response byte budget", async () => {

@@ -856,24 +856,26 @@ export function createSkillCapabilityProvider(
    */
   const signatureParams = new Map<string, string>();
   const signatureOf = async (
-    item: SkillDiscoveryItem,
+    ref: SkillRef,
+    inputContract: ContractRef | undefined,
   ): Promise<string | undefined> => {
     const resolver = resolved.contractResolver;
-    const ref = item.inputContract;
-    if (resolver === undefined || ref === undefined) {
+    if (resolver === undefined || inputContract === undefined) {
       return undefined;
     }
-    const key = `${ref.id}@${ref.version}`;
+    const key = `${inputContract.id}@${inputContract.version}`;
     let params = signatureParams.get(key);
     if (params === undefined) {
       try {
-        const value = await resolver.resolve(ref);
+        const value = await resolver.resolve(inputContract);
         if (value === null) {
           // Availability can change when the trusted catalog changes, so a
           // missing contract is not cached as a permanent fact.
           return undefined;
         }
-        params = describeSignature(readContractDefinition(value, ref).input);
+        params = describeSignature(
+          readContractDefinition(value, inputContract).input,
+        );
         signatureParams.set(key, params);
       } catch {
         // A transient resolver failure is not cached; the next listing may
@@ -883,7 +885,7 @@ export function createSkillCapabilityProvider(
     }
     return params === undefined
       ? undefined
-      : signatureText(item.ref.skillId, params);
+      : signatureText(ref.skillId, params);
   };
 
   /**
@@ -994,6 +996,10 @@ export function createSkillCapabilityProvider(
         section: INPUT_CONTRACT_SECTION,
         skillRef: document.ref,
         contractRef: contract.ref,
+        signature: signatureText(
+          document.ref.skillId,
+          describeSignature(contract.input),
+        ),
         createdAtProjected,
       },
     };
@@ -1104,7 +1110,7 @@ export function createSkillCapabilityProvider(
       // Skill and the page is already bounded. A late abort is re-checked
       // before any descriptor is returned.
       const signatures = await Promise.all(
-        page.items.map((item) => signatureOf(item)),
+        page.items.map((item) => signatureOf(item.ref, item.inputContract)),
       );
       ensureNotCancelled(call);
 
@@ -1218,6 +1224,13 @@ export function createSkillCapabilityProvider(
 
       const content = bounded(document.content, resolved.maxSummaryChars);
       const createdAtProjected = document.createdAt === undefined;
+      // K4 carries the bounded signature next to the exact contract identity
+      // so a Session can reuse it without repeating this read.
+      const signature = await signatureOf(
+        document.ref,
+        document.inputContract,
+      );
+      ensureNotCancelled(call);
       const entry: ContextEntry = {
         id: descriptorId(document.ref),
         type: "skill",
@@ -1235,6 +1248,7 @@ export function createSkillCapabilityProvider(
         contentHash: document.ref.contentHash,
         metadata: {
           ...documentMetadata(document, createdAtProjected),
+          ...(signature === undefined ? {} : { signature }),
           ...(resolved.contractResolver === undefined
             ? {}
             : { inputContractSection: INPUT_CONTRACT_SECTION }),

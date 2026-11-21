@@ -126,6 +126,10 @@ import {
   createWorldStatusTool,
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions/resource-tools.ts";
+import {
+  createSkillUsageLedger,
+  type SkillUsageLedger,
+} from "@ludens/core/extensions/skill-usage.ts";
 import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
 import { createHookManager } from "@ludens/core/hooks/manager.ts";
 import type { HookManager } from "@ludens/core/hooks/types.ts";
@@ -297,6 +301,8 @@ interface NoticeDeliveryPass {
 
 interface SessionComposition {
   session: MindSession;
+  /** K4: exact Skill contracts this Session already read. */
+  skillUsage: SkillUsageLedger;
   tools: ToolRegistry;
   dispatcher: ToolDispatcher;
   engine: ContextEngine;
@@ -1809,6 +1815,8 @@ async function createSessionComposition(
     telemetry
   );
 
+  // K4: one Session-scoped record of exact Skill contracts the Agent read.
+  const skillUsage = createSkillUsageLedger();
   let extensions: GameExtensionRegistry | null = null;
   let adapterInitialContext: AdapterInitialContext | undefined;
   let adapterInitialContextAt: number | undefined;
@@ -1856,6 +1864,7 @@ async function createSessionComposition(
       for (const tool of createResourceTools({
         service: ownedExtensions,
         worldStateAvailable: false,
+        skillUsage,
       })) {
         if (tool.name !== WORLD_STATUS_TOOL_NAME) {
           tools.register(tool);
@@ -2557,6 +2566,7 @@ async function createSessionComposition(
             ? {}
             : { adapterInitialContextAt }),
         }),
+    skillUsage,
     requestBuilder: null,
     async stopIngressSteps(skip, wait) {
       const completed: CleanupStepName[] = [];
@@ -5498,7 +5508,13 @@ export function createMindRuntimeInst(
                   composition.workspace.limits
                 );
           },
-          ...(signals.length === 0 ? {} : { signals }),
+          signals: (resolution) => {
+            const usage = composition.skillUsage.signal(
+              resolution.sessionId,
+              clock(),
+            );
+            return usage === undefined ? signals : [...signals, usage];
+          },
           ...(profile.reasoning === undefined
             ? {}
             : { reasoning: profile.reasoning }),
