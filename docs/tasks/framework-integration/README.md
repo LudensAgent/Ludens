@@ -278,7 +278,7 @@ Worktree：
 | F1 | 已完成（§6 例外） | — | 批次 1–5 已提交；验收 §6 覆盖率缺口见 `docs/integration/F1-execution-tracker.md` §7.9 |
 | F2 | 已完成（本批提交） | `docs/integration/F2-execution-tracker.md` | D2 = A；操作手册 `docs/extensions/package-lifecycle-operation-manual.md`；批次 1–4 提交哈希见 tracker，批次 5 与本状态同一提交 |
 | F3 | 已完成 | `19258a5` | 批次 1–5 提交；详见 `docs/tasks/framework-integration/F3-session-service.md` §7 |
-| F3a | 未开始 | — | D5 技能生命周期 Hook |
+| F3a | 已完成 | `30e7e7d` | D5 技能生命周期 Hook；批次 1–5 完成，T6 安全隔离按文档要求未执行；详见 `docs/integration/F3a-execution-tracker.md` |
 | F4 | 已完成（本批提交） | `f9ece43` | 批次 1–5：`f9ece43`、`7f5fdb1`、`f504352`、`f681348`、`2376116`；API/操作手册 `docs/extensions/control-plane-api.md`；D6 = 单进程 v1 |
 | F5 | 已完成 | `6cdc948`、`c73388d`、`2e45de2`、`cbf0a45`、`2c09f5d`、`d19db18`、本状态同一提交 | 批次 1–7：控制台、运行投影、启动回执与执行完成触发、T5 联调冒烟；验收记录见 `docs/integration/F5-execution-tracker.md` §8 |
 | F6 | 未开始 | — | — |
