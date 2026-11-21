@@ -83,6 +83,17 @@ function eventFor(
               : "important_event",
     summary: event.summary,
     resultRefs: [...event.resultRefs],
+    ...(event.status === "unknown"
+      ? {
+          snapshot: snapshotFor({
+            executionId: event.executionId,
+            status: "unknown",
+            summary: event.summary,
+            updatedAt: event.occurredAt,
+            resultRefs: event.resultRefs,
+          }),
+        }
+      : {}),
     ...(event.progress === undefined
       ? {}
       : {

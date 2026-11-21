@@ -571,4 +571,108 @@ describe("session routes", { timeout: 30_000 }, () => {
       await stopApp(harness);
     }
   });
+
+  it("stops a Session promptly while an active Run is waiting on the model", async () => {
+    let modelStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      modelStarted = resolve;
+    });
+    let aborted = false;
+    const slowFetch: typeof fetch = (_input, init) => {
+      modelStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(init.signal?.reason ?? new Error("aborted"));
+          },
+          { once: true }
+        );
+      });
+    };
+    const harness = await startApp({ providerFetch: slowFetch });
+    try {
+      await prepare(harness);
+      await createSession(harness);
+      const startRes = await postJson(harness.url, "/api/v1/sessions/s1/start", {});
+      assert.equal(startRes.status, 200);
+      await started;
+      const stopRes = await postJson(harness.url, "/api/v1/sessions/s1/stop", {});
+      assert.equal(stopRes.status, 200);
+      const stopBody = (await stopRes.json()) as Record<string, unknown>;
+      assert.equal(stopBody.phase, "stopped");
+      assert.equal(aborted, true);
+      const detailRes = await fetch(`${harness.url}/api/v1/sessions/s1`, {
+        headers: AUTH,
+      });
+      const detailBody = (await detailRes.json()) as {
+        state?: { phase?: string; briefDelivered?: boolean };
+      };
+      assert.equal(detailBody.state?.phase, "stopped");
+      assert.equal(detailBody.state?.briefDelivered, false);
+    } finally {
+      await stopApp(harness);
+    }
+  });
+
+  it("preserves the active Driver when a non-interrupting pause fails with run_active", async () => {
+    const now = { value: 1_000 };
+    let modelStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      modelStarted = resolve;
+    });
+    const slowFetch: typeof fetch = (_input, init) => {
+      modelStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(init.signal?.reason ?? new Error("aborted")),
+          { once: true }
+        );
+      });
+    };
+    const harness = await startApp({
+      providerFetch: slowFetch,
+      clock: () => now.value,
+    });
+    try {
+      await prepare(harness);
+      await createSession(harness);
+      const startRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/start",
+        {}
+      );
+      assert.equal(startRes.status, 200);
+      await started;
+      setTimeout(() => {
+        now.value += 35_000;
+      }, 20);
+      const pauseRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/pause",
+        { interrupt: false }
+      );
+      assert.equal(pauseRes.status, 409);
+      assert.equal(errorCodeOf(await pauseRes.json()), "run_active");
+      const detailRes = await fetch(`${harness.url}/api/v1/sessions/s1`, {
+        headers: AUTH,
+      });
+      const detailBody = (await detailRes.json()) as {
+        state?: { phase?: string };
+        driver?: { active?: boolean } | null;
+      };
+      assert.equal(detailBody.state?.phase, "running");
+      assert.equal(detailBody.driver?.active, true);
+      const stopRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s1/stop",
+        {}
+      );
+      assert.equal(stopRes.status, 200);
+    } finally {
+      await stopApp(harness);
+    }
+  });
 });

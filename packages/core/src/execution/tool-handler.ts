@@ -111,12 +111,16 @@ function acceptedResult(
       externalExecutionId: executionId,
       metadata: { executionStatus: "cancelled" },
     }),
-    unknown: () =>
-      unconfirmedStart(
+    unknown: () => {
+      const detail = summary.trim();
+      return unconfirmedStart(
         executionId,
         `Execution ${executionId} was accepted, but its current state is unknown. ` +
-          "Do not assume it is running or finished."
-      ),
+          `Do not assume it is running or finished.${
+            detail.length > 0 ? ` ${detail}` : ""
+          }`
+      );
+    },
   };
   return results[snapshot.status]();
 }
@@ -195,6 +199,7 @@ export function createLongRunningToolHandler(
     }
 
     if (result.kind === "accepted") {
+      let latestSnapshot = result.snapshot;
       const waitMs = terminalWaitMsOf(options.terminalWaitMs);
       if (
         waitMs > 0 &&
@@ -211,12 +216,15 @@ export function createLongRunningToolHandler(
           if (context.signal?.aborted === true) {
             // The caller only stops waiting; P6/L4 owns the cancellation
             // outcome through the same signal.
-            return acceptedResult(result.snapshot);
+            return acceptedResult(latestSnapshot);
           }
-          await new Promise((resolve) =>
-            setTimeout(resolve, TERMINAL_POLL_MS)
+          const pollDelay = Math.min(
+            TERMINAL_POLL_MS,
+            Math.max(0, deadline - Date.now())
           );
+          await new Promise((resolve) => setTimeout(resolve, pollDelay));
           let snapshot: ExecutionSnapshot | null;
+          let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
           try {
             // The read itself is bounded by the remaining window; a slow
             // status query must not extend the wait past the deadline.
@@ -226,21 +234,26 @@ export function createLongRunningToolHandler(
                 access,
                 context.signal
               ),
-              new Promise<null>((resolve) =>
-                setTimeout(
+              new Promise<null>((resolve) => {
+                timeoutHandle = setTimeout(
                   () => resolve(null),
                   Math.max(0, deadline - Date.now())
-                )
-              ),
+                );
+              }),
             ]);
           } catch {
             // The execution was accepted; a failed read is not a failed
-            // action. Keep the running handoff and let P6 notify later.
-            return acceptedResult(result.snapshot);
+            // action. Keep the latest observed handoff and let P6 notify later.
+            return acceptedResult(latestSnapshot);
+          } finally {
+            if (timeoutHandle !== undefined) {
+              clearTimeout(timeoutHandle);
+            }
           }
           if (snapshot === null) {
-            return acceptedResult(result.snapshot);
+            return acceptedResult(latestSnapshot);
           }
+          latestSnapshot = snapshot;
           // `unknown` is not terminal; keep waiting until the deadline.
           if (
             snapshot.status === "completed" ||
@@ -251,7 +264,7 @@ export function createLongRunningToolHandler(
           }
         }
       }
-      return acceptedResult(result.snapshot);
+      return acceptedResult(latestSnapshot);
     }
     return unconfirmedStart(
       result.executionId,

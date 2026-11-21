@@ -167,16 +167,30 @@ function withLatestProgress(
   return progress === undefined ? snapshot : { ...snapshot, progress };
 }
 
+function unknownIssueMessage(snapshot: ExecutionSnapshot): string {
+  const detail =
+    snapshot.error?.message.trim() || snapshot.summary.trim();
+  return detail.length > 0 ? detail : "execution status is unknown";
+}
+
 function synthesizeSnapshot(
   record: ExecutionControlRecord
 ): ExecutionSnapshot {
   // An unconfirmed execution must surface as unknown; a previous running
   // snapshot is not evidence that the current state is still running.
   const status =
-    record.knowledge === "unknown" && record.phase === "accepted"
+    record.knowledge === "unknown" &&
+    (record.phase === "accepted" || record.phase === "dispatching")
       ? "unknown"
       : phaseStatus(record);
   const progress = latestProgressOf(record);
+  const issueDetail =
+    status === "unknown" &&
+    record.lastIssue?.code === "unknown_status" &&
+    record.lastIssue.message.length > 0 &&
+    record.lastIssue.message !== "execution status is unknown"
+      ? ` ${record.lastIssue.message}`
+      : "";
   return {
     executionId: record.executionId,
     status,
@@ -186,7 +200,7 @@ function synthesizeSnapshot(
     observedAt: record.updatedAt,
     summary:
       status === "unknown"
-        ? `Execution ${record.executionId} is unknown; the last confirmed state was ${record.lastKnown?.status ?? "unavailable"}.`
+        ? `Execution ${record.executionId} is unknown; the last confirmed state was ${record.lastKnown?.status ?? "unavailable"}.${issueDetail}`
         : (record.lastKnown?.summary ??
           `Execution ${record.executionId} is ${status}.`),
     ...(progress === undefined ? {} : { progress }),
@@ -701,7 +715,7 @@ export function createExecutionRuntime(
           knowledge: "unknown",
           lastIssue: {
             code: "unknown_status",
-            message: "execution status is unknown",
+            message: unknownIssueMessage(snapshot),
           },
         };
         await journal.compareAndSet(next, record.version);
@@ -820,23 +834,42 @@ export function createExecutionRuntime(
       ) {
         return;
       }
+      const candidateRevision = event.snapshot?.revision ?? event.revision;
+      const notOlder =
+        record.lastKnown?.revision === undefined ||
+        candidateRevision >= record.lastKnown.revision;
+      const unknownSnapshot =
+        event.snapshot !== undefined &&
+        !isKnownSnapshot(event.snapshot) &&
+        !isExecutionClosed(record) &&
+        notOlder
+          ? event.snapshot
+          : undefined;
       const next: ExecutionControlRecord = {
         ...record,
         version: record.version + 1,
         updatedAt: clock(),
+        ...(unknownSnapshot === undefined ? {} : { knowledge: "unknown" }),
         notifications: [
           ...record.notifications,
           pendingNotice(notice),
         ],
         ...(event.snapshot === undefined
           ? {}
-          : {
-              lastIssue: {
-                code: "ignored_snapshot",
-                message:
-                  "important_event snapshot is not applied to execution state",
-              },
-            }),
+          : unknownSnapshot !== undefined
+            ? {
+                lastIssue: {
+                  code: "unknown_status",
+                  message: unknownIssueMessage(unknownSnapshot),
+                },
+              }
+            : {
+                lastIssue: {
+                  code: "ignored_snapshot",
+                  message:
+                    "important_event snapshot is not applied to execution state",
+                },
+              }),
       };
       await journal.compareAndSet(next, record.version);
       await remember(next);
@@ -2878,22 +2911,26 @@ export function createExecutionRuntime(
                 `status reconciliation for ${record.executionId} kept conflicting`
               );
             }
-            const matches =
-              applied.snapshot.status === reply.snapshot.status &&
-              applied.snapshot.revision ===
-                reply.snapshot.revision;
-            if (matches) {
-              report.reconciled += 1;
+            if (!isKnownSnapshot(reply.snapshot)) {
+              report.unknown += 1;
             } else {
-              report.issues.push({
-                executionId: record.executionId,
-                code: "reconciliation_conflict",
-                message: `Port reported ${reply.snapshot.status} at revision ${
-                  reply.snapshot.revision ?? "unknown"
-                }, but the record kept ${applied.snapshot.status} at revision ${
-                  applied.snapshot.revision ?? "unknown"
-                }`,
-              });
+              const matches =
+                applied.snapshot.status === reply.snapshot.status &&
+                applied.snapshot.revision ===
+                  reply.snapshot.revision;
+              if (matches) {
+                report.reconciled += 1;
+              } else {
+                report.issues.push({
+                  executionId: record.executionId,
+                  code: "reconciliation_conflict",
+                  message: `Port reported ${reply.snapshot.status} at revision ${
+                    reply.snapshot.revision ?? "unknown"
+                  }, but the record kept ${applied.snapshot.status} at revision ${
+                    applied.snapshot.revision ?? "unknown"
+                  }`,
+                });
+              }
             }
             const latest = await journal.get(record.executionId);
             if (latest !== null) {

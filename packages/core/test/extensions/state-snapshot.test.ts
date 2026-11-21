@@ -421,3 +421,22 @@ test("cancellation arriving during any read stops the snapshot", async () => {
     assert.equal(signal, undefined, stage);
   }
 });
+
+test("unknown executions render as concluded facts instead of running", () => {
+  const signal = createStateSnapshotSignal({
+    facts: [],
+    executions: [
+      {
+        ...execution("skill__execute", "running", 1_000, 1_500),
+        status: "unknown",
+      },
+    ],
+    online: true,
+    now: 2_000,
+  });
+  assert.equal(signal?.summary.includes("- running:"), false);
+  assert.match(
+    signal?.summary ?? "",
+    /- last: skill__execute unknown \(observedAt 1500\)/,
+  );
+});

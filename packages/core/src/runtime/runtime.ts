@@ -73,14 +73,15 @@ import {
 import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
 import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
 import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
-import type {
-  ExecutionNotice,
-  ExecutionNoticeSink,
-  ExecutionOriginValidator,
-  ExecutionProgressIngressShutdownResult,
-  ExecutionRecoveryReport,
-  ExecutionRuntime,
-  ExternalExecutionRequest,
+import {
+  isExecutionClosed,
+  type ExecutionNotice,
+  type ExecutionNoticeSink,
+  type ExecutionOriginValidator,
+  type ExecutionProgressIngressShutdownResult,
+  type ExecutionRecoveryReport,
+  type ExecutionRuntime,
+  type ExternalExecutionRequest,
 } from "@ludens/core/execution/types.ts";
 import { createEventManager } from "@ludens/core/events/event-manager.ts";
 import type { EventManager } from "@ludens/core/events/event-manager.ts";
@@ -5579,10 +5580,43 @@ export function createMindRuntimeInst(
             const snapshotOptions = options.stateSnapshot;
             const snapshot = await readStateSnapshotSignal({
               service: composition.extensions ?? undefined,
-              executions: () =>
-                options.storage.read(async (stores) =>
+              executions: async () => {
+                const refs = await options.storage.read(async (stores) =>
                   stores.sessions.listExecutions(resolution.sessionId)
-                ),
+                );
+                if (
+                  composition.noticeSources.length === 0 ||
+                  !refs.some((ref) => ref.status === "running")
+                ) {
+                  return refs;
+                }
+                return Promise.all(
+                  refs.map(async (ref) => {
+                    if (ref.status !== "running") {
+                      return ref;
+                    }
+                    for (const source of composition.noticeSources) {
+                      const record = await source.journal.get(
+                        ref.externalExecutionId
+                      );
+                      if (record !== null) {
+                        return record.knowledge === "unknown" &&
+                          !isExecutionClosed(record)
+                          ? {
+                              ...ref,
+                              status: "unknown" as const,
+                              updatedAt: Math.max(
+                                ref.updatedAt,
+                                record.updatedAt
+                              ),
+                            }
+                          : ref;
+                      }
+                    }
+                    return ref;
+                  })
+                );
+              },
               now: clock(),
               ...(snapshotOptions?.declaration === undefined
                 ? {}
