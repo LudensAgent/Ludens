@@ -802,6 +802,21 @@ export async function createSessionRuntime(
               })),
           },
         }),
+    stateSnapshot: {
+      ...(environmentFacts.stateSnapshot === undefined
+        ? {}
+        : { declaration: environmentFacts.stateSnapshot }),
+      // Ready is observing; connecting is unknown; every other state is
+      // offline. This is adapter availability, not a gameplay judgement.
+      online: () => {
+        const state = input.host.readHealth().state;
+        return state === "ready"
+          ? true
+          : state === "connecting"
+            ? undefined
+            : false;
+      },
+    },
     adapter: {
       adapter: lease.gameAdapterPort,
       binding: resourceBinding,

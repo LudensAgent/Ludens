@@ -69,6 +69,8 @@ export interface AgentRunResolutionInput {
   runId: RunId;
   reasoningMode: ReasoningMode;
   budget: AgentRunBudget;
+  /** Cancels a per-Model-Call resolver that reads external facts. */
+  signal?: AbortSignal;
 }
 
 export interface AgentBuildInput extends AgentRunResolutionInput {

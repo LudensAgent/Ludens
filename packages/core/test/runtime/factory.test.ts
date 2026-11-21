@@ -316,6 +316,60 @@ test("factory rejects invalid configuration before creating state", async (t) =>
         events: { onError: 1 },
       },
     },
+    {
+      name: "state snapshot is not an object",
+      options: { ...harness.options, stateSnapshot: 1 },
+    },
+    {
+      name: "state snapshot online is not a function",
+      options: { ...harness.options, stateSnapshot: { online: true } },
+    },
+    {
+      name: "state snapshot declaration is not an object",
+      options: {
+        ...harness.options,
+        stateSnapshot: { declaration: [] },
+      },
+    },
+    {
+      name: "state snapshot self subject kind is unsupported",
+      options: {
+        ...harness.options,
+        stateSnapshot: {
+          declaration: { selfSubject: { kind: "player", id: "x" } },
+        },
+      },
+    },
+    {
+      name: "state snapshot self subject id is empty",
+      options: {
+        ...harness.options,
+        stateSnapshot: {
+          declaration: { selfSubject: { kind: "object", id: "" } },
+        },
+      },
+    },
+    {
+      name: "state snapshot field is unknown",
+      options: {
+        ...harness.options,
+        stateSnapshot: { declaration: { fields: { mood: "self.mood" } } },
+      },
+    },
+    {
+      name: "state snapshot field property is empty",
+      options: {
+        ...harness.options,
+        stateSnapshot: { declaration: { fields: { position: "" } } },
+      },
+    },
+    {
+      name: "state snapshot declaration key is unknown",
+      options: {
+        ...harness.options,
+        stateSnapshot: { declaration: { extra: true } },
+      },
+    },
   ];
 
   for (const item of cases) {

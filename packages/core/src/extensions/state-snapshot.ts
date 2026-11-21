@@ -1,0 +1,292 @@
+import {
+  STATE_SNAPSHOT_FIELDS,
+  type ContextEntry,
+  type ContextSignal,
+  type StateSnapshotDeclaration,
+  type StateSnapshotField,
+} from "@ludens/core/context/types.ts";
+import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+import {
+  worldObservedAt,
+  worldProperty,
+  worldSubject,
+  worldSubjectIdentity,
+  worldValue,
+} from "@ludens/core/extensions/world-facts.ts";
+import { errorMessage } from "@ludens/core/protocol/errors.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
+import type { ExecutionRef } from "@ludens/core/session/types.ts";
+
+/**
+ * P2: one bounded, facts-only state snapshot for the next Model Call.
+ *
+ * The snapshot states what was observed and when. It never recommends, ranks,
+ * selects, or starts work. Fields come from the adapter's declaration; absent
+ * fields stay absent instead of being fabricated.
+ */
+export const STATE_SNAPSHOT_MAX_TOKENS = 600;
+export const STATE_SNAPSHOT_QUERY_LIMIT = 12;
+export const STATE_SNAPSHOT_TIMEOUT_MS = 250;
+
+const estimator = createTokenEstimator();
+/** Reserve for the rendered id, title and wrapper around the summary. */
+const ENTRY_OVERHEAD_TOKENS = 16;
+const MAX_VALUE_CHARS = 240;
+const MAX_FALLBACK_FACTS = 6;
+const MAX_RUNNING_EXECUTIONS = 5;
+const MAX_CONCLUDED_EXECUTIONS = 3;
+const TRUNCATION_MARKER = "- (snapshot truncated)";
+/** Slots whose facts belong to the world rather than the Agent's subject. */
+const WORLD_SCOPED_FIELDS: ReadonlySet<StateSnapshotField> = new Set([
+  "dimension",
+  "nearby",
+]);
+
+export interface StateSnapshotInput {
+  readonly declaration?: StateSnapshotDeclaration;
+  readonly facts: readonly ContextEntry[];
+  readonly executions: readonly ExecutionRef[];
+  readonly online: boolean | undefined;
+  /** A world-state availability problem to report in the snapshot. */
+  readonly unavailable?: string;
+  /** Execution storage was unreadable during this build. */
+  readonly executionsUnavailable?: boolean;
+  readonly now: number;
+}
+
+function truncateValue(value: string): string {
+  return value.length <= MAX_VALUE_CHARS
+    ? value
+    : `${value.slice(0, MAX_VALUE_CHARS - 1)}…`;
+}
+
+function observedLabel(entry: ContextEntry): string {
+  const observed = worldObservedAt(
+    isRecord(entry.metadata) ? entry.metadata : undefined,
+  );
+  return observed === undefined
+    ? `recordedAt ${entry.createdAt}`
+    : `observedAt ${observed}`;
+}
+
+function matchesSelf(
+  entry: ContextEntry,
+  self: NonNullable<StateSnapshotDeclaration["selfSubject"]>,
+): boolean {
+  const identity = worldSubjectIdentity(entry);
+  return identity?.kind === self.kind && identity.id === self.id;
+}
+
+function factLine(entry: ContextEntry, label?: string): string {
+  const name =
+    label ??
+    [worldSubject(entry), worldProperty(entry)]
+      .filter((part): part is string => part !== undefined)
+      .join(" · ");
+  return `- ${name === "" ? "fact" : name}: ${truncateValue(
+    worldValue(entry),
+  )} (${observedLabel(entry)})`;
+}
+
+function fieldFact(
+  facts: readonly ContextEntry[],
+  slot: StateSnapshotField,
+  property: string,
+  self: StateSnapshotDeclaration["selfSubject"],
+): ContextEntry | undefined {
+  // An adapter may declare either the full `namespace:name` or the bare name.
+  const exact = facts.filter((entry) => worldProperty(entry) === property);
+  const candidates =
+    exact.length > 0
+      ? exact
+      : facts.filter((entry) => {
+          const name = worldProperty(entry);
+          return name !== undefined && name.endsWith(`:${property}`);
+        });
+  if (candidates.length === 0) {
+    return undefined;
+  }
+  if (self === undefined || WORLD_SCOPED_FIELDS.has(slot)) {
+    return candidates[0];
+  }
+  // A declared self subject is authoritative: another subject's fact must not
+  // be presented as the Agent's own state.
+  return candidates.find((entry) => matchesSelf(entry, self));
+}
+
+function onlineLabel(online: boolean | undefined): string {
+  return online === undefined ? "unknown" : online ? "online" : "offline";
+}
+
+export function createStateSnapshotSignal(
+  input: StateSnapshotInput,
+): ContextSignal | undefined {
+  const lines: string[] = [];
+  if (input.unavailable !== undefined) {
+    lines.push(
+      `- world facts: unavailable (${truncateValue(input.unavailable)})`,
+    );
+  }
+  const declaration = input.declaration;
+  if (declaration?.fields !== undefined) {
+    for (const slot of STATE_SNAPSHOT_FIELDS) {
+      const property = declaration.fields[slot];
+      if (property === undefined) {
+        continue;
+      }
+      const fact = fieldFact(
+        input.facts,
+        slot,
+        property,
+        declaration.selfSubject,
+      );
+      if (fact !== undefined) {
+        lines.push(factLine(fact, slot));
+      }
+    }
+  } else {
+    for (const fact of input.facts.slice(0, MAX_FALLBACK_FACTS)) {
+      lines.push(factLine(fact));
+    }
+  }
+
+  const running = input.executions
+    .filter((execution) => execution.status === "running")
+    .sort((left, right) => right.startedAt - left.startedAt)
+    .slice(0, MAX_RUNNING_EXECUTIONS);
+  for (const execution of running) {
+    lines.push(
+      `- running: ${execution.capability} (started ${execution.startedAt}, observedAt ${execution.updatedAt})`,
+    );
+  }
+  const concluded = input.executions
+    .filter((execution) => execution.status !== "running")
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_CONCLUDED_EXECUTIONS);
+  for (const execution of concluded) {
+    lines.push(
+      `- last: ${execution.capability} ${execution.status} (observedAt ${execution.updatedAt})`,
+    );
+  }
+  if (input.executionsUnavailable === true) {
+    lines.push("- executions: unavailable");
+  }
+
+  if (lines.length === 0) {
+    return undefined;
+  }
+  const header = `Runtime state snapshot (facts only; online: ${onlineLabel(
+    input.online,
+  )}).`;
+  const markerTokens = estimator.estimateText(TRUNCATION_MARKER);
+  let used = estimator.estimateText(header) + ENTRY_OVERHEAD_TOKENS + markerTokens;
+  const kept: string[] = [];
+  for (const line of lines) {
+    const tokens = estimator.estimateText(line);
+    if (used + tokens > STATE_SNAPSHOT_MAX_TOKENS) {
+      kept.push(TRUNCATION_MARKER);
+      break;
+    }
+    kept.push(line);
+    used += tokens;
+  }
+  return {
+    id: "session.state-snapshot",
+    kind: "observation",
+    summary: [header, ...kept].join("\n"),
+    source: "world",
+    createdAt: input.now,
+  };
+}
+
+export interface StateSnapshotReadInput {
+  /** Committed resource view; absent means no world facts are available. */
+  readonly service: ResourceService | undefined;
+  readonly declaration?: StateSnapshotDeclaration;
+  readonly online?: () => boolean | undefined | Promise<boolean | undefined>;
+  readonly executions: () => Promise<readonly ExecutionRef[]>;
+  readonly signal?: AbortSignal;
+  readonly now: number;
+}
+
+/**
+ * Reads one bounded snapshot for a Model Call. The world-state query is
+ * deadline-bounded; execution and online reads are local and re-check
+ * cancellation. A slow or failing provider never blocks the call: its absence
+ * is reported as an availability fact.
+ */
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+export async function readStateSnapshotSignal(
+  input: StateSnapshotReadInput,
+): Promise<ContextSignal | undefined> {
+  if (isAborted(input.signal)) {
+    return undefined;
+  }
+  let facts: readonly ContextEntry[] = [];
+  let unavailable: string | undefined;
+  if (input.service !== undefined) {
+    const timeout = AbortSignal.timeout(STATE_SNAPSHOT_TIMEOUT_MS);
+    const signal =
+      input.signal === undefined
+        ? timeout
+        : AbortSignal.any([input.signal, timeout]);
+    try {
+      const result = await input.service.query(
+        {
+          source: "worldState",
+          query: "",
+          limit: STATE_SNAPSHOT_QUERY_LIMIT,
+        },
+        input.service.createCallContext(signal),
+      );
+      facts = result.entries;
+    } catch (error) {
+      if (isAborted(input.signal)) {
+        return undefined;
+      }
+      unavailable = errorMessage(error);
+    }
+  }
+  if (isAborted(input.signal)) {
+    return undefined;
+  }
+
+  let executions: readonly ExecutionRef[] = [];
+  let executionsUnavailable = false;
+  try {
+    executions = await input.executions();
+  } catch {
+    executionsUnavailable = true;
+  }
+  if (isAborted(input.signal)) {
+    return undefined;
+  }
+
+  let online: boolean | undefined;
+  if (input.online !== undefined) {
+    try {
+      online = await input.online();
+    } catch {
+      online = undefined;
+    }
+  }
+  if (isAborted(input.signal)) {
+    return undefined;
+  }
+
+  return createStateSnapshotSignal({
+    ...(input.declaration === undefined
+      ? {}
+      : { declaration: input.declaration }),
+    facts,
+    executions,
+    online,
+    ...(unavailable === undefined ? {} : { unavailable }),
+    ...(executionsUnavailable ? { executionsUnavailable: true } : {}),
+    now: input.now,
+  });
+}

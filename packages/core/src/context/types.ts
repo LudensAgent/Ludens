@@ -122,6 +122,35 @@ export interface ContextSignal {
   tokenCount?: number;
 }
 
+/**
+ * Generic slots in the bounded state snapshot. A declaration maps the slots an
+ * adapter supports to its own world-fact property names; unmapped slots are
+ * omitted, never fabricated.
+ */
+export const STATE_SNAPSHOT_FIELDS = [
+  "position",
+  "dimension",
+  "health",
+  "food",
+  "held",
+  "inventory",
+  "nearby",
+] as const;
+export type StateSnapshotField = (typeof STATE_SNAPSHOT_FIELDS)[number];
+
+/**
+ * Adapter-owned mapping for the per-Model-Call state snapshot. The adapter
+ * names the world subject that represents the Agent and only the facts it can
+ * actually observe; Core renders them in a stable order.
+ */
+export interface StateSnapshotDeclaration {
+  readonly selfSubject?: {
+    readonly kind: "entity" | "object";
+    readonly id: string;
+  };
+  readonly fields?: Partial<Record<StateSnapshotField, string>>;
+}
+
 export type ContextEntryType =
   | "observation"
   | "tool_result"

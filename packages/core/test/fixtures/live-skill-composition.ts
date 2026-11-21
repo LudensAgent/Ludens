@@ -58,7 +58,10 @@ import {
 } from "@ludens/core/execution/journal.ts";
 import type { ExecutionRuntime } from "@ludens/core/execution/types.ts";
 import type { GameAdapterPort } from "@ludens/core/extensions/adapter-registry.ts";
-import type { ResourceBinding } from "@ludens/core/extensions/types.ts";
+import type {
+  ResourceBinding,
+  ResourceProvider,
+} from "@ludens/core/extensions/types.ts";
 import { createSkillCapabilityProvider } from "@ludens/core/extensions/capability-provider.ts";
 import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
 import {
@@ -69,6 +72,7 @@ import { createMindRuntimeInst } from "@ludens/core/runtime/index.ts";
 import type {
   MindRuntimeInst,
   MindRuntimeInstOptions,
+  MindRuntimeStateSnapshotOptions,
   MindRuntimeToolPackageOptions,
 } from "@ludens/core/runtime/types.ts";
 import { createInMemorySessionStorage } from "@ludens/core/session/in-memory-storage.ts";
@@ -977,6 +981,10 @@ export interface LiveCompositionOptions {
   /** Wall clock. Recovery must use real time across processes. */
   readonly clock?: () => number;
   readonly provider?: FakeProvider;
+  /** P2 state snapshot declaration and online resolver. */
+  readonly stateSnapshot?: MindRuntimeStateSnapshotOptions;
+  /** Extra committed resource providers (for example world-state facts). */
+  readonly resourceProviders?: readonly ResourceProvider[];
 }
 
 export interface LiveComposition {
@@ -1083,7 +1091,10 @@ export async function createLiveComposition(
       capabilities: ["skill"],
       eventTypes: [],
     },
-    getResourceProviders: () => [capabilityProvider],
+    getResourceProviders: () => [
+      capabilityProvider,
+      ...(options.resourceProviders ?? []),
+    ],
   };
 
   const provider =
@@ -1187,6 +1198,9 @@ export async function createLiveComposition(
       accessPolicy: options.accessPolicy ?? allowAllTools,
       defaultTimeoutMs: 10_000,
     },
+    ...(options.stateSnapshot === undefined
+      ? {}
+      : { stateSnapshot: options.stateSnapshot }),
   };
 
   const runtime = createMindRuntimeInst(runtimeOptions);

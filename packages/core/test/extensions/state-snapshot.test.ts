@@ -1,0 +1,423 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import type {
+  ContextEntry,
+  StateSnapshotDeclaration,
+} from "@ludens/core/context/types.ts";
+import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
+import {
+  createStateSnapshotSignal,
+  readStateSnapshotSignal,
+} from "@ludens/core/extensions/state-snapshot.ts";
+import type { ExecutionRef } from "@ludens/core/session/types.ts";
+
+const SELF = { kind: "object", id: "minecraft:player" } as const;
+
+function fact(
+  subject: { readonly kind: "entity" | "object"; readonly id: string },
+  property: string,
+  value: string,
+  observedAt = 1_000,
+): ContextEntry {
+  const subjectText = `${subject.kind} ${subject.id}`;
+  return {
+    id: `${subject.kind}:${subject.id}:${property}`,
+    type: "state",
+    source: "world",
+    title: `${subjectText} · ${property}`,
+    content: `${subjectText} · ${property}: ${value}`,
+    createdAt: observedAt,
+    provenance: "source",
+    freshness: "recent",
+    metadata: {
+      subject:
+        subject.kind === "entity"
+          ? { kind: "entity", entityId: subject.id }
+          : { kind: "object", objectId: subject.id },
+      property: { namespace: "minecraft", name: property },
+      freshness: { verifiedAt: observedAt },
+    },
+  };
+}
+
+function execution(
+  capability: string,
+  status: ExecutionRef["status"],
+  startedAt: number,
+  updatedAt: number,
+): ExecutionRef {
+  return {
+    externalExecutionId: `exec-${capability}`,
+    sessionId: "ses_1",
+    turnId: "turn_1",
+    runId: "run_1",
+    toolCallId: "call_1",
+    capability,
+    status,
+    startedAt,
+    updatedAt,
+  };
+}
+
+const DECLARATION: StateSnapshotDeclaration = {
+  selfSubject: SELF,
+  fields: {
+    position: "self.position",
+    dimension: "environment.dimension",
+    health: "self.health",
+    food: "self.food",
+    held: "self.held_item",
+    inventory: "inventory.slots",
+    nearby: "world.entities",
+  },
+};
+
+test("an empty snapshot is omitted instead of sending a hollow segment", () => {
+  assert.equal(
+    createStateSnapshotSignal({
+      facts: [],
+      executions: [],
+      online: true,
+      now: 2_000,
+    }),
+    undefined,
+  );
+});
+
+test("declared fields render in a stable order with observation times", () => {
+  const facts = [
+    fact(SELF, "self.position", "{x: 1, y: 64, z: 2}"),
+    fact({ kind: "object", id: "minecraft:world" }, "environment.dimension", "overworld"),
+    fact(SELF, "self.health", "20"),
+    fact(SELF, "self.food", "18"),
+    fact(SELF, "self.held_item", "diamond_pickaxe"),
+    fact(SELF, "inventory.slots", "3 items"),
+    fact({ kind: "object", id: "minecraft:world" }, "world.entities", "[cow, sheep]"),
+  ];
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts,
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  assert.equal(signal?.id, "session.state-snapshot");
+  assert.equal(signal?.kind, "observation");
+  assert.equal(signal?.source, "world");
+  assert.equal(signal?.createdAt, 2_000);
+  assert.equal(
+    signal?.summary,
+    [
+      "Runtime state snapshot (facts only; online: online).",
+      "- position: {x: 1, y: 64, z: 2} (observedAt 1000)",
+      "- dimension: overworld (observedAt 1000)",
+      "- health: 20 (observedAt 1000)",
+      "- food: 18 (observedAt 1000)",
+      "- held: diamond_pickaxe (observedAt 1000)",
+      "- inventory: 3 items (observedAt 1000)",
+      "- nearby: [cow, sheep] (observedAt 1000)",
+    ].join("\n"),
+  );
+});
+
+test("self facts win, absent fields stay absent and values are bounded", () => {
+  const long = "x".repeat(300);
+  const facts = [
+    fact({ kind: "object", id: "other" }, "self.health", "1"),
+    fact(SELF, "self.health", "20"),
+    fact(SELF, "inventory.slots", long),
+    fact(SELF, "self.unknown", "ignored"),
+  ];
+  const signal = createStateSnapshotSignal({
+    declaration: {
+      selfSubject: SELF,
+      fields: { health: "self.health", inventory: "inventory.slots" },
+    },
+    facts,
+    executions: [],
+    online: false,
+    now: 2_000,
+  });
+  const summary = signal?.summary ?? "";
+  assert.match(summary, /online: offline/);
+  assert.match(summary, /- health: 20 \(observedAt 1000\)/);
+  assert.match(summary, new RegExp(`- inventory: ${"x".repeat(239)}…`));
+  assert.equal(summary.includes("unknown"), false);
+  assert.equal(summary.includes("food"), false);
+});
+
+test("a declaration without a self subject uses the first matching fact", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: { fields: { health: "self.health" } },
+    facts: [
+      fact({ kind: "object", id: "other" }, "self.health", "7"),
+      fact(SELF, "self.health", "20"),
+    ],
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /- health: 7 \(observedAt 1000\)/);
+});
+
+test("a declared self subject never borrows another subject's fact", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: {
+      selfSubject: { kind: "object", id: "missing" },
+      fields: { health: "self.health" },
+    },
+    facts: [fact({ kind: "object", id: "other" }, "self.health", "9")],
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  assert.equal(signal, undefined);
+});
+
+test("facts without an observed time are labelled with createdAt", () => {
+  const bare = {
+    ...fact(SELF, "self.health", "9"),
+    metadata: {
+      subject: { kind: "object", objectId: SELF.id },
+      property: { namespace: "minecraft", name: "self.health" },
+    },
+  };
+  const signal = createStateSnapshotSignal({
+    declaration: {
+      selfSubject: SELF,
+      fields: { health: "self.health" },
+    },
+    facts: [bare],
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /- health: 9 \(recordedAt 1000\)/);
+});
+
+test("without a declaration the snapshot lists bounded generic facts", () => {
+  const facts = Array.from({ length: 8 }, (_, index) =>
+    fact({ kind: "object", id: `thing-${index}` }, `p${index}`, `v${index}`)
+  );
+  const signal = createStateSnapshotSignal({
+    facts,
+    executions: [],
+    online: undefined,
+    now: 2_000,
+  });
+  const lines = signal?.summary.split("\n") ?? [];
+  assert.match(lines[0] ?? "", /online: unknown/);
+  assert.equal(lines.length, 7);
+  assert.match(lines[1] ?? "", /object thing-0 · minecraft:p0: v0/);
+  assert.match(lines[6] ?? "", /object thing-5 · minecraft:p5: v5/);
+});
+
+test("running and concluded executions are listed newest first", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts: [],
+    executions: [
+      execution("walk", "completed", 800, 900),
+      execution("look", "running", 950, 960),
+      execution("mine", "failed", 700, 750),
+      execution("move", "running", 900, 910),
+      execution("craft", "cancelled", 600, 650),
+      execution("pick", "completed", 500, 550),
+    ],
+    online: true,
+    now: 2_000,
+  });
+  const summary = signal?.summary ?? "";
+  assert.match(
+    summary,
+    /- running: look \(started 950, observedAt 960\)\n- running: move \(started 900, observedAt 910\)/,
+  );
+  assert.match(
+    summary,
+    /- last: walk completed \(observedAt 900\)\n- last: mine failed \(observedAt 750\)\n- last: craft cancelled \(observedAt 650\)/,
+  );
+});
+
+test("a snapshot over the character budget says it was truncated", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts: [
+      fact(SELF, "self.position", "y".repeat(239)),
+      fact(SELF, "environment.dimension", "y".repeat(239)),
+      fact(SELF, "self.health", "y".repeat(239)),
+      fact(SELF, "self.food", "y".repeat(239)),
+      fact(SELF, "self.held_item", "y".repeat(239)),
+      fact(SELF, "inventory.slots", "y".repeat(239)),
+      fact(SELF, "world.entities", "y".repeat(239)),
+    ],
+    executions: Array.from({ length: 5 }, (_, index) =>
+      execution(`running-${index}-${"z".repeat(200)}`, "running", 900, 950)
+    ),
+    online: true,
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /- \(snapshot truncated\)$/);
+  const estimator = createTokenEstimator();
+  assert.ok(
+    estimator.estimateText(signal?.summary ?? "") <= 600,
+    "the snapshot budget is counted in tokens"
+  );
+});
+
+function service(
+  query: () => Promise<ResourceQueryResult>
+): ResourceService {
+  return {
+    access: { sessionId: "ses_1", principalKey: "user_1" },
+    createCallContext: (signal) => ({
+      access: { sessionId: "ses_1", principalKey: "user_1" },
+      generation: 1,
+      requestId: "req_1",
+      signal: signal ?? new AbortController().signal,
+      limits: {
+        maxProviders: 4,
+        maxConcurrent: 2,
+        maxItems: 12,
+        maxContentChars: 8_000,
+        maxResponseBytes: 32_000,
+        maxReadChars: 4_000,
+        timeoutMs: 10_000,
+      },
+    }),
+    query,
+    read: async () => null,
+    listCapabilities: async () => {
+      throw new Error("not used");
+    },
+  };
+}
+
+const RESULT: ResourceQueryResult = {
+  entries: [fact(SELF, "self.health", "20")],
+  references: [],
+  completeness: "complete",
+  issues: [],
+  truncated: false,
+};
+
+test("the reader adds world facts, executions and online state", async () => {
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => RESULT),
+    declaration: { selfSubject: SELF, fields: { health: "self.health" } },
+    online: async () => true,
+    executions: async () => [execution("look", "running", 950, 960)],
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /online: online/);
+  assert.match(signal?.summary ?? "", /- health: 20 \(observedAt 1000\)/);
+  assert.match(
+    signal?.summary ?? "",
+    /- running: look \(started 950, observedAt 960\)/
+  );
+});
+
+test("a failing provider is reported without losing execution facts", async () => {
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => {
+      throw new Error("provider down");
+    }),
+    online: () => {
+      throw new Error("health unknown");
+    },
+    executions: async () => [execution("look", "completed", 800, 900)],
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /online: unknown/);
+  assert.match(signal?.summary ?? "", /world facts: unavailable \(provider down\)/);
+  assert.match(
+    signal?.summary ?? "",
+    /- last: look completed \(observedAt 900\)/
+  );
+});
+
+test("a failing execution listing keeps the world facts", async () => {
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => RESULT),
+    declaration: { selfSubject: SELF, fields: { health: "self.health" } },
+    executions: async () => {
+      throw new Error("execution store unavailable");
+    },
+    now: 2_000,
+  });
+  assert.match(signal?.summary ?? "", /- health: 20 \(observedAt 1000\)/);
+  assert.match(signal?.summary ?? "", /- executions: unavailable/);
+});
+
+test("an unavailable provider alone still reports availability", async () => {
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => {
+      throw new Error("down");
+    }),
+    executions: async () => [],
+    now: 2_000,
+  });
+  assert.equal(
+    signal?.summary,
+    "Runtime state snapshot (facts only; online: unknown).\n- world facts: unavailable (down)",
+  );
+});
+
+test("a cancelled Model Call does not render a snapshot", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => {
+      throw new Error("cancelled");
+    }),
+    executions: async () => [],
+    signal: controller.signal,
+    now: 2_000,
+  });
+  assert.equal(signal, undefined);
+});
+
+test("an aborted query that throws is treated as cancellation", async () => {
+  const controller = new AbortController();
+  const signal = await readStateSnapshotSignal({
+    service: service(async () => {
+      controller.abort();
+      throw new Error("aborted");
+    }),
+    executions: async () => [],
+    signal: controller.signal,
+    now: 2_000,
+  });
+  assert.equal(signal, undefined);
+});
+
+test("cancellation arriving during any read stops the snapshot", async () => {
+  for (const stage of ["query", "executions", "online"] as const) {
+    const controller = new AbortController();
+    const signal = await readStateSnapshotSignal({
+      service: service(async () => {
+        if (stage === "query") {
+          controller.abort();
+        }
+        return RESULT;
+      }),
+      executions: async () => {
+        if (stage === "executions") {
+          controller.abort();
+        }
+        return [];
+      },
+      online: async () => {
+        if (stage === "online") {
+          controller.abort();
+        }
+        return true;
+      },
+      signal: controller.signal,
+      now: 2_000,
+    });
+    assert.equal(signal, undefined, stage);
+  }
+});
