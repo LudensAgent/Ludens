@@ -517,6 +517,8 @@ export function createSkillExecutionTools(
   const execute = createLongRunningToolHandler({
     runtime: preparingRuntime(SKILL_EXECUTE_TOOL_NAME, prepareSingle),
     toolName: SKILL_EXECUTE_TOOL_NAME,
+    statusToolName: SKILL_STATUS_TOOL_NAME,
+    resultToolName: SKILL_RESULT_TOOL_NAME,
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
@@ -526,6 +528,8 @@ export function createSkillExecutionTools(
   const executeSequence = createLongRunningToolHandler({
     runtime: preparingRuntime(SKILL_SEQUENCE_TOOL_NAME, prepareSequence),
     toolName: SKILL_SEQUENCE_TOOL_NAME,
+    statusToolName: SKILL_STATUS_TOOL_NAME,
+    resultToolName: SKILL_RESULT_TOOL_NAME,
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),

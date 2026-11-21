@@ -207,6 +207,7 @@ function itemFromRecord(
       record.property,
       options.freshnessPolicy,
       now,
+      record.subject,
     );
     if (freshness !== null && freshness.status === "stale") {
       state = {

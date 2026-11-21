@@ -754,3 +754,102 @@ test("material store enforces immutable identity and version advance", async () 
   const stored = await store.get(materialRef);
   assert.equal(stored?.program.phase, "running");
 });
+
+test("terminal summaries include compact verified outcome details and bound large outputs", async () => {
+  const { store, runtime } = runtimeFixture();
+  try {
+    // 1. Completed execution includes call summary and verified output JSON.
+    const movedAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "completed",
+        summary: "Moved 4.06 blocks southwest",
+        output: { movedBlocks: 4.06, finalPosition: { x: -12, y: 64, z: 8 } },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    });
+    const moved = await startExecution(runtime, store, {
+      adapter: movedAdapter.port,
+      executionId: "exec-outcome-completed",
+    });
+    const movedStatus = await waitForStatus(runtime, moved.executionId, "completed");
+    assert.match(movedStatus?.summary ?? "", /Moved 4\.06 blocks southwest/);
+    assert.match(movedStatus?.summary ?? "", /output=\{"movedBlocks":4\.06/);
+
+    // 2. Oversized plain-object output selects bounded fields instead of dropping everything.
+    const largeAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "completed",
+        summary: "Scanned area",
+        output: {
+          movedBlocks: 1.5,
+          stopReason: "arrived",
+          hugeBlob: "x".repeat(400),
+        },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    });
+    const large = await startExecution(runtime, store, {
+      adapter: largeAdapter.port,
+      executionId: "exec-outcome-large",
+    });
+    const largeStatus = await waitForStatus(runtime, large.executionId, "completed");
+    assert.match(largeStatus?.summary ?? "", /"movedBlocks":1\.5/);
+    assert.match(largeStatus?.summary ?? "", /"stopReason":"arrived"/);
+    assert.match(largeStatus?.summary ?? "", /\(\+1 field omitted\)/);
+    assert.ok((largeStatus?.summary.length ?? 0) < 400);
+
+    // 3. Cancelled execution includes adapter call summary and verified output.
+    const cancelledAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "cancelled",
+        summary: "Stopped mid-step after 0.5 blocks",
+        output: { movedBlocks: 0.5 },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    });
+    const cancelled = await startExecution(runtime, store, {
+      adapter: cancelledAdapter.port,
+      executionId: "exec-outcome-cancelled",
+    });
+    const cancelledStatus = await waitForStatus(runtime, cancelled.executionId, "cancelled");
+    assert.match(cancelledStatus?.summary ?? "", /Stopped mid-step after 0\.5 blocks/);
+    assert.match(cancelledStatus?.summary ?? "", /"movedBlocks":0\.5/);
+
+    // 4. Failed execution preserves error code/message, distinct call summary, and compact output.
+    const failedAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "failed",
+        summary: "Blocked after partial move",
+        output: { movedBlocks: 0.42, stopReason: "blocked" },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+        error: { code: "blocked", message: "solid wall ahead" },
+      },
+    });
+    const failed = await startExecution(runtime, store, {
+      adapter: failedAdapter.port,
+      executionId: "exec-outcome-failed",
+    });
+    const failedStatus = await waitForStatus(runtime, failed.executionId, "failed");
+    assert.match(failedStatus?.summary ?? "", /blocked: solid wall ahead/);
+    assert.match(failedStatus?.summary ?? "", /Blocked after partial move/);
+    assert.match(failedStatus?.summary ?? "", /"movedBlocks":0\.42/);
+  } finally {
+    await runtime.shutdown();
+  }
+});

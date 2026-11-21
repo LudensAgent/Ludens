@@ -431,18 +431,114 @@ function outcomeStatus(result: {
 }
 
 const MAX_FAILURE_DETAIL_CHARS = 300;
+const MAX_OUTCOME_DETAIL_CHARS = 300;
+const MAX_OUTCOME_OUTPUT_CHARS = 220;
+
+function boundedText(message: string, maxChars: number): string {
+  const detail = message.trim();
+  return detail.length <= maxChars
+    ? detail
+    : `${detail.slice(0, Math.max(0, maxChars - 3))}...`;
+}
 
 function boundedFailureDetail(message: string): string {
-  const detail = message.trim();
-  return detail.length <= MAX_FAILURE_DETAIL_CHARS
-    ? detail
-    : `${detail.slice(0, MAX_FAILURE_DETAIL_CHARS - 3)}...`;
+  return boundedText(message, MAX_FAILURE_DETAIL_CHARS);
+}
+
+function compactVerifiedOutput(output: unknown): string {
+  if (output === undefined) {
+    return "";
+  }
+  let raw: string | undefined;
+  try {
+    raw = JSON.stringify(output);
+  } catch {
+    return "";
+  }
+  if (raw === undefined || raw === "{}") {
+    return "";
+  }
+  if (raw.length <= MAX_OUTCOME_OUTPUT_CHARS) {
+    return `output=${raw}`;
+  }
+  if (typeof output === "object" && output !== null && !Array.isArray(output)) {
+    const entries = Object.entries(output).filter(
+      ([, value]) => value !== undefined,
+    );
+    const kept: Record<string, unknown> = {};
+    let count = 0;
+    for (const [key, value] of entries) {
+      const candidate = { ...kept, [key]: value };
+      const encoded = JSON.stringify(candidate);
+      if (encoded.length > MAX_OUTCOME_OUTPUT_CHARS) {
+        continue;
+      }
+      kept[key] = value;
+      count += 1;
+      if (count >= 6) {
+        break;
+      }
+    }
+    if (count > 0) {
+      const omitted = entries.length - count;
+      const suffix =
+        omitted > 0
+          ? ` (+${omitted} ${omitted === 1 ? "field" : "fields"} omitted)`
+          : "";
+      return `output=${JSON.stringify(kept)}${suffix}`;
+    }
+  }
+  return `output=${boundedText(raw, MAX_OUTCOME_OUTPUT_CHARS)}`;
+}
+
+function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
+  if (material.report.output !== undefined) {
+    return material.report.output;
+  }
+  const lastCall =
+    material.report.calls.length > 0
+      ? material.report.calls[material.report.calls.length - 1]
+      : undefined;
+  return lastCall === undefined
+    ? undefined
+    : material.program.calls[lastCall.path]?.output;
+}
+
+function verifiedOutcomeDetail(
+  material: ExecutionMaterial,
+  alreadyMentioned = "",
+): string {
+  const report = material.report;
+  const lastCallSummary =
+    report.calls.length > 0
+      ? report.calls[report.calls.length - 1]!.summary.trim()
+      : "";
+  const outputText = compactVerifiedOutput(verifiedOutcomeOutput(material));
+  const parts: string[] = [];
+  if (
+    lastCallSummary.length > 0 &&
+    !alreadyMentioned.includes(lastCallSummary)
+  ) {
+    parts.push(lastCallSummary);
+  }
+  if (
+    outputText.length > 0 &&
+    !lastCallSummary.includes(outputText.slice("output=".length))
+  ) {
+    parts.push(outputText);
+  }
+  return parts.length === 0
+    ? ""
+    : boundedText(parts.join(" | "), MAX_OUTCOME_DETAIL_CHARS);
 }
 
 function summaryFor(material: ExecutionMaterial): string {
   const report = material.report;
   if (report.status === "completed") {
-    return `Skill execution ${material.executionId ?? ""} completed.`;
+    const detail = verifiedOutcomeDetail(material);
+    return detail.length === 0
+      ? `Skill execution ${material.executionId ?? ""} completed.`
+      : `Skill execution ${material.executionId ?? ""} completed. ${detail}`;
   }
   if (report.status === "failed") {
     // The Adapter's rejection message is the diagnostic the Agent needs to
@@ -451,14 +547,20 @@ function summaryFor(material: ExecutionMaterial): string {
       report.error === undefined
         ? ""
         : boundedFailureDetail(report.error.message);
-    return report.error === undefined
-      ? `Skill execution ${material.executionId ?? ""} failed.`
-      : `Skill execution ${material.executionId ?? ""} failed: ${
-          report.error.code
-        }${detail.length === 0 ? "" : `: ${detail}`}.`;
+    const base =
+      report.error === undefined
+        ? `Skill execution ${material.executionId ?? ""} failed.`
+        : `Skill execution ${material.executionId ?? ""} failed: ${
+            report.error.code
+          }${detail.length === 0 ? "" : `: ${detail}`}.`;
+    const outcome = verifiedOutcomeDetail(material, base);
+    return outcome.length === 0 ? base : `${base} ${outcome}`;
   }
   if (report.status === "cancelled") {
-    return `Skill execution ${material.executionId ?? ""} was cancelled.`;
+    const detail = verifiedOutcomeDetail(material);
+    return detail.length === 0
+      ? `Skill execution ${material.executionId ?? ""} was cancelled.`
+      : `Skill execution ${material.executionId ?? ""} was cancelled. ${detail}`;
   }
   if (report.status === "unknown") {
     const detail =

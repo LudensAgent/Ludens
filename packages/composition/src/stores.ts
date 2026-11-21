@@ -21,7 +21,10 @@ import type {
 import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
 import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
 import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
-import type { WorldModelProvider } from "@ludens/cognitive-resources/world";
+import type {
+  WorldFreshnessPolicy,
+  WorldModelProvider,
+} from "@ludens/cognitive-resources/world";
 import { createWorldModelProvider } from "@ludens/cognitive-resources/world";
 import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
 import {
@@ -103,7 +106,11 @@ export interface DeploymentStores {
   getMemoryProvider(scope: MemoryPartitionScope): Promise<MemoryProvider>;
   openWorldProvider(
     worldKey: string,
-    options?: { readonly trustedSourceIds?: readonly string[] }
+    options?: {
+      readonly trustedSourceIds?: readonly string[];
+      readonly freshnessPolicy?: WorldFreshnessPolicy;
+      readonly clock?: () => number;
+    }
   ): WorldModelProvider;
   /** Names in the order this deployment closed owned resources. */
   readonly closeOrder: readonly string[];
@@ -582,10 +589,13 @@ export async function createDeploymentStores(
         });
         const provider = createWorldModelProvider({
           store,
-          clock,
+          clock: options?.clock ?? clock,
           ...(options?.trustedSourceIds === undefined
             ? {}
             : { trustedSourceIds: options.trustedSourceIds }),
+          ...(options?.freshnessPolicy === undefined
+            ? {}
+            : { freshnessPolicy: options.freshnessPolicy }),
         });
         worldProviders.set(key, provider);
         return provider;

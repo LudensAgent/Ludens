@@ -1130,3 +1130,200 @@ test("SQLite world state recovers across restart through the P3 adapter", async 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("world-state provider prioritizes selfSubject on page 1 without breaking pagination", async () => {
+  const provider = createWorldModelProvider({
+    store: createSqliteWorldStore({ filePath: ":memory:" }),
+    clock: () => 2_000,
+  });
+  const callContext = {
+    access: TEST_ACCESS,
+    generation: 1,
+    requestId: "req-self-first",
+    signal: new AbortController().signal,
+    limits: {
+      maxProviders: 4,
+      maxConcurrent: 2,
+      maxItems: 12,
+      maxContentChars: 8_000,
+      maxResponseBytes: 32_000,
+      maxReadChars: 4_000,
+      timeoutMs: 1_000,
+    },
+  };
+  await provider.ingest(
+    {
+      world: WORLD,
+      observations: [
+        ...["entity:01", "entity:02", "entity:03", "entity:04"].map(
+          (entityId, index) => ({
+            kind: "assertion" as const,
+            observationId: `obs-e-${index}`,
+            world: WORLD,
+            subject: { kind: "entity" as const, worldId: WORLD.worldId, entityId },
+            property: { namespace: "game", name: "position" },
+            origin: "observed" as const,
+            observedAt: 1_000 + index,
+            recordedAt: 1_000 + index,
+            source: {
+              kind: "direct_observation" as const,
+              recordedAt: 1_000 + index,
+              sourceId: "adapter:fixture",
+            },
+            evidenceRefs: [],
+            value: { type: "string" as const, value: `pos-${index}` },
+          }),
+        ),
+        {
+          kind: "assertion",
+          observationId: "obs-self-pos",
+          world: WORLD,
+          subject: { kind: "entity", worldId: WORLD.worldId, entityId: "self" },
+          property: { namespace: "game", name: "position" },
+          origin: "observed",
+          observedAt: 2_000,
+          recordedAt: 2_000,
+          source: {
+            kind: "direct_observation",
+            recordedAt: 2_000,
+            sourceId: "adapter:fixture",
+          },
+          evidenceRefs: [],
+          value: { type: "string", value: "(10, 64, -5)" },
+        },
+        {
+          kind: "assertion",
+          observationId: "obs-self-hp",
+          world: WORLD,
+          subject: { kind: "entity", worldId: WORLD.worldId, entityId: "self" },
+          property: { namespace: "game", name: "health" },
+          origin: "observed",
+          observedAt: 2_000,
+          recordedAt: 2_000,
+          source: {
+            kind: "direct_observation",
+            recordedAt: 2_000,
+            sourceId: "adapter:fixture",
+          },
+          evidenceRefs: [],
+          value: { type: "number", value: 20, unit: "hp" },
+        },
+      ],
+    },
+    { scope: SCOPE, actorId: "agent-1" },
+  );
+
+  const resourceProvider = createWorldStateResourceProvider({
+    provider,
+    world: WORLD,
+    scope: SCOPE,
+    selfSubject: { kind: "entity", id: "self" },
+  });
+
+  // Page 1 (limit 4): both self facts come first even though "self" > "entity:01",
+  // followed by the first 2 other entities, with a continuation cursor.
+  const page1 = await resourceProvider.getCurrentState(
+    { query: "", limit: 4 },
+    callContext,
+  );
+  assert.equal(page1.entries.length, 4);
+  assert.deepEqual(
+    page1.entries.map((entry) => entry.title),
+    [
+      "entity self · game:health",
+      "entity self · game:position",
+      "entity entity:01 · game:position",
+      "entity entity:02 · game:position",
+    ],
+  );
+  assert.equal(page1.truncated, true);
+  assert.equal(typeof page1.nextCursor, "string");
+
+  // Page 2 resumes from nextCursor without dropping entity:03/entity:04 or duplicating self.
+  const page2 = await resourceProvider.getCurrentState(
+    { query: "", limit: 4, cursor: page1.nextCursor },
+    callContext,
+  );
+  assert.deepEqual(
+    page2.entries.map((entry) => entry.title),
+    [
+      "entity entity:03 · game:position",
+      "entity entity:04 · game:position",
+    ],
+  );
+  assert.equal(page2.truncated, false);
+  assert.equal(page2.nextCursor, undefined);
+
+  // Full page without truncation deduplicates self facts cleanly.
+  const full = await resourceProvider.getCurrentState(
+    { query: "", limit: 10 },
+    callContext,
+  );
+  assert.equal(full.entries.length, 6);
+  assert.equal(full.truncated, false);
+  assert.equal(full.nextCursor, undefined);
+  assert.equal(full.entries[0]?.title, "entity self · game:health");
+  assert.equal(full.entries[1]?.title, "entity self · game:position");
+
+  // When self facts exactly fill limit (2), truncated is true and page 2 starts
+  // at entity:01 without skipping non-self subjects that sort before "self".
+  const tiny = await resourceProvider.getCurrentState(
+    { query: "", limit: 2 },
+    callContext,
+  );
+  assert.deepEqual(
+    tiny.entries.map((entry) => entry.title),
+    ["entity self · game:health", "entity self · game:position"],
+  );
+  assert.equal(tiny.truncated, true);
+  assert.equal(typeof tiny.nextCursor, "string");
+  const tinyPage2 = await resourceProvider.getCurrentState(
+    { query: "", limit: 2, cursor: tiny.nextCursor },
+    callContext,
+  );
+  assert.deepEqual(
+    tinyPage2.entries.map((entry) => entry.title),
+    ["entity entity:01 · game:position", "entity entity:02 · game:position"],
+  );
+  assert.equal(tinyPage2.truncated, true);
+
+  // When self exceeds limit (limit: 1), paging walks all self facts first and
+  // then transitions to all non-self facts with zero duplicates or skips.
+  const collected: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const next = await resourceProvider.getCurrentState(
+      { query: "", limit: 1, ...(cursor === undefined ? {} : { cursor }) },
+      callContext,
+    );
+    collected.push(...next.entries.map((entry) => entry.title ?? ""));
+    cursor = next.nextCursor;
+    if (cursor === undefined) {
+      break;
+    }
+  }
+  assert.deepEqual(collected, [
+    "entity self · game:health",
+    "entity self · game:position",
+    "entity entity:01 · game:position",
+    "entity entity:02 · game:position",
+    "entity entity:03 · game:position",
+    "entity entity:04 · game:position",
+  ]);
+
+  // Missing selfSubject falls back seamlessly to general world facts.
+  const missingSelf = createWorldStateResourceProvider({
+    provider,
+    world: WORLD,
+    scope: SCOPE,
+    selfSubject: { kind: "object", id: "absent" },
+  });
+  const fallback = await missingSelf.getCurrentState(
+    { query: "", limit: 2 },
+    callContext,
+  );
+  assert.deepEqual(
+    fallback.entries.map((entry) => entry.title),
+    ["entity entity:01 · game:position", "entity entity:02 · game:position"],
+  );
+});

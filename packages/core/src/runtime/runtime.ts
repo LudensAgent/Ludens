@@ -70,7 +70,11 @@ import {
   createInMemoryExecutionJournal,
   type ExecutionJournal,
 } from "@ludens/core/execution/journal.ts";
-import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
+import {
+  createExecutionNoticeBridge,
+  settleClosingWakeups,
+} from "@ludens/core/execution/notice-bridge.ts";
+import { SKILL_RESULT_TOOL_NAME } from "@ludens/core/skill-execution/types.ts";
 import { createExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
 import { createExecutionRuntime } from "@ludens/core/execution/runtime.ts";
 import {
@@ -2019,7 +2023,8 @@ async function createSessionComposition(
     journal: ExecutionJournal,
     eventForNotice?: (
       notice: ExecutionNotice
-    ) => MindEvent | Promise<MindEvent>
+    ) => MindEvent | Promise<MindEvent>,
+    resultToolName?: string
   ): void => {
     noticeSources.push({
       bridge: createExecutionNoticeBridge({
@@ -2029,6 +2034,7 @@ async function createSessionComposition(
         context: context.eventContext,
         clock,
         ...(eventForNotice === undefined ? {} : { eventForNotice }),
+        ...(resultToolName === undefined ? {} : { resultToolName }),
       }),
       journal,
     });
@@ -2069,12 +2075,19 @@ async function createSessionComposition(
           ? {}
           : { versionGuard: context.execution.versionGuard }),
       });
-      addNoticeSource(journal);
-      for (const tool of context.execution.tools?.(execution, {
-        handles: toolHandles,
-      }) ?? []) {
+      const executionTools =
+        context.execution.tools?.(execution, {
+          handles: toolHandles,
+        }) ?? [];
+      for (const tool of executionTools) {
         registerComposedTool(tool);
       }
+      const resultToolName = executionTools.some(
+        (tool) => tool.name === SKILL_RESULT_TOOL_NAME
+      )
+        ? SKILL_RESULT_TOOL_NAME
+        : undefined;
+      addNoticeSource(journal, undefined, resultToolName);
     } else if (context.execution !== undefined) {
       throw invalidConfiguration(
         "execution.port is required when the adapter has no execution port"
@@ -6161,23 +6174,34 @@ export function createMindRuntimeInst(
           throw runBusy(sessionId);
         }
         const composition = requireComposition(sessionId);
-        for (const guard of composition.closeGuards) {
-          const inspection = await guard.inspect(sessionId);
-          if (!inspection.canClose) {
-            const details = [
-              ...inspection.activeExecutionIds.map(
-                (id) => `execution ${id}`
-              ),
-              ...inspection.issues,
-            ].join(", ");
-            throw new MindRuntimeError(
-              "session_busy",
-              `session ${sessionId} has unresolved external execution state${
-                details.length === 0 ? "" : `: ${details}`
-              }`
+        const assertCloseGuards = async (
+          ignoreClosingWakeups: boolean
+        ): Promise<void> => {
+          for (const guard of composition.closeGuards) {
+            const inspection = await guard.inspect(
+              sessionId,
+              ignoreClosingWakeups ? { ignoreClosingWakeups: true } : undefined
             );
+            if (!inspection.canClose) {
+              const details = [
+                ...inspection.activeExecutionIds.map(
+                  (id) => `execution ${id}`
+                ),
+                ...inspection.issues,
+              ].join(", ");
+              throw new MindRuntimeError(
+                "session_busy",
+                `session ${sessionId} has unresolved external execution state${
+                  details.length === 0 ? "" : `: ${details}`
+                }`
+              );
+            }
           }
-        }
+        };
+        // Read-only preflight: verify no active/unconfirmed execution, pending
+        // Ref sync, pending_observation notice, or open execution ref will
+        // block close BEFORE settling terminal pending_wakeup notices.
+        await assertCloseGuards(true);
         const openRefs = await sessions.listOpenExecutionRefs(
           sessionId
         );
@@ -6189,6 +6213,16 @@ export function createMindRuntimeInst(
               .join(", ")}`
           );
         }
+        // Only now that closing is permitted, settle terminal notices whose
+        // observations are already persisted and only awaited a wakeup that
+        // cannot fire once the Session closes, then verify strictly.
+        for (const source of composition.noticeSources) {
+          await settleClosingWakeups(
+            { journal: source.journal, clock },
+            sessionId
+          );
+        }
+        await assertCloseGuards(false);
         await sessions.close(sessionId);
         active = null;
         let releaseError: unknown;
