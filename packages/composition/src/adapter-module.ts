@@ -9,6 +9,7 @@
  * three identity declarations before activation and fails closed.
  */
 
+import type { StateSnapshotDeclaration } from "@ludens/core/context";
 import type { SessionId } from "@ludens/core/protocol";
 import type {
   L3SpatialEnvironmentIdentity,
@@ -119,6 +120,12 @@ export interface AdapterEnvironmentFacts {
    * composition uses it only for the trusted P7 spatial scope.
    */
   readonly spatialSourceEpoch?: string;
+  /**
+   * P2: optional mapping from generic state-snapshot slots to this adapter's
+   * world-fact property names. Absent means Core renders generic world facts;
+   * an unmapped slot is never fabricated.
+   */
+  readonly stateSnapshot?: StateSnapshotDeclaration;
 }
 
 export interface AdapterEventSource {

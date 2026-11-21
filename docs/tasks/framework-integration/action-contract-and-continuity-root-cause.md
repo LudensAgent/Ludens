@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4 已完成，P2/S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4 已完成，P2 核心实现完成（Adapter 声明见同一批次后续提交），S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -318,6 +318,7 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 β 完成。γ 的 P2 字段声明与 S2/S4/K5 需要 Adapter 仓先把当前未提交的观察/空间工作提交；δ 的 P3 一次性顺序合同按方案要求先确认。本轮停止于此并记录阻塞，不修改 Adapter 仓。
 - 2026-11-21 γ 解除阻塞：Adapter A0–A7（含观察/空间/滚动导航）已提交。`session-runtime.test.ts` 新增用例验证 `createSessionRuntime` 内 `initialize` → 环境身份读取（测试注入 dimension，用于观察顺序）→ `spatialFor` 的顺序。`session-service` 在创建租约前仍会解析一次；未 initialize 的 Minecraft 此时返回 `undefined`，最终解析发生在 initialize 之后，生产装配顺序与真实脚位锚点待实服 E2/E4 确认。Adapter 侧 `spatialFor` 的脚位相对窗界由 A3 模块测试覆盖；`readWindow` 的覆盖缺口由空间读取测试覆盖（陈旧证据折叠为 `unobserved`，该分支尚无测试）。S4/K5 Adapter 侧已实现。
 - 2026-11-21 实施 γ1（K4）。会话级账本记录 Agent 已成功读取的精确 Skill 契约；每次 Model Call 的 `runtime_context` 尾部注入一个有界 signal（最多 8 项、精确 SkillRef + ≤300 字符签名、按精确契约去重、最近在前）。P2、S3 待推进。
+- 2026-11-21 实施 γ2（P2）。每次 Model Call 前异步读取一次有界 worldState 事实与执行状态，按 Adapter 声明的槽位映射渲染 ≤600 token 的 facts-only 快照；字段缺失不伪造，provider 失败只报告 availability。Adapter 字段声明与实服证据在同一 P2 批次的 Adapter 提交中记录。
 
 ---
 
@@ -381,7 +382,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
-| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4 已完成；P2、S3 自身事实优先待推进 |
+| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4 已完成；P2 核心实现完成，Adapter 声明在同一批次后续提交；S3 待推进 |
 | δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；动作连贯性批次三 A7a/A7b/A7c 已完成（Adapter `2aa45be`、`9126c03`、`d54c073`；E4 A7-only 7/0），跨混合移动类型的单一控制租约仍为遗留；P3 是一次性顺序的公开合同变更，方案要求先确认 |
 
 ### 7.7 批次记录
@@ -678,3 +679,46 @@ Code Review (K4)
 - 子代理委派在子会话中构建自己的资源工具，不写入父会话账本；父会话不会得到子会话读取的契约签名。若需要，可后续把父账本注入委派工具，属于跨会话边界变更。
 - 去重键为精确 `SkillRef`（namespace/skillId/version/contentHash），比「按 contentHash」更严格；同一哈希的不同版本各占一项。
 - 段是单个 signal，若尾部预算不足会被整体丢弃；这是上下文选择器的既有行为，不改变历史预算。
+
+#### γ2（2026-11-21）：P2 有界状态快照
+
+**实际修改。**
+
+- `StateSnapshotDeclaration`（`AdapterEnvironmentFacts.stateSnapshot`）：Adapter 声明自身 world subject 与通用槽位（position/dimension/health/food/held/inventory/nearby）到自身属性名的映射；未声明时 Core 退化为通用事实列表，未映射的槽位不显示、不伪造。
+- `packages/core/src/extensions/state-snapshot.ts`：每次 Model Call 前异步读取一次有界 worldState 事实（limit 12、250 ms 上限）和会话执行状态（运行中最多 5 条、最近 3 条结论）；按默认保守 estimator 估算 ≤600 token，超限追加截断标记；世界事实带 `observedAt`（缺失时标为 `recordedAt`），执行项带 `observedAt`（执行记录的 `updatedAt`）；段头带 `online`（online/offline/unknown）。声明了 `selfSubject` 时，缺少自身事实的槽位省略，不借用其他 subject 的值；provider 或执行存储不可读时只追加 availability 行，不阻塞构建。
+- `context-request-builder` 的 `signals` 解析器改为可异步，`AgentRunResolutionInput.signal` 传递本次构建的取消信号；运行时的 `stateSnapshot` 选项在启动期校验声明形状。
+- `packages/core/src/extensions/world-facts.ts`：提取 subject/property/value/observedAt 读取助手，`world__status` 与新快照共用同一投影语义。
+- Composition 始终传入 `stateSnapshot`：`online` 由 Adapter 健康状态映射（ready=online、connecting=unknown、其余=offline），声明仅在 Adapter 提供时传入。
+- 测试：渲染（槽位顺序、自身优先且不跨 subject、缺失字段、无声明回退、token 上限、online 三态、截断、空段、recordedAt 回退）；异步读取（成功、provider 失败、执行列表失败、查询抛错/各阶段取消）；运行时与组合接线（真实 `createMindRuntimeInst` 与 `createSessionRuntime` 路径、连续两次 Model Call 读取到新事实）；world-facts 助手与启动期校验的负向用例。
+
+**验证。**
+
+- `node --test packages/core/test/extensions/state-snapshot.test.ts packages/core/test/extensions/world-facts.test.ts packages/core/test/runtime/state-snapshot-context.test.ts packages/core/test/agent/context-request-builder.test.ts`：37/37 通过。
+- `node --test packages/composition/test/session-runtime.test.ts`：8/8 通过。
+- `npm test -w @ludens/core`：2211/2211 通过；`@ludens/composition`：775/775 通过。
+- `npm run typecheck`（core、composition）：通过。
+- 覆盖率（定向）：`state-snapshot.ts` 100% 行 / 96.39% 分支 / 100% 函数；`world-facts.ts` 100% / 100% / 100%。
+
+**评审。**
+
+```text
+Code Review (P2)
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: new shared declaration, runtime option and async signal seam across Core and Composition
+- Review rounds: 2
+- Findings fixed: 13
+- Remaining findings: none blocking (documented residuals below)
+- Final result: PASS
+```
+
+- 第 1 轮（Standards + Spec + `codebase-design`）：修复 token/字符预算混用、慢 provider「不阻塞」的过度声明、各阶段取消检查缺失、自身 subject 缺事实时借用其他 subject、availability 行超出预算、执行项缺少 `observedAt`、online 被声明门控且与连接状态混淆、槽位集合双份定义、缺少启动期校验负向用例与 `world-facts` 覆盖率、缺少异步 signal 与连续两次调用读取新事实的测试。
+- 第 2 轮：确认上述修复；token 估算未按 provider 上报值校准、`nearby` 的 N 由 Adapter 聚合事实负责等按遗留记录。
+
+**遗留 / 待验证。**
+
+- Adapter 的 `stateSnapshot` 字段声明与实服证据属于同一 P2 批次的 Adapter 提交。
+- ≤600 token 使用核心的默认保守 estimator；未使用 provider 上报的 token 计数校准。
+- 每次 Model Call 一次有界 worldState 查询（250 ms 上限）；执行/在线读取为本地读取并逐阶段检查取消。
+- nearby 是 Adapter 提供的单个有界聚合事实（Adapter 提交的声明负责其 N）；Core 只按通用值上限截断。
+- 快照只陈述事实，不排序目标、不建议行动，也不改变历史预算。

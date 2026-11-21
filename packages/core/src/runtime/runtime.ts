@@ -19,14 +19,15 @@ import type {
 } from "@ludens/core/protocol/message.ts";
 import { MAX_PROJECTION_ENTRIES } from "@ludens/core/context/projection.ts";
 import { createProjectionDecisionStore } from "@ludens/core/context/projection-decisions.ts";
-import type {
-  ContextEngine,
-  ContextFocus,
-  ContextPorts,
-  ContextProjectionDecisionStore,
-  ContextPromptSource,
-  ContextRetrievalPlan,
-  ContextSignal,
+import {
+  STATE_SNAPSHOT_FIELDS,
+  type ContextEngine,
+  type ContextFocus,
+  type ContextPorts,
+  type ContextProjectionDecisionStore,
+  type ContextPromptSource,
+  type ContextRetrievalPlan,
+  type ContextSignal,
 } from "@ludens/core/context/types.ts";
 import {
   createContextArtifactAccess,
@@ -130,6 +131,7 @@ import {
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
+import { readStateSnapshotSignal } from "@ludens/core/extensions/state-snapshot.ts";
 import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
 import { createHookManager } from "@ludens/core/hooks/manager.ts";
 import type { HookManager } from "@ludens/core/hooks/types.ts";
@@ -1091,6 +1093,63 @@ function assertJournal(value: unknown, label: string): void {
   assertMethods(value, label, JOURNAL_METHODS);
 }
 
+const STATE_SNAPSHOT_FIELD_SET = new Set<string>(STATE_SNAPSHOT_FIELDS);
+
+function validateStateSnapshotOptions(value: unknown): void {
+  if (!isRecord(value)) {
+    throw invalidConfiguration("stateSnapshot must be an object");
+  }
+  if (value.online !== undefined && typeof value.online !== "function") {
+    throw invalidConfiguration("stateSnapshot.online must be a function");
+  }
+  const declaration = value.declaration;
+  if (declaration === undefined) {
+    return;
+  }
+  if (!isRecord(declaration)) {
+    throw invalidConfiguration("stateSnapshot.declaration must be an object");
+  }
+  for (const key of Object.keys(declaration)) {
+    if (key !== "selfSubject" && key !== "fields") {
+      throw invalidConfiguration(
+        `stateSnapshot.declaration.${key} is not supported`
+      );
+    }
+  }
+  const self = declaration.selfSubject;
+  if (self !== undefined) {
+    if (
+      !isRecord(self) ||
+      (self.kind !== "entity" && self.kind !== "object") ||
+      !isNonEmptyString(self.id)
+    ) {
+      throw invalidConfiguration(
+        "stateSnapshot.declaration.selfSubject must be an entity or object id"
+      );
+    }
+  }
+  const fields = declaration.fields;
+  if (fields !== undefined) {
+    if (!isRecord(fields)) {
+      throw invalidConfiguration(
+        "stateSnapshot.declaration.fields must be an object"
+      );
+    }
+    for (const [slot, property] of Object.entries(fields)) {
+      if (!STATE_SNAPSHOT_FIELD_SET.has(slot)) {
+        throw invalidConfiguration(
+          `stateSnapshot.declaration.fields.${slot} is not a known slot`
+        );
+      }
+      if (!isNonEmptyString(property)) {
+        throw invalidConfiguration(
+          `stateSnapshot.declaration.fields.${slot} must be a property name`
+        );
+      }
+    }
+  }
+}
+
 function validateOptions(input: unknown): MindRuntimeInstOptions {
   if (!isRecord(input)) {
     throw invalidConfiguration("runtime options must be an object");
@@ -1149,6 +1208,10 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
         "tools.defaultTimeoutMs must be a positive integer"
       );
     }
+  }
+
+  if (input.stateSnapshot !== undefined) {
+    validateStateSnapshotOptions(input.stateSnapshot);
   }
 
   const context = input.context;
@@ -5508,12 +5571,34 @@ export function createMindRuntimeInst(
                   composition.workspace.limits
                 );
           },
-          signals: (resolution) => {
+          signals: async (resolution) => {
             const usage = composition.skillUsage.signal(
               resolution.sessionId,
               clock(),
             );
-            return usage === undefined ? signals : [...signals, usage];
+            const snapshotOptions = options.stateSnapshot;
+            const snapshot = await readStateSnapshotSignal({
+              service: composition.extensions ?? undefined,
+              executions: () =>
+                options.storage.read(async (stores) =>
+                  stores.sessions.listExecutions(resolution.sessionId)
+                ),
+              now: clock(),
+              ...(snapshotOptions?.declaration === undefined
+                ? {}
+                : { declaration: snapshotOptions.declaration }),
+              ...(snapshotOptions?.online === undefined
+                ? {}
+                : { online: snapshotOptions.online }),
+              ...(resolution.signal === undefined
+                ? {}
+                : { signal: resolution.signal }),
+            });
+            return [
+              ...signals,
+              ...(usage === undefined ? [] : [usage]),
+              ...(snapshot === undefined ? [] : [snapshot]),
+            ];
           },
           ...(profile.reasoning === undefined
             ? {}

@@ -160,6 +160,51 @@ test("adapter builds through the engine with caller-owned inputs", async () => {
   }
 });
 
+test("an async signal resolver receives the build signal", async () => {
+  const harness = await createAgentHarness({
+    responses: [textResponse("done")],
+    trigger: { type: "user_input", content: "hello" },
+  });
+  try {
+    const seen: Array<AbortSignal | undefined> = [];
+    const results: ContextBuildResult[] = [];
+    const builder = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: "engine-model",
+      profile,
+      trigger: harness.turn.trigger,
+      signals: async (input) => {
+        seen.push(input.signal);
+        return [{ id: "async", kind: "event", summary: "ready", createdAt: 1 }];
+      },
+      generateModelCallId: () => "mcall_async",
+      onBuild: (result) => {
+        results.push(result);
+      },
+    });
+    const controller = new AbortController();
+    const request = await builder.build(
+      {
+        ...runInputOf(harness, {
+          ...harness.budget,
+          maxOutputTokens: 64,
+        }),
+        tools: [tool],
+      },
+      controller.signal
+    );
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0] !== undefined);
+    assert.ok(results[0]?.selectedEntryIds.includes("signal:async"));
+    assert.match(
+      request.messages.map((message) => message.content ?? "").join("\n"),
+      /Signal \[event\]: ready/
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
 test("adapter resolves the model and profile per run", async () => {
   const harness = await createAgentHarness({
     responses: [textResponse("done")],

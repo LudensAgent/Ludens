@@ -25,7 +25,10 @@ import {
 } from "@ludens/gridworld-adapter";
 import type { BaseImplementationIdentity } from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelResponse } from "@ludens/core/protocol";
+import type {
+  ModelRequest,
+  ModelResponse,
+} from "@ludens/core/protocol";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
@@ -415,6 +418,111 @@ describe("createSessionRuntime", () => {
             "identity",
             "spatialFor:overworld",
           ]);
+        } finally {
+          await handle.close();
+        }
+      },
+      { ...WORLD, generation: "gen-1" }
+    );
+  });
+
+  it("passes the adapter state snapshot declaration into the runtime context", async () => {
+    await withRuntime(
+      async (input) => {
+        const requests: ModelRequest[] = [];
+        const host: GameAdapterHost = Object.create(input.host);
+        host.readEnvironmentIdentity = async () => ({
+          ...(await input.host.readEnvironmentIdentity()),
+          dimension: "overworld",
+          stateSnapshot: {
+            selfSubject: { kind: "object", id: "gridworld:agent" },
+            fields: { position: "self.position" },
+          },
+        });
+        const openLease = input.host.openLease.bind(input.host);
+        host.openLease = (binding) => {
+          const raw = openLease(binding);
+          return {
+            ...raw,
+            gameAdapterPort: {
+              ...raw.gameAdapterPort,
+              getResourceProviders: () => [
+                {
+                  id: "gridworld-state",
+                  kind: "worldState" as const,
+                  scope: "general" as const,
+                  async getCurrentState() {
+                    return {
+                      entries: [
+                        {
+                          id: "self-position",
+                          type: "state" as const,
+                          source: "world" as const,
+                          title:
+                            "object gridworld:agent · self.position",
+                          content:
+                            "object gridworld:agent · self.position: {x: 2, y: 1}",
+                          createdAt: 1_000,
+                          provenance: "source" as const,
+                          freshness: "recent" as const,
+                          metadata: {
+                            subject: {
+                              kind: "object",
+                              objectId: "gridworld:agent",
+                            },
+                            property: {
+                              namespace: "gridworld",
+                              name: "self.position",
+                            },
+                            freshness: { verifiedAt: 1_000 },
+                          },
+                        },
+                      ],
+                      references: [],
+                      completeness: "complete" as const,
+                      issues: [],
+                      truncated: false,
+                    };
+                  },
+                },
+              ],
+            },
+          };
+        };
+        const handle = await createSessionRuntime({
+          ...input,
+          host,
+          leaseManager: createLeaseManager(host),
+          model: {
+            id: "recording",
+            async generate(request) {
+              requests.push(request);
+              return {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "recording", model: "fast-model" },
+              };
+            },
+          },
+        });
+        try {
+          await handle.runtime.run({
+            trigger: { type: "user_input", content: "observe the state" },
+          });
+          const context = (requests[0]?.messages ?? [])
+            .filter((message) =>
+              (message.content ?? "").includes("<runtime_context>")
+            )
+            .map((message) => message.content ?? "")
+            .join("\n");
+          assert.match(
+            context,
+            /Runtime state snapshot \(facts only; online: online\)\./
+          );
+          assert.match(
+            context,
+            /- position: \{x: 2, y: 1\} \(observedAt 1000\)/
+          );
         } finally {
           await handle.close();
         }

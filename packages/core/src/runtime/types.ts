@@ -4,6 +4,7 @@ import type {
   ContextPorts,
   ContextPromptSource,
   ContextSignal,
+  StateSnapshotDeclaration,
 } from "@ludens/core/context/types.ts";
 import type { ContextArtifactAccess } from "@ludens/core/context-state/types.ts";
 import type {
@@ -450,6 +451,15 @@ export interface MindRuntimeObservabilityOptions {
  *
  * The runtime never closes borrowed storage, providers, ports, or sinks.
  */
+export interface MindRuntimeStateSnapshotOptions {
+  readonly declaration?: StateSnapshotDeclaration;
+  /**
+   * Whether the adapter is currently observing: true online, false offline,
+   * undefined unknown (for example while connecting).
+   */
+  readonly online?: () => boolean | undefined | Promise<boolean | undefined>;
+}
+
 export interface MindRuntimeInstOptions {
   /** Borrowed model provider used by the single AgentLoop. */
   model: ModelProvider;
@@ -469,6 +479,13 @@ export interface MindRuntimeInstOptions {
    * existing dynamic-context budget and never replace caller signals.
    */
   runObservations?: MindRuntimeRunObservationSource;
+
+  /**
+   * P2: bounded, facts-only state snapshot for each Model Call. The adapter's
+   * declaration maps the supported fields; absent fields are omitted. The
+   * runtime reads already-committed world facts and execution status only.
+   */
+  stateSnapshot?: MindRuntimeStateSnapshotOptions;
 
   /** Event sources, wakeup policy and ingress diagnostics. */
   events?: MindRuntimeEventOptions;

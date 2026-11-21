@@ -85,7 +85,11 @@ export interface ContextAgentRequestBuilderOptions {
    * read a versioned workspace snapshot before each Model Call.
    */
   focus?: AsyncResolvable<ContextFocus>;
-  signals?: Resolvable<ContextSignal[]>;
+  /**
+   * Dynamic signals may be read per Model Call (for example a bounded state
+   * snapshot). The resolver must return facts, not goals or actions.
+   */
+  signals?: AsyncResolvable<ContextSignal[]>;
   retrievalPlan?: Resolvable<ContextRetrievalPlan>;
 
   /**
@@ -286,14 +290,17 @@ export function createContextAgentRequestBuilder(
 
   return {
     async build(input, signal?: AbortSignal) {
-      // Resolvers observe only Run-stable fields. The tool snapshot changes
-      // between Model Calls and must not influence the Run's configuration.
+      // Resolvers observe only Run-stable fields; `signals` may additionally
+      // read per-call facts and use the build signal. The tool snapshot
+      // changes between Model Calls and must not influence the Run's
+      // configuration.
       const resolutionInput: AgentRunResolutionInput = {
         sessionId: input.sessionId,
         turnId: input.turnId,
         runId: input.runId,
         reasoningMode: input.reasoningMode,
         budget: input.budget,
+        ...(signal === undefined ? {} : { signal }),
       };
       const profile = resolve(options.profile, resolutionInput);
       if (
@@ -323,7 +330,10 @@ export function createContextAgentRequestBuilder(
         turnId: input.turnId,
         runId: input.runId,
       };
-      const signals = resolve(options.signals ?? [], resolutionInput);
+      const signals = await resolveAsync(
+        options.signals ?? [],
+        resolutionInput
+      );
       const focus = await resolveAsync(
         options.focus ?? {},
         resolutionInput
