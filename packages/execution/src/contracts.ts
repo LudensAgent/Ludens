@@ -114,6 +114,28 @@ export interface AdapterValidationRequest {
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Read-only pre-admission input validation. The Adapter checks the same inputs
+ * its invoke path would reject, without invoking, allocating an operation,
+ * reserving an effect, or changing state.
+ */
+export interface AdapterInputValidationRequest {
+  readonly implementation: BaseImplementationIdentity;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface AdapterInputValidationIssue {
+  /** Field path relative to the Skill inputs, for example `inputs.target`. */
+  readonly path: string;
+  readonly message: string;
+}
+
+export interface AdapterInputValidationResult {
+  readonly valid: boolean;
+  readonly issues: readonly AdapterInputValidationIssue[];
+}
+
 export interface AdapterValidationResult {
   readonly valid: boolean;
   readonly summary: string;
@@ -285,6 +307,16 @@ export interface SkillAdapterPort {
   validate?(
     request: AdapterValidationRequest,
   ): Promise<AdapterValidationResult>;
+
+  /**
+   * Optional read-only input check before admission. It must not invoke the
+   * implementation, allocate an operation, reserve effects or write state;
+   * the admitted path still validates again before side effects. Omitting it
+   * means L6 contract validation is the only pre-admission check.
+   */
+  validateInputs?(
+    request: AdapterInputValidationRequest,
+  ): Promise<AdapterInputValidationResult>;
 
   /** Reconciliation lookup for an operation whose outcome was unknown. */
   getOperationStatus?(

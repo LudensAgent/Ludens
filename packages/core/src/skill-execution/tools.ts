@@ -1,12 +1,15 @@
 import type {
+  FixedExecutionDescription,
   ResolveResult,
 } from "@ludens/capabilities/resolution";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
   SkillExecutionError,
+  type SkillAdapterPort,
 } from "@ludens/execution";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
+import { isRecord } from "@ludens/core/protocol/guards.ts";
 import { deriveIdempotencyKey } from "@ludens/core/execution/journal.ts";
 import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handler.ts";
 import type {
@@ -50,6 +53,67 @@ function inputDiagnosticSuffix(
   return first === undefined
     ? ""
     : ` at ${first.path}: ${first.message}`;
+}
+
+/**
+ * Read-only Adapter input check before any execution id or material exists.
+ * Only a base root can be validated here; a derived root's child inputs are
+ * computed during interpretation. A rejection is a synchronous input error
+ * and does not reserve an execution.
+ */
+async function validateAdapterInputs(
+  adapter: SkillAdapterPort,
+  description: FixedExecutionDescription,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (adapter.validateInputs === undefined) {
+    return;
+  }
+  const root = description.root;
+  const rootNode = description.nodes.find(
+    (node) =>
+      node.ref.namespace === root.namespace &&
+      node.ref.skillId === root.skillId &&
+      node.ref.version === root.version &&
+      node.ref.contentHash === root.contentHash,
+  );
+  if (rootNode === undefined) {
+    throw new ExecutionError(
+      "invalid_input",
+      "the fixed execution closure does not contain its root Skill",
+    );
+  }
+  if (rootNode.kind !== "base") {
+    return;
+  }
+  const inputs = description.inputs;
+  if (!isRecord(inputs)) {
+    return;
+  }
+  const result = await adapter.validateInputs({
+    implementation: {
+      registrationId: rootNode.base.registrationId,
+      providerRegistrationRevision:
+        rootNode.base.providerRegistrationRevision,
+      bindingKey: rootNode.base.implementation.bindingKey,
+      implementationId: rootNode.base.implementation.implementationId,
+      implementationVersion:
+        rootNode.base.implementation.implementationVersion,
+    },
+    inputs,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  if (result.valid) {
+    return;
+  }
+  const first = result.issues[0];
+  throw new ExecutionError(
+    "invalid_input",
+    first === undefined
+      ? "the Adapter rejected the Skill inputs"
+      : `the Adapter rejected inputs at ${first.path}: ${first.message}`,
+    { details: { issues: result.issues.slice(0, 8) } },
+  );
 }
 
 function resolutionError(result: ResolutionFailure): ExecutionError {
@@ -198,6 +262,9 @@ export function createSkillExecutionTools(
       }
       return idempotencyKey;
     }
+    // A duplicate request reuses the admitted execution; only a new request
+    // runs the read-only Adapter check before material and P6 admission.
+    await validateAdapterInputs(options.adapter, resolved.description, signal);
     const material = createExecutionMaterial({
       materialRef,
       sessionId: request.sessionId,
