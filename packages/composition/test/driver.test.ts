@@ -720,6 +720,34 @@ describe("Session Driver", () => {
     }
   });
 
+  it("does not mark the brief delivered when the opening Run is interrupted", async () => {
+    let modelStarted: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      modelStarted = resolve;
+    });
+    const fx = await fixture({
+      model: () => ({
+        id: "hanging-opening",
+        generate: () => {
+          modelStarted();
+          return new Promise<ModelResponse>(() => undefined);
+        },
+      }),
+    });
+    try {
+      await started(fx, spec({ brief: { goal: { description: "Explore." } } }));
+      await fx.driver.start("session-1", { waitForFirstRun: false });
+      await gate;
+      await fx.service.pause("session-1", { interrupt: true });
+      await fx.driver.stop("session-1", { timeoutMs: 1_000 });
+      const state = await fx.service.get("session-1");
+      assert.equal(state?.phase, "paused");
+      assert.equal(state?.briefDelivered, false);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("stops re-injecting the goal after the Agent closes the Workspace", async () => {
     const fx = await fixture();
     try {

@@ -215,6 +215,75 @@ test("bounded wait returns a terminal snapshot and skips unknown", async () => {
   const result = await handler({}, handlerContext());
   assert.equal(result.status, "completed");
   assert.equal(result.metadata?.executionStatus, "completed");
+
+  const persistentUnknown = snapshot("unknown", {
+    summary: "outcome could not be confirmed at frontier",
+  });
+  const { runtime: unknownRuntime } = fakeRuntime(
+    async () => acceptedResult(snapshot("running")),
+    async () => persistentUnknown
+  );
+  const unknownHandler = createLongRunningToolHandler({
+    runtime: unknownRuntime,
+    toolName: "test__long",
+    terminalWaitMs: 60,
+  });
+  const unknownOut = await unknownHandler({}, handlerContext());
+  assert.equal(unknownOut.status, "failed");
+  assert.equal(unknownOut.metadata?.executionStatus, "unknown");
+  assert.equal(unknownOut.metadata?.errorCode, "execution_start_unknown");
+  assert.match(unknownOut.content, /outcome could not be confirmed at frontier/);
+
+  const earlyExitCases: ReadonlyArray<{
+    readonly name: string;
+    readonly secondPoll: () => Promise<ExecutionSnapshot>;
+    readonly abortAfterFirst?: boolean;
+  }> = [
+    {
+      name: "abort after unknown",
+      secondPoll: async () => persistentUnknown,
+      abortAfterFirst: true,
+    },
+    {
+      name: "status throw after unknown",
+      secondPoll: async () => {
+        throw new ExecutionError("unsupported", "transient failure");
+      },
+    },
+    {
+      name: "poll timeout after unknown",
+      secondPoll: () => new Promise<ExecutionSnapshot>(() => undefined),
+    },
+  ];
+  for (const entry of earlyExitCases) {
+    const controller = new AbortController();
+    let polls = 0;
+    const { runtime: caseRuntime } = fakeRuntime(
+      async () => acceptedResult(snapshot("running")),
+      async () => {
+        polls += 1;
+        if (polls === 1) {
+          if (entry.abortAfterFirst === true) {
+            controller.abort();
+          }
+          return persistentUnknown;
+        }
+        return entry.secondPoll();
+      }
+    );
+    const out = await createLongRunningToolHandler({
+      runtime: caseRuntime,
+      toolName: "test__long",
+      terminalWaitMs: 90,
+    })({}, handlerContext({ signal: controller.signal }));
+    assert.equal(out.status, "failed", entry.name);
+    assert.equal(out.metadata?.executionStatus, "unknown", entry.name);
+    assert.match(
+      out.content,
+      /outcome could not be confirmed at frontier/,
+      entry.name
+    );
+  }
 });
 
 test("bounded wait returns the accepted snapshot on deadline, abort, or read failure", async () => {

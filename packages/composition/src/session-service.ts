@@ -109,7 +109,10 @@ import {
 } from "@ludens/composition/wakeups";
 import type { ContextSignal } from "@ludens/core/context";
 import type { GameSignal } from "@ludens/core/events";
-import type { MindRuntimeRunInput } from "@ludens/core/runtime";
+import {
+  isMindRuntimeError,
+  type MindRuntimeRunInput,
+} from "@ludens/core/runtime";
 import type { ModeChangeRecord } from "@ludens/core/reasoning";
 import {
   createFileWorkingContextPersistence,
@@ -511,6 +514,24 @@ export function createSessionService(
   const clock = options.clock ?? Date.now;
   const states =
     options.states ?? createSessionStateStore({ dataDir: options.dataDir });
+  const stateLocks = new Map<string, Promise<unknown>>();
+  const withStateLock = <T>(
+    sessionKey: string,
+    task: () => Promise<T>
+  ): Promise<T> => {
+    const previous = stateLocks.get(sessionKey) ?? Promise.resolve();
+    const run = previous.then(task, task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined
+    );
+    stateLocks.set(sessionKey, settled);
+    return run.finally(() => {
+      if (stateLocks.get(sessionKey) === settled) {
+        stateLocks.delete(sessionKey);
+      }
+    });
+  };
   const live = new Map<string, LiveSession>();
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
@@ -1443,28 +1464,66 @@ export function createSessionService(
 
   const waitForRunToFinish = async (
     session: LiveSession,
-    interrupt: boolean
+    interrupt: boolean,
+    reason = "operator_pause"
   ): Promise<void> => {
     const sessionId = session.handle.sessionId;
     const deadline = clock() + pauseTimeoutMs;
+    const interrupted = new Set<string>();
     for (;;) {
       const status = await runtimeOf(session).getSessionStatus(sessionId);
       if (status.activeRun === undefined) {
         return;
       }
-      if (interrupt) {
-        await runtimeOf(session).interruptRun(
-          sessionId,
-          status.activeRun.runId,
-          "operator_pause"
-        );
-      } else if (clock() >= deadline) {
+      const remaining = deadline - clock();
+      if (remaining <= 0) {
         throw new SessionServiceError(
           "run_active",
           `session ${session.handle.sessionId} still has an active Run`
         );
       }
-      await sleep(10);
+      if (interrupt && !interrupted.has(status.activeRun.runId)) {
+        interrupted.add(status.activeRun.runId);
+        // `interruptRun` aborts synchronously and then awaits Run completion.
+        // Poll in bounded 10 ms slices so `deadline` is enforced without
+        // leaving a long deadline timer pending after fast interrupts.
+        let interruptError: unknown;
+        const interruptDone = runtimeOf(session)
+          .interruptRun(sessionId, status.activeRun.runId, reason)
+          .catch((error: unknown) => {
+            interruptError = error;
+          });
+        while (clock() < deadline) {
+          let sliceTimer: ReturnType<typeof setTimeout> | undefined;
+          const sliceWait =
+            options.sleep !== undefined
+              ? sleep(Math.min(10, Math.max(1, deadline - clock())))
+              : new Promise<void>((resolve) => {
+                  sliceTimer = setTimeout(
+                    resolve,
+                    Math.min(10, Math.max(1, deadline - clock()))
+                  );
+                });
+          try {
+            const outcome = await Promise.race([
+              interruptDone.then(() => "done" as const),
+              sliceWait.then(() => "tick" as const),
+            ]);
+            if (interruptError !== undefined) {
+              throw interruptError;
+            }
+            if (outcome === "done") {
+              break;
+            }
+          } finally {
+            if (sliceTimer !== undefined) {
+              clearTimeout(sliceTimer);
+            }
+          }
+        }
+        continue;
+      }
+      await sleep(Math.min(10, Math.max(1, remaining)));
     }
   };
 
@@ -1703,10 +1762,13 @@ export function createSessionService(
       const session = requireLive(sessionKey);
       await waitForRunToFinish(session, pauseOptions.interrupt === true);
       await suspendRuntime(session);
-      const now = clock();
-      return save(record, {
-        phase: "paused",
-        pausedIntervals: [...record.pausedIntervals, { from: now }],
+      return withStateLock(sessionKey, async () => {
+        const latest = await recordFor(sessionKey);
+        const now = clock();
+        return save(latest, {
+          phase: "paused",
+          pausedIntervals: [...latest.pausedIntervals, { from: now }],
+        });
       });
     },
 
@@ -1796,19 +1858,54 @@ export function createSessionService(
     },
 
     async stop(sessionKey) {
-      const record = await recordFor(sessionKey);
-      if (record.phase === "stopped") {
-        return record;
+      const initial = await recordFor(sessionKey);
+      if (initial.phase === "stopped" && !live.has(sessionKey)) {
+        return initial;
       }
-      const stopping = await save(record, { phase: "stopping" });
+      await withStateLock(sessionKey, async () => {
+        const current = await recordFor(sessionKey);
+        return save(current, { phase: "stopping" });
+      });
       const session = live.get(sessionKey);
+      let stopIssue: string | undefined;
       if (session !== undefined) {
-        await runtimeOf(session).closeSession(session.handle.sessionId);
-        await closeRuntime(session);
+        try {
+          await waitForRunToFinish(session, true, "operator_stop");
+          try {
+            await runtimeOf(session).closeSession(session.handle.sessionId);
+          } catch (error) {
+            if (isMindRuntimeError(error) && error.code === "session_busy") {
+              // An unresolved external execution keeps the core Session open
+              // for audit/recovery facts, while operator stop still releases
+              // the live runtime and marks the Session stopped.
+              stopIssue = errorText(error);
+            } else {
+              throw error;
+            }
+          }
+          await closeRuntime(session);
+        } catch (error) {
+          await closeRuntime(session).catch(() => undefined);
+          modeDecisions.delete(session.handle.sessionId);
+          live.delete(sessionKey);
+          await withStateLock(sessionKey, async () => {
+            const latest = await recordFor(sessionKey);
+            return recordFailure(latest, error);
+          });
+          throw error;
+        }
         modeDecisions.delete(session.handle.sessionId);
         live.delete(sessionKey);
       }
-      return save(stopping, { phase: "stopped" });
+      return withStateLock(sessionKey, async () => {
+        const latest = await recordFor(sessionKey);
+        return save(
+          latest,
+          stopIssue === undefined
+            ? { phase: "stopped", lastError: undefined }
+            : { phase: "stopped", lastError: stopIssue }
+        );
+      });
     },
 
     async restore(sessionKey) {
@@ -2153,12 +2250,17 @@ export function createSessionService(
     },
 
     async recordRunFinished(sessionKey) {
-      const record = await recordFor(sessionKey);
-      // A finished Run is the last point at which the Session is known to
-      // have been online and observing. Later offline intervals start here,
-      // so facts observed during the Run stay current until re-observation.
-      const at = clock();
-      await states.save(recordedAt(record, { lastRunEndedAt: at }, at));
+      await withStateLock(sessionKey, async () => {
+        const record = await recordFor(sessionKey);
+        if (record.phase !== "running" && record.phase !== "degraded") {
+          return;
+        }
+        // A finished Run is the last point at which the Session is known to
+        // have been online and observing. Later offline intervals start here,
+        // so facts observed during the Run stay current until re-observation.
+        const at = clock();
+        await states.save(recordedAt(record, { lastRunEndedAt: at }, at));
+      });
       const session = live.get(sessionKey);
       if (session?.learning !== undefined) {
         await session.learning.hub.observe(sessionKey, {
@@ -2212,14 +2314,16 @@ export function createSessionService(
     },
 
     async markOpeningDelivered(sessionKey) {
-      const record = await recordFor(sessionKey);
-      if (!record.briefDelivered) {
-        await states.save({
-          ...record,
-          briefDelivered: true,
-          updatedAt: clock(),
-        });
-      }
+      await withStateLock(sessionKey, async () => {
+        const record = await recordFor(sessionKey);
+        if (!record.briefDelivered) {
+          await states.save({
+            ...record,
+            briefDelivered: true,
+            updatedAt: clock(),
+          });
+        }
+      });
     },
 
     async close() {

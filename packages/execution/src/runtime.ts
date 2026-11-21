@@ -461,7 +461,15 @@ function summaryFor(material: ExecutionMaterial): string {
     return `Skill execution ${material.executionId ?? ""} was cancelled.`;
   }
   if (report.status === "unknown") {
-    return `Skill execution ${material.executionId ?? ""} outcome is unknown.`;
+    const detail =
+      report.error === undefined
+        ? ""
+        : boundedFailureDetail(report.error.message);
+    return report.error === undefined
+      ? `Skill execution ${material.executionId ?? ""} outcome is unknown.`
+      : `Skill execution ${material.executionId ?? ""} outcome is unknown: ${
+          report.error.code
+        }${detail.length === 0 ? "" : `: ${detail}`}.`;
   }
   return `Skill execution ${material.executionId ?? ""} is ${report.status}.`;
 }

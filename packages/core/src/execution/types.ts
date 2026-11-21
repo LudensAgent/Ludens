@@ -279,6 +279,11 @@ export interface ExternalExecutionEvent {
   type: ExternalExecutionEventType;
   summary: string;
 
+  /**
+   * Authoritative state for progress/terminal events. On `important_event`, an
+   * `unknown` snapshot marks the execution unconfirmed while known snapshots
+   * are ignored (`ignored_snapshot`) so milestone notices cannot mutate state.
+   */
   snapshot?: ExecutionSnapshot;
   resultRefs?: readonly string[];
 

@@ -66,7 +66,10 @@ export interface SessionDriver {
     sessionKey: string,
     options?: { readonly waitForFirstRun?: boolean }
   ): Promise<void>;
-  stop(sessionKey: string): Promise<void>;
+  stop(
+    sessionKey: string,
+    options?: { readonly timeoutMs?: number }
+  ): Promise<void>;
   /** One deterministic evaluation, used by tests and by the timer. */
   tick(sessionKey: string): Promise<void>;
   /** Wakes a fast Run to report a standing-order result (reflex). */
@@ -251,7 +254,10 @@ export function createSessionDriver(
       if (opening !== null) {
         try {
           const runStatus = await runOnce(sessionKey, opening);
-          if (runStatus !== "failed") {
+          if (
+            runStatus === "completed" ||
+            runStatus === "budget_exhausted"
+          ) {
             await options.service.markOpeningDelivered(sessionKey);
           }
         } catch (error) {
@@ -549,7 +555,7 @@ export function createSessionDriver(
       }
       await tick(sessionKey);
     },
-    async stop(sessionKey) {
+    async stop(sessionKey, stopOptions) {
       const state = sessions.get(sessionKey);
       if (state === undefined) {
         return;
@@ -563,7 +569,26 @@ export function createSessionDriver(
       state.unsubscribeObserver = undefined;
       state.unsubscribeReflex?.();
       state.unsubscribeReflex = undefined;
-      await state.running;
+      if (state.running === undefined) {
+        return;
+      }
+      if (stopOptions?.timeoutMs === undefined) {
+        await state.running;
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          state.running.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(0, stopOptions.timeoutMs!));
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
     },
     tick,
     async notifyReflexResult(sessionKey) {

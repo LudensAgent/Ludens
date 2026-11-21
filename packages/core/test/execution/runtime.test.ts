@@ -4398,3 +4398,83 @@ test("recovery reports a stale reconciliation without counting it", async () => 
     5
   );
 });
+
+test("unknown status snapshots preserve their adapter summary in getStatus", async () => {
+  const { runtime } = createRuntime({
+    statusImpl: async (executionId) => ({
+      kind: "known",
+      snapshot: {
+        executionId,
+        status: "unknown",
+        revision: 2,
+        observedAt: 2_000,
+        summary: "adapter lost post-state after movement",
+      },
+    }),
+  });
+  await runtime.start(request(), access);
+  const current = await runtime.getStatus("exec_1", access);
+  assert.equal(current.status, "unknown");
+  assert.match(current.summary, /adapter lost post-state after movement/);
+
+  const report = await runtime.recover({ sessionId: "ses_1" });
+  assert.equal(report.unknown, 1);
+  assert.equal(report.reconciled, 0);
+  assert.equal(
+    report.issues.some((issue) => issue.code === "reconciliation_conflict"),
+    false
+  );
+});
+
+test("important_event records unknown snapshots on open records and ignores them once closed", async () => {
+  const { runtime, port, journal } = createRuntime();
+  await runtime.start(request(), access);
+  port.emit({
+    eventId: "evt_important_unknown",
+    executionId: "exec_1",
+    revision: 2,
+    occurredAt: 2_000,
+    type: "important_event",
+    summary: "Skill execution exec_1 outcome is unknown: post-state lost.",
+    snapshot: {
+      executionId: "exec_1",
+      status: "unknown",
+      observedAt: 2_000,
+      summary: "Skill execution exec_1 outcome is unknown: post-state lost.",
+    },
+  });
+  await flush();
+  const afterUnknown = await journal.get("exec_1");
+  assert.equal(afterUnknown?.knowledge, "unknown");
+  assert.equal(afterUnknown?.lastIssue?.code, "unknown_status");
+  assert.match(afterUnknown?.lastIssue?.message ?? "", /post-state lost/);
+
+  port.emit({
+    eventId: "evt_terminal_done",
+    executionId: "exec_1",
+    revision: 3,
+    occurredAt: 2_500,
+    type: "completed",
+    summary: "done",
+  });
+  await flush();
+  port.emit({
+    eventId: "evt_late_important_unknown",
+    executionId: "exec_1",
+    revision: 4,
+    occurredAt: 3_000,
+    type: "important_event",
+    summary: "late unknown",
+    snapshot: {
+      executionId: "exec_1",
+      status: "unknown",
+      observedAt: 3_000,
+      summary: "late unknown",
+    },
+  });
+  await flush();
+  const afterClosed = await journal.get("exec_1");
+  assert.equal(afterClosed?.knowledge, "known");
+  assert.equal(afterClosed?.lastKnown?.status, "completed");
+  assert.equal(afterClosed?.lastIssue?.code, "ignored_snapshot");
+});

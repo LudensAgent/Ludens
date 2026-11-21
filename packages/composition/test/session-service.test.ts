@@ -3621,4 +3621,230 @@ describe("SessionService", () => {
     });
   });
 
+  it("interrupts an active Run when stopping so the Session reaches stopped", async () => {
+    let modelStarted: () => void = () => undefined;
+    const startedPromise = new Promise<void>((resolve) => {
+      modelStarted = resolve;
+    });
+    let aborted = false;
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "blocking-abortable",
+          generate(_request: unknown, signal?: AbortSignal): Promise<ModelResponse> {
+            modelStarted();
+            return new Promise<ModelResponse>((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  aborted = true;
+                  reject(signal.reason ?? new Error("aborted"));
+                },
+                { once: true }
+              );
+            });
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const runPromise = port.runtime.run({
+          trigger: { type: "user_input", content: "think until interrupted" },
+        });
+        await startedPromise;
+        const stopped = await fx.service.stop("session-1");
+        assert.equal(stopped.phase, "stopped");
+        assert.equal(aborted, true);
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        await runPromise.catch(() => undefined);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("stops cleanly when an unconfirmed execution blocks closeSession", async () => {
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(
+      gridworldBaseDefinitionFor(skill.skillId)
+    );
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "move-unknown",
+            name: "skill__execute",
+            arguments: { skill: skillRef, inputs: { target: "east" } },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "done",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      hostFactory: async ({ module, host }) => {
+        const inner = await module.createHost(
+          host as import("@ludens/composition/adapter-module").AdapterHostInput
+        );
+        const origOpenLease = inner.openLease.bind(inner);
+        const wrapOpenLease = (
+          binding: Parameters<typeof inner.openLease>[0]
+        ): ReturnType<typeof inner.openLease> => {
+          const lease = origOpenLease(binding);
+          return {
+            ...lease,
+            skillAdapterPort: {
+              ...lease.skillAdapterPort,
+              async getBaseImplementation(identity) {
+                const impl =
+                  await lease.skillAdapterPort.getBaseImplementation(identity);
+                if (impl === null) {
+                  return null;
+                }
+                return {
+                  ...impl,
+                  async invoke(request) {
+                    return {
+                      operationId: request.operationId,
+                      status: "unknown",
+                      summary: "post-state unconfirmed",
+                      observedAt: 1_500,
+                      evidence: [],
+                      consumedEffects: [],
+                      effectsKnown: false,
+                    };
+                  },
+                };
+              },
+            },
+          };
+        };
+        return new Proxy(inner, {
+          get(target, prop, receiver) {
+            if (prop === "openLease") {
+              return wrapOpenLease;
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+      modelFor: () =>
+        ({
+          id: "unknown-skill-then-stop",
+          async generate(): Promise<ModelResponse> {
+            return (
+              responses.shift() ?? {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: "fast-model" },
+              }
+            );
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "attempt move" },
+        });
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          const record = await fx.service.get("session-1");
+          const openRefs =
+            record?.coreSessionId === undefined
+              ? []
+              : await fx.stores.sessionStorage.read((stores) =>
+                  stores.sessions.listExecutions(record.coreSessionId!)
+                );
+          if (openRefs.length > 0) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        const stopped = await fx.service.stop("session-1");
+        assert.equal(stopped.phase, "stopped");
+        assert.match(stopped.lastError ?? "", /unresolved external execution/);
+        assert.equal(await fx.service.driverPort("session-1"), null);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+
+    await fixture({
+      hostFactory: async ({ module, host }) => {
+        const inner = await module.createHost(
+          host as import("@ludens/composition/adapter-module").AdapterHostInput
+        );
+        return new Proxy(inner, {
+          get(target, prop, receiver) {
+            if (prop === "shutdown") {
+              return async () => {
+                await inner.shutdown();
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+      modelFor: () =>
+        ({
+          id: "slow-uninterruptible-clock",
+          generate: () =>
+            new Promise<ModelResponse>((resolve) =>
+              setTimeout(() => resolve(stopResponse()), 120)
+            ),
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        let releaseInterrupt: () => void = () => undefined;
+        const hungInterrupt = new Promise<void>((resolve) => {
+          releaseInterrupt = resolve;
+        });
+        const origInterrupt = port.runtime.interruptRun.bind(port.runtime);
+        port.runtime.interruptRun = async (sessionId, runId, reason) => {
+          fx.now.value += 1_000;
+          await hungInterrupt;
+          return origInterrupt(sessionId, runId, reason);
+        };
+        const run = port.runtime
+          .run({ trigger: { type: "user_input", content: "hang cleanup" } })
+          .catch(() => undefined);
+        await waitForActiveRun(fx);
+        await expectServiceCode(
+          () => fx.service.stop("session-1"),
+          "run_active"
+        );
+        const failed = await fx.service.get("session-1");
+        assert.equal(failed?.phase, "failed");
+        assert.equal(await fx.service.driverPort("session-1"), null);
+        releaseInterrupt();
+        await run;
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
 });

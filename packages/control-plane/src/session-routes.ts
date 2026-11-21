@@ -180,21 +180,23 @@ export function createSessionRoutes(
             ).catch(() => undefined);
             throw error;
           }
-          return { status: 200, body: state };
+          return { status: 200, body: publicState(state) };
         }
         if (action === "pause") {
           const body =
             context.body === undefined ? {} : objectBody(context.body);
-          // Service.pause owns the wait/interrupt decision; stopping the
-          // Driver first would wait for the active Run to finish.
+          // Service.pause validates phase/live state and owns the wait or
+          // interrupt decision first; a rejected pause (such as 409 run_active)
+          // must not deactivate the Driver as a side effect.
           const state = await service.pause(sessionKey, {
             interrupt: body["interrupt"] === true,
           });
-          await driver.stop(sessionKey);
+          await driver.stop(sessionKey, { timeoutMs: 5_000 });
+          const finalState = (await service.get(sessionKey)) ?? state;
           void Promise.resolve(
-            options.onSessionState?.(state, "pause")
+            options.onSessionState?.(finalState, "pause")
           ).catch(() => undefined);
-          return { status: 200, body: state };
+          return { status: 200, body: publicState(finalState) };
         }
         if (action === "resume") {
           const state = await service.resume(sessionKey);
@@ -211,17 +213,28 @@ export function createSessionRoutes(
             ).catch(() => undefined);
             throw error;
           }
-          return { status: 200, body: state };
+          return { status: 200, body: publicState(state) };
         }
-        await driver.stop(sessionKey);
-        const state = await service.stop(sessionKey);
-        await Promise.resolve(options.onSessionStopped?.(sessionKey)).catch(
-          () => undefined
-        );
+        // Service.stop marks `stopping` first (fencing Driver ticks and state
+        // writes), interrupts any active Run, and tears down the runtime; the
+        // `finally` block drains any Driver continuation and detaches SSE
+        // observers even if `stop` failed.
+        let state;
+        try {
+          state = await service.stop(sessionKey);
+        } finally {
+          await driver
+            .stop(sessionKey, { timeoutMs: 5_000 })
+            .catch(() => undefined);
+          await Promise.resolve(
+            options.onSessionStopped?.(sessionKey)
+          ).catch(() => undefined);
+        }
+        const finalState = (await service.get(sessionKey)) ?? state;
         void Promise.resolve(
-          options.onSessionState?.(state, "stop")
+          options.onSessionState?.(finalState, "stop")
         ).catch(() => undefined);
-        return { status: 200, body: state };
+        return { status: 200, body: publicState(finalState) };
       });
     },
   });
@@ -247,7 +260,7 @@ export function createSessionRoutes(
         void Promise.resolve(
           options.onSessionState?.(state, "create")
         ).catch(() => undefined);
-        return { status: 201, body: state };
+        return { status: 201, body: publicState(state) };
       },
     },
     {

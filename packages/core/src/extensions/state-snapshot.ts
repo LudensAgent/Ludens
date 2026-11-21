@@ -35,7 +35,7 @@ const ENTRY_OVERHEAD_TOKENS = 16;
 const MAX_VALUE_CHARS = 240;
 const MAX_FALLBACK_FACTS = 6;
 const MAX_RUNNING_EXECUTIONS = 5;
-const MAX_CONCLUDED_EXECUTIONS = 3;
+const MAX_NON_RUNNING_EXECUTIONS = 3;
 const TRUNCATION_MARKER = "- (snapshot truncated)";
 /** Slots whose facts belong to the world rather than the Agent's subject. */
 const WORLD_SCOPED_FIELDS: ReadonlySet<StateSnapshotField> = new Set([
@@ -43,10 +43,17 @@ const WORLD_SCOPED_FIELDS: ReadonlySet<StateSnapshotField> = new Set([
   "nearby",
 ]);
 
+export type StateSnapshotExecution = Pick<
+  ExecutionRef,
+  "capability" | "startedAt" | "updatedAt"
+> & {
+  readonly status: ExecutionRef["status"] | "unknown";
+};
+
 export interface StateSnapshotInput {
   readonly declaration?: StateSnapshotDeclaration;
   readonly facts: readonly ContextEntry[];
-  readonly executions: readonly ExecutionRef[];
+  readonly executions: readonly StateSnapshotExecution[];
   readonly online: boolean | undefined;
   /** A world-state availability problem to report in the snapshot. */
   readonly unavailable?: string;
@@ -160,11 +167,11 @@ export function createStateSnapshotSignal(
       `- running: ${execution.capability} (started ${execution.startedAt}, observedAt ${execution.updatedAt})`,
     );
   }
-  const concluded = input.executions
+  const nonRunning = input.executions
     .filter((execution) => execution.status !== "running")
     .sort((left, right) => right.updatedAt - left.updatedAt)
-    .slice(0, MAX_CONCLUDED_EXECUTIONS);
-  for (const execution of concluded) {
+    .slice(0, MAX_NON_RUNNING_EXECUTIONS);
+  for (const execution of nonRunning) {
     lines.push(
       `- last: ${execution.capability} ${execution.status} (observedAt ${execution.updatedAt})`,
     );
@@ -205,7 +212,7 @@ export interface StateSnapshotReadInput {
   readonly service: ResourceService | undefined;
   readonly declaration?: StateSnapshotDeclaration;
   readonly online?: () => boolean | undefined | Promise<boolean | undefined>;
-  readonly executions: () => Promise<readonly ExecutionRef[]>;
+  readonly executions: () => Promise<readonly StateSnapshotExecution[]>;
   readonly signal?: AbortSignal;
   readonly now: number;
 }
@@ -255,7 +262,7 @@ export async function readStateSnapshotSignal(
     return undefined;
   }
 
-  let executions: readonly ExecutionRef[] = [];
+  let executions: readonly StateSnapshotExecution[] = [];
   let executionsUnavailable = false;
   try {
     executions = await input.executions();
