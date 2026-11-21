@@ -940,6 +940,60 @@ export function expressionSchema(
   }
 }
 
+function validateExpressionAgainstSchema(
+  expression: SkillValueExpression,
+  expected: SkillDataSchema,
+  scope: DataFlowScope,
+  path: string,
+): void {
+  if (expression.type === "literal") {
+    const inferred = expressionSchema(expression, scope, path);
+    // JSON numeric literals cannot carry unit annotations; interpret them in
+    // the target contract field's declared unit while still enforcing type,
+    // enum, integer, and range constraints. `$from`/`input`/`item` references
+    // never inherit a target unit and must still prove unit compatibility.
+    const actual =
+      typeof expression.value === "number" &&
+      inferred.type === "number" &&
+      expected.type === "number" &&
+      expected.unit !== undefined
+        ? { ...inferred, unit: expected.unit }
+        : inferred;
+    assertSchemaAssignable(actual, expected, path);
+    return;
+  }
+  if (expression.type === "object" && expected.type === "object") {
+    validateExpressionRecord(expression.fields, expected, scope, path);
+    return;
+  }
+  if (expression.type === "array" && expected.type === "array") {
+    if (
+      expected.maxItems !== undefined &&
+      expression.items.length > expected.maxItems
+    ) {
+      throw failure(
+        "contract_mismatch",
+        path,
+        `array is not provably bounded by ${expected.maxItems} items`,
+      );
+    }
+    expression.items.forEach((item, index) => {
+      validateExpressionAgainstSchema(
+        item,
+        expected.items,
+        scope,
+        `${path}[${index}]`,
+      );
+    });
+    return;
+  }
+  assertSchemaAssignable(
+    expressionSchema(expression, scope, path),
+    expected,
+    path,
+  );
+}
+
 /**
  * Validate an expression record (call inputs or root outputs) against one
  * object schema. Extra fields are rejected unless the contract allows them.
@@ -972,9 +1026,10 @@ export function validateExpressionRecord(
       }
       continue;
     }
-    assertSchemaAssignable(
-      expressionSchema(expression, scope, `${path}.${name}`),
+    validateExpressionAgainstSchema(
+      expression,
       fieldSchema,
+      scope,
       `${path}.${name}`,
     );
   }

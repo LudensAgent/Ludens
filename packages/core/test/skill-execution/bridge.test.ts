@@ -2320,3 +2320,119 @@ test("skill__execute and skill__sequence resolve short sk_N handles, canonicaliz
     await value.execution.shutdown();
   }
 });
+
+test("skill tools surface step/field/skill diagnostics, cross-kind handle hints, sequence schema, and already_terminal cancel state", async () => {
+  const handles = createToolHandleStore({ scopeTag: "ab12" });
+  const docHandle = handles.projectDocumentRef({
+    providerId: "l6-skills",
+    documentId: "doc",
+  });
+  const curHandle = handles.projectCursor("ccur_next");
+  const pickupRef: SkillRef = {
+    ...REF,
+    skillId: "item.pickup",
+  };
+  const pickupHandle = handles.projectSkillRef(pickupRef);
+
+  const value = fixture({
+    handles,
+    resolve: async (ref) => ({
+      status: "invalid",
+      code: "contract_mismatch",
+      root: ref,
+      diagnostics: [
+        {
+          code: "contract_mismatch",
+          severity: "error",
+          path: "inputs.direction",
+          message: "is not a contract field",
+        },
+      ],
+    }),
+    resolveSequence: async (plan) => ({
+      status: "invalid",
+      code: "contract_mismatch",
+      root: plan.steps[0]!.ref,
+      diagnostics: [
+        {
+          code: "contract_mismatch",
+          severity: "error",
+          path: "ir.root.steps[0].then.inputs.distance",
+          message: "may exceed the maximum 8",
+        },
+      ],
+    }),
+  });
+  try {
+    const execTool = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+    const seqTool = tool(value.tools, SKILL_SEQUENCE_TOOL_NAME);
+
+    // Explicit skill__sequence JSON Schema exposes steps and limits.
+    const seqProps = seqTool.parameters.properties as Record<string, unknown>;
+    assert.ok(seqProps.steps !== undefined && seqProps.limits !== undefined);
+    assert.deepEqual(seqTool.parameters.required, ["steps"]);
+    assert.equal(seqTool.parameters.additionalProperties, false);
+
+    // Cross-kind & JSON-string SkillRef errors are explicit.
+    for (const [label, badSkill, pattern] of [
+      ["doc handle", docHandle, /document handle for resource__read/],
+      ["cursor handle", curHandle, /pagination cursor/],
+      ["json string", JSON.stringify(pickupRef), /not a JSON-encoded string/],
+      ["stale boot handle", "sk_9999_1", /handles reset across restarts/],
+    ] as const) {
+      const issues = execTool.validateArguments?.(
+        { skill: badSkill, inputs: {} },
+        execTool,
+      );
+      assert.ok((issues?.length ?? 0) > 0, label);
+      assert.match(issues![0]!.message, pattern, label);
+    }
+
+    // Single skill__execute rejection includes resolved skill name and field.
+    const execFailed = await execTool.handler(
+      { skill: pickupHandle, inputs: { direction: "N" } },
+      context(),
+    );
+    assert.equal(execFailed.status, "failed");
+    assert.match(execFailed.content, /inputs\.direction: is not a contract field/);
+    assert.match(execFailed.content, /example\.game\/item\.pickup@1\.0\.0/);
+
+    // Sequence rejection includes normalized step path, step id, skill name, and reason.
+    const seqFailed = await seqTool.handler(
+      {
+        steps: [
+          { id: "move_1", skill: pickupHandle, inputs: { distance: 12 } },
+        ],
+      },
+      context(),
+    );
+    assert.equal(seqFailed.status, "failed");
+    assert.match(seqFailed.content, /steps\[0\]\.inputs\.distance: may exceed the maximum 8/);
+    assert.match(seqFailed.content, /step "move_1", skill: example\.game\/item\.pickup@1\.0\.0/);
+
+    // Cancel on an already-terminal execution reports already_terminal clearly.
+    const terminalFx = fixture({});
+    try {
+      const started = await tool(
+        terminalFx.tools,
+        SKILL_EXECUTE_TOOL_NAME,
+      ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+      assert.equal(started.status, "running");
+      await waitForStatus(terminalFx, started.externalExecutionId!, "completed");
+      const cancelled = await tool(
+        terminalFx.tools,
+        SKILL_CANCEL_TOOL_NAME,
+      ).handler({ executionId: started.externalExecutionId! }, context());
+      assert.equal(cancelled.status, "completed");
+      assert.match(cancelled.content, /already completed and cannot be cancelled/);
+      assert.equal(
+        (cancelled.metadata as { cancelState?: string }).cancelState,
+        "already_terminal",
+      );
+    } finally {
+      await terminalFx.execution.shutdown();
+    }
+  } finally {
+    await value.execution.shutdown();
+  }
+});

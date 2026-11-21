@@ -4,6 +4,7 @@ import test from "node:test";
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { ContextEntry } from "@ludens/core/context/types.ts";
 import {
+  activeSkillHandlesSignal,
   createSkillUsageLedger,
   SKILL_USAGE_LIMIT,
 } from "@ludens/core/extensions/skill-usage.ts";
@@ -151,7 +152,13 @@ test("projects skill contracts onto Session sk_N handles without sha256 noise", 
   const preProjected = handles.projectSkillRef(ayeV1);
   assert.equal(preProjected, "sk_1");
 
-  ledger.record("ses_1", skillEntry(ayeV1, "aye(x: int)"));
+  ledger.record("ses_1", skillEntry(ayeV1, "aye(x: int)"), {
+    providerId: "l6-skills",
+    documentId: "doc:aye:1",
+    version: "1.0.0",
+    contentHash: "sha256:a1",
+    section: "inputContract",
+  });
   ledger.record("ses_1", skillEntry(bee));
   ledger.record("ses_1", skillEntry(ayeV2));
 
@@ -160,10 +167,10 @@ test("projects skill contracts onto Session sk_N handles without sha256 noise", 
     id: "session.skill-contracts-read",
     kind: "observation",
     summary: [
-      "Skill contracts read in this Session (use sk_N in skill__execute; most recent first):",
+      "Skill contracts read in this Session (use skill handle in skill__execute; most recent first):",
       "- sk_2 (game/aye@1.0.0)",
       "- sk_3 (game/bee@2.0.0)",
-      "- sk_1 (game/aye@1.0.0)",
+      "- sk_1 (game/aye@1.0.0, ref: doc_1)",
       "  aye(x: int)",
     ].join("\n"),
     source: "skill",
@@ -173,4 +180,53 @@ test("projects skill contracts onto Session sk_N handles without sha256 noise", 
   assert.deepEqual(handles.resolveSkillRef("sk_1"), ayeV1);
   assert.deepEqual(handles.resolveSkillRef("sk_2"), ayeV2);
   assert.deepEqual(handles.resolveSkillRef("sk_3"), bee);
+  // Stripped section means doc_1 matches the base document ref.
+  assert.deepEqual(handles.resolveDocumentRef("doc_1"), {
+    providerId: "l6-skills",
+    documentId: "doc:aye:1",
+    version: "1.0.0",
+    contentHash: "sha256:a1",
+  });
+});
+
+test("activeSkillHandlesSignal keeps recent discovered handles and skips already-read K4 contracts", () => {
+  const handles = createToolHandleStore({ scopeTag: "f00d" });
+  assert.equal(activeSkillHandlesSignal(handles, 1_000), undefined);
+
+  const readSkill = ref("observe", "sha256:r1");
+  const listedSkill = ref("move.step", "sha256:r2");
+  const listedDoc = {
+    providerId: "l6-skills",
+    documentId: "doc:move",
+    version: "1.0.0",
+    contentHash: "sha256:r2",
+  };
+  handles.projectSkillRef(readSkill);
+  handles.projectSkillRef(listedSkill);
+  handles.projectDocumentRef(listedDoc);
+  handles.rememberSkillDocument(listedSkill, listedDoc);
+
+  const signal = activeSkillHandlesSignal(handles, 2_000, [readSkill]);
+  assert.deepEqual(signal, {
+    id: "session.active-skill-handles",
+    kind: "observation",
+    summary: [
+      "Active skill handles in this Session (invoke via skill__execute; read contract via resource__read):",
+      "- game/move.step@1.0.0 -> skill: sk_f00d_2, ref: doc_f00d_1",
+    ].join("\n"),
+    source: "skill",
+    createdAt: 2_000,
+  });
+  assert.equal(
+    activeSkillHandlesSignal(handles, 2_000, [readSkill, listedSkill]),
+    undefined,
+  );
+  assert.equal(
+    activeSkillHandlesSignal(handles, 2_000, [readSkill], 0),
+    undefined,
+  );
+  assert.equal(
+    activeSkillHandlesSignal(handles, 2_000, [readSkill], -1),
+    undefined,
+  );
 });

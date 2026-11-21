@@ -4,7 +4,12 @@ import type {
   ContextEntry,
   ContextSignal,
 } from "@ludens/core/context/types.ts";
-import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
+import {
+  baseDocumentRef,
+  DEFAULT_RECENT_SKILL_MAPPINGS,
+  type ToolHandleStore,
+} from "@ludens/core/extensions/tool-projection.ts";
+import type { ResourceRef } from "@ludens/core/extensions/types.ts";
 import {
   isNonEmptyString,
   isRecord,
@@ -25,18 +30,19 @@ const MAX_USAGE_SIGNATURE_CHARS = 300;
 
 export interface SkillUsageEntry {
   readonly ref: SkillRef;
+  readonly docRef?: ResourceRef;
   readonly signature?: string;
 }
 
 export interface SkillUsageLedger {
   /** Records one successfully read Skill document; other entries are ignored. */
-  record(sessionId: string, entry: ContextEntry): void;
+  record(sessionId: string, entry: ContextEntry, docRef?: ResourceRef): void;
   /** Entries for one Session, most recently read first. */
   snapshot(sessionId: string): readonly SkillUsageEntry[];
   /**
    * Bounded runtime fact for the next Model Call, or undefined when empty.
-   * When a Session `ToolHandleStore` is supplied, entries project onto `sk_N`
-   * handles without raw SHA-256 hash noise.
+   * When a Session `ToolHandleStore` is supplied, entries project onto `sk_...`
+   * handles (and `ref: doc_...` when recorded) without raw SHA-256 hash noise.
    */
   signal(
     sessionId: string,
@@ -45,7 +51,10 @@ export interface SkillUsageLedger {
   ): ContextSignal | undefined;
 }
 
-function usageOf(entry: ContextEntry): SkillUsageEntry | undefined {
+function usageOf(
+  entry: ContextEntry,
+  docRef?: ResourceRef,
+): SkillUsageEntry | undefined {
   if (entry.type !== "skill") {
     return undefined;
   }
@@ -63,8 +72,12 @@ function usageOf(entry: ContextEntry): SkillUsageEntry | undefined {
     return undefined;
   }
   const signature = metadata.signature;
+  // Omit `section` so the stored ref maps to the same document handle as
+  // `capability__list` and can be reused for any section read.
+  const normalizedDocRef = baseDocumentRef(docRef);
   return {
     ref: { namespace, skillId, version, contentHash },
+    ...(normalizedDocRef === undefined ? {} : { docRef: normalizedDocRef }),
     ...(isNonEmptyString(signature) &&
     signature.length <= MAX_USAGE_SIGNATURE_CHARS
       ? { signature }
@@ -79,7 +92,11 @@ function renderLine(
   const ref =
     handles === undefined
       ? `${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} #${entry.ref.contentHash}`
-      : `${handles.projectSkillRef(entry.ref)} (${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version})`;
+      : `${handles.projectSkillRef(entry.ref)} (${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version}${
+          entry.docRef === undefined
+            ? ""
+            : `, ref: ${handles.projectDocumentRef(entry.docRef)}`
+        })`;
   return entry.signature === undefined
     ? `- ${ref}`
     : `- ${ref}\n  ${entry.signature}`;
@@ -88,15 +105,22 @@ function renderLine(
 export function createSkillUsageLedger(): SkillUsageLedger {
   const sessions = new Map<string, SkillUsageEntry[]>();
   return {
-    record(sessionId, entry) {
-      const usage = usageOf(entry);
+    record(sessionId, entry, docRef) {
+      const usage = usageOf(entry, docRef);
       if (usage === undefined) {
         return;
       }
       const key = skillRefKey(usage.ref);
       const current = sessions.get(sessionId) ?? [];
+      const previous = current.find((item) => skillRefKey(item.ref) === key);
+      const merged: SkillUsageEntry = {
+        ...usage,
+        ...(usage.docRef === undefined && previous?.docRef !== undefined
+          ? { docRef: previous.docRef }
+          : {}),
+      };
       const next = [
-        usage,
+        merged,
         ...current.filter((item) => skillRefKey(item.ref) !== key),
       ];
       sessions.set(sessionId, next.slice(0, SKILL_USAGE_LIMIT));
@@ -112,7 +136,7 @@ export function createSkillUsageLedger(): SkillUsageLedger {
       const header =
         handles === undefined
           ? "Skill contracts read in this Session (exact ref; most recent first):"
-          : "Skill contracts read in this Session (use sk_N in skill__execute; most recent first):";
+          : "Skill contracts read in this Session (use skill handle in skill__execute; most recent first):";
       return {
         id: "session.skill-contracts-read",
         kind: "observation",
@@ -124,5 +148,46 @@ export function createSkillUsageLedger(): SkillUsageLedger {
         createdAt,
       };
     },
+  };
+}
+
+/**
+ * Bounded runtime fact preserving recent `skill -> sk_... / ref: doc_...`
+ * mappings from this Session's handle table across context compaction. It
+ * excludes Skills already listed in `session.skill-contracts-read` and never
+ * implies a contract was read.
+ */
+export function activeSkillHandlesSignal(
+  handles: ToolHandleStore,
+  createdAt: number,
+  excludedRefs: readonly SkillRef[] = [],
+  limit = DEFAULT_RECENT_SKILL_MAPPINGS,
+): ContextSignal | undefined {
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return undefined;
+  }
+  const excluded = new Set(excludedRefs.map(skillRefKey));
+  const mappings = handles
+    .recentSkillMappings(limit + excluded.size)
+    .filter((mapping) => !excluded.has(skillRefKey(mapping.skillRef)))
+    .slice(0, limit);
+  if (mappings.length === 0) {
+    return undefined;
+  }
+  return {
+    id: "session.active-skill-handles",
+    kind: "observation",
+    summary: [
+      "Active skill handles in this Session (invoke via skill__execute; read contract via resource__read):",
+      ...mappings.map((mapping) => {
+        const docPart =
+          mapping.documentHandle === undefined
+            ? ""
+            : `, ref: ${mapping.documentHandle}`;
+        return `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${mapping.skillHandle}${docPart}`;
+      }),
+    ].join("\n"),
+    source: "skill",
+    createdAt,
   };
 }

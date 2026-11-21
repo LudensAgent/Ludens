@@ -663,3 +663,50 @@ test("query, read, capability, and world status projections emit only short hand
     },
   ]);
 });
+
+test("scoped ToolHandleStore isolates handles across restarts and retains recent skill-to-doc mappings", () => {
+  assert.throws(
+    () => createToolHandleStore({ scopeTag: "BAD!" }),
+    RangeError,
+  );
+  const boot1 = createToolHandleStore({ scopeTag: "a1b2" });
+  const boot2 = createToolHandleStore({ scopeTag: "c3d4" });
+
+  const sk1 = boot1.projectSkillRef(SAMPLE_SKILL_REF);
+  const doc1 = boot1.projectDocumentRef({
+    providerId: "l6-skills",
+    documentId: SAMPLE_SKILL_DOC_ID,
+    version: "1.0.0",
+    contentHash: SAMPLE_SKILL_REF.contentHash,
+  });
+  const cur1 = boot1.projectCursor("ccur_page_2");
+  assert.equal(sk1, "sk_a1b2_1");
+  assert.equal(doc1, "doc_a1b2_1");
+  assert.equal(cur1, "cur_a1b2_1");
+
+  // Handles from boot 1 fail closed in boot 2 even though both start at index 1.
+  const sk2 = boot2.projectSkillRef({
+    ...SAMPLE_SKILL_REF,
+    skillId: "item.pickup",
+  });
+  assert.equal(sk2, "sk_c3d4_1");
+  assert.equal(boot2.resolveSkillRef(sk1), undefined);
+  assert.equal(boot2.resolveDocumentRef(doc1), undefined);
+  assert.equal(boot2.resolveCursor(cur1), undefined);
+
+  boot1.rememberSkillDocument(SAMPLE_SKILL_REF, {
+    providerId: "l6-skills",
+    documentId: SAMPLE_SKILL_DOC_ID,
+    version: "1.0.0",
+    contentHash: SAMPLE_SKILL_REF.contentHash,
+    section: "inputContract",
+  });
+  assert.deepEqual(boot1.recentSkillMappings(4), [
+    {
+      skillHandle: "sk_a1b2_1",
+      documentHandle: "doc_a1b2_1",
+      skillRef: SAMPLE_SKILL_REF,
+    },
+  ]);
+  assert.deepEqual(boot1.recentSkillMappings(0), []);
+});

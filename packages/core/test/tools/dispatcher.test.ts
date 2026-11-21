@@ -97,6 +97,7 @@ test("dispatcher executes tools and preserves call/result order", async () => {
 
   assert.equal(results[1].status, "failed");
   assert.equal(errorCodeOf(results[1]), "unknown_tool");
+  assert.doesNotMatch(results[1].content, /skill__execute/);
 
   assert.equal(results[2].content, "5");
 
@@ -753,4 +754,45 @@ test("dispatcher does not retry, reorder, or select replacement tools", async ()
   );
   assert.match(results[0].content, /not retried/);
   assert.equal(results[1].content, "second");
+});
+
+test("unknown_tool points to skill__execute only when skill__execute is registered", async () => {
+  const withoutList = createToolDispatcher({
+    registry: registryWith(
+      testTool({
+        name: "skill__execute",
+        handler: async () => ({ status: "completed", content: "ok" }),
+      }),
+    ),
+  });
+  const [resultWithoutList] = await withoutList.dispatch(
+    [toolCall("call_look", "look")],
+    testContext(),
+  );
+  assert.equal(resultWithoutList.status, "failed");
+  assert.equal(errorCodeOf(resultWithoutList), "unknown_tool");
+  assert.match(resultWithoutList.content, /Unknown tool: look/);
+  assert.match(resultWithoutList.content, /skill__execute/);
+  assert.doesNotMatch(resultWithoutList.content, /capability__list/);
+
+  const withList = createToolDispatcher({
+    registry: registryWith(
+      testTool({
+        name: "skill__execute",
+        handler: async () => ({ status: "completed", content: "ok" }),
+      }),
+      testTool({
+        name: "capability__list",
+        handler: async () => ({ status: "completed", content: "ok" }),
+      }),
+    ),
+  });
+  const [resultWithList] = await withList.dispatch(
+    [toolCall("call_look_2", "look")],
+    testContext(),
+  );
+  assert.equal(resultWithList.status, "failed");
+  assert.equal(errorCodeOf(resultWithList), "unknown_tool");
+  assert.match(resultWithList.content, /skill__execute/);
+  assert.match(resultWithList.content, /capability__list/);
 });
