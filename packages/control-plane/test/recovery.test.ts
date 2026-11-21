@@ -105,6 +105,29 @@ describe("startup recovery", { timeout: 30_000 }, () => {
           briefDelivered: true,
         });
         await first.states.create({
+          sessionKey: "stopping-1",
+          phase: "stopping",
+          profileId: "alpha",
+          profileRevision: 1,
+          packageId: PACKAGE_ID,
+          worldKey: "world-5",
+          memoryPartition: {
+            kind: "world",
+            profileId: "alpha",
+            worldKey: "world-5",
+          },
+          world: {
+            worldKey: "world-5",
+            worldId: "world-5",
+            generation: "default",
+          },
+          createdAt: 3,
+          updatedAt: 3,
+          pausedIntervals: [],
+          offlineIntervals: [],
+          briefDelivered: true,
+        });
+        await first.states.create({
           sessionKey: "broken-1",
           phase: "running",
           coreSessionId: "ses_missing",
@@ -149,11 +172,12 @@ describe("startup recovery", { timeout: 30_000 }, () => {
       const report = await recovered.recoverSessions();
       assert.deepEqual(
         report.map((entry) => entry.sessionKey).sort(),
-        ["broken-1", "paused-1", "s1"]
+        ["broken-1", "paused-1", "s1", "stopping-1"]
       );
       const byKey = new Map(report.map((entry) => [entry.sessionKey, entry]));
       assert.equal(byKey.get("s1")?.phase, "running");
       assert.equal(byKey.get("paused-1")?.phase, "paused");
+      assert.equal(byKey.get("stopping-1")?.phase, "stopped");
       assert.equal(typeof byKey.get("broken-1")?.error, "string");
       const state = await recovered.sessions.get("s1");
       assert.equal(state?.phase, "running");

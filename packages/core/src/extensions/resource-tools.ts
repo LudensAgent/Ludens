@@ -686,7 +686,7 @@ export function createResourceTools(
     {
       name: "capability__list",
       description:
-        "List capability metadata (guides and executables) from the current capability catalog. Returns one bounded page; when the result has truncated:true, follow nextCursor before treating the page as the full catalog. Bodies remain available through resource__read.",
+        "List capability metadata (guides and executables) from the current capability catalog. Each Skill item carries the exact skillRef accepted by skill__execute and an availability fact. Returns one bounded page; request a small limit (8 or fewer) and follow nextCursor exactly as returned when truncated:true — never shorten or rebuild a cursor. A query matches skill id, namespace and description; a Skill sharing any query term is a candidate, and entries matching every term rank first. Bodies remain available through resource__read, including the input contract through section `inputContract`.",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",

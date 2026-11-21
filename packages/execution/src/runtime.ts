@@ -430,15 +430,32 @@ function outcomeStatus(result: {
   return { status, unknownOutcome };
 }
 
+const MAX_FAILURE_DETAIL_CHARS = 300;
+
+function boundedFailureDetail(message: string): string {
+  const detail = message.trim();
+  return detail.length <= MAX_FAILURE_DETAIL_CHARS
+    ? detail
+    : `${detail.slice(0, MAX_FAILURE_DETAIL_CHARS - 3)}...`;
+}
+
 function summaryFor(material: ExecutionMaterial): string {
   const report = material.report;
   if (report.status === "completed") {
     return `Skill execution ${material.executionId ?? ""} completed.`;
   }
   if (report.status === "failed") {
+    // The Adapter's rejection message is the diagnostic the Agent needs to
+    // correct its inputs; the code alone ("invalid_input") is not actionable.
+    const detail =
+      report.error === undefined
+        ? ""
+        : boundedFailureDetail(report.error.message);
     return report.error === undefined
       ? `Skill execution ${material.executionId ?? ""} failed.`
-      : `Skill execution ${material.executionId ?? ""} failed: ${report.error.code}.`;
+      : `Skill execution ${material.executionId ?? ""} failed: ${
+          report.error.code
+        }${detail.length === 0 ? "" : `: ${detail}`}.`;
   }
   if (report.status === "cancelled") {
     return `Skill execution ${material.executionId ?? ""} was cancelled.`;

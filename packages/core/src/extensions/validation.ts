@@ -990,6 +990,33 @@ function parseUsage(
   throw invalidResult(label, "usage.type must be guide or tool");
 }
 
+function parseCapabilitySkillRef(
+  value: unknown,
+  label: string
+): NonNullable<CapabilityDescriptor["skillRef"]> {
+  if (!isRecord(value)) {
+    throw invalidResult(label, "capability descriptor.skillRef must be an object");
+  }
+  const fields = ["namespace", "skillId", "version", "contentHash"] as const;
+  for (const field of fields) {
+    if (
+      !isNonEmptyString(value[field]) ||
+      (value[field] as string).length > MAX_TAG_CHARS
+    ) {
+      throw invalidResult(
+        label,
+        `capability descriptor.skillRef.${field} must be a bounded non-empty string`
+      );
+    }
+  }
+  return {
+    namespace: value["namespace"] as string,
+    skillId: value["skillId"] as string,
+    version: value["version"] as string,
+    contentHash: value["contentHash"] as string,
+  };
+}
+
 export function parseCapabilityDescriptor(
   provider: CapabilityProvider,
   value: unknown,
@@ -1106,6 +1133,30 @@ export function parseCapabilityDescriptor(
         "capability descriptor.documentRef must belong to the provider"
       );
     }
+    const skillRef =
+      value.skillRef === undefined
+        ? undefined
+        : parseCapabilitySkillRef(value.skillRef, `${label}.skillRef`);
+    if (
+      skillRef !== undefined &&
+      value.version !== undefined &&
+      skillRef.version !== value.version
+    ) {
+      throw invalidResult(
+        label,
+        "capability descriptor.skillRef.version must match the descriptor"
+      );
+    }
+    if (
+      skillRef !== undefined &&
+      documentRef !== undefined &&
+      skillRef.contentHash !== documentRef.contentHash
+    ) {
+      throw invalidResult(
+        label,
+        "capability descriptor.skillRef.contentHash must match documentRef"
+      );
+    }
     return {
       id: encodeResourceIdentity({
         kind: "entry",
@@ -1125,6 +1176,7 @@ export function parseCapabilityDescriptor(
         ? {}
         : { tags: [...(value.tags as string[])] }),
       ...(documentRef === undefined ? {} : { documentRef }),
+      ...(skillRef === undefined ? {} : { skillRef }),
       usage: parseUsage(value.usage, label),
       ...(value.unavailableReason === undefined
         ? {}

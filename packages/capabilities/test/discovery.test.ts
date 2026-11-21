@@ -225,6 +225,12 @@ test("search is deterministic and ranks exact identity before description", asyn
   ]);
   assert.deepEqual(itemKeys(await discovery.search({ query: "unknown-term" })), []);
   assert.deepEqual(itemKeys(await discovery.search({ query: "!!!" })), []);
+
+  assert.deepEqual(
+    itemKeys(await discovery.search({ query: "harvest fixture" })),
+    [refKey(fixture.refs.derived)],
+    "a partial multi-term match still returns candidates",
+  );
   assert.deepEqual(itemKeys(await discovery.search({})), itemKeys(await discovery.list({})));
 
   const first = await discovery.search({ query: "" });

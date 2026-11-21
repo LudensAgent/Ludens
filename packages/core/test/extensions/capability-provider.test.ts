@@ -1294,6 +1294,67 @@ test("P7 availability reflects compatibility and registered tool state", async (
     "compatible descriptors do not claim unavailability",
   );
 
+  const bound = serviceFor(
+    providerFor(
+      discoveryFor(fixture.registry, readerContext, {
+        scheme: "fixture-build",
+        value: "r1",
+      }),
+      {
+        executionBindings: [
+          {
+            implementationId: "fixture.move.impl",
+            implementationVersion: "1",
+            bindingKey: "binding:fixture.move",
+          },
+        ],
+      },
+    ),
+  );
+  const boundPage = await bound.listCapabilities(
+    {},
+    bound.createCallContext(),
+  );
+  const boundMove = descriptorNamed(boundPage.items, "move");
+  assert.equal(
+    boundMove.availability,
+    "available",
+    "a matching live execution binding proves availability",
+  );
+  assert.equal(boundMove.availabilityReason, undefined);
+  assert.equal(
+    descriptorNamed(boundPage.items, "harvest").availability,
+    "unknown",
+    "an unbound Skill stays unknown",
+  );
+
+  const staleBinding = serviceFor(
+    providerFor(
+      discoveryFor(fixture.registry, readerContext, {
+        scheme: "fixture-build",
+        value: "r1",
+      }),
+      {
+        executionBindings: [
+          {
+            implementationId: "fixture.move.impl",
+            implementationVersion: "2",
+            bindingKey: "binding:fixture.move",
+          },
+        ],
+      },
+    ),
+  );
+  const stalePage = await staleBinding.listCapabilities(
+    {},
+    staleBinding.createCallContext(),
+  );
+  assert.equal(
+    descriptorNamed(stalePage.items, "move").availability,
+    "unknown",
+    "a binding with a different implementation version is not proof",
+  );
+
   const mismatchedProvider = providerFor(
     discoveryFor(fixture.registry, readerContext, {
       scheme: "fixture-build",
@@ -1354,6 +1415,24 @@ test("P7 availability reflects compatibility and registered tool state", async (
         ) === true,
     ),
     "unknown compatibility states the missing evidence",
+  );
+
+  const filtered = serviceFor(
+    providerFor(
+      discoveryFor(fixture.registry, readerContext, {
+        scheme: "fixture-build",
+        value: "r1",
+      }),
+    ),
+  );
+  const filteredPage = await filtered.listCapabilities(
+    { query: "harvest", limit: 8 },
+    filtered.createCallContext(),
+  );
+  assert.ok(
+    filteredPage.items.length > 0 &&
+      filteredPage.items.some((item) => item.name === "harvest"),
+    "a listing query filters before paging",
   );
 
   const schemeMismatch = serviceFor(
