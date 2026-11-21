@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）。γ 受 Adapter 仓阻塞，δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 受 Adapter 仓阻塞，δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -380,7 +380,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
 | γ | 阻塞 | P2 的字段声明与 S2/S4/K5 依赖 Adapter 仓；该仓仍有未提交工作。K4 可在 Ludens 单独推进 |
-| δ | 待 P3 合同确认 | P3 是一次性顺序的公开合同变更，方案要求先确认；P4 属 Adapter 侧 |
+| δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；P3 是一次性顺序的公开合同变更，方案要求先确认 |
 
 ### 7.7 批次记录
 
@@ -555,3 +555,48 @@ Code Review
 - Driver 的 1 s 定时下限意味着 `afterSeconds: 0` 的续接最多延迟约 1 s。
 - 短动作窗口默认 1500 ms 是操作者配置；若某类动作经常在该窗口外完成，P6 的原有通知路径仍保证一次唤起。
 - 分支在实施期间收到另一并行会话的提交（`9284b16`、`abf33b2`，观察信号与空间身份）；本批只按显式路径提交自己的文件，并在合并后的 HEAD 上重跑了上述检查。
+
+#### P4（2026-11-21）：长委托近尾声进度
+
+**提交。** Ludens `83b12d7 feat(execution): deliver important adapter progress as a notice`；Adapter `e201ffb`（A5 契约约束）与 `72caf04`（A6 近尾声进度）。Adapter 测试工件已从 `83b12d7` 重建并复跑。
+
+**实际修改（Ludens）。**
+
+- `AdapterOperationProgress` 增加可选 `important`：由 Adapter 标记的有界事实（例如长委托接近墙钟预算）。它不是完成声明，不改变操作。
+- L4 将标记事件路由为 `important_event`，且不携带 `progress` 证据：只有普通 `progress` 事件可以携带进度证据。核心 P6 控制车道把该事件记录为 `important_event` 通知，经 Notice Bridge 交给 Agent；它不是终态，不改变执行状态。非布尔 `important` 被 L4 丢弃。
+- 契约注释明确：Adapter 对每个长委托最多报告一次（策略约定，L4 不计数）；L4 对每个标记事件分别路由。重要通知只携带 `summary`，Adapter 侧的 `stage`/`fraction` 保留在自有操作记录中。
+
+**实际修改（Adapter，单独仓库）。**
+
+- `reportProgress` 接受并持久化 `important`（仅 `true` 写入）；`toAdapterProgress` 只在 `true` 时投影。
+- `travel_to`、`explore_toward`、`drive_vehicle` 在有效墙钟预算 60% 时报告一次 `important` 事实，委托结束时清除定时器；被拒或迟到的报告不影响委托；不设置 `fraction`，不声称路线进度。`drive_vehicle` 是 P4 点名两项之外的已记录扩展。
+
+**验证。**
+
+- `@ludens/execution`：typecheck 通过；155/155 测试通过，包括标记事件不携带 progress 证据、非布尔标记被丢弃。
+- `@ludens/core`：`packages/core/test/skill-execution/bridge.test.ts` 33/33；新增真实 L4 + 真实 P6 端口 + 真实控制日志用例：标记事件成为 `important_event` 通知，普通进度不产生通知（控制日志总计 2 条）。Notice Bridge 的下游交付沿用既有已测路径。
+- 全 workspace `npm run typecheck`：通过。
+- 覆盖率（定向，execution 包）：`runtime.ts` 99.88% 行 / 97.03% 分支 / 100% 函数；未覆盖 1349-1351 为既有的事件 ID 窗口淘汰分支。`contracts.ts` 100% / 100% / 100%。
+- Adapter 仓：typecheck 通过；1203/1203；近尾声事实、`important` 持久化/投影、非法标记与契约/读取器一致性用例见该仓台账。
+
+**评审。**
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: 公共进度合同增加可选字段并跨 L4/P6 层
+- Review rounds: 2
+- Findings fixed: 10
+- Remaining findings: none
+- Final result: PASS
+```
+
+- 第 1 轮（双轴）：阻塞发现 `important_event` 仍携带 `progress` 证据，核心校验会丢弃该事件，通知到不了控制车道；另有测试只在本地断言、非布尔标记未校验、契约承诺了未执行的计数、契约注释含 Adapter 专属措辞、任务文档未记录 P4。修复：重要事件不携带进度证据；新增真实 L4 + P6 端口 + 控制日志用例；L4 丢弃非布尔标记；计数明确为 Adapter 策略、L4 只按事件路由；注释改为通用措辞；同步 §7.6 与本记录。
+- 第 2 轮（双轴 + `codebase-design`）：修复单次使用的测试 helper 与死分支、文档对 Notice Bridge 交付的过度声明、`reportNearEnd` 命名与参数副作用时序、重要通知只保留 `summary` 的未声明不变量、以及“adapter-policy”措辞。复查确认 PASS；下游 Bridge 交付沿用既有已测路径，本批只证明控制日志落地。
+
+**遗留 / 待验证。**
+
+- 真实会话中 Agent 在委托结束前收到并使用该通知的收益需 E4 实测。
+- `drive_vehicle` 的扩展是否保留由后续验收决定。
+- Adapter 测试工件需从本提交重建后才包含 `important` 字段；重建与实际复跑结果见 Adapter 仓台账。
