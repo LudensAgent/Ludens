@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 受 Adapter 仓阻塞，δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4/P2/S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -316,6 +316,7 @@ ses_34f99073 是一段典型样本：
 - 2026-11-21 实施 β2（K2）。Adapter 端口新增只读 `validateInputs`；`skill__execute` 在 P6 接纳前校验 Base 根输入，拒绝时不分配执行 ID、不写 journal、不唤起。
 - 2026-11-21 实施 β3（P1/P5/P6）。短动作有界同步窗口、10 s 短心跳与 `afterSeconds: 0` 续接、推理模式请求默认只作用于消费它的 Run。ADR 0008 补充 P1 证据语义。
 - 2026-11-21 β 完成。γ 的 P2 字段声明与 S2/S4/K5 需要 Adapter 仓先把当前未提交的观察/空间工作提交；δ 的 P3 一次性顺序合同按方案要求先确认。本轮停止于此并记录阻塞，不修改 Adapter 仓。
+- 2026-11-21 γ 解除阻塞：Adapter A0–A7（含观察/空间/滚动导航）已提交。`session-runtime.test.ts` 新增用例验证 `createSessionRuntime` 内 `initialize` → 环境身份读取（测试注入 dimension，用于观察顺序）→ `spatialFor` 的顺序。`session-service` 在创建租约前仍会解析一次；未 initialize 的 Minecraft 此时返回 `undefined`，最终解析发生在 initialize 之后，生产装配顺序与真实脚位锚点待实服 E2/E4 确认。Adapter 侧 `spatialFor` 的脚位相对窗界由 A3 模块测试覆盖；`readWindow` 的覆盖缺口由空间读取测试覆盖（陈旧证据折叠为 `unobserved`，该分支尚无测试）。S4/K5 Adapter 侧已实现。K4、P2、S3 自身事实优先待推进。
 
 ---
 
@@ -379,7 +380,7 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
-| γ | 阻塞 | P2 的字段声明与 S2/S4/K5 依赖 Adapter 仓；该仓仍有未提交工作。K4 可在 Ludens 单独推进 |
+| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4、P2、S3 自身事实优先待推进 |
 | δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；动作连贯性批次三 A7a/A7b/A7c 已完成（Adapter `2aa45be`、`9126c03`、`d54c073`；E4 A7-only 7/0），跨混合移动类型的单一控制租约仍为遗留；P3 是一次性顺序的公开合同变更，方案要求先确认 |
 
 ### 7.7 批次记录

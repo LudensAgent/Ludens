@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import {
+  createAdapterModuleValidator,
+  type GameAdapterHost,
+} from "@ludens/composition/adapter-module";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
@@ -347,6 +350,77 @@ describe("createSessionRuntime", () => {
         { ...WORLD, generation }
       );
     }
+  });
+
+  it("resolves spatialFor from the reported dimension after initialize", async () => {
+    await withRuntime(
+      async (input) => {
+        const order: string[] = [];
+        // Inherit the host's prototype methods; only the environment identity,
+        // the spatial facts and the lease initialize hook are replaced. The
+        // test injects a dimension so the composition order is observable; it
+        // does not prove that a live adapter observed one.
+        const host: GameAdapterHost = Object.create(input.host);
+        host.readEnvironmentIdentity = async () => {
+          order.push("identity");
+          const facts = await input.host.readEnvironmentIdentity();
+          return { ...facts, dimension: "overworld" };
+        };
+        const openLease = input.host.openLease.bind(input.host);
+        host.openLease = (binding) => {
+          const raw = openLease(binding);
+          return {
+            ...raw,
+            gameAdapterPort: {
+              ...raw.gameAdapterPort,
+              async initialize() {
+                order.push("initialize");
+              },
+            },
+          };
+        };
+        // The test only needs spatial support to exist; these methods are
+        // never called during assembly.
+        Object.defineProperty(host, "spatialFacts", {
+          value: {
+            async describe() {
+              throw new Error("not used");
+            },
+            async readWindow() {
+              throw new Error("not used");
+            },
+            async validateRefs() {
+              throw new Error("not used");
+            },
+          },
+        });
+        const handle = await createSessionRuntime({
+          ...input,
+          host,
+          leaseManager: createLeaseManager(host),
+          module: {
+            ...input.module,
+            spatialFor: ({ dimension }) => {
+              order.push(`spatialFor:${dimension ?? "none"}`);
+              return undefined;
+            },
+          },
+        });
+        try {
+          // The lease is initialized, then the environment identity is read,
+          // before spatial options are resolved; the production adapter
+          // records its pose anchor when it observes the world.
+          assert.deepEqual(order, [
+            "initialize",
+            "identity",
+            "spatialFor:overworld",
+          ]);
+        } finally {
+          await handle.close();
+        }
+      },
+      { ...WORLD, generation: "gen-1" }
+    );
   });
 
   it("fails closed when the adapter environment is not trusted", async () => {
