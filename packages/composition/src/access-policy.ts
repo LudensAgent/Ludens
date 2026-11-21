@@ -14,6 +14,7 @@ import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
 } from "@ludens/core/skill-execution";
 import { TOOL_PACKAGE_TOOL_NAMES } from "@ludens/core/tool-packages";
@@ -26,6 +27,7 @@ import { SCHEDULE_WAKEUP_TOOL_NAME } from "@ludens/composition/wakeups";
 
 export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_EXECUTE_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
   SKILL_CANCEL_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,

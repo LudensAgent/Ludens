@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
+
 import type {
   FixedExecutionDescription,
   ResolveResult,
+  SequencePlan,
+  StaticBudgetGrant,
+  TrustedResolveEnvironment,
 } from "@ludens/capabilities/resolution";
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   createExecutionMaterial,
   deriveMaterialRef,
@@ -21,12 +27,16 @@ import type {
   ToolHandlerResult,
 } from "@ludens/core/tools/types.ts";
 import {
+  canonicalJson,
+  readSkillSequenceArguments,
   readSkillStartArguments,
+  type SkillSequenceArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
 import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
   type SkillExecutionToolOptions,
 } from "@ludens/core/skill-execution/types.ts";
@@ -200,10 +210,44 @@ function failedTool(error: unknown, executionId?: string): ToolHandlerResult {
   };
 }
 
+function tightenedBudget(
+  grant: StaticBudgetGrant,
+  limits: SkillSequenceArguments["limits"],
+): StaticBudgetGrant {
+  if (limits === undefined) {
+    return grant;
+  }
+  return {
+    ...grant,
+    ...(limits.maxCalls === undefined
+      ? {}
+      : { maxCalls: Math.min(grant.maxCalls, limits.maxCalls) }),
+    ...(limits.maxDepth === undefined
+      ? {}
+      : { maxDepth: Math.min(grant.maxDepth, limits.maxDepth) }),
+    ...(limits.maxLoopIterations === undefined
+      ? {}
+      : {
+          maxLoopIterations: Math.min(
+            grant.maxLoopIterations,
+            limits.maxLoopIterations,
+          ),
+        }),
+  };
+}
+
+function sequencePlanId(args: SkillSequenceArguments): string {
+  const digest = createHash("sha256")
+    .update(canonicalJson({ steps: args.steps, limits: args.limits }))
+    .digest("hex");
+  return `seq-${digest.slice(0, 32)}`;
+}
+
 /**
  * Create the small stable Skill bridge tool set. The execute tool resolves the
  * exact Skill, persists L4 material, then hands off to P6; status/cancel use
- * P6; result reads the authorized L4 report.
+ * P6; result reads the authorized L4 report. The sequence tool submits one
+ * trusted one-shot plan through the same admission and receipt path.
  */
 export function createSkillExecutionTools(
   options: SkillExecutionToolOptions,
@@ -213,24 +257,20 @@ export function createSkillExecutionTools(
 
   const prepareMaterial = async (
     request: Parameters<ExecutionRuntime["start"]>[0],
+    ref: SkillRef,
+    describe: (
+      env: TrustedResolveEnvironment,
+    ) => Promise<FixedExecutionDescription>,
     signal?: AbortSignal,
   ): Promise<string> => {
-    const args = readSkillStartArguments(request.arguments);
     const env = await options.environmentFor({
       sessionId: request.sessionId,
       turnId: request.turnId,
       runId: request.runId,
       toolCallId: request.toolCallId,
-      ref: args.skill,
+      ref,
     });
-    const resolved = await options.resolve.resolve(
-      args.skill,
-      args.inputs,
-      env,
-    );
-    if (resolved.status !== "resolved") {
-      throw resolutionError(resolved);
-    }
+    const description = await describe(env);
     let environment;
     try {
       environment = await options.adapter.getEnvironment(signal);
@@ -249,8 +289,7 @@ export function createSkillExecutionTools(
     const existing = await options.materialStore.get(materialRef);
     if (existing !== null) {
       if (
-        existing.description.fingerprint !==
-          resolved.description.fingerprint ||
+        existing.description.fingerprint !== description.fingerprint ||
         existing.sessionId !== request.sessionId ||
         existing.binding.portId !== options.adapter.binding.portId ||
         existing.binding.scopeId !== options.adapter.binding.scopeId
@@ -264,7 +303,7 @@ export function createSkillExecutionTools(
     }
     // A duplicate request reuses the admitted execution; only a new request
     // runs the read-only Adapter check before material and P6 admission.
-    await validateAdapterInputs(options.adapter, resolved.description, signal);
+    await validateAdapterInputs(options.adapter, description, signal);
     const material = createExecutionMaterial({
       materialRef,
       sessionId: request.sessionId,
@@ -274,7 +313,7 @@ export function createSkillExecutionTools(
         runId: request.runId,
         toolCallId: request.toolCallId,
       },
-      description: resolved.description,
+      description,
       binding: options.adapter.binding,
       environment,
       ...(options.expectedEffects === undefined
@@ -301,13 +340,19 @@ export function createSkillExecutionTools(
     return idempotencyKey;
   };
 
-  const preparingRuntime: Pick<ExecutionRuntime, "start" | "getStatus"> = {
+  const preparingRuntime = (
+    capability: string,
+    prepare: (
+      request: Parameters<ExecutionRuntime["start"]>[0],
+      signal?: AbortSignal,
+    ) => Promise<string>,
+  ): Pick<ExecutionRuntime, "start" | "getStatus"> => ({
     async start(request, access, signal) {
-      const idempotencyKey = await prepareMaterial(request, signal);
+      const idempotencyKey = await prepare(request, signal);
       return options.execution.start(
         {
           ...request,
-          capability: SKILL_EXECUTE_TOOL_NAME,
+          capability,
           idempotencyKey,
         },
         access,
@@ -317,11 +362,78 @@ export function createSkillExecutionTools(
     getStatus(executionId, access, signal) {
       return options.execution.getStatus(executionId, access, signal);
     },
+  });
+
+  const prepareSingle = async (
+    request: Parameters<ExecutionRuntime["start"]>[0],
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const args = readSkillStartArguments(request.arguments);
+    return prepareMaterial(
+      request,
+      args.skill,
+      async (env) => {
+        const resolved = await options.resolve.resolve(
+          args.skill,
+          args.inputs,
+          env,
+        );
+        if (resolved.status !== "resolved") {
+          throw resolutionError(resolved);
+        }
+        return resolved.description;
+      },
+      signal,
+    );
+  };
+
+  const prepareSequence = async (
+    request: Parameters<ExecutionRuntime["start"]>[0],
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const args = readSkillSequenceArguments(request.arguments);
+    const first = args.steps[0]!;
+    const plan: SequencePlan = {
+      planId: sequencePlanId(args),
+      steps: args.steps.map((step) => ({
+        callId: step.callId,
+        ref: step.skill,
+        inputs: step.inputs,
+        ...(step.condition === undefined
+          ? {}
+          : { condition: step.condition }),
+      })),
+    };
+    return prepareMaterial(
+      request,
+      first.skill,
+      async (env) => {
+        const budget = tightenedBudget(env.budget, args.limits);
+        const resolved = await options.resolve.resolveSequence(
+          plan,
+          budget === env.budget ? env : { ...env, budget },
+        );
+        if (resolved.status !== "resolved") {
+          throw resolutionError(resolved);
+        }
+        return resolved.description;
+      },
+      signal,
+    );
   };
 
   const execute = createLongRunningToolHandler({
-    runtime: preparingRuntime,
+    runtime: preparingRuntime(SKILL_EXECUTE_TOOL_NAME, prepareSingle),
     toolName: SKILL_EXECUTE_TOOL_NAME,
+    ...(options.terminalWaitMs === undefined
+      ? {}
+      : { terminalWaitMs: options.terminalWaitMs }),
+    actor,
+  });
+
+  const executeSequence = createLongRunningToolHandler({
+    runtime: preparingRuntime(SKILL_SEQUENCE_TOOL_NAME, prepareSequence),
+    toolName: SKILL_SEQUENCE_TOOL_NAME,
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
@@ -555,6 +667,41 @@ export function createSkillExecutionTools(
         }
       },
       handler: execute,
+    },
+    {
+      name: SKILL_SEQUENCE_TOOL_NAME,
+      description:
+        "Run 1-16 ordered pinned Skills once. Step: {id, skill: exact SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for a prior output; false/unknown when stops later steps. status/result/cancel use the execution id.",
+      // The payload is structured and bounded by the argument parser; keeping
+      // the model-visible schema open avoids spending the tool-schema budget
+      // on a second copy of the step contract. validateArguments still rejects
+      // unknown fields and invalid references synchronously.
+      parameters: { type: "object" },
+      category: "capability",
+      executionMode: "long_running",
+      sideEffect: "external",
+      availability: "available",
+      version: "1.0.0",
+      permissions: [],
+      externalExecutionOwner: "p6",
+      timeoutMs: 30_000,
+      validateArguments: (args) => {
+        try {
+          readSkillSequenceArguments(args);
+          return [];
+        } catch (error) {
+          return [
+            {
+              path: "/",
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "arguments are invalid",
+            },
+          ];
+        }
+      },
+      handler: executeSequence,
     },
     statusTool,
     cancelTool,

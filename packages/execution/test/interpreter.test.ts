@@ -327,6 +327,203 @@ test("a failed step stops later steps and reports untried paths", async () => {
   await runtime.shutdown();
 });
 
+test("a false precondition stops the remaining sequence", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: literal(1),
+          right: literal(2),
+        },
+        then: call("c1"),
+        else: call("never"),
+        onFalse: "stop",
+        onUnknown: "stop",
+      },
+      call("c2")
+    )
+  );
+  const { runtime, store, executionId, adapter } = await executeDerived(ir);
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.calls.length, 0);
+  assert.equal(material?.report.stopReason, "precondition_false");
+  assert.deepEqual(material?.report.untriedPaths, [
+    "root/steps[0]/then",
+    "root/steps[0]/else",
+    "root/steps[1]",
+  ]);
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("an unknown precondition stops without dispatching", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "lt",
+          left: callRef("missing", "value"),
+          right: literal(1),
+        },
+        then: call("c1"),
+        onFalse: "stop",
+        onUnknown: "stop",
+      },
+      call("c2")
+    )
+  );
+  const { runtime, store, executionId, adapter } = await executeDerived(ir);
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.stopReason, "precondition_unknown");
+  assert.deepEqual(material?.report.untriedPaths, [
+    "root/steps[0]/then",
+    "root/steps[1]",
+  ]);
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("a true precondition runs then and continues the sequence", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: literal(1),
+          right: literal(1),
+        },
+        then: call("c1"),
+        onFalse: "stop",
+        onUnknown: "stop",
+      },
+      call("c2")
+    )
+  );
+  const { runtime, store, executionId } = await executeDerived(ir);
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.calls.length, 2);
+  assert.equal(material?.report.stopReason, undefined);
+  await runtime.shutdown();
+});
+
+test("a guarded step output binds to a later call", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: literal(1),
+          right: literal(1),
+        },
+        then: call("c1"),
+        onFalse: "stop",
+        onUnknown: "stop",
+      },
+      call("c2", { target: callRef("c1", "gathered") })
+    )
+  );
+  const { runtime, store, executionId, adapter } = await executeDerived(ir, {
+    adapterOptions: {
+      result: {
+        ...completedResult("op"),
+        output: { gathered: "oak" },
+      },
+    },
+  });
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.calls.length, 2);
+  assert.equal(adapter.invocations.length, 2);
+  assert.deepEqual(material?.report.calls[1]?.inputs, { target: "oak" });
+  await runtime.shutdown();
+});
+
+test("a stop inside a foreach body stops later iterations and steps", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "foreach",
+        over: inputRef("items"),
+        itemAs: "item",
+        maxItems: 2,
+        body: {
+          type: "if",
+          condition: {
+            op: "compare",
+            cmp: "eq",
+            left: literal(1),
+            right: literal(2),
+          },
+          then: call("c1"),
+          onFalse: "stop",
+          onUnknown: "stop",
+        },
+      },
+      call("c2")
+    )
+  );
+  const { runtime, store, executionId, adapter } = await executeDerived(ir, {
+    inputs: { items: [1, 2] },
+  });
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.stopReason, "precondition_false");
+  assert.equal(material?.report.calls.length, 0);
+  assert.ok(
+    material?.report.untriedPaths.some((path) => path.includes("steps[1]"))
+  );
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
+test("a stop inside a repeat body stops later iterations", async () => {
+  const ir = document(
+    sequence(
+      {
+        type: "repeat",
+        maxIterations: 2,
+        body: {
+          type: "if",
+          condition: {
+            op: "compare",
+            cmp: "eq",
+            left: literal(1),
+            right: literal(2),
+          },
+          then: call("c1"),
+          onFalse: "stop",
+          onUnknown: "stop",
+        },
+      }
+    )
+  );
+  const { runtime, store, executionId, adapter } = await executeDerived(ir);
+  const status = await waitForStatus(runtime, executionId, "completed");
+  assert.equal(status?.completeness, "complete");
+  const material = await store.findByExecutionId(executionId);
+  assert.equal(material?.report.stopReason, "precondition_false");
+  assert.equal(material?.report.calls.length, 0);
+  assert.equal(adapter.invocations.length, 0);
+  await runtime.shutdown();
+});
+
 test("if executes then/else/unknown branches without leaking values", async () => {
   const condition = {
     op: "compare" as const,

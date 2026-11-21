@@ -8,6 +8,7 @@ import {
 import {
   createSkillResolver,
   type ResolveResult,
+  type SequencePlan,
   type TrustedResolveEnvironment,
 } from "@ludens/capabilities/resolution";
 import type { SkillRef } from "@ludens/capabilities/contracts";
@@ -52,6 +53,7 @@ import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
   canonicalJson,
   createSkillExecutionPort,
@@ -180,6 +182,10 @@ function fixture(
     readonly resolve?: (
       ref: SkillRef,
       inputs: unknown,
+      env: TrustedResolveEnvironment,
+    ) => Promise<ResolveResult>;
+    readonly resolveSequence?: (
+      plan: SequencePlan,
       env: TrustedResolveEnvironment,
     ) => Promise<ResolveResult>;
     readonly environmentError?: Error;
@@ -341,6 +347,9 @@ function fixture(
       resolve:
         options.resolve ??
         (async () => ({ status: "resolved", description })),
+      resolveSequence:
+        options.resolveSequence ??
+        (async () => ({ status: "resolved", description })),
     },
     environmentFor: async () => ({
       actualGameVersion: { scheme: "example.semver", value: "1.0.0" },
@@ -493,6 +502,7 @@ test("stable tools resolve, persist material before P6, and report", async () =>
   const names = value.tools.map((entry) => entry.name);
   assert.deepEqual(names, [
     SKILL_EXECUTE_TOOL_NAME,
+    SKILL_SEQUENCE_TOOL_NAME,
     SKILL_STATUS_TOOL_NAME,
     SKILL_CANCEL_TOOL_NAME,
     SKILL_RESULT_TOOL_NAME,

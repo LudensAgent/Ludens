@@ -27,13 +27,31 @@ import {
   buildSkillClosure,
   SKILL_CLOSURE_LIMIT_KEYS,
   type SkillClosureLimits,
+  type SkillClosureResult,
 } from "@ludens/capabilities/resolution/dependency-graph";
 import {
   buildFixedDescription,
+  buildSequenceFixedDescription,
   computeStaticBudgetRequest,
   type FixedExecutionDescription,
   type StaticBudgetGrant,
 } from "@ludens/capabilities/resolution/fixed-description";
+import {
+  SKILL_IR_FORMAT,
+  type SkillCondition,
+  type SkillIrDocument,
+  type SkillValueExpression,
+} from "@ludens/capabilities/ir/types";
+import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import {
+  readContractDefinition,
+  type ContractDefinition,
+  type SkillDataSchema,
+} from "@ludens/capabilities/validation/contracts";
+import {
+  validateIrDocument,
+  type SkillCallContract,
+} from "@ludens/capabilities/validation/validator";
 
 const DEFAULT_MAX_INPUT_BYTES = 64_000;
 const MAX_INPUT_NODES = 256;
@@ -104,6 +122,168 @@ export interface SkillResolver {
     inputs: unknown,
     env: TrustedResolveEnvironment,
   ): Promise<ResolveResult>;
+
+  /**
+   * Resolve an Agent-authored one-shot sequence. Every step is an exact Skill
+   * with IR-typed inputs; a condition stops the remaining steps when it is
+   * false or unknown. The result is one fixed description with a synthetic
+   * sequence root.
+   */
+  resolveSequence(
+    plan: SequencePlan,
+    env: TrustedResolveEnvironment,
+  ): Promise<ResolveResult>;
+}
+
+export interface SequenceStepPlan {
+  readonly callId: string;
+  readonly ref: SkillRef;
+  readonly inputs: Readonly<Record<string, SkillValueExpression>>;
+  readonly condition?: SkillCondition;
+}
+
+export interface SequencePlan {
+  readonly planId: string;
+  readonly steps: readonly SequenceStepPlan[];
+}
+
+export const MAX_SEQUENCE_STEPS = 16;
+const EMPTY_OBJECT_SCHEMA: SkillDataSchema = { type: "object", fields: {} };
+export const SEQUENCE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+function skillClosureFailure(
+  closure: Exclude<SkillClosureResult, { status: "valid" }>,
+  root: SkillRef,
+): ResolveFailure {
+  const first = closure.diagnostics[0]!;
+  const failingRef = first.relatedRefs?.[0];
+  const rootMissing =
+    closure.status === "invalid" &&
+    first.code === "skill_not_found" &&
+    first.path === "definition" &&
+    failingRef !== undefined &&
+    skillRefKey(failingRef) === skillRefKey(root);
+  const status: Exclude<ResolveStatus, "resolved"> =
+    first.code === "permission_denied"
+      ? "denied"
+      : rootMissing
+        ? "not_found"
+        : closure.status;
+  return {
+    status,
+    code: first.code,
+    root,
+    diagnostics: closure.diagnostics,
+  };
+}
+
+/**
+ * Namespace, version and binding checks shared by a single Skill and every
+ * step of a sequence.
+ */
+function closureEnvironmentFailure(
+  closure: Extract<SkillClosureResult, { status: "valid" }>,
+  env: TrustedResolveEnvironment,
+): ResolveFailure | undefined {
+  const root = closure.root;
+  if (env.actualGameVersion === undefined) {
+    return failureResult(
+      "unknown",
+      "version_unknown",
+      root,
+      "environment.actualGameVersion",
+      "game-version compatibility is unknown (no trusted actual game version)",
+    );
+  }
+  for (const node of closure.nodes) {
+    if (!env.allowedNamespaces.includes(node.ref.namespace)) {
+      return failureResult(
+        "denied",
+        "namespace_denied",
+        root,
+        "definition.namespace",
+        `namespace ${node.ref.namespace} is not in the trusted environment scope`,
+        [node.ref],
+      );
+    }
+    if (!env.authorization.allowedNamespaces.includes(node.ref.namespace)) {
+      return failureResult(
+        "denied",
+        "permission_denied",
+        root,
+        "definition.namespace",
+        `namespace ${node.ref.namespace} is not covered by the invocation grant`,
+        [node.ref],
+      );
+    }
+    const match = matchGameVersion(
+      node.gameVersionRequirement,
+      env.actualGameVersion,
+    );
+    if (match.status === "incompatible") {
+      return failureResult(
+        "invalid",
+        "version_incompatible",
+        root,
+        "definition.gameVersionRequirement",
+        "the Skill game-version requirement does not match the trusted actual game version",
+        [node.ref],
+      );
+    }
+    if (match.status === "unknown") {
+      return failureResult(
+        "unknown",
+        "version_unknown",
+        root,
+        "definition.gameVersionRequirement",
+        `game-version compatibility is unknown (${match.reason})`,
+        [node.ref],
+      );
+    }
+    if (node.kind === "base") {
+      const registration = node.analysis.view.baseRegistration!;
+      const binding = env.bindings.find(
+        (entry) =>
+          entry.bindingKey === registration.implementation.bindingKey,
+      );
+      if (binding === undefined) {
+        return failureResult(
+          "unknown",
+          "binding_unknown",
+          root,
+          "baseRegistration.implementation",
+          "no trusted binding view confirms this base implementation",
+          [node.ref],
+        );
+      }
+      if (
+        binding.implementationId !==
+          registration.implementation.implementationId ||
+        binding.implementationVersion !==
+          registration.implementation.implementationVersion
+      ) {
+        return failureResult(
+          "unavailable",
+          "binding_unknown",
+          root,
+          "baseRegistration.implementation",
+          "the trusted binding identity does not match the registration",
+          [node.ref],
+        );
+      }
+      if (!binding.available) {
+        return failureResult(
+          "unavailable",
+          "binding_unknown",
+          root,
+          "baseRegistration.implementation",
+          "the trusted binding view reports this implementation as unavailable",
+          [node.ref],
+        );
+      }
+    }
+  }
+  return undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -377,7 +557,7 @@ function failureResult(
   path: string,
   message: string,
   relatedRefs?: readonly SkillRef[],
-): ResolveResult {
+): ResolveFailure {
   return {
     status,
     code,
@@ -511,32 +691,13 @@ export function createSkillResolver(
         limits: closureLimits,
       });
       if (closure.status !== "valid") {
-        const first = closure.diagnostics[0]!;
-        const failingRef = first.relatedRefs?.[0];
-        // Only the root itself missing is `not_found`; a missing dependency is
-        // a closure validity failure, even though both use `skill_not_found`.
-        const rootMissing =
-          closure.status === "invalid" &&
-          first.code === "skill_not_found" &&
-          first.path === "definition" &&
-          failingRef !== undefined &&
-          skillRefKey(failingRef) === skillRefKey(root);
-        const status =
-          first.code === "permission_denied"
-            ? "denied"
-            : rootMissing
-              ? "not_found"
-              : closure.status;
-        return {
-          status,
-          code: first.code,
-          root,
-          diagnostics: closure.diagnostics,
-        };
+        return skillClosureFailure(closure, root);
       }
 
-      // A fixed description always pins the trusted actual game version.
-      if (env.actualGameVersion === undefined) {
+      // A fixed description always pins the trusted actual game version and
+      // every closure node's namespace, version and binding.
+      const actualGameVersion = env.actualGameVersion;
+      if (actualGameVersion === undefined) {
         return failureResult(
           "unknown",
           "version_unknown",
@@ -545,95 +706,9 @@ export function createSkillResolver(
           "game-version compatibility is unknown (no trusted actual game version)",
         );
       }
-
-      for (const node of closure.nodes) {
-        if (!env.allowedNamespaces.includes(node.ref.namespace)) {
-          return failureResult(
-            "denied",
-            "namespace_denied",
-            root,
-            "definition.namespace",
-            `namespace ${node.ref.namespace} is not in the trusted environment scope`,
-            [node.ref],
-          );
-        }
-        if (!env.authorization.allowedNamespaces.includes(node.ref.namespace)) {
-          return failureResult(
-            "denied",
-            "permission_denied",
-            root,
-            "definition.namespace",
-            `namespace ${node.ref.namespace} is not covered by the invocation grant`,
-            [node.ref],
-          );
-        }
-        const match = matchGameVersion(
-          node.gameVersionRequirement,
-          env.actualGameVersion,
-        );
-        if (match.status === "incompatible") {
-          return failureResult(
-            "invalid",
-            "version_incompatible",
-            root,
-            "definition.gameVersionRequirement",
-            "the Skill game-version requirement does not match the trusted actual game version",
-            [node.ref],
-          );
-        }
-        if (match.status === "unknown") {
-          return failureResult(
-            "unknown",
-            "version_unknown",
-            root,
-            "definition.gameVersionRequirement",
-            `game-version compatibility is unknown (${match.reason})`,
-            [node.ref],
-          );
-        }
-        if (node.kind === "base") {
-          const registration = node.analysis.view.baseRegistration!;
-          const binding = env.bindings.find(
-            (entry) =>
-              entry.bindingKey ===
-              registration.implementation.bindingKey,
-          );
-          if (binding === undefined) {
-            return failureResult(
-              "unknown",
-              "binding_unknown",
-              root,
-              "baseRegistration.implementation",
-              "no trusted binding view confirms this base implementation",
-              [node.ref],
-            );
-          }
-          if (
-            binding.implementationId !==
-              registration.implementation.implementationId ||
-            binding.implementationVersion !==
-              registration.implementation.implementationVersion
-          ) {
-            return failureResult(
-              "unavailable",
-              "binding_unknown",
-              root,
-              "baseRegistration.implementation",
-              "the trusted binding identity does not match the registration",
-              [node.ref],
-            );
-          }
-          if (!binding.available) {
-            return failureResult(
-              "unavailable",
-              "binding_unknown",
-              root,
-              "baseRegistration.implementation",
-              "the trusted binding view reports this implementation as unavailable",
-              [node.ref],
-            );
-          }
-        }
+      const envFailure = closureEnvironmentFailure(closure, env);
+      if (envFailure !== undefined) {
+        return envFailure;
       }
 
       let inputs: unknown;
@@ -703,13 +778,336 @@ export function createSkillResolver(
           closure,
           inputs,
           environment: {
-            actualGameVersion: env.actualGameVersion,
+            actualGameVersion,
             environmentRevision: env.environmentRevision,
             allowedNamespaces: env.allowedNamespaces,
           },
           authorization: env.authorization,
           budgetRequest,
           budgetGrant: env.budget,
+        }),
+      };
+    },
+
+    async resolveSequence(
+      planValue: SequencePlan,
+      envValue: TrustedResolveEnvironment,
+    ): Promise<ResolveResult> {
+      let env: TrustedResolveEnvironment;
+      try {
+        env = readEnvironment(envValue);
+      } catch (error) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "environment",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (env.actualGameVersion === undefined) {
+        return failureResult(
+          "unknown",
+          "version_unknown",
+          null,
+          "environment.actualGameVersion",
+          "game-version compatibility is unknown (no trusted actual game version)",
+        );
+      }
+      const actualGameVersion = env.actualGameVersion;
+
+      const plan: unknown = planValue;
+      if (!isRecord(plan)) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "plan",
+          "must be an object",
+        );
+      }
+      const planId = plan.planId;
+      if (
+        typeof planId !== "string" ||
+        !SEQUENCE_PLAN_ID_PATTERN.test(planId)
+      ) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "plan.planId",
+          "must be 1-64 chars of letters, digits, dot, underscore or dash",
+        );
+      }
+      const rawSteps = plan.steps;
+      if (
+        !Array.isArray(rawSteps) ||
+        rawSteps.length < 1 ||
+        rawSteps.length > MAX_SEQUENCE_STEPS
+      ) {
+        return failureResult(
+          "invalid",
+          "invalid_input",
+          null,
+          "plan.steps",
+          `must contain 1-${MAX_SEQUENCE_STEPS} steps`,
+        );
+      }
+
+      const callIds = new Set<string>();
+      const steps: SequenceStepPlan[] = [];
+      for (let index = 0; index < rawSteps.length; index += 1) {
+        const raw: unknown = rawSteps[index];
+        if (!isRecord(raw)) {
+          return failureResult(
+            "invalid",
+            "invalid_input",
+            null,
+            `plan.steps[${index}]`,
+            "must be an object",
+          );
+        }
+        const callId = raw.callId;
+        if (
+          typeof callId !== "string" ||
+          !SEQUENCE_PLAN_ID_PATTERN.test(callId) ||
+          callIds.has(callId)
+        ) {
+          return failureResult(
+            "invalid",
+            "invalid_input",
+            null,
+            `plan.steps[${index}].callId`,
+            "must be a unique 1-64 char identifier",
+          );
+        }
+        callIds.add(callId);
+        let ref: SkillRef;
+        try {
+          ref = validateSkillRef(raw.ref, `plan.steps[${index}].ref`);
+        } catch (error) {
+          return failureResult(
+            "invalid",
+            "invalid_skill_ref",
+            null,
+            `plan.steps[${index}].ref`,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        if (!isRecord(raw.inputs)) {
+          return failureResult(
+            "invalid",
+            "invalid_input",
+            ref,
+            `plan.steps[${index}].inputs`,
+            "must be an object",
+          );
+        }
+        steps.push({
+          callId,
+          ref,
+          inputs: raw.inputs as Readonly<Record<string, SkillValueExpression>>,
+          ...(raw.condition === undefined
+            ? {}
+            : { condition: raw.condition as SkillCondition }),
+        });
+      }
+
+      const closures: Extract<
+        SkillClosureResult,
+        { status: "valid" }
+      >[] = [];
+      const callContracts = new Map<string, SkillCallContract>();
+      for (const [index, step] of steps.entries()) {
+        const closure = await buildSkillClosure(step.ref, {
+          reader,
+          contractResolver: options.contractResolver,
+          limits: closureLimits,
+        });
+        if (closure.status !== "valid") {
+          const failure = skillClosureFailure(closure, step.ref);
+          return {
+            ...failure,
+            diagnostics: failure.diagnostics.map((diagnostic) => ({
+              ...diagnostic,
+              path: `steps[${index}].${diagnostic.path}`,
+            })),
+          };
+        }
+        const envFailure = closureEnvironmentFailure(closure, env);
+        if (envFailure !== undefined) {
+          return envFailure;
+        }
+        const rootNode = closure.nodes.find(
+          (node) => skillRefKey(node.ref) === skillRefKey(step.ref),
+        )!;
+        let input: ContractDefinition;
+        let output: ContractDefinition;
+        try {
+          const inputValue = await options.contractResolver.resolve(
+            rootNode.definition.inputContract,
+          );
+          const outputValue = await options.contractResolver.resolve(
+            rootNode.definition.outputContract,
+          );
+          if (inputValue === null || outputValue === null) {
+            return failureResult(
+              "unavailable",
+              "validation_unavailable",
+              step.ref,
+              "contract",
+              "a step contract is unavailable",
+              [step.ref],
+            );
+          }
+          input = readContractDefinition(
+            inputValue,
+            rootNode.definition.inputContract,
+          );
+          output = readContractDefinition(
+            outputValue,
+            rootNode.definition.outputContract,
+          );
+        } catch (error) {
+          const diagnosed =
+            error instanceof SkillValidationFailure
+              ? error
+              : new SkillValidationFailure(
+                  "validation_unavailable",
+                  "contract",
+                  error instanceof Error ? error.message : String(error),
+                );
+          return {
+            status: "unavailable",
+            code: diagnosed.code,
+            root: step.ref,
+            diagnostics: [diagnosed.diagnostic()],
+          };
+        }
+        closures.push(closure);
+        callContracts.set(skillRefKey(step.ref), { input, output });
+      }
+
+      const callNodes = steps.map((step) => ({
+        type: "call" as const,
+        callId: step.callId,
+        target: step.ref,
+        inputs: step.inputs,
+      }));
+      const ir: SkillIrDocument = {
+        format: SKILL_IR_FORMAT,
+        schemaVersion: 1,
+        root: {
+          type: "sequence",
+          steps: steps.map((step, index) =>
+            step.condition === undefined
+              ? callNodes[index]!
+              : {
+                  type: "if" as const,
+                  condition: step.condition,
+                  then: callNodes[index]!,
+                  onFalse: "stop" as const,
+                  onUnknown: "stop" as const,
+                },
+          ),
+        },
+        outputs: {},
+      };
+      const serializedIr = JSON.stringify(ir);
+      if (Buffer.byteLength(serializedIr, "utf8") > maxInputBytes) {
+        return failureResult(
+          "invalid",
+          "resolver_limit_exceeded",
+          steps[0]!.ref,
+          "plan.steps",
+          "sequence inputs exceed the byte limit",
+        );
+      }
+      const parsed = parseSkillIr(serializedIr);
+      if (!parsed.ok) {
+        return {
+          status: "invalid",
+          code: parsed.diagnostics[0]!.code,
+          root: steps[0]!.ref,
+          diagnostics: parsed.diagnostics,
+        };
+      }
+      try {
+        validateIrDocument({
+          document: parsed.document,
+          input: EMPTY_OBJECT_SCHEMA,
+          output: EMPTY_OBJECT_SCHEMA,
+          callContracts,
+        });
+      } catch (error) {
+        const diagnosed =
+          error instanceof SkillValidationFailure
+            ? error
+            : new SkillValidationFailure(
+                "invalid_ir",
+                "ir",
+                error instanceof Error ? error.message : String(error),
+              );
+        return {
+          status: "invalid",
+          code: diagnosed.code,
+          root: steps[0]!.ref,
+          diagnostics: [diagnosed.diagnostic()],
+        };
+      }
+
+      const requests = closures.map((entry) =>
+        computeStaticBudgetRequest(entry.nodes),
+      );
+      const budgetRequest = {
+        closureNodes:
+          requests.reduce((sum, entry) => sum + entry.closureNodes, 0) + 1,
+        maxDepth: Math.max(
+          1,
+          parsed.maxDepth,
+          ...requests.map((entry) => entry.maxDepth),
+        ),
+        maxCalls:
+          requests.reduce((sum, entry) => sum + entry.maxCalls, 0) +
+          steps.length,
+        maxLoopIterations: requests.reduce(
+          (sum, entry) => sum + entry.maxLoopIterations,
+          0,
+        ),
+        runtimeEnforcementRequired: true,
+      };
+      if (
+        budgetRequest.closureNodes > env.budget.maxClosureNodes ||
+        budgetRequest.maxDepth > env.budget.maxDepth ||
+        budgetRequest.maxCalls > env.budget.maxCalls ||
+        budgetRequest.maxLoopIterations > env.budget.maxLoopIterations
+      ) {
+        return failureResult(
+          "denied",
+          "budget_exceeded",
+          steps[0]!.ref,
+          "budget",
+          "the static sequence request exceeds the granted budget",
+        );
+      }
+
+      return {
+        status: "resolved",
+        description: buildSequenceFixedDescription({
+          planId,
+          ir: parsed.document,
+          closures,
+          inputs: {},
+          environment: {
+            actualGameVersion,
+            environmentRevision: env.environmentRevision,
+            allowedNamespaces: env.allowedNamespaces,
+          },
+          authorization: env.authorization,
+          budgetRequest,
+          budgetGrant: env.budget,
+          maxDepth: parsed.maxDepth,
+          callSites: parsed.callSites,
         }),
       };
     },

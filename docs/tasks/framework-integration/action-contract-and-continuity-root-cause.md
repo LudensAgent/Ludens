@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | 记录日期 | 2026-11-21（Asia/Shanghai） |
-| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 进行中（Adapter 已提交；S2 的 `createSessionRuntime` 绑定顺序已验证，生产装配待实服确认；S4/K5 Adapter 侧已实现；K4 已完成，P2 核心实现完成（Adapter 声明见同一批次后续提交），S3 自身事实优先待推进），δ 的 P3 合同待确认**。本文给出根因、方案、已定决策与实施进度 |
+| 状态 | **分析完成；D1–D6 已于 2026-11-21 按建议批准；α 与 β（K1/K2/P1/P5/P6）已完成（Ludens 侧）；δ 的 P4 已完成（Ludens + Adapter），待 E4 实测。γ 实质完成（遗留：A2/A3 复审、S2 生产装配 E2/E4、P2 inventory/nearby 聚合、K4 E5 指标）；δ 的 P3 与 P4 已实现，P4 待 E4 实测**。本文给出根因、方案、已定决策与实施进度 |
 | 证据会话 | 控制面会话 `curio-test-01-2854`，数据目录 `E:/LudensAgent/ludens-minecraft-data-b19`。核心会话：`ses_91c12944-…`（05:59–09:00，deliberate 为主）、`ses_c1caac1f-…`（10:05–12:18，fast）、`ses_34f99073-…`（12:34–12:43，fast，最新代码） |
 | 对照实现 | `E:/Repos/MinecraftLLM`（旧 Curio，`1d5ded54`） |
 | 上游文档 | [Minecraft 动作连贯性实施方案](../minecraft-action-continuity.md)、[已知问题：契约与缓存](known-issues-tool-contract-and-cache.md)、[ADR 0008](../../adr/0008-execution-runtime-p6.md)、[ADR 0019](../../adr/0019-capabilities-package-and-execution-boundaries.md) |
@@ -382,8 +382,8 @@ Adapter 仓当前有未提交工作（`src/module.ts`、`src/observations/intake
 |---|---|---|
 | α | 已完成（Ludens 侧）；Adapter 项待验证 | 提交 `e3ff4ef`；前置提交 `811cb4f` 单独承载 `minecraft-autonomy-fix` 工作；实现、验证与遗留见 §7.7 |
 | β | 已完成（Ludens 侧） | 提交 `f75ad7a`（β1）、`5920810`（β2）、`6cf0c18`（β3）；Adapter `validateInputs` 与资产迁入待 Adapter 仓 |
-| γ | 进行中 | Adapter A0–A7 已提交，阻塞解除；S2 在 `session-runtime.test.ts` 内验证 createSessionRuntime 的 initialize → identity → spatialFor，生产装配与真实脚位锚点待实服 E2/E4；S4/K5 Adapter 侧已实现；K4 已完成；P2 核心实现完成，Adapter 声明在同一批次后续提交；S3 待推进 |
-| δ | 部分完成 | P4 已完成（Ludens `important_event` 路由 + Adapter 近尾声事实），待 E4 实测；动作连贯性批次三 A7a/A7b/A7c 已完成（Adapter `2aa45be`、`9126c03`、`d54c073`；E4 A7-only 7/0），跨混合移动类型的单一控制租约仍为遗留；P3 是一次性顺序的公开合同变更，方案要求先确认 |
+| γ | 实质完成 | S2 与 K4、P2 已实现；遗留为 A2/A3 复审、S2 生产装配 E2/E4、P2 的 inventory/nearby 聚合事实、K4 的 E5 回放指标 |
+| δ | 主体实现，待实测 | P3 一次性顺序（`next` 由后续步骤 + `when` 表达）与 P4 近尾声通知已实现；时间/效果预算收紧待补；P4 待 E4、P3 的 Minecraft 目标替换与真实模型 E5 待验证；A7a/A7b/A7c 完成（E4 A7-only 7/0）；跨混合移动类型的单一控制租约仍为遗留 |
 
 ### 7.7 批次记录
 
@@ -722,3 +722,46 @@ Code Review (P2)
 - 每次 Model Call 一次有界 worldState 查询（250 ms 上限）；执行/在线读取为本地读取并逐阶段检查取消。
 - nearby 是 Adapter 提供的单个有界聚合事实（Adapter 提交的声明负责其 N）；Core 只按通用值上限截断。
 - 快照只陈述事实，不排序目标、不建议行动，也不改变历史预算。
+
+#### δ2（2026-11-21）：P3 一次性顺序委托
+
+**实际修改。**
+
+- `packages/capabilities/src/resolution/resolver.ts`：`SkillResolver.resolveSequence` 解析 1–16 个精确步骤，逐步复用 closure、namespace、版本、绑定与契约校验；构造合成 `ludens.sequence` 根，`validateIrDocument` 检查输入类型、前序输出引用与条件；预算为各步闭包之和加步骤调用。
+- `packages/capabilities/src/resolution/fixed-description.ts`：`buildSequenceFixedDescription` 生成单个固定描述；`closureNodes` 以去重后的固定节点数为准；合成根不计入授权必填命名空间。
+- IR 与解释器：`if` 新增可选 `onFalse`/`onUnknown: "stop"`；条件为假或未知时以 completed + stop + `stopReason` 停止，未执行路径写入 `untriedPaths`，序列与循环传播该 stop。
+- `packages/core/src/skill-execution`：新增 `skill__sequence` 工具；`readSkillSequenceArguments` 支持字面量、嵌套对象/数组、`$from` 前序输出引用、`when` 条件与收紧的 `maxCalls`/`maxDepth`/`maxLoopIterations`；与 `skill__execute` 共用 material、P6 接纳与 `skill__status/result/cancel`。P6 端口接受 sequence capability，并按固定描述核对请求。
+- 组合：skill-access 工具包、默认 allowlist 与 resident tools 注册新工具；工具 schema 保持开放（参数解析器负责边界校验），避免挤占既有工具 schema 预算。
+
+**验证。**
+
+- `packages/capabilities/test/sequence-resolver.test.ts`：5/5；`packages/execution/test/interpreter.test.ts`：41/41（含守卫步骤输出供后续步骤绑定、foreach/repeat stop 传播）。
+- `packages/core/test/skill-execution/sequence-arguments.test.ts`：2/2；`packages/core/test/runtime/live-skill-sequence.test.ts`：3/3（两步顺序、前序输出绑定、步骤间零模型调用、收紧预算开动前失败、false 前置条件停止剩余步骤）。
+- `packages/core/test/skill-execution/bridge.test.ts` 定向：通过；组合 e2e 与 driver 定向：通过。
+- `npm run typecheck`（全 workspace）：通过。
+
+**评审。**
+
+```text
+Code Review (P3)
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: codebase-design
+- Reason for specialized review: public IR fields, resolver/tool contracts and a cross-layer admission path
+- Review rounds: 3
+- Findings fixed: 16
+- Remaining findings: none blocking (next/time/effect residuals documented)
+- Final result: PASS
+```
+
+- 第 1 轮（Standards + Spec + `codebase-design`）：修复工具描述字段名、启动校验的 IR 形状镜像、计划 ID 规则重复、解析边界测试与覆盖率、序列输入字节上限、stop 的未执行分支、ADR 与评审记录缺失、`next` 与时间/效果预算的过度声明、回执缺少实际输入、守卫步骤输出无法被后续步骤引用。
+- 第 2 轮：确认修复；发现运行时 `if` 分支作用域仍丢弃守卫步骤输出。
+- 第 3 轮：补 interpreter 的 `if` 分支作用域传播，使守卫步骤输出在运行时真正可绑定；双轴与设计复核通过。
+
+**遗留 / 待验证。**
+
+- Agent 的时间与效果预算收紧未实现；`limits` 只支持调用数、深度与循环次数。
+- P3 的可选 `next` 以「后续步骤 + 读取前序输出的 `when`」表达，不新增独立字段。
+- 前置条件只比较前序输出路径与原始字面量；游戏事实仍由对应技能在副作用前现场复核。
+- 执行回执的 `calls[]` 记录已解析输入；终态摘要仍是通用 `derived Skill execution completed.`，`stopReason` 与未执行路径从 `skill__result` 读取。
+- 提交的计划不注册为可复用 Skill；每次提交生成独立执行材料。
+- Minecraft「目标被替换时拒绝挖掘」的 E4 与真实模型 E5 的零 LLM 步骤待验证；现有 e2e 为脚本化 ModelProvider。

@@ -449,6 +449,8 @@ export interface ExecutionCallReport {
   readonly callId: string;
   readonly ref: SkillRef;
   readonly kind: "base" | "derived";
+  /** Resolved inputs at dispatch; evidence of the request, not of the effect. */
+  readonly inputs?: Readonly<Record<string, unknown>>;
   readonly status: AdapterOperationStatus | "derived";
   readonly operationId?: string;
   readonly summary: string;

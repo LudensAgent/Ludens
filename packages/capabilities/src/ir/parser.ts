@@ -125,6 +125,16 @@ function readIdentifier(value: unknown, path: string): string {
   return text;
 }
 
+function readStopMode(
+  value: unknown,
+  path: string,
+): "continue" | "stop" {
+  if (value !== "continue" && value !== "stop") {
+    throw failure("invalid_ir", path, 'must be "continue" or "stop"');
+  }
+  return value;
+}
+
 function readPositiveInteger(
   value: unknown,
   path: string,
@@ -432,7 +442,11 @@ function parseNode(
   }
 
   if (type === "if") {
-    assertKnownKeys(object, ["type", "condition", "then", "else", "unknown"], path);
+    assertKnownKeys(
+      object,
+      ["type", "condition", "then", "else", "unknown", "onFalse", "onUnknown"],
+      path,
+    );
     return {
       type: "if",
       condition: parseCondition(object.condition, joinPath(path, "condition"), 1, state),
@@ -448,6 +462,17 @@ function parseNode(
               joinPath(path, "unknown"),
               depth + 1,
               state,
+            ),
+          }),
+      ...(object.onFalse === undefined
+        ? {}
+        : { onFalse: readStopMode(object.onFalse, joinPath(path, "onFalse")) }),
+      ...(object.onUnknown === undefined
+        ? {}
+        : {
+            onUnknown: readStopMode(
+              object.onUnknown,
+              joinPath(path, "onUnknown"),
             ),
           }),
     };

@@ -21,7 +21,11 @@ export type {
 export {
   FIXED_EXECUTION_FORMAT,
   FIXED_EXECUTION_SCHEMA_VERSION,
+  SEQUENCE_NAMESPACE,
+  SEQUENCE_VALIDATOR_ID,
+  SEQUENCE_VALIDATOR_VERSION,
   computeFixedDescriptionFingerprint,
+  sequenceMatchesDescription,
 } from "@ludens/capabilities/resolution/fixed-description";
 export type {
   FixedBaseExecution,
@@ -29,14 +33,21 @@ export type {
   FixedExecutionDescription,
   FixedExecutionNode,
   FixedImplementationBinding,
+  SequenceStepMatchInput,
   StaticBudgetGrant,
   StaticBudgetRequest,
 } from "@ludens/capabilities/resolution/fixed-description";
-export { createSkillResolver } from "@ludens/capabilities/resolution/resolver";
+export {
+  createSkillResolver,
+  MAX_SEQUENCE_STEPS,
+  SEQUENCE_PLAN_ID_PATTERN,
+} from "@ludens/capabilities/resolution/resolver";
 export type {
   ResolveFailure,
   ResolveResult,
   ResolveStatus,
+  SequencePlan,
+  SequenceStepPlan,
   SkillResolutionErrorCode,
   SkillResolutionLimits,
   SkillResolver,

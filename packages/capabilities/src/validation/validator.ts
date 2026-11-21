@@ -66,6 +66,40 @@ export interface SkillValidationOptions {
   readonly limits?: SkillValidationLimits;
 }
 
+export interface IrDocumentValidationInput {
+  readonly document: SkillIrDocument;
+  readonly input: SkillDataSchema;
+  readonly output: SkillDataSchema;
+  readonly callContracts: ReadonlyMap<string, SkillCallContract>;
+}
+
+/**
+ * Validate one standalone IR document against its root contracts and direct
+ * call-target contracts. Used for a derived Skill and for a trusted one-shot
+ * sequence root that has no Registry definition of its own.
+ */
+export function validateIrDocument(
+  input: IrDocumentValidationInput,
+): void {
+  const scope: DataFlowScope = {
+    input: input.input,
+    item: null,
+    calls: new Map(),
+  };
+  const finalScope = analyzeNode(
+    input.document.root,
+    scope,
+    input.callContracts,
+    "ir.root",
+  );
+  validateExpressionRecord(
+    input.document.outputs,
+    input.output,
+    finalScope,
+    "ir.outputs",
+  );
+}
+
 export interface SkillCallContract {
   readonly input: ContractDefinition;
   readonly output: ContractDefinition;
@@ -312,7 +346,12 @@ function analyzeNode(
     }
     case "if": {
       validateCondition(node.condition, scope, `${path}.condition`);
-      analyzeNode(node.then, cloneScope(scope), callContracts, `${path}.then`);
+      const thenScope = analyzeNode(
+        node.then,
+        cloneScope(scope),
+        callContracts,
+        `${path}.then`,
+      );
       if (node.else !== undefined) {
         analyzeNode(node.else, cloneScope(scope), callContracts, `${path}.else`);
       }
@@ -324,7 +363,14 @@ function analyzeNode(
           `${path}.unknown`,
         );
       }
-      return scope;
+      // A guarded step whose false and unknown paths both stop cannot fall
+      // through, so its then-outputs are available to later sequence steps.
+      return node.onFalse === "stop" &&
+        node.onUnknown === "stop" &&
+        node.else === undefined &&
+        node.unknown === undefined
+        ? thenScope
+        : scope;
     }
     case "foreach": {
       const over = expressionSchema(node.over, scope, `${path}.over`);
@@ -458,23 +504,12 @@ function validateDefinition(
     }
   }
 
-  const scope: DataFlowScope = {
+  validateIrDocument({
+    document: parsed.document,
     input: contracts.input.input,
-    item: null,
-    calls: new Map(),
-  };
-  const finalScope = analyzeNode(
-    parsed.document.root,
-    scope,
+    output: contracts.output.output,
     callContracts,
-    "ir.root",
-  );
-  validateExpressionRecord(
-    parsed.document.outputs,
-    contracts.output.output,
-    finalScope,
-    "ir.outputs",
-  );
+  });
 
   return {
     view,

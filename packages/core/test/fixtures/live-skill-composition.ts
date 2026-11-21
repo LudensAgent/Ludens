@@ -1174,6 +1174,8 @@ export async function createLiveComposition(
           resolve: {
             resolve: (ref, inputs, env) =>
               resolver.resolve(ref, inputs, env),
+            resolveSequence: (plan, env) =>
+              resolver.resolveSequence(plan, env),
           },
           environmentFor: () =>
             Promise.resolve(

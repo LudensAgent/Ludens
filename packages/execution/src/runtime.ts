@@ -773,6 +773,7 @@ export function createSkillExecutionRuntime(
       callId,
       ref,
       kind: "base",
+      ...(priorReport?.inputs === undefined ? {} : { inputs: priorReport.inputs }),
       status: result.status,
       operationId: pending.operationId,
       summary: result.summary,
@@ -1451,6 +1452,7 @@ export function createSkillExecutionRuntime(
           callId,
           ref: node.ref,
           kind: "base",
+          inputs,
           status: "unknown",
           operationId,
           summary: failure.message,
@@ -1502,6 +1504,7 @@ export function createSkillExecutionRuntime(
       callId,
       ref: node.ref,
       kind: "base",
+      inputs,
       status: result.status,
       operationId,
       summary: result.summary,
@@ -1640,6 +1643,7 @@ export function createSkillExecutionRuntime(
       callId: request.callId,
       ref: request.ref,
       kind: "derived",
+      inputs: request.inputs,
       status: outcome.status === "completed" ? "derived" : outcome.status,
       summary:
         outcome.status === "completed"

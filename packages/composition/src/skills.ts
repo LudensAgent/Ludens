@@ -39,17 +39,18 @@ export function createSkillToolPackage(): ToolPackageInput {
       version: "1.0.0",
       title: "Skill access",
       description:
-        "Discover authorized Skills, execute one exact Skill, observe or cancel its execution, read a bounded result, and perform one Skill management operation.",
+        "Discover authorized Skills, execute one exact Skill or one one-shot sequence, observe or cancel its execution, read a bounded result, and perform one Skill management operation.",
       tags: ["skill", "capability", "execution"],
       toolNames: [
         "skill__execute",
+        "skill__sequence",
         "skill__status",
         "skill__cancel",
         "skill__result",
         "skill__manage",
       ],
       quickGuide:
-        "skill__execute takes one exact SkillRef plus inputs; it does not accept environment, grant, provider, or namespace fields. skill__status/skill__cancel/skill__result use the execution id. skill__manage performs exactly one named asset operation and never chains steps. Discover Skills through capability__list before executing one; Game Skills are named <domain>.<action>, so search by an action word such as mine, move, look, craft or place. Read a Skill's input fields through resource__read with section inputContract.",
+        "skill__execute takes one exact SkillRef plus inputs; it does not accept environment, grant, provider, or namespace fields. skill__sequence takes ordered steps with exact SkillRefs; later inputs may reference a prior step output with {\"$from\":{\"step\":\"<id>\",\"path\":\"field\"}}, and an optional when condition stops the remaining steps when false or unknown. Optional limits can only tighten maxCalls, maxDepth and maxLoopIterations. skill__status/skill__cancel/skill__result use the execution id. skill__manage performs exactly one named asset operation and never chains steps. Discover Skills through capability__list before executing one; Game Skills are named <domain>.<action>, so search by an action word such as mine, move, look, craft or place. Read a Skill's input fields through resource__read with section inputContract.",
       documents: [],
     },
     documents: [],

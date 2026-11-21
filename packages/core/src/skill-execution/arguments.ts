@@ -1,6 +1,17 @@
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import type {
+  SkillCondition,
+  SkillValueExpression,
+} from "@ludens/capabilities/ir/types";
+import {
+  MAX_SEQUENCE_STEPS,
+  SEQUENCE_PLAN_ID_PATTERN,
+} from "@ludens/capabilities/resolution";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
-import { isRecord } from "@ludens/core/protocol/guards.ts";
+import {
+  isNonEmptyString,
+  isRecord,
+} from "@ludens/core/protocol/guards.ts";
 
 export interface SkillStartArguments {
   readonly skill: SkillRef;
@@ -75,6 +86,340 @@ export function readSkillStartArguments(
   return {
     skill: readSkillRef(value.skill),
     inputs: value.inputs,
+  };
+}
+
+export interface SkillSequenceLimits {
+  readonly maxCalls?: number;
+  readonly maxDepth?: number;
+  readonly maxLoopIterations?: number;
+}
+
+export interface SkillSequenceStepArguments {
+  readonly callId: string;
+  readonly skill: SkillRef;
+  readonly inputs: Readonly<Record<string, SkillValueExpression>>;
+  readonly condition?: SkillCondition;
+}
+
+export interface SkillSequenceArguments {
+  readonly steps: readonly SkillSequenceStepArguments[];
+  readonly limits?: SkillSequenceLimits;
+}
+
+const MAX_EXPRESSION_DEPTH = 8;
+const MAX_EXPRESSION_KEYS = 64;
+const MAX_PATH_SEGMENTS = 16;
+const COMPARISONS = new Set([
+  "eq",
+  "neq",
+  "lt",
+  "lte",
+  "gt",
+  "gte",
+]);
+
+function readValuePath(value: unknown, path: string): readonly string[] {
+  if (!isNonEmptyString(value)) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path} must be a non-empty dotted path`,
+    );
+  }
+  const segments = value.split(".");
+  if (
+    segments.length > MAX_PATH_SEGMENTS ||
+    segments.some(
+      (segment) =>
+        segment.length === 0 ||
+        segment === "__proto__" ||
+        segment === "constructor" ||
+        segment === "prototype"
+    )
+  ) {
+    throw new ExecutionError("invalid_input", `${path} is not a valid path`);
+  }
+  return segments;
+}
+
+function fromReference(
+  value: unknown,
+  path: string,
+): {
+  readonly type: "ref";
+  readonly source: "call";
+  readonly callId: string;
+  readonly path: readonly string[];
+} {
+  if (!isRecord(value)) {
+    throw new ExecutionError("invalid_input", `${path} must be an object`);
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "step" && key !== "path") {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}.${key} is not accepted`,
+      );
+    }
+  }
+  if (
+    !isNonEmptyString(value.step) ||
+    !SEQUENCE_PLAN_ID_PATTERN.test(value.step)
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path}.step must be a prior step id`,
+    );
+  }
+  return {
+    type: "ref",
+    source: "call",
+    callId: value.step,
+    path: readValuePath(value.path, `${path}.path`),
+  };
+}
+
+function literalExpression(
+  value: unknown,
+  path: string,
+): SkillValueExpression {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  ) {
+    return { type: "literal", value };
+  }
+  throw new ExecutionError(
+    "invalid_input",
+    `${path} must be a string, number, boolean or null literal`,
+  );
+}
+
+function readExpression(
+  value: unknown,
+  path: string,
+  depth: number,
+): SkillValueExpression {
+  if (depth > MAX_EXPRESSION_DEPTH) {
+    throw new ExecutionError("invalid_input", `${path} is nested too deeply`);
+  }
+  if (Array.isArray(value)) {
+    return {
+      type: "array",
+      items: value.map((item, index) =>
+        readExpression(item, `${path}[${index}]`, depth + 1),
+      ),
+    };
+  }
+  if (isRecord(value)) {
+    const keys = Object.keys(value);
+    if (keys.includes("$from")) {
+      if (keys.length !== 1) {
+        throw new ExecutionError(
+          "invalid_input",
+          `${path} cannot combine $from with other fields`,
+        );
+      }
+      return fromReference(value.$from, `${path}.$from`);
+    }
+    if (keys.length > MAX_EXPRESSION_KEYS) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path} has too many fields`,
+      );
+    }
+    const fields: Record<string, SkillValueExpression> = {};
+    for (const key of keys) {
+      fields[key] = readExpression(value[key], `${path}.${key}`, depth + 1);
+    }
+    return { type: "object", fields };
+  }
+  return literalExpression(value, path);
+}
+
+function readStepInputs(
+  value: unknown,
+  path: string,
+): Readonly<Record<string, SkillValueExpression>> {
+  if (!isRecord(value)) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path} must be an object`,
+    );
+  }
+  const fields: Record<string, SkillValueExpression> = {};
+  for (const [key, item] of Object.entries(value)) {
+    fields[key] = readExpression(item, `${path}.${key}`, 0);
+  }
+  return fields;
+}
+
+function readStepCondition(
+  value: unknown,
+  path: string,
+): SkillCondition {
+  if (!isRecord(value)) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path} must be an object`,
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (
+      key !== "step" &&
+      key !== "path" &&
+      key !== "cmp" &&
+      key !== "value"
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}.${key} is not accepted`,
+      );
+    }
+  }
+  const left = fromReference(
+    { step: value.step, path: value.path },
+    `${path}.$from`
+  );
+  if (value.cmp === undefined) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path}.cmp must be one of eq, neq, lt, lte, gt, gte, exists`,
+    );
+  }
+  if (value.cmp === "exists") {
+    if (value.value !== undefined) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}.value is not accepted with exists`,
+      );
+    }
+    return { op: "exists", value: left };
+  }
+  if (typeof value.cmp !== "string" || !COMPARISONS.has(value.cmp)) {
+    throw new ExecutionError(
+      "invalid_input",
+      `${path}.cmp must be one of eq, neq, lt, lte, gt, gte, exists`,
+    );
+  }
+  return {
+    op: "compare",
+    cmp: value.cmp as "eq" | "neq" | "lt" | "lte" | "gt" | "gte",
+    left,
+    right: literalExpression(value.value, `${path}.value`),
+  };
+}
+
+function readSequenceLimits(value: unknown): SkillSequenceLimits | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw new ExecutionError("invalid_input", "limits must be an object");
+  }
+  const limits: {
+    maxCalls?: number;
+    maxDepth?: number;
+    maxLoopIterations?: number;
+  } = {};
+  for (const key of Object.keys(value)) {
+    if (
+      key !== "maxCalls" &&
+      key !== "maxDepth" &&
+      key !== "maxLoopIterations"
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        `limits.${key} is not accepted`,
+      );
+    }
+    const item = value[key];
+    if (
+      typeof item !== "number" ||
+      !Number.isInteger(item) ||
+      item < 1
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        `limits.${key} must be a positive integer`,
+      );
+    }
+    limits[key] = item;
+  }
+  return Object.keys(limits).length === 0 ? undefined : limits;
+}
+
+/**
+ * Validate an Agent-authored one-shot sequence payload. Unknown top-level
+ * fields and execution-owned fields are rejected; references may only point to
+ * a prior step id, which the resolver checks again during IR analysis.
+ */
+export function readSkillSequenceArguments(
+  value: Record<string, unknown>,
+): SkillSequenceArguments {
+  for (const key of Object.keys(value)) {
+    if (key !== "steps" && key !== "limits") {
+      throw new ExecutionError(
+        "invalid_input",
+        `argument ${key} is not accepted by the skill bridge`,
+      );
+    }
+  }
+  if (
+    !Array.isArray(value.steps) ||
+    value.steps.length < 1 ||
+    value.steps.length > MAX_SEQUENCE_STEPS
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      `steps must contain 1-${MAX_SEQUENCE_STEPS} entries`,
+    );
+  }
+  const ids = new Set<string>();
+  const steps = value.steps.map((raw, index) => {
+    const path = `steps[${index}]`;
+    if (!isRecord(raw)) {
+      throw new ExecutionError("invalid_input", `${path} must be an object`);
+    }
+    for (const key of Object.keys(raw)) {
+      if (
+        key !== "id" &&
+        key !== "skill" &&
+        key !== "inputs" &&
+        key !== "when"
+      ) {
+        throw new ExecutionError(
+          "invalid_input",
+          `${path}.${key} is not accepted`,
+        );
+      }
+    }
+    if (
+      !isNonEmptyString(raw.id) ||
+      !SEQUENCE_PLAN_ID_PATTERN.test(raw.id) ||
+      ids.has(raw.id)
+    ) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}.id must be a unique 1-64 char identifier`,
+      );
+    }
+    ids.add(raw.id);
+    return {
+      callId: raw.id,
+      skill: readSkillRef(raw.skill),
+      inputs: readStepInputs(raw.inputs, `${path}.inputs`),
+      ...(raw.when === undefined
+        ? {}
+        : { condition: readStepCondition(raw.when, `${path}.when`) }),
+    };
+  });
+  const limits = readSequenceLimits(value.limits);
+  return {
+    steps,
+    ...(limits === undefined ? {} : { limits }),
   };
 }
 

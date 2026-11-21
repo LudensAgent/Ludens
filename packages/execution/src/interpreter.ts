@@ -23,6 +23,11 @@ export type NodeOutcome =
       readonly status: "completed";
       readonly output?: unknown;
       readonly stopReason?: string;
+      /**
+       * A precondition stopped the enclosing sequence or loop body; later
+       * steps or iterations must not run.
+       */
+      readonly stop?: boolean;
     }
   | {
       readonly status: "failed" | "unknown" | "cancelled";
@@ -266,16 +271,30 @@ function completed(
   scope: EvalScope,
   output?: unknown,
   stopReason?: string,
+  stop = false,
+  untriedPaths: readonly string[] = [],
 ): NodeResult {
   return {
     outcome: {
       status: "completed",
       ...(output === undefined ? {} : { output }),
       ...(stopReason === undefined ? {} : { stopReason }),
+      ...(stop ? { stop: true } : {}),
     },
     scope,
-    untriedPaths: [],
+    untriedPaths,
   };
+}
+
+function declaredBranchPaths(
+  path: string,
+  node: Extract<SkillIrNode, { type: "if" }>,
+): readonly string[] {
+  return [
+    childPath(path, "then"),
+    ...(node.else === undefined ? [] : [childPath(path, "else")]),
+    ...(node.unknown === undefined ? [] : [childPath(path, "unknown")]),
+  ];
 }
 
 function blocked(
@@ -392,10 +411,13 @@ async function interpretNode(
           stepPath,
           depth,
         );
-        if (step.outcome.status !== "completed") {
+        const stopped =
+          step.outcome.status === "completed" &&
+          step.outcome.stop === true;
+        if (step.outcome.status !== "completed" || stopped) {
           return {
             outcome: step.outcome,
-            scope: current,
+            scope: stopped ? step.scope : current,
             untriedPaths: [
               ...step.untriedPaths,
               ...remainingChildPaths(
@@ -491,27 +513,43 @@ async function interpretNode(
     case "if": {
       const condition = evaluateCondition(node.condition, scope);
       if (condition === true) {
-        const branch = await interpretNode(
+        return interpretNode(
           input,
           node.then,
           copyScope(scope, scope.item),
           childPath(path, "then"),
           depth,
         );
-        return { ...branch, scope };
       }
       if (condition === false) {
+        if (node.onFalse === "stop") {
+          return completed(
+            scope,
+            undefined,
+            "precondition_false",
+            true,
+            declaredBranchPaths(path, node)
+          );
+        }
         if (node.else === undefined) {
           return completed(scope);
         }
-        const branch = await interpretNode(
+        return interpretNode(
           input,
           node.else,
           copyScope(scope, scope.item),
           childPath(path, "else"),
           depth,
         );
-        return { ...branch, scope };
+      }
+      if (node.onUnknown === "stop") {
+        return completed(
+          scope,
+          undefined,
+          "precondition_unknown",
+          true,
+          declaredBranchPaths(path, node)
+        );
       }
       if (node.unknown === undefined) {
         return blocked(
@@ -521,14 +559,13 @@ async function interpretNode(
           [childPath(path, "then"), childPath(path, "else")],
         );
       }
-      const branch = await interpretNode(
+      return interpretNode(
         input,
         node.unknown,
         copyScope(scope, scope.item),
         childPath(path, "unknown"),
         depth,
       );
-      return { ...branch, scope };
     }
     case "foreach": {
       const over = evaluateExpression(node.over, scope);
@@ -559,10 +596,13 @@ async function interpretNode(
           iterationPath,
           depth,
         );
-        if (body.outcome.status !== "completed") {
+        const stopped =
+          body.outcome.status === "completed" &&
+          body.outcome.stop === true;
+        if (body.outcome.status !== "completed" || stopped) {
           return {
             ...body,
-            scope,
+            scope: stopped ? body.scope : scope,
             untriedPaths: [
               ...body.untriedPaths,
               ...remainingChildPaths(
@@ -592,10 +632,13 @@ async function interpretNode(
           iterationPath,
           depth,
         );
-        if (body.outcome.status !== "completed") {
+        const stopped =
+          body.outcome.status === "completed" &&
+          body.outcome.stop === true;
+        if (body.outcome.status !== "completed" || stopped) {
           return {
             ...body,
-            scope,
+            scope: stopped ? body.scope : scope,
             untriedPaths: [
               ...body.untriedPaths,
               ...remainingChildPaths(

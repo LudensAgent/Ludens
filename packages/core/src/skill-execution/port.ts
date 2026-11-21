@@ -19,11 +19,17 @@ import {
   type SkillExecutionLifecycleEvent,
   type SkillExecutionStatus,
 } from "@ludens/execution";
-import { canonicalJson, readSkillStartArguments } from "@ludens/core/skill-execution/arguments.ts";
+import {
+  canonicalJson,
+  readSkillSequenceArguments,
+  readSkillStartArguments,
+} from "@ludens/core/skill-execution/arguments.ts";
 import {
   SKILL_EXECUTE_TOOL_NAME,
+  SKILL_SEQUENCE_TOOL_NAME,
   type SkillExecutionPortOptions,
 } from "@ludens/core/skill-execution/types.ts";
+import { sequenceMatchesDescription } from "@ludens/capabilities/resolution";
 
 function skillStatus(value: SkillExecutionStatus): ExecutionStatus {
   switch (value) {
@@ -114,7 +120,11 @@ export function createSkillExecutionPort(
     request: ExternalExecutionRequest,
     signal?: AbortSignal,
   ): Promise<ExternalStartReply> => {
-    if (request.capability !== SKILL_EXECUTE_TOOL_NAME) {
+    const sequence = request.capability === SKILL_SEQUENCE_TOOL_NAME;
+    if (
+      request.capability !== SKILL_EXECUTE_TOOL_NAME &&
+      !sequence
+    ) {
       return {
         kind: "rejected",
         code: "binding_mismatch",
@@ -122,8 +132,13 @@ export function createSkillExecutionPort(
       };
     }
     let argumentsValue;
+    let sequenceValue;
     try {
-      argumentsValue = readSkillStartArguments(request.arguments);
+      if (sequence) {
+        sequenceValue = readSkillSequenceArguments(request.arguments);
+      } else {
+        argumentsValue = readSkillStartArguments(request.arguments);
+      }
     } catch (error) {
       return {
         kind: "rejected",
@@ -143,12 +158,25 @@ export function createSkillExecutionPort(
         reason: "the execution material is missing",
       };
     }
-    if (
-      canonicalJson(argumentsValue.skill) !==
-        canonicalJson(material.description.root) ||
-      canonicalJson(argumentsValue.inputs) !==
-        canonicalJson(material.description.inputs)
-    ) {
+    const matches =
+      sequence && sequenceValue !== undefined
+        ? sequenceMatchesDescription(
+            sequenceValue.steps.map((step) => ({
+              callId: step.callId,
+              ref: step.skill,
+              inputs: step.inputs,
+              ...(step.condition === undefined
+                ? {}
+                : { condition: step.condition }),
+            })),
+            material.description
+          )
+        : argumentsValue !== undefined &&
+          canonicalJson(argumentsValue.skill) ===
+            canonicalJson(material.description.root) &&
+          canonicalJson(argumentsValue.inputs) ===
+            canonicalJson(material.description.inputs);
+    if (!matches) {
       return {
         kind: "rejected",
         code: "binding_mismatch",

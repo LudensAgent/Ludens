@@ -1,5 +1,6 @@
 import type {
   ResolveResult,
+  SequencePlan,
 } from "@ludens/capabilities/resolution";
 import type {
   TrustedResolveEnvironment,
@@ -19,6 +20,7 @@ import type {
 
 /** Stable Skill bridge tool names. They are P6 capabilities and P1 refs. */
 export const SKILL_EXECUTE_TOOL_NAME = "skill__execute";
+export const SKILL_SEQUENCE_TOOL_NAME = "skill__sequence";
 export const SKILL_STATUS_TOOL_NAME = "skill__status";
 export const SKILL_CANCEL_TOOL_NAME = "skill__cancel";
 export const SKILL_RESULT_TOOL_NAME = "skill__result";
@@ -35,6 +37,11 @@ export interface SkillExecutionResolver {
   resolve(
     ref: SkillRef,
     inputs: unknown,
+    env: TrustedResolveEnvironment,
+  ): Promise<ResolveResult>;
+
+  resolveSequence(
+    plan: SequencePlan,
     env: TrustedResolveEnvironment,
   ): Promise<ResolveResult>;
 }

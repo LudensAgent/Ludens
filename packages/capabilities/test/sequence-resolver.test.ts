@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  createSkillResolver,
+  sequenceMatchesDescription,
+  type SequencePlan,
+} from "@ludens/capabilities/resolution";
+
+import {
+  agentContext,
+  assertResolved,
+  createClosureFixture,
+  expectFailure,
+  trustedBudget,
+  trustedEnv,
+} from "./closure-helpers.ts";
+
+function resolverFor(fixture: Awaited<ReturnType<typeof createClosureFixture>>) {
+  return createSkillResolver({
+    registry: fixture.registry,
+    context: agentContext,
+    contractResolver: fixture.contractResolver,
+  });
+}
+
+test("resolver builds one fixed sequence with a synthetic root", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const plan: SequencePlan = {
+    planId: "plan-1",
+    steps: [
+      {
+        callId: "first",
+        ref: fixture.refs.base,
+        inputs: {
+          target: { type: "literal", value: "oak" },
+        },
+      },
+      {
+        callId: "second",
+        ref: fixture.refs.dep,
+        inputs: {
+          target: {
+            type: "ref",
+            source: "call",
+            callId: "first",
+            path: ["result"],
+          },
+        },
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: {
+            type: "ref",
+            source: "call",
+            callId: "first",
+            path: ["result"],
+          },
+          right: { type: "literal", value: "oak" },
+        },
+      },
+    ],
+  };
+  const result = await resolver.resolveSequence(plan, trustedEnv());
+  assertResolved(result, "sequence");
+  const description = result.description;
+  assert.equal(description.root.namespace, "ludens.sequence");
+  assert.equal(description.root.skillId, "plan-1");
+  assert.equal(description.validator.validatorId, "ludens.sequence");
+  assert.deepEqual(
+    description.order.map((ref) => ref.skillId),
+    ["plan-1", "base", "dep"],
+  );
+  const rootNode = description.nodes.find(
+    (node) => node.ref.skillId === "plan-1"
+  );
+  assert.equal(rootNode?.kind, "derived");
+  if (rootNode?.kind !== "derived") {
+    assert.fail("the synthetic root must be a derived node");
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(rootNode.derived.ir.root)), {
+    type: "sequence",
+    steps: [
+      {
+        type: "call",
+        callId: "first",
+        target: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "oak" } },
+      },
+      {
+        type: "if",
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: {
+            type: "ref",
+            source: "call",
+            callId: "first",
+            path: ["result"],
+          },
+          right: { type: "literal", value: "oak" },
+        },
+        then: {
+          type: "call",
+          callId: "second",
+          target: fixture.refs.dep,
+          inputs: {
+            target: {
+              type: "ref",
+              source: "call",
+              callId: "first",
+              path: ["result"],
+            },
+          },
+        },
+        onFalse: "stop",
+        onUnknown: "stop",
+      },
+    ],
+  });
+  // The dep step is derived with one call site; the two step calls plus that
+  // site are three static calls. The shared base node is deduplicated, so the
+  // fixed description has root + base + dep.
+  assert.equal(description.budget.request.maxCalls, 3);
+  assert.equal(description.budget.request.closureNodes, 3);
+  assert.deepEqual(description.authorization.requiredNamespaces, [
+    "fixture.game",
+  ]);
+
+  const matchSteps = plan.steps.map((step) => ({
+    callId: step.callId,
+    ref: step.ref,
+    inputs: step.inputs,
+    ...(step.condition === undefined ? {} : { condition: step.condition }),
+  }));
+  assert.equal(sequenceMatchesDescription(matchSteps, description), true);
+  assert.equal(
+    sequenceMatchesDescription(
+      [{ ...matchSteps[0]!, inputs: { target: { type: "literal", value: "birch" } } }],
+      description
+    ),
+    false
+  );
+  assert.equal(
+    sequenceMatchesDescription(matchSteps.slice(0, 1), description),
+    false
+  );
+});
+
+test("a guarded step output can feed a later step", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const plan: SequencePlan = {
+    planId: "guarded",
+    steps: [
+      {
+        callId: "first",
+        ref: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "oak" } },
+      },
+      {
+        callId: "guarded",
+        ref: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "oak" } },
+        condition: {
+          op: "compare",
+          cmp: "eq",
+          left: {
+            type: "ref",
+            source: "call",
+            callId: "first",
+            path: ["result"],
+          },
+          right: { type: "literal", value: "oak" },
+        },
+      },
+      {
+        callId: "last",
+        ref: fixture.refs.base,
+        inputs: {
+          target: {
+            type: "ref",
+            source: "call",
+            callId: "guarded",
+            path: ["result"],
+          },
+        },
+      },
+    ],
+  };
+  assertResolved(
+    await resolver.resolveSequence(plan, trustedEnv()),
+    "guarded sequence"
+  );
+});
+
+test("resolver rejects duplicate ids, forward references and bad inputs", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const base = (callId: string): SequencePlan["steps"][number] => ({
+    callId,
+    ref: fixture.refs.base,
+    inputs: { target: { type: "literal", value: "oak" } },
+  });
+  const cases: Array<[string, SequencePlan, string]> = [
+    [
+      "duplicate id",
+      { planId: "p", steps: [base("same"), base("same")] },
+      "invalid_input",
+    ],
+    [
+      "forward reference",
+      {
+        planId: "p",
+        steps: [
+          {
+            callId: "first",
+            ref: fixture.refs.base,
+            inputs: {
+              target: {
+                type: "ref",
+                source: "call",
+                callId: "second",
+                path: ["result"],
+              },
+            },
+          },
+          base("second"),
+        ],
+      },
+      "dataflow_invalid",
+    ],
+    [
+      "wrong literal type",
+      {
+        planId: "p",
+        steps: [
+          {
+            callId: "first",
+            ref: fixture.refs.base,
+            inputs: { target: { type: "literal", value: 5 } },
+          },
+        ],
+      },
+      "contract_mismatch",
+    ],
+  ];
+  for (const [label, plan, code] of cases) {
+    expectFailure(
+      await resolver.resolveSequence(plan, trustedEnv()),
+      "invalid",
+      code as never,
+      label
+    );
+  }
+});
+
+test("resolver bounds the serialized sequence inputs", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  expectFailure(
+    await resolver.resolveSequence(
+      {
+        planId: "huge",
+        steps: [
+          {
+            callId: "first",
+            ref: fixture.refs.base,
+            inputs: {
+              target: { type: "literal", value: "x".repeat(70_000) },
+            },
+          },
+        ],
+      },
+      trustedEnv()
+    ),
+    "invalid",
+    "resolver_limit_exceeded",
+    "byte limit"
+  );
+});
+
+test("resolver enforces namespace and budget for every sequence step", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const resolver = resolverFor(fixture);
+  const plan: SequencePlan = {
+    planId: "p",
+    steps: [
+      {
+        callId: "first",
+        ref: fixture.refs.base,
+        inputs: { target: { type: "literal", value: "oak" } },
+      },
+      {
+        callId: "second",
+        ref: fixture.refs.dep,
+        inputs: { target: { type: "literal", value: "oak" } },
+      },
+    ],
+  };
+  expectFailure(
+    await resolver.resolveSequence(
+      plan,
+      trustedEnv({ allowedNamespaces: [] })
+    ),
+    "denied",
+    "namespace_denied",
+    "namespace"
+  );
+  expectFailure(
+    await resolver.resolveSequence(
+      plan,
+      trustedEnv({ budget: trustedBudget({ maxCalls: 1 }) })
+    ),
+    "denied",
+    "budget_exceeded",
+    "budget"
+  );
+});
