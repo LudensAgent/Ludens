@@ -790,3 +790,58 @@ test("a terminal execution does not rewrite the old decision Run", async () => {
     await harness.cleanup();
   }
 });
+
+test("long-running handler surfaces optional statusToolName and resultToolName hints", async () => {
+  for (const testCase of [
+    {
+      name: "running with statusToolName",
+      snap: snapshot("running"),
+      expectMatch: /Check progress with skill__status\(\{ executionId: "exec_1" \}\)\./,
+    },
+    {
+      name: "queued with statusToolName",
+      snap: snapshot("queued"),
+      expectMatch: /Check progress with skill__status\(\{ executionId: "exec_1" \}\)\./,
+    },
+    {
+      name: "completed with resultRefs and resultToolName",
+      snap: snapshot("completed", { resultRefs: ["res_1"] }),
+      expectMatch: /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./,
+    },
+    {
+      name: "failed with resultRefs and resultToolName",
+      snap: snapshot("failed", {
+        resultRefs: ["res_1"],
+        error: { code: "blocked", message: "wall" },
+      }),
+      expectMatch: /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./,
+    },
+    {
+      name: "cancelled with resultRefs and resultToolName",
+      snap: snapshot("cancelled", { resultRefs: ["res_1"] }),
+      expectMatch: /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./,
+    },
+  ]) {
+    const { runtime } = fakeRuntime(async () => acceptedResult(testCase.snap));
+    const handler = createLongRunningToolHandler({
+      runtime,
+      toolName: "skill__execute",
+      statusToolName: "skill__status",
+      resultToolName: "skill__result",
+    });
+    const result = await handler({}, handlerContext());
+    assert.match(result.content, testCase.expectMatch, testCase.name);
+  }
+
+  // Without resultRefs, completed does not advertise skill__result.
+  const { runtime } = fakeRuntime(async () =>
+    acceptedResult(snapshot("completed", { resultRefs: [] }))
+  );
+  const handler = createLongRunningToolHandler({
+    runtime,
+    toolName: "skill__execute",
+    resultToolName: "skill__result",
+  });
+  const noRefs = await handler({}, handlerContext());
+  assert.doesNotMatch(noRefs.content, /skill__result/);
+});

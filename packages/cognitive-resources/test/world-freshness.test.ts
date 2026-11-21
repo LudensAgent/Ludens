@@ -230,3 +230,55 @@ test("freshness policy parser rejects unbounded or selector-free rules", () => {
       error.code === "invalid_input",
   );
 });
+
+test("subjectKind and recentAfterMs rules degrade entity freshness by observation age", () => {
+  const policy = parseWorldFreshnessPolicy({
+    rules: [
+      {
+        subjectKind: "entity",
+        origin: "observed",
+        recentAfterMs: 60_000,
+        maxAgeMs: 300_000,
+      },
+    ],
+  });
+  const entitySubject = {
+    kind: "entity" as const,
+    worldId: "w-1",
+    entityId: "entity:101",
+  };
+  const objectSubject = {
+    kind: "object" as const,
+    worldId: "w-1",
+    objectId: "landmark:1",
+  };
+
+  for (const [label, now, subject, expected] of [
+    ["entity within current window", 61_000, entitySubject, { status: "current", verifiedAt: 1_000 }],
+    ["entity in recent window", 61_001, entitySubject, { status: "recent", verifiedAt: 1_000 }],
+    ["entity at maxAgeMs boundary", 301_000, entitySubject, { status: "recent", verifiedAt: 1_000 }],
+    ["entity past maxAgeMs (73 min)", 4_381_000, entitySubject, { status: "stale", lastVerifiedAt: 1_000 }],
+    ["object unaffected by entity rule", 4_381_000, objectSubject, { status: "current", verifiedAt: 1_000 }],
+    ["absent subject does not match subjectKind", 4_381_000, undefined, { status: "current", verifiedAt: 1_000 }],
+  ] as const) {
+    assert.deepEqual(
+      evaluateWorldFreshness(known(), PROPERTY, policy, now, subject),
+      expected,
+      label,
+    );
+  }
+
+  for (const [label, rule] of [
+    ["invalid subjectKind", { subjectKind: "player", maxAgeMs: 100 }],
+    ["negative recentAfterMs", { subjectKind: "entity", recentAfterMs: -1, maxAgeMs: 100 }],
+    ["recentAfterMs exceeds maxAgeMs", { subjectKind: "entity", recentAfterMs: 200, maxAgeMs: 100 }],
+  ] as const) {
+    assert.throws(
+      () => parseWorldFreshnessPolicy({ rules: [rule] }),
+      (error: unknown) =>
+        error instanceof DomainProviderError &&
+        error.code === "invalid_input",
+      label,
+    );
+  }
+});

@@ -1467,10 +1467,14 @@ export function parseWorldCallContext(
 
 const WORLD_FRESHNESS_RULE_KEYS = [
   "property",
+  "subjectKind",
   "origin",
   "sourceId",
+  "recentAfterMs",
   "maxAgeMs",
 ] as const;
+
+const WORLD_SUBJECT_KINDS = ["entity", "object"] as const;
 
 function parseWorldFreshnessRule(
   value: unknown,
@@ -1482,6 +1486,14 @@ function parseWorldFreshnessRule(
     object.property === undefined
       ? undefined
       : parseWorldPropertyKey(object.property, `${path}.property`);
+  const subjectKind =
+    object.subjectKind === undefined
+      ? undefined
+      : readOneOf(
+          object.subjectKind,
+          WORLD_SUBJECT_KINDS,
+          `${path}.subjectKind`,
+        );
   const origin =
     object.origin === undefined
       ? undefined
@@ -1498,22 +1510,39 @@ function parseWorldFreshnessRule(
   );
   if (
     property === undefined &&
+    subjectKind === undefined &&
     origin === undefined &&
     sourceId === undefined
   ) {
     throw invalid(
       path,
-      "must select at least one of property, origin or sourceId",
+      "must select at least one of property, subjectKind, origin or sourceId",
+    );
+  }
+  const maxAgeMs = readNonNegativeInteger(
+    object.maxAgeMs,
+    `${path}.maxAgeMs`,
+  );
+  const recentAfterMs =
+    object.recentAfterMs === undefined
+      ? undefined
+      : readNonNegativeInteger(
+          object.recentAfterMs,
+          `${path}.recentAfterMs`,
+        );
+  if (recentAfterMs !== undefined && recentAfterMs > maxAgeMs) {
+    throw invalid(
+      `${path}.recentAfterMs`,
+      "must be less than or equal to maxAgeMs",
     );
   }
   return {
     ...(property === undefined ? {} : { property }),
+    ...(subjectKind === undefined ? {} : { subjectKind }),
     ...(origin === undefined ? {} : { origin }),
     ...(sourceId === undefined ? {} : { sourceId }),
-    maxAgeMs: readNonNegativeInteger(
-      object.maxAgeMs,
-      `${path}.maxAgeMs`,
-    ),
+    ...(recentAfterMs === undefined ? {} : { recentAfterMs }),
+    maxAgeMs,
   };
 }
 

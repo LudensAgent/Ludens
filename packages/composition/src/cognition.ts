@@ -45,6 +45,7 @@ import {
   type SpatialWorldBinding,
 } from "@ludens/cognitive-resources/spatial";
 import type {
+  WorldFreshnessPolicy,
   WorldIdentity,
   WorldModelProvider,
 } from "@ludens/cognitive-resources/world";
@@ -75,6 +76,7 @@ import {
   mapL3SpatialWorldBinding,
   type L3SpatialEnvironmentIdentity,
   type LearningEvidenceReader,
+  type WorldSelfSubject,
 } from "@ludens/core/extensions";
 import type { ContextPorts } from "@ludens/core/context";
 import type {
@@ -105,6 +107,23 @@ export interface CognitionSpatialOptions {
   readonly binding?: SpatialWorldBinding;
 }
 
+/**
+ * Default freshness policy for World Model observations in composition.
+ * Observed dynamic `entity` facts degrade from `current` to `recent` after
+ * 60 seconds and become `stale` after 5 minutes without re-observation, while
+ * preserving the last known value and verification timestamp.
+ */
+export const DEFAULT_WORLD_FRESHNESS_POLICY: WorldFreshnessPolicy = {
+  rules: [
+    {
+      subjectKind: "entity",
+      origin: "observed",
+      recentAfterMs: 60_000,
+      maxAgeMs: 300_000,
+    },
+  ],
+};
+
 export interface CognitionOptions {
   readonly dataDir: string;
   readonly profileId: string;
@@ -125,6 +144,13 @@ export interface CognitionOptions {
    * World facts verified before it are projected as stale.
    */
   readonly offlineSince?: OfflineSinceResolver;
+  /**
+   * Optional adapter-declared self subject prioritized on the first page of
+   * unfiltered `world__status` queries.
+   */
+  readonly selfSubject?: WorldSelfSubject;
+  /** Optional World freshness policy override; defaults to `DEFAULT_WORLD_FRESHNESS_POLICY`. */
+  readonly worldFreshnessPolicy?: WorldFreshnessPolicy;
   readonly clock?: () => number;
 }
 
@@ -297,7 +323,12 @@ export async function createCognitionLayer(
   if (options.host.subscribeObservations !== undefined) {
     worldProvider = options.stores.openWorldProvider(
       options.world.worldKey,
-      { trustedSourceIds: [options.environment.adapterId] }
+      {
+        trustedSourceIds: [options.environment.adapterId],
+        freshnessPolicy:
+          options.worldFreshnessPolicy ?? DEFAULT_WORLD_FRESHNESS_POLICY,
+        clock,
+      }
     );
     const worldIdentity: WorldIdentity = {
       worldId: options.world.worldId,
@@ -311,6 +342,9 @@ export async function createCognitionLayer(
         world: worldIdentity,
         scope: options.scope,
         clock,
+        ...(options.selfSubject === undefined
+          ? {}
+          : { selfSubject: options.selfSubject }),
         ...(options.offlineSince === undefined
           ? {}
           : { offlineSince: options.offlineSince }),

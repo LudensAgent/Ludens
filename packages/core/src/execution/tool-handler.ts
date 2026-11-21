@@ -57,6 +57,13 @@ export interface LongRunningToolHandlerOptions {
   /** Trusted tool declaration, never model-supplied. */
   resourceKeys?: readonly string[];
 
+  /**
+   * Optional companion tool names surfaced as factual follow-up hints so the
+   * model knows how to inspect in-flight progress or read full reports.
+   */
+  statusToolName?: string;
+  resultToolName?: string;
+
   validity?: (context: ToolCallContext) => ExecutionValidity | undefined;
 }
 
@@ -82,23 +89,51 @@ function unconfirmedStart(
   };
 }
 
+interface ToolHintNames {
+  readonly statusToolName?: string;
+  readonly resultToolName?: string;
+}
+
+export function formatResultReportHint(
+  executionId: string,
+  resultToolName: string | undefined
+): string {
+  return resultToolName === undefined
+    ? ""
+    : ` Read full report with ${resultToolName}({ executionId: "${executionId}" }).`;
+}
+
+function resultHint(
+  snapshot: ExecutionSnapshot,
+  resultToolName: string | undefined
+): string {
+  if ((snapshot.resultRefs?.length ?? 0) === 0) {
+    return "";
+  }
+  return formatResultReportHint(snapshot.executionId, resultToolName);
+}
+
 function acceptedResult(
-  snapshot: ExecutionSnapshot
+  snapshot: ExecutionSnapshot,
+  hints: ToolHintNames
 ): ToolHandlerResult {
   const executionId = snapshot.executionId;
   const summary = boundedSummary(snapshot.summary);
+  const fullReportHint = resultHint(snapshot, hints.resultToolName);
   const results: Record<ExecutionStatus, () => ToolHandlerResult> = {
-    queued: () => runningResult(executionId, "queued", summary),
-    running: () => runningResult(executionId, "running", summary),
+    queued: () =>
+      runningResult(executionId, "queued", summary, hints.statusToolName),
+    running: () =>
+      runningResult(executionId, "running", summary, hints.statusToolName),
     completed: () => ({
       status: "completed",
-      content: `Execution ${executionId} completed. ${summary}`,
+      content: `Execution ${executionId} completed. ${summary}${fullReportHint}`,
       externalExecutionId: executionId,
       metadata: { executionStatus: "completed" },
     }),
     failed: () => ({
       status: "failed",
-      content: `Execution ${executionId} failed. ${summary}`,
+      content: `Execution ${executionId} failed. ${summary}${fullReportHint}`,
       externalExecutionId: executionId,
       metadata: {
         executionStatus: "failed",
@@ -107,7 +142,7 @@ function acceptedResult(
     }),
     cancelled: () => ({
       status: "cancelled",
-      content: `Execution ${executionId} was cancelled. ${summary}`,
+      content: `Execution ${executionId} was cancelled. ${summary}${fullReportHint}`,
       externalExecutionId: executionId,
       metadata: { executionStatus: "cancelled" },
     }),
@@ -128,11 +163,16 @@ function acceptedResult(
 function runningResult(
   executionId: string,
   status: "queued" | "running",
-  summary: string
+  summary: string,
+  statusToolName?: string
 ): ToolHandlerResult {
+  const statusHint =
+    statusToolName === undefined
+      ? ""
+      : ` Check progress with ${statusToolName}({ executionId: "${executionId}" }).`;
   return {
     status: "running",
-    content: `Execution ${executionId} is ${status}. ${summary}`,
+    content: `Execution ${executionId} is ${status}. ${summary}${statusHint}`,
     externalExecutionId: executionId,
     metadata: { executionStatus: status },
   };
@@ -165,6 +205,14 @@ function failedFromError(error: ExecutionError): ToolHandlerResult {
 export function createLongRunningToolHandler(
   options: LongRunningToolHandlerOptions
 ): ToolHandler {
+  const hints: ToolHintNames = {
+    ...(options.statusToolName === undefined
+      ? {}
+      : { statusToolName: options.statusToolName }),
+    ...(options.resultToolName === undefined
+      ? {}
+      : { resultToolName: options.resultToolName }),
+  };
   return async (args, context) => {
     const validity = options.validity?.(context);
     let result: ExecutionStartResult;
@@ -216,7 +264,7 @@ export function createLongRunningToolHandler(
           if (context.signal?.aborted === true) {
             // The caller only stops waiting; P6/L4 owns the cancellation
             // outcome through the same signal.
-            return acceptedResult(latestSnapshot);
+            return acceptedResult(latestSnapshot, hints);
           }
           const pollDelay = Math.min(
             TERMINAL_POLL_MS,
@@ -244,14 +292,14 @@ export function createLongRunningToolHandler(
           } catch {
             // The execution was accepted; a failed read is not a failed
             // action. Keep the latest observed handoff and let P6 notify later.
-            return acceptedResult(latestSnapshot);
+            return acceptedResult(latestSnapshot, hints);
           } finally {
             if (timeoutHandle !== undefined) {
               clearTimeout(timeoutHandle);
             }
           }
           if (snapshot === null) {
-            return acceptedResult(latestSnapshot);
+            return acceptedResult(latestSnapshot, hints);
           }
           latestSnapshot = snapshot;
           // `unknown` is not terminal; keep waiting until the deadline.
@@ -260,11 +308,11 @@ export function createLongRunningToolHandler(
             snapshot.status === "failed" ||
             snapshot.status === "cancelled"
           ) {
-            return acceptedResult(snapshot);
+            return acceptedResult(snapshot, hints);
           }
         }
       }
-      return acceptedResult(latestSnapshot);
+      return acceptedResult(latestSnapshot, hints);
     }
     return unconfirmedStart(
       result.executionId,

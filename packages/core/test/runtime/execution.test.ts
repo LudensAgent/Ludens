@@ -2590,3 +2590,150 @@ test("execution configuration without a Journal is rejected before composition",
     }
   );
 });
+
+test("closeSession settles persisted pending_wakeup notices on confirmed terminal executions while still blocking unconfirmed ones", async (t) => {
+  const storage = createInMemorySessionStorage();
+  await storage.init();
+  t.after(() => storage.close());
+  const journal = createInMemoryExecutionJournal();
+  const { port } = createFakePort();
+  const runtime = createMindRuntimeInst({
+    model: createFakeProvider([]),
+    storage,
+    prompts: {
+      systemPrompt: () => "SYSTEM",
+      runtimeInstructions: () => "",
+    },
+    profiles,
+    execution: { port, journal },
+  });
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_close_wakeup",
+  });
+  const now = 2_000;
+  const origin = {
+    sessionId: session.id,
+    turnId: "turn_stop",
+    runId: "run_stop",
+    toolCallId: "call_stop",
+  };
+  const executionId = "exec_cancelled_pending_wakeup";
+  await journal.reserve(
+    preparedRecord({
+      executionId,
+      origin,
+      createdAt: now,
+      key: "key_stop",
+      fingerprint: "fp_stop",
+    })
+  );
+  const prepared = await journal.get(executionId);
+  assert.ok(prepared !== null);
+  await journal.compareAndSet(
+    {
+      ...prepared,
+      version: 1,
+      updatedAt: now + 1,
+      phase: "accepted",
+      refSync: "synced",
+      lastKnown: {
+        executionId,
+        status: "cancelled",
+        revision: 2,
+        observedAt: now + 1,
+        summary: "cancelled on operator stop",
+      },
+      notifications: [
+        {
+          notice: {
+            id: "notice_cancelled_wakeup",
+            executionId,
+            origin,
+            revision: 2,
+            type: "cancelled",
+            occurredAt: now + 1,
+            summary: "cancelled on operator stop",
+            resultRefs: [],
+          },
+          stage: "pending_wakeup",
+          observationMessageIds: ["msg_obs_1"],
+          attempts: 1,
+        },
+      ],
+    },
+    0
+  );
+
+  // Add a second execution that is still running: closeSession MUST reject
+  // with session_busy AND leave the first execution's pending_wakeup intact.
+  const blockingId = "exec_still_running";
+  await journal.reserve(
+    preparedRecord({
+      executionId: blockingId,
+      origin: { ...origin, toolCallId: "call_running" },
+      createdAt: now,
+      key: "key_running",
+      fingerprint: "fp_running",
+    })
+  );
+  const blockingPrepared = await journal.get(blockingId);
+  assert.ok(blockingPrepared !== null);
+  await journal.compareAndSet(
+    {
+      ...blockingPrepared,
+      version: 1,
+      updatedAt: now + 1,
+      phase: "accepted",
+      refSync: "synced",
+      lastKnown: {
+        executionId: blockingId,
+        status: "running",
+        revision: 1,
+        observedAt: now + 1,
+        summary: "still running",
+      },
+    },
+    0
+  );
+
+  await assert.rejects(
+    runtime.closeSession(session.id),
+    expectRuntimeError("session_busy", "active execution blocks close")
+  );
+  assert.equal(
+    (await journal.get(executionId))?.notifications[0]?.stage,
+    "pending_wakeup",
+    "a failed closeSession must not mutate pending_wakeup notices"
+  );
+
+  // Once the blocking execution confirms completion, closeSession settles the
+  // unnecessary pending_wakeup notice and closes cleanly.
+  const blockingCurrent = await journal.get(blockingId);
+  assert.ok(blockingCurrent !== null);
+  await journal.compareAndSet(
+    {
+      ...blockingCurrent,
+      version: blockingCurrent.version + 1,
+      updatedAt: now + 2,
+      lastKnown: {
+        executionId: blockingId,
+        status: "completed",
+        revision: 2,
+        observedAt: now + 2,
+        summary: "finished",
+      },
+    },
+    blockingCurrent.version
+  );
+
+  await runtime.closeSession(session.id);
+
+  const afterClose = await journal.get(executionId);
+  assert.equal(afterClose?.notifications[0]?.stage, "settled");
+  assert.match(
+    afterClose?.notifications[0]?.settledReason ?? "",
+    /session closing/
+  );
+});

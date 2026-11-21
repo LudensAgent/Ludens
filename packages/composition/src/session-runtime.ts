@@ -671,6 +671,9 @@ export async function createSessionRuntime(
     ...(input.offlineSince === undefined
       ? {}
       : { offlineSince: input.offlineSince }),
+    ...(environmentFacts.stateSnapshot?.selfSubject === undefined
+      ? {}
+      : { selfSubject: environmentFacts.stateSnapshot.selfSubject }),
     clock,
   });
 

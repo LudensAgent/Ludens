@@ -428,4 +428,180 @@ describe("createCognitionLayer", () => {
       );
     });
   });
+
+  it("prioritizes selfSubject on page 1 and degrades observed entity freshness by age", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-world-"));
+    let now = 1_000;
+    const stores = await createDeploymentStores({
+      dataDir,
+      clock: () => now,
+    });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: { seed: 0, tokenCount: 1 },
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    try {
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "profile-world",
+        partition: "shared",
+        stores,
+        host,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "profile-world" },
+        world: WORLD,
+        environment: environment(),
+        selfSubject: { kind: "entity", id: "self" },
+        clock: () => now,
+      });
+      assert.ok(layer.worldProvider !== undefined);
+      await layer.worldProvider.ingest(
+        {
+          world: {
+            worldId: WORLD.worldId,
+            generation: WORLD.generation,
+            adapterId: "gridworld",
+            gameId: "gridworld",
+          },
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-old-mob",
+              world: {
+                worldId: WORLD.worldId,
+                generation: WORLD.generation,
+                adapterId: "gridworld",
+                gameId: "gridworld",
+              },
+              subject: {
+                kind: "entity",
+                worldId: WORLD.worldId,
+                entityId: "entity:01",
+              },
+              property: { namespace: "gridworld", name: "position" },
+              origin: "observed",
+              observedAt: 1_000,
+              recordedAt: 1_000,
+              source: {
+                kind: "direct_observation",
+                recordedAt: 1_000,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: { type: "string", value: "(1, 2)" },
+            },
+            {
+              kind: "assertion",
+              observationId: "obs-landmark",
+              world: {
+                worldId: WORLD.worldId,
+                generation: WORLD.generation,
+                adapterId: "gridworld",
+                gameId: "gridworld",
+              },
+              subject: {
+                kind: "object",
+                worldId: WORLD.worldId,
+                objectId: "landmark:01",
+              },
+              property: { namespace: "gridworld", name: "marker" },
+              origin: "observed",
+              observedAt: 1_000,
+              recordedAt: 1_000,
+              source: {
+                kind: "direct_observation",
+                recordedAt: 1_000,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: { type: "string", value: "camp" },
+            },
+            {
+              kind: "assertion",
+              observationId: "obs-self",
+              world: {
+                worldId: WORLD.worldId,
+                generation: WORLD.generation,
+                adapterId: "gridworld",
+                gameId: "gridworld",
+              },
+              subject: {
+                kind: "entity",
+                worldId: WORLD.worldId,
+                entityId: "self",
+              },
+              property: { namespace: "gridworld", name: "position" },
+              origin: "observed",
+              observedAt: 1_000,
+              recordedAt: 1_000,
+              source: {
+                kind: "direct_observation",
+                recordedAt: 1_000,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: { type: "string", value: "(5, 5)" },
+            },
+          ],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+
+      const worldResource = layer.providers.find(
+        (provider) => provider.kind === "worldState"
+      );
+      assert.ok(worldResource !== undefined && "getCurrentState" in worldResource);
+      const callContext = {
+        access: {
+          sessionId: "ses_1",
+          principalKey: "agent-1",
+          binding: { adapterId: "gridworld", worldKey: WORLD.worldKey, executionBindingKey: "eb" },
+          allowedSources: ["worldState"] as const,
+          allowedProviderIds: [worldResource.id],
+        },
+        generation: 1,
+        requestId: "req-1",
+        signal: new AbortController().signal,
+        limits: DEFAULT_RESOURCE_QUERY_LIMITS,
+      };
+
+      // At t = 1_000: self comes first and all facts are current.
+      const fresh = await worldResource.getCurrentState({ query: "", limit: 10 }, callContext);
+      assert.equal(fresh.entries[0]?.title, "entity self · gridworld:position");
+      assert.equal(fresh.entries[0]?.freshness, "current");
+
+      // After 90s: observed entity degrades to recent, static object stays current.
+      now = 91_000;
+      const mid = await worldResource.getCurrentState({ query: "", limit: 10 }, callContext);
+      assert.equal(
+        mid.entries.find((entry) => entry.title === "entity entity:01 · gridworld:position")?.freshness,
+        "recent"
+      );
+      assert.equal(
+        mid.entries.find((entry) => entry.title === "object landmark:01 · gridworld:marker")?.freshness,
+        "current"
+      );
+
+      // After 73 min: observed entity becomes stale (P3 freshness unknown, stateStatus stale),
+      // while static object remains current.
+      now = 4_381_000;
+      const old = await worldResource.getCurrentState({ query: "", limit: 10 }, callContext);
+      const oldEntity = old.entries.find(
+        (entry) => entry.title === "entity entity:01 · gridworld:position"
+      );
+      assert.equal(oldEntity?.metadata?.stateStatus, "stale");
+      assert.equal(oldEntity?.freshness, "unknown");
+      assert.equal(
+        old.entries.find((entry) => entry.title === "object landmark:01 · gridworld:marker")?.freshness,
+        "current"
+      );
+    } finally {
+      await host.shutdown();
+      await stores.close();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

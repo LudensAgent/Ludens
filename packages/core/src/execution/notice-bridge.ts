@@ -1,12 +1,15 @@
+import { isClosingWakeupNotice } from "@ludens/core/execution/close-guard.ts";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
 import type { ExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import type {
-  ExecutionNotice,
-  ExecutionNoticeDeliveryResult,
-  ExecutionNoticeSink,
-  ExecutionNoticeWakeupState,
-  NoticeDeliveryRecord,
+import { formatResultReportHint } from "@ludens/core/execution/tool-handler.ts";
+import {
+  isExecutionClosed,
+  type ExecutionNotice,
+  type ExecutionNoticeDeliveryResult,
+  type ExecutionNoticeSink,
+  type ExecutionNoticeWakeupState,
+  type NoticeDeliveryRecord,
 } from "@ludens/core/execution/types.ts";
 import type { EventManager } from "@ludens/core/events/event-manager.ts";
 import { isEventError } from "@ludens/core/events/errors.ts";
@@ -49,15 +52,44 @@ export interface ExecutionNoticeBridgeOptions {
    * bounded domain facts but cannot change delivery state or the execution.
    */
   eventForNotice?: (notice: ExecutionNotice) => MindEvent | Promise<MindEvent>;
+
+  /**
+   * Optional result-reading tool name (e.g. `skill__result`) appended to
+   * terminal notice summaries when `notice.resultRefs` is non-empty.
+   */
+  resultToolName?: string;
 }
 
-function boundedSummary(value: string): string {
-  return value.length <= 2_000 ? value : `${value.slice(0, 1_997)}...`;
+const MAX_EVENT_SUMMARY_CHARS = 2_000;
+
+function boundedSummary(
+  value: string,
+  maxChars = MAX_EVENT_SUMMARY_CHARS
+): string {
+  return value.length <= maxChars
+    ? value
+    : `${value.slice(0, Math.max(0, maxChars - 3))}...`;
 }
 
-function eventFromNotice(notice: ExecutionNotice): MindEvent {
+function eventFromNotice(
+  notice: ExecutionNotice,
+  resultToolName?: string
+): MindEvent {
   const revision =
     notice.revision === undefined ? "" : ` revision ${notice.revision}`;
+  const isTerminal =
+    notice.type === "completed" ||
+    notice.type === "failed" ||
+    notice.type === "cancelled";
+  const resultHint =
+    isTerminal && notice.resultRefs.length > 0
+      ? formatResultReportHint(notice.executionId, resultToolName)
+      : "";
+  const bodyMax = Math.max(0, MAX_EVENT_SUMMARY_CHARS - resultHint.length);
+  const body = boundedSummary(
+    `Execution ${notice.executionId} ${notice.type}${revision}: ${notice.summary}`,
+    bodyMax
+  );
   return {
     id: notice.id,
     sessionId: notice.origin.sessionId,
@@ -65,9 +97,7 @@ function eventFromNotice(notice: ExecutionNotice): MindEvent {
     category: "execution",
     type: `execution_${notice.type}`,
     urgency: "normal",
-    summary: boundedSummary(
-      `Execution ${notice.executionId} ${notice.type}${revision}: ${notice.summary}`
-    ),
+    summary: boundedSummary(`${body}${resultHint}`),
     payload: {
       executionId: notice.executionId,
       ...(notice.revision === undefined
@@ -401,7 +431,7 @@ export function createExecutionNoticeBridge(
   const eventFor = async (notice: ExecutionNotice): Promise<MindEvent> => {
     const event =
       options.eventForNotice === undefined
-        ? eventFromNotice(notice)
+        ? eventFromNotice(notice, options.resultToolName)
         : await options.eventForNotice(notice);
     if (
       event.id !== notice.id ||
@@ -695,4 +725,109 @@ export function createExecutionNoticeBridge(
       return observe(delivery, signal);
     },
   };
+}
+
+const CLOSE_SETTLE_PAGE_LIMIT = 100;
+const CLOSE_SETTLE_MAX_PAGES = 10;
+const SESSION_CLOSING_SETTLED_REASON =
+  "session closing; terminal observation persisted and no wakeup required";
+
+/**
+ * Settles persisted terminal notices waiting only for a wakeup (`pending_wakeup`)
+ * on executions that are already confirmed closed with no pending Ref sync.
+ *
+ * Unconfirmed or active executions, pending Ref syncs, and `pending_observation`
+ * notices are never modified so `ExecutionCloseGuard` still blocks closing.
+ */
+export async function settleClosingWakeups(
+  deps: {
+    readonly journal: Pick<
+      ExecutionJournal,
+      "listPending" | "get" | "compareAndSet"
+    >;
+    readonly clock?: () => number;
+  },
+  sessionId: SessionId
+): Promise<number> {
+  const clock = deps.clock ?? (() => Date.now());
+  let settledCount = 0;
+  let cursor: string | undefined;
+  let pages = 0;
+
+  do {
+    const page = await deps.journal.listPending({
+      sessionId,
+      limit: CLOSE_SETTLE_PAGE_LIMIT,
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const record of page.records) {
+      if (
+        !isExecutionClosed(record) ||
+        record.refSync === "pending" ||
+        !record.notifications.some(isClosingWakeupNotice) ||
+        record.notifications.some(
+          (entry) =>
+            entry.stage !== "settled" && !isClosingWakeupNotice(entry)
+        )
+      ) {
+        continue;
+      }
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const current = await deps.journal.get(record.executionId);
+        if (
+          current === null ||
+          !isExecutionClosed(current) ||
+          current.refSync === "pending" ||
+          current.notifications.some(
+            (entry) =>
+              entry.stage !== "settled" && !isClosingWakeupNotice(entry)
+          )
+        ) {
+          break;
+        }
+        let changed = 0;
+        const notifications = current.notifications.map((entry) => {
+          if (!isClosingWakeupNotice(entry)) {
+            return entry;
+          }
+          changed += 1;
+          return {
+            ...entry,
+            stage: "settled" as const,
+            lastError: undefined,
+            nextAttemptAt: undefined,
+            settledReason: SESSION_CLOSING_SETTLED_REASON,
+          };
+        });
+        if (changed === 0) {
+          break;
+        }
+        try {
+          await deps.journal.compareAndSet(
+            {
+              ...current,
+              version: current.version + 1,
+              updatedAt: Math.max(current.updatedAt, clock()),
+              notifications,
+            },
+            current.version
+          );
+          settledCount += changed;
+          break;
+        } catch (error) {
+          if (
+            error instanceof ExecutionError &&
+            error.code === "stale_snapshot"
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
+    cursor = page.nextCursor;
+    pages += 1;
+  } while (cursor !== undefined && pages < CLOSE_SETTLE_MAX_PAGES);
+
+  return settledCount;
 }

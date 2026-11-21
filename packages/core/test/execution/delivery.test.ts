@@ -4,7 +4,10 @@ import test from "node:test";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
 import { createInMemoryExecutionJournal } from "@ludens/core/execution/journal.ts";
 import { SessionError } from "@ludens/core/session/errors.ts";
-import { createExecutionNoticeBridge } from "@ludens/core/execution/notice-bridge.ts";
+import {
+  createExecutionNoticeBridge,
+  settleClosingWakeups,
+} from "@ludens/core/execution/notice-bridge.ts";
 import type { ReceiptInspection } from "@ludens/core/execution/receipt-barrier.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
 import type {
@@ -1487,4 +1490,209 @@ test("a fast terminal tool result suppresses the duplicate notice", async () => 
   });
   assert.equal((await foreign.sink.deliver(notice())).stage, "observed");
   assert.equal(foreign.events.counts.publish, 1);
+});
+
+test("notice bridge appends resultToolName hint only for terminal notices with resultRefs", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const baseNotice = notice({
+    id: "notice_with_refs",
+    type: "completed",
+    resultRefs: ["res_report_1"],
+  });
+  await journal.reserve({ ...record(), version: 0, phase: "prepared", notifications: [] });
+  const stored = await journal.get("exec_1");
+  assert.ok(stored !== null);
+  const longNotice = notice({
+    id: "notice_long_refs",
+    type: "completed",
+    summary: "x".repeat(2_000),
+    resultRefs: ["res_report_long"],
+  });
+  await journal.compareAndSet(
+    {
+      ...stored,
+      version: 1,
+      phase: "accepted",
+      lastKnown: {
+        executionId: "exec_1",
+        status: "completed",
+        revision: 2,
+        observedAt: 2_000,
+        summary: "Moved 4.06 blocks",
+      },
+      notifications: [
+        delivery({ notice: baseNotice }),
+        delivery({
+          notice: notice({
+            id: "notice_no_refs",
+            type: "completed",
+            resultRefs: [],
+          }),
+        }),
+        delivery({
+          notice: notice({
+            id: "notice_milestone",
+            type: "important_event",
+            resultRefs: ["res_report_1"],
+          }),
+        }),
+        delivery({ notice: longNotice }),
+      ],
+    },
+    0
+  );
+
+  const fake = fakeEvents({ processed: settledProcess });
+  const sink = createExecutionNoticeBridge({
+    journal,
+    barrier: barrierFor({ state: "settled", receiptMessageId: "msg_tool" }),
+    events: fake.events,
+    context: () => ({
+      sessionId: "ses_1",
+      sessionStatus: "active",
+      now: 2_000,
+      runActive: false,
+    }),
+    resultToolName: "skill__result",
+  });
+
+  await sink.deliver(baseNotice);
+  await sink.deliver(notice({ id: "notice_no_refs", type: "completed", resultRefs: [] }));
+  await sink.deliver(notice({ id: "notice_milestone", type: "important_event", resultRefs: ["res_report_1"] }));
+  await sink.deliver(longNotice);
+
+  assert.equal(fake.publishedEvents.length, 4);
+  assert.match(
+    fake.publishedEvents[0]!.summary,
+    /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./
+  );
+  assert.doesNotMatch(fake.publishedEvents[1]!.summary, /skill__result/);
+  assert.doesNotMatch(fake.publishedEvents[2]!.summary, /skill__result/);
+  assert.ok(fake.publishedEvents[3]!.summary.length <= 2_000);
+  assert.match(
+    fake.publishedEvents[3]!.summary,
+    /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./
+  );
+});
+
+test("settleClosingWakeups settles only terminal pending_wakeup on confirmed closed synced records", async () => {
+  const journal = createInMemoryExecutionJournal();
+  const seedRecord = async (
+    executionId: string,
+    phase: ExecutionControlRecord["phase"],
+    status: "running" | "completed" | "cancelled" | "unknown",
+    refSync: ExecutionControlRecord["refSync"],
+    entries: readonly NoticeDeliveryRecord[]
+  ) => {
+    await journal.reserve({
+      ...record(),
+      executionId,
+      version: 0,
+      phase: "prepared",
+      knowledge: "unknown",
+      lastKnown: undefined,
+      idempotencyKey: `key_${executionId}`,
+      origin: { ...origin, toolCallId: `call_${executionId}` },
+      notifications: [],
+    });
+    const current = await journal.get(executionId);
+    assert.ok(current !== null);
+    await journal.compareAndSet(
+      {
+        ...current,
+        version: 1,
+        updatedAt: 3_000,
+        phase,
+        refSync,
+        lastKnown: {
+          executionId,
+          status,
+          revision: 2,
+          observedAt: 2_000,
+          summary: status,
+        },
+        notifications: [...entries],
+      },
+      0
+    );
+  };
+  const entryFor = (
+    executionId: string,
+    stage: NoticeDeliveryRecord["stage"],
+    type: ExecutionNotice["type"] = "completed",
+    idSuffix = ""
+  ): NoticeDeliveryRecord =>
+    delivery({
+      notice: notice({
+        id: `notice_${executionId}${idSuffix}`,
+        executionId,
+        origin: { ...origin, toolCallId: `call_${executionId}` },
+        type,
+      }),
+      stage,
+      ...(stage === "pending_wakeup" ? { observationMessageIds: ["msg_1"] } : {}),
+      attempts: 1,
+    });
+
+  await seedRecord("exec_closed_wakeup", "accepted", "cancelled", "synced", [
+    entryFor("exec_closed_wakeup", "pending_wakeup", "cancelled"),
+  ]);
+  await seedRecord("exec_closed_obs", "accepted", "completed", "synced", [
+    entryFor("exec_closed_obs", "pending_observation"),
+  ]);
+  await seedRecord("exec_mixed", "accepted", "completed", "synced", [
+    entryFor("exec_mixed", "pending_wakeup", "completed", "_w"),
+    entryFor("exec_mixed", "pending_observation", "completed", "_o"),
+  ]);
+  await seedRecord("exec_important_wakeup", "accepted", "completed", "synced", [
+    entryFor("exec_important_wakeup", "pending_wakeup", "important_event"),
+  ]);
+  await seedRecord("exec_pending_ref", "accepted", "completed", "pending", [
+    entryFor("exec_pending_ref", "pending_wakeup"),
+  ]);
+  await seedRecord("exec_running", "accepted", "running", "synced", [
+    entryFor("exec_running", "pending_wakeup"),
+  ]);
+  await seedRecord("exec_unknown", "accepted", "unknown", "synced", [
+    entryFor("exec_unknown", "pending_wakeup"),
+  ]);
+
+  // Pass a clock older than record.updatedAt (3_000) to verify updatedAt clamping.
+  const settled = await settleClosingWakeups(
+    { journal, clock: () => 2_500 },
+    "ses_1"
+  );
+  assert.equal(settled, 1);
+
+  const settledRec = await journal.get("exec_closed_wakeup");
+  assert.equal(settledRec?.notifications[0]?.stage, "settled");
+  assert.equal(settledRec?.updatedAt, 3_000);
+  assert.match(
+    settledRec?.notifications[0]?.settledReason ?? "",
+    /session closing/
+  );
+  assert.equal(
+    (await journal.get("exec_closed_obs"))?.notifications[0]?.stage,
+    "pending_observation"
+  );
+  assert.equal(
+    (await journal.get("exec_mixed"))?.notifications[0]?.stage,
+    "pending_wakeup"
+  );
+  assert.equal(
+    (await journal.get("exec_important_wakeup"))?.notifications[0]?.stage,
+    "pending_wakeup"
+  );
+  assert.equal(
+    (await journal.get("exec_pending_ref"))?.notifications[0]?.stage,
+    "pending_wakeup"
+  );
+  assert.equal(
+    (await journal.get("exec_running"))?.notifications[0]?.stage,
+    "pending_wakeup"
+  );
+  assert.equal(
+    (await journal.get("exec_unknown"))?.notifications[0]?.stage,
+    "pending_wakeup"
+  );
 });

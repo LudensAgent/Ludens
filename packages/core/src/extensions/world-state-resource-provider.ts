@@ -22,13 +22,20 @@ import {
   worldStateWithOfflineFreshness,
 } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
-import type {
-  WorldIdentity,
-  WorldModelCallContext,
-  WorldModelProvider as DomainWorldModelProvider,
-  WorldStateQuery,
-  WorldStateQueryResult,
+import {
+  WORLD_QUERY_LIMITS,
+  type WorldIdentity,
+  type WorldModelCallContext,
+  type WorldModelProvider as DomainWorldModelProvider,
+  type WorldStateQuery,
+  type WorldStateQueryResult,
+  type WorldSubjectRef,
 } from "@ludens/cognitive-resources/world";
+
+export interface WorldSelfSubject {
+  readonly kind: "entity" | "object";
+  readonly id: string;
+}
 
 export interface WorldStateResourceProviderOptions {
   /** Already-selected, authorized L5.3 provider. */
@@ -43,6 +50,14 @@ export interface WorldStateResourceProviderOptions {
   readonly clock?: () => number;
 
   /**
+   * Optional adapter-declared self subject (e.g. `{ kind: "entity", id: "self" }`).
+   * When present, unfiltered `getCurrentState` queries (`query === ""`) return
+   * self facts first and page through remaining subjects deterministically
+   * without duplicating self facts or skipping non-self subjects.
+   */
+  readonly selfSubject?: WorldSelfSubject;
+
+  /**
    * Start of the most recent offline interval, resolved per read. A `known`
    * fact verified before that instant is projected as stale because it could
    * not be observed during the gap. Absent means no offline fact is known.
@@ -50,11 +65,153 @@ export interface WorldStateResourceProviderOptions {
   readonly offlineSince?: OfflineSinceResolver;
 }
 
+const SELF_CURSOR_PREFIX = "self:";
+const OTHER_CURSOR_PREFIX = "other:";
+const MAX_NON_SELF_SCAN_PAGES = 3;
+
+function selfSubjectRefFor(
+  world: WorldIdentity,
+  self: WorldSelfSubject,
+): WorldSubjectRef {
+  return self.kind === "entity"
+    ? {
+        kind: "entity",
+        worldId: world.worldId,
+        ...(world.generation === undefined
+          ? {}
+          : { generation: world.generation }),
+        entityId: self.id,
+      }
+    : {
+        kind: "object",
+        worldId: world.worldId,
+        ...(world.generation === undefined
+          ? {}
+          : { generation: world.generation }),
+        objectId: self.id,
+      };
+}
+
+function matchesSelfSubject(
+  subject: WorldSubjectRef,
+  self: WorldSelfSubject,
+): boolean {
+  if (subject.kind !== self.kind) {
+    return false;
+  }
+  return subject.kind === "entity"
+    ? subject.entityId === self.id
+    : subject.objectId === self.id;
+}
+
+function truncatedIssue(providerId: string) {
+  return {
+    providerId,
+    code: "query_truncated",
+    retryable: true,
+    message: "the bounded query returned only a prefix of the result",
+  };
+}
+
+function withPrefixedCursor(
+  result: WorldStateQueryResult,
+  cursor: string | undefined,
+  truncated: boolean,
+  issues: WorldStateQueryResult["diagnostics"]["issues"],
+): WorldStateQueryResult {
+  const { nextCursor: _ignoredDiag, ...restDiag } = result.diagnostics;
+  const { nextCursor: _ignoredRoot, ...restRoot } = result;
+  const diagnostics: WorldStateQueryResult["diagnostics"] = {
+    ...restDiag,
+    completeness: truncated ? "partial" : restDiag.completeness,
+    truncated,
+    issues,
+    ...(cursor === undefined ? {} : { nextCursor: cursor }),
+  };
+  return {
+    ...restRoot,
+    diagnostics,
+    ...(cursor === undefined ? {} : { nextCursor: cursor }),
+  };
+}
+
+async function collectNonSelfPage(
+  provider: DomainWorldModelProvider,
+  world: WorldIdentity,
+  self: WorldSelfSubject,
+  context: WorldModelCallContext,
+  limit: number,
+  initialCursor: string | undefined,
+): Promise<{
+  readonly items: readonly WorldStateQueryResult["items"][number][];
+  readonly base: WorldStateQueryResult;
+  readonly truncated: boolean;
+  readonly nextRawCursor?: string;
+}> {
+  const items: WorldStateQueryResult["items"][number][] = [];
+  let cursor = initialCursor;
+  let lastPage: WorldStateQueryResult | undefined;
+  let truncated = false;
+  let nextRawCursor: string | undefined;
+
+  for (let scan = 0; scan < MAX_NON_SELF_SCAN_PAGES; scan += 1) {
+    const page = await provider.getCurrent(
+      {
+        world,
+        limit,
+        ...(cursor === undefined ? {} : { cursor }),
+      },
+      context,
+    );
+    lastPage = page;
+    const nonSelf = page.items.filter(
+      (item) => !matchesSelfSubject(item.subject, self),
+    );
+    const remaining = limit - items.length;
+    const kept = nonSelf.slice(0, remaining);
+    items.push(...kept);
+
+    const pageNext = page.nextCursor ?? page.diagnostics.nextCursor;
+    if (kept.length < nonSelf.length) {
+      truncated = true;
+      nextRawCursor = kept[kept.length - 1]?.ref.resourceId ?? pageNext;
+      break;
+    }
+    if (!page.diagnostics.truncated || pageNext === undefined) {
+      truncated = page.diagnostics.truncated;
+      nextRawCursor = pageNext;
+      break;
+    }
+    if (items.length >= limit) {
+      truncated = true;
+      nextRawCursor = pageNext;
+      break;
+    }
+    cursor = pageNext;
+    if (scan === MAX_NON_SELF_SCAN_PAGES - 1) {
+      truncated = true;
+      nextRawCursor = pageNext;
+    }
+  }
+
+  return {
+    items,
+    base: lastPage!,
+    truncated,
+    ...(nextRawCursor === undefined ? {} : { nextRawCursor }),
+  };
+}
+
 export function createWorldStateResourceProvider(
   options: WorldStateResourceProviderOptions,
 ): CoreWorldStateProvider {
   const factScope = worldFactScopeForAdapter(options.scope, options.world);
   const clock = options.clock ?? Date.now;
+  const selfSubject = options.selfSubject;
+  const selfRef =
+    selfSubject === undefined
+      ? undefined
+      : selfSubjectRefFor(options.world, selfSubject);
 
   return {
     id: options.provider.identity.providerId,
@@ -84,8 +241,138 @@ export function createWorldStateResourceProvider(
       let diagnostics: WorldStateQueryResult["diagnostics"];
       let offlineSince: number | undefined;
       try {
-        result = await options.provider.getCurrent(input, context);
-        diagnostics = result.diagnostics;
+        if (
+          selfSubject !== undefined &&
+          selfRef !== undefined &&
+          text.length === 0 &&
+          (request.cursor === undefined ||
+            request.cursor.startsWith(SELF_CURSOR_PREFIX) ||
+            request.cursor.startsWith(OTHER_CURSOR_PREFIX))
+        ) {
+          const limit = request.limit ?? WORLD_QUERY_LIMITS.defaultLimit;
+          if (request.cursor?.startsWith(OTHER_CURSOR_PREFIX)) {
+            const rawCursor = request.cursor.slice(OTHER_CURSOR_PREFIX.length);
+            const other = await collectNonSelfPage(
+              options.provider,
+              options.world,
+              selfSubject,
+              context,
+              limit,
+              rawCursor.length === 0 ? undefined : rawCursor,
+            );
+            const nextCursor =
+              other.truncated && other.nextRawCursor !== undefined
+                ? `${OTHER_CURSOR_PREFIX}${other.nextRawCursor}`
+                : undefined;
+            const issues =
+              other.truncated && !other.base.diagnostics.truncated
+                ? [
+                    ...other.base.diagnostics.issues,
+                    truncatedIssue(options.provider.identity.providerId),
+                  ]
+                : other.base.diagnostics.issues;
+            result = withPrefixedCursor(
+              { ...other.base, items: other.items },
+              nextCursor,
+              other.truncated,
+              issues,
+            );
+            diagnostics = result.diagnostics;
+          } else {
+            const selfRawCursor = request.cursor?.startsWith(SELF_CURSOR_PREFIX)
+              ? request.cursor.slice(SELF_CURSOR_PREFIX.length)
+              : undefined;
+            const selfPage = await options.provider.getCurrent(
+              {
+                world: options.world,
+                subjects: [selfRef],
+                limit,
+                ...(selfRawCursor === undefined || selfRawCursor.length === 0
+                  ? {}
+                  : { cursor: selfRawCursor }),
+              },
+              context,
+            );
+            const selfNext =
+              selfPage.nextCursor ?? selfPage.diagnostics.nextCursor;
+            if (selfPage.diagnostics.truncated && selfNext !== undefined) {
+              result = withPrefixedCursor(
+                selfPage,
+                `${SELF_CURSOR_PREFIX}${selfNext}`,
+                true,
+                selfPage.diagnostics.issues,
+              );
+              diagnostics = result.diagnostics;
+            } else {
+              const remaining = limit - selfPage.items.length;
+              if (remaining <= 0) {
+                // Self facts filled the page; probe whether any non-self fact
+                // exists so the caller can continue with `other:` without
+                // skipping subjects that sort before `selfRef`.
+                const probe = await collectNonSelfPage(
+                  options.provider,
+                  options.world,
+                  selfSubject,
+                  context,
+                  1,
+                  undefined,
+                );
+                const hasOther = probe.items.length > 0 || probe.truncated;
+                const issues =
+                  hasOther && !selfPage.diagnostics.truncated
+                    ? [
+                        ...selfPage.diagnostics.issues,
+                        truncatedIssue(options.provider.identity.providerId),
+                      ]
+                    : selfPage.diagnostics.issues;
+                result = withPrefixedCursor(
+                  selfPage,
+                  hasOther ? OTHER_CURSOR_PREFIX : undefined,
+                  hasOther || selfPage.diagnostics.truncated,
+                  issues,
+                );
+                diagnostics = result.diagnostics;
+              } else {
+                const other = await collectNonSelfPage(
+                  options.provider,
+                  options.world,
+                  selfSubject,
+                  context,
+                  remaining,
+                  undefined,
+                );
+                const truncated =
+                  selfPage.diagnostics.truncated || other.truncated;
+                const nextCursor =
+                  other.truncated && other.nextRawCursor !== undefined
+                    ? `${OTHER_CURSOR_PREFIX}${other.nextRawCursor}`
+                    : undefined;
+                const mergedIssues = [
+                  ...selfPage.diagnostics.issues,
+                  ...other.base.diagnostics.issues,
+                  ...(truncated &&
+                  !selfPage.diagnostics.truncated &&
+                  !other.base.diagnostics.truncated
+                    ? [truncatedIssue(options.provider.identity.providerId)]
+                    : []),
+                ];
+                result = withPrefixedCursor(
+                  {
+                    ...other.base,
+                    items: [...selfPage.items, ...other.items],
+                  },
+                  nextCursor,
+                  truncated,
+                  mergedIssues,
+                );
+                diagnostics = result.diagnostics;
+              }
+            }
+          }
+        } else {
+          result = await options.provider.getCurrent(input, context);
+          diagnostics = result.diagnostics;
+        }
         offlineSince =
           options.offlineSince === undefined
             ? undefined

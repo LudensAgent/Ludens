@@ -1,6 +1,9 @@
 import { invalidExecutionInput } from "@ludens/core/execution/errors.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import type { ExecutionControlRecord } from "@ludens/core/execution/types.ts";
+import type {
+  ExecutionControlRecord,
+  NoticeDeliveryRecord,
+} from "@ludens/core/execution/types.ts";
 import { isExecutionClosed } from "@ludens/core/execution/types.ts";
 import { isNonEmptyString, isRecord } from "@ludens/core/protocol/guards.ts";
 import type { SessionId } from "@ludens/core/protocol/ids.ts";
@@ -14,6 +17,30 @@ export interface ExecutionCloseInspection {
   issues: readonly string[];
 }
 
+export interface ExecutionCloseInspectOptions {
+  /**
+   * When true, terminal notices whose observation is already persisted and
+   * that only wait for a wakeup (`pending_wakeup`) are ignored on confirmed
+   * closed, synced records. Used as a read-only preflight before settling
+   * those wakeups during Session close.
+   */
+  readonly ignoreClosingWakeups?: boolean;
+}
+
+/**
+ * True for a persisted terminal notice that only awaits a wakeup that cannot
+ * fire once the Session closes. Non-terminal notices and `pending_observation`
+ * notices never match.
+ */
+export function isClosingWakeupNotice(entry: NoticeDeliveryRecord): boolean {
+  return (
+    entry.stage === "pending_wakeup" &&
+    (entry.notice.type === "completed" ||
+      entry.notice.type === "failed" ||
+      entry.notice.type === "cancelled")
+  );
+}
+
 /**
  * Read-only Session-close guard. It reports executions that are not safe to
  * close: unconfirmed terminal states, dispatching/uncertain records that never
@@ -21,14 +48,24 @@ export interface ExecutionCloseInspection {
  * settled. It never cancels, resolves, or rewrites an execution.
  */
 export interface ExecutionCloseGuard {
-  inspect(sessionId: SessionId): Promise<ExecutionCloseInspection>;
+  inspect(
+    sessionId: SessionId,
+    options?: ExecutionCloseInspectOptions
+  ): Promise<ExecutionCloseInspection>;
 }
 
-function blocksClose(record: ExecutionControlRecord): boolean {
-  const unsettled =
-    record.refSync === "pending" ||
-    record.notifications.some((entry) => entry.stage !== "settled");
-  return !isExecutionClosed(record) || unsettled;
+function blocksClose(
+  record: ExecutionControlRecord,
+  ignoreClosingWakeups: boolean
+): boolean {
+  if (!isExecutionClosed(record) || record.refSync === "pending") {
+    return true;
+  }
+  return record.notifications.some(
+    (entry) =>
+      entry.stage !== "settled" &&
+      !(ignoreClosingWakeups && isClosingWakeupNotice(entry))
+  );
 }
 
 export function createExecutionCloseGuard(deps: {
@@ -46,12 +83,13 @@ export function createExecutionCloseGuard(deps: {
   const journal = deps.journal;
 
   return {
-    async inspect(sessionId) {
+    async inspect(sessionId, options) {
       if (!isNonEmptyString(sessionId)) {
         throw invalidExecutionInput(
           "execution close guard sessionId must be a non-empty string"
         );
       }
+      const ignoreClosingWakeups = options?.ignoreClosingWakeups === true;
       const active: string[] = [];
       let cursor: string | undefined;
       let pages = 0;
@@ -62,7 +100,7 @@ export function createExecutionCloseGuard(deps: {
           ...(cursor === undefined ? {} : { cursor }),
         });
         for (const record of page.records) {
-          if (blocksClose(record)) {
+          if (blocksClose(record, ignoreClosingWakeups)) {
             active.push(record.executionId);
           }
         }
