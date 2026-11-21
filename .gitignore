@@ -1,7 +1,9 @@
 .idea
 .claude
 .agents
+.ludens-data/
 dev/
 ops/
 node_modules/
 skills-lock.json
+*.tsbuildinfo
