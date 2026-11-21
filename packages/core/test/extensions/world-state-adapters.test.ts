@@ -485,7 +485,31 @@ test("world state value and provenance mapping covers every value type", async (
       origin: "reported",
       evidenceRefs: [],
       provenance: "source",
-      content: /json fixture:stats/,
+      content: /json fixture:stats \{\}/,
+    },
+    {
+      name: "json with a small structured value",
+      value: {
+        type: "json",
+        schemaId: "fixture:vec",
+        value: { x: 1.5, y: 64, z: -3 },
+      },
+      origin: "reported",
+      evidenceRefs: [],
+      provenance: "source",
+      content: /json fixture:vec \{"x":1\.5,"y":64,"z":-3\}/,
+    },
+    {
+      name: "json with an oversized value keeps only the schema id",
+      value: {
+        type: "json",
+        schemaId: "fixture:big",
+        value: { blob: "x".repeat(400) },
+      },
+      origin: "reported",
+      evidenceRefs: [],
+      provenance: "source",
+      content: /json fixture:big$/,
     },
   ];
 

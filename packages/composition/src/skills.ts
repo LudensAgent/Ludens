@@ -20,7 +20,10 @@ import {
 import type { GameVersion } from "@ludens/capabilities/contracts";
 import type { ExecutionMaterialStore } from "@ludens/execution";
 import { createSkillManagementTools } from "@ludens/core/skill-management";
-import { createSkillCapabilityProvider } from "@ludens/core/extensions";
+import {
+  createSkillCapabilityProvider,
+  type TrustedExecutionBinding,
+} from "@ludens/core/extensions";
 import type { RegisteredTool } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import type { CapabilityProvider } from "@ludens/core/extensions";
@@ -46,7 +49,7 @@ export function createSkillToolPackage(): ToolPackageInput {
         "skill__manage",
       ],
       quickGuide:
-        "skill__execute takes one exact SkillRef plus inputs; it does not accept environment, grant, provider, or namespace fields. skill__status/skill__cancel/skill__result use the execution id. skill__manage performs exactly one named asset operation and never chains steps. Discover Skills through capability__list before executing one.",
+        "skill__execute takes one exact SkillRef plus inputs; it does not accept environment, grant, provider, or namespace fields. skill__status/skill__cancel/skill__result use the execution id. skill__manage performs exactly one named asset operation and never chains steps. Discover Skills through capability__list before executing one; Game Skills are named <domain>.<action>, so search by an action word such as mine, move, look, craft or place. Read a Skill's input fields through resource__read with section inputContract.",
       documents: [],
     },
     documents: [],
@@ -60,6 +63,11 @@ export interface SkillLayerOptions {
   readonly contracts: readonly ContractDefinition[];
   readonly materialStore: ExecutionMaterialStore;
   readonly gameVersion?: GameVersion;
+  /**
+   * Live base implementations bound by this Session's adapter. Supplied from
+   * the acquired execution binding; never derived from model text.
+   */
+  readonly executionBindings?: readonly TrustedExecutionBinding[];
   readonly clock?: () => number;
 }
 
@@ -140,6 +148,9 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     discovery,
     contractResolver,
     executionToolName: "skill__execute",
+    ...(options.executionBindings === undefined
+      ? {}
+      : { executionBindings: options.executionBindings }),
     compatibility: "compatible_or_unknown",
     clock,
   });

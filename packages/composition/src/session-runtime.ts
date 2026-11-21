@@ -7,6 +7,7 @@
  */
 
 import type {
+  AdapterEnvironmentFacts,
   AdapterWorldIdentity,
   GameAdapterHost,
   GameAdapterModule,
@@ -37,7 +38,7 @@ import {
   createReferenceToolPackages,
 } from "@ludens/core/tool-packages";
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
 import type {
   BaseImplementationCatalogInput,
 } from "@ludens/composition/adapter-module";
@@ -239,6 +240,13 @@ export interface CreateSessionRuntimeInput {
     readonly gameVersion?: string;
     readonly environmentRevision?: string;
   };
+  /**
+   * Version scheme declared by the trusted package manifest. Combined with
+   * the adapter-reported version, it lets Skill discovery match game-version
+   * requirements instead of leaving every compatibility unknown. Omitted when
+   * the package declaration is not an exact version scheme.
+   */
+  readonly gameVersionScheme?: string;
   readonly binding: ExecutionBindingRef;
   readonly baseImplementations: BaseImplementationCatalogInput;
   readonly contracts: readonly ContractDefinition[];
@@ -413,6 +421,7 @@ export async function createSessionRuntime(
     );
   }
   let environmentBindingId = "";
+  let environmentFacts: AdapterEnvironmentFacts;
   try {
     if (
       input.environment.adapterId !== input.module.descriptor.adapterId ||
@@ -444,6 +453,7 @@ export async function createSessionRuntime(
       );
     }
     const facts = await input.host.readEnvironmentIdentity();
+    environmentFacts = facts;
     assertAdapterEnvironment(facts, {
       world: input.world,
       adapterId: input.module.descriptor.adapterId,
@@ -462,6 +472,17 @@ export async function createSessionRuntime(
     await lease.gameAdapterPort.shutdown?.();
     throw error;
   }
+
+  const actualGameVersion: GameVersion | undefined =
+    input.gameVersionScheme === undefined
+      ? undefined
+      : {
+          scheme: input.gameVersionScheme,
+          value: environmentFacts.gameVersion,
+        };
+  const executionBindings = input.baseImplementations.entries.map(
+    (entry) => entry.identity
+  );
 
   const grant = input.grants.find(
     (config) => config.grantRef === input.primaryGrantRef
@@ -548,6 +569,10 @@ export async function createSessionRuntime(
     namespaces: allowedNamespaces,
     contracts: input.contracts,
     materialStore: input.stores.materialStore,
+    ...(actualGameVersion === undefined
+      ? {}
+      : { gameVersion: actualGameVersion }),
+    executionBindings,
     clock,
   });
   const cognition = await createCognitionLayer({
@@ -649,7 +674,10 @@ export async function createSessionRuntime(
         createSkillToolPackage(),
         ...(input.additionalToolPackages ?? []),
       ],
-      preloadedPackageIds: [],
+      // The Skill bridge is how every registered Base Skill is invoked. Its
+      // quick guide explains capability__list -> skill__execute, which the
+      // resident tool names alone do not.
+      preloadedPackageIds: ["skill-access"],
       residentToolNames: [
         "skill__execute",
         "skill__status",

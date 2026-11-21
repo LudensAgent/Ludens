@@ -51,8 +51,12 @@ export interface SearchableSkill {
 /**
  * Return a match rank for one Skill, or `null` when the query does not match.
  * Ranks: 1 exact skillId, 2 exact namespace, 3 every query token is a complete
- * description token, 4 other stable-field substring/token match. An empty
- * query matches everything at rank 0.
+ * description token, 4 other stable-field substring/token match, 5 a partial
+ * token match. An empty query matches everything at rank 0.
+ *
+ * A natural-language query rarely contains every token of a Skill's
+ * description. Full matches stay ahead, but one shared token is enough for a
+ * candidate so a descriptive query does not return an empty catalog page.
  */
 export function searchRank(
   skill: SearchableSkill,
@@ -87,6 +91,25 @@ export function searchRank(
     queryTokens.every((token) => combinedText.includes(token))
   ) {
     return 4;
+  }
+
+  // Namespace tokens are intentionally excluded here: a generic namespace
+  // word such as "game" would otherwise pull every Skill of that game into any
+  // query that happens to mention it. A skill-id token is a strong signal at
+  // any length; a description token must be specific enough to avoid common
+  // words that appear across the catalog.
+  const skillIdTokens = tokens(skill.ref.skillId);
+  const MIN_DESCRIPTION_FALLBACK_TOKEN = 5;
+  if (
+    [...queryTokens].some(
+      (token) =>
+        token.length >= 2 &&
+        (skillIdTokens.has(token) ||
+          (token.length >= MIN_DESCRIPTION_FALLBACK_TOKEN &&
+            descriptionTokens.has(token))),
+    )
+  ) {
+    return 5;
   }
 
   return null;

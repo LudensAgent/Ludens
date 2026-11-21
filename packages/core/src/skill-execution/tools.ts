@@ -439,7 +439,7 @@ export function createSkillExecutionTools(
           skill: {
             type: "object",
             description:
-              "Exact SkillRef: namespace, skillId, version, contentHash.",
+              "Exact SkillRef: namespace, skillId, version, contentHash. Use the skillRef object returned by capability__list; never reconstruct it from a document id.",
             properties: {
               namespace: { type: "string" },
               skillId: { type: "string" },

@@ -232,7 +232,7 @@ export interface CapabilityProvider
   ): Promise<ResourceReadResult | null>;
 
   list?(
-    request: { limit: number; cursor?: string },
+    request: { limit: number; cursor?: string; query?: string },
     call: ResourceCallContext
   ): Promise<CapabilityPage>;
 }
@@ -264,6 +264,19 @@ export interface CapabilityListInput {
 
 export interface CapabilityDescriptor {
   id: string;
+
+  /**
+   * Exact Skill identity when the descriptor projects a registered Skill.
+   * `skill__execute` requires this four-field ref; exposing it here avoids
+   * reconstructing it from an opaque document id. Absent for non-Skill
+   * capabilities.
+   */
+  skillRef?: {
+    readonly namespace: string;
+    readonly skillId: string;
+    readonly version: string;
+    readonly contentHash: string;
+  };
 
   /** Actual registration owner, derived from the current registry/provider. */
   ownerId: string;

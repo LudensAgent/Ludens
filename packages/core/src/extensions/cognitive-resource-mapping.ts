@@ -335,6 +335,7 @@ export function contextResultFromDomain(input: {
 
 const MAX_WORLD_TITLE_CHARS = 200;
 const MAX_WORLD_SUMMARY_CHARS = 512;
+const MAX_WORLD_JSON_RENDER_CHARS = 320;
 const MAX_WORLD_EVIDENCE_REFS = 16;
 
 function boundedWorldText(text: string, maxChars: number): string {
@@ -393,7 +394,13 @@ function worldValueText(value: WorldPropertyValue): string {
   if (value.type === "reference") {
     return `reference ${value.value.resourceId}`;
   }
-  return `json ${value.schemaId}`;
+  // A structured value is a fact, not a secret. Render its bounded JSON inline
+  // when it is small enough; otherwise keep the schema id so a large payload
+  // is read exactly through its resource reference.
+  const compact = JSON.stringify(value.value);
+  return compact !== undefined && compact.length <= MAX_WORLD_JSON_RENDER_CHARS
+    ? `json ${value.schemaId} ${compact}`
+    : `json ${value.schemaId}`;
 }
 
 function worldStateSummary(

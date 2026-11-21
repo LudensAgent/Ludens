@@ -435,11 +435,32 @@ export async function createControlPlaneApp(
           error?: string;
         }> = [];
         for (const record of await states.list()) {
+          // A stop interrupted by process exit left a persisted `stopping`
+          // phase with no live runtime. Completing it is the only truthful
+          // recovery: the runtime is gone and the Session is not running.
+          if (record.phase === "stopping") {
+            try {
+              const state = await sessions.stop(record.sessionKey);
+              runEvents.observeState(state, "recover");
+              report.push({
+                sessionKey: record.sessionKey,
+                phase: state.phase,
+              });
+            } catch (error) {
+              report.push({
+                sessionKey: record.sessionKey,
+                error:
+                  error instanceof Error ? error.message : String(error),
+              });
+            }
+            continue;
+          }
           if (
             record.phase !== "running" &&
             record.phase !== "paused" &&
             record.phase !== "degraded" &&
-            record.phase !== "recovering"
+            record.phase !== "recovering" &&
+            record.phase !== "starting"
           ) {
             continue;
           }

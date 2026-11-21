@@ -1026,6 +1026,7 @@ export function createSessionService(
           },
           game: { gameId: moduleEntry.gameId },
         },
+        gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
         host,
         leaseManager: createLeaseManager(host),
         stores: options.stores,
@@ -1048,6 +1049,12 @@ export function createSessionService(
         contextState: {
           enabled: true,
           workspace: { store: workspaceStore },
+          // Bound large tool results into projected artifacts. Without this
+          // option the runtime leaves every result inline, and one orientation
+          // turn can exhaust the Model Call input budget. Small observation
+          // and listing pages stay inline so the Agent need not spend a
+          // separate read merely to see them.
+          projection: { minProjectedChars: 8_192 },
         },
         packages: options.lifecycle,
         grants: [

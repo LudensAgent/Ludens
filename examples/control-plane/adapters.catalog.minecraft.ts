@@ -8,6 +8,10 @@
  *
  * Nothing here is loaded from a package manifest. The adapter runtime is a
  * builtin static import and the catalog is the trust source.
+ *
+ * The opt-in visibility sampler is intentionally not enabled here: the
+ * deployment's world identity uses the implicit `default` generation, and the
+ * spatial bridge correctly refuses to bind a production space to it.
  */
 
 import { defineAdapterCatalog } from "@ludens/composition/packages";

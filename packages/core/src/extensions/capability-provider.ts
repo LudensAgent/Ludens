@@ -81,11 +81,29 @@ export type SkillExecutionToolResolver = (
   kind: SkillKind,
 ) => string | undefined;
 
+/**
+ * Trusted proof that this Session's adapter binds one base implementation.
+ * The composition supplies it from the live execution binding it acquired;
+ * the provider never derives it from a Skill id or model text.
+ */
+export interface TrustedExecutionBinding {
+  readonly implementationId: string;
+  readonly implementationVersion: string;
+  readonly bindingKey: string;
+}
+
 export interface SkillCapabilityProviderOptions {
   /** Stable P7 resource-provider identity. Never a Skill owner id. */
   readonly id: string;
 
   readonly discovery: SkillDiscovery;
+
+  /**
+   * Live base implementations this Session's adapter has bound. A base Skill
+   * whose registration matches one of these entries is reported `available`;
+   * without one, its availability stays `unknown`.
+   */
+  readonly executionBindings?: readonly TrustedExecutionBinding[];
 
   /**
    * Trusted contract lookup for on-demand `inputContract` section reads.
@@ -128,6 +146,7 @@ interface ProviderOptions {
   readonly discovery: SkillDiscovery;
   readonly contractResolver: ContractResolver | undefined;
   readonly executionToolName: string | SkillExecutionToolResolver;
+  readonly executionBindings: readonly TrustedExecutionBinding[] | undefined;
   readonly compatibility: SkillCompatibilityMode;
   readonly scope: "general" | "adapter";
   readonly adapterId: string | undefined;
@@ -418,8 +437,28 @@ function availabilityReasonOf(match: KnownCompatibility): string {
     : `the actual game version is unavailable, so compatibility is unknown, and ${NO_BINDING_PROOF}`;
 }
 
+function hasTrustedBinding(
+  item: SkillDiscoveryItem,
+  bindings: readonly TrustedExecutionBinding[] | undefined,
+): boolean {
+  if (item.kind !== "base" || bindings === undefined) {
+    return false;
+  }
+  const implementation = item.owner.registration?.implementation;
+  if (implementation === undefined) {
+    return false;
+  }
+  return bindings.some(
+    (binding) =>
+      binding.bindingKey === implementation.bindingKey &&
+      binding.implementationId === implementation.implementationId &&
+      binding.implementationVersion === implementation.implementationVersion,
+  );
+}
+
 function availabilityOf(
   item: SkillDiscoveryItem,
+  options: ProviderOptions,
 ): Pick<
   CapabilityDescriptor,
   "availability" | "unavailableReason" | "availabilityReason"
@@ -432,10 +471,16 @@ function availabilityOf(
         "the Skill's game-version requirement does not match the trusted actual game version",
     };
   }
-  // Compatible is not executable. Without a trusted binding/installation
-  // proof in L6.2, both compatible and unknown stay unknown; P7's resolver may
-  // only downgrade a tool-backed descriptor, never upgrade it. The reason
-  // states the missing evidence as a fact; it suggests no next step.
+  // Available requires the game version to match and the Session's adapter to
+  // hold a live binding for this exact implementation. Callers already skip
+  // items without a trusted execution tool. Anything less stays unknown with
+  // the missing evidence stated; it suggests no next step.
+  if (
+    compatibility.status === "compatible" &&
+    hasTrustedBinding(item, options.executionBindings)
+  ) {
+    return { availability: "available" };
+  }
   return {
     availability: "unknown",
     availabilityReason: bounded(
@@ -468,7 +513,7 @@ function descriptorOf(
   toolName: string,
   options: ProviderOptions,
 ): CapabilityDescriptor {
-  const availability = availabilityOf(item);
+  const availability = availabilityOf(item, options);
   return {
     id: descriptorId(item.ref),
     ownerId: options.id,
@@ -479,6 +524,14 @@ function descriptorOf(
       options.maxDescriptionChars,
     ).text,
     kind: "skill",
+    // Exact identity for `skill__execute`; the opaque document id alone is
+    // not a usable ref because the namespace and hash are encoded inside it.
+    skillRef: {
+      namespace: item.ref.namespace,
+      skillId: item.ref.skillId,
+      version: item.ref.version,
+      contentHash: item.ref.contentHash,
+    },
     availability: availability.availability,
     ...(item.ref.version.length <= MAX_PROVIDER_VERSION_CHARS
       ? { version: item.ref.version }
@@ -580,6 +633,56 @@ function localDocumentId(
     : null;
 }
 
+function readExecutionBindings(
+  value: unknown,
+): readonly TrustedExecutionBinding[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw invalidExtensionInput(
+      "capability provider executionBindings must be an array",
+    );
+  }
+  const seen = new Set<string>();
+  const bindings: TrustedExecutionBinding[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (!isRecord(entry)) {
+      throw invalidExtensionInput(
+        `capability provider executionBindings[${index}] must be an object`,
+      );
+    }
+    const fields = [
+      "implementationId",
+      "implementationVersion",
+      "bindingKey",
+    ] as const;
+    for (const field of fields) {
+      if (
+        typeof entry[field] !== "string" ||
+        (entry[field] as string).length === 0
+      ) {
+        throw invalidExtensionInput(
+          `capability provider executionBindings[${index}].${field} must be a non-empty string`,
+        );
+      }
+    }
+    const bindingKey = entry["bindingKey"] as string;
+    if (seen.has(bindingKey)) {
+      throw invalidExtensionInput(
+        `capability provider executionBindings[${index}].bindingKey is duplicated`,
+      );
+    }
+    seen.add(bindingKey);
+    bindings.push({
+      implementationId: entry["implementationId"] as string,
+      implementationVersion: entry["implementationVersion"] as string,
+      bindingKey,
+    });
+  }
+  return bindings;
+}
+
 function readOptions(value: unknown): ProviderOptions {
   if (!isRecord(value)) {
     throw invalidExtensionInput(
@@ -595,6 +698,7 @@ function readOptions(value: unknown): ProviderOptions {
         "discovery",
         "contractResolver",
         "executionToolName",
+        "executionBindings",
         "compatibility",
         "scope",
         "adapterId",
@@ -688,11 +792,13 @@ function readOptions(value: unknown): ProviderOptions {
       `capability provider maxSummaryChars must be an integer between 1 and ${MAX_ENTRY_CONTENT_CHARS}`,
     );
   }
+  const executionBindings = readExecutionBindings(value.executionBindings);
   return {
     id: identity.id,
     discovery: discovery as unknown as SkillDiscovery,
     contractResolver: contractResolver as ContractResolver | undefined,
     executionToolName: tool as string | SkillExecutionToolResolver,
+    executionBindings,
     compatibility: compatibility as SkillCompatibilityMode,
     scope: identity.scope,
     adapterId: identity.adapterId,
@@ -895,19 +1001,33 @@ export function createSkillCapabilityProvider(
     },
 
     async list(
-      request: { limit: number; cursor?: string },
+      request: { limit: number; cursor?: string; query?: string },
       call: ResourceCallContext,
     ): Promise<CapabilityPage> {
       ensureNotCancelled(call);
+      const query = request.query?.trim() ?? "";
       let page;
       try {
-        page = await resolved.discovery.list({
-          limit: request.limit,
-          ...(request.cursor === undefined
-            ? {}
-            : { cursor: request.cursor }),
-          compatibility: resolved.compatibility,
-        });
+        // A listing query must filter before paging. Falling back to the
+        // unfiltered catalog would return empty pages while the caller keeps
+        // following cursors through irrelevant Skills.
+        page =
+          query.length === 0
+            ? await resolved.discovery.list({
+                limit: request.limit,
+                ...(request.cursor === undefined
+                  ? {}
+                  : { cursor: request.cursor }),
+                compatibility: resolved.compatibility,
+              })
+            : await resolved.discovery.search({
+                query,
+                limit: request.limit,
+                ...(request.cursor === undefined
+                  ? {}
+                  : { cursor: request.cursor }),
+                compatibility: resolved.compatibility,
+              });
       } catch (error) {
         throw toExtensionError(error);
       }

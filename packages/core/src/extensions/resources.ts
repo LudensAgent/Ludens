@@ -687,9 +687,17 @@ function capabilityMatches(
     ]
       .join(" ")
       .toLowerCase();
-    if (!haystack.includes(query.toLowerCase())) {
-      return false;
+    if (haystack.includes(query.toLowerCase())) {
+      return true;
     }
+    // A provider may already have filtered before paging. Re-applying the
+    // whole query as a substring would drop every multi-term match, so the
+    // aggregate filter uses the same any-token rule as discovery fallback.
+    const terms = query
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu)
+      ?.filter((term) => term.length >= 2) ?? [];
+    return terms.some((term) => haystack.includes(term));
   }
   return true;
 }
@@ -1403,6 +1411,10 @@ export function createResourceService(
         parsedInput.limit ?? DEFAULT_PAGE_SIZE,
         perProvider
       );
+      // The provider filters before paging when it understands the query; the
+      // aggregate still applies the same filter so providers that do not are
+      // never widened by it.
+      const listingQuery = parsedInput.query ?? cursor?.query;
       const deadline = createDeadline(parsedCall);
       let outcomes: CapabilityOutcome[];
       try {
@@ -1422,6 +1434,9 @@ export function createResourceService(
                     ...(previousCursor === undefined
                       ? {}
                       : { cursor: previousCursor }),
+                    ...(listingQuery === undefined
+                      ? {}
+                      : { query: listingQuery }),
                   },
                   { ...parsedCall, signal: deadline.signal }
                 ),
