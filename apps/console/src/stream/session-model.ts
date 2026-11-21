@@ -93,12 +93,41 @@ export interface LiveWorldIngest {
   readonly issueCodes: readonly string[];
 }
 
+export interface LiveToolBatch {
+  readonly id: number;
+  readonly at: number;
+  readonly phase: "before" | "after";
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly operationId?: string;
+  readonly callCount?: number;
+  readonly toolNames: readonly string[];
+  readonly durationMs?: number;
+  readonly statusCounts?: Readonly<Record<string, number>>;
+  readonly paired: boolean;
+}
+
+export interface LiveContextBuild {
+  readonly id: number;
+  readonly at: number;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly modelCallId?: string;
+  readonly durationMs?: number;
+  readonly selectedEntryCount?: number;
+  readonly documentRefCount?: number;
+  readonly estimatedInputTokens?: number;
+  readonly truncated?: boolean;
+}
+
 export interface SessionLiveModel {
   readonly phase?: string;
   readonly phaseChange?: string;
   readonly runs: readonly LiveRun[];
   readonly executions: Readonly<Record<string, LiveExecution>>;
   readonly modelCalls: readonly LiveModelCall[];
+  readonly toolBatches: readonly LiveToolBatch[];
+  readonly contextBuilds: readonly LiveContextBuild[];
   readonly worldIngests: readonly LiveWorldIngest[];
   readonly eventDecisions: readonly LiveEventDecision[];
   readonly skillEvents: readonly SkillLifecycleEventView[];
@@ -112,6 +141,8 @@ export function emptySessionModel(): SessionLiveModel {
     runs: [],
     executions: {},
     modelCalls: [],
+    toolBatches: [],
+    contextBuilds: [],
     worldIngests: [],
     eventDecisions: [],
     skillEvents: [],
@@ -589,10 +620,115 @@ export function applySessionEvent(
       const skill = entry as unknown as SkillLifecycleEventView;
       return { ...model, skillEvents: bounded(model.skillEvents, skill) };
     }
+    case "context.built": {
+      const entry = record(event.data);
+      if (entry === null) {
+        return { ...model, malformedEvents: model.malformedEvents + 1 };
+      }
+      const runId = str(entry["runId"]);
+      const turnId = str(entry["turnId"]);
+      const modelCallId = str(entry["modelCallId"]);
+      const durationMs = num(entry["durationMs"]);
+      const selectedEntryCount = num(entry["selectedEntryCount"]);
+      const documentRefCount = num(entry["documentRefCount"]);
+      const estimatedInputTokens = num(entry["estimatedInputTokens"]);
+      const truncated = bool(entry["truncated"]);
+      const built: LiveContextBuild = {
+        id: event.id,
+        at: event.at,
+        ...(runId === undefined ? {} : { runId }),
+        ...(turnId === undefined ? {} : { turnId }),
+        ...(modelCallId === undefined ? {} : { modelCallId }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(selectedEntryCount === undefined ? {} : { selectedEntryCount }),
+        ...(documentRefCount === undefined ? {} : { documentRefCount }),
+        ...(estimatedInputTokens === undefined ? {} : { estimatedInputTokens }),
+        ...(truncated === undefined ? {} : { truncated }),
+      };
+      return { ...model, contextBuilds: bounded(model.contextBuilds, built) };
+    }
+    case "tool.batch": {
+      const entry = record(event.data);
+      const phase = entry === null ? undefined : str(entry["phase"]);
+      if (entry === null || (phase !== "before" && phase !== "after")) {
+        return { ...model, malformedEvents: model.malformedEvents + 1 };
+      }
+      const runId = str(entry["runId"]);
+      const turnId = str(entry["turnId"]);
+      const operationId = str(entry["operationId"]);
+      const callCount = num(entry["callCount"]);
+      const durationMs = num(entry["durationMs"]);
+      const toolNames = Array.isArray(entry["toolNames"])
+        ? entry["toolNames"].filter((name): name is string => typeof name === "string")
+        : [];
+      const rawCounts = record(entry["statusCounts"]);
+      const statusCounts =
+        rawCounts === null
+          ? undefined
+          : Object.fromEntries(
+              Object.entries(rawCounts).flatMap(([key, value]) =>
+                typeof value === "number" && Number.isFinite(value)
+                  ? [[key, value] as const]
+                  : []
+              )
+            );
+      const batch: LiveToolBatch = {
+        id: event.id,
+        at: event.at,
+        phase,
+        ...(runId === undefined ? {} : { runId }),
+        ...(turnId === undefined ? {} : { turnId }),
+        ...(operationId === undefined ? {} : { operationId }),
+        ...(callCount === undefined ? {} : { callCount }),
+        toolNames,
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(statusCounts === undefined || Object.keys(statusCounts).length === 0
+          ? {}
+          : { statusCounts }),
+        paired: phase === "after",
+      };
+      if (phase === "before") {
+        return { ...model, toolBatches: bounded(model.toolBatches, batch) };
+      }
+      let pendingIndex = -1;
+      if (batch.operationId !== undefined) {
+        for (let index = model.toolBatches.length - 1; index >= 0; index -= 1) {
+          const candidate = model.toolBatches[index]!;
+          if (!candidate.paired && candidate.operationId === batch.operationId) {
+            pendingIndex = index;
+            break;
+          }
+        }
+      } else {
+        for (let index = model.toolBatches.length - 1; index >= 0; index -= 1) {
+          const candidate = model.toolBatches[index]!;
+          if (!candidate.paired && candidate.id < event.id) {
+            pendingIndex = index;
+            break;
+          }
+        }
+      }
+      if (pendingIndex === -1) {
+        return { ...model, toolBatches: bounded(model.toolBatches, batch) };
+      }
+      const next = [...model.toolBatches];
+      const pending = next[pendingIndex]!;
+      next[pendingIndex] = {
+        ...pending,
+        phase: "after",
+        ...(batch.runId === undefined ? {} : { runId: batch.runId }),
+        ...(batch.turnId === undefined ? {} : { turnId: batch.turnId }),
+        ...(batch.operationId === undefined ? {} : { operationId: batch.operationId }),
+        ...(batch.callCount === undefined ? {} : { callCount: batch.callCount }),
+        ...(batch.toolNames.length === 0 ? {} : { toolNames: batch.toolNames }),
+        ...(batch.durationMs === undefined ? {} : { durationMs: batch.durationMs }),
+        ...(batch.statusCounts === undefined ? {} : { statusCounts: batch.statusCounts }),
+        paired: true,
+      };
+      return { ...model, toolBatches: next };
+    }
     case "gate.state":
     case "package.lifecycle":
-    case "context.built":
-    case "tool.batch":
     case "gap":
       return model;
     default:

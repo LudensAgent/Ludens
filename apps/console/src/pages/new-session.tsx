@@ -414,13 +414,36 @@ export function NewSessionPage() {
   }
 
   return (
-    <div className="stack">
-      <a className={styles.back} href="#/sessions">← Session 列表</a>
-      <PageHeader title="新建 Session" description="选择档案、连接世界并设置运行约束。" />
+    <div className="stack view-enter">
+      <PageHeader
+        eyebrow={<a className={styles.back} href="#/sessions">← Session 列表</a>}
+        title="新建 Session"
+        description="选择档案、连接世界并设置运行约束。"
+      />
       <ol className={styles.steps} aria-label="新建进度">
         {steps.map((label, index) => (
-          <li key={label} aria-current={index === step ? "step" : undefined}>
-            <span>{index + 1}</span>{label}
+          <li
+            key={label}
+            aria-current={index === step ? "step" : undefined}
+            data-done={index < step ? "true" : undefined}
+          >
+            {index < step ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setStep(index);
+                  setErrors({});
+                }}
+              >
+                <span>✓</span>
+                {label}
+              </button>
+            ) : (
+              <>
+                <span>{index + 1}</span>
+                {label}
+              </>
+            )}
           </li>
         ))}
       </ol>

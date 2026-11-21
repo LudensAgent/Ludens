@@ -1,16 +1,27 @@
 .page {
   display: grid;
   place-items: center;
-  min-height: 100vh;
+  min-height: 100dvh;
   padding: 24px;
-  background: var(--canvas);
+  background:
+    radial-gradient(circle at 20% 18%, color-mix(in srgb, var(--accent-soft) 90%, transparent), transparent 46%),
+    radial-gradient(circle at 82% 84%, color-mix(in srgb, var(--positive-soft) 75%, transparent), transparent 44%),
+    var(--canvas);
 }
 
 .card {
-  width: min(460px, 100%);
+  width: min(450px, 100%);
   display: grid;
   gap: 16px;
   padding: 28px;
+  box-shadow: var(--shadow-md);
+}
+
+.brandRow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 4px;
 }
 
 .heading {
@@ -20,21 +31,33 @@
 
 .heading h1 {
   margin: 0;
-  font-size: 1.35rem;
+  font-size: 1.32rem;
 }
 
 .eyebrow {
   margin: 0;
-  color: var(--accent);
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  font-size: 0.75rem;
+  color: var(--accent-ink);
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  font-size: 0.8rem;
+}
+
+.tokenRow {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.tokenRow input {
+  flex: 1 1 auto;
 }
 
 .error {
   margin: 0;
-  padding: 8px 10px;
-  border-radius: 6px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border-inline-start: 3px solid var(--critical-dot);
   color: var(--critical);
-  background: color-mix(in srgb, currentColor 8%, transparent);
+  background: var(--critical-soft);
+  font-size: 13px;
 }

@@ -111,7 +111,15 @@ function ChartFrame({
     <>
       <div className={styles.legend}>
         <span>{unit}</span>
-        {legend.map((item) => <span key={item}>{item}</span>)}
+        {legend.map((item, index) => (
+          <span key={item} className={styles.legendItem}>
+            <span
+              className={index === 0 ? styles.hitKey : styles.missKey}
+              aria-hidden="true"
+            />
+            {item}
+          </span>
+        ))}
       </div>
       {rows.length === 0 ? (
         <p className="muted">{empty}</p>
@@ -273,7 +281,7 @@ export function OverviewPage() {
       <>
         <div className={styles.session}>
           <strong>{selected.sessionKey}</strong>
-          <Badge tone={phase.tone} dot>{phase.label}</Badge>
+          <Badge tone={phase.tone} dot live={state?.phase === "running"}>{phase.label}</Badge>
         </div>
         <div className={styles.sessionMeta}>
           <span className="mono">{selected.packageId}</span><span aria-hidden="true">·</span><span className="mono">{selected.worldKey}</span>
@@ -284,7 +292,10 @@ export function OverviewPage() {
             ? "尚无 Run"
             : <><span className="mono">Run {latestRun.id}</span> · {modeLabels[latestRun.reasoningMode ?? ""] ?? "心智未知"} · {latestRun.modeDecisionSource ?? "来源未知"}</>}
         </p>
-        <a className={`button text ${styles.cardLink}`} href={sessionUrl(selected.sessionKey)}>打开观察台 <span aria-hidden="true">↗</span></a>
+        <div className={`toolbar ${styles.cardFoot}`}>
+          <a className="button primary sm" href={sessionUrl(selected.sessionKey)}>打开观察台 ↗</a>
+          <a className="button sm text" href={`${sessionUrl(selected.sessionKey)}?tab=llm`}>LLM 追踪</a>
+        </div>
       </>
     ),
     adapters: <>
@@ -379,7 +390,7 @@ export function OverviewPage() {
   };
 
   return (
-    <div className={styles.overview}>
+    <div className={`${styles.overview} view-enter`}>
       <PageHeader
         title="总览"
         description={selected === undefined ? "尚未选择 Session" : `${selected.sessionKey} · ${selected.worldKey}`}

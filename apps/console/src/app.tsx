@@ -53,6 +53,41 @@ const streamLabels: Readonly<Record<StreamStatus, MessageKey>> = {
   failed: "connection.failed",
 };
 
+type ThemePreference = "system" | "light" | "dark";
+const THEME_STORAGE_KEY = "ludens.console.theme";
+const THEME_ORDER: readonly ThemePreference[] = ["system", "light", "dark"];
+const THEME_LABELS: Readonly<Record<ThemePreference, MessageKey>> = {
+  system: "theme.system",
+  light: "theme.light",
+  dark: "theme.dark",
+};
+const THEME_GLYPHS: Readonly<Record<ThemePreference, string>> = {
+  system: "◐",
+  light: "☀",
+  dark: "☾",
+};
+
+function readTheme(): ThemePreference {
+  try {
+    const stored = localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark" || stored === "system") {
+      return stored;
+    }
+  } catch {
+    // Ignore restricted storage environments.
+  }
+  return "system";
+}
+
+function applyTheme(preference: ThemePreference): void {
+  if (typeof document === "undefined") return;
+  if (preference === "system") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", preference);
+  }
+}
+
 export interface ConsoleBackend {
   readonly api: ApiClient;
   readonly auth: AuthStore;
@@ -156,12 +191,29 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeAttempt, setProbeAttempt] = useState(0);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [theme, setTheme] = useState<ThemePreference>(readTheme);
   const view = resolveView(hash);
   const label = pageTitle(view);
   const railToggleLabel = t(railCollapsed ? "nav.expandRail" : "nav.collapseRail");
   const modeLabel = t(authSnapshot.kind === "local" ? "mode.local" : "mode.token");
   const signedIn =
     authSnapshot.kind === "local" || authSnapshot.kind === "token";
+
+  useEffect(() => {
+    applyTheme(theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore restricted storage environments.
+    }
+  }, [theme]);
+
+  const cycleTheme = () => {
+    setTheme((current) => {
+      const nextIndex = (THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length;
+      return THEME_ORDER[nextIndex] ?? "system";
+    });
+  };
 
   useEffect(() => {
     document.title = label ? `${label} · Ludens` : t("notFound.title");
@@ -327,18 +379,32 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
             <p className={`muted ${styles.modeLine}`} title={modeLabel}>
               <span className={styles.railText}>{modeLabel}</span>
             </p>
-            {authSnapshot.kind === "token" && (
+            <div className={styles.footerActions}>
               <button
-                className="button text"
+                className={`button text ${styles.themeButton}`}
                 type="button"
-                title={railCollapsed ? t("action.signOut") : undefined}
-                aria-label={t("action.signOut")}
-                onClick={signOut}
+                aria-label={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                title={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                onClick={cycleTheme}
               >
-                <span className={styles.railGlyph} aria-hidden="true">⏻</span>
-                <span className={styles.railText}>{t("action.signOut")}</span>
+                <span className={styles.themeGlyph} aria-hidden="true">
+                  {THEME_GLYPHS[theme]}
+                </span>
+                <span className={styles.railText}>{t(THEME_LABELS[theme])}</span>
               </button>
-            )}
+              {authSnapshot.kind === "token" && (
+                <button
+                  className="button text"
+                  type="button"
+                  title={railCollapsed ? t("action.signOut") : undefined}
+                  aria-label={t("action.signOut")}
+                  onClick={signOut}
+                >
+                  <span className={styles.railGlyph} aria-hidden="true">⏻</span>
+                  <span className={styles.railText}>{t("action.signOut")}</span>
+                </button>
+              )}
+            </div>
           </footer>
         </aside>
         <main className={styles.view} aria-label={label ?? t("nav.content")}>

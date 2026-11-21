@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentProfileDraftView,
   AgentProfileView,
@@ -12,9 +12,9 @@ import type {
   ProviderWireView,
 } from "@ludens/control-plane/api-types";
 import { isApiError } from "@ludens/console/api/client";
-import { describeApiError } from "@ludens/console/api/errors";
 import { useResource } from "@ludens/console/api/use-resource";
 import { useConsole } from "@ludens/console/console-context";
+import { formatIsoTime } from "@ludens/console/format";
 import {
   adapterState,
   enableConfirmation,
@@ -26,54 +26,18 @@ import {
 import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
-import { Badge, PageHeader } from "@ludens/console/ui";
+import {
+  Badge,
+  EmptyState,
+  ErrorNote,
+  JsonBlock,
+  Modal,
+  PageHeader,
+} from "@ludens/console/ui";
 import styles from "./management.module.css";
-
-function ErrorNote({ error }: { error: unknown }) {
-  return error === undefined ? null : (
-    <p className="note" role="alert">{describeApiError(error)}</p>
-  );
-}
 
 function Loading({ label }: { label: string }) {
   return <p className="muted" role="status">{label}</p>;
-}
-
-function PreviewDialog({
-  title, children, actions, onClose,
-}: {
-  title: string;
-  children: ReactNode;
-  actions?: ReactNode;
-  onClose: () => void;
-}) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const titleRef = useRef<HTMLHeadingElement>(null);
-  const triggerRef = useRef<HTMLElement | null>(null);
-  const titleId = useId();
-
-  useEffect(() => {
-    if (document.activeElement instanceof HTMLElement) {
-      triggerRef.current = document.activeElement;
-    }
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
-    titleRef.current?.focus();
-    return () => {
-      triggerRef.current?.focus();
-    };
-  }, [title]);
-
-  return (
-    <dialog className={styles.dialog} ref={dialogRef} aria-labelledby={titleId} onClose={onClose}>
-      <h2 id={titleId} ref={titleRef} tabIndex={-1}>{title}</h2>
-      {children}
-      <footer className={`toolbar ${styles.dialogActions}`}>
-        <button className="button" type="button" onClick={onClose}>关闭</button>
-        {actions}
-      </footer>
-    </dialog>
-  );
 }
 
 type AdapterDialog = "plan" | "enable" | "disable" | "uninstall";
@@ -103,6 +67,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
   const snapshot = useStreamSnapshot(stream);
   const [dialog, setDialog] = useState<AdapterDialog | null>(null);
   const [plan, setPlan] = useState<PlanOutcomeView | undefined>(undefined);
+  const [query, setQuery] = useState("");
   const [active, setActive] = useState<{
     readonly operationId: string;
     readonly kind: string;
@@ -128,6 +93,17 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
   });
 
   const entries = catalog.data?.items ?? [];
+  const filteredEntries = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (q.length === 0) return entries;
+    return entries.filter(
+      (entry) =>
+        entry.gameId.toLowerCase().includes(q) ||
+        entry.packageId.toLowerCase().includes(q) ||
+        entry.adapterId.toLowerCase().includes(q) ||
+        entry.state.toLowerCase().includes(q)
+    );
+  }, [entries, query]);
   const selectedId = packageId ?? entries[0]?.packageId;
   const selectedEntry = entries.find((entry) => entry.packageId === selectedId);
   const detail = useResource(
@@ -238,7 +214,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
   const operationRunning = activeEvent?.status === "running";
 
   return (
-    <div className="stack">
+    <div className="stack view-enter">
       <PageHeader
         title="适配器"
         description="查看游戏包、知识资产和生命周期。安装不等于授权；授予仍按 Session 配置。"
@@ -258,16 +234,27 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             <h2>游戏包目录</h2>
             <Badge>{entries.length} 个</Badge>
           </header>
+          {entries.length > 3 && (
+            <input
+              type="search"
+              aria-label="筛选游戏包"
+              placeholder="搜索游戏 / 包 ID / 状态…"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+            />
+          )}
           {catalog.loading && catalog.data === undefined ? (
             <Loading label="正在读取目录…" />
           ) : entries.length === 0 ? (
             <p className="muted">当前部署未提供可用的游戏包目录。</p>
+          ) : filteredEntries.length === 0 ? (
+            <p className="muted">没有匹配当前搜索的游戏包。</p>
           ) : (
             <div className="table-scroll">
               <table className="data-table">
                 <thead><tr><th scope="col">游戏包</th><th scope="col">版本</th><th scope="col">状态</th></tr></thead>
                 <tbody>
-                  {entries.map((item) => {
+                  {filteredEntries.map((item) => {
                     const presentation = adapterState(item.state);
                     return (
                       <tr key={item.packageId} className={selectedEntry?.packageId === item.packageId ? styles.selectedRow : undefined}>
@@ -421,10 +408,11 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       </div>
 
       {dialog === "plan" && selectedEntry !== undefined && (
-        <PreviewDialog
+        <Modal
           title={`${selectedEntry.gameId} 安装预检`}
+          closeLabel="关闭"
           onClose={() => setDialog(null)}
-          actions={
+          footer={
             <button className="button primary" type="button" disabled={plan === undefined || !plan.ok || selectedEntry.state !== "available" || lifecycle.busy} onClick={() => void startLifecycle("install")}>
               开始安装
             </button>
@@ -447,13 +435,14 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
               预检失败：{plan.code} · 步骤 {plan.step} · {plan.reason}
             </p>
           )}
-        </PreviewDialog>
+        </Modal>
       )}
       {dialog === "enable" && selectedEntry !== undefined && (
-        <PreviewDialog
+        <Modal
           title={`启用 ${selectedEntry.gameId}？`}
+          closeLabel="关闭"
           onClose={() => setDialog(null)}
-          actions={<button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("enable")}>确认启用</button>}
+          footer={<button className="button primary" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("enable")}>确认启用</button>}
         >
           <p className="muted">启用会写入允许列表。已启用包对新建 Session 可用；运行中的 Session 保留当前 discovery。</p>
           <dl className={styles.facts}>
@@ -461,13 +450,14 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
               <div key={row.label}><dt>{row.label}</dt><dd className="mono">{row.value}</dd></div>
             ))}
           </dl>
-        </PreviewDialog>
+        </Modal>
       )}
       {dialog === "disable" && selectedEntry !== undefined && (
-        <PreviewDialog
+        <Modal
           title={`停用 ${selectedEntry.gameId}？`}
+          closeLabel="关闭"
           onClose={() => setDialog(null)}
-          actions={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("disable")}>确认停用</button>}
+          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("disable")}>确认停用</button>}
         >
           {inUse.length > 0 ? (
             <p>以下 Session 正在使用该包：{inUse.map((key) => (
@@ -477,13 +467,14 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             <p>当前没有引用该包的未关闭 Session。</p>
           )}
           <p className="muted">停用只影响新建 Session；知识、注册与运行中的 Session 不受影响。</p>
-        </PreviewDialog>
+        </Modal>
       )}
       {dialog === "uninstall" && selectedEntry !== undefined && summary !== null && (
-        <PreviewDialog
+        <Modal
           title={`卸载 ${selectedEntry.gameId} ${selectedEntry.packageVersion}？`}
+          closeLabel="关闭"
           onClose={() => setDialog(null)}
-          actions={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("uninstall")}>确认卸载</button>}
+          footer={<button className="button danger" type="button" disabled={lifecycle.busy} onClick={() => void startLifecycle("uninstall")}>确认卸载</button>}
         >
           <p>数据保留，不物理删除。</p>
           <ul className={styles.recordList}>
@@ -497,7 +488,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
             ))}。服务端会以 <code>sessions_active</code> 拒绝卸载。</p>
           )}
           <p className="note">卸载要求包已停用，且没有未关闭的 Session 引用它。派生 skill 仍保留，但其依赖可能不可用。</p>
-        </PreviewDialog>
+        </Modal>
       )}
     </div>
   );
@@ -534,7 +525,7 @@ export function ModelsPage() {
   const selected = list.find((provider) => provider.providerId === selectedId) ?? list[0];
 
   return (
-    <div className="stack">
+    <div className="stack view-enter">
       <PageHeader
         title="模型"
         description="配置 Agent 心智使用的模型 Provider。密钥只显示掩码。"
@@ -752,13 +743,15 @@ function ProviderForm({
         </div>
       )}
       {!creating && confirmDelete && (
-        <PreviewDialog
+        <Modal
           title={`删除 ${provider.providerId}？`}
+          size="sm"
+          closeLabel="关闭"
           onClose={() => setConfirmDelete(false)}
-          actions={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
+          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
         >
           <p>依赖该 Provider 的档案将无法再调用模型。服务端在 Provider 仍被引用时会拒绝删除。</p>
-        </PreviewDialog>
+        </Modal>
       )}
     </form>
   );
@@ -795,54 +788,95 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
   const profiles = useResource((signal) => api.listProfiles({ limit: 200 }, { signal }), []);
   const providers = useResource((signal) => api.listProviders({ limit: 200 }, { signal }), []);
   const list = profiles.data?.items ?? [];
-  const selected = profileId === undefined || profileId === "new"
-    ? undefined
-    : list.find((profile) => profile.profileId === profileId);
   const creating = profileId === "new";
+  const selected = creating
+    ? undefined
+    : profileId === undefined
+      ? list[0]
+      : list.find((profile) => profile.profileId === profileId);
 
   return (
-    <div className="stack">
+    <div className="stack view-enter">
       <PageHeader
         title="档案"
         description="管理人格、记忆作用域和两套心智。Agent 会根据需要自行请求切换。"
         actions={<a className="button primary" href="#/profiles/new">新建档案</a>}
       />
       {profiles.error !== undefined && <ErrorNote error={profiles.error} />}
-      <section className={`panel ${styles.section}`} aria-label="Agent 档案列表">
-        <header className={styles.panelHeader}><h2>档案列表</h2><Badge>{list.length} 个</Badge></header>
-        {profiles.loading && profiles.data === undefined ? (
-          <Loading label="正在读取档案…" />
-        ) : list.length === 0 ? (
-          <p className="muted">尚未创建档案。</p>
-        ) : (
-          <ul className={styles.profileList}>
-            {list.map((profile) => (
-              <li key={profile.profileId}>
-                <a className={styles.rowLink} href={`#/profiles/${encodeURIComponent(profile.profileId)}`} aria-current={selected?.profileId === profile.profileId ? "page" : undefined}>
-                  {profile.displayName} <span className="mono muted">{profile.profileId}</span>
-                </a>
-                <span className="muted">{profile.memoryScope === "per_world" ? "按世界隔离" : "跨世界共享"}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      {profileId !== undefined && !creating && selected === undefined && profiles.data !== undefined ? (
-        <section className={`panel ${styles.section}`}>
-          <h2>找不到该档案</h2>
-          <a className="button" href="#/profiles">返回档案</a>
+      <div className={styles.split}>
+        <section className={`panel ${styles.section}`} aria-label="Agent 档案列表">
+          <header className={styles.panelHeader}>
+            <h2>档案列表</h2>
+            <Badge>{list.length} 个</Badge>
+          </header>
+          {profiles.loading && profiles.data === undefined ? (
+            <Loading label="正在读取档案…" />
+          ) : list.length === 0 ? (
+            <EmptyState
+              title="尚未创建档案"
+              description="创建一个 Agent 档案以配置人格、记忆作用域及快速/深度双心智模型。"
+              action={<a className="button primary sm" href="#/profiles/new">新建档案</a>}
+            />
+          ) : (
+            <ul className={styles.profileList}>
+              {list.map((profile) => {
+                const isSelected = !creating && selected?.profileId === profile.profileId;
+                return (
+                  <li key={profile.profileId} data-selected={isSelected ? "true" : undefined}>
+                    <a
+                      className={styles.profileChoice}
+                      href={`#/profiles/${encodeURIComponent(profile.profileId)}`}
+                      aria-current={isSelected ? "page" : undefined}
+                    >
+                      <span>
+                        <strong>{profile.displayName}</strong>
+                        <span className={`mono muted ${styles.secondary}`}>
+                          {profile.profileId} · {profile.models.fast} / {profile.models.deliberate}
+                        </span>
+                      </span>
+                      <Badge tone={profile.memoryScope === "shared_across_worlds" ? "info" : "neutral"}>
+                        {profile.memoryScope === "per_world" ? "按世界隔离" : "跨世界共享"}
+                      </Badge>
+                    </a>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </section>
-      ) : (creating || selected !== undefined) ? (
-        <ProfileForm
-          key={creating ? "new" : selected?.profileId}
-          profile={creating ? undefined : selected}
-          providers={providers.data?.items ?? []}
-          providersError={providers.error}
-          onReload={profiles.reload}
-          onSaved={() => profiles.reload()}
-          onDeleted={() => { profiles.reload(); window.location.hash = "#/profiles"; }}
-        />
-      ) : null}
+
+        <div className="stack">
+          {profileId !== undefined && !creating && selected === undefined && profiles.data !== undefined ? (
+            <section className={`panel ${styles.section}`}>
+              <h2>找不到该档案</h2>
+              <p className="muted">请从左侧列表选择已有档案，或新建一个档案。</p>
+              <div>
+                <a className="button" href="#/profiles">返回档案</a>
+              </div>
+            </section>
+          ) : creating || selected !== undefined ? (
+            <ProfileForm
+              key={creating ? "new" : selected?.profileId}
+              profile={creating ? undefined : selected}
+              providers={providers.data?.items ?? []}
+              providersError={providers.error}
+              onReload={profiles.reload}
+              onSaved={() => profiles.reload()}
+              onDeleted={() => {
+                profiles.reload();
+                window.location.hash = "#/profiles";
+              }}
+            />
+          ) : (
+            <section className={`panel ${styles.section}`}>
+              <EmptyState
+                title="选择或新建 Agent 档案"
+                description="点击左侧档案查看和编辑其人格与心智预算。"
+              />
+            </section>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -1041,22 +1075,19 @@ function ProfileForm({
       </section>
       <p className="muted">以上预算默认值与核心快速 / 深度模板一致（控制面当前未提供单独的默认值读取端点）。Agent 会根据需要自行请求切换；操作员只配置两套心智，不决定何时使用。</p>
       {!creating && confirmDelete && (
-        <PreviewDialog
+        <Modal
           title={`删除 ${profile.displayName}？`}
+          size="sm"
+          closeLabel="关闭"
           onClose={() => setConfirmDelete(false)}
-          actions={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
+          footer={<button className="button danger" type="button" disabled={remove.busy} onClick={() => void runDelete()}>确认删除</button>}
         >
           <p>被 Session 或 Session 配置引用的档案无法删除。删除后记忆分区不会自动迁移。</p>
           <ErrorNote error={remove.error} />
-        </PreviewDialog>
+        </Modal>
       )}
     </form>
   );
-}
-
-function formatTime(value: string): string {
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString("zh-CN") : value;
 }
 
 function paramSummary(params: unknown): string {
@@ -1070,6 +1101,8 @@ export function AuditPage() {
   const first = useResource((signal) => api.listAudit({ limit: 100 }, { signal }), []);
   const [entries, setEntries] = useState<readonly AuditEntryBody[]>([]);
   const [cursor, setCursor] = useState<string | undefined>(undefined);
+  const [query, setQuery] = useState("");
+  const [resultFilter, setResultFilter] = useState<"all" | "ok" | "fail">("all");
   const more = useAction();
 
   useEffect(() => {
@@ -1092,10 +1125,26 @@ export function AuditPage() {
     () => [...entries].sort((left, right) => right.at.localeCompare(left.at)),
     [entries]
   );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return ordered.filter((entry) => {
+      if (resultFilter === "ok" && !entry.result.ok) return false;
+      if (resultFilter === "fail" && entry.result.ok) return false;
+      if (q.length === 0) return true;
+      return (
+        entry.actor.toLowerCase().includes(q) ||
+        entry.action.toLowerCase().includes(q) ||
+        (entry.target?.toLowerCase().includes(q) ?? false) ||
+        (entry.result.code?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [ordered, query, resultFilter]);
+
   const skipped = first.data?.skipped ?? 0;
 
   return (
-    <div className="stack">
+    <div className="stack view-enter">
       <PageHeader
         title="审计"
         description="按时间查看操作员动作、脱敏参数和结果。"
@@ -1106,6 +1155,37 @@ export function AuditPage() {
           <h2>操作记录</h2>
           <Badge>{ordered.length} 条</Badge>
         </header>
+        {ordered.length > 0 && (
+          <div className={styles.auditFilters}>
+            <input
+              type="search"
+              aria-label="筛选审计记录"
+              placeholder="搜索操作 / 目标 / 操作员 / 错误码…"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              className={styles.searchInput}
+            />
+            <div className="filter-pills" role="group" aria-label="按结果筛选审计">
+              {(
+                [
+                  ["all", "全部"],
+                  ["ok", "成功"],
+                  ["fail", "失败"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className="filter-pill"
+                  aria-pressed={resultFilter === key}
+                  onClick={() => setResultFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         {first.error !== undefined && <ErrorNote error={first.error} />}
         {skipped > 0 && (
           <p className="note" role="status">
@@ -1115,26 +1195,51 @@ export function AuditPage() {
         {first.loading && first.data === undefined ? (
           <Loading label="正在读取审计记录…" />
         ) : ordered.length === 0 ? (
-          <p className="muted">该范围暂无审计记录。</p>
+          <EmptyState title="该范围暂无审计记录" />
+        ) : filtered.length === 0 ? (
+          <p className="muted">没有匹配当前筛选条件的审计记录。</p>
         ) : (
           <div className="table-scroll">
             <table className="data-table">
-              <thead><tr><th scope="col">时间</th><th scope="col">操作员</th><th scope="col">操作</th><th scope="col">目标</th><th scope="col">脱敏参数</th><th scope="col">结果</th></tr></thead>
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">操作员</th>
+                  <th scope="col">操作</th>
+                  <th scope="col">目标</th>
+                  <th scope="col">脱敏参数</th>
+                  <th scope="col">结果</th>
+                </tr>
+              </thead>
               <tbody>
-                {ordered.map((entry) => (
-                  <tr key={`${entry.requestId ?? entry.at}-${entry.action}-${entry.target ?? ""}`}>
-                    <td className="mono">{formatTime(entry.at)}</td>
-                    <td className="mono">{entry.actor}</td>
-                    <td>{entry.action}</td>
-                    <td className="mono">{entry.target ?? "—"}</td>
-                    <td className="mono">{paramSummary(entry.params)}</td>
-                    <td>
-                      <Badge tone={entry.result.ok ? "positive" : "critical"}>
-                        {entry.result.ok ? "成功" : entry.result.code ?? "失败"}
-                      </Badge>
-                    </td>
-                  </tr>
-                ))}
+                {filtered.map((entry) => {
+                  const summary = paramSummary(entry.params);
+                  const expandable =
+                    entry.params !== undefined && summary.length > 60;
+                  return (
+                    <tr key={`${entry.requestId ?? entry.at}-${entry.action}-${entry.target ?? ""}`}>
+                      <td className="mono">{formatIsoTime(entry.at)}</td>
+                      <td className="mono">{entry.actor}</td>
+                      <td>{entry.action}</td>
+                      <td className="mono">{entry.target ?? "—"}</td>
+                      <td className="mono">
+                        {expandable ? (
+                          <details className={styles.paramDetails}>
+                            <summary>{summary.slice(0, 60)}…</summary>
+                            <JsonBlock value={entry.params} label="脱敏参数" maxHeight="12rem" />
+                          </details>
+                        ) : (
+                          summary
+                        )}
+                      </td>
+                      <td>
+                        <Badge tone={entry.result.ok ? "positive" : "critical"}>
+                          {entry.result.ok ? "成功" : entry.result.code ?? "失败"}
+                        </Badge>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

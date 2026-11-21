@@ -12,8 +12,72 @@ import type {
   LiveExecution,
   LiveModelCall,
   LiveRun,
+  LiveToolBatch,
   SessionLiveModel,
 } from "@ludens/console/stream/session-model";
+
+export { formatJsonSafe, type FormattedJson } from "@ludens/console/format";
+
+export const MODE_LABELS: Readonly<Record<string, string>> = {
+  fast: "快速心智",
+  deliberate: "深度心智",
+};
+
+export const SOURCE_LABELS: Readonly<Record<string, string>> = {
+  agent_request: "Agent 请求",
+  event_suggestion: "事件建议",
+  runtime: "运行时",
+  manual: "操作员覆盖",
+  policy: "策略",
+};
+
+export function triggerText(run: { readonly trigger?: RunTriggerView | null }): string {
+  const trigger = run.trigger;
+  if (trigger === null || trigger === undefined) return "trigger 未记录";
+  const extra =
+    trigger.reason ??
+    trigger.annotation ??
+    trigger.externalExecutionId ??
+    (trigger.event === undefined ? undefined : "game_event");
+  return extra === undefined ? trigger.type : `${trigger.type} · ${String(extra)}`;
+}
+
+export function statusTone(
+  status: string | undefined
+): "positive" | "info" | "warning" | "critical" | "neutral" {
+  if (status === "completed" || status === "success") return "positive";
+  if (status === "running" || status === "returned") return "info";
+  if (status === "failed" || status === "error" || status === "cancelled" || status === "interrupted") {
+    return "critical";
+  }
+  if (status === "pending" || status === "queued") return "warning";
+  return "neutral";
+}
+
+/** Shared status classifier for failure/abnormal outcomes across tools and executions. */
+export function isFailureStatus(status: string | undefined): boolean {
+  return statusTone(status) === "critical";
+}
+
+/** Shared status classifier for completed or returned tool/execution outcomes. */
+export function isSuccessOrReturnedStatus(status: string | undefined): boolean {
+  return status === "completed" || status === "success" || status === "returned";
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface RunSummary {
   readonly id: string;
@@ -116,15 +180,25 @@ export interface ExecutionEvidenceInput {
 }
 
 export function executionEvidence(
-  execution: ExecutionEvidenceInput | undefined,
+  execution: ExecutionEvidenceInput | ExecutionSummary | undefined,
   live: LiveExecution | undefined,
   lastWorldIngestAt?: number
 ): readonly EvidenceRow[] {
-  const status = live?.status ?? execution?.ref?.status;
-  const startedAt = execution?.ref?.startedAt;
-  const updatedAt = execution?.ref?.updatedAt;
+  const ref =
+    execution === undefined
+      ? undefined
+      : "executionId" in execution
+        ? {
+            status: execution.status,
+            startedAt: execution.startedAt,
+            updatedAt: execution.updatedAt,
+          }
+        : execution.ref;
+  const status = live?.status ?? ref?.status;
+  const startedAt = ref?.startedAt;
+  const updatedAt = ref?.updatedAt;
   const occurredAt = live?.occurredAt;
-  const accepted = execution?.ref !== undefined || live !== undefined;
+  const accepted = ref !== undefined || live !== undefined;
   const started =
     status !== undefined &&
     ["running", "completed", "failed", "cancelled"].includes(status);
@@ -398,6 +472,7 @@ export function liveActivity(model: SessionLiveModel): readonly ActivityItem[] {
 export interface ExecutionSummary {
   readonly executionId: string;
   readonly runId?: string;
+  readonly toolCallId?: string;
   readonly capability?: string;
   readonly status?: string;
   readonly summary?: string;
@@ -407,6 +482,11 @@ export interface ExecutionSummary {
   readonly occurredAt?: number;
   readonly stage?: string;
   readonly fraction?: number;
+  readonly resultRefs?: readonly string[];
+  readonly journalPhase?: string;
+  readonly lastKnown?: unknown;
+  readonly lastIssue?: { readonly code: string; readonly message: string };
+  readonly progressHistory?: unknown;
   readonly source: "rest" | "live" | "both";
 }
 
@@ -416,12 +496,15 @@ export function mergeExecutions(
 ): readonly ExecutionSummary[] {
   const merged = new Map<string, ExecutionSummary>();
   for (const execution of rest) {
+    const journal = execution.journal;
+    const capability = execution.ref.capability ?? journal?.capability;
     merged.set(execution.ref.externalExecutionId, {
       executionId: execution.ref.externalExecutionId,
       ...(execution.ref.runId === undefined ? {} : { runId: execution.ref.runId }),
-      ...(execution.ref.capability === undefined
+      ...(execution.ref.toolCallId === undefined
         ? {}
-        : { capability: execution.ref.capability }),
+        : { toolCallId: execution.ref.toolCallId }),
+      ...(capability === undefined ? {} : { capability }),
       ...(execution.ref.status === undefined ? {} : { status: execution.ref.status }),
       ...(execution.ref.startedAt === undefined
         ? {}
@@ -429,6 +512,12 @@ export function mergeExecutions(
       ...(execution.ref.updatedAt === undefined
         ? {}
         : { updatedAt: execution.ref.updatedAt }),
+      ...(journal?.phase === undefined ? {} : { journalPhase: journal.phase }),
+      ...(journal?.lastKnown === undefined ? {} : { lastKnown: journal.lastKnown }),
+      ...(journal?.lastIssue === undefined ? {} : { lastIssue: journal.lastIssue }),
+      ...(journal?.progressHistory === undefined
+        ? {}
+        : { progressHistory: journal.progressHistory }),
       source: "rest",
     });
   }
@@ -445,6 +534,9 @@ export function mergeExecutions(
         : { occurredAt: execution.occurredAt }),
       ...(execution.stage === undefined ? {} : { stage: execution.stage }),
       ...(execution.fraction === undefined ? {} : { fraction: execution.fraction }),
+      ...(execution.resultRefs === undefined
+        ? {}
+        : { resultRefs: execution.resultRefs }),
       source: existing === undefined ? "live" : "both",
     });
   }
@@ -542,6 +634,381 @@ export function transcriptToolCalls(
   );
 }
 
+export interface ToolCallExecutionRecord {
+  readonly id: string;
+  readonly name: string;
+  readonly arguments?: unknown;
+  readonly resultContent?: string;
+  readonly resultAt?: number;
+  readonly execution?: ExecutionSummary;
+  readonly status:
+    | "completed"
+    | "returned"
+    | "failed"
+    | "running"
+    | "cancelled"
+    | "pending"
+    | "unknown";
+  readonly source: "transcript" | "live";
+}
+
+function inferToolStatus(
+  execution: ExecutionSummary | undefined,
+  resultContent: string | undefined
+): ToolCallExecutionRecord["status"] {
+  const execStatus = execution?.status;
+  if (
+    execStatus === "completed" ||
+    execStatus === "failed" ||
+    execStatus === "running" ||
+    execStatus === "cancelled"
+  ) {
+    return execStatus;
+  }
+  if (execStatus === "queued" || execStatus === "pending") {
+    return "pending";
+  }
+  if (resultContent !== undefined) {
+    const parsed = parseJsonObject(resultContent);
+    if (parsed !== undefined) {
+      if (
+        parsed["ok"] === false ||
+        parsed["status"] === "error" ||
+        parsed["status"] === "failed" ||
+        (typeof parsed["error"] === "string" && parsed["error"].length > 0)
+      ) {
+        return "failed";
+      }
+      if (
+        parsed["ok"] === true ||
+        parsed["status"] === "ok" ||
+        parsed["status"] === "completed"
+      ) {
+        return "completed";
+      }
+    }
+    return "returned";
+  }
+  return "unknown";
+}
+
+/**
+ * Pairs assistant tool calls with matching `role: "tool"` transcript outputs
+ * and persisted/live executions by `toolCallId`.
+ */
+export function transcriptToolExecutions(
+  detail: RunDetailView | undefined,
+  executions: readonly ExecutionSummary[],
+  liveCalls: readonly { readonly id: string; readonly name: string }[] = []
+): readonly ToolCallExecutionRecord[] {
+  const execByToolCall = new Map<string, ExecutionSummary>();
+  for (const execution of executions) {
+    if (execution.toolCallId !== undefined && !execByToolCall.has(execution.toolCallId)) {
+      execByToolCall.set(execution.toolCallId, execution);
+    }
+  }
+  const resultsByToolCall = new Map<
+    string,
+    { readonly content?: string; readonly at: number }
+  >();
+  if (detail !== undefined) {
+    for (const entry of detail.transcript) {
+      if (entry.message.role === "tool" && entry.message.toolCallId !== undefined) {
+        resultsByToolCall.set(entry.message.toolCallId, {
+          ...(entry.message.content === undefined
+            ? {}
+            : { content: entry.message.content }),
+          at: entry.appendedAt,
+        });
+      }
+    }
+  }
+
+  const records: ToolCallExecutionRecord[] = [];
+  const seenIds = new Set<string>();
+  if (detail !== undefined) {
+    for (const entry of detail.transcript) {
+      if (entry.message.role !== "assistant") continue;
+      for (const call of entry.message.toolCalls ?? []) {
+        seenIds.add(call.id);
+        const result = resultsByToolCall.get(call.id);
+        const execution = execByToolCall.get(call.id);
+        records.push({
+          id: call.id,
+          name: call.name,
+          ...(call.arguments === undefined ? {} : { arguments: call.arguments }),
+          ...(result?.content === undefined ? {} : { resultContent: result.content }),
+          ...(result === undefined ? {} : { resultAt: result.at }),
+          ...(execution === undefined ? {} : { execution }),
+          status: inferToolStatus(execution, result?.content),
+          source: "transcript",
+        });
+      }
+    }
+    // Preserve orphan tool results when the originating assistant entry was
+    // outside the transcript window.
+    for (const entry of detail.transcript) {
+      if (
+        entry.message.role === "tool" &&
+        entry.message.toolCallId !== undefined &&
+        !seenIds.has(entry.message.toolCallId)
+      ) {
+        const id = entry.message.toolCallId;
+        seenIds.add(id);
+        const execution = execByToolCall.get(id);
+        records.push({
+          id,
+          name: execution?.capability ?? "tool",
+          ...(entry.message.content === undefined
+            ? {}
+            : { resultContent: entry.message.content }),
+          resultAt: entry.appendedAt,
+          ...(execution === undefined ? {} : { execution }),
+          status: inferToolStatus(execution, entry.message.content),
+          source: "transcript",
+        });
+      }
+    }
+  }
+
+  if (records.length === 0) {
+    for (const call of liveCalls) {
+      const execution = execByToolCall.get(call.id);
+      records.push({
+        id: call.id,
+        name: call.name,
+        ...(execution === undefined ? {} : { execution }),
+        status: inferToolStatus(execution, undefined),
+        source: "live",
+      });
+    }
+  }
+  return records;
+}
+
+/** Human-readable elapsed duration between two epoch timestamps. */
+export function formatIntervalDuration(from: number, to: number | undefined): string {
+  if (to === undefined) return "进行中 / 结束未知";
+  const ms = Math.max(0, to - from);
+  if (ms < 1_000) return `${ms} ms`;
+  const seconds = Math.floor(ms / 1_000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  const remSeconds = seconds % 60;
+  if (minutes < 60) return remSeconds === 0 ? `${minutes} 分钟` : `${minutes} 分 ${remSeconds} 秒`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes === 0 ? `${hours} 小时` : `${hours} 小时 ${remMinutes} 分`;
+}
+
+export interface ToolBatchRollup {
+  readonly batchCount: number;
+  readonly totalCalls: number;
+  readonly totalDurationMs: number;
+  readonly hasDuration: boolean;
+  readonly statusCounts: Readonly<Record<string, number>>;
+  readonly tone: "positive" | "info" | "warning" | "critical" | "neutral";
+}
+
+function classifyBatchRollupTone(
+  counts: Readonly<Record<string, number>>
+): ToolBatchRollup["tone"] {
+  const tones = Object.keys(counts).map((status) => statusTone(status));
+  if (tones.includes("critical") || tones.includes("warning")) return "warning";
+  if (tones.includes("info")) return "info";
+  if (tones.includes("positive")) return "positive";
+  return "neutral";
+}
+
+/**
+ * Aggregates many per-call `tool.batch` events into one compact summary,
+ * omitting zero-valued status counters to keep dense Runs scannable.
+ */
+export function summarizeToolBatches(
+  batches: readonly LiveToolBatch[]
+): ToolBatchRollup | null {
+  if (batches.length === 0) return null;
+  let totalCalls = 0;
+  let totalDurationMs = 0;
+  let hasDuration = false;
+  const counts: Record<string, number> = {};
+  for (const batch of batches) {
+    totalCalls += batch.callCount ?? batch.toolNames.length;
+    if (batch.durationMs !== undefined) {
+      totalDurationMs += batch.durationMs;
+      hasDuration = true;
+    }
+    if (batch.statusCounts !== undefined) {
+      for (const [status, value] of Object.entries(batch.statusCounts)) {
+        if (value > 0) {
+          counts[status] = (counts[status] ?? 0) + value;
+        }
+      }
+    }
+  }
+  return {
+    batchCount: batches.length,
+    totalCalls,
+    totalDurationMs,
+    hasDuration,
+    statusCounts: counts,
+    tone: classifyBatchRollupTone(counts),
+  };
+}
+
+/** Extracts a concise summary string from live or persisted execution journal state. */
+export function extractExecutionSummary(
+  execution: ExecutionSummary | undefined
+): string | undefined {
+  if (execution === undefined) return undefined;
+  if (execution.summary !== undefined && execution.summary.trim().length > 0) {
+    return execution.summary.trim();
+  }
+  const known = execution.lastKnown;
+  if (typeof known === "object" && known !== null && !Array.isArray(known)) {
+    const summary = (known as Record<string, unknown>)["summary"];
+    if (typeof summary === "string" && summary.trim().length > 0) {
+      return summary.trim();
+    }
+  }
+  return undefined;
+}
+
+function truncateLine(text: string, max = 96): string {
+  const oneLine = text.replace(/\s+/gu, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine;
+}
+
+export interface ToolRecordPreview {
+  readonly argHint?: string;
+  readonly outcomePreview?: string;
+}
+
+/**
+ * Produces concise, game-agnostic one-line hints for a tool call list row so
+ * dense Runs with 20+ tool calls remain scannable without expanding every card.
+ */
+export function summarizeToolRecord(
+  record: ToolCallExecutionRecord
+): ToolRecordPreview {
+  let argHint: string | undefined;
+  const args = record.arguments;
+  if (typeof args === "object" && args !== null && !Array.isArray(args)) {
+    const obj = args as Record<string, unknown>;
+    const candidate =
+      obj["skillId"] ??
+      obj["capability"] ??
+      obj["section"] ??
+      obj["providerId"] ??
+      obj["query"] ??
+      obj["reason"] ??
+      obj["name"];
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      argHint = truncateLine(candidate, 40);
+    } else if (typeof obj["skillRef"] === "object" && obj["skillRef"] !== null) {
+      const ref = obj["skillRef"] as Record<string, unknown>;
+      if (typeof ref["skillId"] === "string" && ref["skillId"].trim().length > 0) {
+        argHint = truncateLine(ref["skillId"], 40);
+      }
+    }
+  }
+
+  let outcomePreview: string | undefined;
+  if (record.execution?.lastIssue !== undefined) {
+    outcomePreview = truncateLine(
+      `${record.execution.lastIssue.code}: ${record.execution.lastIssue.message}`
+    );
+  } else {
+    const execSummary = extractExecutionSummary(record.execution);
+    if (execSummary !== undefined) {
+      outcomePreview = truncateLine(execSummary);
+    } else if (record.resultContent !== undefined && record.resultContent.trim().length > 0) {
+      const parsed = parseJsonObject(record.resultContent);
+      if (parsed !== undefined) {
+        const field =
+          parsed["error"] ??
+          parsed["message"] ??
+          parsed["summary"] ??
+          parsed["status"];
+        if (typeof field === "string" && field.trim().length > 0) {
+          outcomePreview = truncateLine(field);
+        }
+      }
+      if (outcomePreview === undefined) {
+        outcomePreview = truncateLine(record.resultContent);
+      }
+    }
+  }
+
+  return {
+    ...(argHint === undefined ? {} : { argHint }),
+    ...(outcomePreview === undefined ? {} : { outcomePreview }),
+  };
+}
+
+function formatWorldEnvelope(entry: Record<string, unknown>): string | undefined {
+  const type = entry["type"];
+  const value = entry["value"];
+  const unit = typeof entry["unit"] === "string" ? ` ${entry["unit"]}` : "";
+  if (type === "string" && typeof value === "string") {
+    return value;
+  }
+  if (type === "number" && typeof value === "number" && Number.isFinite(value)) {
+    const formatted = Number.isInteger(value) ? String(value) : value.toFixed(2);
+    return `${formatted}${unit}`;
+  }
+  if (type === "boolean" && typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (type === "json" && value !== undefined) {
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      const vec = value as Record<string, unknown>;
+      const keys = Object.keys(vec);
+      if (
+        keys.length === 3 &&
+        typeof vec["x"] === "number" &&
+        Number.isFinite(vec["x"]) &&
+        typeof vec["y"] === "number" &&
+        Number.isFinite(vec["y"]) &&
+        typeof vec["z"] === "number" &&
+        Number.isFinite(vec["z"])
+      ) {
+        const fmt = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+        return `(${fmt(vec["x"])}, ${fmt(vec["y"])}, ${fmt(vec["z"])})`;
+      }
+    }
+    return JSON.stringify(value);
+  }
+  return undefined;
+}
+
+/**
+ * Unwraps generic typed observation value envelopes (`{ type, value, unit? }`)
+ * into compact human-readable strings while falling back verbatim for raw values.
+ */
+export function formatWorldValue(raw: unknown): string {
+  if (raw === undefined) return "";
+  if (typeof raw === "string") {
+    const parsed = parseJsonObject(raw);
+    if (parsed !== undefined) {
+      const unwrapped = formatWorldEnvelope(parsed);
+      if (unwrapped !== undefined) return unwrapped;
+    }
+    return raw;
+  }
+  if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const unwrapped = formatWorldEnvelope(raw as Record<string, unknown>);
+    if (unwrapped !== undefined) return unwrapped;
+  }
+  return JSON.stringify(raw);
+}
+
+/** Shortens long UUID-suffixed run ids for compact rail display while full id stays in title. */
+export function compactRunId(id: string): string {
+  if (id.length <= 18) return id;
+  return `${id.slice(0, 12)}…${id.slice(-4)}`;
+}
+
 export function transcriptOutput(
   detail: RunDetailView | undefined
 ): string | undefined {
@@ -600,12 +1067,7 @@ export function worldRows(world: WorldStateView | undefined): readonly WorldItem
     const state = item.state ?? {};
     const status =
       typeof state["status"] === "string" ? state["status"] : "unknown";
-    const value =
-      state["value"] === undefined
-        ? ""
-        : typeof state["value"] === "string"
-          ? state["value"]
-          : JSON.stringify(state["value"]);
+    const formatted = formatWorldValue(state["value"]);
     const property =
       item.property === undefined
         ? "—"
@@ -615,7 +1077,7 @@ export function worldRows(world: WorldStateView | undefined): readonly WorldItem
       subject: subjectText,
       property,
       status,
-      value: value.length > 120 ? `${value.slice(0, 120)}…` : value,
+      value: formatted.length > 120 ? `${formatted.slice(0, 120)}…` : formatted,
     };
   });
 }

@@ -19,6 +19,7 @@
     "./auth/*": "./src/auth/*.ts",
     "./stream/*": "./src/stream/*.ts",
     "./examples": "./src/examples.ts",
+    "./format": "./src/format.ts",
     "./ui": "./src/ui.tsx",
     "./pages/adapter-summary": "./src/pages/adapter-summary.ts",
     "./pages/connection-schema": "./src/pages/connection-schema.ts",

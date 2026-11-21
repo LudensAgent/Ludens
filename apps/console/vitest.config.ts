@@ -14,6 +14,7 @@ export default defineConfig({
         "src/auth/**/*.ts",
         "src/stream/**/*.ts",
         "src/app.tsx",
+        "src/format.ts",
         "src/routing.ts",
         "src/i18n.ts",
         "src/console-context.tsx",

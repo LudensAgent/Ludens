@@ -436,4 +436,34 @@ describe("console shell", () => {
     expect(backend.auth.getSnapshot().kind).toBe("local");
     expect(container.textContent).toContain("已连接");
   });
+
+  it("cycles the theme preference between system, light, and dark", async () => {
+    localStorage.removeItem("ludens.console.theme");
+    document.documentElement.removeAttribute("data-theme");
+    const backend = createBackend((url) =>
+      url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+    );
+    await render(backend);
+
+    const themeBtn = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label^="外观主题"]');
+    expect(themeBtn()).not.toBeNull();
+    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：跟随系统");
+    expect(document.documentElement.getAttribute("data-theme")).toBeNull();
+
+    act(() => themeBtn()!.click());
+    await flush();
+    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：浅色");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+
+    act(() => themeBtn()!.click());
+    await flush();
+    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：深色");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+
+    act(() => themeBtn()!.click());
+    await flush();
+    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：跟随系统");
+    expect(document.documentElement.getAttribute("data-theme")).toBeNull();
+  });
 });
