@@ -40,8 +40,8 @@ import { createRuntimeHarness, waitFor } from "./helpers.ts";
 const A_CONTENT = `A_RULE_V1 the walkway is open. ${"alpha ".repeat(300)}A_RULE_END`;
 const B_CONTENT = `B_RULE_V2 the walkway is closed for repairs. ${"beta ".repeat(220)}B_RULE_END`;
 const C_CONTENT = `C_ESTIMATE the walkway is probably passable. ${"gamma ".repeat(220)}C_ESTIMATE_END`;
-// Pinned from the reviewed fixture; guards the exact stored artifact body.
-const A_ARTIFACT_LENGTH = 2_825;
+// Pinned from the reviewed projected fixture; guards the exact stored artifact body.
+const A_ARTIFACT_LENGTH = 2_224;
 
 const executionBinding: ExecutionBinding = {
   portId: "port_s2",
@@ -872,31 +872,29 @@ test("multi-source, multi-page, conflicting evidence survives analysis and re-re
   assert.equal(rawC, cPage?.page.content);
   const parsedA = JSON.parse(rawA) as {
     entries: Array<{
-      id: string;
-      sourceId?: string;
       sourceVersion?: string;
       expiresAt?: number;
-      ref: { providerId: string; documentId: string };
+      ref?: string;
       metadata: { resourceProviderId?: string };
     }>;
     references: Array<{
-      ref?: { providerId: string; documentId: string; version?: string };
+      ref?: string;
+      version?: string;
     }>;
   };
   const parsedB = JSON.parse(rawB) as typeof parsedA;
-  assert.notEqual(parsedA.entries[0]?.id, parsedB.entries[0]?.id);
-  assert.notEqual(parsedA.entries[0]?.sourceId, parsedB.entries[0]?.sourceId);
+  assert.match(parsedA.entries[0]?.ref ?? "", /^doc_\d+$/);
+  assert.match(parsedB.entries[0]?.ref ?? "", /^doc_\d+$/);
+  assert.notEqual(parsedA.entries[0]?.ref, parsedB.entries[0]?.ref);
   assert.equal(parsedA.entries[0]?.metadata.resourceProviderId, "manual_a");
   assert.equal(parsedB.entries[0]?.metadata.resourceProviderId, "manual_b");
-  assert.equal(parsedA.entries[0]?.ref.documentId, "walkway");
-  assert.equal(parsedB.entries[0]?.ref.documentId, "walkway");
   assert.equal(parsedA.entries[0]?.sourceVersion, "1");
   assert.equal(parsedB.entries[0]?.sourceVersion, "2");
   assert.equal(parsedA.entries[0]?.expiresAt, 5_000);
   assert.equal(parsedB.entries[0]?.expiresAt, 9_000);
-  assert.equal(parsedA.references[0]?.ref?.documentId, "walkway");
-  assert.equal(parsedA.references[0]?.ref?.version, "1");
-  assert.equal(parsedB.references[0]?.ref?.version, "2");
+  assert.equal(parsedA.references[0]?.ref, parsedA.entries[0]?.ref);
+  assert.equal(parsedA.references[0]?.version, "1");
+  assert.equal(parsedB.references[0]?.version, "2");
   const parsedC = JSON.parse(rawC) as {
     completeness: string;
     issues: Array<{ message: string }>;

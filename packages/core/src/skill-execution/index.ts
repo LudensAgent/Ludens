@@ -27,6 +27,7 @@ export {
   readSkillStartArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
 export type {
+  SkillHandleResolver,
   SkillSequenceArguments,
   SkillSequenceLimits,
   SkillSequenceStepArguments,

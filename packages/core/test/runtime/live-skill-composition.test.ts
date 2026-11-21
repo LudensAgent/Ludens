@@ -241,3 +241,97 @@ test("Runtime shutdown leaves caller-owned stores and the adapter usable", async
     await composition.catalog.registry.close();
   }
 });
+
+test("MindRuntime shares Session short handles across capability__list, resource__read, and skill__execute", async () => {
+  const catalog = await createLiveSkillCatalog();
+  const provider = createFakeProvider([
+    toolResponse([toolCall("call_list", "capability__list", { limit: 20 })]),
+    (request) => {
+      const lastTool = [...request.messages]
+        .reverse()
+        .find((message) => message.role === "tool");
+      assert.ok(lastTool, "capability__list tool result missing");
+      const page = JSON.parse(lastTool.content ?? "{}") as {
+        items: Array<{
+          name?: string;
+          kind?: string;
+          doc?: string;
+          skill?: string;
+        }>;
+      };
+      const baseItem = page.items.find(
+        (item) =>
+          item.kind === "skill" &&
+          (item.name ?? "").includes(LIVE_BASE_SKILL_ID),
+      );
+      assert.ok(baseItem?.doc && baseItem?.skill, "base skill handles missing");
+      assert.match(baseItem.doc, /^doc_\d+$/);
+      assert.match(baseItem.skill, /^sk_\d+$/);
+      assert.doesNotMatch(
+        lastTool.content ?? "",
+        /skill\.|sha256:|res_/,
+        "capability__list must not leak opaque Base64 or hash plumbing",
+      );
+      return toolResponse([
+        toolCall("call_read", "resource__read", {
+          ref: baseItem.doc,
+          mode: "exact",
+        }),
+        toolCall("call_exec", "skill__execute", {
+          skill: baseItem.skill,
+          inputs: { target: "oak" },
+        }),
+        toolCall("call_seq", "skill__sequence", {
+          steps: [
+            {
+              id: "first",
+              skill: baseItem.skill,
+              inputs: { target: "birch" },
+            },
+          ],
+        }),
+      ]);
+    },
+    textResponse("done"),
+  ]);
+  const composition = await createLiveComposition({
+    catalog,
+    provider,
+    accessPolicy: allowAllTools,
+  });
+  try {
+    const session = await composition.runtime.createSession({
+      worldSessionId: "world-live-handles",
+    });
+    const run = await composition.runtime.run({
+      trigger: { type: "user_input", content: "discover and observe oak" },
+    });
+    assert.equal(run.status, "completed");
+    const read = await toolResult(composition, session.id, "call_read");
+    assert.equal(read.metadata?.toolResultStatus, "completed");
+    assert.match(read.content ?? "", new RegExp(LIVE_BASE_SKILL_ID));
+    const execute = await toolResult(composition, session.id, "call_exec");
+    assert.equal(execute.metadata?.toolResultStatus, "running");
+    const executionId = execute.metadata?.externalExecutionId;
+    assert.equal(typeof executionId, "string");
+    await waitForTerminal(composition, executionId!);
+    const sequence = await toolResult(composition, session.id, "call_seq");
+    assert.equal(sequence.metadata?.toolResultStatus, "running");
+    const seqExecutionId = sequence.metadata?.externalExecutionId;
+    assert.equal(typeof seqExecutionId, "string");
+    await waitForTerminal(composition, seqExecutionId!);
+    assert.deepEqual(
+      composition.adapter.invocations.map((item) => item.inputs),
+      [{ target: "oak" }, { target: "birch" }],
+    );
+    const material = await composition.materialStore.findByExecutionId(
+      executionId!,
+    );
+    assert.equal(
+      material?.description.root.contentHash,
+      catalog.baseRef.contentHash,
+    );
+  } finally {
+    await composition.shutdown();
+  }
+});

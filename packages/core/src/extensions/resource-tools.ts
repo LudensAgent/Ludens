@@ -1,10 +1,15 @@
-import type {
-  ContextEntry,
-  DocumentReference,
-} from "@ludens/core/context/types.ts";
 import { isExtensionError } from "@ludens/core/extensions/errors.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
 import type { SkillUsageLedger } from "@ludens/core/extensions/skill-usage.ts";
+import {
+  createToolHandleStore,
+  projectCapabilityPage,
+  projectQueryResult,
+  projectReadResult,
+  projectWorldStatus,
+  resolveCursorInput,
+  type ToolHandleStore,
+} from "@ludens/core/extensions/tool-projection.ts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
   RESOURCE_KINDS,
@@ -13,17 +18,9 @@ import {
   type ResourceKind,
   type ResourceQueryInput,
   type ResourceQueryResult,
-  type ResourceReadResult,
   type ResourceRef,
+  type ResourceToolResultMetadata,
 } from "@ludens/core/extensions/types.ts";
-import { decodeResourceIdentity } from "@ludens/core/extensions/validation.ts";
-import {
-  metadataField,
-  worldObservedAt,
-  worldProperty,
-  worldSubject,
-  worldValue,
-} from "@ludens/core/extensions/world-facts.ts";
 import { errorMessage } from "@ludens/core/protocol/errors.ts";
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 import type {
@@ -47,6 +44,12 @@ export interface ResourceToolsOptions {
    * changes what the tool returns.
    */
   skillUsage?: SkillUsageLedger;
+
+  /**
+   * Session-scoped short handle store shared with `skill__execute` /
+   * `skill__sequence`. When omitted, a local store is created for this toolset.
+   */
+  handles?: ToolHandleStore;
 }
 
 const MAX_TOOL_MESSAGE_CHARS = 400;
@@ -67,139 +70,33 @@ function bounded(message: string): string {
     : `${message.slice(0, MAX_TOOL_MESSAGE_CHARS - 3)}...`;
 }
 
-function documentRefOf(documentId: string): ResourceRef | undefined {
-  const decoded = decodeResourceIdentity(documentId);
-  if (decoded === null || decoded.kind !== "document") {
-    return undefined;
-  }
-  return {
-    providerId: decoded.providerId,
-    documentId: decoded.key,
-  };
-}
-
-function serializedEntry(entry: ContextEntry): Record<string, unknown> {
-  const documentRef =
-    entry.sourceId === undefined
-      ? undefined
-      : documentRefOf(entry.sourceId);
-  return {
-    id: entry.id,
-    type: entry.type,
-    source: entry.source,
-    ...(entry.title === undefined ? {} : { title: entry.title }),
-    content: entry.content,
-    createdAt: entry.createdAt,
-    freshness: entry.freshness,
-    provenance: entry.provenance,
-    ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
-    ...(entry.references === undefined
-      ? {}
-      : { references: [...entry.references] }),
-    ...(entry.synthetic === undefined ? {} : { synthetic: entry.synthetic }),
-    ...(entry.metadata === undefined ? {} : { metadata: entry.metadata }),
-    ...(entry.sourceId === undefined
-      ? {}
-      : { sourceId: entry.sourceId }),
-    ...(entry.sourceVersion === undefined
-      ? {}
-      : { sourceVersion: entry.sourceVersion }),
-    ...(entry.contentHash === undefined
-      ? {}
-      : { contentHash: entry.contentHash }),
-    ...(documentRef === undefined
-      ? {}
-      : {
-          ref: {
-            ...documentRef,
-            ...(entry.sourceVersion === undefined
-              ? {}
-              : { version: entry.sourceVersion }),
-            ...(entry.contentHash === undefined
-              ? {}
-              : { contentHash: entry.contentHash }),
-          },
-        }),
-  };
-}
-
-function serializedReference(
-  reference: DocumentReference
-): Record<string, unknown> {
-  const documentRef = documentRefOf(reference.documentId);
-  return {
-    ...reference,
-    ...(documentRef === undefined
-      ? {}
-      : {
-          ref: {
-            ...documentRef,
-            ...(reference.version === undefined
-              ? {}
-              : { version: reference.version }),
-            ...(reference.section === undefined
-              ? {}
-              : { section: reference.section }),
-            contentHash: reference.contentHash,
-          },
-        }),
-  };
-}
-
-function serializedQueryResult(
-  result: ResourceQueryResult
-): Record<string, unknown> {
-  return {
-    entries: result.entries.map(serializedEntry),
-    references: result.references.map(serializedReference),
-    completeness: result.completeness,
-    issues: result.issues,
-    truncated: result.truncated,
-    ...(result.nextCursor === undefined
-      ? {}
-      : { nextCursor: result.nextCursor }),
-  };
-}
-
-/**
- * Compact world-status projection. World facts carry a large identity and
- * evidence surface; a status overview only needs the fact, its state, and
- * when it was observed. The full ResourceEntry remains available through a
- * resource query for a specific world-state document.
- */
-function compactWorldFact(entry: ContextEntry): Record<string, unknown> {
-  const metadata = isRecord(entry.metadata) ? entry.metadata : undefined;
-  const subject = worldSubject(entry);
-  const property = worldProperty(entry);
-  const status = metadataField(metadata, "stateStatus");
-  const observedAt = worldObservedAt(metadata);
-  return {
-    ...(subject === undefined ? {} : { subject }),
-    ...(property === undefined ? {} : { property }),
-    value: worldValue(entry),
-    ...(status === undefined ? {} : { status }),
-    freshness: entry.freshness,
-    provenance: entry.provenance,
-    ...(observedAt === undefined ? {} : { observedAt }),
-  };
-}
-
-function serializedWorldStatus(
-  result: ResourceQueryResult
-): Record<string, unknown> {
-  return {
-    source: "worldState",
-    facts: result.entries.map(compactWorldFact),
-    completeness: result.completeness,
-    issues: result.issues,
-    truncated: result.truncated,
-    ...(result.nextCursor === undefined
-      ? {}
-      : { nextCursor: result.nextCursor }),
-  };
-}
-
 const RESPONSE_BUDGET_ERROR = "response_budget_exceeded";
+
+function invalidInputResult(
+  message: string,
+  toolName: string,
+): ToolHandlerResult {
+  return {
+    status: "failed",
+    content: bounded(message),
+    metadata: {
+      toolName,
+      errorCode: "invalid_input",
+    },
+  };
+}
+
+function resolveCursorArg(
+  raw: unknown,
+  handles: ToolHandleStore,
+  toolName: string,
+): { readonly cursor?: string } | { readonly error: ToolHandlerResult } {
+  const resolved = resolveCursorInput(raw, handles);
+  if (!resolved.ok) {
+    return { error: invalidInputResult(resolved.message, toolName) };
+  }
+  return resolved.cursor === undefined ? {} : { cursor: resolved.cursor };
+}
 
 function finalBudgetFailure(
   content: string,
@@ -288,21 +185,59 @@ function stringField(
   return typeof nestedValue === "string" ? nestedValue : undefined;
 }
 
-function refFromArgs(args: Record<string, unknown>): ResourceRef | undefined {
+function refFromArgs(
+  args: Record<string, unknown>,
+  handles: ToolHandleStore,
+): { readonly ref: ResourceRef } | { readonly error: ToolHandlerResult } {
+  const handleArg =
+    typeof args.ref === "string"
+      ? args.ref
+      : typeof args.documentRef === "string"
+        ? args.documentRef
+        : undefined;
+  if (handleArg !== undefined) {
+    const resolved = handles.resolveDocumentRef(handleArg);
+    if (resolved === undefined) {
+      return {
+        error: invalidInputResult(
+          `Unknown or expired document handle ${bounded(handleArg)}; query or list resources again to obtain a current handle.`,
+          "resource__read",
+        ),
+      };
+    }
+    return {
+      ref: {
+        ...resolved,
+        ...(typeof args.version === "string" ? { version: args.version } : {}),
+        ...(typeof args.section === "string" ? { section: args.section } : {}),
+        ...(typeof args.contentHash === "string"
+          ? { contentHash: args.contentHash }
+          : {}),
+      },
+    };
+  }
   const nested = isRecord(args.documentRef) ? args.documentRef : undefined;
   const providerId = stringField(args, nested, "providerId");
   const documentId = stringField(args, nested, "documentId");
   if (providerId === undefined || documentId === undefined) {
-    return undefined;
+    return {
+      error: invalidInputResult(
+        "resource__read requires ref (handle from capability__list or resource__query), documentRef {providerId, documentId, version?, contentHash?}, or providerId plus documentId",
+        "resource__read",
+      ),
+    };
   }
   const version = stringField(args, nested, "version");
+  const section = stringField(args, nested, "section");
   const contentHash = stringField(args, nested, "contentHash");
   return {
-    providerId,
-    documentId,
-    ...(version === undefined ? {} : { version }),
-    ...(typeof args.section === "string" ? { section: args.section } : {}),
-    ...(contentHash === undefined ? {} : { contentHash }),
+    ref: {
+      providerId,
+      documentId,
+      ...(version === undefined ? {} : { version }),
+      ...(section === undefined ? {} : { section }),
+      ...(contentHash === undefined ? {} : { contentHash }),
+    },
   };
 }
 
@@ -330,9 +265,7 @@ async function completeQuery(
   toolName: string,
   service: ResourceService,
   call: ResourceCallContext,
-  serialize: (
-    result: ResourceQueryResult
-  ) => Record<string, unknown> = serializedQueryResult
+  serialize: (result: ResourceQueryResult) => Record<string, unknown>
 ): Promise<ToolHandlerResult> {
   try {
     const result = await service.query(input, call);
@@ -345,6 +278,8 @@ async function completeQuery(
     if (overBudget !== undefined) {
       return overBudget;
     }
+    const runtimeMetadata: ResourceToolResultMetadata =
+      result.references.length === 0 ? {} : { references: result.references };
     return {
       status: "completed",
       content,
@@ -356,6 +291,7 @@ async function completeQuery(
         referenceCount: result.references.length,
         issueCount: result.issues.length,
         truncated: result.truncated,
+        ...runtimeMetadata,
       },
     };
   } catch (error) {
@@ -366,17 +302,26 @@ async function completeQuery(
 async function handleQuery(
   args: Record<string, unknown>,
   context: ToolCallContext,
-  service: ResourceService
+  service: ResourceService,
+  handles: ToolHandleStore
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "resource__query");
   if (mismatch !== undefined) {
     return mismatch;
   }
+  const cursor = resolveCursorArg(args.cursor, handles, "resource__query");
+  if ("error" in cursor) {
+    return cursor.error;
+  }
   return completeQuery(
-    queryArgs(args),
+    queryArgs({
+      ...args,
+      ...(cursor.cursor === undefined ? {} : { cursor: cursor.cursor }),
+    }),
     "resource__query",
     service,
-    service.createCallContext(context.signal)
+    service.createCallContext(context.signal),
+    (result) => projectQueryResult(result, handles)
   );
 }
 
@@ -384,24 +329,22 @@ async function handleRead(
   args: Record<string, unknown>,
   context: ToolCallContext,
   service: ResourceService,
-  skillUsage: SkillUsageLedger | undefined
+  skillUsage: SkillUsageLedger | undefined,
+  handles: ToolHandleStore
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "resource__read");
   if (mismatch !== undefined) {
     return mismatch;
   }
   const call = service.createCallContext(context.signal);
-  const ref = refFromArgs(args);
-  if (ref === undefined) {
-    return {
-      status: "failed",
-      content:
-        "resource__read requires either documentRef {providerId, documentId, version?, contentHash?} from capability__list or providerId plus documentId",
-      metadata: {
-        toolName: "resource__read",
-        errorCode: "invalid_input",
-      },
-    };
+  const resolvedRef = refFromArgs(args, handles);
+  if ("error" in resolvedRef) {
+    return resolvedRef.error;
+  }
+  const ref = resolvedRef.ref;
+  const cursor = resolveCursorArg(args.cursor, handles, "resource__read");
+  if ("error" in cursor) {
+    return cursor.error;
   }
   const anchored =
     ref.version !== undefined || ref.contentHash !== undefined;
@@ -416,9 +359,7 @@ async function handleRead(
       {
         ref,
         mode,
-        ...(typeof args.cursor === "string"
-          ? { cursor: args.cursor }
-          : {}),
+        ...(cursor.cursor === undefined ? {} : { cursor: cursor.cursor }),
       },
       call
     );
@@ -433,7 +374,7 @@ async function handleRead(
         },
       };
     }
-    const content = JSON.stringify(serializedReadResult(result, ref));
+    const content = JSON.stringify(projectReadResult(result, handles));
     const overBudget = finalBudgetFailure(
       content,
       call.limits.maxResponseBytes,
@@ -443,6 +384,12 @@ async function handleRead(
       return overBudget;
     }
     skillUsage?.record(context.sessionId, result.entry);
+    const runtimeMetadata: ResourceToolResultMetadata = {
+      resolvedRef: result.ref,
+      ...(result.references.length === 0
+        ? {}
+        : { references: result.references }),
+    };
     return {
       status: "completed",
       content,
@@ -450,6 +397,7 @@ async function handleRead(
         toolName: "resource__read",
         generation: call.generation,
         truncated: result.truncated,
+        ...runtimeMetadata,
       },
     };
   } catch (error) {
@@ -457,30 +405,19 @@ async function handleRead(
   }
 }
 
-function serializedReadResult(
-  result: ResourceReadResult,
-  requestedRef: ResourceRef
-): Record<string, unknown> {
-  return {
-    requestedRef,
-    ref: result.ref,
-    entry: serializedEntry(result.entry),
-    references: result.references.map(serializedReference),
-    truncated: result.truncated,
-    ...(result.nextCursor === undefined
-      ? {}
-      : { nextCursor: result.nextCursor }),
-  };
-}
-
 async function handleCapabilityList(
   args: Record<string, unknown>,
   context: ToolCallContext,
-  service: ResourceService
+  service: ResourceService,
+  handles: ToolHandleStore
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, "capability__list");
   if (mismatch !== undefined) {
     return mismatch;
+  }
+  const cursor = resolveCursorArg(args.cursor, handles, "capability__list");
+  if ("error" in cursor) {
+    return cursor.error;
   }
   const call = service.createCallContext(context.signal);
   try {
@@ -494,13 +431,11 @@ async function handleCapabilityList(
           typeof args.limit === "number"
             ? args.limit
             : CAPABILITY_DEFAULT_PAGE_SIZE,
-        ...(typeof args.cursor === "string"
-          ? { cursor: args.cursor }
-          : {}),
+        ...(cursor.cursor === undefined ? {} : { cursor: cursor.cursor }),
       },
       call
     );
-    const content = JSON.stringify(page);
+    const content = JSON.stringify(projectCapabilityPage(page, handles));
     const overBudget = finalBudgetFailure(
       content,
       call.limits.maxResponseBytes,
@@ -527,11 +462,16 @@ async function handleCapabilityList(
 async function handleWorldStatus(
   args: Record<string, unknown>,
   context: ToolCallContext,
-  service: ResourceService
+  service: ResourceService,
+  handles: ToolHandleStore
 ): Promise<ToolHandlerResult> {
   const mismatch = wrongSession(context, service, WORLD_STATUS_TOOL_NAME);
   if (mismatch !== undefined) {
     return mismatch;
+  }
+  const cursor = resolveCursorArg(args.cursor, handles, WORLD_STATUS_TOOL_NAME);
+  if ("error" in cursor) {
+    return cursor.error;
   }
   const requested =
     typeof args.limit === "number" && Number.isInteger(args.limit)
@@ -546,14 +486,12 @@ async function handleWorldStatus(
       source: "worldState",
       query: "",
       limit,
-      ...(typeof args.cursor === "string"
-        ? { cursor: args.cursor }
-        : {}),
+      ...(cursor.cursor === undefined ? {} : { cursor: cursor.cursor }),
     },
     WORLD_STATUS_TOOL_NAME,
     service,
     service.createCallContext(context.signal),
-    serializedWorldStatus
+    (result) => projectWorldStatus(result, handles)
   );
 }
 
@@ -593,11 +531,12 @@ const QUERY_PARAMETERS: Record<string, unknown> = {
 const READ_PARAMETERS: Record<string, unknown> = {
   type: "object",
   properties: {
+    ref: { type: "string", maxLength: 64 },
     providerId: { type: "string", maxLength: 2_000 },
     documentId: { type: "string", maxLength: 2_000 },
-    // Accepted as-is from capability__list; the flat fields stay for explicit
-    // reads. The object is intentionally open so its schema costs no budget.
-    documentRef: { type: "object" },
+    documentRef: {
+      oneOf: [{ type: "string" }, { type: "object" }],
+    },
     version: { type: "string", maxLength: 2_000 },
     section: { type: "string", maxLength: 2_000 },
     contentHash: { type: "string", maxLength: 2_000 },
@@ -634,11 +573,12 @@ export function createResourceTools(
   options: ResourceToolsOptions
 ): RegisteredTool[] {
   const service = options.service;
+  const handles = options.handles ?? createToolHandleStore();
   return [
     {
       name: "resource__query",
       description:
-        "Query one authorized external source (memory, knowledge, cognitive, worldState, spatial, capability). Returns bounded entries, references, completeness, and a cursor only when a provider supplied one.",
+        "Query one authorized external source (memory, knowledge, cognitive, worldState, spatial, capability). Returns compact entries with short ref handles (doc_N) and nextCursor (cur_N).",
       parameters: QUERY_PARAMETERS,
       category: "information",
       executionMode: "immediate",
@@ -646,12 +586,12 @@ export function createResourceTools(
       availability: "available",
       version: "1.0.0",
       permissions: [],
-      handler: (args, context) => handleQuery(args, context, service),
+      handler: (args, context) => handleQuery(args, context, service, handles),
     },
     {
       name: "resource__read",
       description:
-        "Read one discovered document or Skill section. Pass documentRef from capability__list unchanged, or providerId plus documentId. A capability documentId encodes its exact anchor. Add section: \"inputContract\" for a Skill's input fields.",
+        "Read one discovered document or Skill section. Pass ref (doc_N) or providerId+documentId. Add section: \"inputContract\" for Skill inputs.",
       parameters: READ_PARAMETERS,
       category: "knowledge",
       executionMode: "immediate",
@@ -660,12 +600,12 @@ export function createResourceTools(
       version: "1.0.0",
       permissions: [],
       handler: (args, context) =>
-        handleRead(args, context, service, options.skillUsage),
+        handleRead(args, context, service, options.skillUsage, handles),
     },
     {
       name: "capability__list",
       description:
-        "List capability metadata (guides and executables) from the current capability catalog. Each Skill item carries the exact skillRef accepted by skill__execute and an availability fact. Returns one bounded page; request a small limit (8 or fewer) and follow nextCursor exactly as returned when truncated:true — never shorten or rebuild a cursor. A query matches skill id, namespace and description; a Skill sharing any query term is a candidate, and entries matching every term rank first. Bodies remain available through resource__read, including the input contract through section `inputContract`.",
+        "List capability metadata (guides and executables). Skill items carry skill (sk_N for skill__execute), doc (doc_N for resource__read; section \"inputContract\" for inputs), and availability. Request a small limit (<=8) and follow nextCursor (cur_N) when truncated:true. Query matches id, namespace, and description (all-term matches rank first).",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",
@@ -674,11 +614,12 @@ export function createResourceTools(
       version: "1.0.0",
       permissions: [],
       handler: (args, context) =>
-        handleCapabilityList(args, context, service),
+        handleCapabilityList(args, context, service, handles),
     },
     createWorldStatusTool({
       service,
       worldStateAvailable: options.worldStateAvailable,
+      handles,
     }),
   ];
 }
@@ -690,8 +631,10 @@ export function createResourceTools(
 export function createWorldStatusTool(options: {
   service: ResourceService;
   worldStateAvailable?: boolean;
+  handles?: ToolHandleStore;
 }): RegisteredTool {
   const service = options.service;
+  const handles = options.handles ?? createToolHandleStore();
   return {
     name: WORLD_STATUS_TOOL_NAME,
     description:
@@ -704,6 +647,7 @@ export function createWorldStatusTool(options: {
       options.worldStateAvailable === true ? "available" : "unavailable",
     version: "1.1.0",
     permissions: [],
-    handler: (args, context) => handleWorldStatus(args, context, service),
+    handler: (args, context) =>
+      handleWorldStatus(args, context, service, handles),
   };
 }

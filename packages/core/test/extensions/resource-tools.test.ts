@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import {
   createCapabilityResolver,
   resolveCapabilityAvailability,
@@ -15,6 +16,7 @@ import {
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
+import { createToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 import type { ResourceView } from "@ludens/core/extensions/resources.ts";
 import type {
   CognitiveProvider,
@@ -124,21 +126,15 @@ test("resource__query returns bounded entries and a reusable ref", async () => {
   const entries = entriesOf(body);
   assert.equal(entries.length, 1);
   assert.equal(entries[0].content, "Rule text");
-  assert.deepEqual(entries[0].ref, {
-    providerId: "knowledge_1",
-    documentId: "rules",
-  });
+  assert.match(String(entries[0].ref), /^doc_[1-9]\d*$/);
   assert.equal(
     (result.metadata as { generation?: number }).generation,
     1
   );
 
   const references = body.references as Array<Record<string, unknown>>;
-  assert.deepEqual(references[0].ref, {
-    providerId: "knowledge_1",
-    documentId: "rules",
-    contentHash: "hash_1",
-  });
+  assert.match(String(references[0].ref), /^doc_[1-9]\d*$/);
+  assert.equal(result.content.includes("res_"), false);
 });
 
 test("resource__query preserves entry evidence and validity fields", async () => {
@@ -269,7 +265,9 @@ test("resource__read accepts a documentRef object unchanged", async () => {
   assert.equal(result.status, "completed", result.content);
   assert.deepEqual(seen[0], documentRef);
   const body = json(result.content);
-  assert.deepEqual(body.requestedRef, documentRef);
+  assert.match(String(body.ref), /^doc_[1-9]\d*$/);
+  assert.equal(body.version, "2");
+  assert.equal("requestedRef" in body, false);
 
   const [missing] = await dispatcher.dispatch(
     [toolCall("call_2", "resource__read", {})],
@@ -406,8 +404,8 @@ test("final serialized responses obey the response byte budget", async () => {
   const calls = [
     {
       label: "query",
-      // Pinned from the reviewed fixture; guards against silent payload drift.
-      expectedFinalBytes: 764,
+      // Pinned from the projected fixture; guards against silent payload drift.
+      expectedFinalBytes: 338,
       call: toolCall("call_1", "resource__query", {
         source: "knowledge",
         query: "rules",
@@ -415,15 +413,25 @@ test("final serialized responses obey the response byte budget", async () => {
     },
     {
       label: "read",
-      expectedFinalBytes: 578,
+      expectedFinalBytes: 295,
       call: toolCall("call_1", "resource__read", {
         providerId: "knowledge_1",
         documentId: "rules",
       }),
     },
+    {
+      label: "capability",
+      expectedFinalBytes: 68,
+      call: toolCall("call_1", "capability__list", {}),
+    },
   ];
+  const emptyCapability = capabilityProvider({
+    async list() {
+      return { items: [], truncated: false };
+    },
+  });
   for (const item of calls) {
-    const wide = setup([knowledge]);
+    const wide = setup([knowledge, emptyCapability]);
     const [wideResult] = await wide.dispatcher.dispatch(
       [item.call],
       testContext()
@@ -432,14 +440,54 @@ test("final serialized responses obey the response byte budget", async () => {
     const measuredBytes = Buffer.byteLength(wideResult.content ?? "", "utf8");
     assert.equal(measuredBytes, item.expectedFinalBytes, item.label);
 
-    const exact = setup([knowledge], {
-      ...TEST_LIMITS,
-      maxResponseBytes: item.expectedFinalBytes,
-    });
-    const [exactResult] = await exact.dispatcher.dispatch(
-      [item.call],
-      testContext()
-    );
+    // Exercise the tool-layer final byte budget directly with a fixed payload
+    // so ResourceService's own pre-trimming does not mask finalBudgetFailure.
+    const makeBudgetDispatcher = (maxResponseBytes: number) => {
+      const fakeService = {
+        access: TOOL_ACCESS,
+        createCallContext() {
+          return {
+            access: TOOL_ACCESS,
+            generation: 1,
+            requestId: "req_budget",
+            signal: new AbortController().signal,
+            limits: { ...TEST_LIMITS, maxResponseBytes },
+          };
+        },
+        async query() {
+          return wide.service.query(
+            { source: "knowledge", query: "rules" },
+            wide.service.createCallContext(new AbortController().signal),
+          );
+        },
+        async read() {
+          return wide.service.read(
+            {
+              ref: { providerId: "knowledge_1", documentId: "rules" },
+              mode: "latest",
+            },
+            wide.service.createCallContext(new AbortController().signal),
+          );
+        },
+        async listCapabilities() {
+          return {
+            items: [],
+            completeness: "complete",
+            issues: [],
+            truncated: false,
+          };
+        },
+      } as unknown as Parameters<typeof createResourceTools>[0]["service"];
+      const registry = createToolRegistry();
+      for (const tool of createResourceTools({ service: fakeService })) {
+        registry.register(tool);
+      }
+      return createToolDispatcher({ registry });
+    };
+
+    const [exactResult] = await makeBudgetDispatcher(
+      item.expectedFinalBytes
+    ).dispatch([item.call], testContext());
     assert.equal(exactResult.status, "completed", `${item.label} at limit`);
     assert.equal(
       Buffer.byteLength(exactResult.content ?? "", "utf8"),
@@ -447,14 +495,9 @@ test("final serialized responses obey the response byte budget", async () => {
       `${item.label} at limit`
     );
 
-    const tight = setup([knowledge], {
-      ...TEST_LIMITS,
-      maxResponseBytes: item.expectedFinalBytes - 1,
-    });
-    const [tightResult] = await tight.dispatcher.dispatch(
-      [item.call],
-      testContext()
-    );
+    const [tightResult] = await makeBudgetDispatcher(
+      item.expectedFinalBytes - 1
+    ).dispatch([item.call], testContext());
     assert.equal(tightResult.status, "failed", item.label);
     const metadata = tightResult.metadata as Record<string, unknown>;
     assert.equal(
@@ -523,11 +566,21 @@ test("resource__read follows an exact ref and reports null as not found", async 
   const entry = body.entry as Record<string, unknown>;
   assert.equal(entry.content, "Full rule body");
   const references = body.references as Array<Record<string, unknown>>;
-  assert.deepEqual(references[0].ref, {
-    providerId: "knowledge_1",
-    documentId: "rules",
-    contentHash: "hash_1",
-  });
+  assert.match(String(references[0].ref), /^doc_[1-9]\d*$/);
+  const [viaHandle] = await dispatcher.dispatch(
+    [
+      toolCall("call_1b", "resource__read", {
+        ref: String(references[0].ref),
+        mode: "latest",
+      }),
+    ],
+    testContext()
+  );
+  assert.equal(viaHandle.status, "completed");
+  assert.equal(
+    (json(viaHandle.content).entry as Record<string, unknown>).content,
+    "Full rule body",
+  );
 
   const [missing] = await dispatcher.dispatch(
     [
@@ -591,10 +644,7 @@ test("anchored reads default to exact and foreign sessions are denied", async ()
     testContext()
   );
   assert.equal(versioned.status, "completed");
-  assert.equal(
-    (json(versioned.content).ref as { version?: string }).version,
-    "1.0"
-  );
+  assert.equal(json(versioned.content).version, "1.0");
 
   const [hashed] = await dispatcher.dispatch(
     [
@@ -607,19 +657,13 @@ test("anchored reads default to exact and foreign sessions are denied", async ()
     testContext()
   );
   assert.equal(hashed.status, "completed");
-  assert.equal(
-    (json(hashed.content).ref as { version?: string }).version,
-    "1.0"
-  );
+  assert.equal(json(hashed.content).version, "1.0");
 
   const [bare] = await dispatcher.dispatch(
     [toolCall("call_b", "resource__read", readArgs({}))],
     testContext()
   );
-  assert.equal(
-    (json(bare.content).ref as { version?: string }).version,
-    "2.0"
-  );
+  assert.equal(json(bare.content).version, "2.0");
 
   const [explicit] = await dispatcher.dispatch(
     [
@@ -631,10 +675,7 @@ test("anchored reads default to exact and foreign sessions are denied", async ()
     ],
     testContext()
   );
-  assert.equal(
-    (json(explicit.content).ref as { version?: string }).version,
-    "2.0"
-  );
+  assert.equal(json(explicit.content).version, "2.0");
   assert.deepEqual(modes, ["exact", "exact", "latest", "latest"]);
 
   const foreign = { ...testContext(), sessionId: "ses_2" };
@@ -1405,20 +1446,11 @@ test("optional query, read, and catalog arguments are forwarded", async () => {
   const firstBody = json(first.content);
   const firstEntries = entriesOf(firstBody);
   assert.equal(firstEntries[0].title, "First");
-  assert.deepEqual(firstEntries[0].ref, {
-    providerId: "knowledge_1",
-    documentId: "doc",
-    version: "1.0",
-    contentHash: "hash_1",
-  });
+  assert.match(String(firstEntries[0].ref), /^doc_[1-9]\d*$/);
   const references = firstBody.references as Array<Record<string, unknown>>;
-  assert.deepEqual(references[0].ref, {
-    providerId: "knowledge_1",
-    documentId: "doc",
-    version: "1.0",
-    section: "rules",
-    contentHash: "hash_1",
-  });
+  assert.match(String(references[0].ref), /^doc_[1-9]\d*$/);
+  assert.equal(references[0].section, "rules");
+  assert.match(String(firstBody.nextCursor), /^cur_[1-9]\d*$/);
 
   const [second] = await dispatcher.dispatch(
     [
@@ -1438,11 +1470,7 @@ test("optional query, read, and catalog arguments are forwarded", async () => {
   const [read] = await dispatcher.dispatch(
     [
       toolCall("call_3", "resource__read", {
-        providerId: "knowledge_1",
-        documentId: "doc",
-        version: "1.0",
-        section: "rules",
-        contentHash: "hash_1",
+        ref: String(references[0].ref),
         mode: "latest",
       }),
     ],
@@ -1454,7 +1482,7 @@ test("optional query, read, and catalog arguments are forwarded", async () => {
     (readBody.entry as Record<string, unknown>).content,
     "full body"
   );
-  assert.match(String(readBody.nextCursor), /^rcur_/);
+  assert.match(String(readBody.nextCursor), /^cur_[1-9]\d*$/);
 
   const [readPage] = await dispatcher.dispatch(
     [
@@ -1505,7 +1533,7 @@ test("optional query, read, and catalog arguments are forwarded", async () => {
   );
   assert.equal(catalog.status, "completed");
   const catalogBody = json(catalog.content);
-  assert.match(String(catalogBody.nextCursor), /^ccur_/);
+  assert.match(String(catalogBody.nextCursor), /^cur_[1-9]\d*$/);
 
   const [catalogPage] = await dispatcher.dispatch(
     [
@@ -1664,4 +1692,474 @@ test("non-canonical read identities serialize without a ref", async () => {
   );
   const references = body.references as Array<Record<string, unknown>>;
   assert.equal(references[0].ref, undefined);
+});
+
+test("short handles round-trip across capability__list and resource__read, and unknown/cross-kind handles fail closed", async () => {
+  const handles = createToolHandleStore();
+  let providerCalls = 0;
+  const skillRef = {
+    namespace: "minecraft.java",
+    skillId: "move.explore_toward",
+    version: "1.0.0",
+    contentHash: `sha256:${"8".repeat(64)}`,
+  };
+  const docId = encodeSkillDocumentId(skillRef);
+  const cap = capabilityProvider({
+    async list() {
+      providerCalls += 1;
+      return {
+        items: [
+          capabilityDescriptor({
+            id: "skill:explore",
+            name: "move.explore_toward",
+            description: "Explore along a bearing.",
+            kind: "skill",
+            version: "1.0.0",
+            documentRef: {
+              providerId: "capability_1",
+              documentId: docId,
+              version: "1.0.0",
+              contentHash: skillRef.contentHash,
+            },
+            skillRef,
+          }),
+        ],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    },
+    async read(request) {
+      providerCalls += 1;
+      return {
+        ref: request.ref,
+        entry: capabilityEntry({
+          id: "skill:explore",
+          sourceId: docId,
+          sourceVersion: "1.0.0",
+          content: `Section ${request.ref.section ?? "default"}`,
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+  const service = serviceFor([cap]);
+  const registry = createToolRegistry();
+  for (const tool of createResourceTools({
+    service,
+    worldStateAvailable: true,
+    handles,
+  })) {
+    registry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({ registry });
+
+  const [listed] = await dispatcher.dispatch(
+    [toolCall("c1", "capability__list", { query: "explore", limit: 4 })],
+    testContext(),
+  );
+  assert.equal(listed.status, "completed");
+  assert.equal(listed.content.includes("skill.Wy"), false);
+  assert.equal(listed.content.includes("sha256:"), false);
+  const item = (
+    json(listed.content).items as Array<Record<string, unknown>>
+  )[0];
+  assert.equal(item?.doc, "doc_1");
+  assert.equal(item?.skill, "sk_1");
+  assert.deepEqual(handles.resolveSkillRef("sk_1"), skillRef);
+
+  const [readByRef] = await dispatcher.dispatch(
+    [
+      toolCall("c2", "resource__read", {
+        ref: "doc_1",
+        section: "inputContract",
+      }),
+    ],
+    testContext(),
+  );
+  assert.equal(readByRef.status, "completed");
+  assert.equal(
+    (json(readByRef.content).entry as Record<string, unknown>).content,
+    "Section inputContract",
+  );
+
+  const [readByStringDocumentRef] = await dispatcher.dispatch(
+    [
+      toolCall("c3", "resource__read", {
+        documentRef: "doc_1",
+        section: "overview",
+      }),
+    ],
+    testContext(),
+  );
+  assert.equal(readByStringDocumentRef.status, "completed");
+  assert.equal(
+    (json(readByStringDocumentRef.content).entry as Record<string, unknown>)
+      .content,
+    "Section overview",
+  );
+
+  const callsBeforeInvalid = providerCalls;
+  const invalidCases: ReadonlyArray<readonly [string, string, Record<string, unknown>]> = [
+    ["unknown doc handle via ref", "resource__read", { ref: "doc_99" }],
+    ["unknown doc handle via documentRef", "resource__read", { documentRef: "doc_99" }],
+    ["unknown cursor on read", "resource__read", { ref: "doc_1", cursor: "cur_99" }],
+    ["cross-kind doc handle as cursor on read", "resource__read", { ref: "doc_1", cursor: "doc_1" }],
+    ["cross-kind skill handle as cursor on query", "resource__query", { source: "capability", query: "explore", cursor: "sk_1" }],
+    [
+      "unknown cursor on query",
+      "resource__query",
+      { source: "capability", query: "explore", cursor: "cur_99" },
+    ],
+    ["unknown cursor on capability__list", "capability__list", { cursor: "cur_99" }],
+    ["unknown cursor on world__status", WORLD_STATUS_TOOL_NAME, { cursor: "cur_99" }],
+  ];
+  for (const [label, toolName, args] of invalidCases) {
+    const [failed] = await dispatcher.dispatch(
+      [toolCall(`bad_${label}`, toolName, args)],
+      testContext(),
+    );
+    assert.equal(failed.status, "failed", label);
+    assert.equal(
+      (failed.metadata as { errorCode?: string }).errorCode,
+      "invalid_input",
+      label,
+    );
+  }
+  assert.equal(
+    providerCalls,
+    callsBeforeInvalid,
+    "unknown handles must fail closed without invoking providers",
+  );
+
+  // A raw non-handle cursor passes through to ResourceService for backwards compatibility.
+  const [rawCursorResult] = await dispatcher.dispatch(
+    [toolCall("raw_cur", "capability__list", { cursor: "ccur_raw_invalid" })],
+    testContext(),
+  );
+  assert.equal(rawCursorResult.status, "failed");
+});
+
+test("ResourceService-mediated spatial, cognitive, capability, and worldState queries preserve round-trip refs and strip sha256/Base64 noise", async () => {
+  const handles = createToolHandleStore();
+  const skillRef = {
+    namespace: "minecraft.java",
+    skillId: "block.mine",
+    version: "1.0.0",
+    contentHash: `sha256:${"c".repeat(64)}`,
+  };
+  const skillDocId = encodeSkillDocumentId(skillRef);
+  let lastReadVersion: string | undefined;
+  let lastReadHash: string | undefined;
+
+  const spatial: ResourceProvider = {
+    id: "mc-spatial",
+    kind: "spatial",
+    scope: "general",
+    async query() {
+      return completeResult({
+        entries: [
+          {
+            id: "spatial:mc-spatial:proj_1",
+            type: "state",
+            source: "spatial",
+            // Real spatial adapters set sourceId to providerId, which
+            // ResourceService namespaces as a document identity.
+            sourceId: "mc-spatial",
+            title: "Spatial overview",
+            content: "freeRegions=2",
+            createdAt: 1_000,
+            references: ["mc-spatial:proj_1"],
+            provenance: "summary",
+            freshness: "recent",
+            synthetic: true,
+            metadata: {
+              spatialRef: {
+                providerId: "mc-spatial",
+                resourceType: "spatial_projection",
+                resourceId: "proj_1",
+                revision: "rev-1",
+              },
+              spatialReadRef: {
+                providerId: "mc-spatial",
+                documentId: "spatial:proj_1",
+                version: "rev-1",
+              },
+              validity: "current",
+            },
+          },
+        ],
+      });
+    },
+    async read(input) {
+      lastReadVersion = input.ref.version;
+      lastReadHash = input.ref.contentHash;
+      if (input.ref.documentId !== "spatial:proj_1") {
+        return null;
+      }
+      return {
+        ref: {
+          providerId: "mc-spatial",
+          documentId: "spatial:proj_1",
+          version: input.ref.version ?? "rev-1",
+        },
+        entry: {
+          id: "spatial:mc-spatial:proj_1:detail",
+          type: "state",
+          source: "spatial",
+          sourceId: "mc-spatial",
+          content: "Detailed spatial topology",
+          createdAt: 1_000,
+          references: ["mc-spatial:proj_1"],
+          provenance: "summary",
+          freshness: "recent",
+          synthetic: true,
+        },
+        references: [],
+        truncated: false,
+      };
+    },
+  };
+
+  const cognitive: CognitiveProvider = {
+    id: "cog_1",
+    kind: "cognitive",
+    scope: "general",
+    async query() {
+      return completeResult({
+        entries: [
+          {
+            id: "cognitive:cog_1:goal:g1:1",
+            type: "state",
+            source: "cognitive",
+            sourceId: "cog_1",
+            sourceVersion: "1",
+            title: "Gather wood",
+            content: "status=active",
+            createdAt: 2_000,
+            references: ["cognitive:goal:g1:1"],
+            provenance: "summary",
+            freshness: "unknown",
+            synthetic: true,
+            metadata: {
+              cognitiveRef: {
+                providerId: "cog_1",
+                resourceType: "goal",
+                resourceId: "g1",
+                revision: "1",
+              },
+              cognitiveReadRef: {
+                providerId: "cog_1",
+                documentId: "cognitive:goal:g1",
+                version: "1",
+              },
+              evidenceReferences: [
+                { providerId: "mem", resourceType: "memory", resourceId: "m1" },
+              ],
+            },
+          },
+        ],
+      });
+    },
+    async read(input) {
+      if (input.ref.documentId !== "cognitive:goal:g1") {
+        return null;
+      }
+      return {
+        ref: {
+          providerId: "cog_1",
+          documentId: "cognitive:goal:g1",
+          version: "1",
+        },
+        entry: {
+          id: "cognitive:cog_1:goal:g1:detail",
+          type: "state",
+          source: "cognitive",
+          sourceId: "cog_1",
+          content: "Detailed goal notes",
+          createdAt: 2_000,
+          references: ["cognitive:goal:g1:1"],
+          provenance: "summary",
+          freshness: "unknown",
+          synthetic: true,
+        },
+        references: [],
+        truncated: false,
+      };
+    },
+  };
+
+  const cap = capabilityProvider({
+    async search() {
+      return completeResult({
+        entries: [
+          capabilityEntry({
+            id: skillDocId,
+            sourceId: skillDocId,
+            sourceVersion: "1.0.0",
+            contentHash: skillRef.contentHash,
+            content: "Mine one block",
+            metadata: {
+              resourceProviderId: "capability_1",
+              documentId: skillDocId,
+              skillRef,
+              dependencyRefs: [skillRef],
+            },
+          }),
+        ],
+      });
+    },
+    async read(input) {
+      if (input.ref.documentId !== skillDocId) {
+        return null;
+      }
+      return {
+        ref: {
+          providerId: "capability_1",
+          documentId: skillDocId,
+          version: "1.0.0",
+          contentHash: skillRef.contentHash,
+        },
+        entry: capabilityEntry({
+          id: skillDocId,
+          sourceId: skillDocId,
+          sourceVersion: "1.0.0",
+          contentHash: skillRef.contentHash,
+          content: "Input schema: { x, y, z }",
+          metadata: {
+            resourceProviderId: "capability_1",
+            documentId: skillDocId,
+            skillRef,
+            dependencyRefs: [skillRef],
+          },
+        }),
+        references: [],
+        truncated: false,
+      };
+    },
+  });
+
+  const world: ResourceProvider = {
+    id: "world_1",
+    kind: "worldState",
+    scope: "general",
+    async getCurrentState() {
+      return completeResult({
+        entries: [
+          {
+            id: "world:health",
+            type: "state",
+            source: "world",
+            sourceId: "world_1",
+            content: "health=20",
+            createdAt: 3_000,
+            provenance: "source",
+            freshness: "current",
+          },
+        ],
+      });
+    },
+  };
+
+  const service = serviceFor([spatial, cognitive, cap, world]);
+  const registry = createToolRegistry();
+  for (const tool of createResourceTools({
+    service,
+    worldStateAvailable: true,
+    handles,
+  })) {
+    registry.register(tool);
+  }
+  const dispatcher = createToolDispatcher({ registry });
+
+  // Spatial query -> read via short handle, plus anchor override.
+  const [spatialQuery] = await dispatcher.dispatch(
+    [toolCall("q_sp", "resource__query", { source: "spatial", query: "overworld" })],
+    testContext(),
+  );
+  assert.equal(spatialQuery.status, "completed", spatialQuery.content);
+  const spatialEntry = (json(spatialQuery.content).entries as Array<Record<string, unknown>>)[0]!;
+  assert.match(String(spatialEntry.ref), /^doc_\d+$/);
+  assert.deepEqual(
+    (spatialEntry.metadata as Record<string, unknown>).spatialRef,
+    {
+      providerId: "mc-spatial",
+      resourceType: "spatial_projection",
+      resourceId: "proj_1",
+      revision: "rev-1",
+    },
+  );
+  const [spatialRead] = await dispatcher.dispatch(
+    [
+      toolCall("r_sp", "resource__read", {
+        ref: spatialEntry.ref,
+        version: "rev-2",
+        contentHash: "sha256:override",
+        mode: "latest",
+      }),
+    ],
+    testContext(),
+  );
+  assert.equal(spatialRead.status, "completed", spatialRead.content);
+  assert.equal(lastReadVersion, "rev-2");
+  assert.equal(lastReadHash, "sha256:override");
+  assert.equal(
+    (json(spatialRead.content).entry as Record<string, unknown>).ref,
+    undefined,
+    "spatial detail entry without spatialReadRef must not emit a bogus sourceId handle",
+  );
+
+  // Cognitive query -> read via short handle, keeping cognitiveRef and stripping evidenceReferences.
+  const [cogQuery] = await dispatcher.dispatch(
+    [toolCall("q_cog", "resource__query", { source: "cognitive", query: "wood" })],
+    testContext(),
+  );
+  assert.equal(cogQuery.status, "completed");
+  const cogEntry = (json(cogQuery.content).entries as Array<Record<string, unknown>>)[0]!;
+  assert.match(String(cogEntry.ref), /^doc_\d+$/);
+  assert.equal("evidenceReferences" in (cogEntry.metadata as Record<string, unknown>), false);
+  assert.ok((cogEntry.metadata as Record<string, unknown>).cognitiveRef);
+  const [cogRead] = await dispatcher.dispatch(
+    [toolCall("r_cog", "resource__read", { ref: cogEntry.ref, mode: "latest" })],
+    testContext(),
+  );
+  assert.equal(cogRead.status, "completed", cogRead.content);
+  assert.equal(
+    (json(cogRead.content).entry as Record<string, unknown>).content,
+    "Detailed goal notes",
+  );
+
+  // Capability query -> read projects skillRef -> sk_N with zero sha256 or skill.Wy leak.
+  const [capQuery] = await dispatcher.dispatch(
+    [toolCall("q_cap", "resource__query", { source: "capability", query: "mine" })],
+    testContext(),
+  );
+  assert.equal(capQuery.status, "completed");
+  assert.equal(capQuery.content.includes("sha256:"), false);
+  assert.equal(capQuery.content.includes("skill.Wy"), false);
+  const capEntry = (json(capQuery.content).entries as Array<Record<string, unknown>>)[0]!;
+  assert.match(String(capEntry.ref), /^doc_\d+$/);
+  assert.match(String(capEntry.skill), /^sk_\d+$/);
+  assert.deepEqual(handles.resolveSkillRef(String(capEntry.skill)), skillRef);
+  const [capRead] = await dispatcher.dispatch(
+    [toolCall("r_cap", "resource__read", { ref: capEntry.ref, mode: "exact" })],
+    testContext(),
+  );
+  assert.equal(capRead.status, "completed", capRead.content);
+  assert.equal(capRead.content.includes("sha256:"), false);
+  assert.equal(capRead.content.includes("skill.Wy"), false);
+  assert.equal(
+    (json(capRead.content).entry as Record<string, unknown>).skill,
+    capEntry.skill,
+  );
+
+  // worldState query emits no bogus document ref handle.
+  const [worldQuery] = await dispatcher.dispatch(
+    [toolCall("q_world", "resource__query", { source: "worldState", query: "health" })],
+    testContext(),
+  );
+  assert.equal(worldQuery.status, "completed");
+  const worldEntry = (json(worldQuery.content).entries as Array<Record<string, unknown>>)[0]!;
+  assert.equal(worldEntry.ref, undefined);
 });

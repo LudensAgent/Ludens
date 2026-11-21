@@ -638,3 +638,83 @@ test("read references require ids and default ids/clocks are usable", () => {
   ledger.commitToolCalls(["c4"]);
   assert.equal(ledger.references().length, 0);
 });
+
+test("evidence ledger reads resolvedRef and references from runtime metadata when tool content uses short handles", async () => {
+  const ledger = createEvidenceLedger({
+    maxEvidenceItems: 5,
+    clock: () => 5_000,
+    generateId: () => "ev_meta",
+  });
+  const projectedReadTool = {
+    name: "resource__read",
+    description: "read",
+    parameters: { type: "object" },
+    category: "knowledge" as const,
+    executionMode: "immediate" as const,
+    sideEffect: "none" as const,
+    availability: "available" as const,
+    version: "1.0.0",
+    permissions: [],
+    handler: async () => ({
+      status: "completed" as const,
+      content: JSON.stringify({
+        ref: "doc_1",
+        entry: { content: "Rule text", createdAt: 4_200 },
+        references: [{ ref: "doc_2", version: "2" }],
+        truncated: false,
+      }),
+      metadata: {
+        toolName: "resource__read",
+        resolvedRef: {
+          providerId: "knowledge_1",
+          documentId: "furnace",
+          version: "2",
+          section: "craft",
+          contentHash: "sha256:abc",
+        },
+        references: [
+          {
+            id: "ref_doc_2",
+            source: "knowledge",
+            documentId: "res_furnace",
+            version: "2",
+            contentHash: "sha256:abc",
+            summary: "Furnace rule",
+          },
+        ],
+      },
+    }),
+  };
+  const [wrapped] = attachEvidence([projectedReadTool], ledger, () => false);
+  const result = await wrapped!.handler(
+    { ref: "doc_1" },
+    {
+      sessionId: "ses_child",
+      turnId: "turn",
+      runId: "run",
+      toolCallId: "call_projected_read",
+      signal: new AbortController().signal,
+    },
+  );
+  assert.equal(result.status, "completed");
+  assert.equal(ledger.commitToolCalls(["call_projected_read"]), 1);
+  const receipt = ledger.get("ev_meta");
+  assert.deepEqual(receipt?.ref, {
+    providerId: "knowledge_1",
+    documentId: "furnace",
+    version: "2",
+    section: "craft",
+    contentHash: "sha256:abc",
+  });
+  assert.equal(receipt?.observedAt, 4_200);
+  assert.deepEqual(ledger.references(), [
+    {
+      id: "ref_doc_2",
+      source: "knowledge",
+      documentId: "res_furnace",
+      version: "2",
+      contentHash: "sha256:abc",
+      summary: "Furnace rule",
+    },
+  ]);
+});

@@ -13,16 +13,33 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 
+export type SkillHandleResolver = (handle: string) => SkillRef | undefined;
+
 export interface SkillStartArguments {
   readonly skill: SkillRef;
   readonly inputs: Record<string, unknown>;
 }
 
-function readSkillRef(value: unknown): SkillRef {
+function readSkillRef(
+  value: unknown,
+  resolveSkillHandle?: SkillHandleResolver,
+): SkillRef {
+  if (typeof value === "string") {
+    if (resolveSkillHandle !== undefined) {
+      const resolved = resolveSkillHandle(value);
+      if (resolved !== undefined) {
+        return resolved;
+      }
+    }
+    throw new ExecutionError(
+      "invalid_input",
+      "skill handle is unknown or expired; call capability__list to obtain a current skill handle",
+    );
+  }
   if (!isRecord(value)) {
     throw new ExecutionError(
       "invalid_input",
-      "skill must be an exact SkillRef object",
+      "skill must be a skill handle from capability__list or an exact SkillRef object",
     );
   }
   const allowed = new Set([
@@ -68,6 +85,7 @@ function readSkillRef(value: unknown): SkillRef {
  */
 export function readSkillStartArguments(
   value: Record<string, unknown>,
+  resolveSkillHandle?: SkillHandleResolver,
 ): SkillStartArguments {
   for (const key of Object.keys(value)) {
     if (key !== "skill" && key !== "inputs") {
@@ -84,7 +102,7 @@ export function readSkillStartArguments(
     );
   }
   return {
-    skill: readSkillRef(value.skill),
+    skill: readSkillRef(value.skill, resolveSkillHandle),
     inputs: value.inputs,
   };
 }
@@ -358,6 +376,7 @@ function readSequenceLimits(value: unknown): SkillSequenceLimits | undefined {
  */
 export function readSkillSequenceArguments(
   value: Record<string, unknown>,
+  resolveSkillHandle?: SkillHandleResolver,
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
     if (key !== "steps" && key !== "limits") {
@@ -409,7 +428,7 @@ export function readSkillSequenceArguments(
     ids.add(raw.id);
     return {
       callId: raw.id,
-      skill: readSkillRef(raw.skill),
+      skill: readSkillRef(raw.skill, resolveSkillHandle),
       inputs: readStepInputs(raw.inputs, `${path}.inputs`),
       ...(raw.when === undefined
         ? {}

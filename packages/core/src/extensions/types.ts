@@ -1,3 +1,4 @@
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import type {
   ContextEntry,
   ContextPortSearchRequest,
@@ -280,12 +281,7 @@ export interface CapabilityDescriptor {
    * reconstructing it from an opaque document id. Absent for non-Skill
    * capabilities.
    */
-  skillRef?: {
-    readonly namespace: string;
-    readonly skillId: string;
-    readonly version: string;
-    readonly contentHash: string;
-  };
+  skillRef?: SkillRef;
 
   /** Actual registration owner, derived from the current registry/provider. */
   ownerId: string;
@@ -336,5 +332,15 @@ export interface CapabilityPage {
   /** Present on aggregated pages; provider pages may omit it. */
   completeness?: "complete" | "partial";
   issues?: ResourceIssue[];
+}
+
+/**
+ * Runtime-only metadata attached by P7 resource tools alongside their
+ * LLM-facing projected `content`. Never serialized into `ModelRequest`;
+ * consumed by runtime attribution seams such as subagent evidence ledgers.
+ */
+export interface ResourceToolResultMetadata {
+  readonly resolvedRef?: ResourceRef;
+  readonly references?: readonly DocumentReference[];
 }
 

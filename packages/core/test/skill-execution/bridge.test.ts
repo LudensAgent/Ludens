@@ -32,6 +32,10 @@ import type {
   SkillGrantAuthority,
 } from "@ludens/execution";
 import {
+  createToolHandleStore,
+  type ToolHandleStore,
+} from "@ludens/core/extensions/tool-projection.ts";
+import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
   createSkillExecutionRuntime,
@@ -195,6 +199,7 @@ function fixture(
     readonly cancelOutcome?: "unconfirmed" | "unsupported";
     readonly cancelError?: Error;
     readonly noClock?: boolean;
+    readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
     readonly expectedEffects?: readonly {
       readonly effectKey: string;
       readonly amount: number;
@@ -378,6 +383,7 @@ function fixture(
     ...(options.expectedEffects === undefined
       ? {}
       : { expectedEffects: options.expectedEffects }),
+    ...(options.handles === undefined ? {} : { handles: options.handles }),
     ...(options.noClock === true ? {} : { clock: () => 3_000 }),
   });
   return {
@@ -2204,4 +2210,113 @@ test("the Core port maps operation status and rejects a foreign result", async (
     observedAt: 1_000,
   });
   await value.execution.shutdown();
+});
+
+test("skill__execute and skill__sequence resolve short sk_N handles, canonicalize P6 records, and fail closed on unknown/evicted/cross-kind handles", async () => {
+  const handles = createToolHandleStore({ maxEntriesPerKind: 1 });
+  const docHandle = handles.projectDocumentRef({
+    providerId: "l6-skills",
+    documentId: "doc",
+  });
+  assert.equal(docHandle, "doc_1");
+  const handle = handles.projectSkillRef(REF);
+  assert.equal(handle, "sk_1");
+
+  const resolvedRefs: SkillRef[] = [];
+  const value = fixture({
+    handles,
+    resolve: async (ref) => {
+      resolvedRefs.push(ref);
+      return { status: "resolved", description: fixedDescription() };
+    },
+    resolveSequence: async (plan) => {
+      for (const step of plan.steps) {
+        resolvedRefs.push(step.ref);
+      }
+      return { status: "resolved", description: fixedDescription() };
+    },
+  });
+  try {
+    const execTool = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
+    const seqTool = tool(value.tools, SKILL_SEQUENCE_TOOL_NAME);
+
+    // Unknown and cross-kind handles fail validation synchronously without touching P6.
+    for (const badHandle of ["sk_99", docHandle]) {
+      const badExec = execTool.validateArguments?.(
+        { skill: badHandle, inputs: { target: "tree" } },
+        execTool,
+      );
+      assert.ok((badExec?.length ?? 0) > 0, `exec ${badHandle}`);
+      const badSeq = seqTool.validateArguments?.(
+        {
+          steps: [
+            { id: "step_1", skill: badHandle, inputs: { target: "tree" } },
+          ],
+        },
+        seqTool,
+      );
+      assert.ok((badSeq?.length ?? 0) > 0, `seq ${badHandle}`);
+    }
+
+    assert.deepEqual(
+      execTool.validateArguments?.(
+        { skill: handle, inputs: { target: "tree" } },
+        execTool,
+      ),
+      [],
+    );
+    assert.deepEqual(
+      seqTool.validateArguments?.(
+        { steps: [{ id: "step_1", skill: handle, inputs: { target: "tree" } }] },
+        seqTool,
+      ),
+      [],
+    );
+    const started = await execTool.handler(
+      { skill: handle, inputs: { target: "tree" } },
+      context(),
+    );
+    assert.equal(started.status, "running", started.content);
+    assert.equal(
+      typeof started.externalExecutionId,
+      "string",
+      "started execution must carry an externalExecutionId",
+    );
+
+    // Retrying the same logical call with the canonical SkillRef object must
+    // reuse the exact same P6 execution (identical canonical idempotencyKey).
+    const retryCanonical = await execTool.handler(
+      { skill: REF, inputs: { target: "tree" } },
+      context(),
+    );
+    assert.equal(retryCanonical.status, "running", retryCanonical.content);
+    assert.equal(
+      retryCanonical.externalExecutionId,
+      started.externalExecutionId,
+    );
+
+    // Confirm skill__sequence also resolves sk_N into the exact SkillRef
+    // before passing the SequencePlan to resolveSequence.
+    await seqTool.handler(
+      {
+        steps: [{ id: "step_1", skill: handle, inputs: { target: "tree" } }],
+      },
+      { ...context(), toolCallId: "call-2" },
+    );
+
+    // Evicting sk_1 causes subsequent handle validation to fail closed.
+    handles.projectSkillRef({
+      ...REF,
+      version: "2.0.0",
+    });
+    const evictedExec = execTool.validateArguments?.(
+      { skill: handle, inputs: { target: "tree" } },
+      execTool,
+    );
+    assert.ok((evictedExec?.length ?? 0) > 0, "evicted handle must fail closed");
+
+    assert.deepEqual(resolvedRefs, [REF, REF, REF]);
+  } finally {
+    await value.execution.shutdown();
+  }
 });

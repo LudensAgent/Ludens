@@ -26,4 +26,10 @@ export * from "@ludens/core/extensions/learning-tools.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/capability-provider.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";
+export {
+  createToolHandleStore,
+  DEFAULT_MAX_HANDLES_PER_KIND,
+  type ToolHandleStore,
+  type ToolHandleStoreOptions,
+} from "@ludens/core/extensions/tool-projection.ts";
 export * from "@ludens/core/extensions/adapter-registry.ts";

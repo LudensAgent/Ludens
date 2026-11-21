@@ -62,29 +62,23 @@ test("a read Skill contract persists once in the runtime context", async () => {
     assert.equal(query.metadata?.toolResultStatus, "completed");
     const page = JSON.parse(query.content ?? "{}") as {
       entries: Array<{
-        metadata?: { resourceProviderId?: string; documentId?: string };
+        ref?: string;
+        metadata?: { resourceProviderId?: string };
       }>;
     };
     const found = page.entries.find((item) =>
       JSON.stringify(item).includes(LIVE_BASE_SKILL_ID)
     );
-    const providerId = found?.metadata?.resourceProviderId;
-    const documentId = found?.metadata?.documentId;
+    const ref = found?.ref;
     assert.ok(
-      providerId !== undefined && documentId !== undefined,
-      "the capability page must carry the exact document ref"
+      ref !== undefined,
+      "the capability page must carry a short document handle"
     );
-    const documentRef = {
-      providerId,
-      documentId,
-      version: catalog.baseRef.version,
-      contentHash: catalog.baseRef.contentHash,
-    };
 
     provider.push(
       toolResponse([
         toolCall("call_read", "resource__read", {
-          documentRef,
+          ref,
           mode: "exact",
         }),
       ]),
@@ -106,7 +100,7 @@ test("a read Skill contract persists once in the runtime context", async () => {
     provider.push(
       toolResponse([
         toolCall("call_read_again", "resource__read", {
-          documentRef,
+          ref,
           mode: "exact",
         }),
       ]),

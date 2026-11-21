@@ -340,25 +340,22 @@ test("adapter knowledge is queryable and readable through P7 tools", async (t) =
       assert.ok(result?.content !== undefined);
       const payload = JSON.parse(result.content) as {
         references?: Array<{
-          ref?: { providerId?: string; documentId?: string };
+          ref?: string;
         }>;
       };
       const reference = payload.references?.find(
-        (item) =>
-          item.ref?.providerId !== undefined &&
-          item.ref?.documentId !== undefined
+        (item) => typeof item.ref === "string" && item.ref.startsWith("doc_")
       );
       assert.ok(
         reference?.ref !== undefined,
-        "query must return a readable reference"
+        "query must return a readable short document handle"
       );
       return toolResponse([
         {
           id: "call_read",
           name: "resource__read",
           arguments: {
-            providerId: reference.ref.providerId,
-            documentId: reference.ref.documentId,
+            ref: reference.ref,
             mode: "latest",
           },
         },

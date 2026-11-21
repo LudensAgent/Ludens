@@ -17,6 +17,7 @@ import type {
   ExecutionActor,
   ExecutionRuntime,
 } from "@ludens/core/execution/types.ts";
+import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 
 /** Stable Skill bridge tool names. They are P6 capabilities and P1 refs. */
 export const SKILL_EXECUTE_TOOL_NAME = "skill__execute";
@@ -65,6 +66,8 @@ export interface SkillExecutionToolOptions {
    * existing P6 handoff and notice path applies. `0` disables the wait.
    */
   readonly terminalWaitMs?: number;
+  /** Session-scoped handle store shared with `capability__list` for resolving `sk_N` handles. */
+  readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
   readonly clock?: () => number;
 }
 

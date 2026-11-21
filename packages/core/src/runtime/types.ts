@@ -37,6 +37,7 @@ import type {
   GameAdapterPort,
 } from "@ludens/core/extensions/adapter-registry.ts";
 import type { ExtensionViewInfo } from "@ludens/core/extensions/resources.ts";
+import type { ToolHandleStore } from "@ludens/core/extensions/tool-projection.ts";
 import type {
   ResourceBinding,
   ResourceProvider,
@@ -351,6 +352,11 @@ export interface MindRuntimeEventOptions {
   onError?: (error: unknown, raw: unknown) => void;
 }
 
+export interface ExecutionToolsContext {
+  /** Session-scoped handle store shared with resource and capability tools. */
+  readonly handles: ToolHandleStore;
+}
+
 export interface MindRuntimeExecutionOptions {
   /** Explicit Journal. Required whenever P6 composition is enabled. */
   journal: ExecutionJournal;
@@ -363,7 +369,10 @@ export interface MindRuntimeExecutionOptions {
   versionGuard?: ExecutionVersionGuard;
 
   /** Tools that need the P6 runtime itself (for example long actions). */
-  tools?: (runtime: ExecutionRuntime) => readonly RegisteredTool[];
+  tools?: (
+    runtime: ExecutionRuntime,
+    context: ExecutionToolsContext,
+  ) => readonly RegisteredTool[];
 }
 
 export interface MindRuntimeSubagentOptions {

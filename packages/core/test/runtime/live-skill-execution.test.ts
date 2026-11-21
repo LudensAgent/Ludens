@@ -57,21 +57,19 @@ test("resource query/read and skill__manage inspect use the real P7 path", async
     assert.equal(query.metadata?.toolResultStatus, "completed");
     const page = JSON.parse(query.content ?? "{}") as {
       entries: Array<{
-        metadata: { resourceProviderId: string; documentId: string };
+        ref?: string;
+        metadata?: { resourceProviderId?: string };
       }>;
     };
     const entry = page.entries.find((item) =>
       JSON.stringify(item).includes(LIVE_BASE_SKILL_ID),
     );
-    assert.ok(entry, "base skill entry is missing from the capability page");
+    assert.ok(entry?.ref, "base skill entry handle is missing from the capability page");
 
     provider.push(
       toolResponse([
         toolCall("call_read", "resource__read", {
-          providerId: entry.metadata.resourceProviderId,
-          documentId: entry.metadata.documentId,
-          version: catalog.baseRef.version,
-          contentHash: catalog.baseRef.contentHash,
+          ref: entry.ref,
           mode: "exact",
         }),
         toolCall("call_manage", "skill__manage", {
@@ -96,15 +94,13 @@ test("resource query/read and skill__manage inspect use the real P7 path", async
     provider.push(
       toolResponse([
         toolCall("call_bad_read", "resource__read", {
-          providerId: entry.metadata.resourceProviderId,
-          documentId: entry.metadata.documentId,
+          ref: entry.ref,
           version: catalog.baseRef.version,
           contentHash: `sha256:${"0".repeat(64)}`,
           mode: "exact",
         }),
         toolCall("call_latest_read", "resource__read", {
-          providerId: entry.metadata.resourceProviderId,
-          documentId: entry.metadata.documentId,
+          ref: entry.ref,
           mode: "latest",
         }),
         toolCall("call_cross_provider", "resource__query", {

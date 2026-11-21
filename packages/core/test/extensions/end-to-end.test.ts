@@ -306,23 +306,23 @@ test("P7 closes the loop from resources to a long action and back to the same se
         );
         const payload = JSON.parse(result.content) as {
           references?: Array<{
-            ref?: { providerId?: string; documentId?: string };
+            ref?: string;
+            summary?: string;
           }>;
         };
         const guide = payload.references?.find(
-          (reference) => reference.ref?.documentId === "guide"
+          (reference) => typeof reference.ref === "string"
         );
         assert.ok(
-          guide?.ref?.providerId !== undefined,
-          "capability query must return a readable guide reference"
+          guide?.ref !== undefined,
+          "capability query must return a readable guide handle"
         );
         return toolResponse([
           {
             id: "call_read",
             name: "resource__read",
             arguments: {
-              providerId: guide.ref.providerId,
-              documentId: guide.ref.documentId,
+              ref: guide.ref,
               mode: "latest",
             },
           },
@@ -543,8 +543,7 @@ test("P7 closes the loop from resources to a long action and back to the same se
       .find((call) => call.id === "call_read");
     assert.ok(readCall !== undefined, "read call must be recorded");
     assert.deepEqual(readCall.arguments, {
-      providerId: "skill_catalog",
-      documentId: "guide",
+      ref: "doc_1",
       mode: "latest",
     });
     const readText = JSON.stringify(readRequest.messages);
@@ -581,7 +580,10 @@ test("P7 closes the loop from resources to a long action and back to the same se
     const readResult = toolResult("call_read");
     assert.equal(readResult.metadata?.toolResultStatus, "completed");
     assert.match(readResult.content ?? "", /"source":"skill"/);
-    assert.match(readResult.content ?? "", /"providerId":"skill_catalog"/);
+    assert.match(
+      readResult.content ?? "",
+      /"resourceProviderId":"skill_catalog"/
+    );
     const mineResult = toolResult("call_mine");
     assert.equal(mineResult.metadata?.toolResultStatus, "running");
     assert.equal(
