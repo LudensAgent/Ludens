@@ -437,7 +437,7 @@ describe("console shell", () => {
     expect(container.textContent).toContain("已连接");
   });
 
-  it("cycles the theme preference between system, light, and dark", async () => {
+  it("cycles the theme preference between light, dark, and system", async () => {
     localStorage.removeItem("ludens.console.theme");
     document.documentElement.removeAttribute("data-theme");
     const backend = createBackend((url) =>
@@ -448,11 +448,6 @@ describe("console shell", () => {
     const themeBtn = () =>
       container.querySelector<HTMLButtonElement>('button[aria-label^="外观主题"]');
     expect(themeBtn()).not.toBeNull();
-    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：跟随系统");
-    expect(document.documentElement.getAttribute("data-theme")).toBeNull();
-
-    act(() => themeBtn()!.click());
-    await flush();
     expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：浅色");
     expect(document.documentElement.getAttribute("data-theme")).toBe("light");
 
@@ -465,5 +460,73 @@ describe("console shell", () => {
     await flush();
     expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：跟随系统");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
+
+    act(() => themeBtn()!.click());
+    await flush();
+    expect(themeBtn()!.getAttribute("aria-label")).toBe("外观主题：浅色");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+  });
+
+  it("opens and closes the command palette with Ctrl+K and clears on sign-out", async () => {
+    const previousShowModal = Object.getOwnPropertyDescriptor(
+      HTMLDialogElement.prototype,
+      "showModal"
+    );
+    const previousClose = Object.getOwnPropertyDescriptor(
+      HTMLDialogElement.prototype,
+      "close"
+    );
+    Object.defineProperty(HTMLDialogElement.prototype, "showModal", {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.setAttribute("open", "");
+      },
+    });
+    Object.defineProperty(HTMLDialogElement.prototype, "close", {
+      configurable: true,
+      value(this: HTMLDialogElement) {
+        this.removeAttribute("open");
+      },
+    });
+    try {
+      const backend = createBackend((url) =>
+        url.endsWith("/health") ? healthy() : json(sampleBodyFor(url, "POST"))
+      );
+      backend.auth.signIn("token");
+      await render(backend);
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true })
+        );
+      });
+      await flush();
+
+      const dialog = container.querySelector<HTMLDialogElement>('dialog[aria-label="命令面板"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.textContent).toContain("审计日志");
+
+      // Signing out resets commandOpen so re-login starts closed.
+      act(() => {
+        backend.auth.signOut();
+      });
+      await flush();
+      act(() => {
+        backend.auth.signIn("token-2");
+      });
+      await flush();
+      expect(container.querySelector('dialog[aria-label="命令面板"]')).toBeNull();
+    } finally {
+      if (previousShowModal === undefined) {
+        delete (HTMLDialogElement.prototype as { showModal?: unknown }).showModal;
+      } else {
+        Object.defineProperty(HTMLDialogElement.prototype, "showModal", previousShowModal);
+      }
+      if (previousClose === undefined) {
+        delete (HTMLDialogElement.prototype as { close?: unknown }).close;
+      } else {
+        Object.defineProperty(HTMLDialogElement.prototype, "close", previousClose);
+      }
+    }
   });
 });

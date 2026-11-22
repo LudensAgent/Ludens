@@ -27,6 +27,18 @@ import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
 import {
+  IconBrain,
+  IconCpu,
+  IconPlus,
+  IconPuzzle,
+  IconRefresh,
+  IconShield,
+  IconTrash,
+  IconUserCog,
+  IconZap,
+} from "@ludens/console/icons";
+import { useToast } from "@ludens/console/toast";
+import {
   Badge,
   EmptyState,
   ErrorNote,
@@ -64,6 +76,7 @@ function LifecycleResult({
 
 export function AdaptersPage({ packageId }: { packageId?: string }) {
   const { api, stream } = useConsole();
+  const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
   const [dialog, setDialog] = useState<AdapterDialog | null>(null);
   const [plan, setPlan] = useState<PlanOutcomeView | undefined>(undefined);
@@ -191,6 +204,7 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
           packageId: selectedId,
         });
       }
+      toast.push(`已提交 ${lifecycleOperationLabel(kind)} 请求`, "info");
     }
   };
 
@@ -218,7 +232,12 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       <PageHeader
         title="适配器"
         description="查看游戏包、知识资产和生命周期。安装不等于授权；授予仍按 Session 配置。"
-        actions={<button className="button" type="button" onClick={() => { catalog.reload(); sessions.reload(); }} disabled={catalog.loading}>刷新</button>}
+        actions={
+          <button className="button sm" type="button" onClick={() => { catalog.reload(); sessions.reload(); }} disabled={catalog.loading}>
+            <IconRefresh size={14} />
+            <span>刷新</span>
+          </button>
+        }
       />
       {(gateBlocked || operationRunning) && (
         <p className="note" role="status">
@@ -231,7 +250,10 @@ export function AdaptersPage({ packageId }: { packageId?: string }) {
       <div className={styles.split}>
         <section className={`panel ${styles.section}`} aria-label="游戏包目录">
           <header className={styles.panelHeader}>
-            <h2>游戏包目录</h2>
+            <div className={styles.panelTitle}>
+              <IconPuzzle size={15} className={styles.panelIcon} />
+              <h2>游戏包目录</h2>
+            </div>
             <Badge>{entries.length} 个</Badge>
           </header>
           {entries.length > 3 && (
@@ -529,12 +551,23 @@ export function ModelsPage() {
       <PageHeader
         title="模型"
         description="配置 Agent 心智使用的模型 Provider。密钥只显示掩码。"
-        actions={<button className="button primary" type="button" onClick={() => { setCreating(true); setSelectedId(undefined); }}>添加 Provider</button>}
+        actions={
+          <button className="button primary sm" type="button" onClick={() => { setCreating(true); setSelectedId(undefined); }}>
+            <IconPlus size={14} />
+            <span>添加 Provider</span>
+          </button>
+        }
       />
       {providers.error !== undefined && <ErrorNote error={providers.error} />}
       <div className={styles.split}>
         <section className={`panel ${styles.section}`} aria-label="Provider 列表">
-          <header className={styles.panelHeader}><h2>Provider</h2><Badge>{list.length} 个</Badge></header>
+          <header className={styles.panelHeader}>
+            <div className={styles.panelTitle}>
+              <IconCpu size={15} className={styles.panelIcon} />
+              <h2>Provider</h2>
+            </div>
+            <Badge>{list.length} 个</Badge>
+          </header>
           {providers.loading && providers.data === undefined ? (
             <Loading label="正在读取 Provider…" />
           ) : list.length === 0 ? (
@@ -600,6 +633,7 @@ function ProviderForm({
   readonly onReload: () => void;
 }) {
   const { api } = useConsole();
+  const toast = useToast();
   const creating = provider === undefined;
   const [providerId, setProviderId] = useState(provider?.providerId ?? "");
   const [kind, setKind] = useState<"openai-compatible" | "deepseek">(provider?.kind ?? "openai-compatible");
@@ -652,6 +686,7 @@ function ProviderForm({
     if (saved !== undefined) {
       setApiKey("");
       setNotice("已保存。");
+      toast.push(`Provider ${saved.providerId} 已保存`, "positive");
       onSaved(saved);
     }
   };
@@ -671,6 +706,7 @@ function ProviderForm({
     const result = await remove.run(() => api.deleteProvider(provider.providerId, provider.revision));
     if (result !== undefined) {
       setConfirmDelete(false);
+      toast.push(`已删除 Provider ${provider.providerId}`, "info");
       onDeleted();
     }
   };
@@ -709,7 +745,12 @@ function ProviderForm({
       </div>
       <div className="toolbar">
         <button className="button primary" type="submit" disabled={save.busy}>{save.busy ? "保存中…" : "保存"}</button>
-        {!creating && <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>删除</button>}
+        {!creating && (
+          <button className="button danger" type="button" onClick={() => setConfirmDelete(true)}>
+            <IconTrash size={13} />
+            <span>删除</span>
+          </button>
+        )}
       </div>
       <ErrorNote error={save.error} />
       {isApiError(save.error) && save.error.code === "revision_conflict" && (
@@ -800,13 +841,21 @@ export function ProfilesPage({ profileId }: { profileId?: string }) {
       <PageHeader
         title="档案"
         description="管理人格、记忆作用域和两套心智。Agent 会根据需要自行请求切换。"
-        actions={<a className="button primary" href="#/profiles/new">新建档案</a>}
+        actions={
+          <a className="button primary sm" href="#/profiles/new">
+            <IconPlus size={14} />
+            <span>新建档案</span>
+          </a>
+        }
       />
       {profiles.error !== undefined && <ErrorNote error={profiles.error} />}
       <div className={styles.split}>
         <section className={`panel ${styles.section}`} aria-label="Agent 档案列表">
           <header className={styles.panelHeader}>
-            <h2>档案列表</h2>
+            <div className={styles.panelTitle}>
+              <IconUserCog size={15} className={styles.panelIcon} />
+              <h2>档案列表</h2>
+            </div>
             <Badge>{list.length} 个</Badge>
           </header>
           {profiles.loading && profiles.data === undefined ? (
@@ -897,6 +946,7 @@ function ProfileForm({
   readonly onDeleted: () => void;
 }) {
   const { api } = useConsole();
+  const toast = useToast();
   const creating = profile === undefined;
   const [profileId, setProfileId] = useState(profile?.profileId ?? "");
   const [displayName, setDisplayName] = useState(profile?.displayName ?? "");
@@ -968,6 +1018,7 @@ function ProfileForm({
     );
     if (saved !== undefined) {
       setNotice("已保存。修改人格在新建或重启 Session 后生效。");
+      toast.push(`档案 ${saved.displayName} 已保存`, "positive");
       onSaved();
       if (creating) window.location.hash = `#/profiles/${encodeURIComponent(saved.profileId)}`;
     }
@@ -978,6 +1029,7 @@ function ProfileForm({
     const result = await remove.run(() => api.deleteProfile(profile.profileId, profile.revision));
     if (result !== undefined) {
       setConfirmDelete(false);
+      toast.push(`已删除档案 ${profile.displayName}`, "info");
       onDeleted();
     }
   };
@@ -1054,8 +1106,12 @@ function ProfileForm({
           const model = mind === "fast" ? fastModel : deepModel;
           const setModel = mind === "fast" ? setFastModel : setDeepModel;
           return (
-            <fieldset key={mind} className={`panel ${styles.section} ${styles.mind}`}>
-              <legend>{label} <span className="mono muted">{mind}</span></legend>
+            <fieldset key={mind} className={`panel ${styles.section} ${styles.mind}`} data-mind={mind}>
+              <legend>
+                {mind === "fast" ? <IconZap size={14} className={styles.panelIcon} /> : <IconBrain size={14} className={styles.panelIcon} />}
+                <span>{label}</span>
+                <span className="mono muted">{mind}</span>
+              </legend>
               <label className="field">模型 ID
                 <input required name={`model-${mind}`} value={model} onChange={(event) => setModel(event.currentTarget.value)} placeholder="model-id" />
               </label>
@@ -1148,11 +1204,19 @@ export function AuditPage() {
       <PageHeader
         title="审计"
         description="按时间查看操作员动作、脱敏参数和结果。"
-        actions={<button className="button" type="button" onClick={first.reload} disabled={first.loading}>刷新</button>}
+        actions={
+          <button className="button sm" type="button" onClick={first.reload} disabled={first.loading}>
+            <IconRefresh size={14} />
+            <span>刷新</span>
+          </button>
+        }
       />
       <section className={`panel ${styles.section}`} aria-label="审计记录">
         <header className={styles.panelHeader}>
-          <h2>操作记录</h2>
+          <div className={styles.panelTitle}>
+            <IconShield size={15} className={styles.panelIcon} />
+            <h2>操作记录</h2>
+          </div>
           <Badge>{ordered.length} 条</Badge>
         </header>
         {ordered.length > 0 && (

@@ -20,6 +20,8 @@ import {
   worldKeyError,
 } from "@ludens/console/pages/session-draft";
 import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
+import { IconArrowLeft, IconCheck, IconPlay } from "@ludens/console/icons";
+import { useToast } from "@ludens/console/toast";
 import { Badge, PageHeader } from "@ludens/console/ui";
 import styles from "./sessions.module.css";
 
@@ -47,6 +49,7 @@ function FieldError({
 
 export function NewSessionPage() {
   const { api } = useConsole();
+  const toast = useToast();
   const [step, setStep] = useState(0);
   const [profileId, setProfileId] = useState("");
   const [packageId, setPackageId] = useState("");
@@ -281,6 +284,7 @@ export function NewSessionPage() {
     try {
       await api.startSession(key);
       setStarted(true);
+      toast.push(`Session ${key} 已启动`, "positive");
     } catch (error) {
       // The start request may have been accepted before the response was
       // lost. Re-read the committed state before reporting a failure.
@@ -324,6 +328,7 @@ export function NewSessionPage() {
     setCreated(state);
     setStarted(false);
     setStartError(undefined);
+    toast.push(`Session ${state.sessionKey} 已创建`, "positive");
     window.history.replaceState(
       null,
       "",
@@ -335,7 +340,10 @@ export function NewSessionPage() {
   if (restoring) {
     return (
       <div className="stack">
-        <a className={styles.back} href="#/sessions">← Session 列表</a>
+        <a className={styles.back} href="#/sessions">
+          <IconArrowLeft size={13} />
+          <span>Session 列表</span>
+        </a>
         <PageHeader title="正在恢复 Session" description={restoredKey} />
         <section className={`panel stack ${styles.wizard}`} aria-label="恢复结果">
           {restoreError === undefined ? (
@@ -364,7 +372,10 @@ export function NewSessionPage() {
   if (created !== undefined) {
     return (
       <div className="stack">
-        <a className={styles.back} href="#/sessions">← Session 列表</a>
+        <a className={styles.back} href="#/sessions">
+          <IconArrowLeft size={13} />
+          <span>Session 列表</span>
+        </a>
         <PageHeader title="Session 已创建" description={created.sessionKey} />
         <section className={`panel stack ${styles.wizard}`} aria-label="创建结果">
           <div className={styles.sectionHead}>
@@ -416,7 +427,12 @@ export function NewSessionPage() {
   return (
     <div className="stack view-enter">
       <PageHeader
-        eyebrow={<a className={styles.back} href="#/sessions">← Session 列表</a>}
+        eyebrow={
+          <a className={styles.back} href="#/sessions">
+            <IconArrowLeft size={13} />
+            <span>Session 列表</span>
+          </a>
+        }
         title="新建 Session"
         description="选择档案、连接世界并设置运行约束。"
       />
@@ -435,7 +451,7 @@ export function NewSessionPage() {
                   setErrors({});
                 }}
               >
-                <span>✓</span>
+                <span><IconCheck size={12} /></span>
                 {label}
               </button>
             ) : (
@@ -740,7 +756,8 @@ export function NewSessionPage() {
                 {create.busy ? "创建中…" : "仅创建"}
               </button>
               <button className="button primary" type="button" disabled={create.busy} onClick={() => void submit(true)}>
-                {create.busy ? "创建中…" : "创建并启动"}
+                <IconPlay size={13} />
+                <span>{create.busy ? "创建中…" : "创建并启动"}</span>
               </button>
             </>
           )}

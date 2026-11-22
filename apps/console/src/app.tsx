@@ -4,6 +4,7 @@ import {
   useMemo,
   useState,
   useSyncExternalStore,
+  type ComponentType,
 } from "react";
 import {
   createApiClient,
@@ -13,12 +14,30 @@ import {
 import { describeApiError } from "@ludens/console/api/errors";
 import { authStore } from "@ludens/console/auth/session";
 import type { AuthStore } from "@ludens/console/auth/store";
+import { CommandPalette } from "@ludens/console/command-palette";
 import {
   ConsoleProvider,
   useConsole,
   type ConsoleServices,
 } from "@ludens/console/console-context";
 import { t, type MessageKey } from "@ludens/console/i18n";
+import {
+  IconActivity,
+  IconChevronRight,
+  IconCpu,
+  IconDashboard,
+  IconLogOut,
+  IconMonitor,
+  IconMoon,
+  IconPanelLeft,
+  IconPlus,
+  IconPuzzle,
+  IconSearch,
+  IconShield,
+  IconSun,
+  IconUserCog,
+  type IconProps,
+} from "@ludens/console/icons";
 import { AuditPage, AdaptersPage, ModelsPage, ProfilesPage } from "@ludens/console/pages/management";
 import { LoginPage } from "@ludens/console/pages/login";
 import { OverviewPage } from "@ludens/console/pages/overview";
@@ -26,21 +45,34 @@ import { NewSessionPage, SessionPage, SessionsPage } from "@ludens/console/pages
 import { resolveView, type View } from "@ludens/console/routing";
 import { createStreamStore, type StreamStatus, type StreamStore } from "@ludens/console/stream/store";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
+import { ToastProvider } from "@ludens/console/toast";
 import { PageHeader } from "@ludens/console/ui";
 import logoUrl from "./assets/logo.svg";
 import styles from "./app.module.css";
 
-const menu = [
-  { page: "overview", labelKey: "nav.overview", icon: styles.dashboard },
-  { page: "sessions", labelKey: "nav.sessions", icon: styles.sessions },
-  { page: "adapters", labelKey: "nav.adapters", icon: styles.adapters },
-  { page: "models", labelKey: "nav.models", icon: styles.models },
-  { page: "profiles", labelKey: "nav.profiles", icon: styles.profiles },
-  { page: "audit", labelKey: "nav.audit", icon: styles.audit },
-] as const satisfies readonly {
+interface NavItem {
   readonly page: View["page"];
   readonly labelKey: MessageKey;
-  readonly icon: string;
+  readonly group: "observe" | "configure" | "system";
+  readonly Icon: ComponentType<IconProps>;
+}
+
+const menu: readonly NavItem[] = [
+  { page: "overview", labelKey: "nav.overview", group: "observe", Icon: IconDashboard },
+  { page: "sessions", labelKey: "nav.sessions", group: "observe", Icon: IconActivity },
+  { page: "adapters", labelKey: "nav.adapters", group: "configure", Icon: IconPuzzle },
+  { page: "models", labelKey: "nav.models", group: "configure", Icon: IconCpu },
+  { page: "profiles", labelKey: "nav.profiles", group: "configure", Icon: IconUserCog },
+  { page: "audit", labelKey: "nav.audit", group: "system", Icon: IconShield },
+];
+
+const NAV_GROUPS = [
+  { id: "observe", labelKey: "nav.group.observe" },
+  { id: "configure", labelKey: "nav.group.configure" },
+  { id: "system", labelKey: "nav.group.system" },
+] as const satisfies readonly {
+  readonly id: NavItem["group"];
+  readonly labelKey: MessageKey;
 }[];
 
 const streamLabels: Readonly<Record<StreamStatus, MessageKey>> = {
@@ -53,19 +85,20 @@ const streamLabels: Readonly<Record<StreamStatus, MessageKey>> = {
   failed: "connection.failed",
 };
 
-type ThemePreference = "system" | "light" | "dark";
+type ThemePreference = "light" | "dark" | "system";
 const THEME_STORAGE_KEY = "ludens.console.theme";
-const THEME_ORDER: readonly ThemePreference[] = ["system", "light", "dark"];
+const THEME_ORDER: readonly ThemePreference[] = ["light", "dark", "system"];
 const THEME_LABELS: Readonly<Record<ThemePreference, MessageKey>> = {
-  system: "theme.system",
   light: "theme.light",
   dark: "theme.dark",
+  system: "theme.system",
 };
-const THEME_GLYPHS: Readonly<Record<ThemePreference, string>> = {
-  system: "◐",
-  light: "☀",
-  dark: "☾",
-};
+
+function ThemeIcon({ theme }: { readonly theme: ThemePreference }) {
+  if (theme === "dark") return <IconMoon size={14} />;
+  if (theme === "system") return <IconMonitor size={14} />;
+  return <IconSun size={14} />;
+}
 
 function readTheme(): ThemePreference {
   try {
@@ -76,7 +109,7 @@ function readTheme(): ThemePreference {
   } catch {
     // Ignore restricted storage environments.
   }
-  return "system";
+  return "light";
 }
 
 function applyTheme(preference: ThemePreference): void {
@@ -135,15 +168,56 @@ function ConnectionStatus() {
 function Brand() {
   return (
     <a className={styles.brand} href="#/overview" aria-label="Ludens 总览">
-      <img className={styles.logo} src={logoUrl} width={32} height={32} alt="" />
-      <span className={`${styles.wordmark} ${styles.railText}`}>Ludens</span>
+      <img className={styles.logo} src={logoUrl} width={28} height={28} alt="" />
+      <span className={`${styles.brandCopy} ${styles.railText}`}>
+        <span className={styles.wordmark}>Ludens</span>
+        <span className={styles.brandSub}>{t("topbar.brandSub")}</span>
+      </span>
     </a>
   );
 }
 
 function pageTitle(view: View): string | undefined {
-  const item = menu.find(candidate => candidate.page === view.page);
+  const item = menu.find((candidate) => candidate.page === view.page);
   return item === undefined ? undefined : t(item.labelKey);
+}
+
+function breadcrumbTrail(view: View): readonly { readonly label: string; readonly href?: string }[] {
+  switch (view.page) {
+    case "overview":
+      return [{ label: t("nav.overview") }];
+    case "sessions":
+      if (view.id === "new") {
+        return [
+          { label: t("nav.sessions"), href: "#/sessions" },
+          { label: t("nav.newSession") },
+        ];
+      }
+      if (view.id !== undefined) {
+        return [
+          { label: t("nav.sessions"), href: "#/sessions" },
+          { label: view.id },
+        ];
+      }
+      return [{ label: t("nav.sessions") }];
+    case "adapters":
+      return view.id === undefined
+        ? [{ label: t("nav.adapters") }]
+        : [{ label: t("nav.adapters"), href: "#/adapters" }, { label: view.id }];
+    case "models":
+      return [{ label: t("nav.models") }];
+    case "profiles":
+      return view.id === undefined
+        ? [{ label: t("nav.profiles") }]
+        : [
+            { label: t("nav.profiles"), href: "#/profiles" },
+            { label: view.id === "new" ? t("nav.newProfile") : view.id },
+          ];
+    case "audit":
+      return [{ label: t("nav.audit") }];
+    default:
+      return [{ label: t("notFound.title") }];
+  }
 }
 
 function signedInContent(view: View) {
@@ -191,9 +265,11 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [probeAttempt, setProbeAttempt] = useState(0);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(readTheme);
   const view = resolveView(hash);
   const label = pageTitle(view);
+  const crumbs = breadcrumbTrail(view);
   const railToggleLabel = t(railCollapsed ? "nav.expandRail" : "nav.collapseRail");
   const modeLabel = t(authSnapshot.kind === "local" ? "mode.local" : "mode.token");
   const signedIn =
@@ -208,12 +284,36 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
     }
   }, [theme]);
 
-  const cycleTheme = () => {
+  const cycleTheme = useCallback(() => {
     setTheme((current) => {
       const nextIndex = (THEME_ORDER.indexOf(current) + 1) % THEME_ORDER.length;
-      return THEME_ORDER[nextIndex] ?? "system";
+      return THEME_ORDER[nextIndex] ?? "light";
     });
-  };
+  }, []);
+
+  const toggleRail = useCallback(() => {
+    setRailCollapsed((collapsed) => !collapsed);
+  }, []);
+
+  const closeCommand = useCallback(() => {
+    setCommandOpen(false);
+  }, []);
+
+  // Global Cmd/Ctrl+K shortcut for Command Palette; reset if signed out.
+  useEffect(() => {
+    if (!signedIn) {
+      setCommandOpen(false);
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCommandOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [signedIn]);
 
   useEffect(() => {
     document.title = label ? `${label} · Ludens` : t("notFound.title");
@@ -307,10 +407,14 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
       <ConsoleProvider services={services}>
         <div className={styles.gate}>
           <section className={`panel ${styles.gateCard}`} aria-live="polite">
-            <h1>{t("gate.title")}</h1>
-            {probeError === null ? (
-              <p className="muted">{t("gate.checking")}</p>
-            ) : (
+            <div className={styles.gateBrand}>
+              <img className={styles.logo} src={logoUrl} width={34} height={34} alt="" />
+              <div>
+                <h1>{t("gate.title")}</h1>
+                {probeError === null && <p className="muted">{t("gate.checking")}</p>}
+              </div>
+            </div>
+            {probeError !== null && (
               <>
                 <p className="note" role="alert">{probeError}</p>
                 <button
@@ -341,76 +445,138 @@ export function ConsoleApp({ backend }: { backend: ConsoleBackend }) {
 
   return (
     <ConsoleProvider services={services}>
-      <div
-        className={styles.shell}
-        data-collapsed={railCollapsed ? "true" : undefined}
-      >
-        <aside id="console-sidebar" className={styles.sidebar}>
-          <div className={styles.sidebarHead}>
-            <Brand />
-            <button
-              type="button"
-              className={styles.railToggle}
-              aria-controls="console-sidebar"
-              aria-expanded={!railCollapsed}
-              aria-label={railToggleLabel}
-              title={railToggleLabel}
-              onClick={() => setRailCollapsed((collapsed) => !collapsed)}
-            >
-              <span className={styles.railToggleIcon} aria-hidden="true" />
-            </button>
-          </div>
-          <nav className={styles.navigation} aria-label={t("nav.label")}>
-            {menu.map(item => (
-              <a
-                key={item.page}
-                href={`#/${item.page}`}
-                aria-current={view.page === item.page ? "page" : undefined}
-                className={styles.navLink}
-                title={railCollapsed ? t(item.labelKey) : undefined}
-              >
-                <span className={`${styles.icon} ${item.icon}`} aria-hidden="true" />
-                <span className={styles.navLabel}>{t(item.labelKey)}</span>
-              </a>
-            ))}
-          </nav>
-          <footer className={styles.sidebarFooter}>
-            <ConnectionStatus />
-            <p className={`muted ${styles.modeLine}`} title={modeLabel}>
-              <span className={styles.railText}>{modeLabel}</span>
-            </p>
-            <div className={styles.footerActions}>
+      <ToastProvider>
+        <div
+          className={styles.shell}
+          data-collapsed={railCollapsed ? "true" : undefined}
+        >
+          <aside id="console-sidebar" className={styles.sidebar}>
+            <div className={styles.sidebarHead}>
+              <Brand />
               <button
-                className={`button text ${styles.themeButton}`}
                 type="button"
-                aria-label={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
-                title={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
-                onClick={cycleTheme}
+                className={styles.railToggle}
+                aria-controls="console-sidebar"
+                aria-expanded={!railCollapsed}
+                aria-label={railToggleLabel}
+                title={railToggleLabel}
+                onClick={toggleRail}
               >
-                <span className={styles.themeGlyph} aria-hidden="true">
-                  {THEME_GLYPHS[theme]}
-                </span>
-                <span className={styles.railText}>{t(THEME_LABELS[theme])}</span>
+                <IconPanelLeft size={15} />
               </button>
-              {authSnapshot.kind === "token" && (
-                <button
-                  className="button text"
-                  type="button"
-                  title={railCollapsed ? t("action.signOut") : undefined}
-                  aria-label={t("action.signOut")}
-                  onClick={signOut}
-                >
-                  <span className={styles.railGlyph} aria-hidden="true">⏻</span>
-                  <span className={styles.railText}>{t("action.signOut")}</span>
-                </button>
-              )}
             </div>
-          </footer>
-        </aside>
-        <main className={styles.view} aria-label={label ?? t("nav.content")}>
-          <div className={styles.content}>{signedInContent(view)}</div>
-        </main>
-      </div>
+
+            <nav className={styles.navigation} aria-label={t("nav.label")}>
+              {NAV_GROUPS.map((group) => (
+                <div key={group.id} className={styles.navGroup}>
+                  <span className={`${styles.navGroupTitle} ${styles.railText}`}>
+                    {t(group.labelKey)}
+                  </span>
+                  {menu
+                    .filter((item) => item.group === group.id)
+                    .map(({ page, labelKey, Icon }) => (
+                      <a
+                        key={page}
+                        href={`#/${page}`}
+                        aria-current={view.page === page ? "page" : undefined}
+                        className={styles.navLink}
+                        title={railCollapsed ? t(labelKey) : undefined}
+                      >
+                        <span className={styles.icon} aria-hidden="true">
+                          <Icon size={15} />
+                        </span>
+                        <span className={styles.navLabel}>{t(labelKey)}</span>
+                      </a>
+                    ))}
+                </div>
+              ))}
+            </nav>
+
+            <footer className={styles.sidebarFooter}>
+              <div className={styles.statusCard}>
+                <ConnectionStatus />
+                <p className={`muted ${styles.modeLine}`} title={modeLabel}>
+                  <span className={styles.railText}>{modeLabel}</span>
+                </p>
+              </div>
+              <div className={styles.footerActions}>
+                <button
+                  className={`button text ${styles.themeButton}`}
+                  type="button"
+                  aria-label={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                  title={`${t("theme.label")}：${t(THEME_LABELS[theme])}`}
+                  onClick={cycleTheme}
+                >
+                  <ThemeIcon theme={theme} />
+                  <span className={styles.railText}>{t(THEME_LABELS[theme])}</span>
+                </button>
+                {authSnapshot.kind === "token" && (
+                  <button
+                    className={`button text ${styles.signOutButton}`}
+                    type="button"
+                    title={railCollapsed ? t("action.signOut") : undefined}
+                    aria-label={t("action.signOut")}
+                    onClick={signOut}
+                  >
+                    <IconLogOut size={14} />
+                    <span className={styles.railText}>{t("action.signOut")}</span>
+                  </button>
+                )}
+              </div>
+            </footer>
+          </aside>
+
+          <div className={styles.workspace}>
+            <header className={styles.topbar}>
+              <nav className={styles.breadcrumbs} aria-label={t("topbar.breadcrumb")}>
+                <a className={styles.crumbRoot} href="#/overview">
+                  Ludens
+                </a>
+                {crumbs.map((crumb, index) => (
+                  <span key={`${crumb.label}-${index}`} className={styles.crumbItem}>
+                    <IconChevronRight size={13} className="muted" />
+                    {crumb.href !== undefined ? (
+                      <a href={crumb.href}>{crumb.label}</a>
+                    ) : (
+                      <span className={styles.crumbCurrent}>{crumb.label}</span>
+                    )}
+                  </span>
+                ))}
+              </nav>
+
+              <div className={styles.topbarActions}>
+                <button
+                  type="button"
+                  className={styles.commandTrigger}
+                  onClick={() => setCommandOpen(true)}
+                  aria-label={t("topbar.openCommand")}
+                >
+                  <IconSearch size={14} />
+                  <span className={styles.commandLabel}>{t("topbar.commandPlaceholder")}</span>
+                  <kbd>⌘K</kbd>
+                </button>
+                {!(view.page === "sessions" && view.id === "new") && (
+                  <a className="button primary sm" href="#/sessions/new">
+                    <IconPlus size={14} />
+                    <span>{t("nav.newSession")}</span>
+                  </a>
+                )}
+              </div>
+            </header>
+
+            <main className={styles.view} aria-label={label ?? t("nav.content")}>
+              <div className={styles.content}>{signedInContent(view)}</div>
+            </main>
+          </div>
+        </div>
+
+        <CommandPalette
+          open={commandOpen}
+          onClose={closeCommand}
+          onCycleTheme={cycleTheme}
+          onToggleRail={toggleRail}
+        />
+      </ToastProvider>
     </ConsoleProvider>
   );
 }

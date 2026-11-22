@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useConsole } from "@ludens/console/console-context";
 import { describeApiError } from "@ludens/console/api/errors";
 import { t } from "@ludens/console/i18n";
+import { IconEye, IconEyeOff, IconShield } from "@ludens/console/icons";
 import logoUrl from "../assets/logo.svg";
 import styles from "./login.module.css";
 
@@ -40,8 +41,11 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
       <form className={`panel ${styles.card} view-enter`} onSubmit={submit} autoComplete="off">
         <header className={styles.heading}>
           <div className={styles.brandRow}>
-            <img src={logoUrl} width={30} height={30} alt="" />
-            <p className={styles.eyebrow}>{t("login.eyebrow")}</p>
+            <img className={styles.logo} src={logoUrl} width={34} height={34} alt="" />
+            <div>
+              <p className={styles.eyebrow}>{t("login.eyebrow")}</p>
+              <span className="muted" style={{ fontSize: 11.5 }}>Precision Agent Observatory</span>
+            </div>
           </div>
           <h1>{t("login.title")}</h1>
           <p className="muted">
@@ -57,6 +61,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
               type={showToken ? "text" : "password"}
               autoFocus
               autoComplete="current-password"
+              placeholder="输入控制台 Bearer Token…"
               value={token}
               disabled={busy}
               aria-invalid={error !== null}
@@ -71,6 +76,7 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
               type="button"
               onClick={() => setShowToken((visible) => !visible)}
             >
+              {showToken ? <IconEyeOff size={14} /> : <IconEye size={14} />}
               {showToken ? "隐藏" : "显示"}
             </button>
           </div>
@@ -80,10 +86,13 @@ export function LoginPage({ returnTo }: { returnTo?: string }) {
             {error}
           </p>
         )}
-        <button className="button primary" type="submit" disabled={busy}>
+        <button className={`button primary ${styles.submitBtn}`} type="submit" disabled={busy}>
           {busy ? t("login.busy") : t("login.submit")}
         </button>
-        <p className="muted">{t("login.note")}</p>
+        <p className={styles.securityNote}>
+          <IconShield size={14} />
+          <span>{t("login.note")}</span>
+        </p>
       </form>
     </main>
   );

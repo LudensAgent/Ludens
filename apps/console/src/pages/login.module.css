@@ -4,24 +4,32 @@
   min-height: 100dvh;
   padding: 24px;
   background:
-    radial-gradient(circle at 20% 18%, color-mix(in srgb, var(--accent-soft) 90%, transparent), transparent 46%),
-    radial-gradient(circle at 82% 84%, color-mix(in srgb, var(--positive-soft) 75%, transparent), transparent 44%),
+    radial-gradient(ellipse 62% 45% at 50% -5%, var(--sky-soft), transparent 70%),
+    radial-gradient(ellipse 46% 38% at 88% 96%, color-mix(in srgb, var(--lavender) 14%, transparent), transparent 68%),
     var(--canvas);
 }
 
 .card {
-  width: min(450px, 100%);
+  width: min(440px, 100%);
   display: grid;
-  gap: 16px;
+  gap: 18px;
   padding: 28px;
-  box-shadow: var(--shadow-md);
+  background: var(--panel-elevated);
+  border-color: var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
 }
 
 .brandRow {
   display: flex;
   align-items: center;
-  gap: 9px;
-  margin-bottom: 4px;
+  gap: 11px;
+  margin-bottom: 6px;
+}
+
+.logo {
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.25);
 }
 
 .heading {
@@ -31,15 +39,15 @@
 
 .heading h1 {
   margin: 0;
-  font-size: 1.32rem;
+  font-size: 1.28rem;
 }
 
 .eyebrow {
   margin: 0;
-  color: var(--accent-ink);
-  font-weight: 650;
-  letter-spacing: 0.04em;
-  font-size: 0.8rem;
+  color: var(--ink);
+  font-weight: 680;
+  letter-spacing: -0.01em;
+  font-size: 0.92rem;
 }
 
 .tokenRow {
@@ -52,12 +60,35 @@
   flex: 1 1 auto;
 }
 
+.submitBtn {
+  min-height: 38px;
+  font-size: 13.5px;
+}
+
 .error {
   margin: 0;
   padding: 9px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--critical-dot) 32%, var(--line));
   border-inline-start: 3px solid var(--critical-dot);
   color: var(--critical);
   background: var(--critical-soft);
-  font-size: 13px;
+  font-size: 12.5px;
+}
+
+.securityNote {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.securityNote svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--accent-ink);
 }
