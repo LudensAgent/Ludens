@@ -292,10 +292,18 @@ export function createExecutionNoticeBridge(
     delivery: NoticeDeliveryRecord,
     patch: Partial<NoticeDeliveryRecord>,
     reason: string,
-    retryable: boolean
+    retryable: boolean,
+    options?: { readonly deferred?: boolean }
   ): Promise<ExecutionNoticeDeliveryResult> => {
     const now = clock();
-    const attempts = delivery.attempts + 1;
+    const isDeferred = options?.deferred === true;
+    // Active-run deferrals still record attempt progression for observability,
+    // but never cross `maxAttempts` into permanent abandonment while a Run is
+    // legitimately busy.
+    const attempts = isDeferred
+      ? Math.min(delivery.attempts + 1, Math.max(0, maxAttempts - 1))
+      : delivery.attempts + 1;
+    const retryAt = isDeferred ? now + backoffMs : nextAttemptAt(attempts, now);
     const updated = await persist(
       delivery.notice.executionId,
       delivery.notice.id,
@@ -303,7 +311,7 @@ export function createExecutionNoticeBridge(
         ...patch,
         attempts,
         lastError: reason,
-        nextAttemptAt: nextAttemptAt(attempts, now),
+        nextAttemptAt: retryAt,
       }
     );
     if (updated.kind === "missing") {
@@ -628,7 +636,8 @@ export function createExecutionNoticeBridge(
         processed.deferred
           ? processed.decision.reason
           : "P5 did not consume the notice",
-        true
+        true,
+        { deferred: processed.deferred }
       );
     }
     if (!processed.events.some((item) => item.id === notice.id)) {

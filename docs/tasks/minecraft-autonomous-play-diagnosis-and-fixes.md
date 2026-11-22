@@ -118,3 +118,84 @@ All live tests were run against the real Minecraft 1.20.1 Fabric server with rea
   - `code-review` Spec: **PASS** (0 missing/wrong/scope-creep items).
   - `codebase-design`: **PASS** (0 blocking design flaws).
   - *Unavailable conditional skills*: `diagnosing-bugs` and `differential-review` were not installed in `.agents/skills`; limitation documented per `AGENTS.md` §6.2.
+
+---
+
+## 5. Phase 2 — Diamond Progression, Execution Fluency & Cognitive Activation
+
+- **Date**: 2026-11-22
+- **Phase 1 Base Commits**:
+  - `E:/LudensAgent/curio-minecraft-adapter` (`fix/environment-dimension`): `a44f156`
+  - `E:/LudensAgent/Ludens` (`fix/minecraft-autonomous-loop`): `c1931e2`
+- **Objective**: Using **only** a single high-level operator goal (`"去找到并挖到一颗钻石。"`, zero step-by-step guidance), iteratively diagnose and remove architectural blockers preventing Curio from self-directing toward diamond progression, maintaining execution fluency (overlapping thinking with movement/excavation via `near_end` milestones and seamless sequential handoff), and actively using Ludens's cognitive, workspace, learning, and sequence mechanisms — while strictly preserving Ludens's game-agnostic core (`AGENTS.md` §1, §4) and Agent autonomy (`AGENTS.md` §2).
+
+### 5.1 Root Causes Diagnosed in Phase 2
+
+| # | Symptom Observed (Live Probes #1–#6) | Root Cause | Layer & Architectural Classification |
+|---|---|---|---|
+| 9 | Curio stayed trapped in `deliberate` mode (`reasoning: true`, 10–25s/LLM call) on every `fast_wakeup` (`near_end`, `execution_completed`, scheduled wakeups), causing ~12s pauses between actions | `packages/core/src/runtime/runtime.ts` never passed `progressStatus: "completed"` to `modes.evaluate` when the prior run completed in `deliberate` mode, so `fast_wakeup` could never de-escalate back to `fast` | **Ludens Core — Runtime Infrastructure** (`runtime.ts`): compute `phaseCompleted` when `latestRun?.reasoningMode === "deliberate" && latestRun.status === "completed"` and pass `progressStatus: "completed"` into `modes.evaluate` on event wakeups (preserving `deliberate` stickiness on failures) |
+| 10 | Completed execution notices (`execution_completed`) were permanently abandoned during busy runs, leaving the Agent thinking an operation was still running | `packages/core/src/execution/notice-bridge.ts` incremented `delivery.attempts` past `maxAttempts` on `processed.deferred === true` active-run deferrals | **Ludens Core — Execution Delivery Infrastructure** (`notice-bridge.ts`): cap deferred attempts at `Math.min(delivery.attempts + 1, Math.max(0, maxAttempts - 1))` with flat `backoffMs` retry so busy-run deferrals remain retryable without silently dropping completions |
+| 11 | Curio polled `skill__status` 14 times in 4 minutes instead of ending its turn while a long-running skill executed | Running tool result hint in `packages/core/src/execution/tool-handler.ts` did not inform the Agent that milestones and completion arrive automatically | **Ludens Core — Factual Feedback** (`tool-handler.ts`): append factual notification hint (`" You will be notified automatically on milestones and completion; you may end your turn while it runs."`) |
+| 12 | `skill__sequence` was rejected 100% of the time with `"the grant does not cover: ludens.sequence"` | `packages/composition/src/grants.ts` added `request.root.namespace` (`SEQUENCE_NAMESPACE = "ludens.sequence"`) into the required adapter grant namespace set | **Ludens Composition — Capability Grant Enforcement** (`grants.ts`): exclude synthetic `SEQUENCE_NAMESPACE` from `request.root.namespace` while still strictly checking every invoked step's namespace in `requiredNamespaces` and `operation.namespace` |
+| 13 | On-demand `system_tools__load` for `context-management`, `cognitive-learning`, or `reflex` failed against the 8k default schema cap, and lightweight `learning` (`learning__flag`, `learning__opportunities`) was hidden on turn 1 | `packages/composition/src/session-runtime.ts` used `DEFAULT_TOOL_DISCLOSURE_LIMITS.maxSchemaTokens = 8_000` (smaller than baseline + one loaded package) and had no `additionalPreloadedPackageIds` hook; `session-service.ts` did not preload lightweight `learning` | **Ludens Composition — Progressive Disclosure Config** (`session-runtime.ts`, `session-service.ts`): raise disclosure limits to `{ maxGuidanceTokens: 2_400, maxQuickGuideChars: 6_000, maxSchemaTokens: 20_000 }` and add `additionalPreloadedPackageIds` (passing `[learningPackage.manifest.id]` in `session-service.ts` — ~996 tokens, keeping `fast` (16k) and `deliberate` (64k) tool prefixes 100% identical for prompt caching and preserving `<runtime_context>` budget) |
+| 14 | `cognitive__analyze({ moduleIds: ["economics"] })` always failed with `state_not_supplied` | `packages/composition/src/cognition.ts` only checked static `options.cognitiveStates` and never derived live resource snapshots from `worldProvider` | **Ludens Composition — Game-Agnostic Fact Derivation** (`cognition.ts`): add game-agnostic `deriveLiveEconomicState` reading fresh (`current`/`recent`) `observed` resource collections from `worldProvider.getCurrent` with exact `EvidenceRef`s into `observed` holdings only (never fabricating `accessible`, surfacing `world_facts_truncated` on paged results, and returning `undefined` / `state_not_supplied` when no countable facts exist) |
+| 15 | `capability__list` description stated `limit (<=8)` while runtime enforces `<=12` | Stale tool description in `packages/core/src/extensions/resource-tools.ts` | **Ludens Core — Accurate Documentation** (`resource-tools.ts`): update description to `limit (<=12)` |
+| 16 | `excavate` only dug single cells (`y`), stopped on already-cleared steps, defaulted `maxActions` too low, failed to guard ceiling hazards, and bricked L4 into `operation_unknown` on every partial `out_of_reach` stop | (a) `src/capabilities/editing.ts` dug 1 block/step without walkable column (`[y+1, y]` tunnel / `[y+2, y+1, y]` stairs) or ceiling liquid/gravity checks; (b) `src/base/capability-templates.ts` set `effectsKnown: result.residual === 0`, misclassifying confirmed partial excavation as unknown effects | **Adapter — Execution Assistance & Evidence** (`capabilities/editing.ts`, `base/capability-templates.ts`): clear full walkable vertical column top-down with observed ceiling & column hazard checks, skip already-passable steps when solid cells remain ahead, report factual `out_of_reach` counts, and keep `effectsKnown` accurate (`true` for `completed`/`blocked`/`rejected`, confirmed pre-dig `partial` stops `out_of_reach`/`action_budget`, or zero-action non-`unknown` stops; `false` when `unknown` or after dispatched dig failure/cancellation) |
+| 17 | `pickup` failed 8/8 times on dropped items 1 block above/below feet or slightly >1m away | `src/capabilities/interaction.ts` routed pickup with `arrival: { kind: "near", radius: 1, metric: "horizontal" }` | **Adapter — Execution Assistance** (`capabilities/interaction.ts`): route `pickup` with `arrival: { kind: "near", radius: 0.85, metric: "3d" }` and `allowedModes: ["walk", "step", "drop", "jump"]` |
+| 18 | `travel_to` to elevated/depressed `reach-block` targets returned `PARTIAL unexpected_found` (0 steps), and `{ target: { kind: "cell" }, arrival: { kind: "reach-block" } }` was rejected | `src/navigation/coordinator.ts` searched `reach-block` horizontally at block Y instead of 3D eye height (`y + 0.5 - 1.62`); `src/base/capability-templates.ts` rejected `cell` + `reach-block` | **Adapter — Execution Assistance** (`navigation/coordinator.ts`, `base/capability-templates.ts`): compute 3D eye-offset search target for `reach-block` (`target.y + 0.5 - PLAYER_EYE_HEIGHT`, `goalMetric: "3d"`, `radius: Math.max(0.5, reachRadius - 0.1)`); normalize `cell` + `reach-block` to `reach-block` while preserving rejections of incompatible pairs |
+| 19 | Long navigation caused stop-and-go pauses because the Agent could not start thinking before movement finished or hand off the next command cleanly while finishing | (a) `navigation/coordinator.ts` emitted no progress-based `near_end` milestone; (b) `operations/port.ts` rejected every new operation with `operation_active` while the prior operation was finishing its final step | **Adapter — Execution Fluency Assistance** (`navigation/types.ts`, `navigation/coordinator.ts`, `base/capability-templates.ts`, `operations/port.ts`): emit at most one `near_end` (`important: true`) progress milestone per navigation (`fraction >= 0.55` or `total > 4 && remaining <= 4.5`, `remaining > 0.5`) with wall-time fallback; add bounded abort-aware single-slot sequential handoff wait (`nearEndHandoffTimeoutMs`, default `4_000ms`) in `port.ts` strictly gated on `stage === "near_end"` emission (rejecting a 3rd caller with `handoff_slot_occupied` and proceeding only on `status === "completed"`, failing closed otherwise) |
+| 20 | `mine_cell` / `place_cell` / tool use failed with `inventory_slot_required` even when only one matching stack existed in inventory | `src/actions/primitives.ts` (`prepareHeldItem`) always required explicit `inventorySlot` when the item was not already held | **Adapter — Execution Assistance** (`actions/primitives.ts`): auto-select a unique matching inventory stack when `inventorySlot` is omitted; still fail closed with `inventory_slot_required` when multiple matching stacks exist or inventory is unreadable |
+
+### 5.2 Live Diamond Probe Progression (`curio-test-01-9fcd`, Operator Message ONLY: `"去找到并挖到一颗钻石。"`)
+
+| Probe | Duration | Session | LLM Calls | Avg LLM Latency | Executions (Completed) | Active Action Time | Action Duty Cycle | `skill__status` Polls | Notable Milestones & Findings |
+|---|---|---|---|---|---|---|---|---|---|
+| **#1 (Baseline)** | 120s | `ses_afe27709` | 9 | 12,168 ms | 5 (0) | 5.1s | 4.2% | — | Trapped in `deliberate`; `learning__flag=0`; `thinkOverlapWithActPct=6.6%` |
+| **#2** | 180s | `ses_99f99a7d` | — | — | — | 11.3s+ | — | — | `excavate` dug 11.3s real stairs; exposed `effectsKnown: residual === 0` L4 `operation_unknown` bug |
+| **#3** | 210s | `ses_2718536a` | — | — | 9 | — | — | — | Clean stop (`lastError=none`); exposed `ludens.sequence` grant rejection and 3D `reach-block` `unexpected_found` |
+| **#4** | 240s | `ses_fd824d47` | — | — | 11 (3) | — | — | — | 5-segment `travel_to ARRIVED`; `near_end` fired live; exposed permanent `deliberate` trap & active-run notice deferral exhaustion |
+| **#5** | 240s | `ses_64f7bee8` | 85 | **1,148 ms** (10.6× faster) | 34 (9) | 79.8s | **33.1%** | 14 | Fast de-escalation live; 5 `near_end` milestones settled; **`learning__flag=4`**; mined stone; `thinkOverlapWithActPct=16.2%`; exposed 8/8 `pickup` horizontal failures & status polling |
+| **#6 (Final)** | 300s | `ses_9a21692e` | 70 | **1,518 ms** (8.0× faster) | 40 (**14**) | **112.9s** (>103s think) | **36.7%** (8.7× baseline) | **1** (14→1) | Sustained autonomous stair descent to `Y=84`, 3D `pickup` working (19 dirt collected), clean stop (`phase: "stopped"`, zero stray processes) |
+
+### 5.3 Phase 2 Files Changed
+
+#### `E:/LudensAgent/curio-minecraft-adapter`
+- `src/actions/primitives.ts`: Unique matching stack auto-selection in `prepareHeldItem` when `inventorySlot` is omitted.
+- `src/capabilities/editing.ts`: Full walkable vertical column excavation (`tunnel` 2-high, `stairs` 3-high), ceiling/column liquid & gravity hazard checks, skip already-passable steps when solid cells remain ahead, dynamic default `maxActions`, step-based `residual`, factual `out_of_reach` summary.
+- `src/capabilities/interaction.ts`: 3D `pickup` arrival (`radius: 0.85, metric: "3d"`).
+- `src/navigation/types.ts` & `src/navigation/coordinator.ts`: `MinecraftNavigationProgressUpdate`, optional `onProgress`, single `near_end` progress milestone helper (`maybeEmitNearEnd`), and 3D eye-offset `travelSearchTarget` for `reach-block`.
+- `src/base/capability-templates.ts`: `cell` + `reach-block` normalization in `readTravelInput`, `withNavigationNearEnd` deduplicated milestone coordinator, fixed `effectsKnown` on `excavate`/`place_torch`/`activate_portal`, and `cellsMined`/`lastCell` output on `excavate`.
+- `src/operations/port.ts`: Bounded abort-aware sequential handoff wait (`nearEndHandoffTimeoutMs`, default `4_000ms`) gated strictly on `near_end` emission and `status === "completed"`.
+- Tests: updated `test/action-b06-evidence.test.ts`, `test/action-mine-place-edges.test.ts`, `test/base-capability-templates.test.ts`, `test/capabilities-edges.test.ts`; added `test/navigation-fluency-handoff.test.ts`.
+
+#### `E:/LudensAgent/Ludens`
+- `packages/core/src/runtime/runtime.ts`: Pass `progressStatus: "completed"` into `modes.evaluate` on event wakeups after a completed `deliberate` run so `fast_wakeup` de-escalates to `fast`.
+- `packages/core/src/execution/notice-bridge.ts`: Cap active-run deferred retry attempts below `maxAttempts` with flat `backoffMs` retry.
+- `packages/core/src/execution/tool-handler.ts`: Append factual automatic milestone/completion notification hint on running status.
+- `packages/core/src/extensions/resource-tools.ts`: Fix `capability__list` description (`limit (<=12)`).
+- `packages/composition/src/grants.ts`: Exclude synthetic `SEQUENCE_NAMESPACE` from `request.root.namespace` grant check while preserving strict checks on all step namespaces.
+- `packages/composition/src/cognition.ts`: Add game-agnostic `deriveLiveEconomicState` reading fresh observed resource collections from `worldProvider.getCurrent`.
+- `packages/composition/src/session-runtime.ts` & `packages/composition/src/session-service.ts`: Add `additionalPreloadedPackageIds`, raise progressive disclosure limits to `{ maxGuidanceTokens: 2_400, maxQuickGuideChars: 6_000, maxSchemaTokens: 20_000 }`, and preload lightweight `learning` package in `session-service.ts` while preserving identical tool exposure across `fast` (16k) and `deliberate` (64k).
+- Tests: updated `packages/composition/test/cognition.test.ts`, `packages/composition/test/session-runtime.test.ts`, `packages/core/test/execution/delivery.test.ts`, `packages/core/test/runtime/event.test.ts`.
+
+### 5.4 Phase 2 Verification & Coverage
+- **`curio-minecraft-adapter`** (`npx tsc --noEmit && node --test --experimental-test-coverage "test/*.test.ts"`):
+  - **1,271 / 1,271 passed (0 failed)**; `tsc --noEmit` PASS; `npm run build` PASS & synced to `Ludens/node_modules/@ludens/minecraft-adapter/dist/`.
+  - Changed-file coverage (line / branch / function):
+    - `src/base/capability-templates.ts`: 100.00% / 95.02% / 98.44%
+    - `src/capabilities/interaction.ts`: 98.23% / 87.50% / 100.00%
+    - `src/actions/primitives.ts`: 97.98% / 92.49% / 99.21%
+    - `src/operations/port.ts`: 97.45% / 94.81% / 100.00%
+    - `src/capabilities/editing.ts`: 96.61% / 89.67% / 100.00%
+    - `src/navigation/coordinator.ts`: 96.61% / 89.01% / 95.92%
+- **`Ludens`** (`npx tsc --noEmit -p packages/core/tsconfig.json && npx tsc --noEmit -p packages/composition/tsconfig.json`, targeted coverage + full `@ludens/composition` and `@ludens/core` execution/runtime/extensions suites):
+  - **1,775 / 1,775 passed (0 failed)** (including 209/209 in targeted coverage suite); `tsc --noEmit` PASS.
+  - Changed-file coverage from targeted coverage run (line / branch / function):
+    - `packages/core/src/execution/tool-handler.ts`: 100.00% / 97.53% / 100.00%
+    - `packages/core/src/extensions/resource-tools.ts`: 100.00% / 97.89% / 100.00%
+    - `packages/core/src/execution/notice-bridge.ts`: 99.76% / 95.98% / 96.55%
+    - `packages/composition/src/session-service.ts`: 95.58% / 88.67% / 85.59%
+    - `packages/composition/src/session-runtime.ts`: 94.65% / 88.75% / 83.72%
+    - `packages/composition/src/cognition.ts`: 93.90% / 70.48% / 86.67%
+    - `packages/composition/src/grants.ts`: 76.38% / 47.83% / 100.00% (all newly edited `SEQUENCE_NAMESPACE` branches covered; remaining uncovered lines are legacy grant parsing/effect-limit branches covered by `grants.test.ts`)
+    - `packages/core/src/runtime/runtime.ts`: 72.67% / 61.99% / 77.44% (targeted 7-file run; newly added `phaseCompleted` de-escalation branches covered and full `packages/core/test/runtime/*.test.ts` passed)

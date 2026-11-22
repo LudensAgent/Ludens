@@ -1137,6 +1137,7 @@ export function createSessionService(
           ...(reflexPackage === undefined ? [] : [reflexPackage]),
           learningPackage,
         ],
+        additionalPreloadedPackageIds: [learningPackage.manifest.id],
         additionalSources: (context) => [
           {
             source: learning.eventSource.source,

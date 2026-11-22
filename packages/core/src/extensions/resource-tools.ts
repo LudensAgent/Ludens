@@ -609,7 +609,7 @@ export function createResourceTools(
     {
       name: "capability__list",
       description:
-        "List guides and Skills. Invoke skills via skill__execute({ skill, inputs }), not as standalone tools. Items carry skill (sk_...) and ref (doc_... for resource__read; section \"inputContract\"). Page with limit (<=8) and nextCursor (cur_...). Query matches skill id, description, or exact namespace.",
+        "List guides and Skills. Invoke skills via skill__execute({ skill, inputs }), not as standalone tools. Items carry skill (sk_...) and ref (doc_... for resource__read; section \"inputContract\"). Page with limit (<=12) and nextCursor (cur_...). Query matches skill id, description, or exact namespace.",
       parameters: LIST_PARAMETERS,
       category: "capability",
       executionMode: "immediate",

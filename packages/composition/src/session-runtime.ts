@@ -302,6 +302,8 @@ export interface CreateSessionRuntimeInput {
   readonly additionalResidentToolNames?: readonly string[];
   /** Extra on-demand tool packages merged into the default progressive view. */
   readonly additionalToolPackages?: readonly ToolPackageInput[];
+  /** Extra package ids preloaded into the initial progressive view. */
+  readonly additionalPreloadedPackageIds?: readonly string[];
   /** Extra composition-owned P5 sources appended to the adapter source. */
   readonly additionalSources?: (
     context: MindRuntimeSessionEventContext
@@ -753,6 +755,13 @@ export async function createSessionRuntime(
     worldKey: input.world.worldKey,
     executionBindingKey: deriveExecutionBindingKey(input.binding),
   };
+  const preloadedPackageIds = [
+    ...new Set([
+      "skill-access",
+      "resource-access",
+      ...(input.additionalPreloadedPackageIds ?? []),
+    ]),
+  ];
   const toolPackages =
     input.toolPackages ?? {
       mode: "progressive" as const,
@@ -762,10 +771,17 @@ export async function createSessionRuntime(
         createSkillToolPackage(),
         ...(input.additionalToolPackages ?? []),
       ],
-      // The Skill and resource access quick guides explain resident tool usage
-      // (capability__list -> skill__execute, resource__query including spatial
-      // when available, and resource__read with short handles).
-      preloadedPackageIds: ["skill-access", "resource-access"],
+      // Preload baseline skill/resource packages plus lightweight caller-supplied
+      // packages while keeping fast (16k) and deliberate (64k) tool exposures
+      // identical for prompt-cache stability. Raise schema/guidance limits so
+      // on-demand system_tools__load of context-management, cognitive-learning,
+      // or reflex succeeds without hitting the 8k default cap.
+      preloadedPackageIds,
+      limits: {
+        maxGuidanceTokens: 2_400,
+        maxQuickGuideChars: 6_000,
+        maxSchemaTokens: 20_000,
+      },
       residentToolNames: [
         "skill__execute",
         "skill__sequence",
