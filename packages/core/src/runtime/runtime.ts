@@ -5344,6 +5344,11 @@ export function createMindRuntimeInst(
           }
           recentFailures += 1;
         }
+        const latestRun = runs[runs.length - 1];
+        const phaseCompleted =
+          latestRun !== undefined &&
+          latestRun.reasoningMode === "deliberate" &&
+          latestRun.status === "completed";
 
         const existingTurn = input.wakeup?.existingTurn;
         const suggestedMode = input.wakeup?.suggestedMode;
@@ -5460,6 +5465,7 @@ export function createMindRuntimeInst(
             currentMode: mode,
             trigger: input.trigger,
             recentFailures,
+            ...(phaseCompleted ? { progressStatus: "completed" as const } : {}),
             suggestedMode,
             suggestionSource: "event",
             ...(suggestionReason === undefined

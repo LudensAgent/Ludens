@@ -169,7 +169,7 @@ function runningResult(
   const statusHint =
     statusToolName === undefined
       ? ""
-      : ` Check progress with ${statusToolName}({ executionId: "${executionId}" }).`;
+      : ` Check progress with ${statusToolName}({ executionId: "${executionId}" }). You will be notified automatically on milestones and completion; you may end your turn while it runs.`;
   return {
     status: "running",
     content: `Execution ${executionId} is ${status}. ${summary}${statusHint}`,

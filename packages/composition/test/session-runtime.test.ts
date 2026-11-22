@@ -821,4 +821,156 @@ describe("createSessionRuntime", () => {
       { ...WORLD, generation: "default" }
     );
   });
+
+  it("allows synthetic SEQUENCE_NAMESPACE in session grants while still denying ungranted step namespaces", async () => {
+    const { createSessionGrantAuthority } = await import("@ludens/composition/grants");
+    const { SEQUENCE_NAMESPACE } = await import("@ludens/capabilities/resolution");
+    const authority = createSessionGrantAuthority(
+      [{ grantRef: "grant-seq", allowedNamespaces: ["gridworld"] }],
+      "ses-seq"
+    );
+    const allowed = await authority.check({
+      grantRef: "grant-seq",
+      sessionId: "ses-seq",
+      root: {
+        namespace: SEQUENCE_NAMESPACE,
+        skillId: "seq-1",
+        version: "1",
+        contentHash: "sha256:abc",
+      },
+      requiredNamespaces: ["gridworld"],
+    });
+    assert.equal(allowed.allowed, true);
+
+    const denied = await authority.check({
+      grantRef: "grant-seq",
+      sessionId: "ses-seq",
+      root: {
+        namespace: SEQUENCE_NAMESPACE,
+        skillId: "seq-2",
+        version: "1",
+        contentHash: "sha256:def",
+      },
+      requiredNamespaces: ["gridworld", "forbidden.ns"],
+    });
+    assert.equal(denied.allowed, false);
+  });
+
+  it("preloads additionalPreloadedPackageIds on turn 1 and admits on-demand context/cognitive loads above 8k schema tokens", async () => {
+    await withRuntime(async (input) => {
+      const seenByCall: string[][] = [];
+      const contextStateMod = await import("@ludens/core/context-state");
+      const workspaceStore = contextStateMod.createWorkingContextStore({
+        persistence: contextStateMod.createInMemoryWorkingContextPersistence(),
+      });
+      const extraTool = {
+        name: "extra__note",
+        description: "Record a test note",
+        parameters: { type: "object", properties: {} },
+        category: "information" as const,
+        executionMode: "immediate" as const,
+        sideEffect: "none" as const,
+        availability: "available" as const,
+        version: "1.0.0",
+        permissions: [],
+        async handler() {
+          return { status: "completed" as const, content: "ok" };
+        },
+      };
+      const extraPackage = {
+        manifest: {
+          id: "extra-notes",
+          version: "1.0.0",
+          title: "Extra notes",
+          description: "Test extra package",
+          tags: ["test"],
+          toolNames: ["extra__note"],
+          quickGuide: "Use extra__note for test notes.",
+          documents: [],
+        },
+        documents: [],
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: buildReasoningProfiles({
+          provider: "fake",
+          models: { fast: "fast-model", deliberate: "deliberate-model" },
+          fast: {
+            ...DEFAULT_FAST_REASONING_TEMPLATE,
+            maxModelCalls: 3,
+            context: {
+              ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+              budget: {
+                ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+                maxInputTokens: 32_000,
+              },
+            },
+          },
+          deliberate: {
+            ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+            maxModelCalls: 3,
+          },
+        }),
+        additionalTools: [extraTool],
+        additionalToolPackages: [extraPackage],
+        additionalPreloadedPackageIds: ["extra-notes"],
+        contextState: {
+          enabled: true,
+          workspace: { store: workspaceStore },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            seenByCall.push((request.tools ?? []).map((tool) => tool.name));
+            if (seenByCall.length === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "load-ws",
+                    name: "system_tools__load",
+                    arguments: { packageId: "context-management" },
+                  },
+                  {
+                    id: "load-cog",
+                    name: "system_tools__load",
+                    arguments: { packageId: "cognitive-learning" },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "ok",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "check progressive packages" },
+        });
+        assert.equal(seenByCall.length, 2);
+        assert.ok(
+          seenByCall[0]?.includes("extra__note"),
+          `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`
+        );
+        for (const toolName of [
+          "context__workspace",
+          "context__commit",
+          "cognitive__analyze",
+          "learning__propose",
+        ]) {
+          assert.ok(
+            seenByCall[1]?.includes(toolName),
+            `call 2 missing on-demand ${toolName} in ${seenByCall[1]?.join(",")}`
+          );
+        }
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

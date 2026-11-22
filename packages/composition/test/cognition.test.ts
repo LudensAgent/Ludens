@@ -604,4 +604,208 @@ describe("createCognitionLayer", () => {
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it("derives live game-agnostic economic state from fresh observed facts and excludes stale or inferred facts without fabricating accessibility", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-econ-"));
+    let now = 1_000;
+    const stores = await createDeploymentStores({
+      dataDir,
+      clock: () => now,
+    });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: { seed: 0, tokenCount: 1 },
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    try {
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "profile-econ",
+        partition: "shared",
+        stores,
+        host,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "profile-econ" },
+        world: WORLD,
+        environment: environment(),
+        clock: () => now,
+      });
+      assert.ok(layer.worldProvider !== undefined);
+      const analyze = layer.tools.find((tool) => tool.name === "cognitive__analyze");
+      assert.ok(analyze !== undefined);
+
+      // Empty world reports state_not_supplied honestly.
+      const emptyRes = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics"],
+          inputRefs: [],
+          topic: "holdings",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(emptyRes.status, "completed");
+      assert.match(emptyRes.content, /state_not_supplied/);
+
+      // Ingest an early entity observation that will degrade to stale after 73 min.
+      const worldRef = {
+        worldId: WORLD.worldId,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        gameId: "gridworld",
+      };
+      await layer.worldProvider.ingest(
+        {
+          world: worldRef,
+          cursor: "c0",
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-stale-inv",
+              world: worldRef,
+              subject: {
+                kind: "entity",
+                worldId: WORLD.worldId,
+                entityId: "entity:stale",
+              },
+              property: { namespace: "game", name: "inventory" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "direct_observation",
+                recordedAt: now,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "inventory.v1",
+                value: { items: [{ name: "stale_gem", count: 99 }] },
+              },
+            },
+          ],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+
+      // Advance 73 min so entity:stale degrades to stale, then ingest fresh observed
+      // and non-observed (inferred) facts.
+      now = 4_381_000;
+      await layer.worldProvider.ingest(
+        {
+          world: worldRef,
+          cursor: "c1",
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-inv-arr",
+              world: worldRef,
+              subject: {
+                kind: "entity",
+                worldId: WORLD.worldId,
+                entityId: "self",
+              },
+              property: { namespace: "game", name: "inventory" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "direct_observation",
+                recordedAt: now,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "inventory.v1",
+                value: {
+                  items: [
+                    { name: "ore", count: 3 },
+                    { name: "ore", count: 2 },
+                    { resource: "fuel", amount: 8 },
+                  ],
+                },
+              },
+            },
+            {
+              kind: "assertion",
+              observationId: "obs-stock-map",
+              world: worldRef,
+              subject: {
+                kind: "object",
+                worldId: WORLD.worldId,
+                objectId: "depot-1",
+              },
+              property: { namespace: "game", name: "stock" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "direct_observation",
+                recordedAt: now,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "stock.v1",
+                value: { alloy: 4 },
+              },
+            },
+            {
+              kind: "assertion",
+              observationId: "obs-inferred-stock",
+              world: worldRef,
+              subject: {
+                kind: "object",
+                worldId: WORLD.worldId,
+                objectId: "depot-2",
+              },
+              property: { namespace: "game", name: "stock" },
+              origin: "inferred",
+              assertedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "model_inference",
+                recordedAt: now,
+                sourceId: "agent",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "stock.v1",
+                value: { guessed_gold: 50 },
+              },
+            },
+          ],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+
+      const liveRes = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics"],
+          inputRefs: [],
+          topic: "holdings",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(liveRes.status, "completed", liveRes.content);
+      assert.doesNotMatch(liveRes.content, /state_not_supplied/);
+      assert.match(liveRes.content, /ore/);
+      assert.match(liveRes.content, /fuel/);
+      assert.match(liveRes.content, /alloy/);
+      assert.doesNotMatch(liveRes.content, /stale_gem/);
+      assert.doesNotMatch(liveRes.content, /guessed_gold/);
+      assert.doesNotMatch(liveRes.content, /"accessible"/);
+    } finally {
+      await host.shutdown();
+      await stores.close();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

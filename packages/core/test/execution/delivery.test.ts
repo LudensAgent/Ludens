@@ -1696,3 +1696,57 @@ test("settleClosingWakeups settles only terminal pending_wakeup on confirmed clo
     "pending_wakeup"
   );
 });
+
+test("repeated active-run deferrals stay retryable without exhausting maxAttempts and settle once consumed", async () => {
+  const cases = [
+    { label: "maxAttempts=3", maxAttempts: 3, expectedAttempts: 2 },
+    { label: "maxAttempts=1", maxAttempts: 1, expectedAttempts: 0 },
+  ] as const;
+
+  for (const entry of cases) {
+    let consumed = false;
+    const fake = fakeEvents({
+      processed: {
+        ...settledProcess,
+        observations: [],
+        consumed: false,
+        deferred: true,
+        decision: {
+          ...decision(),
+          reason: "deferred while a run is active",
+        },
+      },
+    });
+    const baseProcess = fake.events.process;
+    fake.events.process = async (...args) => {
+      if (consumed) {
+        return settledProcess;
+      }
+      return baseProcess(...args);
+    };
+    const harness = await bridgeHarness({
+      events: fake,
+      maxAttempts: entry.maxAttempts,
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      const res = await harness.sink.deliver(notice());
+      assert.equal(res.stage, "pending", `${entry.label} deferral #${i + 1}`);
+      if (res.stage === "pending") {
+        assert.equal(
+          res.retryable,
+          true,
+          `${entry.label} deferral #${i + 1} must stay retryable`
+        );
+      }
+    }
+    const pendingEntry = await harness.load();
+    assert.equal(pendingEntry?.stage, "pending_observation", entry.label);
+    assert.equal(pendingEntry?.attempts, entry.expectedAttempts, entry.label);
+
+    consumed = true;
+    const settled = await harness.sink.deliver(notice());
+    assert.equal(settled.stage, "observed", entry.label);
+    assert.equal((await harness.load())?.stage, "settled", entry.label);
+  }
+});

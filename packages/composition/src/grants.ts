@@ -7,6 +7,7 @@
  * Session so a child call cannot expand the parent budget.
  */
 
+import { SEQUENCE_NAMESPACE } from "@ludens/capabilities/resolution";
 import type {
   AdapterEffectDeclaration,
   SkillGrantAuthority,
@@ -86,12 +87,16 @@ export function createSessionGrantAuthority(
       if (config.revoked === true) {
         return deny("grant_revoked", "the grant was revoked");
       }
+      // Sequence plans use the synthetic `ludens.sequence` root namespace;
+      // every invoked step's actual namespace is already in requiredNamespaces.
       const needed = new Set([
         ...request.requiredNamespaces,
         ...(request.operation === undefined
           ? []
           : [request.operation.namespace]),
-        request.root.namespace,
+        ...(request.root.namespace === SEQUENCE_NAMESPACE
+          ? []
+          : [request.root.namespace]),
       ]);
       const missing = [...needed].filter(
         (namespace) => !config.allowedNamespaces.includes(namespace)

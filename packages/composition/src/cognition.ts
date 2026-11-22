@@ -12,7 +12,9 @@
 import { join } from "node:path";
 
 import type {
+  EvidenceRef,
   ResourceDiagnostics,
+  ResourceRef,
   ResourceScope,
 } from "@ludens/cognitive-resources/contracts";
 import type {
@@ -34,6 +36,7 @@ import {
   type CognitiveAssetStore,
   type EconomicCognitionState,
   type EnvironmentCognitionState,
+  type ResourceAssetSnapshot,
 } from "@ludens/cognitive-resources/cognition";
 import {
   createSpatialCognitionProvider,
@@ -525,31 +528,69 @@ export async function createCognitionLayer(
           }),
       ],
     ]),
-    resolveInputs: async ({ moduleIds }) => {
+    resolveInputs: async ({ moduleIds, signal }) => {
       const selected = new Map<string, unknown>();
+      const retrievedRefs: ResourceRef[] = [];
       const missing: string[] = [];
+      let truncatedEconomics = false;
       for (const moduleId of moduleIds) {
         if (states.has(moduleId)) {
           selected.set(moduleId, states.get(moduleId));
+        } else if (moduleId === "economics" && worldProvider !== undefined) {
+          const liveEconomics = await deriveLiveEconomicState(
+            worldProvider,
+            {
+              adapterId: options.environment.adapterId,
+              worldId: options.world.worldId,
+              generation: options.world.generation,
+            },
+            options.scope,
+            clock,
+            signal
+          );
+          if (liveEconomics !== undefined) {
+            selected.set(moduleId, liveEconomics.state);
+            retrievedRefs.push(...liveEconomics.retrievedRefs);
+            if (liveEconomics.truncated) {
+              truncatedEconomics = true;
+            }
+          } else {
+            missing.push(moduleId);
+          }
         } else {
           missing.push(moduleId);
         }
       }
+      const issues = [
+        ...missing.map((moduleId) => ({
+          providerId: moduleId,
+          code: "state_not_supplied",
+          retryable: false,
+          message: `no trusted state was supplied for module ${moduleId}`,
+        })),
+        ...(truncatedEconomics
+          ? [
+              {
+                providerId: "economics",
+                code: "world_facts_truncated",
+                retryable: false,
+                message:
+                  "world model current-state page was truncated; derived economic holdings may be partial",
+              },
+            ]
+          : []),
+      ];
       const diagnostics =
-        missing.length === 0
+        issues.length === 0
           ? emptyDiagnostics()
           : {
               ...emptyDiagnostics(),
               completeness: "partial" as const,
+              ...(truncatedEconomics ? { truncated: true } : {}),
               notQueriedProviderIds: missing,
-              issues: missing.map((moduleId) => ({
-                providerId: moduleId,
-                code: "state_not_supplied",
-                retryable: false,
-                message: `no trusted state was supplied for module ${moduleId}`,
-              })),
+              issues,
             };
-      return { states: selected, retrievedRefs: [], diagnostics };
+      return { states: selected, retrievedRefs, diagnostics };
     },
     clock,
   });
@@ -588,5 +629,208 @@ function spatialTargetScope(
     adapterId: environment.adapterId,
     packageId: environment.packageId,
     environmentBindingId: environment.environmentBindingId,
+  };
+}
+
+const RESOURCE_COLLECTION_KEYS = new Set([
+  "items",
+  "slots",
+  "inventory",
+  "resources",
+  "assets",
+  "counts",
+  "stock",
+  "holdings",
+]);
+
+function extractCountMap(
+  record: Record<string, unknown>
+): Array<{ readonly resourceId: string; readonly count: number }> {
+  const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
+  for (const [assetId, rawCount] of Object.entries(record)) {
+    if (
+      assetId.length > 0 &&
+      typeof rawCount === "number" &&
+      Number.isFinite(rawCount) &&
+      rawCount >= 0
+    ) {
+      out.push({ resourceId: assetId, count: rawCount });
+    }
+  }
+  return out;
+}
+
+function extractResourcePairs(
+  value: unknown,
+  propertyName: string,
+  depth = 0
+): Array<{ readonly resourceId: string; readonly count: number }> {
+  if (depth > 3 || value === null || value === undefined) {
+    return [];
+  }
+  if (Array.isArray(value)) {
+    const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
+    for (const entry of value) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const rec = entry as Record<string, unknown>;
+      const rawId =
+        typeof rec.item === "string"
+          ? rec.item
+          : typeof rec.name === "string"
+            ? rec.name
+            : typeof rec.resource === "string"
+              ? rec.resource
+              : typeof rec.id === "string"
+                ? rec.id
+                : null;
+      const rawCount =
+        typeof rec.count === "number"
+          ? rec.count
+          : typeof rec.quantity === "number"
+            ? rec.quantity
+            : typeof rec.amount === "number"
+              ? rec.amount
+              : null;
+      if (
+        rawId !== null &&
+        rawId.length > 0 &&
+        rawCount !== null &&
+        Number.isFinite(rawCount) &&
+        rawCount >= 0
+      ) {
+        out.push({ resourceId: rawId, count: rawCount });
+      }
+    }
+    return out;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
+    for (const [key, child] of Object.entries(rec)) {
+      if (RESOURCE_COLLECTION_KEYS.has(key.toLowerCase())) {
+        if (
+          typeof child === "object" &&
+          child !== null &&
+          !Array.isArray(child)
+        ) {
+          out.push(...extractCountMap(child as Record<string, unknown>));
+        } else {
+          out.push(...extractResourcePairs(child, key, depth + 1));
+        }
+      }
+    }
+    if (
+      out.length === 0 &&
+      RESOURCE_COLLECTION_KEYS.has(propertyName.toLowerCase())
+    ) {
+      out.push(...extractCountMap(rec));
+    }
+    return out;
+  }
+  return [];
+}
+
+/**
+ * Derives a game-agnostic EconomicCognitionState snapshot from current observed
+ * countable resource facts in the World Model. Returns undefined when no
+ * fresh observed resource counts exist so games without inventory semantics
+ * keep reporting `state_not_supplied` honestly. Only `observed` holdings are
+ * populated; `accessible` is never fabricated from raw observation.
+ */
+async function deriveLiveEconomicState(
+  worldProvider: WorldModelProvider,
+  world: WorldIdentity,
+  scope: ResourceScope,
+  clock: () => number,
+  signal?: AbortSignal
+): Promise<
+  | {
+      readonly state: EconomicCognitionState;
+      readonly retrievedRefs: readonly ResourceRef[];
+      readonly truncated: boolean;
+    }
+  | undefined
+> {
+  const result = await worldProvider.getCurrent(
+    { world, limit: 64 },
+    {
+      scope,
+      ...(signal === undefined ? {} : { signal }),
+    }
+  );
+  const totals = new Map<
+    string,
+    { count: number; refs: ResourceRef[]; evidence: EvidenceRef[] }
+  >();
+  const retrievedRefs: ResourceRef[] = [];
+  for (const item of result.items) {
+    if (item.state.status !== "known") continue;
+    if (item.state.origin !== "observed") continue;
+    if (
+      item.state.freshness.status !== "current" &&
+      item.state.freshness.status !== "recent"
+    ) {
+      continue;
+    }
+    if (item.state.value.type !== "json") continue;
+    const pairs = extractResourcePairs(
+      item.state.value.value,
+      item.property.name
+    );
+    if (pairs.length === 0) continue;
+    retrievedRefs.push(item.ref);
+    const refEvidence: EvidenceRef = {
+      id: `world:${item.ref.resourceId}`,
+      source: item.ref,
+      relation: "observed_at",
+    };
+    for (const pair of pairs) {
+      const existing = totals.get(pair.resourceId);
+      if (existing === undefined) {
+        totals.set(pair.resourceId, {
+          count: pair.count,
+          refs: [item.ref],
+          evidence: [refEvidence],
+        });
+      } else {
+        existing.count += pair.count;
+        if (!existing.refs.some((r) => r.resourceId === item.ref.resourceId)) {
+          existing.refs.push(item.ref);
+          existing.evidence.push(refEvidence);
+        }
+      }
+    }
+  }
+  if (totals.size === 0) {
+    return undefined;
+  }
+  const asOf = clock();
+  const snapshots: ResourceAssetSnapshot[] = [];
+  for (const [resourceId, entry] of totals) {
+    const resourceRef: ResourceRef = {
+      providerId: worldProvider.identity.providerId,
+      resourceType: "world.resource",
+      resourceId,
+    };
+    const amount = {
+      status: "known" as const,
+      value: entry.count,
+      unit: "count",
+      source: "observed" as const,
+      evidence: entry.evidence,
+    };
+    snapshots.push({
+      id: `live-econ-${resourceId}`,
+      resource: resourceRef,
+      observed: amount,
+      evidence: entry.evidence,
+      asOf,
+      sourceRefs: entry.refs,
+    });
+  }
+  return {
+    state: { snapshots },
+    retrievedRefs,
+    truncated: result.nextCursor !== undefined,
   };
 }

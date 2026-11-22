@@ -1787,3 +1787,46 @@ test("repeated failed runs escalate the event-sourced fast default", async (t) =
   assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
   await runtime.closeSession(session.id);
 });
+
+test("a fast_wakeup event de-escalates from deliberate to fast after a completed deliberate phase", async (t) => {
+  const provider = createFakeProvider([
+    textResponse("planned"),
+    textResponse("fast step"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    reasoning: {
+      modeDefaults: (trigger) =>
+        trigger.type === "user_input"
+          ? { mode: "deliberate", reason: "user goal" }
+          : undefined,
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_deescalate_fast",
+  });
+  const deliberateRun = await runtime.run({
+    sessionId: session.id,
+    trigger: { type: "user_input", content: "plan" },
+  });
+  assert.equal(deliberateRun.status, "completed");
+
+  const processed = await runtime.publishEvent({
+    signal: signal(session.id, {
+      id: "evt_near_end",
+      type: "execution_important_event",
+      handlingHint: "fast_wakeup",
+    }),
+  });
+  assert.equal(processed.wakeup?.started, true);
+  await waitForWakeupRun(runtime, provider, harness.storage, session.id, 2);
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.equal(records.runs.length, 2);
+  assert.equal(records.runs[0]?.reasoningMode, "deliberate");
+  assert.equal(records.runs[1]?.reasoningMode, "fast");
+  await runtime.closeSession(session.id);
+});
