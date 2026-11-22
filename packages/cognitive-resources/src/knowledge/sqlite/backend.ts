@@ -305,14 +305,28 @@ function boundSnippet(value: string): string {
   return `${characters.slice(0, SNIPPET_MAX_CHARS - 1).join("")}…`;
 }
 
+function ftsTerms(query: string): readonly string[] {
+  return query.trim().split(/\s+/).filter((term) => term.length > 0);
+}
+
 function ftsQuery(query: string): string | undefined {
-  const terms = query.trim().split(/\s+/).filter((term) => term.length > 0);
+  const terms = ftsTerms(query);
   if (terms.length === 0) {
     return undefined;
   }
   return terms
     .map((term) => `"${term.replace(/"/g, '""')}"`)
     .join(" ");
+}
+
+function ftsOrQuery(query: string): string | undefined {
+  const terms = ftsTerms(query);
+  if (terms.length < 2) {
+    return undefined;
+  }
+  return terms
+    .map((term) => `"${term.replace(/"/g, '""')}"`)
+    .join(" OR ");
 }
 
 function likePattern(query: string): string {
@@ -327,23 +341,36 @@ function invalidCursor(kind: string): DomainProviderError {
   );
 }
 
-function encodeSearchCursor(input: {
-  readonly documentKey: string;
-  readonly revision: string;
-  readonly sectionId: string;
-  readonly orderIndex: number;
-  readonly chunkId: string;
-}): string {
+function encodeSearchCursor(
+  input:
+    | {
+        readonly documentKey: string;
+        readonly revision: string;
+        readonly sectionId: string;
+        readonly orderIndex: number;
+        readonly chunkId: string;
+      }
+    | {
+        readonly mode: "or";
+        readonly offset: number;
+      },
+): string {
   return Buffer.from(JSON.stringify(input), "utf8").toString("base64url");
 }
 
-function decodeSearchCursor(cursor: string): {
-  readonly documentKey: string;
-  readonly revision: string;
-  readonly sectionId: string;
-  readonly orderIndex: number;
-  readonly chunkId: string;
-} {
+function decodeSearchCursor(cursor: string):
+  | {
+      readonly mode: "keyset";
+      readonly documentKey: string;
+      readonly revision: string;
+      readonly sectionId: string;
+      readonly orderIndex: number;
+      readonly chunkId: string;
+    }
+  | {
+      readonly mode: "or";
+      readonly offset: number;
+    } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
@@ -356,6 +383,16 @@ function decodeSearchCursor(cursor: string): {
     throw invalidCursor("search");
   }
   const object = parsed as Record<string, unknown>;
+  if (object.mode === "or") {
+    if (
+      typeof object.offset !== "number" ||
+      !Number.isInteger(object.offset) ||
+      object.offset < 0
+    ) {
+      throw invalidCursor("search");
+    }
+    return { mode: "or", offset: object.offset };
+  }
   const documentKey = object.documentKey;
   const revision = object.revision;
   const sectionId = object.sectionId;
@@ -376,7 +413,7 @@ function decodeSearchCursor(cursor: string): {
   ) {
     throw invalidCursor("search");
   }
-  return { documentKey, revision, sectionId, orderIndex, chunkId };
+  return { mode: "keyset", documentKey, revision, sectionId, orderIndex, chunkId };
 }
 
 
@@ -1716,70 +1753,100 @@ export async function createSqliteKnowledgeBackend(
     readonly cursor?: string;
   }): KnowledgeSearchIndexResult {
     const matchQuery = ftsQuery(query.query);
-    const clauses: string[] = [];
-    const parameters: (string | number)[] = [];
-    if (matchQuery !== undefined) {
-      clauses.push("f.content MATCH ?");
-      parameters.push(matchQuery);
+    const orQuery = ftsOrQuery(query.query);
+    const decodedCursor =
+      query.cursor === undefined ? undefined : decodeSearchCursor(query.cursor);
+    if (decodedCursor?.mode === "or" && orQuery === undefined) {
+      throw invalidCursor("search");
     }
-    if (query.domainId !== undefined) {
-      clauses.push("d.domain_id = ?");
-      parameters.push(query.domainId);
+
+    const executeSearch = (
+      activeMatch: string | undefined,
+      useOrRanking: boolean,
+      orOffset: number,
+    ): Record<string, unknown>[] => {
+      const clauses: string[] = [];
+      const parameters: (string | number)[] = [];
+      if (activeMatch !== undefined) {
+        clauses.push("f.content MATCH ?");
+        parameters.push(activeMatch);
+      }
+      if (query.domainId !== undefined) {
+        clauses.push("d.domain_id = ?");
+        parameters.push(query.domainId);
+      }
+      if (query.sourceProviderId !== undefined) {
+        clauses.push("r.source_provider_id = ?");
+        parameters.push(query.sourceProviderId);
+      }
+      if (query.documentId !== undefined) {
+        clauses.push("d.document_key = ?");
+        parameters.push(query.documentId);
+      }
+      applicabilityClauses(query.applicability, "r", clauses, parameters);
+      if (!useOrRanking && decodedCursor?.mode === "keyset") {
+        clauses.push(
+          "(c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id) > (?, ?, ?, ?, ?)",
+        );
+        parameters.push(
+          decodedCursor.documentKey,
+          decodedCursor.revision,
+          decodedCursor.sectionId,
+          decodedCursor.orderIndex,
+          decodedCursor.chunkId,
+        );
+      }
+      const orderBy = useOrRanking
+        ? "bm25(knowledge_chunk_fts), c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id"
+        : "c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id";
+      const sql = `
+        SELECT c.chunk_id, c.document_key, c.revision, c.section_id,
+               c.chunk_hash, c.heading_path_json, c.order_index,
+               r.title AS document_title, d.canonical_id,
+               r.source_authority, r.source_provider_id,
+               r.fetched_at, r.source_revision, r.applicability_json,
+               r.verification,
+               cc.content AS content,
+               ${
+                 activeMatch === undefined
+                   ? "substr(cc.content, 1, 500)"
+                   : "snippet(knowledge_chunk_fts, 1, '[', ']', '…', 24)"
+               } AS snippet
+        FROM knowledge_chunks c
+        JOIN knowledge_document_revisions r
+          ON r.document_key = c.document_key
+         AND r.revision = c.revision
+         AND r.is_current = 1
+        JOIN knowledge_documents d ON d.document_key = c.document_key
+        JOIN knowledge_chunk_contents cc ON cc.chunk_hash = c.chunk_hash
+        ${activeMatch === undefined ? "" : "JOIN knowledge_chunk_fts f ON f.chunk_hash = c.chunk_hash"}
+        WHERE ${clauses.length === 0 ? "1 = 1" : clauses.join(" AND ")}
+        ORDER BY ${orderBy}
+        LIMIT ?${useOrRanking ? " OFFSET ?" : ""}
+      `;
+      return readDatabase
+        .prepare(sql)
+        .all(
+          ...parameters,
+          query.limit + 1,
+          ...(useOrRanking ? [orOffset] : []),
+        ) as Record<string, unknown>[];
+    };
+
+    let usedOrFallback = decodedCursor?.mode === "or";
+    const orOffset = decodedCursor?.mode === "or" ? decodedCursor.offset : 0;
+    let rows = usedOrFallback
+      ? executeSearch(orQuery, true, orOffset)
+      : executeSearch(matchQuery, false, 0);
+    if (
+      !usedOrFallback &&
+      decodedCursor === undefined &&
+      rows.length === 0 &&
+      orQuery !== undefined
+    ) {
+      rows = executeSearch(orQuery, true, 0);
+      usedOrFallback = rows.length > 0;
     }
-    if (query.sourceProviderId !== undefined) {
-      clauses.push("r.source_provider_id = ?");
-      parameters.push(query.sourceProviderId);
-    }
-    if (query.documentId !== undefined) {
-      clauses.push("d.document_key = ?");
-      parameters.push(query.documentId);
-    }
-    applicabilityClauses(query.applicability, "r", clauses, parameters);
-    if (query.cursor !== undefined) {
-      const cursor = decodeSearchCursor(query.cursor);
-      clauses.push(
-        "(c.document_key, c.revision, c.section_id, c.order_index, c.chunk_id) > (?, ?, ?, ?, ?)",
-      );
-      parameters.push(
-        cursor.documentKey,
-        cursor.revision,
-        cursor.sectionId,
-        cursor.orderIndex,
-        cursor.chunkId,
-      );
-    }
-    const sql = `
-      SELECT c.chunk_id, c.document_key, c.revision, c.section_id,
-             c.chunk_hash, c.heading_path_json, c.order_index,
-             r.title AS document_title, d.canonical_id,
-             r.source_authority, r.source_provider_id,
-             r.fetched_at, r.source_revision, r.applicability_json,
-             r.verification,
-             cc.content AS content,
-             ${
-               matchQuery === undefined
-                 ? "substr(cc.content, 1, 500)"
-                 : "snippet(knowledge_chunk_fts, 1, '[', ']', '…', 24)"
-             } AS snippet
-      FROM knowledge_chunks c
-      JOIN knowledge_document_revisions r
-        ON r.document_key = c.document_key
-       AND r.revision = c.revision
-       AND r.is_current = 1
-      JOIN knowledge_documents d ON d.document_key = c.document_key
-      JOIN knowledge_chunk_contents cc ON cc.chunk_hash = c.chunk_hash
-      ${matchQuery === undefined ? "" : "JOIN knowledge_chunk_fts f ON f.chunk_hash = c.chunk_hash"}
-      WHERE ${clauses.length === 0 ? "1 = 1" : clauses.join(" AND ")}
-      ORDER BY c.document_key, c.revision, c.section_id,
-               c.order_index, c.chunk_id
-      LIMIT ?
-    `;
-    const rows = readDatabase
-      .prepare(sql)
-      .all(
-        ...parameters,
-        query.limit + 1,
-      ) as Record<string, unknown>[];
     const truncated = rows.length > query.limit;
     const page = truncated ? rows.slice(0, query.limit) : rows;
     const items: KnowledgeSearchItem[] = page.map((row) => {
@@ -1833,13 +1900,18 @@ export async function createSqliteKnowledgeBackend(
       truncated,
       ...(truncated && last !== undefined
         ? {
-            nextCursor: encodeSearchCursor({
-              documentKey: readStoredString(last, "document_key"),
-              revision: readStoredString(last, "revision"),
-              sectionId: readStoredString(last, "section_id"),
-              orderIndex: readStoredNumber(last, "order_index"),
-              chunkId: readStoredString(last, "chunk_id"),
-            }),
+            nextCursor: usedOrFallback
+              ? encodeSearchCursor({
+                  mode: "or",
+                  offset: orOffset + page.length,
+                })
+              : encodeSearchCursor({
+                  documentKey: readStoredString(last, "document_key"),
+                  revision: readStoredString(last, "revision"),
+                  sectionId: readStoredString(last, "section_id"),
+                  orderIndex: readStoredNumber(last, "order_index"),
+                  chunkId: readStoredString(last, "chunk_id"),
+                }),
           }
         : {}),
     };

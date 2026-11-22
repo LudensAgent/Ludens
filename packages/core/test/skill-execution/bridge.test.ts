@@ -200,6 +200,14 @@ function fixture(
     readonly cancelError?: Error;
     readonly noClock?: boolean;
     readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
+    readonly getActiveContinuation?: () => {
+      readonly executionId: string;
+      readonly skillLabel: string;
+    } | null;
+    readonly cancelActiveContinuation?: (
+      executionId: string,
+      reason: string,
+    ) => Promise<boolean>;
     readonly expectedEffects?: readonly {
       readonly effectKey: string;
       readonly amount: number;
@@ -348,6 +356,12 @@ function fixture(
     runtime: l4,
     materialStore: store,
     adapter,
+    ...(options.getActiveContinuation === undefined
+      ? {}
+      : { getActiveContinuation: options.getActiveContinuation }),
+    ...(options.cancelActiveContinuation === undefined
+      ? {}
+      : { cancelActiveContinuation: options.cancelActiveContinuation }),
     resolve: {
       resolve:
         options.resolve ??
@@ -2432,6 +2446,110 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
     } finally {
       await terminalFx.execution.shutdown();
     }
+  } finally {
+    await value.execution.shutdown();
+  }
+});
+
+test("skill__execute blocks while a staged continuation is in flight and skill__cancel cancels it", async () => {
+  let activeContinuation: {
+    readonly executionId: string;
+    readonly skillLabel: string;
+  } | null = {
+    executionId: "queued_ses_1_next_1",
+    skillLabel: "example.game/block.excavate@1.0.0",
+  };
+  const cancelledIds: string[] = [];
+  const value = fixture({
+    getActiveContinuation: () => activeContinuation,
+    cancelActiveContinuation: async (executionId) => {
+      if (activeContinuation?.executionId !== executionId) return false;
+      cancelledIds.push(executionId);
+      activeContinuation = null;
+      return true;
+    },
+  });
+  try {
+    const blocked = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "tree" } },
+      context(),
+    );
+    assert.equal(blocked.status, "failed");
+    assert.match(blocked.content, /queued_ses_1_next_1/);
+    assert.match(blocked.content, /already running in flight/);
+
+    const cancelled = await tool(value.tools, SKILL_CANCEL_TOOL_NAME).handler(
+      { executionId: "queued_ses_1_next_1" },
+      context(),
+    );
+    assert.equal(cancelled.status, "completed");
+    assert.deepEqual(cancelledIds, ["queued_ses_1_next_1"]);
+    assert.match(cancelled.content, /Cancellation of staged continuation queued_ses_1_next_1/);
+
+    const resumed = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "tree" } },
+      context(),
+    );
+    assert.equal(resumed.status, "running");
+    await waitForStatus(value, resumed.externalExecutionId!, "completed");
+  } finally {
+    await value.execution.shutdown();
+  }
+});
+
+test("skill__status reminds the Agent not to poll while an execution is still running", async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const value = fixture({
+    invoke: async (request) => {
+      await gate;
+      return {
+        operationId: request.operationId,
+        status: "completed" as const,
+        observedAt: 20,
+        summary: "done",
+        output: { ok: true },
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      };
+    },
+  });
+  try {
+    const started = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "tree" } },
+      context(),
+    );
+    const executionId = started.externalExecutionId!;
+    const runningStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId },
+      context(),
+    );
+    assert.equal(runningStatus.status, "completed");
+    assert.match(runningStatus.content, /do not poll skill__status again/i);
+
+    const redundantPoll = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId },
+      context(),
+    );
+    assert.equal(redundantPoll.status, "failed");
+    assert.equal(redundantPoll.metadata?.errorCode, "redundant_status_poll");
+
+    const nextTurnPoll = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId },
+      { ...context(), turnId: "turn-2" },
+    );
+    assert.equal(nextTurnPoll.status, "completed");
+
+    finish();
+    await waitForStatus(value, executionId, "completed");
+    const doneStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId },
+      context(),
+    );
+    assert.doesNotMatch(doneStatus.content, /do not poll skill__status again/i);
   } finally {
     await value.execution.shutdown();
   }

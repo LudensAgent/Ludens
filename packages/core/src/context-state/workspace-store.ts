@@ -39,16 +39,52 @@ import {
   type SetWorkingContextLifecycleInput,
   type UpdateWorkingContextInput,
   type WorkingContext,
+  type WorkingContextAnchor,
+  type WorkingContextAnchorInput,
+  type WorkingContextChecklistItem,
+  type WorkingContextChecklistStatus,
   type WorkingContextConstraint,
   type WorkingContextConstraintInput,
   type WorkingContextCoverage,
+  type WorkingContextDetour,
   type WorkingContextFinding,
   type WorkingContextFindingInput,
   type WorkingContextLifecycle,
   type WorkingContextLimits,
+  type WorkingContextNeed,
+  type WorkingContextNeedInput,
   type WorkingContextStore,
   type WorkingContextSummary,
 } from "@ludens/core/context-state/workspace-types.ts";
+
+const MAX_CHECKLIST_ITEMS = 16;
+const MAX_ANCHORS = 12;
+const MAX_NEEDS = 12;
+const MAX_PLAN_TEXT_CHARS = 240;
+const MAX_ANCHOR_LABEL_CHARS = 80;
+const MAX_ANCHOR_LOCATION_CHARS = 120;
+const MAX_RESOURCE_NAME_CHARS = 80;
+const CHECKLIST_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "done",
+  "blocked",
+  "dropped",
+]);
+
+function nextPlanId(existingIds: readonly string[], prefix: "chk" | "anc"): string {
+  let max = 0;
+  const pattern = new RegExp(`^${prefix}_(\\d+)$`);
+  for (const id of existingIds) {
+    const match = pattern.exec(id);
+    if (match !== null) {
+      const n = Number(match[1]);
+      if (Number.isInteger(n) && n > max) {
+        max = n;
+      }
+    }
+  }
+  return `${prefix}_${max + 1}`;
+}
 
 const FORMAT_VERSION = 1;
 const HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -292,6 +328,118 @@ function parseConstraints(
   });
 }
 
+function parseChecklist(
+  value: unknown,
+  workspaceId: string
+): WorkingContextChecklistItem[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.text) ||
+      typeof candidate.status !== "string" ||
+      !CHECKLIST_STATUSES.has(candidate.status) ||
+      (candidate.evidence !== undefined &&
+        !isNonEmptyString(candidate.evidence)) ||
+      (candidate.note !== undefined && !isNonEmptyString(candidate.note)) ||
+      !isNonNegativeInteger(candidate.updatedAt)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      text: candidate.text,
+      status: candidate.status as WorkingContextChecklistStatus,
+      ...(candidate.evidence === undefined
+        ? {}
+        : { evidence: candidate.evidence }),
+      ...(candidate.note === undefined ? {} : { note: candidate.note }),
+      updatedAt: candidate.updatedAt,
+    };
+  });
+}
+
+function parseDetour(
+  value: unknown,
+  workspaceId: string
+): WorkingContextDetour {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.reason) ||
+    (value.resumeAnchorId !== undefined &&
+      !isNonEmptyString(value.resumeAnchorId)) ||
+    (value.note !== undefined && !isNonEmptyString(value.note)) ||
+    !isNonNegativeInteger(value.startedAt)
+  ) {
+    throw corrupt(workspaceId);
+  }
+  return {
+    reason: value.reason,
+    ...(value.resumeAnchorId === undefined
+      ? {}
+      : { resumeAnchorId: value.resumeAnchorId }),
+    ...(value.note === undefined ? {} : { note: value.note }),
+    startedAt: value.startedAt,
+  };
+}
+
+function parseAnchors(
+  value: unknown,
+  workspaceId: string
+): WorkingContextAnchor[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.label) ||
+      !isNonEmptyString(candidate.location) ||
+      (candidate.note !== undefined && !isNonEmptyString(candidate.note)) ||
+      !isNonNegativeInteger(candidate.createdAt)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      label: candidate.label,
+      location: candidate.location,
+      ...(candidate.note === undefined ? {} : { note: candidate.note }),
+      createdAt: candidate.createdAt,
+    };
+  });
+}
+
+function parseNeeds(
+  value: unknown,
+  workspaceId: string
+): WorkingContextNeed[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.resource) ||
+      typeof candidate.quantity !== "number" ||
+      !Number.isFinite(candidate.quantity) ||
+      candidate.quantity <= 0 ||
+      (candidate.note !== undefined && !isNonEmptyString(candidate.note))
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      resource: candidate.resource,
+      quantity: candidate.quantity,
+      ...(candidate.note === undefined ? {} : { note: candidate.note }),
+    };
+  });
+}
+
 function parseWorkspace(
   value: unknown,
   expectedSessionId: SessionId,
@@ -309,6 +457,13 @@ function parseWorkspace(
       value.lifecycle !== "suspended" &&
       value.lifecycle !== "closed") ||
     typeof value.summary !== "string" ||
+    (value.goal !== undefined && !isNonEmptyString(value.goal)) ||
+    (value.currentMethod !== undefined &&
+      !isNonEmptyString(value.currentMethod)) ||
+    (value.unfinishedRevisions !== undefined &&
+      !isNonNegativeInteger(value.unfinishedRevisions)) ||
+    (value.lastProgressAt !== undefined &&
+      !isNonNegativeInteger(value.lastProgressAt)) ||
     !isNonNegativeInteger(value.createdAt) ||
     !isNonNegativeInteger(value.updatedAt) ||
     (value.worldBindingKey !== undefined &&
@@ -323,6 +478,28 @@ function parseWorkspace(
     ...(value.taskRef === undefined ? {} : { taskRef: value.taskRef }),
     lifecycle: value.lifecycle,
     summary: value.summary,
+    ...(value.goal === undefined ? {} : { goal: value.goal }),
+    ...(value.checklist === undefined
+      ? {}
+      : { checklist: parseChecklist(value.checklist, expectedWorkspaceId) }),
+    ...(value.currentMethod === undefined
+      ? {}
+      : { currentMethod: value.currentMethod }),
+    ...(value.detour === undefined
+      ? {}
+      : { detour: parseDetour(value.detour, expectedWorkspaceId) }),
+    ...(value.anchors === undefined
+      ? {}
+      : { anchors: parseAnchors(value.anchors, expectedWorkspaceId) }),
+    ...(value.needs === undefined
+      ? {}
+      : { needs: parseNeeds(value.needs, expectedWorkspaceId) }),
+    ...(value.unfinishedRevisions === undefined
+      ? {}
+      : { unfinishedRevisions: value.unfinishedRevisions }),
+    ...(value.lastProgressAt === undefined
+      ? {}
+      : { lastProgressAt: value.lastProgressAt }),
     findings: parseFindings(value.findings, expectedWorkspaceId),
     constraints: parseConstraints(value.constraints, expectedWorkspaceId),
     uncertainties: parseStringArray(
@@ -865,7 +1042,37 @@ function enforceWorkspaceBounds(
       limits.maxTaskRefChars
     );
   }
+  if (workspace.goal !== undefined) {
+    enforceStringBounds(workspace.goal, "goal", MAX_PLAN_TEXT_CHARS);
+  }
+  if (workspace.currentMethod !== undefined) {
+    enforceStringBounds(
+      workspace.currentMethod,
+      "currentMethod",
+      MAX_PLAN_TEXT_CHARS
+    );
+  }
+  if (workspace.detour !== undefined) {
+    enforceStringBounds(
+      workspace.detour.reason,
+      "detour.reason",
+      MAX_PLAN_TEXT_CHARS
+    );
+    if (workspace.detour.note !== undefined) {
+      enforceStringBounds(
+        workspace.detour.note,
+        "detour.note",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
+  }
+  const checklist = workspace.checklist ?? [];
+  const anchors = workspace.anchors ?? [];
+  const needs = workspace.needs ?? [];
   const counts: Array<[string, number, number]> = [
+    ["checklist", checklist.length, MAX_CHECKLIST_ITEMS],
+    ["anchors", anchors.length, MAX_ANCHORS],
+    ["needs", needs.length, MAX_NEEDS],
     ["findings", workspace.findings.length, limits.maxFindings],
     ["constraints", workspace.constraints.length, limits.maxConstraints],
     ["uncertainties", workspace.uncertainties.length, limits.maxUncertainties],
@@ -886,6 +1093,40 @@ function enforceWorkspaceBounds(
         `${field} exceeds ${limit} entries`,
         { field, limit, actual }
       );
+    }
+  }
+  for (const item of checklist) {
+    enforceStringBounds(item.text, "checklist.text", MAX_PLAN_TEXT_CHARS);
+    if (item.evidence !== undefined) {
+      enforceStringBounds(
+        item.evidence,
+        "checklist.evidence",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
+    if (item.note !== undefined) {
+      enforceStringBounds(item.note, "checklist.note", MAX_PLAN_TEXT_CHARS);
+    }
+  }
+  for (const anchor of anchors) {
+    enforceStringBounds(anchor.label, "anchor.label", MAX_ANCHOR_LABEL_CHARS);
+    enforceStringBounds(
+      anchor.location,
+      "anchor.location",
+      MAX_ANCHOR_LOCATION_CHARS
+    );
+    if (anchor.note !== undefined) {
+      enforceStringBounds(anchor.note, "anchor.note", MAX_PLAN_TEXT_CHARS);
+    }
+  }
+  for (const need of needs) {
+    enforceStringBounds(
+      need.resource,
+      "need.resource",
+      MAX_RESOURCE_NAME_CHARS
+    );
+    if (need.note !== undefined) {
+      enforceStringBounds(need.note, "need.note", MAX_PLAN_TEXT_CHARS);
     }
   }
   for (const finding of workspace.findings) {
@@ -1071,6 +1312,55 @@ function normalizeFinding(
       : { applicability: [...applicability] }),
     createdAt: now,
   };
+}
+
+function normalizeAnchorInput(
+  input: WorkingContextAnchorInput,
+  id: string,
+  now: number
+): WorkingContextAnchor {
+  if (
+    !isRecord(input) ||
+    !isNonEmptyString(input.label) ||
+    !isNonEmptyString(input.location) ||
+    (input.note !== undefined && !isNonEmptyString(input.note))
+  ) {
+    throw invalidRequest("anchor input requires non-empty label and location");
+  }
+  return {
+    id,
+    label: input.label,
+    location: input.location,
+    ...(input.note === undefined ? {} : { note: input.note }),
+    createdAt: now,
+  };
+}
+
+function normalizeNeedsInput(
+  inputs: readonly WorkingContextNeedInput[]
+): WorkingContextNeed[] {
+  if (!Array.isArray(inputs)) {
+    throw invalidRequest("needs must be an array");
+  }
+  return inputs.map((entry, index) => {
+    if (
+      !isRecord(entry) ||
+      !isNonEmptyString(entry.resource) ||
+      typeof entry.quantity !== "number" ||
+      !Number.isFinite(entry.quantity) ||
+      entry.quantity <= 0 ||
+      (entry.note !== undefined && !isNonEmptyString(entry.note))
+    ) {
+      throw invalidRequest(
+        `needs[${index}] requires non-empty resource and positive finite quantity`
+      );
+    }
+    return {
+      resource: entry.resource,
+      quantity: entry.quantity,
+      ...(entry.note === undefined ? {} : { note: entry.note }),
+    };
+  });
 }
 
 function normalizeConstraint(
@@ -1522,6 +1812,47 @@ export function createWorkingContextStore(
       );
     }
     const now = clock();
+    const initialChecklist: WorkingContextChecklistItem[] | undefined =
+      input.checklist === undefined
+        ? undefined
+        : (() => {
+            if (!Array.isArray(input.checklist)) {
+              throw invalidRequest("checklist must be an array of non-empty strings");
+            }
+            return input.checklist.map((text, index) => {
+              if (!isNonEmptyString(text)) {
+                throw invalidRequest(`checklist[${index}] must be a non-empty string`);
+              }
+              return {
+                id: `chk_${index + 1}`,
+                text,
+                status: "pending" as const,
+                updatedAt: now,
+              };
+            });
+          })();
+    const initialAnchors: WorkingContextAnchor[] | undefined =
+      input.anchors === undefined
+        ? undefined
+        : (() => {
+            if (!Array.isArray(input.anchors)) {
+              throw invalidRequest("anchors must be an array");
+            }
+            return input.anchors.map((anchor, index) =>
+              normalizeAnchorInput(anchor, `anc_${index + 1}`, now)
+            );
+          })();
+    const initialNeeds: WorkingContextNeed[] | undefined =
+      input.needs === undefined ? undefined : normalizeNeedsInput(input.needs);
+    if (input.goal !== undefined && !isNonEmptyString(input.goal)) {
+      throw invalidRequest("goal must be a non-empty string");
+    }
+    if (
+      input.currentMethod !== undefined &&
+      !isNonEmptyString(input.currentMethod)
+    ) {
+      throw invalidRequest("currentMethod must be a non-empty string");
+    }
     const workspace: WorkingContext = {
       workspaceId,
       sessionId: input.sessionId,
@@ -1529,6 +1860,15 @@ export function createWorkingContextStore(
       ...(input.taskRef === undefined ? {} : { taskRef: input.taskRef }),
       lifecycle: "open",
       summary: input.summary ?? "",
+      ...(input.goal === undefined ? {} : { goal: input.goal }),
+      ...(initialChecklist === undefined
+        ? {}
+        : { checklist: initialChecklist, lastProgressAt: now }),
+      ...(input.currentMethod === undefined
+        ? {}
+        : { currentMethod: input.currentMethod }),
+      ...(initialAnchors === undefined ? {} : { anchors: initialAnchors }),
+      ...(initialNeeds === undefined ? {} : { needs: initialNeeds }),
       findings: [],
       constraints: [],
       uncertainties: [],
@@ -1704,6 +2044,217 @@ export function createWorkingContextStore(
           throw invalidRequest("summary must be a string");
         }
         workspace.summary = input.summary;
+      }
+      const hasReason = isNonEmptyString(input.revisionReason);
+      if (input.goal !== undefined) {
+        if (!isNonEmptyString(input.goal)) {
+          throw invalidRequest("goal must be a non-empty string");
+        }
+        const hasUnfinished = (workspace.checklist ?? []).some(
+          (item) => item.status === "pending" || item.status === "blocked"
+        );
+        if (workspace.goal !== undefined && input.goal !== workspace.goal && hasUnfinished) {
+          if (!hasReason) {
+            throw invalidRequest(
+              "changing goal while unfinished checklist items remain requires revisionReason; use setDetour for a temporary side-trip"
+            );
+          }
+          workspace.unfinishedRevisions =
+            (workspace.unfinishedRevisions ?? 0) + 1;
+        }
+        workspace.goal = input.goal;
+      }
+      if (input.currentMethod !== undefined) {
+        if (!isNonEmptyString(input.currentMethod)) {
+          throw invalidRequest("currentMethod must be a non-empty string");
+        }
+        workspace.currentMethod = input.currentMethod;
+      }
+      if (input.checklistOps !== undefined) {
+        if (!Array.isArray(input.checklistOps) || input.checklistOps.length === 0) {
+          throw invalidRequest("checklistOps must be a non-empty array");
+        }
+        const items = workspace.checklist ?? [];
+        for (const op of input.checklistOps) {
+          if (!isRecord(op) || typeof op.op !== "string") {
+            throw invalidRequest("invalid checklist operation");
+          }
+          switch (op.op) {
+            case "add": {
+              if (!isNonEmptyString(op.text)) {
+                throw invalidRequest("checklist add requires non-empty text");
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist add note must be a non-empty string");
+              }
+              items.push({
+                id: nextPlanId(
+                  items.map((item) => item.id),
+                  "chk"
+                ),
+                text: op.text,
+                status: "pending",
+                ...(op.note === undefined ? {} : { note: op.note }),
+                updatedAt: now,
+              });
+              workspace.lastProgressAt ??= now;
+              break;
+            }
+            case "mark_done": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
+              }
+              if (op.evidence !== undefined && !isNonEmptyString(op.evidence)) {
+                throw invalidRequest("checklist mark_done evidence must be a non-empty string");
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist mark_done note must be a non-empty string");
+              }
+              target.status = "done";
+              if (op.evidence !== undefined) target.evidence = op.evidence;
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              workspace.unfinishedRevisions = 0;
+              workspace.lastProgressAt = now;
+              break;
+            }
+            case "mark_blocked": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist mark_blocked note must be a non-empty string");
+              }
+              target.status = "blocked";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            case "reopen": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist reopen note must be a non-empty string");
+              }
+              target.status = "pending";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            case "drop": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
+              }
+              if (target.status === "pending" || target.status === "blocked") {
+                if (!hasReason) {
+                  throw invalidRequest(
+                    "dropping an unfinished checklist item requires revisionReason"
+                  );
+                }
+                workspace.unfinishedRevisions =
+                  (workspace.unfinishedRevisions ?? 0) + 1;
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist drop note must be a non-empty string");
+              }
+              target.status = "dropped";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            default:
+              throw invalidRequest(
+                `unknown checklist op: ${String((op as { op?: unknown }).op)}`
+              );
+          }
+        }
+        workspace.checklist = items;
+      }
+      if (input.addAnchors !== undefined) {
+        if (!Array.isArray(input.addAnchors)) {
+          throw invalidRequest("addAnchors must be an array");
+        }
+        const anchors = workspace.anchors ?? [];
+        for (const anchorInput of input.addAnchors) {
+          anchors.push(
+            normalizeAnchorInput(
+              anchorInput,
+              nextPlanId(
+                anchors.map((a) => a.id),
+                "anc"
+              ),
+              now
+            )
+          );
+        }
+        workspace.anchors = anchors;
+      }
+      if (input.removeAnchorIds !== undefined) {
+        if (!isStringArray(input.removeAnchorIds)) {
+          throw invalidRequest("removeAnchorIds must be a string array");
+        }
+        const removeSet = new Set(input.removeAnchorIds);
+        if (workspace.anchors !== undefined) {
+          workspace.anchors = workspace.anchors.filter(
+            (anchor) => !removeSet.has(anchor.id)
+          );
+          if (workspace.anchors.length === 0) {
+            delete workspace.anchors;
+          }
+        }
+        if (
+          workspace.detour?.resumeAnchorId !== undefined &&
+          removeSet.has(workspace.detour.resumeAnchorId)
+        ) {
+          delete workspace.detour.resumeAnchorId;
+        }
+      }
+      if (input.clearDetour === true) {
+        delete workspace.detour;
+      }
+      if (input.setDetour !== undefined) {
+        if (!isRecord(input.setDetour) || !isNonEmptyString(input.setDetour.reason)) {
+          throw invalidRequest("setDetour requires a non-empty reason");
+        }
+        if (
+          input.setDetour.note !== undefined &&
+          !isNonEmptyString(input.setDetour.note)
+        ) {
+          throw invalidRequest("setDetour.note must be a non-empty string");
+        }
+        if (input.setDetour.resumeAnchorId !== undefined) {
+          const hasAnchor = (workspace.anchors ?? []).some(
+            (anchor) => anchor.id === input.setDetour!.resumeAnchorId
+          );
+          if (!hasAnchor) {
+            throw invalidRequest(
+              `setDetour.resumeAnchorId ${input.setDetour.resumeAnchorId} does not match a recorded anchor`
+            );
+          }
+        }
+        workspace.detour = {
+          reason: input.setDetour.reason,
+          ...(input.setDetour.resumeAnchorId === undefined
+            ? {}
+            : { resumeAnchorId: input.setDetour.resumeAnchorId }),
+          ...(input.setDetour.note === undefined
+            ? {}
+            : { note: input.setDetour.note }),
+          startedAt: now,
+        };
+      }
+      if (input.setNeeds !== undefined) {
+        const normalized = normalizeNeedsInput(input.setNeeds);
+        if (normalized.length === 0) {
+          delete workspace.needs;
+        } else {
+          workspace.needs = normalized;
+        }
       }
       if (input.addFindings !== undefined) {
         if (!Array.isArray(input.addFindings)) {

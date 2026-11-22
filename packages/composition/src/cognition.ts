@@ -36,6 +36,7 @@ import {
   type CognitiveAssetStore,
   type EconomicCognitionState,
   type EnvironmentCognitionState,
+  type FacilityComponent,
   type ResourceAssetSnapshot,
 } from "@ludens/cognitive-resources/cognition";
 import {
@@ -533,6 +534,7 @@ export async function createCognitionLayer(
       const retrievedRefs: ResourceRef[] = [];
       const missing: string[] = [];
       let truncatedEconomics = false;
+      let truncatedEnvironment = false;
       for (const moduleId of moduleIds) {
         if (states.has(moduleId)) {
           selected.set(moduleId, states.get(moduleId));
@@ -557,10 +559,32 @@ export async function createCognitionLayer(
           } else {
             missing.push(moduleId);
           }
+        } else if (moduleId === "environment" && worldProvider !== undefined) {
+          const liveEnvironment = await deriveLiveEnvironmentState(
+            worldProvider,
+            {
+              adapterId: options.environment.adapterId,
+              worldId: options.world.worldId,
+              generation: options.world.generation,
+            },
+            options.scope,
+            clock,
+            signal
+          );
+          if (liveEnvironment !== undefined) {
+            selected.set(moduleId, liveEnvironment.state);
+            retrievedRefs.push(...liveEnvironment.retrievedRefs);
+            if (liveEnvironment.truncated) {
+              truncatedEnvironment = true;
+            }
+          } else {
+            missing.push(moduleId);
+          }
         } else {
           missing.push(moduleId);
         }
       }
+      const anyTruncated = truncatedEconomics || truncatedEnvironment;
       const issues = [
         ...missing.map((moduleId) => ({
           providerId: moduleId,
@@ -579,6 +603,17 @@ export async function createCognitionLayer(
               },
             ]
           : []),
+        ...(truncatedEnvironment
+          ? [
+              {
+                providerId: "environment",
+                code: "world_facts_truncated",
+                retryable: false,
+                message:
+                  "world model current-state page was truncated; derived observed facilities may be partial",
+              },
+            ]
+          : []),
       ];
       const diagnostics =
         issues.length === 0
@@ -586,7 +621,7 @@ export async function createCognitionLayer(
           : {
               ...emptyDiagnostics(),
               completeness: "partial" as const,
-              ...(truncatedEconomics ? { truncated: true } : {}),
+              ...(anyTruncated ? { truncated: true } : {}),
               notQueriedProviderIds: missing,
               issues,
             };
@@ -730,12 +765,56 @@ function extractResourcePairs(
   return [];
 }
 
+const MAX_LIVE_WORLD_PAGES = 8;
+const LIVE_WORLD_PAGE_LIMIT = 64;
+
+async function readAllCurrentWorldFacts(
+  worldProvider: WorldModelProvider,
+  world: WorldIdentity,
+  scope: ResourceScope,
+  signal?: AbortSignal
+): Promise<{
+  readonly items: readonly Awaited<
+    ReturnType<WorldModelProvider["getCurrent"]>
+  >["items"][number][];
+  readonly truncated: boolean;
+}> {
+  const items: Awaited<
+    ReturnType<WorldModelProvider["getCurrent"]>
+  >["items"][number][] = [];
+  let cursor: string | undefined;
+  let truncated = false;
+  for (let pageIndex = 0; pageIndex < MAX_LIVE_WORLD_PAGES; pageIndex += 1) {
+    const page = await worldProvider.getCurrent(
+      {
+        world,
+        limit: LIVE_WORLD_PAGE_LIMIT,
+        ...(cursor === undefined ? {} : { cursor }),
+      },
+      {
+        scope,
+        ...(signal === undefined ? {} : { signal }),
+      }
+    );
+    items.push(...page.items);
+    const nextCursor = page.nextCursor ?? page.diagnostics.nextCursor;
+    if (nextCursor === undefined) {
+      truncated = false;
+      break;
+    }
+    cursor = nextCursor;
+    truncated = true;
+  }
+  return { items, truncated };
+}
+
 /**
  * Derives a game-agnostic EconomicCognitionState snapshot from current observed
- * countable resource facts in the World Model. Returns undefined when no
- * fresh observed resource counts exist so games without inventory semantics
- * keep reporting `state_not_supplied` honestly. Only `observed` holdings are
- * populated; `accessible` is never fabricated from raw observation.
+ * countable resource facts in the World Model (both avatar inventory and
+ * located container objects). Returns undefined when no observed resource
+ * counts exist so games without inventory semantics keep reporting
+ * `state_not_supplied` honestly. Only `observed` holdings are populated;
+ * `accessible` is never fabricated from raw observation.
  */
 async function deriveLiveEconomicState(
   worldProvider: WorldModelProvider,
@@ -751,12 +830,11 @@ async function deriveLiveEconomicState(
     }
   | undefined
 > {
-  const result = await worldProvider.getCurrent(
-    { world, limit: 64 },
-    {
-      scope,
-      ...(signal === undefined ? {} : { signal }),
-    }
+  const result = await readAllCurrentWorldFacts(
+    worldProvider,
+    world,
+    scope,
+    signal
   );
   const totals = new Map<
     string,
@@ -766,13 +844,13 @@ async function deriveLiveEconomicState(
   for (const item of result.items) {
     if (item.state.status !== "known") continue;
     if (item.state.origin !== "observed") continue;
+    if (item.state.value.type !== "json") continue;
     if (
       item.state.freshness.status !== "current" &&
       item.state.freshness.status !== "recent"
     ) {
       continue;
     }
-    if (item.state.value.type !== "json") continue;
     const pairs = extractResourcePairs(
       item.state.value.value,
       item.property.name
@@ -831,6 +909,130 @@ async function deriveLiveEconomicState(
   return {
     state: { snapshots },
     retrievedRefs,
-    truncated: result.nextCursor !== undefined,
+    truncated: result.truncated,
+  };
+}
+
+/**
+ * Derives a game-agnostic EnvironmentCognitionState from observed located
+ * object facts in the World Model (such as stations or containers in any game).
+ * Returns undefined when no located object facts exist so games without
+ * facility observations keep reporting `state_not_supplied` honestly.
+ */
+async function deriveLiveEnvironmentState(
+  worldProvider: WorldModelProvider,
+  world: WorldIdentity,
+  scope: ResourceScope,
+  clock: () => number,
+  signal?: AbortSignal
+): Promise<
+  | {
+      readonly state: EnvironmentCognitionState;
+      readonly retrievedRefs: readonly ResourceRef[];
+      readonly truncated: boolean;
+    }
+  | undefined
+> {
+  const result = await readAllCurrentWorldFacts(
+    worldProvider,
+    world,
+    scope,
+    signal
+  );
+  const byObject = new Map<
+    string,
+    {
+      readonly objectId: string;
+      readonly locationRef: ResourceRef;
+      readonly kind: string;
+      readonly name: string;
+      readonly observedState: FacilityComponent["observedState"];
+      readonly evidence: EvidenceRef[];
+    }
+  >();
+  const retrievedRefs: ResourceRef[] = [];
+  for (const item of result.items) {
+    if (item.state.status !== "known") continue;
+    if (item.state.origin !== "observed") continue;
+    if (item.subject.kind !== "object" || item.subject.locationRef === undefined) {
+      continue;
+    }
+    const observedState: FacilityComponent["observedState"] =
+      item.state.freshness.status === "current" ||
+      item.state.freshness.status === "recent"
+        ? "present"
+        : item.state.freshness.status === "stale"
+          ? "stale"
+          : "unknown";
+    const payload =
+      item.state.value.type === "json" &&
+      typeof item.state.value.value === "object" &&
+      item.state.value.value !== null &&
+      !Array.isArray(item.state.value.value)
+        ? (item.state.value.value as Record<string, unknown>)
+        : null;
+    const label =
+      (typeof payload?.block === "string" && payload.block.length > 0
+        ? payload.block
+        : typeof payload?.name === "string" && payload.name.length > 0
+          ? payload.name
+          : item.property.name);
+    retrievedRefs.push(item.ref);
+    const refEvidence: EvidenceRef = {
+      id: `world:${item.ref.resourceId}`,
+      source: item.ref,
+      relation: "observed_at",
+    };
+    const existing = byObject.get(item.subject.objectId);
+    if (existing === undefined) {
+      byObject.set(item.subject.objectId, {
+        objectId: item.subject.objectId,
+        locationRef: item.subject.locationRef,
+        kind: item.property.name,
+        name: `${label} (${item.subject.objectId})`,
+        observedState,
+        evidence: [refEvidence],
+      });
+    } else if (
+      !existing.evidence.some((entry) => entry.id === refEvidence.id)
+    ) {
+      existing.evidence.push(refEvidence);
+    }
+  }
+  if (byObject.size === 0) {
+    return undefined;
+  }
+  const asOf = clock();
+  const components: FacilityComponent[] = [];
+  const allEvidence: EvidenceRef[] = [];
+  for (const entry of byObject.values()) {
+    components.push({
+      id: `obj:${entry.objectId}`,
+      kind: entry.kind,
+      name: entry.name,
+      spatialRefs: [entry.locationRef],
+      observedState: entry.observedState,
+      evidence: entry.evidence,
+    });
+    allEvidence.push(...entry.evidence);
+  }
+  return {
+    state: {
+      facilityId: "observed-facilities",
+      structure: {
+        facilityId: "observed-facilities",
+        components,
+        relations: [],
+        unknownComponentKinds: [],
+        coverage: {
+          status: "partial",
+          note: "derived from currently observed located world objects",
+        },
+        evidence: allEvidence,
+        asOf,
+      },
+    },
+    retrievedRefs,
+    truncated: result.truncated,
   };
 }

@@ -12,6 +12,7 @@
     "./cognition": "./src/cognition.ts",
     "./conformance": "./src/conformance.ts",
     "./connection-schema": "./src/connection-schema.ts",
+    "./continuation": "./src/continuation.ts",
     "./driver": "./src/driver.ts",
     "./events": "./src/events.ts",
     "./grants": "./src/grants.ts",

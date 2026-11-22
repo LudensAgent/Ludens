@@ -451,11 +451,47 @@ export const SPATIAL_FACTS_CONTEXT_KEYS = [
   "spatialScope",
 ] as const;
 
+export type SpatialAnchorCategory =
+  | "station"
+  | "container"
+  | "resource"
+  | "place";
+
+/**
+ * One previously observed semantic anchor persisted by a spatial backend.
+ * Only physically observed anchors are returned; unobserved areas stay unknown.
+ */
+export interface SpatialAnchorFact {
+  readonly id: string;
+  readonly category: SpatialAnchorCategory;
+  readonly label: string;
+  readonly coordinates: readonly number[];
+  readonly observedAt: number;
+  readonly stale?: boolean;
+  readonly note?: string;
+}
+
+export interface SpatialAnchorSearchQuery {
+  readonly scope: SpatialScope;
+  /** Optional lexical filter matched against anchor labels or categories. */
+  readonly query?: string;
+  /** Optional reference position used to sort nearest anchors first. */
+  readonly center?: readonly number[];
+  readonly limit?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface SpatialAnchorSearchResult {
+  readonly anchors: readonly SpatialAnchorFact[];
+  readonly truncated: boolean;
+  readonly diagnostics: ResourceDiagnostics;
+}
+
 /**
  * Read-only fact port. `describe`, `readWindow` and `validateRefs` are
- * mandatory for a usable backend; change subscription is optional. Without a
- * subscription, a consumer must validate its dependencies before reusing any
- * cached result; the read itself does not claim freshness.
+ * mandatory for a usable backend; change subscription and anchor search are
+ * optional. Without a subscription, a consumer must validate its dependencies
+ * before reusing any cached result; the read itself does not claim freshness.
  */
 export interface SpatialFactsPort {
   describe(
@@ -477,6 +513,11 @@ export interface SpatialFactsPort {
     listener: SpatialChangeListener,
     context: SpatialFactsContext,
   ): Promise<SpatialSubscription>;
+
+  searchAnchors?(
+    query: SpatialAnchorSearchQuery,
+    context: SpatialFactsContext,
+  ): Promise<SpatialAnchorSearchResult>;
 }
 
 /** Fixed counts and byte caps applied at the L5 consumption boundary. */

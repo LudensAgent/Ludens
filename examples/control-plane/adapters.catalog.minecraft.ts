@@ -28,8 +28,8 @@ export default defineAdapterCatalog([
     entities: {},
     sound: {},
     spatialReadWindow: {
-      min: [-24, -32, -24],
-      max: [24, 64, 24],
+      min: [-64, -64, -64],
+      max: [64, 96, 64],
     },
   }),
 ]);

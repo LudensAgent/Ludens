@@ -148,6 +148,34 @@ export interface AdapterLease {
  * generic `observation` ContextSignal; the adapter keeps every game-specific
  * detail behind this neutral shape.
  */
+/**
+ * One game-agnostic progression branch/category reported by an adapter.
+ *
+ * Progression is purely factual observation (for example unlocked achievements,
+ * quest chapters, or observed milestones). It is never a mandatory goal or plan.
+ */
+export interface AdapterProgressionTrack {
+  readonly id: string;
+  readonly label: string;
+  readonly reached: number;
+  readonly total: number;
+  readonly nextUnreached?: readonly string[];
+}
+
+/**
+ * Game-agnostic progression snapshot exposed optionally by an adapter.
+ * Games without a progression/milestone concept omit `readProgression` or
+ * return `{ status: "unsupported", ... }`; adapters must never fabricate tracks.
+ */
+export interface AdapterProgressionSummary {
+  readonly status: "available" | "partial" | "unsupported" | "unknown";
+  readonly reached: number;
+  readonly total: number;
+  readonly tracks: readonly AdapterProgressionTrack[];
+  readonly recentUnlocks?: readonly string[];
+  readonly observedAt: number;
+}
+
 export interface AdapterRunObservation {
   /** Unique within the observation set returned for one Run. */
   readonly id: string;
@@ -189,6 +217,13 @@ export interface GameAdapterHost {
    * a current fact.
    */
   readRunObservations?(): readonly AdapterRunObservation[];
+  /**
+   * Optional synchronous read of observed game progression / milestones.
+   * Composition projects this strictly into the ephemeral per-call runtime
+   * context tail (never into system prompts or persisted history) so prompt
+   * prefix caching is preserved.
+   */
+  readProgression?(): AdapterProgressionSummary | undefined;
   readEnvironmentIdentity(): Promise<AdapterEnvironmentFacts>;
   /**
    * Optional read-only identity of the adapter's spatial facts for one space.
@@ -527,6 +562,15 @@ function checkHost(host: GameAdapterHost): AdapterModuleValidation | undefined {
     return failure(
       "invalid_host",
       "host.readRunObservations must be a function"
+    );
+  }
+  if (
+    host.readProgression !== undefined &&
+    !isFunction(host.readProgression)
+  ) {
+    return failure(
+      "invalid_host",
+      "host.readProgression must be a function"
     );
   }
   if (

@@ -726,6 +726,33 @@ export function createExecutionRuntime(
         };
       }
 
+      const sameNonTerminal =
+        !isExecutionTerminalStatus(snapshot.status) &&
+        record.phase === "accepted" &&
+        record.knowledge === "known" &&
+        existing !== undefined &&
+        existing.status === snapshot.status &&
+        existing.revision === snapshot.revision &&
+        existing.summary === snapshot.summary &&
+        existing.progress?.stage === snapshot.progress?.stage &&
+        existing.progress?.fraction === snapshot.progress?.fraction &&
+        existing.progress?.summary === snapshot.progress?.summary &&
+        (existing.resultRefs?.length ?? 0) ===
+          (snapshot.resultRefs?.length ?? 0) &&
+        (existing.resultRefs ?? []).every(
+          (ref, index) => ref === snapshot.resultRefs?.[index]
+        );
+      if (sameNonTerminal) {
+        if (record.refSync === "synced") {
+          return { snapshot: existing, refSync: "synced" };
+        }
+        const projected = await projectRef(record, snapshot);
+        return {
+          snapshot: projected.record.lastKnown ?? existing,
+          refSync: projected.refSync,
+        };
+      }
+
       const terminalNotice = isExecutionTerminalStatus(snapshot.status)
         ? buildTerminalNotice(record, snapshot, snapshot.status)
         : undefined;

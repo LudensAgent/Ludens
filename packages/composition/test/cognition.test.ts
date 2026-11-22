@@ -802,6 +802,66 @@ describe("createCognitionLayer", () => {
       assert.doesNotMatch(liveRes.content, /stale_gem/);
       assert.doesNotMatch(liveRes.content, /guessed_gold/);
       assert.doesNotMatch(liveRes.content, /"accessible"/);
+
+      // Ingest a located container object fact and verify both live economics
+      // and live environment modules consume it without hardcoding any game names.
+      await layer.worldProvider.ingest(
+        {
+          world: worldRef,
+          cursor: "c2",
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-located-depot",
+              world: worldRef,
+              subject: {
+                kind: "object",
+                worldId: WORLD.worldId,
+                objectId: "game:block:12,64,-8",
+                locationRef: {
+                  providerId: "gridworld",
+                  resourceType: "block_position",
+                  resourceId: "game:block:12,64,-8",
+                },
+              },
+              property: { namespace: "game", name: "container.contents" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "direct_observation",
+                recordedAt: now,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "container_contents.v1",
+                value: {
+                  block: "storage_crate",
+                  items: { alloy: 6, crystal: 2 },
+                },
+              },
+            },
+          ],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+
+      const combinedRes = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics", "environment"],
+          inputRefs: [],
+          topic: "facilities and stored stock",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(combinedRes.status, "completed", combinedRes.content);
+      assert.doesNotMatch(combinedRes.content, /state_not_supplied/);
+      assert.match(combinedRes.content, /crystal/);
+      assert.match(combinedRes.content, /observed-facilities/);
+      assert.match(combinedRes.content, /game%3Ablock%3A12%2C64%2C-8/);
     } finally {
       await host.shutdown();
       await stores.close();

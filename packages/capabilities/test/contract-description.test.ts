@@ -258,7 +258,7 @@ test("describeSignature renders a compact one-line contract summary", () => {
       expected: "array<string>[max 3]",
     },
     {
-      id: "flat fields",
+      id: "flat fields with 1-level nested object expansion",
       schema: {
         type: "object",
         fields: {
@@ -272,7 +272,28 @@ test("describeSignature renders a compact one-line contract summary", () => {
         },
         optional: ["tags"],
       },
-      expected: "name: string, tags?: array<number>[max 2], nested: object",
+      expected: "name: string, tags?: array<number>[max 2], nested: {x: number}",
+    },
+    {
+      id: "nested object expands 1 level with compact enums and collapses depth 2",
+      schema: {
+        type: "object",
+        fields: {
+          target: {
+            type: "object",
+            fields: {
+              kind: { type: "string", enum: ["feet", "cell"] },
+              position: {
+                type: "object",
+                fields: { x: { type: "number" }, y: { type: "number" } },
+              },
+              radius: { type: "number", minimum: 0, maximum: 8 },
+            },
+            optional: ["position", "radius"],
+          },
+        },
+      },
+      expected: 'target: {kind: {"feet"|"cell"}, position?: object, radius?: number}',
     },
     {
       id: "constrained scalars",

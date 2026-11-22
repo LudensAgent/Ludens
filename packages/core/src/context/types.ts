@@ -132,6 +132,7 @@ export const STATE_SNAPSHOT_FIELDS = [
   "dimension",
   "health",
   "food",
+  "status",
   "held",
   "inventory",
   "nearby",

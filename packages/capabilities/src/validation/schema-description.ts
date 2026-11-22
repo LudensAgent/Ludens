@@ -48,6 +48,7 @@ function additionalFieldsRule(
 }
 
 const MAX_SIGNATURE_ENUM_VALUES = 8;
+const MAX_SIGNATURE_NESTED_FIELDS = 6;
 
 function scalarConstraintHints(
   schema: SkillScalarSchema,
@@ -159,51 +160,76 @@ export function describeDataSchema(schema: SkillDataSchema): string[] {
   return lines;
 }
 
-function signatureType(schema: SkillDataSchema): string {
+function signatureType(schema: SkillDataSchema, depth = 0): string {
   if (schema.type === "array") {
-    return `array<${signatureType(schema.items)}>${
+    return `array<${signatureType(schema.items, depth)}>${
       schema.maxItems === undefined ? "" : `[max ${schema.maxItems}]`
     }`;
   }
-  // A nested object stays compact here; its fields are in the exact contract.
+  // Expand one level of nested object fields so callers can see immediate
+  // parameter shapes in capability listings without guessing; deeper levels
+  // collapse to `object` and the exact contract read remains authoritative.
   if (schema.type === "object") {
-    return "object";
+    if (depth >= 1) {
+      return "object";
+    }
+    const entries = Object.entries(schema.fields);
+    if (entries.length === 0) {
+      return "{}";
+    }
+    const shown = entries
+      .slice(0, MAX_SIGNATURE_NESTED_FIELDS)
+      .map(
+        ([name, field]) =>
+          `${name}${isOptionalField(schema, name) ? "?" : ""}: ${signatureType(
+            field,
+            depth + 1,
+          )}`,
+      );
+    if (entries.length > MAX_SIGNATURE_NESTED_FIELDS) {
+      shown.push("...");
+    }
+    return `{${shown.join(", ")}}`;
   }
   const base = schema.type === "number" && schema.integer === true
     ? "int"
     : schema.type;
-  const unit = schema.unit === undefined ? "" : ` ${schema.unit}`;
-  const range =
-    schema.minimum === undefined && schema.maximum === undefined
-      ? ""
-      : ` [${schema.minimum ?? "-inf"},${schema.maximum ?? "inf"}]`;
   const values =
     schema.enum === undefined
       ? ""
-      : ` {${schema.enum
+      : `{${schema.enum
           .slice(0, MAX_SIGNATURE_ENUM_VALUES)
           .map((value) => JSON.stringify(value))
           .join("|")}${
           schema.enum.length > MAX_SIGNATURE_ENUM_VALUES ? "|..." : ""
         }}`;
-  return `${base}${unit}${range}${values}`;
+  if (depth >= 1) {
+    return values.length > 0 ? values : base;
+  }
+  const unit = schema.unit === undefined ? "" : ` ${schema.unit}`;
+  const range =
+    schema.minimum === undefined && schema.maximum === undefined
+      ? ""
+      : ` [${schema.minimum ?? "-inf"},${schema.maximum ?? "inf"}]`;
+  return `${base}${unit}${range}${values.length > 0 ? ` ${values}` : ""}`;
 }
 
 /**
  * One-line field signature for a trusted input contract. It is derived from
- * the same schema the validator uses and keeps only what a caller needs to
- * choose a Skill and its top-level fields. Nested structures collapse to
- * `object`; the exact contract read remains authoritative.
+ * the same schema the validator uses and surfaces top-level fields plus one
+ * level of nested object fields. Deeper structures collapse to `object`; the
+ * exact contract read remains authoritative.
  */
 export function describeSignature(schema: SkillDataSchema): string {
   if (schema.type !== "object") {
-    return signatureType(schema);
+    return signatureType(schema, 0);
   }
   return Object.entries(schema.fields)
     .map(
       ([name, field]) =>
         `${name}${isOptionalField(schema, name) ? "?" : ""}: ${signatureType(
           field,
+          0,
         )}`,
     )
     .join(", ");

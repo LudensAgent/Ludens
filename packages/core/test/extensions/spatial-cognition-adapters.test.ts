@@ -597,4 +597,61 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   assert.equal(res3d.truncated, true);
   assert.match(res3d.entries[0]!.content, /\(3,2,2\), \(2,12,2\)/);
   assert.doesNotMatch(res3d.entries[0]!.content, /short_coord/);
+
+  // Verify optional cross-distance searchAnchors surfaces remembered stations/containers/resources.
+  const providerWithAnchors = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()),
+    scope: scope3d,
+    resourceScope: RESOURCE_SCOPE,
+    target: target3d,
+    facts: {
+      async readWindow() {
+        return {
+          snapshot: {
+            scope: scope3d,
+            revision: "r1",
+            sourceEpoch: "epoch-1",
+            elements: [],
+            partitions: [],
+            interfaces: [],
+            coverage: PROJECTION.coverage,
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+      async searchAnchors(query) {
+        assert.equal(query.query, "workbench");
+        assert.deepEqual(query.center, [2, 2, 2]);
+        return {
+          anchors: [
+            {
+              id: "station:0,64,0",
+              category: "station",
+              label: "workbench",
+              coordinates: [2, 64, 2],
+              observedAt: 10,
+              stale: false,
+            },
+          ],
+          truncated: false,
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    clock: () => 70,
+  });
+  const anchorRes = await providerWithAnchors.query(
+    { query: "workbench", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.match(
+    anchorRes.entries[0]!.content,
+    /remembered anchors \(cross-distance, observed only, 1\):/,
+  );
+  assert.match(
+    anchorRes.entries[0]!.content,
+    /\[station\] workbench @\(2,64,2\) 62m/,
+  );
 });

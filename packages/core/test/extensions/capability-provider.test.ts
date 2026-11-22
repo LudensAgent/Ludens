@@ -805,7 +805,7 @@ test("P7 reads the exact Skill input contract on demand", async (t) => {
   assert.ok(lines.includes("- distance: blocks, 0 < distance <= 8"));
   assert.deepEqual(
     move.signature,
-    "move(direction: string, distance: number, position: object, waypoints?: array<object>[max 16])",
+    "move(direction: string, distance: number, position: {x: number, y: number, z: number}, waypoints?: array<{x: number, y: number, z: number}>[max 16])",
   );
   assert.ok(move.signature.length <= 300);
 
@@ -959,7 +959,7 @@ test("P7 listing retries a failed contract resolution and bounds a long signatur
   const second = await retried.service.listCapabilities({}, retried.call);
   assert.equal(
     descriptorNamed(second.items, "move").signature,
-    "move(direction: string, distance: number, position: object, waypoints?: array<object>[max 16])",
+    "move(direction: string, distance: number, position: {x: number, y: number, z: number}, waypoints?: array<{x: number, y: number, z: number}>[max 16])",
   );
 
   const longFields: Record<string, SkillDataSchema> = Object.fromEntries(

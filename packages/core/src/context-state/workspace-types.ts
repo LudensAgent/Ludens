@@ -21,6 +21,80 @@ export interface WorkingContextCoverage {
 
 export type WorkingContextLifecycle = "open" | "suspended" | "closed";
 
+export type WorkingContextChecklistStatus =
+  | "pending"
+  | "done"
+  | "blocked"
+  | "dropped";
+
+/**
+ * One Agent-authored verifiable stage outcome inside a task workspace.
+ * The framework records status changes chosen by the Agent; it never creates
+ * or auto-completes checklist items on the Agent's behalf.
+ */
+export interface WorkingContextChecklistItem {
+  id: string;
+  text: string;
+  status: WorkingContextChecklistStatus;
+  evidence?: string;
+  note?: string;
+  updatedAt: number;
+}
+
+export type WorkingContextChecklistOp =
+  | { op: "add"; text: string; note?: string }
+  | { op: "mark_done"; id: string; evidence?: string; note?: string }
+  | { op: "mark_blocked"; id: string; note?: string }
+  | { op: "reopen"; id: string; note?: string }
+  | { op: "drop"; id: string; note?: string };
+
+/**
+ * A temporary side-trip (for example resupply, repair, or shelter) recorded
+ * without replacing the active goal, checklist, or recorded anchors.
+ */
+export interface WorkingContextDetour {
+  reason: string;
+  resumeAnchorId?: string;
+  note?: string;
+  startedAt: number;
+}
+
+export interface WorkingContextDetourInput {
+  reason: string;
+  resumeAnchorId?: string;
+  note?: string;
+}
+
+/**
+ * A reusable Agent-recorded checkpoint, frontier, route, or landmark anchor
+ * that persists across temporary detours and method changes.
+ */
+export interface WorkingContextAnchor {
+  id: string;
+  label: string;
+  location: string;
+  note?: string;
+  createdAt: number;
+}
+
+export interface WorkingContextAnchorInput {
+  label: string;
+  location: string;
+  note?: string;
+}
+
+/**
+ * An Agent-declared resource budget entry. It is a note of intent, never an
+ * inventory claim and never triggers automatic gathering or crafting.
+ */
+export interface WorkingContextNeed {
+  resource: string;
+  quantity: number;
+  note?: string;
+}
+
+export type WorkingContextNeedInput = WorkingContextNeed;
+
 export interface WorkingContextFinding {
   id: string;
   statement: string;
@@ -59,6 +133,16 @@ export interface WorkingContext {
   taskRef?: string;
   lifecycle: WorkingContextLifecycle;
   summary: string;
+  goal?: string;
+  checklist?: WorkingContextChecklistItem[];
+  currentMethod?: string;
+  detour?: WorkingContextDetour;
+  anchors?: WorkingContextAnchor[];
+  needs?: WorkingContextNeed[];
+  /** Factual count of unfinished goal/checklist revisions since the last completed item. */
+  unfinishedRevisions?: number;
+  /** Timestamp of the most recent checklist completion (or checklist creation). */
+  lastProgressAt?: number;
   findings: WorkingContextFinding[];
   constraints: WorkingContextConstraint[];
   uncertainties: string[];
@@ -105,6 +189,11 @@ export interface CreateWorkingContextInput {
   sessionId: SessionId;
   taskRef?: string;
   summary?: string;
+  goal?: string;
+  checklist?: string[];
+  currentMethod?: string;
+  anchors?: WorkingContextAnchorInput[];
+  needs?: WorkingContextNeedInput[];
 
   /** Defaults to true. A newly created workspace becomes the active one. */
   select?: boolean;
@@ -120,6 +209,16 @@ export interface UpdateWorkingContextInput {
 
   summary?: string;
   lifecycle?: "open" | "suspended";
+  goal?: string;
+  currentMethod?: string;
+  /** Required when changing goal with unfinished checklist items or dropping an unfinished item. */
+  revisionReason?: string;
+  checklistOps?: WorkingContextChecklistOp[];
+  setDetour?: WorkingContextDetourInput;
+  clearDetour?: boolean;
+  addAnchors?: WorkingContextAnchorInput[];
+  removeAnchorIds?: string[];
+  setNeeds?: WorkingContextNeedInput[];
   addFindings?: WorkingContextFindingInput[];
   addConstraints?: WorkingContextConstraintInput[];
   addUncertainties?: string[];

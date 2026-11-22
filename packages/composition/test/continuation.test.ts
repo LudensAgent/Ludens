@@ -1,0 +1,95 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  SKILL_QUEUE_NEXT_TOOL_NAME,
+  createContinuationQueue,
+  createQueueNextTool,
+} from "@ludens/composition/continuation";
+
+const SAMPLE_SKILL = {
+  namespace: "game.sample",
+  skillId: "action.step",
+  version: "1.0.0",
+  contentHash: "sha256:abc",
+};
+
+const TOOL_CTX = {
+  sessionId: "ses_test",
+  turnId: "turn_1",
+  runId: "run_1",
+  toolCallId: "tc_1",
+  signal: new AbortController().signal,
+};
+
+describe("continuation queue and skill__queue_next", () => {
+  it("stages, reads, replaces, and clears while an execution is active", async () => {
+    const queue = createContinuationQueue();
+    const tool = createQueueNextTool({
+      queue,
+      sessionKey: "s1",
+      resolveHandle: (h) => (h === "sk_1" ? SAMPLE_SKILL : undefined),
+      validateSkill: async (_skill, inputs) =>
+        "bad" in inputs
+          ? { ok: false, message: "contract_mismatch at inputs.bad: is not a contract field (allowed fields: dir)" }
+          : { ok: true },
+      currentScopeEpoch: () => "epoch-1",
+      hasActiveExecution: async () => true,
+      clock: () => 1_000,
+      generateId: (p) => `${p}_1`,
+    });
+
+    assert.equal(tool.name, SKILL_QUEUE_NEXT_TOOL_NAME);
+
+    // Invalid contract input fails fast before staging.
+    const rejected = await tool.handler({ skill: "sk_1", inputs: { bad: 1 } }, TOOL_CTX);
+    assert.equal(rejected.status, "failed");
+    assert.match(rejected.content, /allowed fields: dir/);
+    assert.equal(queue.peek("s1"), null);
+
+    // Valid input stages with scopeEpoch.
+    const staged = await tool.handler(
+      { skill: "sk_1", inputs: { dir: "N" }, note: "continue north" },
+      TOOL_CTX
+    );
+    assert.equal(staged.status, "completed");
+    assert.equal(queue.peek("s1")?.scopeEpoch, "epoch-1");
+    assert.equal(queue.peek("s1")?.note, "continue north");
+
+    // Read returns staged item.
+    const read = await tool.handler({ operation: "read" }, TOOL_CTX);
+    assert.equal(read.status, "completed");
+    assert.match(read.content, /continue north/);
+
+    // Clear removes staged item.
+    const cleared = await tool.handler({ operation: "clear" }, TOOL_CTX);
+    assert.equal(cleared.status, "completed");
+    assert.equal(queue.peek("s1"), null);
+  });
+
+  it("dispatches immediately when no execution is active to avoid handoff races", async () => {
+    const queue = createContinuationQueue();
+    const dispatched: unknown[] = [];
+    const tool = createQueueNextTool({
+      queue,
+      sessionKey: "s1",
+      resolveHandle: (h) => (h === "sk_1" ? SAMPLE_SKILL : undefined),
+      validateSkill: async () => ({ ok: true }),
+      currentScopeEpoch: () => "epoch-2",
+      hasActiveExecution: async () => false,
+      dispatchImmediately: async (item) => {
+        dispatched.push(item);
+        return { ok: true, executionId: "queued_ses_1_next_1", summary: "running" };
+      },
+      clock: () => 2_000,
+      generateId: (p) => `${p}_1`,
+    });
+
+    const result = await tool.handler({ skill: "sk_1", inputs: { dir: "E" } }, TOOL_CTX);
+    assert.equal(result.status, "completed");
+    assert.equal(result.externalExecutionId, undefined);
+    assert.match(result.content, /queued_ses_1_next_1/);
+    assert.equal(dispatched.length, 1);
+    assert.equal(queue.peek("s1"), null);
+  });
+});
