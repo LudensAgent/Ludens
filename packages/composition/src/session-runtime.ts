@@ -204,6 +204,25 @@ export interface SessionRuntimeHandle {
   standingOrderResults?: {
     subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
   };
+  /** Resolves a Session-scoped `sk_...` handle to its pinned SkillRef. */
+  resolveSkillHandle?: (handle: string) => SkillRef | undefined;
+  /** Validates a SkillRef and inputs against its pinned contract without dispatching. */
+  validateQueuedSkill?: (
+    skill: SkillRef,
+    inputs: Readonly<Record<string, unknown>>
+  ) => Promise<
+    { readonly ok: true } | { readonly ok: false; readonly message: string }
+  >;
+  /** Dispatches one Agent-queued follow-up Skill through L4 immediately. */
+  dispatchQueuedSkill?: (request: {
+    readonly id: string;
+    readonly skill: SkillRef;
+    readonly inputs: Readonly<Record<string, unknown>>;
+  }) => Promise<StandingOrderExecutionResult>;
+  /** Terminal L4 results for executions started by Agent-queued continuations. */
+  queuedExecutionResults?: {
+    subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
+  };
   close(): Promise<void>;
 }
 
@@ -291,6 +310,15 @@ export interface CreateSessionRuntimeInput {
    * the immediate P6 handoff.
    */
   readonly shortActionWaitMs?: number;
+  /** Optional inspection/cancel hooks for an in-flight staged continuation. */
+  readonly getActiveContinuation?: () => {
+    readonly executionId: string;
+    readonly skillLabel: string;
+  } | null;
+  readonly cancelActiveContinuation?: (
+    executionId: string,
+    reason: string
+  ) => Promise<boolean>;
   readonly accessPolicy?: ToolAccessPolicy;
   /**
    * Composition-owned tools registered before the runtime starts (for
@@ -755,10 +783,26 @@ export async function createSessionRuntime(
     worldKey: input.world.worldKey,
     executionBindingKey: deriveExecutionBindingKey(input.binding),
   };
+  const workspacePlanningPackage = {
+    manifest: {
+      id: "workspace-planning",
+      version: "1.0.0",
+      title: "Workspace planning",
+      description:
+        "Maintain active goal, incremental checklist, reusable anchors, resource needs, and temporary detours via context__workspace.",
+      tags: ["context", "workspace", "planning"],
+      toolNames: ["context__workspace"],
+      quickGuide:
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming.",
+      documents: [],
+    },
+    documents: [],
+  };
   const preloadedPackageIds = [
     ...new Set([
       "skill-access",
       "resource-access",
+      "workspace-planning",
       ...(input.additionalPreloadedPackageIds ?? []),
     ]),
   ];
@@ -769,6 +813,7 @@ export async function createSessionRuntime(
         ...createReferenceToolPackages(),
         ...createCognitiveLearningToolPackages(),
         createSkillToolPackage(),
+        workspacePlanningPackage,
         ...(input.additionalToolPackages ?? []),
       ],
       // Preload baseline skill/resource packages plus lightweight caller-supplied
@@ -806,26 +851,71 @@ export async function createSessionRuntime(
   );
   const readRunObservations =
     input.host.readRunObservations?.bind(input.host);
+  const readProgression = input.host.readProgression?.bind(input.host);
+  const hasEphemeralObservations =
+    readRunObservations !== undefined || readProgression !== undefined;
+  let activeHandles:
+    | { resolveSkillRef(handle: string): SkillRef | undefined }
+    | undefined;
   const runtimeOptions = {
     model: input.model,
     storage: input.stores.sessionStorage,
     prompts: input.prompts,
     profiles: input.profiles,
-    ...(readRunObservations === undefined
+    ...(!hasEphemeralObservations
       ? {}
       : {
-          // The host owns freshness and scope; composition only maps the
-          // neutral observation shape to the Core signal contract.
+          // The host owns freshness and scope; composition maps neutral
+          // observation and progression facts into the ephemeral per-call
+          // runtime context tail so system/tools/history prefix caches stay intact.
           runObservations: {
-            read: (): readonly ContextSignal[] =>
-              readRunObservations().map((observation) => ({
-                id: observation.id,
-                kind: "observation" as const,
-                summary: observation.summary,
-                source:
-                  observation.source ?? input.module.descriptor.adapterId,
-                createdAt: observation.observedAt,
-              })),
+            read: (): readonly ContextSignal[] => {
+              const out: ContextSignal[] =
+                readRunObservations === undefined
+                  ? []
+                  : readRunObservations().map((observation) => ({
+                      id: observation.id,
+                      kind: "observation" as const,
+                      summary: observation.summary,
+                      source:
+                        observation.source ?? input.module.descriptor.adapterId,
+                      createdAt: observation.observedAt,
+                    }));
+              const progression = readProgression?.();
+              if (
+                progression !== undefined &&
+                (progression.status === "available" ||
+                  progression.status === "partial") &&
+                progression.total > 0
+              ) {
+                const trackParts = progression.tracks
+                  .slice(0, 6)
+                  .map((track) => {
+                    const next =
+                      track.nextUnreached !== undefined &&
+                      track.nextUnreached.length > 0
+                        ? ` (unreached: ${track.nextUnreached.slice(0, 2).join(", ")})`
+                        : "";
+                    return `${track.label} ${track.reached}/${track.total}${next}`;
+                  })
+                  .join("; ");
+                const recent =
+                  progression.recentUnlocks !== undefined &&
+                  progression.recentUnlocks.length > 0
+                    ? ` | recent: ${progression.recentUnlocks.slice(-3).join(", ")}`
+                    : "";
+                const partialTag =
+                  progression.status === "partial" ? ", partial" : "";
+                out.push({
+                  id: "adapter:progression",
+                  kind: "observation" as const,
+                  summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
+                  source: "game_progression",
+                  createdAt: progression.observedAt,
+                });
+              }
+              return out;
+            },
           },
         }),
     stateSnapshot: {
@@ -899,8 +989,9 @@ export async function createSessionRuntime(
     execution: {
       journal: input.stores.journal,
       port: executionPort,
-      tools: (executionRuntime: ExecutionRuntime, { handles }) =>
-        createSkillExecutionTools({
+      tools: (executionRuntime: ExecutionRuntime, { handles }) => {
+        activeHandles = handles;
+        return createSkillExecutionTools({
           execution: executionRuntime,
           runtime: input.stores.l4,
           materialStore: input.stores.materialStore,
@@ -915,9 +1006,21 @@ export async function createSessionRuntime(
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
+          ...(input.additionalTools?.some(
+            (tool) => tool.name === "skill__queue_next"
+          )
+            ? { queueNextToolName: "skill__queue_next" }
+            : {}),
+          ...(input.getActiveContinuation === undefined
+            ? {}
+            : { getActiveContinuation: input.getActiveContinuation }),
+          ...(input.cancelActiveContinuation === undefined
+            ? {}
+            : { cancelActiveContinuation: input.cancelActiveContinuation }),
           handles,
           clock,
-        }),
+        });
+      },
     },
     tools: {
       initial: [
@@ -1043,23 +1146,169 @@ export async function createSessionRuntime(
     const standingOrderListeners = new Set<
       (event: StandingOrderResultEvent) => void
     >();
+    const queuedResultListeners = new Set<
+      (event: StandingOrderResultEvent) => void
+    >();
+    const validateQueuedSkill = async (
+      skill: SkillRef,
+      inputs: Readonly<Record<string, unknown>>
+    ): Promise<
+      { readonly ok: true } | { readonly ok: false; readonly message: string }
+    > => {
+      const environment = await envFor();
+      const resolved = await skills.resolver.resolve(skill, inputs, environment);
+      if (resolved.status !== "resolved") {
+        const first =
+          resolved.diagnostics.find(
+            (d) => d.path === "inputs" || d.path.startsWith("inputs.")
+          ) ?? resolved.diagnostics[0];
+        const detail =
+          first === undefined ? "" : ` at ${first.path}: ${first.message}`;
+        return {
+          ok: false,
+          message: `skill resolution ${resolved.status}${detail} (skill: ${skill.namespace}/${skill.skillId}@${skill.version})`,
+        };
+      }
+      if (lease.skillAdapterPort.validateInputs !== undefined) {
+        const root = resolved.description.root;
+        const rootNode = resolved.description.nodes.find(
+          (node) =>
+            node.ref.namespace === root.namespace &&
+            node.ref.skillId === root.skillId &&
+            node.ref.version === root.version &&
+            node.ref.contentHash === root.contentHash
+        );
+        if (rootNode?.kind === "base") {
+          const check = await lease.skillAdapterPort.validateInputs({
+            implementation: {
+              registrationId: rootNode.base.registrationId,
+              providerRegistrationRevision:
+                rootNode.base.providerRegistrationRevision,
+              bindingKey: rootNode.base.implementation.bindingKey,
+              implementationId: rootNode.base.implementation.implementationId,
+              implementationVersion:
+                rootNode.base.implementation.implementationVersion,
+            },
+            inputs,
+          });
+          if (!check.valid) {
+            const issue = check.issues[0];
+            return {
+              ok: false,
+              message:
+                issue === undefined
+                  ? `adapter rejected inputs for ${skill.namespace}/${skill.skillId}@${skill.version}`
+                  : `adapter rejected inputs at ${issue.path}: ${issue.message}`,
+            };
+          }
+        }
+      }
+      return { ok: true };
+    };
+    const dispatchQueuedSkill = async (request: {
+      readonly id: string;
+      readonly skill: SkillRef;
+      readonly inputs: Readonly<Record<string, unknown>>;
+    }): Promise<StandingOrderExecutionResult> => {
+      const environment = await envFor();
+      const resolved = await skills.resolver.resolve(
+        request.skill,
+        request.inputs,
+        environment
+      );
+      if (resolved.status !== "resolved") {
+        return {
+          ok: false,
+          code: "skill_unavailable",
+          reason: resolved.status,
+        };
+      }
+      const snapshot = await lease.skillAdapterPort.getEnvironment();
+      const idempotencyKey = `queued:${request.id}`;
+      const materialRef = deriveMaterialRef({ sessionId, idempotencyKey });
+      const material = createExecutionMaterial({
+        materialRef,
+        sessionId,
+        origin: {
+          sessionId,
+          turnId: `agent_queued_next:${request.id}`,
+          runId: `agent_queued_next:${request.id}`,
+          toolCallId: idempotencyKey,
+        },
+        description: resolved.description,
+        binding: lease.skillAdapterPort.binding,
+        environment: snapshot,
+        clock,
+      });
+      let created;
+      try {
+        created = await input.stores.materialStore.create(material);
+      } catch (error) {
+        return {
+          ok: false,
+          code: "material_failed",
+          reason:
+            error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (created.kind === "conflict") {
+        return {
+          ok: false,
+          code: "duplicate_execution",
+          reason: "the queued execution already exists",
+        };
+      }
+      const executionId = `queued_${sessionId}_${request.id}`;
+      const outcome = await input.stores.l4.start({
+        executionId,
+        materialRef,
+        adapter: lease.skillAdapterPort,
+        grantAuthority,
+      });
+      return outcome.kind === "rejected"
+        ? {
+            ok: false,
+            executionId,
+            code: outcome.code,
+            reason: outcome.reason,
+          }
+        : {
+            ok: true,
+            executionId,
+            status: outcome.status,
+            summary: outcome.summary,
+          };
+    };
     const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
       if (
-        !event.executionId.startsWith(`standing_${sessionId}_`) ||
-        (event.type !== "completed" &&
-          event.type !== "failed" &&
-          event.type !== "cancelled")
+        event.type !== "completed" &&
+        event.type !== "failed" &&
+        event.type !== "cancelled"
       ) {
         return;
       }
-      for (const listener of standingOrderListeners) {
-        listener({
-          executionId: event.executionId,
-          status: event.status,
-          summary: event.summary,
-          occurredAt: event.occurredAt,
-          revision: event.revision,
-        });
+      if (event.executionId.startsWith(`standing_${sessionId}_`)) {
+        for (const listener of standingOrderListeners) {
+          listener({
+            executionId: event.executionId,
+            status: event.status,
+            summary: event.summary,
+            occurredAt: event.occurredAt,
+            revision: event.revision,
+          });
+        }
+        return;
+      }
+      if (event.executionId.startsWith(`queued_${sessionId}_`)) {
+        for (const listener of queuedResultListeners) {
+          listener({
+            executionId: event.executionId,
+            status: event.status,
+            summary: event.summary,
+            occurredAt: event.occurredAt,
+            revision: event.revision,
+          });
+        }
       }
     });
     return {
@@ -1076,12 +1325,24 @@ export async function createSessionRuntime(
           };
         },
       },
+      resolveSkillHandle: (handle) => activeHandles?.resolveSkillRef(handle),
+      validateQueuedSkill,
+      dispatchQueuedSkill,
+      queuedExecutionResults: {
+        subscribe(listener) {
+          queuedResultListeners.add(listener);
+          return () => {
+            queuedResultListeners.delete(listener);
+          };
+        },
+      },
       ...(restored === undefined ? {} : { restore: restored }),
       async close() {
         stopObservations?.();
         stopExecution?.();
         stopStandingOrderResults();
         standingOrderListeners.clear();
+        queuedResultListeners.clear();
         try {
           await runtimeInstance.shutdown();
         } finally {

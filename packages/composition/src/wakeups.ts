@@ -170,6 +170,8 @@ export interface ScheduleWakeupToolOptions {
   readonly sessionKey: string;
   readonly clock?: () => number;
   readonly generateId?: (prefix: string) => string;
+  /** Optional check preventing 0-second wakeup spins while an execution is already active. */
+  readonly hasActiveExecution?: () => Promise<boolean>;
 }
 
 /**
@@ -181,10 +183,11 @@ export function createScheduleWakeupTool(
 ): RegisteredTool {
   const clock = options.clock ?? Date.now;
   const generateId = options.generateId ?? (() => randomUUID());
+  let lastScheduledTurnId: string | null = null;
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
-      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one.",
+      "Schedule your own next thinking opportunity. Records a wakeup for this Session; it does not act in the game, create a Run, or change your goal. afterSeconds=0 means continue as soon as possible. A later wakeup replaces the previous one. After calling this, end your turn with plain text (no further tool calls) to wait; do not call it merely to wait for a running execution, which notifies you automatically.",
     parameters: {
       type: "object",
       properties: {
@@ -206,7 +209,19 @@ export function createScheduleWakeupTool(
     version: "1.0.0",
     permissions: [],
     timeoutMs: 5_000,
-    async handler(args) {
+    async handler(args, context) {
+      const turnId =
+        typeof context?.turnId === "string" && context.turnId.length > 0
+          ? context.turnId
+          : null;
+      if (turnId !== null && turnId === lastScheduledTurnId) {
+        return {
+          status: "failed",
+          content:
+            "A wakeup was already scheduled in this turn. End your turn now with plain text (no further tool calls).",
+          metadata: { errorCode: "duplicate_wakeup_in_turn" },
+        };
+      }
       const afterSeconds = args.afterSeconds;
       if (
         typeof afterSeconds !== "number" ||
@@ -218,6 +233,18 @@ export function createScheduleWakeupTool(
           status: "failed",
           content: "afterSeconds must be an integer between 0 and 3600.",
           metadata: { errorCode: "invalid_arguments" },
+        };
+      }
+      if (
+        afterSeconds === 0 &&
+        options.hasActiveExecution !== undefined &&
+        (await options.hasActiveExecution())
+      ) {
+        return {
+          status: "failed",
+          content:
+            "An execution is already running and will notify you automatically upon completion. End your turn with plain text instead of scheduling a 0-second wakeup.",
+          metadata: { errorCode: "execution_in_progress" },
         };
       }
       const mode = args.mode;
@@ -251,9 +278,16 @@ export function createScheduleWakeupTool(
         options.sessionKey,
         wakeup
       );
+      if (turnId !== null) {
+        lastScheduledTurnId = turnId;
+      }
       return {
         status: "completed",
-        content: JSON.stringify({ scheduled: wakeup, replaced }),
+        content: JSON.stringify({
+          scheduled: wakeup,
+          replaced,
+          hint: "Wakeup scheduled. End your turn now with plain text (no further tool calls) to wait — do not call session__schedule_wakeup again in this turn.",
+        }),
         metadata: {
           wakeupId: wakeup.id,
           at: wakeup.at,

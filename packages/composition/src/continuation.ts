@@ -1,0 +1,317 @@
+/**
+ * Agent-owned pre-planned continuation queue.
+ *
+ * Allows the Agent to stage at most one follow-up Skill while an execution is
+ * in flight (think-while-acting). The framework validates the Skill and inputs
+ * against the contract at stage time, verifies that the environment scope has
+ * not changed and that the prior execution completed successfully, and then
+ * dispatches the Agent's chosen Skill immediately without an extra round-trip.
+ *
+ * Autonomy boundary: the framework never invents, modifies, or chooses a
+ * follow-up Skill. Any failure, cancellation, or scope change invalidates the
+ * staged item and reports the fact back to the Agent.
+ */
+
+import { randomUUID } from "node:crypto";
+
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { RegisteredTool } from "@ludens/core/tools";
+
+export const SKILL_QUEUE_NEXT_TOOL_NAME = "skill__queue_next";
+
+export interface QueuedContinuation {
+  readonly id: string;
+  readonly skill: SkillRef;
+  readonly inputs: Readonly<Record<string, unknown>>;
+  readonly note?: string;
+  readonly queuedAt: number;
+  readonly scopeEpoch?: string;
+}
+
+export interface ContinuationInFlight {
+  readonly executionId: string;
+  readonly skill: SkillRef;
+  readonly startedAt: number;
+  readonly note?: string;
+}
+
+export interface ContinuationStateSnapshot {
+  readonly inFlight: ContinuationInFlight | null;
+  readonly queued: QueuedContinuation | null;
+}
+
+export interface ContinuationQueue {
+  peek(sessionKey: string): QueuedContinuation | null;
+  stage(
+    sessionKey: string,
+    item: QueuedContinuation
+  ): QueuedContinuation | null;
+  take(sessionKey: string): QueuedContinuation | null;
+  clear(sessionKey: string): QueuedContinuation | null;
+}
+
+export function createContinuationQueue(): ContinuationQueue {
+  const staged = new Map<string, QueuedContinuation>();
+  return {
+    peek(sessionKey) {
+      return staged.get(sessionKey) ?? null;
+    },
+    stage(sessionKey, item) {
+      const previous = staged.get(sessionKey) ?? null;
+      staged.set(sessionKey, item);
+      return previous;
+    },
+    take(sessionKey) {
+      const current = staged.get(sessionKey) ?? null;
+      if (current !== null) {
+        staged.delete(sessionKey);
+      }
+      return current;
+    },
+    clear(sessionKey) {
+      const current = staged.get(sessionKey) ?? null;
+      if (current !== null) {
+        staged.delete(sessionKey);
+      }
+      return current;
+    },
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readSkillRef(
+  raw: unknown,
+  resolveHandle: (handle: string) => SkillRef | undefined
+): SkillRef | { readonly error: string } {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return { error: "skill must be a non-empty sk_... handle or SkillRef" };
+    }
+    const resolved = resolveHandle(trimmed);
+    if (resolved === undefined) {
+      return {
+        error: `unknown skill handle "${trimmed}"; discover a skill via capability__list or pass a full SkillRef`,
+      };
+    }
+    return resolved;
+  }
+  if (isRecord(raw)) {
+    const { namespace, skillId, version, contentHash } = raw;
+    if (
+      typeof namespace === "string" &&
+      namespace.length > 0 &&
+      typeof skillId === "string" &&
+      skillId.length > 0 &&
+      typeof version === "string" &&
+      version.length > 0 &&
+      typeof contentHash === "string" &&
+      contentHash.length > 0
+    ) {
+      return { namespace, skillId, version, contentHash };
+    }
+  }
+  return {
+    error:
+      "skill must be a sk_... handle or SkillRef { namespace, skillId, version, contentHash }",
+  };
+}
+
+export interface QueueNextToolOptions {
+  readonly queue: ContinuationQueue;
+  readonly sessionKey: string;
+  readonly resolveHandle: (handle: string) => SkillRef | undefined;
+  readonly validateSkill: (
+    skill: SkillRef,
+    inputs: Readonly<Record<string, unknown>>
+  ) => Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string }>;
+  readonly currentScopeEpoch: () => Promise<string | undefined> | string | undefined;
+  /** Returns true if any execution is currently open/running for this Session. */
+  readonly hasActiveExecution: () => Promise<boolean>;
+  /**
+   * Optional immediate dispatch when the Agent calls `skill__queue_next` after
+   * the prior execution already finished, preventing a handoff race.
+   */
+  readonly dispatchImmediately?: (
+    item: QueuedContinuation
+  ) => Promise<
+    | { readonly ok: true; readonly executionId: string; readonly summary: string }
+    | { readonly ok: false; readonly message: string }
+  >;
+  readonly clock?: () => number;
+  readonly generateId?: (prefix: string) => string;
+}
+
+export function createQueueNextTool(
+  options: QueueNextToolOptions
+): RegisteredTool {
+  const clock = options.clock ?? Date.now;
+  const generateId =
+    options.generateId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
+
+  return {
+    name: SKILL_QUEUE_NEXT_TOOL_NAME,
+    description:
+      "Stage one next Skill to run immediately when the current execution completes (think-while-acting), or read/clear the staged next Skill. Automatically cleared if the running execution fails, is cancelled, or the scope changes.",
+    parameters: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["set", "read", "clear"],
+          description: "Defaults to 'set'.",
+        },
+        skill: {
+          description:
+            "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}. Required for operation 'set'.",
+          oneOf: [
+            { type: "string" },
+            {
+              type: "object",
+              properties: {
+                namespace: { type: "string" },
+                skillId: { type: "string" },
+                version: { type: "string" },
+                contentHash: { type: "string" },
+              },
+              required: ["namespace", "skillId", "version", "contentHash"],
+              additionalProperties: false,
+            },
+          ],
+        },
+        inputs: {
+          type: "object",
+          description: "Skill inputs. Required for operation 'set'.",
+        },
+        note: {
+          type: "string",
+          description: "Optional brief note describing why this step follows.",
+        },
+      },
+      additionalProperties: false,
+    },
+    category: "capability",
+    executionMode: "immediate",
+    sideEffect: "session",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    timeoutMs: 10_000,
+    handler: async (args) => {
+      const operation =
+        args.operation === undefined ? "set" : String(args.operation);
+      if (operation === "read") {
+        const current = options.queue.peek(options.sessionKey);
+        return {
+          status: "completed",
+          content: JSON.stringify({
+            queued: current === null
+              ? null
+              : {
+                  id: current.id,
+                  skill: `${current.skill.namespace}/${current.skill.skillId}@${current.skill.version}`,
+                  inputs: current.inputs,
+                  ...(current.note === undefined ? {} : { note: current.note }),
+                  queuedAt: current.queuedAt,
+                },
+          }),
+        };
+      }
+      if (operation === "clear") {
+        const cleared = options.queue.clear(options.sessionKey);
+        return {
+          status: "completed",
+          content:
+            cleared === null
+              ? "No staged next skill was present."
+              : `Cleared staged next skill ${cleared.skill.namespace}/${cleared.skill.skillId}@${cleared.skill.version} (${cleared.id}).`,
+        };
+      }
+      if (operation !== "set") {
+        return {
+          status: "failed",
+          content: `operation must be "set", "read", or "clear" (got "${operation}")`,
+          metadata: { errorCode: "invalid_input" },
+        };
+      }
+      const resolved = readSkillRef(args.skill, options.resolveHandle);
+      if ("error" in resolved) {
+        return {
+          status: "failed",
+          content: resolved.error,
+          metadata: { errorCode: "invalid_input" },
+        };
+      }
+      if (!isRecord(args.inputs)) {
+        return {
+          status: "failed",
+          content: "inputs must be an object",
+          metadata: { errorCode: "invalid_input" },
+        };
+      }
+      const note =
+        args.note === undefined
+          ? undefined
+          : typeof args.note === "string"
+            ? args.note.slice(0, 200)
+            : undefined;
+      const validation = await options.validateSkill(resolved, args.inputs);
+      if (!validation.ok) {
+        return {
+          status: "failed",
+          content: validation.message,
+          metadata: { errorCode: "invalid_input" },
+        };
+      }
+      const scopeEpoch = await options.currentScopeEpoch();
+      const item: QueuedContinuation = {
+        id: generateId("next"),
+        skill: resolved,
+        inputs: { ...args.inputs },
+        ...(note === undefined || note.length === 0 ? {} : { note }),
+        queuedAt: clock(),
+        ...(scopeEpoch === undefined ? {} : { scopeEpoch }),
+      };
+
+      const activeNow = await options.hasActiveExecution();
+      if (!activeNow && options.dispatchImmediately !== undefined) {
+        options.queue.clear(options.sessionKey);
+        const started = await options.dispatchImmediately(item);
+        if (!started.ok) {
+          return {
+            status: "failed",
+            content: `No execution was running when queuing; immediate start failed: ${started.message}`,
+            metadata: { errorCode: "execution_failed" },
+          };
+        }
+        return {
+          status: "completed",
+          content: `No execution was running, so ${resolved.namespace}/${resolved.skillId}@${resolved.version} started immediately (continuation: ${started.executionId}). ${started.summary}. You will be notified automatically when it finishes; do not poll skill__status on this continuation id.`,
+          metadata: {
+            continuationExecutionId: started.executionId,
+            dispatchedImmediately: true,
+          },
+        };
+      }
+
+      const replaced = options.queue.stage(options.sessionKey, item);
+      const label = `${resolved.namespace}/${resolved.skillId}@${resolved.version}`;
+      return {
+        status: "completed",
+        content:
+          `Staged next skill ${label} (${item.id}). It will start immediately when the active execution completes successfully` +
+          (replaced === null
+            ? "."
+            : ` (replaced prior staged ${replaced.skill.skillId}).`) +
+          " You may end your turn now.",
+        metadata: {
+          queuedId: item.id,
+          skillId: resolved.skillId,
+        },
+      };
+    },
+  };
+}

@@ -196,4 +196,44 @@ describe("wakeup store and tool", () => {
       }
     });
   });
+
+  it("rejects duplicate same-turn wakeups and zero-delay wakeups while an execution is active", async () => {
+    await withDir(async (dataDir) => {
+      const store = createWakeupStore({ dataDir });
+      let active = true;
+      const tool = createScheduleWakeupTool({
+        store,
+        sessionKey: "session-1",
+        clock: () => 50_000,
+        hasActiveExecution: async () => active,
+      });
+
+      const zeroWhileActive = await tool.handler(
+        { afterSeconds: 0, note: "spin" },
+        { turnId: "turn-1", signal: new AbortController().signal } as never
+      );
+      assert.equal(zeroWhileActive.status, "failed");
+      assert.equal(zeroWhileActive.metadata?.errorCode, "execution_in_progress");
+
+      const delayedWhileActive = await tool.handler(
+        { afterSeconds: 10, note: "check later" },
+        { turnId: "turn-1", signal: new AbortController().signal } as never
+      );
+      assert.equal(delayedWhileActive.status, "completed");
+
+      const duplicateSameTurn = await tool.handler(
+        { afterSeconds: 20, note: "again" },
+        { turnId: "turn-1", signal: new AbortController().signal } as never
+      );
+      assert.equal(duplicateSameTurn.status, "failed");
+      assert.equal(duplicateSameTurn.metadata?.errorCode, "duplicate_wakeup_in_turn");
+
+      active = false;
+      const nextTurnZero = await tool.handler(
+        { afterSeconds: 0, note: "continue now" },
+        { turnId: "turn-2", signal: new AbortController().signal } as never
+      );
+      assert.equal(nextTurnZero.status, "completed");
+    });
+  });
 });

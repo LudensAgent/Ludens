@@ -31,6 +31,7 @@ import {
 } from "@ludens/cognitive-resources/contracts";
 import {
   deriveSpatialReadLimits,
+  type SpatialAnchorFact,
   type SpatialCognitionProvider,
   type SpatialElementFact,
   type SpatialFactsPort,
@@ -47,8 +48,8 @@ export interface SpatialResourceProviderOptions {
   readonly target: SpatialReadTarget;
   /** Optional dynamic target resolver (e.g. following the actor's live position). */
   readonly resolveTarget?: () => SpatialReadTarget;
-  /** Optional read-only facts port for bounded observed material/coordinate lookup. */
-  readonly facts?: Pick<SpatialFactsPort, "readWindow">;
+  /** Optional read-only facts port for bounded observed material/coordinate/anchor lookup. */
+  readonly facts?: Pick<SpatialFactsPort, "readWindow" | "searchAnchors">;
   readonly limits: SpatialWorkLimits;
   readonly actorId?: string;
   readonly clock?: () => number;
@@ -178,6 +179,46 @@ function summarizeObservedMaterials(
     );
   }
   return lines.join("\n");
+}
+
+function summarizeSpatialAnchors(
+  anchors: readonly SpatialAnchorFact[],
+  center: readonly number[] | undefined,
+  truncated: boolean,
+): string | undefined {
+  if (anchors.length === 0) return undefined;
+  const lines: string[] = [
+    `remembered anchors (cross-distance, observed only, ${anchors.length}${truncated ? "+" : ""}):`,
+  ];
+  for (const anchor of anchors) {
+    let distTag = "";
+    if (center !== undefined && center.length === anchor.coordinates.length) {
+      let distSq = 0;
+      for (let axis = 0; axis < center.length; axis += 1) {
+        const delta = anchor.coordinates[axis]! - center[axis]!;
+        distSq += delta * delta;
+      }
+      distTag = ` ${Math.round(Math.sqrt(distSq))}m`;
+    }
+    const staleTag = anchor.stale === true ? "[stale]" : "";
+    const noteTag = anchor.note ? ` (${anchor.note})` : "";
+    lines.push(
+      `- [${anchor.category}] ${anchor.label} @(${anchor.coordinates.join(",")})${distTag}${staleTag}${noteTag}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function targetCenterOf(target: SpatialReadTarget): readonly number[] | undefined {
+  if (target.kind !== "metric-window") return undefined;
+  if (target.bounds.kind !== "bounds-3d" && target.bounds.kind !== "bounds-2d") {
+    return undefined;
+  }
+  const dimensions = target.bounds.kind === "bounds-3d" ? 3 : 2;
+  return Array.from(
+    { length: dimensions },
+    (_, axis) => (target.bounds.min[axis]! + target.bounds.max[axis]!) / 2,
+  );
 }
 
 function detailFreshness(value: unknown): ContextEntry["freshness"] {
@@ -315,8 +356,41 @@ export function createSpatialResourceProvider(
             request.query ?? "",
             snapshotResult.snapshot.coverage.complete,
           );
-          if (materialSummary !== undefined) {
-            const combined = `${entry.content}\n${materialSummary}`;
+          let anchorSummary: string | undefined;
+          if (options.facts.searchAnchors !== undefined) {
+            const center = targetCenterOf(target);
+            const anchorResult = await options.facts.searchAnchors(
+              {
+                scope: options.scope,
+                ...(request.query !== undefined && request.query.trim().length > 0
+                  ? { query: request.query.trim() }
+                  : {}),
+                ...(center === undefined ? {} : { center }),
+                limit: 24,
+              },
+              {
+                scope: options.resourceScope,
+                spatialScope: options.scope,
+                ...(options.actorId === undefined
+                  ? {}
+                  : { actorId: options.actorId }),
+                signal: call.signal,
+              },
+            );
+            if (anchorResult.truncated) {
+              factsTruncated = true;
+            }
+            anchorSummary = summarizeSpatialAnchors(
+              anchorResult.anchors,
+              center,
+              anchorResult.truncated,
+            );
+          }
+          const extraSections = [materialSummary, anchorSummary].filter(
+            (section): section is string => section !== undefined,
+          );
+          if (extraSections.length > 0) {
+            const combined = `${entry.content}\n${extraSections.join("\n")}`;
             const bounded = boundedDetail(
               combined,
               maxChars ?? DEFAULT_FACTS_MAX_CHARS,

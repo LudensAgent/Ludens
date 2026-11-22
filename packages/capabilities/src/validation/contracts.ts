@@ -664,7 +664,15 @@ export function validateDataValue(
           throw failure("contract_mismatch", `${path}.${key}`, "is not allowed");
         }
         if (!allowed.has(key) && schema.additional !== true) {
-          throw failure("contract_mismatch", `${path}.${key}`, "is not a contract field");
+          const hint =
+            allowed.size > 0
+              ? ` (allowed fields: ${[...allowed].join(", ")})`
+              : "";
+          throw failure(
+            "contract_mismatch",
+            `${path}.${key}`,
+            `is not a contract field${hint}`,
+          );
         }
       }
       for (const [name, fieldSchema] of Object.entries(schema.fields)) {
@@ -812,7 +820,15 @@ export function assertSchemaAssignable(
     }
     for (const key of Object.keys(actualFields)) {
       if (!allowed.has(key) && expected.additional !== true) {
-        throw failure("contract_mismatch", `${path}.${key}`, "is not a contract field");
+        const hint =
+          allowed.size > 0
+            ? ` (allowed fields: ${[...allowed].join(", ")})`
+            : "";
+        throw failure(
+          "contract_mismatch",
+          `${path}.${key}`,
+          `is not a contract field${hint}`,
+        );
       }
     }
     for (const [name, fieldSchema] of Object.entries(expected.fields)) {
@@ -1011,7 +1027,15 @@ export function validateExpressionRecord(
   for (const [key, expression] of Object.entries(expressions)) {
     if (!allowed.has(key)) {
       if (expected.additional !== true) {
-        throw failure("contract_mismatch", `${path}.${key}`, "is not a contract field");
+        const hint =
+          allowed.size > 0
+            ? ` (allowed fields: ${[...allowed].join(", ")})`
+            : "";
+        throw failure(
+          "contract_mismatch",
+          `${path}.${key}`,
+          `is not a contract field${hint}`,
+        );
       }
       // Extra fields are allowed by the contract, but their references must
       // still be reachable and in scope.

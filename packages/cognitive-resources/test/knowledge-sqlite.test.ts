@@ -2277,3 +2277,64 @@ test("omitting updatePolicy keeps the stored value without a write", async () =>
     assert.equal(result.indexed, false);
   });
 });
+
+test("multi-term search falls back to BM25-ranked OR matching with pagination when AND matches nothing", async () => {
+  await withProvider(async (provider) => {
+    await provider.ingest(
+      ingestionInput(
+        "# Mining Reference\n\n## Ore Layers\n\nDiamond ore appears deep underground.\n\n## Tools\n\nPickaxe tier controls drops.\n",
+        {
+          source: {
+            ...SOURCE,
+            canonicalId: "repo:mining.md",
+          },
+        },
+      ),
+      CONTEXT,
+    );
+    await provider.ingest(
+      ingestionInput(
+        "# Crafting Reference\n\n## Basic Grid\n\nPlanks and sticks craft tools on a table.\n",
+        {
+          source: {
+            ...SOURCE,
+            canonicalId: "repo:crafting.md",
+          },
+        },
+      ),
+      CONTEXT,
+    );
+
+    // No single chunk contains all 4 terms ("diamond", "ore", "generation", "depth").
+    const page1 = await provider.search(
+      { query: "diamond ore generation depth", limit: 1 },
+      CONTEXT,
+    );
+    assert.equal(page1.items.length, 1);
+    assert.match(page1.items[0]!.snippet, /Diamond/i);
+
+    // Multi-chunk OR fallback paginates cleanly with its cursor.
+    const multi1 = await provider.search(
+      { query: "diamond planks nonexistentterm", limit: 1 },
+      CONTEXT,
+    );
+    assert.equal(multi1.items.length, 1);
+    assert.equal(multi1.diagnostics.truncated, true);
+    assert.ok(multi1.diagnostics.nextCursor);
+
+    const multi2 = await provider.search(
+      {
+        query: "diamond planks nonexistentterm",
+        limit: 5,
+        cursor: multi1.diagnostics.nextCursor,
+      },
+      CONTEXT,
+    );
+    assert.equal(multi2.items.length, 1);
+    assert.notEqual(
+      multi2.items[0]!.ref.resourceId,
+      multi1.items[0]!.ref.resourceId,
+    );
+    assert.equal(multi2.diagnostics.truncated, false);
+  });
+});

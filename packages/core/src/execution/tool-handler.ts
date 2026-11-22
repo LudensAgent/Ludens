@@ -59,10 +59,12 @@ export interface LongRunningToolHandlerOptions {
 
   /**
    * Optional companion tool names surfaced as factual follow-up hints so the
-   * model knows how to inspect in-flight progress or read full reports.
+   * model knows how to inspect in-flight progress, read full reports, or stage
+   * a continuation while an execution is running.
    */
   statusToolName?: string;
   resultToolName?: string;
+  queueNextToolName?: string;
 
   validity?: (context: ToolCallContext) => ExecutionValidity | undefined;
 }
@@ -92,6 +94,7 @@ function unconfirmedStart(
 interface ToolHintNames {
   readonly statusToolName?: string;
   readonly resultToolName?: string;
+  readonly queueNextToolName?: string;
 }
 
 export function formatResultReportHint(
@@ -122,9 +125,21 @@ function acceptedResult(
   const fullReportHint = resultHint(snapshot, hints.resultToolName);
   const results: Record<ExecutionStatus, () => ToolHandlerResult> = {
     queued: () =>
-      runningResult(executionId, "queued", summary, hints.statusToolName),
+      runningResult(
+        executionId,
+        "queued",
+        summary,
+        hints.statusToolName,
+        hints.queueNextToolName
+      ),
     running: () =>
-      runningResult(executionId, "running", summary, hints.statusToolName),
+      runningResult(
+        executionId,
+        "running",
+        summary,
+        hints.statusToolName,
+        hints.queueNextToolName
+      ),
     completed: () => ({
       status: "completed",
       content: `Execution ${executionId} completed. ${summary}${fullReportHint}`,
@@ -164,12 +179,17 @@ function runningResult(
   executionId: string,
   status: "queued" | "running",
   summary: string,
-  statusToolName?: string
+  statusToolName?: string,
+  queueNextToolName?: string
 ): ToolHandlerResult {
+  const waitGuidance =
+    queueNextToolName === undefined
+      ? "end your turn now with plain text (no further tool calls) while it runs."
+      : `if you already know the next step to run immediately upon completion, stage it with ${queueNextToolName}; otherwise end your turn with plain text while it runs.`;
   const statusHint =
     statusToolName === undefined
       ? ""
-      : ` Check progress with ${statusToolName}({ executionId: "${executionId}" }). You will be notified automatically on milestones and completion; you may end your turn while it runs.`;
+      : ` You will be notified automatically on completion — do not poll ${statusToolName} or call session__schedule_wakeup merely to wait; ${waitGuidance} (Inspect via ${statusToolName}({ executionId: "${executionId}" }) only if needed before cancelling.)`;
   return {
     status: "running",
     content: `Execution ${executionId} is ${status}. ${summary}${statusHint}`,
@@ -212,6 +232,9 @@ export function createLongRunningToolHandler(
     ...(options.resultToolName === undefined
       ? {}
       : { resultToolName: options.resultToolName }),
+    ...(options.queueNextToolName === undefined
+      ? {}
+      : { queueNextToolName: options.queueNextToolName }),
   };
   return async (args, context) => {
     const validity = options.validity?.(context);

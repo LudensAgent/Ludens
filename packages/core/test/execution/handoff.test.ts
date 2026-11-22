@@ -201,6 +201,22 @@ test("long-running handler reports accepted states as observed facts", async () 
   }
 });
 
+test("long-running handler surfaces optional queueNextToolName on running results", async () => {
+  const { runtime } = fakeRuntime(async () =>
+    acceptedResult(snapshot("running"))
+  );
+  const handler = createLongRunningToolHandler({
+    runtime,
+    toolName: "skill__execute",
+    statusToolName: "skill__status",
+    queueNextToolName: "skill__queue_next",
+  });
+  const result = await handler({}, handlerContext());
+  assert.equal(result.status, "running");
+  assert.match(result.content, /skill__queue_next/);
+  assert.match(result.content, /skill__status/);
+});
+
 test("bounded wait returns a terminal snapshot and skips unknown", async () => {
   const statuses = [snapshot("unknown"), snapshot("completed")];
   const { runtime } = fakeRuntime(
@@ -796,12 +812,12 @@ test("long-running handler surfaces optional statusToolName and resultToolName h
     {
       name: "running with statusToolName",
       snap: snapshot("running"),
-      expectMatch: /Check progress with skill__status\(\{ executionId: "exec_1" \}\)\./,
+      expectMatch: /notified automatically on completion.*skill__status\(\{ executionId: "exec_1" \}\)/,
     },
     {
       name: "queued with statusToolName",
       snap: snapshot("queued"),
-      expectMatch: /Check progress with skill__status\(\{ executionId: "exec_1" \}\)\./,
+      expectMatch: /notified automatically on completion.*skill__status\(\{ executionId: "exec_1" \}\)/,
     },
     {
       name: "completed with resultRefs and resultToolName",

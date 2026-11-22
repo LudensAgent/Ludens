@@ -6065,6 +6065,23 @@ export function createMindRuntimeInst(
       const openRefs = await sessions.listOpenExecutionRefs(sessionId);
       const composed = active?.session.id === sessionId;
       const composition = composed ? active : null;
+      const openExecutionIds = openRefs.map((ref) => ref.externalExecutionId);
+      const runningExecutionIds: string[] = [];
+      for (const id of openExecutionIds) {
+        let isUnknown = false;
+        if (composition !== null) {
+          for (const source of composition.noticeSources) {
+            const rec = await source.journal.get(id).catch(() => null);
+            if (rec !== null) {
+              isUnknown = rec.knowledge === "unknown";
+              break;
+            }
+          }
+        }
+        if (!isUnknown) {
+          runningExecutionIds.push(id);
+        }
+      }
       return {
         sessionId,
         worldSessionId: session.worldSessionId,
@@ -6088,9 +6105,8 @@ export function createMindRuntimeInst(
               },
             }
           : {}),
-        openExecutionIds: openRefs.map(
-          (ref) => ref.externalExecutionId
-        ),
+        openExecutionIds,
+        runningExecutionIds,
         adapterView: composition?.extensions?.getActive() ?? null,
         ...(composition?.adapterInitialContext === undefined
           ? {}

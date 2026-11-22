@@ -107,6 +107,14 @@ import {
   createWakeupStore,
   type WakeupStore,
 } from "@ludens/composition/wakeups";
+import {
+  SKILL_QUEUE_NEXT_TOOL_NAME,
+  createContinuationQueue,
+  createQueueNextTool,
+  type ContinuationInFlight,
+  type ContinuationStateSnapshot,
+  type QueuedContinuation,
+} from "@ludens/composition/continuation";
 import type { ContextSignal } from "@ludens/core/context";
 import type { GameSignal } from "@ludens/core/events";
 import {
@@ -115,6 +123,8 @@ import {
 } from "@ludens/core/runtime";
 import type { ModeChangeRecord } from "@ludens/core/reasoning";
 import {
+  CONTEXT_MANAGEMENT_PACKAGE_ID,
+  CONTEXT_STATE_TOOL_NAMES,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
   type WorkingContextStore,
@@ -285,6 +295,13 @@ export interface SessionService {
     sessionKey: string,
     listener: (sessionKey: string) => void
   ): () => void;
+  /** Reads the live continuation state (in-flight queued execution and staged next skill). */
+  continuationState?(sessionKey: string): ContinuationStateSnapshot | null;
+  /** Notifies the Driver when a queued continuation finishes or needs attention. */
+  subscribeContinuationTriggers?(
+    sessionKey: string,
+    listener: (sessionKey: string) => void
+  ): () => void;
   /** Read-only normalized adapter signals for reflex/host observers. */
   subscribeSignals(
     sessionKey: string,
@@ -327,7 +344,11 @@ interface LiveSession {
   readonly signals: ContextSignal[];
   readonly signalListeners: Set<(signal: GameSignal) => void>;
   readonly reflexTriggerListeners: Set<(sessionKey: string) => void>;
+  readonly continuationTriggerListeners: Set<(sessionKey: string) => void>;
   readonly activeStandingExecutions: Map<string, number>;
+  readonly continuation: {
+    inFlight: ContinuationInFlight | null;
+  };
   readonly reflexStore?: ReflexStore;
   readonly reflexEngine?: ReflexEngine;
 }
@@ -534,6 +555,7 @@ export function createSessionService(
   };
   const live = new Map<string, LiveSession>();
   const modeDecisions = new Map<string, ModeChangeRecord>();
+  const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
   const sleep =
     options.sleep ??
@@ -1054,6 +1076,79 @@ export function createSessionService(
       };
       const signalListeners = new Set<(signal: GameSignal) => void>();
       const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
+      const continuationTriggerListeners = new Set<
+        (sessionKey: string) => void
+      >();
+      const continuation: { inFlight: ContinuationInFlight | null } = {
+        inFlight: null,
+      };
+      const notifyContinuation = (): void => {
+        for (const listener of continuationTriggerListeners) {
+          listener(record.sessionKey);
+        }
+      };
+      const hasActiveExecution = async (): Promise<boolean> => {
+        if (continuation.inFlight !== null) {
+          return true;
+        }
+        if (handle === undefined) {
+          return false;
+        }
+        const status = await handle.runtime.getSessionStatus(handle.sessionId);
+        return status.openExecutionIds.length > 0;
+      };
+      const queueNextTool = createQueueNextTool({
+        queue: continuationQueue,
+        sessionKey: record.sessionKey,
+        resolveHandle: (raw) => handle?.resolveSkillHandle?.(raw),
+        validateSkill: async (skill, inputs) =>
+          handle?.validateQueuedSkill === undefined
+            ? { ok: true as const }
+            : handle.validateQueuedSkill(skill, inputs),
+        currentScopeEpoch: async () =>
+          (await host.readEnvironmentIdentity()).sourceEpoch,
+        hasActiveExecution,
+        dispatchImmediately: async (item) => {
+          if (handle?.dispatchQueuedSkill === undefined) {
+            return {
+              ok: false as const,
+              message: "continuation dispatcher is unavailable",
+            };
+          }
+          const started = await handle.dispatchQueuedSkill({
+            id: item.id,
+            skill: item.skill,
+            inputs: item.inputs,
+          });
+          if (!started.ok || started.executionId === undefined) {
+            return {
+              ok: false as const,
+              message: started.reason ?? started.code ?? "dispatch rejected",
+            };
+          }
+          const isTerminal =
+            started.status === "completed" ||
+            started.status === "failed" ||
+            started.status === "cancelled";
+          if (!isTerminal) {
+            continuation.inFlight = {
+              executionId: started.executionId,
+              skill: item.skill,
+              startedAt: clock(),
+              ...(item.note === undefined ? {} : { note: item.note }),
+            };
+          }
+          return {
+            ok: true as const,
+            executionId: started.executionId,
+            summary: started.summary ?? "queued execution started",
+          };
+        },
+        clock,
+        ...(options.generateId === undefined
+          ? {}
+          : { generateId: options.generateId }),
+      });
       let reflexEngine: ReflexEngine | undefined;
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -1070,6 +1165,24 @@ export function createSessionService(
         gameVersionScheme: plan.plan.manifest.game.supportedVersions.scheme,
         shortActionWaitMs:
           spec.driver.shortActionWaitMs ?? DEFAULT_SHORT_ACTION_WAIT_MS,
+        getActiveContinuation: () =>
+          continuation.inFlight === null
+            ? null
+            : {
+                executionId: continuation.inFlight.executionId,
+                skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
+              },
+        cancelActiveContinuation: async (executionId, reason) => {
+          if (continuation.inFlight?.executionId !== executionId) {
+            return false;
+          }
+          continuation.inFlight = null;
+          await options.stores.l4.cancel(executionId, {
+            requestId: `cancel:${executionId}:${clock()}`,
+            reason,
+          });
+          return true;
+        },
         offlineSince: async () => {
           const current = await states.get(record.sessionKey);
           return current === null
@@ -1125,19 +1238,25 @@ export function createSessionService(
             store: wakeups,
             sessionKey: record.sessionKey,
             clock,
+            hasActiveExecution,
             ...(options.generateId === undefined
               ? {}
               : { generateId: options.generateId }),
           }),
+          queueNextTool,
           ...reflexTools,
           ...learningTools,
         ],
-        additionalResidentToolNames: [SCHEDULE_WAKEUP_TOOL_NAME],
+        additionalResidentToolNames: [
+          SCHEDULE_WAKEUP_TOOL_NAME,
+          SKILL_QUEUE_NEXT_TOOL_NAME,
+          CONTEXT_STATE_TOOL_NAMES.workspace,
+        ],
         additionalToolPackages: [
           ...(reflexPackage === undefined ? [] : [reflexPackage]),
           learningPackage,
         ],
-        additionalPreloadedPackageIds: [learningPackage.manifest.id],
+        additionalPreloadedPackageIds: [],
         additionalSources: (context) => [
           {
             source: learning.eventSource.source,
@@ -1350,6 +1469,139 @@ export function createSessionService(
           },
         });
       };
+      const tryDispatchQueuedOnComplete = async (
+        priorExecutionId: string,
+        priorSummary: string,
+        triggerWakeupOnIdle: boolean
+      ): Promise<boolean> => {
+        const staged = continuationQueue.take(record.sessionKey);
+        if (staged === null) {
+          if (triggerWakeupOnIdle) {
+            notifyContinuation();
+          }
+          return false;
+        }
+        const liveEpoch = (await host.readEnvironmentIdentity()).sourceEpoch;
+        if (
+          staged.scopeEpoch !== undefined &&
+          liveEpoch !== undefined &&
+          staged.scopeEpoch !== liveEpoch
+        ) {
+          signals.push({
+            id: `continuation:stale:${staged.id}:${clock()}`,
+            kind: "event",
+            source: "continuation",
+            summary: JSON.stringify({
+              fact: "queued_continuation_invalidated",
+              reason: "scope_changed",
+              priorExecutionId,
+              skill: `${staged.skill.namespace}/${staged.skill.skillId}@${staged.skill.version}`,
+            }),
+            createdAt: clock(),
+          });
+          if (triggerWakeupOnIdle) {
+            notifyContinuation();
+          }
+          return false;
+        }
+        if (handle?.dispatchQueuedSkill === undefined) {
+          if (triggerWakeupOnIdle) {
+            notifyContinuation();
+          }
+          return false;
+        }
+        const dispatched = await handle.dispatchQueuedSkill({
+          id: staged.id,
+          skill: staged.skill,
+          inputs: staged.inputs,
+        });
+        if (!dispatched.ok || dispatched.executionId === undefined) {
+          signals.push({
+            id: `continuation:rejected:${staged.id}:${clock()}`,
+            kind: "event",
+            source: "continuation",
+            summary: JSON.stringify({
+              fact: "queued_continuation_dispatch_failed",
+              priorExecutionId,
+              skill: `${staged.skill.namespace}/${staged.skill.skillId}@${staged.skill.version}`,
+              reason: dispatched.reason ?? dispatched.code ?? "rejected",
+            }),
+            createdAt: clock(),
+          });
+          if (triggerWakeupOnIdle) {
+            notifyContinuation();
+          }
+          return false;
+        }
+        continuation.inFlight = {
+          executionId: dispatched.executionId,
+          skill: staged.skill,
+          startedAt: clock(),
+          ...(staged.note === undefined ? {} : { note: staged.note }),
+        };
+        signals.push({
+          id: `continuation:started:${dispatched.executionId}:${clock()}`,
+          kind: "event",
+          source: "continuation",
+          summary: JSON.stringify({
+            fact: "queued_continuation_dispatched",
+            priorExecutionId,
+            priorSummary: priorSummary.slice(0, 240),
+            executionId: dispatched.executionId,
+            skill: `${staged.skill.namespace}/${staged.skill.skillId}@${staged.skill.version}`,
+            ...(staged.note === undefined ? {} : { note: staged.note }),
+          }),
+          createdAt: clock(),
+        });
+        return true;
+      };
+      const clearQueuedOnNonCompletion = (
+        priorExecutionId: string,
+        status: string
+      ): void => {
+        const cleared = continuationQueue.clear(record.sessionKey);
+        if (cleared !== null) {
+          signals.push({
+            id: `continuation:cleared:${cleared.id}:${clock()}`,
+            kind: "event",
+            source: "continuation",
+            summary: JSON.stringify({
+              fact: "queued_continuation_cleared",
+              reason: `prior_execution_${status}`,
+              priorExecutionId,
+              skill: `${cleared.skill.namespace}/${cleared.skill.skillId}@${cleared.skill.version}`,
+            }),
+            createdAt: clock(),
+          });
+        }
+      };
+      handle.queuedExecutionResults?.subscribe((event) => {
+        if (continuation.inFlight?.executionId === event.executionId) {
+          continuation.inFlight = null;
+        }
+        signals.push({
+          id: `continuation:terminal:${event.executionId}:${event.revision}`,
+          kind: "event",
+          source: "continuation_result",
+          summary: JSON.stringify({
+            fact: "queued_continuation_finished",
+            executionId: event.executionId,
+            status: event.status,
+            summary: event.summary.slice(0, 400),
+          }),
+          createdAt: event.occurredAt,
+        });
+        if (event.status === "completed") {
+          void tryDispatchQueuedOnComplete(
+            event.executionId,
+            event.summary,
+            true
+          ).catch(reportLearningError);
+        } else {
+          clearQueuedOnNonCompletion(event.executionId, event.status);
+          notifyContinuation();
+        }
+      });
       handle.observer.subscribe((event) => {
         if (event.kind === "observation_ingested") {
           const payload = event.payload as {
@@ -1421,6 +1673,32 @@ export function createSessionService(
           event.kind === "execution:cancelled"
         ) {
           void emitExecutionFact(event.payload).catch(reportLearningError);
+          const payload = event.payload as {
+            readonly executionId?: unknown;
+            readonly summary?: unknown;
+          };
+          const execId =
+            typeof payload?.executionId === "string"
+              ? payload.executionId
+              : "";
+          if (
+            execId.length > 0 &&
+            !execId.startsWith(`standing_${handle?.sessionId ?? ""}_`) &&
+            !execId.startsWith(`queued_${handle?.sessionId ?? ""}_`)
+          ) {
+            if (event.kind === "execution:completed") {
+              void tryDispatchQueuedOnComplete(
+                execId,
+                typeof payload?.summary === "string" ? payload.summary : "",
+                false
+              ).catch(reportLearningError);
+            } else {
+              clearQueuedOnNonCompletion(
+                execId,
+                event.kind === "execution:failed" ? "failed" : "cancelled"
+              );
+            }
+          }
         }
       });
       return {
@@ -1432,7 +1710,9 @@ export function createSessionService(
         signals,
         signalListeners,
         reflexTriggerListeners,
+        continuationTriggerListeners,
         activeStandingExecutions,
+        continuation,
         learning,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
@@ -1871,6 +2151,17 @@ export function createSessionService(
       let stopIssue: string | undefined;
       if (session !== undefined) {
         try {
+          continuationQueue.clear(sessionKey);
+          const inFlight = session.continuation.inFlight;
+          if (inFlight !== null) {
+            session.continuation.inFlight = null;
+            await options.stores.l4
+              .cancel(inFlight.executionId, {
+                requestId: `stop:${sessionKey}:${clock()}`,
+                reason: "operator_stop",
+              })
+              .catch(() => undefined);
+          }
           await waitForRunToFinish(session, true, "operator_stop");
           try {
             await runtimeOf(session).closeSession(session.handle.sessionId);
@@ -2045,6 +2336,28 @@ export function createSessionService(
       session.reflexTriggerListeners.add(listener);
       return () => {
         session.reflexTriggerListeners.delete(listener);
+      };
+    },
+
+    continuationState(sessionKey) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return null;
+      }
+      return {
+        inFlight: session.continuation.inFlight,
+        queued: continuationQueue.peek(sessionKey),
+      };
+    },
+
+    subscribeContinuationTriggers(sessionKey, listener) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return () => undefined;
+      }
+      session.continuationTriggerListeners.add(listener);
+      return () => {
+        session.continuationTriggerListeners.delete(listener);
       };
     },
 

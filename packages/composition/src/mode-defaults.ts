@@ -87,6 +87,18 @@ export function defaultModeForTrigger(
           reason: "trigger default: standing order result",
         };
       }
+      if (trigger.reason === "pre_plan") {
+        return {
+          mode: "fast",
+          reason: "trigger default: in-flight execution pre-plan",
+        };
+      }
+      if (trigger.reason === "continuation_result") {
+        return {
+          mode: "fast",
+          reason: "trigger default: queued continuation result",
+        };
+      }
       if (trigger.reason === "session_start") {
         return {
           mode: defaults.first_run,

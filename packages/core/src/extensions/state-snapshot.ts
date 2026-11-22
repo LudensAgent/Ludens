@@ -25,14 +25,15 @@ import type { ExecutionRef } from "@ludens/core/session/types.ts";
  * selects, or starts work. Fields come from the adapter's declaration; absent
  * fields stay absent instead of being fabricated.
  */
-export const STATE_SNAPSHOT_MAX_TOKENS = 600;
+export const STATE_SNAPSHOT_MAX_TOKENS = 2_000;
 export const STATE_SNAPSHOT_QUERY_LIMIT = 12;
 export const STATE_SNAPSHOT_TIMEOUT_MS = 250;
+export const STATE_SNAPSHOT_MAX_VALUE_CHARS = 1_200;
 
 const estimator = createTokenEstimator();
 /** Reserve for the rendered id, title and wrapper around the summary. */
 const ENTRY_OVERHEAD_TOKENS = 16;
-const MAX_VALUE_CHARS = 240;
+const MAX_VALUE_CHARS = STATE_SNAPSHOT_MAX_VALUE_CHARS;
 const MAX_SNAPSHOT_QUERY_CHARS = 256;
 const MAX_FALLBACK_FACTS = 6;
 const MAX_RUNNING_EXECUTIONS = 5;

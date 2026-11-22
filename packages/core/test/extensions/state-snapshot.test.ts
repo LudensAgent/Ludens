@@ -9,6 +9,8 @@ import type {
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
 import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
 import {
+  STATE_SNAPSHOT_MAX_TOKENS,
+  STATE_SNAPSHOT_MAX_VALUE_CHARS,
   createStateSnapshotSignal,
   readStateSnapshotSignal,
 } from "@ludens/core/extensions/state-snapshot.ts";
@@ -124,7 +126,7 @@ test("declared fields render in a stable order with observation times", () => {
 });
 
 test("self facts win, absent fields stay absent and values are bounded", () => {
-  const long = "x".repeat(300);
+  const long = "x".repeat(STATE_SNAPSHOT_MAX_VALUE_CHARS + 60);
   const facts = [
     fact({ kind: "object", id: "other" }, "self.health", "1"),
     fact(SELF, "self.health", "20"),
@@ -144,7 +146,10 @@ test("self facts win, absent fields stay absent and values are bounded", () => {
   const summary = signal?.summary ?? "";
   assert.match(summary, /online: offline/);
   assert.match(summary, /- health: 20 \(observedAt 1000\)/);
-  assert.match(summary, new RegExp(`- inventory: ${"x".repeat(239)}…`));
+  assert.match(
+    summary,
+    new RegExp(`- inventory: ${"x".repeat(STATE_SNAPSHOT_MAX_VALUE_CHARS - 1)}…`)
+  );
   assert.equal(summary.includes("unknown"), false);
   assert.equal(summary.includes("food"), false);
 });
@@ -242,19 +247,20 @@ test("running and concluded executions are listed newest first", () => {
 });
 
 test("a snapshot over the character budget says it was truncated", () => {
+  const fill = "y".repeat(STATE_SNAPSHOT_MAX_VALUE_CHARS - 1);
   const signal = createStateSnapshotSignal({
     declaration: DECLARATION,
     facts: [
-      fact(SELF, "self.position", "y".repeat(239)),
-      fact(SELF, "environment.dimension", "y".repeat(239)),
-      fact(SELF, "self.health", "y".repeat(239)),
-      fact(SELF, "self.food", "y".repeat(239)),
-      fact(SELF, "self.held_item", "y".repeat(239)),
-      fact(SELF, "inventory.slots", "y".repeat(239)),
-      fact(SELF, "world.entities", "y".repeat(239)),
+      fact(SELF, "self.position", fill),
+      fact(SELF, "environment.dimension", fill),
+      fact(SELF, "self.health", fill),
+      fact(SELF, "self.food", fill),
+      fact(SELF, "self.held_item", fill),
+      fact(SELF, "inventory.slots", fill),
+      fact(SELF, "world.entities", fill),
     ],
     executions: Array.from({ length: 5 }, (_, index) =>
-      execution(`running-${index}-${"z".repeat(200)}`, "running", 900, 950)
+      execution(`running-${index}-${"z".repeat(400)}`, "running", 900, 950)
     ),
     online: true,
     now: 2_000,
@@ -262,7 +268,7 @@ test("a snapshot over the character budget says it was truncated", () => {
   assert.match(signal?.summary ?? "", /- \(snapshot truncated\)$/);
   const estimator = createTokenEstimator();
   assert.ok(
-    estimator.estimateText(signal?.summary ?? "") <= 600,
+    estimator.estimateText(signal?.summary ?? "") <= STATE_SNAPSHOT_MAX_TOKENS,
     "the snapshot budget is counted in tokens"
   );
 });

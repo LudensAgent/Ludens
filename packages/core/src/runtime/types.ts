@@ -780,6 +780,12 @@ export interface MindRuntimeSessionStatus {
   currentReasoningMode?: ReasoningMode;
   activeRun?: { turnId: TurnId; runId: RunId };
   openExecutionIds: readonly string[];
+  /**
+   * Subset of `openExecutionIds` that are still actively running (excludes
+   * executions whose journal knowledge is `unknown` and will not emit a normal
+   * completion event).
+   */
+  runningExecutionIds?: readonly string[];
 
   /** Committed adapter/tool/provider view, or null when not composed. */
   adapterView: ExtensionViewInfo | null;

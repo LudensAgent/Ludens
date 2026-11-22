@@ -16,10 +16,16 @@ import {
   DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_SESSION_LIMITS,
 } from "@ludens/composition/profiles";
+import type { ContinuationStateSnapshot } from "@ludens/composition/continuation";
 import type {
   ScheduledWakeup,
   WakeupStore,
 } from "@ludens/composition/wakeups";
+
+/** Minimum elapsed runtime before launching one non-blocking pre-plan Run. */
+const PRE_PLAN_DELAY_MS = 1_000;
+/** Short active-workspace follow-up interval when an analysis-only turn ends. */
+const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 
 export interface DriverTimer {
   /** Runs `callback` after `delayMs`; returns a cancellation function. */
@@ -38,7 +44,16 @@ export type DriverServicePort = Pick<
   | "subscribeReflexTriggers"
   | "adapterHealth"
   | "flushLearning"
->;
+> &
+  Partial<Pick<SessionService, "workspace">> & {
+    readonly continuationState?: (
+      sessionKey: string
+    ) => ContinuationStateSnapshot | null;
+    readonly subscribeContinuationTriggers?: (
+      sessionKey: string,
+      listener: (sessionKey: string) => void
+    ) => () => void;
+  };
 
 export interface SessionDriverOptions {
   readonly service: DriverServicePort;
@@ -84,6 +99,7 @@ interface DriverSession {
   unsubscribe?: () => void;
   unsubscribeObserver?: () => void;
   unsubscribeReflex?: () => void;
+  unsubscribeContinuation?: () => void;
   tickChain: Promise<void> | undefined;
   lastError: string | null;
   consecutiveFailures: number;
@@ -94,6 +110,10 @@ interface DriverSession {
   nextHeartbeatAt: number | null;
   pendingSignals: ContextSignal[];
   runTimestamps: number[];
+  executionFirstSeen: Map<string, number>;
+  prePlannedExecutionId: string | null;
+  consecutiveIdleHeartbeats: number;
+  toolBatchCount: number;
 }
 
 const defaultTimer: DriverTimer = {
@@ -148,6 +168,10 @@ export function createSessionDriver(
       nextHeartbeatAt: null,
       pendingSignals: [],
       runTimestamps: [],
+      executionFirstSeen: new Map(),
+      prePlannedExecutionId: null,
+      consecutiveIdleHeartbeats: 0,
+      toolBatchCount: 0,
       tickChain: undefined,
       lastError: null,
       consecutiveFailures: 0,
@@ -311,24 +335,91 @@ export function createSessionDriver(
       return;
     }
 
-    const pendingEvents = await port.runtime.getPendingEventCount(
-      port.sessionId
-    );
+    const continuation = options.service.continuationState?.(sessionKey) ?? null;
+    const runningIds = status.runningExecutionIds ?? status.openExecutionIds;
+    const newestOpenExecId =
+      runningIds.length > 0
+        ? runningIds[runningIds.length - 1]
+        : undefined;
+    const activeExecId =
+      continuation?.inFlight?.executionId ?? newestOpenExecId;
+    if (activeExecId !== undefined) {
+      let seenAt = state.executionFirstSeen.get(activeExecId);
+      if (seenAt === undefined) {
+        seenAt = continuation?.inFlight?.executionId === activeExecId
+          ? continuation.inFlight.startedAt
+          : now;
+        state.executionFirstSeen.set(activeExecId, seenAt);
+      }
+      // Think-while-acting: once a long execution has been running for
+      // PRE_PLAN_DELAY_MS and no next skill is staged yet, offer one fast,
+      // non-blocking planning turn so the Agent can stage its follow-up via
+      // `skill__queue_next` (or update `context__workspace`) in parallel.
+      if (
+        continuation !== null &&
+        continuation.queued === null &&
+        state.prePlannedExecutionId !== activeExecId &&
+        now - seenAt >= PRE_PLAN_DELAY_MS &&
+        canRun(state, maxRuns, maxConsecutiveFailures, now)
+      ) {
+        state.prePlannedExecutionId = activeExecId;
+        state.limited = false;
+        await runOnce(sessionKey, {
+          trigger: { type: "scheduled", reason: "pre_plan" },
+          signals: [
+            signal({
+              sessionKey,
+              kind: "pre_plan",
+              source: "pre_plan",
+              summary: JSON.stringify({
+                fact: "execution_in_flight",
+                executionId: activeExecId,
+                elapsedMs: Math.max(0, now - seenAt),
+                note: "An execution is currently running. You will be notified automatically when it finishes — do not call session__schedule_wakeup or skill__status merely to wait. To chain the next step with zero delay when it finishes, stage it with skill__queue_next (or update context__workspace); otherwise end your turn with plain text. Do not call skill__execute while this execution is active.",
+              }),
+              createdAt: now,
+            }),
+          ],
+        });
+      }
+      return;
+    }
+    if (state.executionFirstSeen.size > 0) {
+      state.executionFirstSeen.clear();
+      state.prePlannedExecutionId = null;
+    }
+
     const idleSeconds = Math.max(
       0,
       Math.floor((now - (state.lastRunEndedAt ?? state.startedAt)) / 1_000)
     );
     const heartbeatSeconds =
       spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+    const activeWorkspace =
+      (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const fastFollowupActive =
+      activeWorkspace &&
+      state.consecutiveIdleHeartbeats < 2 &&
+      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
+    const effectiveMinWaitMs = fastFollowupActive
+      ? ACTIVE_WORKSPACE_FOLLOWUP_MS
+      : heartbeatSeconds * 1_000;
+    const effectiveHeartbeatAt =
+      state.nextHeartbeatAt === null
+        ? null
+        : fastFollowupActive
+          ? Math.min(
+              state.nextHeartbeatAt,
+              (state.lastRunEndedAt ?? state.startedAt) +
+                ACTIVE_WORKSPACE_FOLLOWUP_MS
+            )
+          : state.nextHeartbeatAt;
     if (
       heartbeatSeconds <= 0 ||
       wakeup !== null ||
-      pendingEvents > 0 ||
-      status.openExecutionIds.length > 0 ||
-      state.nextHeartbeatAt === null ||
-      now < state.nextHeartbeatAt ||
-      now - (state.lastRunEndedAt ?? state.startedAt) <
-        heartbeatSeconds * 1_000 ||
+      effectiveHeartbeatAt === null ||
+      now < effectiveHeartbeatAt ||
+      now - (state.lastRunEndedAt ?? state.startedAt) < effectiveMinWaitMs ||
       !canRun(state, maxRuns, maxConsecutiveFailures, now)
     ) {
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
@@ -347,6 +438,7 @@ export function createSessionDriver(
       scheduledWakeup: null,
       adapterHealth: health,
     };
+    const toolBatchesBefore = state.toolBatchCount;
     const runStatus = await runOnce(sessionKey, {
       trigger: { type: "scheduled", reason: "idle_heartbeat" },
       signals: [
@@ -359,13 +451,30 @@ export function createSessionDriver(
         }),
       ],
     });
-    const maxIdleSeconds =
-      spec?.driver.maxIdleHeartbeatSeconds ??
-      DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
-    state.heartbeatIntervalMs = Math.min(
-      state.heartbeatIntervalMs * 2,
-      maxIdleSeconds * 1_000
-    );
+    void runStatus;
+    if (state.toolBatchCount > toolBatchesBefore) {
+      // Tool activity occurred during this wakeup; keep the base heartbeat
+      // interval instead of backing off an active session.
+      state.consecutiveIdleHeartbeats = 0;
+      state.heartbeatIntervalMs = heartbeatSeconds * 1_000;
+    } else {
+      state.consecutiveIdleHeartbeats += 1;
+      const maxIdleSeconds =
+        spec?.driver.maxIdleHeartbeatSeconds ??
+        DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
+      if (
+        activeWorkspace &&
+        state.consecutiveIdleHeartbeats === 1 &&
+        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+      ) {
+        state.heartbeatIntervalMs = ACTIVE_WORKSPACE_FOLLOWUP_MS;
+      } else {
+        state.heartbeatIntervalMs = Math.min(
+          Math.max(state.heartbeatIntervalMs, heartbeatSeconds * 1_000) * 2,
+          maxIdleSeconds * 1_000
+        );
+      }
+    }
     state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
   };
 
@@ -387,20 +496,66 @@ export function createSessionDriver(
     }
     const spec = await options.service.spec(sessionKey);
     const now = clock();
+    const heartbeatSeconds =
+      spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
     if (state.nextHeartbeatAt === null) {
       state.nextHeartbeatAt =
         (state.lastRunEndedAt ?? state.startedAt) +
-        (spec?.driver.idleHeartbeatSeconds === 0
+        (heartbeatSeconds === 0
           ? Number.POSITIVE_INFINITY
-          : (spec?.driver.idleHeartbeatSeconds ??
-              DEFAULT_IDLE_HEARTBEAT_SECONDS) * 1_000);
+          : heartbeatSeconds * 1_000);
     }
+    const activeWorkspace =
+      (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const fastFollowupAt =
+      heartbeatSeconds > 0 &&
+      activeWorkspace &&
+      state.consecutiveIdleHeartbeats < 2 &&
+      heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
+        ? (state.lastRunEndedAt ?? state.startedAt) +
+          ACTIVE_WORKSPACE_FOLLOWUP_MS
+        : Number.POSITIVE_INFINITY;
     const wakeup = await options.wakeups.read(sessionKey);
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
-    const heartbeatAt = state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY;
-    const next = Math.min(wakeupAt, heartbeatAt);
+    const heartbeatAt = Math.min(
+      state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY,
+      fastFollowupAt
+    );
+    let prePlanAt = Number.POSITIVE_INFINITY;
+    const continuation = options.service.continuationState?.(sessionKey) ?? null;
+    if (continuation !== null && continuation.queued === null) {
+      const port = await options.service.driverPort(sessionKey);
+      const openStatus =
+        port === null
+          ? null
+          : await port.runtime.getSessionStatus(port.sessionId);
+      const openIds =
+        openStatus === null
+          ? []
+          : (openStatus.runningExecutionIds ?? openStatus.openExecutionIds);
+      const newestOpen =
+        openIds.length > 0 ? openIds[openIds.length - 1] : undefined;
+      const activeExecId = continuation.inFlight?.executionId ?? newestOpen;
+      if (
+        activeExecId !== undefined &&
+        state.prePlannedExecutionId !== activeExecId
+      ) {
+        let seenAt = state.executionFirstSeen.get(activeExecId);
+        if (seenAt === undefined) {
+          seenAt =
+            continuation.inFlight?.executionId === activeExecId
+              ? continuation.inFlight.startedAt
+              : now;
+          state.executionFirstSeen.set(activeExecId, seenAt);
+        }
+        prePlanAt = seenAt + PRE_PLAN_DELAY_MS;
+      }
+    }
+    const next = Math.min(wakeupAt, heartbeatAt, prePlanAt);
     const delay =
-      next === Number.POSITIVE_INFINITY ? 30_000 : Math.max(1_000, next - now);
+      next === Number.POSITIVE_INFINITY
+        ? 30_000
+        : Math.max(prePlanAt <= next ? 200 : 1_000, next - now);
     state.cancelTimer = timer.schedule(delay, () => {
       void tick(sessionKey).catch((error: unknown) => {
         state.lastError = error instanceof Error ? error.message : String(error);
@@ -487,8 +642,36 @@ export function createSessionDriver(
           );
         }
       );
+      state.unsubscribeContinuation =
+        options.service.subscribeContinuationTriggers?.(sessionKey, () => {
+          void (async () => {
+            const current = sessions.get(sessionKey);
+            if (current === undefined || !current.active) return;
+            const rec = await options.service.get(sessionKey);
+            if (rec === null || rec.phase !== "running") return;
+            const livePort = await options.service.driverPort(sessionKey);
+            if (livePort === null) return;
+            const liveStatus = await livePort.runtime.getSessionStatus(
+              livePort.sessionId
+            );
+            if (liveStatus.activeRun !== undefined) {
+              void tick(sessionKey).catch(() => undefined);
+              return;
+            }
+            await runOnce(sessionKey, {
+              trigger: { type: "scheduled", reason: "continuation_result" },
+            });
+            current.consecutiveIdleHeartbeats = 0;
+            await scheduleNext(sessionKey);
+          })().catch((error: unknown) => {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          });
+        });
       state.unsubscribeObserver = port?.observer.subscribe((event) => {
         if (event.kind === "tool:batch_after") {
+          state.toolBatchCount += 1;
+          state.consecutiveIdleHeartbeats = 0;
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
           void tick(sessionKey).catch((error: unknown) => {
@@ -497,8 +680,14 @@ export function createSessionDriver(
           });
         } else if (event.kind === "wakeup_run_finished") {
           state.lastRunEndedAt = clock();
+          state.consecutiveIdleHeartbeats = 0;
+          state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt =
             state.lastRunEndedAt + state.heartbeatIntervalMs;
+          void scheduleNext(sessionKey).catch((error: unknown) => {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          });
           void options.service
             .recordRunFinished(sessionKey)
             .catch((error: unknown) => {
@@ -569,6 +758,8 @@ export function createSessionDriver(
       state.unsubscribeObserver = undefined;
       state.unsubscribeReflex?.();
       state.unsubscribeReflex = undefined;
+      state.unsubscribeContinuation?.();
+      state.unsubscribeContinuation = undefined;
       if (state.running === undefined) {
         return;
       }

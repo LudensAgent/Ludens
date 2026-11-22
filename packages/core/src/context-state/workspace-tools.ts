@@ -5,9 +5,13 @@ import {
 } from "@ludens/core/context-state/tool-response.ts";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
+  type WorkingContextAnchorInput,
+  type WorkingContextChecklistOp,
   type WorkingContextConstraintInput,
+  type WorkingContextDetourInput,
   type WorkingContextFindingInput,
   type WorkingContextLimits,
+  type WorkingContextNeedInput,
   type WorkingContextStore,
 } from "@ludens/core/context-state/workspace-types.ts";
 import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
@@ -154,6 +158,123 @@ function optionalConstraints(
   });
 }
 
+function optionalChecklistOps(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextChecklistOp[] | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw invalid(`${key} must be a non-empty array`);
+  }
+  return value.map((candidate, index) => {
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw invalid(`${key}[${index}] must be an object`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const op = rec.op;
+    if (op === "add") {
+      const text = requiredString(rec, "text");
+      const note = optionalString(rec, "note");
+      return { op, text, ...(note === undefined ? {} : { note }) };
+    }
+    if (op === "mark_done") {
+      const id = requiredString(rec, "id");
+      const evidence = optionalString(rec, "evidence");
+      const note = optionalString(rec, "note");
+      return {
+        op,
+        id,
+        ...(evidence === undefined ? {} : { evidence }),
+        ...(note === undefined ? {} : { note }),
+      };
+    }
+    if (op === "mark_blocked" || op === "reopen" || op === "drop") {
+      const id = requiredString(rec, "id");
+      const note = optionalString(rec, "note");
+      return { op, id, ...(note === undefined ? {} : { note }) };
+    }
+    throw invalid(`${key}[${index}].op is invalid`);
+  });
+}
+
+function optionalDetour(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextDetourInput | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw invalid(`${key} must be an object`);
+  }
+  const rec = value as Record<string, unknown>;
+  const reason = requiredString(rec, "reason");
+  const resumeAnchorId = optionalString(rec, "resumeAnchorId");
+  const note = optionalString(rec, "note");
+  return {
+    reason,
+    ...(resumeAnchorId === undefined ? {} : { resumeAnchorId }),
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
+function optionalAnchors(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextAnchorInput[] | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw invalid(`${key} must be an array`);
+  }
+  return value.map((candidate, index) => {
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw invalid(`${key}[${index}] must be an object`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const label = requiredString(rec, "label");
+    const location = requiredString(rec, "location");
+    const note = optionalString(rec, "note");
+    return { label, location, ...(note === undefined ? {} : { note }) };
+  });
+}
+
+function optionalNeeds(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextNeedInput[] | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw invalid(`${key} must be an array`);
+  }
+  return value.map((candidate, index) => {
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw invalid(`${key}[${index}] must be an object`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const resource = requiredString(rec, "resource");
+    const quantity = rec.quantity;
+    if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0) {
+      throw invalid(`${key}[${index}].quantity must be a positive finite number`);
+    }
+    const note = optionalString(rec, "note");
+    return { resource, quantity, ...(note === undefined ? {} : { note }) };
+  });
+}
+
 function workspaceParameters(
   limits: WorkingContextLimits
 ): Record<string, unknown> {
@@ -186,6 +307,69 @@ function workspaceParameters(
       },
       taskRef: { type: "string", maxLength: limits.maxTaskRefChars },
       summary: { type: "string", maxLength: limits.maxSummaryChars },
+      goal: { type: "string", maxLength: 240 },
+      checklist: stringArraySchema(16, 240),
+      currentMethod: { type: "string", maxLength: 240 },
+      revisionReason: { type: "string", maxLength: 240 },
+      checklistOps: {
+        type: "array",
+        maxItems: 16,
+        items: {
+          type: "object",
+          properties: {
+            op: {
+              type: "string",
+              enum: ["add", "mark_done", "mark_blocked", "reopen", "drop"],
+            },
+            id: { type: "string", maxLength: 32 },
+            text: { type: "string", maxLength: 240 },
+            evidence: { type: "string", maxLength: 240 },
+            note: { type: "string", maxLength: 240 },
+          },
+          required: ["op"],
+          additionalProperties: false,
+        },
+      },
+      setDetour: {
+        type: "object",
+        properties: {
+          reason: { type: "string", maxLength: 240 },
+          resumeAnchorId: { type: "string", maxLength: 32 },
+          note: { type: "string", maxLength: 240 },
+        },
+        required: ["reason"],
+        additionalProperties: false,
+      },
+      clearDetour: { type: "boolean" },
+      anchors: {
+        type: "array",
+        maxItems: 12,
+        items: {
+          type: "object",
+          properties: {
+            label: { type: "string", maxLength: 80 },
+            location: { type: "string", maxLength: 120 },
+            note: { type: "string", maxLength: 240 },
+          },
+          required: ["label", "location"],
+          additionalProperties: false,
+        },
+      },
+      removeAnchorIds: stringArraySchema(12, 32),
+      needs: {
+        type: "array",
+        maxItems: 12,
+        items: {
+          type: "object",
+          properties: {
+            resource: { type: "string", maxLength: 80 },
+            quantity: { type: "number", exclusiveMinimum: 0 },
+            note: { type: "string", maxLength: 240 },
+          },
+          required: ["resource", "quantity"],
+          additionalProperties: false,
+        },
+      },
       expectedRevision: { type: "integer", minimum: 1 },
       lifecycle: { type: "string", enum: ["open", "suspended"] },
       limit: {
@@ -300,10 +484,20 @@ export function createWorkspaceTools(
             case "create": {
               const taskRef = optionalString(args, "taskRef");
               const summary = optionalString(args, "summary");
+              const goal = optionalString(args, "goal");
+              const checklist = optionalStringArray(args, "checklist");
+              const currentMethod = optionalString(args, "currentMethod");
+              const anchors = optionalAnchors(args, "anchors");
+              const needs = optionalNeeds(args, "needs");
               const workspace = await store.create({
                 sessionId: context.sessionId,
                 ...(taskRef === undefined ? {} : { taskRef }),
                 ...(summary === undefined ? {} : { summary }),
+                ...(goal === undefined ? {} : { goal }),
+                ...(checklist === undefined ? {} : { checklist }),
+                ...(currentMethod === undefined ? {} : { currentMethod }),
+                ...(anchors === undefined ? {} : { anchors }),
+                ...(needs === undefined ? {} : { needs }),
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
@@ -366,6 +560,29 @@ export function createWorkspaceTools(
                 throw invalid("expectedRevision is required");
               }
               const summary = optionalString(args, "summary");
+              const goal = optionalString(args, "goal");
+              const currentMethod = optionalString(args, "currentMethod");
+              const revisionReason = optionalString(args, "revisionReason");
+              const checklistOps = optionalChecklistOps(args, "checklistOps");
+              const setDetour = optionalDetour(args, "setDetour");
+              const clearDetour =
+                args.clearDetour === undefined
+                  ? undefined
+                  : typeof args.clearDetour === "boolean"
+                    ? args.clearDetour
+                    : (() => {
+                        throw invalid("clearDetour must be a boolean");
+                      })();
+              const addAnchors =
+                optionalAnchors(args, "anchors") ??
+                optionalAnchors(args, "addAnchors");
+              const removeAnchorIds = optionalStringArray(
+                args,
+                "removeAnchorIds"
+              );
+              const setNeeds =
+                optionalNeeds(args, "needs") ??
+                optionalNeeds(args, "setNeeds");
               const lifecycle = args.lifecycle;
               if (
                 lifecycle !== undefined &&
@@ -402,6 +619,14 @@ export function createWorkspaceTools(
               );
               const hasChange =
                 summary !== undefined ||
+                goal !== undefined ||
+                currentMethod !== undefined ||
+                checklistOps !== undefined ||
+                setDetour !== undefined ||
+                clearDetour === true ||
+                addAnchors !== undefined ||
+                removeAnchorIds !== undefined ||
+                setNeeds !== undefined ||
                 lifecycle !== undefined ||
                 addFindings !== undefined ||
                 addConstraints !== undefined ||
@@ -420,6 +645,15 @@ export function createWorkspaceTools(
                 expectedRevision,
                 operationId: context.toolCallId,
                 ...(summary === undefined ? {} : { summary }),
+                ...(goal === undefined ? {} : { goal }),
+                ...(currentMethod === undefined ? {} : { currentMethod }),
+                ...(revisionReason === undefined ? {} : { revisionReason }),
+                ...(checklistOps === undefined ? {} : { checklistOps }),
+                ...(setDetour === undefined ? {} : { setDetour }),
+                ...(clearDetour === undefined ? {} : { clearDetour }),
+                ...(addAnchors === undefined ? {} : { addAnchors }),
+                ...(removeAnchorIds === undefined ? {} : { removeAnchorIds }),
+                ...(setNeeds === undefined ? {} : { setNeeds }),
                 ...(lifecycle === undefined ? {} : { lifecycle }),
                 ...(addFindings === undefined ? {} : { addFindings }),
                 ...(addConstraints === undefined
@@ -520,13 +754,12 @@ export function createContextManagementPackage(): ToolPackageInput {
         CONTEXT_STATE_TOOL_NAMES.commit,
       ],
       quickGuide: [
-        "context__workspace manages task workspaces.",
-        "create starts a workspace and selects it; taskRef is optional.",
-        "select switches the active workspace; read with workspaceId inspects one, or omit workspaceId for the active workspace.",
-        "update requires workspaceId and expectedRevision. Add findings, constraints, uncertainties, conflicts, pending queries, or references. The tool call id is the idempotency key.",
-        "suspend removes a workspace from the current set but keeps it readable. close makes it read-only. Neither action completes a task.",
-        "context__commit stages structured findings and constraints with evidence ranges and coverage. It returns accepted_pending_commit; publication happens after the tool result is persisted.",
-        "Artifact evidence must have been read with context__read in this Session. releaseCandidates require a full read. A revision_conflict means another update won; read the current revision and retry.",
+        "context__workspace manages persistent task workspaces whose goal, checklist, active detour, reusable anchors, needs, constraints, and findings stay visible in the ephemeral runtime context tail without breaking prompt prefix cache.",
+        "create starts a workspace and selects it; you can set initial goal, checklist (3-6 verifiable outcomes), currentMethod, anchors (reusable checkpoints/routes), and needs (declared resource budget).",
+        "update requires workspaceId and expectedRevision. Use checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished checklist items or dropping an unfinished item requires revisionReason.",
+        "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or checklist; clearDetour when resuming from the recorded anchor.",
+        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal.",
+        "context__commit stages structured findings and constraints with evidence ranges and coverage. A revision_conflict means another update won; read the current revision and retry.",
       ].join("\n"),
       documents: [],
     },

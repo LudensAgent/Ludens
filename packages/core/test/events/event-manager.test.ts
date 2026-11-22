@@ -1762,3 +1762,43 @@ test("deterministic observation ids append only missing observations", async () 
     await base.cleanup();
   }
 });
+
+test("deterministic observation ids batch-append in a single call when no duplicates occur", async () => {
+  const base = await createInMemoryHarness();
+  try {
+    const session = await base.manager.create("world_batched_append");
+    const wakeup = createWakeupRecorder();
+    const batchSizes: number[] = [];
+    const manager = createEventManager({
+      sessions: {
+        get: base.manager.get,
+        async appendMessages(sessionId, messages) {
+          batchSizes.push(messages.length);
+          return base.manager.appendMessages(sessionId, messages);
+        },
+      },
+      wakeup: wakeup.port,
+      generateObservationId: (item) => `msg_obs_${item.id}`,
+    });
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_1", urgency: "low" })
+    );
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_2", urgency: "low" })
+    );
+    await manager.publish(
+      event({ sessionId: session.id, id: "evt_3", urgency: "high" })
+    );
+
+    const result = await manager.process(
+      session.id,
+      context({ sessionId: session.id })
+    );
+    assert.equal(result.consumed, true);
+    assert.equal(result.observations.length, 3);
+    assert.deepEqual(batchSizes, [3]);
+    assert.equal(wakeup.calls.length, 1);
+  } finally {
+    await base.cleanup();
+  }
+});

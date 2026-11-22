@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import type {
+  AdapterProgressionSummary,
   AdapterRunObservation,
   GameAdapterHost,
   GameAdapterModule,
@@ -76,7 +77,8 @@ interface Fixture {
 function observableModule(
   hosts: GameAdapterHost[],
   skillCalls: { count: number },
-  observations?: () => readonly AdapterRunObservation[]
+  observations?: () => readonly AdapterRunObservation[],
+  progression?: () => AdapterProgressionSummary | undefined
 ): GameAdapterModule {
   return {
     ...REFERENCE,
@@ -87,6 +89,9 @@ function observableModule(
         get(target, property, receiver) {
           if (property === "readRunObservations" && observations !== undefined) {
             return observations;
+          }
+          if (property === "readProgression" && progression !== undefined) {
+            return progression;
           }
           if (property === "openLease") {
             return (binding: Parameters<GameAdapterHost["openLease"]>[0]) => {
@@ -143,6 +148,7 @@ async function fixture(
     readonly model?: () => ModelProvider;
     readonly useDefaultTimer?: boolean;
     readonly observations?: () => readonly AdapterRunObservation[];
+    readonly progression?: () => AdapterProgressionSummary | undefined;
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-driver-"));
@@ -151,7 +157,7 @@ async function fixture(
   const hosts: GameAdapterHost[] = [];
   const skillCalls = { count: 0 };
   const catalog = await createAdapterCatalog([
-    observableModule(hosts, skillCalls, options.observations),
+    observableModule(hosts, skillCalls, options.observations, options.progression),
   ]);
   const stateStore = createPackageStateStore({
     path: join(dataDir, "deployment", "packages.json"),
@@ -1464,6 +1470,101 @@ describe("Session Driver", () => {
       assert.equal(driver.status("s1")?.lastError, null);
     } finally {
       await driver.stop("s1");
+    }
+  });
+
+  it("keeps the base idle heartbeat interval when an idle_heartbeat run invokes tools", async () => {
+    let call = 0;
+    const fx = await fixture({
+      model: () => ({
+        id: "fake",
+        async generate(): Promise<ModelResponse> {
+          call += 1;
+          if (call === 2) {
+            // During the first idle_heartbeat run, invoke a tool then finish.
+            return toolCall("c-tool", "capability__list", { query: "move" });
+          }
+          return stopResponse();
+        },
+      }),
+    });
+    try {
+      await started(fx, spec({ driver: { idleHeartbeatSeconds: 10 } }));
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+
+      // First idle heartbeat fires at +10s and runs a tool batch.
+      fx.now.value += 10_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 3);
+
+      // Because the heartbeat run had tool activity, the next heartbeat must
+      // remain at +10s (not doubled to +20s).
+      fx.now.value += 10_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 4);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("injects adapter progression into the ephemeral runtime tail without breaking system or tool prefix cache", async () => {
+    let reached = 2;
+    const fx = await fixture({
+      progression: () => ({
+        status: "available",
+        reached,
+        total: 10,
+        tracks: [
+          {
+            id: "starter",
+            label: "starter",
+            reached,
+            total: 5,
+            nextUnreached: ["furnace", "coal"],
+          },
+        ],
+        recentUnlocks: reached === 2 ? ["Stone Age"] : ["Stone Age", "Getting an Upgrade"],
+        observedAt: fx.now.value,
+      }),
+    });
+    try {
+      await started(
+        fx,
+        spec({
+          driver: {
+            idleHeartbeatSeconds: 1,
+            modeDefaults: { first_run: "fast", idle_heartbeat: "fast" },
+          },
+        })
+      );
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+
+      reached = 3;
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 2);
+
+      const first = fx.requests[0]!;
+      const second = fx.requests[1]!;
+      // System prompts and tool definitions must stay bit-for-bit identical across progression updates.
+      assert.equal(first.messages[0]?.content, second.messages[0]?.content);
+      assert.equal(first.messages[1]?.content, second.messages[1]?.content);
+      assert.deepEqual(first.tools, second.tools);
+      assert.doesNotMatch(String(first.messages[0]?.content ?? ""), /Game progression/);
+      // Progression must appear ONLY in the final ephemeral <runtime_context> tail message.
+      const firstTail = String(first.messages[first.messages.length - 1]?.content ?? "");
+      const secondTail = String(second.messages[second.messages.length - 1]?.content ?? "");
+      assert.match(firstTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 2\/10 reached/);
+      assert.match(secondTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 3\/10 reached/);
+      assert.match(secondTail, /Getting an Upgrade/);
+      // Persisted history messages between system and tail must never contain the ephemeral progression line.
+      for (const msg of second.messages.slice(2, -1)) {
+        assert.doesNotMatch(String(msg.content ?? ""), /Game progression/);
+      }
+    } finally {
+      await fx.cleanup();
     }
   });
 });

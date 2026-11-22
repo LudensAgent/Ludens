@@ -24,6 +24,8 @@ import {
 } from "@ludens/cognitive-resources/spatial/contracts/identity";
 import {
   SPATIAL_FACTS_LIMITS,
+  type SpatialAnchorSearchQuery,
+  type SpatialAnchorSearchResult,
   type SpatialChangeBatch,
   type SpatialChangeListener,
   type SpatialDescribeQuery,
@@ -591,6 +593,45 @@ export function createSpatialFactsBridge(
         }
       }, parsedContext);
     },
+
+    ...(options.port.searchAnchors === undefined
+      ? {}
+      : {
+          async searchAnchors(
+            query: SpatialAnchorSearchQuery,
+            context: SpatialFactsContext,
+          ): Promise<SpatialAnchorSearchResult> {
+            const parsedContext = parseSpatialFactsContext(context);
+            verifyTrustedScope(query.scope, parsedContext);
+            if (parsedContext.signal?.aborted) {
+              stats.cancelled += 1;
+              throw new DomainProviderError(
+                "cancelled",
+                "spatial anchor search was cancelled",
+              );
+            }
+            const timeoutMs = Math.min(
+              query.timeoutMs ?? SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+              SPATIAL_FACTS_LIMITS.defaultOperationTimeoutMs,
+            );
+            const acquireStartedAt = Date.now();
+            await acquire(parsedContext.signal, timeoutMs);
+            try {
+              const limit = Math.max(1, Math.min(64, Math.floor(query.limit ?? 24)));
+              return await withinDeadline(
+                Math.max(1, timeoutMs - (Date.now() - acquireStartedAt)),
+                parsedContext.signal,
+                (signal) =>
+                  options.port.searchAnchors!(
+                    { ...query, limit, timeoutMs },
+                    { ...parsedContext, signal },
+                  ),
+              );
+            } finally {
+              release();
+            }
+          },
+        }),
 
     stats() {
       return { ...stats };

@@ -68,6 +68,22 @@ export interface SkillExecutionToolOptions {
   readonly terminalWaitMs?: number;
   /** Session-scoped handle store shared with `capability__list` for resolving `sk_N` handles. */
   readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
+  /** Optional continuation-staging tool name surfaced when an execution remains running. */
+  readonly queueNextToolName?: string;
+  /**
+   * Optional read-only inspection of an already-dispatched staged continuation
+   * so `skill__execute` / `skill__sequence` report the live in-flight fact
+   * instead of colliding with the Agent's own queued execution.
+   */
+  readonly getActiveContinuation?: () => {
+    readonly executionId: string;
+    readonly skillLabel: string;
+  } | null;
+  /** Optional cancellation bridge for an in-flight staged continuation. */
+  readonly cancelActiveContinuation?: (
+    executionId: string,
+    reason: string,
+  ) => Promise<boolean>;
   readonly clock?: () => number;
 }
 

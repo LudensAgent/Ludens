@@ -222,10 +222,14 @@ function snapshotContent(snapshot: ExecutionSnapshot): ToolHandlerResult {
             detail.length === 0 ? "" : ` (${detail.join(", ")})`
           }.`;
         })();
+  const waitNote =
+    snapshot.status === "running" || snapshot.status === "queued"
+      ? ` You will be notified automatically on completion — do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn with plain text while it runs.`
+      : "";
   return {
     status: "completed",
     content: bounded(
-      `Execution ${snapshot.executionId} is ${snapshot.status}. ${snapshot.summary}${refs}${progress}`,
+      `Execution ${snapshot.executionId} is ${snapshot.status}. ${snapshot.summary}${refs}${progress}${waitNote}`,
     ),
     externalExecutionId: snapshot.executionId,
     metadata: {
@@ -401,6 +405,13 @@ export function createSkillExecutionTools(
     }>,
   ): Pick<ExecutionRuntime, "start" | "getStatus"> => ({
     async start(request, access, signal) {
+      const inFlight = options.getActiveContinuation?.() ?? null;
+      if (inFlight !== null) {
+        throw new ExecutionError(
+          "invalid_input",
+          `your staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is already running in flight; wait for its automatic completion notification (do not poll ${SKILL_STATUS_TOOL_NAME} or schedule a wakeup merely to wait), or cancel it first with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })`,
+        );
+      }
       const prepared = await prepare(request, signal);
       return options.execution.start(
         {
@@ -519,6 +530,9 @@ export function createSkillExecutionTools(
     toolName: SKILL_EXECUTE_TOOL_NAME,
     statusToolName: SKILL_STATUS_TOOL_NAME,
     resultToolName: SKILL_RESULT_TOOL_NAME,
+    ...(options.queueNextToolName === undefined
+      ? {}
+      : { queueNextToolName: options.queueNextToolName }),
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
@@ -530,11 +544,17 @@ export function createSkillExecutionTools(
     toolName: SKILL_SEQUENCE_TOOL_NAME,
     statusToolName: SKILL_STATUS_TOOL_NAME,
     resultToolName: SKILL_RESULT_TOOL_NAME,
+    ...(options.queueNextToolName === undefined
+      ? {}
+      : { queueNextToolName: options.queueNextToolName }),
     ...(options.terminalWaitMs === undefined
       ? {}
       : { terminalWaitMs: options.terminalWaitMs }),
     actor,
   });
+
+  let lastStatusPollTurnId: string | null = null;
+  const runningPolledInTurn = new Set<string>();
 
   const statusTool: RegisteredTool = {
     name: SKILL_STATUS_TOOL_NAME,
@@ -562,11 +582,38 @@ export function createSkillExecutionTools(
     handler: async (args, context) => {
       try {
         const executionId = readExecutionId(args);
+        const turnId =
+          typeof context.turnId === "string" && context.turnId.length > 0
+            ? context.turnId
+            : null;
+        if (turnId !== null && turnId !== lastStatusPollTurnId) {
+          lastStatusPollTurnId = turnId;
+          runningPolledInTurn.clear();
+        }
         const snapshot = await options.execution.getStatus(
           executionId,
           { sessionId: context.sessionId, actor },
           context.signal,
         );
+        const stillInFlight =
+          snapshot.status === "running" || snapshot.status === "queued";
+        if (turnId !== null) {
+          if (stillInFlight) {
+            if (runningPolledInTurn.has(executionId)) {
+              return {
+                status: "failed",
+                content: bounded(
+                  `Execution ${executionId} was already checked as ${snapshot.status} in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
+                ),
+                externalExecutionId: executionId,
+                metadata: { errorCode: "redundant_status_poll" },
+              };
+            }
+            runningPolledInTurn.add(executionId);
+          } else {
+            runningPolledInTurn.delete(executionId);
+          }
+        }
         return snapshotContent(snapshot);
       } catch (error) {
         return failedTool(error, optionalExecutionId(args));
@@ -599,6 +646,27 @@ export function createSkillExecutionTools(
     handler: async (args, context) => {
       try {
         const executionId = readExecutionId(args);
+        const inFlight = options.getActiveContinuation?.() ?? null;
+        if (
+          inFlight !== null &&
+          inFlight.executionId === executionId &&
+          options.cancelActiveContinuation !== undefined
+        ) {
+          const cancelled = await options.cancelActiveContinuation(
+            executionId,
+            "agent requested",
+          );
+          if (cancelled) {
+            return {
+              status: "completed",
+              content: bounded(
+                `Cancellation of staged continuation ${executionId} (${inFlight.skillLabel}) was requested, but the stop is not confirmed.`,
+              ),
+              externalExecutionId: executionId,
+              metadata: { cancelState: "requested" },
+            };
+          }
+        }
         const outcome = await options.execution.cancel(
           executionId,
           { requestId: context.toolCallId, reason: "agent requested" },
@@ -723,7 +791,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_EXECUTE_TOOL_NAME,
       description:
-        "Start one pinned Skill execution. Pass skill (sk_... handle or exact SkillRef) and inputs.",
+        "Start one pinned Skill execution. Pass skill (sk_... handle or exact SkillRef) and inputs. When multiple already-decided Skills follow back-to-back, use skill__sequence to run 1-16 steps continuously without inter-step turn pauses.",
       parameters: {
         type: "object",
         properties: {
@@ -782,7 +850,7 @@ export function createSkillExecutionTools(
     {
       name: SKILL_SEQUENCE_TOOL_NAME,
       description:
-        "Run 1-16 ordered Skills. Step: {id, skill: sk_... or SkillRef, inputs, when?: {step, path, cmp, value?}}. Use $from for prior output; false/unknown when stops.",
+        "Run 1-16 ordered Skills back-to-back in one continuous execution without pausing for an LLM turn between steps (e.g., move -> multiple actions -> move). Stops on failure or false/unknown `when`. Later inputs may reference prior step outputs with {\"$from\":{\"step\":\"<id>\",\"path\":\"<field>\"}}.",
       parameters: {
         type: "object",
         properties: {
@@ -790,9 +858,59 @@ export function createSkillExecutionTools(
             type: "array",
             minItems: 1,
             maxItems: 16,
-            items: { type: "object" },
+            description: "Ordered list of 1-16 Skill steps to execute back-to-back.",
+            items: {
+              type: "object",
+              properties: {
+                id: {
+                  type: "string",
+                  description: "Unique step identifier within this sequence (e.g. 's1', 's2').",
+                },
+                skill: {
+                  description:
+                    "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}.",
+                  oneOf: [
+                    { type: "string" },
+                    {
+                      type: "object",
+                      properties: {
+                        namespace: { type: "string" },
+                        skillId: { type: "string" },
+                        version: { type: "string" },
+                        contentHash: { type: "string" },
+                      },
+                      required: ["namespace", "skillId", "version", "contentHash"],
+                      additionalProperties: false,
+                    },
+                  ],
+                },
+                inputs: {
+                  type: "object",
+                  description: "Skill inputs for this step.",
+                },
+                when: {
+                  type: "object",
+                  description:
+                    "Optional guard on a prior step's output: { step, path, cmp: 'eq'|'neq'|'gt'|'gte'|'lt'|'lte'|'exists'|'truthy', value? }.",
+                  properties: {
+                    step: { type: "string" },
+                    path: { type: "string" },
+                    cmp: {
+                      type: "string",
+                      enum: ["eq", "neq", "gt", "gte", "lt", "lte", "exists", "truthy"],
+                    },
+                    value: {},
+                  },
+                  required: ["step", "path", "cmp"],
+                },
+              },
+              required: ["id", "skill", "inputs"],
+            },
           },
-          limits: { type: "object" },
+          limits: {
+            type: "object",
+            description: "Optional tighter limits ({ maxCalls, maxDepth, maxLoopIterations }).",
+          },
         },
         required: ["steps"],
         additionalProperties: false,

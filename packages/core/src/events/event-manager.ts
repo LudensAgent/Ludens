@@ -582,27 +582,35 @@ export function createEventManager(
           "event observation append failed",
           { cause: error, details: { sessionId } }
         );
-      if (generateObservationId !== undefined) {
-        for (const observation of observations) {
-          try {
-            await sessions.appendMessages(sessionId, [observation]);
-          } catch (error) {
-            if (
-              error instanceof SessionError &&
-              error.code === "duplicate_message"
-            ) {
-              // Only this observation id already exists; other observations
-              // in the batch are still appended individually.
-              continue;
-            }
-            throw appendFailure(error);
-          }
-        }
-      } else {
+      if (observations.length > 0) {
         try {
           await sessions.appendMessages(sessionId, observations);
         } catch (error) {
-          throw appendFailure(error);
+          if (
+            generateObservationId !== undefined &&
+            error instanceof SessionError &&
+            error.code === "duplicate_message"
+          ) {
+            // Single-observation duplicate is already persisted; only retry
+            // per-observation when a multi-item batch hit a partial duplicate.
+            if (observations.length > 1) {
+              for (const observation of observations) {
+                try {
+                  await sessions.appendMessages(sessionId, [observation]);
+                } catch (itemError) {
+                  if (
+                    itemError instanceof SessionError &&
+                    itemError.code === "duplicate_message"
+                  ) {
+                    continue;
+                  }
+                  throw appendFailure(itemError);
+                }
+              }
+            }
+          } else {
+            throw appendFailure(error);
+          }
         }
       }
 

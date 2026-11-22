@@ -335,8 +335,8 @@ export function contextResultFromDomain(input: {
 }
 
 const MAX_WORLD_TITLE_CHARS = 200;
-const MAX_WORLD_SUMMARY_CHARS = 512;
-const MAX_WORLD_JSON_RENDER_CHARS = 320;
+const MAX_WORLD_SUMMARY_CHARS = 1_200;
+const MAX_WORLD_JSON_RENDER_CHARS = 640;
 const MAX_WORLD_EVIDENCE_REFS = 16;
 
 function boundedWorldText(text: string, maxChars: number): string {
