@@ -26,6 +26,8 @@ import type {
 const PRE_PLAN_DELAY_MS = 1_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
+/** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
+const ACTIVE_WORKSPACE_MAX_IDLE_SECONDS = 30;
 
 export interface DriverTimer {
   /** Runs `callback` after `delayMs`; returns a cancellation function. */
@@ -429,6 +431,8 @@ export function createSessionDriver(
     }
     state.limited = false;
     const health = options.service.adapterHealth(sessionKey);
+    const openWorkspaceIdle =
+      activeWorkspace && state.consecutiveIdleHeartbeats >= 1;
     const facts = {
       idleSeconds,
       lastRunEndedAt:
@@ -437,10 +441,26 @@ export function createSessionDriver(
           : new Date(state.lastRunEndedAt).toISOString(),
       scheduledWakeup: null,
       adapterHealth: health,
+      ...(openWorkspaceIdle
+        ? {
+            workspaceLifecycle: "open" as const,
+            activeRunningExecutions: 0,
+            consecutiveIdleHeartbeats: state.consecutiveIdleHeartbeats,
+            operatorInputPending: false,
+            runtimeFact:
+              "Autonomous session: workspace remains open with 0 active executions and no operator reply pending; waiting passively does not produce an operator prompt.",
+          }
+        : {}),
     };
+    const escalateOpenWorkspaceIdle =
+      activeWorkspace && state.consecutiveIdleHeartbeats >= 2;
     const toolBatchesBefore = state.toolBatchCount;
     const runStatus = await runOnce(sessionKey, {
-      trigger: { type: "scheduled", reason: "idle_heartbeat" },
+      trigger: {
+        type: "scheduled",
+        reason: "idle_heartbeat",
+        ...(escalateOpenWorkspaceIdle ? { mode: "deliberate" as const } : {}),
+      },
       signals: [
         signal({
           sessionKey,
@@ -462,6 +482,9 @@ export function createSessionDriver(
       const maxIdleSeconds =
         spec?.driver.maxIdleHeartbeatSeconds ??
         DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
+      const effectiveMaxIdleSeconds = activeWorkspace
+        ? Math.min(maxIdleSeconds, ACTIVE_WORKSPACE_MAX_IDLE_SECONDS)
+        : maxIdleSeconds;
       if (
         activeWorkspace &&
         state.consecutiveIdleHeartbeats === 1 &&
@@ -471,7 +494,7 @@ export function createSessionDriver(
       } else {
         state.heartbeatIntervalMs = Math.min(
           Math.max(state.heartbeatIntervalMs, heartbeatSeconds * 1_000) * 2,
-          maxIdleSeconds * 1_000
+          effectiveMaxIdleSeconds * 1_000
         );
       }
     }

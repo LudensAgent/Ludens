@@ -315,6 +315,11 @@ export interface CreateSessionRuntimeInput {
     readonly executionId: string;
     readonly skillLabel: string;
   } | null;
+  /** Optional read-only inspection of any currently running P6 execution. */
+  readonly getActiveExecution?: () =>
+    | Promise<{ readonly executionId: string; readonly label?: string } | null>
+    | { readonly executionId: string; readonly label?: string }
+    | null;
   readonly cancelActiveContinuation?: (
     executionId: string,
     reason: string
@@ -1014,6 +1019,9 @@ export async function createSessionRuntime(
           ...(input.getActiveContinuation === undefined
             ? {}
             : { getActiveContinuation: input.getActiveContinuation }),
+          ...(input.getActiveExecution === undefined
+            ? {}
+            : { getActiveExecution: input.getActiveExecution }),
           ...(input.cancelActiveContinuation === undefined
             ? {}
             : { cancelActiveContinuation: input.cancelActiveContinuation }),
