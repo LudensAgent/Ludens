@@ -1,6 +1,7 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { describeApiError } from "@ludens/console/api/errors";
 import { formatJsonSafe } from "@ludens/console/format";
+import { IconCheck, IconClose, IconCopy, IconLayers } from "@ludens/console/icons";
 
 export type BadgeTone = "neutral" | "info" | "positive" | "warning" | "critical";
 
@@ -60,13 +61,18 @@ export function EmptyState({
   title,
   description,
   action,
+  icon,
 }: {
   title: string;
   description?: string;
   action?: ReactNode;
+  icon?: ReactNode;
 }) {
   return (
     <div className="empty-state">
+      <span className="empty-state-icon" aria-hidden="true">
+        {icon ?? <IconLayers size={18} />}
+      </span>
       <strong>{title}</strong>
       {description !== undefined && <p className="muted">{description}</p>}
       {action}
@@ -105,9 +111,48 @@ export function CopyButton({
       onClick={copy}
       aria-label={copied ? "已复制" : label}
     >
-      {copied ? "已复制" : label}
+      {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
+      <span>{copied ? "已复制" : label}</span>
     </button>
   );
+}
+
+const JSON_TOKEN_RE =
+  /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g;
+
+/**
+ * Safely tokenizes pretty-printed JSON into syntax-colored React nodes
+ * without using `dangerouslySetInnerHTML`.
+ */
+function renderHighlightedJson(text: string): ReactNode {
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let index = 0;
+  for (const match of text.matchAll(JSON_TOKEN_RE)) {
+    const start = match.index ?? 0;
+    const token = match[0];
+    if (start > cursor) {
+      parts.push(text.slice(cursor, start));
+    }
+    let className = "tok-num";
+    if (token.startsWith('"')) {
+      className = token.endsWith(":") ? "tok-key" : "tok-str";
+    } else if (token === "true" || token === "false") {
+      className = "tok-bool";
+    } else if (token === "null") {
+      className = "tok-null";
+    }
+    parts.push(
+      <span key={index++} className={className}>
+        {token}
+      </span>
+    );
+    cursor = start + token.length;
+  }
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts;
 }
 
 export function JsonBlock({
@@ -119,18 +164,33 @@ export function JsonBlock({
   label?: string;
   maxHeight?: string;
 }) {
-  const formatted = formatJsonSafe(value);
+  const formatted = useMemo(() => formatJsonSafe(value), [value]);
+  const lineCount = useMemo(
+    () => (formatted.text.length === 0 ? 0 : formatted.text.split("\n").length),
+    [formatted.text]
+  );
+  const highlighted = useMemo(
+    () =>
+      formatted.isJson && formatted.text.length <= 24_000
+        ? renderHighlightedJson(formatted.text)
+        : formatted.text,
+    [formatted.isJson, formatted.text]
+  );
+
   return (
     <div className="json-block">
       <div className="json-block-head">
-        <span>{label ?? (formatted.isJson ? "JSON" : "文本")}</span>
+        <span className="json-block-title">
+          <span>{label ?? (formatted.isJson ? "JSON" : "文本")}</span>
+          {lineCount > 1 && <span className="mono muted">{lineCount} 行</span>}
+        </span>
         <CopyButton text={formatted.text} />
       </div>
       <pre
         className="json-block-pre"
         style={maxHeight === undefined ? undefined : { maxHeight }}
       >
-        {formatted.text}
+        {highlighted}
       </pre>
     </div>
   );
@@ -194,9 +254,6 @@ export function Modal({
       data-size={size}
       aria-labelledby={titleId}
       onClose={() => {
-        // HTML `<dialog>.close()` fires its `close` event asynchronously; under
-        // React StrictMode double-effects, a stale close event from cleanup can
-        // arrive after the dialog has already reopened (`open === true`).
         if (!unmounting.current && !dialogRef.current?.open) {
           onClose();
         }
@@ -224,7 +281,7 @@ export function Modal({
           aria-label="关闭窗口"
           onClick={onClose}
         >
-          ✕
+          <IconClose size={15} />
         </button>
       </header>
       <div className="modal-body">{children}</div>

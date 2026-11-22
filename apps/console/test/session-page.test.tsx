@@ -718,7 +718,7 @@ describe("session observatory", () => {
     expect(inspector.textContent).toContain("two_failed");
 
     const execDockBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('[aria-label="右侧面板切换"] button')
+      container.querySelectorAll<HTMLButtonElement>('[aria-label="世界与执行面板切换"] button')
     ).find((btn) => btn.textContent?.includes("执行记录"));
     expect(execDockBtn).toBeDefined();
     act(() => execDockBtn!.click());

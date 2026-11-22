@@ -2,6 +2,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { RunDetailView } from "@ludens/control-plane/api-types";
 import { formatJsonSafe, shortTime } from "@ludens/console/format";
 import {
+  IconActivity,
+  IconArrowUpRight,
+  IconBrain,
+  IconCheck,
+  IconClock,
+  IconSparkles,
+  IconWrench,
+} from "@ludens/console/icons";
+import {
   MODE_LABELS,
   SOURCE_LABELS,
   compactRunId,
@@ -132,12 +141,18 @@ function EvidenceList({ rows }: { readonly rows: readonly EvidenceRow[] }) {
           data-pending={row.status === "pending" ? "true" : undefined}
         >
           <span className={styles.evidenceMark} aria-hidden="true">
-            {row.status === "done" ? "✓" : row.status === "pending" ? "○" : "?"}
+            {row.status === "done" ? (
+              <IconCheck size={11} />
+            ) : row.status === "pending" ? (
+              <IconClock size={11} />
+            ) : (
+              "?"
+            )}
           </span>
           <div>
             <strong>{row.label}</strong>
             <small>{row.detail}</small>
-            <small>
+            <small className="mono">
               {row.source === "execution" ? "执行运行时" : "世界模型"}
               {row.at === undefined ? "" : ` · ${shortTime(row.at)}`}
             </small>
@@ -175,11 +190,7 @@ type WorkbenchItem =
     };
 
 /**
- * Bounded Master-Detail Tool & Execution Workbench.
- *
- * Keeps dense Runs (20+ tool calls) compact by placing a scrollable call index
- * on the left and rendering the selected tool's result, arguments, and linked
- * execution journal immediately on the right without vertical page bloat.
+ * Full-width Master-Detail Tool & Execution Workbench.
  */
 function ToolWorkbench({
   toolRecords,
@@ -268,36 +279,42 @@ function ToolWorkbench({
 
   return (
     <div className="stack-sm">
-      {(items.length > 3 || failedCount > 0) && (
-        <div className="filter-pills" role="group" aria-label="筛选工具调用">
-          <button
-            type="button"
-            className="filter-pill"
-            aria-pressed={filter === "all"}
-            onClick={() => setFilter("all")}
-          >
-            全部 ({items.length})
-          </button>
-          {failedCount > 0 && (
+      <div className={styles.sectionHead}>
+        <div className={styles.traceRow}>
+          <IconWrench size={14} className={styles.accentIcon} />
+          <h3>工具调用与执行工作台</h3>
+        </div>
+        {(items.length > 3 || failedCount > 0) && (
+          <div className="filter-pills" role="group" aria-label="筛选工具调用">
             <button
               type="button"
               className="filter-pill"
-              aria-pressed={filter === "failed"}
-              onClick={() => setFilter("failed")}
+              aria-pressed={filter === "all"}
+              onClick={() => setFilter("all")}
             >
-              异常 ({failedCount})
+              全部 ({items.length})
             </button>
-          )}
-          <button
-            type="button"
-            className="filter-pill"
-            aria-pressed={filter === "ok"}
-            onClick={() => setFilter("ok")}
-          >
-            完成 / 已返回 ({okCount})
-          </button>
-        </div>
-      )}
+            {failedCount > 0 && (
+              <button
+                type="button"
+                className="filter-pill"
+                aria-pressed={filter === "failed"}
+                onClick={() => setFilter("failed")}
+              >
+                异常 ({failedCount})
+              </button>
+            )}
+            <button
+              type="button"
+              className="filter-pill"
+              aria-pressed={filter === "ok"}
+              onClick={() => setFilter("ok")}
+            >
+              完成 / 已返回 ({okCount})
+            </button>
+          </div>
+        )}
+      </div>
 
       <div className={styles.toolWorkbench}>
         <ol className={styles.toolList} aria-label="工具调用列表">
@@ -394,16 +411,14 @@ function ToolWorkbench({
                 </div>
               </div>
 
-              {/* Outcome / Tool Result FIRST for immediate visibility */}
               {activeItem.record.resultContent !== undefined && (
                 <JsonBlock
                   value={activeItem.record.resultContent}
                   label="工具返回结果"
-                  maxHeight="14rem"
+                  maxHeight="15rem"
                 />
               )}
 
-              {/* Linked Execution Journal */}
               {activeItem.record.execution !== undefined && (
                 <div className={styles.execInline}>
                   <div className={styles.sectionHead}>
@@ -418,12 +433,11 @@ function ToolWorkbench({
                 </div>
               )}
 
-              {/* Tool Arguments */}
               {activeItem.record.arguments !== undefined ? (
                 <JsonBlock
                   value={activeItem.record.arguments}
                   label="调用参数"
-                  maxHeight="12rem"
+                  maxHeight="13rem"
                 />
               ) : (
                 <p className="muted">
@@ -499,7 +513,11 @@ function TranscriptFlow({
                 )}
               </div>
               {formatted !== undefined && (
-                <pre className={styles.traceBody}>{formatted.text}</pre>
+                formatted.isJson ? (
+                  <JsonBlock value={formatted.text} label="内容" maxHeight="16rem" />
+                ) : (
+                  <pre className={styles.traceBody}>{formatted.text}</pre>
+                )
               )}
               {(msg.toolCalls ?? []).map((call) => (
                 <div key={call.id} className={styles.traceNested}>
@@ -522,9 +540,7 @@ function TranscriptFlow({
 }
 
 /**
- * Deep inspector for one selected Run: slices Run-scoped live facts internally
- * and presents a compact Master-Detail tool/execution workbench, aggregated
- * batch metrics, evidence chain, and full chronological transcript.
+ * Full-width Run Inspector for the Widescreen Focused Flow layout.
  */
 export function SessionRunDetail({
   sessionKey,
@@ -560,6 +576,7 @@ export function SessionRunDetail({
     return (
       <article className="panel stack" aria-label="Run">
         <EmptyState
+          icon={<IconActivity size={18} />}
           title="尚未选择 Run"
           description="启动 Session 后，Agent 的每次认知周期都会在此展示输出、工具调用结果与执行证据。"
         />
@@ -607,7 +624,7 @@ export function SessionRunDetail({
       className={`panel stack ${styles.runDetailPanel}`}
       aria-label={`Run ${runId}`}
     >
-      {/* Compact Run Header */}
+      {/* Run Header */}
       <header className={styles.runDetailHead}>
         <div className="stack-sm">
           <div className={styles.traceRow}>
@@ -625,7 +642,8 @@ export function SessionRunDetail({
             </Badge>
             {resolvedRun.reasoningMode !== undefined && (
               <Badge tone="info">
-                {MODE_LABELS[resolvedRun.reasoningMode] ?? resolvedRun.reasoningMode}
+                <IconBrain size={12} />
+                <span>{MODE_LABELS[resolvedRun.reasoningMode] ?? resolvedRun.reasoningMode}</span>
               </Badge>
             )}
           </div>
@@ -658,14 +676,17 @@ export function SessionRunDetail({
               className="button sm"
               href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview`}
             >
-              回到当前 Run ↗
+              <span>回到当前 Run</span>
+              <IconArrowUpRight size={13} />
             </a>
           )}
           <a
             className="button sm text"
             href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=llm&run=${encodeURIComponent(runId)}`}
           >
-            LLM 追踪 ↗
+            <IconSparkles size={13} />
+            <span>LLM 追踪</span>
+            <IconArrowUpRight size={13} />
           </a>
         </div>
       </header>
@@ -763,10 +784,13 @@ export function SessionRunDetail({
         <TranscriptFlow detail={runDetail} loading={runDetailLoading} />
       ) : (
         <div className="stack">
-          {/* Compact Agent Output */}
+          {/* Agent Output Card */}
           <section className={styles.outputCard} aria-label="模型输出">
             <div className={styles.sectionHead}>
-              <h3>Agent 输出</h3>
+              <div className={styles.traceRow}>
+                <IconSparkles size={14} className={styles.accentIcon} />
+                <h3>Agent 输出</h3>
+              </div>
               <div className="toolbar">
                 {assistantOutput !== undefined && <CopyButton text={assistantOutput} />}
               </div>
@@ -791,7 +815,7 @@ export function SessionRunDetail({
             </details>
           </section>
 
-          {/* Master-Detail Tool & Execution Workbench */}
+          {/* Full-Width Master-Detail Tool & Execution Workbench */}
           <section className="stack-sm" aria-label="工具调用与结果">
             <ToolWorkbench
               key={runId}
@@ -800,7 +824,7 @@ export function SessionRunDetail({
             />
           </section>
 
-          {/* Compact Execution Evidence Stepper */}
+          {/* Horizontal Execution Evidence Stepper */}
           <section className="stack-sm" aria-label="执行证据">
             <div className={styles.sectionHead}>
               <h3>执行证据</h3>

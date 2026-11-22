@@ -5,8 +5,22 @@ import type {
 } from "@ludens/control-plane/api-types";
 import { describeApiError } from "@ludens/console/api/errors";
 import { useResource } from "@ludens/console/api/use-resource";
+import { InteractiveAreaChart, InteractiveBarChart } from "@ludens/console/charts";
 import { useConsole } from "@ludens/console/console-context";
 import {
+  IconActivity,
+  IconArrowUpRight,
+  IconBrain,
+  IconClock,
+  IconGrip,
+  IconLayoutGrid,
+  IconPlus,
+  IconPuzzle,
+  IconRadio,
+  IconSparkles,
+} from "@ludens/console/icons";
+import {
+  MODE_LABELS,
   liveActivity,
   mergeRuns,
   runDurations,
@@ -16,7 +30,8 @@ import {
 import { reduceSessionEvents } from "@ludens/console/stream/session-model";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
-import { Badge, PageHeader } from "@ludens/console/ui";
+import { useToast } from "@ludens/console/toast";
+import { Badge, EmptyState, PageHeader } from "@ludens/console/ui";
 import styles from "./overview.module.css";
 
 const titles = {
@@ -43,9 +58,13 @@ const minSpan = 4;
 const maxSpan = 12;
 const count = new Intl.NumberFormat("zh-CN");
 
-const modeLabels: Readonly<Record<string, string>> = {
-  fast: "快速心智",
-  deliberate: "深度心智",
+const SOURCE_TONES: Readonly<Record<string, "info" | "positive" | "warning" | "neutral">> = {
+  run: "info",
+  execution: "positive",
+  world: "positive",
+  event: "warning",
+  skill: "info",
+  driver: "neutral",
 };
 
 function sessionUrl(key: string): string {
@@ -87,92 +106,9 @@ function readLayout() {
   }
 }
 
-function ChartFrame({
-  unit,
-  legend,
-  rows,
-  dataLabel,
-  empty,
-}: {
-  readonly unit: string;
-  readonly legend: readonly string[];
-  readonly rows: readonly {
-    readonly id: string;
-    readonly label?: string;
-    readonly value: number;
-    readonly hit?: number;
-    readonly miss?: number;
-  }[];
-  readonly dataLabel: string;
-  readonly empty: string;
-}) {
-  const max = Math.max(...rows.map((row) => row.value), 1);
-  return (
-    <>
-      <div className={styles.legend}>
-        <span>{unit}</span>
-        {legend.map((item, index) => (
-          <span key={item} className={styles.legendItem}>
-            <span
-              className={index === 0 ? styles.hitKey : styles.missKey}
-              aria-hidden="true"
-            />
-            {item}
-          </span>
-        ))}
-      </div>
-      {rows.length === 0 ? (
-        <p className="muted">{empty}</p>
-      ) : (
-        <div className={styles.chart} aria-hidden="true">
-          <div className={styles.ticks}>
-            <span>{count.format(max)}</span>
-            <span>{count.format(max / 2)}</span>
-            <span>0</span>
-          </div>
-          <div className={styles.bars}>
-            {rows.map((row) => (
-              <div className={styles.column} key={row.id}>
-                <div className={styles.barTrack} title={`${row.id} · ${row.value}`}>
-                  <span className={styles.hit} style={{ height: `${(row.hit ?? row.value) / max * 100}%` }} />
-                  {row.miss !== undefined && <span className={styles.miss} style={{ height: `${row.miss / max * 100}%` }} />}
-                </div>
-                <span className={styles.runTick}>{row.label ?? row.id}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      <details className={styles.chartDetails}>
-        <summary>查看{dataLabel}</summary>
-        <div className="table-scroll">
-          <table className="data-table" aria-label={dataLabel}>
-            <thead>
-              <tr>
-                <th scope="col">样本</th><th scope="col">{unit}</th>
-                {legend.length > 0 && <><th scope="col">命中</th><th scope="col">未命中</th></>}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr key={row.id}>
-                  <th scope="row">
-                    {row.label === undefined ? row.id : `${row.label} · ${row.id}`}
-                  </th>
-                  <td>{count.format(row.value)}</td>
-                  {legend.length > 0 && <><td>{row.hit === undefined ? "未知" : count.format(row.hit)}</td><td>{row.miss === undefined ? "未知" : count.format(row.miss)}</td></>}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </details>
-    </>
-  );
-}
-
 export function OverviewPage() {
   const { api, stream, setStreamSession } = useConsole();
+  const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
   const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
@@ -192,6 +128,9 @@ export function OverviewPage() {
   });
 
   const items = sessions.data?.items ?? [];
+  const runningCount = items.filter(
+    (s) => s.phase === "running" || s.phase === "starting" || s.phase === "recovering"
+  ).length;
   const selected: SessionStateView | undefined =
     items.find((session) => session.sessionKey === selectedKey) ??
     items.find((session) => session.phase === "running") ??
@@ -218,8 +157,14 @@ export function OverviewPage() {
   const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
   const latestRun = runs[0];
   const finished = runDurations(runs);
+  const chronologicalFinished = useMemo(() => [...finished].reverse(), [finished]);
   const latestFinished = finished[0];
   const tokens = tokenSummary(live.modelCalls);
+  const cacheSplitKnown =
+    tokens.cacheKnown &&
+    tokens.samples.every(
+      (sample) => sample.input === undefined || sample.cacheMiss !== undefined
+    );
   const activity = liveActivity(live);
   const lifecycle = useMemo(() => {
     const latest = new Map<string, PackageLifecycleEventView>();
@@ -238,6 +183,7 @@ export function OverviewPage() {
   const limits = detail.data?.limits ?? null;
   const phase = sessionPhase(state?.phase ?? "unknown");
   const adapterEntries = adapters.data?.items ?? [];
+  const enabledAdapterCount = adapterEntries.filter((e) => e.state === "enabled").length;
   const edit = draft !== null;
   const layout = draft ?? saved;
 
@@ -263,207 +209,521 @@ export function OverviewPage() {
 
   function resizeCard(change: number) {
     if (!draft) return;
-    const selected = layout.find((card) => card.id === selectedCardId);
-    if (!selected) return;
-    const span = selected.span + change;
+    const target = layout.find((card) => card.id === selectedCardId);
+    if (!target) return;
+    const span = target.span + change;
     if (span < minSpan || span > maxSpan) return;
     setDraft(draft.map((card) => card.id === selectedCardId ? { ...card, span } : card));
     setFeedback(`${titles[selectedCardId]}宽度为 ${span} 列。`);
   }
 
+  const cardIcons: Record<CardId, JSX.Element> = {
+    session: <IconActivity size={15} />,
+    adapters: <IconPuzzle size={15} />,
+    usage: <IconSparkles size={15} />,
+    latency: <IconClock size={15} />,
+    activity: <IconRadio size={15} />,
+  };
+
   const cards = {
     session: selected === undefined ? (
-      <div className="stack">
-        <p className="muted">尚未创建 Session。</p>
-        <a className={`button primary ${styles.cardLink}`} href="#/sessions/new">新建 Session</a>
-      </div>
+      <EmptyState
+        icon={<IconActivity size={18} />}
+        title="尚未创建 Session"
+        description="创建第一个自主 Agent Session，开始实时观测认知与世界状态。"
+        action={
+          <a className="button primary sm" href="#/sessions/new">
+            <IconPlus size={14} />
+            新建 Session
+          </a>
+        }
+      />
     ) : (
       <>
         <div className={styles.session}>
-          <strong>{selected.sessionKey}</strong>
-          <Badge tone={phase.tone} dot live={state?.phase === "running"}>{phase.label}</Badge>
+          <strong className="mono">{selected.sessionKey}</strong>
+          <Badge tone={phase.tone} dot live={state?.phase === "running"}>
+            {phase.label}
+          </Badge>
         </div>
         <div className={styles.sessionMeta}>
-          <span className="mono">{selected.packageId}</span><span aria-hidden="true">·</span><span className="mono">{selected.worldKey}</span>
+          <span className={styles.metaChip}>
+            <IconPuzzle size={12} />
+            <span className="mono">{selected.packageId}</span>
+          </span>
+          <span className={styles.metaChip}>
+            <span className="mono">{selected.worldKey}</span>
+          </span>
+          <span className={styles.metaChip}>
+            档案 <span className="mono">{selected.profileId}</span>
+          </span>
         </div>
-        <p className="muted">档案 <span className="mono">{selected.profileId}</span>{detail.data?.spec?.brief?.goal === undefined ? "" : " · 有初始目标建议"}</p>
-        <p className="muted">
-          {latestRun === undefined
-            ? "尚无 Run"
-            : <><span className="mono">Run {latestRun.id}</span> · {modeLabels[latestRun.reasoningMode ?? ""] ?? "心智未知"} · {latestRun.modeDecisionSource ?? "来源未知"}</>}
-        </p>
+        <div className={styles.sessionDetails}>
+          {detail.data?.spec?.brief?.goal !== undefined && (
+            <p className={styles.goalLine}>
+              <Badge tone="info">初始目标建议</Badge>
+              <span>{detail.data.spec.brief.goal.description}</span>
+            </p>
+          )}
+          <p className="muted">
+            {latestRun === undefined ? (
+              "尚无 Run 记录"
+            ) : (
+              <>
+                最近 Run <code>{latestRun.id}</code> ·{" "}
+                {MODE_LABELS[latestRun.reasoningMode ?? ""] ?? "心智未知"} ·{" "}
+                {latestRun.modeDecisionSource ?? "来源未知"}
+              </>
+            )}
+          </p>
+        </div>
         <div className={`toolbar ${styles.cardFoot}`}>
-          <a className="button primary sm" href={sessionUrl(selected.sessionKey)}>打开观察台 ↗</a>
-          <a className="button sm text" href={`${sessionUrl(selected.sessionKey)}?tab=llm`}>LLM 追踪</a>
+          <a className="button primary sm" href={sessionUrl(selected.sessionKey)}>
+            <span>打开观察台</span>
+            <IconArrowUpRight size={13} />
+          </a>
+          <a className="button sm text" href={`${sessionUrl(selected.sessionKey)}?tab=llm`}>
+            <span>LLM 追踪</span>
+            <IconArrowUpRight size={13} />
+          </a>
         </div>
       </>
     ),
-    adapters: <>
-      {adapterEntries.length === 0 ? (
-        <p className="muted">目录中没有游戏包。</p>
-      ) : (
-        <ul className={styles.rows}>
-          {adapterEntries.slice(0, 5).map((entry) => {
-            const active = lifecycle.get(entry.packageId);
-            return (
-              <li key={entry.packageId}>
-                <span><strong>{entry.gameId}</strong> <span className="muted mono">{entry.packageVersion}</span></span>
-                <Badge tone={entry.state === "enabled" ? "positive" : entry.state.includes("failed") ? "critical" : "neutral"}>
-                  {active === undefined || active.status === "completed" ? entry.state : `${active.kind} ${active.status}`}
-                </Badge>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      <a className={`button text ${styles.cardLink}`} href="#/adapters">管理适配器 <span aria-hidden="true">↗</span></a>
-    </>,
-    usage: <>
-      <div className={styles.metrics}>
-        <p><strong>{count.format(tokens.observedInput)}</strong> <span className="muted">输入 token · 本次观察</span></p>
-        <p>
-          <strong>{tokens.hitRate === undefined ? "未知" : `${(tokens.hitRate * 100).toFixed(1)}%`}</strong>
-          <span className="muted"> 本次观察缓存命中率</span>
-        </p>
-      </div>
-      <p className="muted">
-        部署每小时 token 上限 {limits?.maxTokensPerHour === null || limits === null ? "不设" : limits.maxTokensPerHour} · 与本次观察用量分开展示
-        {tokens.inputUnknown > 0 ? ` · ${tokens.inputUnknown} 次调用未上报输入 token` : ""}
-      </p>
-      <ChartFrame
-        unit="输入 token"
-        legend={tokens.cacheKnown ? ["缓存命中", "缓存未命中"] : []}
-        rows={tokens.samples.flatMap((sample) =>
-          sample.input === undefined
-            ? []
-            : [{
-                id: String(sample.id),
-                label: shortId(sample.at),
-                value: sample.input,
-                hit: tokens.cacheKnown ? sample.cacheRead : undefined,
-                miss: tokens.cacheKnown ? sample.cacheMiss : undefined,
-              }]
+    adapters: (
+      <>
+        {adapterEntries.length === 0 ? (
+          <EmptyState
+            icon={<IconPuzzle size={18} />}
+            title="目录中没有游戏包"
+            description="在控制面挂载游戏包目录后，适配器将在此列出。"
+          />
+        ) : (
+          <ul className={styles.rows}>
+            {adapterEntries.slice(0, 5).map((entry) => {
+              const active = lifecycle.get(entry.packageId);
+              return (
+                <li key={entry.packageId}>
+                  <span className={styles.rowPrimary}>
+                    <strong>{entry.gameId}</strong>
+                    <code className={styles.verTag}>{entry.packageVersion}</code>
+                  </span>
+                  <Badge
+                    dot
+                    tone={
+                      entry.state === "enabled"
+                        ? "positive"
+                        : entry.state.includes("failed")
+                          ? "critical"
+                          : "neutral"
+                    }
+                  >
+                    {active === undefined || active.status === "completed"
+                      ? entry.state
+                      : `${active.kind} ${active.status}`}
+                  </Badge>
+                </li>
+              );
+            })}
+          </ul>
         )}
-        dataLabel="用量数据"
-        empty="本次观察尚无模型调用。"
-      />
-      <div className={styles.cardFoot}>
-        <span className="muted">{tokens.cacheKnown ? "缓存按本次观察调用统计" : "缓存字段未全部上报"} · 费用估算 · 暂无费用数据</span>
-        {activeKey !== undefined && <a className="button text" href={`${sessionUrl(activeKey)}?tab=llm`}>LLM 追踪 <span aria-hidden="true">↗</span></a>}
-      </div>
-    </>,
-    latency: <>
-      <div className={styles.metrics}>
-        <p><strong>{latestFinished === undefined ? "—" : `${latestFinished.seconds.toFixed(1)} s`}</strong> <span className="muted">最近完成 · {latestFinished?.id ?? "暂无"}</span></p>
-      </div>
-      <ChartFrame
-        unit="秒"
-        legend={[]}
-        rows={finished.map((run, index) => ({
-          id: run.id,
-          label: `#${finished.length - index}`,
-          value: run.seconds,
-        }))}
-        dataLabel="耗时数据"
-        empty="暂无已完成的 Run。"
-      />
-      <div className={styles.cardFoot}>
-        <span className="muted">{latestRun === undefined ? "尚无 Run" : `${latestRun.id} ${latestRun.status}`}</span>
-        {activeKey !== undefined && <a className="button text" href={sessionUrl(activeKey)}>Run 时间线 <span aria-hidden="true">↗</span></a>}
-      </div>
-    </>,
-    activity: <>
-      {activity.length === 0 ? (
-        <p className="muted">本次观察尚无活动事实。</p>
-      ) : (
-        <ul className={styles.rows}>
-          {activity.slice(0, 6).map((item) => (
-            <li key={item.key}>
-              <span><span className="muted">{item.source}</span> · {item.text}</span>
-              <time className="muted mono">{new Date(item.at).toLocaleTimeString("zh-CN")}</time>
-            </li>
-          ))}
-        </ul>
-      )}
-      {activeKey !== undefined && <a className={`button text ${styles.cardLink}`} href={`${sessionUrl(activeKey)}?tab=events`}>查看事件 <span aria-hidden="true">↗</span></a>}
-    </>,
+        <div className={styles.cardFoot}>
+          <span className="muted">
+            已启用 {enabledAdapterCount} / {adapterEntries.length} 个游戏包
+          </span>
+          <a className="button sm text" href="#/adapters">
+            <span>管理适配器</span>
+            <IconArrowUpRight size={13} />
+          </a>
+        </div>
+      </>
+    ),
+    usage: (
+      <>
+        <div className={styles.metrics}>
+          <div className={styles.metricBlock}>
+            <div className={styles.metricInline}>
+              <strong className="mono">{count.format(tokens.observedInput)}</strong>
+              {tokens.hitRate !== undefined && (
+                <span className="delta-pill" data-tone="positive">
+                  命中 {(tokens.hitRate * 100).toFixed(1)}%
+                </span>
+              )}
+            </div>
+            <span className="muted">输入 token · 本次观察</span>
+          </div>
+          <div className={styles.metricBlock}>
+            <strong className="mono">
+              {tokens.hitRate === undefined ? "未知" : `${(tokens.hitRate * 100).toFixed(1)}%`}
+            </strong>
+            <span className="muted">缓存命中率</span>
+          </div>
+        </div>
+        {tokens.hitRate !== undefined && (
+          <div className={styles.hitBar} aria-hidden="true">
+            <span style={{ width: `${Math.min(100, Math.max(0, tokens.hitRate * 100))}%` }} />
+          </div>
+        )}
+        <p className="muted" style={{ fontSize: 12 }}>
+          部署每小时 token 上限{" "}
+          <span className="mono">
+            {limits?.maxTokensPerHour === null || limits === null ? "不设" : limits.maxTokensPerHour}
+          </span>{" "}
+          · 与本次观察用量分开展示
+          {tokens.inputUnknown > 0 ? ` · ${tokens.inputUnknown} 次调用未上报输入 token` : ""}
+        </p>
+        <InteractiveAreaChart
+          unit="输入 token"
+          legend={cacheSplitKnown ? ["输入 token", "缓存命中"] : []}
+          rows={tokens.samples.flatMap((sample) =>
+            sample.input === undefined
+              ? []
+              : [
+                  {
+                    id: String(sample.id),
+                    label: shortId(sample.at),
+                    value: sample.input,
+                    ...(cacheSplitKnown &&
+                    sample.cacheRead !== undefined &&
+                    sample.cacheMiss !== undefined
+                      ? { hit: sample.cacheRead, miss: sample.cacheMiss }
+                      : {}),
+                  },
+                ]
+          )}
+          dataLabel="用量数据"
+          empty="本次观察尚无模型调用。"
+          accent="sky"
+        />
+        <div className={styles.cardFoot}>
+          <span className="muted">
+            {tokens.cacheKnown ? "缓存按本次观察调用统计" : "缓存字段未全部上报"} · 费用估算：暂无费用数据
+          </span>
+          {activeKey !== undefined && (
+            <a className="button sm text" href={`${sessionUrl(activeKey)}?tab=llm`}>
+              <span>LLM 追踪</span>
+              <IconArrowUpRight size={13} />
+            </a>
+          )}
+        </div>
+      </>
+    ),
+    latency: (
+      <>
+        <div className={styles.metrics}>
+          <div className={styles.metricBlock}>
+            <div className={styles.metricInline}>
+              <strong className="mono">
+                {latestFinished === undefined ? "—" : `${latestFinished.seconds.toFixed(1)} s`}
+              </strong>
+              {chronologicalFinished.length > 0 && (
+                <span className="delta-pill" data-tone="info">
+                  共 {chronologicalFinished.length} 次完成
+                </span>
+              )}
+            </div>
+            <span className="muted">最近完成 · {latestFinished?.id ?? "暂无"}</span>
+          </div>
+        </div>
+        <InteractiveBarChart
+          unit="秒"
+          legend={[]}
+          rows={chronologicalFinished.map((run, index) => ({
+            id: run.id,
+            label: `#${index + 1}`,
+            value: run.seconds,
+          }))}
+          dataLabel="耗时数据"
+          empty="暂无已完成的 Run。"
+          accent="lavender"
+        />
+        <div className={styles.cardFoot}>
+          <span className="muted mono">
+            {latestRun === undefined ? "尚无 Run" : `${latestRun.id} · ${latestRun.status}`}
+          </span>
+          {activeKey !== undefined && (
+            <a className="button sm text" href={sessionUrl(activeKey)}>
+              <span>Run 时间线</span>
+              <IconArrowUpRight size={13} />
+            </a>
+          )}
+        </div>
+      </>
+    ),
+    activity: (
+      <>
+        {activity.length === 0 ? (
+          <EmptyState
+            icon={<IconRadio size={18} />}
+            title="本次观察尚无活动事实"
+            description="当所选 Session 触发 Run、执行工具或摄入世界观测时，实时事实会按时间倒序出现。"
+          />
+        ) : (
+          <ul className={styles.rows}>
+            {activity.slice(0, 8).map((item) => (
+              <li key={item.key}>
+                <span className={styles.activityText}>
+                  <Badge tone={SOURCE_TONES[item.source] ?? "neutral"}>{item.source}</Badge>
+                  <span>{item.text}</span>
+                </span>
+                <time className="muted mono" style={{ fontSize: 12 }}>
+                  {new Date(item.at).toLocaleTimeString("zh-CN")}
+                </time>
+              </li>
+            ))}
+          </ul>
+        )}
+        {activeKey !== undefined && (
+          <div className={styles.cardFoot}>
+            <span className="muted">展示最近 {Math.min(activity.length, 8)} 条事实</span>
+            <a className="button sm text" href={`${sessionUrl(activeKey)}?tab=events`}>
+              <span>查看事件</span>
+              <IconArrowUpRight size={13} />
+            </a>
+          </div>
+        )}
+      </>
+    ),
   };
 
   return (
-    <div className={`${styles.overview} view-enter`}>
+    <div className={`${styles.overview} stack view-enter`}>
       <PageHeader
         title="总览"
-        description={selected === undefined ? "尚未选择 Session" : `${selected.sessionKey} · ${selected.worldKey}`}
-        actions={edit ? (
-          <>
-            <button type="button" className="button" onClick={() => {
-              setDraft(defaultLayout);
-              setFeedback("已恢复默认布局草稿。");
-            }}>恢复默认</button>
-            <button type="button" className="button" onClick={() => {
-              restoreEditFocus.current = true;
-              setDraft(null);
-              setFeedback("已取消布局更改。");
-            }}>取消</button>
-            <button type="button" className="button primary" onClick={() => {
-              try {
-                localStorage.setItem(layoutKey, JSON.stringify({ version: 1, cards: draft }));
-                setFeedback("已保存布局。");
-              } catch {
-                setFeedback("布局已更新。浏览器存储不可用，刷新后将恢复已保存的布局。");
-              }
-              setSaved(draft);
-              restoreEditFocus.current = true;
-              setDraft(null);
-            }}>保存布局</button>
-          </>
-        ) : (
-          <>
-            {items.length > 0 && (
-              <select
-                aria-label="选择观察的 Session"
-                value={activeKey ?? ""}
-                onChange={(event) => setSelectedKey(event.currentTarget.value)}
+        description={
+          selected === undefined
+            ? "尚未选择观察中的 Session"
+            : `当前聚焦 ${selected.sessionKey} · 世界 ${selected.worldKey}`
+        }
+        actions={
+          edit ? (
+            <>
+              <button
+                type="button"
+                className="button sm"
+                onClick={() => {
+                  setDraft(defaultLayout);
+                  setFeedback("已恢复默认布局草稿。");
+                }}
               >
-                {items.map((session) => (
-                  <option key={session.sessionKey} value={session.sessionKey}>{session.sessionKey}</option>
-                ))}
-              </select>
-            )}
-            <button ref={editButton} type="button" className="button" onClick={() => {
-              setDraft(saved);
-              setFeedback("");
-            }}>编辑布局</button>
-            <a className="button primary" href="#/sessions/new">新建 Session</a>
-          </>
-        )}
+                恢复默认
+              </button>
+              <button
+                type="button"
+                className="button sm"
+                onClick={() => {
+                  restoreEditFocus.current = true;
+                  setDraft(null);
+                  setFeedback("已取消布局更改。");
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="button primary sm"
+                onClick={() => {
+                  try {
+                    localStorage.setItem(layoutKey, JSON.stringify({ version: 1, cards: draft }));
+                    setFeedback("已保存布局。");
+                    toast.push("已保存布局偏好", "positive");
+                  } catch {
+                    setFeedback("布局已更新。浏览器存储不可用，刷新后将恢复已保存的布局。");
+                  }
+                  setSaved(draft);
+                  restoreEditFocus.current = true;
+                  setDraft(null);
+                }}
+              >
+                保存布局
+              </button>
+            </>
+          ) : (
+            <>
+              {items.length > 0 && (
+                <select
+                  aria-label="选择观察的 Session"
+                  className={styles.sessionPicker}
+                  value={activeKey ?? ""}
+                  onChange={(event) => setSelectedKey(event.currentTarget.value)}
+                >
+                  {items.map((session) => (
+                    <option key={session.sessionKey} value={session.sessionKey}>
+                      {session.sessionKey}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                ref={editButton}
+                type="button"
+                className="button sm"
+                onClick={() => {
+                  setDraft(saved);
+                  setFeedback("");
+                }}
+              >
+                <IconLayoutGrid size={14} />
+                <span>编辑布局</span>
+              </button>
+              <a className="button primary sm" href="#/sessions/new">
+                <IconPlus size={14} />
+                <span>新建 Session</span>
+              </a>
+            </>
+          )
+        }
       />
-      {sessions.error !== undefined && <p className="note" role="alert">{describeApiError(sessions.error)}</p>}
-      {adapters.error !== undefined && <p className="note" role="alert">{describeApiError(adapters.error)}</p>}
-      {detail.error !== undefined && <p className="note" role="alert">{describeApiError(detail.error)}</p>}
+
+      {/* Unified Horizontal 4-Metric KPI Strip */}
+      <section className="kpi-strip" aria-label="控制台核心摘要">
+        <div className="kpi-cell">
+          <div className="kpi-cell-head">
+            <IconActivity size={14} />
+            <span>活动 Session</span>
+          </div>
+          <div className="kpi-cell-val">
+            <strong className="mono">{runningCount}</strong>
+            <span className="delta-pill" data-tone={runningCount > 0 ? "positive" : "neutral"}>
+              / {items.length} 总计
+            </span>
+          </div>
+          <span className="kpi-cell-sub">{enabledAdapterCount} 个已启用游戏适配器</span>
+        </div>
+        <div className="kpi-cell">
+          <div className="kpi-cell-head">
+            <IconBrain size={14} />
+            <span>焦点 Session 状态</span>
+          </div>
+          <div className={styles.statBadgeRow}>
+            <Badge tone={phase.tone} dot live={state?.phase === "running"}>
+              {selected === undefined ? "未选择" : phase.label}
+            </Badge>
+            {latestRun?.reasoningMode !== undefined && (
+              <Badge tone="info">
+                {MODE_LABELS[latestRun.reasoningMode] ?? latestRun.reasoningMode}
+              </Badge>
+            )}
+          </div>
+          <span className="kpi-cell-sub mono">
+            {selected?.sessionKey ?? "无焦点 Session"}
+          </span>
+        </div>
+        <div className="kpi-cell">
+          <div className="kpi-cell-head">
+            <IconSparkles size={14} />
+            <span>观察输入 Token</span>
+          </div>
+          <div className="kpi-cell-val">
+            <strong className="mono">{count.format(tokens.observedInput)}</strong>
+            {tokens.hitRate !== undefined && (
+              <span className="delta-pill" data-tone="positive">
+                命中 {(tokens.hitRate * 100).toFixed(1)}%
+              </span>
+            )}
+          </div>
+          <span className="kpi-cell-sub">
+            {tokens.hitRate === undefined ? "缓存命中率未知" : "本次观察缓存统计"}
+          </span>
+        </div>
+        <div className="kpi-cell">
+          <div className="kpi-cell-head">
+            <IconClock size={14} />
+            <span>最近 Run 耗时</span>
+          </div>
+          <div className="kpi-cell-val">
+            <strong className="mono">
+              {latestFinished === undefined ? "—" : `${latestFinished.seconds.toFixed(1)} s`}
+            </strong>
+            <span className="delta-pill" data-tone="info">
+              {runs.length} 次 Run
+            </span>
+          </div>
+          <span className="kpi-cell-sub mono">
+            {latestFinished?.id ?? "暂无已完成 Run"}
+          </span>
+        </div>
+      </section>
+
+      {sessions.error !== undefined && (
+        <p className="note" role="alert">{describeApiError(sessions.error)}</p>
+      )}
+      {adapters.error !== undefined && (
+        <p className="note" role="alert">{describeApiError(adapters.error)}</p>
+      )}
+      {detail.error !== undefined && (
+        <p className="note" role="alert">{describeApiError(detail.error)}</p>
+      )}
+
       {edit && (
         <section className={`panel ${styles.editor}`} aria-label="布局编辑">
           <label className="field">
             <span>卡片</span>
-            <select ref={cardSelect} value={selectedCardId} onChange={(event) => {
-              const card = layout.find((candidate) => candidate.id === event.currentTarget.value);
-              if (card) setSelectedCardId(card.id);
-            }}>
-              {layout.map((card) => <option key={card.id} value={card.id}>{titles[card.id]}</option>)}
+            <select
+              ref={cardSelect}
+              value={selectedCardId}
+              onChange={(event) => {
+                const card = layout.find((candidate) => candidate.id === event.currentTarget.value);
+                if (card) setSelectedCardId(card.id);
+              }}
+            >
+              {layout.map((card) => (
+                <option key={card.id} value={card.id}>{titles[card.id]}</option>
+              ))}
             </select>
           </label>
           <div className="toolbar" role="group" aria-label="调整卡片顺序">
-            <button type="button" className="button" aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === 0} onClick={() => moveCard(layout.findIndex((card) => card.id === selectedCardId), layout.findIndex((card) => card.id === selectedCardId) - 1)}>前移</button>
-            <button type="button" className="button" aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === layout.length - 1} onClick={() => moveCard(layout.findIndex((card) => card.id === selectedCardId), layout.findIndex((card) => card.id === selectedCardId) + 1)}>后移</button>
+            <button
+              type="button"
+              className="button sm"
+              aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === 0}
+              onClick={() =>
+                moveCard(
+                  layout.findIndex((card) => card.id === selectedCardId),
+                  layout.findIndex((card) => card.id === selectedCardId) - 1
+                )
+              }
+            >
+              前移
+            </button>
+            <button
+              type="button"
+              className="button sm"
+              aria-disabled={layout.findIndex((card) => card.id === selectedCardId) === layout.length - 1}
+              onClick={() =>
+                moveCard(
+                  layout.findIndex((card) => card.id === selectedCardId),
+                  layout.findIndex((card) => card.id === selectedCardId) + 1
+                )
+              }
+            >
+              后移
+            </button>
           </div>
           <div className={`toolbar ${styles.resizeControls}`} role="group" aria-label="调整卡片宽度">
-            <button type="button" className="button" aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? minSpan) === minSpan} onClick={() => resizeCard(-1)}>缩窄</button>
-            <button type="button" className="button" aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? maxSpan) === maxSpan} onClick={() => resizeCard(1)}>加宽</button>
-            <span className="muted mono">{layout.find((card) => card.id === selectedCardId)?.span ?? 0} 列</span>
+            <button
+              type="button"
+              className="button sm"
+              aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? minSpan) === minSpan}
+              onClick={() => resizeCard(-1)}
+            >
+              缩窄
+            </button>
+            <button
+              type="button"
+              className="button sm"
+              aria-disabled={(layout.find((card) => card.id === selectedCardId)?.span ?? maxSpan) === maxSpan}
+              onClick={() => resizeCard(1)}
+            >
+              加宽
+            </button>
+            <Badge>{layout.find((card) => card.id === selectedCardId)?.span ?? 0} / 12 列</Badge>
           </div>
         </section>
       )}
-      <p role="status" className={styles.feedback}>{feedback}</p>
+      {feedback !== "" && (
+        <p role="status" className={styles.feedback}>{feedback}</p>
+      )}
+
       <div className={styles.grid}>
         {layout.map(({ id, span }, index) => (
           <article
@@ -484,18 +744,27 @@ export function OverviewPage() {
             }}
           >
             <header className={styles.cardHeading}>
-              <h2>{titles[id]}</h2>
-              {edit && <span
-                className={styles.grip}
-                aria-hidden="true"
-                draggable
-                title="拖动调整顺序"
-                onDragStart={(event) => {
-                  event.dataTransfer.effectAllowed = "move";
-                  event.dataTransfer.setData(dragType, id);
-                  setSelectedCardId(id);
-                }}
-              >⠿</span>}
+              <div className={styles.cardTitle}>
+                <span className={styles.cardIcon} aria-hidden="true">
+                  {cardIcons[id]}
+                </span>
+                <h2>{titles[id]}</h2>
+              </div>
+              {edit && (
+                <span
+                  className={styles.grip}
+                  aria-hidden="true"
+                  draggable
+                  title="拖动调整顺序"
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData(dragType, id);
+                    setSelectedCardId(id);
+                  }}
+                >
+                  <IconGrip size={14} />
+                </span>
+              )}
             </header>
             {cards[id]}
           </article>

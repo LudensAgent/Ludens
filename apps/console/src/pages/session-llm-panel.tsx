@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { LlmTraceSummaryView } from "@ludens/control-plane/api-types";
 import { useResource } from "@ludens/console/api/use-resource";
+import { AreaSparkline } from "@ludens/console/charts";
 import { useConsole } from "@ludens/console/console-context";
 import { formatJsonSafe, formatTime, shortTime } from "@ludens/console/format";
+import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludens/console/icons";
 import {
   formatDuration,
   statusTone,
@@ -78,7 +80,11 @@ function TraceMessages({ input }: { readonly input: unknown }) {
               </div>
             )}
             {formattedContent !== undefined && (
-              <pre className={styles.traceBody}>{formattedContent.text}</pre>
+              formattedContent.isJson ? (
+                <JsonBlock value={formattedContent.text} label="消息内容" maxHeight="22rem" />
+              ) : (
+                <pre className={styles.traceBody}>{formattedContent.text}</pre>
+              )
             )}
             {calls.map((call, callIndex) => (
               <details key={`${call.name}-${callIndex}`} className={styles.traceNested}>
@@ -226,24 +232,6 @@ function TraceOutput({ output }: { readonly output: unknown }) {
   );
 }
 
-function TokenSparkline({ samples }: { readonly samples: readonly number[] }) {
-  if (samples.length === 0) {
-    return <span className="muted">暂无样本</span>;
-  }
-  const max = Math.max(...samples, 1);
-  const points = samples
-    .map(
-      (value, index) =>
-        `${4 + index * (112 / Math.max(samples.length - 1, 1))},${26 - (value / max) * 22}`
-    )
-    .join(" ");
-  return (
-    <svg className={styles.sparkline} viewBox="0 0 120 30" preserveAspectRatio="none" aria-hidden="true">
-      <polyline points={points} />
-    </svg>
-  );
-}
-
 function LiveCallsTable({
   live,
   sessionKey,
@@ -255,6 +243,7 @@ function LiveCallsTable({
   if (tokens.samples.length === 0) {
     return (
       <EmptyState
+        icon={<IconSparkles size={18} />}
         title="本次观察尚无模型调用"
         description="有 Run / 调用 ID 的调用按投影展示；缺少关联时显示未知，不按时间推断。"
       />
@@ -346,9 +335,6 @@ function LiveCallsTable({
 
 /**
  * Master-Detail LLM Trace & Live Model Call Inspector.
- *
- * Keeps the scrollable call list pinned on the left and renders the selected
- * call's Input / Output immediately on the right without page scrolling.
  */
 export function SessionLlmPanel({
   live,
@@ -389,8 +375,6 @@ export function SessionLlmPanel({
     });
   }, [items, query, statusFilter]);
 
-  // Synchronize filter with route runId, including clearing when navigating
-  // back to an unscoped `?tab=llm` route.
   useEffect(() => {
     setQuery(runId ?? "");
   }, [runId]);
@@ -400,7 +384,6 @@ export function SessionLlmPanel({
       ? selected
       : filtered[0]?.callId;
 
-  // Reset detail scroll position when switching to another call.
   useEffect(() => {
     if (detailBodyRef.current !== null) {
       detailBodyRef.current.scrollTop = 0;
@@ -446,7 +429,7 @@ export function SessionLlmPanel({
           </div>
           <div className={styles.kpiSpark}>
             <span className="muted">输入趋势</span>
-            <TokenSparkline
+            <AreaSparkline
               samples={tokens.samples.flatMap((sample) =>
                 sample.input === undefined ? [] : [sample.input]
               )}
@@ -477,7 +460,8 @@ export function SessionLlmPanel({
               onClick={traces.reload}
               disabled={traces.loading}
             >
-              刷新
+              <IconRefresh size={13} />
+              <span>刷新</span>
             </button>
           )}
         </div>
@@ -594,10 +578,13 @@ export function SessionLlmPanel({
 
           <div className={styles.llmDetail} aria-label="LLM 调用详情">
             {activeCallId === undefined ? (
-              <EmptyState
-                title="选择一条 LLM 调用查看详情"
-                description="开启 debug.llmTrace 后，所有模型输入消息、工具参数与推理输出将在此实时分栏展示。"
-              />
+              <div style={{ padding: 24 }}>
+                <EmptyState
+                  icon={<IconSparkles size={18} />}
+                  title="选择一条 LLM 调用查看详情"
+                  description="开启 debug.llmTrace 后，所有模型输入消息、工具参数与推理输出将在此实时分栏展示。"
+                />
+              </div>
             ) : (
               <>
                 <header className={styles.llmDetailHead}>
@@ -624,7 +611,8 @@ export function SessionLlmPanel({
                           className="button sm text"
                           href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(activeSummary.runId)}`}
                         >
-                          查看 Run #{activeSummary.runId} ↗
+                          <span>查看 Run #{activeSummary.runId}</span>
+                          <IconArrowUpRight size={13} />
                         </a>
                       )}
                     </div>

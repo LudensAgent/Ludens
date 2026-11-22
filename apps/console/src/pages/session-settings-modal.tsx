@@ -3,6 +3,7 @@ import type { SessionDetailView } from "@ludens/control-plane/api-types";
 import { useConsole } from "@ludens/console/console-context";
 import { parseIntegerInput, splitNamespaces } from "@ludens/console/pages/session-draft";
 import { useAction } from "@ludens/console/pages/use-action";
+import { useToast } from "@ludens/console/toast";
 import { Badge, ErrorNote, Modal } from "@ludens/console/ui";
 import styles from "./sessions.module.css";
 
@@ -28,6 +29,7 @@ export function SessionSettingsModal({
   readonly onClose: () => void;
 }) {
   const { api } = useConsole();
+  const toast = useToast();
   const spec = detail.spec;
   const [namespaces, setNamespaces] = useState(
     (spec?.grants.allowedNamespaces ?? []).join(", ")
@@ -138,7 +140,9 @@ export function SessionSettingsModal({
     if (result !== undefined) {
       setConnection("");
       setConnectionEdited(false);
-      setNotice("Session 设置已更新；下次启动使用新设置。");
+      const feedback = "Session 设置已更新；下次启动使用新设置。";
+      setNotice(feedback);
+      toast.push(feedback, "positive");
       onSaved();
     }
   };

@@ -1,32 +1,35 @@
 .shell {
-  --rail-motion: 240ms cubic-bezier(.22, 1, .36, 1);
+  --rail-motion: 220ms cubic-bezier(.22, 1, .36, 1);
   display: grid;
-  grid-template-columns: clamp(208px, 18.5vw, 256px) minmax(0, 1fr);
+  grid-template-columns: 236px minmax(0, 1fr);
   min-height: 100dvh;
   transition: grid-template-columns var(--rail-motion);
 }
 
 .shell[data-collapsed="true"] {
-  grid-template-columns: 4.75rem minmax(0, 1fr);
+  grid-template-columns: 64px minmax(0, 1fr);
 }
 
+/* Soft Neutral Sidebar (Feedzy Style) */
 .sidebar {
   display: flex;
   position: sticky;
   inset-block-start: 0;
   flex-direction: column;
-  gap: 20px;
+  gap: 18px;
   height: 100dvh;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 18px 12px 14px;
+  padding: 16px 12px 14px;
   border-inline-end: 1px solid var(--nav-border);
   background: var(--nav);
   color: var(--nav-ink);
   transition: padding var(--rail-motion), background-color var(--motion-base);
 }
 
-.shell[data-collapsed="true"] .sidebar { padding-inline: 8px; }
+.shell[data-collapsed="true"] .sidebar {
+  padding-inline: 8px;
+}
 
 .sidebarHead {
   display: flex;
@@ -34,6 +37,7 @@
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  padding-inline: 4px;
 }
 
 .railToggle {
@@ -43,49 +47,42 @@
   width: 28px;
   height: 28px;
   padding: 0;
-  border: 1px solid var(--nav-border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--panel) 55%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
   color: var(--muted);
+  box-shadow: var(--shadow-sm);
   transition: background-color var(--motion-fast), color var(--motion-fast), border-color var(--motion-fast);
 }
 
 .railToggle:hover {
-  background: var(--nav-selected);
-  border-color: var(--accent-border);
+  background: var(--fill-subtle);
+  border-color: var(--line-strong);
   color: var(--ink);
 }
-
-.railToggleIcon {
-  width: 7px;
-  height: 7px;
-  border-left: 1.6px solid currentColor;
-  border-bottom: 1.6px solid currentColor;
-  transform: rotate(45deg);
-  transition: transform var(--rail-motion);
-}
-
-.shell[data-collapsed="true"] .railToggleIcon { transform: rotate(225deg); }
 
 .brand {
   display: flex;
   align-items: center;
-  align-self: flex-start;
   gap: 9px;
   min-width: 0;
   max-width: 100%;
-  min-height: 38px;
-  padding-inline: 6px;
+  min-height: 34px;
   color: var(--ink);
-  font-weight: 760;
-  font-size: 20px;
-  letter-spacing: -.05em;
   text-decoration: none;
-  transition: gap var(--rail-motion), padding var(--rail-motion);
+  transition: gap var(--rail-motion);
 }
 
-.shell[data-collapsed="true"] .sidebarHead { gap: 4px; }
-.shell[data-collapsed="true"] .brand { gap: 0; padding-inline: 0; }
+.shell[data-collapsed="true"] .sidebarHead {
+  flex-direction: column;
+  gap: 8px;
+  padding-inline: 0;
+}
+
+.shell[data-collapsed="true"] .brand {
+  gap: 0;
+  justify-content: center;
+}
 
 .logo {
   display: block;
@@ -93,14 +90,35 @@
   border-radius: 8px;
 }
 
+.brandCopy {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.1;
+}
+
+.wordmark {
+  font-weight: 720;
+  font-size: 16px;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+
+.brandSub {
+  font-size: 10px;
+  font-weight: 580;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
 .railText,
 .navLabel {
-  display: inline-block;
+  display: inline-flex;
   max-width: 12rem;
   overflow: hidden;
   opacity: 1;
   white-space: nowrap;
-  transition: max-width var(--rail-motion), opacity 170ms ease;
+  transition: max-width var(--rail-motion), opacity 150ms ease;
 }
 
 .shell[data-collapsed="true"] :is(.railText, .navLabel) {
@@ -110,7 +128,25 @@
 
 .navigation {
   display: grid;
+  gap: 16px;
+}
+
+.navGroup {
+  display: grid;
   gap: 3px;
+}
+
+.navGroupTitle {
+  padding: 2px 10px 4px;
+  font-size: 10.5px;
+  font-weight: 620;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.shell[data-collapsed="true"] .navGroupTitle {
+  display: none;
 }
 
 .navLink {
@@ -118,18 +154,17 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 38px;
-  padding: 7px 10px;
+  min-height: 36px;
+  padding: 7px 11px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 9px;
   color: var(--nav-ink);
-  font-size: 13.5px;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 520;
   text-decoration: none;
   transition:
     background-color var(--motion-fast),
     color var(--motion-fast),
-    border-color var(--motion-fast),
     gap var(--rail-motion),
     padding var(--rail-motion);
 }
@@ -141,54 +176,73 @@
 }
 
 .navLink:hover {
-  background: color-mix(in srgb, var(--nav-selected) 65%, transparent);
+  background: var(--fill-hover);
   color: var(--ink);
 }
 
+/* Signature Feedzy Active Pill + Flush-Left Royal Blue Indicator */
 .navLink[aria-current="page"] {
   background: var(--nav-selected);
-  border-color: color-mix(in srgb, var(--accent-border) 50%, transparent);
   color: var(--ink);
-  font-weight: 650;
+  font-weight: 620;
 }
 
 .navLink[aria-current="page"]::before {
   content: "";
   position: absolute;
   inset-block: 7px;
-  inset-inline-start: 0;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--brand-gradient);
+  inset-inline-start: -12px;
+  width: 3.5px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent);
+}
+
+.shell[data-collapsed="true"] .navLink[aria-current="page"]::before {
+  inset-inline-start: -8px;
 }
 
 .icon {
-  position: relative;
-  display: inline-block;
-  flex: 0 0 15px;
-  width: 15px;
-  height: 15px;
-  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+  transition: color var(--motion-fast);
 }
-.icon::before, .icon::after { position: absolute; content: ""; }
-.dashboard::before { inset: 1px auto auto 1px; width: 5px; height: 5px; background: currentColor; border-radius: 1.5px; box-shadow: 8px 0, 0 8px, 8px 8px; }
-.sessions::before { inset: 0; background: currentColor; clip-path: polygon(0 48%, 23% 48%, 39% 15%, 56% 69%, 72% 39%, 100% 39%, 100% 51%, 80% 51%, 53% 90%, 37% 42%, 29% 61%, 0 61%); }
-.adapters::before { inset: 2px; border: 1.5px solid; border-radius: 2.5px; }
-.adapters::after { inset: 2px auto auto 6px; width: 3px; height: 5px; border: 1.5px solid; border-top: 0; }
-.models::before { inset: 2px; border: 1.5px solid; border-radius: 2.5px; }
-.models::after { inset: 5px; border: 1.5px solid; border-radius: 1.5px; }
-.profiles::before { inset: 1px auto auto 4.5px; width: 6px; height: 6px; border: 1.5px solid; border-radius: 50%; }
-.profiles::after { inset: 8px 2px 1px; border: 1.5px solid; border-radius: 6px 6px 2px 2px; }
-.audit::before { inset: 1px 2px; border: 1.5px solid; border-radius: 2.5px; }
-.audit::after { inset: 5px 5px auto; height: 1.5px; background: currentColor; box-shadow: 0 3px, 0 6px; }
+
+.navLink:hover .icon,
+.navLink[aria-current="page"] .icon {
+  color: var(--ink);
+}
 
 .sidebarFooter {
   margin-block-start: auto;
-  padding: 12px 6px 0;
+  padding-top: 12px;
   border-top: 1px solid var(--nav-border);
   display: grid;
   gap: 8px;
   font-size: 12px;
+}
+
+/* Docked White Status Card (Feedzy Bottom Workspace Card Pattern) */
+.statusCard {
+  display: grid;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+}
+
+.shell[data-collapsed="true"] .statusCard {
+  padding: 7px 0;
+  justify-items: center;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
 }
 
 .sidebarFooter p {
@@ -197,57 +251,73 @@
   gap: 7px;
 }
 
+.modeLine {
+  font-size: 11px;
+}
+
 .footerActions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
 }
 
-.themeButton {
+.themeButton,
+.signOutButton {
   font-size: 12px;
   min-height: 28px;
-  padding: 2px 7px;
+  padding: 3px 8px;
   color: var(--nav-ink);
 }
 
-.themeGlyph {
-  font-size: 13px;
-  line-height: 1;
+.shell[data-collapsed="true"] .footerActions {
+  justify-content: center;
+  flex-direction: column;
 }
 
-.shell[data-collapsed="true"] .sidebarFooter { padding-inline: 0; }
-.shell[data-collapsed="true"] .sidebarFooter p { justify-content: center; gap: 0; }
-.shell[data-collapsed="true"] .footerActions { justify-content: center; flex-direction: column; }
-.shell[data-collapsed="true"] .modeLine { display: none; }
+.shell[data-collapsed="true"] .modeLine {
+  display: none;
+}
+
+.shell[data-collapsed="true"] .sidebarFooter p {
+  justify-content: center;
+  gap: 0;
+}
+
 .shell[data-collapsed="true"] .sidebarFooter :global(.button) {
-  justify-self: center;
-  min-height: 28px;
-  padding: 2px 6px;
+  width: 34px;
+  padding: 0;
+  gap: 0;
 }
 
-.railGlyph { display: none; font-size: .95rem; line-height: 1; }
-.shell[data-collapsed="true"] .railGlyph { display: inline; }
+.connection {
+  font-weight: 600;
+  color: var(--ink);
+}
 
 .connection[data-status="open"] .previewDot {
   color: var(--positive-dot);
   background: var(--positive-dot);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--positive-dot) 22%, transparent);
 }
+
 .connection[data-status="connecting"] .previewDot,
 .connection[data-status="reconnecting"] .previewDot,
 .connection[data-status="gap"] .previewDot {
   color: var(--warning-dot);
   background: var(--warning-dot);
 }
+
 .connection[data-status="unauthorized"] .previewDot,
 .connection[data-status="failed"] .previewDot {
   color: var(--critical-dot);
   background: var(--critical-dot);
 }
-.connection[data-status="idle"] .previewDot { color: var(--muted); }
 
-.sidebarFooter :global(.button) { justify-self: start; min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.connection[data-status="idle"] .previewDot {
+  color: var(--muted);
+}
 
 .previewDot {
   flex: 0 0 auto;
@@ -259,50 +329,203 @@
   transition: background-color var(--motion-fast), box-shadow var(--motion-fast);
 }
 
+/* Workspace Column + Crisp White Sticky Topbar */
+.workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 100dvh;
+}
+
+.topbar {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 54px;
+  padding: 0 clamp(16px, 2.4vw, 32px);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 92%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.crumbRoot {
+  color: var(--muted);
+  font-weight: 560;
+  text-decoration: none;
+}
+
+.crumbRoot:hover {
+  color: var(--ink);
+}
+
+.crumbItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.crumbItem a {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.crumbItem a:hover {
+  color: var(--ink);
+}
+
+.crumbCurrent {
+  color: var(--ink);
+  font-weight: 620;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbarActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* Soft-Filled Search Trigger Pill (Feedzy Style) */
+.commandTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--fill-subtle);
+  color: var(--muted);
+  font-size: 12.5px;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.commandTrigger:hover {
+  border-color: var(--line-strong);
+  background: var(--fill);
+  color: var(--ink);
+}
+
+.commandLabel {
+  padding-inline-end: 18px;
+}
+
+.view {
+  flex: 1 1 auto;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.content {
+  width: 100%;
+  max-width: 1520px;
+  margin-inline: auto;
+  padding: 22px clamp(16px, 2.4vw, 32px) 40px;
+}
+
+/* Probing Gate */
 .gate {
   display: grid;
   place-items: center;
   min-height: 100dvh;
   padding: 24px;
+  background:
+    radial-gradient(ellipse 60% 45% at 50% 0%, var(--accent-soft), transparent 68%),
+    var(--canvas);
 }
 
 .gateCard {
   width: min(440px, 100%);
   display: grid;
-  gap: 14px;
-  padding: 24px;
+  gap: 16px;
+  padding: 28px;
+  box-shadow: var(--shadow-md);
 }
 
-.gateCard h1 { font-size: 1.3rem; }
-
-.view { min-width: 0; container-type: inline-size; }
-.content {
-  width: 100%;
-  padding: 18px clamp(14px, 2vw, 26px) 28px;
+.gateBrand {
+  display: flex;
+  align-items: center;
+  gap: 13px;
 }
 
-@media (max-width: 690px) {
+.gateCard h1 {
+  font-size: 1.15rem;
+}
+
+@media (max-width: 720px) {
   .shell,
-  .shell[data-collapsed="true"] { grid-template-columns: 64px minmax(0, 1fr); }
-  .shell .railToggle { display: none; }
-  .sidebarHead { justify-content: center; }
+  .shell[data-collapsed="true"] {
+    grid-template-columns: 60px minmax(0, 1fr);
+  }
+  .shell .railToggle {
+    display: none;
+  }
+  .sidebarHead {
+    justify-content: center;
+    padding-inline: 0;
+  }
   .sidebar,
-  .shell[data-collapsed="true"] .sidebar { gap: 14px; padding: 10px 5px; }
-  .sidebar .brand { align-self: center; min-height: 36px; padding: 0; }
-  .sidebar .wordmark { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .navLink { flex-direction: column; justify-content: center; gap: 3px; min-height: 44px; padding: 4px 1px; font-size: 11px; text-align: center; }
-  .shell[data-collapsed="true"] :is(.railText, .navLabel) { max-width: 12rem; opacity: 1; }
-  .shell[data-collapsed="true"] .navLink { justify-content: center; gap: 3px; padding: 4px 1px; }
-  .shell[data-collapsed="true"] .railGlyph { display: none; }
-  .shell[data-collapsed="true"] .modeLine { display: block; }
-  .shell[data-collapsed="true"] .sidebarFooter p { gap: 3px; }
-  .shell[data-collapsed="true"] .sidebarFooter :global(.button) { min-height: 30px; padding: 2px 6px; }
-  .sidebarFooter { padding-inline: 0; text-align: center; font-size: 10px; }
-  .sidebarFooter p { justify-content: center; gap: 3px; }
-  .footerActions { justify-content: center; }
-  .themeButton .railText { display: none; }
-  .previewDot { width: 6px; height: 6px; }
-  .content { padding: 16px 12px 24px; }
+  .shell[data-collapsed="true"] .sidebar {
+    gap: 12px;
+    padding: 10px 5px;
+  }
+  .sidebar .brandCopy,
+  .navGroupTitle {
+    display: none;
+  }
+  .navLink {
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-height: 44px;
+    padding: 4px 2px;
+    font-size: 10.5px;
+    text-align: center;
+  }
+  .navLink[aria-current="page"]::before,
+  .shell[data-collapsed="true"] .navLink[aria-current="page"]::before {
+    inset-inline-start: -5px;
+  }
+  .shell[data-collapsed="true"] :is(.railText, .navLabel) {
+    max-width: 12rem;
+    opacity: 1;
+  }
+  .statusCard {
+    padding: 4px 0;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    justify-items: center;
+  }
+  .modeLine,
+  .themeButton .railText,
+  .signOutButton .railText,
+  .commandLabel {
+    display: none;
+  }
+  .footerActions {
+    justify-content: center;
+  }
+  .content {
+    padding: 16px 12px 28px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -310,7 +533,6 @@
   .sidebar,
   .brand,
   .navLink,
-  .railToggleIcon,
   .railText,
   .navLabel {
     transition: none;
@@ -318,8 +540,20 @@
 }
 
 @media (pointer: coarse) {
-  .navLink { min-height: 44px; }
-  .railToggle { position: relative; }
-  .railToggle::after { content: ""; position: absolute; inset: -9px; }
-  .shell[data-collapsed="true"] .sidebarFooter :global(.button) { min-height: 44px; }
+  .navLink {
+    min-height: 44px;
+  }
+  .railToggle {
+    position: relative;
+  }
+  .railToggle::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+  .themeButton,
+  .signOutButton,
+  .shell[data-collapsed="true"] .sidebarFooter :global(.button) {
+    min-height: 44px;
+  }
 }

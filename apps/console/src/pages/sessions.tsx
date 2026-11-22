@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type ComponentType, type FormEvent } from "react";
 import type {
   AgentProfileView,
   CatalogEntryView,
@@ -13,6 +13,29 @@ import { isApiError } from "@ludens/console/api/client";
 import { useResource } from "@ludens/console/api/use-resource";
 import { useConsole } from "@ludens/console/console-context";
 import { formatTime, shortTime } from "@ludens/console/format";
+import {
+  IconActivity,
+  IconArrowLeft,
+  IconArrowUpRight,
+  IconBrain,
+  IconClock,
+  IconGlobe,
+  IconLayers,
+  IconPause,
+  IconPlay,
+  IconPlus,
+  IconRadio,
+  IconRefresh,
+  IconSend,
+  IconSliders,
+  IconSparkles,
+  IconSquare,
+  IconTerminal,
+  IconTrash,
+  IconWrench,
+  IconZap,
+  type IconProps,
+} from "@ludens/console/icons";
 import { SessionLlmPanel } from "@ludens/console/pages/session-llm-panel";
 import {
   ExecutionJournalView,
@@ -44,6 +67,7 @@ import {
 } from "@ludens/console/stream/session-model";
 import { useGapReload } from "@ludens/console/stream/use-gap-reload";
 import { useStreamSnapshot } from "@ludens/console/stream/use-stream";
+import { useToast } from "@ludens/console/toast";
 import {
   Badge,
   EmptyState,
@@ -55,14 +79,18 @@ import styles from "./sessions.module.css";
 
 export { NewSessionPage } from "@ludens/console/pages/new-session";
 
-const tabs = [
-  ["overview", "观察台"],
-  ["workspace", "工作区与 Driver"],
-  ["llm", "LLM 追踪"],
-  ["skills", "技能"],
-  ["events", "实时事件"],
-  ["timeline", "时间线"],
-] as const;
+const tabs: readonly {
+  readonly id: "overview" | "workspace" | "llm" | "skills" | "events" | "timeline";
+  readonly label: string;
+  readonly Icon: ComponentType<IconProps>;
+}[] = [
+  { id: "overview", label: "观察台", Icon: IconActivity },
+  { id: "workspace", label: "工作区与 Driver", Icon: IconLayers },
+  { id: "llm", label: "LLM 追踪", Icon: IconSparkles },
+  { id: "skills", label: "技能", Icon: IconWrench },
+  { id: "events", label: "实时事件", Icon: IconRadio },
+  { id: "timeline", label: "时间线", Icon: IconClock },
+];
 
 export function SessionsPage() {
   const { api, stream, setStreamSession } = useConsole();
@@ -142,19 +170,21 @@ export function SessionsPage() {
     <div className="stack view-enter">
       <PageHeader
         title="Session"
-        description="查看 Session 状态、所属世界与最近运行。"
+        description="管理并实时观察各个自主 Agent Session 的状态、世界模型与运行记录。"
         actions={
           <>
             <button
-              className="button"
+              className="button sm"
               type="button"
               onClick={sessions.reload}
               disabled={sessions.loading}
             >
-              刷新
+              <IconRefresh size={14} />
+              <span>刷新</span>
             </button>
-            <a className="button primary" href="#/sessions/new">
-              新建 Session
+            <a className="button primary sm" href="#/sessions/new">
+              <IconPlus size={14} />
+              <span>新建 Session</span>
             </a>
           </>
         }
@@ -197,11 +227,13 @@ export function SessionsPage() {
           <p className="muted" role="status">正在读取 Session…</p>
         ) : items.length === 0 ? (
           <EmptyState
+            icon={<IconActivity size={18} />}
             title="尚未创建 Session"
             description="选择一个 Agent 档案和已启用的游戏适配器即可创建新的自主 Session。"
             action={
-              <a className="button primary" href="#/sessions/new">
-                新建 Session
+              <a className="button primary sm" href="#/sessions/new">
+                <IconPlus size={14} />
+                <span>新建 Session</span>
               </a>
             }
           />
@@ -242,8 +274,9 @@ export function SessionsPage() {
                   return (
                     <tr key={session.sessionKey}>
                       <th scope="row">
-                        <a className="mono" href={url}>
-                          {session.sessionKey} ↗
+                        <a className={`mono ${styles.sessionRowLink}`} href={url}>
+                          <span>{session.sessionKey}</span>
+                          <IconArrowUpRight size={13} />
                         </a>
                         {session.lastError !== undefined && (
                           <div className={styles.tableSubError}>{session.lastError}</div>
@@ -265,10 +298,10 @@ export function SessionsPage() {
                           {phase.label}
                         </Badge>
                       </td>
-                      <td className="mono">{formatTime(session.updatedAt)}</td>
+                      <td className="mono muted">{formatTime(session.updatedAt)}</td>
                       <td>
                         <div className="toolbar">
-                          <a className="button sm text" href={url}>
+                          <a className="button sm" href={url}>
                             观察台
                           </a>
                           <a className="button sm text" href={`${url}?tab=llm`}>
@@ -298,6 +331,7 @@ export function SessionPage({
   runId?: string;
 }) {
   const { api, stream, setStreamSession } = useConsole();
+  const toast = useToast();
   const snapshot = useStreamSnapshot(stream);
   const live = useMemo(() => reduceSessionEvents(snapshot.events), [snapshot.events]);
   const [notice, setNotice] = useState("");
@@ -386,8 +420,6 @@ export function SessionPage({
     [sessionKey, selectedRunId]
   );
 
-  // `useResource` retains the previous payload while a new run loads; only
-  // attribute a RunDetailView to the currently selected Run.
   const matchedRunDetail: RunDetailView | undefined =
     runDetail.data !== undefined &&
     runDetail.data !== null &&
@@ -428,7 +460,7 @@ export function SessionPage({
   const skills = skillsRes.data?.items ?? [];
   const reflexes = reflexesRes.data?.items ?? [];
   const world = worldRes.data;
-  const activeTab = tabs.find(([id]) => id === tab)?.[0] ?? "overview";
+  const activeTab = tabs.find((item) => item.id === tab)?.id ?? "overview";
   const partition =
     state === undefined
       ? "未知"
@@ -459,6 +491,7 @@ export function SessionPage({
     const result = await lifecycle.run(task);
     if (result !== undefined) {
       setNotice(feedback);
+      toast.push(feedback, "positive");
     }
     if (shouldRefresh) {
       refresh();
@@ -474,7 +507,9 @@ export function SessionPage({
     );
     if (result !== undefined) {
       setMessage("");
-      setNotice("操作员消息已受理；结果可通过 Run 时间线查看。");
+      const feedback = "操作员消息已受理；结果可通过 Run 时间线查看。";
+      setNotice(feedback);
+      toast.push(feedback, "info");
     }
     refresh();
   };
@@ -485,9 +520,9 @@ export function SessionPage({
       api.setNextMode(sessionKey, nextMode, "operator_override")
     );
     if (result !== undefined) {
-      setNotice(
-        `下一次 Run 的心智覆盖已设置为 ${MODE_LABELS[nextMode]}（一次性）。`
-      );
+      const feedback = `下一次 Run 的心智覆盖已设置为 ${MODE_LABELS[nextMode]}（一次性）。`;
+      setNotice(feedback);
+      toast.push(feedback, "info");
     }
   };
 
@@ -504,20 +539,21 @@ export function SessionPage({
       <PageHeader
         eyebrow={
           <a className={styles.back} href="#/sessions">
-            ← Session 列表
+            <IconArrowLeft size={13} />
+            <span>Session 列表</span>
           </a>
         }
         title={`${sessionKey} @ ${state?.packageId ?? "unknown"}`}
         description={
           state === undefined
             ? "正在读取 Session…"
-            : `${state.worldKey} · 更新于 ${formatTime(state.updatedAt)}`
+            : `世界 ${state.worldKey} · 更新于 ${formatTime(state.updatedAt)}`
         }
         actions={
           <>
             {settingsEditable && (
               <button
-                className="button primary"
+                className="button primary sm"
                 type="button"
                 disabled={lifecycle.busy}
                 onClick={() =>
@@ -527,12 +563,13 @@ export function SessionPage({
                   )
                 }
               >
-                启动
+                <IconPlay size={13} />
+                <span>启动</span>
               </button>
             )}
             {(phaseValue === "running" || phaseValue === "degraded") && (
               <button
-                className="button"
+                className="button sm"
                 type="button"
                 disabled={lifecycle.busy}
                 onClick={() =>
@@ -542,12 +579,13 @@ export function SessionPage({
                   )
                 }
               >
-                暂停
+                <IconPause size={13} />
+                <span>暂停</span>
               </button>
             )}
             {phaseValue === "paused" && (
               <button
-                className="button primary"
+                className="button primary sm"
                 type="button"
                 disabled={lifecycle.busy}
                 onClick={() =>
@@ -557,52 +595,58 @@ export function SessionPage({
                   )
                 }
               >
-                恢复
+                <IconPlay size={13} />
+                <span>恢复</span>
               </button>
             )}
             {activeRunId !== undefined && (
               <button
-                className="button"
+                className="button sm"
                 type="button"
                 disabled={lifecycle.busy}
                 onClick={() => setConfirmation("interrupt")}
               >
-                中断 Run
+                <IconZap size={13} />
+                <span>中断 Run</span>
               </button>
             )}
             <button
-              className="button danger"
+              className="button danger sm"
               type="button"
               disabled={phaseValue === "stopped" || phaseValue === "created" || lifecycle.busy}
               onClick={() => setConfirmation("stop")}
             >
-              停止
+              <IconSquare size={12} />
+              <span>停止</span>
             </button>
             {detail.data !== undefined && (
               <button
-                className="button"
+                className="button sm"
                 type="button"
                 onClick={() => setSettingsOpen(true)}
               >
-                {settingsEditable ? "Session 设置" : "查看配置"}
+                <IconSliders size={13} />
+                <span>{settingsEditable ? "Session 设置" : "查看配置"}</span>
               </button>
             )}
             <button
-              className="button"
+              className="button sm"
               type="button"
               onClick={refresh}
               disabled={detail.loading}
             >
-              刷新
+              <IconRefresh size={13} />
+              <span>刷新</span>
             </button>
             {settingsEditable && (
               <button
-                className="button danger"
+                className="button danger sm"
                 type="button"
                 disabled={lifecycle.busy}
                 onClick={() => setConfirmation("delete")}
               >
-                删除
+                <IconTrash size={13} />
+                <span>删除</span>
               </button>
             )}
           </>
@@ -617,7 +661,10 @@ export function SessionPage({
           {phase.label}
         </Badge>
         {mode !== undefined && (
-          <Badge tone="info">{MODE_LABELS[mode] ?? mode}</Badge>
+          <Badge tone="info">
+            <IconBrain size={12} />
+            <span>{MODE_LABELS[mode] ?? mode}</span>
+          </Badge>
         )}
         {modeSource !== null && (
           <span className="muted">
@@ -659,7 +706,7 @@ export function SessionPage({
 
       {/* Navigation Tabs */}
       <nav className={styles.tabs} aria-label="观察台视图">
-        {tabs.map(([id, label]) => {
+        {tabs.map(({ id, label, Icon }) => {
           const count =
             id === "skills"
               ? skills.length
@@ -678,6 +725,7 @@ export function SessionPage({
               href={tabHref(id)}
               aria-current={id === activeTab ? "page" : undefined}
             >
+              <Icon size={14} />
               <span>{label}</span>
               {count !== undefined && count > 0 && (
                 <span className={styles.tabCount}>{count}</span>
@@ -696,67 +744,98 @@ export function SessionPage({
       {/* Active Tab Content */}
       {activeTab === "overview" ? (
         <div className="stack view-enter">
-          {/* Compact 4-Metric KPI Strip */}
-          <section className={styles.kpiGrid} aria-label="Session 关键指标">
-            <div className={`panel ${styles.kpiCard}`}>
-              <span className="muted">本次观察输入 token</span>
-              <strong className="mono">
-                {tokens.observedInput.toLocaleString("zh-CN")}
-              </strong>
-              <small className="muted">
+          {/* Unified 4-Metric KPI Strip */}
+          <section className="kpi-strip" aria-label="Session 关键指标">
+            <div className="kpi-cell">
+              <div className="kpi-cell-head">
+                <IconSparkles size={14} />
+                <span>本次观察输入 token</span>
+              </div>
+              <div className="kpi-cell-val">
+                <strong className="mono">
+                  {tokens.observedInput.toLocaleString("zh-CN")}
+                </strong>
+                {tokens.cacheKnown && tokens.hitRate !== undefined && (
+                  <span className="delta-pill" data-tone="positive">
+                    命中 {(tokens.hitRate * 100).toFixed(1)}%
+                  </span>
+                )}
+              </div>
+              <small className="kpi-cell-sub">
                 {tokens.cacheKnown && tokens.hitRate !== undefined
                   ? `缓存命中 ${(tokens.hitRate * 100).toFixed(1)}%`
                   : "缓存命中率未知"}
                 {" · "}
-                <a href={tabHref("llm")}>LLM 追踪 ↗</a>
+                <a className={styles.inline} href={tabHref("llm")}>
+                  <span>LLM 追踪</span>
+                  <IconArrowUpRight size={11} />
+                </a>
               </small>
             </div>
-            <div className={`panel ${styles.kpiCard}`}>
-              <span className="muted">窗口 Run / 未处理执行</span>
-              <strong className="mono">
-                {detail.data?.counters.runsThisWindow ?? "—"}
-                <small className="muted">
-                  {" "}
+            <div className="kpi-cell">
+              <div className="kpi-cell-head">
+                <IconActivity size={14} />
+                <span>窗口 Run / 未处理执行</span>
+              </div>
+              <div className="kpi-cell-val">
+                <strong className="mono">
+                  {detail.data?.counters.runsThisWindow ?? "—"}
+                </strong>
+                <span className="delta-pill" data-tone="neutral">
                   / {detail.data?.limits?.maxRunsPerHour ?? "—"}
-                </small>
-              </strong>
-              <small className="muted">
+                </span>
+              </div>
+              <small className="kpi-cell-sub">
                 未处理执行 {detail.data?.counters.openExecutions ?? "—"} · 心跳{" "}
                 {live.heartbeats.length} 次
               </small>
             </div>
-            <div className={`panel ${styles.kpiCard}`}>
-              <span className="muted">世界模型状态</span>
-              <strong className="mono">
-                {world === undefined ? "—" : `rev ${world.revision}`}
-              </strong>
-              <small className="muted">
+            <div className="kpi-cell">
+              <div className="kpi-cell-head">
+                <IconGlobe size={14} />
+                <span>世界模型状态</span>
+              </div>
+              <div className="kpi-cell-val">
+                <strong className="mono">
+                  {world === undefined ? "—" : `rev ${world.revision}`}
+                </strong>
+              </div>
+              <small className="kpi-cell-sub">
                 {world === undefined
                   ? "尚未加载"
                   : `${world.items.length} 条目 · ${world.diagnostics?.completeness ?? "完整性未知"}`}
               </small>
             </div>
-            <div className={`panel ${styles.kpiCard}`}>
-              <span className="muted">工作区与目标</span>
-              <strong>
-                {workspace === null ? "无活动工作区" : workspace.lifecycle ?? "活动中"}
-              </strong>
-              <small className="muted">
+            <div className="kpi-cell">
+              <div className="kpi-cell-head">
+                <IconLayers size={14} />
+                <span>工作区与目标</span>
+              </div>
+              <div className="kpi-cell-val">
+                <strong>
+                  {workspace === null ? "无活动工作区" : workspace.lifecycle ?? "活动中"}
+                </strong>
+              </div>
+              <small className="kpi-cell-sub">
                 {detail.data?.spec?.brief?.goal?.description !== undefined
                   ? detail.data.spec.brief.goal.description.slice(0, 32)
                   : workspace?.summary?.slice(0, 32) ?? "点击工作区查看详情"}
                 {" · "}
-                <a href={tabHref("workspace")}>工作区 ↗</a>
+                <a className={styles.inline} href={tabHref("workspace")}>
+                  <span>工作区</span>
+                  <IconArrowUpRight size={11} />
+                </a>
               </small>
             </div>
           </section>
 
-          {/* Full-Width 3-Column Observatory Cockpit */}
-          <div className={styles.cockpit}>
-            <nav className={`panel ${styles.rail}`} aria-label="Run 时间线">
-              <div className={styles.sectionHead}>
+          {/* Widescreen Focused Flow: Top Horizontal Compact Run Switcher Strip */}
+          <nav className={`panel ${styles.runStripBar}`} aria-label="Run 时间线">
+            <div className={styles.runStripTop}>
+              <div className={styles.traceRow}>
+                <IconActivity size={15} className={styles.accentIcon} />
                 <h2>Run 时间线</h2>
-                <span className="mono muted">{runs.length} 条</span>
+                <Badge>{runs.length} 条</Badge>
               </div>
               <div className="filter-pills" role="group" aria-label="筛选 Run">
                 {(
@@ -777,21 +856,29 @@ export function SessionPage({
                   </button>
                 ))}
               </div>
-              <div className={styles.railList}>
-                {visibleRuns.length === 0 && (
-                  <p className="muted">
-                    {runs.length === 0 ? "尚无 Run 记录。" : "没有符合筛选条件的 Run。"}
-                  </p>
-                )}
+            </div>
+
+            {visibleRuns.length === 0 ? (
+              <p className="muted" style={{ fontSize: 12.5 }}>
+                {runs.length === 0 ? "尚无 Run 记录。" : "没有符合筛选条件的 Run。"}
+              </p>
+            ) : (
+              <div className={styles.runStripTrack}>
                 {visibleRuns.map((run) => (
                   <a
                     key={run.id}
-                    className={styles.runPick}
+                    className={styles.runPill}
                     href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(run.id)}`}
                     aria-current={run.id === selectedRunId ? "true" : undefined}
                     title={run.id}
                   >
-                    <span className={styles.runPickRow}>
+                    <span className={styles.runPillHead}>
+                      <span
+                        className={styles.runPillDot}
+                        data-tone={statusTone(run.status)}
+                        data-live={run.status === "running" ? "true" : undefined}
+                        aria-hidden="true"
+                      />
                       <strong className={`mono ${styles.runPickId}`}>
                         #{compactRunId(run.id)}
                       </strong>
@@ -799,162 +886,157 @@ export function SessionPage({
                         {shortTime(run.startedAt ?? run.createdAt)}
                       </time>
                     </span>
-                    <span className={styles.runPickRow}>
-                      <Badge
-                        tone={
-                          run.status === "running"
-                            ? "positive"
-                            : run.status === "failed" || run.status === "interrupted"
-                              ? "critical"
-                              : "neutral"
-                        }
-                        dot={run.status === "running"}
-                        live={run.status === "running"}
-                      >
-                        {run.status}
-                      </Badge>
-                      <small className="muted">
+                    <span className={styles.runPillMeta}>
+                      <span>
                         {run.reasoningMode === "deliberate"
                           ? "深度"
                           : run.reasoningMode === "fast"
                             ? "快速"
                             : "心智未知"}
-                        {run.toolCallCount !== undefined && run.toolCallCount > 0
-                          ? ` · ${run.toolCallCount} 工具`
-                          : ""}
-                        {run.durationMs !== undefined && run.durationMs !== null
-                          ? ` · ${formatDuration(run.durationMs)}`
-                          : ""}
-                      </small>
+                      </span>
+                      {run.toolCallCount !== undefined && run.toolCallCount > 0 && (
+                        <span>· {run.toolCallCount} 工具</span>
+                      )}
+                      {run.durationMs !== undefined && run.durationMs !== null && (
+                        <span className="mono">· {formatDuration(run.durationMs)}</span>
+                      )}
                     </span>
                     <code className={styles.runTrigger}>{triggerText(run)}</code>
                   </a>
                 ))}
               </div>
-            </nav>
+            )}
+          </nav>
 
-            <div className={styles.centerColumn}>
-              <SessionRunDetail
-                key={selectedRunId ?? "none"}
-                sessionKey={sessionKey}
-                resolvedRun={resolvedRun}
-                activeRunId={activeRunId}
-                latestRunId={runs[0]?.id}
-                runDetail={matchedRunDetail}
-                runDetailLoading={runDetail.loading}
-                runDetailError={runDetail.error}
-                live={live}
-                executions={executions}
-              />
+          {/* 100% Full-Width Focused Run Stage */}
+          <SessionRunDetail
+            key={selectedRunId ?? "none"}
+            sessionKey={sessionKey}
+            resolvedRun={resolvedRun}
+            activeRunId={activeRunId}
+            latestRunId={runs[0]?.id}
+            runDetail={matchedRunDetail}
+            runDetailLoading={runDetail.loading}
+            runDetailError={runDetail.error}
+            live={live}
+            executions={executions}
+          />
 
-              {/* Sleek Operator Interaction Bar docked directly under the Run */}
-              <section className="panel stack-sm" aria-label="操作员输入">
-                <form className={styles.compose} onSubmit={submitMessage}>
+          {/* Full-Width Operator Interaction Bar */}
+          <section className={`panel stack-sm ${styles.operatorBar}`} aria-label="操作员输入">
+            <form className={styles.compose} onSubmit={submitMessage}>
+              <label className="field">
+                <span>操作员消息</span>
+                <input
+                  name="message"
+                  value={message}
+                  onChange={(event) => setMessage(event.currentTarget.value)}
+                  placeholder={
+                    phaseValue !== "running"
+                      ? "Session 未在运行中，启动后可发送建议"
+                      : activeRunId !== undefined
+                        ? "当前有 Run 正在执行，结束后可发送建议"
+                        : "输入给 Agent 的建议（Agent 可采纳、修改或忽略）"
+                  }
+                  required
+                  disabled={
+                    phaseValue !== "running" ||
+                    activeRunId !== undefined ||
+                    messaging.busy
+                  }
+                  autoComplete="off"
+                />
+              </label>
+              <button
+                className="button primary"
+                type="submit"
+                disabled={
+                  phaseValue !== "running" ||
+                  activeRunId !== undefined ||
+                  messaging.busy
+                }
+              >
+                <IconSend size={14} />
+                <span>{messaging.busy ? "发送中…" : "发送"}</span>
+              </button>
+            </form>
+            <div className={styles.composeFoot}>
+              <small className="muted">
+                操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。
+              </small>
+              <details className={styles.inlineDetails}>
+                <summary>高级 · 下一次 Run 心智覆盖</summary>
+                <form className={styles.compose} onSubmit={submitMode}>
                   <label className="field">
-                    <span>操作员消息</span>
-                    <input
-                      name="message"
-                      value={message}
-                      onChange={(event) => setMessage(event.currentTarget.value)}
-                      placeholder={
-                        phaseValue !== "running"
-                          ? "Session 未在运行中，启动后可发送建议"
-                          : activeRunId !== undefined
-                            ? "当前有 Run 正在执行，结束后可发送建议"
-                            : "输入给 Agent 的建议（Agent 可采纳、修改或忽略）"
+                    <span>心智覆盖</span>
+                    <select
+                      value={nextMode}
+                      onChange={(event) =>
+                        setNextMode(
+                          event.currentTarget.value === "deliberate"
+                            ? "deliberate"
+                            : "fast"
+                        )
                       }
-                      required
-                      disabled={
-                        phaseValue !== "running" ||
-                        activeRunId !== undefined ||
-                        messaging.busy
-                      }
-                      autoComplete="off"
-                    />
+                      disabled={phaseValue !== "running"}
+                    >
+                      <option value="fast">快速</option>
+                      <option value="deliberate">深度</option>
+                    </select>
                   </label>
                   <button
-                    className="button primary"
+                    className="button"
                     type="submit"
-                    disabled={
-                      phaseValue !== "running" ||
-                      activeRunId !== undefined ||
-                      messaging.busy
-                    }
+                    disabled={phaseValue !== "running" || modeAction.busy}
                   >
-                    {messaging.busy ? "发送中…" : "发送"}
+                    设置一次
                   </button>
                 </form>
-                <div className={styles.composeFoot}>
-                  <small className="muted">
-                    操作员消息是建议，不是指令覆盖；Agent 可以采用、修改或忽略。
-                  </small>
-                  <details className={styles.inlineDetails}>
-                    <summary>高级 · 下一次 Run 心智覆盖</summary>
-                    <form className={styles.compose} onSubmit={submitMode}>
-                      <label className="field">
-                        <span>心智覆盖</span>
-                        <select
-                          value={nextMode}
-                          onChange={(event) =>
-                            setNextMode(
-                              event.currentTarget.value === "deliberate"
-                                ? "deliberate"
-                                : "fast"
-                            )
-                          }
-                          disabled={phaseValue !== "running"}
-                        >
-                          <option value="fast">快速</option>
-                          <option value="deliberate">深度</option>
-                        </select>
-                      </label>
-                      <button
-                        className="button"
-                        type="submit"
-                        disabled={phaseValue !== "running" || modeAction.busy}
-                      >
-                        设置一次
-                      </button>
-                    </form>
-                    <small className="muted">
-                      仅影响下一次 Run，来源标为 <code>manual</code>。
-                    </small>
-                    <ErrorNote error={modeAction.error} />
-                  </details>
-                </div>
-                <ErrorNote error={messaging.error} />
-              </section>
+                <small className="muted">
+                  仅影响下一次 Run，来源标为 <code>manual</code>。
+                </small>
+                <ErrorNote error={modeAction.error} />
+              </details>
             </div>
+            <ErrorNote error={messaging.error} />
+          </section>
 
-            {/* Right Live Context Dock: World State & Executions always beside the Run */}
-            <aside className={`panel ${styles.contextDock}`} aria-label="最新世界观测与执行">
-              <div className={styles.dockHead}>
-                <div className="segmented" role="group" aria-label="右侧面板切换">
-                  <button
-                    type="button"
-                    aria-pressed={dockTab === "world"}
-                    onClick={() => setDockTab("world")}
-                  >
-                    世界 / 自身 ({world?.items.length ?? 0})
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={dockTab === "executions"}
-                    onClick={() => setDockTab("executions")}
-                  >
-                    执行记录 ({executions.length})
-                  </button>
-                </div>
-              </div>
-              <div className={styles.dockBody}>
+          {/* Full-Width World & Execution Context Deck */}
+          <section className={`panel ${styles.contextDeck}`} aria-label="最新世界观测与执行">
+            <div className={styles.deckHead}>
+              <div className={styles.traceRow}>
                 {dockTab === "world" ? (
-                  <WorldPanel world={world} lastIngestAt={lastWorldIngestAt} />
+                  <IconGlobe size={15} className={styles.accentIcon} />
                 ) : (
-                  <ExecutionPanel executions={executions} sessionKey={sessionKey} />
+                  <IconTerminal size={15} className={styles.accentIcon} />
                 )}
+                <h2>{dockTab === "world" ? "最新世界观测" : "执行记录"}</h2>
               </div>
-            </aside>
-          </div>
+              <div className="segmented" role="group" aria-label="世界与执行面板切换">
+                <button
+                  type="button"
+                  aria-pressed={dockTab === "world"}
+                  onClick={() => setDockTab("world")}
+                >
+                  世界 / 自身 ({world?.items.length ?? 0})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={dockTab === "executions"}
+                  onClick={() => setDockTab("executions")}
+                >
+                  执行记录 ({executions.length})
+                </button>
+              </div>
+            </div>
+            <div className={styles.deckBody}>
+              {dockTab === "world" ? (
+                <WorldPanel world={world} lastIngestAt={lastWorldIngestAt} />
+              ) : (
+                <ExecutionPanel executions={executions} sessionKey={sessionKey} />
+              )}
+            </div>
+          </section>
         </div>
       ) : activeTab === "workspace" ? (
         <WorkspaceTab
@@ -1023,6 +1105,7 @@ export function SessionPage({
                       api.deleteSession(sessionKey)
                     );
                     if (result?.removed) {
+                      toast.push(`已删除 Session ${sessionKey}`, "info");
                       window.location.hash = "#/sessions";
                       return;
                     }
@@ -1084,34 +1167,42 @@ function WorldPanel({
   return (
     <section className="stack-sm">
       <div className={styles.sectionHead}>
-        <h3>世界 / 自身</h3>
-        <Badge tone={lastIngestAt === undefined ? "neutral" : "positive"}>
-          {lastIngestAt === undefined
-            ? "本次观察未收到"
-            : `观测 ${shortTime(lastIngestAt)}`}
-        </Badge>
-      </div>
-      {world === undefined ? (
-        <p className="muted">世界视图尚未加载或不可用。</p>
-      ) : (
-        <>
-          <p className="muted">{world.summary || "世界摘要为空。"}</p>
-          <div className={styles.meta}>
-            <Badge>rev {world.revision}</Badge>
-            <Badge>{world.items.length} 条目</Badge>
-            <Badge>{world.diagnostics?.completeness ?? "完整性未知"}</Badge>
-          </div>
+        <div className={styles.meta}>
+          <h3>世界 / 自身</h3>
+          {world !== undefined && (
+            <>
+              <Badge>rev {world.revision}</Badge>
+              <Badge>{world.items.length} 条目</Badge>
+              <Badge>{world.diagnostics?.completeness ?? "完整性未知"}</Badge>
+            </>
+          )}
+        </div>
+        <div className="toolbar">
+          <Badge tone={lastIngestAt === undefined ? "neutral" : "positive"} dot>
+            {lastIngestAt === undefined
+              ? "本次观察未收到"
+              : `观测 ${shortTime(lastIngestAt)}`}
+          </Badge>
           {rows.length > 4 && (
             <input
               type="search"
+              className={styles.worldSearch}
               aria-label="筛选世界对象"
               placeholder="筛选对象 / 属性 / 值…"
               value={query}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
           )}
+        </div>
+      </div>
+
+      {world === undefined ? (
+        <p className="muted">世界视图尚未加载或不可用。</p>
+      ) : (
+        <>
+          <p className="muted">{world.summary || "世界摘要为空。"}</p>
           {displayed.length > 0 && (
-            <ul className={styles.worldList} aria-label="世界对象">
+            <ul className={styles.worldGrid} aria-label="世界对象">
               {displayed.map((row) => (
                 <li key={row.key} className={styles.worldItem}>
                   <div className={styles.worldItemHead}>
@@ -1141,13 +1232,15 @@ function WorldPanel({
             </ul>
           )}
           {filtered.length > 8 && (
-            <button
-              className="button sm text"
-              type="button"
-              onClick={() => setShowAll((current) => !current)}
-            >
-              {showAll ? "收起列表" : `显示全部 ${filtered.length} 条`}
-            </button>
+            <div>
+              <button
+                className="button sm text"
+                type="button"
+                onClick={() => setShowAll((current) => !current)}
+              >
+                {showAll ? "收起列表" : `显示全部 ${filtered.length} 条`}
+              </button>
+            </div>
           )}
           <small className="muted">
             新鲜度只按已收到的观察事件标注；断流或离线期间的变化未知。
@@ -1177,7 +1270,7 @@ function ExecutionPanel({
       {executions.length === 0 ? (
         <p className="muted">尚无执行记录。</p>
       ) : (
-        <div className="stack-sm">
+        <div className={styles.execGrid}>
           {displayed.map((execution) => {
             const summaryPreview = extractExecutionSummary(execution);
             return (
@@ -1198,7 +1291,7 @@ function ExecutionPanel({
                       </Badge>
                       <code>{execution.capability ?? execution.executionId}</code>
                     </div>
-                    <span className="mono muted">
+                    <span className="mono muted" style={{ fontSize: 11.5 }}>
                       {shortTime(
                         execution.occurredAt ?? execution.updatedAt ?? execution.startedAt
                       )}
@@ -1210,15 +1303,16 @@ function ExecutionPanel({
                 </summary>
 
                 <div className={styles.execCardBody}>
-                  <div className={`${styles.traceRow} muted`}>
+                  <div className={`${styles.traceRow} muted`} style={{ fontSize: 12 }}>
                     <span className="mono">{execution.executionId}</span>
                     {execution.runId !== undefined && (
                       <a
-                        className="mono"
+                        className={`mono ${styles.inline}`}
                         title={execution.runId}
                         href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(execution.runId)}`}
                       >
-                        查看 Run {compactRunId(execution.runId)} ↗
+                        <span>查看 Run {compactRunId(execution.runId)}</span>
+                        <IconArrowUpRight size={11} />
                       </a>
                     )}
                     {execution.toolCallId !== undefined && (
@@ -1233,15 +1327,17 @@ function ExecutionPanel({
               </details>
             );
           })}
-          {executions.length > 12 && (
-            <button
-              className="button sm text"
-              type="button"
-              onClick={() => setShowAll((current) => !current)}
-            >
-              {showAll ? "收起执行列表" : `显示全部 ${executions.length} 条`}
-            </button>
-          )}
+        </div>
+      )}
+      {executions.length > 12 && (
+        <div>
+          <button
+            className="button sm text"
+            type="button"
+            onClick={() => setShowAll((current) => !current)}
+          >
+            {showAll ? "收起执行列表" : `显示全部 ${executions.length} 条`}
+          </button>
         </div>
       )}
       <small className="muted">
@@ -1297,6 +1393,7 @@ function WorkspaceTab({
         )}
         {workspace === null ? (
           <EmptyState
+            icon={<IconLayers size={18} />}
             title="没有活动的 Agent 工作区"
             description="Agent 创建或更新工作区后，其摘要、发现、约束与冲突将在此只读展示。"
           />
@@ -1366,7 +1463,7 @@ function WorkspaceTab({
       <section className="panel stack" aria-label="Driver 与常备响应">
         <div className={styles.sectionHead}>
           <h2>Driver 与常备响应</h2>
-          <Badge tone={driver?.limited ? "warning" : driver?.active ? "positive" : "neutral"}>
+          <Badge dot tone={driver?.limited ? "warning" : driver?.active ? "positive" : "neutral"}>
             {driver?.limited ? "限速中" : driver?.active ? "运行中" : "空闲"}
           </Badge>
         </div>
@@ -1457,6 +1554,7 @@ function SkillsTab({
       )}
       {skills.length === 0 ? (
         <EmptyState
+          icon={<IconWrench size={18} />}
           title="没有可见的 Skill"
           description="请检查该 Session 的命名空间授权或对应适配器包状态。"
         />
@@ -1810,6 +1908,7 @@ function TimelineTab({ state }: { readonly state: SessionStateView | undefined }
       </dl>
       {timeline.intervals.length === 0 ? (
         <EmptyState
+          icon={<IconClock size={18} />}
           title="没有记录的暂停或离线区间"
           description="在线区间没有单独的服务端记录；这里只展示已记录的暂停与离线事实，不补造在线时间。"
         />
