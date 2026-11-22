@@ -79,6 +79,15 @@ export interface SkillExecutionToolOptions {
     readonly executionId: string;
     readonly skillLabel: string;
   } | null;
+  /**
+   * Optional read-only inspection of any currently running P6 execution in
+   * this Session so `skill__execute` / `skill__sequence` reject concurrent
+   * launches on single-actor adapters instead of colliding in flight.
+   */
+  readonly getActiveExecution?: () =>
+    | Promise<{ readonly executionId: string; readonly label?: string } | null>
+    | { readonly executionId: string; readonly label?: string }
+    | null;
   /** Optional cancellation bridge for an in-flight staged continuation. */
   readonly cancelActiveContinuation?: (
     executionId: string,

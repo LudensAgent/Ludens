@@ -1095,7 +1095,24 @@ export function createSessionService(
           return false;
         }
         const status = await handle.runtime.getSessionStatus(handle.sessionId);
-        return status.openExecutionIds.length > 0;
+        const runningIds =
+          status.runningExecutionIds ?? status.openExecutionIds;
+        return runningIds.length > 0;
+      };
+      const getActiveExecution = async (): Promise<{
+        readonly executionId: string;
+      } | null> => {
+        if (handle === undefined) {
+          return null;
+        }
+        const status = await handle.runtime.getSessionStatus(handle.sessionId);
+        const runningIds =
+          status.runningExecutionIds ?? status.openExecutionIds;
+        const activeId =
+          runningIds.length > 0
+            ? runningIds[runningIds.length - 1]
+            : undefined;
+        return activeId === undefined ? null : { executionId: activeId };
       };
       const queueNextTool = createQueueNextTool({
         queue: continuationQueue,
@@ -1172,6 +1189,7 @@ export function createSessionService(
                 executionId: continuation.inFlight.executionId,
                 skillLabel: `${continuation.inFlight.skill.namespace}/${continuation.inFlight.skill.skillId}@${continuation.inFlight.skill.version}`,
               },
+        getActiveExecution,
         cancelActiveContinuation: async (executionId, reason) => {
           if (continuation.inFlight?.executionId !== executionId) {
             return false;

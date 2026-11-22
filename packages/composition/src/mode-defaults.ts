@@ -76,10 +76,16 @@ export function defaultModeForTrigger(
             };
       }
       if (trigger.reason === "idle_heartbeat") {
-        return {
-          mode: defaults.idle_heartbeat,
-          reason: "trigger default: idle heartbeat",
-        };
+        return trigger.mode === undefined
+          ? {
+              mode: defaults.idle_heartbeat,
+              reason: "trigger default: idle heartbeat",
+            }
+          : {
+              mode: trigger.mode,
+              reason: "idle heartbeat escalation",
+              source: "runtime",
+            };
       }
       if (trigger.reason === "reflex_result") {
         return {

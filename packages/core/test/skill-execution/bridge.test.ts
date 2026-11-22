@@ -204,6 +204,11 @@ function fixture(
       readonly executionId: string;
       readonly skillLabel: string;
     } | null;
+    readonly getActiveExecution?: () =>
+      | Promise<{ readonly executionId: string; readonly label?: string } | null>
+      | { readonly executionId: string; readonly label?: string }
+      | null;
+    readonly queueNextToolName?: string;
     readonly cancelActiveContinuation?: (
       executionId: string,
       reason: string,
@@ -359,6 +364,12 @@ function fixture(
     ...(options.getActiveContinuation === undefined
       ? {}
       : { getActiveContinuation: options.getActiveContinuation }),
+    ...(options.getActiveExecution === undefined
+      ? {}
+      : { getActiveExecution: options.getActiveExecution }),
+    ...(options.queueNextToolName === undefined
+      ? {}
+      : { queueNextToolName: options.queueNextToolName }),
     ...(options.cancelActiveContinuation === undefined
       ? {}
       : { cancelActiveContinuation: options.cancelActiveContinuation }),
@@ -2550,6 +2561,49 @@ test("skill__status reminds the Agent not to poll while an execution is still ru
       context(),
     );
     assert.doesNotMatch(doneStatus.content, /do not poll skill__status again/i);
+  } finally {
+    await value.execution.shutdown();
+  }
+});
+
+test("skill__execute rejects concurrent launches when getActiveExecution reports an in-flight execution", async () => {
+  let activeExec: { readonly executionId: string; readonly label?: string } | null = null;
+  let invokeCount = 0;
+  const value = fixture({
+    queueNextToolName: "skill__queue_next",
+    getActiveExecution: () => activeExec,
+    invoke: async (request) => {
+      invokeCount += 1;
+      return {
+        operationId: request.operationId,
+        status: "completed" as const,
+        observedAt: 20,
+        summary: "done",
+        output: { ok: true },
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      };
+    },
+  });
+  try {
+    activeExec = { executionId: "exec_live_1", label: "mine" };
+    const blocked = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "stone" } },
+      context(),
+    );
+    assert.equal(blocked.status, "failed");
+    assert.equal(blocked.metadata?.errorCode, "resource_busy");
+    assert.match(blocked.content, /exec_live_1/);
+    assert.match(blocked.content, /skill__queue_next/);
+    assert.equal(invokeCount, 0, "adapter must not be invoked when an execution is already in flight");
+
+    activeExec = null;
+    const allowed = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "stone" } },
+      { ...context(), toolCallId: "tc-2" },
+    );
+    assert.notEqual(allowed.metadata?.errorCode, "resource_busy");
   } finally {
     await value.execution.shutdown();
   }

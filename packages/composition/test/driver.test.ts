@@ -1567,4 +1567,59 @@ describe("Session Driver", () => {
       await fx.cleanup();
     }
   });
+
+  it("surfaces factual autonomous-session idle facts and escalates to deliberate mode on consecutive idle heartbeats with an open workspace", async () => {
+    const fx = await fixture();
+    try {
+      await started(
+        fx,
+        spec({
+          brief: { goal: { description: "Find resources." } },
+          driver: {
+            idleHeartbeatSeconds: 10,
+            maxIdleHeartbeatSeconds: 300,
+            modeDefaults: { first_run: "deliberate", idle_heartbeat: "fast" },
+          },
+        })
+      );
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+
+      // 1st idle heartbeat (fast follow-up at +3s): consecutiveIdleHeartbeats=0, fast mode.
+      fx.now.value += 3_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 2);
+      assert.equal(fx.requests[1]?.model, "fast-model");
+      const firstFacts = heartbeatFacts(fx, 1);
+      assert.equal("workspaceLifecycle" in firstFacts, false);
+
+      // 2nd consecutive idle heartbeat (+3s): surfaces factual autonomous-session context (no directive words).
+      fx.now.value += 3_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 3);
+      assert.equal(fx.requests[2]?.model, "fast-model");
+      const secondFacts = heartbeatFacts(fx, 2);
+      assert.equal(secondFacts.workspaceLifecycle, "open");
+      assert.equal(secondFacts.activeRunningExecutions, 0);
+      assert.equal(secondFacts.operatorInputPending, false);
+      assert.equal(secondFacts.consecutiveIdleHeartbeats, 1);
+      for (const forbidden of ["goal", "should", "try", "next"]) {
+        assert.equal(JSON.stringify(secondFacts).includes(forbidden), false, forbidden);
+      }
+
+      // 3rd consecutive idle heartbeat (+20s): escalates to deliberate mode to break passive stalls.
+      fx.now.value += 20_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 4);
+      assert.equal(fx.requests[3]?.model, "deliberate-model");
+      assert.equal(await modeOf(fx), "deliberate");
+
+      // Backoff is capped at 30s while workspace stays open (not 40s / 80s / 300s).
+      fx.now.value += 30_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 5);
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });
