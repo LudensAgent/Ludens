@@ -66,8 +66,15 @@ environment.
 | idempotency TTL | 600000 ms | `LUDENS_CONTROL_IDEMPOTENCY_TTL_MS` | `idempotencyTtlMs` |
 | idempotency entries | 1000 | `LUDENS_CONTROL_IDEMPOTENCY_MAX_ENTRIES` | `idempotencyMaxEntries` |
 | audit rotation size | 5 MiB | `LUDENS_CONTROL_AUDIT_MAX_BYTES` | `auditMaxBytes` |
+| world generation | implicit `default` | `LUDENS_WORLD_GENERATION` | `worldGeneration` |
 
 Numeric limits are validated; out-of-range values fatally reject startup.
+
+`worldGeneration` is the operator-declared save/reset generation for every
+Session created by this deployment. The implicit `default` value is never
+treated as a declaration: a spatial production binding fails closed on it.
+Deployments that expose adapter spatial facts (for example the Minecraft
+catalog with visibility enabled) must set an explicit generation.
 
 ## 2. Transport conventions
 

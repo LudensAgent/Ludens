@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import type { GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
+import type {
+  AdapterRunObservation,
+  GameAdapterHost,
+  GameAdapterModule,
+} from "@ludens/composition/adapter-module";
 import {
   createAdapterCatalog,
   createPackageLifecycle,
@@ -71,7 +75,8 @@ interface Fixture {
 
 function observableModule(
   hosts: GameAdapterHost[],
-  skillCalls: { count: number }
+  skillCalls: { count: number },
+  observations?: () => readonly AdapterRunObservation[]
 ): GameAdapterModule {
   return {
     ...REFERENCE,
@@ -80,6 +85,9 @@ function observableModule(
       hosts.push(host);
       return new Proxy(host, {
         get(target, property, receiver) {
+          if (property === "readRunObservations" && observations !== undefined) {
+            return observations;
+          }
           if (property === "openLease") {
             return (binding: Parameters<GameAdapterHost["openLease"]>[0]) => {
               const lease = target.openLease(binding);
@@ -134,6 +142,7 @@ async function fixture(
   options: {
     readonly model?: () => ModelProvider;
     readonly useDefaultTimer?: boolean;
+    readonly observations?: () => readonly AdapterRunObservation[];
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-driver-"));
@@ -142,7 +151,7 @@ async function fixture(
   const hosts: GameAdapterHost[] = [];
   const skillCalls = { count: 0 };
   const catalog = await createAdapterCatalog([
-    observableModule(hosts, skillCalls),
+    observableModule(hosts, skillCalls, options.observations),
   ]);
   const stateStore = createPackageStateStore({
     path: join(dataDir, "deployment", "packages.json"),
@@ -257,6 +266,10 @@ function requestText(fx: Fixture, index: number): string {
   return JSON.stringify(fx.requests[index]);
 }
 
+function occurrences(text: string, needle: string): number {
+  return text.split(needle).length - 1;
+}
+
 function messageText(message: {
   readonly content: unknown;
 }): string {
@@ -306,6 +319,40 @@ describe("Session Driver", () => {
       await fx.driver.start("session-1");
       assert.equal(fx.requests.length, 1);
       assert.notEqual(await fx.service.driverPort("session-1"), null);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("injects host observations into opening and heartbeat Runs", async () => {
+    const fx = await fixture({
+      observations: () => [
+        {
+          id: "obs-seen",
+          summary: "Seen entities: cow",
+          observedAt: 1_000,
+        },
+        {
+          id: "obs-heard",
+          summary: "Heard protocol sounds: ghast",
+          observedAt: 1_000,
+        },
+      ],
+    });
+    try {
+      await started(fx);
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+      const opening = requestText(fx, 0);
+      assert.equal(occurrences(opening, "Seen entities: cow"), 1);
+      assert.equal(occurrences(opening, "Heard protocol sounds: ghast"), 1);
+
+      fx.now.value = 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 2);
+      const heartbeat = requestText(fx, 1);
+      assert.equal(occurrences(heartbeat, "Seen entities: cow"), 1);
+      assert.equal(occurrences(heartbeat, "Heard protocol sounds: ghast"), 1);
     } finally {
       await fx.cleanup();
     }

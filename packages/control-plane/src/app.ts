@@ -280,7 +280,9 @@ export async function createControlPlaneApp(
     }): AdapterWorldIdentity => ({
       worldKey: input.worldKey,
       worldId: input.worldKey,
-      generation: "default",
+      // Operator-declared, not inferred. The implicit value never binds a
+      // production spatial space.
+      generation: options.config.worldGeneration,
     });
     const sessions = createSessionService({
       dataDir: options.config.dataDir,

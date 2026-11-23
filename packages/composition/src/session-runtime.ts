@@ -13,7 +13,10 @@ import type {
   GameAdapterModule,
   GamePackageManifestIdentity,
 } from "@ludens/composition/adapter-module";
-import { createAdapterModuleValidator } from "@ludens/composition/adapter-module";
+import {
+  createAdapterModuleValidator,
+  resolveAdapterSpatialOptions,
+} from "@ludens/composition/adapter-module";
 import type { AdapterLeaseManager } from "@ludens/composition/lease";
 import type {
   DeploymentStores,
@@ -59,6 +62,7 @@ import type { TrustedResolveEnvironment } from "@ludens/capabilities/resolution"
 import type { ResourceScope } from "@ludens/cognitive-resources/contracts";
 import type {
   ContextPromptSource,
+  ContextSignal,
 } from "@ludens/core/context";
 import type {
   ToolPackageInput,
@@ -428,6 +432,14 @@ export async function createSessionRuntime(
   }
   let environmentBindingId = "";
   let environmentFacts: AdapterEnvironmentFacts;
+  // The adapter-owned spatial space can only be resolved from the dimension
+  // the host observed. The implicit "default" generation is never treated as
+  // an operator-declared generation, so it never binds a production space.
+  const wantsSpatialBinding =
+    input.spatial === undefined &&
+    input.world.generation !== "default" &&
+    input.host.spatialFacts !== undefined &&
+    input.module.spatialFor !== undefined;
   try {
     if (
       input.environment.adapterId !== input.module.descriptor.adapterId ||
@@ -458,6 +470,11 @@ export async function createSessionRuntime(
         "the trusted environment binding id does not match its inputs"
       );
     }
+    if (wantsSpatialBinding) {
+      // Spatially capable adapters report their space only after the explicit
+      // initialize; the lease makes a later runtime initialize idempotent.
+      await lease.gameAdapterPort.initialize?.();
+    }
     const facts = await input.host.readEnvironmentIdentity();
     environmentFacts = facts;
     assertAdapterEnvironment(facts, {
@@ -478,6 +495,42 @@ export async function createSessionRuntime(
     await lease.gameAdapterPort.shutdown?.();
     throw error;
   }
+
+  // The adapter's spatial store fences reads with its own epoch, which may
+  // differ from the event-source epoch. Use it only for the trusted spatial
+  // scope; event identity keeps the environment fact.
+  const spatialEnvironment: L3SpatialEnvironmentIdentity = {
+    ...input.environment,
+    sourceEpoch:
+      environmentFacts.spatialSourceEpoch ?? environmentFacts.sourceEpoch,
+  };
+  const spatial =
+    input.world.generation === "default"
+      ? undefined
+      : (input.spatial ??
+        (wantsSpatialBinding
+          ? resolveAdapterSpatialOptions({
+              module: input.module,
+              host: input.host,
+              environment: spatialEnvironment,
+              world: input.world,
+              ...(environmentFacts.dimension === undefined
+                ? {}
+                : { dimension: environmentFacts.dimension }),
+            })
+          : undefined));
+  const cognitionEnvironment =
+    spatial === undefined ? input.environment : spatialEnvironment;
+  // Echo the adapter-owned spatial scope when it exposes one; this carries
+  // the adapter's session token and numeric epoch, which composition cannot
+  // derive from package data. Falling back to the L3 scope is the existing
+  // behavior for adapters that do not expose it.
+  // One read keeps the adapter-owned scope and the binding it validates
+  // together, so an epoch/session rotation cannot pair mismatched halves.
+  const spatialIdentity =
+    spatial === undefined
+      ? undefined
+      : input.host.readSpatialIdentity?.(spatial.space.spaceId);
 
   const actualGameVersion: GameVersion | undefined =
     input.gameVersionScheme === undefined
@@ -590,9 +643,21 @@ export async function createSessionRuntime(
     scope: input.resourceScope,
     memoryScope: input.memoryScope,
     world: input.world,
-    environment: input.environment,
+    environment: cognitionEnvironment,
     ...(knowledgeDomains === undefined ? {} : { knowledgeDomains }),
-    ...(input.spatial === undefined ? {} : { spatial: input.spatial }),
+    ...(spatial === undefined
+      ? {}
+      : {
+          spatial: {
+            ...spatial,
+            ...(spatialIdentity === undefined
+              ? {}
+              : {
+                  scope: spatialIdentity.scope,
+                  binding: spatialIdentity.binding,
+                }),
+          },
+        }),
     ...(input.cognitiveStates === undefined
       ? {}
       : { cognitiveStates: input.cognitiveStates }),
@@ -708,11 +773,30 @@ export async function createSessionRuntime(
   const generalProviders = cognition.providers.filter(
     (provider) => provider.kind !== "memory" && provider.kind !== "knowledge"
   );
+  const readRunObservations =
+    input.host.readRunObservations?.bind(input.host);
   const runtimeOptions = {
     model: input.model,
     storage: input.stores.sessionStorage,
     prompts: input.prompts,
     profiles: input.profiles,
+    ...(readRunObservations === undefined
+      ? {}
+      : {
+          // The host owns freshness and scope; composition only maps the
+          // neutral observation shape to the Core signal contract.
+          runObservations: {
+            read: (): readonly ContextSignal[] =>
+              readRunObservations().map((observation) => ({
+                id: observation.id,
+                kind: "observation" as const,
+                summary: observation.summary,
+                source:
+                  observation.source ?? input.module.descriptor.adapterId,
+                createdAt: observation.observedAt,
+              })),
+          },
+        }),
     adapter: {
       adapter: lease.gameAdapterPort,
       binding: resourceBinding,

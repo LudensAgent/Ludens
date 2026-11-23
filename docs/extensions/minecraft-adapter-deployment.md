@@ -58,12 +58,27 @@ npm install --save-exact <path-to>/ludens-minecraft-adapter-0.1.0.tgz
 ```ts
 // examples/control-plane/adapters.catalog.minecraft.ts is the template.
 import { defineAdapterCatalog } from "@ludens/composition/packages";
-import { minecraftAdapterModule } from "@ludens/minecraft-adapter/module";
+import { createMinecraftAdapterModule } from "@ludens/minecraft-adapter/module";
 
-export default defineAdapterCatalog([minecraftAdapterModule]);
+// Opt in to block visibility, entity visibility and protocol sound clues.
+// The generic adapter package keeps every sampler off by default.
+export default defineAdapterCatalog([
+  createMinecraftAdapterModule({
+    visibility: {},
+    entities: {},
+    sound: {},
+  }),
+]);
 ```
 
 同一部署可以同时包含其它适配器；`moduleId` 必须唯一。
+
+采样器启用后，P7 `spatial` 资源还要求部署显式声明世界代次。控制面在
+`LUDENS_WORLD_GENERATION` 或 `config.json` 的 `worldGeneration` 中读取该
+值；未声明时保持隐式 `default`，composition 不绑定生产空间（不把
+`default` 冒充声明代次），但可见性采样仍写入适配器私有空间。需要读取
+体素时设置例如 `LUDENS_WORLD_GENERATION=save-2026-11`，并用模块的
+`spatialReadWindow` 覆盖实际要查询的有界区域。
 
 ## 4. 启动控制面
 
@@ -131,6 +146,14 @@ ludens serve --data <data-dir> --catalog <path>/adapters.catalog.minecraft.ts
   （`spatialReadWindow`，默认 `[-16,-64,-16]..[16,128,16]`）。
 - composition 仅在 `host.spatialFacts` 存在时装配 P7 spatial provider；
   `spatial:false` 或缺少 hook 时不装配，不伪造能力。
+- 适配器报告已观察 `dimension`、`spatialSourceEpoch` 与其自有
+  `readSpatialIdentity`（scope 与 binding 一次读取）；组合层在显式初始化
+  租约后解析 `spatialFor`，因此不会用默认维度代填。该自动初始化只发生在
+  模块声明 `spatialFor`、Host 暴露 `spatialFacts` 且世界 generation 不是
+  `default` 的 Session 组装路径；其它适配器保持原有启动顺序。
+- 受控 E2（`test/ludens-perception-e2.test.ts`）验证 B08 `readWindow`
+  可读回扫描格，`resource__query` 的 spatial 摘要可返回；真实服 E4 与
+  真实模型 E5 仍未运行。
 - Agent 使用既有工具，不需要新增 `spatial__*` 或修改 allowlist：
 
   ```json
