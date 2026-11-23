@@ -122,6 +122,13 @@ export interface ModeSwitchOptions {
    * against the store; audit consumers must treat it as correlation only.
    */
   requestId?: string;
+
+  /**
+   * Acknowledges the current Pending Request inside the same Session lock as
+   * the switch. Used for explicit operator choices so a concurrent Run cannot
+   * consume a request the operator intended to override.
+   */
+  clearPendingRequest?: boolean;
 }
 
 export interface ModeSwitchResult {

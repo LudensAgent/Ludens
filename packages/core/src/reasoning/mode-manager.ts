@@ -459,12 +459,27 @@ export function createReasoningModeManager(
     if (requestId !== undefined && !isNonEmptyString(requestId)) {
       throw invalidReasoningInput("options.requestId must be a non-empty string");
     }
+    if (
+      options.clearPendingRequest !== undefined &&
+      typeof options.clearPendingRequest !== "boolean"
+    ) {
+      throw invalidReasoningInput(
+        "options.clearPendingRequest must be a boolean"
+      );
+    }
+    const clearPendingRequest = options.clearPendingRequest === true;
 
     const outcome: {
       result: ModeSwitchResult;
       record?: ModeChangeRecord;
     } = await withLock(sessionLocks, sessionId, async () => {
       const session = await requireSession(sessionId);
+      if (clearPendingRequest) {
+        const pending = await pendingStore.peek(sessionId);
+        if (pending !== null) {
+          await pendingStore.acknowledge(sessionId, pending.id);
+        }
+      }
       const previousMode = session.currentReasoningMode ?? DEFAULT_MODE;
       if (previousMode === mode) {
         return {

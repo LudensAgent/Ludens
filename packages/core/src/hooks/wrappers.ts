@@ -829,6 +829,9 @@ export function wrapEventManager(
     consume(sessionId: SessionId, limit?: number): Promise<MindEvent[]> {
       return manager.consume(sessionId, limit);
     },
+    pendingCount(sessionId: SessionId): Promise<number> {
+      return manager.pendingCount(sessionId);
+    },
     async process(sessionId, context, signal, contextFactory) {
       if (telemetry.hooks === undefined) {
         return manager.process(
