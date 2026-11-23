@@ -1559,6 +1559,9 @@ describe("Session Driver", () => {
       assert.match(firstTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 2\/10 reached/);
       assert.match(secondTail, /Game progression \(observed milestones, reference facts only — not mandatory goals\): 3\/10 reached/);
       assert.match(secondTail, /Getting an Upgrade/);
+      // Unreached milestone hints must not be injected every turn to avoid biasing away from user/Agent goals.
+      assert.doesNotMatch(firstTail, /unreached:/);
+      assert.doesNotMatch(secondTail, /unreached:/);
       // Persisted history messages between system and tail must never contain the ephemeral progression line.
       for (const msg of second.messages.slice(2, -1)) {
         assert.doesNotMatch(String(msg.content ?? ""), /Game progression/);
@@ -1905,6 +1908,84 @@ describe("Session Driver", () => {
       assert.deepEqual(seenSignalIds[1], []);
     } finally {
       await driver.stop("s-runonce-learn");
+    }
+  });
+
+  it("active-run race in runOnce does not poison lastError and preserves pending reflex wakeup", async () => {
+    let activeRunCount = 0;
+    let throwRaceOnce = true;
+    let completedRuns = 0;
+    const service = {
+      async get() {
+        return { phase: "running", briefDelivered: true };
+      },
+      async spec() {
+        return null;
+      },
+      async driverPort() {
+        return {
+          sessionId: "core-race",
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: activeRunCount > 0 ? "run-external" : undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return 0;
+            },
+            async processPendingEvents() {
+              return {};
+            },
+            async run() {
+              if (throwRaceOnce) {
+                throwRaceOnce = false;
+                throw new Error("session core-race already has an active run");
+              }
+              completedRuns += 1;
+              return { status: "completed" };
+            },
+          },
+          observer: { subscribe: () => () => undefined },
+          drainSignals: () => [],
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {},
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-race");
+      await driver.notifyReflexResult("s-race");
+      assert.equal(driver.status("s-race")?.lastError, null);
+      assert.equal(completedRuns, 0);
+      // Next tick retries the preserved pendingReflexWakeup cleanly.
+      activeRunCount = 0;
+      await driver.tick("s-race");
+      assert.equal(driver.status("s-race")?.lastError, null);
+      assert.equal(completedRuns, 1);
+    } finally {
+      await driver.stop("s-race");
     }
   });
 });

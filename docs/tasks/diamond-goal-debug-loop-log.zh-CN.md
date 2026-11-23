@@ -15,7 +15,35 @@
 | 批次 | 探针会话 / 角色名 | 观测到的核心问题 | 修改仓库与提交 | 验证进展 |
 |---|---|---|---|---|
 | Baseline (Probe 1) | `curio-dia-01` / `CurioDia01` | 1. 地下回程 `move.travel_to` 跨多区块失败且 60s 老化把旧矿道全判 `STALE`<br>2. `skill__status` 同轮忙等刷屏（76 次）<br>3. `skill__queue_next` 竞态同轮连发 + `already has an active run` 告警 | — | **~22 分钟自主挖到 2 颗钻石（`diamond x2`）**；返程阶段受阻于寻路卡在 `Y=-44` |
-| Batch 1 | `curio-dia-02` / `CurioDia01`（继承 `curio-dia-01` 体素图） | 针对 Probe 1 三类根因：多区块按需加载、取消 60s 假老化、封堵 `skill__status` 忙等与 `skill__queue_next`/`driver` 竞态 | `curio-minecraft-adapter`: `ed0fd10`<br>`Ludens`: 见下节 | 即将启动 `curio-dia-02` 实机验证返程 + 建农田 |
+| Batch 1 | `curio-dia-02` / `CurioDia01`（继承 `curio-dia-01` 体素图） | 针对 Probe 1 三类根因：多区块按需加载、取消 60s 假老化、封堵 `skill__status` 忙等与 `skill__queue_next`/`driver` 竞态 | `curio-minecraft-adapter`: `ed0fd10`<br>`Ludens`: `6edb4cb` | 轮询噪声大幅收敛（`skill__status=12`、`schedule_wakeup=0`、`busy=0`）；暴露地表草/农作物感知盲区、体素记忆未显式告知、以及 `Game progression` 劫持目标 |
+| Batch 2 | `curio-dia-03` / `CurioDia01`（继承 `curio-dia-02` 体素图） | 1. 地面草/高草/作物感知盲区导致找不到小麦种子<br>2. 每回合 `Game progression (unreached: ...)` 诱导 Agent 放弃农田转去挖煤/做铁镐/再挖钻石<br>3. 上下文未暴露体素记忆摘要导致 0 次 `resource__query(source="spatial")`<br>4. 耕地播种时方块变化发生在 `y+1`<br>5. `driver.ts` 残余 `already has an active run` 竞态 | `curio-minecraft-adapter`: `1a71450`<br>`Ludens`: 见下节 | 即将启动 `curio-dia-03` 实机验证体素查询 + 返回地面 + 自主种田 |
+
+---
+
+## Batch 2 修复记录（地表植被与播种反馈 + 体素记忆可发现性 + 去除进度清单诱导 + Driver 竞态收口）
+
+### Probe 2（`curio-dia-02`）实机观察摘要
+- 继承 `curio-dia-01` 体素图（62 sections, 6 places, 49 resources）运行 26.9 分钟（818 行 transcript），Batch 1 调度修整明显见效（`schedule_wakeup=0`, `skill__status=12`, `busy=0`, `unknownExec=0`）。
+- 暴露出 5 类核心系统问题：
+  1. **地表植被与农业方块感知盲区**：`isNotableBlock` 与 DDA 视线扫描均忽略 `grass` / `tall_grass` / `fern` / `farmland` / 作物，导致 Agent 站在地表草地做出了木锄头（`#536`）并发现水源（`#618`），却始终“看不见任何一株草”，误判周围无种子来源。
+  2. **进度清单劫持用户目标**：`session-runtime.ts` 每回合注入 `Game progression ... (unreached: coal/charcoal; iron_armor, shield; diamond_pickaxe)`，Agent 在找不到草/种子受挫后被该清单引导，在 `#785` 主动把农田降级为支线，转去挖煤、做铁镐并下井挖第 3 颗钻石。
+  3. **体素记忆不可发现**：`state-snapshot` 与 `readRunObservations` 均未报告已持久化/继承的体素区块与地标数量，导致跨两轮 1800+ 行记录中 `resource__query(source="spatial")` 调用为 **0 次**，Agent 始终默认地下无旧矿道/地表地标记忆。
+  4. **耕地播种回读缺口**：对 `farmland` 执行 `use_item` / `interact` 播种小麦种子时，方块变化发生在上方格 `(x, y+1, z)`（`air -> wheat`），原回读仅检测 `farmland` 本身，导致播种成功却误报 `effect_unconfirmed`。
+  5. **残余 `already has an active run` 竞态**：`openExec=1` 时 `pre_plan` 与执行完成唤醒之间仍偶发竞态报错并污染 `lastError`。
+
+### 根因与修复详情
+
+1. **`curio-minecraft-adapter`（提交 `1a71450`）**
+   - **`src/perception/snapshot.ts`**：在物理视线校验（0 透视）的 `isNotableBlock` 中补入地表植被与农业方块（`grass` / `short_grass` / `tall_grass` / `fern` / `large_fern` / `farmland` / `wheat` / `carrots` / `potatoes` / `beetroots` / `sugar_cane` / `pumpkin` / `melon` / `hay_block`），并将 `nearby_blocks` 上限从 6 调整为 8，避免遮蔽工作台/熔炉/原木/矿石。
+   - **`src/spatial/memory.ts` & `src/module.ts`**：新增轻量化同步只读摘要 `readSummary(dim)`，在 `Host.readRunObservations()` 中仅当该维度存在已持久化体素基线或地标/资源记录时，输出 1 行纯事实摘要（不含具体坐标、不含策略建议），告知 Agent 可按需通过 `resource__query(source="spatial")` 或 `spatial.query` 查询。
+   - **`src/actions/primitives.ts`**：在 `executeInteract` 与 `executeUseItem` 的方块目标分支中同时快照并比对上方格 `(x, y+1, z)`，确保对 `farmland` 播种作物后如实确认 `completed`。
+   - **单测验证**：`tsc --noEmit` 通过，核心回归集 142/142 通过（含新增耕地播种 `y+1` 验证与 `readSummary` 断言），已重新构建并同步 `dist/` 与 `assets/`。
+
+2. **`Ludens`（核心与组合层，100% 游戏无关）**
+   - **`packages/composition/src/session-runtime.ts`**：移除 `Game progression` 每回合尾部注入中的 `(unreached: ...)` 未达成清单提示，仅保留纯事实的已达成计数与最近解锁记录，避免适配器里程碑清单劫持用户或 Agent 自主目标。
+   - **`packages/core/src/extensions/spatial-resource-provider.ts`**：当 `resource__query(source="spatial", query="...")` 的关键词（如 `"surface"` / `"tunnel"`）未精确命中任何锚点标签时，补充二次无过滤地标采样并以明确前缀（`no anchors matched "..."; other remembered anchors:`）返回，防止泛查询返回空列表。
+   - **`packages/composition/src/driver.ts`**：在 `runOnce` 启动前二次检查 `activeRun` 并将微任务窗口内的 `already has an active run` 竞态按良性跳过处理（不污染 `lastError`、不丢信号、保留待执行的 `pendingContinuationWakeup` / `pendingReflexWakeup` / `agent_wakeup`）。
+   - **单测验证**：`@ludens/core` 与 `@ludens/composition` `tsc --noEmit` 通过，54/54 通过（含禁止 `unreached:` 注入断言与 `active-run` 竞态回归用例）。
 
 ---
 
