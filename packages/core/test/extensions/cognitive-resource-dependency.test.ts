@@ -27,6 +27,9 @@ const L5_PUBLIC_SUBPATHS = new Set([
   "@ludens/cognitive-resources/knowledge-local-source",
   "@ludens/cognitive-resources/world",
   "@ludens/cognitive-resources/world-sqlite",
+  "@ludens/cognitive-resources/spatial",
+  "@ludens/cognitive-resources/cognition",
+  "@ludens/cognitive-resources/cognition/learning",
 ]);
 
 const L5_EXPORT_KEYS = [
@@ -42,6 +45,21 @@ const L5_EXPORT_KEYS = [
   "./world",
   "./world-sqlite",
   "./world/*",
+  "./spatial",
+  "./spatial/contracts",
+  "./spatial/*",
+  "./cognition",
+  "./cognition/contracts",
+  "./cognition/projects",
+  "./cognition/planning",
+  "./cognition/design",
+  "./cognition/blueprint",
+  "./cognition/construction",
+  "./cognition/assessment",
+  "./cognition/economics",
+  "./cognition/environment",
+  "./cognition/learning",
+  "./cognition/*",
 ];
 
 function readManifest(path: string): PackageManifest {

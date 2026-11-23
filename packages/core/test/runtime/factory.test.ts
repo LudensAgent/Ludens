@@ -219,7 +219,14 @@ test("factory rejects invalid configuration before creating state", async (t) =>
       name: "observability is not an object",
       options: { ...harness.options, observability: 1 },
     },
-    ...["memory", "knowledge", "worldState", "cognitive", "capability"].map(
+    ...[
+      "memory",
+      "knowledge",
+      "worldState",
+      "spatial",
+      "cognitive",
+      "capability",
+    ].map(
       (source) => ({
         name: `${source} port without required methods`,
         options: {
@@ -360,6 +367,9 @@ test("composition options are accepted and wired into owned state", async (t) =>
     async getCurrentState() {
       return { entries: [], references: [] };
     }
+    async overview() {
+      return { entries: [], references: [] };
+    }
     async query() {
       return { entries: [], references: [] };
     }
@@ -393,6 +403,7 @@ test("composition options are accepted and wired into owned state", async (t) =>
         memory: ports,
         knowledge: ports,
         worldState: ports,
+        spatial: ports,
         cognitive: ports,
         capability: ports,
       },

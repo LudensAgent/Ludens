@@ -115,6 +115,7 @@ export type ContextSourceKind =
   | "knowledge"
   | "skill"
   | "world"
+  | "spatial"
   | "cognitive"
   | "event"
   | "execution"
@@ -251,6 +252,14 @@ export interface CognitivePort {
   query(request: ContextPortSearchRequest): Promise<ContextPortResult>;
 }
 
+/**
+ * Bounded spatial summary source. Detailed geometry, topology and evidence
+ * stay behind P7 or the domain provider's `read`; P3 only projects an overview.
+ */
+export interface SpatialPort {
+  overview(request: ContextPortSearchRequest): Promise<ContextPortResult>;
+}
+
 export interface CapabilityPort {
   search(request: ContextPortSearchRequest): Promise<ContextPortResult>;
   read?(documentId: string): Promise<ContextEntry | null>;
@@ -260,6 +269,7 @@ export interface ContextPorts {
   memory?: MemoryPort;
   knowledge?: KnowledgePort;
   worldState?: WorldStatePort;
+  spatial?: SpatialPort;
   cognitive?: CognitivePort;
   capability?: CapabilityPort;
 }
@@ -268,6 +278,7 @@ export const CONTEXT_RETRIEVAL_SOURCES = Object.freeze([
   "memory",
   "knowledge",
   "worldState",
+  "spatial",
   "cognitive",
   "capability",
   "transcript",
