@@ -81,7 +81,15 @@ export interface SessionDriver {
    */
   start(
     sessionKey: string,
-    options?: { readonly waitForFirstRun?: boolean }
+    options?: {
+      readonly waitForFirstRun?: boolean;
+      /**
+       * Trigger one immediate `session_start` Run even when the one-time
+       * operator brief was already delivered in an earlier run. Never
+       * re-injects the operator brief or suggested goal.
+       */
+      readonly triggerInitialRun?: boolean;
+    }
   ): Promise<void>;
   stop(
     sessionKey: string,
@@ -114,6 +122,7 @@ interface DriverSession {
   runTimestamps: number[];
   executionFirstSeen: Map<string, number>;
   prePlannedExecutionId: string | null;
+  pendingInitialRun: boolean;
   pendingContinuationWakeup: boolean;
   pendingReflexWakeup: boolean;
   consecutiveIdleHeartbeats: number;
@@ -174,6 +183,7 @@ export function createSessionDriver(
       runTimestamps: [],
       executionFirstSeen: new Map(),
       prePlannedExecutionId: null,
+      pendingInitialRun: false,
       pendingContinuationWakeup: false,
       pendingReflexWakeup: false,
       consecutiveIdleHeartbeats: 0,
@@ -373,6 +383,7 @@ export function createSessionDriver(
       }
       const opening = await options.service.openingRunInput(sessionKey);
       if (opening !== null) {
+        state.pendingInitialRun = false;
         try {
           const runStatus = await runOnce(sessionKey, opening);
           if (runStatus === "skipped_active_run") {
@@ -389,6 +400,28 @@ export function createSessionDriver(
         }
         return;
       }
+    }
+
+    if (state.pendingInitialRun) {
+      if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+        state.limited = true;
+        return;
+      }
+      state.pendingInitialRun = false;
+      state.limited = false;
+      state.consecutiveIdleHeartbeats = 0;
+      const startStatus = await runOnce(sessionKey, {
+        trigger: { type: "scheduled", reason: "session_start" },
+      });
+      if (startStatus === "skipped_active_run") {
+        state.pendingInitialRun = true;
+      } else {
+        const baseSeconds =
+          spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
+        state.heartbeatIntervalMs = baseSeconds * 1_000;
+        state.nextHeartbeatAt = clock() + state.heartbeatIntervalMs;
+      }
+      return;
     }
 
     const wakeup = await options.wakeups.read(sessionKey);
@@ -745,6 +778,14 @@ export function createSessionDriver(
         state.lastRunEndedAt = persisted.lastRunEndedAt;
       }
       const startedAt = clock();
+      state.startedAt = startedAt;
+      state.nextHeartbeatAt = null;
+      state.consecutiveIdleHeartbeats = 0;
+      state.executionFirstSeen.clear();
+      state.prePlannedExecutionId = null;
+      state.pendingContinuationWakeup = false;
+      state.pendingReflexWakeup = false;
+      state.pendingInitialRun = startOptions.triggerInitialRun === true;
       state.unsubscribe = options.wakeups.subscribe((changed) => {
         if (changed === sessionKey) {
           void tick(sessionKey).catch((error: unknown) => {
@@ -866,6 +907,10 @@ export function createSessionDriver(
         return;
       }
       state.active = false;
+      state.pendingInitialRun = false;
+      state.pendingContinuationWakeup = false;
+      state.pendingReflexWakeup = false;
+      state.nextHeartbeatAt = null;
       state.cancelTimer?.();
       state.cancelTimer = undefined;
       state.unsubscribe?.();

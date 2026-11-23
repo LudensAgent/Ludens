@@ -1988,4 +1988,33 @@ describe("Session Driver", () => {
       await driver.stop("s-race");
     }
   });
+
+  it("runs an immediate session_start Run on restart with triggerInitialRun without re-injecting the operator brief", async () => {
+    const fx = await fixture();
+    try {
+      await started(
+        fx,
+        spec({
+          brief: { goal: { description: "One-time brief goal." } },
+          driver: { idleHeartbeatSeconds: 120 },
+        })
+      );
+      await fx.driver.start("session-1", { triggerInitialRun: true });
+      assert.equal(fx.requests.length, 1);
+      assert.match(requestText(fx, 0), /operator_suggested_goal/);
+
+      await fx.driver.stop("session-1");
+      await fx.service.stop("session-1");
+
+      // Restart only 5 seconds later — well inside the 120s idle heartbeat.
+      fx.now.value += 5_000;
+      await fx.service.start("session-1");
+      await fx.driver.start("session-1", { triggerInitialRun: true });
+      assert.equal(fx.requests.length, 2);
+      assert.match(requestText(fx, 1), /Scheduled trigger: session_start/);
+      assert.doesNotMatch(requestText(fx, 1), /operator_suggested_goal/);
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });

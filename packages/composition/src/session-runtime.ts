@@ -225,7 +225,7 @@ export interface SessionRuntimeHandle {
   queuedExecutionResults?: {
     subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
   };
-  close(): Promise<void>;
+  close(options?: { readonly timeoutMs?: number }): Promise<void>;
 }
 
 export interface SessionRuntimeSessionInput {
@@ -1442,14 +1442,18 @@ export async function createSessionRuntime(
         },
       },
       ...(restored === undefined ? {} : { restore: restored }),
-      async close() {
+      async close(closeOptions?: { readonly timeoutMs?: number }) {
         stopObservations?.();
         stopExecution?.();
         stopStandingOrderResults();
         standingOrderListeners.clear();
         queuedResultListeners.clear();
         try {
-          await runtimeInstance.shutdown();
+          await runtimeInstance.shutdown(
+            closeOptions?.timeoutMs === undefined
+              ? undefined
+              : { timeoutMs: closeOptions.timeoutMs }
+          );
         } finally {
           await observer.dispose();
         }

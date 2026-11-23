@@ -1005,4 +1005,34 @@ describe("LLM trace routes", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("triggers an initial Run on start and freezes the Driver before stopping the Session", async () => {
+    const events: string[] = [];
+    const harness = build({
+      driverStart: async (_key, startOptions) => {
+        events.push(
+          `driver.start:${startOptions?.waitForFirstRun}:${
+            (startOptions as { triggerInitialRun?: boolean } | undefined)
+              ?.triggerInitialRun
+          }`
+        );
+      },
+    });
+    const startRoute = harness.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/start"
+    );
+    const startRes = await startRoute.handler(context(startRoute.params, {}));
+    assert.equal(startRes.status, 200);
+    assert.deepEqual(events, ["driver.start:false:true"]);
+
+    const stopRoute = harness.handler(
+      "POST",
+      "/api/v1/sessions/:sessionKey/stop"
+    );
+    const stopRes = await stopRoute.handler(context(stopRoute.params, {}));
+    assert.equal(stopRes.status, 200);
+    assert.equal(harness.stopCalls(), 1);
+    assert.equal(harness.driverStopCalls(), 2);
+  });
 });
