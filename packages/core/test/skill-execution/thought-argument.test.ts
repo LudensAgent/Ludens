@@ -93,15 +93,42 @@ describe("optional action thought argument on skill execution tools", () => {
       );
     }
 
-    const enabledTools = createSkillExecutionTools({
+    const defaultEnabledTools = createSkillExecutionTools({
       ...baseOptions,
       includeThoughtArgument: true,
     });
     for (const name of ["skill__execute", "skill__sequence"]) {
+      const tool = defaultEnabledTools.find((entry) => entry.name === name);
+      assert.ok(tool !== undefined, name);
+      const props = tool.parameters.properties as Record<
+        string,
+        { readonly description?: string }
+      >;
+      assert.match(
+        props.thought?.description ?? "",
+        /<= 50 chars/,
+        `${name} thought description should default to 50 chars`
+      );
+    }
+
+    const enabledTools = createSkillExecutionTools({
+      ...baseOptions,
+      includeThoughtArgument: true,
+      thoughtMaxChars: 100,
+    });
+    for (const name of ["skill__execute", "skill__sequence"]) {
       const tool = enabledTools.find((entry) => entry.name === name);
       assert.ok(tool !== undefined, name);
-      const props = tool.parameters.properties as Record<string, unknown>;
+      const props = tool.parameters.properties as Record<
+        string,
+        { readonly description?: string }
+      >;
       assert.ok("thought" in props, `${name} schema should expose thought`);
+      assert.match(
+        props.thought?.description ?? "",
+        /<= 100 chars/,
+        `${name} thought description should reflect configured thoughtMaxChars`
+      );
       const required = tool.parameters.required as string[];
       assert.equal(required.includes("thought"), false, `${name} thought must be optional`);
       assert.deepEqual(validateToolParameterSchema(tool.parameters), [], `${name} schema valid`);

@@ -601,8 +601,28 @@ describe("Action Thought sanitization, extraction, prompt caching, and pre-execu
       hasActiveExecution: async () => true,
       includeThoughtArgument: true,
     });
-    const props = tool.parameters.properties as Record<string, unknown>;
+    const props = tool.parameters.properties as Record<
+      string,
+      { readonly description?: string }
+    >;
     assert.ok("thought" in props);
+    assert.match(props.thought?.description ?? "", /<= 50 chars/);
+
+    const customMaxTool = createQueueNextTool({
+      queue,
+      sessionKey: "s1",
+      resolveHandle: () => skill,
+      validateSkill: async () => ({ ok: true }),
+      currentScopeEpoch: () => "ep1",
+      hasActiveExecution: async () => true,
+      includeThoughtArgument: true,
+      thoughtMaxChars: 100,
+    });
+    const customProps = customMaxTool.parameters.properties as Record<
+      string,
+      { readonly description?: string }
+    >;
+    assert.match(customProps.thought?.description ?? "", /<= 100 chars/);
 
     const res = await tool.handler(
       {

@@ -33,6 +33,25 @@ describe("response validation", () => {
     );
     expect(parseSessionState(sessionStateSample).sessionKey).toBe("alpha");
     expect(parseSessionDetail(sessionDetailSample).state.phase).toBe("created");
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          actionThought: {
+            enabled: true,
+            maxChars: 100,
+            promptGuidance: "用中文表达想法",
+            emitOnTextOnlyStep: false,
+          },
+        },
+      }).spec?.actionThought
+    ).toEqual({
+      enabled: true,
+      maxChars: 100,
+      promptGuidance: "用中文表达想法",
+      emitOnTextOnlyStep: false,
+    });
     expect(parseRun(runSample).id).toBe("run-1");
     expect(parseRunDetail(runDetailSample).run.id).toBe("run-1");
     expect(parseProvider(providerSample).providerId).toBe("local");

@@ -832,8 +832,7 @@ export function createSkillExecutionTools(
           ...(options.includeThoughtArgument === true
             ? {
                 thought: {
-                  description:
-                    "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                  description: `Optional brief inner thought or intention before executing this action (concise single sentence, <= ${options.thoughtMaxChars ?? 50} chars).`,
                   oneOf: [{ type: "string" }, { type: "null" }],
                 },
               }
@@ -935,8 +934,7 @@ export function createSkillExecutionTools(
           ...(options.includeThoughtArgument === true
             ? {
                 thought: {
-                  description:
-                    "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                  description: `Optional brief inner thought or intention before executing this action (concise single sentence, <= ${options.thoughtMaxChars ?? 50} chars).`,
                   oneOf: [{ type: "string" }, { type: "null" }],
                 },
               }

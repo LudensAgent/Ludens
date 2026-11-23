@@ -1,7 +1,16 @@
 import { useState, type FormEvent } from "react";
 import type { SessionDetailView } from "@ludens/control-plane/api-types";
 import { useConsole } from "@ludens/console/console-context";
-import { parseIntegerInput, splitNamespaces } from "@ludens/console/pages/session-draft";
+import {
+  DEFAULT_ACTION_THOUGHT_GUIDANCE,
+  DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS,
+  MAX_ACTION_THOUGHT_MAX_CHARS,
+  MAX_ACTION_THOUGHT_PROMPT_CHARS,
+  MIN_ACTION_THOUGHT_MAX_CHARS,
+  parseIntegerInput,
+  splitNamespaces,
+  validateActionThoughtDraft,
+} from "@ludens/console/pages/session-draft";
 import { useAction } from "@ludens/console/pages/use-action";
 import { useToast } from "@ludens/console/toast";
 import { Badge, ErrorNote, Modal } from "@ludens/console/ui";
@@ -51,6 +60,24 @@ export function SessionSettingsModal({
     spec?.driver.reflexEnabled ?? false
   );
   const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
+  const existingThought = spec?.actionThought;
+  const thoughtWasEnabled = existingThought?.enabled === true;
+  const [actionThoughtEnabled, setActionThoughtEnabled] = useState(
+    thoughtWasEnabled
+  );
+  const [actionThoughtMaxChars, setActionThoughtMaxChars] = useState(
+    String(
+      existingThought?.maxChars ??
+        (thoughtWasEnabled ? 50 : DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS)
+    )
+  );
+  const [actionThoughtGuidance, setActionThoughtGuidance] = useState(
+    existingThought?.promptGuidance ??
+      (thoughtWasEnabled ? "" : DEFAULT_ACTION_THOUGHT_GUIDANCE)
+  );
+  const [actionThoughtEmitTextOnly, setActionThoughtEmitTextOnly] = useState(
+    existingThought?.emitOnTextOnlyStep ?? thoughtWasEnabled
+  );
   const [notice, setNotice] = useState("");
   const [validationError, setValidationError] = useState("");
   const action = useAction();
@@ -100,6 +127,21 @@ export function SessionSettingsModal({
       return;
     }
 
+    const thoughtParsed = validateActionThoughtDraft({
+      enabled: actionThoughtEnabled,
+      maxChars: actionThoughtMaxChars,
+      promptGuidance: actionThoughtGuidance,
+      emitOnTextOnlyStep: actionThoughtEmitTextOnly,
+    });
+    if (thoughtParsed.errors.maxChars !== undefined) {
+      setValidationError(thoughtParsed.errors.maxChars);
+      return;
+    }
+    if (thoughtParsed.errors.promptGuidance !== undefined) {
+      setValidationError(thoughtParsed.errors.promptGuidance);
+      return;
+    }
+
     const sendConnection = connectionEdited && connection.trim().length > 0;
     let parsedConnection: Record<string, unknown> | undefined;
     if (sendConnection) {
@@ -135,6 +177,10 @@ export function SessionSettingsModal({
           reflexEnabled,
         },
         debug: { ...spec.debug, llmTrace },
+        ...(thoughtParsed.value === undefined ||
+        (!thoughtParsed.value.enabled && existingThought === undefined)
+          ? {}
+          : { actionThought: thoughtParsed.value }),
       })
     );
     if (result !== undefined) {
@@ -196,6 +242,14 @@ export function SessionSettingsModal({
           <dd>
             <Badge tone={spec.debug?.llmTrace ? "positive" : "neutral"}>
               {spec.debug?.llmTrace ? "已开启" : "关闭"}
+            </Badge>
+          </dd>
+          <dt>动作前内心想法</dt>
+          <dd>
+            <Badge tone={spec.actionThought?.enabled ? "info" : "neutral"}>
+              {spec.actionThought?.enabled
+                ? `已开启（≤ ${spec.actionThought.maxChars ?? 50} 字）`
+                : "关闭"}
             </Badge>
           </dd>
         </dl>
@@ -312,6 +366,53 @@ export function SessionSettingsModal({
               />
               记录 LLM 输入/输出调试文件（下次启动生效）
             </label>
+          </div>
+        </div>
+
+        <div className={styles.settingsGroup}>
+          <h3>动作前内心想法（Action Thought）</h3>
+          <div className="stack-sm">
+            <label className={styles.check}>
+              <input
+                type="checkbox"
+                checked={actionThoughtEnabled}
+                onChange={(event) => setActionThoughtEnabled(event.currentTarget.checked)}
+              />
+              启用独立 <code>thought</code> 字段（下次启动生效）
+            </label>
+            {actionThoughtEnabled && (
+              <div className="form-grid">
+                <label className="field">
+                  <span>最大字符数（{MIN_ACTION_THOUGHT_MAX_CHARS}–{MAX_ACTION_THOUGHT_MAX_CHARS}）</span>
+                  <input
+                    type="number"
+                    min={MIN_ACTION_THOUGHT_MAX_CHARS}
+                    max={MAX_ACTION_THOUGHT_MAX_CHARS}
+                    step={1}
+                    required
+                    value={actionThoughtMaxChars}
+                    onChange={(event) => setActionThoughtMaxChars(event.currentTarget.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>中文 / 风格引导词（可选，最多 {MAX_ACTION_THOUGHT_PROMPT_CHARS} 字）</span>
+                  <textarea
+                    rows={2}
+                    maxLength={MAX_ACTION_THOUGHT_PROMPT_CHARS}
+                    value={actionThoughtGuidance}
+                    onChange={(event) => setActionThoughtGuidance(event.currentTarget.value)}
+                  />
+                </label>
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={actionThoughtEmitTextOnly}
+                    onChange={(event) => setActionThoughtEmitTextOnly(event.currentTarget.checked)}
+                  />
+                  纯文本回复步也推送内心想法（关闭则仅推送独立 thought 字段）
+                </label>
+              </div>
+            )}
           </div>
         </div>
 

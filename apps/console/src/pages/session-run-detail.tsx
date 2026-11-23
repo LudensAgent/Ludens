@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { RunDetailView } from "@ludens/control-plane/api-types";
 import { formatJsonSafe, shortTime } from "@ludens/console/format";
 import {
@@ -542,7 +542,7 @@ function TranscriptFlow({
 /**
  * Full-width Run Inspector for the Widescreen Focused Flow layout.
  */
-export function SessionRunDetail({
+export const SessionRunDetail = memo(function SessionRunDetail({
   sessionKey,
   resolvedRun,
   activeRunId,
@@ -572,7 +572,76 @@ export function SessionRunDetail({
     setShowAllExecutions(false);
   }, [resolvedRun?.id]);
 
-  if (resolvedRun === undefined) {
+  const runId = resolvedRun?.id;
+  const liveRun = useMemo(
+    () => (runId === undefined ? undefined : live.runs.find((run) => run.id === runId)),
+    [live.runs, runId]
+  );
+  const runExecutions = useMemo(
+    () =>
+      runId === undefined
+        ? []
+        : executions.filter((execution) => execution.runId === runId),
+    [executions, runId]
+  );
+  const runToolBatches = useMemo(
+    () =>
+      runId === undefined
+        ? []
+        : live.toolBatches.filter(
+            (batch) => batch.runId !== undefined && batch.runId === runId
+          ),
+    [live.toolBatches, runId]
+  );
+  const batchRollup = useMemo(
+    () => summarizeToolBatches(runToolBatches),
+    [runToolBatches]
+  );
+  const runContextBuilds = useMemo(
+    () =>
+      runId === undefined
+        ? []
+        : live.contextBuilds.filter(
+            (build) => build.runId !== undefined && build.runId === runId
+          ),
+    [live.contextBuilds, runId]
+  );
+  const lastWorldIngestAt = live.worldIngests.at(-1)?.at;
+
+  const toolRecords = useMemo(
+    () =>
+      transcriptToolExecutions(
+        runDetail,
+        runExecutions,
+        liveRun?.toolCalls ?? []
+      ),
+    [runDetail, runExecutions, liveRun?.toolCalls]
+  );
+  const unmatchedExecutions = useMemo(() => {
+    const pairedExecutionIds = new Set(
+      toolRecords.flatMap((record) =>
+        record.execution === undefined ? [] : [record.execution.executionId]
+      )
+    );
+    return runExecutions.filter(
+      (execution) => !pairedExecutionIds.has(execution.executionId)
+    );
+  }, [toolRecords, runExecutions]);
+
+  const assistantOutput = useMemo(
+    () => transcriptOutput(runDetail) ?? liveRun?.output,
+    [runDetail, liveRun?.output]
+  );
+  const inputSummary = useMemo(
+    () => transcriptInputSummary(runDetail),
+    [runDetail]
+  );
+  const context = useMemo(
+    () => contextSnapshotSummary(runDetail?.contextSnapshot),
+    [runDetail?.contextSnapshot]
+  );
+
+  if (resolvedRun === undefined || runId === undefined) {
     return (
       <article className="panel stack" aria-label="Run">
         <EmptyState
@@ -583,36 +652,6 @@ export function SessionRunDetail({
       </article>
     );
   }
-
-  const runId = resolvedRun.id;
-  const liveRun = live.runs.find((run) => run.id === runId);
-  const runExecutions = executions.filter((execution) => execution.runId === runId);
-  const runToolBatches = live.toolBatches.filter(
-    (batch) => batch.runId !== undefined && batch.runId === runId
-  );
-  const batchRollup = summarizeToolBatches(runToolBatches);
-  const runContextBuilds = live.contextBuilds.filter(
-    (build) => build.runId !== undefined && build.runId === runId
-  );
-  const lastWorldIngestAt = live.worldIngests.at(-1)?.at;
-
-  const toolRecords = transcriptToolExecutions(
-    runDetail,
-    runExecutions,
-    liveRun?.toolCalls ?? []
-  );
-  const pairedExecutionIds = new Set(
-    toolRecords.flatMap((record) =>
-      record.execution === undefined ? [] : [record.execution.executionId]
-    )
-  );
-  const unmatchedExecutions = runExecutions.filter(
-    (execution) => !pairedExecutionIds.has(execution.executionId)
-  );
-
-  const assistantOutput = transcriptOutput(runDetail) ?? liveRun?.output;
-  const inputSummary = transcriptInputSummary(runDetail);
-  const context = contextSnapshotSummary(runDetail?.contextSnapshot);
   const latestContextBuild = runContextBuilds.at(-1);
   const safeExecIndex =
     selectedExecIndex < runExecutions.length ? selectedExecIndex : 0;
@@ -886,4 +925,4 @@ export function SessionRunDetail({
       <ErrorNote error={runDetailError} />
     </article>
   );
-}
+});

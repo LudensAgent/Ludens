@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { AgentProfileView } from "@ludens/control-plane/api-types";
 import {
   buildSessionSpec,
+  DEFAULT_ACTION_THOUGHT_GUIDANCE,
   parseIntegerInput,
   sessionKeyError,
   splitNamespaces,
+  validateActionThoughtDraft,
   worldKeyError,
 } from "@ludens/console/pages/session-draft";
 
@@ -25,7 +27,7 @@ const profile: AgentProfileView = {
 
 describe("session draft", () => {
 
-  it("emits debug tracing only when explicitly enabled", () => {
+  it("emits debug tracing and actionThought only when explicitly enabled", () => {
     const base = {
       sessionKey: "session-1",
       profile,
@@ -40,9 +42,87 @@ describe("session draft", () => {
       allowedNamespaces: ["gridworld"],
     };
     expect(buildSessionSpec(base).debug).toBeUndefined();
+    expect(buildSessionSpec(base).actionThought).toBeUndefined();
     expect(buildSessionSpec({ ...base, llmTrace: true }).debug).toEqual({
       llmTrace: true,
     });
+    expect(
+      buildSessionSpec({
+        ...base,
+        actionThought: {
+          enabled: true,
+          maxChars: 100,
+          promptGuidance: `  ${DEFAULT_ACTION_THOUGHT_GUIDANCE}  `,
+          emitOnTextOnlyStep: false,
+        },
+      }).actionThought
+    ).toEqual({
+      enabled: true,
+      maxChars: 100,
+      promptGuidance: DEFAULT_ACTION_THOUGHT_GUIDANCE,
+      emitOnTextOnlyStep: false,
+    });
+    expect(
+      buildSessionSpec({ ...base, actionThought: { enabled: false } })
+        .actionThought
+    ).toBeUndefined();
+  });
+
+  it("validates actionThought draft bounds and prompt length", () => {
+    const cases = [
+      {
+        name: "disabled ignores invalid maxChars",
+        input: { enabled: false, maxChars: "bad", promptGuidance: "", emitOnTextOnlyStep: false },
+        expectedValue: { enabled: false },
+        expectedErrors: {},
+      },
+      {
+        name: "valid 100-char Chinese config",
+        input: {
+          enabled: true,
+          maxChars: "100",
+          promptGuidance: "  用中文说一句想法  ",
+          emitOnTextOnlyStep: false,
+        },
+        expectedValue: {
+          enabled: true,
+          maxChars: 100,
+          promptGuidance: "用中文说一句想法",
+          emitOnTextOnlyStep: false,
+        },
+        expectedErrors: {},
+      },
+      {
+        name: "below minimum maxChars",
+        input: { enabled: true, maxChars: "9", promptGuidance: "", emitOnTextOnlyStep: true },
+        expectedValue: undefined,
+        expectedErrors: { maxChars: "「内心想法最大字符数」不得小于 10。" },
+      },
+      {
+        name: "above maximum maxChars",
+        input: { enabled: true, maxChars: "201", promptGuidance: "", emitOnTextOnlyStep: true },
+        expectedValue: undefined,
+        expectedErrors: { maxChars: "「内心想法最大字符数」不得大于 200。" },
+      },
+      {
+        name: "guidance exceeds max length",
+        input: {
+          enabled: true,
+          maxChars: "100",
+          promptGuidance: "啊".repeat(501),
+          emitOnTextOnlyStep: false,
+        },
+        expectedValue: undefined,
+        expectedErrors: {
+          promptGuidance: "「内心想法引导词」最多 500 字符。",
+        },
+      },
+    ];
+    for (const tc of cases) {
+      const actual = validateActionThoughtDraft(tc.input);
+      expect(actual.value, tc.name).toEqual(tc.expectedValue);
+      expect(actual.errors, tc.name).toEqual(tc.expectedErrors);
+    }
   });
 
   it("validates path-like identities", () => {
