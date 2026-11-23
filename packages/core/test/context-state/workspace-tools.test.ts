@@ -408,6 +408,8 @@ test("the management package describes the workspace tool", () => {
   assert.equal(index.kind, "index");
   if (index.kind === "index") {
     assert.match(index.quickGuide, /context__workspace/);
+    assert.match(index.quickGuide, /current-stage objective or project/);
+    assert.match(index.quickGuide, /close the workspace when that stage finishes/);
     assert.deepEqual(index.toolNames, [
       "context__workspace",
       "context__commit",
@@ -438,6 +440,7 @@ test("the tool schema accepts a representative update", () => {
 test("workspace tools declare session side effects and no permissions", () => {
   const { tool } = toolOf();
   assert.equal(tool.name, "context__workspace");
+  assert.match(tool.description, /current-stage objective or project/);
   assert.equal(tool.sideEffect, "session");
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");

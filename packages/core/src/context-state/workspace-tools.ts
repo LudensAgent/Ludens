@@ -528,7 +528,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Create, select, read, update, suspend, close, or list bounded task workspaces. Writes use expectedRevision for CAS; retries are idempotent by tool call id. Closing a workspace never completes a goal.",
+        "Create, select, read, update, suspend, close, or list bounded task workspaces. Scope each workspace to one focused current-stage objective or project rather than a whole-run roadmap; close it when that stage finishes and create the next. Writes use expectedRevision for CAS; retries are idempotent by tool call id. Closing a workspace never completes a goal.",
       parameters: workspaceParameters(limits),
       category: "memory",
       executionMode: "immediate",
@@ -815,7 +815,7 @@ export function createContextManagementPackage(): ToolPackageInput {
       ],
       quickGuide: [
         "context__workspace manages persistent task workspaces whose goal, checklist, active detour, reusable anchors, needs, constraints, and findings stay visible in the ephemeral runtime context tail without breaking prompt prefix cache.",
-        "create starts a workspace and selects it; you can set initial goal, checklist (3-6 verifiable outcomes), currentMethod, anchors (reusable checkpoints/routes), and needs (declared resource budget).",
+        "create starts a workspace and selects it; keep each workspace scoped to one focused current-stage objective or project with 3-6 near-term verifiable checklist outcomes (close the workspace when that stage finishes and create a new one for the next stage rather than packing a multi-stage or endgame roadmap into one workspace). You can also set currentMethod, anchors (reusable checkpoints/routes), and needs (declared resource budget).",
         "update requires workspaceId and expectedRevision. Use checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished checklist items or dropping an unfinished item requires revisionReason.",
         "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or checklist; clearDetour when resuming from the recorded anchor.",
         "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal. Write operations return a compact receipt; keep summary brief and avoid copying live state-snapshot coordinates or inventory into it.",
