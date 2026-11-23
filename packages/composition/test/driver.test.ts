@@ -2017,4 +2017,236 @@ describe("Session Driver", () => {
       await fx.cleanup();
     }
   });
+
+  it("schedules capped 3s follow-ups after budget_exhausted runs even without an open workspace", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly idleHeartbeatSeconds: number;
+      readonly runStatuses: readonly ("budget_exhausted" | "completed")[];
+      readonly emitWakeupFinishedAfterRun1?: boolean;
+      readonly emitToolBatchDuringRuns?: boolean;
+      readonly steps: readonly {
+        readonly advanceMs: number;
+        readonly expectedRuns: number;
+        readonly expectedNextTimerDelayMs?: number;
+      }[];
+    }> = [
+      {
+        label: "budget_exhausted caps at 2 fast 3s follow-ups then backs off to idleHeartbeatSeconds",
+        idleHeartbeatSeconds: 120,
+        runStatuses: [
+          "budget_exhausted",
+          "budget_exhausted",
+          "budget_exhausted",
+          "completed",
+        ],
+        steps: [
+          // After initial session_start hits budget_exhausted: +3s triggers follow-up #1.
+          { advanceMs: 2_999, expectedRuns: 1, expectedNextTimerDelayMs: 3_000 },
+          { advanceMs: 1, expectedRuns: 2, expectedNextTimerDelayMs: 3_000 },
+          // Follow-up #1 hit budget_exhausted: +3s triggers follow-up #2.
+          { advanceMs: 3_000, expectedRuns: 3 },
+          // Follow-up #2 hit budget_exhausted (cap reached): +3s must NOT fire again.
+          { advanceMs: 3_000, expectedRuns: 3 },
+          // Backoff interval (300s cap after 2 no-tool heartbeats) eventually fires.
+          { advanceMs: 300_000, expectedRuns: 4 },
+        ],
+      },
+      {
+        label: "budget_exhausted with tool activity still caps fast follow-ups at 2 then returns to 120s base interval",
+        idleHeartbeatSeconds: 120,
+        runStatuses: [
+          "budget_exhausted",
+          "budget_exhausted",
+          "budget_exhausted",
+          "completed",
+        ],
+        emitToolBatchDuringRuns: true,
+        steps: [
+          { advanceMs: 3_000, expectedRuns: 2, expectedNextTimerDelayMs: 3_000 },
+          { advanceMs: 3_000, expectedRuns: 3, expectedNextTimerDelayMs: 120_000 },
+          // Cap reached after 2 fast follow-ups: +3s must NOT fire again.
+          { advanceMs: 3_000, expectedRuns: 3 },
+          // Base 120s interval (not doubled because tools ran) fires at +117s.
+          { advanceMs: 117_000, expectedRuns: 4 },
+        ],
+      },
+      {
+        label: "recovering to completed resets budget follow-up state and returns to 120s idle wait",
+        idleHeartbeatSeconds: 120,
+        runStatuses: ["budget_exhausted", "completed", "completed"],
+        steps: [
+          { advanceMs: 3_000, expectedRuns: 2 },
+          // Run #2 completed cleanly: +3s must NOT fire another fast follow-up.
+          { advanceMs: 3_000, expectedRuns: 2 },
+          { advanceMs: 240_000, expectedRuns: 3 },
+        ],
+      },
+      {
+        label: "completed initial run without an open workspace still waits full idleHeartbeatSeconds",
+        idleHeartbeatSeconds: 120,
+        runStatuses: ["completed", "completed"],
+        steps: [
+          { advanceMs: 3_000, expectedRuns: 1, expectedNextTimerDelayMs: 120_000 },
+          { advanceMs: 117_000, expectedRuns: 2 },
+        ],
+      },
+      {
+        label: "idleHeartbeatSeconds=0 keeps idle heartbeat disabled even after budget_exhausted",
+        idleHeartbeatSeconds: 0,
+        runStatuses: ["budget_exhausted", "completed"],
+        steps: [{ advanceMs: 120_000, expectedRuns: 1 }],
+      },
+      {
+        label: "wakeup_run_finished clears stale budget_exhausted follow-up state",
+        idleHeartbeatSeconds: 120,
+        runStatuses: ["budget_exhausted", "completed"],
+        emitWakeupFinishedAfterRun1: true,
+        steps: [
+          { advanceMs: 3_000, expectedRuns: 1 },
+          { advanceMs: 117_000, expectedRuns: 2 },
+        ],
+      },
+    ];
+
+    for (const tc of cases) {
+      let now = 1_000;
+      let runIndex = 0;
+      const runReasons: string[] = [];
+      const timerDelays: number[] = [];
+      let observerListener:
+        | ((event: { kind: string; at: number; payload: unknown }) => void)
+        | undefined;
+      const service = {
+        async get() {
+          return {
+            sessionKey: "s-budget",
+            phase: "running",
+            briefDelivered: true,
+            updatedAt: now,
+          };
+        },
+        async spec() {
+          return {
+            driver: {
+              idleHeartbeatSeconds: tc.idleHeartbeatSeconds,
+              maxIdleHeartbeatSeconds: 300,
+            },
+            limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          };
+        },
+        async workspace() {
+          return null;
+        },
+        async driverPort() {
+          return {
+            sessionId: "ses-budget",
+            drainSignals: () => [],
+            observer: {
+              subscribe(
+                cb: (event: { kind: string; at: number; payload: unknown }) => void
+              ) {
+                observerListener = cb;
+                return () => undefined;
+              },
+            },
+            runtime: {
+              async getSessionStatus() {
+                return { activeRun: undefined, openExecutionIds: [] };
+              },
+              async getPendingEventCount() {
+                return 0;
+              },
+              async processPendingEvents() {
+                return {};
+              },
+              async run(input: { trigger: { reason?: string } }) {
+                const status = tc.runStatuses[runIndex] ?? "completed";
+                runIndex += 1;
+                runReasons.push(input.trigger.reason ?? "unknown");
+                if (tc.emitToolBatchDuringRuns) {
+                  observerListener?.({
+                    kind: "tool:batch_after",
+                    at: now,
+                    payload: {},
+                  });
+                }
+                return { status };
+              },
+            },
+          };
+        },
+        async openingRunInput() {
+          return null;
+        },
+        async markOpeningDelivered() {},
+        async recordRunFinished() {},
+        subscribeReflexTriggers() {
+          return () => undefined;
+        },
+        adapterHealth() {
+          return { state: "ready", since: 1_000 };
+        },
+      };
+      const driver = createSessionDriver({
+        service: service as never,
+        wakeups: {
+          async read() {
+            return null;
+          },
+          async clear() {},
+          subscribe() {
+            return () => undefined;
+          },
+        } as never,
+        clock: () => now,
+        timer: {
+          schedule(delayMs) {
+            timerDelays.push(delayMs);
+            return () => undefined;
+          },
+        },
+      });
+      try {
+        await driver.start("s-budget", { triggerInitialRun: true });
+        assert.equal(runIndex, 1, `${tc.label}: initial run`);
+        assert.equal(runReasons[0], "session_start", `${tc.label}: initial reason`);
+        const initialTimerDelay = timerDelays[timerDelays.length - 1];
+        if (tc.steps[0]?.expectedNextTimerDelayMs !== undefined) {
+          assert.equal(
+            initialTimerDelay,
+            tc.steps[0].expectedNextTimerDelayMs,
+            `${tc.label}: initial timer delay`
+          );
+        }
+        if (tc.emitWakeupFinishedAfterRun1) {
+          observerListener?.({
+            kind: "wakeup_run_finished",
+            at: now,
+            payload: {},
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        for (let i = 0; i < tc.steps.length; i += 1) {
+          const step = tc.steps[i]!;
+          now += step.advanceMs;
+          await driver.tick("s-budget");
+          assert.equal(
+            runIndex,
+            step.expectedRuns,
+            `${tc.label}: step ${i} (advance ${step.advanceMs}ms)`
+          );
+          if (i > 0 && step.expectedNextTimerDelayMs !== undefined) {
+            assert.equal(
+              timerDelays[timerDelays.length - 1],
+              step.expectedNextTimerDelayMs,
+              `${tc.label}: step ${i} timer delay`
+            );
+          }
+        }
+      } finally {
+        await driver.stop("s-budget");
+      }
+    }
+  });
 });

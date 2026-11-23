@@ -26,6 +26,8 @@ import type {
 const PRE_PLAN_DELAY_MS = 4_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
+/** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
+const MAX_CONSECUTIVE_BUDGET_FOLLOWUPS = 2;
 /** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
 const ACTIVE_WORKSPACE_MAX_IDLE_SECONDS = 30;
 
@@ -126,6 +128,8 @@ interface DriverSession {
   pendingContinuationWakeup: boolean;
   pendingReflexWakeup: boolean;
   consecutiveIdleHeartbeats: number;
+  lastRunBudgetExhausted: boolean;
+  consecutiveBudgetFollowups: number;
   toolBatchCount: number;
 }
 
@@ -187,6 +191,8 @@ export function createSessionDriver(
       pendingContinuationWakeup: false,
       pendingReflexWakeup: false,
       consecutiveIdleHeartbeats: 0,
+      lastRunBudgetExhausted: false,
+      consecutiveBudgetFollowups: 0,
       toolBatchCount: 0,
       tickChain: undefined,
       lastError: null,
@@ -237,6 +243,10 @@ export function createSessionDriver(
         state.lastError = null;
         state.consecutiveFailures =
           result.status === "failed" ? state.consecutiveFailures + 1 : 0;
+        state.lastRunBudgetExhausted = result.status === "budget_exhausted";
+        if (!state.lastRunBudgetExhausted) {
+          state.consecutiveBudgetFollowups = 0;
+        }
         state.lastRunEndedAt = clock();
         await options.service.recordRunFinished(sessionKey);
       } catch (error) {
@@ -537,10 +547,15 @@ export function createSessionDriver(
       (await options.service.workspace?.(sessionKey))?.lifecycle ?? null;
     const unfinishedWorkspace =
       workspaceLifecycle === "open" || workspaceLifecycle === "suspended";
-    const fastFollowupActive =
-      workspaceLifecycle === "open" &&
-      state.consecutiveIdleHeartbeats < 2 &&
+    const budgetFollowupActive =
+      state.lastRunBudgetExhausted &&
+      state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS &&
       heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
+    const fastFollowupActive =
+      (workspaceLifecycle === "open" &&
+        state.consecutiveIdleHeartbeats < 2 &&
+        heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS) ||
+      budgetFollowupActive;
     const effectiveMinWaitMs = fastFollowupActive
       ? ACTIVE_WORKSPACE_FOLLOWUP_MS
       : heartbeatSeconds * 1_000;
@@ -608,7 +623,9 @@ export function createSessionDriver(
         }),
       ],
     });
-    void runStatus;
+    if (budgetFollowupActive && runStatus === "budget_exhausted") {
+      state.consecutiveBudgetFollowups += 1;
+    }
     if (state.toolBatchCount > toolBatchesBefore) {
       // Tool activity occurred during this wakeup; keep the base heartbeat
       // interval instead of backing off an active session.
@@ -667,10 +684,13 @@ export function createSessionDriver(
     }
     const activeWorkspace =
       (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const budgetFollowupActive =
+      state.lastRunBudgetExhausted &&
+      state.consecutiveBudgetFollowups < MAX_CONSECUTIVE_BUDGET_FOLLOWUPS;
     const fastFollowupAt =
       heartbeatSeconds > 0 &&
-      activeWorkspace &&
-      state.consecutiveIdleHeartbeats < 2 &&
+      ((activeWorkspace && state.consecutiveIdleHeartbeats < 2) ||
+        budgetFollowupActive) &&
       heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
         ? (state.lastRunEndedAt ?? state.startedAt) +
           ACTIVE_WORKSPACE_FOLLOWUP_MS
@@ -781,6 +801,8 @@ export function createSessionDriver(
       state.startedAt = startedAt;
       state.nextHeartbeatAt = null;
       state.consecutiveIdleHeartbeats = 0;
+      state.lastRunBudgetExhausted = false;
+      state.consecutiveBudgetFollowups = 0;
       state.executionFirstSeen.clear();
       state.prePlannedExecutionId = null;
       state.pendingContinuationWakeup = false;
@@ -833,6 +855,8 @@ export function createSessionDriver(
         } else if (event.kind === "wakeup_run_finished") {
           state.lastRunEndedAt = clock();
           state.consecutiveIdleHeartbeats = 0;
+          state.lastRunBudgetExhausted = false;
+          state.consecutiveBudgetFollowups = 0;
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt =
             state.lastRunEndedAt + state.heartbeatIntervalMs;
@@ -910,6 +934,8 @@ export function createSessionDriver(
       state.pendingInitialRun = false;
       state.pendingContinuationWakeup = false;
       state.pendingReflexWakeup = false;
+      state.lastRunBudgetExhausted = false;
+      state.consecutiveBudgetFollowups = 0;
       state.nextHeartbeatAt = null;
       state.cancelTimer?.();
       state.cancelTimer = undefined;
