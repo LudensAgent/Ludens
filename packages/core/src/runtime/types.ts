@@ -668,6 +668,15 @@ export interface MindRuntimeRunInput {
 
   /** Caller cancellation. */
   signal?: AbortSignal;
+
+  /**
+   * Optional hook invoked once this specific Run has been accepted and
+   * installed as the Session's active Run, before the Agent Loop executes.
+   */
+  onAccepted?: (accepted: {
+    readonly turnId: TurnId;
+    readonly runId: RunId;
+  }) => void | Promise<void>;
 }
 
 export interface MindRuntimeRunResult extends AgentRunResult {

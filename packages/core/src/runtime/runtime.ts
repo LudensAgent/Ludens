@@ -516,6 +516,7 @@ interface ValidatedRunInput {
   focus: ContextFocus;
   signals: ContextSignal[];
   signal?: AbortSignal;
+  onAccepted?: (accepted: WakeupAcceptance) => void | Promise<void>;
 }
 
 /**
@@ -613,6 +614,14 @@ function validateRunInput(input: unknown): ValidatedRunInput {
     signal = input.signal;
   }
 
+  let onAccepted: ValidatedRunInput["onAccepted"];
+  if (input.onAccepted !== undefined) {
+    if (typeof input.onAccepted !== "function") {
+      throw invalidRuntimeInput("onAccepted must be a function");
+    }
+    onAccepted = input.onAccepted as ValidatedRunInput["onAccepted"];
+  }
+
   return {
     ...(input.sessionId === undefined
       ? {}
@@ -621,6 +630,7 @@ function validateRunInput(input: unknown): ValidatedRunInput {
     focus,
     signals,
     ...(signal === undefined ? {} : { signal }),
+    ...(onAccepted === undefined ? {} : { onAccepted }),
   };
 }
 
@@ -5954,6 +5964,13 @@ export function createMindRuntimeInst(
       ...(validated.signal === undefined
         ? {}
         : { signal: validated.signal }),
+      ...(validated.onAccepted === undefined
+        ? {}
+        : {
+            onRunAccepted: async (accepted) => {
+              await validated.onAccepted?.(accepted);
+            },
+          }),
     });
   };
 
