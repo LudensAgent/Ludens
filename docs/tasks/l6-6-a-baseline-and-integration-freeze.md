@@ -5,7 +5,7 @@
 | 阶段 | L6.6-A（L6.6 Integration Acceptance and Delivery 的子批次） |
 | 分支 | `dev/cability-system` |
 | 基线 HEAD | `72aadecd79f2f17affc787cdec16d4542945cb94` |
-| 日期 | 2026-11-17 22:40，Asia/Shanghai |
+| 日期 | 2026-11-17 23:25，Asia/Shanghai |
 | 证据等级 | 本批的静态/设计结论为 E0；同时执行了既有 E1 回归作为基线。未执行任何真实 Adapter、真实游戏或真实模型行为 |
 | 唯一进度入口 | `docs/tasks/l6-capability-system.md` |
 | 本批范围 | L6.6-A：基线、真实 Adapter 盘点、集成调用图、资源所有权、环境/证据/恢复方案冻结 |
@@ -33,12 +33,20 @@ BaseImplementation 身份、授权来源、真实操作集合、领域验证、�
 | 能取得可信环境身份 | **未满足**：设计已冻结；当前没有运行中的真实游戏环境，B 才能验证 |
 | 能获得真实效果/验证证据 | **未满足**：设计已冻结；当前没有真实执行，B/E4 才能验证 |
 | 真实游戏测试环境可运行，或明确阻塞 | **明确阻塞**：本机未发现可运行的 1.20.1 服务端/测试世界，详见 §4 |
-| 无第二 Runtime/Journal/Interpreter 设计 | 满足（静态扫描，见 §6.5） |
+| 无第二 Runtime/Journal/Interpreter 设计 | 满足（静态扫描，见 §6.4） |
 | L6.6 证据矩阵和批次计划冻结 | 已在唯一台账冻结（V66 矩阵与批次状态） |
+| L4 Completion Gap Matrix 建立，且 B 入口门禁明确 | 满足（F66 Review PASS，见 §3.5 与 §8.1；正式状态见台账） |
 
-**结论：L6.6-A 的审计、盘点和冻结工作已完成，但阶段退出条件因
-缺少真实 `SkillAdapterPort` 实现、可信环境身份和真实效果证据而
-Blocked。L6.6-B 不得开始；L6.6 整体不得标记 Complete。**
+**B 入口门禁（不属于 A 退出条件；正式状态见台账）**
+
+| 门禁 | 结论 |
+|---|---|
+| L4-CG-06/07 已关闭或显式接受 | **未满足**：动态 compute budget 与 mid-loop checkpoint 仍需 L4-CG；不得推给 Adapter |
+| B-prep READY | **未满足**：Adapter 包、Mineflayer 依赖、服务端/测试世界/op 权限、grant 配置待批准 |
+
+**结论：L6.6-A 的审计、盘点和冻结已完成，F66-A01--A04 已 Review PASS；A 的退出条件因缺少真实 `SkillAdapterPort` 实现、可信
+环境身份和真实效果证据而 Blocked；B 还额外受 L4-CG gate 与 B-prep
+READY 约束。L6.6-B 不得开始；L6.6 整体不得标记 Complete。**
 
 ---
 
@@ -59,7 +67,7 @@ Blocked。L6.6-B 不得开始；L6.6 整体不得标记 Complete。**
 | `npm exec -- tsc --version` | `5.9.3` |
 | `npm ls --workspaces --depth=0` | `@ludens/capabilities`、`@ludens/core`、`@ludens/execution` 三个 workspace 均解析到本地包 |
 | `npm run typecheck` | exit 0（三个 workspace 均通过） |
-| `npm test` | exit 0；分 workspace 实测 capabilities 251 pass、Core 1783 pass、execution 123 pass |
+| `npm test` | exit 0；分 workspace 实测 capabilities 251 pass、Core 1783 pass、execution 123 pass（A--F 前基线；A--F 后为 137 pass） |
 
 证据说明：静态/设计核对属于 E0；上述 `npm run typecheck`/`npm test`
 是既有行为的 E1 回归，只用于确认基线未回归，不产生新的 L6.6 功能
@@ -167,12 +175,15 @@ Execution 工具。
 | `AdapterOperationRequest/Result` | `packages/execution/src/contracts.ts:59-102` |
 | `AdapterOperationLookup` | `packages/execution/src/contracts.ts:104` |
 | `AdapterValidationRequest/Result` | `packages/execution/src/contracts.ts:110-121` |
-| `reserveEffect`/`settleEffect` | 请求类型 `packages/execution/src/contracts.ts:123-143`；Port 方法 `:180-184` |
+| `reserveEffect`/`settleEffect` | 请求类型 `packages/execution/src/contracts.ts:123-143`；Port 方法 `:186`/`:190` |
 | `BaseSkillImplementation` | `packages/execution/src/contracts.ts:146` |
-| `SkillGrantAuthority` | `packages/execution/src/contracts.ts:216` |
-| L4 Runtime | `packages/execution/src/runtime.ts:423` |
-| Material Store | `packages/execution/src/material-store.ts:609/646` |
-| ExecutionReport | `packages/execution/src/contracts.ts:262` |
+| `SkillGrantAuthority` | `packages/execution/src/contracts.ts:222` |
+| L4 Runtime | `packages/execution/src/runtime.ts:475` |
+| Material Store | `packages/execution/src/material-store.ts:668/705` |
+| ExecutionReport | `packages/execution/src/contracts.ts:268` |
+
+> 行号以整合基线 `4e1561d`（含 L4 A--F 修复）为准；L6.6-A 初稿的行号
+> 对应 A--F 前版本。语义结论不变，仅重新锚定引用位置。
 
 L4 已经具备：固定描述解释、admission、per-action grant、预算/effect
 ledger、operation identity、`prepared`/`dispatching`/`unknown` 恢复语义、
@@ -192,6 +203,36 @@ ledger、operation identity、`prepared`/`dispatching`/`unknown` 恢复语义、
 
 **结论：** Core 侧的事件身份与绑定能力已存在；尚未接入真实 Adapter
 事件源，也没有真实 sourceEpoch/sequence/gap 证据。
+
+### 3.5 L4 完整度审计与 B 前置门禁（F66-A01）
+
+L6.4/L4-I 的 `Complete` 表示 L4 合同与受控测试完成，**不等于** L4 已
+可直接承受真实 Adapter 集成。正式 L4 Completion Gap Matrix、实现/验收
+状态、disposition 和 B 入口门禁只写入唯一台账
+（`docs/tasks/l6-capability-system.md` 的 L4 Completion Gap Matrix
+小节）；本节不维护第二套状态。
+
+审计理由与关键证据：
+
+- **动态 compute budget**：`packages/execution/README.md:69-71` 明确
+  说明 compute budget 是 admission 时的固定快照，独立动态收紧 Provider
+  未实现。`L4-CG-06` 必须“实现或显式接受”，不能推给 Adapter。
+- **Mid-loop checkpoint**：`packages/execution/README.md:207-209`
+  说明未完成 iteration 可能在恢复时重复计费一次；是否可能重复派发
+  副作用需先由受控测试/代码分析判断。`L4-CG-07` 在 B 前给出结论，
+  真实 Adapter 复核在 E。
+- **真实 operation reconciliation / long-running / 独立进程恢复**：
+  目前只有受控测试；验收属于 B/E，不能据此声称 L4 已完整。
+- **Domain/semantic verification**：L4 只记录 per-base `validate`；
+  whole-skill semantic verifier 属于 D/A-G01。
+- **Effect provenance/effect undo**：不是 L4 完整度承诺；没有因果来源
+  时不得声称，属于 A-G06/F。
+
+**L4-CG 工作流（F66-A02）**：`L4-CG` 是 B 之前的独立工作流，不是重新
+实施 L4，也不是 Adapter 工作；它与 Adapter Preparation 可并行，B 必须
+等两者都通过入口门禁。B 若发现新的 L4 缺口，停止并回送 L4-CG，禁止
+用 Adapter 侧补丁掩盖执行器缺口。任何公共合同、material schema 或 P6
+status 变更仍需 AGENTS §6.1 批准与迁移方案。
 
 ---
 
@@ -442,7 +483,7 @@ B 阶段计划注册的最小 Base 操作。下表名称/版本是**候选约定
 | 操作 | 候选 implementationId | 候选版本 | 说明 |
 |---|---|---|---|
 | 观察 | `minecraft.base.observe` | `1.0.0` | 返回位置、维度、生命、背包摘要、有限范围内方块/实体；无副作用 |
-| 单次移动 | `minecraft.base.move_to` | `1.0.0` | 输入目标坐标；单次受限寻路；不挖/不搭/不跑酷；不沿路采集 |
+| 受限移动 | `minecraft.base.move_to` | `1.0.0` | 输入目标坐标；单次位移或有界寻路（B 冻结）；不挖/不搭/不跑酷；不沿路采集 |
 | 受限交互 | `minecraft.base.interact_block` | `1.0.0` | 单次 use/right-click；打开容器或激活方块；需 effect 声明与授权 |
 
 冻结规则：
@@ -476,6 +517,34 @@ B 阶段计划注册的最小 Base 操作。下表名称/版本是**候选约定
 - `validate` 的 expected/observed 必须结构化，不得仅用文本自评；
 - 真实世界效果与“程序执行完成”分开记录；literal root output 不等同于
   世界目标完成（见 §6.2）。
+
+### 5.6.1 `move_to` 原子性与副作用边界（F66-A03）
+
+`move_to` 是 **Agent 选择目标后的受限导航执行辅助**，不是策略：
+
+- 输入只包含 Agent 选择的精确目标坐标、最大距离和超时。A 冻结上限：
+  目标距离 ≤ 32 格、单次操作超时 ≤ 60 秒；B 只能在合同和运行手册中
+  收紧，不得静默放宽。模型不能提交“顺便采集/建造/战斗/探索”等扩展
+  指令。
+- 允许：移动、必要转向/观察；寻路禁止挖掘、放置方块、搭桥、跑酷；
+  不得战斗、拾取物品、打开容器、与实体交易、聊天或采集资源。
+- 如果路径必须执行禁止动作或目标不可达，返回 `rejected`/`failed`/
+  `unknown` 并附证据；不得改变已委托的目标、允许动作集合、资源投入
+  或改用禁止动作。可以在已委托目的地和允许动作范围内做局部执行细节
+  重规划（符合 ADR 0019 §2.1），但不能扩大范围或替换方法。
+- 一次 dispatch 使用一个 `operationId`；重试复用同一身份；unknown
+  不自动重派，只能经 `getOperationStatus` 对账；取消后不自动重试。
+- 副作用边界：不声明资源 effect；`consumedEffects` 不包含移动本身；
+  其他玩家/环境造成的背包或方块变化只能作为观察记录，不能归因给
+  本次操作；若 Adapter 无法确认 effect boundary，`effectsKnown=false`
+  并按 unknown/待对账处理。
+- 领域验证：最终位置在容差内、维度未变、路径未越界、未发生禁止动作；
+  无法观察位置时返回 incomplete/unknown，不得用“调用成功”代替。
+- B 可以在“单次位移”或“有界寻路”之间选择实现，但两者都必须满足
+  上述原子性/副作用边界；选择结果写入 Base Implementation 合同和
+  B 的运行手册。
+- B 必须做负向测试：超距、不可达、需要挖掘/搭桥/跑酷、取消、断线、
+  unknown 对账、意外背包/方块变化、不得自动重试或额外资源消耗。
 
 ### 5.7 Grant Authority 冻结
 
@@ -532,6 +601,31 @@ skill__result
 `GameAdapterPort.getEventSource` 不实现。不得同一 source 同时走两条
 ingress，否则会产生重复投递。
 
+**事件序列完整性保证范围（F66-A04）**
+
+Adapter 生成的 `sequence` 是 **Adapter 入站顺序**，不是服务端事件
+序列。必须区分三类丢失：
+
+1. **Adapter 自身队列/消费者丢失**：可由 `queue_dropped`/
+   `queue_coalesced` 和本地 sequence 缺口检测并记录。
+2. **Mineflayer 没有观察/没有发出事件**：Adapter 无法用本地 sequence
+   检测；只能标记事件完整性 `partial`/`unknown`，不能声称“没有发生”。
+3. **服务器实际没有产生事件**：与第 2 类在本地不可区分；不得把
+   “本地没有收到”当成“世界没有变化”的证明。
+
+Curio SSE 协议没有历史回放，也没有服务端序列；bot→mod 或 mod→观察端
+的上游丢失同样不可观察。因此：
+
+- 本地 sequence 连续只证明 Adapter 交付顺序，不证明源事件完整；
+- E4 事件证据必须声明 completeness scope（本次实际观察到的事件），
+  不得声称 exactly-once 或服务端完整；
+- 如果源不能提供稳定身份/回放，按阶段指引 §7.1 声明限制，不补造
+  历史、不把当前快照当成缺失事件；
+- 事件“不存在”不能作为 E4 证据；只能证明已观察事件及其顺序/关联；
+- 负向测试必须覆盖重复 `sourceEventId`、相同 payload 的独立观察、
+  reconnect/stale epoch、queue drop/coalesce；不得用 payload 相等
+  直接去重。
+
 ### 5.10 恢复与故障注入冻结
 
 E3/E4 恢复测试必须使用：
@@ -584,9 +678,11 @@ resolve latest、不在新环境中静默重跑；`dispatching`/`unknown` 不自
   文件增长；
 - 不能用一个短测试冒充 long-running acceptance。
 
-mid-loop checkpoint：沿用 L6.4 已知限制；B/E 必须用真实可重复测试确认
-是否只重复记账、是否可能重复派发副作用。若可能重复派发，必须先修
-operation identity/checkpoint，不能把未知副作用伪装成安全重试。
+mid-loop checkpoint：沿用 L6.4 已知限制。B 前的 `L4-CG-07` 必须用受控
+测试/代码分析判断崩溃点是否可能重复派发副作用；若可能，先修 operation
+identity/checkpoint，不能把未知副作用伪装成安全重试。若只重复计费，
+记录为明确的预算恢复限制。真实 Adapter 的重复副作用复核在 E 执行，
+不作为 B 的前置证据。
 
 ---
 
@@ -600,6 +696,8 @@ operation identity/checkpoint，不能把未知副作用伪装成安全重试。
 | A-B02 | 没有可运行的 Minecraft 1.20.1 服务端/测试世界/op 权限 | E4、Scenario E 无法执行 | 操作者/B |
 | A-B03 | 没有真实 Adapter 的事件 epoch/sequence 证据 | V66-12/14 无法完成 | L6.6-B/D |
 | A-B04 | 没有 live MindRuntime 的 L6 工具注册 | V66-06/07 未 Run | L6.6-C |
+| A-B05 | L4-CG 门禁未通过：`L4-CG-06` 动态 compute budget 与 `L4-CG-07` mid-loop checkpoint 尚未关闭/接受 | 不能在 B 中声称 L4 完整或把缺口推给 Adapter | L4-CG |
+| A-B06 | B-prep 未完成：Adapter 包、Mineflayer 依赖、真实环境/op 权限、grant 配置未批准 | B 无法开始 | 操作者/B-prep |
 
 ### 6.2 非阻塞但必须处理的集成缺口
 
@@ -651,6 +749,18 @@ operation identity/checkpoint，不能把未知副作用伪装成安全重试。
 
 这是 E0 静态结论；真实接线仍由 C 阶段验证。
 
+### 6.5 F66-A01--A04 修订记录
+
+| ID | 修订内容 | 状态 | 位置 |
+|---|---|---|---|
+| F66-A01 | 新增 L4 Completion Gap Matrix，区分实现/验收状态，并建立 B 前置门禁 | Done（Review PASS） | §3.5 / 台账 |
+| F66-A02 | 新增独立 `L4-CG` 与 `B-prep` 前置工作，调整 B 的依赖关系；B 不承担 L4 缺口修复 | Done（Review PASS） | §8.1、§9 |
+| F66-A03 | 冻结 `move_to` 的原子性、允许动作、禁止动作、取消/unknown/对账和副作用边界 | Done（Review PASS） | §5.6.1 |
+| F66-A04 | 明确 Adapter 事件序列只保证入站顺序，不保证服务端事件完整性；E4 必须声明 completeness scope | Done（Review PASS） | §5.9 |
+
+本批只做冻结/规划，不修改 L4 代码、合同或 README。`L4-CG` 的实际
+关闭或接受在 B 前置阶段执行；未通过前 B 不得开始。
+
 ---
 
 ## 7. E2/E3/E4/E5 证据计划
@@ -680,44 +790,62 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
 | L6.6-A2 | MindRuntime/P1-P2-P6-P7/Skill 桥/事件接缝审计 |
 | L6.6-A3 | 真实 Adapter/游戏环境盘点；Adapter Port/环境/授权/事件/恢复/证据计划冻结 |
 | L6.6-A4 | Review → fix → re-review；台账更新与提交 |
-| L6.6-B | Real Adapter Port & Environment（需 §9 批准） |
+| L6.6-A5 | F66-A01--A04 修订：L4 gap matrix、阶段依赖、`move_to` 边界、事件完整性范围 |
+| L4-CG | L4 Completion Audit & Gap Closure（B 前置，独立工作流） |
+| B-prep | Adapter Preparation：包/依赖/环境/批准（B 前置，可与 L4-CG 并行） |
+| L6.6-B | Real Adapter Port & Environment（需 L4-CG gate PASS + B-prep READY） |
 | L6.6-C | Live MindRuntime / P1-P2-P6-P7 |
 | L6.6-D | Semantic Verification & Bidirectional Events（A-G01 前置） |
 | L6.6-E | E3 Recovery / Long-Running / Fault Injection |
 | L6.6-F | Skill Conflict / Evolution / Real Game Acceptance（A-G02 前置） |
 | L6.6-G | Final Acceptance / Review / Delivery |
 
+### 8.1 B 入口依赖（F66-A02）
+
+```text
+L6.6-A（含 F66-A01--A04）
+  │
+  ├── L4-CG（L4 Completion Audit & Gap Closure）
+  │     ├─ L4-CG-06：动态 compute budget 实现或显式接受
+  │     ├─ L4-CG-07：受控测试/代码分析结论（真实 Adapter 复核在 E）
+  │     └─ 其余 L4-CG 行：closed/accepted/deferred-with-owner
+  │
+  └── B-prep（Adapter Preparation）
+        ├─ 新增 Adapter 包/依赖批准
+        ├─ 真实服务端/测试世界/账号/op 权限
+        ├─ grant 配置与 revocation 方式
+        └─ 最小 Base 操作集合批准
+              │
+              ▼
+         L6.6-B（仅当 L4-CG gate PASS 且 B-prep READY）
+              │
+              ▼
+         L6.6-C → D → E → F → G
+```
+
+正式 L4-CG disposition、B-prep READY 标准、B 入口门禁和批准清单只写入
+唯一台账；本节只表达依赖关系。`L4-CG` 与 `B-prep` 可在 A 冻结后并行，
+B 必须等两者都通过。B 若发现新的 L4 缺口，停止并回送 `L4-CG`；不得
+在 Adapter 中补执行器逻辑，也不得用 Fake/受控证据冒充真实验收。
+
 ---
 
-## 9. 需要批准的决策
+## 9. 批准与门禁（正式清单见台账）
 
-在进入 L6.6-B 前，负责人必须明确批准：
+进入 B 前需要负责人批准的完整清单、owner、READY 标准和 L4-CG disposition
+只写入唯一台账（“B 前置批准”和“L4-CG 门禁”小节）。本节只说明为什么
+需要这些批准：
 
-1. **新增 `packages/adapter-minecraft` 私有 workspace 包**，包括根
-   `package.json` workspaces、lockfile、包入口和测试位置；或指定其他
-   等价的游戏专属 Adapter 位置。不得把 Minecraft 逻辑放进
-   `@ludens/capabilities`/`@ludens/execution`。
-2. **加入 Mineflayer 依赖**（建议 `mineflayer@4.39.0`、
-   `mineflayer-pathfinder@2.4.5`、`vec3@0.2.0`），并确认 Node 22+ 运行。
-3. **提供真实 Minecraft 1.20.1 测试环境**：服务端、测试世界、账号、
-   op/命令权限、测试场地/物品；否则 B/E4 继续阻塞。
-4. **确认 grant 配置与 revocation 的操作方式**（本地私有配置/操作者
-   CLI），以及 A 接受的非密码学本地信任边界。
-5. **确认最小 Base 操作集合**：`observe`、`move_to`、`interact_block`
-   是否足够形成首个 Base/Derived E4；`dig_block`/`place_block`/
-   `attack_entity` 是否继续延后。
-6. **确认 A-G01/A-G02 的合同处理**：如果 D/F 必须修改
-   `TrialExecutionFact`、`skill__manage` trusted input、conflict report
-   reader 或新增 evidence store 接口，先提交最小变更、迁移/兼容和回归
-   范围，再实施。不得把模型自报 interactions 接回 `skill__manage`。
-7. **确认 L4 material schema/version 迁移**：如果恢复验收需要修改
-   material 格式，先提出迁移和向后兼容方案，不能静默改已持久化格式
-   （阶段指引 §6.4）。
-8. **确认 P6 状态集合不变**：任何 P6 status/schema 变更需要独立 ADR
-   批准（阶段指引 §11.2）；A 不提出此类变更。
+- 新增 Adapter 包与 Mineflayer 依赖会改变 workspace/lock 和包边界，
+  且不能把游戏语义放进通用包；
+- 真实服务端、测试世界、账号和 op/权限是 E4 的前提，缺一不可；
+- grant/revocation 方式决定三层授权，最小 Base 集合决定副作用边界；
+- L4 material schema/P6 status 变更涉及持久化兼容与独立 ADR，不能
+  静默修改；
+- L4-CG-06/07 必须实现或显式接受，不能推给 Adapter。
 
 未获得批准前，不得开始 L6.6-B，也不得创建 Adapter 包或修改 root
-workspace/lock。
+workspace/lock；不得以 Adapter 侧补丁掩盖 L4 缺口。
 
 ---
 
@@ -737,7 +865,8 @@ A 批次不交付：
 - E2/E3/E4/E5 运行证据；
 - B--G 的实现。
 
-**结论：L6.6-A 的审计、盘点和冻结工作完成；由于缺少真实
-`SkillAdapterPort` 实现、可运行 Minecraft 测试环境和真实效果证据，
-阶段退出条件 Blocked。L6.6-B 不得开始；L6.6 整体 Not Complete；
-E4/E5 未执行。**
+**结论：L6.6-A 的审计、盘点和冻结工作完成，F66-A01--A04 已纳入
+正式前置门禁（F66 Review PASS）；但 A 的退出条件因缺少真实 `SkillAdapterPort` 实现、
+可运行 Minecraft 测试环境和真实效果证据而 Blocked。B 还额外要求
+L4-CG gate PASS（L4-CG-06/07 关闭或接受）且 B-prep READY。L6.6 整体
+Not Complete；E4/E5 未执行。**

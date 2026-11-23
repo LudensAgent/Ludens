@@ -1,0 +1,29 @@
+{
+  "name": "@ludens/cognitive-resources",
+  "version": "0.1.0",
+  "description": "Game-agnostic cognitive and information resource contracts for the Ludens agent framework.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./contracts": "./src/contracts/index.ts",
+    "./contracts/*": "./src/contracts/*.ts",
+    "./memory": "./src/memory/index.ts",
+    "./memory-sqlite": "./src/memory/sqlite/index.ts",
+    "./memory/*": "./src/memory/*.ts",
+    "./knowledge": "./src/knowledge/index.ts",
+    "./knowledge-sqlite": "./src/knowledge/sqlite/index.ts",
+    "./knowledge-local-source": "./src/knowledge/source-reader.ts",
+    "./knowledge/*": "./src/knowledge/*.ts",
+    "./world": "./src/world/index.ts",
+    "./world-sqlite": "./src/world/sqlite/index.ts",
+    "./world/*": "./src/world/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3"
+  }
+}

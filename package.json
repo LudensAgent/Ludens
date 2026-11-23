@@ -4,6 +4,7 @@
   "type": "module",
   "workspaces": [
     "packages/capabilities",
+    "packages/cognitive-resources",
     "packages/core",
     "packages/execution"
   ],

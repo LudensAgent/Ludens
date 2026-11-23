@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 阶段 | L6 --- Capability System |
-| 当前批次 | L6.6-A Audit/Freeze Done — Exit Blocked；A Review PASS；L6.6-B Blocked（需批准与真实游戏环境） |
+| 当前批次 | L6.6-A F66-A01--A04 Done — Review PASS；L4-CG Gate Added；B Blocked（需 L4-CG gate + B-prep） |
 | 分支 | `dev/cability-system` |
 | 基线提交 | `79d325561ebb5e242576814aa4aecced5d262b3e`（L6 阶段基线） |
 | 当前 L6.6 基线 | `72aadecd79f2f17affc787cdec16d4542945cb94` |
-| 最后更新 | 2026-11-17 22:40，Asia/Shanghai |
+| 最后更新 | 2026-11-17 23:25，Asia/Shanghai |
 | 证据等级 | E0（配置、安装、静态检查、解析与类型检查）；C 另含既有行为的 E1 回归证据；D 另含 V01--V14 定向业务行为的 E1 证据；E 另含真实公共入口消费者调用的 E2 证据；L6.6-A 的静态/设计结论为 E0，另执行既有 E1 回归作为基线，B--G 未执行 |
 | 唯一进度入口 | 本文件 |
 
@@ -59,7 +59,7 @@ L6.0 子批次定义：A1 基线复现；A2 接口差异核对；A3 ADR 决策�
 | L6.3 Composition and Resolution | Complete | L3-A--F 完成；L3-B `33c1cf8`、L3-C `abfe471`、L3-D `7c8ab6d`、L3-E `bfc5e7b`、L3-F 比较器重构提交；README/台账最终文档提交以 git log 为准；code-review + codebase-design PASS；differential-review Not Run |
 | L6.4 Execution and Bidirectional Feedback | Complete | L4-A--I Complete；L4-I 完成结果读取一致性收尾（UTF-8 安全分页、cursor 绑定 report hash、`stale_cursor`；material-store 行/函数/分支 100%，仅余分支防御例外）；最终 execution 123 tests、Core 1755、capabilities 193；代码 `c37bdff`、`7dbd352`、`6abe2d1`、`041b4e7`、`d4f588b`、`c89edaa`、L4-H `1a28454`、L4-I `0ce529e`；E4/跨进程/长时间恢复转交 L6.6；文档提交以 git log 为准 |
 | L6.5 Derivation and Evolution | Implementation Complete — Pending L6.6 Integration Acceptance | A--H + F1/F2 完成并三轴 PASS；V65-10/11 Partial、V65-26 待批准，L6.6 承接真实游戏证据 |
-| L6.6 Integration Acceptance and Delivery | In Progress — A Audit/Freeze Done；Exit Blocked；A Review PASS；B Blocked | L6.6-A 完成基线、真实 Adapter 盘点、MindRuntime/P1-P2-P6-P7 接缝审计、Adapter Port/环境/授权/事件/恢复/证据计划冻结（E0 + 既有 E1 基线）；A 范围 code-review 两轴 R2 PASS；真实 `SkillAdapterPort` 实现、可信环境身份与真实效果证据缺失，A 退出条件 Blocked，B 需批准；详见 `docs/tasks/l6-6-a-baseline-and-integration-freeze.md` 与本文件 L6.6 小节 |
+| L6.6 Integration Acceptance and Delivery | In Progress — A F66 Revision Done；Review PASS；Exit Blocked；B Blocked | L6.6-A 完成基线、真实 Adapter 盘点、MindRuntime/P1-P2-P6-P7 接缝审计、Adapter Port/环境/授权/事件/恢复/证据计划冻结（E0 + 既有 E1 基线）；F66-A01--A04 增加 L4 Completion Gap Matrix、L4-CG/B-prep 依赖、`move_to` 原子性边界和事件完整性范围；基线 A 范围 code-review 两轴 R2 PASS；F66 修订 Review（R1-R5）PASS；真实 `SkillAdapterPort`、环境身份、真实效果证据和 L4-CG gate 未满足，B 阻塞；详见 `docs/tasks/l6-6-a-baseline-and-integration-freeze.md` 与本文件 L6.6 小节 |
 
 L6.0 子批次：
 
@@ -2686,7 +2686,7 @@ Registry、Journal、Executor、EventBus 或 AgentLoop。
   Registry 新增只读 `getEvidenceRecord`；Core 新增
   `./skill-management`（trusted evidence recorder + 单一
   `skill__manage`）。所有写入仍经 Registry。
-- 测试：capabilities 251 pass、Core 1783 pass、execution 123 pass；
+- 测试：capabilities 251 pass、Core 1783 pass、execution 123 pass（A--F 前基线；A--F 后为 137 pass）；
   根 `npm run typecheck` exit 0。L6.5 evolution 模块行/函数 100%，
   分支 comparison 98.25%、conflict 98.55%、derivation 96.61%、
   evidence 97.85%、lifecycle 100%、profile 99.12%、
@@ -3086,7 +3086,7 @@ Adapter，完成恢复、事件、证据和演进闭环验收。L6.6 不是重�
 L6.0--L6.5；不新建第二 Registry/Journal/Interpreter/Executor/EventBus/
 AgentLoop，不把游戏专属语义放进通用包。
 
-### L6.6 Baseline（2026-11-17 22:40，Asia/Shanghai）
+### L6.6 Baseline（2026-11-17 22:40；F66 修订 23:25，Asia/Shanghai）
 
 | 检查 | 实际结果 |
 |---|---|
@@ -3099,7 +3099,7 @@ AgentLoop，不把游戏专属语义放进通用包。
 | `node` / `npm` / `tsc` | `v24.14.1` / `10.9.0` / `5.9.3` |
 | workspaces | `@ludens/capabilities`、`@ludens/core`、`@ludens/execution` 三个本地包 |
 | `npm run typecheck` | exit 0 |
-| `npm test` | exit 0；实测 capabilities 251 pass、Core 1783 pass、execution 123 pass |
+| `npm test` | exit 0；实测 capabilities 251 pass、Core 1783 pass、execution 123 pass（A--F 前基线；A--F 后为 137 pass） |
 | L6.0--L6.3 | 均 `Complete` |
 | L6.4 | `Complete`；E4/跨进程/长时间恢复转交 L6.6 |
 | L6.5 | `Implementation Complete — Pending L6.6 Integration Acceptance` |
@@ -3114,13 +3114,28 @@ AgentLoop，不把游戏专属语义放进通用包。
 
 | 批次 | 范围 | 状态 |
 |---|---|---|
-| L6.6-A | Baseline、真实 Adapter 盘点、集成冻结、证据矩阵 | Audit/Freeze Done；Exit Blocked（真实 Adapter/环境未满足） |
-| L6.6-B | Real Adapter Port & Environment | Blocked：无 Adapter 实现、无可运行环境、需批准 |
+| L6.6-A | Baseline、真实 Adapter 盘点、集成冻结、证据矩阵 | Audit/Freeze Done；Exit Blocked（真实 Adapter/环境未满足）；B 另需 L4-CG-06/07 gate + B-prep |
+| L6.6-A5 | F66-A01--A04：L4 gap matrix、L4-CG/B-prep 依赖、`move_to` 原子性、事件完整性范围 | Done；F66 Review PASS |
+| L4-CG | L4 Completion Audit & Gap Closure：关闭或接受 L4-CG-06/07，其余行 disposition | Not Started（B 前置） |
+| B-prep | Adapter Preparation：包/依赖/环境/批准 | Not Started（B 前置；可与 L4-CG 并行） |
+| L6.6-B | Real Adapter Port & Environment | Blocked：需 L4-CG gate PASS + B-prep READY |
 | L6.6-C | Live MindRuntime / P1-P2-P6-P7 | Not Started（依赖 B） |
 | L6.6-D | Semantic Verification & Bidirectional Events | Not Started（依赖 C；A-G01 前置） |
-| L6.6-E | E3 Recovery / Long-Running / Fault Injection | Not Started（依赖 B/C） |
+| L6.6-E | E3 Recovery / Long-Running / Fault Injection | Not Started（依赖 B/C；L4-CG-07 结论） |
 | L6.6-F | Skill Conflict / Evolution / Real Game Acceptance | Not Started（依赖 D/E；A-G02 前置） |
 | L6.6-G | Final Acceptance / Review / Delivery | Not Started |
+
+B 入口依赖：
+
+```text
+L6.6-A (含 A5)
+  ├─ L4-CG (L4-CG-06/07 + dispositions) ─┐
+  └─ B-prep (approvals + environment) ───┼─► L6.6-B ─► C ─► D ─► E ─► F ─► G
+                                          ┘
+```
+
+`L4-CG` 不是 B 的子任务，也不是 Adapter 工作；B 若发现 L4 缺口必须
+回送 L4-CG，不能用 Adapter 补丁掩盖。
 
 ### L6.6-A 审计与冻结摘要
 
@@ -3169,6 +3184,58 @@ AgentLoop，不把游戏专属语义放进通用包。
 - 未发现 1.20.1 服务端、`server.properties`、测试世界或 25565 监听；
   本地 `.minecraft` 仅有 `runtime/`；真实游戏环境不可运行。
 
+**L4 Completion Gap Matrix（F66-A01；唯一状态源）**
+
+“实现状态”只描述 L4 代码合同；“验收状态”描述是否已有真实/受控证据。
+两者不可互相替代。L6.4/L4-I 的 `Complete` 表示 L4 合同与受控测试完成，
+不等于真实 Adapter 集成已验收。
+
+> 证据行号以整合基线 `4e1561d`（含 L4 A--F 修复）为准，并用函数/符号名
+> 标注；L6.6-A 初稿行号对应 A--F 前版本。语义判定不变。
+
+| ID | L4 能力 | 实现状态 | 验收状态 | 证据/限制 | 门禁归属 |
+|---|---|---|---|---|---|
+| L4-CG-01 | Schema-1 Interpreter | Implemented | Accepted（L4-C, E1） | `packages/execution/src/interpreter.ts`；仅 schema 1，更高版本 dispatch 前拒绝 | B 可依赖 |
+| L4-CG-02 | Base/Derived 共用同一 Runtime | Implemented | Not run（真实 E4） | `runtime.ts:807` `runBaseOperation`、`:1402` `runDerivedRoot`；L4-B/C | B/D |
+| L4-CG-03 | Program counter、child path、loop/depth/call 预算 | Implemented | Accepted（L4-C, E1） | `interpreter.ts:382` `interpretNode`；`runtime.ts:1443` `recordLoopIteration` | B 可依赖；mid-loop 见 L4-CG-07 |
+| L4-CG-04 | Per-action grant/revoke | Implemented | Not run（真实 revoke） | `runtime.ts:895` `grantAuthority.check`；L4-D | B/Scenario G |
+| L4-CG-05 | Effect ledger、reserve/settle | Implemented | Not run（真实预留） | `runtime.ts:972` `reserveEffect`、`:594` `settleEffects`；strict 仅在 Adapter 真实预留时 | B/D |
+| L4-CG-06 | 动态 compute budget 收紧 | Not implemented | Not accepted | `packages/execution/README.md:69-71`；compute 是 admission 固定快照；grant 可拒绝下一次动作/收窄 effect，但没有独立 Provider | **L4-CG；B 前必须实现或显式接受，不能推给 Adapter** |
+| L4-CG-07 | Mid-loop checkpoint | Limited | Not accepted | `packages/execution/README.md:207-209`；未完成 iteration 可能重复计费一次；是否可能重复副作用需先由受控测试/代码分析判断 | **L4-CG + E3；B 前给出受控测试/代码分析结论；真实 Adapter 复核在 E** |
+| L4-CG-08 | 同进程 file persistence/recovery | Implemented | Accepted（L4-G, E1/E2） | L4 material：`packages/execution/src/material-store.ts:705` `createFileExecutionMaterialStore`；P6 Journal 是独立跨层存储，不作为 L4 证据 | E3 |
+| L4-CG-09 | 独立进程恢复验收 | Implemented（file stores） | Not run | 原 executionId、no replay、unknown 保持 | E3 |
+| L4-CG-10 | 真实 Adapter operation reconciliation | Implemented（逻辑） | Not run | `runtime.ts:563` `reconcilePending`；目前仅 fake Adapter | B/E |
+| L4-CG-11 | Long-running/cancel/disconnect 验收 | Implemented（cancel 生命周期） | Not run | `runtime.ts:1902` `cancel`；long-running 在 E | E |
+| L4-CG-12 | Domain validation 与语义目标验证 | Limited | Not accepted | `runtime.ts:1183` `adapter.validate`；仅 per-base `validate`；whole-skill verifier 在 D/A-G01 | D |
+| L4-CG-13 | Result paging/授权读取 | Implemented | Accepted（L4-I） | `skill__result`；无已知缺口 | B 可依赖 |
+| L4-CG-14 | Cancellation 语义 | Implemented | Not run（真实确认） | `runtime.ts:1902` `cancel`；requested ≠ confirmed | B/E |
+
+说明：`L4-CG-15`（effect provenance/effect undo）不属于 L4 完整度行；
+它是 A-G06/F 的“无 provenance 不得声称”限制，不能作为 B 可依赖项。
+
+**L4-CG 门禁词汇与规则**
+
+- `closed`：实现并有测试/证据；`accepted`：显式接受有界限制并记录证据；
+  `deferred-with-owner`：仅用于不阻塞 B 的行，必须有 owner 和复审点。
+- B 入口要求 `L4-CG-06`、`L4-CG-07` 为 closed 或 accepted；不能
+  silent defer。`L4-CG-07` 的 B 前结论基于受控测试/代码分析；真实
+  Adapter 复核属于 E，不作为 B 的前置证据。
+- 其余行必须为 Implemented/Accepted，或通过 `deferred-with-owner` 明确
+  分配给后续批次（B/D/E/F）；deferred 行在其批次完成前不得声称完成。
+  例如 L4-CG-12 属于 D，L4-CG-10/11/14 属于 B/E。
+- `L4-CG` 是 B 之前的独立工作流：只关闭或接受 L4 自身缺口，不重新
+  实施 L4，也不是 Adapter 工作；B 发现新 L4 缺口必须回送 L4-CG。
+
+**B-prep READY 标准**
+
+`B-prep READY` 必须同时满足，owner 为操作者 + 架构负责人：
+
+1. Adapter 包与 Mineflayer 依赖已批准并加入 workspace/lock；
+2. 真实 Minecraft 1.20.1 服务端、测试世界、账号、op/命令权限可用；
+3. grant 配置与 revocation 方式已确定；
+4. 最小 Base 操作集合已批准（含 `move_to` 范围/超时）；
+5. 运维/证据导出路径和故障注入方式已记录。
+
 **冻结结论**
 
 - 真实 Adapter 建议新增私有 workspace 包
@@ -3210,8 +3277,8 @@ AgentLoop，不把游戏专属语义放进通用包。
 | 等级 | 要证明什么 | 计划证据 | 当前 |
 |---|---|---|---|
 | E2 | live MindRuntime 组合与受控执行接线 | 真实 `createMindRuntimeInst` + 受控 Adapter + 真实 Registry/L4/P6；工具注册、P2/P7、execute/status/cancel/result、cross-session、fail closed；不证明真实游戏 | Not Run；C |
-| E3 | 独立进程、持久化、重启与原 executionId 对账 | file Registry/Journal/material store + operation ledger + 独立进程故障注入；20 个边界；不重放；unknown 保持 unknown | Not Run；B/C/E |
-| E4 | 真实 Adapter 与真实游戏世界 | 真实 Base/Derived、Adapter operation/status/evidence、领域验证、真实事件、grant revoke、环境变化、恢复、冲突 | Blocked；B/D/E/F |
+| E3 | 独立进程、持久化、重启与原 executionId 对账 | file Registry/Journal/material store + operation ledger + 独立进程故障注入；20 个边界；不重放；unknown 保持 unknown；L4-CG-07 的真实 Adapter 复核与 L4-CG-09 验收 | Not Run；B/C/E |
+| E4 | 真实 Adapter 与真实游戏世界 | 真实 Base/Derived、Adapter operation/status/evidence、领域验证、真实事件（声明 completeness scope）、grant revoke、环境变化、恢复、冲突；L4-CG-06/07 已关闭/接受 | Blocked；B/D/E/F |
 | E5 | 真实 L7 模型自主行为 | 真实模型 Session + 真实 Adapter；单独记录，不能用 E4 代替 | Not Run；无样本，不在 A 声称 |
 
 E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
@@ -3229,6 +3296,11 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
    迁移/兼容和回归范围；不得把模型自报 interactions 接回工具。
 7. 若需修改 L4 material schema/version，先提交迁移与向后兼容方案。
 8. P6 status/schema 不变；任何变更需要独立 ADR 批准。
+9. 批准 L4-CG 的 B 入口门禁：L4-CG-06 动态 compute budget 必须
+   “实现或显式接受”；L4-CG-07 mid-loop checkpoint 必须用受控测试/代码分析
+   给出“只重复计费”或“可能重复副作用”的结论；不得推给 Adapter。
+10. 确认 B-prep 与 L4-CG 并行关系；B 只能在 L4-CG gate PASS 且
+    B-prep READY 后开始。
 
 **阻塞与缺口**
 
@@ -3238,6 +3310,8 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
 | A-B02 | 无可运行 Minecraft 1.20.1 服务端/测试世界/op 权限 | 操作者/B |
 | A-B03 | 无真实事件 epoch/sequence 证据 | B/D |
 | A-B04 | 无 live MindRuntime L6 工具注册 | C |
+| A-B05 | L4-CG 门禁未通过：L4-CG-06 动态 compute budget、L4-CG-07 mid-loop checkpoint 未关闭/接受 | L4-CG |
+| A-B06 | B-prep 未完成：Adapter 包、Mineflayer 依赖、真实环境/op 权限、grant 配置未批准 | 操作者/B-prep |
 | A-G01 | Trial `observed` 仍只按 output contract/literal root outputs；缺 domain validation 门控 | D |
 | A-G02 | ConflictReport 正文未持久化；`conflictReportId` caller-supplied；`skill__manage conflict` 已拒绝 payload `interactions`（`tools.ts:197-201`），但缺少 trusted composition 注入真实 observations 的路径和按 reportId 读取/校验正文的入口 | F |
 | A-G03 | `GameAdapterManifest.gameVersion` 不是可信 L4 环境 | 组合层 |
@@ -3267,8 +3341,8 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
 | V66-14 | Event Identity | PARTIAL | Core binding E1；无真实 epoch |
 | V66-15 | Event Ownership | PARTIAL | borrowed source 单测 |
 | V66-16 | E3 Recovery | NOT RUN | 无独立进程真实恢复 |
-| V66-17 | No Replay | PARTIAL | L4 受控测试 |
-| V66-18 | Long Running | NOT RUN | 无真实长时间运行 |
+| V66-17 | No Replay | PARTIAL | L4 受控测试；L4-CG-07 B 前受控结论未决，真实 Adapter 复核在 E |
+| V66-18 | Long Running | NOT RUN | 无真实长时间运行；L4-CG-06/07 前置 |
 | V66-19 | Environment/Grant Change | PARTIAL | 单测；无真实 Adapter |
 | V66-20 | Conflict Evidence | NOT RUN | A-G02 |
 | V66-21 | Conflict Regression | NOT RUN | 无真实冲突 |
@@ -3277,10 +3351,10 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
 | V66-24 | Evidence Retrieval | PARTIAL | conflict body 不可读 |
 | V66-25 | Lifecycle | PARTIAL | E1；无真实 usage |
 | V66-26 | Isolation | PARTIAL | 单测；无 live 多 Session |
-| V66-27 | Persistence | PARTIAL | FileStore E1/E2；无真实跨进程 |
+| V66-27 | Persistence | PARTIAL | FileStore E1/E2；L4-CG-09 独立进程未运行 |
 | V66-28 | Architecture | PASS（E0） | 静态扫描无重复实现 |
-| V66-29 | Tests/Types/Coverage | PARTIAL | 本批 baseline 通过；最终门禁未跑 |
-| V66-30 | Review | PARTIAL | A 范围 `code-review` Standards/Spec R2 PASS；L6.6 最终 Review 未开始；`codebase-design` 对 A 文档冻结不适用，B/C 实现时必须 |
+| V66-29 | Tests/Types/Coverage | PARTIAL | 本批 baseline 通过；L4-CG gate 与最终门禁未跑 |
+| V66-30 | Review | PARTIAL | 基线 A 范围 `code-review` Standards/Spec R2 PASS；F66 修订 R1-R5 PASS；L6.6 最终 Review 未开始；`codebase-design` 对文档冻结不适用，B/C 实现时必须 |
 | V66-31 | Delivery | PARTIAL | A 文档/台账；完整交付未完成 |
 
 不得把 PARTIAL 解释为已完成；E4/E5 均未执行。
@@ -3296,6 +3370,20 @@ E4/E5 不得互相替代；Fake Adapter 证据永远不能标为 E4。
 | R3 | `code-review` | Standards；复核 R2 nit 修复、引用、去重与最终状态 | PASS（无阻塞；1 项 nit：R2 nit 计数 6/7） | 计数改为 7；确认 `reserveEffect`/`settleEffect` 与 `resource-tools` 引用、E2-E5 去重、Review Record、状态一致 |
 | R3 | `code-review` | Spec；复核最终文档与 §8-A/§10.3/§0.2 | PASS（无实质问题；同一 nit） | 计数改为 7；确认 A 非 Complete、E2-E5 计划、L5/ADR/baseline/批准项、A-G02 与 V66-30 诚实 |
 
+#### F66 Revision Review Record
+
+| 轮次 | Skill | 轴/范围 | 结果 | 处理 |
+|---|---|---|---|---|
+| F66-R1 | `code-review` | Standards；F66-A01--A04 | Changes requested（H1 独立文档重复持有 L4-CG 状态/门禁/批准；J1 L4-CG-08 证据误引 P6 Journal；J2 L4-CG-03 与 07 重复 mid-loop；J3 L4-CG-15 超出状态分类；J4 门禁词汇/READY 标准；J5 提前 Done；J6 move_to 与 ADR 2.1 局部重规划冲突；J7 批次行遗漏 L4-CG；L4-CG-14 引用） | L4-CG 矩阵/门禁/批准归台账；修正材料 store 证据；合并 mid-loop 到 07；移除 15；定义 closed/accepted/deferred-with-owner 与 B-prep READY；改 Proposed；允许有界局部重规划；补批次行与引用 |
+| F66-R1 | `code-review` | Spec；F66-A01--A04 | Two material（A exit 与 B gate 混淆；L4-CG gate 规则排除 D 批次）+ minor overclaim | 分离 A exit/B gate；允许后续批次 deferred-with-owner；改 Proposed |
+| F66-R2 | `code-review` | Standards；复核修复 | Changes requested（残留循环 B gate；§10 “已纳入”措辞） | 移除循环行；改为“已提出，待 Review” |
+| F66-R2 | `code-review` | Spec；复核修复 | Changes requested（A exit 仍含 L4-CG；gate 规则排除 L4-CG-12；§10 overclaim） | 修正 A exit/B gate；允许 L4-CG-12 归 D；修正措辞 |
+| F66-R3 | `code-review` | Standards；复核 | Finding（L4-CG-07 要求 B 前真实 Adapter 测试，形成循环；§5.10 未同步） | B 前改为受控测试/代码分析结论；真实 Adapter 复核移 E；同步 §3.5/§5.10/§8.1/台账 |
+| F66-R3 | `code-review` | Spec；复核 | PASS（mid-loop 修复后无新缺口） | 保留 A Exit Blocked/B Not Started/E4-E5 未执行 |
+| F66-R4 | `code-review` | Standards；复核 | Finding（B 入口表仍含“真实 Adapter 与真实环境验收”循环行） | 移除该行；B gate 仅保留 L4-CG-06/07 + B-prep READY |
+| F66-R4 | `code-review` | Spec；复核 | PASS（无循环；状态诚实） | 无代码/合同变更 |
+| F66-R5 | `code-review` | Standards + Spec；最终复核 | PASS（B gate 两行、A exit/B gate 分离、状态一致、无矛盾） | 关闭 F66 修订 |
+
 ```text
 Code Review (L6.6-A)
 - Mandatory skill: mattpocock/skills / code-review（实际调用两轴 Review）
@@ -3303,19 +3391,20 @@ Code Review (L6.6-A)
 - Reason for specialized review: 本批为文档审计/冻结，无模块边界、公共接口或
   执行代码变更；codebase-design 不适用，B/C 真正实现 Adapter/组合时必须执行；
   diagnosing-bugs 不适用；differential-review 未安装，Not Run
-- Review rounds: 3（R1 Standards/Spec changes requested；R2/R3 两轴 PASS）
-- Findings fixed: R1 20 项（Standards 10、Spec 10）；R2 非阻塞 nit 7 项；
-  R3 1 项 nit
+- Review rounds: 8（基线 R1-R3；F66 修订 F66-R1-R5）
+- Findings fixed: 基线 R1 20 项 + R2 nit 7 项 + R3 1 项；F66-R1 10 项、
+  F66-R2 4 项、F66-R3 1 项、F66-R4 1 项
 - Remaining findings: none blocking；V66-30 保持 PARTIAL（L6.6 最终 Review
   未开始）
-- Final result: PASS（L6.6-A 范围）
+- Final result: PASS（L6.6-A + F66 修订范围）
 ```
 
 ### L6.6-A Result（Audit/Freeze Done；Exit Blocked）
 
 L6.6-A 的审计、盘点和冻结工作已完成，A 范围 `code-review` 两轴
-R2 PASS：基线、真实 Adapter/环境盘点、集成调用图、资源所有权、
-Adapter Port/环境/授权/事件/恢复/证据计划均已记录。但 A 的阶段退出
-条件因缺少真实 `SkillAdapterPort` 实现、可信环境身份和真实效果证据
-而 **Blocked**；真实游戏环境亦不可运行。L6.6-B 在获得批准和真实环境
-前不得开始。L6.6 整体 Not Complete；E4/E5 未执行。
+R2 PASS；F66-A01--A04 已纳入 L4 Completion Gap Matrix、`L4-CG`/
+`B-prep` 依赖、`move_to` 原子性边界和事件完整性范围（F66 Review PASS）。
+A 的阶段退出条件因缺少真实 `SkillAdapterPort` 实现、可信环境身份和
+真实效果证据而 **Blocked**；真实游戏环境亦不可运行。B 还额外要求
+L4-CG gate PASS（L4-CG-06/07 关闭或接受）且 B-prep READY。L6.6 整体
+Not Complete；E4/E5 未执行。
