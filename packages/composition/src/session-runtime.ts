@@ -924,14 +924,7 @@ export async function createSessionRuntime(
               ) {
                 const trackParts = progression.tracks
                   .slice(0, 6)
-                  .map((track) => {
-                    const next =
-                      track.nextUnreached !== undefined &&
-                      track.nextUnreached.length > 0
-                        ? ` (unreached: ${track.nextUnreached.slice(0, 2).join(", ")})`
-                        : "";
-                    return `${track.label} ${track.reached}/${track.total}${next}`;
-                  })
+                  .map((track) => `${track.label} ${track.reached}/${track.total}`)
                   .join("; ");
                 const recent =
                   progression.recentUnlocks !== undefined &&

@@ -115,6 +115,7 @@ interface DriverSession {
   executionFirstSeen: Map<string, number>;
   prePlannedExecutionId: string | null;
   pendingContinuationWakeup: boolean;
+  pendingReflexWakeup: boolean;
   consecutiveIdleHeartbeats: number;
   toolBatchCount: number;
 }
@@ -174,6 +175,7 @@ export function createSessionDriver(
       executionFirstSeen: new Map(),
       prePlannedExecutionId: null,
       pendingContinuationWakeup: false,
+      pendingReflexWakeup: false,
       consecutiveIdleHeartbeats: 0,
       toolBatchCount: 0,
       tickChain: undefined,
@@ -190,6 +192,9 @@ export function createSessionDriver(
     );
   };
 
+  const isActiveRunRaceError = (error: unknown): boolean =>
+    error instanceof Error && /already has an active run/i.test(error.message);
+
   const runOnce = async (
     sessionKey: string,
     input: MindRuntimeRunInput
@@ -198,6 +203,10 @@ export function createSessionDriver(
     const port = await options.service.driverPort(sessionKey);
     if (port === null) {
       throw new Error(`session ${sessionKey} is not running`);
+    }
+    const currentStatus = await port.runtime.getSessionStatus(port.sessionId);
+    if (currentStatus.activeRun !== undefined) {
+      return "skipped_active_run";
     }
     const now = clock();
     pruneRuns(state, now);
@@ -222,6 +231,10 @@ export function createSessionDriver(
         await options.service.recordRunFinished(sessionKey);
       } catch (error) {
         state.pendingSignals.push(...serviceSignals);
+        if (isActiveRunRaceError(error)) {
+          state.runTimestamps.pop();
+          return "skipped_active_run";
+        }
         throw error;
       }
       try {
@@ -314,6 +327,22 @@ export function createSessionDriver(
         }
       }
     }
+    if (state.pendingReflexWakeup) {
+      state.pendingReflexWakeup = false;
+      if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+        state.limited = true;
+        return;
+      }
+      state.limited = false;
+      state.consecutiveIdleHeartbeats = 0;
+      const reflexStatus = await runOnce(sessionKey, {
+        trigger: { type: "scheduled", reason: "reflex_result" },
+      });
+      if (reflexStatus === "skipped_active_run") {
+        state.pendingReflexWakeup = true;
+      }
+      return;
+    }
     if (state.pendingContinuationWakeup) {
       state.pendingContinuationWakeup = false;
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
@@ -322,9 +351,12 @@ export function createSessionDriver(
       }
       state.limited = false;
       state.consecutiveIdleHeartbeats = 0;
-      await runOnce(sessionKey, {
+      const continuationStatus = await runOnce(sessionKey, {
         trigger: { type: "scheduled", reason: "continuation_result" },
       });
+      if (continuationStatus === "skipped_active_run") {
+        state.pendingContinuationWakeup = true;
+      }
       return;
     }
     if (!record.briefDelivered) {
@@ -336,7 +368,9 @@ export function createSessionDriver(
       if (opening !== null) {
         try {
           const runStatus = await runOnce(sessionKey, opening);
-          if (
+          if (runStatus === "skipped_active_run") {
+            state.pendingSignals.push(...(opening.signals ?? []));
+          } else if (
             runStatus === "completed" ||
             runStatus === "budget_exhausted"
           ) {
@@ -371,7 +405,7 @@ export function createSessionDriver(
                 createdAt: now,
               },
             ];
-      await runOnce(sessionKey, {
+      const wakeupStatus = await runOnce(sessionKey, {
         trigger: {
           type: "scheduled",
           reason: "agent_wakeup",
@@ -379,6 +413,9 @@ export function createSessionDriver(
         },
         signals,
       });
+      if (wakeupStatus === "skipped_active_run") {
+        return;
+      }
       {
         const current = await options.wakeups.read(sessionKey);
         if (current !== null && current.id === wakeup.id) {
@@ -422,7 +459,7 @@ export function createSessionDriver(
       ) {
         state.prePlannedExecutionId = activeExecId;
         state.limited = false;
-        await runOnce(sessionKey, {
+        const prePlanStatus = await runOnce(sessionKey, {
           trigger: { type: "scheduled", reason: "pre_plan" },
           signals: [
             signal({
@@ -439,6 +476,9 @@ export function createSessionDriver(
             }),
           ],
         });
+        if (prePlanStatus === "skipped_active_run") {
+          state.prePlannedExecutionId = null;
+        }
       }
       return;
     }
@@ -860,9 +900,12 @@ export function createSessionDriver(
       if (record === null || record.phase !== "running") {
         return;
       }
-      await runOnce(sessionKey, {
+      const reflexStatus = await runOnce(sessionKey, {
         trigger: { type: "scheduled", reason: "reflex_result" },
       });
+      if (reflexStatus === "skipped_active_run") {
+        state.pendingReflexWakeup = true;
+      }
     },
     status(sessionKey) {
       const state = sessions.get(sessionKey);

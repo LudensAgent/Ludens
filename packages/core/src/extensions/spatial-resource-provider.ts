@@ -185,10 +185,12 @@ function summarizeSpatialAnchors(
   anchors: readonly SpatialAnchorFact[],
   center: readonly number[] | undefined,
   truncated: boolean,
+  header?: string,
 ): string | undefined {
   if (anchors.length === 0) return undefined;
   const lines: string[] = [
-    `remembered anchors (cross-distance, observed only, ${anchors.length}${truncated ? "+" : ""}):`,
+    header ??
+      `remembered anchors (cross-distance, observed only, ${anchors.length}${truncated ? "+" : ""}):`,
   ];
   for (const anchor of anchors) {
     let distTag = "";
@@ -359,32 +361,58 @@ export function createSpatialResourceProvider(
           let anchorSummary: string | undefined;
           if (options.facts.searchAnchors !== undefined) {
             const center = targetCenterOf(target);
+            const trimmedQuery =
+              request.query !== undefined && request.query.trim().length > 0
+                ? request.query.trim()
+                : undefined;
+            const anchorCallContext = {
+              scope: options.resourceScope,
+              spatialScope: options.scope,
+              ...(options.actorId === undefined
+                ? {}
+                : { actorId: options.actorId }),
+              signal: call.signal,
+            };
             const anchorResult = await options.facts.searchAnchors(
               {
                 scope: options.scope,
-                ...(request.query !== undefined && request.query.trim().length > 0
-                  ? { query: request.query.trim() }
-                  : {}),
+                ...(trimmedQuery === undefined ? {} : { query: trimmedQuery }),
                 ...(center === undefined ? {} : { center }),
                 limit: 24,
               },
-              {
-                scope: options.resourceScope,
-                spatialScope: options.scope,
-                ...(options.actorId === undefined
-                  ? {}
-                  : { actorId: options.actorId }),
-                signal: call.signal,
-              },
+              anchorCallContext,
             );
             if (anchorResult.truncated) {
               factsTruncated = true;
             }
-            anchorSummary = summarizeSpatialAnchors(
-              anchorResult.anchors,
-              center,
-              anchorResult.truncated,
-            );
+            if (anchorResult.anchors.length > 0 || trimmedQuery === undefined) {
+              anchorSummary = summarizeSpatialAnchors(
+                anchorResult.anchors,
+                center,
+                anchorResult.truncated,
+              );
+            } else {
+              // No anchor matched the query tokens; surface a clearly labeled
+              // unfiltered sample of remembered anchors so general queries
+              // (e.g. "surface", "tunnel", "return") still reveal known landmarks.
+              const fallbackResult = await options.facts.searchAnchors(
+                {
+                  scope: options.scope,
+                  ...(center === undefined ? {} : { center }),
+                  limit: 12,
+                },
+                anchorCallContext,
+              );
+              if (fallbackResult.truncated) {
+                factsTruncated = true;
+              }
+              anchorSummary = summarizeSpatialAnchors(
+                fallbackResult.anchors,
+                center,
+                fallbackResult.truncated,
+                `no anchors matched "${trimmedQuery}"; other remembered anchors (cross-distance, observed only, ${fallbackResult.anchors.length}${fallbackResult.truncated ? "+" : ""}):`,
+              );
+            }
           }
           const extraSections = [materialSummary, anchorSummary].filter(
             (section): section is string => section !== undefined,
