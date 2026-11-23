@@ -31,6 +31,8 @@ const STABLE_SYSTEM_PROMPT = [
   "Output rules:",
   "- Use only the tools visible in this request.",
   "- When a tool is needed, call it with exact arguments; do not invent identifiers.",
+  "- On tool-call turns, keep prose empty or to one brief sentence; save detailed explanations for final responses or when reporting uncertainty or blockers.",
+  "- Call independent read-only/lookup tools in parallel in one turn when multiple facts are needed, and use sequence tools for known ordered multi-step chains.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",

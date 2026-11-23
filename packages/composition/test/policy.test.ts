@@ -307,6 +307,16 @@ describe("createCompositionPrompts", () => {
         /^You are Ludens/,
         `${testCase.label}: omits hardcoded Ludens intro`
       );
+      assert.match(
+        first,
+        /On tool-call turns, keep prose empty or to one brief sentence/,
+        `${testCase.label}: includes concise tool-call output rule`
+      );
+      assert.match(
+        first,
+        /Call independent read-only\/lookup tools in parallel/,
+        `${testCase.label}: includes parallel lookup and sequence guidance`
+      );
     }
 
     const prompts = createCompositionPrompts();

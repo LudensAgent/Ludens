@@ -99,6 +99,12 @@ export interface ToolHandleStore {
   projectCursor(cursor: string): string;
   resolveCursor(handle: string): string | undefined;
   projectSkillRef(ref: SkillRef): string;
+  /**
+   * Resolves a Session `sk_...` handle or an unambiguous discovered readable
+   * Skill identifier (`namespace/skillId@version`, `namespace/skillId`, or bare
+   * `skillId`) back to its exact `SkillRef`, failing closed on unknown,
+   * cross-kind, evicted, or ambiguous inputs.
+   */
   resolveSkillRef(handle: string): SkillRef | undefined;
   /** Associates an already-projected Skill with its base document ref for compact recall. */
   rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void;
@@ -165,6 +171,7 @@ function createBoundedHandleMap<T>(
 ): {
   project(key: string, value: T): string;
   resolve(handle: string): T | undefined;
+  resolveUniqueMatch(predicate: (value: T) => boolean): T | undefined;
   peekHandleByKey(key: string): string | undefined;
   recentEntries(limit: number): readonly {
     readonly handle: string;
@@ -215,6 +222,28 @@ function createBoundedHandleMap<T>(
       byHandle.delete(handle);
       byHandle.set(handle, record);
       return clone(record.value);
+    },
+
+    resolveUniqueMatch(predicate: (value: T) => boolean): T | undefined {
+      let matchedHandle: string | undefined;
+      let matchedRecord: { readonly key: string; readonly value: T } | undefined;
+      for (const [handle, record] of byHandle.entries()) {
+        if (!predicate(record.value)) {
+          continue;
+        }
+        if (matchedHandle !== undefined) {
+          // Ambiguous match across live handles: fail closed.
+          return undefined;
+        }
+        matchedHandle = handle;
+        matchedRecord = record;
+      }
+      if (matchedHandle === undefined || matchedRecord === undefined) {
+        return undefined;
+      }
+      byHandle.delete(matchedHandle);
+      byHandle.set(matchedHandle, matchedRecord);
+      return clone(matchedRecord.value);
     },
 
     peekHandleByKey(key: string): string | undefined {
@@ -333,7 +362,25 @@ export function createToolHandleStore(
       return skills.project(skillRefKey(ref), ref);
     },
     resolveSkillRef(handle: string): SkillRef | undefined {
-      return isSkillHandle(handle) ? skills.resolve(handle) : undefined;
+      if (isSkillHandle(handle)) {
+        return skills.resolve(handle);
+      }
+      if (
+        handle.length === 0 ||
+        isDocumentHandle(handle) ||
+        isCursorHandle(handle)
+      ) {
+        return undefined;
+      }
+      // Allow unambiguous resolution by discovered readable Skill identifier
+      // (`namespace/skillId@version`, `namespace/skillId`, or bare `skillId`)
+      // restricted strictly to Skills already projected in this Session.
+      return skills.resolveUniqueMatch(
+        (ref) =>
+          `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
+          `${ref.namespace}/${ref.skillId}` === handle ||
+          ref.skillId === handle,
+      );
     },
     rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void {
       const normalized = baseDocumentRef(documentRef);

@@ -74,28 +74,52 @@ test("renders a bounded overview with the workspace revision", () => {
   );
 });
 
-test("bounds retained findings and keeps their evidence visible", () => {
+test("bounds retained findings, summary, checklist evidence, and uncertainties while keeping details readable", () => {
   const text = renderWorkingContextOverview(
     workspaceOf({
+      summary: "s".repeat(300),
+      checklist: [
+        {
+          id: "chk_1",
+          text: "First milestone",
+          status: "done",
+          evidence: "e".repeat(120),
+          updatedAt: 1,
+        },
+        {
+          id: "chk_2",
+          text: "Blocked item",
+          status: "blocked",
+          note: "n".repeat(120),
+          updatedAt: 1,
+        },
+      ],
       findings: Array.from({ length: 7 }, (_, index) => ({
         id: `wf_${index}`,
         statement:
-          index === 2
+          index === 4
             ? "Inferred conclusion"
             : index === 6
               ? "x".repeat(400)
               : `Conclusion ${index}`,
-        kind: index === 2 ? ("inferred" as const) : ("extracted" as const),
+        kind: index === 4 ? ("inferred" as const) : ("extracted" as const),
         evidenceRefs: [`ctx-artifact:${index}`],
         createdAt: 1,
       })),
+      pendingQueries: ["q".repeat(200)],
+      uncertainties: ["u".repeat(200)],
     })
   );
-  assert.match(text, /- \(extracted\) Conclusion 1 \[ctx-artifact:1\]/);
-  assert.match(text, /- \(inferred\) Inferred conclusion \[ctx-artifact:2\]/);
-  assert.match(text, /x{300}\.\.\./);
-  assert.match(text, /- \.\.\. 1 more finding/);
-  assert.equal(text.includes("Conclusion 0"), false);
+  assert.match(text, /- \(extracted\) Conclusion 3 \[ctx-artifact:3\]/);
+  assert.match(text, /- \(inferred\) Inferred conclusion \[ctx-artifact:4\]/);
+  assert.match(text, /x{140}\.\.\./);
+  assert.match(text, /- \.\.\. 3 more findings/);
+  assert.equal(text.includes("Conclusion 2"), false);
+  assert.match(text, /Summary: s{240}\.\.\./);
+  assert.match(text, /\(evidence: e{80}\.\.\.\)/);
+  assert.match(text, /\(n{80}\.\.\.\)/);
+  assert.match(text, /- q{140}\.\.\./);
+  assert.match(text, /- u{140}\.\.\./);
 });
 
 test("shows release-candidate findings before unrelated newest findings", () => {

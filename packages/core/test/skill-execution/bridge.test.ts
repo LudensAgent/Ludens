@@ -2308,25 +2308,45 @@ test("skill__execute and skill__sequence resolve short sk_N handles, canonicaliz
       "started execution must carry an externalExecutionId",
     );
 
-    // Retrying the same logical call with the canonical SkillRef object must
-    // reuse the exact same P6 execution (identical canonical idempotencyKey).
-    const retryCanonical = await execTool.handler(
-      { skill: REF, inputs: { target: "tree" } },
-      context(),
-    );
-    assert.equal(retryCanonical.status, "running", retryCanonical.content);
-    assert.equal(
-      retryCanonical.externalExecutionId,
-      started.externalExecutionId,
-    );
+    // Retrying the same logical call with the canonical SkillRef object OR the
+    // discovered readable Skill name must reuse the exact same P6 execution
+    // (identical canonical idempotencyKey).
+    for (const alias of [
+      REF,
+      REF.skillId,
+      `${REF.namespace}/${REF.skillId}@${REF.version}`,
+    ] as const) {
+      const retryAlias = await execTool.handler(
+        { skill: alias, inputs: { target: "tree" } },
+        context(),
+      );
+      assert.ok(
+        retryAlias.status === "running" || retryAlias.status === "completed",
+        retryAlias.content,
+      );
+      assert.equal(
+        retryAlias.externalExecutionId,
+        started.externalExecutionId,
+      );
+    }
 
-    // Confirm skill__sequence also resolves sk_N into the exact SkillRef
-    // before passing the SequencePlan to resolveSequence.
+    // Confirm skill__sequence also resolves discovered readable names into the
+    // exact SkillRef before passing the SequencePlan to resolveSequence.
     await seqTool.handler(
       {
-        steps: [{ id: "step_1", skill: handle, inputs: { target: "tree" } }],
+        steps: [{ id: "step_1", skill: REF.skillId, inputs: { target: "tree" } }],
       },
       { ...context(), toolCallId: "call-2" },
+    );
+
+    // Undiscovered readable Skill names fail closed.
+    const unknownName = execTool.validateArguments?.(
+      { skill: "undiscovered.skill", inputs: { target: "tree" } },
+      execTool,
+    );
+    assert.ok(
+      (unknownName?.length ?? 0) > 0,
+      "undiscovered readable name must fail closed",
     );
 
     // Evicting sk_1 causes subsequent handle validation to fail closed.
@@ -2340,7 +2360,7 @@ test("skill__execute and skill__sequence resolve short sk_N handles, canonicaliz
     );
     assert.ok((evictedExec?.length ?? 0) > 0, "evicted handle must fail closed");
 
-    assert.deepEqual(resolvedRefs, [REF, REF, REF]);
+    assert.deepEqual(resolvedRefs, [REF, REF, REF, REF, REF]);
   } finally {
     await value.execution.shutdown();
   }
