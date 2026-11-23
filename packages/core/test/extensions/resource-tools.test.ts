@@ -1203,6 +1203,8 @@ test("resource tools declare bounded read-only contracts", () => {
     assert.equal(tool.category.length > 0, true);
   }
   const query = registry.get("resource__query");
+  assert.match(query?.description ?? "", /knowledge \(game mechanics, rules, values, and operation manuals\)/);
+  assert.match(query?.description ?? "", /spatial/);
   const queryProperties = (
     query?.parameters as {
       properties: Record<string, Record<string, unknown>>;
