@@ -102,6 +102,12 @@ export interface EventManager {
     signal?: AbortSignal
   ): Promise<WakeupResult>;
 
+  /** Non-destructive read of pending queued events (highest urgency first). */
+  peekPending(
+    sessionId: SessionId,
+    limit?: number
+  ): Promise<MindEvent[]>;
+
   /** Non-destructive count of events still queued for this Session. */
   pendingCount(sessionId: SessionId): Promise<number>;
 
@@ -655,6 +661,14 @@ export function createEventManager(
     });
   };
 
+  const peekPending = (
+    sessionId: SessionId,
+    limit = maxEventsPerProcess
+  ): Promise<MindEvent[]> => {
+    assertNotDisposed();
+    return queue.peekBatch(sessionId, limit);
+  };
+
   const pendingCount = (sessionId: SessionId): Promise<number> =>
     queue.size(sessionId);
 
@@ -673,6 +687,7 @@ export function createEventManager(
     consume,
     process,
     wakeup,
+    peekPending,
     pendingCount,
     clearRateLimitState,
     clearSessionState,
