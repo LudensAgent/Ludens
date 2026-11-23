@@ -102,6 +102,12 @@ export function createInMemorySpatialBlueprintStore(): SpatialBlueprintStore {
   };
 }
 
+export interface SpatialBlueprintObservedCell extends SpatialCellCoord {
+  readonly status: string;
+  readonly actual: string | null;
+  readonly empty: boolean;
+}
+
 export interface BlueprintToolsOptions {
   readonly store: SpatialBlueprintStore;
   readonly sessionId?: string;
@@ -109,6 +115,15 @@ export interface BlueprintToolsOptions {
   readonly clock?: () => number;
   /** Optional observer invoked after define/delete with the latest records. */
   readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
+  /**
+   * Optional read-only provider callback that reads already-observed spatial
+   * cells covering a blueprint's bounds (plus 1-cell border) when `reconcile`
+   * omits both `observed` and `observedRegion`. Never guesses unobserved cells.
+   */
+  readonly readObservedRegion?: (
+    bounds: SpatialBlueprintBounds,
+    signal?: AbortSignal
+  ) => Promise<readonly SpatialBlueprintObservedCell[]>;
 }
 
 function cellKey(x: number, y: number, z: number): string {
@@ -882,7 +897,8 @@ function computeSolidComponents(
 function reconcileBlueprint(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
-  maxResponseBytes: number
+  maxResponseBytes: number,
+  autoObserved?: readonly SpatialBlueprintObservedCell[]
 ): ToolHandlerResult {
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
@@ -917,7 +933,36 @@ function reconcileBlueprint(
           }
           return regionMap;
         })()
-      : readObservedCells(args.observed, emptyLabels);
+      : args.observed !== undefined
+        ? readObservedCells(args.observed, emptyLabels)
+        : autoObserved !== undefined
+          ? (() => {
+              const map = new Map<string, ParsedObservedCell>();
+              for (const entry of autoObserved) {
+                const empty =
+                  entry.empty ||
+                  (entry.actual !== null && emptyLabels.has(entry.actual));
+                const key = cellKey(entry.x, entry.y, entry.z);
+                const existing = map.get(key);
+                if (
+                  existing !== undefined &&
+                  existing.status === "observed" &&
+                  entry.status !== "observed"
+                ) {
+                  continue;
+                }
+                map.set(key, {
+                  x: entry.x,
+                  y: entry.y,
+                  z: entry.z,
+                  status: entry.status,
+                  actual: entry.actual,
+                  empty,
+                });
+              }
+              return map;
+            })()
+          : readObservedCells(args.observed, emptyLabels);
   const actorPosition =
     args.actorPosition === undefined
       ? undefined
@@ -1420,7 +1465,7 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      "Declare a versioned 3D target blueprint (distinguishing solid targets from required-\"empty\" openings) and reconcile it read-only against observed world cells, returning matched/missing/misplaced/unobserved plus constructionAnalysis (readyNow, needsVantage with eye-level face visibility conditions, waitingOnBlueprint build waves, and temporarySupportCandidates for disconnected frames). Never mutates the world or queues actions.",
+      "Declare a versioned 3D spatial target blueprint (level platforms/pads, terraced or irrigated plots, structures, frames, enclosures, or ongoing site maintenance, distinguishing expected materials from required-\"empty\" clearances) and reconcile it read-only against observed world cells (omit observed/observedRegion to auto-read observed spatial memory when available, or supply fresh observed cells). Returns matched/missing/misplaced/unobserved plus constructionAnalysis (readyNow, needsVantage, waitingOnBlueprint build waves, and temporarySupportCandidates). Never mutates the world or queues actions.",
     parameters: BLUEPRINT_PLAN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -1599,7 +1644,13 @@ export function createBlueprintTools(
               },
             };
           }
-          return reconcileBlueprint(record, args, maxResponseBytes);
+          const autoObserved =
+            args.observed === undefined &&
+            args.observedRegion === undefined &&
+            options.readObservedRegion !== undefined
+              ? await options.readObservedRegion(record.bounds, context.signal)
+              : undefined;
+          return reconcileBlueprint(record, args, maxResponseBytes, autoObserved);
         }
 
         return {

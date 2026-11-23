@@ -654,4 +654,71 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
     anchorRes.entries[0]!.content,
     /\[station\] workbench @\(2,64,2\) 62m/,
   );
+
+  // Verify observed 3D flat-surface plateau + elevation summary & unmatched anchor fallback.
+  const surfaceProvider = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()),
+    scope: scope3d,
+    resourceScope: RESOURCE_SCOPE,
+    target: target3d,
+    facts: {
+      async readWindow() {
+        return {
+          snapshot: {
+            scope: scope3d,
+            revision: "r2",
+            sourceEpoch: "epoch-1",
+            elements: [
+              { partitionId: "p0", coordinates: [0, 1, 0], state: "occupied", material: "grass_block", version: "v1" },
+              { partitionId: "p0", coordinates: [1, 1, 0], state: "occupied", material: "grass_block", version: "v1" },
+              { partitionId: "p0", coordinates: [0, 1, 1], state: "occupied", material: "grass_block", version: "v1" },
+              { partitionId: "p0", coordinates: [1, 1, 1], state: "occupied", material: "dirt", version: "v1" },
+              { partitionId: "p0", coordinates: [0, 2, 0], state: "empty", version: "v1" },
+              { partitionId: "p0", coordinates: [1, 2, 0], state: "empty", version: "v1" },
+              { partitionId: "p0", coordinates: [0, 2, 1], state: "empty", version: "v1" },
+              { partitionId: "p0", coordinates: [1, 2, 1], state: "empty", version: "v1" },
+              { partitionId: "p0", coordinates: [3, 2, 3], state: "occupied", material: "stone", version: "v1" },
+              { partitionId: "p0", coordinates: [3, 3, 3], state: "empty", version: "v1" },
+            ],
+            partitions: [],
+            interfaces: [],
+            coverage: PROJECTION.coverage,
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+      async searchAnchors(query) {
+        if (query.query === "surface") {
+          return { anchors: [], truncated: false, diagnostics: DIAGNOSTICS };
+        }
+        return {
+          anchors: [
+            {
+              id: "station:0,64,0",
+              category: "station",
+              label: "crafting_table",
+              coordinates: [0, 64, 0],
+              observedAt: 10,
+              stale: false,
+            },
+          ],
+          truncated: false,
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    clock: () => 80,
+  });
+  const surfaceRes = await surfaceProvider.query(
+    { query: "surface", limit: 4 },
+    service.createCallContext(),
+  );
+  const surfaceContent = surfaceRes.entries[0]!.content;
+  assert.match(surfaceContent, /surface elevation near center \(±6\): y=1\.\.2 uneven \(2 levels, span=1\)/);
+  assert.match(surfaceContent, /observed flat surfaces \(occupied with empty above\):/);
+  assert.match(surfaceContent, /y=1 x=0\.\.1 z=0\.\.1 \(4 cells, 2x2 100% full/);
+  assert.match(surfaceContent, /no anchors matched "surface"; other remembered anchors/);
+  assert.match(surfaceContent, /\[station\] crafting_table @\(0,64,0\)/);
 });

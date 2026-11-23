@@ -56,11 +56,12 @@ export interface SpatialResourceProviderOptions {
   readonly maxContentChars?: number;
 }
 
-const DEFAULT_FACTS_MAX_CHARS = 4_000;
+const DEFAULT_FACTS_MAX_CHARS = 5_500;
 const MAX_MATCHED_MATERIALS = 8;
 const MAX_MATCHED_COORDS_PER_MATERIAL = 6;
 const MAX_SUMMARY_MATERIALS = 16;
 const MAX_SUMMARY_COORDS_PER_MATERIAL = 3;
+const MAX_FLAT_PLATEAUS = 6;
 
 interface ObservedMaterialGroup {
   readonly material: string;
@@ -179,6 +180,162 @@ function summarizeObservedMaterials(
     );
   }
   return lines.join("\n");
+}
+
+function summarizeObservedSurfaces(
+  elements: readonly SpatialElementFact[],
+  target: Extract<SpatialReadTarget, { kind: "metric-window" }>,
+): string | undefined {
+  if (target.bounds.kind !== "bounds-3d") {
+    return undefined;
+  }
+  const min = target.bounds.min;
+  const max = target.bounds.max;
+  const cx = (min[0]! + max[0]!) / 2;
+  const cy = (min[1]! + max[1]!) / 2;
+  const cz = (min[2]! + max[2]!) / 2;
+
+  const emptyKeys = new Set<string>();
+  const occupied: Array<{
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly material: string;
+  }> = [];
+  for (const element of elements) {
+    const coords = element.coordinates;
+    if (coords.length < 3) continue;
+    const x = coords[0]!;
+    const y = coords[1]!;
+    const z = coords[2]!;
+    if (element.state === "empty") {
+      emptyKeys.add(`${x},${y},${z}`);
+    } else if (element.state === "occupied" && element.material !== undefined) {
+      occupied.push({ x, y, z, material: element.material.trim() });
+    }
+  }
+  if (emptyKeys.size === 0 || occupied.length === 0) {
+    return undefined;
+  }
+
+  // Exposed horizontal surface cells: observed occupied cell with observed empty directly above.
+  const surfaceByKey = new Map<
+    string,
+    { readonly x: number; readonly y: number; readonly z: number; readonly material: string }
+  >();
+  const localElevations = new Set<number>();
+  for (const cell of occupied) {
+    if (!emptyKeys.has(`${cell.x},${cell.y + 1},${cell.z}`)) continue;
+    surfaceByKey.set(`${cell.x},${cell.y},${cell.z}`, cell);
+    if (Math.abs(cell.x - cx) <= 6 && Math.abs(cell.z - cz) <= 6) {
+      localElevations.add(cell.y);
+    }
+  }
+  if (surfaceByKey.size === 0) {
+    return undefined;
+  }
+
+  interface Plateau {
+    readonly y: number;
+    readonly count: number;
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minZ: number;
+    readonly maxZ: number;
+    readonly dist: number;
+    readonly materials: readonly string[];
+  }
+  const visited = new Set<string>();
+  const plateaus: Plateau[] = [];
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const;
+
+  for (const [startKey, startCell] of surfaceByKey) {
+    if (visited.has(startKey)) continue;
+    const queue = [startCell];
+    visited.add(startKey);
+    let minX = startCell.x;
+    let maxX = startCell.x;
+    let minZ = startCell.z;
+    let maxZ = startCell.z;
+    let minDistSq = Number.POSITIVE_INFINITY;
+    const matCounts = new Map<string, number>();
+
+    for (let head = 0; head < queue.length; head += 1) {
+      const cur = queue[head]!;
+      if (cur.x < minX) minX = cur.x;
+      if (cur.x > maxX) maxX = cur.x;
+      if (cur.z < minZ) minZ = cur.z;
+      if (cur.z > maxZ) maxZ = cur.z;
+      const dSq =
+        (cur.x - cx) * (cur.x - cx) +
+        (cur.y - cy) * (cur.y - cy) +
+        (cur.z - cz) * (cur.z - cz);
+      if (dSq < minDistSq) minDistSq = dSq;
+      if (cur.material.length > 0) {
+        matCounts.set(cur.material, (matCounts.get(cur.material) ?? 0) + 1);
+      }
+      for (const [dx, dz] of dirs) {
+        const nk = `${cur.x + dx},${cur.y},${cur.z + dz}`;
+        if (visited.has(nk)) continue;
+        const next = surfaceByKey.get(nk);
+        if (next === undefined) continue;
+        visited.add(nk);
+        queue.push(next);
+      }
+    }
+
+    const topMats = [...matCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 2)
+      .map(([name]) => name);
+    plateaus.push({
+      y: startCell.y,
+      count: queue.length,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      dist: Math.round(Math.sqrt(minDistSq)),
+      materials: topMats,
+    });
+  }
+
+  const lines: string[] = [];
+  if (localElevations.size > 0) {
+    const sortedY = [...localElevations].sort((a, b) => a - b);
+    const span = sortedY[sortedY.length - 1]! - sortedY[0]!;
+    const terrainLabel =
+      sortedY.length <= 1 ? "level" : `uneven (${sortedY.length} levels, span=${span})`;
+    lines.push(
+      `surface elevation near center (±6): y=${sortedY[0]}..${sortedY[sortedY.length - 1]} ${terrainLabel}`,
+    );
+  }
+  const rankedPlateaus = plateaus
+    .filter((p) => p.count >= 2)
+    .sort((a, b) => {
+      const scoreA = a.count * 2 - a.dist;
+      const scoreB = b.count * 2 - b.dist;
+      return scoreB - scoreA || b.count - a.count || a.dist - b.dist;
+    })
+    .slice(0, MAX_FLAT_PLATEAUS);
+  if (rankedPlateaus.length > 0) {
+    lines.push("observed flat surfaces (occupied with empty above):");
+    for (const p of rankedPlateaus) {
+      const w = p.maxX - p.minX + 1;
+      const d = p.maxZ - p.minZ + 1;
+      const fillPct = Math.round((p.count / (w * d)) * 100);
+      const mats = p.materials.length > 0 ? ` [${p.materials.join("/")}]` : "";
+      lines.push(
+        `- y=${p.y} x=${p.minX}..${p.maxX} z=${p.minZ}..${p.maxZ} (${p.count} cells, ${w}x${d} ${fillPct}% full, ${p.dist}m)${mats}`,
+      );
+    }
+  }
+  return lines.length > 0 ? lines.join("\n") : undefined;
 }
 
 function summarizeSpatialAnchors(
@@ -358,6 +515,10 @@ export function createSpatialResourceProvider(
             request.query ?? "",
             snapshotResult.snapshot.coverage.complete,
           );
+          const surfaceSummary = summarizeObservedSurfaces(
+            snapshotResult.snapshot.elements,
+            target,
+          );
           let anchorSummary: string | undefined;
           if (options.facts.searchAnchors !== undefined) {
             const center = targetCenterOf(target);
@@ -414,9 +575,11 @@ export function createSpatialResourceProvider(
               );
             }
           }
-          const extraSections = [materialSummary, anchorSummary].filter(
-            (section): section is string => section !== undefined,
-          );
+          const extraSections = [
+            surfaceSummary,
+            materialSummary,
+            anchorSummary,
+          ].filter((section): section is string => section !== undefined);
           if (extraSections.length > 0) {
             const combined = `${entry.content}\n${extraSections.join("\n")}`;
             const bounded = boundedDetail(

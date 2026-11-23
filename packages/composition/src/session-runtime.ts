@@ -799,7 +799,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For multi-cell 3D construction, frames, or hollow layouts, load the \"spatial-blueprint\" package via system_tools__load to use blueprint__plan (computes missing/misplaced cells, eye-level face visibility requirements, build-wave order, and temporary-support bridge candidates).",
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For any multi-cell spatial layout, terrain leveling pad, terraced or irrigated plot, enclosure, 3D structure, or ongoing site maintenance, load the \"spatial-blueprint\" package via system_tools__load to use blueprint__plan (declares target cells and auto-reconciles against observed spatial memory to compute missing/misplaced/unobserved diffs and build-wave order).",
       documents: [],
     },
     documents: [],
@@ -810,7 +810,7 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Plan and build 3D structures, frames, or hollow layouts: declare integer target blueprints (distinguishing solid targets from required-\"empty\" openings) and reconcile them read-only against observed world cells via blueprint__plan (including support-face visibility, build waves, and temporary-support bridge candidates).",
+        "Plan, build, and maintain multi-cell 3D spatial layouts (level pads/platforms, terraced or irrigated plots, enclosures, paths, structures, and frames): declare integer target blueprints (distinguishing expected materials from required-\"empty\" clearances) and reconcile them read-only against observed world cells via blueprint__plan (including support-face visibility, build waves, misplaced/uneven cell diffs, and temporary-support bridge candidates).",
       tags: [
         "blueprint",
         "build",
@@ -818,12 +818,15 @@ export async function createSessionRuntime(
         "structure",
         "frame",
         "layout",
+        "plot",
+        "leveling",
+        "maintenance",
         "planning",
         "spatial",
       ],
       toolNames: ["blueprint__plan"],
       quickGuide:
-        "Use blueprint__plan(operation:\"define\") with either declarative shape ({ kind:\"hollow_frame\", origin, plane:\"xy\"|\"zy\"|\"xz\", interiorWidth, interiorHeight, material, omitCorners:true|false } or { kind:\"box\", min, max, material, hollow }) or explicit cells[], then call operation:\"reconcile\" with observedRegion ({ min, max, solidCells, occludedCells? } — include supporting floor min.y-1!) or observed[] plus actorEyePosition/reachLimit to get readyNow, needsVantage, layerGuide (per-Y minEyeYForUpFace + requiredEmptyCells + temporarySupportCells), and temporarySupportCandidates. Batch multiple consecutive placements reachable from the same vantage inside one skill__sequence call instead of 1 cell per turn; omit optional support/face when the placement capability auto-selects a visible adjacent face. Call operation:\"delete\" once a blueprint is complete to clear it from the runtime tail.",
+        "Use blueprint__plan(operation:\"define\") for any multi-cell area layout, terrain leveling pad, irrigated plot, enclosure, or 3D structure: pass either declarative shape ({ kind:\"hollow_frame\", ... } or { kind:\"box\", min, max, material, hollow }) or explicit cells[] (up to 128 cells, mixing surface/ground cells, upper layer cells, and required \"empty\" clearances). Then call operation:\"reconcile\" (omit observed/observedRegion to auto-read observed spatial memory for the blueprint bounds, or pass fresh observed cells plus actorEyePosition/reachLimit) to get exact missing/misplaced/unobserved diffs, readyNow, needsVantage, layerGuide (per-Y build order), and temporarySupportCandidates. Batch multiple consecutive edits reachable from the same vantage inside skill__sequence instead of 1 cell per turn. Keep blueprints persisted when you want ongoing area maintenance, or call operation:\"delete\" once no longer needed.",
       documents: [],
     },
     documents: [],

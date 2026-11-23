@@ -42,6 +42,7 @@ import {
 import {
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
+  deriveSpatialReadLimits,
   SPATIAL_DEFAULT_LIMITS,
   type SpatialReadTarget,
   type SpatialScope,
@@ -365,6 +366,13 @@ export async function createCognitionLayer(
     );
   }
 
+  let spatialBlueprintReader:
+    | {
+        readonly bridge: ReturnType<typeof createSpatialFactsBridge>;
+        readonly scope: SpatialScope;
+        readonly limits: SpatialWorkLimits;
+      }
+    | undefined;
   if (options.spatial !== undefined && options.host.spatialFacts !== undefined) {
     const spatial = options.spatial;
     const bridge = createSpatialFactsBridge({
@@ -383,17 +391,24 @@ export async function createCognitionLayer(
       facts: bridge,
       clock,
     });
+    const resolvedScope = spatialTargetScope(options.environment, spatial);
+    const resolvedLimits = spatial.limits ?? SPATIAL_DEFAULT_LIMITS;
+    spatialBlueprintReader = {
+      bridge,
+      scope: resolvedScope,
+      limits: resolvedLimits,
+    };
     providers.push(
       createSpatialResourceProvider({
         provider: spatialProvider,
-        scope: spatialTargetScope(options.environment, spatial),
+        scope: resolvedScope,
         resourceScope: options.scope,
         target: spatial.target,
         ...(spatial.resolveTarget === undefined
           ? {}
           : { resolveTarget: spatial.resolveTarget }),
         facts: bridge,
-        limits: spatial.limits ?? SPATIAL_DEFAULT_LIMITS,
+        limits: resolvedLimits,
         clock,
       })
     );
@@ -664,6 +679,78 @@ export async function createCognitionLayer(
       hasLiveBlueprintUpdate = true;
       activeBlueprints = records;
     },
+    ...(spatialBlueprintReader === undefined
+      ? {}
+      : {
+          readObservedRegion: async (bounds, signal) => {
+            const { bridge, scope: spatialScope, limits } =
+              spatialBlueprintReader;
+            const snapshot = await bridge.readWindow(
+              {
+                scope: spatialScope,
+                target: {
+                  kind: "metric-window",
+                  bounds: {
+                    kind: "bounds-3d",
+                    frameRef: spatialScope.frameRef,
+                    min: [bounds.min.x - 1, bounds.min.y - 1, bounds.min.z - 1],
+                    max: [bounds.max.x + 1, bounds.max.y + 1, bounds.max.z + 1],
+                  },
+                },
+                fields: ["occupancy", "material"],
+                limits: deriveSpatialReadLimits(limits),
+              },
+              {
+                scope: options.scope,
+                spatialScope,
+                ...(signal === undefined ? {} : { signal }),
+              }
+            );
+            const observed: Array<{
+              readonly x: number;
+              readonly y: number;
+              readonly z: number;
+              readonly status: string;
+              readonly actual: string | null;
+              readonly empty: boolean;
+            }> = [];
+            for (const element of snapshot.snapshot.elements) {
+              if (element.coordinates.length < 3) continue;
+              const x = element.coordinates[0]!;
+              const y = element.coordinates[1]!;
+              const z = element.coordinates[2]!;
+              if (element.state === "empty") {
+                observed.push({
+                  x,
+                  y,
+                  z,
+                  status: "observed",
+                  actual: "empty",
+                  empty: true,
+                });
+              } else if (element.state === "occupied") {
+                observed.push({
+                  x,
+                  y,
+                  z,
+                  status: "observed",
+                  actual: element.material ?? null,
+                  empty: false,
+                });
+              } else if (element.state === "partial") {
+                observed.push({
+                  x,
+                  y,
+                  z,
+                  status: "stale",
+                  actual: element.material ?? null,
+                  empty: false,
+                });
+              }
+            }
+            return observed;
+          },
+        }),
   });
 
   return {
