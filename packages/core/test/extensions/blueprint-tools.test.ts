@@ -6,6 +6,7 @@ import {
   MAX_SPATIAL_BLUEPRINTS,
   createBlueprintTools,
   createInMemorySpatialBlueprintStore,
+  formatActiveBlueprintsTail,
   parseSpatialBlueprintRecord,
 } from "@ludens/core/extensions/blueprint-tools.ts";
 import type { ToolCallContext, ToolHandlerResult } from "@ludens/core/tools/types.ts";
@@ -411,5 +412,456 @@ describe("blueprint__plan", () => {
     const corruptRes = await corruptTool!.handler({ operation: "list" }, CTX);
     assert.equal(corruptRes.status, "failed");
     assert.notEqual(corruptRes.metadata?.errorCode, "invalid_arguments");
+  });
+
+  it("computes corner temporary-support candidates and eye-elevation vantage requirements for a 10-cell cornerless hollow frame", async () => {
+    const { tool } = toolWithClock();
+    // 10-cell cornerless 4x5 hollow frame in z=0 (x=0..3, y=10..14) with 2x3 required-empty opening.
+    const cells = [
+      // bottom bar (no bottom corners)
+      { x: 1, y: 10, z: 0, expect: "frame_mat" },
+      { x: 2, y: 10, z: 0, expect: "frame_mat" },
+      // left & right pillars (y=11..13)
+      { x: 0, y: 11, z: 0, expect: "frame_mat" },
+      { x: 0, y: 12, z: 0, expect: "frame_mat" },
+      { x: 0, y: 13, z: 0, expect: "frame_mat" },
+      { x: 3, y: 11, z: 0, expect: "frame_mat" },
+      { x: 3, y: 12, z: 0, expect: "frame_mat" },
+      { x: 3, y: 13, z: 0, expect: "frame_mat" },
+      // top bar (no top corners)
+      { x: 1, y: 14, z: 0, expect: "frame_mat" },
+      { x: 2, y: 14, z: 0, expect: "frame_mat" },
+      // 2x3 required-empty interior
+      { x: 1, y: 11, z: 0, expect: "empty" },
+      { x: 2, y: 11, z: 0, expect: "empty" },
+      { x: 1, y: 12, z: 0, expect: "empty" },
+      { x: 2, y: 12, z: 0, expect: "empty" },
+      { x: 1, y: 13, z: 0, expect: "empty" },
+      { x: 2, y: 13, z: 0, expect: "empty" },
+    ];
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "cornerless-frame",
+        title: "Cornerless 4x5 hollow frame",
+        cells,
+      },
+      CTX
+    );
+
+    const floorObserved = [0, 1, 2, 3].map((x) => ({
+      x,
+      y: 9,
+      z: 0,
+      actual: "ground",
+      empty: false,
+      status: "observed",
+    }));
+    const emptyFrameObserved = cells.map(({ x, y, z }) => ({
+      x,
+      y,
+      z,
+      actual: "empty",
+      empty: true,
+      status: "observed",
+    }));
+
+    const initial = parseBody<{
+      constructionAnalysis: {
+        counts: {
+          readyNow: number;
+          needsTemporarySupport: number;
+        };
+        readyNow: Array<{ x: number; y: number; z: number; face: string }>;
+        needsTemporarySupport: Array<{ x: number; y: number; z: number }>;
+        temporarySupportCandidates?: Array<{
+          x: number;
+          y: number;
+          z: number;
+          bridgesToObservedSolid: boolean;
+        }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "cornerless-frame",
+          actorEyePosition: { x: 1.5, y: 11.62, z: 2.5 },
+          reachLimit: 4.5,
+          observed: [...floorObserved, ...emptyFrameObserved],
+        },
+        CTX
+      )
+    );
+
+    assert.equal(initial.constructionAnalysis.counts.readyNow, 2);
+    assert.deepEqual(
+      initial.constructionAnalysis.readyNow.map((c) => `${c.x},${c.y},${c.face}`),
+      ["1,10,up", "2,10,up"]
+    );
+    assert.equal(initial.constructionAnalysis.counts.needsTemporarySupport, 8);
+    const candidateCoords = new Set(
+      (initial.constructionAnalysis.temporarySupportCandidates ?? []).map(
+        (c) => `${c.x},${c.y},${c.z}`
+      )
+    );
+    assert.equal(candidateCoords.has("0,10,0"), true, "must surface bottom-left corner bridge");
+    assert.equal(candidateCoords.has("3,10,0"), true, "must surface bottom-right corner bridge");
+    assert.equal(candidateCoords.has("0,14,0"), true, "must surface top-left corner bridge");
+    assert.equal(candidateCoords.has("3,14,0"), true, "must surface top-right corner bridge");
+    assert.equal(candidateCoords.has("1,11,0"), false, "must never suggest required-empty opening");
+
+    // Once bottom-left corner (0,10,0) and first left-pillar cell (0,11,0) are placed,
+    // (0,12,0) has support (0,11,0) face="up" at y=12.00 — above eye.y=11.62 -> needsVantage!
+    const withPillarBase = [
+      ...floorObserved,
+      ...emptyFrameObserved.filter((c) => !(c.x === 0 && c.y === 11 && c.z === 0)),
+      { x: 0, y: 10, z: 0, actual: "temp_block", empty: false, status: "observed" },
+      { x: 0, y: 11, z: 0, actual: "frame_mat", empty: false, status: "observed" },
+    ];
+    const lowEye = parseBody<{
+      constructionAnalysis: {
+        readyNow: Array<{ x: number; y: number; z: number }>;
+        needsVantage: Array<{
+          x: number;
+          y: number;
+          z: number;
+          requiredEyeConditions?: string[];
+        }>;
+        waitingOnBlueprint: Array<{ x: number; y: number; z: number; buildWave: number }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "cornerless-frame",
+          actorEyePosition: { x: 1.5, y: 11.62, z: 2.5 },
+          reachLimit: 4.5,
+          observed: withPillarBase,
+        },
+        CTX
+      )
+    );
+    const cell012Low = lowEye.constructionAnalysis.needsVantage.find(
+      (c) => c.x === 0 && c.y === 12 && c.z === 0
+    );
+    assert.ok(cell012Low, "(0,12,0) should require higher eye elevation from y=11.62");
+    assert.match(cell012Low.requiredEyeConditions?.[0] ?? "", /eye\.y > 12\.00/);
+    const cell013Wave = lowEye.constructionAnalysis.waitingOnBlueprint.find(
+      (c) => c.x === 0 && c.y === 13 && c.z === 0
+    );
+    assert.equal(cell013Wave?.buildWave, 2);
+
+    // Raising eye position to y=12.62 (standing 1 block higher) moves (0,12,0) into readyNow.
+    const highEye = parseBody<{
+      constructionAnalysis: {
+        readyNow: Array<{ x: number; y: number; z: number; face: string }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "cornerless-frame",
+          actorEyePosition: { x: 1.5, y: 12.62, z: 2.5 },
+          reachLimit: 4.5,
+          observed: withPillarBase,
+        },
+        CTX
+      )
+    );
+    assert.ok(
+      highEye.constructionAnalysis.readyNow.some(
+        (c) => c.x === 0 && c.y === 12 && c.z === 0 && c.face === "up"
+      ),
+      "(0,12,0) should become readyNow once eye.y > 12.00"
+    );
+  });
+
+  it("expands declarative hollow_frame shape (omitCorners:true) and reconciles compact observedRegion with per-Y layerGuide", async () => {
+    const { tool, store } = toolWithClock();
+    const defRes = parseBody<{
+      blueprint: {
+        solidCount: number;
+        emptyCount: number;
+        countsByExpect: Record<string, number>;
+        bounds: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } };
+        cells: Array<{ x: number; y: number; z: number; expect: string }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "define",
+          blueprintId: "shape-frame-1",
+          title: "Declarative 2x3 hollow frame without corners",
+          shape: {
+            kind: "hollow_frame",
+            origin: { x: 10, y: 64, z: 20 },
+            plane: "xy",
+            interiorWidth: 2,
+            interiorHeight: 3,
+            material: "frame_mat",
+            omitCorners: true,
+          },
+        },
+        CTX
+      )
+    );
+    assert.equal(defRes.blueprint.solidCount, 10);
+    assert.equal(defRes.blueprint.emptyCount, 6);
+    assert.deepEqual(defRes.blueprint.bounds, {
+      min: { x: 10, y: 64, z: 20 },
+      max: { x: 13, y: 68, z: 20 },
+    });
+
+    const rec = parseBody<{
+      counts: { matched: number; missing: number; unobserved: number };
+      constructionAnalysis: {
+        readyNow: Array<{ x: number; y: number; z: number }>;
+        temporarySupportCandidates: Array<{ x: number; y: number; z: number }>;
+        layerGuide: Array<{
+          y: number;
+          minEyeYForUpFace: number;
+          upFaceVisibleFromCurrentEye?: boolean;
+          targets: Array<{ x: number; y: number; z: number }>;
+          temporarySupportCells?: Array<{ x: number; y: number; z: number }>;
+        }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "shape-frame-1",
+          actorEyePosition: { x: 11.5, y: 65.62, z: 22.5 },
+          reachLimit: 4.5,
+          observedRegion: {
+            min: { x: 10, y: 63, z: 20 },
+            max: { x: 13, y: 68, z: 20 },
+            solidCells: [10, 11, 12, 13].map((x) => ({
+              x,
+              y: 63,
+              z: 20,
+              actual: "ground",
+            })),
+          },
+        },
+        CTX
+      )
+    );
+    assert.equal(rec.counts.matched, 6);
+    assert.equal(rec.counts.missing, 10);
+    assert.equal(rec.counts.unobserved, 0);
+    assert.deepEqual(
+      rec.constructionAnalysis.readyNow.map((c) => `${c.x},${c.y}`),
+      ["11,64", "12,64"]
+    );
+    const layer64 = rec.constructionAnalysis.layerGuide.find((l) => l.y === 64);
+    const layer65 = rec.constructionAnalysis.layerGuide.find((l) => l.y === 65) as
+      | { requiredEmptyCells?: Array<{ x: number; y: number; z: number }> }
+      | undefined;
+    const layer66 = rec.constructionAnalysis.layerGuide.find((l) => l.y === 66);
+    const layer68 = rec.constructionAnalysis.layerGuide.find((l) => l.y === 68);
+    assert.equal(layer64?.upFaceVisibleFromCurrentEye, true);
+    assert.deepEqual(
+      layer64?.temporarySupportCells?.map((c) => `${c.x},${c.y}`),
+      ["10,64", "13,64"]
+    );
+    assert.deepEqual(
+      layer65?.requiredEmptyCells?.map((c) => `${c.x},${c.y}`),
+      ["11,65", "12,65"]
+    );
+    assert.equal(layer66?.upFaceVisibleFromCurrentEye, false);
+    assert.equal(layer66?.minEyeYForUpFace, 66);
+    assert.deepEqual(
+      layer68?.temporarySupportCells?.map((c) => `${c.x},${c.y}`),
+      ["10,68", "13,68"]
+    );
+
+    // Ephemeral runtime tail projection surfaces solid, temp-bridge corners, and EMPTY interior per Y layer.
+    const stored = await store.list();
+    const tail = formatActiveBlueprintsTail(stored);
+    assert.ok(tail !== undefined);
+    assert.match(tail, /y=64.*frame_mat@\(11,64,20\),\(12,64,20\).*temp-bridge@\(10,64,20\),\(13,64,20\)/);
+    assert.match(tail, /y=65.*frame_mat@\(10,65,20\),\(13,65,20\).*EMPTY@\(11,65,20\),\(12,65,20\)/);
+    assert.match(tail, /y=68.*frame_mat@\(11,68,20\),\(12,68,20\).*temp-bridge@\(10,68,20\),\(13,68,20\)/);
+  });
+
+  it("shape box mode, validation guards, unobserved actual=null, completion note, and onChanged", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    const changeLog: number[] = [];
+    const [tool] = createBlueprintTools({
+      store,
+      sessionId: "ses_bp",
+      clock: () => 50_000,
+      onChanged: (records) => {
+        changeLog.push(records.length);
+      },
+    });
+    assert.ok(tool);
+
+    // 1. Declarative hollow box shape with interior empty cells.
+    const def = parseBody<{
+      operation: string;
+      blueprint: {
+        solidCount: number;
+        emptyCount: number;
+        cells: Array<{ x: number; y: number; z: number; expect: string }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "define",
+          blueprintId: "box-1",
+          title: "3x3x3 hollow shell",
+          shape: {
+            kind: "box",
+            min: { x: 0, y: 10, z: 0 },
+            max: { x: 2, y: 12, z: 2 },
+            material: "stone_wall",
+            hollow: true,
+            includeInteriorEmpty: true,
+          },
+        },
+        CTX
+      )
+    );
+    assert.equal(def.operation, "define");
+    assert.equal(def.blueprint.solidCount, 26);
+    assert.equal(def.blueprint.emptyCount, 1);
+    assert.equal(def.blueprint.cells.length, 27);
+    assert.deepEqual(changeLog, [1]);
+
+    // 2. Mutual exclusivity of shape and cells, plus material:"empty" rejection.
+    const bothErr = await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "bad-both",
+        title: "Both shape and cells",
+        shape: {
+          kind: "box",
+          min: { x: 0, y: 0, z: 0 },
+          max: { x: 0, y: 0, z: 0 },
+          material: "mat",
+        },
+        cells: [{ x: 0, y: 0, z: 0, expect: "mat" }],
+      },
+      CTX
+    );
+    assert.equal(bothErr.status, "failed");
+    assert.equal(bothErr.metadata?.errorCode, "invalid_arguments");
+
+    const emptyMatErr = await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "bad-mat",
+        title: "Empty material",
+        shape: {
+          kind: "box",
+          min: { x: 0, y: 0, z: 0 },
+          max: { x: 0, y: 0, z: 0 },
+          material: "empty",
+        },
+      },
+      CTX
+    );
+    assert.equal(emptyMatErr.status, "failed");
+    assert.equal(emptyMatErr.metadata?.errorCode, "invalid_arguments");
+
+    // 3. observedRegion.occludedCells marks occluded targets as unobserved and enforces MAX_OBSERVED_CELLS.
+    const occRec = parseBody<{
+      counts: { matched: number; unobserved: number; missing: number };
+      complete: boolean;
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "box-1",
+          observedRegion: {
+            min: { x: 0, y: 10, z: 0 },
+            max: { x: 2, y: 12, z: 2 },
+            occludedCells: [{ x: 1, y: 11, z: 1 }],
+          },
+        },
+        CTX
+      )
+    );
+    assert.equal(occRec.counts.unobserved, 1);
+    assert.equal(occRec.complete, false);
+
+    const tooManyOccluded = await tool.handler(
+      {
+        operation: "reconcile",
+        blueprintId: "box-1",
+        observedRegion: {
+          min: { x: 0, y: 10, z: 0 },
+          max: { x: 0, y: 10, z: 0 },
+          occludedCells: Array.from({ length: 1_025 }, (_, i) => ({
+            x: i,
+            y: 0,
+            z: 0,
+          })),
+        },
+      },
+      CTX
+    );
+    assert.equal(tooManyOccluded.status, "failed");
+    assert.equal(tooManyOccluded.metadata?.errorCode, "invalid_arguments");
+
+    // 4. An observed cell with actual:null and empty:false is unobserved and must NOT act as solid support.
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "null-actual-1",
+        title: "Single cell above null-actual neighbor",
+        cells: [{ x: 5, y: 20, z: 5, expect: "stone_wall" }],
+      },
+      CTX
+    );
+    const nullObsRec = parseBody<{
+      counts: { missing: number };
+      constructionAnalysis: {
+        readyNow: unknown[];
+        needsTemporarySupport: Array<{ x: number; y: number; z: number }>;
+      };
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "null-actual-1",
+          observed: [
+            { x: 5, y: 20, z: 5, status: "observed", actual: "empty", empty: true },
+            { x: 5, y: 19, z: 5, status: "observed", actual: null, empty: false },
+          ],
+        },
+        CTX
+      )
+    );
+    assert.equal(nullObsRec.counts.missing, 1);
+    assert.equal(nullObsRec.constructionAnalysis.readyNow.length, 0);
+    assert.equal(nullObsRec.constructionAnalysis.needsTemporarySupport.length, 1);
+
+    // 5. Reconcile complete === true includes completion note; delete fires onChanged.
+    const completeRec = parseBody<{
+      complete: boolean;
+      note?: string;
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "null-actual-1",
+          observed: [
+            { x: 5, y: 20, z: 5, status: "observed", actual: "stone_wall" },
+          ],
+        },
+        CTX
+      )
+    );
+    assert.equal(completeRec.complete, true);
+    assert.match(completeRec.note ?? "", /operation:"delete"/);
+
+    await tool.handler(
+      { operation: "delete", blueprintId: "null-actual-1" },
+      CTX
+    );
+    assert.deepEqual(changeLog, [1, 2, 1]);
   });
 });

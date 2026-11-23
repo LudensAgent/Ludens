@@ -327,6 +327,120 @@ test("a failed step stops later steps and reports untried paths", async () => {
   await runtime.shutdown();
 });
 
+test("multi-step sequence terminal summary lists prior completed steps when a later step fails and lists all steps on completion", async () => {
+  let calls = 0;
+  const ir = document(sequence(call("s1"), call("s2")));
+  const { runtime, executionId } = await executeDerived(ir, {
+    adapterOptions: {
+      invoke: async (request) => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ...completedResult(request.operationId),
+            summary: "placed cell (1,64,2)",
+          };
+        }
+        return {
+          operationId: request.operationId,
+          status: "failed",
+          summary: "second step rejected",
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+          error: { code: "support_face_not_visible", message: "second step rejected" },
+        };
+      },
+    },
+  });
+  const failedStatus = await waitForStatus(runtime, executionId, "failed");
+  assert.match(
+    failedStatus?.summary ?? "",
+    /completed 1 prior step\(s\) before stopping: \[s1: placed cell \(1,64,2\)\]/
+  );
+  await runtime.shutdown();
+
+  let okCalls = 0;
+  const okRun = await executeDerived(ir, {
+    adapterOptions: {
+      invoke: async (request) => {
+        okCalls += 1;
+        return {
+          ...completedResult(request.operationId),
+          summary: `step ${okCalls} done`,
+        };
+      },
+    },
+  });
+  const okStatus = await waitForStatus(okRun.runtime, okRun.executionId, "completed");
+  assert.match(
+    okStatus?.summary ?? "",
+    /steps \(2\): \[s1: step 1 done; s2: step 2 done\]/
+  );
+  await okRun.runtime.shutdown();
+
+  // Cancelling between steps (after s1 and s2 complete, before s3 dispatches)
+  // must report all 2 completed steps without undercounting or duplicating s2.
+  const ir3 = document(sequence(call("s1"), call("s2"), call("s3")));
+  let cancelCalls = 0;
+  let releaseS2!: () => void;
+  const s2Entered = new Promise<void>((resolve) => {
+    releaseS2 = resolve;
+  });
+  let finishS2!: () => void;
+  const s2Gate = new Promise<void>((resolve) => {
+    finishS2 = resolve;
+  });
+  const cancelledRun = await executeDerived(ir3, {
+    adapterOptions: {
+      invoke: async (request) => {
+        cancelCalls += 1;
+        if (cancelCalls === 1) {
+          return {
+            ...completedResult(request.operationId),
+            summary: "placed cell (1,64,2)",
+          };
+        }
+        if (cancelCalls === 2) {
+          releaseS2();
+          await s2Gate;
+          return {
+            ...completedResult(request.operationId),
+            summary: "placed cell (2,64,2)",
+          };
+        }
+        return {
+          ...completedResult(request.operationId),
+          summary: "should not dispatch",
+        };
+      },
+    },
+  });
+  await s2Entered;
+  const cancelRes = await cancelledRun.runtime.cancel(
+    cancelledRun.executionId,
+    { requestId: "cancel-between-steps", reason: "stop after s2" },
+  );
+  assert.equal(cancelRes.kind, "requested");
+  finishS2();
+  const cancelledStatus = await waitForStatus(
+    cancelledRun.runtime,
+    cancelledRun.executionId,
+    "cancelled",
+  );
+  assert.equal(cancelCalls, 2);
+  assert.match(
+    cancelledStatus?.summary ?? "",
+    /completed 2 prior step\(s\) before stopping: \[s1: placed cell \(1,64,2\); s2: placed cell \(2,64,2\)\]/
+  );
+  // Ensure s2's summary is not duplicated after the bracketed list.
+  assert.equal(
+    (cancelledStatus?.summary ?? "").match(/placed cell \(2,64,2\)/g)?.length,
+    1
+  );
+  await cancelledRun.runtime.shutdown();
+});
+
 test("a false precondition stops the remaining sequence", async () => {
   const ir = document(
     sequence(
