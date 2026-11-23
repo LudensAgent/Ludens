@@ -12,6 +12,7 @@ import {
   DEFAULT_IDEMPOTENCY_MAX_ENTRIES,
   DEFAULT_IDEMPOTENCY_TTL_MS,
   DEFAULT_MAX_BODY_BYTES,
+  DEFAULT_WORLD_GENERATION,
   loadControlPlaneConfig,
 } from "@ludens/control-plane/config";
 
@@ -42,6 +43,7 @@ describe("control-plane configuration", () => {
     assert.equal(config.idempotencyTtlMs, DEFAULT_IDEMPOTENCY_TTL_MS);
     assert.equal(config.idempotencyMaxEntries, DEFAULT_IDEMPOTENCY_MAX_ENTRIES);
     assert.equal(config.auditMaxBytes, DEFAULT_AUDIT_MAX_BYTES);
+    assert.equal(config.worldGeneration, DEFAULT_WORLD_GENERATION);
     assert.deepEqual(warnings, []);
   });
 
@@ -98,6 +100,25 @@ describe("control-plane configuration", () => {
     });
     assert.equal(explicit.config.port, 8003);
     assert.equal(explicit.config.host, "127.0.0.4");
+  });
+
+  it("reads an operator-declared world generation", async () => {
+    const fromEnv = await loadControlPlaneConfig({
+      ...DATA,
+      env: { LUDENS_WORLD_GENERATION: "save-2026-11" },
+    });
+    assert.equal(fromEnv.config.worldGeneration, "save-2026-11");
+    const fromFile = await loadControlPlaneConfig({
+      ...DATA,
+      readFile: async () => JSON.stringify({ worldGeneration: "rollback-2" }),
+    });
+    assert.equal(fromFile.config.worldGeneration, "rollback-2");
+    const explicit = await loadControlPlaneConfig({
+      ...DATA,
+      worldGeneration: "operator-declared",
+      env: { LUDENS_WORLD_GENERATION: "ignored" },
+    });
+    assert.equal(explicit.config.worldGeneration, "operator-declared");
   });
 
   it("accepts numeric limits from the environment", async () => {
@@ -208,6 +229,10 @@ describe("control-plane configuration", () => {
     {
       name: "empty host",
       input: { ...DATA, host: "  " },
+    },
+    {
+      name: "empty world generation",
+      input: { ...DATA, worldGeneration: "  " },
     },
   ];
 

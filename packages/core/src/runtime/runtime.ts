@@ -5416,10 +5416,60 @@ export function createMindRuntimeInst(
                   composition.adapterInitialContextAt ??
                   composition.session.createdAt,
               };
-        const signals =
-          initialSignal === undefined
-            ? [...input.signals]
-            : [initialSignal, ...input.signals];
+        // Dynamic observations are read from already-completed in-memory
+        // facts once per Run. Manual runs, Driver runs, and P5 wakeup runs all
+        // pass through this seam. A failing source is reported and skipped; it
+        // never blocks the Run.
+        const reportObservationError = (error: unknown): void => {
+          try {
+            options.events?.onError?.(error, {
+              kind: "run_observations",
+              sessionId: input.sessionId,
+            });
+          } catch {
+            // Diagnostics must not change the Run outcome.
+          }
+        };
+        const observationSource = options.runObservations;
+        const observedSignals: ContextSignal[] =
+          observationSource === undefined
+            ? []
+            : (() => {
+                try {
+                  return observationSource.read({
+                    sessionId: input.sessionId,
+                  }).flatMap((value, index) => {
+                    try {
+                      return [
+                        parseContextSignal(
+                          value,
+                          `runObservations[${index}]`
+                        ),
+                      ];
+                    } catch (error) {
+                      reportObservationError(error);
+                      return [];
+                    }
+                  });
+                } catch (error) {
+                  reportObservationError(error);
+                  return [];
+                }
+              })();
+        const mergedSignals: ContextSignal[] = [
+          ...(initialSignal === undefined ? [] : [initialSignal]),
+          ...input.signals,
+        ];
+        const presentSignalIds = new Set(
+          mergedSignals.map((signal) => signal.id)
+        );
+        for (const signal of observedSignals) {
+          // One piece of evidence must not appear twice in the same request.
+          if (presentSignalIds.has(signal.id)) continue;
+          presentSignalIds.add(signal.id);
+          mergedSignals.push(signal);
+        }
+        const signals = mergedSignals;
         const requestBuilder = createContextAgentRequestBuilder({
           engine: composition.engine,
           model: profile.model,
