@@ -44,7 +44,10 @@ import { createDistillationTool } from "@ludens/core/context-state/distillation-
 import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
 import { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
 import { buildProjectionPlan } from "@ludens/core/runtime/projection-plan.ts";
-import { mergeWorkingContextFocus } from "@ludens/core/context-state/workspace-overview.ts";
+import {
+  mergeWorkingContextFocus,
+  type WorkspaceRuntimeFacts,
+} from "@ludens/core/context-state/workspace-overview.ts";
 import {
   createFencedWorkingContextStore,
   createInMemoryWorkingContextPersistence,
@@ -141,7 +144,7 @@ import {
   createSkillUsageLedger,
   type SkillUsageLedger,
 } from "@ludens/core/extensions/skill-usage.ts";
-import { readStateSnapshotSignal } from "@ludens/core/extensions/state-snapshot.ts";
+import { readStateSnapshotWithFacts } from "@ludens/core/extensions/state-snapshot.ts";
 import { deriveExecutionBindingKey } from "@ludens/core/extensions/validation.ts";
 import { createHookManager } from "@ludens/core/hooks/manager.ts";
 import type { HookManager } from "@ludens/core/hooks/types.ts";
@@ -5580,6 +5583,7 @@ export function createMindRuntimeInst(
             return [];
           }
         };
+        let latestWorkspaceRuntimeFacts: WorkspaceRuntimeFacts | undefined;
         const requestBuilder = createContextAgentRequestBuilder({
           engine: composition.engine,
           model: profile.model,
@@ -5598,10 +5602,12 @@ export function createMindRuntimeInst(
               : mergeWorkingContextFocus(
                   base,
                   active,
-                  composition.workspace.limits
+                  composition.workspace.limits,
+                  latestWorkspaceRuntimeFacts
                 );
           },
           signals: async (resolution) => {
+            latestWorkspaceRuntimeFacts = undefined;
             const mergedSignals: ContextSignal[] = [...baseSignals];
             const presentSignalIds = new Set(
               mergedSignals.map((signal) => signal.id)
@@ -5626,7 +5632,7 @@ export function createMindRuntimeInst(
                 .map((entry) => entry.ref)
             );
             const snapshotOptions = options.stateSnapshot;
-            const snapshot = await readStateSnapshotSignal({
+            const snapshotResult = await readStateSnapshotWithFacts({
               service: composition.extensions ?? undefined,
               executions: async () => {
                 const refs = await options.storage.read(async (stores) =>
@@ -5676,6 +5682,8 @@ export function createMindRuntimeInst(
                 ? {}
                 : { signal: resolution.signal }),
             });
+            latestWorkspaceRuntimeFacts = snapshotResult.runtimeFacts;
+            const snapshot = snapshotResult.signal;
             return [
               ...mergedSignals,
               ...(usage === undefined ? [] : [usage]),

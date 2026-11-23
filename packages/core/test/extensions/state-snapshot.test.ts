@@ -12,7 +12,9 @@ import {
   STATE_SNAPSHOT_MAX_TOKENS,
   STATE_SNAPSHOT_MAX_VALUE_CHARS,
   createStateSnapshotSignal,
+  extractWorkspaceRuntimeFacts,
   readStateSnapshotSignal,
+  readStateSnapshotWithFacts,
 } from "@ludens/core/extensions/state-snapshot.ts";
 import type { ExecutionRef } from "@ludens/core/session/types.ts";
 
@@ -658,4 +660,51 @@ test("reader filters worldState by declared fields and handles truncated selfSub
       assert.match(summary, pattern, item.name);
     }
   }
+});
+
+test("readStateSnapshotWithFacts extracts self position and asset counts without a second query", async () => {
+  let queryCount = 0;
+  const declaration: StateSnapshotDeclaration = {
+    selfSubject: SELF,
+    fields: {
+      position: "self.position",
+      inventory: "inventory.summary",
+    },
+  };
+  const entries = [
+    fact(SELF, "self.position", '{"x":-539.5,"y":67,"z":133.5}'),
+    fact(
+      SELF,
+      "inventory.summary",
+      "iron_pickaxe x1 (240/250) [s36], torch x12 [s37] (34 empty, e.g. s9,s10)"
+    ),
+    fact(
+      { kind: "entity", id: "other:9" },
+      "self.position",
+      '{"x":999,"y":999,"z":999}'
+    ),
+  ];
+  const { signal, runtimeFacts } = await readStateSnapshotWithFacts({
+    service: service(async () => {
+      queryCount += 1;
+      return {
+        entries,
+        references: [],
+        completeness: "complete",
+        issues: [],
+        truncated: false,
+      };
+    }),
+    declaration,
+    online: async () => true,
+    executions: async () => [],
+    now: 2_000,
+  });
+
+  assert.equal(queryCount, 1);
+  assert.ok(signal !== undefined);
+  assert.deepEqual(runtimeFacts?.currentPosition, [-539.5, 67, 133.5]);
+  assert.equal(runtimeFacts?.assetCounts?.get("iron_pickaxe"), 1);
+  assert.equal(runtimeFacts?.assetCounts?.get("torch"), 12);
+  assert.equal(extractWorkspaceRuntimeFacts(entries, undefined), undefined);
 });

@@ -10,6 +10,232 @@ const MAX_OVERVIEW_FINDINGS = 6;
 const MAX_OVERVIEW_FINDING_CHARS = 300;
 
 /**
+ * Optional read-only runtime facts observed for the current model call.
+ * Used strictly for factual arithmetic (anchor distance and declared-need
+ * inventory comparison); never creates goals, tasks, or strategies.
+ */
+export interface WorkspaceRuntimeFacts {
+  readonly assetCounts?: ReadonlyMap<string, number>;
+  readonly currentPosition?: readonly [number, number, number];
+}
+
+const LABELED_COORD_RE =
+  /\bx\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+y\s*[:=]\s*(-?\d+(?:\.\d+)?)\b[\s,;]+z\s*[:=]\s*(-?\d+(?:\.\d+)?)\b/i;
+const TUPLE_COORD_RE =
+  /\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?/;
+
+/**
+ * Parses a 3D coordinate triple from JSON (`{"x":..,"y":..,"z":..}`),
+ * labeled text (`x=1, y=2, z=3`), or a tuple (`(1, 2, 3)` / `1,2,3`).
+ * Returns `undefined` when no finite 3D coordinate is present.
+ */
+export function parsePosition3D(
+  text: string
+): readonly [number, number, number] | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const braceStart = trimmed.indexOf("{");
+  const braceEnd = trimmed.lastIndexOf("}");
+  if (braceStart !== -1 && braceEnd > braceStart) {
+    try {
+      const parsed: unknown = JSON.parse(
+        trimmed.slice(braceStart, braceEnd + 1)
+      );
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed)
+      ) {
+        const record = parsed as Record<string, unknown>;
+        if (
+          typeof record.x === "number" &&
+          Number.isFinite(record.x) &&
+          typeof record.y === "number" &&
+          Number.isFinite(record.y) &&
+          typeof record.z === "number" &&
+          Number.isFinite(record.z)
+        ) {
+          return [record.x, record.y, record.z];
+        }
+      }
+    } catch {
+      // Fall through to text coordinate parsers.
+    }
+  }
+  const labeled = LABELED_COORD_RE.exec(trimmed);
+  if (labeled !== null) {
+    const x = Number(labeled[1]);
+    const y = Number(labeled[2]);
+    const z = Number(labeled[3]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      return [x, y, z];
+    }
+  }
+  const tuple = TUPLE_COORD_RE.exec(trimmed);
+  if (tuple !== null) {
+    const x = Number(tuple[1]);
+    const y = Number(tuple[2]);
+    const z = Number(tuple[3]);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+      return [x, y, z];
+    }
+  }
+  return undefined;
+}
+
+function normalizeAssetKey(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function addAssetCount(
+  counts: Map<string, number>,
+  rawName: string,
+  quantity: number
+): void {
+  const key = normalizeAssetKey(rawName);
+  if (key.length === 0 || !Number.isFinite(quantity) || quantity < 0) {
+    return;
+  }
+  counts.set(key, (counts.get(key) ?? 0) + quantity);
+}
+
+/**
+ * Parses observed asset quantities from a generic inventory snapshot value.
+ * Supports JSON maps/arrays, `"empty"` summaries, and comma-separated
+ * `<name> x<count>` entries (summing across multiple stacks). Returns
+ * `undefined` when the value does not encode observable asset counts.
+ */
+export function parseAssetCounts(
+  text: string
+): ReadonlyMap<string, number> | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const counts = new Map<string, number>();
+      if (Array.isArray(parsed)) {
+        let recognized = parsed.length === 0;
+        for (const item of parsed) {
+          if (typeof item !== "object" || item === null || Array.isArray(item)) {
+            continue;
+          }
+          const rec = item as Record<string, unknown>;
+          const name =
+            typeof rec.name === "string"
+              ? rec.name
+              : typeof rec.resource === "string"
+                ? rec.resource
+                : typeof rec.id === "string"
+                  ? rec.id
+                  : undefined;
+          const qty =
+            typeof rec.count === "number"
+              ? rec.count
+              : typeof rec.quantity === "number"
+                ? rec.quantity
+                : undefined;
+          if (name !== undefined && qty !== undefined) {
+            addAssetCount(counts, name, qty);
+            recognized = true;
+          }
+        }
+        return recognized ? counts : undefined;
+      }
+      if (typeof parsed === "object" && parsed !== null) {
+        const entries = Object.entries(parsed as Record<string, unknown>);
+        let recognized = entries.length === 0;
+        for (const [key, value] of entries) {
+          if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+            addAssetCount(counts, key, value);
+            recognized = true;
+          }
+        }
+        return recognized ? counts : undefined;
+      }
+    } catch {
+      // Fall through to text summary parser.
+    }
+  }
+  if (/^empty(?:\s*\(|$)/i.test(trimmed)) {
+    return new Map();
+  }
+  // Strip trailing capacity annotation such as "(32 empty, e.g. s9,s10)" or
+  // "(0 empty — INVENTORY FULL ...)" before parsing item entries.
+  const withoutTrailingCapacity = trimmed.replace(/\(\s*\d+\s+empty\b.*$/i, "");
+  const counts = new Map<string, number>();
+  let matchedAny = false;
+  for (const part of withoutTrailingCapacity.split(",")) {
+    const entry = part.trim();
+    if (entry.length === 0 || entry.startsWith("+")) {
+      continue;
+    }
+    const match = /^(?:[a-z0-9_-]+:)?([a-z0-9_ -]+?)\s+x(\d+)\b/i.exec(entry);
+    if (match === null) {
+      continue;
+    }
+    const name = match[1];
+    const quantity = Number(match[2]);
+    if (name !== undefined && Number.isFinite(quantity) && quantity >= 0) {
+      addAssetCount(counts, name, quantity);
+      matchedAny = true;
+    }
+  }
+  return matchedAny ? counts : undefined;
+}
+
+function lookupAssetCount(
+  counts: ReadonlyMap<string, number>,
+  resource: string
+): number {
+  const key = normalizeAssetKey(resource);
+  const exact = counts.get(key);
+  if (exact !== undefined) {
+    return exact;
+  }
+  if (key.endsWith("es") && key.length > 2) {
+    const singularEs = counts.get(key.slice(0, -2));
+    if (singularEs !== undefined) {
+      return singularEs;
+    }
+  }
+  if (key.endsWith("s") && key.length > 1) {
+    const singularS = counts.get(key.slice(0, -1));
+    if (singularS !== undefined) {
+      return singularS;
+    }
+  }
+  return 0;
+}
+
+function formatAnchorDistance(
+  location: string,
+  currentPosition: readonly [number, number, number] | undefined
+): string {
+  if (currentPosition === undefined) {
+    return "";
+  }
+  const anchorPos = parsePosition3D(location);
+  if (anchorPos === undefined) {
+    return "";
+  }
+  const dx = anchorPos[0] - currentPosition[0];
+  const dy = anchorPos[1] - currentPosition[1];
+  const dz = anchorPos[2] - currentPosition[2];
+  const dist = Math.round(Math.hypot(dx, dy, dz));
+  const roundedDy = Math.round(dy);
+  const dyText = roundedDy > 0 ? `+${roundedDy}` : String(roundedDy);
+  return ` [~${dist}m, dy=${dyText}]`;
+}
+
+/**
  * Renders a bounded, task-focused overview. The full workspace remains in
  * the store and is read on demand; constraints and the newest conclusions are
  * placed before the summary so truncation cannot hide both a distilled view
@@ -19,7 +245,8 @@ const MAX_OVERVIEW_FINDING_CHARS = 300;
  */
 export function renderWorkingContextOverview(
   workspace: WorkingContext,
-  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS
+  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
+  runtimeFacts?: WorkspaceRuntimeFacts
 ): string {
   const lines = [
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle})`,
@@ -73,19 +300,42 @@ export function renderWorkingContextOverview(
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     lines.push("Anchors (reusable checkpoints/routes):");
     for (const anchor of workspace.anchors.slice(-6)) {
+      const distance = formatAnchorDistance(
+        anchor.location,
+        runtimeFacts?.currentPosition
+      );
       const note = anchor.note === undefined ? "" : ` — ${anchor.note}`;
-      lines.push(`- ${anchor.id} [${anchor.label}]: ${anchor.location}${note}`);
+      lines.push(
+        `- ${anchor.id} [${anchor.label}]: ${anchor.location}${distance}${note}`
+      );
     }
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
-    const formattedNeeds = workspace.needs
-      .slice(0, 8)
-      .map(
-        (need) =>
-          `${need.resource} x${need.quantity}${need.note === undefined ? "" : ` (${need.note})`}`
-      )
-      .join(", ");
-    lines.push(`Declared needs (budget only, not owned): ${formattedNeeds}`);
+    const assetCounts = runtimeFacts?.assetCounts;
+    if (assetCounts !== undefined) {
+      const reconciledNeeds = workspace.needs
+        .slice(0, 8)
+        .map((need) => {
+          const have = lookupAssetCount(assetCounts, need.resource);
+          const status =
+            have >= need.quantity
+              ? "met"
+              : `short ${need.quantity - have}`;
+          const note = need.note === undefined ? "" : ` (${need.note})`;
+          return `${need.resource} ${have}/${need.quantity} [${status}]${note}`;
+        })
+        .join(", ");
+      lines.push(`Declared needs (observed vs budget): ${reconciledNeeds}`);
+    } else {
+      const formattedNeeds = workspace.needs
+        .slice(0, 8)
+        .map(
+          (need) =>
+            `${need.resource} x${need.quantity}${need.note === undefined ? "" : ` (${need.note})`}`
+        )
+        .join(", ");
+      lines.push(`Declared needs (budget only, not owned): ${formattedNeeds}`);
+    }
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
     lines.push(
@@ -171,9 +421,10 @@ export function renderWorkingContextOverview(
 export function mergeWorkingContextFocus(
   base: ContextFocus,
   workspace: WorkingContext,
-  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS
+  limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
+  runtimeFacts?: WorkspaceRuntimeFacts
 ): ContextFocus {
-  const overview = renderWorkingContextOverview(workspace, limits);
+  const overview = renderWorkingContextOverview(workspace, limits, runtimeFacts);
   const baseSummary = base.stateSummary;
   const stateSummary =
     baseSummary === undefined || baseSummary.length === 0

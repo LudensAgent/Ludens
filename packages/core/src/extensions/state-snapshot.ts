@@ -6,6 +6,11 @@ import {
   type StateSnapshotField,
 } from "@ludens/core/context/types.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
+import {
+  parseAssetCounts,
+  parsePosition3D,
+  type WorkspaceRuntimeFacts,
+} from "@ludens/core/context-state/workspace-overview.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
 import {
   worldObservedAt,
@@ -259,16 +264,57 @@ function hasMissingSelfField(
 }
 
 /**
- * Reads one bounded snapshot for a Model Call. The world-state query is
- * deadline-bounded; execution and online reads are local and re-check
- * cancellation. A slow or failing provider never blocks the call: its absence
- * is reported as an availability fact.
+ * Extracts read-only runtime facts (current 3D position and observed asset
+ * quantities) from the adapter-declared `position` and `inventory` snapshot
+ * slots. Absent or unparseable slots remain `undefined` rather than fabricated.
  */
-export async function readStateSnapshotSignal(
-  input: StateSnapshotReadInput,
-): Promise<ContextSignal | undefined> {
-  if (isAborted(input.signal)) {
+export function extractWorkspaceRuntimeFacts(
+  facts: readonly ContextEntry[],
+  declaration?: StateSnapshotDeclaration
+): WorkspaceRuntimeFacts | undefined {
+  const fields = declaration?.fields;
+  if (fields === undefined) {
     return undefined;
+  }
+  const posProp = fields.position;
+  const posFact =
+    posProp === undefined
+      ? undefined
+      : fieldFact(facts, "position", posProp, declaration?.selfSubject);
+  const currentPosition =
+    posFact === undefined ? undefined : parsePosition3D(worldValue(posFact));
+
+  const invProp = fields.inventory;
+  const invFact =
+    invProp === undefined
+      ? undefined
+      : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
+  const assetCounts =
+    invFact === undefined ? undefined : parseAssetCounts(worldValue(invFact));
+
+  if (currentPosition === undefined && assetCounts === undefined) {
+    return undefined;
+  }
+  return {
+    ...(currentPosition === undefined ? {} : { currentPosition }),
+    ...(assetCounts === undefined ? {} : { assetCounts }),
+  };
+}
+
+export interface StateSnapshotReadResult {
+  readonly signal: ContextSignal | undefined;
+  readonly runtimeFacts: WorkspaceRuntimeFacts | undefined;
+}
+
+/**
+ * Reads one bounded snapshot and its derived read-only workspace runtime facts
+ * in a single world-state query pass.
+ */
+export async function readStateSnapshotWithFacts(
+  input: StateSnapshotReadInput,
+): Promise<StateSnapshotReadResult> {
+  if (isAborted(input.signal)) {
+    return { signal: undefined, runtimeFacts: undefined };
   }
   let facts: readonly ContextEntry[] = [];
   let unavailable: string | undefined;
@@ -312,7 +358,7 @@ export async function readStateSnapshotSignal(
           )
           .catch(() => undefined);
         if (isAborted(input.signal)) {
-          return undefined;
+          return { signal: undefined, runtimeFacts: undefined };
         }
         if (selfResult !== undefined) {
           const seen = new Set(facts.map((entry) => entry.id));
@@ -324,13 +370,13 @@ export async function readStateSnapshotSignal(
       }
     } catch (error) {
       if (isAborted(input.signal)) {
-        return undefined;
+        return { signal: undefined, runtimeFacts: undefined };
       }
       unavailable = errorMessage(error);
     }
   }
   if (isAborted(input.signal)) {
-    return undefined;
+    return { signal: undefined, runtimeFacts: undefined };
   }
 
   let executions: readonly StateSnapshotExecution[] = [];
@@ -341,7 +387,7 @@ export async function readStateSnapshotSignal(
     executionsUnavailable = true;
   }
   if (isAborted(input.signal)) {
-    return undefined;
+    return { signal: undefined, runtimeFacts: undefined };
   }
 
   let online: boolean | undefined;
@@ -353,18 +399,33 @@ export async function readStateSnapshotSignal(
     }
   }
   if (isAborted(input.signal)) {
-    return undefined;
+    return { signal: undefined, runtimeFacts: undefined };
   }
 
-  return createStateSnapshotSignal({
-    ...(input.declaration === undefined
-      ? {}
-      : { declaration: input.declaration }),
-    facts,
-    executions,
-    online,
-    ...(unavailable === undefined ? {} : { unavailable }),
-    ...(executionsUnavailable ? { executionsUnavailable: true } : {}),
-    now: input.now,
-  });
+  return {
+    signal: createStateSnapshotSignal({
+      ...(input.declaration === undefined
+        ? {}
+        : { declaration: input.declaration }),
+      facts,
+      executions,
+      online,
+      ...(unavailable === undefined ? {} : { unavailable }),
+      ...(executionsUnavailable ? { executionsUnavailable: true } : {}),
+      now: input.now,
+    }),
+    runtimeFacts: extractWorkspaceRuntimeFacts(facts, input.declaration),
+  };
+}
+
+/**
+ * Reads one bounded snapshot for a Model Call. The world-state query is
+ * deadline-bounded; execution and online reads are local and re-check
+ * cancellation. A slow or failing provider never blocks the call: its absence
+ * is reported as an availability fact.
+ */
+export async function readStateSnapshotSignal(
+  input: StateSnapshotReadInput,
+): Promise<ContextSignal | undefined> {
+  return (await readStateSnapshotWithFacts(input)).signal;
 }
