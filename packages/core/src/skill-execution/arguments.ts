@@ -51,18 +51,18 @@ function readSkillRef(
     if (value.trimStart().startsWith("{")) {
       throw new ExecutionError(
         "invalid_input",
-        "skill must be a short skill handle (sk_...) or a SkillRef JSON object, not a JSON-encoded string",
+        "skill must be a discovered Skill name, short skill handle (sk_...), or a SkillRef JSON object, not a JSON-encoded string",
       );
     }
     throw new ExecutionError(
       "invalid_input",
-      `skill handle ${boundedHandle} is unknown or expired (handles reset across restarts); call capability__list to obtain a current skill handle`,
+      `skill identifier ${boundedHandle} is unknown, ambiguous, or expired (handles reset across restarts); call capability__list to obtain a current skill name or handle`,
     );
   }
   if (!isRecord(value)) {
     throw new ExecutionError(
       "invalid_input",
-      "skill must be a skill handle from capability__list or an exact SkillRef object",
+      "skill must be a discovered Skill name, skill handle from capability__list, or an exact SkillRef object",
     );
   }
   const allowed = new Set([

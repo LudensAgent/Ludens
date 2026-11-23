@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { createToolHandleStore } from "@ludens/core/extensions";
 import {
   SKILL_QUEUE_NEXT_TOOL_NAME,
   createContinuationQueue,
@@ -25,10 +26,12 @@ const TOOL_CTX = {
 describe("continuation queue and skill__queue_next", () => {
   it("stages, reads, replaces, and clears while an execution is active", async () => {
     const queue = createContinuationQueue();
+    const handles = createToolHandleStore();
+    handles.projectSkillRef(SAMPLE_SKILL);
     const tool = createQueueNextTool({
       queue,
       sessionKey: "s1",
-      resolveHandle: (h) => (h === "sk_1" ? SAMPLE_SKILL : undefined),
+      resolveHandle: (h) => handles.resolveSkillRef(h),
       validateSkill: async (_skill, inputs) =>
         "bad" in inputs
           ? { ok: false, message: "contract_mismatch at inputs.bad: is not a contract field (allowed fields: dir)" }
@@ -41,15 +44,23 @@ describe("continuation queue and skill__queue_next", () => {
 
     assert.equal(tool.name, SKILL_QUEUE_NEXT_TOOL_NAME);
 
+    // Unknown readable name fails closed.
+    const unknownName = await tool.handler(
+      { skill: "unknown.action", inputs: { dir: "N" } },
+      TOOL_CTX
+    );
+    assert.equal(unknownName.status, "failed");
+    assert.match(unknownName.content, /unknown or ambiguous skill identifier/);
+
     // Invalid contract input fails fast before staging.
     const rejected = await tool.handler({ skill: "sk_1", inputs: { bad: 1 } }, TOOL_CTX);
     assert.equal(rejected.status, "failed");
     assert.match(rejected.content, /allowed fields: dir/);
     assert.equal(queue.peek("s1"), null);
 
-    // Valid input stages with scopeEpoch.
+    // Valid input stages via discovered readable Skill name with scopeEpoch.
     const staged = await tool.handler(
-      { skill: "sk_1", inputs: { dir: "N" }, note: "continue north" },
+      { skill: "action.step", inputs: { dir: "N" }, note: "continue north" },
       TOOL_CTX
     );
     assert.equal(staged.status, "completed");

@@ -66,7 +66,10 @@ export interface SkillExecutionToolOptions {
    * existing P6 handoff and notice path applies. `0` disables the wait.
    */
   readonly terminalWaitMs?: number;
-  /** Session-scoped handle store shared with `capability__list` for resolving `sk_N` handles. */
+  /**
+   * Session-scoped handle store shared with `capability__list` for resolving
+   * `sk_N` handles and unambiguous discovered Skill identifiers.
+   */
   readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
   /** Optional continuation-staging tool name surfaced when an execution remains running. */
   readonly queueNextToolName?: string;

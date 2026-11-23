@@ -89,12 +89,15 @@ function readSkillRef(
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (trimmed.length === 0) {
-      return { error: "skill must be a non-empty sk_... handle or SkillRef" };
+      return {
+        error:
+          "skill must be a non-empty discovered Skill name, sk_... handle, or SkillRef",
+      };
     }
     const resolved = resolveHandle(trimmed);
     if (resolved === undefined) {
       return {
-        error: `unknown skill handle "${trimmed}"; discover a skill via capability__list or pass a full SkillRef`,
+        error: `unknown or ambiguous skill identifier "${trimmed}"; discover a skill via capability__list or pass a full SkillRef`,
       };
     }
     return resolved;
@@ -116,7 +119,7 @@ function readSkillRef(
   }
   return {
     error:
-      "skill must be a sk_... handle or SkillRef { namespace, skillId, version, contentHash }",
+      "skill must be a discovered Skill name, sk_... handle, or SkillRef { namespace, skillId, version, contentHash }",
   };
 }
 
@@ -174,7 +177,7 @@ export function createQueueNextTool(
         },
         skill: {
           description:
-            "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}. Required for operation 'set'.",
+            "Discovered Skill name (e.g. domain.action), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}. Required for operation 'set'.",
           oneOf: [
             { type: "string" },
             {

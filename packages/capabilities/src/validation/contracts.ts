@@ -603,6 +603,61 @@ function validateScalarConstraints(
   }
 }
 
+const MAX_HINT_ENUM_VALUES = 5;
+const MAX_HINT_OBJECT_FIELDS = 6;
+const MAX_HINT_ARRAY_DEPTH = 8;
+
+function compactSchemaHint(
+  schema: SkillDataSchema,
+  objectDepth = 0,
+  arrayDepth = 0,
+): string {
+  switch (schema.type) {
+    case "array":
+      return arrayDepth >= MAX_HINT_ARRAY_DEPTH
+        ? "array<...>"
+        : `array<${compactSchemaHint(schema.items, objectDepth, arrayDepth + 1)}>`;
+    case "object": {
+      if (objectDepth >= 1) {
+        return "object";
+      }
+      const entries = Object.entries(schema.fields);
+      if (entries.length === 0) {
+        return "{}";
+      }
+      const shown = entries
+        .slice(0, MAX_HINT_OBJECT_FIELDS)
+        .map(
+          ([fieldName, fieldSchema]) =>
+            `${fieldName}${isOptionalField(schema, fieldName) ? "?" : ""}: ${compactSchemaHint(
+              fieldSchema,
+              objectDepth + 1,
+              arrayDepth,
+            )}`,
+        );
+      if (entries.length > MAX_HINT_OBJECT_FIELDS) {
+        shown.push("...");
+      }
+      return `{${shown.join(", ")}}`;
+    }
+    default: {
+      const base =
+        schema.type === "number" && schema.integer === true
+          ? "int"
+          : schema.type;
+      if (schema.enum === undefined || schema.enum.length === 0) {
+        return base;
+      }
+      const shown = schema.enum
+        .slice(0, MAX_HINT_ENUM_VALUES)
+        .map((item) => JSON.stringify(item))
+        .join("|");
+      const more = schema.enum.length > MAX_HINT_ENUM_VALUES ? "|..." : "";
+      return `{${shown}${more}}`;
+    }
+  }
+}
+
 /** Validate one concrete invocation value against a contract schema. */
 export function validateDataValue(
   schema: SkillDataSchema,
@@ -636,7 +691,11 @@ export function validateDataValue(
       return;
     case "array": {
       if (!Array.isArray(value)) {
-        throw failure("contract_mismatch", path, "must be an array");
+        throw failure(
+          "contract_mismatch",
+          path,
+          `must be an array (expected ${compactSchemaHint(schema)})`,
+        );
       }
       if (schema.maxItems !== undefined && value.length > schema.maxItems) {
         throw failure(
@@ -652,7 +711,11 @@ export function validateDataValue(
     }
     case "object": {
       if (!isRecord(value)) {
-        throw failure("contract_mismatch", path, "must be an object");
+        throw failure(
+          "contract_mismatch",
+          path,
+          `must be an object (expected ${compactSchemaHint(schema)})`,
+        );
       }
       const prototype = Object.getPrototypeOf(value);
       if (prototype !== Object.prototype && prototype !== null) {
@@ -668,10 +731,18 @@ export function validateDataValue(
             allowed.size > 0
               ? ` (allowed fields: ${[...allowed].join(", ")})`
               : "";
+          const nested = value[key];
+          const unwrappedHint =
+            isRecord(nested) &&
+            Object.keys(nested).some((nestedKey) => allowed.has(nestedKey))
+              ? `; pass those fields directly on ${path} without wrapping in "${key}"`
+              : allowed.size > 0
+                ? `; expected ${compactSchemaHint(schema)}`
+                : "";
           throw failure(
             "contract_mismatch",
             `${path}.${key}`,
-            `is not a contract field${hint}`,
+            `is not a contract field${hint}${unwrappedHint}`,
           );
         }
       }
@@ -679,7 +750,11 @@ export function validateDataValue(
         const present = Object.hasOwn(value, name);
         if (!present) {
           if (!isOptionalField(schema, name)) {
-            throw failure("contract_mismatch", `${path}.${name}`, "is required");
+            throw failure(
+              "contract_mismatch",
+              `${path}.${name}`,
+              `is required (expected ${compactSchemaHint(fieldSchema)})`,
+            );
           }
           continue;
         }

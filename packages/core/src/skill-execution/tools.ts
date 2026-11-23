@@ -803,13 +803,13 @@ export function createSkillExecutionTools(
     {
       name: SKILL_EXECUTE_TOOL_NAME,
       description:
-        "Start one pinned Skill execution. Pass skill (sk_... handle or exact SkillRef) and inputs. When multiple already-decided Skills follow back-to-back, use skill__sequence to run 1-16 steps continuously without inter-step turn pauses.",
+        "Start one pinned Skill execution. Pass skill (discovered Skill name like domain.action, sk_... handle, or exact SkillRef) and inputs. When multiple already-decided Skills follow back-to-back, use skill__sequence to run 1-16 steps continuously without inter-step turn pauses.",
       parameters: {
         type: "object",
         properties: {
           skill: {
             description:
-              "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}.",
+              "Discovered Skill name (e.g. domain.action or namespace/skillId@version), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}.",
             oneOf: [
               { type: "string" },
               {
@@ -889,7 +889,7 @@ export function createSkillExecutionTools(
                 },
                 skill: {
                   description:
-                    "sk_... handle or exact SkillRef {namespace, skillId, version, contentHash}.",
+                    "Discovered Skill name (e.g. domain.action or namespace/skillId@version), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}.",
                   oneOf: [
                     { type: "string" },
                     {

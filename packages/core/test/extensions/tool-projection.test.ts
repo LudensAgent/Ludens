@@ -133,6 +133,90 @@ test("ToolHandleStore deduplicates, isolates versions, evicts LRU, and fails clo
   assert.deepEqual(store.resolveSkillRef("sk_1"), SAMPLE_SKILL_REF);
   assert.equal(store.resolveSkillRef("sk_99"), undefined);
   assert.equal(store.resolveSkillRef("doc_4"), undefined);
+  assert.equal(store.resolveSkillRef("cur_1"), undefined);
+  assert.equal(store.resolveSkillRef(""), undefined);
+
+  // Readable identifiers resolve unambiguously for discovered Skills and fail closed otherwise.
+  const readableStore = createToolHandleStore({ maxEntriesPerKind: 4 });
+  const craftV1: SkillRef = {
+    namespace: "game.alpha",
+    skillId: "craft.recipe",
+    version: "1.0.0",
+    contentHash: "sha256:craft1",
+  };
+  const moveV1: SkillRef = {
+    namespace: "game.alpha",
+    skillId: "move.step",
+    version: "1.0.0",
+    contentHash: "sha256:move1",
+  };
+  readableStore.projectSkillRef(craftV1);
+  readableStore.projectSkillRef(moveV1);
+  for (const [label, query, expected] of [
+    ["bare skillId", "craft.recipe", craftV1],
+    ["namespace/skillId", "game.alpha/craft.recipe", craftV1],
+    ["namespace/skillId@version", "game.alpha/craft.recipe@1.0.0", craftV1],
+    ["undiscovered skillId", "block.mine", undefined],
+  ] as const) {
+    assert.deepEqual(readableStore.resolveSkillRef(query), expected, label);
+  }
+  // Ambiguous across two versions: bare and namespace/skillId fail closed; exact version resolves.
+  const craftV2: SkillRef = {
+    ...craftV1,
+    version: "2.0.0",
+    contentHash: "sha256:craft2",
+  };
+  readableStore.projectSkillRef(craftV2);
+  assert.equal(readableStore.resolveSkillRef("craft.recipe"), undefined);
+  assert.equal(readableStore.resolveSkillRef("game.alpha/craft.recipe"), undefined);
+  assert.deepEqual(
+    readableStore.resolveSkillRef("game.alpha/craft.recipe@1.0.0"),
+    craftV1,
+  );
+  assert.deepEqual(
+    readableStore.resolveSkillRef("game.alpha/craft.recipe@2.0.0"),
+    craftV2,
+  );
+  // Ambiguous across two hashes of the same version: fails closed; numeric sk_ handle still resolves.
+  const craftV2Alt: SkillRef = {
+    ...craftV2,
+    contentHash: "sha256:craft2b",
+  };
+  const altHandle = readableStore.projectSkillRef(craftV2Alt);
+  assert.equal(
+    readableStore.resolveSkillRef("game.alpha/craft.recipe@2.0.0"),
+    undefined,
+  );
+  assert.deepEqual(readableStore.resolveSkillRef(altHandle), craftV2Alt);
+
+  // Cross-namespace ambiguity fails closed on bare skillId and resolves when namespace-qualified.
+  const nsStore = createToolHandleStore({ maxEntriesPerKind: 2 });
+  const ns1Move: SkillRef = {
+    namespace: "ns1",
+    skillId: "move.step",
+    version: "1.0.0",
+    contentHash: "sha256:m1",
+  };
+  const ns2Move: SkillRef = {
+    namespace: "ns2",
+    skillId: "move.step",
+    version: "1.0.0",
+    contentHash: "sha256:m2",
+  };
+  nsStore.projectSkillRef(ns1Move);
+  nsStore.projectSkillRef(ns2Move);
+  assert.equal(nsStore.resolveSkillRef("move.step"), undefined);
+  // Resolving ns1/move.step promotes it in LRU order so ns2/move.step is evicted next.
+  assert.deepEqual(nsStore.resolveSkillRef("ns1/move.step"), ns1Move);
+  const ns3Other: SkillRef = {
+    namespace: "ns3",
+    skillId: "other.op",
+    version: "1.0.0",
+    contentHash: "sha256:o1",
+  };
+  nsStore.projectSkillRef(ns3Other);
+  assert.equal(nsStore.resolveSkillRef("ns2/move.step"), undefined);
+  assert.deepEqual(nsStore.resolveSkillRef("move.step"), ns1Move);
 
   // resolveCursorInput resolves valid cur_N, rejects cross-kind/unknown handles, and passes raw cursors.
   assert.deepEqual(resolveCursorInput(undefined, store), { ok: true });

@@ -806,6 +806,120 @@ test("terminal summaries include compact verified outcome details and bound larg
     assert.match(largeStatus?.summary ?? "", /\(\+1 field omitted\)/);
     assert.ok((largeStatus?.summary.length ?? 0) < 400);
 
+    // 2b. On overflowing plain objects, domain fields pack ahead of leading
+    // lifecycle/status keys instead of being pushed into `fields omitted`.
+    const overflowEnvelopeAdapter = createFakeAdapter({
+      result: {
+        operationId: "op",
+        status: "completed",
+        summary: "Produced 4 items",
+        output: {
+          status: "completed",
+          accepted: true,
+          started: true,
+          observedOutcome: "confirmed",
+          attribution: "exact_target_effect",
+          effectsKnown: true,
+          produced: "item_a",
+          count: 4,
+          hugeDetail: "z".repeat(300),
+        },
+        observedAt: 1_000,
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      },
+    });
+    const enveloped = await startExecution(runtime, store, {
+      adapter: overflowEnvelopeAdapter.port,
+      executionId: "exec-outcome-envelope",
+    });
+    const envelopedStatus = await waitForStatus(runtime, enveloped.executionId, "completed");
+    assert.match(envelopedStatus?.summary ?? "", /"produced":"item_a"/);
+    assert.match(envelopedStatus?.summary ?? "", /"count":4/);
+    assert.match(envelopedStatus?.summary ?? "", /\(\+3 fields omitted\)/);
+
+    // 2c. Small plain objects (including domain `status`), non-plain `toJSON()`
+    // objects, arrays, oversized arrays, primitives, and non-serializable
+    // outputs are handled cleanly without silently dropping facts.
+    const outputCases: ReadonlyArray<{
+      readonly label: string;
+      readonly executionId: string;
+      readonly output: unknown;
+      readonly expectMatch?: RegExp;
+      readonly expectAbsent?: RegExp;
+    }> = [
+      {
+        label: "small domain status preserved verbatim",
+        executionId: "exec-outcome-small-status",
+        output: { status: "idle" },
+        expectMatch: /output=\{"status":"idle"\}/,
+      },
+      {
+        label: "toJSON object (Date) preserved via JSON.stringify",
+        executionId: "exec-outcome-date",
+        output: new Date("2026-01-01T00:00:00.000Z"),
+        expectMatch: /output="2026-01-01T00:00:00\.000Z"/,
+      },
+      {
+        label: "compact array output serialized",
+        executionId: "exec-outcome-array",
+        output: ["a", "b"],
+        expectMatch: /output=\["a","b"\]/,
+      },
+      {
+        label: "oversized array truncated cleanly",
+        executionId: "exec-outcome-big-array",
+        output: Array.from({ length: 80 }, (_, idx) => `item_${idx}`),
+        expectMatch: /output=\["item_0".*\.{3}/,
+      },
+      {
+        label: "oversized single domain field falls back to bounded text",
+        executionId: "exec-outcome-single-blob",
+        output: { hugeBlob: "y".repeat(400) },
+        expectMatch: /output=\{"hugeBlob":"y+\.{3}/,
+      },
+      {
+        label: "non-serializable value omitted cleanly",
+        executionId: "exec-outcome-bigint",
+        output: BigInt(42),
+        expectAbsent: /output=/,
+      },
+    ];
+    for (const testCase of outputCases) {
+      const caseAdapter = createFakeAdapter({
+        result: {
+          operationId: "op",
+          status: "completed",
+          summary: `Case ${testCase.label}`,
+          output: testCase.output,
+          observedAt: 1_000,
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        },
+      });
+      const startedCase = await startExecution(runtime, store, {
+        adapter: caseAdapter.port,
+        executionId: testCase.executionId,
+      });
+      const status = await waitForStatus(
+        runtime,
+        startedCase.executionId,
+        "completed",
+      );
+      if (testCase.expectMatch !== undefined) {
+        assert.match(status?.summary ?? "", testCase.expectMatch, testCase.label);
+      }
+      if (testCase.expectAbsent !== undefined) {
+        assert.doesNotMatch(
+          status?.summary ?? "",
+          testCase.expectAbsent,
+          testCase.label,
+        );
+      }
+    }
+
     // 3. Cancelled execution includes adapter call summary and verified output.
     const cancelledAdapter = createFakeAdapter({
       result: {

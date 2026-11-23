@@ -446,32 +446,66 @@ function boundedFailureDetail(message: string): string {
   return boundedText(message, MAX_FAILURE_DETAIL_CHARS);
 }
 
+/**
+ * Lifecycle/status keys commonly repeated at the front of large adapter output
+ * objects. When a plain-object output exceeds `MAX_OUTCOME_OUTPUT_CHARS`,
+ * packing domain fields ahead of these keys keeps concrete outcome facts
+ * visible in the inline summary without suppressing any key that fits (and
+ * without altering the full `ExecutionMaterial.report.output`).
+ */
+const OVERFLOW_DEPRIORITIZED_OUTPUT_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "accepted",
+  "started",
+  "observedOutcome",
+  "attribution",
+  "effectsKnown",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function safeJsonStringify(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
+}
+
 function compactVerifiedOutput(output: unknown): string {
   if (output === undefined) {
     return "";
   }
-  let raw: string | undefined;
-  try {
-    raw = JSON.stringify(output);
-  } catch {
-    return "";
-  }
+  const raw = safeJsonStringify(output);
   if (raw === undefined || raw === "{}") {
     return "";
   }
   if (raw.length <= MAX_OUTCOME_OUTPUT_CHARS) {
     return `output=${raw}`;
   }
-  if (typeof output === "object" && output !== null && !Array.isArray(output)) {
-    const entries = Object.entries(output).filter(
+  if (isPlainObject(output)) {
+    const definedEntries = Object.entries(output).filter(
       ([, value]) => value !== undefined,
     );
+    const primary = definedEntries.filter(
+      ([key]) => !OVERFLOW_DEPRIORITIZED_OUTPUT_KEYS.has(key),
+    );
+    const secondary = definedEntries.filter(([key]) =>
+      OVERFLOW_DEPRIORITIZED_OUTPUT_KEYS.has(key),
+    );
+    const orderedEntries = [...primary, ...secondary];
     const kept: Record<string, unknown> = {};
     let count = 0;
-    for (const [key, value] of entries) {
+    for (const [key, value] of orderedEntries) {
       const candidate = { ...kept, [key]: value };
-      const encoded = JSON.stringify(candidate);
-      if (encoded.length > MAX_OUTCOME_OUTPUT_CHARS) {
+      const encoded = safeJsonStringify(candidate);
+      if (encoded === undefined || encoded.length > MAX_OUTCOME_OUTPUT_CHARS) {
         continue;
       }
       kept[key] = value;
@@ -481,7 +515,7 @@ function compactVerifiedOutput(output: unknown): string {
       }
     }
     if (count > 0) {
-      const omitted = entries.length - count;
+      const omitted = orderedEntries.length - count;
       const suffix =
         omitted > 0
           ? ` (+${omitted} ${omitted === 1 ? "field" : "fields"} omitted)`

@@ -310,6 +310,102 @@ test("concrete input values are validated without coercion", () => {
     "contract_mismatch",
     "array value not array",
   );
+
+  // Actionable contract_mismatch hints include compact expected shapes and unwrap guidance.
+  const materialItemSchema: SkillDataSchema = {
+    type: "object",
+    fields: {
+      name: stringSchema,
+      count: { type: "number", integer: true },
+      mode: { type: "string", enum: ["a", "b", "c", "d", "e", "f"] },
+      d1: stringSchema,
+      d2: stringSchema,
+      d3: stringSchema,
+      d4: stringSchema,
+    },
+    optional: ["count", "mode", "d1", "d2", "d3", "d4"],
+  };
+  const hintCases: ReadonlyArray<{
+    readonly label: string;
+    readonly schema: SkillDataSchema;
+    readonly input: unknown;
+    readonly expectMatch: RegExp;
+  }> = [
+    {
+      label: "missing required array includes item object shape",
+      schema: {
+        type: "object",
+        fields: {
+          steps: {
+            type: "array",
+            items: {
+              type: "object",
+              fields: {
+                kind: { type: "string", enum: ["put", "take"] },
+                count: { type: "number", integer: true },
+              },
+              optional: ["count"],
+            },
+          },
+        },
+      },
+      input: {},
+      expectMatch: /is required \(expected array<\{kind: \{"put"\|"take"\}, count\?: int\}>\)/,
+    },
+    {
+      label: "wrapped nested object matching allowed keys gives unwrap guidance",
+      schema: materialItemSchema,
+      input: { item: { name: "item_a", count: 4 } },
+      expectMatch:
+        /is not a contract field \(allowed fields: name, count.*pass those fields directly on inputs without wrapping in "item"/,
+    },
+    {
+      label: "unknown scalar field includes compact object shape with truncation",
+      schema: materialItemSchema,
+      input: { name: "item_a", bogus: 1 },
+      expectMatch:
+        /is not a contract field \(allowed fields: name, count.*expected \{name: string, count\?: int, mode\?: \{"a"\|"b"\|"c"\|"d"\|"e"\|\.\.\.\}, .*\.\.\.\}/,
+    },
+    {
+      label: "unknown field on empty object schema omits allowed fields",
+      schema: { type: "object", fields: {} },
+      input: { extra: 1 },
+      expectMatch: /^is not a contract field$/,
+    },
+    {
+      label: "non-array value includes expected array shape",
+      schema: { type: "array", items: stringSchema },
+      input: "not-an-array",
+      expectMatch: /must be an array \(expected array<string>\)/,
+    },
+    {
+      label: "wrong container type includes expected object shape",
+      schema: {
+        type: "object",
+        fields: {
+          empty: { type: "object", fields: {} },
+          nested: { type: "object", fields: { x: numberSchema } },
+        },
+      },
+      input: "bad",
+      expectMatch: /must be an object \(expected \{empty: object, nested: object\}\)/,
+    },
+    {
+      label: "empty object schema renders {}",
+      schema: { type: "object", fields: {} },
+      input: 42,
+      expectMatch: /must be an object \(expected \{\}\)/,
+    },
+  ];
+  for (const testCase of hintCases) {
+    assert.throws(
+      () => validateDataValue(testCase.schema, testCase.input, "inputs"),
+      (error: unknown) =>
+        error instanceof Error &&
+        testCase.expectMatch.test(error.message),
+      testCase.label,
+    );
+  }
   expectFailure(
     () => validateDataValue(objectSchema, new Date(), "value"),
     "contract_mismatch",

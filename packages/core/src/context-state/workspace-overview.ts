@@ -6,8 +6,15 @@ import {
   type WorkingContextLimits,
 } from "@ludens/core/context-state/workspace-types.ts";
 
-const MAX_OVERVIEW_FINDINGS = 6;
-const MAX_OVERVIEW_FINDING_CHARS = 300;
+const MAX_OVERVIEW_FINDINGS = 4;
+const MAX_OVERVIEW_FINDING_CHARS = 140;
+const MAX_OVERVIEW_LINE_CHARS = 140;
+const MAX_OVERVIEW_EVIDENCE_CHARS = 80;
+const MAX_OVERVIEW_SUMMARY_CHARS = 240;
+
+function truncateOverviewText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
+}
 
 /**
  * Optional read-only runtime facts observed for the current model call.
@@ -281,9 +288,9 @@ export function renderWorkingContextOverview(
             : "[ ]";
       const detail =
         item.status === "done" && item.evidence !== undefined
-          ? ` (evidence: ${item.evidence})`
+          ? ` (evidence: ${truncateOverviewText(item.evidence, MAX_OVERVIEW_EVIDENCE_CHARS)})`
           : item.note !== undefined
-            ? ` (${item.note})`
+            ? ` (${truncateOverviewText(item.note, MAX_OVERVIEW_EVIDENCE_CHARS)})`
             : "";
       lines.push(`- ${box} ${item.id}: ${item.text}${detail}`);
     }
@@ -363,13 +370,10 @@ export function renderWorkingContextOverview(
       );
     lines.push("Findings:");
     for (const finding of prioritized.slice(0, MAX_OVERVIEW_FINDINGS)) {
-      const statement =
-        finding.statement.length <= MAX_OVERVIEW_FINDING_CHARS
-          ? finding.statement
-          : `${finding.statement.slice(
-              0,
-              MAX_OVERVIEW_FINDING_CHARS
-            )}...`;
+      const statement = truncateOverviewText(
+        finding.statement,
+        MAX_OVERVIEW_FINDING_CHARS
+      );
       const evidence = finding.evidenceRefs[0];
       lines.push(
         `- (${finding.kind}) ${statement}${
@@ -384,18 +388,20 @@ export function renderWorkingContextOverview(
     }
   }
   if (workspace.summary.length > 0) {
-    lines.push(`Summary: ${workspace.summary}`);
+    lines.push(
+      `Summary: ${truncateOverviewText(workspace.summary, MAX_OVERVIEW_SUMMARY_CHARS)}`
+    );
   }
   if (workspace.pendingQueries.length > 0) {
     lines.push("Pending next steps / queries:");
     for (const item of workspace.pendingQueries.slice(0, 4)) {
-      lines.push(`- ${item}`);
+      lines.push(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
     }
   }
   if (workspace.uncertainties.length > 0) {
     lines.push("Uncertainties:");
     for (const item of workspace.uncertainties.slice(0, 4)) {
-      lines.push(`- ${item}`);
+      lines.push(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
     }
   }
   lines.push(
