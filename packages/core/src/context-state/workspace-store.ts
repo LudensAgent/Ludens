@@ -71,6 +71,31 @@ const CHECKLIST_STATUSES: ReadonlySet<string> = new Set([
   "dropped",
 ]);
 
+function pruneClosedChecklistItems(
+  items: WorkingContextChecklistItem[],
+  limit: number
+): WorkingContextChecklistItem[] {
+  if (items.length <= limit) return items;
+  const excess = items.length - limit;
+  const closedIndices = items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.status === "dropped" || item.status === "done")
+    .sort((left, right) => {
+      const leftRank = left.item.status === "dropped" ? 0 : 1;
+      const rightRank = right.item.status === "dropped" ? 0 : 1;
+      if (leftRank !== rightRank) return leftRank - rightRank;
+      if (left.item.updatedAt !== right.item.updatedAt) {
+        return left.item.updatedAt - right.item.updatedAt;
+      }
+      return left.index - right.index;
+    });
+  if (closedIndices.length === 0) return items;
+  const toRemove = new Set(
+    closedIndices.slice(0, excess).map((entry) => entry.index)
+  );
+  return items.filter((_, index) => !toRemove.has(index));
+}
+
 function nextPlanId(existingIds: readonly string[], prefix: "chk" | "anc"): string {
   let max = 0;
   const pattern = new RegExp(`^${prefix}_(\\d+)$`);
@@ -2173,7 +2198,10 @@ export function createWorkingContextStore(
               );
           }
         }
-        workspace.checklist = items;
+        workspace.checklist = pruneClosedChecklistItems(
+          items,
+          MAX_CHECKLIST_ITEMS
+        );
       }
       if (input.addAnchors !== undefined) {
         if (!Array.isArray(input.addAnchors)) {

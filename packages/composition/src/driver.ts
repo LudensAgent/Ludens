@@ -397,10 +397,12 @@ export function createSessionDriver(
     );
     const heartbeatSeconds =
       spec?.driver.idleHeartbeatSeconds ?? DEFAULT_IDLE_HEARTBEAT_SECONDS;
-    const activeWorkspace =
-      (await options.service.workspace?.(sessionKey))?.lifecycle === "open";
+    const workspaceLifecycle =
+      (await options.service.workspace?.(sessionKey))?.lifecycle ?? null;
+    const unfinishedWorkspace =
+      workspaceLifecycle === "open" || workspaceLifecycle === "suspended";
     const fastFollowupActive =
-      activeWorkspace &&
+      workspaceLifecycle === "open" &&
       state.consecutiveIdleHeartbeats < 2 &&
       heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS;
     const effectiveMinWaitMs = fastFollowupActive
@@ -431,8 +433,8 @@ export function createSessionDriver(
     }
     state.limited = false;
     const health = options.service.adapterHealth(sessionKey);
-    const openWorkspaceIdle =
-      activeWorkspace && state.consecutiveIdleHeartbeats >= 1;
+    const unfinishedWorkspaceIdle =
+      unfinishedWorkspace && state.consecutiveIdleHeartbeats >= 1;
     const facts = {
       idleSeconds,
       lastRunEndedAt:
@@ -441,25 +443,24 @@ export function createSessionDriver(
           : new Date(state.lastRunEndedAt).toISOString(),
       scheduledWakeup: null,
       adapterHealth: health,
-      ...(openWorkspaceIdle
+      ...(unfinishedWorkspaceIdle
         ? {
-            workspaceLifecycle: "open" as const,
+            workspaceLifecycle,
             activeRunningExecutions: 0,
             consecutiveIdleHeartbeats: state.consecutiveIdleHeartbeats,
             operatorInputPending: false,
-            runtimeFact:
-              "Autonomous session: workspace remains open with 0 active executions and no operator reply pending; waiting passively does not produce an operator prompt.",
+            runtimeFact: `Autonomous session: workspace lifecycle is ${workspaceLifecycle} with 0 active executions and no operator reply pending; waiting passively does not produce an operator prompt.`,
           }
         : {}),
     };
-    const escalateOpenWorkspaceIdle =
-      activeWorkspace && state.consecutiveIdleHeartbeats >= 2;
+    const escalateUnfinishedWorkspaceIdle =
+      unfinishedWorkspace && state.consecutiveIdleHeartbeats >= 2;
     const toolBatchesBefore = state.toolBatchCount;
     const runStatus = await runOnce(sessionKey, {
       trigger: {
         type: "scheduled",
         reason: "idle_heartbeat",
-        ...(escalateOpenWorkspaceIdle ? { mode: "deliberate" as const } : {}),
+        ...(escalateUnfinishedWorkspaceIdle ? { mode: "deliberate" as const } : {}),
       },
       signals: [
         signal({
@@ -482,11 +483,11 @@ export function createSessionDriver(
       const maxIdleSeconds =
         spec?.driver.maxIdleHeartbeatSeconds ??
         DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS;
-      const effectiveMaxIdleSeconds = activeWorkspace
+      const effectiveMaxIdleSeconds = unfinishedWorkspace
         ? Math.min(maxIdleSeconds, ACTIVE_WORKSPACE_MAX_IDLE_SECONDS)
         : maxIdleSeconds;
       if (
-        activeWorkspace &&
+        workspaceLifecycle === "open" &&
         state.consecutiveIdleHeartbeats === 1 &&
         heartbeatSeconds * 1_000 > ACTIVE_WORKSPACE_FOLLOWUP_MS
       ) {

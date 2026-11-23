@@ -171,3 +171,70 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
   assert.match(finalOverview, /\[x\] chk_1: Reach fortress entrance \(evidence: reached nether_bricks/);
   assert.doesNotMatch(finalOverview, /Plan stability fact/);
 });
+
+test("workspace prunes oldest dropped/done checklist items when adding beyond 16 while still enforcing the 16-entry cap on active items", async () => {
+  let now = 1_000;
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: () => now,
+  });
+  const [tool] = createWorkspaceTools({
+    store,
+    limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+  });
+  assert.ok(tool);
+
+  const initialItems = Array.from({ length: 16 }, (_, idx) => `Step ${idx + 1}`);
+  const created = await tool!.handler(
+    {
+      operation: "create",
+      taskRef: "long-expedition",
+      summary: "Long-running multi-stage plan",
+      goal: "Complete multi-stage expedition",
+      checklist: initialItems,
+    },
+    callCtx("tc_p1")
+  );
+  assert.equal(created.status, "completed");
+  const ws = JSON.parse(created.content);
+
+  // Adding a 17th active item with 16 active items must still be rejected.
+  const activeOverflow = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: ws.workspaceId,
+      expectedRevision: 1,
+      checklistOps: [{ op: "add", text: "Step 17 while all 16 active" }],
+    },
+    callCtx("tc_p2")
+  );
+  assert.equal(activeOverflow.status, "failed");
+  assert.equal(JSON.parse(activeOverflow.content).reasonCode, "budget_exceeded");
+
+  // Dropping 1 item and marking 1 item done lets new adds prune closed entries cleanly.
+  now = 2_000;
+  const prunedAdd = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: ws.workspaceId,
+      expectedRevision: 1,
+      revisionReason: "Retiring obsolete step and recording completed step",
+      checklistOps: [
+        { op: "drop", id: "chk_1" },
+        { op: "mark_done", id: "chk_2", evidence: "verified" },
+        { op: "add", text: "Step 17" },
+        { op: "add", text: "Step 18" },
+      ],
+    },
+    callCtx("tc_p3")
+  );
+  assert.equal(prunedAdd.status, "completed");
+  const updated = JSON.parse(prunedAdd.content);
+  assert.equal(updated.revision, 2);
+  assert.equal(updated.checklist.length, 16);
+  const ids = updated.checklist.map((item: { id: string }) => item.id);
+  assert.equal(ids.includes("chk_1"), false, "oldest dropped item should be pruned");
+  assert.equal(ids.includes("chk_2"), false, "oldest done item should be pruned when needed");
+  assert.equal(ids.includes("chk_17"), true);
+  assert.equal(ids.includes("chk_18"), true);
+});
