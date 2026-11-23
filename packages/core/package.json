@@ -49,6 +49,7 @@
   },
   "dependencies": {
     "@ludens/capabilities": "0.1.0",
+    "@ludens/cognitive-resources": "0.1.0",
     "@ludens/execution": "0.1.0"
   },
   "devDependencies": {
