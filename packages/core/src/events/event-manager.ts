@@ -102,6 +102,9 @@ export interface EventManager {
     signal?: AbortSignal
   ): Promise<WakeupResult>;
 
+  /** Non-destructive count of events still queued for this Session. */
+  pendingCount(sessionId: SessionId): Promise<number>;
+
   clearRateLimitState(sessionId: SessionId): Promise<void>;
 
   /**
@@ -644,6 +647,9 @@ export function createEventManager(
     });
   };
 
+  const pendingCount = (sessionId: SessionId): Promise<number> =>
+    queue.size(sessionId);
+
   const dispose = async (): Promise<void> => {
     if (disposed) {
       return;
@@ -659,6 +665,7 @@ export function createEventManager(
     consume,
     process,
     wakeup,
+    pendingCount,
     clearRateLimitState,
     clearSessionState,
     dispose,
