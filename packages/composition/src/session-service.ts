@@ -233,6 +233,8 @@ export interface SessionServiceOptions {
   readonly generateId?: (prefix: string) => string;
   /** Bound for waiting on an active Run before pausing. Defaults to 30 s. */
   readonly pauseTimeoutMs?: number;
+  /** Bound for interrupting an active Run and tearing down runtime on stop. Defaults to 2 s. */
+  readonly stopTimeoutMs?: number;
   /** Reports a learning fact/delivery failure without changing the Run. */
   readonly onLearningError?: (sessionKey: string, error: unknown) => void;
   /** Registry of available external ambient signal channels (defaults to builtin http_inbox). */
@@ -602,6 +604,8 @@ export function createSessionService(
   const modeDecisions = new Map<string, ModeChangeRecord>();
   const continuationQueue = createContinuationQueue();
   const pauseTimeoutMs = options.pauseTimeoutMs ?? 30_000;
+  const stopTimeoutMs =
+    options.stopTimeoutMs ?? Math.min(pauseTimeoutMs, 2_000);
   const sleep =
     options.sleep ??
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -1918,10 +1922,11 @@ export function createSessionService(
   const waitForRunToFinish = async (
     session: LiveSession,
     interrupt: boolean,
-    reason = "operator_pause"
+    reason = "operator_pause",
+    timeoutMs = pauseTimeoutMs
   ): Promise<void> => {
     const sessionId = session.handle.sessionId;
-    const deadline = clock() + pauseTimeoutMs;
+    const deadline = clock() + timeoutMs;
     const interrupted = new Set<string>();
     for (;;) {
       const status = await runtimeOf(session).getSessionStatus(sessionId);
@@ -1980,10 +1985,13 @@ export function createSessionService(
     }
   };
 
-  const closeRuntime = async (session: LiveSession): Promise<void> => {
+  const closeRuntime = async (
+    session: LiveSession,
+    closeOptions?: { readonly timeoutMs?: number }
+  ): Promise<void> => {
     try {
       await session.externalSignals?.close().catch(() => undefined);
-      await session.handle.close();
+      await session.handle.close(closeOptions);
     } finally {
       await session.host.shutdown().catch(() => undefined);
     }
@@ -2345,16 +2353,47 @@ export function createSessionService(
         try {
           continuationQueue.clear(sessionKey);
           const inFlight = session.continuation.inFlight;
+          session.continuation.inFlight = null;
+          const status = await runtimeOf(session)
+            .getSessionStatus(session.handle.sessionId)
+            .catch(() => null);
+          const activeExecutionIds = new Set<string>();
           if (inFlight !== null) {
-            session.continuation.inFlight = null;
-            await options.stores.l4
-              .cancel(inFlight.executionId, {
-                requestId: `stop:${sessionKey}:${clock()}`,
-                reason: "operator_stop",
-              })
-              .catch(() => undefined);
+            activeExecutionIds.add(inFlight.executionId);
           }
-          await waitForRunToFinish(session, true, "operator_stop");
+          for (const id of status?.runningExecutionIds ?? []) {
+            activeExecutionIds.add(id);
+          }
+          if (activeExecutionIds.size > 0) {
+            const cancelAll = Promise.allSettled(
+              [...activeExecutionIds].map((executionId) =>
+                options.stores.l4.cancel(executionId, {
+                  requestId: `stop:${sessionKey}:${clock()}:${executionId}`,
+                  reason: "operator_stop",
+                })
+              )
+            );
+            const cancelBoundMs = Math.min(stopTimeoutMs, 1_000);
+            let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              await Promise.race([
+                cancelAll,
+                new Promise<void>((resolve) => {
+                  cancelTimer = setTimeout(resolve, Math.max(1, cancelBoundMs));
+                }),
+              ]);
+            } finally {
+              if (cancelTimer !== undefined) {
+                clearTimeout(cancelTimer);
+              }
+            }
+          }
+          await waitForRunToFinish(
+            session,
+            true,
+            "operator_stop",
+            stopTimeoutMs
+          );
           try {
             await runtimeOf(session).closeSession(session.handle.sessionId);
           } catch (error) {
@@ -2367,9 +2406,11 @@ export function createSessionService(
               throw error;
             }
           }
-          await closeRuntime(session);
+          await closeRuntime(session, { timeoutMs: stopTimeoutMs });
         } catch (error) {
-          await closeRuntime(session).catch(() => undefined);
+          await closeRuntime(session, { timeoutMs: stopTimeoutMs }).catch(
+            () => undefined
+          );
           modeDecisions.delete(session.handle.sessionId);
           live.delete(sessionKey);
           await withStateLock(sessionKey, async () => {

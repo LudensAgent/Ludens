@@ -178,7 +178,10 @@ export function createSessionRoutes(
             // The committed running state is published before the Driver
             // starts, so clients see readiness before the first Run.
             await options.onSessionState?.(state, "start");
-            await driver.start(sessionKey, { waitForFirstRun: false });
+            await driver.start(sessionKey, {
+              waitForFirstRun: false,
+              triggerInitialRun: true,
+            });
           } catch (error) {
             await service.stop(sessionKey).catch(() => undefined);
             await Promise.resolve(
@@ -209,7 +212,10 @@ export function createSessionRoutes(
           try {
             await options.onSessionLive?.(sessionKey);
             await options.onSessionState?.(state, "resume");
-            await driver.start(sessionKey, { waitForFirstRun: false });
+            await driver.start(sessionKey, {
+              waitForFirstRun: false,
+              triggerInitialRun: true,
+            });
           } catch (error) {
             await service
               .pause(sessionKey, { interrupt: true })
@@ -221,16 +227,16 @@ export function createSessionRoutes(
           }
           return { status: 200, body: publicState(state) };
         }
-        // Service.stop marks `stopping` first (fencing Driver ticks and state
-        // writes), interrupts any active Run, and tears down the runtime; the
-        // `finally` block drains any Driver continuation and detaches SSE
-        // observers even if `stop` failed.
+        // Freeze Driver timers/subscriptions first so interrupting the active
+        // Run cannot race with a Driver-scheduled follow-up Run; then stop the
+        // live runtime and finish draining the Driver and SSE observers.
+        await driver.stop(sessionKey, { timeoutMs: 0 }).catch(() => undefined);
         let state;
         try {
           state = await service.stop(sessionKey);
         } finally {
           await driver
-            .stop(sessionKey, { timeoutMs: 5_000 })
+            .stop(sessionKey, { timeoutMs: 500 })
             .catch(() => undefined);
           await Promise.resolve(
             options.onSessionStopped?.(sessionKey)
