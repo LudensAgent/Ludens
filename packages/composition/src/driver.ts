@@ -319,11 +319,18 @@ export function createSessionDriver(
         port.sessionId
       );
       if (pendingEvents > 0) {
-        const flushed = await port.runtime.processPendingEvents(
-          port.sessionId
-        );
-        if (flushed.wakeup?.started) {
-          return;
+        try {
+          const flushed = await port.runtime.processPendingEvents(
+            port.sessionId
+          );
+          if (flushed.wakeup?.started) {
+            return;
+          }
+        } catch (error) {
+          if (isActiveRunRaceError(error)) {
+            return;
+          }
+          throw error;
         }
       }
     }

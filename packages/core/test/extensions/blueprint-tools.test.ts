@@ -864,4 +864,69 @@ describe("blueprint__plan", () => {
     );
     assert.deepEqual(changeLog, [1, 2, 1]);
   });
+
+  it("reconcile auto-reads observed spatial memory via readObservedRegion when observed/observedRegion are omitted", async () => {
+    const store = createInMemorySpatialBlueprintStore();
+    let queriedBounds: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } } | undefined;
+    const [tool] = createBlueprintTools({
+      store,
+      clock: () => 500,
+      readObservedRegion: async (bounds) => {
+        queriedBounds = bounds;
+        return [
+          { x: 0, y: 10, z: 0, status: "observed", actual: "farmland", empty: false },
+          { x: 1, y: 10, z: 0, status: "observed", actual: "dirt", empty: false },
+          { x: 0, y: 11, z: 0, status: "observed", actual: "empty", empty: true },
+          // (1, 11, 0) omitted => unobserved
+        ];
+      },
+    });
+    assert.ok(tool !== undefined);
+
+    await tool.handler(
+      {
+        operation: "define",
+        blueprintId: "plot-1",
+        title: "Irrigated 2-cell test plot",
+        cells: [
+          { x: 0, y: 10, z: 0, expect: "farmland" },
+          { x: 1, y: 10, z: 0, expect: "farmland" },
+          { x: 0, y: 11, z: 0, expect: "wheat" },
+          { x: 1, y: 11, z: 0, expect: "empty" },
+        ],
+      },
+      CTX
+    );
+
+    const rec = parseBody<{
+      complete: boolean;
+      counts: { total: number; matched: number; missing: number; misplaced: number; unobserved: number };
+      missing: Array<{ x: number; y: number; z: number; expect: string }>;
+      misplaced: Array<{ x: number; y: number; z: number; expect: string; actual: string }>;
+      unobserved: Array<{ x: number; y: number; z: number; expect: string }>;
+    }>(
+      await tool.handler(
+        {
+          operation: "reconcile",
+          blueprintId: "plot-1",
+        },
+        CTX
+      )
+    );
+    assert.deepEqual(queriedBounds, {
+      min: { x: 0, y: 10, z: 0 },
+      max: { x: 1, y: 11, z: 0 },
+    });
+    assert.equal(rec.complete, false);
+    assert.deepEqual(rec.counts, {
+      total: 4,
+      matched: 1,
+      missing: 1,
+      misplaced: 1,
+      unobserved: 1,
+    });
+    assert.equal(rec.missing[0]?.expect, "wheat");
+    assert.equal(rec.misplaced[0]?.actual, "dirt");
+    assert.equal(rec.unobserved[0]?.x, 1);
+  });
 });

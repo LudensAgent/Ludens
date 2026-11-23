@@ -16,7 +16,31 @@
 |---|---|---|---|---|
 | Baseline (Probe 1) | `curio-dia-01` / `CurioDia01` | 1. 地下回程 `move.travel_to` 跨多区块失败且 60s 老化把旧矿道全判 `STALE`<br>2. `skill__status` 同轮忙等刷屏（76 次）<br>3. `skill__queue_next` 竞态同轮连发 + `already has an active run` 告警 | — | **~22 分钟自主挖到 2 颗钻石（`diamond x2`）**；返程阶段受阻于寻路卡在 `Y=-44` |
 | Batch 1 | `curio-dia-02` / `CurioDia01`（继承 `curio-dia-01` 体素图） | 针对 Probe 1 三类根因：多区块按需加载、取消 60s 假老化、封堵 `skill__status` 忙等与 `skill__queue_next`/`driver` 竞态 | `curio-minecraft-adapter`: `ed0fd10`<br>`Ludens`: `6edb4cb` | 轮询噪声大幅收敛（`skill__status=12`、`schedule_wakeup=0`、`busy=0`）；暴露地表草/农作物感知盲区、体素记忆未显式告知、以及 `Game progression` 劫持目标 |
-| Batch 2 | `curio-dia-03` / `CurioDia01`（继承 `curio-dia-02` 体素图） | 1. 地面草/高草/作物感知盲区导致找不到小麦种子<br>2. 每回合 `Game progression (unreached: ...)` 诱导 Agent 放弃农田转去挖煤/做铁镐/再挖钻石<br>3. 上下文未暴露体素记忆摘要导致 0 次 `resource__query(source="spatial")`<br>4. 耕地播种时方块变化发生在 `y+1`<br>5. `driver.ts` 残余 `already has an active run` 竞态 | `curio-minecraft-adapter`: `1a71450`<br>`Ludens`: 见下节 | 即将启动 `curio-dia-03` 实机验证体素查询 + 返回地面 + 自主种田 |
+| Batch 2 | `curio-dia-03` / `CurioDia01`（继承 `curio-dia-02` 体素图） | 1. 地面草/高草/作物感知盲区导致找不到小麦种子<br>2. 每回合 `Game progression (unreached: ...)` 诱导 Agent 放弃农田转去挖煤/做铁镐/再挖钻石<br>3. 上下文未暴露体素记忆摘要导致 0 次 `resource__query(source="spatial")`<br>4. 耕地播种时方块变化发生在 `y+1`<br>5. `driver.ts` 残余 `already has an active run` 竞态 | `curio-minecraft-adapter`: `1a71450`<br>`Ludens`: `b05d1bc` | `resource__query` 从 0 升至 7、`skill__status` 降至 0、成功采草拿种子并种出小麦（解锁 `A Seedy Place`）；但暴露通用空间规划未生效：无平地/起伏摘要且 `blueprint__plan` 未预加载且需手抄观测 |
+| Batch 3 | `curio-dia-04` / `CurioDia01`（继承 `curio-dia-03` 体素图） | 1. `resource__query(source="spatial")` 只列材质零散坐标，缺少平地/起伏表面几何摘要<br>2. `spatial-blueprint`（`blueprint__plan`）说明局限于立体框架，且 `reconcile` 无法自动读取会话已观测体素记忆<br>3. `driver.ts` 中 `processPendingEvents` 残余 `already has an active run` 竞态 | `Ludens`: 见下节 | 即将启动 `curio-dia-04` 实机验证通用空间规划、整地/水边布局与蓝图持续核对 |
+
+---
+
+## Batch 3 修复记录（通用空间规划生效：平地/起伏表面摘要 + `blueprint__plan` 体素记忆自动核对与通用场景引导）
+
+### Probe 3（`curio-dia-03`）实机观察摘要
+- 继承 `curio-dia-02` 体素图（`sections=88, places=11, resources=77`）运行 6.5 分钟：
+  - **Batch 2 全部生效**：`resource__query` 首次被主动调用 **7 次**，`skill__status=0`，`schedule_wakeup=0`，零进度清单劫持，成功定位草丛采到 `wheat_seeds x2` 并用锄头开垦、在 `farmland` 上成功播下小麦（`use_item` 精确确认 `y+1` 处 `wheat` 生成，解锁 `A Seedy Place`）。
+  - **暴露的核心缺口（通用空间规划未落地）**：
+    1. `resource__query(source="spatial")` 的 3D 体素分析只返回 `surfaces=0, edges=0` 和每种材质最近 3 个散点，Agent 无法判断哪片区域平坦、哪片高低起伏、哪块平地临近水源，只能在不平坡地上逐格乱锄干地（无水润湿，很快退化回泥土），种下 1 株小麦就提前关闭工作区。
+    2. Ludens 已内置通用 3D 空间蓝图工具 `blueprint__plan`（支持声明多格目标状态、区分实体与必空空间、自动输出 `missing` / `misplaced` / `unobserved` 与分层施工顺序），但描述局限于“立体结构/框架”，且 `reconcile` 强迫模型手抄几十格观测 JSON 而未直连会话体素记忆。
+    3. `driver.ts` 第 322 行 `processPendingEvents` 仍有微任务竞态，偶发 `already has an active run`。
+
+### 根因与修复详情（100% 游戏无关，位于 `Ludens`）
+1. **`packages/core/src/extensions/spatial-resource-provider.ts`**
+   - 新增纯体素几何摘要 `summarizeObservedSurfaces`（严格基于已观测体素，0 透视）：识别“已观测实体 + 正上方已观测为空”的暴露水平表层单元，报告中心周围 `±6` 的高程起伏（`level` 或 `uneven (N levels, span=...)`）及按面积与距离排序的前 6 块连续水平平地（精确 `y`、`x..x`、`z..z`、格数、填充率与主要材质）；上限 `DEFAULT_FACTS_MAX_CHARS` 提至 `5500`。
+2. **`packages/core/src/extensions/blueprint-tools.ts` & `packages/composition/src/cognition.ts`**
+   - 为 `BlueprintToolsOptions` 增加只读 `readObservedRegion` 回调并在 `cognition.ts` 中绑定到会话受信任的 `SpatialFactsBridge.readWindow`（含 `min-1..max+1` 支撑边界，未观测单元保持 `unobserved`，旧会话恢复数据标为 `stale`）。当 `blueprint__plan(operation:"reconcile")` 省略 `observed`/`observedRegion` 时自动直连已观测体素记忆，一键产出平整/修补/施工波次差异。
+3. **`packages/composition/src/session-runtime.ts`**
+   - 保持 `fast`（16k）与 `deliberate`（64k）预加载工具集完全一致以保护 Prompt 缓存，同时将 `workspace-planning` 与 `spatial-blueprint` 的包描述与 `quickGuide` 扩展为通用多格空间布局、整地平地、种植/功能区规划、建筑施工与持续维护（零游戏专属逻辑），明确提示通过 `system_tools__load` 按需加载 `spatial-blueprint` 即可直接自动核对体素记忆。
+4. **`packages/composition/src/driver.ts`**
+   - 拦截 `processPendingEvents` 微任务窗口内的 `already has an active run` 良性竞态，避免污染 `lastError`。
+- **单测验证**：补齐 `spatial-cognition-adapters.test.ts` 平地/起伏摘要与锚点回退用例、以及 `blueprint-tools.test.ts` `readObservedRegion` 自动核对用例；`@ludens/core` 与 `@ludens/composition` `tsc --noEmit` 与回归测试全部通过。
 
 ---
 
