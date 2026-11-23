@@ -130,7 +130,7 @@ export interface ProviderSecretInput {
 export type SessionUpdateView = Partial<
   Pick<
     SessionSpecView,
-    "connection" | "brief" | "limits" | "grants" | "driver" | "debug"
+    "connection" | "brief" | "limits" | "grants" | "driver" | "debug" | "actionThought"
   >
 >;
 

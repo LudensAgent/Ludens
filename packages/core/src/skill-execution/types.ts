@@ -104,6 +104,11 @@ export interface SkillExecutionToolOptions {
    * schema tokens; direct argument parsers still defensively strip `thought`.
    */
   readonly includeThoughtArgument?: boolean;
+  /**
+   * Optional character limit advertised in the `thought` parameter description
+   * when `includeThoughtArgument` is true. Defaults to 50.
+   */
+  readonly thoughtMaxChars?: number;
   readonly clock?: () => number;
 }
 

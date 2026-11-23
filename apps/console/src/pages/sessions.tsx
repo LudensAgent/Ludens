@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ComponentType, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from "react";
 import type {
   AgentProfileView,
   CatalogEntryView,
@@ -352,6 +352,31 @@ export function SessionPage({
     return () => setStreamSession(null);
   }, [sessionKey, setStreamSession]);
 
+  const activeTab = tabs.find((item) => item.id === tab)?.id ?? "overview";
+  const [loadedTabsState, setLoadedTabsState] = useState<{
+    readonly sessionKey: string;
+    readonly tabs: ReadonlySet<string>;
+  }>(() => ({ sessionKey, tabs: new Set([activeTab]) }));
+
+  useEffect(() => {
+    setLoadedTabsState((prev) => {
+      if (prev.sessionKey !== sessionKey) {
+        return { sessionKey, tabs: new Set([activeTab]) };
+      }
+      if (prev.tabs.has(activeTab)) return prev;
+      const next = new Set(prev.tabs);
+      next.add(activeTab);
+      return { sessionKey, tabs: next };
+    });
+  }, [sessionKey, activeTab]);
+
+  const loadedTabsForSession =
+    loadedTabsState.sessionKey === sessionKey ? loadedTabsState.tabs : undefined;
+  const shouldLoadSkills =
+    activeTab === "skills" || (loadedTabsForSession?.has("skills") ?? false);
+  const shouldLoadReflexes =
+    activeTab === "workspace" || (loadedTabsForSession?.has("workspace") ?? false);
+
   const detail = useResource(
     (signal) => api.getSession(sessionKey, { signal }),
     [sessionKey]
@@ -369,43 +394,72 @@ export function SessionPage({
     [sessionKey]
   );
   const skillsRes = useResource(
-    (signal) => api.listSkills(sessionKey, { limit: 100 }, { signal }),
-    [sessionKey]
+    (signal) =>
+      shouldLoadSkills
+        ? api.listSkills(sessionKey, { limit: 100 }, { signal })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadSkills]
   );
   const workspaceRes = useResource(
     (signal) => api.getWorkspace(sessionKey, { signal }),
     [sessionKey]
   );
   const reflexesRes = useResource(
-    (signal) => api.listReflexes(sessionKey, { limit: 100 }, { signal }),
-    [sessionKey]
+    (signal) =>
+      shouldLoadReflexes
+        ? api.listReflexes(sessionKey, { limit: 100 }, { signal })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadReflexes]
   );
 
+  const lastFreshFetchAtRef = useRef(Date.now());
+  useEffect(() => {
+    lastFreshFetchAtRef.current = Date.now();
+  }, [sessionKey]);
+
   const refresh = useCallback(() => {
+    lastFreshFetchAtRef.current = Date.now();
     detail.reload();
     runsRes.reload();
     executionsRes.reload();
     worldRes.reload();
-    skillsRes.reload();
+    if (shouldLoadSkills) skillsRes.reload();
     workspaceRes.reload();
-    reflexesRes.reload();
+    if (shouldLoadReflexes) reflexesRes.reload();
   }, [
     detail.reload,
     runsRes.reload,
     executionsRes.reload,
     worldRes.reload,
+    shouldLoadSkills,
     skillsRes.reload,
     workspaceRes.reload,
+    shouldLoadReflexes,
     reflexesRes.reload,
   ]);
-  useGapReload(stream, refresh);
+  const handleGapReload = useCallback(() => {
+    // Opening a Session with a rolled SSE ring buffer emits an immediate `gap`
+    // for `since=0` right after the mount REST fetches were already fired; skip
+    // that duplicate burst while still reconciling mid-session gaps.
+    if (Date.now() - lastFreshFetchAtRef.current < 1_500) {
+      return;
+    }
+    refresh();
+  }, [refresh]);
+  useGapReload(stream, handleGapReload);
 
-  const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
+  const runs = useMemo(
+    () => mergeRuns(runsRes.data?.items ?? [], live.runs),
+    [runsRes.data?.items, live.runs]
+  );
   const activeRunId =
     detail.data?.counters.activeRun?.runId ??
     live.runs.find((run) => run.status === "running")?.id;
   const selectedRunId = runId ?? activeRunId ?? runs[0]?.id;
-  const selectedRun = runs.find((run) => run.id === selectedRunId);
+  const selectedRun = useMemo(
+    () => runs.find((run) => run.id === selectedRunId),
+    [runs, selectedRunId]
+  );
 
   const runDetail = useResource(
     async (signal): Promise<RunDetailView | null> => {
@@ -427,15 +481,24 @@ export function SessionPage({
       ? runDetail.data
       : undefined;
 
-  const executions = mergeExecutions(executionsRes.data?.items ?? [], live.executions);
-  const resolvedRun: RunSummary | undefined =
-    selectedRun ??
-    (matchedRunDetail === undefined
-      ? undefined
-      : mergeRuns([matchedRunDetail.run], [])[0]);
+  const executions = useMemo(
+    () => mergeExecutions(executionsRes.data?.items ?? [], live.executions),
+    [executionsRes.data?.items, live.executions]
+  );
+  const resolvedRun: RunSummary | undefined = useMemo(
+    () =>
+      selectedRun ??
+      (matchedRunDetail === undefined
+        ? undefined
+        : mergeRuns([matchedRunDetail.run], [])[0]),
+    [selectedRun, matchedRunDetail]
+  );
 
   const lastWorldIngestAt = live.worldIngests.at(-1)?.at;
-  const tokens = tokenSummary(live.modelCalls);
+  const tokens = useMemo(
+    () => tokenSummary(live.modelCalls),
+    [live.modelCalls]
+  );
   const state: SessionStateView | undefined =
     detail.data === undefined
       ? undefined
@@ -460,7 +523,6 @@ export function SessionPage({
   const skills = skillsRes.data?.items ?? [];
   const reflexes = reflexesRes.data?.items ?? [];
   const world = worldRes.data;
-  const activeTab = tabs.find((item) => item.id === tab)?.id ?? "overview";
   const partition =
     state === undefined
       ? "未知"

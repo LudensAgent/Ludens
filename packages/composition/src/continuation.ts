@@ -150,6 +150,11 @@ export interface QueueNextToolOptions {
    * overhead when Action Thought observability is disabled.
    */
   readonly includeThoughtArgument?: boolean;
+  /**
+   * Optional character limit advertised in the `thought` parameter description
+   * when `includeThoughtArgument` is true. Defaults to 50.
+   */
+  readonly thoughtMaxChars?: number;
   readonly clock?: () => number;
   readonly generateId?: (prefix: string) => string;
 }
@@ -204,8 +209,7 @@ export function createQueueNextTool(
         ...(options.includeThoughtArgument === true
           ? {
               thought: {
-                description:
-                  "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                description: `Optional brief inner thought or intention before executing this action (concise single sentence, <= ${options.thoughtMaxChars ?? 50} chars).`,
                 oneOf: [{ type: "string" }, { type: "null" }],
               },
             }

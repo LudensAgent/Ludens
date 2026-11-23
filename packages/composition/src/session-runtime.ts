@@ -359,6 +359,8 @@ export interface CreateSessionRuntimeInput {
    * and `skill__sequence` JSON schemas. Defaults to false for zero schema cost.
    */
   readonly includeThoughtArgument?: boolean;
+  /** Optional character limit advertised in the `thought` tool schema; defaults to 50. */
+  readonly thoughtMaxChars?: number;
   /** Optional per-Session wakeup rate limit; defaults to 30 wakeups per 60s. */
   readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
@@ -1113,7 +1115,12 @@ export async function createSessionRuntime(
             ? {}
             : { cancelActiveContinuation: input.cancelActiveContinuation }),
           ...(input.includeThoughtArgument === true
-            ? { includeThoughtArgument: true }
+            ? {
+                includeThoughtArgument: true,
+                ...(input.thoughtMaxChars === undefined
+                  ? {}
+                  : { thoughtMaxChars: input.thoughtMaxChars }),
+              }
             : {}),
           handles,
           clock,

@@ -16,6 +16,7 @@ const MAX_STREAM_SESSIONS = 20;
 const DEFAULT_MAX_EVENTS = 1_000;
 const DEFAULT_BASE_RETRY_MS = 500;
 const DEFAULT_MAX_RETRY_MS = 15_000;
+const DEFAULT_BROWSER_BATCH_WINDOW_MS = 50;
 
 export interface EventSourceLike {
   onopen: ((event: Event) => void) | null;
@@ -63,6 +64,12 @@ export interface StreamStoreOptions {
   readonly maxEvents?: number;
   readonly baseRetryMs?: number;
   readonly maxRetryMs?: number;
+  /**
+   * Coalescing window (ms) for high-frequency SSE event bursts such as initial
+   * history replay. Defaults to 50ms for real browser `EventSource` streams and
+   * 0 (synchronous) when a custom `createEventSource` is injected.
+   */
+  readonly batchWindowMs?: number;
 }
 
 export interface StreamStore {
@@ -77,12 +84,11 @@ export interface StreamStore {
 interface StreamConfiguration {
   readonly issueTicket: (sessions: readonly string[]) => Promise<TicketResponse>;
   readonly createEventSource: EventSourceFactory;
-  readonly setTimeout: typeof setTimeout;
-  readonly clearTimeout: typeof clearTimeout;
   readonly clock: () => number;
   readonly maxEvents: number;
   readonly baseRetryMs: number;
   readonly maxRetryMs: number;
+  readonly batchWindowMs: number;
 }
 
 function errorText(error: unknown): string {
@@ -149,15 +155,34 @@ const browserEventSource: EventSourceFactory = (url) => new EventSource(url);
 export function createStreamStore(
   options: StreamStoreOptions
 ): StreamStore {
+  // Invoke timer functions unbound (never as methods on `config`) so browser
+  // `window.setTimeout` / `window.clearTimeout` never throw `Illegal invocation`.
+  const scheduleTimeout = (
+    callback: () => void,
+    ms: number
+  ): ReturnType<typeof setTimeout> =>
+    options.setTimeout === undefined
+      ? globalThis.setTimeout(callback, ms)
+      : (0, options.setTimeout)(callback, ms);
+  const cancelTimeout = (handle: ReturnType<typeof setTimeout>): void => {
+    if (options.clearTimeout === undefined) {
+      globalThis.clearTimeout(handle);
+    } else {
+      (0, options.clearTimeout)(handle);
+    }
+  };
   const config: StreamConfiguration = {
     issueTicket: options.issueTicket,
     createEventSource: options.createEventSource ?? browserEventSource,
-    setTimeout: options.setTimeout ?? setTimeout,
-    clearTimeout: options.clearTimeout ?? clearTimeout,
     clock: options.clock ?? Date.now,
     maxEvents: options.maxEvents ?? DEFAULT_MAX_EVENTS,
     baseRetryMs: options.baseRetryMs ?? DEFAULT_BASE_RETRY_MS,
     maxRetryMs: options.maxRetryMs ?? DEFAULT_MAX_RETRY_MS,
+    batchWindowMs:
+      options.batchWindowMs ??
+      (options.createEventSource === undefined
+        ? DEFAULT_BROWSER_BATCH_WINDOW_MS
+        : 0),
   };
 
   let snapshot: StreamSnapshot = Object.freeze({
@@ -173,6 +198,8 @@ export function createStreamStore(
   const listeners = new Set<() => void>();
   let source: EventSourceLike | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingEvents: StreamEvent[] = [];
   let retryAttempt = 0;
   let generation = 0;
   let scope: readonly string[] = [];
@@ -197,9 +224,53 @@ export function createStreamStore(
     }
   };
 
+  const clearFlush = (): void => {
+    if (flushTimer !== undefined) {
+      cancelTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+  };
+
+  const resetPending = (): void => {
+    clearFlush();
+    pendingEvents = [];
+  };
+
+  const flushPendingEvents = (notify = true): number | null => {
+    if (pendingEvents.length === 0) {
+      clearFlush();
+      return null;
+    }
+    const batch = pendingEvents;
+    const firstAt = batch[0]!.at;
+    const lastAt = batch.at(-1)!.at;
+    resetPending();
+    const combined =
+      batch.length >= config.maxEvents
+        ? batch.slice(batch.length - config.maxEvents)
+        : events.length + batch.length > config.maxEvents
+          ? [
+              ...events.slice(events.length + batch.length - config.maxEvents),
+              ...batch,
+            ]
+          : [...events, ...batch];
+    events = combined;
+    if (notify) {
+      publish({
+        status: "open",
+        events,
+        lastEventId,
+        connectedAt: snapshot.connectedAt ?? firstAt,
+        lastEventAt: lastAt,
+        lastError: null,
+      });
+    }
+    return lastAt;
+  };
+
   const clearRetry = (): void => {
     if (retryTimer !== undefined) {
-      config.clearTimeout(retryTimer);
+      cancelTimeout(retryTimer);
       retryTimer = undefined;
     }
   };
@@ -218,6 +289,7 @@ export function createStreamStore(
       return;
     }
     clearRetry();
+    const flushedAt = flushPendingEvents(false);
     retryAttempt += 1;
     const delay = Math.min(
       config.baseRetryMs * 2 ** Math.min(retryAttempt - 1, 16),
@@ -225,9 +297,12 @@ export function createStreamStore(
     );
     publish({
       status: "reconnecting",
+      events,
+      lastEventId,
+      ...(flushedAt === null ? {} : { lastEventAt: flushedAt }),
       lastError: reason,
     });
-    retryTimer = config.setTimeout(() => {
+    retryTimer = scheduleTimeout(() => {
       retryTimer = undefined;
       void connect(currentGeneration);
     }, delay);
@@ -263,16 +338,34 @@ export function createStreamStore(
       data: parseData(data),
       at: receivedAt,
     };
-    const next = [...events, event];
-    events =
-      next.length > config.maxEvents
-        ? next.slice(next.length - config.maxEvents)
-        : next;
     if (eventId > 0) {
       // A lower id than previously seen means a restarted hub; resume from the
       // new epoch so the next reconnect can replay the new hub's history.
       lastEventId = eventId;
     }
+    if (config.batchWindowMs > 0) {
+      pendingEvents.push(event);
+      if (pendingEvents.length > config.maxEvents * 2) {
+        pendingEvents = pendingEvents.slice(
+          pendingEvents.length - config.maxEvents
+        );
+      }
+      if (flushTimer === undefined) {
+        flushTimer = scheduleTimeout(() => {
+          flushTimer = undefined;
+          if (currentGeneration !== generation) {
+            return;
+          }
+          flushPendingEvents(true);
+        }, config.batchWindowMs);
+      }
+      return;
+    }
+    const next = [...events, event];
+    events =
+      next.length > config.maxEvents
+        ? next.slice(next.length - config.maxEvents)
+        : next;
     publish({
       status: "open",
       events,
@@ -292,6 +385,7 @@ export function createStreamStore(
     if (currentGeneration !== generation) {
       return;
     }
+    flushPendingEvents(false);
     gapCount += 1;
     const parsed = parseData(data);
     const reason =
@@ -306,6 +400,7 @@ export function createStreamStore(
     }
     publish({
       status: "gap",
+      events,
       lastEventId,
       lastEventAt: receivedAt,
       lastError: reason,
@@ -434,6 +529,7 @@ export function createStreamStore(
       generation += 1;
       const currentGeneration = generation;
       clearRetry();
+      resetPending();
       closeSource();
       scope = nextScope;
       events = [];
@@ -456,6 +552,7 @@ export function createStreamStore(
     stop() {
       generation += 1;
       clearRetry();
+      resetPending();
       closeSource();
       scope = [];
       events = [];

@@ -1274,7 +1274,12 @@ export function createSessionService(
         },
         clock,
         ...(spec.actionThought?.enabled === true
-          ? { includeThoughtArgument: true }
+          ? {
+              includeThoughtArgument: true,
+              ...(spec.actionThought.maxChars === undefined
+                ? {}
+                : { thoughtMaxChars: spec.actionThought.maxChars }),
+            }
           : {}),
         ...(options.generateId === undefined
           ? {}
@@ -1476,7 +1481,12 @@ export function createSessionService(
             : { sessionId: record.coreSessionId as SessionId },
         clock,
         ...(spec.actionThought?.enabled === true
-          ? { includeThoughtArgument: true }
+          ? {
+              includeThoughtArgument: true,
+              ...(spec.actionThought.maxChars === undefined
+                ? {}
+                : { thoughtMaxChars: spec.actionThought.maxChars }),
+            }
           : {}),
         ...(options.generateId === undefined
           ? {}

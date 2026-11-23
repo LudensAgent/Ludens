@@ -584,4 +584,101 @@ describe("stream store", () => {
       index: 1,
     });
   });
+
+  it("coalesces burst event notifications when batchWindowMs > 0", async () => {
+    const sources: FakeEventSource[] = [];
+    // Mimic browser `window.setTimeout` / `window.clearTimeout`, which throw
+    // `TypeError: Illegal invocation` if called as methods on a config object.
+    const browserLikeSetTimeout = function (
+      this: unknown,
+      ...args: Parameters<typeof setTimeout>
+    ): ReturnType<typeof setTimeout> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      return globalThis.setTimeout(...args);
+    } as typeof setTimeout;
+    const browserLikeClearTimeout = function (
+      this: unknown,
+      handle?: ReturnType<typeof setTimeout>
+    ): void {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      globalThis.clearTimeout(handle);
+    } as typeof clearTimeout;
+    const store = createStreamStore({
+      issueTicket: async (sessions) => ({
+        ticket: "ticket-batch",
+        expiresAt: 1,
+        sessions: [...sessions],
+      }),
+      createEventSource: () => {
+        const source = new FakeEventSource();
+        sources.push(source);
+        return source;
+      },
+      setTimeout: browserLikeSetTimeout,
+      clearTimeout: browserLikeClearTimeout,
+      clock: () => 1_000,
+      maxEvents: 50,
+      batchWindowMs: 50,
+    });
+    let notifications = 0;
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+    store.start(["alpha"]);
+    await settle();
+    const source = sources[0]!;
+    source.open();
+    notifications = 0;
+
+    // Non-overflowing batch appends without trimming.
+    source.emit("driver.tick", 1, { index: 1 });
+    source.emit("driver.tick", 2, { index: 2 });
+    expect(notifications).toBe(0);
+    expect(store.getSnapshot().events).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(notifications).toBe(1);
+    expect(store.getSnapshot().events.map((e) => e.id)).toEqual([1, 2]);
+
+    // Overflowing burst coalesces into a single publish capped to maxEvents.
+    for (let index = 3; index <= 120; index += 1) {
+      source.emit("driver.tick", index, { index });
+    }
+    expect(notifications).toBe(1);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(notifications).toBe(2);
+    const snap = store.getSnapshot();
+    expect(snap.events).toHaveLength(50);
+    expect(snap.events[0]?.id).toBe(71);
+    expect(snap.events.at(-1)?.id).toBe(120);
+    expect(snap.lastEventId).toBe(120);
+
+    // Mid-batch gap and disconnect flush pending events before publishing state.
+    source.emit("driver.tick", 121, { index: 121 });
+    source.emit("gap", 122, { reason: "lagged" });
+    expect(store.getSnapshot().status).toBe("gap");
+    expect(store.getSnapshot().events.at(-1)?.id).toBe(121);
+
+    source.emit("driver.tick", 123, { index: 123 });
+    source.fail();
+    expect(store.getSnapshot().status).toBe("reconnecting");
+    expect(store.getSnapshot().events.at(-1)?.id).toBe(123);
+    expect(store.getSnapshot().lastEventAt).toBe(1_000);
+
+    // Reconnect, queue a live pending flush timer, and verify stop() cancels it.
+    await vi.advanceTimersByTimeAsync(500);
+    const second = sources[1]!;
+    second.open();
+    second.emit("driver.tick", 124, { index: 124 });
+    expect(vi.getTimerCount()).toBe(1);
+    store.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    const afterStop = notifications;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notifications).toBe(afterStop);
+    unsubscribe();
+  });
 });

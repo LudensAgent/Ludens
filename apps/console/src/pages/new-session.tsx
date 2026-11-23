@@ -14,9 +14,15 @@ import {
 } from "@ludens/console/pages/connection-schema";
 import {
   buildSessionSpec,
+  DEFAULT_ACTION_THOUGHT_GUIDANCE,
+  DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS,
+  MAX_ACTION_THOUGHT_MAX_CHARS,
+  MAX_ACTION_THOUGHT_PROMPT_CHARS,
+  MIN_ACTION_THOUGHT_MAX_CHARS,
   parseIntegerInput,
   sessionKeyError,
   splitNamespaces,
+  validateActionThoughtDraft,
   worldKeyError,
 } from "@ludens/console/pages/session-draft";
 import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
@@ -64,6 +70,14 @@ export function NewSessionPage() {
   const [heartbeat, setHeartbeat] = useState("120");
   const [reflex, setReflex] = useState(false);
   const [llmTrace, setLlmTrace] = useState(false);
+  const [actionThoughtEnabled, setActionThoughtEnabled] = useState(false);
+  const [actionThoughtMaxChars, setActionThoughtMaxChars] = useState(
+    String(DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS)
+  );
+  const [actionThoughtGuidance, setActionThoughtGuidance] = useState(
+    DEFAULT_ACTION_THOUGHT_GUIDANCE
+  );
+  const [actionThoughtEmitTextOnly, setActionThoughtEmitTextOnly] = useState(false);
   const [namespaces, setNamespaces] = useState("");
   const [schema, setSchema] = useState<ParsedConnectionSchema | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<unknown>(undefined);
@@ -233,6 +247,18 @@ export function NewSessionPage() {
       if (splitNamespaces(namespaces).length === 0) {
         next.namespaces = "请至少填写一个 skill 命名空间。";
       }
+      const thoughtCheck = validateActionThoughtDraft({
+        enabled: actionThoughtEnabled,
+        maxChars: actionThoughtMaxChars,
+        promptGuidance: actionThoughtGuidance,
+        emitOnTextOnlyStep: actionThoughtEmitTextOnly,
+      });
+      if (thoughtCheck.errors.maxChars !== undefined) {
+        next.actionThoughtMaxChars = thoughtCheck.errors.maxChars;
+      }
+      if (thoughtCheck.errors.promptGuidance !== undefined) {
+        next.actionThoughtGuidance = thoughtCheck.errors.promptGuidance;
+      }
     }
     return next;
   };
@@ -260,6 +286,12 @@ export function NewSessionPage() {
       schema === undefined ? {} : validateConnection(schema, connectionValues).value;
     const tokens = maxTokens.trim().length === 0 ? undefined : Number(maxTokens);
     const failures = maxFailures.trim().length === 0 ? undefined : Number(maxFailures);
+    const thoughtDraft = validateActionThoughtDraft({
+      enabled: actionThoughtEnabled,
+      maxChars: actionThoughtMaxChars,
+      promptGuidance: actionThoughtGuidance,
+      emitOnTextOnlyStep: actionThoughtEmitTextOnly,
+    });
     return buildSessionSpec({
       sessionKey,
       profile: selectedProfile,
@@ -274,6 +306,9 @@ export function NewSessionPage() {
       idleHeartbeatSeconds: Number(heartbeat),
       reflexEnabled: reflex,
       ...(llmTrace ? { llmTrace: true } : {}),
+      ...(actionThoughtEnabled && thoughtDraft.value !== undefined
+        ? { actionThought: thoughtDraft.value }
+        : {}),
       allowedNamespaces: splitNamespaces(namespaces),
     });
   };
@@ -702,6 +737,55 @@ export function NewSessionPage() {
               <input type="checkbox" checked={llmTrace} onChange={(event) => setLlmTrace(event.currentTarget.checked)} />
               记录 LLM 输入/输出调试文件（默认关闭；仅操作员本地可读）
             </label>
+            <label className={styles.check}>
+              <input
+                name="actionThoughtEnabled"
+                type="checkbox"
+                checked={actionThoughtEnabled}
+                onChange={(event) => setActionThoughtEnabled(event.currentTarget.checked)}
+              />
+              启用动作前内心想法（独立 <code>thought</code> 字段，默认关闭）
+            </label>
+            {actionThoughtEnabled && (
+              <div className="form-grid">
+                <label className="field">内心想法最大字符数
+                  <input
+                    name="actionThoughtMaxChars"
+                    type="number"
+                    min={MIN_ACTION_THOUGHT_MAX_CHARS}
+                    max={MAX_ACTION_THOUGHT_MAX_CHARS}
+                    step={1}
+                    required
+                    value={actionThoughtMaxChars}
+                    onChange={(event) => setActionThoughtMaxChars(event.currentTarget.value)}
+                  />
+                  <small className="muted">
+                    范围 {MIN_ACTION_THOUGHT_MAX_CHARS}–{MAX_ACTION_THOUGHT_MAX_CHARS}，推荐 100（中文一句完整独白）。
+                  </small>
+                  <FieldError message={errors.actionThoughtMaxChars} />
+                </label>
+                <label className="field">中文 / 风格引导词（可选，最多 {MAX_ACTION_THOUGHT_PROMPT_CHARS} 字）
+                  <textarea
+                    name="actionThoughtGuidance"
+                    rows={2}
+                    maxLength={MAX_ACTION_THOUGHT_PROMPT_CHARS}
+                    value={actionThoughtGuidance}
+                    onChange={(event) => setActionThoughtGuidance(event.currentTarget.value)}
+                  />
+                  <small className="muted">追加到稳定系统提示中，不破坏前缀缓存；留空仅使用默认规则。</small>
+                  <FieldError message={errors.actionThoughtGuidance} />
+                </label>
+                <label className={styles.check}>
+                  <input
+                    name="actionThoughtEmitTextOnly"
+                    type="checkbox"
+                    checked={actionThoughtEmitTextOnly}
+                    onChange={(event) => setActionThoughtEmitTextOnly(event.currentTarget.checked)}
+                  />
+                  纯文本回复步也推送内心想法（关闭则仅推送独立 thought 字段）
+                </label>
+              </div>
+            )}
           </div>
         )}
         {step === 3 && profile !== undefined && adapter !== undefined && (
@@ -719,6 +803,12 @@ export function NewSessionPage() {
               <dt>空闲心跳</dt><dd className="mono">{heartbeat} 秒{heartbeat === "0" ? "（关闭）" : ""}</dd>
               <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
               <dt>LLM 调试记录</dt><dd>{llmTrace ? "开启" : "关闭"}</dd>
+              <dt>动作前内心想法</dt>
+              <dd>
+                {actionThoughtEnabled
+                  ? `开启（≤ ${actionThoughtMaxChars} 字${actionThoughtEmitTextOnly ? " · 含纯文本步" : " · 仅独立 thought 字段"}）`
+                  : "关闭"}
+              </dd>
               <dt>skill 授权</dt><dd>{splitNamespaces(namespaces).join(" · ") || "—"}</dd>
               <dt>连接参数</dt>
               <dd>

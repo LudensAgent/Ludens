@@ -956,6 +956,46 @@ export function parseSessionSpec(
             };
           })(),
         }),
+    ...(entry["actionThought"] === undefined
+      ? {}
+      : {
+          actionThought: (() => {
+            const thought = object(
+              entry["actionThought"],
+              `${path}.actionThought`
+            );
+            return {
+              enabled: boolean(
+                thought["enabled"],
+                `${path}.actionThought.enabled`
+              ),
+              ...(thought["maxChars"] === undefined
+                ? {}
+                : {
+                    maxChars: number(
+                      thought["maxChars"],
+                      `${path}.actionThought.maxChars`
+                    ),
+                  }),
+              ...(thought["promptGuidance"] === undefined
+                ? {}
+                : {
+                    promptGuidance: text(
+                      thought["promptGuidance"],
+                      `${path}.actionThought.promptGuidance`
+                    ),
+                  }),
+              ...(thought["emitOnTextOnlyStep"] === undefined
+                ? {}
+                : {
+                    emitOnTextOnlyStep: boolean(
+                      thought["emitOnTextOnlyStep"],
+                      `${path}.actionThought.emitOnTextOnlyStep`
+                    ),
+                  }),
+            };
+          })(),
+        }),
     ...(entry["memoryPartition"] === undefined
       ? {}
       : {

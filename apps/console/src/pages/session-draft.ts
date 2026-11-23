@@ -6,8 +6,16 @@
 
 import type {
   AgentProfileView,
+  SessionActionThoughtConfigView,
   SessionSpecView,
 } from "@ludens/control-plane/api-types";
+
+export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
+export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
+export const DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS = 100;
+export const MAX_ACTION_THOUGHT_PROMPT_CHARS = 500;
+export const DEFAULT_ACTION_THOUGHT_GUIDANCE =
+  "用第一人称中文写一句完整、自然的100字以内内心独白给观众看，贴合当前动作与处境，不要出现工具名、ID或原始坐标。";
 
 const RESERVED_NAME =
   /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/iu;
@@ -43,7 +51,11 @@ export interface IntegerInput {
 
 export function parseIntegerInput(
   raw: string,
-  options: { readonly label: string; readonly minimum: number }
+  options: {
+    readonly label: string;
+    readonly minimum: number;
+    readonly maximum?: number;
+  }
 ): IntegerInput {
   if (raw.trim().length === 0) {
     return { error: `请填写「${options.label}」。` };
@@ -55,7 +67,61 @@ export function parseIntegerInput(
   if (value < options.minimum) {
     return { error: `「${options.label}」不得小于 ${options.minimum}。` };
   }
+  if (options.maximum !== undefined && value > options.maximum) {
+    return { error: `「${options.label}」不得大于 ${options.maximum}。` };
+  }
   return { value };
+}
+
+export interface ActionThoughtDraftInput {
+  readonly enabled: boolean;
+  readonly maxChars: string;
+  readonly promptGuidance: string;
+  readonly emitOnTextOnlyStep: boolean;
+}
+
+export interface ActionThoughtDraftResult {
+  readonly value?: SessionActionThoughtConfigView;
+  readonly errors: {
+    readonly maxChars?: string;
+    readonly promptGuidance?: string;
+  };
+}
+
+export function validateActionThoughtDraft(
+  draft: ActionThoughtDraftInput
+): ActionThoughtDraftResult {
+  if (!draft.enabled) {
+    return {
+      value: { enabled: false },
+      errors: {},
+    };
+  }
+  const errors: { maxChars?: string; promptGuidance?: string } = {};
+  const maxCharsParsed = parseIntegerInput(draft.maxChars, {
+    label: "内心想法最大字符数",
+    minimum: MIN_ACTION_THOUGHT_MAX_CHARS,
+    maximum: MAX_ACTION_THOUGHT_MAX_CHARS,
+  });
+  if (maxCharsParsed.error !== undefined) {
+    errors.maxChars = maxCharsParsed.error;
+  }
+  const guidance = draft.promptGuidance.trim();
+  if (guidance.length > MAX_ACTION_THOUGHT_PROMPT_CHARS) {
+    errors.promptGuidance = `「内心想法引导词」最多 ${MAX_ACTION_THOUGHT_PROMPT_CHARS} 字符。`;
+  }
+  if (errors.maxChars !== undefined || errors.promptGuidance !== undefined) {
+    return { errors };
+  }
+  return {
+    value: {
+      enabled: true,
+      maxChars: maxCharsParsed.value!,
+      ...(guidance.length === 0 ? {} : { promptGuidance: guidance }),
+      emitOnTextOnlyStep: draft.emitOnTextOnlyStep,
+    },
+    errors: {},
+  };
 }
 
 export interface SessionDraftInput {
@@ -73,6 +139,8 @@ export interface SessionDraftInput {
   readonly reflexEnabled: boolean;
   /** Operator-only LLM input/output tracing; off by default. */
   readonly llmTrace?: boolean;
+  /** Optional pre-execution Action Thought observability configuration. */
+  readonly actionThought?: SessionActionThoughtConfigView;
   readonly allowedNamespaces: readonly string[];
 }
 
@@ -84,6 +152,22 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
       .map((namespace) => namespace.trim())
       .filter((namespace) => namespace.length > 0)
   )];
+  const actionThought =
+    input.actionThought?.enabled === true
+      ? {
+          enabled: true,
+          ...(input.actionThought.maxChars === undefined
+            ? {}
+            : { maxChars: input.actionThought.maxChars }),
+          ...(input.actionThought.promptGuidance !== undefined &&
+          input.actionThought.promptGuidance.trim().length > 0
+            ? { promptGuidance: input.actionThought.promptGuidance.trim() }
+            : {}),
+          ...(input.actionThought.emitOnTextOnlyStep === undefined
+            ? {}
+            : { emitOnTextOnlyStep: input.actionThought.emitOnTextOnlyStep }),
+        }
+      : undefined;
   return {
     sessionKey: input.sessionKey.trim(),
     profileId: input.profile.profileId,
@@ -116,6 +200,7 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
       reflexEnabled: input.reflexEnabled,
     },
     ...(input.llmTrace === true ? { debug: { llmTrace: true } } : {}),
+    ...(actionThought === undefined ? {} : { actionThought }),
   };
 }
 
