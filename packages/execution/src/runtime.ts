@@ -763,6 +763,7 @@ export function createSkillExecutionRuntime(
   const store = options.store;
   const clock = options.clock ?? (() => Date.now());
   const active = new Map<string, ActiveExecution>();
+  const startedInInstance = new Set<string>();
   const starting = new Map<
     string,
     Promise<SkillExecutionStartOutcome>
@@ -2423,6 +2424,7 @@ export function createSkillExecutionRuntime(
       };
     }
     const run = startInternal(input, signal);
+    startedInInstance.add(input.executionId);
     starting.set(input.executionId, run);
     try {
       return await run;
@@ -2441,7 +2443,31 @@ export function createSkillExecutionRuntime(
       return statusRecord(record.material);
     }
     const material = await store.findByExecutionId(executionId);
-    return material === null ? null : statusRecord(material);
+    if (material === null) {
+      return null;
+    }
+    if (
+      !starting.has(executionId) &&
+      !startedInInstance.has(executionId) &&
+      material.report.status === "running"
+    ) {
+      // A persisted material still marked running that was never started in
+      // this runtime instance was orphaned by a process restart or crash.
+      // Reporting it as "running" would permanently deadlock P6 recovery and
+      // SessionDriver idle heartbeats; report honest "unknown" instead.
+      return {
+        ...statusRecord(material),
+        status: "unknown",
+        summary: `Skill execution ${executionId} is not active in this runtime instance (interrupted by runtime restart); outcome is unknown.`,
+        updatedAt: Math.max(material.updatedAt, clock()),
+        completeness: "unknown",
+        error: {
+          code: "runtime_interrupted",
+          message: "execution is not active in this runtime instance",
+        },
+      };
+    }
+    return statusRecord(material);
   };
 
   const cancel = async (

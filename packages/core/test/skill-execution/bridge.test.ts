@@ -2075,6 +2075,47 @@ test("P6 and L4 recover terminal and unknown executions from shared stores", asy
   await recoveredUnknown.execution.shutdown();
   await recoveredUnknown.l4.shutdown();
   await unknown.execution.shutdown();
+
+  let releaseHanging!: () => void;
+  const hangingGate = new Promise<void>((resolve) => {
+    releaseHanging = resolve;
+  });
+  const orphaned = fixture({
+    invoke: async (request) => {
+      await hangingGate;
+      return {
+        operationId: request.operationId,
+        status: "completed" as const,
+        observedAt: 20,
+        summary: "late",
+        output: {},
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      };
+    },
+  });
+  const orphanedStart = await tool(
+    orphaned.tools,
+    SKILL_EXECUTE_TOOL_NAME,
+  ).handler({ skill: REF, inputs: { target: "tree" } }, context());
+  const orphanedId = orphanedStart.externalExecutionId!;
+  const recoveredOrphaned = recoveredHarness(orphaned);
+  const recoveryReport = await recoveredOrphaned.execution.recover({
+    sessionId: SESSION,
+  });
+  assert.equal(recoveryReport.unknown, 1);
+  const recoveredRecord = await orphaned.journal.get(orphanedId);
+  assert.equal(recoveredRecord?.knowledge, "unknown");
+  const recoveredSnap = await recoveredOrphaned.execution.getStatus(
+    orphanedId,
+    orphaned.access,
+  );
+  assert.equal(recoveredSnap.status, "unknown");
+  releaseHanging();
+  await recoveredOrphaned.execution.shutdown();
+  await recoveredOrphaned.l4.shutdown();
+  await orphaned.execution.shutdown();
 });
 
 function portRequest() {
