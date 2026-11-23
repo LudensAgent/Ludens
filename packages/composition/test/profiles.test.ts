@@ -688,7 +688,7 @@ describe("Session Spec store", () => {
 
   it("uses a short idle heartbeat and a bounded short-action wait", () => {
     assert.equal(DEFAULT_IDLE_HEARTBEAT_SECONDS, 10);
-    assert.equal(DEFAULT_SHORT_ACTION_WAIT_MS, 1_500);
+    assert.equal(DEFAULT_SHORT_ACTION_WAIT_MS, 6_000);
   });
 
   it("validates brief, limits, grants and driver config", () => {

@@ -9,6 +9,7 @@
 export * from "@ludens/composition/adapter-module";
 export * from "@ludens/composition/access-policy";
 export * from "@ludens/composition/base-implementations";
+export * from "@ludens/composition/blueprint-directory-store";
 export * from "@ludens/composition/connection-schema";
 export * from "@ludens/composition/driver";
 export * from "@ludens/composition/cognition";

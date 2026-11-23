@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
+import {
+  DEFAULT_GENERIC_BLUEPRINT_CODEC,
+  type BlueprintFormatCodec,
+  type SpatialBlueprintCell,
+  type SpatialBlueprintRecord,
+} from "@ludens/core/extensions";
+
+function makeLargeBuilding(width: number, depth: number, height: number): SpatialBlueprintRecord {
+  const cells: SpatialBlueprintCell[] = [];
+  for (let y = 0; y < height; y += 1) {
+    for (let z = 0; z < depth; z += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const isWall = x === 0 || x === width - 1 || z === 0 || z === depth - 1;
+        if (y === 0) {
+          cells.push({ x, y, z, expect: "stone_bricks" });
+        } else if (isWall) {
+          cells.push(
+            x === 1 && y === 1 && z === 0
+              ? { x, y, z, expect: "oak_door", properties: { facing: "north", half: "lower" } }
+              : { x, y, z, expect: "oak_planks" }
+          );
+        } else {
+          cells.push({ x, y, z, expect: "empty" });
+        }
+      }
+    }
+  }
+  const solidCount = cells.filter((c) => c.expect !== "empty").length;
+  const emptyCount = cells.length - solidCount;
+  const countsByExpect: Record<string, number> = {};
+  for (const c of cells) {
+    countsByExpect[c.expect] = (countsByExpect[c.expect] ?? 0) + 1;
+  }
+  return {
+    blueprintId: "hall-16x16",
+    revision: 1,
+    title: "16x16 Great Hall",
+    status: "planned",
+    bounds: {
+      min: { x: 0, y: 0, z: 0 },
+      max: { x: width - 1, y: height - 1, z: depth - 1 },
+    },
+    cells,
+    solidCount,
+    emptyCount,
+    countsByExpect,
+    route: {
+      phases: [
+        {
+          phaseId: "p1_floor",
+          title: "Lay foundation floor",
+          cells: cells.filter((c) => c.y === 0).map(({ x, y, z }) => ({ x, y, z })),
+        },
+        {
+          phaseId: "p2_walls",
+          title: "Build perimeter walls",
+          dependsOn: ["p1_floor"],
+          cells: cells.filter((c) => c.y > 0).map(({ x, y, z }) => ({ x, y, z })),
+        },
+      ],
+      prerequisites: ["stone_bricks", "oak_planks", "oak_door"],
+      designedBy: "subagent:blueprint__design",
+    },
+    progress: {
+      blueprintId: "hall-16x16",
+      revision: 1,
+      status: "planned",
+      currentPhaseId: "p1_floor",
+      totalCells: cells.length,
+      matchedCells: 0,
+      missingCells: solidCount,
+      misplacedCells: 0,
+      unobservedCells: emptyCount,
+      updatedAt: 1_000,
+    },
+    updatedAt: 1_000,
+  };
+}
+
+describe("createDirectorySpatialBlueprintStore", () => {
+  it("persists large 16x16x4 (1,024-cell) blueprints across meta, schematic, route, progress, and index files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-dir-"));
+    try {
+      const blueprintsDir = join(dir, "blueprints");
+      const store = createDirectorySpatialBlueprintStore(blueprintsDir);
+      const large = makeLargeBuilding(16, 16, 4);
+      assert.equal(large.cells.length, 1024);
+
+      await store.save(large);
+
+      // Verify dedicated per-blueprint folder layout.
+      const bpFolder = join(blueprintsDir, "hall-16x16");
+      await access(join(blueprintsDir, "index.json"));
+      await access(join(bpFolder, "meta.json"));
+      await access(join(bpFolder, `blueprint.${DEFAULT_GENERIC_BLUEPRINT_CODEC.fileExtension}`));
+      await access(join(bpFolder, "route.json"));
+      await access(join(bpFolder, "progress.json"));
+
+      const schemBytes = await readFile(
+        join(bpFolder, `blueprint.${DEFAULT_GENERIC_BLUEPRINT_CODEC.fileExtension}`)
+      );
+      // RLE encoding compresses 1,024 repetitive cells well below naive JSON (~45KB).
+      assert.ok(schemBytes.byteLength < 8_000, `expected compact RLE < 8KB, got ${schemBytes.byteLength}`);
+
+      // Independent progress checkpoint updates progress.json & index.json without rewriting schematic.
+      await store.saveProgress!({
+        blueprintId: "hall-16x16",
+        revision: 1,
+        status: "in_progress",
+        currentPhaseId: "p2_walls",
+        lastReconciledAt: 2_500,
+        totalCells: 1024,
+        matchedCells: 256,
+        missingCells: 300,
+        misplacedCells: 0,
+        unobservedCells: 468,
+        updatedAt: 2_500,
+      });
+
+      // Fresh store instance reloads every cell (including properties), route, and updated progress.
+      const reloadedStore = createDirectorySpatialBlueprintStore(blueprintsDir);
+      const reloaded = await reloadedStore.get("hall-16x16");
+      assert.ok(reloaded !== null);
+      assert.equal(reloaded.cells.length, 1024);
+      const door = reloaded.cells.find((c) => c.x === 1 && c.y === 1 && c.z === 0);
+      assert.deepEqual(door, {
+        x: 1,
+        y: 1,
+        z: 0,
+        expect: "oak_door",
+        properties: { facing: "north", half: "lower" },
+      });
+      assert.equal(reloaded.route?.phases.length, 2);
+      assert.equal(reloaded.progress?.currentPhaseId, "p2_walls");
+      assert.equal(reloaded.progress?.matchedCells, 256);
+
+      // Delete removes directory and index entry.
+      assert.equal(await reloadedStore.delete("hall-16x16"), true);
+      assert.equal(await reloadedStore.get("hall-16x16"), null);
+      assert.deepEqual(await reloadedStore.list(), []);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("supports adapter-supplied custom codec and legacy single-file fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-codec-"));
+    try {
+      const customCodec: BlueprintFormatCodec = {
+        formatId: "test.custom.v1",
+        fileExtension: "custom.json",
+        encode(bp) {
+          return new TextEncoder().encode(JSON.stringify({ custom: true, ...bp }));
+        },
+        decode(bytes) {
+          const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
+            blueprintId: string;
+            title: string;
+            bounds: SpatialBlueprintRecord["bounds"];
+            cells: SpatialBlueprintCell[];
+          };
+          return {
+            blueprintId: parsed.blueprintId,
+            title: parsed.title,
+            bounds: parsed.bounds,
+            cells: parsed.cells,
+          };
+        },
+      };
+
+      const legacyPath = join(dir, "spatial-blueprints.json");
+      await writeFile(
+        legacyPath,
+        JSON.stringify({
+          version: 1,
+          records: [
+            {
+              blueprintId: "legacy-pad",
+              revision: 1,
+              title: "Legacy Pad",
+              bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+              cells: [
+                { x: 0, y: 0, z: 0, expect: "dirt" },
+                { x: 1, y: 0, z: 0, expect: "empty" },
+              ],
+              solidCount: 1,
+              emptyCount: 1,
+              countsByExpect: { dirt: 1, empty: 1 },
+              updatedAt: 50,
+            },
+          ],
+        }),
+        "utf8"
+      );
+
+      const blueprintsDir = join(dir, "blueprints");
+      const store = createDirectorySpatialBlueprintStore(blueprintsDir, {
+        codec: customCodec,
+        legacyFilePath: legacyPath,
+      });
+
+      const fromLegacy = await store.get("legacy-pad");
+      assert.ok(fromLegacy !== null);
+      assert.equal(fromLegacy.title, "Legacy Pad");
+
+      // Saving persists using the adapter-supplied custom codec file extension.
+      await store.save({ ...fromLegacy, revision: 2, updatedAt: 99 });
+      await access(join(blueprintsDir, "legacy-pad", "blueprint.custom.json"));
+
+      const reloaded = createDirectorySpatialBlueprintStore(blueprintsDir, {
+        codec: customCodec,
+      });
+      const again = await reloaded.get("legacy-pad");
+      assert.equal(again?.revision, 2);
+      assert.equal(again?.cells.length, 2);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});

@@ -836,7 +836,7 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "For any multi-cell layout, irrigated plot, terrain leveling pad, enclosure, or 3D structure: call blueprint__design({ blueprintId, intent, siteBounds, availableMaterials?, constraints?, actorPosition? }) to have the isolated architect subagent inspect observed site terrain and game rules and persist a validated 3D blueprint plus ordered, resumable route.phases (with prerequisites and warnings) — or author cells/shape/route directly with blueprint__plan(operation:\"define\"). To inspect a running, failed, or disconnected design subagent without submitting duplicate requests, call blueprint__design(operation:\"status\", jobId|blueprintId) or operation:\"list_jobs\". During construction, call blueprint__plan(operation:\"reconcile\") (omit observed/observedRegion to auto-read spatial memory) to see live per-phase progress, resumePhase, readyNow, needsVantage, and missing/misplaced/unobserved diffs. Batch reachable edits in skill__sequence. If interrupted (night/danger/resupply), call operation:\"pause\" and later operation:\"resume\" to recompute remaining work from live ground truth, or call operation:\"abandon\" / \"delete\" whenever you choose to drop the project.",
+        "For any multi-cell layout, irrigated plot, terrain leveling pad, enclosure, or large 3D building (up to 16,384 cells, e.g. 16x16x16): call blueprint__design({ blueprintId, intent, siteBounds, availableMaterials?, constraints?, actorPosition? }) to have the isolated architect subagent inspect observed site terrain and game rules and persist a validated blueprint directory (geometry + route.phases + progress) on disk — or author small layouts directly with blueprint__plan(operation:\"define\"). To inspect a running, failed, or disconnected design subagent without submitting duplicate requests, call blueprint__design(operation:\"status\", jobId|blueprintId) or operation:\"list_jobs\". During construction, prefer blueprint__plan(operation:\"next_batch\", blueprintId, actorPosition?, maxCells?) to fetch small reachable work slices (default 8, max 16 cells) and auto-save per-phase progress without bloating context, or call operation:\"get_phase\" / \"reconcile\" to inspect phase details. For smooth continuous construction, discover any available batch-editing skill via capability__list(query:\"batch build\") and execute an entire reachable next_batch slice in ONE single batch call instead of placing one cell per turn. If interrupted (night/danger/resupply), call operation:\"pause\" and later operation:\"resume\" to recompute remaining work from live ground truth, or call operation:\"abandon\" / \"delete\" whenever you choose to drop the project.",
       documents: [],
     },
     documents: [],
@@ -869,7 +869,7 @@ export async function createSessionRuntime(
       limits: {
         maxGuidanceTokens: 2_800,
         maxQuickGuideChars: 6_000,
-        maxSchemaTokens: 24_000,
+        maxSchemaTokens: 32_000,
       },
       residentToolNames: [
         "skill__execute",
