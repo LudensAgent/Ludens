@@ -432,6 +432,7 @@ function outcomeStatus(result: {
 
 const MAX_FAILURE_DETAIL_CHARS = 300;
 const MAX_OUTCOME_DETAIL_CHARS = 300;
+const MAX_MULTI_STEP_DETAIL_CHARS = 720;
 const MAX_OUTCOME_OUTPUT_CHARS = 220;
 
 function boundedText(message: string, maxChars: number): string {
@@ -504,32 +505,78 @@ function verifiedOutcomeOutput(material: ExecutionMaterial): unknown {
     : material.program.calls[lastCall.path]?.output;
 }
 
+function formatMultiStepSummaries(
+  calls: readonly ExecutionCallReport[],
+): string {
+  const shown = calls
+    .slice(0, 6)
+    .map((call) => `${call.callId}: ${boundedText(call.summary, 80)}`);
+  if (calls.length > 6) {
+    shown.push(`+${calls.length - 6} more`);
+  }
+  return `[${shown.join("; ")}]`;
+}
+
 function verifiedOutcomeDetail(
   material: ExecutionMaterial,
   alreadyMentioned = "",
 ): string {
   const report = material.report;
-  const lastCallSummary =
+  const baseCalls = report.calls.filter((call) => call.kind === "base");
+  const stepCalls = baseCalls.length > 0 ? baseCalls : report.calls;
+  const lastCall =
     report.calls.length > 0
-      ? report.calls[report.calls.length - 1]!.summary.trim()
-      : "";
+      ? report.calls[report.calls.length - 1]
+      : undefined;
+  const lastCallSummary = lastCall === undefined ? "" : lastCall.summary.trim();
   const outputText = compactVerifiedOutput(verifiedOutcomeOutput(material));
   const parts: string[] = [];
-  if (
-    lastCallSummary.length > 0 &&
-    !alreadyMentioned.includes(lastCallSummary)
-  ) {
-    parts.push(lastCallSummary);
+  let hasMultiStepDetail = stepCalls.length > 1;
+
+  if (report.status === "completed") {
+    if (stepCalls.length > 1) {
+      parts.push(
+        `steps (${stepCalls.length}): ${formatMultiStepSummaries(stepCalls)}`,
+      );
+    } else if (
+      lastCallSummary.length > 0 &&
+      !alreadyMentioned.includes(lastCallSummary)
+    ) {
+      parts.push(lastCallSummary);
+    }
+  } else {
+    const completedSteps = stepCalls.filter(
+      (call) => call.status === "completed",
+    );
+    if (completedSteps.length > 0) {
+      hasMultiStepDetail = true;
+      parts.push(
+        `completed ${completedSteps.length} prior step(s) before stopping: ${formatMultiStepSummaries(completedSteps)}`,
+      );
+    }
+    const lastCallCovered =
+      lastCall !== undefined && completedSteps.includes(lastCall);
+    if (
+      !lastCallCovered &&
+      lastCallSummary.length > 0 &&
+      !alreadyMentioned.includes(lastCallSummary)
+    ) {
+      parts.push(lastCallSummary);
+    }
   }
+
   if (
     outputText.length > 0 &&
     !lastCallSummary.includes(outputText.slice("output=".length))
   ) {
     parts.push(outputText);
   }
+  const limit = hasMultiStepDetail
+    ? MAX_MULTI_STEP_DETAIL_CHARS
+    : MAX_OUTCOME_DETAIL_CHARS;
   return parts.length === 0
     ? ""
-    : boundedText(parts.join(" | "), MAX_OUTCOME_DETAIL_CHARS);
+    : boundedText(parts.join(" | "), limit);
 }
 
 function summaryFor(material: ExecutionMaterial): string {
@@ -567,11 +614,14 @@ function summaryFor(material: ExecutionMaterial): string {
       report.error === undefined
         ? ""
         : boundedFailureDetail(report.error.message);
-    return report.error === undefined
-      ? `Skill execution ${material.executionId ?? ""} outcome is unknown.`
-      : `Skill execution ${material.executionId ?? ""} outcome is unknown: ${
-          report.error.code
-        }${detail.length === 0 ? "" : `: ${detail}`}.`;
+    const base =
+      report.error === undefined
+        ? `Skill execution ${material.executionId ?? ""} outcome is unknown.`
+        : `Skill execution ${material.executionId ?? ""} outcome is unknown: ${
+            report.error.code
+          }${detail.length === 0 ? "" : `: ${detail}`}.`;
+    const outcome = verifiedOutcomeDetail(material, base);
+    return outcome.length === 0 ? base : `${base} ${outcome}`;
   }
   return `Skill execution ${material.executionId ?? ""} is ${report.status}.`;
 }

@@ -107,6 +107,8 @@ export interface BlueprintToolsOptions {
   readonly sessionId?: string;
   readonly maxResponseBytes?: number;
   readonly clock?: () => number;
+  /** Optional observer invoked after define/delete with the latest records. */
+  readonly onChanged?: (records: readonly SpatialBlueprintRecord[]) => void;
 }
 
 function cellKey(x: number, y: number, z: number): string {
@@ -428,6 +430,217 @@ const COORD_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+const SHAPE_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  description:
+    "Optional declarative 3D voxel geometry for operation:\"define\" (alternative to enumerating cells[] manually). Expands deterministically into exact integer cells.",
+  properties: {
+    kind: { type: "string", enum: ["hollow_frame", "box"] },
+    origin: COORD_SCHEMA,
+    plane: {
+      type: "string",
+      enum: ["xy", "zy", "xz"],
+      description:
+        "For hollow_frame: xy (spans +x width, +y height at fixed z), zy (spans +z width, +y height at fixed x), or xz (horizontal, spans +x width, +z depth at fixed y).",
+    },
+    interiorWidth: { type: "integer", minimum: 1, maximum: 21 },
+    interiorHeight: { type: "integer", minimum: 1, maximum: 21 },
+    material: { type: "string", minLength: 1, maxLength: 80 },
+    omitCorners: {
+      type: "boolean",
+      description:
+        "For hollow_frame: when true, omits the 4 outer corner cells (e.g. interior 2x3 with omitCorners:true produces exactly 10 solid frame cells + 6 required-empty interior cells).",
+    },
+    includeInteriorEmpty: {
+      type: "boolean",
+      description:
+        "For hollow_frame (default true) or hollow box (default true): marks interior cells as expect:\"empty\".",
+    },
+    min: COORD_SCHEMA,
+    max: COORD_SCHEMA,
+    hollow: { type: "boolean" },
+  },
+  required: ["kind", "material"],
+  additionalProperties: false,
+};
+
+function expandShapeToCells(raw: unknown): readonly SpatialBlueprintCell[] {
+  if (!isRecord(raw)) {
+    throw new BlueprintInputError("shape must be an object");
+  }
+  const kind = raw.kind;
+  const material = readNonEmptyString(raw.material, "shape.material", 80);
+  if (material === "empty") {
+    throw new BlueprintInputError("shape.material must be a solid material label, not \"empty\"");
+  }
+  if (kind === "hollow_frame") {
+    const origin = readIntegerCoord(raw.origin, "shape.origin");
+    const plane = raw.plane;
+    if (plane !== "xy" && plane !== "zy" && plane !== "xz") {
+      throw new BlueprintInputError("shape.plane must be one of \"xy\", \"zy\", \"xz\"");
+    }
+    const interiorWidth = raw.interiorWidth;
+    const interiorHeight = raw.interiorHeight;
+    if (
+      typeof interiorWidth !== "number" ||
+      !Number.isInteger(interiorWidth) ||
+      interiorWidth < 1 ||
+      interiorWidth > 21
+    ) {
+      throw new BlueprintInputError("shape.interiorWidth must be an integer between 1 and 21");
+    }
+    if (
+      typeof interiorHeight !== "number" ||
+      !Number.isInteger(interiorHeight) ||
+      interiorHeight < 1 ||
+      interiorHeight > 21
+    ) {
+      throw new BlueprintInputError("shape.interiorHeight must be an integer between 1 and 21");
+    }
+    const omitCorners = raw.omitCorners === true;
+    const includeInteriorEmpty = raw.includeInteriorEmpty !== false;
+    const outerW = interiorWidth + 2;
+    const outerH = interiorHeight + 2;
+    const cells: SpatialBlueprintCell[] = [];
+    for (let u = 0; u < outerW; u += 1) {
+      for (let v = 0; v < outerH; v += 1) {
+        const onU = u === 0 || u === outerW - 1;
+        const onV = v === 0 || v === outerH - 1;
+        const isCorner = onU && onV;
+        if (isCorner && omitCorners) {
+          continue;
+        }
+        const isBorder = onU || onV;
+        if (!isBorder && !includeInteriorEmpty) {
+          continue;
+        }
+        const coord: SpatialCellCoord =
+          plane === "xy"
+            ? { x: origin.x + u, y: origin.y + v, z: origin.z }
+            : plane === "zy"
+              ? { x: origin.x, y: origin.y + v, z: origin.z + u }
+              : { x: origin.x + u, y: origin.y, z: origin.z + v };
+        cells.push({
+          ...coord,
+          expect: isBorder ? material : "empty",
+        });
+      }
+    }
+    if (cells.length > MAX_BLUEPRINT_CELLS) {
+      throw new BlueprintInputError(
+        `shape expands to ${cells.length} cells, exceeding max ${MAX_BLUEPRINT_CELLS}`
+      );
+    }
+    return cells;
+  }
+  if (kind === "box") {
+    const min = readIntegerCoord(raw.min, "shape.min");
+    const max = readIntegerCoord(raw.max, "shape.max");
+    if (min.x > max.x || min.y > max.y || min.z > max.z) {
+      throw new BlueprintInputError("shape.min must be <= shape.max on every axis");
+    }
+    const volume =
+      (max.x - min.x + 1) * (max.y - min.y + 1) * (max.z - min.z + 1);
+    if (volume > MAX_BLUEPRINT_CELLS) {
+      throw new BlueprintInputError(
+        `shape box volume ${volume} exceeds max ${MAX_BLUEPRINT_CELLS}`
+      );
+    }
+    const hollow = raw.hollow === true;
+    const includeInteriorEmpty = raw.includeInteriorEmpty !== false;
+    const cells: SpatialBlueprintCell[] = [];
+    for (let x = min.x; x <= max.x; x += 1) {
+      for (let y = min.y; y <= max.y; y += 1) {
+        for (let z = min.z; z <= max.z; z += 1) {
+          const onShell =
+            x === min.x ||
+            x === max.x ||
+            y === min.y ||
+            y === max.y ||
+            z === min.z ||
+            z === max.z;
+          if (hollow && !onShell) {
+            if (includeInteriorEmpty) {
+              cells.push({ x, y, z, expect: "empty" });
+            }
+            continue;
+          }
+          cells.push({ x, y, z, expect: material });
+        }
+      }
+    }
+    return cells;
+  }
+  throw new BlueprintInputError("shape.kind must be \"hollow_frame\" or \"box\"");
+}
+
+function readObservedRegion(
+  value: unknown,
+  emptyLabels: ReadonlySet<string>
+): Map<string, ParsedObservedCell> {
+  if (!isRecord(value)) {
+    throw new BlueprintInputError("observedRegion must be an object");
+  }
+  const min = readIntegerCoord(value.min, "observedRegion.min");
+  const max = readIntegerCoord(value.max, "observedRegion.max");
+  if (min.x > max.x || min.y > max.y || min.z > max.z) {
+    throw new BlueprintInputError(
+      "observedRegion.min must be <= observedRegion.max on every axis"
+    );
+  }
+  const volume =
+    (max.x - min.x + 1) * (max.y - min.y + 1) * (max.z - min.z + 1);
+  if (volume > MAX_OBSERVED_CELLS) {
+    throw new BlueprintInputError(
+      `observedRegion volume ${volume} exceeds max ${MAX_OBSERVED_CELLS}`
+    );
+  }
+  const map = new Map<string, ParsedObservedCell>();
+  for (let x = min.x; x <= max.x; x += 1) {
+    for (let y = min.y; y <= max.y; y += 1) {
+      for (let z = min.z; z <= max.z; z += 1) {
+        map.set(cellKey(x, y, z), {
+          x,
+          y,
+          z,
+          status: "observed",
+          actual: null,
+          empty: true,
+        });
+      }
+    }
+  }
+  if (value.occludedCells !== undefined) {
+    if (!Array.isArray(value.occludedCells)) {
+      throw new BlueprintInputError("observedRegion.occludedCells must be an array");
+    }
+    if (value.occludedCells.length > MAX_OBSERVED_CELLS) {
+      throw new BlueprintInputError(
+        `observedRegion.occludedCells length ${value.occludedCells.length} exceeds max ${MAX_OBSERVED_CELLS}`
+      );
+    }
+    for (let i = 0; i < value.occludedCells.length; i += 1) {
+      const coord = readIntegerCoord(
+        value.occludedCells[i],
+        `observedRegion.occludedCells[${i}]`
+      );
+      map.set(cellKey(coord.x, coord.y, coord.z), {
+        ...coord,
+        status: "occluded",
+        actual: null,
+        empty: false,
+      });
+    }
+  }
+  if (value.solidCells !== undefined) {
+    const solids = readObservedCells(value.solidCells, emptyLabels);
+    for (const [key, entry] of solids.entries()) {
+      map.set(key, entry);
+    }
+  }
+  return map;
+}
+
 const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
   type: "object",
   properties: {
@@ -438,12 +651,13 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
     blueprintId: { type: "string", minLength: 1, maxLength: 80 },
     title: { type: "string", minLength: 1, maxLength: 160 },
     note: { type: "string", minLength: 1, maxLength: 500 },
+    shape: SHAPE_SCHEMA,
     cells: {
       type: "array",
       minItems: 1,
       maxItems: MAX_BLUEPRINT_CELLS,
       description:
-        "Unique target cells. Use expect:\"empty\" for required-empty interior/opening cells and a material name for solid targets.",
+        "Unique target cells (provide either shape or cells for operation:\"define\"). Use expect:\"empty\" for required-empty interior/opening cells and a material name for solid targets.",
       items: {
         type: "object",
         properties: {
@@ -460,7 +674,7 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
       type: "array",
       maxItems: MAX_OBSERVED_CELLS,
       description:
-        "Observed world cells for operation:\"reconcile\" (either {x,y,z,actual,empty?,status?} or {position:{x,y,z},actual|label|block,empty?,status?}).",
+        "Observed world cells for operation:\"reconcile\" (either {x,y,z,actual,empty?,status?} or {position:{x,y,z},actual|label|block,empty?,status?}). May be omitted if observedRegion is provided.",
       items: {
         type: "object",
         properties: {
@@ -477,6 +691,41 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
         additionalProperties: true,
       },
     },
+    observedRegion: {
+      type: "object",
+      description:
+        "Compact alternative to observed[] for operation:\"reconcile\": declare an inspected bounding box { min, max } where every cell is observed-empty EXCEPT listed solidCells and occludedCells. Include supporting floor/wall layer (e.g. min.y = blueprint.min.y - 1) so ground supports are known.",
+      properties: {
+        min: COORD_SCHEMA,
+        max: COORD_SCHEMA,
+        solidCells: {
+          type: "array",
+          maxItems: MAX_OBSERVED_CELLS,
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "integer" },
+              y: { type: "integer" },
+              z: { type: "integer" },
+              position: COORD_SCHEMA,
+              actual: { type: ["string", "null"] },
+              label: { type: ["string", "null"] },
+              block: { type: ["string", "null"] },
+              empty: { type: "boolean" },
+              status: { type: "string", maxLength: 40 },
+            },
+            additionalProperties: true,
+          },
+        },
+        occludedCells: {
+          type: "array",
+          maxItems: MAX_OBSERVED_CELLS,
+          items: COORD_SCHEMA,
+        },
+      },
+      required: ["min", "max"],
+      additionalProperties: false,
+    },
     emptyLabels: {
       type: "array",
       maxItems: 16,
@@ -487,7 +736,19 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
     actorPosition: {
       type: "object",
       description:
-        "Reference 3D origin (e.g. eye position) used to compute Euclidean distance to each cell center (x+0.5, y+0.5, z+0.5) and optional withinReach.",
+        "Reference 3D origin used to compute Euclidean distance to each cell center (x+0.5, y+0.5, z+0.5) and optional withinReach.",
+      properties: {
+        x: { type: "number" },
+        y: { type: "number" },
+        z: { type: "number" },
+      },
+      required: ["x", "y", "z"],
+      additionalProperties: false,
+    },
+    actorEyePosition: {
+      type: "object",
+      description:
+        "Optional 3D eye/camera origin used to evaluate half-space face visibility for observed support faces (e.g. an upward support face at y=support.y+1 is only visible when eye.y > support.y+1).",
       properties: {
         x: { type: "number" },
         y: { type: "number" },
@@ -502,6 +763,121 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
   required: ["operation"],
   additionalProperties: false,
 };
+
+type OrthogonalFace = "up" | "down" | "east" | "west" | "south" | "north";
+
+interface OrthogonalDirection {
+  readonly face: OrthogonalFace;
+  readonly dx: number;
+  readonly dy: number;
+  readonly dz: number;
+}
+
+/**
+ * Vector from support cell to target cell: a support at (target - d) exposes
+ * `face` toward target.
+ */
+const ORTHOGONAL_DIRECTIONS: readonly OrthogonalDirection[] = [
+  { face: "up", dx: 0, dy: 1, dz: 0 },
+  { face: "north", dx: 0, dy: 0, dz: -1 },
+  { face: "south", dx: 0, dy: 0, dz: 1 },
+  { face: "east", dx: 1, dy: 0, dz: 0 },
+  { face: "west", dx: -1, dy: 0, dz: 0 },
+  { face: "down", dx: 0, dy: -1, dz: 0 },
+];
+
+interface ObservedSupportFact {
+  readonly support: SpatialCellCoord;
+  readonly face: OrthogonalFace;
+  readonly visibleFromEye?: boolean;
+  readonly requiredEyeCondition?: string;
+}
+
+function evaluateSupportFaceVisibility(
+  eye: SpatialCellCoord,
+  support: SpatialCellCoord,
+  face: OrthogonalFace
+): { readonly visible: boolean; readonly requiredEyeCondition?: string } {
+  const epsilon = 1e-4;
+  if (face === "up") {
+    const plane = support.y + 1;
+    return eye.y > plane + epsilon
+      ? { visible: true }
+      : {
+          visible: false,
+          requiredEyeCondition: `eye.y > ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`,
+        };
+  }
+  if (face === "down") {
+    const plane = support.y;
+    return eye.y < plane - epsilon
+      ? { visible: true }
+      : {
+          visible: false,
+          requiredEyeCondition: `eye.y < ${plane.toFixed(2)} (current ${eye.y.toFixed(2)})`,
+        };
+  }
+  if (face === "east") {
+    const plane = support.x + 1;
+    return eye.x > plane + epsilon
+      ? { visible: true }
+      : {
+          visible: false,
+          requiredEyeCondition: `eye.x > ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`,
+        };
+  }
+  if (face === "west") {
+    const plane = support.x;
+    return eye.x < plane - epsilon
+      ? { visible: true }
+      : {
+          visible: false,
+          requiredEyeCondition: `eye.x < ${plane.toFixed(2)} (current ${eye.x.toFixed(2)})`,
+        };
+  }
+  if (face === "south") {
+    const plane = support.z + 1;
+    return eye.z > plane + epsilon
+      ? { visible: true }
+      : {
+          visible: false,
+          requiredEyeCondition: `eye.z > ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`,
+        };
+  }
+  const plane = support.z;
+  return eye.z < plane - epsilon
+    ? { visible: true }
+    : {
+        visible: false,
+        requiredEyeCondition: `eye.z < ${plane.toFixed(2)} (current ${eye.z.toFixed(2)})`,
+      };
+}
+
+function computeSolidComponents(
+  solidMap: ReadonlyMap<string, SpatialBlueprintCell>
+): { readonly componentByKey: Map<string, number>; readonly componentCount: number } {
+  const componentByKey = new Map<string, number>();
+  let componentCount = 0;
+  for (const [startKey, startCell] of solidMap.entries()) {
+    if (componentByKey.has(startKey)) continue;
+    const compId = componentCount;
+    componentCount += 1;
+    const queue: SpatialBlueprintCell[] = [startCell];
+    componentByKey.set(startKey, compId);
+    for (let head = 0; head < queue.length; head += 1) {
+      const curr = queue[head]!;
+      for (const dir of ORTHOGONAL_DIRECTIONS) {
+        const nk = cellKey(curr.x + dir.dx, curr.y + dir.dy, curr.z + dir.dz);
+        if (componentByKey.has(nk)) continue;
+        const neighbor = solidMap.get(nk);
+        if (neighbor === undefined) continue;
+        componentByKey.set(nk, compId);
+        queue.push(neighbor);
+      }
+    }
+  }
+  return { componentByKey, componentCount };
+}
 
 function reconcileBlueprint(
   record: SpatialBlueprintRecord,
@@ -521,13 +897,104 @@ function reconcileBlueprint(
       );
     }
   }
-  const observedMap = readObservedCells(args.observed, emptyLabels);
+  const observedMap =
+    args.observedRegion !== undefined
+      ? (() => {
+          const regionMap = readObservedRegion(args.observedRegion, emptyLabels);
+          if (args.observed !== undefined) {
+            const extra = readObservedCells(args.observed, emptyLabels);
+            for (const [key, entry] of extra.entries()) {
+              const existing = regionMap.get(key);
+              if (
+                existing !== undefined &&
+                existing.status === "observed" &&
+                entry.status !== "observed"
+              ) {
+                continue;
+              }
+              regionMap.set(key, entry);
+            }
+          }
+          return regionMap;
+        })()
+      : readObservedCells(args.observed, emptyLabels);
   const actorPosition =
     args.actorPosition === undefined
       ? undefined
       : readFinitePoint(args.actorPosition, "actorPosition");
+  const actorEyePosition =
+    args.actorEyePosition === undefined
+      ? undefined
+      : readFinitePoint(args.actorEyePosition, "actorEyePosition");
+  const distanceOrigin = actorPosition ?? actorEyePosition;
   const reachLimit = readOptionalReachLimit(args.reachLimit);
   const maxItems = readOptionalMaxItems(args.maxItems);
+
+  const observedSolidKeys = new Set<string>();
+  for (const [key, obs] of observedMap.entries()) {
+    if (obs.status === "observed" && !obs.empty && obs.actual !== null) {
+      observedSolidKeys.add(key);
+    }
+  }
+  const solidTargetMap = new Map<string, SpatialBlueprintCell>();
+  const requiredEmptyKeys = new Set<string>();
+  for (const cell of record.cells) {
+    const key = cellKey(cell.x, cell.y, cell.z);
+    if (cell.expect === "empty") {
+      requiredEmptyKeys.add(key);
+    } else {
+      solidTargetMap.set(key, cell);
+    }
+  }
+
+  // BFS build-wave connectivity from already-observed solid cells through the
+  // 6-neighbor graph of solid blueprint targets.
+  const buildWaveByKey = new Map<string, number>();
+  const bfsQueue: SpatialBlueprintCell[] = [];
+  for (const [key, cell] of solidTargetMap.entries()) {
+    const obs = observedMap.get(key);
+    if (
+      obs !== undefined &&
+      obs.status === "observed" &&
+      !obs.empty &&
+      obs.actual !== null
+    ) {
+      buildWaveByKey.set(key, 0);
+      bfsQueue.push(cell);
+      continue;
+    }
+    const touchesObservedSolid = ORTHOGONAL_DIRECTIONS.some((dir) =>
+      observedSolidKeys.has(
+        cellKey(cell.x - dir.dx, cell.y - dir.dy, cell.z - dir.dz)
+      )
+    );
+    if (touchesObservedSolid) {
+      buildWaveByKey.set(key, 1);
+      bfsQueue.push(cell);
+    }
+  }
+  for (let head = 0; head < bfsQueue.length; head += 1) {
+    const current = bfsQueue[head]!;
+    const currentWave = buildWaveByKey.get(
+      cellKey(current.x, current.y, current.z)
+    )!;
+    for (const dir of ORTHOGONAL_DIRECTIONS) {
+      const nextKey = cellKey(
+        current.x + dir.dx,
+        current.y + dir.dy,
+        current.z + dir.dz
+      );
+      if (buildWaveByKey.has(nextKey)) continue;
+      const nextCell = solidTargetMap.get(nextKey);
+      if (nextCell === undefined) continue;
+      buildWaveByKey.set(nextKey, currentWave + 1);
+      bfsQueue.push(nextCell);
+    }
+  }
+
+  // Connected-component IDs across all solid blueprint targets so temporary
+  // bridge/corner cells connecting separate components can be surfaced.
+  const { componentByKey } = computeSolidComponents(solidTargetMap);
 
   let matchedCount = 0;
   const missing: Array<{
@@ -538,6 +1005,9 @@ function reconcileBlueprint(
     readonly actual: string;
     readonly distance?: number;
     readonly withinReach?: boolean;
+    readonly buildWave?: number;
+    readonly needsTemporarySupport?: boolean;
+    readonly observedSupports?: readonly ObservedSupportFact[];
   }> = [];
   const misplaced: Array<{
     readonly x: number;
@@ -558,7 +1028,8 @@ function reconcileBlueprint(
   }> = [];
 
   for (const target of record.cells) {
-    const obs = observedMap.get(cellKey(target.x, target.y, target.z));
+    const key = cellKey(target.x, target.y, target.z);
+    const obs = observedMap.get(key);
     if (
       obs === undefined ||
       obs.status !== "observed" ||
@@ -574,9 +1045,9 @@ function reconcileBlueprint(
       continue;
     }
     const dist =
-      actorPosition === undefined
+      distanceOrigin === undefined
         ? undefined
-        : computeDistance(actorPosition, target);
+        : computeDistance(distanceOrigin, target);
     const withinReach =
       dist !== undefined && reachLimit !== undefined
         ? dist <= reachLimit
@@ -600,6 +1071,35 @@ function reconcileBlueprint(
     } else if (obs.actual === target.expect) {
       matchedCount += 1;
     } else if (obs.empty) {
+      const observedSupports: ObservedSupportFact[] = [];
+      for (const dir of ORTHOGONAL_DIRECTIONS) {
+        const support: SpatialCellCoord = {
+          x: target.x - dir.dx,
+          y: target.y - dir.dy,
+          z: target.z - dir.dz,
+        };
+        if (!observedSolidKeys.has(cellKey(support.x, support.y, support.z))) {
+          continue;
+        }
+        if (actorEyePosition === undefined) {
+          observedSupports.push({ support, face: dir.face });
+        } else {
+          const vis = evaluateSupportFaceVisibility(
+            actorEyePosition,
+            support,
+            dir.face
+          );
+          observedSupports.push({
+            support,
+            face: dir.face,
+            visibleFromEye: vis.visible,
+            ...(vis.requiredEyeCondition === undefined
+              ? {}
+              : { requiredEyeCondition: vis.requiredEyeCondition }),
+          });
+        }
+      }
+      const wave = buildWaveByKey.get(key);
       missing.push({
         x: target.x,
         y: target.y,
@@ -608,6 +1108,8 @@ function reconcileBlueprint(
         actual: obs.actual ?? "empty",
         ...(dist === undefined ? {} : { distance: dist }),
         ...(withinReach === undefined ? {} : { withinReach }),
+        ...(wave === undefined ? { needsTemporarySupport: true } : { buildWave: wave }),
+        ...(observedSupports.length === 0 ? {} : { observedSupports }),
       });
     } else {
       misplaced.push({
@@ -642,6 +1144,206 @@ function reconcileBlueprint(
     return left.z - right.z;
   });
 
+  // Partition missing cells into actionable factual geometry buckets.
+  const readyNow: Array<Record<string, unknown>> = [];
+  const needsVantage: Array<Record<string, unknown>> = [];
+  const waitingOnBlueprint: Array<Record<string, unknown>> = [];
+  const disconnectedMissing: typeof missing = [];
+
+  for (const item of missing) {
+    const supports = item.observedSupports ?? [];
+    if (supports.length > 0) {
+      const visibleSupport =
+        actorEyePosition === undefined
+          ? supports[0]
+          : supports.find((entry) => entry.visibleFromEye === true);
+      const reachOk = item.withinReach !== false;
+      if (visibleSupport !== undefined && reachOk) {
+        readyNow.push({
+          x: item.x,
+          y: item.y,
+          z: item.z,
+          expect: item.expect,
+          support: visibleSupport.support,
+          face: visibleSupport.face,
+          ...(item.distance === undefined ? {} : { distance: item.distance }),
+        });
+      } else {
+        const requiredEyeConditions = supports
+          .map((entry) => entry.requiredEyeCondition)
+          .filter((entry): entry is string => entry !== undefined);
+        needsVantage.push({
+          x: item.x,
+          y: item.y,
+          z: item.z,
+          expect: item.expect,
+          ...(item.distance === undefined ? {} : { distance: item.distance }),
+          ...(item.withinReach === false && reachLimit !== undefined
+            ? { outOfReach: true, reachLimit }
+            : {}),
+          ...(requiredEyeConditions.length === 0
+            ? {}
+            : { requiredEyeConditions }),
+        });
+      }
+    } else if (item.buildWave !== undefined) {
+      waitingOnBlueprint.push({
+        x: item.x,
+        y: item.y,
+        z: item.z,
+        expect: item.expect,
+        buildWave: item.buildWave,
+      });
+    } else {
+      disconnectedMissing.push(item);
+    }
+  }
+  waitingOnBlueprint.sort((a, b) => {
+    const wa = Number(a.buildWave ?? 0);
+    const wb = Number(b.buildWave ?? 0);
+    if (wa !== wb) return wa - wb;
+    const ya = Number(a.y ?? 0);
+    const yb = Number(b.y ?? 0);
+    if (ya !== yb) return ya - yb;
+    const xa = Number(a.x ?? 0);
+    const xb = Number(b.x ?? 0);
+    if (xa !== xb) return xa - xb;
+    return Number(a.z ?? 0) - Number(b.z ?? 0);
+  });
+
+  // Compute non-required-empty bridge/corner cells that connect disconnected
+  // blueprint components to observed solids or to another blueprint component.
+  const tempCandidateMap = new Map<
+    string,
+    {
+      readonly x: number;
+      readonly y: number;
+      readonly z: number;
+      readonly bridgesToObservedSolid: boolean;
+      readonly connectedTargets: SpatialCellCoord[];
+      readonly componentSet: Set<number>;
+    }
+  >();
+  for (const target of disconnectedMissing) {
+    for (const dir of ORTHOGONAL_DIRECTIONS) {
+      const cx = target.x - dir.dx;
+      const cy = target.y - dir.dy;
+      const cz = target.z - dir.dz;
+      const cKey = cellKey(cx, cy, cz);
+      if (
+        observedSolidKeys.has(cKey) ||
+        solidTargetMap.has(cKey) ||
+        requiredEmptyKeys.has(cKey)
+      ) {
+        continue;
+      }
+      let bridgesToObservedSolid = false;
+      const componentSet = new Set<number>();
+      for (const nDir of ORTHOGONAL_DIRECTIONS) {
+        const nk = cellKey(cx + nDir.dx, cy + nDir.dy, cz + nDir.dz);
+        if (observedSolidKeys.has(nk)) {
+          bridgesToObservedSolid = true;
+        }
+        const compId = componentByKey.get(nk);
+        if (compId !== undefined) {
+          componentSet.add(compId);
+        }
+      }
+      if (!bridgesToObservedSolid && componentSet.size < 2) {
+        continue;
+      }
+      const existing = tempCandidateMap.get(cKey);
+      if (existing === undefined) {
+        tempCandidateMap.set(cKey, {
+          x: cx,
+          y: cy,
+          z: cz,
+          bridgesToObservedSolid,
+          connectedTargets: [{ x: target.x, y: target.y, z: target.z }],
+          componentSet,
+        });
+      } else if (
+        !existing.connectedTargets.some(
+          (pt) => pt.x === target.x && pt.y === target.y && pt.z === target.z
+        )
+      ) {
+        existing.connectedTargets.push({
+          x: target.x,
+          y: target.y,
+          z: target.z,
+        });
+      }
+    }
+  }
+  const temporarySupportCandidates = [...tempCandidateMap.values()]
+    .sort((a, b) => {
+      if (a.bridgesToObservedSolid !== b.bridgesToObservedSolid) {
+        return a.bridgesToObservedSolid ? -1 : 1;
+      }
+      if (a.y !== b.y) return a.y - b.y;
+      if (a.x !== b.x) return a.x - b.x;
+      return a.z - b.z;
+    })
+    .slice(0, 12)
+    .map((entry) => ({
+      x: entry.x,
+      y: entry.y,
+      z: entry.z,
+      bridgesToObservedSolid: entry.bridgesToObservedSolid,
+      enablesTargets: entry.connectedTargets.slice(0, 4),
+    }));
+
+  // Group remaining solid targets, required-empty interior cells, and
+  // temporary-support bridge candidates by elevation layer (ascending Y) with
+  // exact upward-face eye-height threshold (`eye.y > y`).
+  const layerMap = new Map<
+    number,
+    {
+      readonly targets: SpatialCellCoord[];
+      readonly requiredEmpty: SpatialCellCoord[];
+      readonly temporarySupports: SpatialCellCoord[];
+    }
+  >();
+  const ensureLayer = (y: number) => {
+    let layer = layerMap.get(y);
+    if (layer === undefined) {
+      layer = { targets: [], requiredEmpty: [], temporarySupports: [] };
+      layerMap.set(y, layer);
+    }
+    return layer;
+  };
+  for (const item of missing) {
+    ensureLayer(item.y).targets.push({ x: item.x, y: item.y, z: item.z });
+  }
+  for (const cell of record.cells) {
+    if (cell.expect === "empty") {
+      ensureLayer(cell.y).requiredEmpty.push({ x: cell.x, y: cell.y, z: cell.z });
+    }
+  }
+  for (const cand of temporarySupportCandidates) {
+    ensureLayer(cand.y).temporarySupports.push({
+      x: cand.x,
+      y: cand.y,
+      z: cand.z,
+    });
+  }
+  const layerGuide = [...layerMap.entries()]
+    .sort(([ya], [yb]) => ya - yb)
+    .map(([y, layer]) => ({
+      y,
+      minEyeYForUpFace: y,
+      ...(actorEyePosition === undefined
+        ? {}
+        : { upFaceVisibleFromCurrentEye: actorEyePosition.y > y + 1e-4 }),
+      targets: layer.targets,
+      ...(layer.requiredEmpty.length === 0
+        ? {}
+        : { requiredEmptyCells: layer.requiredEmpty }),
+      ...(layer.temporarySupports.length === 0
+        ? {}
+        : { temporarySupportCells: layer.temporarySupports }),
+    }));
+
   const complete =
     missing.length === 0 &&
     misplaced.length === 0 &&
@@ -656,12 +1358,35 @@ function reconcileBlueprint(
       title: record.title,
       bounds: record.bounds,
       complete,
+      ...(complete
+        ? {
+            note: 'All blueprint cells matched; call blueprint__plan(operation:"delete") when done to clear it from the active runtime tail.',
+          }
+        : {}),
       counts: {
         total: record.cells.length,
         matched: matchedCount,
         missing: missing.length,
         misplaced: misplaced.length,
         unobserved: unobserved.length,
+      },
+      constructionAnalysis: {
+        counts: {
+          readyNow: readyNow.length,
+          needsVantage: needsVantage.length,
+          waitingOnBlueprint: waitingOnBlueprint.length,
+          needsTemporarySupport: disconnectedMissing.length,
+        },
+        readyNow: readyNow.slice(0, maxItems),
+        needsVantage: needsVantage.slice(0, maxItems),
+        waitingOnBlueprint: waitingOnBlueprint.slice(0, maxItems),
+        needsTemporarySupport: disconnectedMissing
+          .slice(0, maxItems)
+          .map(({ x, y, z, expect }) => ({ x, y, z, expect })),
+        ...(temporarySupportCandidates.length === 0
+          ? {}
+          : { temporarySupportCandidates }),
+        ...(layerGuide.length === 0 ? {} : { layerGuide }),
       },
       missing: missing.slice(0, maxItems),
       misplaced: misplaced.slice(0, maxItems),
@@ -695,7 +1420,7 @@ export function createBlueprintTools(
   const tool: RegisteredTool = {
     name: BLUEPRINT_TOOL_NAMES.plan,
     description:
-      "Declare a versioned 3D target blueprint (distinguishing solid targets from required-\"empty\" openings) and reconcile it read-only against observed world cells (placed, missing sorted low-to-high Y, misplaced, unobserved). Never mutates the world or queues actions.",
+      "Declare a versioned 3D target blueprint (distinguishing solid targets from required-\"empty\" openings) and reconcile it read-only against observed world cells, returning matched/missing/misplaced/unobserved plus constructionAnalysis (readyNow, needsVantage with eye-level face visibility conditions, waitingOnBlueprint build waves, and temporarySupportCandidates for disconnected frames). Never mutates the world or queues actions.",
     parameters: BLUEPRINT_PLAN_PARAMETERS,
     category: "cognition",
     executionMode: "immediate",
@@ -780,6 +1505,9 @@ export function createBlueprintTools(
 
         if (operation === "delete") {
           const deleted = await options.store.delete(blueprintId);
+          if (deleted && options.onChanged !== undefined) {
+            options.onChanged(await options.store.list());
+          }
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
@@ -798,7 +1526,15 @@ export function createBlueprintTools(
             args.note === undefined
               ? undefined
               : readNonEmptyString(args.note, "note", 500);
-          const cells = readBlueprintCells(args.cells);
+          if (args.shape !== undefined && args.cells !== undefined) {
+            throw new BlueprintInputError(
+              "provide either shape or cells for operation:\"define\", not both"
+            );
+          }
+          const cells =
+            args.shape !== undefined
+              ? expandShapeToCells(args.shape)
+              : readBlueprintCells(args.cells);
           const existing = await options.store.get(blueprintId);
           if (existing === null) {
             const current = await options.store.list();
@@ -829,11 +1565,17 @@ export function createBlueprintTools(
             updatedAt: clock(),
           };
           await options.store.save(record);
+          if (options.onChanged !== undefined) {
+            options.onChanged(await options.store.list());
+          }
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation: "define",
-              blueprint: summarizeBlueprint(record),
+              blueprint: {
+                ...summarizeBlueprint(record),
+                ...(args.shape !== undefined ? { cells: record.cells } : {}),
+              },
             },
             maxResponseBytes,
             {
@@ -891,4 +1633,128 @@ export function createBlueprintTools(
   };
 
   return [tool];
+}
+
+/**
+ * Formats the most recently updated active spatial blueprints into a compact,
+ * game-agnostic per-Y coordinate reference for the ephemeral runtime context
+ * tail (never mutating the system prompt or breaking prompt cache).
+ */
+export function formatActiveBlueprintsTail(
+  records: readonly SpatialBlueprintRecord[]
+): string | undefined {
+  if (records.length === 0) {
+    return undefined;
+  }
+  const latest = [...records]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 2);
+  const lines: string[] = [
+    "Active spatial blueprint (reference coordinates — EMPTY cells are declared required-empty; temp-bridge cells connect disconnected frame parts):",
+  ];
+
+  for (const record of latest) {
+    const solidMap = new Map<string, SpatialBlueprintCell>();
+    const requiredEmptyKeys = new Set<string>();
+    for (const cell of record.cells) {
+      const k = cellKey(cell.x, cell.y, cell.z);
+      if (cell.expect === "empty") {
+        requiredEmptyKeys.add(k);
+      } else {
+        solidMap.set(k, cell);
+      }
+    }
+
+    // Connected components of solid cells so corner/bridge cells between
+    // disconnected components (e.g. cornerless hollow frames) are surfaced.
+    const { componentByKey: compByKey, componentCount: nextComp } =
+      computeSolidComponents(solidMap);
+
+    const bridgeByKey = new Map<string, SpatialCellCoord>();
+    if (nextComp > 1) {
+      for (const cell of solidMap.values()) {
+        for (const dir of ORTHOGONAL_DIRECTIONS) {
+          const bx = cell.x + dir.dx;
+          const by = cell.y + dir.dy;
+          const bz = cell.z + dir.dz;
+          const bk = cellKey(bx, by, bz);
+          if (solidMap.has(bk) || requiredEmptyKeys.has(bk) || bridgeByKey.has(bk)) {
+            continue;
+          }
+          const touched = new Set<number>();
+          for (const nd of ORTHOGONAL_DIRECTIONS) {
+            const cid = compByKey.get(cellKey(bx + nd.dx, by + nd.dy, bz + nd.dz));
+            if (cid !== undefined) touched.add(cid);
+          }
+          if (touched.size >= 2) {
+            bridgeByKey.set(bk, { x: bx, y: by, z: bz });
+          }
+        }
+      }
+    }
+
+    const layers = new Map<
+      number,
+      {
+        readonly solidsByMaterial: Map<string, string[]>;
+        readonly empties: string[];
+        readonly bridges: string[];
+      }
+    >();
+    const getLayer = (y: number) => {
+      let entry = layers.get(y);
+      if (entry === undefined) {
+        entry = { solidsByMaterial: new Map(), empties: [], bridges: [] };
+        layers.set(y, entry);
+      }
+      return entry;
+    };
+    for (const cell of record.cells) {
+      const layer = getLayer(cell.y);
+      const coordStr = `(${cell.x},${cell.y},${cell.z})`;
+      if (cell.expect === "empty") {
+        layer.empties.push(coordStr);
+      } else {
+        const list = layer.solidsByMaterial.get(cell.expect);
+        if (list === undefined) {
+          layer.solidsByMaterial.set(cell.expect, [coordStr]);
+        } else {
+          list.push(coordStr);
+        }
+      }
+    }
+    for (const bridge of bridgeByKey.values()) {
+      getLayer(bridge.y).bridges.push(`(${bridge.x},${bridge.y},${bridge.z})`);
+    }
+
+    lines.push(
+      `${record.blueprintId} "${record.title}" [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty]:`
+    );
+    const sortedY = [...layers.keys()].sort((a, b) => a - b).slice(0, 8);
+    for (const y of sortedY) {
+      const layer = layers.get(y)!;
+      const segments: string[] = [];
+      for (const [mat, coords] of layer.solidsByMaterial.entries()) {
+        const shown = coords.slice(0, 6).join(",");
+        const more = coords.length > 6 ? `,+${coords.length - 6}` : "";
+        segments.push(`${mat}@${shown}${more}`);
+      }
+      if (layer.bridges.length > 0) {
+        segments.push(`temp-bridge@${layer.bridges.slice(0, 4).join(",")}`);
+      }
+      if (layer.empties.length > 0) {
+        const shown = layer.empties.slice(0, 6).join(",");
+        const more =
+          layer.empties.length > 6 ? `,+${layer.empties.length - 6}` : "";
+        segments.push(`EMPTY@${shown}${more}`);
+      }
+      lines.push(`  y=${y} (up-face needs eye.y>${y}): ${segments.join(" | ")}`);
+    }
+    if (layers.size > 8) {
+      lines.push(`  ... +${layers.size - 8} more elevation layers`);
+    }
+  }
+
+  const text = lines.join("\n");
+  return text.length <= 1_400 ? text : `${text.slice(0, 1_397)}...`;
 }

@@ -87,6 +87,7 @@ import type {
 } from "@ludens/core/tools";
 import {
   deriveExecutionBindingKey,
+  formatActiveBlueprintsTail,
   WORLD_STATUS_TOOL_NAME,
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
@@ -798,7 +799,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming.",
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For multi-cell 3D construction, frames, or hollow layouts, load the \"spatial-blueprint\" package via system_tools__load to use blueprint__plan (computes missing/misplaced cells, eye-level face visibility requirements, build-wave order, and temporary-support bridge candidates).",
       documents: [],
     },
     documents: [],
@@ -809,11 +810,20 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Declare 3D target blueprints (distinguishing solid targets from required-\"empty\" openings) and reconcile them read-only against observed world cells via blueprint__plan.",
-      tags: ["blueprint", "construction", "planning", "spatial"],
+        "Plan and build 3D structures, frames, or hollow layouts: declare integer target blueprints (distinguishing solid targets from required-\"empty\" openings) and reconcile them read-only against observed world cells via blueprint__plan (including support-face visibility, build waves, and temporary-support bridge candidates).",
+      tags: [
+        "blueprint",
+        "build",
+        "construction",
+        "structure",
+        "frame",
+        "layout",
+        "planning",
+        "spatial",
+      ],
       toolNames: ["blueprint__plan"],
       quickGuide:
-        "Use blueprint__plan(operation:\"define\") to declare exact integer target cells (use expect:\"empty\" for required openings/clearances and material labels for solid targets), then call operation:\"reconcile\" with observed world cells to get matched, missing (sorted bottom-up by Y), misplaced (occupied_required_empty or wrong_material), and unobserved cells.",
+        "Use blueprint__plan(operation:\"define\") with either declarative shape ({ kind:\"hollow_frame\", origin, plane:\"xy\"|\"zy\"|\"xz\", interiorWidth, interiorHeight, material, omitCorners:true|false } or { kind:\"box\", min, max, material, hollow }) or explicit cells[], then call operation:\"reconcile\" with observedRegion ({ min, max, solidCells, occludedCells? } — include supporting floor min.y-1!) or observed[] plus actorEyePosition/reachLimit to get readyNow, needsVantage, layerGuide (per-Y minEyeYForUpFace + requiredEmptyCells + temporarySupportCells), and temporarySupportCandidates. Batch multiple consecutive placements reachable from the same vantage inside one skill__sequence call instead of 1 cell per turn; omit optional support/face when the placement capability auto-selects a visible adjacent face. Call operation:\"delete\" once a blueprint is complete to clear it from the runtime tail.",
       documents: [],
     },
     documents: [],
@@ -874,7 +884,9 @@ export async function createSessionRuntime(
     input.host.readRunObservations?.bind(input.host);
   const readProgression = input.host.readProgression?.bind(input.host);
   const hasEphemeralObservations =
-    readRunObservations !== undefined || readProgression !== undefined;
+    readRunObservations !== undefined ||
+    readProgression !== undefined ||
+    cognition.readActiveBlueprints !== undefined;
   let activeHandles:
     | { resolveSkillRef(handle: string): SkillRef | undefined }
     | undefined;
@@ -887,8 +899,9 @@ export async function createSessionRuntime(
       ? {}
       : {
           // The host owns freshness and scope; composition maps neutral
-          // observation and progression facts into the ephemeral per-call
-          // runtime context tail so system/tools/history prefix caches stay intact.
+          // observation, progression, and active blueprint facts into the
+          // ephemeral per-call runtime context tail so system/tools/history
+          // prefix caches stay intact.
           runObservations: {
             read: (): readonly ContextSignal[] => {
               const out: ContextSignal[] =
@@ -933,6 +946,21 @@ export async function createSessionRuntime(
                   summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
                   source: "game_progression",
                   createdAt: progression.observedAt,
+                });
+              }
+              const activeBlueprints = cognition.readActiveBlueprints();
+              const blueprintTail = formatActiveBlueprintsTail(activeBlueprints);
+              if (blueprintTail !== undefined) {
+                const latestUpdatedAt = activeBlueprints.reduce(
+                  (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+                  0
+                );
+                out.push({
+                  id: "blueprint:active",
+                  kind: "observation" as const,
+                  summary: blueprintTail,
+                  source: "spatial_blueprint",
+                  createdAt: latestUpdatedAt || clock(),
                 });
               }
               return out;

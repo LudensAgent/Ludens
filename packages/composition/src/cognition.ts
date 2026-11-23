@@ -176,6 +176,8 @@ export interface CognitionLayer {
   /** Present only when the host exposes an observation stream. */
   readonly worldProvider?: WorldModelProvider;
   readonly evidence: ReturnType<typeof createLearningEvidenceBridge>;
+  /** Synchronous snapshot of active spatial blueprints for ephemeral tail projection. */
+  readonly readActiveBlueprints: () => readonly SpatialBlueprintRecord[];
 }
 
 function emptyDiagnostics(): ResourceDiagnostics {
@@ -645,9 +647,23 @@ export async function createCognitionLayer(
       "spatial-blueprints.json"
     )
   );
+  let activeBlueprints: readonly SpatialBlueprintRecord[] = [];
+  let hasLiveBlueprintUpdate = false;
+  void blueprintStore
+    .list()
+    .then((records) => {
+      if (!hasLiveBlueprintUpdate) {
+        activeBlueprints = records;
+      }
+    })
+    .catch(() => undefined);
   const blueprintTools = createBlueprintTools({
     store: blueprintStore,
     clock,
+    onChanged: (records) => {
+      hasLiveBlueprintUpdate = true;
+      activeBlueprints = records;
+    },
   });
 
   return {
@@ -659,6 +675,7 @@ export async function createCognitionLayer(
     knowledgeProvider: knowledge,
     ...(worldProvider === undefined ? {} : { worldProvider }),
     evidence,
+    readActiveBlueprints: () => activeBlueprints,
   };
 }
 
