@@ -88,6 +88,7 @@ import type {
 import {
   deriveExecutionBindingKey,
   formatActiveBlueprintsTail,
+  formatBlueprintDesignJobsTail,
   WORLD_STATUS_TOOL_NAME,
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
@@ -714,6 +715,13 @@ export async function createSessionRuntime(
     ...(environmentFacts.stateSnapshot?.selfSubject === undefined
       ? {}
       : { selfSubject: environmentFacts.stateSnapshot.selfSubject }),
+    blueprintDesigner: {
+      model: input.model,
+      modelName: input.profiles.deliberate.model,
+      ...(input.module.blueprintDesign === undefined
+        ? {}
+        : { domainSpec: input.module.blueprintDesign }),
+    },
     clock,
   });
 
@@ -799,7 +807,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For any multi-cell spatial layout, terrain leveling pad, terraced or irrigated plot, enclosure, 3D structure, or ongoing site maintenance, load the \"spatial-blueprint\" package via system_tools__load to use blueprint__plan (declares target cells and auto-reconciles against observed spatial memory to compute missing/misplaced/unobserved diffs and build-wave order).",
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For any multi-cell spatial layout, terrain leveling pad, terraced or irrigated plot, enclosure, 3D structure, or ongoing site maintenance, load the \"spatial-blueprint\" package via system_tools__load to use blueprint__design (isolated architect subagent producing a validated 3D blueprint + resumable phased construction route) and blueprint__plan (reconcile/pause/resume/abandon).",
       documents: [],
     },
     documents: [],
@@ -810,9 +818,11 @@ export async function createSessionRuntime(
       version: "1.0.0",
       title: "Spatial blueprint planning",
       description:
-        "Plan, build, and maintain multi-cell 3D spatial layouts (level pads/platforms, terraced or irrigated plots, enclosures, paths, structures, and frames): declare integer target blueprints (distinguishing expected materials from required-\"empty\" clearances) and reconcile them read-only against observed world cells via blueprint__plan (including support-face visibility, build waves, misplaced/uneven cell diffs, and temporary-support bridge candidates).",
+        "Design, build, resume, and maintain multi-cell 3D spatial layouts (level pads/platforms, terraced or irrigated plots, enclosures, paths, structures, and frames): invoke blueprint__design to generate a validated 3D blueprint and ordered construction route via an isolated architect subagent, and use blueprint__plan to define, auto-reconcile against observed spatial memory, pause/resume across interruptions, or abandon.",
       tags: [
         "blueprint",
+        "design",
+        "architect",
         "build",
         "construction",
         "structure",
@@ -824,9 +834,9 @@ export async function createSessionRuntime(
         "planning",
         "spatial",
       ],
-      toolNames: ["blueprint__plan"],
+      toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "Use blueprint__plan(operation:\"define\") for any multi-cell area layout, terrain leveling pad, irrigated plot, enclosure, or 3D structure: pass either declarative shape ({ kind:\"hollow_frame\", ... } or { kind:\"box\", min, max, material, hollow }) or explicit cells[] (up to 128 cells, mixing surface/ground cells, upper layer cells, and required \"empty\" clearances). Then call operation:\"reconcile\" (omit observed/observedRegion to auto-read observed spatial memory for the blueprint bounds, or pass fresh observed cells plus actorEyePosition/reachLimit) to get exact missing/misplaced/unobserved diffs, readyNow, needsVantage, layerGuide (per-Y build order), and temporarySupportCandidates. Batch multiple consecutive edits reachable from the same vantage inside skill__sequence instead of 1 cell per turn. Keep blueprints persisted when you want ongoing area maintenance, or call operation:\"delete\" once no longer needed.",
+        "For any multi-cell layout, irrigated plot, terrain leveling pad, enclosure, or 3D structure: call blueprint__design({ blueprintId, intent, siteBounds, availableMaterials?, constraints?, actorPosition? }) to have the isolated architect subagent inspect observed site terrain and game rules and persist a validated 3D blueprint plus ordered, resumable route.phases (with prerequisites and warnings) — or author cells/shape/route directly with blueprint__plan(operation:\"define\"). To inspect a running, failed, or disconnected design subagent without submitting duplicate requests, call blueprint__design(operation:\"status\", jobId|blueprintId) or operation:\"list_jobs\". During construction, call blueprint__plan(operation:\"reconcile\") (omit observed/observedRegion to auto-read spatial memory) to see live per-phase progress, resumePhase, readyNow, needsVantage, and missing/misplaced/unobserved diffs. Batch reachable edits in skill__sequence. If interrupted (night/danger/resupply), call operation:\"pause\" and later operation:\"resume\" to recompute remaining work from live ground truth, or call operation:\"abandon\" / \"delete\" whenever you choose to drop the project.",
       documents: [],
     },
     documents: [],
@@ -957,6 +967,21 @@ export async function createSessionRuntime(
                   summary: blueprintTail,
                   source: "spatial_blueprint",
                   createdAt: latestUpdatedAt || clock(),
+                });
+              }
+              const designJobs = cognition.readBlueprintDesignJobs();
+              const designJobsTail = formatBlueprintDesignJobsTail(designJobs);
+              if (designJobsTail !== undefined) {
+                const latestJobUpdatedAt = designJobs.reduce(
+                  (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+                  0
+                );
+                out.push({
+                  id: "blueprint:design_jobs",
+                  kind: "observation" as const,
+                  summary: designJobsTail,
+                  source: "spatial_blueprint_design",
+                  createdAt: latestJobUpdatedAt || clock(),
                 });
               }
               return out;
