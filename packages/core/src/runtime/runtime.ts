@@ -2442,6 +2442,18 @@ async function createSessionComposition(
         ...(projectionVerifier === undefined
           ? {}
           : { projectionVerifier }),
+        resolveExecutionStatus: async (executionId) => {
+          for (const source of noticeSources) {
+            const record = await source.journal.get(executionId);
+            if (record !== null) {
+              return record.knowledge === "unknown" &&
+                !isExecutionClosed(record)
+                ? "unknown"
+                : undefined;
+            }
+          }
+          return undefined;
+        },
       }),
       telemetry
     );

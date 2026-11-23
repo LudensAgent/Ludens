@@ -181,12 +181,32 @@ function usedDocumentRefs(
  * older history does not exist.
  */
 
-function executionFacts(openRefs: ExecutionRef[]) {
-  return openRefs.map((reference) => ({
-    externalExecutionId: reference.externalExecutionId,
-    status: reference.status,
-    capability: reference.capability,
-  }));
+async function executionFacts(
+  openRefs: ExecutionRef[],
+  resolveExecutionStatus?: ContextEngineDeps["resolveExecutionStatus"]
+) {
+  if (resolveExecutionStatus === undefined || openRefs.length === 0) {
+    return openRefs.map((reference) => ({
+      externalExecutionId: reference.externalExecutionId,
+      status: reference.status,
+      capability: reference.capability,
+    }));
+  }
+  return Promise.all(
+    openRefs.map(async (reference) => {
+      const resolved =
+        reference.status === "running"
+          ? await resolveExecutionStatus(reference.externalExecutionId).catch(
+              () => undefined
+            )
+          : undefined;
+      return {
+        externalExecutionId: reference.externalExecutionId,
+        status: resolved ?? reference.status,
+        capability: reference.capability,
+      };
+    })
+  );
 }
 
 function validateBuildRequest(input: unknown): asserts input is ContextBuildRequest {
@@ -604,6 +624,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           : applyProjectionPlan(groups, input.projection, buildEstimator);
       const effectiveGroups = projection?.groups ?? groups;
 
+      const resolvedExecutions = await executionFacts(
+        openRefs,
+        deps.resolveExecutionStatus
+      );
       const previousHistoryStart = historyStarts.get(sessionId);
       const selection = selectContext({
         profile: input.profile,
@@ -612,7 +636,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         focus: input.focus,
         signals: input.signals ?? [],
         groups: effectiveGroups,
-        activeExecutions: executionFacts(openRefs),
+        activeExecutions: resolvedExecutions,
         retrievedEntries: extraction.entries,
         estimator: buildEstimator,
         fixedTokens,

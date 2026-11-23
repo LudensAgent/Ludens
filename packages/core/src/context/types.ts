@@ -1238,4 +1238,13 @@ export interface ContextEngineDeps {
    * a build carries a plan; P3 cannot inspect the artifact/workspace stores.
    */
   projectionVerifier?: ContextProjectionVerifier;
+
+  /**
+   * Optional P6 execution-journal lookup so open execution refs whose status
+   * became `unknown` (unconfirmed, no longer active) are surfaced honestly as
+   * `"unknown"` instead of falsely appearing `"running"` in focus context.
+   */
+  resolveExecutionStatus?: (
+    executionId: ExternalExecutionId
+  ) => Promise<ExecutionRefStatus | "unknown" | undefined>;
 }
