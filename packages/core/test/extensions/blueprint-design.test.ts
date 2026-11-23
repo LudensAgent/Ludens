@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   BLUEPRINT_TOOL_NAMES,
+  DEFAULT_GENERIC_BLUEPRINT_CODEC,
   createBlueprintDesignTool,
   createBlueprintTools,
   createInMemoryBlueprintDesignJobStore,
@@ -490,4 +491,132 @@ test("blueprint__design expands compact regions[] + point overrides with phaseId
   assert.equal(body.route.phases[0].cellCount, 9);
   assert.equal(body.route.phases[1].cellCount, 1);
   assert.equal(body.route.phases[2].cellCount, 8);
+});
+
+test("supports 16x16 large blueprints (512 cells) with properties, codec round-trip, get_phase pagination, next_batch slicing, and compact tail", async () => {
+  const store = createInMemorySpatialBlueprintStore();
+  const model: ModelProvider = {
+    id: "large-architect",
+    async generate(request: ModelRequest): Promise<ModelResponse> {
+      return {
+        content: JSON.stringify({
+          title: "16x16 Two-Layer Building",
+          regions: [
+            { min: [0, 64, 0], max: [15, 64, 15], expect: "stone_bricks", phaseId: "p1_floor" },
+            { min: [0, 65, 0], max: [15, 65, 15], expect: "empty", phaseId: "p2_walls" },
+            { min: [0, 65, 0], max: [15, 65, 0], expect: "oak_planks", phaseId: "p2_walls" },
+          ],
+          cells: [
+            {
+              x: 7,
+              y: 65,
+              z: 0,
+              expect: "oak_door",
+              properties: { facing: "north", half: "lower" },
+              phaseId: "p2_walls",
+            },
+          ],
+          route: {
+            phases: [
+              { phaseId: "p1_floor", title: "Foundation 16x16", suggestedVantage: [0, 65, -1] },
+              { phaseId: "p2_walls", title: "North wall + clearance", dependsOn: ["p1_floor"] },
+            ],
+            prerequisites: ["stone_bricks", "oak_planks", "oak_door"],
+          },
+        }),
+        finishReason: "stop",
+        metadata: { providerId: "large-architect", model: request.model },
+      };
+    },
+  };
+
+  // Site ground at y=63 solid, y=64 air so phase 1 cells are readyNow.
+  const observed: SpatialBlueprintObservedCell[] = [];
+  for (let x = 0; x < 16; x += 1) {
+    for (let z = 0; z < 16; z += 1) {
+      observed.push({ x, y: 63, z, status: "observed", actual: "dirt", empty: false });
+      observed.push({ x, y: 64, z, status: "observed", actual: "empty", empty: true });
+      observed.push({ x, y: 65, z, status: "observed", actual: "empty", empty: true });
+    }
+  }
+
+  const designTool = createBlueprintDesignTool({
+    store,
+    model,
+    modelName: "test-model",
+    readObservedRegion: async () => observed,
+    clock: () => 80_000,
+  });
+  const [planTool] = createBlueprintTools({
+    store,
+    readObservedRegion: async () => observed,
+    clock: () => 81_000,
+  });
+
+  const designed = await designTool.handler(
+    {
+      blueprintId: "hall_16x16",
+      intent: "Build 16x16 hall",
+      siteBounds: { min: { x: 0, y: 64, z: 0 }, max: { x: 15, y: 65, z: 15 } },
+    },
+    makeContext()
+  );
+  assert.equal(designed.status, "completed", designed.content);
+  const designBody = JSON.parse(designed.content);
+  assert.equal(designBody.totalCells, 512);
+
+  // Ephemeral tail stays ultra-compact (does not dump 512 coordinates).
+  const tail = formatActiveBlueprintsTail(await store.list()) ?? "";
+  assert.match(tail, /large blueprint: 512 cells persisted on disk/);
+  assert.ok(tail.length < 600, `expected compact tail, got ${tail.length} chars`);
+
+  // Codec round-trip preserves all 512 cells including door properties.
+  const saved = await store.get("hall_16x16");
+  assert.ok(saved !== null);
+  const encoded = DEFAULT_GENERIC_BLUEPRINT_CODEC.encode({
+    blueprintId: saved.blueprintId,
+    title: saved.title,
+    bounds: saved.bounds,
+    cells: saved.cells,
+  });
+  const decoded = DEFAULT_GENERIC_BLUEPRINT_CODEC.decode(encoded);
+  assert.equal(decoded.cells.length, 512);
+  const decodedDoor = decoded.cells.find((c) => c.x === 7 && c.y === 65 && c.z === 0);
+  assert.deepEqual(decodedDoor?.properties, { facing: "north", half: "lower" });
+
+  // operation:"get" truncates raw cells[] for >64 cells.
+  const got = await planTool!.handler(
+    { operation: "get", blueprintId: "hall_16x16" },
+    makeContext()
+  );
+  assert.equal(got.status, "completed");
+  const gotBody = JSON.parse(got.content);
+  assert.equal(gotBody.blueprint.cellsTruncated, true);
+  assert.equal(gotBody.blueprint.cells, undefined);
+
+  // operation:"get_phase" paginates phase cells.
+  const phasePage = await planTool!.handler(
+    { operation: "get_phase", blueprintId: "hall_16x16", phaseId: "p1_floor", offset: 10, limit: 12 },
+    makeContext()
+  );
+  assert.equal(phasePage.status, "completed");
+  const pageBody = JSON.parse(phasePage.content);
+  assert.equal(pageBody.phase.returned, 12);
+  assert.equal(pageBody.phase.hasMore, true);
+
+  // operation:"next_batch" returns a bounded batch of 6 reachable cells without context bloat.
+  const nextBatch = await planTool!.handler(
+    {
+      operation: "next_batch",
+      blueprintId: "hall_16x16",
+      actorPosition: { x: 0.5, y: 65, z: -0.5 },
+      maxCells: 6,
+    },
+    makeContext()
+  );
+  assert.equal(nextBatch.status, "completed", nextBatch.content);
+  const batchBody = JSON.parse(nextBatch.content);
+  assert.equal(batchBody.phase.phaseId, "p1_floor");
+  assert.equal(batchBody.batch.length, 6);
+  assert.equal(batchBody.phaseComplete, false);
 });

@@ -94,6 +94,7 @@ import {
   type SpatialBlueprintStore,
   type WorldSelfSubject,
 } from "@ludens/core/extensions";
+import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import type { ContextPorts } from "@ludens/core/context";
 import type { ModelProvider } from "@ludens/core/providers";
@@ -672,15 +673,21 @@ export async function createCognitionLayer(
     clock,
   });
   const cognitiveTools = createCognitiveTools({ port: analysisPort });
-  const blueprintStore = createFileSpatialBlueprintStore(
-    join(
-      options.dataDir,
-      "profiles",
-      profileId,
-      "cognitive",
-      partition,
-      "spatial-blueprints.json"
-    )
+  const cognitiveDir = join(
+    options.dataDir,
+    "profiles",
+    profileId,
+    "cognitive",
+    partition
+  );
+  const blueprintStore = createDirectorySpatialBlueprintStore(
+    join(cognitiveDir, "blueprints"),
+    {
+      ...(options.blueprintDesigner?.domainSpec?.codec === undefined
+        ? {}
+        : { codec: options.blueprintDesigner.domainSpec.codec }),
+      legacyFilePath: join(cognitiveDir, "spatial-blueprints.json"),
+    }
   );
   let activeBlueprints: readonly SpatialBlueprintRecord[] = [];
   let hasLiveBlueprintUpdate = false;

@@ -35,10 +35,14 @@ export const DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES =
 export const MAX_BLUEPRINT_TOOL_RESPONSE_BYTES = L5_TOOL_MAX_RESPONSE_BYTES;
 
 export const MAX_SPATIAL_BLUEPRINTS = 32;
+/** Max inline cells for manual `blueprint__plan(operation:"define", cells:[...])`. */
 export const MAX_BLUEPRINT_CELLS = 128;
+/** Max cells supported by large blueprints (directory store, `blueprint__design`, regions). */
+export const MAX_LARGE_BLUEPRINT_CELLS = 16_384;
 const MAX_OBSERVED_CELLS = 256;
 const DEFAULT_MAX_RECONCILE_ITEMS = 24;
 const MAX_RECONCILE_ITEMS = 64;
+const LARGE_BLUEPRINT_INLINE_THRESHOLD = 64;
 
 class BlueprintInputError extends Error {
   constructor(message: string) {
@@ -56,6 +60,35 @@ export interface SpatialCellCoord {
 export interface SpatialBlueprintCell extends SpatialCellCoord {
   /** Expected material label, or `"empty"` for a required-empty opening/clearance. */
   readonly expect: string;
+  /** Optional game-agnostic block/cell state properties (e.g. facing, half, axis). */
+  readonly properties?: Readonly<Record<string, string | number | boolean>>;
+}
+
+export interface SpatialPhaseProgressSnapshot {
+  readonly phaseId: string;
+  readonly title: string;
+  readonly status: "completed" | "in_progress" | "pending" | "blocked_unobserved";
+  readonly total: number;
+  readonly matched: number;
+  readonly missing: number;
+  readonly misplaced: number;
+  readonly unobserved: number;
+}
+
+export interface SpatialBlueprintProgress {
+  readonly blueprintId: string;
+  readonly revision: number;
+  readonly status: SpatialBlueprintLifecycleStatus;
+  readonly statusReason?: string;
+  readonly currentPhaseId?: string;
+  readonly lastReconciledAt?: number;
+  readonly totalCells: number;
+  readonly matchedCells: number;
+  readonly missingCells: number;
+  readonly misplacedCells: number;
+  readonly unobservedCells: number;
+  readonly phases?: readonly SpatialPhaseProgressSnapshot[];
+  readonly updatedAt: number;
 }
 
 export interface SpatialBlueprintBounds {
@@ -108,6 +141,7 @@ export interface SpatialBlueprintRecord {
   readonly emptyCount: number;
   readonly countsByExpect: Readonly<Record<string, number>>;
   readonly route?: SpatialConstructionRoute;
+  readonly progress?: SpatialBlueprintProgress;
   readonly updatedAt: number;
 }
 
@@ -116,24 +150,48 @@ export interface SpatialBlueprintStore {
   list(): Promise<readonly SpatialBlueprintRecord[]>;
   save(record: SpatialBlueprintRecord): Promise<void>;
   delete(blueprintId: string): Promise<boolean>;
+  /** Optional incremental progress update (writes only progress.json in directory stores). */
+  saveProgress?(progress: SpatialBlueprintProgress): Promise<void>;
+  getProgress?(blueprintId: string): Promise<SpatialBlueprintProgress | null>;
 }
 
 export function createInMemorySpatialBlueprintStore(): SpatialBlueprintStore {
   const records = new Map<string, SpatialBlueprintRecord>();
+  const progresses = new Map<string, SpatialBlueprintProgress>();
   return {
     async get(blueprintId) {
-      return records.get(blueprintId) ?? null;
+      const rec = records.get(blueprintId);
+      if (rec === undefined) return null;
+      const prog = progresses.get(blueprintId);
+      return prog === undefined ? rec : { ...rec, progress: prog };
     },
     async list() {
-      return [...records.values()].sort((left, right) =>
-        left.blueprintId.localeCompare(right.blueprintId)
-      );
+      return [...records.values()]
+        .map((rec) => {
+          const prog = progresses.get(rec.blueprintId);
+          return prog === undefined ? rec : { ...rec, progress: prog };
+        })
+        .sort((left, right) => left.blueprintId.localeCompare(right.blueprintId));
     },
     async save(record) {
       records.set(record.blueprintId, record);
+      if (record.progress !== undefined) {
+        progresses.set(record.blueprintId, record.progress);
+      }
     },
     async delete(blueprintId) {
+      progresses.delete(blueprintId);
       return records.delete(blueprintId);
+    },
+    async saveProgress(progress) {
+      progresses.set(progress.blueprintId, progress);
+      const existing = records.get(progress.blueprintId);
+      if (existing !== undefined) {
+        records.set(progress.blueprintId, { ...existing, progress });
+      }
+    },
+    async getProgress(blueprintId) {
+      return progresses.get(blueprintId) ?? records.get(blueprintId)?.progress ?? null;
     },
   };
 }
@@ -217,13 +275,47 @@ function readFinitePoint(value: unknown, label: string): SpatialCellCoord {
   return { x, y, z };
 }
 
-function readBlueprintCells(value: unknown): readonly SpatialBlueprintCell[] {
+function readOptionalCellProperties(
+  value: unknown,
+  label: string
+): Readonly<Record<string, string | number | boolean>> | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) {
+    throw new BlueprintInputError(`${label} must be an object`);
+  }
+  const entries = Object.entries(value);
+  if (entries.length === 0) return undefined;
+  if (entries.length > 16) {
+    throw new BlueprintInputError(`${label} must not exceed 16 properties`);
+  }
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, v] of entries) {
+    const key = readNonEmptyString(k, `${label} key`, 40);
+    if (
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v)) ||
+      (typeof v === "string" && v.length <= 64)
+    ) {
+      out[key] = v;
+    } else {
+      throw new BlueprintInputError(
+        `${label}.${key} must be a string, finite number, or boolean`
+      );
+    }
+  }
+  return out;
+}
+
+function readBlueprintCells(
+  value: unknown,
+  maxCells = MAX_BLUEPRINT_CELLS
+): readonly SpatialBlueprintCell[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new BlueprintInputError("cells must be a non-empty array");
   }
-  if (value.length > MAX_BLUEPRINT_CELLS) {
+  if (value.length > maxCells) {
     throw new BlueprintInputError(
-      `cells must not exceed ${MAX_BLUEPRINT_CELLS} entries`
+      `cells must not exceed ${maxCells} entries`
     );
   }
   const seen = new Set<string>();
@@ -231,10 +323,11 @@ function readBlueprintCells(value: unknown): readonly SpatialBlueprintCell[] {
   for (let index = 0; index < value.length; index += 1) {
     const entry = value[index];
     const coord = readIntegerCoord(entry, `cells[${index}]`);
-    const expect = readNonEmptyString(
-      (entry as Record<string, unknown>).expect,
-      `cells[${index}].expect`,
-      80
+    const rec = entry as Record<string, unknown>;
+    const expect = readNonEmptyString(rec.expect, `cells[${index}].expect`, 80);
+    const properties = readOptionalCellProperties(
+      rec.properties,
+      `cells[${index}].properties`
     );
     const key = cellKey(coord.x, coord.y, coord.z);
     if (seen.has(key)) {
@@ -243,7 +336,13 @@ function readBlueprintCells(value: unknown): readonly SpatialBlueprintCell[] {
       );
     }
     seen.add(key);
-    cells.push({ x: coord.x, y: coord.y, z: coord.z, expect });
+    cells.push({
+      x: coord.x,
+      y: coord.y,
+      z: coord.z,
+      expect,
+      ...(properties === undefined ? {} : { properties }),
+    });
   }
   return cells;
 }
@@ -290,7 +389,7 @@ export function buildBlueprintMetadata(
   };
 }
 
-const MAX_ROUTE_PHASES = 12;
+const MAX_ROUTE_PHASES = 24;
 
 export function parseSpatialConstructionRoute(
   raw: unknown,
@@ -355,9 +454,9 @@ export function parseSpatialConstructionRoute(
         `${label}.phases[${i}].cells must be a non-empty array`
       );
     }
-    if (entry.cells.length > MAX_BLUEPRINT_CELLS) {
+    if (entry.cells.length > MAX_LARGE_BLUEPRINT_CELLS) {
       throw new BlueprintInputError(
-        `${label}.phases[${i}].cells exceeds max ${MAX_BLUEPRINT_CELLS}`
+        `${label}.phases[${i}].cells exceeds max ${MAX_LARGE_BLUEPRINT_CELLS}`
       );
     }
     const phaseCellSeen = new Set<string>();
@@ -582,11 +681,11 @@ export function summarizeObservedSiteForDesign(
     lines.push(`Notable local cells: ${minorityCoords.join(" | ")}`);
   }
 
-  // For compact footprints (<= 144 columns), include an exact (x,z) top-surface
-  // heightmap so the architect knows the exact ground elevation at every column.
+  // For footprints <= 256 columns (e.g. up to 16x16), include an exact (x,z)
+  // top-surface heightmap so the architect knows exact ground elevation per column.
   const spanX = bounds.max.x - bounds.min.x + 1;
   const spanZ = bounds.max.z - bounds.min.z + 1;
-  if (spanX * spanZ <= 144) {
+  if (spanX * spanZ <= 256) {
     const topByCol = new Map<string, string>();
     for (const [y, cols] of columnTops.entries()) {
       for (const col of cols) {
@@ -652,7 +751,7 @@ export function parseSpatialBlueprintRecord(
     if (typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) {
       throw new Error(`${label}.updatedAt must be a finite timestamp`);
     }
-    const cells = readBlueprintCells(raw.cells);
+    const cells = readBlueprintCells(raw.cells, MAX_LARGE_BLUEPRINT_CELLS);
     const validKeys = new Set(cells.map((c) => cellKey(c.x, c.y, c.z)));
     const route =
       raw.route === undefined
@@ -1058,9 +1157,49 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
   properties: {
     operation: {
       type: "string",
-      enum: ["define", "reconcile", "get", "list", "delete", "pause", "resume", "abandon"],
+      enum: [
+        "define",
+        "reconcile",
+        "next_batch",
+        "get_phase",
+        "get",
+        "list",
+        "delete",
+        "pause",
+        "resume",
+        "abandon",
+      ],
     },
     blueprintId: { type: "string", minLength: 1, maxLength: 80 },
+    phaseId: {
+      type: "string",
+      minLength: 1,
+      maxLength: 64,
+      description:
+        'Optional construction phase id for operation:"get_phase", operation:"next_batch", or scoped operation:"reconcile".',
+    },
+    sliceY: {
+      type: "integer",
+      description: 'Optional Y-layer filter for scoped operation:"reconcile" or operation:"next_batch".',
+    },
+    offset: {
+      type: "integer",
+      minimum: 0,
+      description: 'Pagination offset for operation:"get_phase" (default 0).',
+    },
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 64,
+      description: 'Pagination limit for operation:"get_phase" (default 24, max 64).',
+    },
+    maxCells: {
+      type: "integer",
+      minimum: 1,
+      maximum: 16,
+      description:
+        'Max actionable cells to return for operation:"next_batch" (default 8, max 16) so large builds execute smoothly in small reachable batches without context bloat.',
+    },
     title: { type: "string", minLength: 1, maxLength: 160 },
     note: { type: "string", minLength: 1, maxLength: 500 },
     reason: {
@@ -1845,8 +1984,27 @@ export function reconcileBlueprintData(
 
   // Live per-phase progress computed strictly from current world observations
   // so an interrupted/paused build resumes cleanly from ground truth.
-  let phaseProgress: Array<Record<string, unknown>> | undefined;
-  let resumePhase: Record<string, unknown> | undefined;
+  let phaseProgress:
+    | Array<
+        SpatialPhaseProgressSnapshot & {
+          readonly dependsOn?: readonly string[];
+          readonly suggestedVantage?: SpatialCellCoord;
+          readonly note?: string;
+        }
+      >
+    | undefined;
+  let resumePhase:
+    | {
+        readonly phaseId: string;
+        readonly title: string;
+        readonly status: SpatialPhaseProgressSnapshot["status"];
+        readonly goal?: string;
+        readonly suggestedVantage?: SpatialCellCoord;
+        readonly note?: string;
+        readonly remainingCount: number;
+        readonly remainingCells: readonly Record<string, unknown>[];
+      }
+    | undefined;
   if (record.route !== undefined && record.route.phases.length > 0) {
     const missingByKey = new Map(missing.map((m) => [cellKey(m.x, m.y, m.z), m]));
     const misplacedByKey = new Map(misplaced.map((m) => [cellKey(m.x, m.y, m.z), m]));
@@ -2101,17 +2259,489 @@ export function createBlueprintTools(
               },
             };
           }
+          const inlineCells = record.cells.length <= LARGE_BLUEPRINT_INLINE_THRESHOLD;
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
               operation: "get",
               blueprint: {
                 ...summarizeBlueprint(record),
-                cells: record.cells,
+                ...(record.progress === undefined ? {} : { progress: record.progress }),
+                ...(inlineCells
+                  ? { cells: record.cells }
+                  : {
+                      cellsTruncated: true,
+                      note: `Blueprint has ${record.cells.length} cells (omitted from inline view to keep context compact). Use operation:"get_phase" or operation:"next_batch" to read one construction phase or reachable batch at a time.`,
+                    }),
               },
             },
             maxResponseBytes,
-            { operation: "get", blueprintId }
+            { operation: "get", blueprintId, cellsTruncated: !inlineCells }
+          );
+        }
+
+        if (operation === "get_phase") {
+          const record = await options.store.get(blueprintId);
+          if (record === null) {
+            return {
+              status: "failed",
+              content: boundedMessage(`blueprint ${blueprintId} not found`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "not_found",
+              },
+            };
+          }
+          const phases = record.route?.phases ?? [];
+          if (phases.length === 0) {
+            return {
+              status: "failed",
+              content: boundedMessage(`blueprint ${blueprintId} has no phased construction route`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "no_route",
+              },
+            };
+          }
+          const phaseId = readNonEmptyString(args.phaseId, "phaseId", 64);
+          const phase = phases.find((p) => p.phaseId === phaseId);
+          if (phase === undefined) {
+            return {
+              status: "failed",
+              content: boundedMessage(`phase "${phaseId}" not found in blueprint ${blueprintId}`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "not_found",
+              },
+            };
+          }
+          const offset =
+            args.offset === undefined
+              ? 0
+              : typeof args.offset === "number" && Number.isInteger(args.offset) && args.offset >= 0
+                ? args.offset
+                : (() => {
+                    throw new BlueprintInputError("offset must be a non-negative integer");
+                  })();
+          const limit =
+            args.limit === undefined
+              ? 24
+              : typeof args.limit === "number" &&
+                  Number.isInteger(args.limit) &&
+                  args.limit >= 1 &&
+                  args.limit <= 64
+                ? args.limit
+                : (() => {
+                    throw new BlueprintInputError("limit must be an integer between 1 and 64");
+                  })();
+          const cellByKey = new Map(
+            record.cells.map((c) => [cellKey(c.x, c.y, c.z), c])
+          );
+          const phaseCells = phase.cells
+            .map((coord) => cellByKey.get(cellKey(coord.x, coord.y, coord.z)))
+            .filter((c): c is SpatialBlueprintCell => c !== undefined);
+          const slice = phaseCells.slice(offset, offset + limit);
+          return boundedResponse(
+            BLUEPRINT_TOOL_NAMES.plan,
+            {
+              operation: "get_phase",
+              blueprintId,
+              phase: {
+                phaseId: phase.phaseId,
+                title: phase.title,
+                ...(phase.goal === undefined ? {} : { goal: phase.goal }),
+                ...(phase.dependsOn === undefined ? {} : { dependsOn: phase.dependsOn }),
+                ...(phase.suggestedVantage === undefined
+                  ? {}
+                  : { suggestedVantage: phase.suggestedVantage }),
+                ...(phase.note === undefined ? {} : { note: phase.note }),
+                totalCells: phaseCells.length,
+                offset,
+                returned: slice.length,
+                hasMore: offset + slice.length < phaseCells.length,
+                cells: slice,
+              },
+            },
+            maxResponseBytes,
+            { operation: "get_phase", blueprintId, phaseId }
+          );
+        }
+
+        if (operation === "next_batch") {
+          const record = await options.store.get(blueprintId);
+          if (record === null) {
+            return {
+              status: "failed",
+              content: boundedMessage(`blueprint ${blueprintId} not found`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "not_found",
+              },
+            };
+          }
+          const maxCells =
+            args.maxCells === undefined
+              ? 8
+              : typeof args.maxCells === "number" &&
+                  Number.isInteger(args.maxCells) &&
+                  args.maxCells >= 1 &&
+                  args.maxCells <= 16
+                ? args.maxCells
+                : (() => {
+                    throw new BlueprintInputError("maxCells must be an integer between 1 and 16");
+                  })();
+          const requestedPhaseId =
+            args.phaseId === undefined
+              ? undefined
+              : readNonEmptyString(args.phaseId, "phaseId", 64);
+          const sliceY =
+            args.sliceY === undefined
+              ? undefined
+              : typeof args.sliceY === "number" && Number.isInteger(args.sliceY)
+                ? args.sliceY
+                : (() => {
+                    throw new BlueprintInputError("sliceY must be an integer");
+                  })();
+
+          // Scope observation reads to the active phase bounds when possible so
+          // huge 16x16x16 blueprints reconcile fast without scanning the whole structure.
+          const phases = record.route?.phases ?? [];
+          const activePhase =
+            requestedPhaseId !== undefined
+              ? phases.find((p) => p.phaseId === requestedPhaseId)
+              : phases.find((p) => {
+                  const prev = record.progress?.phases?.find(
+                    (pp) => pp.phaseId === p.phaseId
+                  );
+                  return prev === undefined || prev.status !== "completed";
+                }) ?? phases[0];
+          if (requestedPhaseId !== undefined && activePhase === undefined) {
+            return {
+              status: "failed",
+              content: boundedMessage(`phase "${requestedPhaseId}" not found in blueprint ${blueprintId}`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "not_found",
+              },
+            };
+          }
+
+          const cellByKey = new Map(
+            record.cells.map((c) => [cellKey(c.x, c.y, c.z), c])
+          );
+          let scopedCells: readonly SpatialBlueprintCell[] =
+            activePhase !== undefined
+              ? activePhase.cells
+                  .map((coord) => cellByKey.get(cellKey(coord.x, coord.y, coord.z)))
+                  .filter((c): c is SpatialBlueprintCell => c !== undefined)
+              : record.cells;
+          if (sliceY !== undefined) {
+            scopedCells = scopedCells.filter((c) => c.y === sliceY);
+          }
+          if (scopedCells.length === 0) {
+            return boundedResponse(
+              BLUEPRINT_TOOL_NAMES.plan,
+              {
+                operation: "next_batch",
+                blueprintId,
+                ...(activePhase === undefined ? {} : { phaseId: activePhase.phaseId }),
+                batch: [],
+                complete: true,
+                note: "No target cells match the requested phase/slice filter.",
+              },
+              maxResponseBytes,
+              { operation: "next_batch", blueprintId, batchSize: 0 }
+            );
+          }
+          const scopedMeta = buildBlueprintMetadata(scopedCells);
+          const scopedRecord: SpatialBlueprintRecord = {
+            ...record,
+            bounds: scopedMeta.bounds,
+            cells: scopedCells,
+            solidCount: scopedMeta.solidCount,
+            emptyCount: scopedMeta.emptyCount,
+            countsByExpect: scopedMeta.countsByExpect,
+            ...(activePhase === undefined
+              ? {}
+              : {
+                  route: {
+                    phases: [activePhase],
+                    ...(record.route?.prerequisites === undefined
+                      ? {}
+                      : { prerequisites: record.route.prerequisites }),
+                  },
+                }),
+          };
+          const autoObserved =
+            args.observed === undefined &&
+            args.observedRegion === undefined &&
+            options.readObservedRegion !== undefined
+              ? await options.readObservedRegion(scopedRecord.bounds, context.signal)
+              : undefined;
+          const reconciled = reconcileBlueprintData(
+            scopedRecord,
+            {
+              ...args,
+              ...(args.actorPosition !== undefined && args.reachLimit === undefined
+                ? { reachLimit: 4.2 }
+                : {}),
+              maxItems: Math.max(maxCells * 3, 32),
+            },
+            autoObserved
+          );
+
+          // Build directly executable batch steps: clear/mine misplaced first,
+          // then ONLY ready-now placements/tills that have an observed solid
+          // support (never emit floating unsupported cells into batch[]). Also
+          // flag cells overlapping actorPosition so the Agent never places
+          // inside its own standing column.
+          const actorCol =
+            args.actorPosition !== undefined &&
+            typeof args.actorPosition === "object" &&
+            args.actorPosition !== null &&
+            typeof (args.actorPosition as { x?: unknown }).x === "number" &&
+            typeof (args.actorPosition as { y?: unknown }).y === "number" &&
+            typeof (args.actorPosition as { z?: unknown }).z === "number"
+              ? {
+                  x: Math.floor((args.actorPosition as { x: number }).x),
+                  y: Math.floor((args.actorPosition as { y: number }).y),
+                  z: Math.floor((args.actorPosition as { z: number }).z),
+                }
+              : undefined;
+          const overlapsActor = (x: number, y: number, z: number): boolean =>
+            actorCol !== undefined &&
+            x === actorCol.x &&
+            z === actorCol.z &&
+            (y === actorCol.y || y === actorCol.y + 1);
+
+          const batch: Array<Record<string, unknown>> = [];
+          const deferredOutOfReach: Array<Record<string, unknown>> = [];
+          const deferredOverlap: Array<Record<string, unknown>> = [];
+          const pushCandidate = (
+            entry: Record<string, unknown>,
+            x: number,
+            y: number,
+            z: number,
+            withinReach?: boolean
+          ) => {
+            if (overlapsActor(x, y, z)) {
+              deferredOverlap.push({ ...entry, overlapsActor: true });
+            } else if (withinReach === false) {
+              deferredOutOfReach.push(entry);
+            } else if (batch.length < maxCells) {
+              batch.push(entry);
+            }
+          };
+
+          for (const item of reconciled.misplaced) {
+            if (batch.length >= maxCells) break;
+            const fullCell = cellByKey.get(cellKey(item.x, item.y, item.z));
+            pushCandidate(
+              {
+                x: item.x,
+                y: item.y,
+                z: item.z,
+                action: item.expect === "empty" ? "clear" : "clear_then_place",
+                expect: item.expect,
+                actual: item.actual,
+                ...(fullCell?.properties === undefined
+                  ? {}
+                  : { properties: fullCell.properties }),
+                ...(item.distance === undefined ? {} : { distance: item.distance }),
+                ...(item.withinReach === undefined ? {} : { withinReach: item.withinReach }),
+              },
+              item.x,
+              item.y,
+              item.z,
+              item.withinReach
+            );
+          }
+          const readyNowItems = reconciled.constructionAnalysis.readyNow;
+          const needsSupportCount = Math.max(
+            0,
+            reconciled.missing.length - readyNowItems.length
+          );
+          const seenBatch = new Set(
+            [...batch, ...deferredOutOfReach, ...deferredOverlap].map((b) =>
+              cellKey(b.x as number, b.y as number, b.z as number)
+            )
+          );
+          for (const item of readyNowItems) {
+            if (batch.length >= maxCells) break;
+            const k = cellKey(item.x as number, item.y as number, item.z as number);
+            if (seenBatch.has(k)) continue;
+            seenBatch.add(k);
+            const fullCell = cellByKey.get(k);
+            pushCandidate(
+              {
+                x: item.x,
+                y: item.y,
+                z: item.z,
+                action: "place_or_set",
+                expect: item.expect,
+                actual: item.actual ?? "empty",
+                ...(fullCell?.properties === undefined
+                  ? {}
+                  : { properties: fullCell.properties }),
+                ...(item.distance === undefined ? {} : { distance: item.distance }),
+                ...(item.withinReach === undefined ? {} : { withinReach: item.withinReach }),
+                ...(item.observedSupports === undefined
+                  ? {}
+                  : { observedSupports: item.observedSupports }),
+              },
+              item.x as number,
+              item.y as number,
+              item.z as number,
+              typeof item.withinReach === "boolean" ? item.withinReach : undefined
+            );
+          }
+          const reachableNowCount = batch.length;
+          // If no cells are currently within reach, surface the nearest out-of-reach
+          // cells so the Agent knows where to move next.
+          if (batch.length === 0 && deferredOutOfReach.length > 0) {
+            for (const entry of deferredOutOfReach) {
+              if (batch.length >= maxCells) break;
+              batch.push(entry);
+            }
+          }
+          // Only surface actor-overlapping cells if no non-overlapping work remains.
+          const actorOverlapSkipped = deferredOverlap.length;
+          if (batch.length === 0 && deferredOverlap.length > 0) {
+            for (const entry of deferredOverlap) {
+              if (batch.length >= maxCells) break;
+              batch.push(entry);
+            }
+          }
+
+          // Persist incremental progress for the reconciled phase in progress.json.
+          if (options.store.saveProgress !== undefined) {
+            const now = clock();
+            const existingProg =
+              (await options.store.getProgress?.(blueprintId)) ?? record.progress;
+            const phaseSnaps: SpatialPhaseProgressSnapshot[] = phases.map((p) => {
+              if (activePhase !== undefined && p.phaseId === activePhase.phaseId) {
+                return {
+                  phaseId: p.phaseId,
+                  title: p.title,
+                  status: reconciled.complete
+                    ? "completed"
+                    : reconciled.counts.missing === 0 &&
+                        reconciled.counts.misplaced === 0 &&
+                        reconciled.counts.unobserved > 0
+                      ? "blocked_unobserved"
+                      : reconciled.counts.matched > 0
+                        ? "in_progress"
+                        : "pending",
+                  total: p.cells.length,
+                  matched: reconciled.counts.matched,
+                  missing: reconciled.counts.missing,
+                  misplaced: reconciled.counts.misplaced,
+                  unobserved: reconciled.counts.unobserved,
+                };
+              }
+              const prior = existingProg?.phases?.find((pp) => pp.phaseId === p.phaseId);
+              return (
+                prior ?? {
+                  phaseId: p.phaseId,
+                  title: p.title,
+                  status: "pending",
+                  total: p.cells.length,
+                  matched: 0,
+                  missing: 0,
+                  misplaced: 0,
+                  unobserved: p.cells.length,
+                }
+              );
+            });
+            const nextPhase = phaseSnaps.find((p) => p.status !== "completed");
+            const aggMatched =
+              phaseSnaps.length > 0
+                ? phaseSnaps.reduce((sum, p) => sum + p.matched, 0)
+                : reconciled.counts.matched;
+            const aggMissing =
+              phaseSnaps.length > 0
+                ? phaseSnaps.reduce((sum, p) => sum + p.missing, 0)
+                : reconciled.counts.missing;
+            const aggMisplaced =
+              phaseSnaps.length > 0
+                ? phaseSnaps.reduce((sum, p) => sum + p.misplaced, 0)
+                : reconciled.counts.misplaced;
+            const aggUnobserved =
+              phaseSnaps.length > 0
+                ? phaseSnaps.reduce((sum, p) => sum + p.unobserved, 0)
+                : reconciled.counts.unobserved;
+            await options.store.saveProgress({
+              blueprintId,
+              revision: record.revision,
+              status: record.status ?? "in_progress",
+              ...(record.statusReason === undefined
+                ? {}
+                : { statusReason: record.statusReason }),
+              ...(nextPhase === undefined ? {} : { currentPhaseId: nextPhase.phaseId }),
+              lastReconciledAt: now,
+              totalCells: record.cells.length,
+              matchedCells: aggMatched,
+              missingCells: aggMissing,
+              misplacedCells: aggMisplaced,
+              unobservedCells: aggUnobserved,
+              ...(phaseSnaps.length === 0 ? {} : { phases: phaseSnaps }),
+              updatedAt: now,
+            });
+            if (options.onChanged !== undefined) {
+              options.onChanged(await options.store.list());
+            }
+          }
+
+          return boundedResponse(
+            BLUEPRINT_TOOL_NAMES.plan,
+            {
+              operation: "next_batch",
+              blueprintId,
+              revision: record.revision,
+              status: record.status ?? "planned",
+              ...(activePhase === undefined
+                ? {}
+                : {
+                    phase: {
+                      phaseId: activePhase.phaseId,
+                      title: activePhase.title,
+                      ...(activePhase.goal === undefined ? {} : { goal: activePhase.goal }),
+                      ...(activePhase.suggestedVantage === undefined
+                        ? {}
+                        : { suggestedVantage: activePhase.suggestedVantage }),
+                      ...(activePhase.note === undefined ? {} : { note: activePhase.note }),
+                    },
+                  }),
+              phaseComplete: reconciled.complete,
+              counts: reconciled.counts,
+              batch,
+              ...(needsSupportCount > 0 ? { needsSupportCount } : {}),
+              ...(actorOverlapSkipped > 0 ? { actorOverlapSkipped } : {}),
+              unobservedCount: reconciled.counts.unobserved,
+              ...(reconciled.counts.unobserved > 0
+                ? { unobservedSample: reconciled.unobserved.slice(0, 8) }
+                : {}),
+              hint:
+                batch.length > 0
+                  ? batch.every((b) => b.overlapsActor === true)
+                    ? "Remaining ready cells overlap your current standing position — step aside first before placing/editing them."
+                    : reachableNowCount === 0
+                      ? "All listed cells are currently out of reach (>4.2 blocks) — move closer to the nearest cell or suggestedVantage first, then execute them in one continuous batch."
+                      : "Call capability__list(query:\"batch build\") if you do not yet hold a batch-editing skill handle, then submit ALL reachable cells in this batch in ONE continuous batch call (avoid placing 1 cell per turn); for clear_then_place, put the clear/mine step before the place step in the same batch, then call operation:\"next_batch\" again."
+                  : reconciled.complete
+                    ? "This phase is complete! Call operation:\"next_batch\" (without phaseId) to advance to the next incomplete phase."
+                    : needsSupportCount > 0
+                      ? `${needsSupportCount} missing cell(s) currently have no observed solid adjacent support; build lower/adjacent supports first or inspect surrounding ground.`
+                      : "Remaining cells in this phase are unobserved; move closer or look at them first.",
+            },
+            maxResponseBytes,
+            {
+              operation: "next_batch",
+              blueprintId,
+              ...(activePhase === undefined ? {} : { phaseId: activePhase.phaseId }),
+              batchSize: batch.length,
+              phaseComplete: reconciled.complete,
+            }
           );
         }
 
@@ -2185,6 +2815,33 @@ export function createBlueprintTools(
                   )
                 )
               : undefined;
+          if (
+            resumeReconcile !== undefined &&
+            options.store.saveProgress !== undefined
+          ) {
+            const now = clock();
+            await options.store.saveProgress({
+              blueprintId,
+              revision: cleanUpdated.revision,
+              status: resumeReconcile.complete ? "completed" : nextStatus,
+              ...(resumeReconcile.resumePhase === undefined
+                ? {}
+                : { currentPhaseId: resumeReconcile.resumePhase.phaseId }),
+              lastReconciledAt: now,
+              totalCells: cleanUpdated.cells.length,
+              matchedCells: resumeReconcile.counts.matched,
+              missingCells: resumeReconcile.counts.missing,
+              misplacedCells: resumeReconcile.counts.misplaced,
+              unobservedCells: resumeReconcile.counts.unobserved,
+              ...(resumeReconcile.phaseProgress === undefined
+                ? {}
+                : { phases: resumeReconcile.phaseProgress }),
+              updatedAt: now,
+            });
+            if (options.onChanged !== undefined) {
+              options.onChanged(await options.store.list());
+            }
+          }
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.plan,
             {
@@ -2311,6 +2968,33 @@ export function createBlueprintTools(
             options.readObservedRegion !== undefined
               ? await options.readObservedRegion(record.bounds, context.signal)
               : undefined;
+          const reconciled = reconcileBlueprintData(record, args, autoObserved);
+          if (options.store.saveProgress !== undefined) {
+            const now = clock();
+            await options.store.saveProgress({
+              blueprintId,
+              revision: record.revision,
+              status: reconciled.complete
+                ? "completed"
+                : record.status ?? "in_progress",
+              ...(record.statusReason === undefined
+                ? {}
+                : { statusReason: record.statusReason }),
+              ...(reconciled.resumePhase === undefined
+                ? {}
+                : { currentPhaseId: reconciled.resumePhase.phaseId }),
+              lastReconciledAt: now,
+              totalCells: record.cells.length,
+              matchedCells: reconciled.counts.matched,
+              missingCells: reconciled.counts.missing,
+              misplacedCells: reconciled.counts.misplaced,
+              unobservedCells: reconciled.counts.unobserved,
+              ...(reconciled.phaseProgress === undefined
+                ? {}
+                : { phases: reconciled.phaseProgress }),
+              updatedAt: now,
+            });
+          }
           return reconcileBlueprint(record, args, maxResponseBytes, autoObserved);
         }
 
@@ -2448,14 +3132,30 @@ export function formatActiveBlueprintsTail(
         : record.status === "in_progress"
           ? " [IN_PROGRESS]"
           : "";
+    const progressBadge =
+      record.progress !== undefined
+        ? `, progress=${record.progress.matchedCells}/${record.progress.totalCells}${
+            record.progress.currentPhaseId === undefined
+              ? ""
+              : ` @${record.progress.currentPhaseId}`
+          }`
+        : "";
     lines.push(
-      `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty]:`
+      `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty${progressBadge}]:`
     );
     if (record.route !== undefined && record.route.phases.length > 0) {
       const chain = record.route.phases
         .map((p) => `${p.phaseId}(${p.cells.length})`)
         .join(" -> ");
       lines.push(`  route: ${chain}`);
+    }
+    // Keep large blueprints compact in the ephemeral tail — fetch per-phase
+    // slices on demand via blueprint__plan(operation:"next_batch"|"get_phase").
+    if (record.cells.length > 32) {
+      lines.push(
+        `  (large blueprint: ${record.cells.length} cells persisted on disk; use blueprint__plan(operation:"next_batch", blueprintId:"${record.blueprintId}") to read the next reachable batch)`
+      );
+      continue;
     }
     const sortedY = [...layers.keys()].sort((a, b) => a - b).slice(0, 8);
     for (const y of sortedY) {

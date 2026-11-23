@@ -32,7 +32,7 @@ import {
 } from "@ludens/core/extensions/l5-tool-support.ts";
 import {
   BLUEPRINT_TOOL_NAMES,
-  MAX_BLUEPRINT_CELLS,
+  MAX_LARGE_BLUEPRINT_CELLS,
   MAX_SPATIAL_BLUEPRINTS,
   buildBlueprintMetadata,
   parseSpatialConstructionRoute,
@@ -41,6 +41,7 @@ import {
   type SpatialBlueprintBounds,
   type SpatialBlueprintCell,
   type SpatialBlueprintObservedCell,
+  type SpatialBlueprintProgress,
   type SpatialBlueprintRecord,
   type SpatialBlueprintStore,
   type SpatialCellCoord,
@@ -55,10 +56,171 @@ import type {
   ToolHandlerResult,
 } from "@ludens/core/tools/types.ts";
 
-const MAX_DESIGN_SITE_VOLUME = 2_048;
+const MAX_DESIGN_SITE_VOLUME = 32_768;
 const MAX_DESIGN_SUBAGENT_ATTEMPTS = 2;
 const DESIGN_SUBAGENT_MAX_OUTPUT_TOKENS = 8_192;
 const MAX_STORED_DESIGN_JOBS = 32;
+const MAX_DESIGN_REGIONS = 64;
+
+/** Canonical game-agnostic 3D voxel blueprint payload exchanged with codecs. */
+export interface CanonicalSpatialBlueprint {
+  readonly blueprintId: string;
+  readonly title: string;
+  readonly bounds: SpatialBlueprintBounds;
+  readonly cells: readonly SpatialBlueprintCell[];
+}
+
+/**
+ * Adapter-pluggable blueprint serialization codec (for example, Minecraft
+ * palette + Y-layer RLE schematic or `.litematic` / `.nbt` format). Ludens
+ * Core and Composition remain 100% game-agnostic and delegate encoding/decoding
+ * of `blueprint.<fileExtension>` to this codec.
+ */
+export interface BlueprintFormatCodec {
+  /** Stable codec identifier (e.g. "minecraft.palette-rle.v1"). */
+  readonly formatId: string;
+  /** File extension without leading dot (e.g. "mcschem.json", "nbt"). */
+  readonly fileExtension: string;
+  encode(blueprint: CanonicalSpatialBlueprint): Uint8Array;
+  decode(bytes: Uint8Array): CanonicalSpatialBlueprint;
+}
+
+/**
+ * Default game-agnostic palette + Y-layer RLE JSON codec used when an adapter
+ * does not supply a game-specific schematic codec.
+ */
+export const DEFAULT_GENERIC_BLUEPRINT_CODEC: BlueprintFormatCodec = Object.freeze({
+  formatId: "ludens.voxel-rle.v1",
+  fileExtension: "blueprint.json",
+  encode(blueprint: CanonicalSpatialBlueprint): Uint8Array {
+    const { min, max } = blueprint.bounds;
+    const sizeX = max.x - min.x + 1;
+    const sizeY = max.y - min.y + 1;
+    const sizeZ = max.z - min.z + 1;
+    const palette: Array<{
+      readonly expect: string;
+      readonly properties?: Readonly<Record<string, string | number | boolean>>;
+    }> = [];
+    const paletteKeyToIndex = new Map<string, number>();
+    const cellMap = new Map<string, number>();
+    for (const cell of blueprint.cells) {
+      const propKey =
+        cell.properties === undefined
+          ? ""
+          : JSON.stringify(
+              Object.keys(cell.properties)
+                .sort()
+                .map((k) => [k, cell.properties![k]])
+            );
+      const pKey = `${cell.expect}|${propKey}`;
+      let idx = paletteKeyToIndex.get(pKey);
+      if (idx === undefined) {
+        idx = palette.length + 1; // 0 = omitted cell
+        paletteKeyToIndex.set(pKey, idx);
+        palette.push({
+          expect: cell.expect,
+          ...(cell.properties === undefined ? {} : { properties: cell.properties }),
+        });
+      }
+      cellMap.set(`${cell.x},${cell.y},${cell.z}`, idx);
+    }
+    const layers: Array<{ readonly y: number; readonly rle: Array<[number, number]> }> = [];
+    for (let dy = 0; dy < sizeY; dy += 1) {
+      const y = min.y + dy;
+      const rle: Array<[number, number]> = [];
+      let currentVal = -1;
+      let currentRun = 0;
+      let hasNonZero = false;
+      for (let dz = 0; dz < sizeZ; dz += 1) {
+        const z = min.z + dz;
+        for (let dx = 0; dx < sizeX; dx += 1) {
+          const x = min.x + dx;
+          const val = cellMap.get(`${x},${y},${z}`) ?? 0;
+          if (val !== 0) hasNonZero = true;
+          if (val === currentVal) {
+            currentRun += 1;
+          } else {
+            if (currentRun > 0) rle.push([currentVal, currentRun]);
+            currentVal = val;
+            currentRun = 1;
+          }
+        }
+      }
+      if (currentRun > 0) rle.push([currentVal, currentRun]);
+      if (hasNonZero) layers.push({ y, rle });
+    }
+    return new TextEncoder().encode(
+      JSON.stringify({
+        version: 1,
+        format: "ludens.voxel-rle.v1",
+        blueprintId: blueprint.blueprintId,
+        title: blueprint.title,
+        origin: [min.x, min.y, min.z],
+        size: [sizeX, sizeY, sizeZ],
+        palette,
+        layers,
+      })
+    );
+  },
+  decode(bytes: Uint8Array): CanonicalSpatialBlueprint {
+    const raw = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    if (
+      !isRecord(raw) ||
+      raw.format !== "ludens.voxel-rle.v1" ||
+      !Array.isArray(raw.origin) ||
+      !Array.isArray(raw.size) ||
+      !Array.isArray(raw.palette) ||
+      !Array.isArray(raw.layers)
+    ) {
+      throw new Error("invalid ludens.voxel-rle.v1 blueprint payload");
+    }
+    const [minX, minY, minZ] = raw.origin as [number, number, number];
+    const [sizeX, sizeY, sizeZ] = raw.size as [number, number, number];
+    const palette = raw.palette as Array<{
+      readonly expect: string;
+      readonly properties?: Readonly<Record<string, string | number | boolean>>;
+    }>;
+    const cells: SpatialBlueprintCell[] = [];
+    for (const layer of raw.layers as Array<{
+      readonly y: number;
+      readonly rle: Array<[number, number]>;
+    }>) {
+      let cursor = 0;
+      for (const [pIdx, run] of layer.rle) {
+        if (pIdx > 0) {
+          const entry = palette[pIdx - 1];
+          if (entry === undefined) {
+            throw new Error(`palette index ${pIdx} out of range`);
+          }
+          for (let step = 0; step < run; step += 1) {
+            const pos = cursor + step;
+            const dz = Math.floor(pos / sizeX);
+            const dx = pos % sizeX;
+            cells.push({
+              x: minX + dx,
+              y: layer.y,
+              z: minZ + dz,
+              expect: entry.expect,
+              ...(entry.properties === undefined
+                ? {}
+                : { properties: entry.properties }),
+            });
+          }
+        }
+        cursor += run;
+      }
+    }
+    return {
+      blueprintId: String(raw.blueprintId),
+      title: String(raw.title),
+      bounds: {
+        min: { x: minX, y: minY, z: minZ },
+        max: { x: minX + sizeX - 1, y: minY + sizeY - 1, z: minZ + sizeZ - 1 },
+      },
+      cells,
+    };
+  },
+});
 
 export type BlueprintDesignJobStatus =
   | "running"
@@ -301,6 +463,12 @@ export interface BlueprintDesignDomainSpec {
     readonly phases?: readonly SpatialConstructionPhase[];
     readonly observedCells?: readonly SpatialBlueprintObservedCell[];
   }) => readonly BlueprintDesignValidationIssue[];
+  /**
+   * Optional adapter-supplied blueprint serialization codec (for example,
+   * Minecraft palette + Y-layer RLE schematic format) used by the directory
+   * store to persist `blueprint.<fileExtension>` independently from route/progress.
+   */
+  readonly codec?: BlueprintFormatCodec;
 }
 
 export interface BlueprintDesignToolOptions {
@@ -543,8 +711,8 @@ function parseSubagentDesignOutput(
   >();
 
   if (parsed.regions !== undefined) {
-    if (!Array.isArray(parsed.regions) || parsed.regions.length > 32) {
-      throw new Error("regions must be an array of at most 32 box regions");
+    if (!Array.isArray(parsed.regions) || parsed.regions.length > MAX_DESIGN_REGIONS) {
+      throw new Error(`regions must be an array of at most ${MAX_DESIGN_REGIONS} box regions`);
     }
     for (let r = 0; r < parsed.regions.length; r += 1) {
       const reg = parsed.regions[r];
@@ -560,9 +728,9 @@ function parseSubagentDesignOutput(
       assertInBounds(max, siteBounds, `regions[${r}].max`);
       const vol =
         (max.x - min.x + 1) * (max.y - min.y + 1) * (max.z - min.z + 1);
-      if (vol > MAX_BLUEPRINT_CELLS) {
+      if (vol > MAX_LARGE_BLUEPRINT_CELLS) {
         throw new Error(
-          `regions[${r}] volume ${vol} exceeds max ${MAX_BLUEPRINT_CELLS}`
+          `regions[${r}] volume ${vol} exceeds max ${MAX_LARGE_BLUEPRINT_CELLS}`
         );
       }
       const expect = readString(reg.expect, `regions[${r}].expect`, 80);
@@ -570,6 +738,10 @@ function parseSubagentDesignOutput(
         reg.phaseId === undefined
           ? undefined
           : readString(reg.phaseId, `regions[${r}].phaseId`, 64);
+      const properties =
+        isRecord(reg.properties) && Object.keys(reg.properties).length > 0
+          ? (reg.properties as Readonly<Record<string, string | number | boolean>>)
+          : undefined;
       const hollow = reg.hollow === true;
       for (let x = min.x; x <= max.x; x += 1) {
         for (let y = min.y; y <= max.y; y += 1) {
@@ -587,7 +759,13 @@ function parseSubagentDesignOutput(
             }
             const k = cellKey(x, y, z);
             cellMap.set(k, {
-              cell: { x, y, z, expect },
+              cell: {
+                x,
+                y,
+                z,
+                expect,
+                ...(properties === undefined ? {} : { properties }),
+              },
               ...(phaseId === undefined ? {} : { phaseId }),
             });
           }
@@ -600,9 +778,9 @@ function parseSubagentDesignOutput(
     if (!Array.isArray(parsed.cells)) {
       throw new Error("cells must be an array");
     }
-    if (parsed.cells.length > MAX_BLUEPRINT_CELLS) {
+    if (parsed.cells.length > MAX_LARGE_BLUEPRINT_CELLS) {
       throw new Error(
-        `cells length ${parsed.cells.length} exceeds max ${MAX_BLUEPRINT_CELLS}`
+        `cells length ${parsed.cells.length} exceeds max ${MAX_LARGE_BLUEPRINT_CELLS}`
       );
     }
     const explicitSeen = new Set<string>();
@@ -611,6 +789,7 @@ function parseSubagentDesignOutput(
       let coord: SpatialCellCoord;
       let expect: string;
       let phaseId: string | undefined;
+      let properties: Readonly<Record<string, string | number | boolean>> | undefined;
       if (Array.isArray(entry) && (entry.length === 4 || entry.length === 5)) {
         coord = readFlexCoord(entry.slice(0, 3), `cells[${i}]`);
         expect = readString(entry[3], `cells[${i}][3]`, 80);
@@ -625,9 +804,13 @@ function parseSubagentDesignOutput(
           entry.phaseId === undefined
             ? undefined
             : readString(entry.phaseId, `cells[${i}].phaseId`, 64);
+        properties =
+          isRecord(entry.properties) && Object.keys(entry.properties).length > 0
+            ? (entry.properties as Readonly<Record<string, string | number | boolean>>)
+            : undefined;
       } else {
         throw new Error(
-          `cells[${i}] must be {x,y,z,expect,phaseId?} or [x,y,z,expect,phaseId?]`
+          `cells[${i}] must be {x,y,z,expect,phaseId?,properties?} or [x,y,z,expect,phaseId?]`
         );
       }
       assertInBounds(coord, siteBounds, `cells[${i}]`);
@@ -637,7 +820,13 @@ function parseSubagentDesignOutput(
       }
       explicitSeen.add(k);
       cellMap.set(k, {
-        cell: { x: coord.x, y: coord.y, z: coord.z, expect },
+        cell: {
+          x: coord.x,
+          y: coord.y,
+          z: coord.z,
+          expect,
+          ...(properties === undefined ? {} : { properties }),
+        },
         ...(phaseId === undefined ? {} : { phaseId }),
       });
     }
@@ -646,9 +835,9 @@ function parseSubagentDesignOutput(
   if (cellMap.size === 0) {
     throw new Error("design must define at least one cell via regions[] or cells[]");
   }
-  if (cellMap.size > MAX_BLUEPRINT_CELLS) {
+  if (cellMap.size > MAX_LARGE_BLUEPRINT_CELLS) {
     throw new Error(
-      `expanded blueprint has ${cellMap.size} unique cells, exceeding max ${MAX_BLUEPRINT_CELLS}`
+      `expanded blueprint has ${cellMap.size} unique cells, exceeding max ${MAX_LARGE_BLUEPRINT_CELLS}`
     );
   }
 
@@ -671,12 +860,17 @@ function parseSubagentDesignOutput(
 
   // Hydrate phase.cells automatically from tagged regions/cells when a phase
   // omits explicit `cells[]` (eliminating duplicate coordinate serialization).
-  const normalizedPhases = parsed.route.phases.map((rawPhase) => {
+  const normalizedPhases = parsed.route.phases.map((rawPhase, idx) => {
     if (!isRecord(rawPhase)) return rawPhase;
     const pid = typeof rawPhase.phaseId === "string" ? rawPhase.phaseId.trim() : "";
     const derivedCells = taggedByPhase.get(pid);
     const hasExplicitCells =
       Array.isArray(rawPhase.cells) && rawPhase.cells.length > 0;
+    if (!hasExplicitCells && (derivedCells === undefined || derivedCells.length === 0)) {
+      throw new Error(
+        `route.phases[${idx}] ("${pid}") has 0 assigned cells (earlier regions tagged with "${pid}" may have been completely overwritten by later regions[]/cells[]); remove the unused phase or assign distinct cells to it`
+      );
+    }
     const normalizedVantage =
       rawPhase.suggestedVantage === undefined
         ? undefined
@@ -715,7 +909,7 @@ function buildDesignSystemPrompt(
     "Your sole job is to design a concrete, physically sound 3D integer-cell blueprint and an ordered, resumable construction route matching the parent Agent's brief and the observed site facts.",
     "You cannot execute game actions, mutate the world, or alter the Agent's goal.",
     "Never invent unobserved terrain: rely only on the observed site facts (and top-surface heightmap) provided in the prompt, and flag any unobserved assumptions in route.warnings.",
-    `Strict limits: every cell must stay inside siteBounds; total expanded unique cells must be between 1 and ${MAX_BLUEPRINT_CELLS} (inclusive).`,
+    `Strict limits: every cell must stay inside siteBounds; total expanded unique cells must be between 1 and ${MAX_LARGE_BLUEPRINT_CELLS} (inclusive, supporting large multi-story builds such as 16x16x16).`,
     'Use expect: "empty" for required-empty clearance/opening cells, and exact material/block labels for solid/fluid/feature cells.',
     "KEEP JSON COMPACT: use box `regions[]` (min/max `[x,y,z]` + `expect` + `phaseId`) for flat pads, clearances, or walls, and point `cells[]` (`[x,y,z,expect,phaseId]`) ONLY for individual overrides/features (later regions/cells override earlier ones at the same coordinate). Tag `phaseId` on each region/cell instead of repeating coordinates inside `route.phases[]`!",
     "Partition construction into 1..8 ordered phases in route.phases with explicit dependsOn DAG edges so the Main Agent can pause, resume via live world reconciliation, or abandon cleanly.",
@@ -724,10 +918,10 @@ function buildDesignSystemPrompt(
       title: "short descriptive title",
       note: "optional concise architectural summary",
       regions: [
-        { min: [0, 70, 0], max: [4, 70, 4], expect: "material", phaseId: "p2_main" },
+        { min: [0, 70, 0], max: [4, 70, 4], expect: "<domain_block_id>", phaseId: "p2_main" },
         { min: [0, 71, 0], max: [4, 71, 4], expect: "empty", phaseId: "p1_clear" },
       ],
-      cells: [[2, 70, 2, "override_material", "p1_feature"]],
+      cells: [[2, 70, 2, "<override_block_id>", "p1_feature"]],
       route: {
         phases: [
           {
@@ -793,7 +987,7 @@ const BLUEPRINT_DESIGN_PARAMETERS: Record<string, unknown> = {
     siteBounds: {
       type: "object",
       description:
-        'Required for operation:"design": integer 3D bounding box { min, max } for the candidate build site (volume <= 2048). Every designed cell must fall inside these bounds.',
+        "Required for operation:\"design\": integer 3D bounding box { min, max } for the candidate build site (volume <= 32768, supporting up to 16x16+ multi-story builds). Every designed cell must fall inside these bounds.",
       properties: {
         min: {
           type: "object",
@@ -1450,7 +1644,7 @@ export function createBlueprintDesignTool(
           };
           const derived = buildBlueprintMetadata(accepted.cells);
           const savedAt = clock();
-          const record: SpatialBlueprintRecord = {
+          const baseRecord: SpatialBlueprintRecord = {
             blueprintId,
             revision: (existing?.revision ?? 0) + 1,
             title: accepted.title,
@@ -1463,6 +1657,49 @@ export function createBlueprintDesignTool(
             countsByExpect: derived.countsByExpect,
             route: finalRoute,
             updatedAt: savedAt,
+          };
+          const liveReconcile =
+            observedCells.length > 0
+              ? reconcileBlueprintData(
+                  baseRecord,
+                  actorPosition === undefined ? {} : { actorPosition },
+                  observedCells
+                )
+              : undefined;
+          const initialProgress = {
+            blueprintId,
+            revision: baseRecord.revision,
+            status: (liveReconcile?.complete ? "completed" : "planned") as SpatialBlueprintRecord["status"] & string,
+            ...(liveReconcile?.resumePhase !== undefined
+              ? { currentPhaseId: liveReconcile.resumePhase.phaseId }
+              : finalRoute.phases[0] !== undefined
+                ? { currentPhaseId: finalRoute.phases[0].phaseId }
+                : {}),
+            ...(liveReconcile !== undefined ? { lastReconciledAt: savedAt } : {}),
+            totalCells: baseRecord.cells.length,
+            matchedCells: liveReconcile?.counts.matched ?? 0,
+            missingCells: liveReconcile?.counts.missing ?? 0,
+            misplacedCells: liveReconcile?.counts.misplaced ?? 0,
+            unobservedCells: liveReconcile?.counts.unobserved ?? baseRecord.cells.length,
+            ...(liveReconcile?.phaseProgress !== undefined
+              ? { phases: liveReconcile.phaseProgress }
+              : {
+                  phases: finalRoute.phases.map((p) => ({
+                    phaseId: p.phaseId,
+                    title: p.title,
+                    status: "pending" as const,
+                    total: p.cells.length,
+                    matched: 0,
+                    missing: 0,
+                    misplaced: 0,
+                    unobserved: p.cells.length,
+                  })),
+                }),
+            updatedAt: savedAt,
+          };
+          const record: SpatialBlueprintRecord = {
+            ...baseRecord,
+            progress: initialProgress,
           };
           await options.store.save(record);
           if (options.onChanged !== undefined) {
@@ -1478,15 +1715,6 @@ export function createBlueprintDesignTool(
             updatedAt: savedAt,
             endedAt: savedAt,
           });
-
-          const liveReconcile =
-            observedCells.length > 0
-              ? reconcileBlueprintData(
-                  record,
-                  actorPosition === undefined ? {} : { actorPosition },
-                  observedCells
-                )
-              : undefined;
 
           return boundedResponse(
             BLUEPRINT_TOOL_NAMES.design,
@@ -1538,7 +1766,7 @@ export function createBlueprintDesignTool(
                     },
                   }),
               nextHint:
-                'Review this blueprint and route. Call blueprint__plan(operation:"resume"|"reconcile", blueprintId) to start or continue building, operation:"pause" to pause for a detour, or operation:"abandon" to drop it.',
+                'Review this blueprint and route. Call blueprint__plan(operation:"next_batch", blueprintId, actorPosition?) to fetch small reachable work slices and persist progress without bloating context, operation:"get_phase" to inspect a specific phase, operation:"pause" to pause for a detour, operation:"resume" to continue, or operation:"abandon" to drop it.',
             },
             maxResponseBytes,
             {

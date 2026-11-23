@@ -190,7 +190,7 @@ export const DEFAULT_SESSION_LIMITS = Object.freeze({
  * doubling backoff still bound the rate.
  */
 export const DEFAULT_IDLE_HEARTBEAT_SECONDS = 10;
-export const DEFAULT_SHORT_ACTION_WAIT_MS = 1_500;
+export const DEFAULT_SHORT_ACTION_WAIT_MS = 6_000;
 export const DEFAULT_MAX_IDLE_HEARTBEAT_SECONDS = 1_800;
 export const DEFAULT_REFLEX_COOLDOWN_SECONDS = 5;
 

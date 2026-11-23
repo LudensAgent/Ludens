@@ -9,6 +9,7 @@
     "./adapter-module": "./src/adapter-module.ts",
     "./access-policy": "./src/access-policy.ts",
     "./base-implementations": "./src/base-implementations.ts",
+    "./blueprint-directory-store": "./src/blueprint-directory-store.ts",
     "./cognition": "./src/cognition.ts",
     "./conformance": "./src/conformance.ts",
     "./connection-schema": "./src/connection-schema.ts",
