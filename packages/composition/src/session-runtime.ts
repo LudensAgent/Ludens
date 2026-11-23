@@ -298,6 +298,12 @@ export interface CreateSessionRuntimeInput {
   readonly primaryGrantRef: string;
   readonly knowledgeDomains?: readonly string[];
   readonly model: ModelProvider;
+  /**
+   * Optional separate ModelProvider for isolated subagent tools (such as
+   * `blueprint__design`) so main-loop decorators like Action Thought never
+   * observe subagent JSON/text outputs. Defaults to `model`.
+   */
+  readonly blueprintModel?: ModelProvider;
   readonly prompts: ContextPromptSource;
   readonly profiles: ReasoningProfiles;
   readonly spatial?: CognitionSpatialOptions;
@@ -343,6 +349,16 @@ export interface CreateSessionRuntimeInput {
   readonly additionalSources?: (
     context: MindRuntimeSessionEventContext
   ) => readonly MindRuntimeSessionEventSource[];
+  /**
+   * Optional per-Model-Call external ambient signals provider. Must return
+   * `kind: "external"` ContextSignals (deliver-once); never wakes a Run.
+   */
+  readonly readExternalSignals?: () => readonly ContextSignal[];
+  /**
+   * When true, exposes the optional `thought` parameter in `skill__execute`
+   * and `skill__sequence` JSON schemas. Defaults to false for zero schema cost.
+   */
+  readonly includeThoughtArgument?: boolean;
   /** Optional per-Session wakeup rate limit; defaults to 30 wakeups per 60s. */
   readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
@@ -716,7 +732,7 @@ export async function createSessionRuntime(
       ? {}
       : { selfSubject: environmentFacts.stateSnapshot.selfSubject }),
     blueprintDesigner: {
-      model: input.model,
+      model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
       ...(input.module.blueprintDesign === undefined
         ? {}
@@ -899,7 +915,8 @@ export async function createSessionRuntime(
   const hasEphemeralObservations =
     readRunObservations !== undefined ||
     readProgression !== undefined ||
-    cognition.readActiveBlueprints !== undefined;
+    cognition.readActiveBlueprints !== undefined ||
+    input.readExternalSignals !== undefined;
   let activeHandles:
     | { resolveSkillRef(handle: string): SkillRef | undefined }
     | undefined;
@@ -983,6 +1000,11 @@ export async function createSessionRuntime(
                   source: "spatial_blueprint_design",
                   createdAt: latestJobUpdatedAt || clock(),
                 });
+              }
+              if (input.readExternalSignals !== undefined) {
+                for (const signal of input.readExternalSignals()) {
+                  out.push(signal);
+                }
               }
               return out;
             },
@@ -1090,6 +1112,9 @@ export async function createSessionRuntime(
           ...(input.cancelActiveContinuation === undefined
             ? {}
             : { cancelActiveContinuation: input.cancelActiveContinuation }),
+          ...(input.includeThoughtArgument === true
+            ? { includeThoughtArgument: true }
+            : {}),
           handles,
           clock,
         });

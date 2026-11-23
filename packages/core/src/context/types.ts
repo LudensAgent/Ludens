@@ -114,7 +114,7 @@ export interface ContextFocus {
 
 export interface ContextSignal {
   id: string;
-  kind: "event" | "observation" | "execution";
+  kind: "event" | "observation" | "execution" | "external";
   summary: string;
   source?: string;
   createdAt: number;
@@ -174,7 +174,8 @@ export type ContextSourceKind =
   | "cognitive"
   | "event"
   | "execution"
-  | "runtime";
+  | "runtime"
+  | "external";
 
 export type ContextProvenance =
   | "source"

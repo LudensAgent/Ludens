@@ -729,6 +729,7 @@ export function applySessionEvent(
     }
     case "gate.state":
     case "package.lifecycle":
+    case "agent.thought":
     case "gap":
       return model;
     default:

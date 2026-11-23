@@ -42,6 +42,7 @@ const SOURCE_KINDS: ReadonlySet<string> = new Set<ContextSourceKind>([
   "event",
   "execution",
   "runtime",
+  "external",
 ]);
 
 const PROVENANCES: ReadonlySet<string> = new Set<ContextProvenance>([
@@ -309,7 +310,8 @@ export function parseContextSignal(
   if (
     value.kind !== "event" &&
     value.kind !== "observation" &&
-    value.kind !== "execution"
+    value.kind !== "execution" &&
+    value.kind !== "external"
   ) {
     throw invalid(label, "has an invalid kind");
   }

@@ -17,6 +17,19 @@
  * The P7 spatial resource binds to the Session's world generation (including
  * `default`) once the adapter reports an observed dimension. The wider read
  * window covers nearby terrain and trees around the player's live feet.
+ *
+ * Optional CurioObserver / read-only Mineflayer observer integration:
+ * Configure per-Session `connection.observerEnabled: true` (and optional
+ * `observerHost` / `observerPort`), and wire `observerBridgeFactory` below:
+ *
+ *   import * as curioMineflayer from "@curio-observer/mineflayer";
+ *   import { createCurioObserverMineflayerBridgeFactory } from "@ludens/minecraft-adapter/observer";
+ *
+ *   observerBridgeFactory: createCurioObserverMineflayerBridgeFactory(curioMineflayer)
+ *
+ * This attaches `@curio-observer/mineflayer` on `ready`, exposes loopback
+ * `/api/observer/stream`, `/api/observer/surface-spot`, and `/api/observer/health`,
+ * and keeps Ludens Core completely Mineflayer-free.
  */
 
 import { defineAdapterCatalog } from "@ludens/composition/packages";

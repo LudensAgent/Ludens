@@ -93,6 +93,14 @@ export interface SkillExecutionToolOptions {
     executionId: string,
     reason: string,
   ) => Promise<boolean>;
+  /**
+   * When true, declares an optional top-level `thought` property in the JSON
+   * schemas of `skill__execute` and `skill__sequence` for pre-execution
+   * observability (using a permissive union so `null` or non-string values
+   * never reject execution). Defaults to false so disabled sessions pay zero
+   * schema tokens; direct argument parsers still defensively strip `thought`.
+   */
+  readonly includeThoughtArgument?: boolean;
   readonly clock?: () => number;
 }
 

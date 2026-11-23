@@ -375,6 +375,52 @@ export interface DriverConfigView {
   readonly reflexCooldownSeconds?: number;
 }
 
+export interface SessionActionThoughtConfigView {
+  readonly enabled: boolean;
+  readonly maxChars?: number;
+  readonly promptGuidance?: string;
+  readonly emitOnTextOnlyStep?: boolean;
+}
+
+export interface SessionExternalSignalsConfigView {
+  readonly enabled: boolean;
+  readonly channelId?: string;
+  readonly promptGuidance?: string;
+  readonly sampleIntervalSeconds?: number;
+  readonly maxItemsPerSample?: number;
+  readonly itemTtlSeconds?: number;
+  readonly maxBufferSize?: number;
+  readonly channelConfig?: Readonly<Record<string, unknown>>;
+}
+
+export interface ExternalSignalChannelDescriptorView {
+  readonly channelId: string;
+  readonly description: string;
+  readonly pushable: boolean;
+  readonly configSchema?: Readonly<Record<string, unknown>>;
+}
+
+export interface ExternalSignalChannelStatsView {
+  readonly channelId: string;
+  readonly bufferedCount: number;
+  readonly receivedTotal: number;
+  readonly droppedOverflow: number;
+  readonly droppedExpired: number;
+  readonly droppedBySampling: number;
+}
+
+export interface ExternalSignalSamplerStatusView {
+  readonly enabled: boolean;
+  readonly channelId: string | null;
+  readonly running: boolean;
+  readonly pendingBatchItems: number;
+  readonly sampledBatches: number;
+  readonly deliveredBatches: number;
+  readonly lastSampledAt: number | null;
+  readonly lastDeliveredAt: number | null;
+  readonly channel: ExternalSignalChannelStatsView | null;
+}
+
 export interface SessionSpecView {
   readonly sessionKey: string;
   readonly profileId: string;
@@ -390,6 +436,8 @@ export interface SessionSpecView {
   readonly debug?: {
     readonly llmTrace?: boolean;
   };
+  readonly actionThought?: SessionActionThoughtConfigView;
+  readonly externalSignals?: SessionExternalSignalsConfigView;
   readonly createdAt?: string;
   readonly revision?: number;
 }
@@ -447,6 +495,7 @@ export interface SessionDetailView {
     readonly maxTokensPerHour: number | null;
     readonly maxCostPerDay: number | null;
   } | null;
+  readonly externalSignalsStatus?: ExternalSignalSamplerStatusView | null;
 }
 
 export interface RunTriggerView {
@@ -647,7 +696,18 @@ export type ControlEventTypeView =
   | "gate.state"
   | "adapter.health"
   | "skill.lifecycle"
+  | "agent.thought"
   | "gap";
+
+export interface AgentThoughtEventView {
+  readonly thought: string;
+  readonly goal: string | null;
+  readonly nextStep: string | null;
+  readonly action: string | null;
+  readonly source: "tool_thought" | "assistant_content";
+  readonly runId?: string;
+  readonly turnId?: string;
+}
 
 export interface SessionStateEventView {
   readonly sessionKey: string;

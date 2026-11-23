@@ -100,6 +100,8 @@ const DOMAIN_ERROR_STATUS: Readonly<Record<string, number>> = {
   session_closed: 409,
   session_not_loaded: 409,
   session_not_live: 409,
+  external_signals_disabled: 409,
+  channel_not_pushable: 409,
   session_busy: 409,
   sessions_active: 409,
   run_active: 409,

@@ -197,6 +197,13 @@ export function createSessionEventProjector(
         sessionKey,
         at: event.at,
       });
+      return;
+    }
+    if (event.kind === "action:thought") {
+      options.hub.publish("agent.thought", { ...payload, ...correlation }, {
+        sessionKey,
+        at: event.at,
+      });
     }
   };
 

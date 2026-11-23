@@ -141,6 +141,12 @@ export interface QueueNextToolOptions {
     | { readonly ok: true; readonly executionId: string; readonly summary: string }
     | { readonly ok: false; readonly message: string }
   >;
+  /**
+   * When true, declares an optional top-level `thought` string property in
+   * `skill__queue_next`'s JSON schema. Defaults to false for zero token
+   * overhead when Action Thought observability is disabled.
+   */
+  readonly includeThoughtArgument?: boolean;
   readonly clock?: () => number;
   readonly generateId?: (prefix: string) => string;
 }
@@ -192,6 +198,15 @@ export function createQueueNextTool(
           type: "string",
           description: "Optional brief note describing why this step follows.",
         },
+        ...(options.includeThoughtArgument === true
+          ? {
+              thought: {
+                description:
+                  "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                oneOf: [{ type: "string" }, { type: "null" }],
+              },
+            }
+          : {}),
       },
       additionalProperties: false,
     },

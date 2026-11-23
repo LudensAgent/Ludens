@@ -444,12 +444,21 @@ const SIGNAL_TYPES: Record<ContextSignal["kind"], ContextEntry["type"]> = {
   event: "event",
   observation: "observation",
   execution: "execution",
+  external: "observation",
 };
 
 const SIGNAL_SOURCES: Record<ContextSignal["kind"], ContextEntry["source"]> = {
   event: "event",
   observation: "runtime",
   execution: "execution",
+  external: "external",
+};
+
+const SIGNAL_IMPORTANCE: Record<ContextSignal["kind"], number> = {
+  event: 2,
+  observation: 2,
+  execution: 2,
+  external: 1,
 };
 
 function signalEntry(signal: ContextSignal): ContextEntry {
@@ -466,7 +475,7 @@ function signalEntry(signal: ContextSignal): ContextEntry {
         ? `Signal [${signal.kind}]: ${signal.summary}`
         : `Signal [${signal.kind}, ${signal.source}]: ${signal.summary}`,
     createdAt: signal.createdAt,
-    importance: 2,
+    importance: SIGNAL_IMPORTANCE[signal.kind],
     ...(signal.references === undefined
       ? {}
       : { references: [...signal.references] }),
@@ -479,7 +488,10 @@ function compareIds(a: string, b: string): number {
 
 function sortSignals(signals: ContextSignal[]): ContextSignal[] {
   return [...signals].sort(
-    (a, b) => b.createdAt - a.createdAt || compareIds(a.id, b.id)
+    (a, b) =>
+      SIGNAL_IMPORTANCE[b.kind] - SIGNAL_IMPORTANCE[a.kind] ||
+      b.createdAt - a.createdAt ||
+      compareIds(a.id, b.id)
   );
 }
 

@@ -33,6 +33,17 @@ export const MAX_BRIEF_NOTE_CHARS = 4_000;
 export const MAX_CONSTRAINTS = 32;
 export const MAX_CONNECTION_BYTES = 16_384;
 
+export const MAX_EXTERNAL_SIGNAL_PROMPT_CHARS = 1_000;
+export const DEFAULT_EXTERNAL_SIGNAL_INTERVAL_SECONDS = 60;
+export const DEFAULT_EXTERNAL_SIGNAL_MAX_ITEMS = 3;
+export const DEFAULT_EXTERNAL_SIGNAL_TTL_SECONDS = 120;
+export const DEFAULT_EXTERNAL_SIGNAL_BUFFER_SIZE = 64;
+
+export const DEFAULT_ACTION_THOUGHT_MAX_CHARS = 50;
+export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
+export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
+export const MAX_ACTION_THOUGHT_PROMPT_CHARS = 500;
+
 export type MemoryScope = "per_world" | "shared_across_worlds";
 
 export interface ProviderConfigRef {
@@ -160,11 +171,52 @@ export interface SessionSpec {
    * behavior or grants.
    */
   readonly debug?: SessionDebugConfig;
+  /**
+   * Optional per-Session brief pre-action thought projection. Disabled by
+   * default; when enabled, appends a stable prompt rule and emits bounded
+   * pre-execution thoughts over the read-only observer stream.
+   */
+  readonly actionThought?: SessionActionThoughtConfig;
+  /**
+   * Optional per-Session untrusted external ambient signals. Disabled by
+   * default; never wakes a Run or writes to persistent memory/workspace.
+   */
+  readonly externalSignals?: SessionExternalSignalsConfig;
 }
 
 export interface SessionDebugConfig {
   /** Record exact LLM request/response files under the Session directory. */
   readonly llmTrace?: boolean;
+}
+
+export interface SessionActionThoughtConfig {
+  /** Master switch; defaults to false. */
+  readonly enabled: boolean;
+  /** Maximum Unicode characters to project (10..200); defaults to 50. */
+  readonly maxChars?: number;
+  /** Optional operator style guidance appended to the stable system prompt. */
+  readonly promptGuidance?: string;
+  /** Whether text-only steps also emit truncated assistant.content; defaults to true. */
+  readonly emitOnTextOnlyStep?: boolean;
+}
+
+export interface SessionExternalSignalsConfig {
+  /** Master switch; defaults to false. */
+  readonly enabled: boolean;
+  /** Registered channel id (e.g. "http_inbox"); required when enabled=true. */
+  readonly channelId?: string;
+  /** Operator guidance rendered in the ephemeral tail above sampled items. */
+  readonly promptGuidance?: string;
+  /** Periodic sampling interval in seconds (5..3600); defaults to 60. */
+  readonly sampleIntervalSeconds?: number;
+  /** Maximum latest items sampled per tick (1..20); defaults to 3. */
+  readonly maxItemsPerSample?: number;
+  /** Item and pending batch TTL in seconds (10..3600); defaults to 120. */
+  readonly itemTtlSeconds?: number;
+  /** In-memory channel buffer capacity (1..512); defaults to 64. */
+  readonly maxBufferSize?: number;
+  /** Opaque channel-specific configuration validated by the channel itself. */
+  readonly channelConfig?: Readonly<Record<string, unknown>>;
 }
 
 export interface PersistedSessionSpec extends SessionSpec {
@@ -752,6 +804,183 @@ function validateSessionDebug(value: unknown): SessionDebugConfig | undefined {
   return value.llmTrace === undefined ? {} : { llmTrace: value.llmTrace };
 }
 
+const ACTION_THOUGHT_KEYS = new Set([
+  "enabled",
+  "maxChars",
+  "promptGuidance",
+  "emitOnTextOnlyStep",
+]);
+
+function assertBoundedInteger(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < min ||
+    value > max
+  ) {
+    invalid(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function validateSessionActionThought(
+  value: unknown
+): SessionActionThoughtConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) invalid("actionThought must be an object");
+  for (const key of Object.keys(value)) {
+    if (!ACTION_THOUGHT_KEYS.has(key)) {
+      invalid(`actionThought.${key} is not supported`);
+    }
+  }
+  if (typeof value.enabled !== "boolean") {
+    invalid("actionThought.enabled must be a boolean");
+  }
+  const maxChars =
+    value.maxChars === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxChars,
+          "actionThought.maxChars",
+          MIN_ACTION_THOUGHT_MAX_CHARS,
+          MAX_ACTION_THOUGHT_MAX_CHARS
+        );
+  const promptGuidance =
+    value.promptGuidance === undefined
+      ? undefined
+      : assertText(
+          value.promptGuidance,
+          "actionThought.promptGuidance",
+          MAX_ACTION_THOUGHT_PROMPT_CHARS,
+          { allowEmpty: true }
+        );
+  if (
+    value.emitOnTextOnlyStep !== undefined &&
+    typeof value.emitOnTextOnlyStep !== "boolean"
+  ) {
+    invalid("actionThought.emitOnTextOnlyStep must be a boolean");
+  }
+  return {
+    enabled: value.enabled,
+    ...(maxChars === undefined ? {} : { maxChars }),
+    ...(promptGuidance === undefined ? {} : { promptGuidance }),
+    ...(value.emitOnTextOnlyStep === undefined
+      ? {}
+      : { emitOnTextOnlyStep: value.emitOnTextOnlyStep }),
+  };
+}
+
+const EXTERNAL_SIGNAL_KEYS = new Set([
+  "enabled",
+  "channelId",
+  "promptGuidance",
+  "sampleIntervalSeconds",
+  "maxItemsPerSample",
+  "itemTtlSeconds",
+  "maxBufferSize",
+  "channelConfig",
+]);
+
+const EXTERNAL_SIGNAL_CHANNEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function validateSessionExternalSignals(
+  value: unknown
+): SessionExternalSignalsConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) invalid("externalSignals must be an object");
+  for (const key of Object.keys(value)) {
+    if (!EXTERNAL_SIGNAL_KEYS.has(key)) {
+      invalid(`externalSignals.${key} is not supported`);
+    }
+  }
+  if (typeof value.enabled !== "boolean") {
+    invalid("externalSignals.enabled must be a boolean");
+  }
+  let channelId: string | undefined;
+  if (value.channelId !== undefined) {
+    if (
+      typeof value.channelId !== "string" ||
+      !EXTERNAL_SIGNAL_CHANNEL_ID_PATTERN.test(value.channelId)
+    ) {
+      invalid(
+        "externalSignals.channelId must be a 1-64 char lowercase identifier"
+      );
+    }
+    channelId = value.channelId;
+  }
+  if (value.enabled && channelId === undefined) {
+    invalid("externalSignals.channelId is required when enabled is true");
+  }
+  const promptGuidance =
+    value.promptGuidance === undefined
+      ? undefined
+      : assertText(
+          value.promptGuidance,
+          "externalSignals.promptGuidance",
+          MAX_EXTERNAL_SIGNAL_PROMPT_CHARS,
+          { allowEmpty: true }
+        );
+  const sampleIntervalSeconds =
+    value.sampleIntervalSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.sampleIntervalSeconds,
+          "externalSignals.sampleIntervalSeconds",
+          5,
+          3_600
+        );
+  const maxItemsPerSample =
+    value.maxItemsPerSample === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxItemsPerSample,
+          "externalSignals.maxItemsPerSample",
+          1,
+          20
+        );
+  const itemTtlSeconds =
+    value.itemTtlSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.itemTtlSeconds,
+          "externalSignals.itemTtlSeconds",
+          10,
+          3_600
+        );
+  const maxBufferSize =
+    value.maxBufferSize === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxBufferSize,
+          "externalSignals.maxBufferSize",
+          1,
+          512
+        );
+  let channelConfig: Readonly<Record<string, unknown>> | undefined;
+  if (value.channelConfig !== undefined) {
+    if (!isRecord(value.channelConfig)) {
+      invalid("externalSignals.channelConfig must be an object");
+    }
+    assertJsonValue(value.channelConfig, "externalSignals.channelConfig", 0);
+    channelConfig = structuredClone(value.channelConfig);
+  }
+  return {
+    enabled: value.enabled,
+    ...(channelId === undefined ? {} : { channelId }),
+    ...(promptGuidance === undefined ? {} : { promptGuidance }),
+    ...(sampleIntervalSeconds === undefined ? {} : { sampleIntervalSeconds }),
+    ...(maxItemsPerSample === undefined ? {} : { maxItemsPerSample }),
+    ...(itemTtlSeconds === undefined ? {} : { itemTtlSeconds }),
+    ...(maxBufferSize === undefined ? {} : { maxBufferSize }),
+    ...(channelConfig === undefined ? {} : { channelConfig }),
+  };
+}
+
 export function validateSessionSpec(input: unknown): SessionSpec {
   if (!isRecord(input)) {
     invalid("session spec must be an object");
@@ -767,6 +996,8 @@ export function validateSessionSpec(input: unknown): SessionSpec {
   const connection = assertJsonConnection(input.connection);
   const brief = validateBrief(input.brief);
   const debug = validateSessionDebug(input.debug);
+  const actionThought = validateSessionActionThought(input.actionThought);
+  const externalSignals = validateSessionExternalSignals(input.externalSignals);
   return {
     sessionKey,
     profileId,
@@ -776,6 +1007,8 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     worldKey,
     ...(brief === undefined ? {} : { brief }),
     ...(debug === undefined ? {} : { debug }),
+    ...(actionThought === undefined ? {} : { actionThought }),
+    ...(externalSignals === undefined ? {} : { externalSignals }),
     limits: validateLimits(input.limits),
     grants: validateGrants(input.grants),
     driver: validateDriverConfig(input.driver),
