@@ -1803,3 +1803,91 @@ test("repeated active-run deferrals stay retryable without exhausting maxAttempt
     assert.equal((await harness.load())?.stage, "settled", entry.label);
   }
 });
+
+test("inline unknown tool result suppresses duplicate unknown important_event without blocking terminal or milestone notices", async () => {
+  const cases = [
+    {
+      name: "duplicate unknown important_event on open unknown_status record settles without wakeup",
+      noticeType: "important_event" as const,
+      knowledge: "unknown" as const,
+      lastIssue: { code: "unknown_status", message: "effect unconfirmed" },
+      receiptUnknownOutcome: true,
+      receiptExecutionId: "exec_1",
+      expectPublished: 0,
+      expectedReason:
+        "the unknown execution outcome was already returned in the tool result",
+    },
+    {
+      name: "later terminal completed notice still delivers even after inline unknown outcome",
+      noticeType: "completed" as const,
+      knowledge: "unknown" as const,
+      lastIssue: { code: "unknown_status", message: "effect unconfirmed" },
+      receiptUnknownOutcome: true,
+      receiptExecutionId: "exec_1",
+      expectPublished: 1,
+    },
+    {
+      name: "milestone important_event on known running execution still delivers",
+      noticeType: "important_event" as const,
+      knowledge: "known" as const,
+      lastIssue: undefined,
+      receiptUnknownOutcome: true,
+      receiptExecutionId: "exec_1",
+      expectPublished: 1,
+    },
+    {
+      name: "important_event for foreign execution id still delivers",
+      noticeType: "important_event" as const,
+      knowledge: "unknown" as const,
+      lastIssue: { code: "unknown_status", message: "effect unconfirmed" },
+      receiptUnknownOutcome: true,
+      receiptExecutionId: "exec_other",
+      expectPublished: 1,
+    },
+  ];
+
+  for (const item of cases) {
+    const deliveredNotice = notice({
+      id: "execnotice_1",
+      type: item.noticeType,
+    });
+    const harness = await bridgeHarness({
+      entry: delivery({ notice: deliveredNotice }),
+      inspection: {
+        state: "settled",
+        receiptMessageId: "msg_tool",
+        receiptUnknownOutcome: item.receiptUnknownOutcome,
+        externalExecutionId: item.receiptExecutionId,
+      },
+      events: fakeEvents({ processed: settledProcess }),
+    });
+    const stored = await harness.journal.get("exec_1");
+    assert.ok(stored !== null, item.name);
+    await harness.journal.compareAndSet(
+      {
+        ...stored,
+        version: stored.version + 1,
+        knowledge: item.knowledge,
+        lastKnown: {
+          executionId: "exec_1",
+          status: "running",
+          revision: 1,
+          observedAt: 1_500,
+          summary: "running",
+        },
+        ...(item.lastIssue === undefined ? {} : { lastIssue: item.lastIssue }),
+      },
+      stored.version
+    );
+    const out = await harness.sink.deliver(deliveredNotice);
+    assert.equal(out.stage, "observed", item.name);
+    assert.equal(harness.events.counts.publish, item.expectPublished, item.name);
+    if (item.expectedReason !== undefined && out.stage === "observed") {
+      assert.deepEqual(
+        out.wakeup,
+        { state: "not_required", reason: item.expectedReason },
+        item.name
+      );
+    }
+  }
+});

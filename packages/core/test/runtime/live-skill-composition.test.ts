@@ -268,15 +268,15 @@ test("MindRuntime shares Session short handles across capability__list, resource
       assert.ok(baseItem?.ref && baseItem?.skill, "base skill handles missing");
       assert.equal("doc" in baseItem, false);
       assert.match(baseItem.ref, /^doc_[0-9a-f]{4}_\d+$/);
-      assert.match(baseItem.skill, /^sk_[0-9a-f]{4}_\d+$/);
+      assert.equal(baseItem.skill, LIVE_BASE_SKILL_ID);
       const runtimeContext = request.messages
         .filter((message) => (message.content ?? "").includes("<runtime_context>"))
         .map((message) => message.content ?? "")
         .join("\n");
       assert.match(
         runtimeContext,
-        new RegExp(`Active skill handles[\\s\\S]*skill: ${baseItem.skill}, ref: ${baseItem.ref}`),
-        "runtime context must preserve active skill->doc handle mapping",
+        new RegExp(`Discovered skills in this Session[\\s\\S]*- ${LIVE_BASE_SKILL_ID} \\(ref: ${baseItem.ref}\\)`),
+        "runtime context must preserve active skill->doc mapping",
       );
       assert.doesNotMatch(
         lastTool.content ?? "",

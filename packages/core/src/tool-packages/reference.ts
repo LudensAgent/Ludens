@@ -95,7 +95,7 @@ export function createReferenceToolPackages(): ToolPackageInput[] {
         tags: ["capability", "skill", "guide"],
         toolNames: ["capability__list", "resource__read"],
         quickGuide:
-          "capability__list returns bounded capability items with short handles (ref: \"doc_N\" for resource__read, skill: \"sk_N\" for skill__execute). Follow nextCursor (\"cur_N\") when truncated. usage.type \"guide\" is documentation, not executable. Check a referenced tool is visible and authorized before calling it. Read bodies via resource__read.",
+          "capability__list returns bounded capability items (skill: \"domain.action\" or \"sk_N\" for skill__execute; ref: \"doc_N\" for resource__read). Follow nextCursor (\"cur_N\") when truncated. usage.type \"guide\" is documentation, not executable. Verify referenced tools are visible and authorized before calling. Read bodies via resource__read.",
         documents: [
           { id: "boundaries", title: "Capability boundaries" },
         ],

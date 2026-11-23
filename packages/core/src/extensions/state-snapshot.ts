@@ -93,12 +93,25 @@ function formatCoord(value: number): string {
   return Object.is(rounded, -0) ? "0" : String(rounded);
 }
 
+function formatScalarFloat(raw: string): string | undefined {
+  if (!/^-?\d+\.\d{3,}$/.test(raw)) {
+    return undefined;
+  }
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric)) {
+    return undefined;
+  }
+  const rounded = Math.round(numeric * 100) / 100;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
 /**
  * Compacts schema-tagged JSON 3D coordinate objects (`json <schema> {"x":..,"y":..,"z":..}`)
  * for display by rounding coordinates to 1 decimal place when the payload
- * contains exclusively finite numeric `x`, `y`, `z` fields. Extra fields or
- * non-JSON formats stay verbatim, and the underlying `ContextEntry` retains
- * full precision for `extractWorkspaceRuntimeFacts`.
+ * contains exclusively finite numeric `x`, `y`, `z` fields, and rounds
+ * high-precision scalar decimals (>= 3 fractional digits) to 2 decimals. Extra
+ * fields or non-JSON formats stay verbatim, and the underlying `ContextEntry`
+ * retains full precision for `extractWorkspaceRuntimeFacts`.
  */
 function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
   if (slot === "position" && raw.startsWith("json ")) {
@@ -124,6 +137,10 @@ function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
         // Keep raw value when JSON cannot be parsed.
       }
     }
+  }
+  const compactScalar = formatScalarFloat(raw);
+  if (compactScalar !== undefined) {
+    return compactScalar;
   }
   return truncateValue(raw);
 }
@@ -256,10 +273,22 @@ export function createStateSnapshotSignal(
     .filter((execution) => execution.status !== "running")
     .sort((left, right) => right.updatedAt - left.updatedAt)
     .slice(0, MAX_NON_RUNNING_EXECUTIONS);
-  for (const execution of nonRunning) {
+  for (let index = 0; index < nonRunning.length; ) {
+    const first = nonRunning[index]!;
+    let count = 1;
+    while (
+      index + count < nonRunning.length &&
+      nonRunning[index + count]!.capability === first.capability &&
+      nonRunning[index + count]!.status === first.status
+    ) {
+      count += 1;
+    }
     lines.push(
-      `- last: ${execution.capability} ${execution.status} (observedAt ${execution.updatedAt})`,
+      count === 1
+        ? `- last: ${first.capability} ${first.status} (observedAt ${first.updatedAt})`
+        : `- last: ${first.capability} ${first.status} x${count} (latest observedAt ${first.updatedAt})`,
     );
+    index += count;
   }
   if (input.executionsUnavailable === true) {
     lines.push("- executions: unavailable");

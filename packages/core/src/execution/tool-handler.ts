@@ -22,6 +22,12 @@ const MAX_SUMMARY_CHARS = 500;
 const TERMINAL_POLL_MS = 25;
 /** Keep the wait below the default 30 s tool timeout to leave margin. */
 const MAX_TERMINAL_WAIT_MS = 20_000;
+/**
+ * Allow one transient `unknown` poll to settle on the next check, but stop
+ * waiting once `unknown` persists across consecutive polls instead of
+ * tight-polling until `terminalWaitMs` expires.
+ */
+const MAX_CONSECUTIVE_UNKNOWN_POLLS = 2;
 
 function terminalWaitMsOf(value: number | undefined): number {
   if (value === undefined || !Number.isFinite(value) || value <= 0) {
@@ -335,6 +341,7 @@ export function createLongRunningToolHandler(
           actor: options.actor ?? "agent",
         };
         const deadline = Date.now() + waitMs;
+        let consecutiveUnknownPolls = 0;
         while (Date.now() < deadline) {
           if (context.signal?.aborted === true) {
             // The caller only stops waiting; P6/L4 owns the cancellation
@@ -377,13 +384,20 @@ export function createLongRunningToolHandler(
             return acceptedResult(latestSnapshot, hints);
           }
           latestSnapshot = snapshot;
-          // `unknown` is not terminal; keep waiting until the deadline.
           if (
             snapshot.status === "completed" ||
             snapshot.status === "failed" ||
             snapshot.status === "cancelled"
           ) {
             return acceptedResult(snapshot, hints);
+          }
+          if (snapshot.status === "unknown") {
+            consecutiveUnknownPolls += 1;
+            if (consecutiveUnknownPolls >= MAX_CONSECUTIVE_UNKNOWN_POLLS) {
+              return acceptedResult(snapshot, hints);
+            }
+          } else {
+            consecutiveUnknownPolls = 0;
           }
         }
       }

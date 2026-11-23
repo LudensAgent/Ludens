@@ -1811,7 +1811,8 @@ test("short handles round-trip across capability__list and resource__read, and u
   )[0];
   assert.equal(item?.ref, "doc_1");
   assert.equal("doc" in (item ?? {}), false);
-  assert.equal(item?.skill, "sk_1");
+  assert.equal(item?.skill, "move.explore_toward");
+  assert.deepEqual(handles.resolveSkillRef("move.explore_toward"), skillRef);
   assert.deepEqual(handles.resolveSkillRef("sk_1"), skillRef);
 
   const [readByRef] = await dispatcher.dispatch(
@@ -2192,8 +2193,9 @@ test("ResourceService-mediated spatial, cognitive, capability, and worldState qu
   assert.equal(capQuery.content.includes("skill.Wy"), false);
   const capEntry = (json(capQuery.content).entries as Array<Record<string, unknown>>)[0]!;
   assert.match(String(capEntry.ref), /^doc_\d+$/);
-  assert.match(String(capEntry.skill), /^sk_\d+$/);
+  assert.equal(capEntry.skill, "block.mine");
   assert.deepEqual(handles.resolveSkillRef(String(capEntry.skill)), skillRef);
+  assert.deepEqual(handles.resolveSkillRef("sk_1"), skillRef);
   const [capRead] = await dispatcher.dispatch(
     [toolCall("r_cap", "resource__read", { ref: capEntry.ref, mode: "exact" })],
     testContext(),

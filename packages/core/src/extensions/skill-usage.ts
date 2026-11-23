@@ -7,6 +7,7 @@ import type {
 import {
   baseDocumentRef,
   DEFAULT_RECENT_SKILL_MAPPINGS,
+  isSkillHandle,
   type ToolHandleStore,
 } from "@ludens/core/extensions/tool-projection.ts";
 import type { ResourceRef } from "@ludens/core/extensions/types.ts";
@@ -89,14 +90,33 @@ function renderLine(
   entry: SkillUsageEntry,
   handles: ToolHandleStore | undefined,
 ): string {
-  const ref =
-    handles === undefined
-      ? `${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} #${entry.ref.contentHash}`
-      : `${handles.projectSkillRef(entry.ref)} (${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version}${
-          entry.docRef === undefined
-            ? ""
-            : `, ref: ${handles.projectDocumentRef(entry.docRef)}`
-        })`;
+  if (handles === undefined) {
+    const ref = `${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} #${entry.ref.contentHash}`;
+    return entry.signature === undefined
+      ? `- ${ref}`
+      : `- ${ref}\n  ${entry.signature}`;
+  }
+  const identifier = handles.preferredSkillIdentifier(entry.ref);
+  const docPart =
+    entry.docRef === undefined
+      ? undefined
+      : `ref: ${handles.projectDocumentRef(entry.docRef)}`;
+  if (
+    !isSkillHandle(identifier) &&
+    entry.signature !== undefined &&
+    entry.signature.startsWith(`${identifier}(`)
+  ) {
+    return docPart === undefined
+      ? `- ${entry.signature}`
+      : `- ${entry.signature} [${docPart}]`;
+  }
+  const ref = isSkillHandle(identifier)
+    ? `${identifier} (${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version}${
+        docPart === undefined ? "" : `, ${docPart}`
+      })`
+    : docPart === undefined
+      ? identifier
+      : `${identifier} (${docPart})`;
   return entry.signature === undefined
     ? `- ${ref}`
     : `- ${ref}\n  ${entry.signature}`;
@@ -133,10 +153,16 @@ export function createSkillUsageLedger(): SkillUsageLedger {
       if (entries === undefined || entries.length === 0) {
         return undefined;
       }
+      if (handles !== undefined) {
+        // Pre-register all entries so colliding versions/hashes disambiguate symmetrically.
+        for (const entry of entries) {
+          handles.projectSkillRef(entry.ref);
+        }
+      }
       const header =
         handles === undefined
           ? "Skill contracts read in this Session (exact ref; most recent first):"
-          : "Skill contracts read in this Session (use skill handle in skill__execute; most recent first):";
+          : "Skill contracts read in this Session (use skill name in skill__execute; most recent first):";
       return {
         id: "session.skill-contracts-read",
         kind: "observation",
@@ -152,10 +178,10 @@ export function createSkillUsageLedger(): SkillUsageLedger {
 }
 
 /**
- * Bounded runtime fact preserving recent `skill -> sk_... / ref: doc_...`
- * mappings from this Session's handle table across context compaction. It
- * excludes Skills already listed in `session.skill-contracts-read` and never
- * implies a contract was read.
+ * Bounded runtime fact preserving recent discovered Skills and `ref: doc_...`
+ * handles from this Session across context compaction. It excludes Skills
+ * already listed in `session.skill-contracts-read` and never implies a
+ * contract was read.
  */
 export function activeSkillHandlesSignal(
   handles: ToolHandleStore,
@@ -178,13 +204,19 @@ export function activeSkillHandlesSignal(
     id: "session.active-skill-handles",
     kind: "observation",
     summary: [
-      "Active skill handles in this Session (invoke via skill__execute; read contract via resource__read):",
+      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
       ...mappings.map((mapping) => {
+        const identifier = handles.preferredSkillIdentifier(mapping.skillRef);
         const docPart =
           mapping.documentHandle === undefined
-            ? ""
-            : `, ref: ${mapping.documentHandle}`;
-        return `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${mapping.skillHandle}${docPart}`;
+            ? undefined
+            : `ref: ${mapping.documentHandle}`;
+        if (isSkillHandle(identifier)) {
+          return `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${identifier}${docPart === undefined ? "" : `, ${docPart}`}`;
+        }
+        return docPart === undefined
+          ? `- ${identifier}`
+          : `- ${identifier} (${docPart})`;
       }),
     ].join("\n"),
     source: "skill",

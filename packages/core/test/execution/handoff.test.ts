@@ -235,20 +235,35 @@ test("bounded wait returns a terminal snapshot and skips unknown", async () => {
   const persistentUnknown = snapshot("unknown", {
     summary: "outcome could not be confirmed at frontier",
   });
+  let unknownPolls = 0;
   const { runtime: unknownRuntime } = fakeRuntime(
     async () => acceptedResult(snapshot("running")),
-    async () => persistentUnknown
+    async () => {
+      unknownPolls += 1;
+      return persistentUnknown;
+    }
   );
   const unknownHandler = createLongRunningToolHandler({
     runtime: unknownRuntime,
     toolName: "test__long",
-    terminalWaitMs: 60,
+    terminalWaitMs: 2_000,
   });
+  const startedAt = Date.now();
   const unknownOut = await unknownHandler({}, handlerContext());
+  const elapsedMs = Date.now() - startedAt;
   assert.equal(unknownOut.status, "failed");
   assert.equal(unknownOut.metadata?.executionStatus, "unknown");
   assert.equal(unknownOut.metadata?.errorCode, "execution_start_unknown");
   assert.match(unknownOut.content, /outcome could not be confirmed at frontier/);
+  assert.equal(
+    unknownPolls,
+    2,
+    "persistent unknown should exit after two consecutive unknown polls instead of tight-polling"
+  );
+  assert.ok(
+    elapsedMs < 1_000,
+    `persistent unknown should not block for the full terminalWaitMs (elapsed ${elapsedMs}ms)`
+  );
 
   const earlyExitCases: ReadonlyArray<{
     readonly name: string;
@@ -583,6 +598,7 @@ test("receipt barrier waits for the whole assistant batch", async () => {
       {
         state: "settled",
         receiptMessageId: "msg_t3",
+        receiptUnknownOutcome: true,
         externalExecutionId: "exec_uncertain",
       }
     );

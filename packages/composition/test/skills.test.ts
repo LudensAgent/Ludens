@@ -7,7 +7,8 @@ import { createSkillRegistry } from "@ludens/capabilities/registry";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
-import { createSkillLayer } from "@ludens/composition/skills";
+import { createCompositionPrompts } from "@ludens/composition/prompts";
+import { createSkillLayer, createSkillToolPackage } from "@ludens/composition/skills";
 import { createInMemoryExecutionMaterialStore } from "@ludens/execution";
 import { createResourceService } from "@ludens/core/extensions";
 import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management/tools.ts";
@@ -186,5 +187,19 @@ describe("createSkillLayer", () => {
         }),
       /explicit/
     );
+  });
+
+  it("guides readable skill names and forbids parallel action execution calls", () => {
+    const pkg = createSkillToolPackage();
+    const guide = pkg.manifest.quickGuide ?? "";
+    assert.match(guide, /readable skill name from capability__list/);
+    assert.match(guide, /Issue at most one skill__execute or skill__sequence per turn/);
+
+    const prompt = createCompositionPrompts().systemPrompt({
+      sessionId: "ses_1",
+      mode: "fast",
+    } as never);
+    assert.match(prompt, /at most one action execution tool call per turn/);
+    assert.match(prompt, /independent read-only\/lookup tools in parallel/);
   });
 });

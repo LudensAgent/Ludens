@@ -470,7 +470,7 @@ export function createToolDispatcher(
         activeRegistry.get("capability__list") !== undefined;
       const skillHint = hasSkillExecute
         ? hasCapabilityList
-          ? " (Game Skills are not standalone tools; invoke them through skill__execute with a skill handle from capability__list)"
+          ? " (Game Skills are not standalone tools; invoke them through skill__execute with the skill name from capability__list)"
           : " (Game Skills are not standalone tools; invoke them through skill__execute)"
         : "";
       return failedResult(

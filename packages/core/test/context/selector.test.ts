@@ -1575,3 +1575,53 @@ test("selection distinguishes running executions from unconfirmed unknown execut
   assert.equal(unknownEntry.title, "Unconfirmed execution (not active)");
   assert.match(unknownEntry.content, /is unknown \(not confirmed running/);
 });
+
+test("selection caps detailed unconfirmed executions to the latest two with one overflow summary", () => {
+  const cases = [
+    {
+      name: "three unconfirmed executions emit two detailed and one overflow listing the older id",
+      unknownCount: 3,
+      expectedDetailed: ["exec_u2", "exec_u3"],
+      expectedOverflow: /1 older unconfirmed execution\(s\).*latest: exec_u1\)\./,
+    },
+    {
+      name: "eight unconfirmed executions emit two detailed and truncate overflow ids beyond four",
+      unknownCount: 8,
+      expectedDetailed: ["exec_u7", "exec_u8"],
+      expectedOverflow: /6 older unconfirmed execution\(s\).*latest: exec_u3, exec_u4, exec_u5, exec_u6, \+2 older\)\./,
+    },
+  ] as const;
+
+  for (const entry of cases) {
+    const unknownExecs = Array.from({ length: entry.unknownCount }, (_, index) => ({
+      externalExecutionId: `exec_u${index + 1}`,
+      status: "unknown" as const,
+      capability: "skill__execute",
+    }));
+    const result = selectContext(
+      request({
+        activeExecutions: [
+          { externalExecutionId: "exec_run_1", status: "running", capability: "move" },
+          ...unknownExecs,
+        ],
+      })
+    );
+    const detailedUnknown = result.dynamicEntries.filter(
+      (item) => item.title === "Unconfirmed execution (not active)"
+    );
+    assert.deepEqual(
+      detailedUnknown.map((item) => item.sourceId),
+      [...entry.expectedDetailed],
+      entry.name
+    );
+    const overflow = result.dynamicEntries.find(
+      (item) => item.id === "execution:unconfirmed-overflow"
+    );
+    assert.ok(overflow !== undefined, entry.name);
+    assert.match(overflow.content, entry.expectedOverflow, entry.name);
+    assert.ok(
+      result.dynamicEntries.some((item) => item.id === "execution:exec_run_1"),
+      entry.name
+    );
+  }
+});

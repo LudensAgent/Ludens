@@ -545,7 +545,7 @@ test("L5/L6 projections strip opaque Base64/hash plumbing while preserving facts
     if (item.expectedSkill === undefined) {
       assert.equal(projected.skill, undefined, item.name);
     } else {
-      assert.match(String(projected.skill), /^sk_[1-9]\d*$/, item.name);
+      assert.equal(projected.skill, item.expectedSkill.skillId, item.name);
       assert.deepEqual(
         store.resolveSkillRef(String(projected.skill)),
         item.expectedSkill,
@@ -695,7 +695,8 @@ test("query, read, capability, and world status projections emit only short hand
   const items = capProjected.items as Array<Record<string, unknown>>;
   assert.equal(items[0]?.ref, readProjected.ref);
   assert.equal("doc" in (items[0] ?? {}), false);
-  assert.equal(items[0]?.skill, "sk_1");
+  assert.equal(items[0]?.skill, "block.mine");
+  assert.deepEqual(store.resolveSkillRef("block.mine"), SAMPLE_SKILL_REF);
   assert.deepEqual(store.resolveSkillRef("sk_1"), SAMPLE_SKILL_REF);
   assert.equal(items[1]?.tags, undefined);
   assert.equal(items[1]?.unavailableReason, "not_bound");
@@ -793,4 +794,61 @@ test("scoped ToolHandleStore isolates handles across restarts and retains recent
     },
   ]);
   assert.deepEqual(boot1.recentSkillMappings(0), []);
+});
+
+test("preferredSkillIdentifier chooses shortest unambiguous readable identifier, disambiguates intra-page collisions, and preserves LRU order", () => {
+  const store = createToolHandleStore();
+  const mine = SAMPLE_SKILL_REF;
+  const moveA = { ...SAMPLE_SKILL_REF, namespace: "ns_a", skillId: "move.step", contentHash: `sha256:${"2".repeat(64)}` };
+  const moveB = { ...SAMPLE_SKILL_REF, namespace: "ns_b", skillId: "move.step", contentHash: `sha256:${"3".repeat(64)}` };
+  const craftV1 = { ...SAMPLE_SKILL_REF, skillId: "craft.item", version: "1.0.0", contentHash: `sha256:${"4".repeat(64)}` };
+  const craftV2 = { ...SAMPLE_SKILL_REF, skillId: "craft.item", version: "2.0.0", contentHash: `sha256:${"5".repeat(64)}` };
+  const hashA = { ...SAMPLE_SKILL_REF, skillId: "build.batch", version: "1.0.0", contentHash: `sha256:${"6".repeat(64)}` };
+  const hashB = { ...SAMPLE_SKILL_REF, skillId: "build.batch", version: "1.0.0", contentHash: `sha256:${"7".repeat(64)}` };
+
+  // Projecting an intra-page collision disambiguates both items symmetrically.
+  const page = projectCapabilityPage(
+    {
+      items: [mine, moveA, moveB, craftV1, craftV2, hashA, hashB].map(
+        (skillRef, index) => ({
+          id: `cap_${index}`,
+          ownerId: "l6-skills",
+          providerId: "l6-skills",
+          name: skillRef.skillId,
+          description: "desc",
+          kind: "skill" as const,
+          availability: "available" as const,
+          version: skillRef.version,
+          skillRef,
+          usage: { type: "tool" as const, executionToolName: "skill__execute" },
+        }),
+      ),
+      completeness: "complete",
+      issues: [],
+      truncated: false,
+    },
+    store,
+  );
+  const projected = (page.items as Array<Record<string, unknown>>).map(
+    (item) => String(item.skill),
+  );
+  assert.deepEqual(projected, [
+    "block.mine",
+    "ns_a/move.step",
+    "ns_b/move.step",
+    "minecraft.java/craft.item@1.0.0",
+    "minecraft.java/craft.item@2.0.0",
+    "sk_6",
+    "sk_7",
+  ]);
+  // Every emitted identifier resolves losslessly back to its exact SkillRef.
+  const refs = [mine, moveA, moveB, craftV1, craftV2, hashA, hashB];
+  for (let i = 0; i < refs.length; i += 1) {
+    assert.deepEqual(store.resolveSkillRef(projected[i]!), refs[i], projected[i]);
+  }
+  // Calling preferredSkillIdentifier on an older item must not reorder recency.
+  const beforeOrder = store.recentSkillMappings(10).map((m) => m.skillHandle);
+  assert.equal(store.preferredSkillIdentifier(mine), "block.mine");
+  const afterOrder = store.recentSkillMappings(10).map((m) => m.skillHandle);
+  assert.deepEqual(afterOrder, beforeOrder);
 });

@@ -22,6 +22,7 @@ import type {
   ExternalExecutionEvent,
   ExternalExecutionRequest,
   ExternalStartReply,
+  ExternalStatusReply,
 } from "@ludens/core/execution/types.ts";
 import type { ExecutionRef } from "@ludens/core/session/types.ts";
 
@@ -4477,4 +4478,46 @@ test("important_event records unknown snapshots on open records and ignores them
   assert.equal(afterClosed?.knowledge, "known");
   assert.equal(afterClosed?.lastKnown?.status, "completed");
   assert.equal(afterClosed?.lastIssue?.code, "ignored_snapshot");
+});
+
+test("repeated identical unknown status polls are idempotent and do not increment journal version", async () => {
+  let reply: ExternalStatusReply = {
+    kind: "known",
+    snapshot: {
+      executionId: "exec_1",
+      status: "unknown",
+      observedAt: 2_000,
+      summary: "use_item returned without an observed effect",
+    },
+  };
+  const { runtime, journal } = createRuntime({
+    statusImpl: async () => reply,
+  });
+  await runtime.start(request(), access);
+
+  const first = await runtime.getStatus("exec_1", access);
+  assert.equal(first.status, "unknown");
+  const versionAfterFirst = (await journal.get("exec_1"))?.version;
+  assert.ok(versionAfterFirst !== undefined);
+
+  const second = await runtime.getStatus("exec_1", access);
+  assert.equal(second.status, "unknown");
+  assert.equal(
+    (await journal.get("exec_1"))?.version,
+    versionAfterFirst,
+    "repeated identical unknown snapshot must not rewrite the journal"
+  );
+
+  // Also verify markStatusUnknown path (reply.kind === "unknown") is idempotent.
+  reply = {
+    kind: "unknown",
+    reason: "use_item returned without an observed effect",
+  };
+  await runtime.getStatus("exec_1", access);
+  assert.equal(
+    (await journal.get("exec_1"))?.version,
+    versionAfterFirst,
+    "repeated identical unknown reply must not rewrite the journal"
+  );
+  await runtime.shutdown();
 });

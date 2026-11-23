@@ -21,6 +21,14 @@ export type ReceiptInspection =
       receiptMessageId: MessageId;
       /** Status already reported to the Agent by the original Tool Result. */
       receiptStatus?: ToolResultStatus;
+      /**
+       * True when the original Tool Result already reported `executionStatus:
+       * "unknown"` inline (e.g. an unconfirmed outcome returned inside the
+       * synchronous wait window). Terminal notices still deliver later, while
+       * a duplicate `important_event` carrying the same unknown outcome can be
+       * settled without re-waking the Agent.
+       */
+      receiptUnknownOutcome?: boolean;
       externalExecutionId?: ExternalExecutionId;
     }
   | { state: "missing"; reason: string };
@@ -94,6 +102,9 @@ export function createExecutionReceiptBarrier(deps: {
         receiptMessageId: receipt!.id,
         ...(isToolResultStatus(status) && !uncertainStart
           ? { receiptStatus: status }
+          : {}),
+        ...(metadata.executionStatus === "unknown"
+          ? { receiptUnknownOutcome: true }
           : {}),
         ...(isNonEmptyString(externalExecutionId)
           ? { externalExecutionId }

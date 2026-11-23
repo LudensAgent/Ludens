@@ -754,3 +754,37 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
   assert.equal(runtimeFacts?.assetCounts?.get("torch"), 12);
   assert.equal(extractWorkspaceRuntimeFacts(entries, undefined), undefined);
 });
+
+test("state snapshot collapses consecutive identical last executions and compacts high-precision scalar floats", () => {
+  const signal = createStateSnapshotSignal({
+    declaration: {
+      selfSubject: SELF,
+      fields: {
+        health: "self.health",
+        food: "self.food",
+        status: "self.status",
+      },
+    },
+    facts: [
+      fact(SELF, "self.health", "1.166666030883789"),
+      fact(SELF, "self.food", "16.5"),
+      fact(SELF, "self.status", "ok=1.2345"),
+    ],
+    executions: [
+      { capability: "skill__execute", status: "unknown", startedAt: 900, updatedAt: 930 },
+      { capability: "skill__execute", status: "unknown", startedAt: 850, updatedAt: 920 },
+      { capability: "skill__execute", status: "unknown", startedAt: 800, updatedAt: 910 },
+    ],
+    online: true,
+    now: 2_000,
+  });
+  const summary = signal?.summary ?? "";
+  assert.match(summary, /- health: 1\.17/);
+  assert.match(summary, /- food: 16\.5/);
+  assert.match(summary, /- status: ok=1\.2345/);
+  assert.match(
+    summary,
+    /- last: skill__execute unknown x3 \(latest observedAt 930\)/
+  );
+  assert.equal(summary.match(/- last:/g)?.length, 1);
+});

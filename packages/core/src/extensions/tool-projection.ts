@@ -100,6 +100,13 @@ export interface ToolHandleStore {
   resolveCursor(handle: string): string | undefined;
   projectSkillRef(ref: SkillRef): string;
   /**
+   * Registers `ref` and returns the shortest unambiguous model-facing
+   * identifier currently valid in this Session: bare `skillId`, then
+   * `namespace/skillId`, then `namespace/skillId@version`, falling back to the
+   * exact `sk_...` handle when multiple content hashes share the same version.
+   */
+  preferredSkillIdentifier(ref: SkillRef): string;
+  /**
    * Resolves a Session `sk_...` handle or an unambiguous discovered readable
    * Skill identifier (`namespace/skillId@version`, `namespace/skillId`, or bare
    * `skillId`) back to its exact `SkillRef`, failing closed on unknown,
@@ -172,6 +179,7 @@ function createBoundedHandleMap<T>(
   project(key: string, value: T): string;
   resolve(handle: string): T | undefined;
   resolveUniqueMatch(predicate: (value: T) => boolean): T | undefined;
+  peekUniqueMatch(predicate: (value: T) => boolean): T | undefined;
   peekHandleByKey(key: string): string | undefined;
   recentEntries(limit: number): readonly {
     readonly handle: string;
@@ -244,6 +252,20 @@ function createBoundedHandleMap<T>(
       byHandle.delete(matchedHandle);
       byHandle.set(matchedHandle, matchedRecord);
       return clone(matchedRecord.value);
+    },
+
+    peekUniqueMatch(predicate: (value: T) => boolean): T | undefined {
+      let matchedRecord: { readonly key: string; readonly value: T } | undefined;
+      for (const record of byHandle.values()) {
+        if (!predicate(record.value)) {
+          continue;
+        }
+        if (matchedRecord !== undefined) {
+          return undefined;
+        }
+        matchedRecord = record;
+      }
+      return matchedRecord === undefined ? undefined : clone(matchedRecord.value);
     },
 
     peekHandleByKey(key: string): string | undefined {
@@ -360,6 +382,37 @@ export function createToolHandleStore(
     },
     projectSkillRef(ref: SkillRef): string {
       return skills.project(skillRefKey(ref), ref);
+    },
+    preferredSkillIdentifier(ref: SkillRef): string {
+      const targetKey = skillRefKey(ref);
+      const handle =
+        skills.peekHandleByKey(targetKey) ?? skills.project(targetKey, ref);
+      const candidates = [
+        ref.skillId,
+        `${ref.namespace}/${ref.skillId}`,
+        `${ref.namespace}/${ref.skillId}@${ref.version}`,
+      ];
+      for (const candidate of candidates) {
+        if (
+          candidate.length === 0 ||
+          isSkillHandle(candidate) ||
+          isDocumentHandle(candidate) ||
+          isCursorHandle(candidate)
+        ) {
+          continue;
+        }
+        const match = skills.peekUniqueMatch(
+          (entry) =>
+            `${entry.namespace}/${entry.skillId}@${entry.version}` ===
+              candidate ||
+            `${entry.namespace}/${entry.skillId}` === candidate ||
+            entry.skillId === candidate,
+        );
+        if (match !== undefined && skillRefKey(match) === targetKey) {
+          return candidate;
+        }
+      }
+      return handle;
     },
     resolveSkillRef(handle: string): SkillRef | undefined {
       if (isSkillHandle(handle)) {
@@ -583,7 +636,9 @@ function projectContextEntry(
       ? undefined
       : handles.projectDocumentRef(readableRef);
   const projectedSkill =
-    skillRef === undefined ? undefined : handles.projectSkillRef(skillRef);
+    skillRef === undefined
+      ? undefined
+      : handles.preferredSkillIdentifier(skillRef);
   if (skillRef !== undefined && readableRef !== undefined) {
     handles.rememberSkillDocument(skillRef, readableRef);
   }
@@ -682,6 +737,16 @@ export function projectCapabilityPage(
   page: CapabilityPage,
   handles: ToolHandleStore,
 ): Record<string, unknown> {
+  // Register every Skill on the page first so intra-page name or version
+  // collisions disambiguate symmetrically when selecting display identifiers.
+  for (const item of page.items) {
+    if (item.skillRef !== undefined) {
+      handles.projectSkillRef(item.skillRef);
+      if (item.documentRef !== undefined) {
+        handles.rememberSkillDocument(item.skillRef, item.documentRef);
+      }
+    }
+  }
   return {
     items: page.items.map((item) => {
       const ref =
@@ -691,10 +756,7 @@ export function projectCapabilityPage(
       const skill =
         item.skillRef === undefined
           ? undefined
-          : handles.projectSkillRef(item.skillRef);
-      if (item.skillRef !== undefined && item.documentRef !== undefined) {
-        handles.rememberSkillDocument(item.skillRef, item.documentRef);
-      }
+          : handles.preferredSkillIdentifier(item.skillRef);
       return {
         name: item.name,
         description: item.description,

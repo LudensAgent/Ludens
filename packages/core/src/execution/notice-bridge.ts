@@ -568,6 +568,30 @@ export function createExecutionNoticeBridge(
       );
     }
 
+    if (
+      notice.type === "important_event" &&
+      inspection.receiptUnknownOutcome === true &&
+      inspection.externalExecutionId === notice.executionId
+    ) {
+      const currentRecord = await journal.get(notice.executionId);
+      if (
+        currentRecord !== null &&
+        !isExecutionClosed(currentRecord) &&
+        currentRecord.knowledge === "unknown" &&
+        currentRecord.lastIssue?.code === "unknown_status"
+      ) {
+        return settle(
+          delivery,
+          { observationMessageIds: [] },
+          {
+            state: "not_required",
+            reason:
+              "the unknown execution outcome was already returned in the tool result",
+          }
+        );
+      }
+    }
+
     let event: MindEvent;
     try {
       event = await eventFor(notice);
