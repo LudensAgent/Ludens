@@ -12,6 +12,7 @@
 import type { StateSnapshotDeclaration } from "@ludens/core/context";
 import type { SessionId } from "@ludens/core/protocol";
 import type {
+  BlueprintDesignDomainSpec,
   L3SpatialEnvironmentIdentity,
   GameAdapterManifest,
   GameAdapterPort,
@@ -288,6 +289,13 @@ export interface GameAdapterModule {
   }) => AdapterSpatialOptions | undefined;
   createHost(input: AdapterHostInput): Promise<GameAdapterHost>;
   readonly learningSignals?: readonly LearningSignalDeclaration[];
+  /**
+   * Optional factual domain design specification injected into Ludens's
+   * isolated L5 blueprint-design subagent (`blueprint__design`). Supplies
+   * domain mechanics prompt and optional static feasibility validation while
+   * keeping Ludens Core and Composition 100% game-agnostic.
+   */
+  readonly blueprintDesign?: BlueprintDesignDomainSpec;
 }
 
 /**

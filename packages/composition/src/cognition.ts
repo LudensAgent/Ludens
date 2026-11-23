@@ -67,6 +67,7 @@ import {
   assertSafePathSegment,
 } from "@ludens/composition/stores";
 import {
+  createBlueprintDesignTool,
   createBlueprintTools,
   createCognitiveAnalysisPort,
   createCognitiveResourceProvider,
@@ -80,15 +81,22 @@ import {
   createSpatialResourceProvider,
   createWorldStateResourceProvider,
   mapL3SpatialWorldBinding,
+  parseBlueprintDesignJobRecord,
   parseSpatialBlueprintRecord,
+  type BlueprintDesignDomainSpec,
+  type BlueprintDesignJobRecord,
+  type BlueprintDesignJobStore,
   type L3SpatialEnvironmentIdentity,
   type LearningEvidenceReader,
+  type SpatialBlueprintBounds,
+  type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
   type SpatialBlueprintStore,
   type WorldSelfSubject,
 } from "@ludens/core/extensions";
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import type { ContextPorts } from "@ludens/core/context";
+import type { ModelProvider } from "@ludens/core/providers";
 import type {
   OfflineSinceResolver,
   ResourceProvider,
@@ -163,6 +171,16 @@ export interface CognitionOptions {
   readonly selfSubject?: WorldSelfSubject;
   /** Optional World freshness policy override; defaults to `DEFAULT_WORLD_FRESHNESS_POLICY`. */
   readonly worldFreshnessPolicy?: WorldFreshnessPolicy;
+  /**
+   * Optional isolated L5 blueprint-design subagent configuration. When supplied,
+   * exposes `blueprint__design` using the adapter's optional `domainSpec` and
+   * the same trusted spatial observer + blueprint store as `blueprint__plan`.
+   */
+  readonly blueprintDesigner?: {
+    readonly model: ModelProvider;
+    readonly modelName: string;
+    readonly domainSpec?: BlueprintDesignDomainSpec;
+  };
   readonly clock?: () => number;
 }
 
@@ -179,6 +197,8 @@ export interface CognitionLayer {
   readonly evidence: ReturnType<typeof createLearningEvidenceBridge>;
   /** Synchronous snapshot of active spatial blueprints for ephemeral tail projection. */
   readonly readActiveBlueprints: () => readonly SpatialBlueprintRecord[];
+  /** Synchronous snapshot of tracked blueprint-design subagent jobs for ephemeral tail projection. */
+  readonly readBlueprintDesignJobs: () => readonly BlueprintDesignJobRecord[];
 }
 
 function emptyDiagnostics(): ResourceDiagnostics {
@@ -672,86 +692,126 @@ export async function createCognitionLayer(
       }
     })
     .catch(() => undefined);
-  const blueprintTools = createBlueprintTools({
-    store: blueprintStore,
-    clock,
-    onChanged: (records) => {
-      hasLiveBlueprintUpdate = true;
-      activeBlueprints = records;
-    },
-    ...(spatialBlueprintReader === undefined
-      ? {}
-      : {
-          readObservedRegion: async (bounds, signal) => {
-            const { bridge, scope: spatialScope, limits } =
-              spatialBlueprintReader;
-            const snapshot = await bridge.readWindow(
-              {
-                scope: spatialScope,
-                target: {
-                  kind: "metric-window",
-                  bounds: {
-                    kind: "bounds-3d",
-                    frameRef: spatialScope.frameRef,
-                    min: [bounds.min.x - 1, bounds.min.y - 1, bounds.min.z - 1],
-                    max: [bounds.max.x + 1, bounds.max.y + 1, bounds.max.z + 1],
-                  },
+  const readObservedRegion =
+    spatialBlueprintReader === undefined
+      ? undefined
+      : async (
+          bounds: SpatialBlueprintBounds,
+          signal?: AbortSignal
+        ): Promise<readonly SpatialBlueprintObservedCell[]> => {
+          const { bridge, scope: spatialScope, limits } =
+            spatialBlueprintReader;
+          const snapshot = await bridge.readWindow(
+            {
+              scope: spatialScope,
+              target: {
+                kind: "metric-window",
+                bounds: {
+                  kind: "bounds-3d",
+                  frameRef: spatialScope.frameRef,
+                  min: [bounds.min.x - 1, bounds.min.y - 1, bounds.min.z - 1],
+                  max: [bounds.max.x + 1, bounds.max.y + 1, bounds.max.z + 1],
                 },
-                fields: ["occupancy", "material"],
-                limits: deriveSpatialReadLimits(limits),
               },
-              {
-                scope: options.scope,
-                spatialScope,
-                ...(signal === undefined ? {} : { signal }),
-              }
-            );
-            const observed: Array<{
-              readonly x: number;
-              readonly y: number;
-              readonly z: number;
-              readonly status: string;
-              readonly actual: string | null;
-              readonly empty: boolean;
-            }> = [];
-            for (const element of snapshot.snapshot.elements) {
-              if (element.coordinates.length < 3) continue;
-              const x = element.coordinates[0]!;
-              const y = element.coordinates[1]!;
-              const z = element.coordinates[2]!;
-              if (element.state === "empty") {
-                observed.push({
-                  x,
-                  y,
-                  z,
-                  status: "observed",
-                  actual: "empty",
-                  empty: true,
-                });
-              } else if (element.state === "occupied") {
-                observed.push({
-                  x,
-                  y,
-                  z,
-                  status: "observed",
-                  actual: element.material ?? null,
-                  empty: false,
-                });
-              } else if (element.state === "partial") {
-                observed.push({
-                  x,
-                  y,
-                  z,
-                  status: "stale",
-                  actual: element.material ?? null,
-                  empty: false,
-                });
-              }
+              fields: ["occupancy", "material"],
+              limits: deriveSpatialReadLimits(limits),
+            },
+            {
+              scope: options.scope,
+              spatialScope,
+              ...(signal === undefined ? {} : { signal }),
             }
-            return observed;
-          },
-        }),
-  });
+          );
+          const observed: SpatialBlueprintObservedCell[] = [];
+          for (const element of snapshot.snapshot.elements) {
+            if (element.coordinates.length < 3) continue;
+            const x = element.coordinates[0]!;
+            const y = element.coordinates[1]!;
+            const z = element.coordinates[2]!;
+            if (element.state === "empty") {
+              observed.push({
+                x,
+                y,
+                z,
+                status: "observed",
+                actual: "empty",
+                empty: true,
+              });
+            } else if (element.state === "occupied") {
+              observed.push({
+                x,
+                y,
+                z,
+                status: "observed",
+                actual: element.material ?? null,
+                empty: false,
+              });
+            } else if (element.state === "partial") {
+              observed.push({
+                x,
+                y,
+                z,
+                status: "stale",
+                actual: element.material ?? null,
+                empty: false,
+              });
+            }
+          }
+          return observed;
+        };
+  const designJobStore = createFileBlueprintDesignJobStore(
+    join(
+      options.dataDir,
+      "profiles",
+      profileId,
+      "cognitive",
+      partition,
+      "blueprint-design-jobs.json"
+    )
+  );
+  let activeDesignJobs: readonly BlueprintDesignJobRecord[] = [];
+  let hasLiveDesignJobUpdate = false;
+  void designJobStore
+    .list()
+    .then((jobs) => {
+      if (!hasLiveDesignJobUpdate) {
+        activeDesignJobs = jobs;
+      }
+    })
+    .catch(() => undefined);
+  const onBlueprintChanged = (records: readonly SpatialBlueprintRecord[]) => {
+    hasLiveBlueprintUpdate = true;
+    activeBlueprints = records;
+  };
+  const onDesignJobChanged = (jobs: readonly BlueprintDesignJobRecord[]) => {
+    hasLiveDesignJobUpdate = true;
+    activeDesignJobs = jobs;
+  };
+  const blueprintTools = [
+    ...createBlueprintTools({
+      store: blueprintStore,
+      clock,
+      onChanged: onBlueprintChanged,
+      ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
+    }),
+    ...(options.blueprintDesigner === undefined
+      ? []
+      : [
+          createBlueprintDesignTool({
+            store: blueprintStore,
+            jobStore: designJobStore,
+            model: options.blueprintDesigner.model,
+            modelName: options.blueprintDesigner.modelName,
+            ...(options.blueprintDesigner.domainSpec === undefined
+              ? {}
+              : { domainSpec: options.blueprintDesigner.domainSpec }),
+            ...(readObservedRegion === undefined ? {} : { readObservedRegion }),
+            clock,
+            onChanged: onBlueprintChanged,
+            onJobChanged: onDesignJobChanged,
+          }),
+        ]),
+  ];
 
   return {
     contextPorts,
@@ -763,6 +823,94 @@ export async function createCognitionLayer(
     ...(worldProvider === undefined ? {} : { worldProvider }),
     evidence,
     readActiveBlueprints: () => activeBlueprints,
+    readBlueprintDesignJobs: () => activeDesignJobs,
+  };
+}
+
+export function createFileBlueprintDesignJobStore(
+  filePath: string
+): BlueprintDesignJobStore {
+  let cache: Map<string, BlueprintDesignJobRecord> | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const load = async (): Promise<Map<string, BlueprintDesignJobRecord>> => {
+    if (cache !== null) {
+      return cache;
+    }
+    const raw = await readJsonFile(filePath);
+    const map = new Map<string, BlueprintDesignJobRecord>();
+    if (raw !== undefined) {
+      if (
+        typeof raw !== "object" ||
+        raw === null ||
+        Array.isArray(raw) ||
+        !("jobs" in raw) ||
+        !Array.isArray((raw as { jobs?: unknown }).jobs)
+      ) {
+        throw new Error(
+          "corrupt blueprint design job store: expected an object with a jobs array"
+        );
+      }
+      const jobs = (raw as { jobs: unknown[] }).jobs;
+      for (let index = 0; index < jobs.length; index += 1) {
+        const parsed = parseBlueprintDesignJobRecord(
+          jobs[index],
+          `jobs[${index}]`
+        );
+        map.set(parsed.jobId, parsed);
+      }
+    }
+    cache = map;
+    return map;
+  };
+
+  const serializeMutation = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = writeChain.then(work);
+    writeChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+
+  const persist = async (
+    nextMap: Map<string, BlueprintDesignJobRecord>
+  ): Promise<void> => {
+    const sorted = [...nextMap.values()]
+      .sort(
+        (left, right) =>
+          right.updatedAt - left.updatedAt || right.startedAt - left.startedAt
+      )
+      .slice(0, 32);
+    await writeJsonAtomic(filePath, {
+      version: 1,
+      jobs: sorted,
+    });
+  };
+
+  return {
+    async get(jobId) {
+      await writeChain;
+      const map = await load();
+      return map.get(jobId) ?? null;
+    },
+    async list() {
+      await writeChain;
+      const map = await load();
+      return [...map.values()].sort(
+        (left, right) =>
+          right.updatedAt - left.updatedAt || right.startedAt - left.startedAt
+      );
+    },
+    save(record) {
+      return serializeMutation(async () => {
+        const map = await load();
+        const nextMap = new Map(map);
+        nextMap.set(record.jobId, record);
+        await persist(nextMap);
+        cache = nextMap;
+      });
+    },
   };
 }
 

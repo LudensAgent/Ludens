@@ -18,7 +18,33 @@
 | Batch 1 | `curio-dia-02` / `CurioDia01`（继承 `curio-dia-01` 体素图） | 针对 Probe 1 三类根因：多区块按需加载、取消 60s 假老化、封堵 `skill__status` 忙等与 `skill__queue_next`/`driver` 竞态 | `curio-minecraft-adapter`: `ed0fd10`<br>`Ludens`: `6edb4cb` | 轮询噪声大幅收敛（`skill__status=12`、`schedule_wakeup=0`、`busy=0`）；暴露地表草/农作物感知盲区、体素记忆未显式告知、以及 `Game progression` 劫持目标 |
 | Batch 2 | `curio-dia-03` / `CurioDia01`（继承 `curio-dia-02` 体素图） | 1. 地面草/高草/作物感知盲区导致找不到小麦种子<br>2. 每回合 `Game progression (unreached: ...)` 诱导 Agent 放弃农田转去挖煤/做铁镐/再挖钻石<br>3. 上下文未暴露体素记忆摘要导致 0 次 `resource__query(source="spatial")`<br>4. 耕地播种时方块变化发生在 `y+1`<br>5. `driver.ts` 残余 `already has an active run` 竞态 | `curio-minecraft-adapter`: `1a71450`<br>`Ludens`: `b05d1bc` | `resource__query` 从 0 升至 7、`skill__status` 降至 0、成功采草拿种子并种出小麦（解锁 `A Seedy Place`）；但暴露通用空间规划未生效：无平地/起伏摘要且 `blueprint__plan` 未预加载且需手抄观测 |
 | Batch 3 | `curio-dia-04` / `CurioDia01`（继承 `curio-dia-03` 体素图） | 1. `resource__query(source="spatial")` 只列材质零散坐标，缺少平地/起伏表面几何摘要<br>2. `spatial-blueprint`（`blueprint__plan`）说明局限于立体框架，且 `reconcile` 无法自动读取会话已观测体素记忆<br>3. `driver.ts` 中 `processPendingEvents` 残余 `already has an active run` 竞态 | `Ludens`: `40a5ece` | `curio-dia-04` 全程 0 `active run` 报错，自主按需加载 `spatial-blueprint` 并调用 `blueprint__plan` 12+ 次，借平地摘要选址 5×5 `farm_main` 并耕出 12/25 格；暴露游泳卡死、锄地 500ms 卡顿、`unknown` 幽灵执行及缺水桶流体交互 |
-| Batch 4 | `curio-dia-04` → 待 Batch 5 联动验证 | 1. 游泳 `surface` 稳定确认期松开 `jump` 沉水、`dry_shore` 水下顶墙、缺头顶遮挡检测<br>2. `use_item` 仅等物品数量变化导致非消耗工具（锄/打火石等）每次卡 500ms，触发异步切轮卡顿<br>3. `use_item` 拒绝水和岩浆，无法用桶舀/倒水与岩浆<br>4. Core `context-engine` 未查询 P6 journal，把已退出但结果为 `unknown` 的执行仍展示为 `running`，导致 Agent 误判 5 并发停工 | `curio-minecraft-adapter`: `eb09d4a`<br>`Ludens`: 见下节 | 适配器 119/119 通过并同步；Ludens Core 55/55 通过；即将进入 Batch 5（L5 蓝图设计 Subagent + 断点续建施工路线） |
+| Batch 4 | `curio-dia-04` → 随 Batch 5 联合实机验证 | 1. 游泳 `surface` 稳定确认期松开 `jump` 沉水、`dry_shore` 水下顶墙、缺头顶遮挡检测<br>2. `use_item` 仅等物品数量变化导致非消耗工具（锄/打火石等）每次卡 500ms，触发异步切轮卡顿<br>3. `use_item` 拒绝水和岩浆，无法用桶舀/倒水与岩浆<br>4. Core `context-engine` 未查询 P6 journal，把已退出但结果为 `unknown` 的执行仍展示为 `running`，导致 Agent 误判 5 并发停工 | `curio-minecraft-adapter`: `eb09d4a`<br>`Ludens`: `2cd1d41` | 适配器 119/119 通过并同步；Ludens Core 55/55 通过 |
+| Batch 5 | `curio-dia-05` / `CurioDia01`（继承 `curio-dia-04` 体素图） | 缺乏通用 L5 建筑设计 Subagent 接口、Adapter 领域设计提示词/可行性校验契约、断点续建/可放弃分阶段施工路线，以及 Subagent 状态查询、防重复派发与异常/断连精确记录 | `curio-minecraft-adapter`: `4bab0aa`<br>`Ludens`: `bf20738` + 见下节 | 适配器 15/15 通过并同步；Ludens Core + Composition 79/79 通过；已启动 `curio-dia-05` 全链路实机验证 |
+
+---
+
+## Batch 5 架构改造记录（通用 L5 蓝图设计 Subagent + Adapter 领域设计契约 + 断点续建/可放弃施工路线）
+
+### 设计目标与分层边界（严格遵循 `AGENTS.md`）
+- **Ludens Core / Composition（100% 游戏无关）**：提供通用 L5 蓝图设计 Subagent 接口（`blueprint__design`）与分阶段可续建施工路线状态机（`blueprint__plan` 的 `define`/`reconcile`/`pause`/`resume`/`abandon`），不耦合任何具体游戏机制、方块名或攻略。
+- **Game Adapter（`curio-minecraft-adapter`）**：通过 `GameAdapterModule.blueprintDesign` 注入客观游戏机制提示词（`designPrompt`）与静态可行性校验器（`validateDesign`），不替 Agent 选目标、不自动执行动作队列。
+
+### 修改详情
+1. **`Ludens`（核心与组合层，100% 游戏无关）**
+   - **`packages/core/src/extensions/blueprint-tools.ts`**：
+     - 扩展 `SpatialBlueprintRecord` 增加持久化状态机字段 `status`（`planned` | `in_progress` | `paused` | `completed` | `abandoned`）、`statusReason` 与 `route`（`SpatialConstructionRoute`：含 DAG 依赖检验的 `phases[]`、`prerequisites`、`warnings`、`designedBy`），完全向下兼容既有 JSON。
+     - 扩展 `blueprint__plan` 支持 `define` 带 `route`、`pause`、`resume`（切换 `in_progress` 并立即基于实时观测体素返回 `reconciliation.resumePhase`）、`abandon`（保留审计记录并自动移出活跃尾部上下文）；`reconcile` 新增逐阶段实时进度 `phaseProgress[]` 与自动定位下一个可续建阶段 `resumePhase`。
+     - 新增 `summarizeObservedSiteForDesign`，为任意 3D 场地提供纯事实的已观测高程/材质摘要（0 透视）。
+   - **`packages/core/src/extensions/blueprint-design.ts` & `packages/core/src/extensions/index.ts`**：
+     - 新增游戏无关契约 `BlueprintDesignDomainSpec` 与隔离 Subagent 工具 `blueprint__design`：仅持场地只读体素观测 + Adapter 领域提示词，严格校验结构化 JSON 输出与 DAG 路线，若领域校验报 `severity:"error"` 最多进行 1 轮有界自修正，通过后落盘 L5 蓝图与施工路线并返回初始对账结果。
+     - **Subagent 状态账本与异常/断连精确记录（Batch 5.1）**：新增持久化 `BlueprintDesignJobStore`（`blueprint-design-jobs.json`）与 `operation:"status"` / `operation:"list_jobs"`；运行中阻止主心智重复发起并直接返回 `design_already_running` 及在途 `jobId`/`stage`；精确分类并落盘 `disconnected`（网络/provider 断连或超时、`provider_disconnected`）、`failed`（校验失败或异常、`subagent_exception`）、`cancelled`；重启/崩溃恢复时自动将遗留 `running` 任务纠偏为 `disconnected`（`runtime_disconnected`），并通过 `formatBlueprintDesignJobsTail` 实时投影至尾部上下文，杜绝主心智猜测。
+   - **`packages/composition/src/adapter-module.ts`、`cognition.ts` & `session-runtime.ts`**：
+     - 在 `GameAdapterModule` 增加可选 `blueprintDesign?: BlueprintDesignDomainSpec` 并在 `cognition.ts` / `session-runtime.ts` 中绑定共享的 `blueprintStore`、`readObservedRegion` 与 `ModelProvider`。
+     - 将 `blueprint__design` 加入按需加载包 `spatial-blueprint`（保持 `fast`/`deliberate` 预加载工具集完全一致以保护缓存）。
+   - **单测验证**：新增 `packages/core/test/extensions/blueprint-design.test.ts`；`@ludens/core` 与 `@ludens/composition` `tsc --noEmit` 通过，84/84 通过。
+2. **`curio-minecraft-adapter`（提交 `4bab0aa`）**
+   - **`src/blueprint-design.ts` & `src/module.ts`**：实现 `MINECRAFT_BLUEPRINT_DESIGN_SPEC`（Minecraft 1.20.1 客观建筑与灌溉机制提示词 + 静态校验器：拦截无水源灌溉耕地 `unhydrated_farmland`、耕地上方实心遮挡 `farmland_blocked_above`、作物下无耕地 `crop_missing_farmland`，并提示流体溢出风险 `fluid_may_spill` 与阶段漏格 `phase_coverage_gap`），挂载到 `minecraftAdapterModule.blueprintDesign`。
+   - **单测验证**：新增 `test/blueprint-design.test.ts`；`tsc --noEmit` 通过，15/15 通过，已 `npm run build` 并同步 `dist/` 与 `assets/`。
 
 ---
 

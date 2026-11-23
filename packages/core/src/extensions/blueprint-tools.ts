@@ -27,6 +27,7 @@ import type {
 
 export const BLUEPRINT_TOOL_NAMES = {
   plan: "blueprint__plan",
+  design: "blueprint__design",
 } as const;
 
 export const DEFAULT_BLUEPRINT_TOOL_MAX_RESPONSE_BYTES =
@@ -62,16 +63,51 @@ export interface SpatialBlueprintBounds {
   readonly max: SpatialCellCoord;
 }
 
+export type SpatialBlueprintLifecycleStatus =
+  | "planned"
+  | "in_progress"
+  | "paused"
+  | "completed"
+  | "abandoned";
+
+const VALID_LIFECYCLE_STATUSES: ReadonlySet<string> = new Set([
+  "planned",
+  "in_progress",
+  "paused",
+  "completed",
+  "abandoned",
+]);
+
+export interface SpatialConstructionPhase {
+  readonly phaseId: string;
+  readonly title: string;
+  readonly goal?: string;
+  readonly dependsOn?: readonly string[];
+  readonly cells: readonly SpatialCellCoord[];
+  readonly suggestedVantage?: SpatialCellCoord;
+  readonly note?: string;
+}
+
+export interface SpatialConstructionRoute {
+  readonly phases: readonly SpatialConstructionPhase[];
+  readonly prerequisites?: readonly string[];
+  readonly warnings?: readonly string[];
+  readonly designedBy?: string;
+}
+
 export interface SpatialBlueprintRecord {
   readonly blueprintId: string;
   readonly revision: number;
   readonly title: string;
   readonly note?: string;
+  readonly status?: SpatialBlueprintLifecycleStatus;
+  readonly statusReason?: string;
   readonly bounds: SpatialBlueprintBounds;
   readonly cells: readonly SpatialBlueprintCell[];
   readonly solidCount: number;
   readonly emptyCount: number;
   readonly countsByExpect: Readonly<Record<string, number>>;
+  readonly route?: SpatialConstructionRoute;
   readonly updatedAt: number;
 }
 
@@ -212,7 +248,7 @@ function readBlueprintCells(value: unknown): readonly SpatialBlueprintCell[] {
   return cells;
 }
 
-function buildBlueprintMetadata(
+export function buildBlueprintMetadata(
   cells: readonly SpatialBlueprintCell[]
 ): {
   readonly bounds: SpatialBlueprintBounds;
@@ -254,6 +290,324 @@ function buildBlueprintMetadata(
   };
 }
 
+const MAX_ROUTE_PHASES = 12;
+
+export function parseSpatialConstructionRoute(
+  raw: unknown,
+  validCellKeys?: ReadonlySet<string>,
+  label = "route"
+): SpatialConstructionRoute {
+  if (!isRecord(raw)) {
+    throw new BlueprintInputError(`${label} must be an object`);
+  }
+  if (!Array.isArray(raw.phases) || raw.phases.length === 0) {
+    throw new BlueprintInputError(`${label}.phases must be a non-empty array`);
+  }
+  if (raw.phases.length > MAX_ROUTE_PHASES) {
+    throw new BlueprintInputError(
+      `${label}.phases must not exceed ${MAX_ROUTE_PHASES} entries`
+    );
+  }
+  const seenIds = new Set<string>();
+  const phases: SpatialConstructionPhase[] = [];
+  for (let i = 0; i < raw.phases.length; i += 1) {
+    const entry = raw.phases[i];
+    if (!isRecord(entry)) {
+      throw new BlueprintInputError(`${label}.phases[${i}] must be an object`);
+    }
+    const phaseId = readNonEmptyString(
+      entry.phaseId,
+      `${label}.phases[${i}].phaseId`,
+      64
+    );
+    if (seenIds.has(phaseId)) {
+      throw new BlueprintInputError(
+        `${label}.phases[${i}] duplicates phaseId "${phaseId}"`
+      );
+    }
+    seenIds.add(phaseId);
+    const title = readNonEmptyString(
+      entry.title,
+      `${label}.phases[${i}].title`,
+      120
+    );
+    const goal =
+      entry.goal === undefined
+        ? undefined
+        : readNonEmptyString(entry.goal, `${label}.phases[${i}].goal`, 300);
+    const note =
+      entry.note === undefined
+        ? undefined
+        : readNonEmptyString(entry.note, `${label}.phases[${i}].note`, 300);
+    let dependsOn: string[] | undefined;
+    if (entry.dependsOn !== undefined) {
+      if (!Array.isArray(entry.dependsOn) || entry.dependsOn.length > MAX_ROUTE_PHASES) {
+        throw new BlueprintInputError(
+          `${label}.phases[${i}].dependsOn must be an array of up to ${MAX_ROUTE_PHASES} phaseIds`
+        );
+      }
+      dependsOn = entry.dependsOn.map((dep, depIdx) =>
+        readNonEmptyString(dep, `${label}.phases[${i}].dependsOn[${depIdx}]`, 64)
+      );
+    }
+    if (!Array.isArray(entry.cells) || entry.cells.length === 0) {
+      throw new BlueprintInputError(
+        `${label}.phases[${i}].cells must be a non-empty array`
+      );
+    }
+    if (entry.cells.length > MAX_BLUEPRINT_CELLS) {
+      throw new BlueprintInputError(
+        `${label}.phases[${i}].cells exceeds max ${MAX_BLUEPRINT_CELLS}`
+      );
+    }
+    const phaseCellSeen = new Set<string>();
+    const phaseCells: SpatialCellCoord[] = [];
+    for (let c = 0; c < entry.cells.length; c += 1) {
+      const coord = readIntegerCoord(
+        entry.cells[c],
+        `${label}.phases[${i}].cells[${c}]`
+      );
+      const key = cellKey(coord.x, coord.y, coord.z);
+      if (validCellKeys !== undefined && !validCellKeys.has(key)) {
+        throw new BlueprintInputError(
+          `${label}.phases[${i}].cells[${c}] (${key}) does not exist in blueprint cells[]`
+        );
+      }
+      if (phaseCellSeen.has(key)) continue;
+      phaseCellSeen.add(key);
+      phaseCells.push(coord);
+    }
+    const suggestedVantage =
+      entry.suggestedVantage === undefined
+        ? undefined
+        : readIntegerCoord(
+            entry.suggestedVantage,
+            `${label}.phases[${i}].suggestedVantage`
+          );
+    phases.push({
+      phaseId,
+      title,
+      ...(goal === undefined ? {} : { goal }),
+      ...(dependsOn === undefined || dependsOn.length === 0
+        ? {}
+        : { dependsOn }),
+      cells: phaseCells,
+      ...(suggestedVantage === undefined ? {} : { suggestedVantage }),
+      ...(note === undefined ? {} : { note }),
+    });
+  }
+
+  // Validate DAG: every dependsOn target must exist and no cycles may occur.
+  const depsById = new Map<string, readonly string[]>();
+  for (const phase of phases) {
+    for (const dep of phase.dependsOn ?? []) {
+      if (!seenIds.has(dep)) {
+        throw new BlueprintInputError(
+          `${label}.phases "${phase.phaseId}" dependsOn unknown phase "${dep}"`
+        );
+      }
+      if (dep === phase.phaseId) {
+        throw new BlueprintInputError(
+          `${label}.phases "${phase.phaseId}" cannot depend on itself`
+        );
+      }
+    }
+    depsById.set(phase.phaseId, phase.dependsOn ?? []);
+  }
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const visit = (id: string): void => {
+    if (visited.has(id)) return;
+    if (visiting.has(id)) {
+      throw new BlueprintInputError(
+        `${label}.phases contains a dependency cycle involving "${id}"`
+      );
+    }
+    visiting.add(id);
+    for (const dep of depsById.get(id) ?? []) {
+      visit(dep);
+    }
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const phase of phases) visit(phase.phaseId);
+
+  const readStringList = (
+    value: unknown,
+    field: string,
+    maxLen: number
+  ): readonly string[] | undefined => {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value) || value.length > 24) {
+      throw new BlueprintInputError(`${field} must be an array of up to 24 strings`);
+    }
+    const out = value
+      .map((item, idx) => readNonEmptyString(item, `${field}[${idx}]`, maxLen));
+    return out.length === 0 ? undefined : out;
+  };
+  const prerequisites = readStringList(
+    raw.prerequisites,
+    `${label}.prerequisites`,
+    200
+  );
+  const warnings = readStringList(raw.warnings, `${label}.warnings`, 300);
+  const designedBy =
+    raw.designedBy === undefined
+      ? undefined
+      : readNonEmptyString(raw.designedBy, `${label}.designedBy`, 120);
+
+  return {
+    phases,
+    ...(prerequisites === undefined ? {} : { prerequisites }),
+    ...(warnings === undefined ? {} : { warnings }),
+    ...(designedBy === undefined ? {} : { designedBy }),
+  };
+}
+
+/**
+ * Compact, game-agnostic factual digest of already-observed cells inside a
+ * candidate design site. Never fabricates unobserved cells.
+ */
+export function summarizeObservedSiteForDesign(
+  bounds: SpatialBlueprintBounds,
+  observedCells: readonly SpatialBlueprintObservedCell[]
+): string {
+  const totalVolume =
+    (bounds.max.x - bounds.min.x + 1) *
+    (bounds.max.y - bounds.min.y + 1) *
+    (bounds.max.z - bounds.min.z + 1);
+  if (observedCells.length === 0) {
+    return `0/${totalVolume} cells observed in siteBounds (site is unobserved; flag unobserved assumptions in warnings).`;
+  }
+  const byKey = new Map<string, SpatialBlueprintObservedCell>();
+  const matCounts = new Map<string, number>();
+  let observedCount = 0;
+  let staleCount = 0;
+  let emptyCount = 0;
+  for (const cell of observedCells) {
+    if (
+      cell.x < bounds.min.x ||
+      cell.x > bounds.max.x ||
+      cell.y < bounds.min.y ||
+      cell.y > bounds.max.y ||
+      cell.z < bounds.min.z ||
+      cell.z > bounds.max.z
+    ) {
+      continue;
+    }
+    byKey.set(cellKey(cell.x, cell.y, cell.z), cell);
+    if (cell.status === "observed") {
+      observedCount += 1;
+      if (cell.empty) {
+        emptyCount += 1;
+      } else if (cell.actual !== null) {
+        matCounts.set(cell.actual, (matCounts.get(cell.actual) ?? 0) + 1);
+      }
+    } else if (cell.status === "stale") {
+      staleCount += 1;
+    }
+  }
+
+  // Group top observed solid surface per (x,z) column (solid at y with empty at y+1 or y===max.y).
+  const columnTops = new Map<number, Array<{ x: number; z: number; mat: string }>>();
+  for (let x = bounds.min.x; x <= bounds.max.x; x += 1) {
+    for (let z = bounds.min.z; z <= bounds.max.z; z += 1) {
+      for (let y = bounds.max.y; y >= bounds.min.y; y -= 1) {
+        const cell = byKey.get(cellKey(x, y, z));
+        if (cell !== undefined && cell.status === "observed" && !cell.empty && cell.actual !== null) {
+          const above = byKey.get(cellKey(x, y + 1, z));
+          if (y === bounds.max.y || (above !== undefined && above.status === "observed" && above.empty)) {
+            const list = columnTops.get(y) ?? [];
+            list.push({ x, z, mat: cell.actual });
+            columnTops.set(y, list);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  const lines: string[] = [
+    `Observed ${observedCount}/${totalVolume} cells (${observedCount - emptyCount} non-empty, ${emptyCount} empty${staleCount > 0 ? `, ${staleCount} stale` : ""}).`,
+  ];
+  const topMats = [...matCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([mat, count]) => `${mat}:${count}`);
+  if (topMats.length > 0) {
+    lines.push(`Observed materials: ${topMats.join(", ")}`);
+  }
+  const levels = [...columnTops.entries()].sort((a, b) => b[0] - a[0]).slice(0, 6);
+  if (levels.length > 0) {
+    lines.push("Observed exposed top surfaces by elevation y:");
+    for (const [y, cols] of levels) {
+      let minX = cols[0]!.x;
+      let maxX = minX;
+      let minZ = cols[0]!.z;
+      let maxZ = minZ;
+      const mats = new Map<string, number>();
+      for (const col of cols) {
+        if (col.x < minX) minX = col.x;
+        if (col.x > maxX) maxX = col.x;
+        if (col.z < minZ) minZ = col.z;
+        if (col.z > maxZ) maxZ = col.z;
+        mats.set(col.mat, (mats.get(col.mat) ?? 0) + 1);
+      }
+      const dominant = [...mats.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([m, c]) => `${m}:${c}`)
+        .join(",");
+      lines.push(
+        `  y=${y}: ${cols.length} cols spanning x=${minX}..${maxX} z=${minZ}..${maxZ} (${dominant})`
+      );
+    }
+  }
+  // Surface exact coordinates of non-dominant minority features (e.g., fluids/fixtures) up to 24 cells.
+  const minorityCoords: string[] = [];
+  for (const [mat, count] of [...matCounts.entries()].sort((a, b) => a[1] - b[1])) {
+    if (count > 20 || minorityCoords.length >= 24) break;
+    const coords: string[] = [];
+    for (const cell of byKey.values()) {
+      if (cell.status === "observed" && !cell.empty && cell.actual === mat) {
+        coords.push(`(${cell.x},${cell.y},${cell.z})`);
+        if (coords.length >= 6) break;
+      }
+    }
+    if (coords.length > 0) {
+      minorityCoords.push(`${mat}@${coords.join(",")}${count > coords.length ? `,+${count - coords.length}` : ""}`);
+    }
+  }
+  if (minorityCoords.length > 0) {
+    lines.push(`Notable local cells: ${minorityCoords.join(" | ")}`);
+  }
+
+  // For compact footprints (<= 144 columns), include an exact (x,z) top-surface
+  // heightmap so the architect knows the exact ground elevation at every column.
+  const spanX = bounds.max.x - bounds.min.x + 1;
+  const spanZ = bounds.max.z - bounds.min.z + 1;
+  if (spanX * spanZ <= 144) {
+    const topByCol = new Map<string, string>();
+    for (const [y, cols] of columnTops.entries()) {
+      for (const col of cols) {
+        topByCol.set(`${col.x},${col.z}`, `${y}:${col.mat.slice(0, 6)}`);
+      }
+    }
+    const gridLines: string[] = [
+      `Top-surface heightmap (rows z=${bounds.min.z}..${bounds.max.z}, cols x=${bounds.min.x}..${bounds.max.x}; y:mat or ? if unobserved/all-empty):`,
+    ];
+    for (let z = bounds.min.z; z <= bounds.max.z; z += 1) {
+      const row: string[] = [];
+      for (let x = bounds.min.x; x <= bounds.max.x; x += 1) {
+        row.push(topByCol.get(`${x},${z}`) ?? "?");
+      }
+      gridLines.push(`  z=${z}: ${row.join(" ")}`);
+    }
+    lines.push(...gridLines);
+  }
+  return lines.join("\n");
+}
+
 /**
  * Strictly validates an untrusted persisted blueprint record at the storage
  * boundary so corrupt files fail closed rather than silently overwriting data.
@@ -276,6 +630,18 @@ export function parseSpatialBlueprintRecord(
       raw.note === undefined
         ? undefined
         : readNonEmptyString(raw.note, `${label}.note`, 500);
+    const status =
+      raw.status === undefined
+        ? undefined
+        : typeof raw.status === "string" && VALID_LIFECYCLE_STATUSES.has(raw.status)
+          ? (raw.status as SpatialBlueprintLifecycleStatus)
+          : (() => {
+              throw new Error(`${label}.status is invalid`);
+            })();
+    const statusReason =
+      raw.statusReason === undefined
+        ? undefined
+        : readNonEmptyString(raw.statusReason, `${label}.statusReason`, 300);
     if (
       typeof raw.revision !== "number" ||
       !Number.isInteger(raw.revision) ||
@@ -287,17 +653,25 @@ export function parseSpatialBlueprintRecord(
       throw new Error(`${label}.updatedAt must be a finite timestamp`);
     }
     const cells = readBlueprintCells(raw.cells);
+    const validKeys = new Set(cells.map((c) => cellKey(c.x, c.y, c.z)));
+    const route =
+      raw.route === undefined
+        ? undefined
+        : parseSpatialConstructionRoute(raw.route, validKeys, `${label}.route`);
     const derived = buildBlueprintMetadata(cells);
     return {
       blueprintId,
       revision: raw.revision,
       title,
       ...(note === undefined ? {} : { note }),
+      ...(status === undefined ? {} : { status }),
+      ...(statusReason === undefined ? {} : { statusReason }),
       bounds: derived.bounds,
       cells,
       solidCount: derived.solidCount,
       emptyCount: derived.emptyCount,
       countsByExpect: derived.countsByExpect,
+      ...(route === undefined ? {} : { route }),
       updatedAt: raw.updatedAt,
     };
   } catch (error) {
@@ -413,6 +787,8 @@ function summarizeBlueprint(record: SpatialBlueprintRecord): Record<string, unkn
   return {
     blueprintId: record.blueprintId,
     revision: record.revision,
+    status: record.status ?? "planned",
+    ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
     title: record.title,
     ...(record.note === undefined ? {} : { note: record.note }),
     bounds: record.bounds,
@@ -420,6 +796,27 @@ function summarizeBlueprint(record: SpatialBlueprintRecord): Record<string, unkn
     solidCount: record.solidCount,
     emptyCount: record.emptyCount,
     countsByExpect: record.countsByExpect,
+    ...(record.route === undefined
+      ? {}
+      : {
+          routePhases: record.route.phases.map((phase) => ({
+            phaseId: phase.phaseId,
+            title: phase.title,
+            cellCount: phase.cells.length,
+            ...(phase.dependsOn === undefined || phase.dependsOn.length === 0
+              ? {}
+              : { dependsOn: phase.dependsOn }),
+            ...(phase.suggestedVantage === undefined
+              ? {}
+              : { suggestedVantage: phase.suggestedVantage }),
+          })),
+          ...(record.route.prerequisites === undefined
+            ? {}
+            : { prerequisites: record.route.prerequisites }),
+          ...(record.route.warnings === undefined
+            ? {}
+            : { warnings: record.route.warnings }),
+        }),
     updatedAt: record.updatedAt,
   };
 }
@@ -661,11 +1058,64 @@ const BLUEPRINT_PLAN_PARAMETERS: Record<string, unknown> = {
   properties: {
     operation: {
       type: "string",
-      enum: ["define", "reconcile", "get", "list", "delete"],
+      enum: ["define", "reconcile", "get", "list", "delete", "pause", "resume", "abandon"],
     },
     blueprintId: { type: "string", minLength: 1, maxLength: 80 },
     title: { type: "string", minLength: 1, maxLength: 160 },
     note: { type: "string", minLength: 1, maxLength: 500 },
+    reason: {
+      type: "string",
+      minLength: 1,
+      maxLength: 300,
+      description: "Optional factual reason for operation:\"pause\" or operation:\"abandon\".",
+    },
+    route: {
+      type: "object",
+      description:
+        "Optional ordered construction route for operation:\"define\" (phases with phaseId, title, dependsOn[], cells[], optional suggestedVantage/note; plus optional prerequisites[] and warnings[]).",
+      properties: {
+        phases: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_ROUTE_PHASES,
+          items: {
+            type: "object",
+            properties: {
+              phaseId: { type: "string", minLength: 1, maxLength: 64 },
+              title: { type: "string", minLength: 1, maxLength: 120 },
+              goal: { type: "string", minLength: 1, maxLength: 300 },
+              dependsOn: {
+                type: "array",
+                maxItems: MAX_ROUTE_PHASES,
+                items: { type: "string", minLength: 1, maxLength: 64 },
+              },
+              cells: {
+                type: "array",
+                minItems: 1,
+                maxItems: MAX_BLUEPRINT_CELLS,
+                items: COORD_SCHEMA,
+              },
+              suggestedVantage: COORD_SCHEMA,
+              note: { type: "string", minLength: 1, maxLength: 300 },
+            },
+            required: ["phaseId", "title", "cells"],
+            additionalProperties: false,
+          },
+        },
+        prerequisites: {
+          type: "array",
+          maxItems: 24,
+          items: { type: "string", minLength: 1, maxLength: 200 },
+        },
+        warnings: {
+          type: "array",
+          maxItems: 24,
+          items: { type: "string", minLength: 1, maxLength: 300 },
+        },
+      },
+      required: ["phases"],
+      additionalProperties: false,
+    },
     shape: SHAPE_SCHEMA,
     cells: {
       type: "array",
@@ -894,12 +1344,11 @@ function computeSolidComponents(
   return { componentByKey, componentCount };
 }
 
-function reconcileBlueprint(
+export function reconcileBlueprintData(
   record: SpatialBlueprintRecord,
   args: Record<string, unknown>,
-  maxResponseBytes: number,
   autoObserved?: readonly SpatialBlueprintObservedCell[]
-): ToolHandlerResult {
+) {
   const emptyLabels = new Set<string>(["empty"]);
   if (args.emptyLabels !== undefined) {
     if (!Array.isArray(args.emptyLabels) || args.emptyLabels.length > 16) {
@@ -1394,61 +1843,179 @@ function reconcileBlueprint(
     misplaced.length === 0 &&
     unobserved.length === 0;
 
+  // Live per-phase progress computed strictly from current world observations
+  // so an interrupted/paused build resumes cleanly from ground truth.
+  let phaseProgress: Array<Record<string, unknown>> | undefined;
+  let resumePhase: Record<string, unknown> | undefined;
+  if (record.route !== undefined && record.route.phases.length > 0) {
+    const missingByKey = new Map(missing.map((m) => [cellKey(m.x, m.y, m.z), m]));
+    const misplacedByKey = new Map(misplaced.map((m) => [cellKey(m.x, m.y, m.z), m]));
+    const unobservedByKey = new Map(unobserved.map((u) => [cellKey(u.x, u.y, u.z), u]));
+    const completedPhaseIds = new Set<string>();
+    const rawProgress: Array<{
+      readonly phase: SpatialConstructionPhase;
+      readonly matched: number;
+      readonly missingCount: number;
+      readonly misplacedCount: number;
+      readonly unobservedCount: number;
+      readonly status: "completed" | "in_progress" | "pending" | "blocked_unobserved";
+      readonly remainingCells: Array<Record<string, unknown>>;
+    }> = [];
+    for (const phase of record.route.phases) {
+      let pMatched = 0;
+      let pMissing = 0;
+      let pMisplaced = 0;
+      let pUnobserved = 0;
+      const remaining: Array<Record<string, unknown>> = [];
+      for (const coord of phase.cells) {
+        const k = cellKey(coord.x, coord.y, coord.z);
+        const miss = missingByKey.get(k);
+        const misp = misplacedByKey.get(k);
+        const unobs = unobservedByKey.get(k);
+        if (miss !== undefined) {
+          pMissing += 1;
+          remaining.push({ x: miss.x, y: miss.y, z: miss.z, expect: miss.expect, actual: miss.actual, action: "fill_or_place" });
+        } else if (misp !== undefined) {
+          pMisplaced += 1;
+          remaining.push({ x: misp.x, y: misp.y, z: misp.z, expect: misp.expect, actual: misp.actual, action: misp.reason });
+        } else if (unobs !== undefined) {
+          pUnobserved += 1;
+        } else {
+          pMatched += 1;
+        }
+      }
+      const pStatus =
+        pMissing === 0 && pMisplaced === 0 && pUnobserved === 0
+          ? "completed"
+          : pMissing === 0 && pMisplaced === 0 && pUnobserved > 0
+            ? "blocked_unobserved"
+            : pMatched > 0
+              ? "in_progress"
+              : "pending";
+      if (pStatus === "completed") {
+        completedPhaseIds.add(phase.phaseId);
+      }
+      rawProgress.push({
+        phase,
+        matched: pMatched,
+        missingCount: pMissing,
+        misplacedCount: pMisplaced,
+        unobservedCount: pUnobserved,
+        status: pStatus,
+        remainingCells: remaining,
+      });
+    }
+    phaseProgress = rawProgress.map((item) => ({
+      phaseId: item.phase.phaseId,
+      title: item.phase.title,
+      status: item.status,
+      total: item.phase.cells.length,
+      matched: item.matched,
+      missing: item.missingCount,
+      misplaced: item.misplacedCount,
+      unobserved: item.unobservedCount,
+      ...(item.phase.dependsOn === undefined || item.phase.dependsOn.length === 0
+        ? {}
+        : { dependsOn: item.phase.dependsOn }),
+      ...(item.phase.suggestedVantage === undefined
+        ? {}
+        : { suggestedVantage: item.phase.suggestedVantage }),
+      ...(item.phase.note === undefined ? {} : { note: item.phase.note }),
+    }));
+    const nextCandidate =
+      rawProgress.find(
+        (item) =>
+          item.status !== "completed" &&
+          (item.phase.dependsOn ?? []).every((dep) => completedPhaseIds.has(dep))
+      ) ?? rawProgress.find((item) => item.status !== "completed");
+    if (nextCandidate !== undefined) {
+      resumePhase = {
+        phaseId: nextCandidate.phase.phaseId,
+        title: nextCandidate.phase.title,
+        status: nextCandidate.status,
+        ...(nextCandidate.phase.goal === undefined ? {} : { goal: nextCandidate.phase.goal }),
+        ...(nextCandidate.phase.suggestedVantage === undefined
+          ? {}
+          : { suggestedVantage: nextCandidate.phase.suggestedVantage }),
+        ...(nextCandidate.phase.note === undefined ? {} : { note: nextCandidate.phase.note }),
+        remainingCount:
+          nextCandidate.missingCount +
+          nextCandidate.misplacedCount +
+          nextCandidate.unobservedCount,
+        remainingCells: nextCandidate.remainingCells.slice(0, maxItems),
+      };
+    }
+  }
+
+  return {
+    operation: "reconcile",
+    blueprintId: record.blueprintId,
+    revision: record.revision,
+    status: record.status ?? "planned",
+    ...(record.statusReason === undefined ? {} : { statusReason: record.statusReason }),
+    title: record.title,
+    bounds: record.bounds,
+    complete,
+    ...(complete
+      ? {
+          note: 'All blueprint cells matched; call blueprint__plan(operation:"delete") when done to clear it from the active runtime tail.',
+        }
+      : {}),
+    counts: {
+      total: record.cells.length,
+      matched: matchedCount,
+      missing: missing.length,
+      misplaced: misplaced.length,
+      unobserved: unobserved.length,
+    },
+    ...(phaseProgress === undefined ? {} : { phaseProgress }),
+    ...(resumePhase === undefined ? {} : { resumePhase }),
+    constructionAnalysis: {
+      counts: {
+        readyNow: readyNow.length,
+        needsVantage: needsVantage.length,
+        waitingOnBlueprint: waitingOnBlueprint.length,
+        needsTemporarySupport: disconnectedMissing.length,
+      },
+      readyNow: readyNow.slice(0, maxItems),
+      needsVantage: needsVantage.slice(0, maxItems),
+      waitingOnBlueprint: waitingOnBlueprint.slice(0, maxItems),
+      needsTemporarySupport: disconnectedMissing
+        .slice(0, maxItems)
+        .map(({ x, y, z, expect }) => ({ x, y, z, expect })),
+      ...(temporarySupportCandidates.length === 0
+        ? {}
+        : { temporarySupportCandidates }),
+      ...(layerGuide.length === 0 ? {} : { layerGuide }),
+    },
+    missing: missing.slice(0, maxItems),
+    misplaced: misplaced.slice(0, maxItems),
+    unobserved: unobserved.slice(0, maxItems),
+    truncated:
+      missing.length > maxItems ||
+      misplaced.length > maxItems ||
+      unobserved.length > maxItems,
+  };
+}
+
+function reconcileBlueprint(
+  record: SpatialBlueprintRecord,
+  args: Record<string, unknown>,
+  maxResponseBytes: number,
+  autoObserved?: readonly SpatialBlueprintObservedCell[]
+): ToolHandlerResult {
+  const data = reconcileBlueprintData(record, args, autoObserved);
   return boundedResponse(
     BLUEPRINT_TOOL_NAMES.plan,
-    {
-      operation: "reconcile",
-      blueprintId: record.blueprintId,
-      revision: record.revision,
-      title: record.title,
-      bounds: record.bounds,
-      complete,
-      ...(complete
-        ? {
-            note: 'All blueprint cells matched; call blueprint__plan(operation:"delete") when done to clear it from the active runtime tail.',
-          }
-        : {}),
-      counts: {
-        total: record.cells.length,
-        matched: matchedCount,
-        missing: missing.length,
-        misplaced: misplaced.length,
-        unobserved: unobserved.length,
-      },
-      constructionAnalysis: {
-        counts: {
-          readyNow: readyNow.length,
-          needsVantage: needsVantage.length,
-          waitingOnBlueprint: waitingOnBlueprint.length,
-          needsTemporarySupport: disconnectedMissing.length,
-        },
-        readyNow: readyNow.slice(0, maxItems),
-        needsVantage: needsVantage.slice(0, maxItems),
-        waitingOnBlueprint: waitingOnBlueprint.slice(0, maxItems),
-        needsTemporarySupport: disconnectedMissing
-          .slice(0, maxItems)
-          .map(({ x, y, z, expect }) => ({ x, y, z, expect })),
-        ...(temporarySupportCandidates.length === 0
-          ? {}
-          : { temporarySupportCandidates }),
-        ...(layerGuide.length === 0 ? {} : { layerGuide }),
-      },
-      missing: missing.slice(0, maxItems),
-      misplaced: misplaced.slice(0, maxItems),
-      unobserved: unobserved.slice(0, maxItems),
-      truncated:
-        missing.length > maxItems ||
-        misplaced.length > maxItems ||
-        unobserved.length > maxItems,
-    },
+    data,
     maxResponseBytes,
     {
       operation: "reconcile",
       blueprintId: record.blueprintId,
-      complete,
-      missingCount: missing.length,
-      misplacedCount: misplaced.length,
-      unobservedCount: unobserved.length,
+      complete: data.complete,
+      missingCount: data.counts.missing,
+      misplacedCount: data.counts.misplaced,
+      unobservedCount: data.counts.unobserved,
     }
   );
 }
@@ -1565,6 +2132,93 @@ export function createBlueprintTools(
           );
         }
 
+        if (operation === "pause" || operation === "abandon" || operation === "resume") {
+          const existing = await options.store.get(blueprintId);
+          if (existing === null) {
+            return {
+              status: "failed",
+              content: boundedMessage(`blueprint ${blueprintId} not found`),
+              metadata: {
+                toolName: BLUEPRINT_TOOL_NAMES.plan,
+                errorCode: "not_found",
+              },
+            };
+          }
+          const reason =
+            args.reason === undefined
+              ? undefined
+              : readNonEmptyString(args.reason, "reason", 300);
+          const nextStatus: SpatialBlueprintLifecycleStatus =
+            operation === "pause"
+              ? "paused"
+              : operation === "abandon"
+                ? "abandoned"
+                : "in_progress";
+          const updated: SpatialBlueprintRecord = {
+            ...existing,
+            revision: existing.revision + 1,
+            status: nextStatus,
+            ...(operation === "resume" || reason === undefined
+              ? { statusReason: undefined }
+              : { statusReason: reason }),
+            updatedAt: clock(),
+          };
+          const cleanUpdated: SpatialBlueprintRecord =
+            updated.statusReason === undefined
+              ? (() => {
+                  const { statusReason: _omit, ...rest } = updated;
+                  return rest;
+                })()
+              : updated;
+          await options.store.save(cleanUpdated);
+          if (options.onChanged !== undefined) {
+            options.onChanged(await options.store.list());
+          }
+          const resumeReconcile =
+            operation === "resume" && options.readObservedRegion !== undefined
+              ? reconcileBlueprintData(
+                  cleanUpdated,
+                  args,
+                  await options.readObservedRegion(
+                    cleanUpdated.bounds,
+                    context.signal
+                  )
+                )
+              : undefined;
+          return boundedResponse(
+            BLUEPRINT_TOOL_NAMES.plan,
+            {
+              operation,
+              blueprint: summarizeBlueprint(cleanUpdated),
+              ...(resumeReconcile === undefined
+                ? {}
+                : {
+                    reconciliation: {
+                      complete: resumeReconcile.complete,
+                      counts: resumeReconcile.counts,
+                      ...(resumeReconcile.phaseProgress === undefined
+                        ? {}
+                        : { phaseProgress: resumeReconcile.phaseProgress }),
+                      ...(resumeReconcile.resumePhase === undefined
+                        ? {}
+                        : { resumePhase: resumeReconcile.resumePhase }),
+                      constructionAnalysis: resumeReconcile.constructionAnalysis,
+                      missing: resumeReconcile.missing,
+                      misplaced: resumeReconcile.misplaced,
+                      unobserved: resumeReconcile.unobserved,
+                    },
+                  }),
+            },
+            maxResponseBytes,
+            {
+              operation,
+              blueprintId,
+              revision: cleanUpdated.revision,
+              status: nextStatus,
+            }
+          );
+        }
+
         if (operation === "define") {
           const title = readNonEmptyString(args.title, "title", 160);
           const note =
@@ -1580,6 +2234,11 @@ export function createBlueprintTools(
             args.shape !== undefined
               ? expandShapeToCells(args.shape)
               : readBlueprintCells(args.cells);
+          const validKeys = new Set(cells.map((c) => cellKey(c.x, c.y, c.z)));
+          const route =
+            args.route === undefined
+              ? undefined
+              : parseSpatialConstructionRoute(args.route, validKeys, "route");
           const existing = await options.store.get(blueprintId);
           if (existing === null) {
             const current = await options.store.list();
@@ -1602,11 +2261,13 @@ export function createBlueprintTools(
             revision: (existing?.revision ?? 0) + 1,
             title,
             ...(note === undefined ? {} : { note }),
+            status: "planned",
             bounds: derived.bounds,
             cells,
             solidCount: derived.solidCount,
             emptyCount: derived.emptyCount,
             countsByExpect: derived.countsByExpect,
+            ...(route === undefined ? {} : { route: { ...route, designedBy: "agent:manual" } }),
             updatedAt: clock(),
           };
           await options.store.save(record);
@@ -1694,10 +2355,13 @@ export function createBlueprintTools(
 export function formatActiveBlueprintsTail(
   records: readonly SpatialBlueprintRecord[]
 ): string | undefined {
-  if (records.length === 0) {
+  const visible = records.filter(
+    (record) => record.status !== "abandoned" && record.status !== "completed"
+  );
+  if (visible.length === 0) {
     return undefined;
   }
-  const latest = [...records]
+  const latest = [...visible]
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 2);
   const lines: string[] = [
@@ -1778,9 +2442,21 @@ export function formatActiveBlueprintsTail(
       getLayer(bridge.y).bridges.push(`(${bridge.x},${bridge.y},${bridge.z})`);
     }
 
+    const statusBadge =
+      record.status === "paused"
+        ? ` [PAUSED${record.statusReason === undefined ? "" : `: ${record.statusReason}`}]`
+        : record.status === "in_progress"
+          ? " [IN_PROGRESS]"
+          : "";
     lines.push(
-      `${record.blueprintId} "${record.title}" [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty]:`
+      `${record.blueprintId} "${record.title}"${statusBadge} [(${record.bounds.min.x},${record.bounds.min.y},${record.bounds.min.z})..(${record.bounds.max.x},${record.bounds.max.y},${record.bounds.max.z}), ${record.solidCount} solid, ${record.emptyCount} empty]:`
     );
+    if (record.route !== undefined && record.route.phases.length > 0) {
+      const chain = record.route.phases
+        .map((p) => `${p.phaseId}(${p.cells.length})`)
+        .join(" -> ");
+      lines.push(`  route: ${chain}`);
+    }
     const sortedY = [...layers.keys()].sort((a, b) => a - b).slice(0, 8);
     for (const y of sortedY) {
       const layer = layers.get(y)!;
