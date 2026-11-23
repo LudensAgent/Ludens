@@ -596,6 +596,31 @@ test("cancel reports unconfirmed for material not active in this runtime", async
   });
   assert.equal(result.kind, "unconfirmed");
   assert.equal(await runtime.getStatus("absent"), null);
+  assert.equal((await runtime.getStatus("exec-idle"))?.status, "queued");
+  await runtime.shutdown();
+});
+
+test("getStatus reports unknown for orphaned running material not active in this runtime instance", async () => {
+  const store = createInMemoryExecutionMaterialStore();
+  const runtime = createSkillExecutionRuntime({ store, clock: () => 5_000 });
+  const material = await materialFor("origin:orphaned-running");
+  await store.create({
+    ...material,
+    executionId: "exec-orphaned",
+    updatedAt: 1_000,
+    report: {
+      ...material.report,
+      executionId: "exec-orphaned",
+      status: "running",
+    },
+  });
+  const status = await runtime.getStatus("exec-orphaned");
+  assert.ok(status !== null);
+  assert.equal(status.status, "unknown");
+  assert.equal(status.completeness, "unknown");
+  assert.equal(status.updatedAt, 5_000);
+  assert.equal(status.error?.code, "runtime_interrupted");
+  assert.match(status.summary, /interrupted by runtime restart/);
   await runtime.shutdown();
 });
 
