@@ -7,24 +7,52 @@ import type { TokenEstimator } from "@ludens/core/context/types.ts";
  */
 export const MAX_RUNTIME_GUIDANCE_CHARS = 16_000;
 
+export const RUNTIME_GUIDANCE_HEADER =
+  "Tool guidance (caller-provided usage notes for the currently visible tools)";
+
 /**
- * Estimates the token cost of guidance rendered in the ephemeral tail.
- *
- * The Context Engine and tool-package admission use this same rule so their
- * budgets describe the same content. The exact tail wrapper is checked at
- * final assembly; this reserve covers the guidance body.
+ * Composes stable runtime instructions (`system2`) with caller-provided tool
+ * guidance. Tool guidance changes only when tool packages load or unload (at
+ * which point the `tools` prefix already changes), so keeping it in `system2`
+ * places it inside the cached prefix on steady-state calls.
  */
-export function estimateGuidanceTokens(
-  guidance: string,
+export function composeRuntimeInstructions(
+  baseRuntimeInstructions: string,
+  runtimeGuidance: string
+): string {
+  if (runtimeGuidance.length === 0) {
+    return baseRuntimeInstructions;
+  }
+  const guidanceSection = `${RUNTIME_GUIDANCE_HEADER}\n\n${runtimeGuidance}`;
+  if (baseRuntimeInstructions.length === 0) {
+    return guidanceSection;
+  }
+  return `${baseRuntimeInstructions}\n\n${guidanceSection}`;
+}
+
+/**
+ * Estimates the token cost of composed `system2` runtime instructions and tool
+ * guidance as a single system message.
+ *
+ * The Context Engine and tool-package admission share this helper so their
+ * fixed-token budgets describe the exact assembled `system2` message.
+ */
+export function estimateRuntimeMessageTokens(
+  baseRuntimeInstructions: string,
+  runtimeGuidance: string,
   estimator: TokenEstimator
 ): number {
-  if (guidance.length === 0) {
+  const composed = composeRuntimeInstructions(
+    baseRuntimeInstructions,
+    runtimeGuidance
+  );
+  if (composed.length === 0) {
     return 0;
   }
   return estimator.estimateMessage({
-    id: "ctx_guidance",
-    role: "user",
-    content: guidance,
+    id: "ctx_runtime",
+    role: "system",
+    content: composed,
     createdAt: 0,
   });
 }

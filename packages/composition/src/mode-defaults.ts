@@ -35,6 +35,7 @@ export function defaultModeForTrigger(
   readonly mode: ReasoningMode;
   readonly reason: string;
   readonly source?: "runtime" | "event" | "agent";
+  readonly suppressFailureEscalation?: boolean;
 } | undefined {
   switch (trigger.type) {
     case "user_input":
@@ -97,6 +98,7 @@ export function defaultModeForTrigger(
         return {
           mode: "fast",
           reason: "trigger default: in-flight execution pre-plan",
+          suppressFailureEscalation: true,
         };
       }
       if (trigger.reason === "continuation_result") {

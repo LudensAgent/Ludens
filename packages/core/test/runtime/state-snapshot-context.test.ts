@@ -94,10 +94,10 @@ test("each Model Call carries the declared state snapshot", async () => {
     const context = runtimeContextOf(provider.requests[0]);
     assert.match(
       context,
-      /Runtime state snapshot \(facts only; online: online\)\./
+      /Runtime state snapshot \(facts only; online: online; observedAt 1000\)\./
     );
-    assert.match(context, /- position: \{x: 1, y: 64, z: 2\} \(observedAt 1000\)/);
-    assert.match(context, /- health: 20 \(observedAt 1000\)/);
+    assert.match(context, /- position: \{x: 1, y: 64, z: 2\}/);
+    assert.match(context, /- health: 20/);
     // The snapshot omits undeclared fields instead of fabricating them.
     assert.equal(context.includes("- food:"), false);
   } finally {

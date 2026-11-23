@@ -89,15 +89,8 @@ test("builds immutable fast and deliberate profiles from the documented defaults
     profiles.deliberate.context.budget.maxOutputTokens
   );
   assert.deepEqual(profiles.deliberate.retrievalPlan, {
-    sources: [
-      "memory",
-      "knowledge",
-      "capability",
-      "worldState",
-      "cognitive",
-      "transcript",
-    ],
-    limit: 8,
+    sources: ["memory", "cognitive"],
+    limit: 4,
   });
 
   assert.ok(Object.isFrozen(profiles));
@@ -693,14 +686,7 @@ test("default templates remain the documented fast and deliberate starting point
       durationMs: 120_000,
       outputTokens: 8_000,
       reasoning: { enabled: true },
-      sources: [
-        "memory",
-        "knowledge",
-        "capability",
-        "worldState",
-        "cognitive",
-        "transcript",
-      ],
+      sources: ["memory", "cognitive"],
     }
   );
 });

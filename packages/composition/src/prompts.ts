@@ -4,8 +4,8 @@
  * The system prompt places the operator-provided identity first, then stable
  * evidence and output rules, and closes with the autonomy statement. It never
  * contains skill catalogs, knowledge bodies, observations, goals or execution
- * facts. `runtimeInstructions` carries only the small profile-varying note
- * required by F1 section 2.5.
+ * facts. `runtimeInstructions` stays mode-invariant so switching between fast
+ * and deliberate profiles never invalidates the cached system prefix.
  */
 
 import type {
@@ -40,10 +40,8 @@ export function createCompositionPrompts(
     systemPrompt(_input: ContextPromptInput): string {
       return systemPrompt;
     },
-    runtimeInstructions(input: ContextPromptInput): string {
-      return input.profile.mode === "fast"
-        ? "Reasoning profile: fast. Use a small number of bounded calls."
-        : "Reasoning profile: deliberate. Check dependencies and evidence before dispatch.";
+    runtimeInstructions(_input: ContextPromptInput): string {
+      return "";
     },
   };
 }

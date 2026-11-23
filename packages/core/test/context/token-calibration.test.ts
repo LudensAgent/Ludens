@@ -51,7 +51,25 @@ test("calibration learns a bounded per-session factor", () => {
   assert.equal(calibrator.factor("ses_b"), 1);
 });
 
-test("calibration ignores small, invalid, and below-estimate observations", () => {
+test("calibration learns downward correction for systematic over-estimation within minFactor", () => {
+  const calibrator = createTokenCalibrator({ smoothing: 0.5, minFactor: 0.5 });
+  calibrator.observe({
+    sessionId: "ses_over",
+    estimatedInputTokens: 2_000,
+    reportedInputTokens: 1_200,
+  });
+  assert.equal(calibrator.factor("ses_over"), 0.6);
+
+  calibrator.observe({
+    sessionId: "ses_over",
+    estimatedInputTokens: 4_000,
+    reportedInputTokens: 1_000,
+  });
+  // Clamped ratio is 0.5; EMA with smoothing=0.5 gives (0.6 + 0.5) / 2 = 0.55.
+  assert.equal(calibrator.factor("ses_over"), 0.55);
+});
+
+test("calibration ignores small and invalid observations", () => {
   const calibrator = createTokenCalibrator();
   calibrator.observe({
     sessionId: "ses_a",
@@ -90,20 +108,23 @@ test("calibration evicts the least recently used session", () => {
   assert.equal(calibrator.factor("ses_a"), 2);
 });
 
-test("scaled estimators keep the original instance at factor one", () => {
+test("scaled estimators keep the original instance at factor one and scale both directions", () => {
   const base = createTokenEstimator();
   assert.equal(scaleTokenEstimator(base, 1), base);
-  assert.equal(scaleTokenEstimator(base, 0.5), base);
+  assert.equal(scaleTokenEstimator(base, 0), base);
+  assert.equal(scaleTokenEstimator(base, -1), base);
+  assert.equal(scaleTokenEstimator(base, Number.NaN), base);
 
   const stub: TokenEstimator = {
-    estimateText: () => 3,
+    estimateText: (text) => (text.length === 0 ? 0 : 10),
     estimateMessage: () => 5,
     estimateTool: () => 7,
   };
-  const scaled = scaleTokenEstimator(stub, 2);
-  assert.equal(scaled.estimateText("x"), 6);
+  const scaledUp = scaleTokenEstimator(stub, 2);
+  assert.equal(scaledUp.estimateText(""), 0);
+  assert.equal(scaledUp.estimateText("x"), 20);
   assert.equal(
-    scaled.estimateMessage({
+    scaledUp.estimateMessage({
       id: "msg",
       role: "user",
       content: "x",
@@ -112,8 +133,24 @@ test("scaled estimators keep the original instance at factor one", () => {
     10
   );
   assert.equal(
-    scaled.estimateTool({ name: "tool", description: "x", parameters: {} }),
+    scaledUp.estimateTool({ name: "tool", description: "x", parameters: {} }),
     14
+  );
+
+  const scaledDown = scaleTokenEstimator(stub, 0.5);
+  assert.equal(scaledDown.estimateText("x"), 5);
+  assert.equal(
+    scaledDown.estimateMessage({
+      id: "msg",
+      role: "user",
+      content: "x",
+      createdAt: 1,
+    }),
+    3
+  );
+  assert.equal(
+    scaledDown.estimateTool({ name: "tool", description: "x", parameters: {} }),
+    4
   );
 });
 

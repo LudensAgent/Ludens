@@ -5,6 +5,7 @@ import {
 } from "@ludens/core/context-state/tool-response.ts";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
+  type WorkingContext,
   type WorkingContextAnchorInput,
   type WorkingContextChecklistOp,
   type WorkingContextConstraintInput,
@@ -454,6 +455,65 @@ function workspaceParameters(
   };
 }
 
+interface WorkspaceWriteReceipt {
+  readonly ok: true;
+  readonly operation: "create" | "select" | "update" | "suspend" | "close";
+  readonly workspaceId: string;
+  readonly revision: number;
+  readonly lifecycle: WorkingContext["lifecycle"];
+  readonly taskRef?: string;
+  readonly goal?: string;
+  readonly checklistIds?: readonly string[];
+  readonly checklistProgress?: string;
+  readonly anchorIds?: readonly string[];
+  readonly detourActive?: boolean;
+  readonly counts: {
+    readonly findings: number;
+    readonly constraints: number;
+    readonly uncertainties: number;
+  };
+}
+
+/**
+ * Returns a compact write receipt instead of echoing the full WorkingContext
+ * JSON into transcript history (the active workspace overview is rendered live
+ * in the ephemeral tail on every call, and `operation: "read"` returns the
+ * full document on demand).
+ */
+function workspaceWriteReceipt(
+  operation: WorkspaceWriteReceipt["operation"],
+  workspace: WorkingContext
+): WorkspaceWriteReceipt {
+  const checklist = workspace.checklist ?? [];
+  const activeItems = checklist.filter((item) => item.status !== "dropped");
+  const doneCount = activeItems.filter((item) => item.status === "done").length;
+  const anchors = workspace.anchors ?? [];
+  return {
+    ok: true,
+    operation,
+    workspaceId: workspace.workspaceId,
+    revision: workspace.revision,
+    lifecycle: workspace.lifecycle,
+    ...(workspace.taskRef === undefined ? {} : { taskRef: workspace.taskRef }),
+    ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(checklist.length === 0
+      ? {}
+      : {
+          checklistIds: checklist.map((item) => item.id),
+          checklistProgress: `${doneCount}/${activeItems.length} done`,
+        }),
+    ...(anchors.length === 0
+      ? {}
+      : { anchorIds: anchors.map((anchor) => anchor.id) }),
+    ...(workspace.detour === undefined ? {} : { detourActive: true }),
+    counts: {
+      findings: workspace.findings.length,
+      constraints: workspace.constraints.length,
+      uncertainties: workspace.uncertainties.length,
+    },
+  };
+}
+
 /**
  * Task-workspace management tool. It only performs the operation selected by
  * the Agent; it never chooses a task, writes long-term memory, or completes a
@@ -501,7 +561,7 @@ export function createWorkspaceTools(
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspace,
+                workspaceWriteReceipt("create", workspace),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -516,7 +576,7 @@ export function createWorkspaceTools(
               );
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspace,
+                workspaceWriteReceipt("select", workspace),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -678,7 +738,7 @@ export function createWorkspaceTools(
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspace,
+                workspaceWriteReceipt("update", workspace),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -705,7 +765,7 @@ export function createWorkspaceTools(
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspace,
+                workspaceWriteReceipt(operation, workspace),
                 {
                   operation,
                   workspaceId: workspace.workspaceId,
@@ -758,7 +818,7 @@ export function createContextManagementPackage(): ToolPackageInput {
         "create starts a workspace and selects it; you can set initial goal, checklist (3-6 verifiable outcomes), currentMethod, anchors (reusable checkpoints/routes), and needs (declared resource budget).",
         "update requires workspaceId and expectedRevision. Use checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished checklist items or dropping an unfinished item requires revisionReason.",
         "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or checklist; clearDetour when resuming from the recorded anchor.",
-        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal.",
+        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal. Write operations return a compact receipt; keep summary brief and avoid copying live state-snapshot coordinates or inventory into it.",
         "context__commit stages structured findings and constraints with evidence ranges and coverage. A revision_conflict means another update won; read the current revision and retry.",
       ].join("\n"),
       documents: [],

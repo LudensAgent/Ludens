@@ -1672,7 +1672,7 @@ test("Run limits are validated at beginRun", () => {
   }
 });
 
-test("fixed-token admission reserves runtime and tail guidance separately", () => {
+test("fixed-token admission estimates composed system2 runtime and guidance", () => {
   const registry = createToolRegistry();
   for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
     registry.register(testTool({ name }));
@@ -1691,31 +1691,13 @@ test("fixed-token admission reserves runtime and tail guidance separately", () =
     createdAt: 0,
   });
   const runtimeTokens = estimator.estimateMessage({
-    id: "probe_base",
+    id: "probe_composed",
     role: "system",
-    content: baseRuntimeInstructions,
-    createdAt: 0,
-  });
-  const guidanceTokens = estimator.estimateMessage({
-    id: "probe_guidance",
-    role: "user",
-    content: guidance,
+    content: `${baseRuntimeInstructions}\n\nTool guidance (caller-provided usage notes for the currently visible tools)\n\n${guidance}`,
     createdAt: 0,
   });
   const schemaTokens = 3 * 112;
-  const fixedTokens =
-    systemTokens + runtimeTokens + guidanceTokens + schemaTokens;
-  const mergedTokens = estimator.estimateMessage({
-    id: "probe_merged",
-    role: "system",
-    content: `${baseRuntimeInstructions}\n\n${guidance}`,
-    createdAt: 0,
-  });
-  assert.notEqual(
-    mergedTokens,
-    runtimeTokens + guidanceTokens,
-    "fixture distinguishes merged from split estimation"
-  );
+  const fixedTokens = systemTokens + runtimeTokens + schemaTokens;
 
   const build = (maxInputTokens: number) => {
     const controller = createToolDisclosureController({
@@ -1754,7 +1736,7 @@ test("fixed-token admission reserves runtime and tail guidance separately", () =
   );
 });
 
-test("empty base runtime instructions contribute only tail guidance", () => {
+test("empty base runtime instructions still reserve system2 guidance", () => {
   const registry = createToolRegistry();
   for (const name of ["resident__tool", "alpha__tool", "shared__tool"]) {
     registry.register(testTool({ name }));
@@ -1772,15 +1754,13 @@ test("empty base runtime instructions contribute only tail guidance", () => {
     content: systemPrompt,
     createdAt: 0,
   });
-  const guidanceTokens = estimator.estimateMessage({
+  const runtimeTokens = estimator.estimateMessage({
     id: "probe_guidance",
-    role: "user",
-    content: guidance,
+    role: "system",
+    content: `Tool guidance (caller-provided usage notes for the currently visible tools)\n\n${guidance}`,
     createdAt: 0,
   });
-  // An empty base runtime instruction adds no segment, so only the tail
-  // guidance message is reserved.
-  const fixedTokens = systemTokens + guidanceTokens + 3 * 112;
+  const fixedTokens = systemTokens + runtimeTokens + 3 * 112;
 
   const build = (maxInputTokens: number) => {
     const controller = createToolDisclosureController({

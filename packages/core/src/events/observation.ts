@@ -58,12 +58,7 @@ function buildMessage(
 ): MindMessage {
   const content = [
     "[Event observation]",
-    `source: ${singleLine(event.source)}`,
-    `game: ${singleLine(event.gameId ?? "unknown")}`,
-    `category: ${singleLine(event.category)}`,
-    `type: ${singleLine(event.type)}`,
-    `urgency: ${event.urgency}`,
-    `event_time: ${event.createdAt}`,
+    `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}`,
     `summary: ${singleLine(event.summary)}`,
     `evidence: ${evidenceLabel(event.evidence)}`,
   ].join("\n");
@@ -92,8 +87,10 @@ function buildMessage(
 /**
  * Builds synthetic runtime notices from the events that actually participated
  * in a wake decision. Passive or deferred decisions and events outside
- * `decision.eventIds` produce no message. The Adapter summary is the only
- * factual text; the diagnostic payload is never read.
+ * `decision.eventIds` produce no message. One compact message per event
+ * preserves deterministic per-event observation IDs for idempotent append
+ * recovery. The Adapter summary is the only factual text; the diagnostic
+ * payload is never read.
  */
 export function createObservationBuilder(): ObservationBuilder {
   return {

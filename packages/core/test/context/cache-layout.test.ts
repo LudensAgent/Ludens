@@ -208,7 +208,7 @@ test("cache attribution distinguishes the first divergent request segment", asyn
       name: "runtime guidance changes",
       mutate: () => ({
         overrides: { runtimeGuidance: "PACKAGE GUIDE" },
-        expected: { firstDivergent: "tail" },
+        expected: { firstDivergent: "system2" },
       }),
     },
     {

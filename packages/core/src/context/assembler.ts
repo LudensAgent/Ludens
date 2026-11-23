@@ -11,7 +11,10 @@ import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { ModelRequest } from "@ludens/core/protocol/model.ts";
 import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
-import { MAX_RUNTIME_GUIDANCE_CHARS } from "@ludens/core/context/guidance.ts";
+import {
+  composeRuntimeInstructions,
+  MAX_RUNTIME_GUIDANCE_CHARS,
+} from "@ludens/core/context/guidance.ts";
 import { createTokenBreakdown } from "@ludens/core/context/tracker.ts";
 import type {
   ContextAssemblyRequest,
@@ -183,10 +186,23 @@ function parseAssemblerEntry(
   return origin === undefined ? parsed : { ...parsed, origin };
 }
 
+/**
+ * Matches machine-encoded opaque resource identities (such as base64url
+ * `res_...` tokens) that are useful for internal deduplication and trace
+ * attribution but consume hundreds of noisy tokens when rendered verbatim to
+ * the model.
+ */
+const OPAQUE_MACHINE_TOKEN_RE = /(?:^|:)res_[A-Za-z0-9_-]{32,}$/;
+
+function isOpaqueMachineToken(value: string): boolean {
+  return OPAQUE_MACHINE_TOKEN_RE.test(value);
+}
+
 function renderEntry(entry: ContextEntry): string {
   const title = entry.title === undefined ? "" : ` ${entry.title}`;
+  const label = isOpaqueMachineToken(entry.id) ? entry.source : entry.id;
   const lines = [
-    `[${entry.id}]${title} (${entry.type}, ${entry.freshness}, ${entry.provenance})`,
+    `[${label}]${title} (${entry.type}, ${entry.freshness}, ${entry.provenance})`,
     entry.content,
   ];
   if (entry.provenance === "extracted" || entry.provenance === "summary") {
@@ -195,7 +211,12 @@ function renderEntry(entry: ContextEntry): string {
     );
   }
   if (entry.references !== undefined && entry.references.length > 0) {
-    lines.push(`Refs: ${entry.references.join(", ")}`);
+    const readableRefs = entry.references.filter(
+      (reference) => !isOpaqueMachineToken(reference)
+    );
+    if (readableRefs.length > 0) {
+      lines.push(`Refs: ${readableRefs.join(", ")}`);
+    }
   }
   return lines.join("\n");
 }
@@ -212,7 +233,7 @@ const TAIL_CLOSING = "</runtime_context>";
  * Returns a string only when the tail has content; an empty snapshot is
  * omitted rather than sent as a hollow message.
  */
-function renderTail(entries: ContextEntry[], guidance: string): string {
+function renderTail(entries: ContextEntry[]): string {
   const runtimeEntries: ContextEntry[] = [];
   const retrievedEntries: ContextEntry[] = [];
   for (const entry of entries) {
@@ -227,14 +248,6 @@ function renderTail(entries: ContextEntry[], guidance: string): string {
   }
 
   const sections: string[] = [];
-  if (guidance.length > 0) {
-    sections.push(
-      [
-        "Tool guidance (caller-provided usage notes for the currently visible tools)",
-        guidance,
-      ].join("\n\n")
-    );
-  }
   if (runtimeEntries.length > 0) {
     sections.push(
       [
@@ -338,11 +351,15 @@ export function assembleContext(
   };
 
   const systemMessage = syntheticMessage(input.systemPrompt, "system");
+  const runtimeContent = composeRuntimeInstructions(
+    input.runtimeInstructions,
+    input.runtimeGuidance ?? ""
+  );
   const runtimeMessage =
-    input.runtimeInstructions.length === 0
+    runtimeContent.length === 0
       ? undefined
-      : syntheticMessage(input.runtimeInstructions, "system");
-  const tailContent = renderTail(dynamicEntries, input.runtimeGuidance ?? "");
+      : syntheticMessage(runtimeContent, "system");
+  const tailContent = renderTail(dynamicEntries);
   const tailMessage =
     tailContent.length === 0
       ? undefined

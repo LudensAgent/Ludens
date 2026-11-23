@@ -1236,3 +1236,67 @@ test("repeated consecutive skill execution failures in fast mode escalate to del
   );
   await runtime.closeSession(session.id);
 });
+
+test("modeDefaults.suppressFailureEscalation keeps a trigger fast despite recent execution failures", async (t) => {
+  let calls = 0;
+  const failingSkill = testTool({
+    name: "skill__execute",
+    handler: async () => {
+      calls += 1;
+      return {
+        status: "failed" as const,
+        content: "failed",
+        metadata: {
+          toolName: "skill__execute",
+          executionStatus: "failed",
+          externalExecutionId: `exec_pp_${calls}`,
+        },
+      };
+    },
+  });
+
+  const provider = createFakeProvider([
+    toolResponse([{ id: "c1", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 1"),
+    toolResponse([{ id: "c2", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 2"),
+    toolResponse([{ id: "c3", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 3"),
+    textResponse("suppressed trigger stays fast"),
+    textResponse("normal trigger escalates"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: { initial: [failingSkill] },
+    reasoning: {
+      modeDefaults: (trigger) =>
+        trigger.type === "scheduled" && trigger.reason === "pre_plan"
+          ? {
+              mode: "fast",
+              reason: "pre-plan stays fast",
+              source: "runtime",
+              suppressFailureEscalation: true,
+            }
+          : { mode: "fast", reason: "default fast", source: "runtime" },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_pre_plan_fast",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "1" } });
+  await runtime.run({ trigger: { type: "user_input", content: "2" } });
+  await runtime.run({ trigger: { type: "user_input", content: "3" } });
+  await runtime.run({ trigger: { type: "scheduled", reason: "pre_plan" } });
+  await runtime.run({ trigger: { type: "scheduled", reason: "idle_heartbeat" } });
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.deepEqual(
+    records.runs.map((run) => run.reasoningMode),
+    ["fast", "fast", "fast", "fast", "deliberate"]
+  );
+  await runtime.closeSession(session.id);
+});

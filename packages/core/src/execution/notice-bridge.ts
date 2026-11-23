@@ -2,7 +2,10 @@ import { isClosingWakeupNotice } from "@ludens/core/execution/close-guard.ts";
 import { ExecutionError } from "@ludens/core/execution/errors.ts";
 import type { ExecutionReceiptBarrier } from "@ludens/core/execution/receipt-barrier.ts";
 import type { ExecutionJournal } from "@ludens/core/execution/journal.ts";
-import { formatResultReportHint } from "@ludens/core/execution/tool-handler.ts";
+import {
+  formatResultReportHint,
+  trimRedundantExecutionPrefix,
+} from "@ludens/core/execution/tool-handler.ts";
 import {
   isExecutionClosed,
   type ExecutionNotice,
@@ -86,8 +89,14 @@ function eventFromNotice(
       ? formatResultReportHint(notice.executionId, resultToolName)
       : "";
   const bodyMax = Math.max(0, MAX_EVENT_SUMMARY_CHARS - resultHint.length);
+  const summary = trimRedundantExecutionPrefix(
+    notice.executionId,
+    notice.type,
+    notice.summary
+  );
+  const headline = `Execution ${notice.executionId} ${notice.type}${revision}`;
   const body = boundedSummary(
-    `Execution ${notice.executionId} ${notice.type}${revision}: ${notice.summary}`,
+    summary.length === 0 ? headline : `${headline}: ${summary}`,
     bodyMax
   );
   return {

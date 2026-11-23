@@ -787,16 +787,13 @@ test("maps exposure guidance to P3 runtimeGuidance", async () => {
     });
 
     assert.equal(request.messages[0].content, "SYSTEM PROMPT");
-    assert.equal(request.messages[1].content, "hello");
-    assert.match(request.messages.at(-1)?.content ?? "", /PACKAGE GUIDE/);
+    assert.equal(request.messages[1].role, "system");
+    assert.match(request.messages[1].content ?? "", /PACKAGE GUIDE/);
+    assert.equal(request.messages[2].content, "hello");
     assert.equal(
-      request.messages.some(
-        (message) =>
-          message.role === "system" &&
-          (message.content ?? "").includes("PACKAGE GUIDE")
-      ),
-      false,
-      "guidance must not alter the stable system prefix"
+      request.messages.length,
+      3,
+      "guidance lives in system2 and does not create an ephemeral tail"
     );
   } finally {
     await harness.cleanup();

@@ -50,10 +50,21 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
     },
     callCtx("tc_1")
   );
+  const readFull = async (workspaceId: string, id: string) => {
+    const res = await tool!.handler({ operation: "read", workspaceId }, callCtx(id));
+    assert.equal(res.status, "completed");
+    return JSON.parse(res.content);
+  };
+
   assert.equal(created.status, "completed");
-  const ws1 = JSON.parse(created.content);
-  assert.equal(ws1.revision, 1);
-  assert.equal(ws1.goal, "Find nether fortress and collect blaze rods");
+  const receipt1 = JSON.parse(created.content);
+  assert.equal(receipt1.ok, true);
+  assert.equal(receipt1.revision, 1);
+  assert.equal(receipt1.goal, "Find nether fortress and collect blaze rods");
+  assert.deepEqual(receipt1.checklistIds, ["chk_1", "chk_2", "chk_3"]);
+  assert.equal(receipt1.checklistProgress, "0/3 done");
+  assert.deepEqual(receipt1.anchorIds, ["anc_1"]);
+  const ws1 = await readFull(receipt1.workspaceId, "tc_1_read");
   assert.equal(ws1.checklist.length, 3);
   assert.equal(ws1.checklist[0].id, "chk_1");
   assert.equal(ws1.anchors[0].id, "anc_1");
@@ -103,8 +114,11 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
     callCtx("tc_4")
   );
   assert.equal(detoured.status, "completed");
-  const ws2 = JSON.parse(detoured.content);
-  assert.equal(ws2.revision, 2);
+  const receipt2 = JSON.parse(detoured.content);
+  assert.equal(receipt2.revision, 2);
+  assert.equal(receipt2.detourActive, true);
+  assert.deepEqual(receipt2.anchorIds, ["anc_1", "anc_2"]);
+  const ws2 = await readFull(ws1.workspaceId, "tc_4_read");
   assert.equal(ws2.unfinishedRevisions, undefined);
   assert.equal(ws2.detour.resumeAnchorId, "anc_2");
   assert.equal(ws2.goal, "Find nether fortress and collect blaze rods");
@@ -130,7 +144,7 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
     callCtx("tc_5")
   );
   assert.equal(rev1.status, "completed");
-  const ws3 = JSON.parse(rev1.content);
+  const ws3 = await readFull(ws1.workspaceId, "tc_5_read");
   assert.equal(ws3.detour, undefined);
   assert.equal(ws3.unfinishedRevisions, 1);
 
@@ -146,7 +160,7 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
     callCtx("tc_6")
   );
   assert.equal(rev2.status, "completed");
-  const ws4 = JSON.parse(rev2.content);
+  const ws4 = await readFull(ws1.workspaceId, "tc_6_read");
   assert.equal(ws4.unfinishedRevisions, 2);
   assert.match(renderWorkingContextOverview(ws4), /Plan stability fact: 2 unfinished/);
 
@@ -163,7 +177,7 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
     callCtx("tc_7")
   );
   assert.equal(doneRes.status, "completed");
-  const ws5 = JSON.parse(doneRes.content);
+  const ws5 = await readFull(ws1.workspaceId, "tc_7_read");
   assert.equal(ws5.unfinishedRevisions, 0);
   assert.equal(ws5.lastProgressAt, 6_000);
   const finalOverview = renderWorkingContextOverview(ws5);
@@ -229,10 +243,10 @@ test("workspace prunes oldest dropped/done checklist items when adding beyond 16
     callCtx("tc_p3")
   );
   assert.equal(prunedAdd.status, "completed");
-  const updated = JSON.parse(prunedAdd.content);
-  assert.equal(updated.revision, 2);
-  assert.equal(updated.checklist.length, 16);
-  const ids = updated.checklist.map((item: { id: string }) => item.id);
+  const receipt = JSON.parse(prunedAdd.content);
+  assert.equal(receipt.revision, 2);
+  assert.equal(receipt.checklistIds.length, 16);
+  const ids = receipt.checklistIds as string[];
   assert.equal(ids.includes("chk_1"), false, "oldest dropped item should be pruned");
   assert.equal(ids.includes("chk_2"), false, "oldest done item should be pruned when needed");
   assert.equal(ids.includes("chk_17"), true);

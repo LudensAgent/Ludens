@@ -18,7 +18,9 @@ export interface TokenCalibratorOptions {
   maxSessions?: number;
   /** Exponential moving-average weight for new observations. */
   smoothing?: number;
-  /** Upper bound; estimates are never scaled below 1. */
+  /** Lower bound; prevents aggressive under-estimation while correcting systematic over-estimation. */
+  minFactor?: number;
+  /** Upper bound for upward correction. */
   maxFactor?: number;
   /** Ignore observations below this provider-reported input size. */
   minReportedTokens?: number;
@@ -29,6 +31,7 @@ export interface TokenCalibratorOptions {
 const DEFAULT_OPTIONS = {
   maxSessions: 64,
   smoothing: 0.25,
+  minFactor: 0.5,
   maxFactor: 4,
   minReportedTokens: 1_000,
   minEstimatedTokens: 500,
@@ -59,10 +62,10 @@ function boundedNumber(
 }
 
 /**
- * Learns how far the character-class estimate sits below provider-reported
- * input tokens. The factor starts at 1 and never shrinks estimates, so the
- * estimator stays conservative. Tiny prompts are ignored because their
- * overhead dominates the ratio.
+ * Learns how the character-class estimate compares to provider-reported input
+ * tokens. The factor starts at 1 and converges within `[minFactor, maxFactor]`
+ * so both under-estimation and systematic over-estimation self-correct. Tiny
+ * prompts are ignored because fixed overhead dominates their ratio.
  */
 export function createTokenCalibrator(
   options: TokenCalibratorOptions = {}
@@ -75,6 +78,12 @@ export function createTokenCalibrator(
     options.smoothing,
     DEFAULT_OPTIONS.smoothing,
     0.01,
+    1
+  );
+  const minFactor = boundedNumber(
+    options.minFactor,
+    DEFAULT_OPTIONS.minFactor,
+    0.25,
     1
   );
   const maxFactor = boundedNumber(
@@ -129,7 +138,7 @@ export function createTokenCalibrator(
       }
       const ratio = Math.min(
         maxFactor,
-        Math.max(1, reportedInputTokens / estimatedInputTokens)
+        Math.max(minFactor, reportedInputTokens / estimatedInputTokens)
       );
       const current = sessions.get(sessionId);
       if (current === undefined) {
@@ -139,24 +148,25 @@ export function createTokenCalibrator(
       const factor =
         current.factor * (1 - smoothing) + ratio * smoothing;
       remember(sessionId, {
-        factor: Math.min(maxFactor, Math.max(1, factor)),
+        factor: Math.min(maxFactor, Math.max(minFactor, factor)),
       });
     },
   };
 }
 
 /**
- * Wraps an estimator with a calibration factor. A factor of 1 returns the
- * original instance, so uncalibrated builds keep the existing behavior.
+ * Wraps an estimator with a positive calibration factor. A factor of 1 (or any
+ * non-positive / non-finite value) returns the original instance unchanged.
  */
 export function scaleTokenEstimator(
   base: TokenEstimator,
   factor: number
 ): TokenEstimator {
-  if (!Number.isFinite(factor) || factor <= 1) {
+  if (!Number.isFinite(factor) || factor <= 0 || factor === 1) {
     return base;
   }
-  const scale = (value: number): number => Math.max(1, Math.ceil(value * factor));
+  const scale = (value: number): number =>
+    value <= 0 ? 0 : Math.max(1, Math.ceil(value * factor));
   return {
     estimateText: (text, model) => scale(base.estimateText(text, model)),
     estimateMessage: (message, model) =>

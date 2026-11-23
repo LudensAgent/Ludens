@@ -25,6 +25,7 @@ import type {
 } from "@ludens/core/context/types.ts";
 import {
   buildProjectionPlan,
+  createProjectionBoundaryTracker,
   ProjectionPlanLimitError,
 } from "@ludens/core/runtime/projection-plan.ts";
 
@@ -1094,5 +1095,188 @@ test("a frozen page reference refreshes its verification revision", async () => 
   assert.equal(
     renderProjectedToolContent(second!.entries[0]!, page),
     renderProjectedToolContent(first!.entries[0]!, page)
+  );
+});
+
+test("boundary projection keeps medium tool results inline mid-window and folds them only at window shifts or cold restore", async () => {
+  const MEDIUM = "m".repeat(3_000);
+  const tracker = createProjectionBoundaryTracker();
+  const decisions = createProjectionDecisionStore();
+
+  const pairEntries = (pairCount: number): TranscriptEntry[] => {
+    const out: TranscriptEntry[] = [];
+    for (let idx = 1; idx <= pairCount; idx += 1) {
+      const seqA = (idx - 1) * 2 + 1;
+      const seqT = seqA + 1;
+      out.push(
+        entry(seqA, {
+          id: `msg_a_${idx}`,
+          role: "assistant",
+          content: "",
+          createdAt: idx,
+          toolCalls: [
+            { id: `call_msg_${idx}`, name: "world__status", arguments: {} },
+          ],
+        }),
+        entry(
+          seqT,
+          toolMessage(`msg_${idx}`, MEDIUM, { toolName: "world__status" })
+        )
+      );
+    }
+    return out;
+  };
+
+  const windowSessionsOf = (entries: TranscriptEntry[]) => ({
+    ...sessionsOf(entries),
+    async getTranscriptEntries(
+      _sessionId: SessionId,
+      options?: { fromSequence?: number }
+    ) {
+      const from = options?.fromSequence ?? 1;
+      return entries.filter((item) => item.sequence >= from);
+    },
+  });
+
+  const buildAt = (
+    pairCount: number,
+    options: { maxHistoryMessages?: number; historyRetainMessages?: number } = {}
+  ) => {
+    const entries = pairEntries(pairCount);
+    return buildProjectionPlan(
+      {
+        sessions: windowSessionsOf(entries),
+        options: {
+          minProjectedChars: 8_192,
+          boundary: {
+            minProjectedChars: 2_400,
+            keepRecentMessages: 2,
+            tracker,
+          },
+          maxEntries: 64,
+          decisions,
+        },
+        window: {
+          maxHistoryMessages: options.maxHistoryMessages ?? 8,
+          historyRetainMessages: options.historyRetainMessages ?? 6,
+        },
+      },
+      SESSION
+    );
+  };
+
+  // Within initial window (4 pairs = 8 messages <= high=8): windowStart stays 1 -> no boundary fold.
+  assert.equal(await buildAt(3), undefined);
+  assert.equal(await buildAt(4), undefined);
+
+  // At 5 pairs (10 messages > high=8, low=6): windowStart advances to 4 (pair 2 tool),
+  // readTail expands back to seq 3 (pair 2 assistant). Cutoff = 10 - 2 = 8 -> msg_2..msg_4 fold; msg_5 stays inline.
+  const atShift = await buildAt(5);
+  assert.deepEqual(
+    atShift?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_2", "msg_3", "msg_4"]
+  );
+
+  // Use high=10, low=6 (block step = 4) on a fresh tracker to verify mid-block stability across appends.
+  const midTracker = createProjectionBoundaryTracker();
+  const midDecisions = createProjectionDecisionStore();
+  const buildMid = (pairCount: number, maxH = 10, retH = 6) => {
+    const entries = pairEntries(pairCount);
+    return buildProjectionPlan(
+      {
+        sessions: windowSessionsOf(entries),
+        options: {
+          minProjectedChars: 8_192,
+          boundary: {
+            minProjectedChars: 2_400,
+            keepRecentMessages: 2,
+            tracker: midTracker,
+          },
+          maxEntries: 64,
+          decisions: midDecisions,
+        },
+        window: { maxHistoryMessages: maxH, historyRetainMessages: retH },
+      },
+      SESSION
+    );
+  };
+  assert.equal(await buildMid(5), undefined); // 10 msgs <= 10 -> windowStart = 1
+  const shifted = await buildMid(6); // 12 msgs > 10 -> windowStart = 5 (pair 3..6), cutoff = 10 -> msg_3, msg_4, msg_5 fold
+  assert.deepEqual(
+    shifted?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_3", "msg_4", "msg_5"]
+  );
+  // Appending pair 7 (14 msgs, still inside block starting at 5 since 14 - 5 + 1 = 10 <= 10):
+  // cutoff stays frozen at 10, so msg_6 must NOT fold mid-window!
+  const midBlock = await buildMid(7);
+  assert.deepEqual(
+    midBlock?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_3", "msg_4", "msg_5"]
+  );
+  // Switching to a wider reasoning mode (high=20, low=14) whose window has NOT shifted
+  // keeps its own independent cutoff (0) so fast-mode shifts never invalidate deliberate cache prefixes.
+  assert.equal(await buildMid(7, 20, 14), undefined);
+  // Returning to fast (high=10, low=6) preserves its monotonic cutoff at 10.
+  const backToFast = await buildMid(7, 10, 6);
+  assert.deepEqual(
+    backToFast?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_3", "msg_4", "msg_5"]
+  );
+
+  // Cold restore (fresh tracker) when windowStart > 1 folds older messages beyond keepRecent immediately.
+  const restoredEntries = pairEntries(6);
+  const restored = await buildProjectionPlan(
+    {
+      sessions: windowSessionsOf(restoredEntries),
+      options: {
+        minProjectedChars: 8_192,
+        boundary: {
+          minProjectedChars: 2_400,
+          keepRecentMessages: 2,
+          tracker: createProjectionBoundaryTracker(),
+        },
+        maxEntries: 64,
+        decisions: createProjectionDecisionStore(),
+      },
+      window: { maxHistoryMessages: 10, historyRetainMessages: 6 },
+    },
+    SESSION
+  );
+  assert.deepEqual(
+    restored?.entries.map((item) => item.sourceMessageId).sort(),
+    ["msg_3", "msg_4", "msg_5"]
+  );
+
+  // Boundary tracker evicts least-recently-used entry beyond 64 keys.
+  const lruTracker = createProjectionBoundaryTracker();
+  assert.equal(
+    lruTracker.resolveCutoff({
+      sessionId: "ses_0" as SessionId,
+      highWatermark: 10,
+      windowStartSequence: 1,
+      lastSequence: 10,
+      keepRecentMessages: 2,
+    }),
+    0
+  );
+  for (let idx = 1; idx <= 64; idx += 1) {
+    lruTracker.resolveCutoff({
+      sessionId: `ses_${idx}` as SessionId,
+      highWatermark: 10,
+      windowStartSequence: 1,
+      lastSequence: 10,
+      keepRecentMessages: 2,
+    });
+  }
+  // ses_0 was evicted; re-entering at windowStartSequence > 1 treats it as a fresh cold start.
+  assert.equal(
+    lruTracker.resolveCutoff({
+      sessionId: "ses_0" as SessionId,
+      highWatermark: 10,
+      windowStartSequence: 5,
+      lastSequence: 12,
+      keepRecentMessages: 2,
+    }),
+    10
   );
 });

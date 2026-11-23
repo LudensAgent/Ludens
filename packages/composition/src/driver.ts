@@ -23,7 +23,7 @@ import type {
 } from "@ludens/composition/wakeups";
 
 /** Minimum elapsed runtime before launching one non-blocking pre-plan Run. */
-const PRE_PLAN_DELAY_MS = 1_000;
+const PRE_PLAN_DELAY_MS = 4_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap idle heartbeat backoff while the Agent still holds an open workspace. */
@@ -477,7 +477,7 @@ export function createSessionDriver(
                 fact: "execution_in_flight",
                 executionId: activeExecId,
                 elapsedMs: Math.max(0, now - seenAt),
-                note: "An execution is currently running. You will be notified automatically when it finishes — do not call session__schedule_wakeup or skill__status merely to wait. To chain the next step with zero delay when it finishes, stage it with skill__queue_next (or update context__workspace); otherwise end your turn with plain text. Do not call skill__execute while this execution is active.",
+                note: "Execution in flight (auto-notified on completion). Stage the next step with skill__queue_next or update context__workspace if helpful; otherwise end with plain text. Do not call skill__execute or poll skill__status.",
               }),
               createdAt: now,
             }),

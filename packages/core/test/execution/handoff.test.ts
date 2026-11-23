@@ -812,12 +812,12 @@ test("long-running handler surfaces optional statusToolName and resultToolName h
     {
       name: "running with statusToolName",
       snap: snapshot("running"),
-      expectMatch: /notified automatically on completion.*skill__status\(\{ executionId: "exec_1" \}\)/,
+      expectMatch: /Auto-notified on completion.*skill__status/,
     },
     {
       name: "queued with statusToolName",
       snap: snapshot("queued"),
-      expectMatch: /notified automatically on completion.*skill__status\(\{ executionId: "exec_1" \}\)/,
+      expectMatch: /Auto-notified on completion.*skill__status/,
     },
     {
       name: "completed with resultRefs and resultToolName",
@@ -860,4 +860,59 @@ test("long-running handler surfaces optional statusToolName and resultToolName h
   });
   const noRefs = await handler({}, handlerContext());
   assert.doesNotMatch(noRefs.content, /skill__result/);
+
+  // Redundant leading "Skill execution <id> <status>[.:]" prefixes are stripped without leaving echoed stubs.
+  const dedupCases: ReadonlyArray<{
+    readonly label: string;
+    readonly snap: ExecutionSnapshot;
+    readonly expected: string;
+  }> = [
+    {
+      label: "completed with detail",
+      snap: snapshot("completed", {
+        summary: "Skill execution exec_1 completed. mined 3 iron_ore",
+      }),
+      expected: "Execution exec_1 completed. mined 3 iron_ore",
+    },
+    {
+      label: "completed prefix-only",
+      snap: snapshot("completed", {
+        summary: "Skill execution exec_1 completed.",
+      }),
+      expected: "Execution exec_1 completed.",
+    },
+    {
+      label: "running prefix-only",
+      snap: snapshot("running", {
+        summary: "Skill execution exec_1 is running.",
+      }),
+      expected: "Execution exec_1 is running.",
+    },
+    {
+      label: "cancelled prefix-only",
+      snap: snapshot("cancelled", {
+        summary: "Skill execution exec_1 was cancelled.",
+      }),
+      expected: "Execution exec_1 was cancelled.",
+    },
+    {
+      label: "failed with colon-separated error",
+      snap: snapshot("failed", {
+        summary:
+          "Skill execution exec_1 failed: invalid_input: missing target.",
+        error: { code: "invalid_input", message: "missing target" },
+      }),
+      expected: "Execution exec_1 failed. invalid_input: missing target.",
+    },
+  ];
+  for (const testCase of dedupCases) {
+    const { runtime: dupRuntime } = fakeRuntime(async () =>
+      acceptedResult(testCase.snap)
+    );
+    const deduped = await createLongRunningToolHandler({
+      runtime: dupRuntime,
+      toolName: "skill__execute",
+    })({}, handlerContext());
+    assert.equal(deduped.content, testCase.expected, testCase.label);
+  }
 });

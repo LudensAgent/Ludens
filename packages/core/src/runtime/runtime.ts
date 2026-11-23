@@ -43,7 +43,11 @@ import {
 import { createDistillationTool } from "@ludens/core/context-state/distillation-tool.ts";
 import { createProjectionVerifier } from "@ludens/core/context-state/projection-verifier.ts";
 import { parseDistillationReceipt } from "@ludens/core/context-state/distillation-receipt.ts";
-import { buildProjectionPlan } from "@ludens/core/runtime/projection-plan.ts";
+import {
+  buildProjectionPlan,
+  createProjectionBoundaryTracker,
+  type ProjectionBoundaryTracker,
+} from "@ludens/core/runtime/projection-plan.ts";
 import {
   mergeWorkingContextFocus,
   type WorkspaceRuntimeFacts,
@@ -343,6 +347,9 @@ interface SessionComposition {
   /** First-seen projection decisions, kept for the composition lifetime. */
   projectionDecisions?: ContextProjectionDecisionStore;
 
+  /** Monotonic history-window boundary tracker for cache-safe deferred projection. */
+  projectionBoundaries?: ProjectionBoundaryTracker;
+
   /** Set only for the Run that currently owns this composition. */
   requestBuilder: AgentRequestBuilder | null;
 
@@ -414,6 +421,8 @@ interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
 
 interface ProjectionRuntimeConfig {
   minProjectedChars: number;
+  boundaryMinProjectedChars?: number;
+  boundaryKeepRecentMessages?: number;
   maxEntries: number;
 }
 
@@ -910,7 +919,42 @@ function resolveContextState(
         `contextState.projection.maxEntries must be between 1 and ${MAX_PROJECTION_ENTRIES}`
       );
     }
-    projection = { minProjectedChars, maxEntries };
+    const boundaryMinProjectedChars = value.projection.boundaryMinProjectedChars;
+    if (boundaryMinProjectedChars !== undefined) {
+      if (
+        typeof boundaryMinProjectedChars !== "number" ||
+        !Number.isInteger(boundaryMinProjectedChars) ||
+        boundaryMinProjectedChars < 1 ||
+        boundaryMinProjectedChars > minProjectedChars
+      ) {
+        throw invalidConfiguration(
+          "contextState.projection.boundaryMinProjectedChars must be a positive integer <= minProjectedChars"
+        );
+      }
+    }
+    const boundaryKeepRecentMessages =
+      value.projection.boundaryKeepRecentMessages;
+    if (boundaryKeepRecentMessages !== undefined) {
+      if (
+        typeof boundaryKeepRecentMessages !== "number" ||
+        !Number.isInteger(boundaryKeepRecentMessages) ||
+        boundaryKeepRecentMessages < 0
+      ) {
+        throw invalidConfiguration(
+          "contextState.projection.boundaryKeepRecentMessages must be a non-negative integer"
+        );
+      }
+    }
+    projection = {
+      minProjectedChars,
+      ...(boundaryMinProjectedChars === undefined
+        ? {}
+        : { boundaryMinProjectedChars }),
+      ...(boundaryKeepRecentMessages === undefined
+        ? {}
+        : { boundaryKeepRecentMessages }),
+      maxEntries,
+    };
   }
   let workspace: ResolvedWorkspaceState | undefined;
   if (value.workspace !== undefined) {
@@ -2669,6 +2713,9 @@ async function createSessionComposition(
       : {
           projection: context.projection,
           projectionDecisions: createProjectionDecisionStore(),
+          ...(context.projection.boundaryMinProjectedChars === undefined
+            ? {}
+            : { projectionBoundaries: createProjectionBoundaryTracker() }),
         }),
     extensions,
     ingresses,
@@ -5583,6 +5630,7 @@ export function createMindRuntimeInst(
         if (
           mode === "fast" &&
           recentFailures > 0 &&
+          defaultMode?.suppressFailureEscalation !== true &&
           !hadPendingModeRequest &&
           !manualOverride &&
           defaultMode?.source !== "agent"
@@ -5859,11 +5907,33 @@ export function createMindRuntimeInst(
                         ? {}
                         : { workspace: composition.workspace.store }),
                       options: {
-                        ...composition.projection!,
+                        minProjectedChars:
+                          composition.projection!.minProjectedChars,
+                        maxEntries: composition.projection!.maxEntries,
                         ...(composition.projectionDecisions === undefined
                           ? {}
                           : {
                               decisions: composition.projectionDecisions,
+                            }),
+                        ...(composition.projection!.boundaryMinProjectedChars ===
+                          undefined ||
+                        composition.projectionBoundaries === undefined
+                          ? {}
+                          : {
+                              boundary: {
+                                minProjectedChars:
+                                  composition.projection!
+                                    .boundaryMinProjectedChars,
+                                ...(composition.projection!
+                                  .boundaryKeepRecentMessages === undefined
+                                  ? {}
+                                  : {
+                                      keepRecentMessages:
+                                        composition.projection!
+                                          .boundaryKeepRecentMessages,
+                                    }),
+                                tracker: composition.projectionBoundaries,
+                              },
                             }),
                       },
                       window: {
