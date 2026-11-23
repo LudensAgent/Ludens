@@ -61,6 +61,8 @@ function build(options: {
     options?: { readonly waitForFirstRun?: boolean }
   ) => Promise<void>;
   readonly activeRun?: { runId: string; turnId: string };
+  readonly runError?: unknown;
+  readonly runImpl?: (input: Record<string, unknown>) => Promise<unknown>;
   readonly runs?: readonly unknown[];
   readonly turns?: readonly unknown[];
   readonly catalogEntry?: boolean;
@@ -117,6 +119,12 @@ function build(options: {
       },
       async run(input: Record<string, unknown>) {
         runCalls.push(input);
+        if (options.runImpl !== undefined) {
+          return options.runImpl(input);
+        }
+        if (options.runError !== undefined) {
+          throw options.runError;
+        }
         return { status: "completed" };
       },
     },
@@ -795,6 +803,66 @@ describe("session route edge cases", () => {
       (error: unknown) =>
         error instanceof HttpError && error.code === "run_active"
     );
+  });
+
+  it("handles message run startup outcomes and sanitizes early errors", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly runError: unknown;
+      readonly expectedStatus: number;
+      readonly expectedCode: string;
+      readonly expectedMessage?: string;
+    }> = [
+      {
+        label: "concurrent session_busy maps to 409 run_active",
+        runError: Object.assign(new Error("session is busy"), {
+          code: "session_busy",
+        }),
+        expectedStatus: 409,
+        expectedCode: "run_active",
+      },
+      {
+        label: "early startup error maps to 500 run_start_failed with sanitized path",
+        runError: new Error("failed reading /var/lib/ludens/secret.json"),
+        expectedStatus: 500,
+        expectedCode: "run_start_failed",
+        expectedMessage: "failed reading [path]",
+      },
+    ];
+    for (const entry of cases) {
+      const { handler } = build({ runError: entry.runError });
+      const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+      await assert.rejects(
+        async () => route.handler(context(route.params, { content: "hi" })),
+        (error: unknown) =>
+          error instanceof HttpError &&
+          error.status === entry.expectedStatus &&
+          error.code === entry.expectedCode &&
+          (entry.expectedMessage === undefined ||
+            error.message === entry.expectedMessage),
+        entry.label
+      );
+    }
+
+    let releaseRun!: () => void;
+    const { handler } = build({
+      runImpl: async (input) => {
+        const onAccepted = input["onAccepted"] as
+          | ((info: { turnId: string; runId: string }) => void)
+          | undefined;
+        onAccepted?.({ turnId: "t1", runId: "r1" });
+        await new Promise<void>((resolve) => {
+          releaseRun = resolve;
+        });
+        return { status: "completed" };
+      },
+    });
+    const route = handler("POST", "/api/v1/sessions/:sessionKey/messages");
+    const response = await route.handler(
+      context(route.params, { content: "hi" })
+    );
+    assert.equal(response.status, 202);
+    releaseRun();
   });
 
   it("delivers operator messages as user_input Runs", async () => {

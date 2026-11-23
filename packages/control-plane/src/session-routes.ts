@@ -438,21 +438,61 @@ export function createSessionRoutes(
         const body = objectBody(context.body);
         const content = requiredString(body["content"], "content");
         const port = await requireLive(sessionKey);
-        const status = await port.runtime.getSessionStatus(port.sessionId);
-        if (status.activeRun !== undefined) {
-          throw new HttpError(
+        const runActiveError = (): HttpError =>
+          new HttpError(
             409,
             "run_active",
             "the session is already running a Run"
           );
+        const status = await port.runtime.getSessionStatus(port.sessionId);
+        if (status.activeRun !== undefined) {
+          throw runActiveError();
         }
         const annotation = `[operator_message] ${content}`;
+        let settleAccepted!: () => void;
+        let rejectAccepted!: (error: unknown) => void;
+        const accepted = new Promise<void>((resolve, reject) => {
+          settleAccepted = resolve;
+          rejectAccepted = reject;
+        });
+        // Wait for this specific Run to be accepted by MindRuntime (via
+        // `onAccepted`) or fail pre-acceptance (`session_busy` / startup error)
+        // instead of polling `activeRun`, which could belong to a concurrent
+        // wakeup Run.
         void port.runtime
           .run({
             sessionId: port.sessionId,
             trigger: { type: "user_input", content: annotation },
+            onAccepted() {
+              settleAccepted();
+            },
           })
-          .catch(() => undefined);
+          .then(
+            () => {
+              settleAccepted();
+            },
+            (error: unknown) => {
+              rejectAccepted(error);
+            }
+          );
+        try {
+          await accepted;
+        } catch (error) {
+          const code =
+            typeof error === "object" && error !== null && "code" in error
+              ? String((error as { code?: unknown }).code)
+              : "";
+          if (code === "session_busy") {
+            throw runActiveError();
+          }
+          const rawMessage =
+            error instanceof Error ? error.message : String(error);
+          throw new HttpError(
+            500,
+            "run_start_failed",
+            sanitizeOperatorError(rawMessage) ?? "run failed to start"
+          );
+        }
         return {
           status: 202,
           body: {
