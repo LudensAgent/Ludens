@@ -1552,3 +1552,26 @@ test("selection is deterministic for identical inputs", () => {
 
   assert.deepEqual(selectContext(input), selectContext(input));
 });
+
+test("selection distinguishes running executions from unconfirmed unknown executions", () => {
+  const result = selectContext(
+    request({
+      activeExecutions: [
+        { externalExecutionId: "exec_live", status: "running", capability: "move" },
+        { externalExecutionId: "exec_stale", status: "unknown", capability: "place" },
+      ],
+    })
+  );
+  const runningEntry = result.dynamicEntries.find(
+    (entry) => entry.id === "execution:exec_live"
+  );
+  const unknownEntry = result.dynamicEntries.find(
+    (entry) => entry.id === "execution:exec_stale"
+  );
+  assert.ok(runningEntry !== undefined);
+  assert.equal(runningEntry.title, "External execution");
+  assert.match(runningEntry.content, /External execution exec_live is running\./);
+  assert.ok(unknownEntry !== undefined);
+  assert.equal(unknownEntry.title, "Unconfirmed execution (not active)");
+  assert.match(unknownEntry.content, /is unknown \(not confirmed running/);
+});

@@ -1138,3 +1138,101 @@ test("Run input and Session admission are validated before a Turn", async (t) =>
 
   await runtime.closeSession(session.id);
 });
+
+test("repeated consecutive skill execution failures in fast mode escalate to deliberate and reset after deliberate completes", async (t) => {
+  let skillCalls = 0;
+  let shouldSucceed = false;
+  const skillTool = testTool({
+    name: "skill__execute",
+    handler: async () => {
+      skillCalls += 1;
+      if (shouldSucceed) {
+        return {
+          status: "completed" as const,
+          content: "ok",
+          metadata: {
+            toolName: "skill__execute",
+            executionStatus: "completed",
+            externalExecutionId: `exec_${skillCalls}`,
+          },
+        };
+      }
+      return {
+        status: "failed" as const,
+        content: "failed",
+        metadata: {
+          toolName: "skill__execute",
+          executionStatus: "failed",
+          externalExecutionId: `exec_${skillCalls}`,
+        },
+      };
+    },
+  });
+
+  const provider = createFakeProvider([
+    // Run 1 (fast): skill fails (#1)
+    toolResponse([{ id: "c1", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 1"),
+    // Run 2 (fast): skill fails (#2)
+    toolResponse([{ id: "c2", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 2"),
+    // Run 3 (fast): skill succeeds -> resets streak!
+    toolResponse([{ id: "c3", name: "skill__execute", arguments: {} }]),
+    textResponse("ok 3"),
+    // Run 4 (fast): should stay fast because streak was reset; skill fails (#1)
+    toolResponse([{ id: "c4", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 4"),
+    // Run 5 (fast): skill fails (#2)
+    toolResponse([{ id: "c5", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 5"),
+    // Run 6 (fast): skill fails (#3)
+    toolResponse([{ id: "c6", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 6"),
+    // Run 7: 3 consecutive execution failures -> escalates to deliberate!
+    textResponse("replanning in deliberate"),
+    // Run 8: deliberate phase completed -> de-escalates to fast without re-escalating on old failures!
+    textResponse("back to fast"),
+  ]);
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: { initial: [skillTool] },
+    reasoning: {
+      modeDefaults: (trigger) =>
+        trigger.type === "execution_failed"
+          ? { mode: "fast", reason: "default fast", source: "event" }
+          : { mode: "fast", reason: "default fast", source: "runtime" },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_exec_failure_escalation",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "1" } });
+  await runtime.run({ trigger: { type: "user_input", content: "2" } });
+  shouldSucceed = true;
+  await runtime.run({ trigger: { type: "user_input", content: "3" } });
+  shouldSucceed = false;
+  await runtime.run({ trigger: { type: "user_input", content: "4" } });
+  await runtime.run({ trigger: { type: "user_input", content: "5" } });
+  await runtime.run({ trigger: { type: "user_input", content: "6" } });
+  await runtime.run({
+    trigger: {
+      type: "execution_failed",
+      externalExecutionId: "exec_6",
+      error: "blocked",
+    },
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "8" },
+  });
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.deepEqual(
+    records.runs.map((run) => run.reasoningMode),
+    ["fast", "fast", "fast", "fast", "fast", "fast", "deliberate", "fast"]
+  );
+  await runtime.closeSession(session.id);
+});
