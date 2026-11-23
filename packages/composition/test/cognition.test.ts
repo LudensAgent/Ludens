@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { createCognitionLayer } from "@ludens/composition/cognition";
+import {
+  createCognitionLayer,
+  createFileSpatialBlueprintStore,
+} from "@ludens/composition/cognition";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import { deriveEnvironmentBindingId } from "@ludens/composition/events";
 import {
@@ -866,6 +869,79 @@ describe("createCognitionLayer", () => {
       await host.shutdown();
       await stores.close();
       await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("persists spatial blueprints fail-closed and preserves cache on write failure", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-bp-store-"));
+    try {
+      const storePath = join(dir, "spatial-blueprints.json");
+      const storeA = createFileSpatialBlueprintStore(storePath);
+      assert.deepEqual(await storeA.list(), []);
+
+      const record = {
+        blueprintId: "frame-1",
+        revision: 1,
+        title: "Frame",
+        bounds: { min: { x: 0, y: 0, z: 0 }, max: { x: 1, y: 0, z: 0 } },
+        cells: [
+          { x: 0, y: 0, z: 0, expect: "mat_a" },
+          { x: 1, y: 0, z: 0, expect: "empty" },
+        ],
+        solidCount: 1,
+        emptyCount: 1,
+        countsByExpect: { mat_a: 1, empty: 1 },
+        updatedAt: 100,
+      };
+      await storeA.save(record);
+
+      // Fresh instance reloads persisted record from disk.
+      const storeB = createFileSpatialBlueprintStore(storePath);
+      const reloaded = await storeB.get("frame-1");
+      assert.deepEqual(reloaded, record);
+      assert.equal(await storeB.delete("frame-1"), true);
+      assert.equal(await storeB.delete("frame-1"), false);
+      assert.equal(await storeB.get("frame-1"), null);
+
+      // Corrupt root shape fails closed instead of silently returning [].
+      const corruptPath = join(dir, "corrupt.json");
+      await writeFile(corruptPath, JSON.stringify({ wrong: true }), "utf8");
+      const corruptStore = createFileSpatialBlueprintStore(corruptPath);
+      await assert.rejects(() => corruptStore.list(), /corrupt spatial blueprint store/);
+
+      // Malformed record fails closed.
+      const badRecPath = join(dir, "bad-record.json");
+      await writeFile(
+        badRecPath,
+        JSON.stringify({ version: 1, records: [{ blueprintId: "x" }] }),
+        "utf8"
+      );
+      const badRecStore = createFileSpatialBlueprintStore(badRecPath);
+      await assert.rejects(() => badRecStore.list(), /records\[0\]/);
+
+      // Concurrent saves serialize cleanly without lost updates.
+      const recordB = { ...record, blueprintId: "frame-2", title: "Frame 2" };
+      const concurrentPath = join(dir, "concurrent.json");
+      const concurrentStore = createFileSpatialBlueprintStore(concurrentPath);
+      await Promise.all([
+        concurrentStore.save(record),
+        concurrentStore.save(recordB),
+      ]);
+      const reloadedConcurrent = createFileSpatialBlueprintStore(concurrentPath);
+      assert.deepEqual(
+        (await reloadedConcurrent.list()).map((entry) => entry.blueprintId),
+        ["frame-1", "frame-2"]
+      );
+
+      // Failed disk write leaves in-memory cache unchanged (no cache/disk divergence).
+      const writablePath = join(dir, "sub", "bp.json");
+      const storeC = createFileSpatialBlueprintStore(writablePath);
+      assert.deepEqual(await storeC.list(), []);
+      await mkdir(writablePath, { recursive: true });
+      await assert.rejects(() => storeC.save(record));
+      assert.equal(await storeC.get("frame-1"), null);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

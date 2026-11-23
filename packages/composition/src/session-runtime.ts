@@ -792,13 +792,13 @@ export async function createSessionRuntime(
     manifest: {
       id: "workspace-planning",
       version: "1.0.0",
-      title: "Workspace planning",
+      title: "Workspace and spatial blueprint planning",
       description:
-        "Maintain active goal, incremental checklist, reusable anchors, resource needs, and temporary detours via context__workspace.",
-      tags: ["context", "workspace", "planning"],
-      toolNames: ["context__workspace"],
+        "Maintain active goal, checklist, anchors, resource needs, and temporary detours via context__workspace; declare 3D target blueprints (solid targets vs required-\"empty\" openings) and reconcile them against observed world cells via blueprint__plan.",
+      tags: ["context", "workspace", "planning", "blueprint"],
+      toolNames: ["context__workspace", "blueprint__plan"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming.",
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For multi-cell structures or layouts, call blueprint__plan(operation:\"define\") with exact integer cells (use expect:\"empty\" for required openings/clearances) and blueprint__plan(operation:\"reconcile\") with observed cells to see matched, missing (bottom-up Y order), misplaced, and unobserved cells.",
       documents: [],
     },
     documents: [],
@@ -828,9 +828,9 @@ export async function createSessionRuntime(
       // or reflex succeeds without hitting the 8k default cap.
       preloadedPackageIds,
       limits: {
-        maxGuidanceTokens: 2_400,
+        maxGuidanceTokens: 2_800,
         maxQuickGuideChars: 6_000,
-        maxSchemaTokens: 20_000,
+        maxSchemaTokens: 24_000,
       },
       residentToolNames: [
         "skill__execute",

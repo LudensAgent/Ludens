@@ -66,6 +66,7 @@ import {
   assertSafePathSegment,
 } from "@ludens/composition/stores";
 import {
+  createBlueprintTools,
   createCognitiveAnalysisPort,
   createCognitiveResourceProvider,
   createCognitiveTools,
@@ -78,10 +79,14 @@ import {
   createSpatialResourceProvider,
   createWorldStateResourceProvider,
   mapL3SpatialWorldBinding,
+  parseSpatialBlueprintRecord,
   type L3SpatialEnvironmentIdentity,
   type LearningEvidenceReader,
+  type SpatialBlueprintRecord,
+  type SpatialBlueprintStore,
   type WorldSelfSubject,
 } from "@ludens/core/extensions";
+import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import type { ContextPorts } from "@ludens/core/context";
 import type {
   OfflineSinceResolver,
@@ -630,16 +635,128 @@ export async function createCognitionLayer(
     clock,
   });
   const cognitiveTools = createCognitiveTools({ port: analysisPort });
+  const blueprintStore = createFileSpatialBlueprintStore(
+    join(
+      options.dataDir,
+      "profiles",
+      profileId,
+      "cognitive",
+      partition,
+      "spatial-blueprints.json"
+    )
+  );
+  const blueprintTools = createBlueprintTools({
+    store: blueprintStore,
+    clock,
+  });
 
   return {
     contextPorts,
     providers,
-    tools: [...cognitiveTools, ...learningTools],
+    tools: [...cognitiveTools, ...blueprintTools, ...learningTools],
     cognitiveStore,
     memoryProvider: memory,
     knowledgeProvider: knowledge,
     ...(worldProvider === undefined ? {} : { worldProvider }),
     evidence,
+  };
+}
+
+export function createFileSpatialBlueprintStore(
+  filePath: string
+): SpatialBlueprintStore {
+  let cache: Map<string, SpatialBlueprintRecord> | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const load = async (): Promise<Map<string, SpatialBlueprintRecord>> => {
+    if (cache !== null) {
+      return cache;
+    }
+    const raw = await readJsonFile(filePath);
+    const map = new Map<string, SpatialBlueprintRecord>();
+    if (raw !== undefined) {
+      if (
+        typeof raw !== "object" ||
+        raw === null ||
+        Array.isArray(raw) ||
+        !("records" in raw) ||
+        !Array.isArray((raw as { records?: unknown }).records)
+      ) {
+        throw new Error(
+          "corrupt spatial blueprint store: expected an object with a records array"
+        );
+      }
+      const records = (raw as { records: unknown[] }).records;
+      for (let index = 0; index < records.length; index += 1) {
+        const parsed = parseSpatialBlueprintRecord(
+          records[index],
+          `records[${index}]`
+        );
+        map.set(parsed.blueprintId, parsed);
+      }
+    }
+    cache = map;
+    return map;
+  };
+
+  const serializeMutation = <T>(work: () => Promise<T>): Promise<T> => {
+    const next = writeChain.then(work);
+    writeChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+
+  const persist = async (
+    nextMap: Map<string, SpatialBlueprintRecord>
+  ): Promise<void> => {
+    const payload = {
+      version: 1,
+      records: [...nextMap.values()].sort((left, right) =>
+        left.blueprintId.localeCompare(right.blueprintId)
+      ),
+    };
+    await writeJsonAtomic(filePath, payload);
+  };
+
+  return {
+    async get(blueprintId) {
+      await writeChain;
+      const map = await load();
+      return map.get(blueprintId) ?? null;
+    },
+    async list() {
+      await writeChain;
+      const map = await load();
+      return [...map.values()].sort((left, right) =>
+        left.blueprintId.localeCompare(right.blueprintId)
+      );
+    },
+    save(record) {
+      return serializeMutation(async () => {
+        const map = await load();
+        const nextMap = new Map(map);
+        nextMap.set(record.blueprintId, record);
+        // Persist before committing to the in-memory cache so a failed disk
+        // write never causes cache/disk divergence.
+        await persist(nextMap);
+        cache = nextMap;
+      });
+    },
+    delete(blueprintId) {
+      return serializeMutation(async () => {
+        const map = await load();
+        if (!map.has(blueprintId)) {
+          return false;
+        }
+        const nextMap = new Map(map);
+        nextMap.delete(blueprintId);
+        await persist(nextMap);
+        cache = nextMap;
+        return true;
+      });
+    },
   };
 }
 

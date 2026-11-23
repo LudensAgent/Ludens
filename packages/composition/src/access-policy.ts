@@ -4,6 +4,7 @@
  */
 
 import {
+  BLUEPRINT_TOOL_NAMES,
   COGNITIVE_TOOL_NAMES,
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions";
@@ -34,6 +35,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_CANCEL_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
   SKILL_MANAGE_TOOL_NAME,
+  BLUEPRINT_TOOL_NAMES.plan,
   COGNITIVE_TOOL_NAMES.analyze,
   LEARNING_TOOL_NAMES.propose,
   LEARNING_TOOL_NAMES.review,
