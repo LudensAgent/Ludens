@@ -21,6 +21,7 @@ export * from "@ludens/core/extensions/cognitive-resource-provider.ts";
 export * from "@ludens/core/extensions/cognitive-invocation.ts";
 export * from "@ludens/core/extensions/cognitive-analysis.ts";
 export * from "@ludens/core/extensions/cognitive-tools.ts";
+export * from "@ludens/core/extensions/blueprint-tools.ts";
 export * from "@ludens/core/extensions/learning-evidence.ts";
 export * from "@ludens/core/extensions/learning-tools.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
