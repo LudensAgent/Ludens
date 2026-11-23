@@ -1622,4 +1622,53 @@ describe("Session Driver", () => {
       await fx.cleanup();
     }
   });
+
+  it("also surfaces factual autonomous-session context when a workspace is suspended", async () => {
+    const fx = await fixture();
+    try {
+      await started(
+        fx,
+        spec({
+          brief: { goal: { description: "Find resources." } },
+          driver: {
+            idleHeartbeatSeconds: 2,
+            maxIdleHeartbeatSeconds: 300,
+            modeDefaults: { first_run: "deliberate", idle_heartbeat: "fast" },
+          },
+        })
+      );
+      const originalWorkspace = fx.service.workspace?.bind(fx.service);
+      assert.ok(originalWorkspace);
+      fx.service.workspace = async (sessionKey) => {
+        const ws = await originalWorkspace(sessionKey);
+        return ws === null ? null : { ...ws, lifecycle: "suspended" };
+      };
+      await fx.driver.start("session-1");
+      assert.equal(fx.requests.length, 1);
+
+      // 1st idle heartbeat at +2s (suspended uses base interval, not fast 3s follow-up).
+      fx.now.value += 2_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 2);
+
+      // 2nd consecutive idle heartbeat (+4s): surfaces factual suspended-workspace context.
+      fx.now.value += 4_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 3);
+      const facts = heartbeatFacts(fx, 2);
+      assert.equal(facts.workspaceLifecycle, "suspended");
+      assert.equal(facts.operatorInputPending, false);
+      for (const forbidden of ["goal", "should", "try", "next"]) {
+        assert.equal(JSON.stringify(facts).includes(forbidden), false, forbidden);
+      }
+
+      // 3rd consecutive idle heartbeat (+8s): escalates to deliberate mode.
+      fx.now.value += 8_000;
+      await fx.driver.tick("session-1");
+      assert.equal(fx.requests.length, 4);
+      assert.equal(fx.requests[3]?.model, "deliberate-model");
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });
