@@ -1378,6 +1378,10 @@ test("searchRank excludes non-exact namespace substrings and ranks multi-term qu
       ref: { namespace: "minecraft.java", skillId: "wood.harvest", version: "0.1.0", contentHash: hash },
       description: "Gather lumber.",
     },
+    {
+      ref: { namespace: "minecraft.java", skillId: "item.use_hold", version: "0.1.0", contentHash: hash },
+      description: "Continuously hold to eat food, drink potion, or draw a bow.",
+    },
   ] as const;
 
   const ranked = (query: string): string[] =>
@@ -1396,7 +1400,7 @@ test("searchRank excludes non-exact namespace substrings and ranks multi-term qu
     {
       name: "exact namespace still matches the full namespace at rank 2",
       query: "minecraft.java",
-      expected: ["anvil.operate", "block.mine", "block.place", "move.step", "wood.harvest", "x"],
+      expected: ["anvil.operate", "block.mine", "block.place", "item.use_hold", "move.step", "wood.harvest", "x"],
     },
     {
       name: "multi-term query ranks full skillId match first",
@@ -1422,6 +1426,16 @@ test("searchRank excludes non-exact namespace substrings and ranks multi-term qu
       name: "single-character skillId does not earn fullSkillIdMatch bonus in tier 5 fallback",
       query: "x harvest zzz",
       expected: ["wood.harvest", "x"],
+    },
+    {
+      name: "3-4 char meaningful description tokens match in mixed multi-term queries",
+      query: "eat 进食 吃东西 consume",
+      expected: ["item.use_hold"],
+    },
+    {
+      name: "3-4 char description stopwords are ignored in tier 5 fallback",
+      query: "with for zzz",
+      expected: [],
     },
   ];
 

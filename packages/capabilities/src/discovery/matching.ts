@@ -48,7 +48,15 @@ export interface SearchableSkill {
   readonly description: string;
 }
 
-const MIN_DESCRIPTION_FALLBACK_TOKEN = 5;
+const MIN_DESCRIPTION_FALLBACK_TOKEN = 3;
+const DESCRIPTION_FALLBACK_STOPWORDS: ReadonlySet<string> = new Set([
+  "all", "also", "and", "are", "been", "both", "but", "can", "does", "each",
+  "for", "from", "had", "has", "have", "her", "his", "how", "into", "its",
+  "may", "more", "most", "must", "new", "not", "now", "old", "one", "only",
+  "onto", "our", "out", "per", "some", "such", "than", "that", "the", "them",
+  "then", "they", "this", "too", "two", "used", "via", "was", "were", "what",
+  "when", "who", "will", "with", "without", "you", "your",
+]);
 
 interface TierRankInput {
   readonly tier: 3 | 4 | 5;
@@ -75,8 +83,8 @@ function tierRank(input: TierRankInput): number {
  * - 2: exact `namespace`
  * - [3, 3.5]: every query token matches a complete `skillId` or description token
  * - [4, 4.5]: substring or all-token substring match in `skillId` + description
- * - [5, 5.5]: partial token fallback (`skillId` token >= 2 chars or description
- *   token >= 5 chars)
+ * - [5, 5.5]: partial token fallback (`skillId` token >= 2 chars or non-stopword
+ *   description token >= 3 chars)
  *
  * Non-exact namespace substrings are intentionally excluded from ranks 3-5 so
  * a word such as "mine" does not match every Skill in a "mineworld.game"
@@ -148,6 +156,12 @@ export function searchRank(
     });
   }
 
+  const standaloneWords = new Set(
+    normalizedQuery
+      .split(/\s+/)
+      .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+      .filter((word) => word.length > 0 && /^[\p{L}\p{N}]+$/u.test(word)),
+  );
   let fallbackIdHits = 0;
   let fallbackMatchedHits = 0;
   for (const token of queryTokens) {
@@ -156,7 +170,10 @@ export function searchRank(
     }
     const inId = skillIdTokens.has(token);
     const inDescription =
-      token.length >= MIN_DESCRIPTION_FALLBACK_TOKEN &&
+      !DESCRIPTION_FALLBACK_STOPWORDS.has(token) &&
+      (token.length >= 5 ||
+        (token.length >= MIN_DESCRIPTION_FALLBACK_TOKEN &&
+          standaloneWords.has(token))) &&
       descriptionTokens.has(token);
     if (inId) {
       fallbackIdHits += 1;
