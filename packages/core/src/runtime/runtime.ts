@@ -586,6 +586,7 @@ const CONTEXT_PORT_SOURCES = [
   "memory",
   "knowledge",
   "worldState",
+  "spatial",
   "cognitive",
   "capability",
 ] as const satisfies readonly (keyof ContextPorts)[];
@@ -594,6 +595,7 @@ const CONTEXT_PORT_METHODS = {
   memory: ["search"],
   knowledge: ["search"],
   worldState: ["getCurrentState"],
+  spatial: ["overview"],
   cognitive: ["query"],
   capability: ["search"],
 } as const satisfies ContextPortRequirements;
@@ -602,6 +604,7 @@ const CONTEXT_PORT_OPTIONAL_METHODS = {
   memory: [],
   knowledge: ["read"],
   worldState: [],
+  spatial: [],
   cognitive: [],
   capability: ["read"],
 } as const satisfies ContextPortRequirements;
@@ -1513,12 +1516,14 @@ function mergeContextPorts(
   const memory = adapter.memory ?? caller.memory;
   const knowledge = adapter.knowledge ?? caller.knowledge;
   const worldState = adapter.worldState ?? caller.worldState;
+  const spatial = adapter.spatial ?? caller.spatial;
   const cognitive = adapter.cognitive ?? caller.cognitive;
   const capability = adapter.capability ?? caller.capability;
   return {
     ...(memory === undefined ? {} : { memory }),
     ...(knowledge === undefined ? {} : { knowledge }),
     ...(worldState === undefined ? {} : { worldState }),
+    ...(spatial === undefined ? {} : { spatial }),
     ...(cognitive === undefined ? {} : { cognitive }),
     ...(capability === undefined ? {} : { capability }),
   };
@@ -2961,6 +2966,7 @@ export function createMindRuntimeInst(
   const memory = sourcePorts?.memory;
   const knowledge = sourcePorts?.knowledge;
   const worldState = sourcePorts?.worldState;
+  const spatial = sourcePorts?.spatial;
   const cognitive = sourcePorts?.cognitive;
   const capability = sourcePorts?.capability;
   const pinnedPorts: ContextPorts | undefined =
@@ -2986,6 +2992,13 @@ export function createMindRuntimeInst(
                 worldState: {
                   getCurrentState:
                     worldState.getCurrentState.bind(worldState),
+                },
+              }),
+          ...(spatial === undefined
+            ? {}
+            : {
+                spatial: {
+                  overview: spatial.overview.bind(spatial),
                 },
               }),
           ...(cognitive === undefined

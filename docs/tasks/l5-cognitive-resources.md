@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 阶段 | L5.1 / L5.2 / L5.3 --- Memory、Knowledge、World Model（L5.0 已 Complete/Accepted） |
-| 当前批次 | L5.1 Complete / Memory API Frozen；L5.2 Complete / Knowledge API Frozen；L5.3 Complete / World API Frozen |
+| 阶段 | L5.1–L5.4 Complete / API Frozen；L5.5 S1–S5、V3-B1–B6、C1–C4 Complete；L5.5 Final Acceptance & API Freeze 完成（生产持久化、真实 L4/L6/Adapter E2E 仍 Deferred） |
+| 当前批次 | L5.0–L5.4 Complete；L5.5 S1–S5、V3-B1–B6、C1–C4 Complete；Final Acceptance 完成 |
 | 分支 | `dev/cognitive-resources` |
-| 基线提交 | `938d123864031334da9e12a52008ff14822c36e8`（L5.0-G docs） |
-| 最后更新 | 2026-11-17，Asia/Shanghai |
+| 基线提交 | `ff8200450df94ceadf16f86e474dbe53d6af7f0f`（L5.4 post-freeze audit closure docs） |
+| 最后更新 | 2026-11-18，Asia/Shanghai |
 | 唯一进度入口 | 本文件 |
 
 本文件是 L5 的唯一进度、问题、验收与证据入口。`ops/` 下的实施指引
@@ -1544,3 +1544,1432 @@ backend 98.72% / 98.39% / 100%，composition 100% / 99.50% / 100%。
 | Deferred | W53-28 source gap、W53-30 migration（v2 时）、W53-40 real Adapter E2E、跨 batch 聚合/压缩、P7/P3 新增 read；W53-35 仅接线约束 |
 | codebase-design | PASS（W1 公共合同面 + W5 Core 边界）；唯一 blocking 为未使用的 `listTrackedSubjects`，已在 `9f4009b` 移除并 delta PASS；barrel 收窄与 read-cost 文档完成 |
 | Docs commit | 最终 docs commit（ADR 0023、README、本台账） |
+
+## L5.4 Spatial Cognition
+
+> 本文件是 L5.4 的唯一进度入口。实施依据：
+> `ops/cognitive-resources/ludens-l5-4-spatial-cognition-complete-implementation-guide-zh.md`（本地执行参考，gitignore）、
+> `docs/architecture/l5-cognitive-information-resources.md` 第 11 章、
+> `docs/architecture/l5-spatial-cognition.md`（V3 附录 A）、L3 合同与 ADR 0024。
+
+### L5.4 Baseline（2026-11-18，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| `git status --short` | 无输出（主 worktree `E:\LudensAgent\Ludens` 的 `packages/execution` 未提交修改属于其他任务，本任务不读取、不修改、不提交） |
+| `git branch --show-current` | `dev/cognitive-resources` |
+| `git rev-parse HEAD` | `00ab589d4542de82f442817e026b9b981f58df1a` |
+| `git rev-parse origin/dev/cognitive-resources` | `00ab589d4542de82f442817e026b9b981f58df1a`（一致） |
+| L5.1/L5.2/L5.3 冻结提交 | 均在历史中（`18885f3`、`4bbf653`、`9f4009b` 等） |
+| `node --version` / `npm --version` | `v24.14.1` / `10.9.0` |
+| `@ludens/cognitive-resources` 依赖 | 无 Core / L6 / Adapter SDK 依赖；`CONTRACT_VERSION` 0.2.0 |
+| `curio-minecraft-3d-memory` | 用户提供路径 `D:\Repos\curio-minecraft-3d-memory`；实际 `HEAD = 2fab1c7ee98191a2f81a7a19a138ddec7f9681f3`，`git status --short` 无输出，与实施指引静态核对基线一致。已核对 `VoxelMap.sectionAt` 返回副本、`sectionRef` 禁止跨 await/写入持有、`subscribeChanges` 同步投递、`beginSession()` 注释与函数体差异。S1 未运行真实 Adapter E2E；证据等级为 Contract / Fake / Core sectioned-voxel fixture。 |
+
+### L5.4 Problem / Root Cause / Plan
+
+- **问题**：L5 已具备 Memory/Knowledge/World Model，但缺少跨游戏空间认知：无法统一消费 2D、
+  分层、高度场、3D 体素、原生几何与纯拓扑事实，也无法区分已知空、未知、未驻留、读取失败与预算截断。
+- **根因**：不存在只读 `SpatialFactsPort` 合同、空间作用域/Frame 身份、局部几何/拓扑内核、
+  多尺度组织、增量失效、空间身份与领域解释；直接新增游戏特化逻辑会违反 L5.4 跨游戏边界。
+- **方案**：按 S1→S4 串行交付；Adapter/原生后端保留原始空间事实，L5.4 只做有界读取与组织；
+  Core 负责可信 L3 身份映射；不建立第二张地图、不执行动作、不新增 Context Engine/Event Bus。
+
+### L5.4 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| S1 | Contracts / SpatialFactsPort / Facts Bridge / Fake Providers（2D、分层、纯拓扑） | Complete（R3 Standards/Spec PASS；commit 见 S1 Record） |
+| S2 | Local Geometry / Topology / Projection / Sparse Interface Graph | Not Started |
+| S3 | Multi-scale Organization / Incremental Invalidation / Identity / History | Not Started |
+| S4 | Knowledge Interpretation / Optional Visual Evidence / Core / L7 / E2E | Not Started |
+| Final | Benchmark / Review / API Freeze | Not Started |
+
+### L5.4 Acceptance (target)
+
+对应实施指引 §6.8、§7.9、§8.9、§9.10 与 §16。每批记录实际测试命令、exit code、
+测试计数、覆盖率、Review 轮次、修复项、commit SHA、Deferred 与证据等级。
+
+#### S1 Exit Criteria
+
+- [x] 2D / 分层 / 3D / 纯拓扑合同不依赖 Vec3；
+- [x] World / Space / Frame / generation 隔离正确；
+- [x] `SpatialFactsPort` 有界、只读、可验证版本；
+- [x] 区分已观察空、未知、未驻留、读取失败、预算未扫描、能力不支持；
+- [x] Bridge 不泄漏 Adapter 内部类型；
+- [x] L5 不依赖 Core / Adapter SDK；
+- [x] Lease、取消、关闭能释放资源（bridge 无长期句柄；subscription close、Lease finally 释放）；
+- [x] 至少三个 Fake Provider 通过同一合同测试；
+- [x] 建立快照字节、元素、延迟和版本冲突基线；
+- [x] ADR、README、唯一台账更新（docs 随最终提交）；
+- [x] S1 Review PASS 并提交。
+
+### S1 Implementation Record
+
+| 文件 | 变更 |
+|---|---|
+| `packages/cognitive-resources/src/spatial/contracts/identity.ts` | `SpatialScope`/`SpatialWorldBinding`/`SpatialFrame`/representation/coverage/dependency/read target/work limits；可信绑定严格比较；`sourceEpoch ≠ generation` |
+| `.../contracts/facts.ts` | 只读 `SpatialFactsPort`、能力描述、有界 read/validate/subscribe、元素/分区/接口/快照状态、固定上限 |
+| `.../contracts/projection.ts` | `SpatialProjection`/`SpatialEntity`/`SpatialAssessment`、几何/拓扑/组织/解释视图、关系与信息需求 |
+| `.../contracts/query.ts` | `overview`/`inspect`/`relate`/`compare`/`interpret` 判别联合、结果/工作统计、Provider 身份 |
+| `.../validation.ts` | 作用域/Frame/边界/预算/查询/输出快照/能力/诊断的运行时 parser；未知字段拒绝；上限校验 |
+| `.../facts/bridge.ts` | 可信作用域复核、元素/分区/字节/期限/并发准入、取消映射、输出校验、变更批次隔离、`deriveSpatialReadLimits` |
+| `packages/core/src/extensions/spatial-facts-bridge.ts` | L3 身份映射（显式 generation fail closed）；`SectionedVoxelSource` 通用体素桥接：有界 Section+halo、Lease 内同步复制、释放后分析、未驻留/不可读/缺失分离、版本校验与变更映射 |
+| `packages/cognitive-resources/test/spatial-*` | 2D、分层、纯拓扑 Fake Provider；合同/边界/取消/并发/订阅/覆盖率测试 |
+| `packages/core/test/extensions/spatial-facts-bridge.test.ts` | 身份映射、快照复制与 Lease 释放、状态区分、预算截断、版本校验、L5 组合 |
+| `packages/core/test/extensions/cognitive-resource-dependency.test.ts` | 允许新增 `./spatial` 公共导出并继续执行 L5→Core 依赖 fence |
+
+语义决定：
+
+- `SpatialWorkLimits` / `SPATIAL_FACTS_LIMITS` 对元素、分区、图、字节、模型调用、期限、
+  并发与队列设定上限；token 为不透明字符串。
+- `SpatialCoverage` 分别计数 `empty`、`occupied`、`present`、`unknown`、`not-resident`、
+  `unreadable`、`unscanned`；缺口带原因。`present` 用于纯拓扑节点，不伪造 occupancy。
+- Bridge 的超时通过 `Promise.race` 强制执行；取消为协作式，非协作后端仍受期限约束，
+  不声称硬取消。队列满返回 `provider_degraded`。
+- 严格比较可选身份字段：scope 不得省略 binding 声明的 `adapterId`/`packageId`/
+  `environmentBindingId`/`environmentRevision`，也不得自行添加。
+- L5 spatial 只 import 共享合同与自身公共入口；Core 单向依赖 L5 public API。
+
+验证（S1，R1 返修后）：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck`（四个 workspace） | 0 | capabilities/cognitive-resources/core/execution |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 286 tests pass |
+| `npm test --workspace @ludens/core` | 0 | 1823 tests pass |
+| `node --test --experimental-test-coverage spatial-facts + spatial-validation` | 0 | contracts 100/100/100；identity 100/100/100；validation 100/97.59/100；facts bridge 100/98.04/100 |
+| `node --test --experimental-test-coverage core spatial-facts-bridge` | 0 | 100/96.53/100 |
+
+覆盖率记录：新增 spatial 模块无未覆盖行/函数；未覆盖分支为防御性错误映射
+（`reclassifyProviderError` 的非域错误边、可选 identity/字段分支）与错误分类的
+互斥边；均只返回显式 `provider_invalid_result`/`unverifiable`，不会静默成功。
+Core `parseSectionId` 的非安全整数/空段边已由测试覆盖。分支覆盖率满足
+AGENTS §7.1 的 ≥95% 目标。
+
+S1-G 基线（本机实测，测试诊断记录，不是性能承诺）：固定网格窗口 16×16、
+`maxElements=256`、`maxPartitions=16`，单次读取 `elements=256`、
+`snapshot bytes=17071`、`elapsed≈0.74 ms`；同分区内容变更后 `validateRefs`
+返回 `changed`。元素/字节上限、图/队列/期限与版本冲突均在测试中验证。
+
+#### S1 Review Record（R1）
+
+| 轮次 | Skill/轴 | 结果 | 处理 |
+|---|---|---|---|
+| R1 | `code-review` Standards | CHANGES REQUESTED | 重复契约常量改为导入共享 keys；provider 输出中的共享 parser 错误重分类为 `provider_invalid_result`；异步 listener rejection 由 `onListenerError` 捕获；取消立即拒绝调用方并释放准入；`maxHops`/范围/条件/诊断上限；Core 版本证据比较；移除 Minecraft 默认值措辞；收紧 `parseSectionId`；curate `./spatial` barrel；移除 no-op 限时逻辑 |
+| R1 | `code-review` Spec | CHANGES REQUESTED | 增加 ADR S1-A 映射表；Frame transform 引用；`worldKey`/`gameId`/`sourceId` 映射与后端身份核对；`maxSectionWindow` 裁剪为 partial；coverage `complete/readExtent` 对未观察/未驻留/不可读不再声称完整；validateRefs 绑定 epoch/依赖身份；变更批次校验 sourceEpoch；`fields` 能力缺口；三后端共享 conformance 测试；S1 基线测量；生命周期 fixture；ADR 路径/证据等级修正 |
+
+非阻塞判断：S1 冻结了 S2–S4 的输出/查询形状（Projection/Entity/Assessment、
+五类 operation），但未实现任何几何、拓扑、组织、解释算法或身份合并行为。
+保留原因是 `SpatialCognitionProvider` 与结果 envelope 必须在 S1 形成稳定边界，
+否则 S2–S4 会反复破坏公共合同；该决定已在此记录，若架构负责人要求，可在 S2
+前拆分。
+
+Deferred：具体 Minecraft Adapter 的 `SectionedVoxelSource` 实现、真实后端
+E2E、`beginSession`/restore/TTL/pending-effect 的后端语义锁定（需真实适配器；
+S1 仅用 fixture 覆盖 load/unload、版本变化、迟到 epoch 与身份不匹配）、VLM、
+S2–S4 能力。证据等级：Contract / Fake / Core sectioned-voxel fixture。
+
+| R2 | `code-review` Standards | CHANGES REQUESTED | 仍存 dependency-kind 字面量重复；`parseSpatialOperationCapability` 经 `readUniqueOneOf` 抛 `invalid_input`；`parseDiagnostics` 未拒绝未知字段/未限 issues；Core change 映射忽略 `batch.spaceId`；bounds `frameRef` 未与 scope 校验。已全部修复并补测试 |
+| R2 | `code-review` Spec | CHANGES REQUESTED | Core voxel 分区/Section 窗口截断未写 `budget-truncated` gap；`unknown` 单元格与 `complete` 语义需说明；注释误称 bridge 自动校验依赖。已修复/改写 |
+| R3 | `code-review` Standards + Spec | PASS | R2 blocking 全部 RESOLVED；无新增阻塞；记录 1 项非阻塞观察（嵌套 diagnostics issue 字段复用）留作后续清理 |
+
+S1 提交：`4014ca46dfbacc22e5a3ce2473af6f83491a64c9`
+`feat(spatial): add cross-game spatial contracts and facts bridge`（16 code files；
+docs 按用户指示留待最终 docs commit）。
+
+## L5.4 V2 — General Spatial Cognition（修正推进）
+
+> 依据：`ops/cognitive-resources/ludens-l5-4-general-spatial-cognition-v2-implementation-guide-zh.md`（本地参考）。
+> V1 S1 提交 `4014ca4` 不改写历史；V1 S2 工作区实现先审计、再最小迁移。
+> 本文件继续作为唯一进度入口；docs 按用户指示在全部代码批次完成后一次性提交。
+
+### V2.0 现场基线（2026-11-18，Asia/Shanghai）
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| 分支 / HEAD | `dev/cognitive-resources` / `4014ca46dfbacc22e5a3ce2473af6f83491a64c9` |
+| V1 S1 | 已提交且已 Review PASS；历史不改写 |
+| V1 S2 | 工作区未提交：`analysis/{types,grid,topology,select}.ts`、`projection/build.ts`、`cache/projection-cache.ts`、`provider.ts`、两个测试文件；`contracts/projection.ts`、`index.ts`、`validation.ts`、fake providers、README、本台账有未提交修改 |
+| 主 worktree | `E:\LudensAgent\Ludens` 在 `dev/cability-system`，`packages/execution` 的未提交内容属于其他任务；本任务不读取、不修改、不提交 |
+| 依赖 / 测试 | 根 `node_modules` 已安装；`spatial-*` 现有 27 个 S2 测试通过；typecheck 通过 |
+
+### V2.1 V1→V2 迁移矩阵
+
+| 文件/模块 | 当前职责 | V2 目标职责 | 决定 | 理由 | 测试影响 |
+|---|---|---|---|---|---|
+| `spatial/contracts/identity.ts` | Scope/Frame/representation/coverage/dependency/limits/read target | 同上，对象读取改为显式 objects + geometryDetail；方向规范化常量 | **ADAPT** | 原合同已是判别式读取、无强制 AABB/分区；仅对象读取与方向需要表达原生语义 | 校验测试更新 |
+| `spatial/contracts/facts.ts` | 只读 Port、能力、快照、元素、接口 | 增加表示相关可选事实（height/bounds/nativeRef/nativeKind）、`geometry` 字段、`geometryPredicates`、显式 `connectionDirection` | **ADAPT** | 不引入通用体素模型；可选字段只由对应后端声明 | 合同测试更新 |
+| `spatial/contracts/projection.ts` | Projection/Entity/Assessment、四类视图、关系 | 增加 surface/object 摘要与 measurement 种类；连接方向允许 unknown | **ADAPT** | 公共结果按表示保留差异，不强迫统一存储布局 | 分析/投影测试更新 |
+| `spatial/contracts/query.ts` | 五个语义操作与结果 envelope | 保持 | **KEEP** | 已是少量语义入口，不暴露后端分区或动作 | 不变 |
+| `spatial/validation.ts` | 输入/输出运行时解析 | 覆盖新增字段与对象读取 | **ADAPT** | 保持未知字段拒绝与上限 | 新增用例 |
+| `spatial/facts/bridge.ts` | 有界读取/准入/版本验证/变更批次 | 保持；S3 接 dirty 与 close | **KEEP** | 不依赖具体游戏；读目标已判别式 | 不变 |
+| `core/extensions/spatial-facts-bridge.ts` | L3 身份 + 通用 sectioned-voxel 桥接样例 | 保持为 Core composition/Adapter 案例 | **KEEP** | 具体后端语义留在 Core/Adapter，不进入 L5 通用域 | 不变 |
+| `spatial/analysis/types.ts` | 分析输入/输出 | 增加算法选择结果与表示相关输出 | **ADAPT** | 分析器输出公共结果，不共享输入数组 | 分析测试 |
+| `spatial/analysis/grid.ts` | 2D/3D/分层共用网格内核 | 拆为 Grid2D / Voxel3D / Layered 专用 Analyzer，共用内部内核 | **ADAPT/REPLACE** | 不是所有表示都应经过同一入口；分层不得按平面坐标自动连接 | 分析测试重写/扩充 |
+| `spatial/analysis/topology.ts` | 纯拓扑直通 | 保持无坐标；方向仅取显式值，否则 unknown | **ADAPT** | 不得从条件文本猜测方向或把几何邻接当拓扑证明 | 测试更新 |
+| `spatial/analysis/select.ts` | 按 representation 选择，layered→grid，heightfield/native 拒绝 | 按 representation + capability + query + budget 选择；六种表示各有路径 | **REPLACE** | 消除 Grid-first fallback 与 unsupported 伪装 | 选择测试重写 |
+| `spatial/projection/build.ts` | 从分析结果构建 projection | 保持；S3 叠加 organization，S4 叠加 interpretation | **KEEP/ADAPT** | 只保存派生认知结果，不复制原始地图 | 测试更新 |
+| `spatial/cache/projection-cache.ts` | 有界 LRU + 依赖倒排 | 保持；接 dirty ticket/粗粒度代际 | **KEEP/ADAPT** | 缓存只缓存认知结果；复用前必须验证 | S3 测试 |
+| `spatial/provider.ts` | 语义查询/缓存/验证 | 能力驱动读取字段与选择器；增加 compare/interpret/organization | **ADAPT** | 不暴露后端分区；不产生动作 | 测试扩充 |
+| `test/spatial-fake-providers.ts` | 2D/分层/拓扑 Fake | 增加 heightfield / native geometry / voxel 场景；保留现有 | **ADAPT** | 四种以上真正不同的表示，避免同一网格模型换数据 | 新增/更新 |
+| `README.md` / `ADR 0025` / 本台账 | V1 描述 | V2 所有权、表示、迁移、证据等级 | **ADAPT** | 文档必须反映真实实现与限制 | — |
+
+### V2.2 关键决定
+
+- **D1** 保留 `readWindow` 方法名；读取形态由 `SpatialReadTarget` 判别（metric-window / topology-neighborhood / object）。纯拓扑与对象读取不需要 bounds，未强制 AABB。
+- **D2** 后端分区 ID 始终是不透明字符串；只有 `partition` 依赖与版本校验使用，不提升为语义空间实体。
+- **D3** `SpatialElementFact` 的 `height` / `bounds` / `nativeRef` / `nativeKind` 是表示相关可选事实，不是通用几何模型；对应 Analyzer 外不得解释它们。
+- **D4** 连接方向只接受后端显式 `connectionDirection`；不再从 `direction` 文本或 conditions 猜测。缺省为 `unknown`，不是 `bidirectional`。
+- **D5** `layered` 是多个独立 Space + 显式 transition；单次分析只读取一个层，绝不因平面坐标相同而跨层连接。
+- **D6** `heightfield` 只分析观测到的表面样本；不推断表面下方没有空间。
+- **D7** `native-geometry` 使用对象元素与可选 bounds；不栅格化、不转换体素。
+- **D8** Grid2D / Voxel3D 共用内部网格内核，但保持各自入口与算法版本；不存在通用 Voxel-first 转换入口。
+- **D9** Organization 只按证据与任务物化；不建立固定地图金字塔，不把后端分区当事务单元。
+- **D10** Semantic Entity 仅由显式注册行为创建；Projection/连通片不自动获得永久身份。
+- **D11** `interpret` 才允许 Knowledge-backed 解释；普通查询 0 模型调用；VLM 仅保留可选端口，未实现即明确 Deferred。
+- **D12** P3/P7 新增 `spatial` 来源时保持每来源单一生产者；不新建 Context Engine / ResourceService / Tool Registry。
+
+### V2.3 批次计划
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| V2-A | S1 合同迁移：表示相关事实、对象读取、方向语义、解析与校验 | Complete（R1 修复；代码与 B 合并提交） |
+| V2-B | S2 表示相关 Analyzer：Grid2D / Layered / Heightfield / Voxel3D / NativeGeometry / Topology、选择器、Provider 接线、跨表示合同测试 | Complete（R1/R2 修复；代码与 A 合并提交） |
+| V2-C | S3 多尺度 Organization、语义身份注册表、合并/拆分、Dirty Ticket/增量失效、compare/history | Complete（含 R2 修复） |
+| V2-D | S4 Knowledge-backed Interpretation、可选视觉端口、Core P3/P7、L7 渐进披露、跨表示验收 | Complete（确定性路径；VLM/真实 Adapter Deferred） |
+| V2-Final | Benchmark/重复稳定性、README/ADR/台账、API Freeze、最终 Review 与 docs commit | In Progress |
+
+### V2-A 实施记录（合同迁移）
+
+- `SpatialObjectTarget` 改为 `objects: ResourceRef[] + geometryDetail`，对象读取不再借用任意单 ref。
+- `SpatialElementFact` 新增 `height`、`bounds`、`nativeRef`、`nativeKind` 可选事实；`SPATIAL_FACT_FIELDS` 新增 `geometry`。
+- `SpatialOperationCapability` 新增可选 `geometryPredicates`，用于声明后端原生几何谓词。
+- `SpatialObservedInterface` 新增 `connectionDirection`；`SpatialConnectionDirection` 新增 `unknown`。
+- `SpatialGeometryView` 新增 `surfaces` / `objects` 与对应摘要类型；`SpatialMeasurementKind` 新增 `height` / `slope`。
+- 解析器拒绝空对象读取、未知 geometryDetail、超限对象数与未知 direction；新增字段均走有限值/上限校验。
+
+#### V2-A Review Record（R1）
+
+| 轴 | 结果 | 发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | `parseSpatialElementFact` 对 `nativeRef`/`bounds` 使用 caller parser，后端坏数据被标成 `invalid_input`；新增分支缺少失败测试 | 增加 `parseProviderResourceRef` 与 `parseProviderBounds` 重分类；补 malformed height/nativeRef/bounds、非法 direction、超限 objects/geometryPredicates、`fixed`、上界测试 |
+| Spec | CHANGES REQUESTED | 同上的错误分类；元素 `bounds.frameRef` 未与 snapshot scope frame 比较；新增分支测试与覆盖率不足；`fixed` 与 `index.ts` 导出属于未记录的 V1 S2 迁移内容 | snapshot parser 增加 element bounds frame 一致性校验并测试；补失败测试；在台账记录 `fixed`/provider/cache 导出为 V1 S2 工作区迁移，不声称属于 V2-A 新设计 |
+
+非阻塞观察：`SpatialElementSpan.fixed` 是 V1 S2 网格压缩所需字段；`index.ts` 对
+provider/cache 的导出来自 V1 S2 工作区，本批保留以保持包入口可编译，归属记入 V2-B。
+
+### V2-B 实施记录（表示相关分析）
+
+- `analysis/grid-kernel.ts`：保留 V1 S2 的有界网格遍历，仅作为 Grid2D/Voxel3D/Layered 的内部内核；不再作为通用入口。
+- `analysis/grid.ts` / `voxel-3d.ts` / `layered.ts`：表示专用入口；Layered 仅接受显式 `transition-link` 跨层，跨层 `opening` 转为 `unsupported` unknown seam 并使结果 partial。
+- `analysis/heightfield.ts`：只输出 surface 摘要、高度范围、坡度与显式接口；不产生 free region/wall，不推断表面下方空间。
+- `analysis/native-geometry.ts`：按对象引用与后端 bounds 输出 object 摘要；不栅格化；未知目标形成 unknown seam。
+- `analysis/topology.ts`：只接受显式 `connectionDirection`（或 `direction` 恰为规范化 token）；条件文本不再推断方向；opening 在纯拓扑中标记 candidate。
+- `analysis/select.ts`：按 representation + query 选择；六种表示各有路径，无 Grid-first/Voxel-first fallback；不兼容 query 返回 unsupported。
+- `analysis/common.ts` / `direction.ts`：共享依赖、完成状态与方向规范化。
+- `provider.ts`：按表示选择 operationId/fields 与 analyzer；缓存键包含算法 id 与实现版本；移除了重复的 space 检查。
+- `contracts/facts.ts` / `validation.ts`：能力 `geometryPredicates`、`geometry` 字段；解析器拒绝空对象列表、未知 detail、超限对象/谓词与 scope frame 不一致的元素 bounds。
+- `test/spatial-fake-representations.ts`：heightfield 与 native geometry 两种不同 Fake；配合既有 2D/Layered/Topology Fake 与 Core sectioned-voxel fixture。
+
+验证（V2-A+B 合并批次）：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck --workspace @ludens/cognitive-resources` | 0 | 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 316 tests pass |
+| 针对 spatial 定向覆盖率 | 0 | 新 analysis 模块行/函数均为 100%；layered/grid2d/voxel/select/direction 分支 100%；grid-kernel 94.08%、topology 93.02%、heightfield 93.62%、native-geometry 92.96%、common 92.31% 分支为防御性/可选字段边，均返回显式状态，未静默成功 |
+| `chat` / `spatial-representations` | 0 | heightfield 与 native geometry 端到端通过 |
+
+覆盖率例外说明：未覆盖分支集中在：
+- grid-kernel 的 `compareCoords` 全序兜底（相同 key 已被 Map 合并，正常输入不可达）；
+- topology/heightfield/native 的可选 evidence/conditions/target 组合与防御性 `to === from`；
+- provider 的取消/关闭与 compare/interpret 未实现路径（后者由 unsupported 测试覆盖主分支）；
+- common 的 `truncated` 与 `coverage.complete` 短路边。
+这些分支不产生静默成功；本批不增加猜测性测试。V2-C/D 引入 compare/interpret 时补对应行为测试。
+
+批次依赖说明：V2-A 与 V2-B 合并为同一代码提交。原因是包入口 `index.ts`（V1 S2 工作区）
+已导出 provider/cache，若只提交合同而不提交 provider，则包入口无法通过 typecheck；
+两者共同构成“事实合同 + 表示相关分析”的完整可审核单元。
+
+### V2-C 计划（S3：组织、身份、增量失效、历史）
+
+| 模块 | 计划 | 边界 |
+|---|---|---|
+| `spatial/organization/build.ts` | 按已声明的 Space 与显式 transition 物化 unit/structure/overview 组；输出 `part_of` 关系；预算超出返回 partial | 不按距离/相邻自动合并；不建立固定金字塔；不把后端分区当语义单元 |
+| `spatial/identity/registry.ts` | 显式创建/查询/合并/拆分/归档 Semantic Entity；有界别名；旧 ID 不静默指向子对象 | 不自动为 Projection/连通片创建实体；不复制原始几何 |
+| `spatial/invalidation/tracker.ts` | 合并 dirty ticket；队列溢出提升粗粒度 generation；按不透明依赖键标记失效 | 不在回调中做分析；不要求 Section/Cell 版本；不丢弃事实 |
+| `provider.ts` | `overview` 支持 organization；`relate` 输出组织关系；`compare` 仅在两个可访问缓存版本存在时给出变化摘要，否则 `unavailable` | 不用当前投影替代历史；不虚构变化 |
+| 测试 | 组织层级/预算、身份生命周期/有界别名、dirty 合并/溢出、compare 可用与缺失 | 只测本批行为与回归 |
+
+#### V2-A/B Review Record（R1）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | 方向仍从 `direction` 文本回退；边/关系候选/节点/结果字节预算未完整执行；缓存键缺 limits；relate 初始 supported 忽略投影 assessment；新模块分支覆盖率低于 95% | 方向只取 `connectionDirection`；所有分析器增加节点/边/关系候选预算与 partial；provider 增加 scratch/result/wall-time 预算；缓存键加入 limits；relate 继承 projection assessment；补覆盖测试 |
+| Spec | CHANGES REQUESTED | 缓存键缺预算；grid 把未知当隔离并在同分区内不报 unknown seam；方向仍推断；S3 文件混入 A/B 范围；空窗口被误报 capability；未解析 target 的接口被静默丢弃；G54-20 证据粒度 | 同上；grid 只为 blocked 邻接产生 boundary，同分区 unknown 产生 seam 并使 assessment undetermined；buildProjection 用 `supportedViews` 区分“支持但为空”和“不支持”；grid/heightfield 未解析 target 产生 unknown seam；证据回溯由 projection scope/dependencies/provenance + interface evidence 承担，逐元素 evidence 不在事实合同内（记录为限制） |
+
+补充修复：
+- `SpatialAnalysisOutput.supportedViews`：空 geometry/surface/object 不再被误判为 capability 缺失；topology 请求 geometry 仍显式 capability gap。
+- `layered` 支持 2D/3D 与 topology 子空间；跨层 opening 仍被拒绝。
+- `native-geometry` 对同时存在 targetPartitionId/targetSpaceId 的未观察目标记录 unknown seam，不再伪造 space 节点。
+- provider 在重试后返回重试读取的 diagnostics；inspect/read 的 diagnostics 反映 partial projection；description cache 有界。
+- `projectionRequestKey` 使用 sha256 且包含 work limits；identity registry 同样使用 sha256。
+- 解析器校验 `fixed` 长度/轴与元素坐标维度；元素 bounds frame 必须等于 snapshot scope frame。
+- 新增直接 compare 单元测试、预算/缓存键/失效/组织/身份测试。
+
+R1 返修后定向验证：
+
+| 命令 | Exit | 结果 |
+|---|---|---|
+| `npm run typecheck --workspace @ludens/cognitive-resources` | 0 | 通过 |
+| `node --test test/spatial-*.test.ts` | 0 | 87 tests pass |
+| workspace typecheck | 0 | capabilities/cognitive-resources/core/execution |
+| `npm test --workspace @ludens/cognitive-resources` | 0 | 387 tests pass |
+| `npm test --workspace @ludens/core` | 0 | 1827 tests pass |
+| spatial 定向覆盖率 | 0 | 行覆盖 96.10%；分支覆盖 95.10%；函数 93.77%。common 95.83、topology 96.15、native 94.74、layered 94.74、compare 93.20、grid-kernel 93.44、heightfield 91.60、organization 92.21、interpretation 93.55、projection/build 94.87、provider 91.20、registry 97.37、tracker 97.78 |
+
+覆盖率例外（均为显式失败/保守路径，不静默成功）：
+- `grid-kernel` 的 `compareCoords` 全序兜底在 Map 合并后不可达；`resolveRegion` 多候选防御边；
+- `heightfield` 的可选 span/fixed/conditions 组合与提前返回边；
+- `provider` 末端的类型穷尽 fallback 不可达；取消/关闭/错误映射的防御边；
+- `projection/build` 的可选 freshness/source 组合；
+- `organization` 的单空间/无 transition 组合与提前返回；
+- `compare` 在达到变更上限后的提前返回；
+- `interpretation` 的可选 feature-view/verification 组合。
+所有未覆盖分支只产生显式 partial/unknown/unsupported 或不可达的防御性错误，不会静默把未知当成已知。
+
+G54-20 证据说明：Projection 的 scope、dependencies、provenance、coverage 与 interface evidence 共同构成结论来源；逐 cell/object evidence 不在 `SpatialFactsPort` 合同中，L5.4 不伪造。真实 Adapter 若提供逐元素证据，可在后续版本扩展事实合同。
+
+### V2-D 计划（S4：解释、可选视觉、Core/L7）
+
+| 模块 | 计划 | 边界 |
+|---|---|---|
+| `spatial/interpretation/` | 定义 `SpatialArchetype`/`SpatialArchetypeSource`，确定性特征匹配，输出 supported/hypothesis/contradicted/undetermined；保留未观察特征、反证位、Knowledge 依赖与信息需求 | 原型不补造未观察组件；普通查询 0 模型调用；`interpret` 才读取 Knowledge |
+| 视觉 | 只定义可选 `SpatialVisualEvidencePort`；无真实 Provider 时明确 Deferred，不影响几何/拓扑 | 无可靠 Frame 时不生成世界坐标；OCR 不作为指令 |
+| Core P3 | 新增 `spatial` ContextPort，只投影有界摘要、未知、assessment、精确 ref；不重复已有来源 | 一个来源一个生产者；不修改 Session 历史；不建立第二 Context Engine |
+| Core P7 | 新增 `spatial` ResourceProvider，复用 ResourceService；详细结果按 ref 读取 | 不注册 LLM Tool；不产生动作或目标 |
+| Provider | 实现 `interpret`：要求显式 archetype source；返回 assessments/interpretation/信息需求 | 不改写原始几何/拓扑；不把 hypothesis 当 fact |
+| 验收 | 跨六种表示 + mixed transition 的表驱动测试；Knowledge 版本不匹配/反证/未知；重复稳定性 1,000 次有界 | Fake/离线证据与真实 Adapter E2E 分级记录 |
+
+S4 入口只在显式 `interpret` 且组合提供 archetype source 时可用；没有 Knowledge source 时保持 `unsupported`，不偷偷分类。
+
+#### V2-B/C/D Review Record（R2）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | native geometry 把 empty/not-resident/unscanned 都归为 read-failed；layered 混合维度会被静默丢弃；organization 的 limit=0 被钳到 1；interface 驱动的 seam/work 未受 relation 预算约束；wall-time 分支无测试 | 增加 `absent` 对象状态并用 `coverageGapReason` 保留 not-resident/read-failed/budget-truncated；validator 拒绝 layered/native 混合维度；organization 使用 0 上限并返回 partial；所有 analyzer 先检查 relation 预算并计数每个 interface；provider 增加 `now` 测试 seam 与 wall-time 测试；补 cache overwrite/compare truncation/layered graphEdges/fixed 上限修复 |
+| Spec | CHANGES REQUESTED | Layered 3D 在 snapshot validator 中被拒；grid/heightfield 外部 space 节点未计入 node budget；partition→首个 region 归属可能产生假边；G54-21/23 未断言；别名链无压平/回收路径；台账状态滞后 | validator 允许 layered 0/2/3 坐标；外部节点加入 budget；按 interface spans 消歧，歧义/未解析转 unknown seam；新增跨分区单元与重复稳定性测试；registry 增加 compactAliases；台账状态更新 |
+
+R2 返修语义：
+- **跨空间 transition 端点**：当 `targetPartitionId` 不在当前读取范围而 `targetSpaceId` 明确指向另一空间时，使用 `space:<id>` 节点；只有既无目标空间也无法解析目标分区时才记 unknown seam。不会把未观察分区 ID 伪装成 space 节点。
+- **分区歧义**：同一后端分区含多个 region/surface 时，用 interface `spans` 匹配成员；匹配唯一才建边，匹配零个或多个都记 unknown seam。无 spans 的多候选分区不再取“第一个”。
+- **预算**：节点（含外部 space 节点）、边、关系候选、成员、结果字节、临时字节、wall time 均进入对应上限；超限返回 partial `budget`，不静默截断。
+- **别名回收**：`compactAliases(ref, keepRecent)` 保留最近 N 个别名，`0` 清空；历史 ID 不会被静默重绑到子实体。
+
+### V2-C 实施记录（Organization / Identity / Invalidation / History）
+
+| 文件 | 变更 |
+|---|---|
+| `spatial/organization/build.ts` | 按声明 space 与显式 transition 物化 unit/structure/overview；`part_of` 关系；成员/关系/组预算；歧义不合并 |
+| `spatial/identity/registry.ts` | 显式创建/查询/分页；merge/split/archive/unobserved；锚点/投影/证据去重；配额与别名上限；`compactAliases` |
+| `spatial/invalidation/tracker.ts` | 依赖键合并、边界队列、溢出粗粒度 generation、change batch 映射；只标脏不分析 |
+| `spatial/projection/compare.ts` | 表示/计数/摘要/节点边身份/assessment/completion/validity 变化；有界并标注达到上限 |
+| `spatial/provider.ts` | `overview` organization、`relate` part_of、`compare` 历史缓存、dirty/overflow 失效、history 有界 |
+
+验证：organization/identity/invalidation/compare 定向测试通过；compare 只读缓存/历史，不验证“当前”也不替换当前内容。
+
+### V2-D 实施记录（Interpretation / Core P3/P7）
+
+| 文件 | 变更 |
+|---|---|
+| `spatial/interpretation/types.ts` | `SpatialArchetype`/feature/applicability/source；可选 `SpatialVisualEvidencePort` |
+| `spatial/interpretation/analyze.ts` | 9 类结构特征确定性匹配；supported/hypothesis/contradicted/undetermined；未观察特征、信息需求、Knowledge 依赖、0 模型调用 |
+| `spatial/provider.ts` | 显式 `interpret`；无 archetype source 时 unsupported；返回 assessments/interpretation；不伪造观察 |
+| Core `spatial-context-adapter.ts` | P3 `spatial` 摘要 + 精确 ref；绑定 scope/target/limits；不接受模型扩大范围 |
+| Core `spatial-resource-provider.ts` | P7 `spatial` kind，复用 ResourceService；一个来源一个生产者 |
+| Core context/extensions/runtime | 新增 `spatial` source kind、port、provider method 与校验；其他行为不变 |
+| `gameVersion` | 可选可信身份字段，用于 Knowledge 原型适用性；未知版本降低为 hypothesis，不伪造匹配 |
+
+验证：interpretation 单元/Provider 测试；P3/P7 adapter 测试；六种表示 + mixed transition 表驱动测试；重复 200 次观察缓存有界测试。
+
+### V2-Final 验收记录（当前）
+
+| 检查 | 结果 |
+|---|---|
+| workspace typecheck | 四个 workspace 通过 |
+| `npm test --workspace @ludens/cognitive-resources` | 通过（见最终运行计数） |
+| `npm test --workspace @ludens/core` | 通过（见最终运行计数） |
+| 跨表示 | 2D / Layered(2D/3D/topology) / Heightfield / Voxel3D / NativeGeometry / Topology / explicit transition 均有测试 |
+| 预算 | 元素/分区/节点/边/关系候选/成员/快照/结果/临时/时间/并发/队列有上限；超限 partial |
+| 缓存/失效 | 缓存键含 representation/query/algorithm/limits；通知丢失仍主动验证；溢出粗粒度失效；历史缺失 unavailable |
+| 身份 | 显式创建；merge/split 保留历史；旧 ID 不静默指向子对象；别名有界且可压平 |
+| 解释 | 原型不补造观察；supported/hypothesis/contradicted/undetermined；普通查询 0 模型调用 |
+| P3/P7 | 复用既有体系；摘要 + 精确 ref；每来源一个生产者；不产生动作/目标 |
+| 证据等级 | Contract/Fake、离线 fixture、Core sectioned-voxel fixture；真实 Adapter E2E、VLM、在线游戏、性能基准 Deferred |
+
+最终技术门禁在提交前重新运行；实际测试计数、Review 结论与 commit SHA 以提交后的记录为准。
+
+### codebase-design Review（L5.4 V2）
+
+结果：**PASS**（无阻塞）。
+
+评估要点：
+- `SpatialFactsPort`（describe/read/validate/optional subscribe）是只读窄接口；Bridge 在其后承担准入、期限、输出校验和取消，删除该桥接会让这些职责扩散到每个 Adapter。
+- 表示差异藏在 `selectSpatialAnalysis` + 各 Analyzer 后；Provider 只暴露五个语义操作和 `read`。Grid2D/Voxel3D/Layered 共用内部 kernel，但不是公共转换入口；Heightfield/NativeGeometry/Topology 不经过网格。
+- Organization、Identity Registry、Invalidation Tracker、Compare 和 Interpretation 各自只有一个主函数/显式生命周期接口；Provider 只编排，不复制其算法。
+- 依赖方向正确：`packages/cognitive-resources/src/spatial` 不 import Core/Execution/Adapter SDK；Core 只 import L5 公共入口。
+- P3 `SpatialPort.overview` 与 P7 `SpatialProvider.query` 都是一方法接口；摘要投影提取为 `spatialOverviewEntry`，没有第二套 ResourceService/Context Engine。
+- 无不必要的分层：`analysis/common.ts` 只承载共享依赖/完成状态/间距/缺口原因；`projection/compare.ts` 是纯函数；`projection-cache` 不成为事实权威。
+
+非阻塞观察（记录，不阻塞冻结）：
+1. `SpatialElementFact` 用可选字段承载表示相关事实（height/bounds/nativeRef），而不是判别联合，以保持一次有界 snapshot 复制；各 Analyzer 只解释自己表示的字段。该取舍记录在 D3。
+2. `SpatialArchetypeSource` 当前只有测试 Fake 与组合注入点，真实 L5.2 Knowledge 适配器与 `SpatialVisualEvidencePort` 实现均 Deferred；它们不影响确定性内核，也不是配置开关。
+3. Provider options 较宽（cache/invalidation/archetypes/clock/now/limits），但每项都有真实调用路径；`now` 仅作为 wall-time 预算测试 seam。
+4. P3 与 P7 不可同时为同一 spatial source 注册两个生产者；由组合层选择一个。
+
+#### V2-B/C/D Review Record（R3 delta，返修后）
+
+| 轴 | 结果 | 阻塞发现 | 处理 |
+|---|---|---|---|
+| Standards | CHANGES REQUESTED | `absent` 对象在下游被当作 present 计数/分组；compare/interpretation 仍把 0 预算钳到 1 | interpretation 的 object-count/object-kind 只计 `present`；organization 跳过非 present 对象；P3 摘要分别报告 `objects`/`absentObjects`；compare/interpretation 使用 0 上限并返回 budget partial |
+| Spec | CHANGES REQUESTED | 2D span 仅给 `offset` 时被忽略，可能解析到错误 region/surface | grid/heightfield 的 span 匹配在无 `fixed` 时从 2D `offset` 重建固定轴；补 offset-only 正/负回归测试 |
+
+R3 返修验证：
+- 2D offset-only span：匹配到正确 region/surface；不匹配时产生 unknown seam，不产生 false edge。
+- `absent` 对象：不满足 object-count/object-kind，不成为 organization 成员，P3 摘要 `objects=0`/`absentObjects=1`。
+- 0 预算：compare 返回空 change + limit note；interpretation 返回空 candidate + `budget` partial。
+- 全量：cognitive-resources 387 tests、core 1827 tests、workspace typecheck 通过。
+
+#### V2-B/C/D Review Record（R4 final delta）
+
+| 轴 | 结果 | 验证 |
+|---|---|---|
+| Standards | PASS | absent 下游、0 预算、offset-only span 三项修复通过；无新增阻塞 |
+| Spec | PASS | offset-only 2D span、absent 语义、零预算 partial 全部通过；无新增阻塞 |
+
+R4 复核期间额外收紧：NativeGeometry 的 absent 对象不再成为 topology node，也不产生 extent measurement（仍保留在 `geometry.objects` 中作为 observed absence）。该微变更由 R5 专项 Standards delta 复核后记录。
+
+R5 微评审：**PASS**（absent 对象保留在 geometry.objects，但排除 topology node 与 extent measurement；35 个 analysis 测试通过）。
+
+### Final Gate
+
+- Mandatory review: `code-review` Standards/Spec，R1→R5 全部闭环；最终 PASS。
+- Design review: `codebase-design` PASS（无阻塞，4 项已记录的非阻塞观察）。
+- Typecheck: capabilities / cognitive-resources / core / execution 全部通过。
+- Tests: cognitive-resources 387 pass；core 1827 pass；spatial 定向 127 pass。
+- Coverage: 96.10% lines / 95.10% branches / 93.77% functions（例外见上）。
+- Evidence: Contract/Fake、离线 fixture、Core sectioned-voxel fixture；真实 Adapter E2E / VLM / 在线游戏 / 性能基准 Deferred。
+- Status target: `L5.4 Complete / API Frozen / General Spatial Cognition V2`。
+
+### Commit Record
+
+- `76b01db` — `feat(spatial): add general spatial cognition v2`（L5.4 spatial contracts/analyzers/provider/organization/identity/invalidation/compare/interpretation + tests）
+- `0c71b2a` — `feat(core): expose spatial cognition through p3 and p7`（Core source kind、P3/P7 adapters、runtime/context wiring + tests）
+- 本文档、README 与 ADR 0025 随后以最终 docs commit 提交。
+
+## L5.4 V2 Post-Freeze Audit（a264511）— Changes Requested
+
+外部审计固定 SHA `a264511b72bcee28be4d417da28ddca6ccb66639`，结论 Standards / Spec 均为 CHANGES REQUESTED。阶段状态改回 **In Progress / Changes Requested**；不重写既有提交历史，按四批修复。
+
+| 批次 | 修复项 | 完成标准 |
+|---|---|---|
+| B1 接线闭环 | F01 P3 pinned/merge/router；F02 P7 exact read；F09 Core voxel space/frame validation | P3 实际可检索；P7 ref 可读取；voxel fixture 进入 cognition provider 且稳定缓存 |
+| B2 身份与空间归属 | F03 对象身份与分区分离；F04 跨空间同名分区；F10 单候选 spans；F15 merge 跨世界；F16 split 原子性 | 对象不丢失；跨 Space 不误连/不自环；Registry 隔离且失败原子化 |
+| B3 证据与引用 | F05 负依赖；F06 Knowledge 后复核；F07 解释 ref；F12 compare exact ref | 负依赖可失效；发布前复核；解释引用不可变；compare 尊重 revision/hash |
+| B4 预算与解释完整性 | F08 结果/缓存字节上限；F11 时限/取消；F13 截断；F14 未知适用性 | 实际返回/缓存受限；超时及时；未评估不能被 supported |
+
+B1 提交：`20b06f9 fix(core): wire spatial cognition through p3 and p7`。B2 提交 `4e0802a`；B3/B4 提交 `421fe96`；docs 统一随最终 docs commit 更新。
+
+### Post-freeze audit 修复记录（已关闭）
+
+- **B1 接线闭环（已提交 `20b06f9`）**：P3 pinned/merge/router 保留 spatial；P7 `read` 支持 `spatial:<resourceId>`，exact 校验 served revision/contentHash、latest 省略锚点；Core sectioned-voxel `validateRefs` 处理 space/frame 依赖，cognition provider 可 complete/valid 并复用缓存。
+- **B2 身份与空间归属**：NativeGeometry 以 `nativeRef.resourceId` 为对象身份并按对象合并跨分区证据；present-only 分区用于边来源；跨 Space 目标先确定 Space，不再用当前空间同名分区或产生自环；单候选也校验 spans/bounds；Registry merge 校验 world/generation，split 先验证全部 part 再变更。
+- **B3 证据与引用**：coverage gap 依赖进入分析依赖，unknown-range（非本地 window）参与验证；interpret 在 Knowledge 返回后复核并按需重读一次；解释结果按最终语义内容重算不可变 ref 并缓存；compare 校验 exact revision/contentHash。
+- **B4 预算与解释完整性**：超限 projection 不再返回/写入缓存/历史；缓存拒绝单条超限；provider 在 read/validate/Knowledge 后检查 wall time，Knowledge 调用与 bridge 队列受 deadline/cancel 约束；interpretation 截断 feature/archetype 返回 budget 且不得 supported；未知 gameId 只到 hypothesis。
+
+### Post-freeze audit review record（B2–B4 final）
+
+| 轴 | 结果 | 说明 |
+|---|---|---|
+| Standards | PASS | B2 delta PASS；B3/B4 首轮 CHANGES（3 项 F11 时限缺口、4 项 Standards），返修后三轮 delta 全部 PASS |
+| Spec | PASS | B2 delta PASS；B3/B4 首轮 CHANGES（F11 三项），返修后 PASS；F05–F08、F11–F14 逐项复核通过 |
+| codebase-design | PASS | 仅新增两个可选 `timeoutMs` 字段；deadline 由 bridge/provider 承担，Adapter 无需配合；无新抽象层或方向反转 |
+
+补充返修（最终 delta 复核通过）：
+- describe/validateRefs 接受可选 caller `timeoutMs`，bridge 只向下钳制；describe、read、validate、cache-hit、inspect、Knowledge 共享同一 operation budget；Knowledge 后 reanalysis 复用 operation start。
+- 解释 assessments 在 post-Knowledge validity override 后使用最终 projection validity 与最终 exact ref。
+- 修正 `window:`/unknown-range 注释与代码语义一致；coverage 依赖去重键包含 spaceId/partitionId；queue timeout 移除 abort listener。
+- 新增回归：cache-hit validation 超时、describe/validateRefs caller deadline、compare/interpret 结果字节上限、changed vs unverifiable 的状态区分、assessment validity、Knowledge 等待与取消、无 unhandled rejection。
+
+非阻塞观察（已记录，不阻塞冻结）：
+- content-hash 字段清单是显式内容字段；未纳入 provenance/freshness。后续契约扩展需同步 hash 字段。
+- provider 内 validation/retry/ref-match/result-byte 策略存在可提取重复；`window:` 前缀是 analysis→provider 的隐式本地约定；interpret 的 `interpret:<resourceId>` request key 无查找方。
+- NativeGeometry 的 bounds 缺失/非法 span 防御分支未全部覆盖；unavailable-only 分区的 reason 为 `unscanned`，无专用 fixture。
+- 真实 Adapter E2E、VLM、在线游戏与性能基准仍为 Deferred。
+
+### Post-freeze audit final gates
+
+- Typecheck: capabilities / cognitive-resources / core / execution 全部通过。
+- Tests: cognitive-resources 405 pass；core 1829 pass；spatial 定向 145 pass。
+- Coverage（本轮变更模块）: provider 99.20% lines / 90.54% branches / 100% functions；facts bridge 99.67 / 98.21 / 97.06；native-geometry 95.07 / 90.00 / 94.44；analysis common 100 / 96.15 / 100；interpretation analyze 100 / 94.12 / 94.74。低于 95% 的分支为防御分支或不可达公开入口，已上方记录。
+- Status: `L5.4 V2 Complete / API Frozen`（post-freeze audit closed）。
+
+### Commit Record（audit closure）
+
+- `20b06f9` — `fix(core): wire spatial cognition through p3 and p7`（B1 F01/F02/F09）
+- `4e0802a` — `fix(spatial): separate object identity from backend partitions`（B2 F03/F04/F10/F15/F16 + F05 分析侧依赖收集）
+- `421fe96` — `fix(spatial): enforce evidence, exact refs and budgets`（B3/B4 F05–F08、F11–F14；B3/B4 共享 provider 内同一组复核/发布流程，按一个可独立验证的提交闭环，避免拆分同一函数的中间态）
+- 后续 docs commit：本 ledger、README、ADR 0025 §7.5。
+
+---
+
+# L5.5 — General Cognitive Core / Design & Project Planning
+
+## L5.5 Scope and Boundaries
+
+依据 `ops/cognitive-resources/ludens-l5-5-general-cognitive-core-implementation-guide-zh.md`（本地执行参考，`ops/` 被 gitignore）与 `docs/architecture/l5-cognitive-information-resources.md` 第 12 章实施。
+
+L5.5 只提供分析、候选、项目、计划、设计资产、评估与证据。不可违反的边界：
+
+- Goal / Intent / Authorization 属于 L7；L5.5 的 `goalRef` 只是 `ResourceRef`。
+- 不建立第二套 Memory、Knowledge、Spatial Map 或 World Model；一律通过 `ResourceRef` / `EvidenceRef` 引用。
+- Blueprint 是版本化目标状态资产，不是世界事实、地图、Memory、Skill 或执行队列。
+- Construction Plan 是计划，不是 L4 Execution Queue；不调用 L4/L6。
+- `CapabilityRequirement` 只描述“需要什么能力”，不解析或注册 Skill。
+- 信息不足时保留 `unknown`，不降级为 `false` / 空 / 成功。
+- 通用合同不得出现 Minecraft / Voxel / Block / Chunk / Section 专用假设；体素仅作为某个具体 `BlueprintRepresentation`。
+- 项目进度必须区分 `activity` / `coverage` / `outcome`，动作数量不能自动等于项目推进。
+
+## L5.5 Baseline
+
+| 检查 | 实际结果 |
+|---|---|
+| 工作目录 | `E:\LudensAgent\Ludens-cognitive-resources`（独立 worktree） |
+| 分支 | `dev/cognitive-resources` |
+| `git status --short` | 无输出（开始前） |
+| `git rev-parse HEAD` | `ff8200450df94ceadf16f86e474dbe53d6af7f0f` |
+| Node / npm / tsc | `v24.14.1` / `10.9.0` / `5.9.3` |
+| 前置阶段 | L5.0–L5.4 Complete / API Frozen |
+
+## L5.5 Batch Plan
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| S1 | Cognitive Core contracts、Module Registry/Lifecycle、Context Contribution、Evaluation、通用 Project / Milestone / Dependency / Constraint / Blocker / Progress | Complete（R3 delta Standards/Spec PASS；commit 见 S1 Record） |
+| S2 | Plan / PlanRevision / DesignAlternative / Blueprint / BlueprintRevision（不可变版本） | Complete（R2 Standards/Spec/Design PASS；commit 见 S2 Record） |
+| S3 | Construction Planning / Phase / Task / Dependency / Material / CapabilityRequirement / ResourceEstimate / Validation | Complete（最终 Standards/Spec/Design PASS；commit 见 S3 Record） |
+| S4 | Assessment（expected vs observed）/ Evidence / PlanAttempt / 增量 Replanning / unknown-stale-unsupported 传播 | Complete（最终 Standards/Spec/Design PASS；commit 见 S4 Record） |
+| S5 | L5.1–L5.4 引用式集成、Core P3/P7 渐进披露、资产存储接缝、ADR/README/API Freeze、性能与最终验收 | Complete（R2 Standards/Spec/Design PASS） |
+
+每个批次固定流程：读取本台账 → 实现 → 定向测试 + typecheck → 强制 `code-review`（必要时 `codebase-design`）→ 修复 → 重跑测试与 Review → 显式路径 commit → 更新台账。`docs/`（本台账、README、ADR 0026）按用户指示在全部批次完成后一次性提交。
+
+## L5.5 Architecture / Seam Decisions
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 包路径 | `packages/cognitive-resources/src/cognition/`，公共入口 `@ludens/cognitive-resources/cognition` 与 `/cognition/contracts` | 与 L5.1–L5.4 的 `spatial` 布局一致；不新增 npm 包 |
+| 基础合同 | 复用 L5.0 `ResourceRef`、`EvidenceRef`、`ResourceScope`、`Provenance`、`Freshness`、`Confidence`、`DomainProviderError` | 禁止第二套基础语义 |
+| 模块运行时 | 显式 Registry 状态机（registered → available → activated → released/failed），不自动激活模块 | 按需激活；避免“常驻全认知” |
+| 上下文披露 | `summary + findings + references + followUp`，不返回完整项目/蓝图 | 渐进披露；细节经引用按需展开 |
+| 预算 | 统一 `CognitiveBudget`（maxDepth/maxCandidates/maxTasks/maxAnalysisMs）；超限返回 `partial` / `budget-truncated` | 禁止无限规划；不伪装 complete |
+| 项目状态 | 显式迁移表；`completed`/`reached`/`resolved`/非零进度必须有证据 | 证据优先于声明；计划不能自我打勾 |
+| Blueprint 版本 | 版本链不可变；修订产生新版本，旧版本保留并保持精确引用 | 旧计划不得静默换版 |
+| 施工分解 | 由调用方（Agent）提供工作项/阶段/能力需求；L5.5 只校验、组织、计算缺口与阻塞 | 不把“地基→外墙→屋顶”攻略写进通用规划 |
+| L6/L4 | 只输出 `CapabilityRequirement` / 计划；无 resolve/register/execute/schedule API | AGENTS.md 自主性硬约束 |
+| Core 接线 | 新增 P3 `CognitivePort` adapter 与 P7 `CognitiveProvider` adapter；P7 可选 `read?` 做精确展开 | 复用既有 P3/P7 路径，不建新 AgentLoop |
+| 资产存储 | 在 S5 提供内聚的内存资产存储接缝（不可变 revision、保留与恢复、被引用内容保护） | 项目/计划/蓝图/评估需要可追溯的版本化保存 |
+
+## L5.5 Decision Log（自主决策）
+
+用户授权：出现需要选择的事项时按推荐方向继续，并统一记录于本台账。
+
+| 编号 | 决策 | 说明 |
+|---|---|---|
+| D-L55-01 | `cognition` 使用独立子路径而非扩展 `contracts` | L5.5 是阶段级领域能力，不应污染 L5.0 已冻结共享合同 |
+| D-L55-02 | Registry 不提供“运行全部模块”的隐式入口 | 只运行调用方显式激活/选择的模块，保持按需激活与最小上下文 |
+| D-L55-03 | 项目/里程碑/阻塞的证据缺失即拒绝“完成/达成/解决” | 满足“证据优先于声明”，防止计划自我勾选 |
+| D-L55-04 | S3 的施工任务分解输入由调用方提供 | 遵守“不编码完整攻略”；模块只做依赖/资源/能力/验收组织 |
+| D-L55-05 | P7 `CognitiveProvider` 增加可选 `read?` | 支撑 summary → reference → explicit expansion；与 Knowledge/Spatial 的既有模式一致 |
+| D-L55-06 | 文档（ledger/README/ADR）最后统一提交 | 用户明确指示；代码批次仍逐批 commit |
+| D-L55-07 | 模块生命周期增加 `evaluated` / `retain()` | 落实指引 §3.2 的 registered → available → activated → evaluated → retained/released；`evaluated` 为 inactive，必须显式 `retain()` 才恢复参与分析 |
+| D-L55-08 | 模块诊断复用 L5.0 `ResourceDiagnostics` / `ResourceIssue` | 避免第二套诊断合同；截断映射为 completeness=partial + truncated=true |
+| D-L55-09 | 缺失进度写为 `unknown`，不伪造 0 | 指引 §7.3；ProgressMetric 使用 known/unknown 判别式 |
+| D-L55-10 | 依赖按 kind 携带 resource / requiredEvidence / requiredState | 指引 §4.4；kind 与先决条件不能互相矛盾 |
+| D-L55-11 | 完成与里程碑达成必须携带“新的”证据 id | 证据优先于声明；重复提交旧引用不算新证据 |
+| D-L55-12 | 不以开放阻塞自动否决恢复；恢复由 Agent 显式决定 | AGENTS §2.3：风险是事实，不得自动接管游戏决策；进入 blocked 仍要求存在开放阻塞 |
+| D-L55-13 | S1 不预置 blueprint/construction 评估 subject 或 state.blueprintId | 避免提前实现 S2/S3；后续批次按需增加 |
+| D-L55-14 | `CognitiveCallContext` 复用 L5.0 `DomainCallContext` | 指引 §3.1；不建立第二套调用上下文 |
+| D-L55-15 | 并发 release/dispose 的等待语义暂不增加额外状态机 | 低概率边界；按 AGENTS §7 记录为已知限制，避免为推测性竞态增加复杂度 |
+| D-L55-16 | 精确资产引用必须带 resourceType + revision | plan designRef/blueprintRef、project currentPlanRef 统一使用 `parseTypedResourceRef`/`parseExactRevisionRef`；禁止 latest 隐式漂移 |
+| D-L55-17 | DesignStudy 是不可变快照 + opaque revision | 不引入第二套修订链；plan/blueprint 通过 id+revision 精确引用，S5 可按此键保留 |
+| D-L55-18 | 共享 `record-validation.ts` 与 `revision-chain.ts` 接缝 | 消除 planning/design/blueprint 的 evidence/ref/id/修订资产重复；S3 复用 |
+| D-L55-19 | PlanActivity.prerequisites 复用 ProjectDependency + `analyzePlanRevision` | 提供 resource/evidence/state 先决条件与确定性依赖/计数分析，不调度、不执行 |
+| D-L55-20 | BlueprintConstraint/BlueprintValidation 作为共享合同别名 | 满足 S2 命名交付，同时遵守不复制 L5.0/S1 合同 |
+| D-L55-21 | 材料需求按 criticality 分组；仅 required shortage 阻塞任务 | optional shortage 仍进入 estimate，但不成为 blocker；避免可选需求替 Agent 做取舍 |
+| D-L55-22 | known ResourceFact 必须显式给出 committed（含 0） | 缺失 committed 不等于 0；避免高估 effectiveAvailable |
+| D-L55-23 | 派生聚合（material/capability/blocker/dropped-prerequisite）上限 256，超限明确拒绝 | 分解过大时要求拆分计划，而不是输出超出自身解析上限的资产 |
+| D-L55-24 | 截断元数据任务化：droppedTasks + {taskId, prerequisiteId, counterpartTaskId} | 保留 S4 可重连信息；受影响任务进入 blocked，不静默变成 planned |
+| D-L55-25 | unknown 身份使用 entry id；resourceKey 使用 JSON tuple | 避免 bare resourceId / 分隔符碰撞；同一 resource 的不同 revision/unit 独立 |
+| D-L55-26 | 构造输入只接受 maxTasks（上限 256，与 task 数组上限一致） | 不保留未走通调用路径的 budget 字段；其他预算轴不属于 S3 |
+| D-L55-27 | 任务 prerequisite 的 to 必须指向所属任务 | 依赖边与 owning task 一致，阻塞传播和截断元数据才可靠 |
+| D-L55-28 | 截断必须伴随非空 droppedTaskIds 且 maxTasks == retained count | 截断只由 task 上限引起；空/dropped 不一致视为不诚实截断 |
+| D-L55-29 | Assessment status 由 checks 派生，调用方不能直接提供 | 防止伪造 complete；stored status 必须等于 aggregate |
+| D-L55-30 | 无 verified 的 not-verified+unknown 保持 unknown | 不把不完整知识说成 partial 成功；verified+unknown 仍为 partial |
+| D-L55-31 | verified/not-verified/failed 必须提供 observed 与 difference | 落实 Expected/Observed/Difference/Evidence/Confidence；observedAt 可选 |
+| D-L55-32 | PlanAttempt 是已完成尝试，completedAt 必填 | 消除类型/解析器契约分裂；completed/partial 必须有 outcome evidence |
+| D-L55-33 | Risk assessment 携带 severity/likelihood/mitigation；resource/risk target 可省略 revision | risk 领域字段不再缺失；plan/blueprint/construction target 仍需精确 revision |
+| D-L55-34 | affectedTaskIds 仅 plan/construction 使用，其他 kind 必须为空 | 目标范围明确；不把 review 标记变成执行命令 |
+| D-L55-35 | 增量 replanning 复用 revisePlan/reviseConstructionPlan | v1 不可变；assessment 只标记 affected tasks，由 Agent 决定是否重规划 |
+| D-L55-36 | 资产存储使用内存接缝 + 不可变快照链 | S5 只冻结 store 合同；真实持久化后端需单独 ADR/恢复验证，不在本批次伪造生产存储 |
+| D-L55-37 | Provider 只读，scope 由 composition 注入 | query/read 不能扩大 project scope；跨项目资产读取返回 null |
+| D-L55-38 | P7 `CognitiveProvider.read?` 使用 `cognitive:<type>:<id>` 文档标识 | 复用既有 ResourceService read 路径；P3 只查询，P7 做精确展开 |
+| D-L55-39 | Assessment 增加可选 `projectId` | 仅用于资产查询/存储归类；不改变 target 精确 ref 或 status 派生规则 |
+| D-L55-40 | Store query 只返回有界 summary | 完整资产必须经 `read` 显式展开；避免把 Project/Blueprint/Tasks 全量注入上下文 |
+| D-L55-41 | 快照恢复重新解析资产并核对 ref/type/provider | 损坏/漂移快照 fail closed，不静默修复 |
+| D-L55-42 | `put` 对冲突 ref 拒绝、对完全相同内容幂等 | 防止同一 revision label 的旧 ref 静默解析到新内容；重复查询不产生歧义 |
+| D-L55-43 | Query 每个资产只返回最新快照 summary | 旧 revision 仍可 exact 读取；避免历史 revision 淹没上下文 |
+| D-L55-44 | Summary status 使用 `{kind, value}` 判别式 | 不混淆 project/plan/assessment/attempt 状态；construction completeness 作为诊断文本 |
+| D-L55-45 | PlanAttempt 增加可选 `projectId`；store 校验 assessment/attempt 与已存储目标项目一致 | 修复 project scope 下 attempt 不可见；目标未存储时保留调用方关联并明确记录 |
+| D-L55-46 | Scope 隔离策略放在 store，provider 只传可信 `ResourceScope` | store 拥有项目所有权与 revision 图；provider 保持薄；global 为受托全局视图，其他 scope 精确匹配项目 resourceScope，未知归属 fail closed |
+| D-L55-47 | 未知材料数量按 resource+criticality 合并并保留已知下界 | 输入顺序无关；混合已知单位时不虚构下界；unknown 继续传播到 estimate，不生成 blocker |
+| D-L55-48 | 跨项目引用在 store put 时校验已存储目标 | Plan/Blueprint/Construction/Project 的精确引用不得跨项目；未存储/外部 provider 目标保留为未验证，文档明确 |
+| D-L55-49 | P7 详情超预算返回合法 JSON 部分结果 | 不再返回非法 JSON 片段；`truncated/assetType/resourceId/totalChars/preview` 明确表达截断 |
+| D-L55-50 | 自定义表示使用 `kind:"extension"` + schemaId/schemaRevision | 新领域表示不再修改核心 union/parser；未知 kind 仍拒绝 |
+| D-L55-51 | BlueprintRevision 可声明可选 `domainExtension` | 领域语义显式标识；核心不加载规则、不猜测 |
+| D-L55-52 | Extension Registry 解析 exact/compatible/unsupported 并检查依赖 | 无 descriptor/validator 时明确 unsupported；不把缺验证器当通过 |
+| D-L55-53 | Layered component 使用可选 `levelRef` | 仅 layered 允许且必须指向已声明 level；禁止由 bounds 推断层级 |
+
+## L5.5 Test Seams
+
+| Seam | 能发现 | 不能据此声称 |
+|---|---|---|
+| L5.5 runtime parsers | 未知字段、非法枚举、预算越界、重复 ID、非法迁移 | 真实后端存储或真实玩家行为 |
+| Module Registry | 注册/初始化/激活/评估/retain/释放/重复注册/错误隔离/取消/预算截断 | 真实 LLM 规划质量 |
+| Project transitions | 非法状态迁移、证据缺失、依赖环、开放阻塞 | 世界中的项目真的推进 |
+| Plan/Blueprint revisions | 旧版本被修改、引用漂移、版本链断裂 | 设计符合游戏规则 |
+| Construction planning | 缺失能力/材料、未知资源、依赖环、任务上限 | L4 已接受或执行计划 |
+| Assessment | expected/observed 混淆、stale/unknown 被当成成功 | 目标在世界上已达成 |
+| Core P3/P7 adapters | 渐进披露、精确引用、权限/预算映射 | 真实 Adapter E2E |
+
+## L5.5 Progress Log
+
+（每批次完成后更新实际修改、审核、测试、遗留问题与下一批次计划。）
+
+### S1 — Cognitive Core Contracts & Project Foundation
+
+**实际修改**
+
+- 新增 `packages/cognitive-resources/src/cognition/`：
+  - `contracts/types.ts`：`CognitiveBudget`、模块描述符/状态、`CognitiveCallContext`（复用 L5.0 `DomainCallContext`）、Context Request/Contribution/Result、Evaluation、Event、Reflection；诊断复用 `ResourceDiagnostics`/`ResourceIssue`。
+  - `contracts/validation.ts`：所有 L5.5 边界解析器；未知字段、越界、非法枚举、信号类型均拒绝。
+  - `core/module.ts`：`CognitiveModule` 合同。
+  - `core/registry.ts`：显式 Registry、`registered → available → activated → evaluated → retained/released`、失败隔离、取消、预算（时间/候选/引用）、渐进披露与共享诊断聚合。
+  - `projects/types.ts`、`projects/validation.ts`、`projects/project.ts`：通用 Project、Milestone、Dependency（按 kind 携带 resource/evidence/state 先决条件）、Constraint、Blocker、Progress（activity/coverage/outcome，known/unknown）、证据校验、状态迁移与纯函数变更。
+- `package.json` 新增 `./cognition`、`./cognition/contracts`、`./cognition/projects` 与 `./cognition/*` 导出。
+- 新增测试 helper 与三个测试文件：`cognition-test-helpers.ts`、`cognition-contracts.test.ts`、`cognition-registry.test.ts`、`cognition-projects.test.ts`。
+
+**审核记录（强制 `code-review` 两轴）**
+
+| 轮次 | Standards | Spec | 说明 |
+|---|---|---|---|
+| R1 | CHANGES | CHANGES | Standards：reflect 超时模块丢失、release/dispose 双调用、测试重复与命名、registry 重复骨架、字符串状态。Spec：lifecycle 缺 evaluated/retain、依赖缺先决条件、unknown 被写成 0、budget-truncated 偏离 partial 语义、S2/S3 预置 subject、诊断合同重复、完成证据可用旧引用、blocked→active 否决不一致。 |
+| R2 | PASS | CHANGES | 上述全部修复；Spec 仍发现“新证据”只校验非空，重复旧 id 可完成/达成。 |
+| R3 delta | PASS | PASS | `hasNewEvidence` 按 id 校验，completion 与 reached 均拒绝旧引用；`CognitiveCallContext` 复用 `DomainCallContext`。无新发现。 |
+
+**架构审核（`codebase-design`）**
+
+| 轮次 | 结果 | 说明 |
+|---|---|---|
+| D1 | CHANGES | 公共 seam 过宽（输出解析器从入口导出）、`retain`/`evaluated` 无行为杠杆、`custom` evaluation subject 为推测性设计。 |
+| D2 | PASS | 入口仅导出调用方输入解析器；`evaluated` 改为 inactive，`retain()` 成为显式恢复决策；移除 `custom`，S1 仅保留 `project`。`evaluate` 增加可选 `moduleIds`；时间戳与证据规则已文档化。 |
+
+- 非阻塞观察及处理（不阻塞冻结）：
+  - 四个聚合路径仍重复 findings/references/follow-up 预算块：`invokeModule` 已吸收高风险调用骨架；各聚合上限语义不同，暂不再抽象。
+  - registry 内 `invalid()` 与 `validation-support.invalid()` 形状重复：保留局部小助手，避免跨层导入扩大耦合。
+  - 依赖 kind 的显式 if 分支：清晰且测试覆盖，未引入 kind→field map。
+  - `parseProjectStatus` 为单次使用的领域命名解析器；保留可读性。
+  - `"ok" | "failed"` 字面量重复于四个模块聚合类型：留待 S5 API Freeze 时统一别名。
+  - 并发 `release()`/`dispose()` 的等待语义未增加额外状态机：低概率边界，记录为 D-L55-15。
+  - `moduleIds: []` 会显式选择零模块且不产生 `no_active_modules` 诊断；与既有 context request 行为一致，S5 再统一诊断语义。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 473 pass（其中 L5.5 cognition 68 pass）。
+- Coverage（新增 `src/cognition/**`）：lines/functions 100%；branches 96.70–99.45%。无未覆盖防御分支进入公开入口。
+- 明确未覆盖：真实 Adapter E2E、LLM Planner、L4/L6 接线（按 S1 范围排除）。
+
+**Commit Record**
+
+- `5ea0c1f` — `feat(cognitive): establish l5.5 cognitive core contracts`（本批次代码与测试；docs 按用户指示随最终 docs commit 提交）。
+- `7867852` — `fix(cognitive): narrow l5.5 public seam and lifecycle`（codebase-design D1 修复：收窄入口、evaluated→retain、移除 custom subject）。
+- 下一批次：S2 — Plan/PlanRevision、DesignAlternative、Blueprint/BlueprintRevision（不可变版本），在 S1 合同上增量实现。
+
+
+### S2 — Plan / Design / Blueprint
+
+**实际修改**
+
+- 新增 `src/cognition/planning/`：
+  - `Plan`、`PlanRevision`、`PlanAssumption`、`PlanActivity`、`PlanAnalysis`；append-only 线性修订，`expectedCurrentRevisionId` 乐观并发保护。
+  - Activity 依赖图校验（未知/自依赖/环/DAG 菱形）；`prerequisites` 复用 `ProjectDependency` 表达 resource/evidence/state 先决条件。
+  - `analyzePlanRevision` 输出确定性依赖顺序、先决条件计数、constraint/assumption/validation 计数，不调度、不执行、不选策略。
+- 新增 `src/cognition/design/`：
+  - `DesignStudy`（不可变快照 + opaque `revision`）、`DesignRequirement`、`DesignAlternative`、coverage/tradeoff/risk/resource estimate。
+  - 每个 alternative 必须显式覆盖每个 requirement；covered/partial 需要证据。
+  - `compareDesignAlternatives` 只输出覆盖/风险/tradeoff 计数与未覆盖/未知 required id，不排名、不选 best、无展示文案。
+- 新增 `src/cognition/blueprint/`：
+  - `Blueprint`、`BlueprintRevision`、`BlueprintComponent`、`BlueprintRelation`、`BlueprintConstraint`/`BlueprintValidation`（复用共享合同）、跨游戏 representation（2D、layered、voxel、continuous、native、topological）。
+  - 目标状态 bounds 使用 L5.4 `SpatialBounds` 引用 frame，不复制地图；topological 不允许 bounds；relation 可选 `spatialRelationRef`；native representation 可选 `contentRef`。
+  - intent/provenance 的 design ref、alternative id、requirementIds 一致性校验；v1 不可变，v2 追加，旧 plan 保持 v1。
+- 新增 `record-validation.ts`（共享 evidence/ref/id/typed-ref 读取）与 `revision-chain.ts`（线性链 + append/read/current 通用修订资产接缝）。
+- `PlanRevision.designRef`/`blueprintRef`、`Project.currentPlanRef` 均要求精确 resourceType + revision；`setCurrentPlanRef` 与 `parseCognitiveProject` 使用同一解析器。
+- 模块公共入口统一为 types + operations；record parsers 留在各模块 `validation` seam。
+- 新增测试：`cognition-planning.test.ts`、`cognition-design.test.ts`、`cognition-blueprint.test.ts`、`cognition-s2-parsers.test.ts`、`cognition-s2-integration.test.ts`。S2 必须链路 Project → Design → Blueprint v1 → v2 → Plan 已用真实创建对象验证。
+
+**审核记录（`code-review` 两轴 + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：validation-condition 证据分支未测、plan binding 仅 setter 校验、精确 ref 未强制、helper 重复、plan/blueprint 重复、Middle Man、入口不一致。Spec：S2 端到端链未验证、BlueprintConstraint/Validation 未命名、plan ref 未锚定、relation 未引用 SpatialRelation、分析能力偏弱。Design：精确 ref 未强制、DesignStudy 无 revision key、revision seam 抽取不足、helper 重复、intent/provenance 重复、native 无 payload seam、comparison 带展示文案。 |
+| R2 | PASS | PASS | PASS | 全部修复：共享 `record-validation`/`revision-chain`；plan/blueprint/design 使用同一 exact-ref 与修订资产接缝；DesignStudy 增加 opaque revision；新增 prerequisites 与 `analyzePlanRevision`；命名 BlueprintConstraint/Validation；新增 `spatialRelationRef`/`contentRef`；S2 integration test；模块入口收窄。无新阻塞。 |
+
+- 非阻塞观察及处理：
+  - `projects/validation.ts` 仍保留一个私有 `parseEvidenceArray`（S1 遗留）；S2 新模块已统一使用 `record-validation`，S5 收口时再合并。
+  - `native-geometry.contentRef` 未强制 revision；若 S5 需要 payload 固定，改为 `parseExactRevisionRef` 或要求 contentHash。
+  - L5.4 尚无独立 `spatial-relation` ResourceRef 类型；当前 forward-compatible opaque ref，S5 集成时再与实际 spatial provider 对齐。
+  - `plan.ts` 的 designRef 使用 `parseTypedResourceRef(..., true)` 而非命名 wrapper；语义相同，暂不调整。
+  - `design.ts` 单导入多行格式为 cosmetic。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 513 pass（其中 S2 targeted 64 pass）。
+- Coverage（S2 新增模块）：lines/functions 100%；branches 95.08–100%（blueprint 97.78、design 100、planning 95.08、plan 96.97、record/revision 100）。
+- 明确未覆盖：真实 Adapter/游戏规则 E2E、L4/L6 接线、性能基准（按 S2 范围排除）。
+
+**Commit Record**
+
+- `feat(cognitive): add l5.5 plans, designs and blueprints`（本批次代码与测试；docs 随最终 docs commit）。
+- 下一批次：S3 — Construction Planning / Phase / Task / Dependency / Material / CapabilityRequirement / ResourceEstimate / Validation，复用 S2 的 exact refs、revision seam 与 ValidationCondition。
+
+
+### S3 — Construction Planning / Resource / Constraint
+
+**实际修改**
+
+- 新增 `src/cognition/construction/`：
+  - `types.ts`：ConstructionPlan/Revision、Phase、Task、TaskDependency、MaterialRequirement、CapabilityRequirement、ConstructionConstraint、ValidationCondition、ResourceFact、ResourceEstimate（required/available/committed/effectiveAvailable/shortage/unknown + criticality）、ConstructionBlocker、ConstructionTruncation。
+  - `validation.ts`：严格边界解析；task 依赖无环且 to 指向所属任务；phase/order、target component、blueprintRef 精确 revision、resource fact（known 必须显式 committed）、estimate 派生值一致性、blocker 归属/顶层汇总一致、截断元数据一致性。
+  - `plan.ts`：Blueprint→ConstructionPlan 转换；按 criticality 聚合材料与能力；确定性 resource estimate；required shortage 才阻塞；未知/单位冲突保持 unknown；任务预算截断结构化；派生聚合上限拒绝；append-only 修订。
+- `record-validation.ts` 新增 JSON tuple `resourceKey`；`package.json`/`cognition/index.ts` 增加 `./cognition/construction`。
+- 新增 `test/cognition-construction.test.ts`（37 tests）：材料/能力/短缺、optional-only shortage、未知/单位冲突、预算截断、修订不可变、target/phase/cycle/ref 校验、版本化资源身份、分隔符碰撞、截断元数据/配对/上限、blocker 归属、constraint/validation 传播、派生/blocker/dropped-prerequisite 上限。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：派生聚合可超过自身解析上限、unknown 身份按 bare resourceId 去重；Spec：constraint/validation 未断言、optional demand 折叠进 required、未用的完整 budget；Design：unknown 身份、截断静默丢关系、seam 过宽、criticality 未参与阻塞。 |
+| R2 | CHANGES | PASS | PASS | 修复 criticality 分离、显式 committed、entry 身份、结构化截断、派生上限、maxTasks-only、blueprint revision 派生；Standards 仍发现 delimiter/NUL 配对与测试缺口。 |
+| R3 | CHANGES | PASS | PASS | JSON tuple resourceKey、element-wise unknown ids、截断 pair JSON key、counterpartTaskId、blocker ownership、非空 droppedTaskIds；最终 Standards/Spec/Design PASS。 |
+
+- 非阻塞观察/已知限制：
+  - 派生 id（material-N/capability-N/estimate-N/blocker-N）仅在 revision 内稳定；S4 应按结构字段（resource ref/criticality/taskId）关联，而不是跨 revision 复用 id。
+  - revision 顶层 blockers 与 tasks[].blockers 双存且一致性校验；S4 可将顶层视为摘要。
+  - 依赖阻塞级联只记录首个 blocked prerequisite，不声称完整因果图。
+  - 截断只保留 dropped task ids / pair / counterpart，不保留 dropped task body 或 prerequisite kind；S4 需从 Agent 提供的分解重新规划。
+  - 派生聚合/blocker/dropped-prerequisite 超过 256 时明确拒绝并要求拆分计划；maxTasks 上限 256 与 task 数组解析上限一致。
+  - 测试文件一处 cosmetic 缩进；不影响行为。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 550 pass（construction 37）。
+- Coverage（construction）：lines/functions 100%；branches plan 95.73、validation 96.13、index/types 100%。
+- 明确未覆盖：真实 Adapter/游戏规则 E2E、L4/L6 接线、性能基准（按 S3 范围排除）。
+
+**Commit Record**
+
+- `9b8161e` — `feat(cognitive): add l5.5 construction planning and resource estimates`（本批次代码与测试；docs 随最终 docs commit）。
+- `d9dd49b` — `fix(cognitive): enforce construction material and truncation invariants`（延迟 Standards 复核发现：非 material 输入、truncated=partial、有限求和）。
+- 下一批次：S4 — Assessment / Evidence / PlanAttempt / 增量 Replanning / unknown-stale-unsupported 传播。
+
+
+### S4 — Assessment / Evidence / PlanAttempt / Incremental Replanning
+
+**实际修改**
+
+- 新增 `src/cognition/assessment/`：
+  - `types.ts`：AssessmentCheck（expected/observed/observedAt/difference/status/evidence/confidence）、Assessment（kind/target/status/summary/checks/progress/risk/affectedTaskIds/evidence/confidence）、AssessmentRisk（severity/likelihood/mitigation/confidence）、PlanAttempt（exact plan/construction-plan ref、status、evidence/outcome/blockers、startedAt/completedAt）、AttemptBlocker（复用 ProjectBlockerKind + optional resource）。
+  - `status.ts`：确定性状态聚合；truncated/unavailable/unsupported/stale/blocked/failed 优先；无 verified 的负/未知混合保持 unknown；verified+unknown 为 partial。
+  - `validation.ts`：严格解析；verified/not-verified/failed 需要 evidence、observed、difference；stored status 必须等于聚合；risk 仅用于 risk kind；affectedTaskIds 仅 plan/construction。
+  - `assessment.ts`：createAssessment/createPlanAttempt。
+- `package.json`/`cognition/index.ts` 增加 `./cognition/assessment`。
+- Core `cognitive-resource-dependency.test.ts` 的 L5 export 列表补充 cognition 子路径（修复全工作区测试）。
+- 新增 `test/cognition-assessment.test.ts`（20 tests）：状态聚合、证据/observed/difference、risk、resource shortage、PlanAttempt、增量 plan/construction replanning、affectedTaskIds 范围。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：completedAt 类型/解析分裂、helper 重复、unknown 折叠为 partial；Spec：unknown 未传播、observed/difference 未强制、risk/resource 偏弱、construction replanning 未测；Design：completedAt、helper、blocker 范围、observedAt、affectedTaskIds 含糊。 |
+| R2 | CHANGES | PASS | PASS | 修复 completedAt、共享 helper、unknown 聚合、observed/difference、risk 字段、resource/risk target、blocker resource、construction replanning；Standards 仅剩未用 import/常量/注释。 |
+| R3 | PASS | PASS | CHANGES | 清理未用 import/常量/注释；Design 发现 affectedTaskIds 注释与行为不一致。 |
+| R4 | PASS | PASS | PASS | 强制 blueprint/resource/risk 的 affectedTaskIds 为空并加负向测试；Core export 测试修复；最终 PASS。 |
+
+- 非阻塞观察/已知限制：
+  - `parseAssessmentDraft` 为聚合 status 解析一次 checks，`parseAssessment` 再解析一次以校验 stored shape；bounded arrays，且有 aggregate equality 保护。
+  - 聚合 precedence 是策略性选择，已文档化并测试；不是游戏规则。
+  - `affectedTaskIds` 为 target-kind 作用域字符串，S5 可按 `ProjectNodeRef` 演进。
+  - risk assessment 复用通用 assessment 记录 + risk 字段，不建立第二套 risk 存储。
+  - 真实 execution→observation→assessment E2E 仍依赖 L4/Adapter，当前用合同 fixture 验证。
+
+**测试与检查**
+
+- Typecheck：capabilities / cognitive-resources / core / execution 全部通过。
+- Tests：cognitive-resources 565 pass（assessment 12）；全工作区 `npm test` 通过（含 Core 1829）。
+- Coverage（assessment）：lines/functions 100%；branches 97.83%。
+- 明确未覆盖：真实 Adapter E2E、在线游戏、L4/L6 实机接线（按 S4 范围排除）。
+
+**Commit Record**
+
+- `feat(cognitive): add l5.5 assessment and incremental replanning`（本批次代码与测试；docs 随最终 docs commit）。
+- Core 导出测试随本批次提交（test-only 修复）。
+- 下一批次：S5 — L5.1–L5.4 引用式集成、Core P3/P7 渐进披露、资产存储接缝、ADR/README/API Freeze、性能与最终验收。
+
+### S5 — Integration / Progressive Disclosure / Asset Store / Final Freeze
+
+**实际修改**
+
+- 新增 `src/cognition/store.ts`：内存 `CognitiveAssetStore` 接缝。
+  - 覆盖 project / plan / design / blueprint / construction-plan / assessment / plan-attempt 七类资产。
+  - `put` 复用各模块严格解析器；精确 ref 由 `cognitiveAssetRef` 派生（project `p<updatedAt>`、plan/blueprint/construction `currentRevisionId`、design opaque `revision`、assessment `a<createdAt>`、attempt `t<completedAt>`）。
+  - 不可变快照链；exact 只命中存储 revision，latest 必须显式请求；不覆盖旧 revision。
+  - 相同 ref + 相同内容幂等；相同 ref 但内容不同 fail closed，避免旧 ref 静默漂移。
+  - Query 每个资产只返回最新快照 summary；旧 revision 仍可 exact 读取。
+  - 有界 summary（title/summary/status/projectId/updatedAt/≤8 条证据引用）；status 为 `{kind, value}`；类型/项目/文本过滤与 cursor 分页；`truncated`/`nextCursor` 如实报告。
+  - `projectId` 优先取自身字段，缺失时从已存储 target/planRef 推导；调用方提供值与 target 冲突则拒绝。
+  - snapshot/restore 重新解析资产并核对 ref/type/provider；损坏快照、provider/version 不匹配、超 `maxSnapshots` 均 fail closed。
+- 新增 `src/cognition/provider.ts`：只读 `CognitiveAssetProvider`。
+  - 严格 query/read 解析；trusted `ResourceScope` 由调用方提供；project scope 只返回/读取本项目资产；attempt 通过可选 projectId 参与 scope。
+  - query 返回 summary + `ResourceDiagnostics`；有界 `maxItems`、cursor、取消；read 支持 exact/latest 并返回实际服务的 revision。
+- 新增 Core P3/P7 adapter：
+  - `cognitive-context-adapter.ts`：`CognitivePort.query` 只输出 summary entry、精确 cognitive ref、`cognitiveReadRef`、证据引用与诊断；`provenance=summary`、`synthetic=true`。
+  - `cognitive-resource-provider.ts`：P7 `cognitive` provider，复用 `ResourceService`；query 输出相同 summary；可选 `read` 用 `cognitive:<type>:<id>` + version 做精确展开，按 `maxReadChars` 截断并报告 `truncated`。
+  - `CognitiveProvider.read?` 与 ResourceService read allowlist 增加 `cognitive`；不新增 AgentLoop、工具或调度器。
+- Assessment 与 PlanAttempt 增加可选 `projectId`，用于资产归类/scope；store 在目标已存储时校验项目一致性；target 精确 ref 与 status 聚合规则不变。
+- 测试：
+  - `cognition-asset-helpers.ts`：七类最小合法资产 fixture，store/provider 共用。
+  - `cognition-store.test.ts`（11 tests）：ref/revision、exact/latest、冲突 ref/幂等、summary 有界、分页、最新快照去重、项目关联推导、snapshot/restore、损坏快照、容量上限、时间戳并列。
+  - `cognition-provider.test.ts`（10 tests）：scope、只读、exact/latest、取消、query/read 校验、2,000 资产性能边界。
+  - `packages/core/test/extensions/cognitive-core-adapters.test.ts`（10 tests）：P3 渐进披露/诊断/错误映射；S5 集成闭环；P7 summary→read、读预算、document id 校验、latest、无写接口。
+- 审查后修复：
+  - 冲突 ref 拒绝/幂等、query 最新快照去重；
+  - summary status 判别式；
+  - 共享 Core cognitive document identity（去除 P3/P7 重复编码）；
+  - 冻结返回的 ResourceRef，snapshot restore 用 `parseResourceRef` 严格校验；
+  - query 文本上限与 Core 对齐为 2,000 字符；
+  - 补充 S5 集成测试与 attempt project scope 测试。
+- 文档：
+  - `packages/cognitive-resources/README.md` 增加 L5.5 是什么/不是什么、与 L5.1–L5.4/L6/L4/L7 关系、Project/Design/Blueprint/Plan 区别、扩展方式、P3/P7 接线与限制。
+  - `docs/adr/0026-general-cognitive-core-architecture.md`：模块架构、Goal/Project/Plan 分离、Blueprint 版本资产、Construction 边界、store/provider、替代方案、后果与验证。
+
+**审核记录（`code-review` + `codebase-design`）**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：project ref 冲突静默解析到新内容、coverage 声明过高、P7 注释与 per-snapshot 查询不一致、invalid helper 重复、status 词表混淆、fixture 重复。Spec：集成闭环缺 goalRef/capability、ledger 未更新、无性能基线、projectId scope creep、exact ref/immutability 泄漏、attempt project scope 不可见。Design：store identity helpers 泄漏、P3/P7 document identity 重复且 P7 依赖 P3、public entry 过宽、providerId/contractVersion 冗余选项、projectId 双索引。 |
+| R2 | PASS | PASS | PASS | 修复冲突 ref/幂等、query 最新快照去重、冻结 ref、严格 restore、共享 cognitive-entry、project 关联推导与校验、status 判别式、goalRef/capability 集成、性能基线 2.3 ms、ledger/README/ADR 更新；Standards delta PASS，Design PASS，Spec 最终确认 PASS。 |
+| R3 | PASS | PASS | PASS | 迟到的 Standards 复核发现并修复：foreign-provider target 误关联、非单调时钟下 query/latest 不一致、restore 静默丢弃伪造 contentHash、asset wrapper 未冻结、README 对“未存储 target 仍校验”的过度声明；补充负向测试后 Standards/Spec late delta PASS。 |
+
+```text
+Code Review
+- Mandatory skill: mattpocock/skills / code-review
+- Specialized skills: mattpocock/skills / codebase-design
+- Reason for specialized review: new subsystem, public interfaces, P3/P7 seams
+- Review rounds: 2
+- Findings fixed: 13 blocking/judgement findings (ref conflict, revision collapse, immutability, identity duplication, scope/attempt visibility, status conflation, integration/ledger/coverage claims, dead options)
+- Remaining findings: none (unreachable defensive branches documented with coverage exceptions)
+- Final result: PASS
+```
+
+- 已知限制/非阻塞观察：
+  - 内存 store 不是持久后端；持久化需新 ADR 与恢复/迁移验证。
+  - `currentRevision` 的防御性 `undefined` 分支在解析器保证链完整后不可达；保留为 fail-closed 防御。
+  - project/assessment/attempt revision 由时间戳派生；同一毫秒内内容不同的两次写入会共享 revision label，store 现在拒绝该冲突（相同内容幂等）；生产后端应使用显式单调 revision。
+  - 无真实 L4→world observation→Assessment E2E、无 L6 skill resolution、无在线游戏验证；集成使用合同 fixture + spatial/knowledge/world 引用。
+  - Core adapter branch coverage 低于 95% 的部分来自 `ResourceRef.revision` 可选、`contentHash` 未产生以及目标未存储时的关联校验防御分支；line/function 为 100%，已在 ADR 0026 §5 与本节逐项记录。
+
+**测试与检查**
+
+- Typecheck：`npm run typecheck`（capabilities / cognitive-resources / core / execution）通过。
+- Tests：全工作区 `npm test` 通过：capabilities 251、cognitive-resources 586、core 1839、execution 137；S5 定向 store/provider/core adapters 全部通过。
+- 性能基线：2,000 个 project 资产、`maxItems=10` 的 query 实测 2.3 ms（Node 24，本机）；测试设置（2,000 次 put）约 0.35 s，总 guard <2 s。
+- Coverage（最终）：
+  - store：lines 99.59%、functions 100%、branches 96.94%；未覆盖 209-210（currentRevision 不一致防御）与 582（当前 union 下不可达的 effective project fallback）。
+  - provider：lines/functions 100%、branches 100%；取消只在同步 store 调用前检查，无调用后死分支。
+  - Core cognitive entry：lines/functions 100%，branches 77.78%；P7 provider：100%/87.18%；P3 context adapter：100%/100%。未覆盖为可选 revision/contentHash/status 投影防御分支。
+
+**Commit Record**
+
+- `8b6319d feat(cognitive): add l5.5 asset store, provider and core adapters`（S5 代码与测试）。
+- `6869507 docs(cognitive): freeze l5.5 cognitive core contracts`（本 ledger、README、ADR 0026）。
+- `fix(cognitive): close l5.5 asset store review gaps`（R3 迟到发现；包含 foreign-provider/时钟/contentHash/wrapper/文档修正）。
+
+## L5.5 V3 Scope Completion (Audit 2026-11-18)
+
+外部审计基线为 `4069a6f`。结论为 **CHANGES REQUESTED**：现有 S1–S5 实现可保留，
+但尚未完成 V3 定义的完整 L5.5。以下批次按审计建议串联推进，不重新拆分阶段编号。
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| V3-B1 | F01 未知材料数量传播；F02 非 Project Scope 隔离；F07 跨项目引用校验；F08 P7 结构化截断 | Complete（R1 CHANGES → R2 PASS） |
+| V3-B2 | Blueprint Core / Representation Extension / Domain Extension / Validation Extension / Compatibility 合同 | Complete（R1 CHANGES → R2 PASS） |
+| V3-B3 | CognitiveRegistry 的 Core 显式调用闭环（受限 Evaluation/Reflection，不建第二 AgentLoop） | Complete（R1 CHANGES → R2 PASS） |
+| V3-B4 | Economic Cognition P1–P7（P3 复用既有 Project） | Complete（R1 CHANGES → R2 PASS） |
+| V3-B5 | Environment & Infrastructure Cognition（设施身份/结构/运行/生产/维护/诊断/改善/历史） | Complete |
+| V3-B6 | Construction domain planning 扩展、最终集成、持久化后端决策 | Complete |
+| V3-C1 | 独立审计 F01–F07 修复：deadline 取消、applicability、unknown 聚合、domain planner、coverage、持久化边界、Registry 组合 | Complete（R1 CHANGES → R2 PASS） |
+| V3-C2 | F08 stock-gap unknown→partial、F09 planner/blueprint domain 绑定、F10 经济/设施按需 Registry 组合 | Complete（R1 CHANGES → R2/R3 PASS） |
+| V3-C3 | F01 经济/设施结构化 domainResults 输出；F02 Planner 调用前复用 Extension applicability/compatibility 验证 | Complete（R1 CHANGES → R2 PASS） |
+| V3-C4 | F01 domainResults 结构化预算/截断；F02 低层 construction assembly 移出公共 barrel | Complete（R1 CHANGES → R2 PASS） |
+
+**V3 最终结论**
+
+- 批次提交：B1 `1805414`/`ed39206`、B2 `841cf4d`、B3 `ec5bf75`、B4 `ccc0559`、
+  B5 `8e45ea7`、B6 `46a143f`。
+- 验证：capabilities 251、cognitive-resources 669、core 1859、execution 137，
+  全工作区 typecheck 通过；B1–B6 均完成 Standards/Spec（B2/B5/B6 含 Design）
+  的 review → fix → re-review 闭环。
+- 退出条件：未知不归零；scope/跨项目引用隔离；Blueprint 扩展与分层校验；
+  受限认知调用；经济 P1–P7；设施认知；construction domain planning、局部重规划、
+  impact、存储 port 与恢复证据均完成。
+- 明确 Deferred：真实 L4/L6/Adapter 建造 E2E、生产持久化部署/迁移/备份、
+  多进程存储锁与容量清理；ADR 0027 不声称生产就绪。
+- 未声称：每次查询同时激活全部经济模块；Facility 已作为 store 资产类型持久化。
+- **V3-C1 审计修复**：F01–F07 已实现并通过 R1 CHANGES → R2 PASS；StockPolicy/
+  BehavioralTrait 进入 asset store（当前 global-only），Facility 记录仍为
+  caller-owned；生产持久化部署与真实 L4/L6/Adapter E2E 继续 Deferred。
+
+**V3-B1 修改**
+
+- `construction/plan.ts`：同一 resource + criticality 下只要任一输入缺少 quantity，
+  合并组保留 `unknownQuantity`；已知数量仅作为 note 中的下界，不再输出完整 quantity；
+  ResourceEstimate 继续报告 `required quantity unknown`，不生成 shortage/blocker。
+- `store.ts`：
+  - query/get 接受可信 `ResourceScope`；global 为受托全局视图；project 仅按 projectId；
+    agent/world/session/adapter 按项目 `scope.resourceScope` 精确匹配；无法确定项目归属时
+    非 global scope fail closed。
+  - `assertProjectAssociation` 扩展为项目内引用校验：project.currentPlanRef、
+    plan 的所有 revision designRef/blueprintRef、blueprint 的所有 provenance.designRef、
+    construction 的所有 blueprintRef；目标已存储且项目不一致时拒绝。
+  - 存入 target（plan/design/blueprint/construction）时反向检查已存储引用；
+    若目标项目与既有跨项目引用冲突则拒绝，避免“先引用后补 target”制造无法恢复的 store。
+- `cognitive-resource-provider.ts`：详情读取超过 `maxReadChars` 时返回合法 JSON 部分结果
+  （`truncated`、`assetType`、实际总长度/可选 preview），不再返回被截断的非法 JSON 片段。
+- 测试：F01 两种输入顺序 + 混合单位；跨 world/session/agent/adapter Scope 查询与负向读取；
+  无归属项目 fail closed；跨项目 plan/blueprint/construction/project ref 拒绝；
+  P7 截断内容可 JSON.parse（64/128 字符两档；64 字符最小回退仅 `truncated/assetType`，
+  metadata 保留 totalChars；128 字符含 preview）。
+- 验证：全工作区 typecheck 通过；capabilities 251、cognitive-resources 590、core 1839、
+  execution 137 tests 通过。Coverage：construction/plan lines/functions 100% / branches
+  98.54%；store lines 99.67% / branches 96.95%（未覆盖 213-214、728 为不可达防御）；
+  P7 provider lines/functions 100% / branches 88.10%（未覆盖为可选 revision/contentHash/
+  预览回退分支，已记录为例外）。
+
+**V3-B1 Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | PASS（无阻断） | PASS | Standards：sameTarget 忽略 providerId、incoming 未覆盖 project target、缺 3 单位/providerId/读取正向/round-trip 测试、scope 扫描未缓存、ref 遍历重复；Spec：F02 读取负向测试/ledger 措辞、F08 最小回退说明；Design：scope 策略/store 归属正确，truncation 留在 P7。 |
+| R2 | PASS | PASS | PASS | 修复 providerId 匹配、project incoming、缓存、统一 outbound refs、补 3 单位/正向读取/providerId 冲突/round-trip 测试并修正文档；最终复核 PASS。 |
+
+**V3-B1 补充：Project Scope 不可变性（新 V3 指引 §3.2）**
+
+- `store.ts`：新增 `scopeKey`；同一 Project ID 的任意 revision 若改变
+  `scope.resourceScope`，put 以 `asset.project.scope.resourceScope` 拒绝。
+- snapshot restore：同一 Project ID 的历史 scope 不一致以
+  `snapshot.projectScope` 拒绝；不允许 restore 绕过 put 约束。
+- 测试：同 scope 新 revision 成功；world/session/agent/adapter/project scope 变更拒绝；
+  损坏快照跨 scope 拒绝；不同项目不同 scope 仍按 provider 测试隔离。
+- 未实现项目迁移记录/权限流程；第一版按指引直接拒绝跨 Scope revision。
+
+**V3-B1 Commit Record**
+
+- `fix(cognitive): close v3 batch 1 asset store and scope gaps`（F01/F02/F07/F08 + tests + docs）。
+- 补充：`ed39206 fix(cognitive): freeze project ownership scope across revisions`（Standards/Spec PASS）。
+- 后续：V3-B2 Blueprint 扩展架构。
+
+**V3-B2 Commit Record**
+
+- `841cf4d feat(cognitive): add l5.5 blueprint extension architecture`（代码与测试；docs 随最终 docs commit）。
+
+**V3-B3 Commit Record**
+
+- `ec5bf75 feat(cognitive): add bounded cognitive module invocation`（代码与测试；docs 随最终 docs commit）。
+
+**V3-B1 非目标**
+
+- 未实现 Blueprint 表示/领域扩展、Registry 调用闭环、Economic/Environment Cognition、
+  Construction 候选分解或持久化后端；这些仍为 Pending，不能声称 V3 完成。
+
+### V3-B2 — Blueprint Representation, Domain and Validation Extensions
+
+**实际修改**
+
+- `blueprint/types.ts`：
+  - 新增 `kind:"extension"` representation（extensionId/schemaId/schemaRevision/frameRef/contentRef/note）；
+    contentRef 必须有 revision/contentHash 锚点。
+  - `BlueprintRevision`/Input 新增可选 `domainExtension` 与 `detailLevel`。
+  - `BlueprintComponent` 新增可选 `levelRef`。
+- `blueprint/validation.ts`：严格解析 extension/domainExtension/detailLevel/contentRef；
+  layered 每个 component 必须有 levelRef 且指向已声明 level，非 layered 拒绝 levelRef；
+  未知 kind/字段继续拒绝。
+- `blueprint/extensions.ts`：`BlueprintExtensionRegistry`、descriptor、
+  exact/compatible/unsupported 解析、递归 `requires`、bounded findings、
+  可选 validator；无 validator 返回 unsupported，findings 非空返回 invalid。
+- `blueprint/index.ts` 导出扩展合同。
+- Project 新增可选 `currentBlueprintRef`（精确 revision）与 `setCurrentBlueprintRef` 显式更新；
+  store 将其纳入同项目引用检查。
+- 测试 `cognition-blueprint-extensions.test.ts`（20 tests）：extension/domain/detailLevel
+  round-trip、contentRef 锚点、layered levelRef、exact/compatible/unsupported、
+  重复注册、非法 descriptor、依赖环、缺 validator、多层 validator、descriptor
+  applicability/limitations/source、agriculture/production 共用 Core、内建表示 supported。
+- 文档：ADR 0026、README L5.5 Blueprint extensions、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 607、core 1839、execution 137。
+- Coverage：extensions lines/functions 100%、branches 96.52%；blueprint types 100%；
+  blueprint validation 100% lines/98.82% branches。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | PASS | CHANGES | Standards：注册边界过弱、requires schemaId、缺 setCurrentBlueprintRef、key 数组位置；Spec：机械/交通领域与 topology-only 未测、per-layer Frame 未说明、ledger 计数；Design：compatible validator key 不一致、layers/applicability 语义不清、类型未判别化、缺 mutation。 |
+| R2 | PASS | PASS | PASS | 修复严格注册边界、判别式 requirement/support、compatible validator 复用、validation context、setCurrentBlueprintRef、机械/交通/topology 测试、文档/计数；三轮复核均 PASS。 |
+
+### V3-B3 — Cognitive Invocation
+
+**实际修改**
+
+- 新增 `packages/core/src/extensions/cognitive-invocation.ts`：
+  - 闭集 operation（context/evaluate/reflect/event），module id + 可选精确版本；
+  - trusted scope/actor 由 Composition 注入，请求不可覆盖；
+  - budget/signal 透传，registry 执行 deadline/取消/预算；
+  - 未注册/版本不匹配/未激活拒绝或 partial；结果 status 映射
+    complete/partial/unsupported/unavailable；
+  - 每个 invocation port 串行化调用，取消隔离；
+  - event 显式分发且禁止 modules/budget 覆盖；reflection 不写 Memory。
+- Core extensions index 导出 invocation port。
+- 测试 `packages/core/test/extensions/cognitive-invocation.test.ts`（20 tests）：
+  结构化 evaluate/context、未注册、版本不符、未激活、malformed/异常隔离、
+  deadline、取消、串行化、event 边界、reflection 不授予 Memory 写入。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 607、core 1859、execution 137。
+- Coverage（invocation）：lines/functions 100%、branches 95.24%。
+
+**非目标/已知限制**
+
+- 仓库内尚无 L7 Runtime composition 调用点；本批次提供并测试 Core seam。
+- 取消是协作式；模块不响应 signal 时无法强制终止，结果丢弃。
+- 资源端口由组合层构造模块时绑定；第一版不做逐调用 allowlist。
+- P3/P7 不调用 Registry；旧 L4/L6 动作 API 不暴露给模块。
+- B3 明确按“Core seam + consumer tests”收尾：仓库内无 L7 Runtime composition
+  调用点，不伪造 production call site。
+- 第一版 invocation 不携带任意输入资源 ref；模块通过组合层只读端口访问
+  L5.1–L5.4，并以 unavailable/unsupported 报告不可用输入。逐调用 allowlist/
+  stale-ref 预检延后。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：队列未覆盖预算/取消、event 无 handler 报 complete、状态映射嵌套、测试缺口；Spec：队列 deadline、负向测试、consumer 声明；Design：reflect 未传 moduleIds、dead clock、资格检查重复、event 类型、README 非激活措辞。 |
+| R2 | PASS | PASS | PASS | 修复 enqueue-time deadline/queued abort/剩余预算、event partial、reflect moduleIds、状态映射表、action-surface/P3-P7 负向测试、显式 seam 收口 waiver；三轮复核 PASS。 |
+
+### V3-B4 — Economic Cognition P1–P7
+
+**实际修改**
+
+- 新增 `src/cognition/economics/`：
+  - `types.ts`：ResourceAmount/Snapshot/Availability/Use/CostFactor/Valuation、
+    EconomicCandidate/Comparison/OpportunityCost、StockPolicy/Gap、
+    ProjectCommitment/ProjectEconomy、EconomicExperience、PersonalProjectCandidate、
+    TraitEvidence/BehavioralTrait。
+  - `validation.ts`：严格解析所有输入；unknown 不得带 value/source；fact 不得带
+    hypothesis；revision chain/重复 target/未知字段拒绝。
+  - `resource-economy.ts`：P1 availability/uses/valuations（observed/accessible/
+    reserved/committed/estimated/unknown 分离；committed 不自由；unknown 不归零）。
+  - `opportunity-cost.ts`：P4 非排序成本/收益/机会成本比较。
+  - `policy.ts`：P2 显式 revisioned stock policy、gap、reminder；不做 acquisition。
+  - `project-economy.ts`：P3 复用 Project，分析需求覆盖/短缺/未知与储备冲突，
+    不修改 project status。
+  - `experience.ts`：P5 生成 MemoryWriteInput 候选；不调用 Memory store。
+  - `personal-projects.ts`：P6 显式 accept/dismiss/defer；不创建 Project。
+  - `traits.ts`：P7 多情境/多证据 candidate、counter-evidence、显式 revision；
+    parser 对 create/revise 同样强制两条独立证据/两个 context；单次行为/外部约束
+    不形成 trait。
+- `package.json`/`cognition/index.ts` 新增 `./cognition/economics`。
+- 测试 25 tests：P1/P4/P2/P3/P5/P6/P7、库存增减/stale/uses、benefits、
+  duplicate resource/P7 单证据/外部约束/P6 决策一致性等 parser 负向、估值修正、
+  无自动动作。
+- 文档：ADR 0026 §2.8、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 632、core 1859、execution 137。
+- Coverage：resource-economy 100/96.92、opportunity-cost 100/90.7、policy 100/100、
+  project-economy 98.81/97.37（123-124 为不可达 snapshot-miss 防御）、
+  experience 100/92.86、personal 100/100、traits 100/96、
+  economics validation 100/95.24。低于 95% 的分支为可选字段/防御分支，作为例外记录。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | CHANGES | CHANGES | Standards：P7 create/revise 可绕过约束、required arrays 默认 []、重复 resource last-win、stale 选项半接线、ledger 覆盖声明；Spec：P4 benefits 缺失、库存增减未测、ADR 过度声明；Design：availability 重复、constant notes、strength/durability 未消费、P1/P4 混合。 |
+| R2 | PASS | PASS | PASS | 修复 P7 parser 强制多情境/独立证据/外部约束拒绝、required arrays、重复 resource/snapshot/target、stale 校验/测试/文档、benefits/uses/snapshots/label/note、P6 decidedAt、generic revision document、P1/P4 拆分与单一 availableOf；三轮复核 PASS。 |
+
+### V3-B5 — Environment & Infrastructure Cognition
+
+**实际修改**
+
+- 新增 `src/cognition/environment/`：
+  - `types.ts`：Facility identity/structure/component/relation、Operational/
+    Production/Maintenance 状态、FaultCauseCandidate/Diagnosis、ImprovementCandidate、
+    FacilityHistory。
+  - `assessment.ts`：operational 证据聚合（damaged>blocked>degraded>inactive>
+    operational，冲突降为 degraded，全 stale → stale，无证据 unknown）；
+    production 区分输入可用性/observed/expected/throughput/cycle/downtime，
+    理论产能不当实际；maintenance 区分 overdue/defect/inspection/repair evidence，
+    repair evidence 不等于恢复。
+  - `facility.ts`：identity 与 SpatialEntity 分离、confirmed 需 recognition evidence；
+    structure 组件/关系引用校验，保留 unknownComponentKinds；
+    `compareFacilityStructures` 生成新增/移除/状态变化/未知 kind 的派生差异，
+    不修改任一结构，current `asOf` 不得早于 previous。
+  - `faults.ts`：多候选原因、supporting/counter、required observations、impact/
+    mitigations；supported 需证据，contradicted 需反证，状态 diagnosed/hypothesis/unknown；
+    返回记录深冻结。
+  - `improvements.ts`：候选固定 suggested，只引用 Design/Blueprint/Project，
+    其他 resourceType 被拒绝。
+  - `maintenance.ts`：`MaintenanceCandidate` 固定 suggested，只描述建议与引用，
+    不选择/调度/执行。
+  - `history.ts`：append-only、facility/id/summary/at 校验，按 append 顺序保留，
+    不重排或改写时间戳；引用可指向 L5.1 Memory 记录。
+  - `validation.ts`：严格 parser（拒绝未知字段/重复 id/越界值/缺失必填），
+    覆盖 identity、component/relation/structure、operational/production/
+    maintenance 输入、fault diagnosis、improvement/maintenance candidate、
+    history 与 staleness options，并在返回前 `deepFreeze`。
+  - `assessment.ts`：显式 `stale` observation 按 stale 证据处理，不落入 unknown；
+    `now`/`staleAfterMs` 必须成对且为有限非负数；repair 后仅当不早于该 repair 的
+    inspection-passed 才可 ok；operational 不再另设重复的 `stale` 布尔字段；
+    observation 的 `cause` 进入 reasons。
+- `package.json`/`cognition/index.ts` 新增 `./cognition/environment`。
+- 测试 `cognition-environment.test.ts`（14 tests）：identity vs spatial、structure、
+  结构变化对比、operational/stale/conflict、production input/unknown/blocked/stale、
+  maintenance repair unverified/later inspection、fault 两候选+反证、improvement、
+  maintenance candidate、history（含 Memory ref、append 顺序与未知字段拒绝）、
+  rangeland/storage fixture、farm + production/transport fixture、无执行字段。
+- 文档：ADR 0026 §2.9、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 646、core 1859、execution 137。
+- Coverage：environment 全部模块 100 行 / 100 分支 / 100 函数（assessment/
+  validation/facility/faults/history/improvements/maintenance/types）。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 进行中 | CHANGES | CHANGES | Spec：缺少场景 6 结构变化、显式 stale 状态被归为 unknown、缺少 maintenance candidate。Design：`OperationalState.stale` 与 status 重复；建议删除 `lifecycle`/`currentAssessmentRef`，但指南 §7.2 明确要求，改为保留并补充文档；缺 staleness 参数校验。 |
+| R1 修复 | — | — | — | 新增 `compareFacilityStructures` 及测试（场景 6）；显式 `stale` observation 按 stale 聚合；新增 `MaintenanceCandidate`（固定 suggested）及测试；repair 后仅当不早于 repair 的 inspection-passed 才 ok；staleness `now`/`staleAfterMs` 必须成对且为有限非负数；improvement ref 仅允许 design/blueprint/project；history 记录 append 顺序并测试 Memory ref。 |
+| R2 | CHANGES | PASS | PASS | Spec 确认场景 2/4/6/10 与 parser 边界；Design 确认 parser seam 不增加第二入口。Standards：`idle`（observedOutput=0）与 `ProductionAvailability.reason` 分支未测，`cause` 进入 reasons 无断言；history `at` 应使用非负整数。 |
+| R2 修复 | — | — | — | 新增 idle/reason 覆盖与 cause 断言；`history.at` 改为非负整数。Environment 覆盖率达到全部文件 100/100/100。 |
+| R3 | PASS | PASS（delta） | PASS（delta） | R2 修复后最终确认：全部环境模块 100/100/100，14 environment tests、646 package tests 通过；无 blocking/judgement finding。 |
+
+### V3-B6 — Construction Domain Planning、持久化与最终集成
+
+**实际修改**
+
+- `construction/types.ts`：新增 `ExpectedEffect`、`PlanUnknown`（resource/capability/
+  spatial/knowledge/observation/other）、`PlanUnsupported`、`ConstructionReplan`、
+  `ConstructionImpact`；revision 新增 `candidateOrder`、`assumptions`、`unknowns`、
+  `unsupported`、`replan`；task 保存 `expectedEffects`；输入可选
+  `candidateRank`/`assumptions`/`unknowns`/`unsupported`/`replan`。
+- `construction/validation.ts`：严格解析新增字段；`candidateOrder` 必须是 task
+  全集的依赖一致排列；replan 的 previousRevisionId 必须匹配 supersedes，
+  affected/dependent task 必须存在；unknown 的 affectedTaskIds 必须引用任务。
+  复用 planning 的 `PlanAssumption`/parser，避免第二套假设合同。
+- `construction/plan.ts`：稳定拓扑 candidate ordering（依赖优先，`candidateRank`
+  再声明顺序）；budget 截断仍按声明顺序（不因 candidate order 改变保留集合），
+  candidate order 仅作为分析字段。存储任务包含 expectedEffects。
+- `construction/domain.ts`：`parseConstructionPlanProposal` 复用 revision parser
+  验证 work items/targets/facts/unknowns；`planConstructionFromProposal` 生成候选
+  计划；`replanConstructionPlan` 保留未受影响任务，替换或删除受影响任务（仅当
+  无保留任务依赖）、追加 revision、记录受影响与依赖任务，不修改旧 revision；
+  拒绝未标记替换与悬空依赖；plan 级 constraints/validation/assumptions/
+  unknowns/unsupported/evidence 缺失时拒绝，避免静默清空 prior unknown。
+  expectedEffect 的 targetComponentId/validationId 在输入边界校验，impact 会
+  使用 effect target 标记受影响任务。planner 报告 unknowns/unsupported 或
+  resource estimate 仍含 unknown 时 diagnostics 为 partial；`truncated` 仍只
+  表示 budget 截断（不是仅 budget truncation 才 partial）。
+- `construction/impact.ts`：`analyzeConstructionImpact` 比较两个 blueprint revision，
+  标记 added/removed/changed components 对应任务及其 dependents；只分析，不自动
+  replan 或切换 blueprint。
+- `storage.ts`：`CognitiveAssetStorage` port、in-memory 与 JSON file 候选后端、
+  `openCognitiveAssetStore`/`saveCognitiveAssetStore`；generation CAS、原子
+  temp+rename、严格 snapshot 校验、损坏/版本/provider/超限 fail closed。
+  ADR 0027 决策：独立后端，不复用 Memory/Knowledge/World schema；生产部署
+  **Deferred**。
+- 测试：新增 `cognition-construction-domain.test.ts`（12，建筑 + 农业 fixture）、
+  `cognition-storage.test.ts`（6）、`cognition-v3-integration.test.ts`（5，
+  Scenario A–E）。
+- 文档：ADR 0027、ADR 0026、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 669、core 1859、execution 137。
+- Coverage：construction domain 100/97.67、impact 100/100、plan 99.57/96.51
+  （142–144 为 parser 先行校验后的内部 cycle guard）、validation 100/95.73、
+  storage 100/96.15、integration fixtures 通过。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | Gate 中 | PASS | PASS | Spec：B6 退出条件满足，non-blocking 建议为 diagnostics partial、storage scope 恢复测试、ADR 状态、ledger 计数、场景完整度。Design：seam/候选顺序/impact/storage 深度通过；要求 replan 计划级内容必填、expectedEffect 校验/使用、candidateRank 与 storage 测试、错误路径文档。 |
+| R1 修复 | — | — | — | unknowns/unsupported 或 resource estimate unknown → diagnostics partial（truncated 独立）；replan 计划级内容必填且遗漏拒绝；expectedEffect target/validation 校验并由 impact 使用；candidateRank/截断顺序、storage 多次 generation/scope 恢复/冻结、ADR Proposed；ledger 计数更新。 |
+| R2 | PASS（修复后重审） | PASS（delta） | PASS（delta） | Standards R2 首判 CHANGES：storage snapshot 仍是调用方对象别名（浅冻结 wrapper），且 parser 未强制 unknowns/unsupported/estimate-incomplete⇒partial；judgement：ADR 错误码措辞、double cast、unused imports、known estimate `reason` 丢弃、root revision 可带 replan。修复后 gate 复审 PASS：深克隆+深冻结、parser 不完整⇒partial、root replan 拒绝、reason 保留、错误码文档一致。 |
+| R2 修复 | — | — | — | storage `parseSnapshot` 先 `structuredClone` 再 `deepFreeze`，测试深冻结与 mutation 不可见；parser 强制信息不完整⇒partial（含 unknown estimate），并有负向测试；root plan revision 禁止 replan；known estimate 保留 reason；ADR 统一 fail-closed 错误码；清理 casts/imports。 |
+| R3 | PASS | PASS（delta） | PASS（delta） | Standards gate 复审 PASS；Spec 确认 §8.1–8.9 仍满足，storage 隔离/partial 语义/root replan/reason 均验证；Design 无剩余发现。`information_incomplete` 文案已覆盖 estimate 不完整。 |
+
+### V3-C1 — 独立审计 F01–F07 修复
+
+审计结论：B1–B6 骨架与领域算法成立，但 F01–F04 为 P1 correctness/runtime，F05–F07 为 P2 边界/组合缺口。保留全部现有提交，新增收尾批次。
+
+**修复**
+
+- **F01 Registry deadline：** 每次 module 调用创建独立 `AbortController`；
+  caller signal 与内部 deadline 都 abort 它；timeout 后 `expired` 标记保证
+  晚到结果不被接受。issue 文本说明 cooperative cancellation。caller signal
+  不被内部 controller 反向 abort；每个调用独立 controller。
+- **F02 Blueprint applicability：** `resolve/assess/validate` 接受 trusted
+  `BlueprintValidationContext`；descriptor 声明 applicability 时要求
+  gameId/gameVersion/rulesVersion 精确匹配；缺 context →
+  `applicability_unknown`，不匹配 → `applicability_mismatch`，均 unsupported；
+  无 applicability 的 descriptor 保持通用。issue 区分 unknown/mismatch。
+- **F03 unknown 聚合：** operational `operational + unknown` → unknown；
+  明确 adverse 状态仍优先。maintenance `inspection-passed + unknown`（以及
+  repair 已验证但有 unknown）→ unknown；defect/overdue 仍优先。
+- **F04 Domain planner：** 新增 `ConstructionDomainPlanner`、
+  `ConstructionDomainPlanningRequest`、`ConstructionDomainPlanOutput` 与
+  `planConstructionWithDomainPlanner`；L5.5 把 blueprint/current state refs/
+  resource facts/knowledge refs/capability snapshot ref/constraints/evidence
+  交给 planner，planner 返回 phases/work items/validation/assumptions/unknowns/
+  unsupported，再由 core 校验/排序/组装。
+- **F05 Structure coverage：** 新增 `FacilityStructure.coverage`
+  （complete/partial/unknown）；仅 complete 时缺失组件进入
+  `removedComponentIds`，否则进入 `unconfirmedAbsentComponentIds`。
+- **F06 持久化边界：** `stock-policy`、`behavioral-trait` 加入
+  `CognitiveAssetStore`（含 revision ref/summary/restore 测试）；ADR 0027 新增
+  资产归属表；EconomicExperience 仍交 L5.1 Memory，personal candidate 不入库，
+  Facility 记录保持 caller-owned（未声称已持久化）。
+- **F07 Registry 组合：** 新增 `createEconomicCognitionModule` 与
+  `createEnvironmentCognitionModule`；composition 注入只读 state provider，
+  经 Registry 提供 context/evaluate，不绕过 Registry，也无采集/维修/执行 API。
+
+**测试**
+
+- `cognition-registry.test.ts`：deadline 后 module signal aborted、晚到结果丢弃。
+- `cognition-blueprint-extensions.test.ts`：applicability unknown/mismatch/
+  exact match、assess/validate 拒绝不适用扩展。
+- `cognition-environment.test.ts`：operational/maintenance mixed unknown。
+- `cognition-construction-domain.test.ts`：domain planner 接缝。
+- `cognition-storage.test.ts`：policy/trait 持久化与恢复。
+- `cognition-domain-modules.test.ts`：经济/设施模块经 Registry 组合、无条件伪装、
+  stock gap 输出与 global-only 说明。
+- 全量：capabilities 251、cognitive-resources 680、core 1859、execution 137。
+- 覆盖：registry 98.42/97.78；blueprint extensions 99.38/97.18；environment
+  assessment 100/100、facility 100/100；construction domain 100/91.80
+  （100 行/函数；剩余分支为 planner 可选输出的冗余组合，已由等价路径覆盖并
+  记录为例外）；store 99.71/98.65；economic module 100/98.00、
+  environment module 100/96.36（module 生命周期 stub 未计入函数覆盖）。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | CHANGES | PASS | CHANGES | Standards：economic module 非 satisfied stock-gap 分支未测且 ledger 覆盖率夸大；judgement：environment diagnostics 硬编码 providerId、缺少 caller signal/concurrency 测试、经济模块重复计算。Design：F01/F02/F04 PASS；F05 relation removal 未受 coverage 约束；F06 stock-policy/trait 无 owner scope 且未说明 global-only；F07 经济模块 uses/costFactors/stockPolicy 未影响输出。 |
+| R1 修复 | — | — | — | 新增 stock gap 正/负分支测试与 caller signal/并发 controller 测试；environment diagnostics 使用 `descriptor.id`；经济模块复用 assessment 并输出 uses/valuation/stock gap；新增 `unconfirmedAbsentRelationIds` 并受 coverageComplete 约束；ADR 0027/README 说明 stock-policy/trait global-only。 |
+| R2 | PASS | PASS（delta） | PASS | Standards/Design 复审确认：stock-gap 正/负分支、caller signal 与并发 controller 测试、diagnostics providerId、单次 assessment、类型检查与 680 测试均通过。Spec 确认 F01–F07 在代码中落实且无虚假 Complete 声明。剩余非阻塞：stock-gap finding 数量可更精确、module 生命周期 stub 函数覆盖 93.75%。 |
+
+### V3-C2 — 最终审计 F08–F10 修复
+
+审计结论：C1 后仍有 3 项正确性/组合边界；完成后不再新增 C3/C4，直接进入 L5.5 Final Acceptance & API Freeze。
+
+**修复**
+
+- **F08 Economic completeness：** `assessEconomics` 统一计算 findings 与
+  requiredUnknowns；completeness = availability 全 known + stock unknown gap 为 0 +
+  project unknown requirement 为 0 + candidate unknownCount 为 0 + unused supplied
+  inputs 为 0。任一必需 reserve 无快照/数量未知、candidate 仍有 unknown 或输入无法
+  消费时为 partial，不再出现 complete + unknown finding 矛盾；known shortage 明确
+  报告但不视为信息缺失。新增 unknown gap / known shortage / covered project /
+  candidate+unused 回归测试，并断言 complete 不含 unknown-confidence finding。
+- **F09 Planner domain binding：** blueprint 有 `domainExtension` 时 planner.domain 必须
+  精确匹配；无 domain extension 的通用 blueprint 只接受 `domain: "generic"`；其余
+  返回 `unsupported_operation`，无相似度/隐式 fallback。新增匹配、域不匹配、generic
+  不匹配测试。
+- **F10 按需组合：** 经济模块按 state 输入组合 P1 availability、P2 stock gap、
+  P3 project economy、P4 candidate unknowns、P5 Memory candidate、P6 personal
+  decision-needed、P7 trait review；设施模块组合 structure/operational/production/
+  maintenance/fault/improvement/history。缺失输入不执行对应能力。
+- 文档：ADR 0026 §2.12、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 684、core 1859、execution 137。
+- 覆盖（定向）：economic module 100/95.96、environment module 100/95.35、
+  construction domain 100/91.30；均为 100 行，未覆盖分支为可选输入/输出组合，
+  已记录为 branch 例外。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：F08/F10 缺单一 completeness seam；environment structure incomplete 仍可 complete；known status confidence 标为 unknown；需文档化 presence→capability 映射；补边界测试；F09 方向正确，建议 generic 常量。 |
+| R1 修复 | — | — | — | 抽取 `assessEconomics` 单 seam（availability/stock/project/findings/unused inputs）与 `assessFacility` 单 seam；structure coverage/unknown kinds 参与 complete；known status 使用 qualitative confidence；`GENERIC_PLANNER_DOMAIN` 常量；新增 unused input、structure partial/unknown-kind、idle production、contribution stock-gap diagnostics、older blueprint revision、propose-not-called 测试。 |
+| R2 | CHANGES | PASS（delta） | PASS | Standards：candidate unknowns 与 unused supplied inputs 未计入 completeness，complete 仍可与 unknown finding 共存；judgement：known stock/project shortage confidence、environment partial summary 缺触发项、unusedInputs 未消费。已修复：candidate/unused 计入 requiredUnknowns，known finding 使用 qualitative confidence，environment diagnosis/improvement 为已知 confidence，partial summary 列出 triggers；新增 complete⇒无 unknown finding 回归测试。 |
+| R3 | PASS | PASS | PASS | 最终 tree 确认：candidate/unused 计入 completeness，complete⇒无 unknown-confidence finding；known shortage qualitative；environment triggers/optional findings；684 tests、typecheck、覆盖数字一致。剩余为非阻塞文案/注释 polish。 |
+
+### L5.5 Final Acceptance & API Freeze
+
+C4 完成后不再增加批次。最终验收范围限定为已承诺的通用认知合同与领域能力；真实 L4/L6/Adapter 和生产持久化仍按既有 Deferred 记录。
+
+- **API freeze：** `@ludens/cognitive-resources/cognition`、`/cognition/economics`、`/cognition/environment`、`/cognition/construction` 的公共类型与函数按当前签名冻结；新增能力需单独 ADR。
+- **验证：** workspace typecheck 通过；capabilities 251、cognitive-resources 689、core 1859、execution 137 全部通过。
+- **Review：** B1–B6、C1–C4 均完成 `code-review`（Standards+Spec）与适用的 `codebase-design`；C4 最终 Standards/Spec/Design 均为 PASS。
+- **明确限制（不因冻结而消失）：** cooperative cancellation；StockPolicy/BehavioralTrait global-only；Facility 记录 caller-owned；EconomicExperience 仅生成 MemoryWriteInput；PersonalProject 持久化未实现；L7 生产 Runtime composition 未接线；真实建造 E2E、生产数据库迁移/备份/多进程锁 Deferred。
+- **非阻塞 polish（记录不阻塞冻结）：** economics evaluate diagnostic 文案仍偏窄；一处 completeness 注释略旧；environment partial trigger summary 无直接断言。
+
+### V3-C3 — Final Output & Extension Gate
+
+**修复**
+
+- **C3-F01 Structured output：** `CognitiveEvaluationResult.domainResults` 新增强类型
+  discriminated union（`economic`/`environment`），registry aggregate 保留
+  `domainResults[]`。经济模块输出 ResourceEconomyAssessment、可选 StockGapAssessment/
+  ProjectEconomyAssessment/EconomicCandidateComparison、Memory candidates、personal
+  candidates、trait assessments、experiences；设施模块输出 structure/operational/
+  production/maintenance/diagnosis/improvements/history。payload 只包含当次调用输入，
+  registry 校验 envelope 并 deepFreeze。
+- **C3-F02 Extension gate：** `planConstructionWithDomainPlanner` 新增
+  `DomainPlannerOptions { extensionRegistry?, validationContext? }`；在 `propose` 前对
+  引用的 blueprint revision 执行 B2 registry 的 validate（requirements、compatibility、
+  applicability、validators）。缺 registry 或 unsupported/invalid 返回
+  `unsupported_operation`，planner 不被调用；domain 精确匹配在 gate 之后。
+- 测试：opportunityCost/projectEconomy/memory/trait domainResults 断言；environment
+  domainResults 断言；aggregate domainResults；planner 缺 registry、applicability
+  mismatch、匹配 context 三种路径，mismatch 时 propose 调用计数为 0。
+- 文档：ADR 0026 §2.13、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 686、core 1859、execution 137。
+- 覆盖（定向）：economic module 100/96.40、environment module 100/96.00、
+  construction domain 100/92.00（branch 例外：gate 可选分支，已记录）。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：gate PASS；aggregate domainResults 缺 module provenance；contracts barrel 未导出 domain-results；validation 注释 overclaim；无 payload budget 却声称 bounded；建议复用 trait 类型。 |
+| R1 修复 | — | — | — | aggregate 改为 `{moduleId, result}[]`；`contracts/index.ts` 导出 domain-results；注释/ADR/README 改为 trusted module output + 无独立 payload budget（caller bound）；gate 明确 planner-only；`planConstructionFromProposal` 为 trusted assembly。Standards 追加：assessEconomics 复用 comparison/memory/trait，不再重复计算；补 invalid-extension、parser envelope、moduleId/order 测试；头注释修正；trait assessment 类型复用。 |
+| R2 | PASS | PASS | PASS | 最终确认：单 assessment bundle（findings/domainResults 同源）、invalid-extension 分支 propose 不调用、parser envelope/moduleId order、trait 类型复用；aggregate 双视图与无 payload budget 已文档化；coverage 100/96.40。 |
+
+### V3-C4 — Final Budget & API Boundary
+
+**修复**
+
+- **C4-F01 domainResults budget：** `CognitiveBudget` 增加可选
+  `maxResultBytes`（default 16 KiB / ceiling 256 KiB）与 `maxDomainResults`
+  （default 16 / ceiling 64）；parser/clampBudget 透传并校验。
+  `truncateDomainResults` 按 payload 顶层数组结构化截断，保留 moduleId/对象结构与
+  信息类型，不截断 JSON 字符串、不把 Opportunity Cost 压成总分；成功截断设置
+  envelope `truncated`/`omittedEntries` 与 diagnostics partial/truncated；无法安全
+  截断时丢弃该 payload 并报告 budget issue，findings 不丢失。
+- **C4-F02 public boundary：** `planConstructionFromProposal` 从
+  `cognition/construction` 公共 barrel 移除；测试改用内部 domain seam。公共调用方
+  必须经 `planConstructionWithDomainPlanner` 的 Extension Gate。
+- 测试：maxDomainResults 截断、findings 保留、moduleId/omittedEntries、两视图
+  深相等、diagnostics/status partial；byte 部分截断（payload 存活且满足上限）与
+  cannot-safely-truncate drop（两视图均移除 + issue）；budget parser 新字段/ceiling
+  与 truncated↔omittedEntries 一致性负例。
+- 文档：ADR 0026 §2.13/§2.14、README、ledger。
+
+**验证**
+
+- Typecheck 全工作区通过。
+- Tests：capabilities 251、cognitive-resources 689、core 1859、execution 137。
+
+**Review**
+
+| 轮次 | Standards | Spec | Design | 说明 |
+|---|---|---|---|---|
+| R1 | 待确认 | 待确认 | CHANGES | Design：capped payload 只进入扁平列表，modules[] 仍保留未截断结果；clamp 把缺省解析成 ceiling 而非 default；barrel fence 被表述成安全 gate；截断顺序/byte 分支未测。 |
+| R1 修复 | — | — | — | 截断一次后同时写入 module result 与扁平列表；clamp 缺省使用 DEFAULT（16 KiB/16）；文档改为 in-package trusted seam 而非安全 gate；记录截断顺序；parser 增加 truncated/omittedEntries 一致性；补 byte-drop、byte 部分截断与两视图一致测试；capped payload 深冻结。 |
+| R2 | PASS | PASS | PASS | 最终确认：结构化截断不伪造完整、不丢 findings、opportunityCost 不降级；双视图共享 capped 值；公共 barrel 不含低层 assembly；689 tests、typecheck、覆盖数字一致。 |
+| R3 | PASS | PASS | PASS | 复审 deep-import 绕过与双视图重复：低层 assembly 增加模块私有 gate ticket（伪造 marker 测试拒绝）；aggregate 仅保留单一 domainResults[]，module result 不再复制 payload；文档/注释更新，`reviseConstructionPlan` 的非 gate 路径记录为已知限制。689 tests、typecheck 通过。 |
+
+## L5.6 — 认知集成与长期学习
+
+**状态：** Implementation Complete / Live Acceptance Blocked（2026-11-19）
+**业务起点：** `dev/cognitive-resources@e7d80fb`（L5.5 Final / API Freeze）
+**联合基线：** `21002d3`（吸收 L4 `d433b7a` 四项恢复语义）
+**实施依据：** `ops/cognitive-resources/ludens-l5-6-cognitive-integration-and-learning-complete-implementation-guide-zh.md`
+**详细批次、验证、Review 与例外：** `docs/tasks/l5-6-cognitive-integration-and-learning.md`
+
+### 已交付
+
+- `learning-record` 认知资产：不可变 proposal、支持/反例证据、review 与
+  application 两轴、单一目标、精确 ownerScope、append-only revision。
+- `CognitiveAssetStore`/`Storage`：learning-record 可见性精确隔离、跨 revision
+  ownerScope 不变、snapshot v1 拒绝 learning-record、新保存写 v2、v1→v2
+  读取/保存路径。
+- `createCognitiveLearningService`：串行 writer；propose 不写目标；review
+  accept/reject/defer；先持久 accepted/applying，再 Memory.store，最后
+  applied/targetRef；确定性幂等键与 unknown 对账；StockPolicy/BehavioralTrait
+  同 snapshot 单 CAS 修订；首期 global-only。
+- Core：`cognitive__analyze`、`learning__propose`、`learning__review`、
+  受信 evidence bridge、`l5-tool-support`、progressive
+  `cognitive-learning` tool package；Runtime 经 `tools.initial` 注册。
+- 后续使用：Memory retrieve/read → EconomicExperience → economics module
+  实际引用；反证通过 supersedes 保留旧 exact ref；领域修订不触发动作。
+
+### 验证
+
+- workspace typecheck 通过。
+- capabilities 251、cognitive-resources 729、core 1889、execution 141 通过。
+- 覆盖率与防御性分支例外见任务文档 §4.G；未用测试删除或弱断言换数字。
+
+### Blocked / Deferred
+
+- I-13 真实跨 Memory/Knowledge/World/Cognitive 场景未运行：缺少 Minecraft
+  测试服务器、角色授权、真实 Knowledge 来源与模型凭据。恢复验收所需最小
+  输入见任务文档 §4.F。
+- 生产多进程锁、备份、迁移平台与 L6.6 其余真实模型/长跑不在本阶段。
+- API 不标记 Frozen（I-13 未通过）。

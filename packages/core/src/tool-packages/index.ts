@@ -7,3 +7,4 @@ export * from "@ludens/core/tool-packages/controller.ts";
 export * from "@ludens/core/tool-packages/tools.ts";
 export * from "@ludens/core/tool-packages/policy.ts";
 export * from "@ludens/core/tool-packages/reference.ts";
+export * from "@ludens/core/tool-packages/cognitive-learning.ts";

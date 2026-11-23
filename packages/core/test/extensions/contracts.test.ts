@@ -66,6 +66,7 @@ test("each resource kind maps to one explicit ContextEntry source", () => {
     knowledge: "knowledge",
     cognitive: "cognitive",
     worldState: "world",
+    spatial: "spatial",
     capability: "skill",
   } as const;
 

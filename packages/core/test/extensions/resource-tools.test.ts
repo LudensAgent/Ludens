@@ -696,6 +696,7 @@ test("resource tools declare bounded read-only contracts", () => {
     "knowledge",
     "cognitive",
     "worldState",
+    "spatial",
     "capability",
   ]);
   assert.equal(queryProperties.providerIds.maxItems, 32);

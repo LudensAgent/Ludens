@@ -16,7 +16,22 @@
     "./knowledge/*": "./src/knowledge/*.ts",
     "./world": "./src/world/index.ts",
     "./world-sqlite": "./src/world/sqlite/index.ts",
-    "./world/*": "./src/world/*.ts"
+    "./world/*": "./src/world/*.ts",
+    "./spatial": "./src/spatial/index.ts",
+    "./spatial/contracts": "./src/spatial/contracts/index.ts",
+    "./spatial/*": "./src/spatial/*.ts",
+    "./cognition": "./src/cognition/index.ts",
+    "./cognition/contracts": "./src/cognition/contracts/index.ts",
+    "./cognition/projects": "./src/cognition/projects/index.ts",
+    "./cognition/planning": "./src/cognition/planning/index.ts",
+    "./cognition/design": "./src/cognition/design/index.ts",
+    "./cognition/blueprint": "./src/cognition/blueprint/index.ts",
+    "./cognition/construction": "./src/cognition/construction/index.ts",
+    "./cognition/assessment": "./src/cognition/assessment/index.ts",
+    "./cognition/economics": "./src/cognition/economics/index.ts",
+    "./cognition/environment": "./src/cognition/environment/index.ts",
+    "./cognition/learning": "./src/cognition/learning/index.ts",
+    "./cognition/*": "./src/cognition/*.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

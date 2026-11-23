@@ -3650,3 +3650,60 @@ L5 总路线 §11.5 中“空间结构合并由拥有地图的系统负责”需
 本版保留 V2 的 L5.0–L5.6 编号、Economic P1–P7、Memory/Knowledge/World/Spatial 的总体职责。新增内容不是对既有阶段“缺少实现”的追责：原 L5.0 的历史交付与 V3 新要求分别记录。
 
 空间专题原文保留；建筑专题按用户本轮文字展开。新增共享代码建议仅在配套增量实施指引中作为待实现决定，不声称已有 API。
+
+---
+
+## L5.6 — 认知集成与长期学习（实现记录）
+
+状态：Implementation Complete / Live Acceptance Blocked；决策记录见
+ADR 0028，批次与验证见 `docs/tasks/l5-6-cognitive-integration-and-learning.md`。
+
+### 接线
+
+- L7 通过 `cognitive__analyze` 选择显式 module IDs 与 exact input refs。
+  `maxAnalysisMs` 从 input resolution 之前开始计时，resolver 与模块/调用
+  共享剩余预算。composition 注入 `resolveInputs` 和每分析 module factory；每次分析创建
+  独立 registry/module 实例，结束后 release/dispose。结果保留 selected
+  modules/refs 与 trusted resolver 实际返回的 retrieved refs；Injected
+  轨迹仍由 Context Engine 拥有，不建立第二套 trace authority。
+- `learning__propose` 经受信 evidence bridge 解析证据后保存候选；无 reader、
+  anchor 不一致或不可解析时标记 unavailable/stale，候选不可批准。
+- `learning__review` 绑定 exact candidate ref + proposal digest；accept
+  只执行该候选单一冻结目标。reject 终态；defer 保留同一份不可变 proposal，
+  可在当前 deferred revision 上后续审阅。新证据形成新的 candidate，并通过
+  `associations.derivedFromCandidate` 指向旧 candidate 的 exact ref，不修改
+  旧 proposal。
+
+### 权威与状态
+
+| 事实 | 权威 | L5.6 保存 |
+|---|---|---|
+| 真实观察/世界事实 | Adapter + World Model | 精确引用、resolution/claimOrigin/completeness |
+| 执行与 effect | L4 报告/material | 报告 exact ref、状态与未确认边界，不升级为成功 |
+| 工作上下文注入 | Context Engine | selected/retrieved 关联，不复制 injected |
+| 长期经验 | MemoryProvider | 批准后的 Memory exact ref 与应用回执 |
+| 候选/审阅/应用 | CognitiveAssetStore | learning-record append-only revisions |
+| 领域修订 | StockPolicy/BehavioralTrait assets | 新 revision + old exact ref 保留 |
+| Skill 生命周期 | L6 Registry/Evolution | 仅关联；不自动 derive/publish/execute |
+
+`accepted`、`applying`、`applied`、`claim 为真`、`世界效果发生` 与
+`目标完成` 是不同事实。unknown 只按原 payload/key 对账，不能改写为
+failed-no-effect。
+
+### 持久化与恢复
+
+- learning-record 的 ownerScope 首期精确匹配；省略 scope/global 不读取
+  其他 owner 的记录。snapshot v1 拒绝 learning-record，新保存写 v2。
+- 串行 writer 先持久 accepted/applying，再以冻结 payload + 确定性
+  idempotency key 调用 Memory，最后保存 applied + targetRef。live store
+  只在 CAS 成功后发布。
+- 同属 CognitiveAssetStore 的 StockPolicy/BehavioralTrait 修订与 applied
+  回执放入同一 snapshot 一次 CAS；global-only，不支持隐式升 scope。
+- 生产多进程锁、备份与通用迁移平台仍为 Deferred；JSON 文件后端是单进程
+  候选实现。
+
+### 完成边界
+
+I-01–I-12、I-14 有代码与受控测试证据；I-13 因缺少真实服务器、授权、
+Knowledge 来源与模型凭据而 Blocked。不得把 fake/scripted/mock 场景写成
+真实 L5.6 完成，也不得据此将 API 标为 Frozen。
