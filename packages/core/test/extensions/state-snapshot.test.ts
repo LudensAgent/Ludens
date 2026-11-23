@@ -115,16 +115,62 @@ test("declared fields render in a stable order with observation times", () => {
   assert.equal(
     signal?.summary,
     [
-      "Runtime state snapshot (facts only; online: online).",
-      "- position: {x: 1, y: 64, z: 2} (observedAt 1000)",
-      "- dimension: overworld (observedAt 1000)",
-      "- health: 20 (observedAt 1000)",
-      "- food: 18 (observedAt 1000)",
-      "- held: diamond_pickaxe (observedAt 1000)",
-      "- inventory: 3 items (observedAt 1000)",
-      "- nearby: [cow, sheep] (observedAt 1000)",
+      "Runtime state snapshot (facts only; online: online; observedAt 1000).",
+      "- position: {x: 1, y: 64, z: 2}",
+      "- dimension: overworld",
+      "- health: 20",
+      "- food: 18",
+      "- held: diamond_pickaxe",
+      "- inventory: 3 items",
+      "- nearby: [cow, sheep]",
     ].join("\n"),
   );
+});
+
+test("hoists shared observedAt while preserving differing timestamps and compacts json 3D position", () => {
+  const facts = [
+    fact(SELF, "self.position", 'json minecraft.vec3.v1 {"x":-772.4998,"y":1.0001,"z":369.3001}', 1_000),
+    fact(SELF, "self.health", "20", 1_000),
+    fact(SELF, "self.food", "18", 900),
+  ];
+  const signal = createStateSnapshotSignal({
+    declaration: DECLARATION,
+    facts,
+    executions: [],
+    online: true,
+    now: 2_000,
+  });
+  assert.equal(
+    signal?.summary,
+    [
+      "Runtime state snapshot (facts only; online: online; observedAt 1000).",
+      "- position: (-772.5, 1, 369.3)",
+      "- health: 20",
+      "- food: 18 (observedAt 900)",
+    ].join("\n"),
+  );
+
+  // Extra fields or malformed json payloads stay verbatim instead of dropping data.
+  const preservedCases = [
+    {
+      name: "extra json keys",
+      raw: 'json minecraft.pose.v1 {"x":1,"y":2,"z":3,"yaw":90}',
+    },
+    {
+      name: "malformed json",
+      raw: "json minecraft.vec3.v1 {broken}",
+    },
+  ];
+  for (const item of preservedCases) {
+    const out = createStateSnapshotSignal({
+      declaration: { selfSubject: SELF, fields: { position: "self.position" } },
+      facts: [fact(SELF, "self.position", item.raw, 1_000)],
+      executions: [],
+      online: true,
+      now: 2_000,
+    });
+    assert.ok(out?.summary.includes(item.raw), item.name);
+  }
 });
 
 test("self facts win, absent fields stay absent and values are bounded", () => {
@@ -146,8 +192,8 @@ test("self facts win, absent fields stay absent and values are bounded", () => {
     now: 2_000,
   });
   const summary = signal?.summary ?? "";
-  assert.match(summary, /online: offline/);
-  assert.match(summary, /- health: 20 \(observedAt 1000\)/);
+  assert.match(summary, /online: offline; observedAt 1000/);
+  assert.match(summary, /- health: 20\n/);
   assert.match(
     summary,
     new RegExp(`- inventory: ${"x".repeat(STATE_SNAPSHOT_MAX_VALUE_CHARS - 1)}…`)

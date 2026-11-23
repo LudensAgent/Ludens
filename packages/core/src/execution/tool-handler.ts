@@ -97,6 +97,28 @@ interface ToolHintNames {
   readonly queueNextToolName?: string;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strips a redundant leading `"Skill execution <id> <status>."` / `":"` or
+ * `"Execution <id> <status>."` prefix when the caller is already prepending
+ * the same execution ID and status. Returns `""` when the entire summary was
+ * that redundant prefix, and preserves all trailing facts intact.
+ */
+export function trimRedundantExecutionPrefix(
+  executionId: string,
+  status: string,
+  summary: string
+): string {
+  const pattern = new RegExp(
+    `^(?:Skill\\s+)?execution\\s+${escapeRegExp(executionId)}\\s+(?:is\\s+|was\\s+)?${escapeRegExp(status)}(?:[:.]\\s*|\\s+|$)`,
+    "i"
+  );
+  return summary.replace(pattern, "").trim();
+}
+
 export function formatResultReportHint(
   executionId: string,
   resultToolName: string | undefined
@@ -116,12 +138,28 @@ function resultHint(
   return formatResultReportHint(snapshot.executionId, resultToolName);
 }
 
+function formatExecutionSentence(
+  prefix: string,
+  summary: string,
+  suffix: string
+): string {
+  const detail = summary.trim();
+  return detail.length === 0
+    ? `${prefix}${suffix}`
+    : `${prefix} ${detail}${suffix}`;
+}
+
 function acceptedResult(
   snapshot: ExecutionSnapshot,
   hints: ToolHintNames
 ): ToolHandlerResult {
   const executionId = snapshot.executionId;
-  const summary = boundedSummary(snapshot.summary);
+  const rawSummary = boundedSummary(snapshot.summary);
+  const summary = trimRedundantExecutionPrefix(
+    executionId,
+    snapshot.status,
+    rawSummary
+  );
   const fullReportHint = resultHint(snapshot, hints.resultToolName);
   const results: Record<ExecutionStatus, () => ToolHandlerResult> = {
     queued: () =>
@@ -142,13 +180,21 @@ function acceptedResult(
       ),
     completed: () => ({
       status: "completed",
-      content: `Execution ${executionId} completed. ${summary}${fullReportHint}`,
+      content: formatExecutionSentence(
+        `Execution ${executionId} completed.`,
+        summary,
+        fullReportHint
+      ),
       externalExecutionId: executionId,
       metadata: { executionStatus: "completed" },
     }),
     failed: () => ({
       status: "failed",
-      content: `Execution ${executionId} failed. ${summary}${fullReportHint}`,
+      content: formatExecutionSentence(
+        `Execution ${executionId} failed.`,
+        summary,
+        fullReportHint
+      ),
       externalExecutionId: executionId,
       metadata: {
         executionStatus: "failed",
@@ -157,7 +203,11 @@ function acceptedResult(
     }),
     cancelled: () => ({
       status: "cancelled",
-      content: `Execution ${executionId} was cancelled. ${summary}${fullReportHint}`,
+      content: formatExecutionSentence(
+        `Execution ${executionId} was cancelled.`,
+        summary,
+        fullReportHint
+      ),
       externalExecutionId: executionId,
       metadata: { executionStatus: "cancelled" },
     }),
@@ -182,17 +232,19 @@ function runningResult(
   statusToolName?: string,
   queueNextToolName?: string
 ): ToolHandlerResult {
-  const waitGuidance =
-    queueNextToolName === undefined
-      ? "end your turn now with plain text (no further tool calls) while it runs."
-      : `if you already know the next step to run immediately upon completion, stage it with ${queueNextToolName}; otherwise end your turn with plain text while it runs.`;
   const statusHint =
     statusToolName === undefined
       ? ""
-      : ` You will be notified automatically on completion — do not poll ${statusToolName} or call session__schedule_wakeup merely to wait; ${waitGuidance} (Inspect via ${statusToolName}({ executionId: "${executionId}" }) only if needed before cancelling.)`;
+      : queueNextToolName === undefined
+        ? ` Auto-notified on completion (no polling; inspect with ${statusToolName} only if needed).`
+        : ` Auto-notified on completion (no polling; stage next step with ${queueNextToolName} or end turn; inspect with ${statusToolName} only if needed).`;
   return {
     status: "running",
-    content: `Execution ${executionId} is ${status}. ${summary}${statusHint}`,
+    content: formatExecutionSentence(
+      `Execution ${executionId} is ${status}.`,
+      summary,
+      statusHint
+    ),
     externalExecutionId: executionId,
     metadata: { executionStatus: status },
   };

@@ -458,24 +458,74 @@ test("projection disabled keeps original bodies and adds no reader", async (t) =
   await runtime.closeSession(session.id);
 });
 
-test("projection configuration rejects unbounded entries", async () => {
-  const provider = createFakeProvider([]);
-  const harness = await createRuntimeHarness(provider, profiles, {
-    contextState: {
-      enabled: true,
+test("projection configuration rejects invalid limits and boundary options", async () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly projection: Record<string, unknown>;
+    readonly messageMatch: string;
+  }> = [
+    {
+      label: "maxEntries above 128",
       projection: { maxEntries: 129 },
+      messageMatch: "contextState.projection.maxEntries",
     },
-  });
-  try {
-    assert.throws(
-      () => createMindRuntimeInst(harness.options),
-      (error: unknown) =>
-        error instanceof Error &&
-        (error as { code?: string }).code === "invalid_configuration" &&
-        error.message.includes("contextState.projection.maxEntries")
-    );
-  } finally {
-    await harness.cleanup();
+    {
+      label: "boundaryMinProjectedChars zero",
+      projection: { minProjectedChars: 4_000, boundaryMinProjectedChars: 0 },
+      messageMatch: "contextState.projection.boundaryMinProjectedChars",
+    },
+    {
+      label: "boundaryMinProjectedChars negative",
+      projection: { minProjectedChars: 4_000, boundaryMinProjectedChars: -10 },
+      messageMatch: "contextState.projection.boundaryMinProjectedChars",
+    },
+    {
+      label: "boundaryMinProjectedChars fractional",
+      projection: { minProjectedChars: 4_000, boundaryMinProjectedChars: 1.5 },
+      messageMatch: "contextState.projection.boundaryMinProjectedChars",
+    },
+    {
+      label: "boundaryMinProjectedChars exceeds minProjectedChars",
+      projection: { minProjectedChars: 4_000, boundaryMinProjectedChars: 4_001 },
+      messageMatch: "contextState.projection.boundaryMinProjectedChars",
+    },
+    {
+      label: "boundaryKeepRecentMessages negative",
+      projection: { boundaryKeepRecentMessages: -1 },
+      messageMatch: "contextState.projection.boundaryKeepRecentMessages",
+    },
+    {
+      label: "boundaryKeepRecentMessages fractional",
+      projection: { boundaryKeepRecentMessages: 1.5 },
+      messageMatch: "contextState.projection.boundaryKeepRecentMessages",
+    },
+    {
+      label: "boundaryKeepRecentMessages non-number",
+      projection: { boundaryKeepRecentMessages: "2" },
+      messageMatch: "contextState.projection.boundaryKeepRecentMessages",
+    },
+  ];
+
+  for (const testCase of cases) {
+    const provider = createFakeProvider([]);
+    const harness = await createRuntimeHarness(provider, profiles, {
+      contextState: {
+        enabled: true,
+        projection: testCase.projection as never,
+      },
+    });
+    try {
+      assert.throws(
+        () => createMindRuntimeInst(harness.options),
+        (error: unknown) =>
+          error instanceof Error &&
+          (error as { code?: string }).code === "invalid_configuration" &&
+          error.message.includes(testCase.messageMatch),
+        testCase.label
+      );
+    } finally {
+      await harness.cleanup();
+    }
   }
 });
 

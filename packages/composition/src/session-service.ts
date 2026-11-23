@@ -1239,7 +1239,11 @@ export function createSessionService(
           // turn can exhaust the Model Call input budget. Small observation
           // and listing pages stay inline so the Agent need not spend a
           // separate read merely to see them.
-          projection: { minProjectedChars: 8_192 },
+          projection: {
+            minProjectedChars: 8_192,
+            boundaryMinProjectedChars: 2_400,
+            boundaryKeepRecentMessages: 8,
+          },
         },
         packages: options.lifecycle,
         grants: [

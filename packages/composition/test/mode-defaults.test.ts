@@ -26,6 +26,7 @@ describe("mode defaults", () => {
     readonly mode?: string;
     readonly defaults?: Record<string, string>;
     readonly source?: string;
+    readonly suppressFailureEscalation?: boolean;
   }> = [
     {
       label: "operator message",
@@ -94,6 +95,12 @@ describe("mode defaults", () => {
       mode: "fast",
     },
     {
+      label: "pre-plan suppresses failure escalation",
+      trigger: { type: "scheduled", reason: "pre_plan" },
+      mode: "fast",
+      suppressFailureEscalation: true,
+    },
+    {
       label: "standing order result",
       trigger: { type: "scheduled", reason: "reflex_result" },
       mode: "fast",
@@ -122,6 +129,10 @@ describe("mode defaults", () => {
       if (testCase.source !== undefined) {
         assert.equal(decision?.source, testCase.source);
       }
+      assert.equal(
+        decision?.suppressFailureEscalation,
+        testCase.suppressFailureEscalation
+      );
     });
   }
 });

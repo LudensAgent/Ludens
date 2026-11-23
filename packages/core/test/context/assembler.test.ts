@@ -684,3 +684,78 @@ test("selector retrieval origins reach the untrusted assembly section", () => {
   );
   assert.match(dynamic, /external knowledge/);
 });
+
+test("assembly strips opaque machine resource tokens from rendered headers and refs", () => {
+  const opaqueId = "res_WyJtaW5lY3JhZnQiLCJwbGF5ZXJfc3RhdGUiLCJpdGVtXzEiXQ";
+  const opaquePrefixedRef = `document:${opaqueId}`;
+  const result = assembleContext(
+    assemblyRequest({
+      dynamicEntries: [
+        entry(opaqueId, {
+          type: "memory",
+          source: "memory",
+          origin: "retrieval",
+          title: "Torch crafting",
+          content: "Charcoal and sticks craft torches.",
+          references: [opaqueId, opaquePrefixedRef, "memory:note_1"],
+        }),
+        entry(`entry:${opaqueId}`, {
+          type: "knowledge",
+          source: "knowledge",
+          origin: "retrieval",
+          title: "Opaque only",
+          content: "Only opaque refs present.",
+          references: [opaqueId],
+        }),
+      ],
+    })
+  );
+  const tail = result.request.messages.at(-1)?.content ?? "";
+  assert.equal(tail.includes(opaqueId), false, "opaque base64 token must not appear in tail");
+  assert.match(tail, /\[memory\] Torch crafting \(memory, current, source\)/);
+  assert.match(tail, /Refs: memory:note_1/);
+  assert.match(tail, /\[knowledge\] Opaque only \(knowledge, current, source\)/);
+  assert.doesNotMatch(tail, /Only opaque refs present\.\nRefs:/);
+});
+
+test("assembly places runtimeGuidance in system2 and preserves empty tail", () => {
+  const withBase = assembleContext(
+    assemblyRequest({
+      runtimeInstructions: "BASE RUNTIME",
+      runtimeGuidance: "PACKAGE GUIDE",
+      dynamicEntries: [],
+    })
+  );
+  assert.deepEqual(withBase.layout, {
+    system1: 0,
+    system2: 1,
+    historyStart: 2,
+    historyEnd: 4,
+  });
+  assert.equal(withBase.request.messages[1]?.role, "system");
+  assert.match(
+    withBase.request.messages[1]?.content ?? "",
+    /^BASE RUNTIME\n\nTool guidance[\s\S]*PACKAGE GUIDE$/
+  );
+  assert.equal(withBase.breakdown.dynamic, 0);
+  assert.ok(withBase.breakdown.runtime > 0);
+
+  const guidanceOnly = assembleContext(
+    assemblyRequest({
+      runtimeInstructions: "",
+      runtimeGuidance: "GUIDE ONLY",
+      dynamicEntries: [],
+    })
+  );
+  assert.deepEqual(guidanceOnly.layout, {
+    system1: 0,
+    system2: 1,
+    historyStart: 2,
+    historyEnd: 4,
+  });
+  assert.equal(guidanceOnly.request.messages[1]?.role, "system");
+  assert.match(
+    guidanceOnly.request.messages[1]?.content ?? "",
+    /^Tool guidance[\s\S]*GUIDE ONLY$/
+  );
+});

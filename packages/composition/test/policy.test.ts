@@ -316,9 +316,9 @@ describe("createCompositionPrompts", () => {
     const deliberate = prompts.runtimeInstructions({
       profile: { mode: "deliberate" },
     } as ContextPromptInput);
-    assert.match(fast, /fast/);
-    assert.match(deliberate, /deliberate/);
-    assert.notEqual(fast, deliberate);
+    assert.equal(fast, "");
+    assert.equal(deliberate, "");
+    assert.equal(fast, deliberate, "runtimeInstructions stays mode-invariant for prefix caching");
   });
 });
 

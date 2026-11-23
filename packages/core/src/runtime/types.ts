@@ -174,6 +174,21 @@ export interface MindRuntimeContextStateProjectionOptions {
   /** Results below this many UTF-16 code units keep their original body. */
   minProjectedChars?: number;
 
+  /**
+   * Optional lower threshold applied only at history-window shift boundaries
+   * (or cold restore when the window is already past sequence 1). Older tool
+   * results in `[boundaryMinProjectedChars, minProjectedChars)` stay inline
+   * while inside the active cache epoch so mid-window prefix caches are never
+   * invalidated, then fold into artifact references when the window slides.
+   */
+  boundaryMinProjectedChars?: number;
+
+  /**
+   * Number of newest transcript sequences kept inline even across a window
+   * boundary when `boundaryMinProjectedChars` is configured; defaults to 8.
+   */
+  boundaryKeepRecentMessages?: number;
+
   /** Maximum projected results per Model Call; defaults to 64. */
   maxEntries?: number;
 }
@@ -264,6 +279,12 @@ export interface MindRuntimeReasoningOptions {
      * `event`/`agent` let ModePolicy honor or refuse the suggestion.
      */
     readonly source?: "runtime" | "event" | "agent";
+    /**
+     * When true, skips automatic failure-streak escalation (`fast -> deliberate`)
+     * for this trigger while still honoring explicit Agent mode requests and
+     * manual operator overrides.
+     */
+    readonly suppressFailureEscalation?: boolean;
   } | undefined;
 
   /** Observes committed mode changes (audit and test seam). */

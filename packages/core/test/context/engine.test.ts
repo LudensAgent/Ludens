@@ -1259,7 +1259,7 @@ test("engine keeps document references only for selected content", async () => {
   }
 });
 
-test("runtime guidance enters the tail and is budgeted", async () => {
+test("runtime guidance enters system2 and is budgeted", async () => {
   const harness = await createHarness();
   try {
     const baseline = await harness.engine.buildRequest(
@@ -1273,24 +1273,23 @@ test("runtime guidance enters the tail and is budgeted", async () => {
 
     const runtimeMessage = guided.request.messages[1];
     assert.equal(runtimeMessage?.role, "system");
-    assert.equal(runtimeMessage?.content, "RUNTIME INSTRUCTIONS");
+    assert.match(
+      runtimeMessage?.content ?? "",
+      /^RUNTIME INSTRUCTIONS\n\nTool guidance[\s\S]*PACKAGE GUIDE$/
+    );
     assert.equal(
       guided.request.messages.length,
-      baseline.request.messages.length + 1,
-      "guidance adds an ephemeral tail message when none existed"
-    );
-    assert.match(
-      guided.request.messages.at(-1)?.content ?? "",
-      /Tool guidance[\s\S]*PACKAGE GUIDE/
+      baseline.request.messages.length,
+      "guidance merges into system2 without adding an ephemeral tail"
     );
     assert.ok(
-      guided.breakdown.dynamic > baseline.breakdown.dynamic,
-      "guidance participates in tail token accounting"
+      guided.breakdown.runtime > baseline.breakdown.runtime,
+      "guidance participates in system2 runtime token accounting"
     );
     assert.equal(
-      guided.breakdown.runtime,
-      baseline.breakdown.runtime,
-      "guidance does not change the stable runtime message"
+      guided.breakdown.dynamic,
+      baseline.breakdown.dynamic,
+      "guidance does not inflate the ephemeral tail"
     );
 
     const empty = await harness.engine.buildRequest(
@@ -1305,7 +1304,7 @@ test("runtime guidance enters the tail and is budgeted", async () => {
   }
 });
 
-test("runtime guidance stands alone when base instructions are empty", async () => {
+test("runtime guidance stands alone in system2 when base instructions are empty", async () => {
   const harness = await createHarness();
   try {
     const engine = createEngine(harness.manager, {
@@ -1319,9 +1318,11 @@ test("runtime guidance stands alone when base instructions are empty", async () 
     );
 
     assert.equal(result.request.messages[0]?.content, "SYSTEM PROMPT");
-    assert.equal(result.request.messages[1]?.role, "user");
-    assert.equal(result.request.messages.at(-1)?.role, "user");
-    assert.match(result.request.messages.at(-1)?.content ?? "", /GUIDE ONLY/);
+    assert.equal(result.request.messages[1]?.role, "system");
+    assert.match(result.request.messages[1]?.content ?? "", /GUIDE ONLY/);
+    assert.equal(result.request.messages[2]?.role, "user");
+    assert.ok(result.trace.cache?.segments.system2 !== undefined);
+    assert.equal(result.trace.cache?.segments.tail, undefined);
   } finally {
     await harness.cleanup();
   }

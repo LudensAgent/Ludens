@@ -75,13 +75,57 @@ function truncateValue(value: string): string {
     : `${value.slice(0, MAX_VALUE_CHARS - 1)}…`;
 }
 
-function observedLabel(entry: ContextEntry): string {
-  const observed = worldObservedAt(
+function observedTimestamp(entry: ContextEntry): number | undefined {
+  return worldObservedAt(
     isRecord(entry.metadata) ? entry.metadata : undefined,
   );
+}
+
+function observedLabel(entry: ContextEntry): string {
+  const observed = observedTimestamp(entry);
   return observed === undefined
     ? `recordedAt ${entry.createdAt}`
     : `observedAt ${observed}`;
+}
+
+function formatCoord(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+
+/**
+ * Compacts schema-tagged JSON 3D coordinate objects (`json <schema> {"x":..,"y":..,"z":..}`)
+ * for display by rounding coordinates to 1 decimal place when the payload
+ * contains exclusively finite numeric `x`, `y`, `z` fields. Extra fields or
+ * non-JSON formats stay verbatim, and the underlying `ContextEntry` retains
+ * full precision for `extractWorkspaceRuntimeFacts`.
+ */
+function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
+  if (slot === "position" && raw.startsWith("json ")) {
+    const braceStart = raw.indexOf("{");
+    if (braceStart !== -1 && raw.endsWith("}")) {
+      try {
+        const parsed: unknown = JSON.parse(raw.slice(braceStart));
+        if (isRecord(parsed)) {
+          const keys = Object.keys(parsed);
+          if (
+            keys.length === 3 &&
+            typeof parsed.x === "number" &&
+            Number.isFinite(parsed.x) &&
+            typeof parsed.y === "number" &&
+            Number.isFinite(parsed.y) &&
+            typeof parsed.z === "number" &&
+            Number.isFinite(parsed.z)
+          ) {
+            return `(${formatCoord(parsed.x)}, ${formatCoord(parsed.y)}, ${formatCoord(parsed.z)})`;
+          }
+        }
+      } catch {
+        // Keep raw value when JSON cannot be parsed.
+      }
+    }
+  }
+  return truncateValue(raw);
 }
 
 function matchesSelf(
@@ -92,15 +136,42 @@ function matchesSelf(
   return identity?.kind === self.kind && identity.id === self.id;
 }
 
-function factLine(entry: ContextEntry, label?: string): string {
+function sharedObservedAtOf(entries: readonly ContextEntry[]): number | undefined {
+  const counts = new Map<number, number>();
+  let bestTs: number | undefined;
+  let bestCount = 0;
+  for (const entry of entries) {
+    const ts = observedTimestamp(entry);
+    if (ts === undefined) {
+      continue;
+    }
+    const next = (counts.get(ts) ?? 0) + 1;
+    counts.set(ts, next);
+    if (next > bestCount) {
+      bestCount = next;
+      bestTs = ts;
+    }
+  }
+  return bestCount >= 2 ? bestTs : undefined;
+}
+
+function factLine(
+  entry: ContextEntry,
+  slot?: StateSnapshotField,
+  sharedObservedAt?: number,
+): string {
   const name =
-    label ??
+    slot ??
     [worldSubject(entry), worldProperty(entry)]
       .filter((part): part is string => part !== undefined)
       .join(" · ");
-  return `- ${name === "" ? "fact" : name}: ${truncateValue(
-    worldValue(entry),
-  )} (${observedLabel(entry)})`;
+  const value = formatSnapshotValue(worldValue(entry), slot);
+  const ts = observedTimestamp(entry);
+  const timeSuffix =
+    sharedObservedAt !== undefined && ts === sharedObservedAt
+      ? ""
+      : ` (${observedLabel(entry)})`;
+  return `- ${name === "" ? "fact" : name}: ${value}${timeSuffix}`;
 }
 
 function fieldFact(
@@ -143,6 +214,7 @@ export function createStateSnapshotSignal(
     );
   }
   const declaration = input.declaration;
+  const selectedFacts: Array<{ entry: ContextEntry; slot?: StateSnapshotField }> = [];
   if (declaration?.fields !== undefined) {
     for (const slot of STATE_SNAPSHOT_FIELDS) {
       const property = declaration.fields[slot];
@@ -156,13 +228,19 @@ export function createStateSnapshotSignal(
         declaration.selfSubject,
       );
       if (fact !== undefined) {
-        lines.push(factLine(fact, slot));
+        selectedFacts.push({ entry: fact, slot });
       }
     }
   } else {
     for (const fact of input.facts.slice(0, MAX_FALLBACK_FACTS)) {
-      lines.push(factLine(fact));
+      selectedFacts.push({ entry: fact });
     }
+  }
+  const sharedObservedAt = sharedObservedAtOf(
+    selectedFacts.map((item) => item.entry),
+  );
+  for (const item of selectedFacts) {
+    lines.push(factLine(item.entry, item.slot, sharedObservedAt));
   }
 
   const running = input.executions
@@ -190,9 +268,11 @@ export function createStateSnapshotSignal(
   if (lines.length === 0) {
     return undefined;
   }
+  const headerTimestamp =
+    sharedObservedAt === undefined ? "" : `; observedAt ${sharedObservedAt}`;
   const header = `Runtime state snapshot (facts only; online: ${onlineLabel(
     input.online,
-  )}).`;
+  )}${headerTimestamp}).`;
   const markerTokens = estimator.estimateText(TRUNCATION_MARKER);
   let used = estimator.estimateText(header) + ENTRY_OVERHEAD_TOKENS + markerTokens;
   const kept: string[] = [];

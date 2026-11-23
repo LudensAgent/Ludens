@@ -409,15 +409,8 @@ export const DEFAULT_DELIBERATE_REASONING_TEMPLATE: ReasoningProfileTemplate =
       mode: "deliberate",
     },
     retrievalPlan: {
-      sources: [
-        "memory",
-        "knowledge",
-        "capability",
-        "worldState",
-        "cognitive",
-        "transcript",
-      ],
-      limit: 8,
+      sources: ["memory", "cognitive"],
+      limit: 4,
     },
   });
 

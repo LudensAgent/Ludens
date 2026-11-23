@@ -41,7 +41,7 @@ import {
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
-export const DEFAULT_RECENT_SKILL_MAPPINGS = 12;
+export const DEFAULT_RECENT_SKILL_MAPPINGS = 6;
 
 const SCOPE_TAG_PATTERN = /^[0-9a-z]{2,8}$/;
 const DOC_HANDLE_PATTERN = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;

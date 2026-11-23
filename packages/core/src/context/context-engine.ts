@@ -33,7 +33,7 @@ import {
 } from "@ludens/core/context/profile.ts";
 import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
 import {
-  estimateGuidanceTokens,
+  estimateRuntimeMessageTokens,
   MAX_RUNTIME_GUIDANCE_CHARS,
 } from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
@@ -489,15 +489,11 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ) {
         throw invalidRequest("prompt source returned invalid content");
       }
-      // Tool disclosure guidance is caller-derived usage information, not an
-      // observation. It is rendered inside the ephemeral tail so it never
-      // invalidates the stable system and history prefix; its tokens are
-      // reserved here so selection and extraction budget against it.
+      // Tool disclosure guidance is caller-derived usage information for the
+      // currently visible tool packages. It is composed into `system2` so it
+      // stays inside the cached prefix across steady-state calls and only
+      // changes when visible tool packages change.
       const runtimeGuidance = input.runtimeGuidance ?? "";
-      const guidanceTokens = estimateGuidanceTokens(
-        runtimeGuidance,
-        buildEstimator
-      );
 
       const tools = input.tools ?? deps.tools?.definitions() ?? [];
       if (
@@ -513,34 +509,24 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
       }
 
-      const fixedMessages: MindMessage[] = [
-        {
-          id: "ctx_system",
-          role: "system",
-          content: systemPrompt,
-          createdAt: now,
-        },
-        ...(baseRuntimeInstructions.length === 0
-          ? []
-          : [
-              {
-                id: "ctx_runtime",
-                role: "system" as const,
-                content: baseRuntimeInstructions,
-                createdAt: now,
-              },
-            ]),
-      ];
+      const systemTokens = buildEstimator.estimateMessage({
+        id: "ctx_system",
+        role: "system",
+        content: systemPrompt,
+        createdAt: now,
+      });
+      const runtimeTokens = estimateRuntimeMessageTokens(
+        baseRuntimeInstructions,
+        runtimeGuidance,
+        buildEstimator
+      );
       const fixedTokens =
-        fixedMessages.reduce(
-          (total, message) => total + buildEstimator.estimateMessage(message),
-          0
-        ) +
+        systemTokens +
+        runtimeTokens +
         tools.reduce(
           (total, tool) => total + buildEstimator.estimateTool(tool),
           0
-        ) +
-        guidanceTokens;
+        );
       if (fixedTokens > input.profile.budget.maxInputTokens) {
         throw budgetExhausted(
           "fixed prompt, tool, and guidance tokens exceed the input budget",
@@ -774,13 +760,12 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         );
       const dynamicEntryTokens =
         focusDynamicTokens + otherDynamicEntryTokens;
-      const tailShareTokens = dynamicEntryTokens + guidanceTokens;
       const workspaceCost =
         dynamicEntryTokens === 0
           ? 0
           : Math.round(
               (assembled.breakdown.dynamic * focusDynamicTokens) /
-                tailShareTokens
+                dynamicEntryTokens
             );
       const otherDynamicCost =
         assembled.breakdown.dynamic - workspaceCost;

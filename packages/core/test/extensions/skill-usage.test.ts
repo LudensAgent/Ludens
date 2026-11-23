@@ -78,7 +78,7 @@ test("records exact refs once, most recently used first", () => {
   ]);
 });
 
-test("keeps at most eight entries, dropping the least recently used", () => {
+test("keeps at most SKILL_USAGE_LIMIT entries, dropping the least recently used", () => {
   const ledger = createSkillUsageLedger();
   for (let index = 1; index <= SKILL_USAGE_LIMIT + 1; index += 1) {
     ledger.record("ses_1", skillEntry(ref(`skill${index}`, `sha256:${index}`)));
@@ -87,7 +87,7 @@ test("keeps at most eight entries, dropping the least recently used", () => {
   assert.equal(snapshot.length, SKILL_USAGE_LIMIT);
   assert.deepEqual(
     snapshot.map((entry) => entry.ref.skillId),
-    ["skill9", "skill8", "skill7", "skill6", "skill5", "skill4", "skill3", "skill2"],
+    ["skill6", "skill5", "skill4", "skill3", "skill2"],
   );
 });
 

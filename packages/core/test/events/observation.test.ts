@@ -66,7 +66,7 @@ function expectInvalidInput(fn: () => unknown): void {
   });
 }
 
-test("builds ordered runtime notices for decision events only", () => {
+test("builds ordered compact runtime notices for decision events only", () => {
   const builder = createObservationBuilder();
   const input = createInput({
     events: [
@@ -97,12 +97,7 @@ test("builds ordered runtime notices for decision events only", () => {
     messages[0].content,
     [
       "[Event observation]",
-      "source: adapter_1",
-      "game: game_1",
-      "category: world",
-      "type: entity_spotted",
-      "urgency: high",
-      "event_time: 1000",
+      "source: adapter_1 | game: game_1 | category: world | type: entity_spotted | urgency: high | event_time: 1000",
       "summary: second",
       "evidence: unspecified",
     ].join("\n")

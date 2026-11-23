@@ -16,11 +16,11 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 
 /**
- * K4: at most eight Skill contracts the Agent read travel in the runtime
- * tail. The ledger only records what the Agent already read; it never reads,
+ * K4: at most five recently read Skill contracts travel in the runtime tail.
+ * The ledger only records what the Agent already read; it never reads,
  * executes, or selects a Skill on its own.
  */
-export const SKILL_USAGE_LIMIT = 8;
+export const SKILL_USAGE_LIMIT = 5;
 
 /**
  * The provider's bounded signature is at most this long. A larger signature

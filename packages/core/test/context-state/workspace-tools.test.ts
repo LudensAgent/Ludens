@@ -106,10 +106,24 @@ test("runs create, read, select, update, suspend, close, and list", async () => 
     contextOf("call_update")
   );
   assert.equal(updated.status, "completed");
-  const updatedWorkspace = parsed(updated);
-  assert.equal(updatedWorkspace.revision, 2);
+  const updatedReceipt = parsed(updated);
+  assert.equal(updatedReceipt.ok, true);
+  assert.equal(updatedReceipt.operation, "update");
+  assert.equal(updatedReceipt.revision, 2);
+  assert.deepEqual(updatedReceipt.counts, {
+    findings: 1,
+    constraints: 1,
+    uncertainties: 1,
+  });
+  assert.equal(updatedReceipt.findings, undefined, "write receipt stays compact");
+
+  const readAfterUpdate = await tool.handler(
+    { operation: "read", workspaceId: "ws_1" },
+    contextOf("call_read_after_update")
+  );
+  assert.equal(readAfterUpdate.status, "completed");
   assert.equal(
-    (updatedWorkspace.findings as unknown[]).length,
+    (parsed(readAfterUpdate).findings as unknown[]).length,
     1
   );
 
@@ -124,7 +138,11 @@ test("runs create, read, select, update, suspend, close, and list", async () => 
   );
   assert.equal(retried.status, "completed");
   assert.equal(parsed(retried).revision, 2);
-  assert.equal(parsed(retried).summary, "initial");
+  const readAfterRetry = await tool.handler(
+    { operation: "read", workspaceId: "ws_1" },
+    contextOf("call_read_after_retry")
+  );
+  assert.equal(parsed(readAfterRetry).summary, "initial");
 
   const stale = await tool.handler(
     {

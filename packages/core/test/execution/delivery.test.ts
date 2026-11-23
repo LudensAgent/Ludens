@@ -1573,6 +1573,59 @@ test("notice bridge appends resultToolName hint only for terminal notices with r
     fake.publishedEvents[3]!.summary,
     /Read full report with skill__result\(\{ executionId: "exec_1" \}\)\./
   );
+
+  // Redundant "Skill execution <id> <status>[.:]" prefixes in notice summaries are stripped cleanly.
+  const dedupCases: ReadonlyArray<{
+    readonly id: string;
+    readonly type: ExecutionNotice["type"];
+    readonly summary: string;
+    readonly expected: string;
+  }> = [
+    {
+      id: "notice_dup_detail",
+      type: "completed",
+      summary: "Skill execution exec_1 completed. collected 4 logs",
+      expected: "Execution exec_1 completed revision 2: collected 4 logs",
+    },
+    {
+      id: "notice_dup_prefix_only",
+      type: "completed",
+      summary: "Skill execution exec_1 completed.",
+      expected: "Execution exec_1 completed revision 2",
+    },
+    {
+      id: "notice_dup_colon_failed",
+      type: "failed",
+      summary: "Skill execution exec_1 failed: invalid_input: bad arg.",
+      expected: "Execution exec_1 failed revision 2: invalid_input: bad arg.",
+    },
+  ];
+  for (const testCase of dedupCases) {
+    const item = notice({
+      id: testCase.id,
+      type: testCase.type,
+      summary: testCase.summary,
+      resultRefs: [],
+    });
+    const currentExec = (await journal.get("exec_1"))!;
+    await journal.compareAndSet(
+      {
+        ...currentExec,
+        version: currentExec.version + 1,
+        notifications: [
+          ...currentExec.notifications,
+          delivery({ notice: item }),
+        ],
+      },
+      currentExec.version
+    );
+    await sink.deliver(item);
+    assert.equal(
+      fake.publishedEvents[fake.publishedEvents.length - 1]!.summary,
+      testCase.expected,
+      testCase.id
+    );
+  }
 });
 
 test("settleClosingWakeups settles only terminal pending_wakeup on confirmed closed synced records", async () => {

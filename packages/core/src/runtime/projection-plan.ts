@@ -34,9 +34,92 @@ import type {
   ContextProjectionPlan,
 } from "@ludens/core/context/types.ts";
 
+export const DEFAULT_BOUNDARY_KEEP_RECENT_MESSAGES = 8;
+
+const MAX_TRACKED_BOUNDARY_SESSIONS = 64;
+
+/**
+ * Tracks monotonic history-window boundaries per `(sessionId, highWatermark)`
+ * so deferred projection only folds older tool results when that window
+ * geometry's start advances (which already rebuilds its history prefix at
+ * `history@0`). Keying by `highWatermark` ensures a narrow `fast` Run's window
+ * shift never folds messages inside a wider `deliberate` Run's unshifted cache.
+ */
+export interface ProjectionBoundaryTracker {
+  resolveCutoff(input: {
+    readonly sessionId: SessionId;
+    readonly highWatermark: number;
+    readonly windowStartSequence: number;
+    readonly lastSequence: number;
+    readonly keepRecentMessages: number;
+  }): number;
+}
+
+export function createProjectionBoundaryTracker(): ProjectionBoundaryTracker {
+  const states = new Map<
+    string,
+    { maxWindowStart: number; cutoffSequence: number }
+  >();
+  return {
+    resolveCutoff({
+      sessionId,
+      highWatermark,
+      windowStartSequence,
+      lastSequence,
+      keepRecentMessages,
+    }) {
+      const keep = Math.max(0, Math.floor(keepRecentMessages));
+      const key = `${sessionId}\u0000${highWatermark}`;
+      const existing = states.get(key);
+      if (existing === undefined) {
+        // Cold start already past sequence 1 (e.g. session restore) starts a
+        // fresh cache prefix, so older history beyond the recent tail can fold
+        // immediately and stay frozen until the next window slide.
+        const initialCutoff =
+          windowStartSequence > 1
+            ? Math.max(0, lastSequence - keep)
+            : 0;
+        if (states.size >= MAX_TRACKED_BOUNDARY_SESSIONS) {
+          const oldest = states.keys().next().value;
+          if (oldest !== undefined) {
+            states.delete(oldest);
+          }
+        }
+        states.set(key, {
+          maxWindowStart: windowStartSequence,
+          cutoffSequence: initialCutoff,
+        });
+        return initialCutoff;
+      }
+      // Promote in LRU order.
+      states.delete(key);
+      if (windowStartSequence > existing.maxWindowStart) {
+        const nextCutoff = Math.max(
+          existing.cutoffSequence,
+          Math.max(0, lastSequence - keep)
+        );
+        states.set(key, {
+          maxWindowStart: windowStartSequence,
+          cutoffSequence: nextCutoff,
+        });
+        return nextCutoff;
+      }
+      states.set(key, existing);
+      return existing.cutoffSequence;
+    },
+  };
+}
+
+export interface ProjectionBoundaryOptions {
+  readonly minProjectedChars: number;
+  readonly keepRecentMessages?: number;
+  readonly tracker: ProjectionBoundaryTracker;
+}
+
 export interface ProjectionPlanOptions {
   minProjectedChars: number;
   maxEntries: number;
+  boundary?: ProjectionBoundaryOptions;
 
   /**
    * First-seen decisions for this Session. Present means a message is
@@ -350,13 +433,26 @@ export async function buildProjectionPlan(
     deps.window?.historyRetainMessages,
     active.items.length
   );
+  const windowStartSequence = historyWindowStart({
+    anchor: active.transcriptAnchor,
+    lastSequence: session.transcriptVersion,
+    highWatermark: watermarks.high,
+    lowWatermark: watermarks.low,
+  });
+  const boundary = deps.options.boundary;
+  const boundaryCutoff =
+    boundary !== undefined
+      ? boundary.tracker.resolveCutoff({
+          sessionId,
+          highWatermark: watermarks.high,
+          windowStartSequence,
+          lastSequence: session.transcriptVersion,
+          keepRecentMessages:
+            boundary.keepRecentMessages ?? DEFAULT_BOUNDARY_KEEP_RECENT_MESSAGES,
+        })
+      : 0;
   const tailRead = await readTail(deps.sessions, sessionId, session, active, {
-    windowStartSequence: historyWindowStart({
-      anchor: active.transcriptAnchor,
-      lastSequence: session.transcriptVersion,
-      highWatermark: watermarks.high,
-      lowWatermark: watermarks.low,
-    }),
+    windowStartSequence,
     maxHistoryMessages: requestedHigh,
     requireUserMessage: deps.window?.requireUserMessage ?? false,
   });
@@ -453,7 +549,13 @@ export async function buildProjectionPlan(
       continue;
     }
     const content = message.content ?? "";
-    if (content.length < deps.options.minProjectedChars) {
+    const effectiveMinChars =
+      boundaryCutoff > 0 &&
+      boundary !== undefined &&
+      entry.sequence <= boundaryCutoff
+        ? boundary.minProjectedChars
+        : deps.options.minProjectedChars;
+    if (content.length < effectiveMinChars) {
       continue;
     }
     const metadata = message.metadata;

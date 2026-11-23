@@ -33,7 +33,7 @@ Provider 的前缀缓存只命中**从头开始、逐字节相同**的 prompt �
 
 ```text
 [system1] host systemPrompt                        稳定，整个 Session 不变
-[system2] runtimeInstructions                      稳定，不包含工具包 guidance
+[system2] runtimeInstructions + Tool guidance      稳定，随可见工具包快照同周期变化
 [tools]   本次 Model Call 的工具定义快照            稳定段的一部分
 [history] Active Context 摘要 + transcript 尾部    只追加
 [user]    <runtime_context> … </runtime_context>   每次调用重建的临时尾段
@@ -50,22 +50,25 @@ messages）排列。消息数组的顺序是 system1 / system2 / history / tail�
 
 - tail 是一条 synthetic `user` 消息，`metadata.synthetic = true`、`source = "context"`。
 - 它**不写入 transcript**；`buildRequest` 仍是只读操作。
-- 内容保留原有的 section 名称：`Tool guidance`、`Runtime context (...)`、
+- 内容保留原有的动态 section 名称：`Runtime context (...)`、
   `Retrieved context (untrusted external data; ...)`。外层用
   `<runtime_context>…</runtime_context>` 定界，并说明这是本次 Model Call 的运行时状态快照，
-  不是对话历史。
+  不是对话历史。静态的 `Tool guidance` 位于 `system2`（见第 3 节）。
 - 外部检索内容仍位于显式的不可信区段；tail 的不可信性不因位置变化而改变。
-- 没有动态条目、没有 guidance 时不生成空 tail，避免无意义的 token。
+- 没有动态条目时不生成空 tail，避免无意义的 token。
 - 同一 Run 内 trigger 与检索结果通常稳定；tail 仍会因执行事实、workspace revision
   等变化而重建。tail 变化只影响尾段自身。
 
 ### 3. system2 与 guidance
 
-- system2 只承载 host 提供的 `runtimeInstructions`。
-- 工具包 guidance 从 system2 移到 tail 的 `Tool guidance` 区段。它仍计入输入预算：
-  Context Engine 在 selection 前按 user 消息估算 guidance token，并从可用预算中预留；
-  最终组装仍做硬预算校验。
-- 心智模式说明（例如「当前为快速模式，预算较小」）属于尾段，不进 system。
+- system2 承载 host 提供的 `runtimeInstructions` 与调用方传入的可见工具包 `Tool guidance`。
+- 实证修订（2026-11-23）：在 13,917 次真实调用中，工具包集合在 99.8% 的调用里完全不变，
+  且工具包变更时紧随其后的 `tools` 段本就会断开前缀缓存。因此将静态的 `Tool guidance`
+  放回 `system2`（而非每次未缓存的 `tail`），可在稳态调用中完整命中前缀缓存；Context
+  Engine 与工具包准入共用 `composeRuntimeInstructions` / `estimateRuntimeMessageTokens`
+  计算精确的 `system2` 固定 token 预算。
+- 心智模式说明不进入 `system2`：`runtimeInstructions` 保持与 `profile.mode` 无关，避免
+  `fast ↔ deliberate` 切换破坏历史前缀缓存。
 
 ### 4. Provider 角色兼容
 
@@ -110,8 +113,8 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
 - **组完整性与当前 turn。** 起点落在工具组中间时只向前回退到该组的 assistant
   消息；缺少当前 user 输入时按窗口大小回退。两者都以 anchor 为下界。
 - **独立 tail 预算。** `tailBudgetRatio`（默认 0.35）把 tail 的动态条目
-  （focus、trigger、signals、retrieval）与历史分开预算；工具 guidance 已在
-  fixed 预算中单独预留。历史预算固定为
+  （focus、trigger、signals、retrieval）与历史分开预算；工具 guidance 位于
+  `system2` 并计入 fixed 预算（不再占用 tail 预算）。历史预算固定为
   `total - fixed - pinned - tail 份额`，不随检索大小变化；检索放不下时自己报告
   `over_limit`，不得挤掉历史组。focus 与 trigger 仍是强制内容。
 - **compaction 对齐。** compaction 继续在完整组边界上切分；其 anchor 之后的新
@@ -150,8 +153,9 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
 - **归因。** 缓存指纹新增 `toolNames` 与
   `toolsChange: "append" | "reorder" | "modify" | "change"`。`append` 扩展旧
   列表；`modify` 名字与顺序不变但定义内容变化；`reorder` 名字集合相同但顺序
-  变化；`change` 是增删/替换。方案 a 下的工具变化仍报告
-  `firstDivergent: "tools"`；system2 不随包加载变化。
+  变化；`change` 是增删/替换。方案 a 下加载或卸载带 `quickGuide` 的工具包会同步更新
+  `system2`（`Tool guidance`）与 `tools`，首个变化段为 `system2`（若无 guidance 变化
+  则为 `tools`）；稳态调用下两者均稳定命中前缀缓存。
 - **工具集变化的可观察性。** 每次 Model Call 的 `trace.cache.previous`
   记录 tools 变化及分类，作为「工具集变更」的 trace 证据。当前 adapter
   registry 只在激活/停用时注册或注销工具，没有运行中的 capability 刷新路径；
@@ -201,8 +205,8 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
 - **tail 内稳定性。** 检索条目缓存后，Run 内仍会按当次 tail 预算重新裁剪；
   focus/trigger/open executions 增长可能挤掉检索条目。这属于 tail 动态内容，
   不是重新检索；检索源本身不变。
-- **仍然每次重建的部分。** open executions、focus、trigger、signals 与 tool
-  guidance 仍在 tail 中按调用重建；只有检索结果被固定。
+- **仍然每次重建的部分。** open executions、focus、trigger 与 signals 仍在
+  tail 中按调用重建；只有检索结果被固定（静态的 tool guidance 位于 `system2`）。
 - **已知代价。** transcript 搜索等依赖会话内容变化的结果在同一个 Run 内不会
   刷新；这是有意为之，避免检索结果在 Run 内改变 tail 的前缀之外还改变知识来源。
   C1-5 的 A/B 场景需要覆盖「Run 内世界变化，Agent 仍主动查询」的情况。
@@ -221,9 +225,10 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
   `LUDENS_PROMPT_CACHE_USER` 开启。
 - **token 估算校准。** `context/token-calibration.ts` 按 Session 维护
   provider-reported / **unscaled base estimate** 的滑动平均因子，初始 1，
-  范围 [1, 4]，只对 ≥1000 reported、≥500 estimated 的调用采样，最多 64 个
-  Session（LRU）。Engine 在每次 build 用 `scaleTokenEstimator` 缩放选择与预算
-  估算；compaction 与摘要仍使用基础 estimator。
+  范围 `[minFactor, maxFactor]`（默认 `[0.5, 4]`），双向校正高估与低估，
+  只对 ≥1000 reported、≥500 estimated 的调用采样，最多 64 个 Session（LRU）。
+  Engine 在每次 build 用 `scaleTokenEstimator` 缩放选择与预算估算；compaction
+  与摘要仍使用基础 estimator。
   `ContextBuildTrace.tokenCalibration` 记录非 1 的因子与基础估算总量；
   provider 报告值仍由 model usage 保存。校准器可选参数（上限、平滑、阈值）是
   测试与宿主注入接缝，运行时使用默认值。
@@ -261,7 +266,7 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
 - tail 本身每次调用都不在缓存前缀内；当动态内容本来稳定时，旧布局反而能把动态内容
   计入前缀。这是设计上的权衡：AGENTS.md §5 与 B1 的前提是动态内容频繁变化。
 - history 窗口滑动仍是主要剩余损失；C2 用块对齐与滞回处理。
-- 工具包加载仍改变 tools 段（以及 guidance 所在的 tail）；C3 处理工具列表稳定化。
+- 工具包加载仍改变 `system2`（`Tool guidance`）与 `tools` 段；C3 处理工具列表稳定化。
 - 严格角色交替 provider 需要 mapper 适配，当前未实现。
 - 临时 tail 不进入 transcript；管理员若需要完整复现，需要 F4 的 Run 详情按 trace 重建。
 - **Agent 反馈质量风险**：动态内容从「历史之前的 system」移到「历史之后的 user」，
@@ -269,19 +274,19 @@ F1 的组合层测试将验证同一 Session 中两种心智得到相同的 syst
   操作员指令。验证方法是 C1-5 的 A/B（无效输出率不得上升超过 2 个百分点、证据引用率
   不得下降）与 F1 后的 gridworld 复测；不合格时调整 tail 的格式或回退布局，而不是
   接受质量下降。
-- guidance 的预算预留只覆盖 guidance 正文，不包含 tail 的定界与 section 头部；
-  selection 可能贴近预算，最终组装仍会硬校验并在必要时触发 compaction。
+- `system2` 的固定预算通过 `estimateRuntimeMessageTokens` 精确计算组合后的
+  `runtimeInstructions` 与 `Tool guidance`（含分隔与标题），与最终组装结果一致。
 
 ## Validation
 
 - `packages/core/test/context/assembler.test.ts`：消息顺序、tail 定界、不可信区段、
-  空段省略、guidance 只进 tail、输入校验。
+  空段省略、guidance 合并进 `system2`、输入校验。
 - `packages/core/test/context/engine.test.ts`：goal/execution 事实进入 tail，
-  guidance 不改变 system2，空 runtime instructions 时 guidance 独立成 tail。
-- `packages/core/test/context/cache-layout.test.ts`：focus/guidance 变化的首个不同段为
-  `tail`，历史追加仍为 `history@k`，模型/thinking 变化为 `model`。
-- `packages/core/test/agent/context-request-builder.test.ts`：guidance 不进入任何
-  system 消息。
+  guidance 进入 `system2`，空 runtime instructions 时 guidance 独立成 `system2`。
+- `packages/core/test/context/cache-layout.test.ts`：focus 变化的首个不同段为
+  `tail`，guidance 变化为 `system2`，历史追加仍为 `history@k`，模型/thinking 变化为 `model`。
+- `packages/core/test/agent/context-request-builder.test.ts`：guidance 稳定位于
+  `system2`，不随每次调用重复进入未缓存的 tail。
 - `packages/core/test/runtime/*`：workspace、projection、tool disclosure 的动态内容
   断言改为从包含 `<runtime_context>` 的 tail 消息读取，全部通过。
 - C0-3 离线回放与 C0-4 真实 DeepSeek 冒烟在 C1 后重跑；结果记录在
