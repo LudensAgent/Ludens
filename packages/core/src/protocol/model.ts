@@ -1,0 +1,80 @@
+import type { ModelCallId, ProviderId } from "./ids.ts";
+import type { MindMessage, ToolCall } from "./message.ts";
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+
+  /** JSON Schema object for the tool arguments. */
+  parameters: Record<string, unknown>;
+}
+
+export type ReasoningEffort = "low" | "medium" | "high" | "max";
+
+export interface ReasoningRequest {
+  /**
+   * Explicitly enables or disables provider reasoning.
+   * If ModelRequest.reasoning is omitted, the provider-configured default applies.
+   */
+  enabled: boolean;
+
+  effort?: ReasoningEffort;
+}
+
+export interface ModelRequest {
+  requestId: ModelCallId;
+
+  model: string;
+  messages: MindMessage[];
+  tools: ToolDefinition[];
+
+  maxOutputTokens: number;
+
+  /** Optional reasoning control. Omitted means the provider-configured default. */
+  reasoning?: ReasoningRequest;
+
+  /** Local correlation data. Providers must never send this to the model API. */
+  metadata?: Record<string, unknown>;
+}
+
+export type FinishReason =
+  | "stop"
+  | "tool_calls"
+  | "length"
+  | "content_filter"
+  | "other"
+  | "error";
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+
+  /** Provider-reported input tokens served from cache, when available. */
+  cacheReadTokens?: number;
+}
+
+export interface ProviderResponseMetadata {
+  providerId: ProviderId;
+  model: string;
+
+  requestId?: string;
+  latencyMs?: number;
+  rawFinishReason?: string;
+
+  /** Observational provider-specific fields. Never used for control flow. */
+  extensions?: Record<string, unknown>;
+}
+
+export interface ModelResponse {
+  content?: string;
+
+  /** Provider reasoning content, preserved for round-tripping when required. */
+  reasoningContent?: string;
+
+  toolCalls?: ToolCall[];
+
+  finishReason: FinishReason;
+  usage?: TokenUsage;
+  metadata: ProviderResponseMetadata;
+}

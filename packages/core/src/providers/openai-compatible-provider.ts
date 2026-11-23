@@ -1,0 +1,480 @@
+import {
+  ProviderError,
+  isProviderError,
+} from "../protocol/errors.ts";
+import type { ProviderErrorCode } from "../protocol/errors.ts";
+import {
+  isNonEmptyString,
+  isReasoningEffort,
+  isRecord,
+} from "../protocol/guards.ts";
+import type { ProviderId } from "../protocol/ids.ts";
+import type {
+  ModelRequest,
+  ReasoningRequest,
+} from "../protocol/model.ts";
+import { validateModelRequest } from "../protocol/validation.ts";
+import {
+  fromOpenAiChatResponse,
+  toOpenAiChatRequest,
+} from "./openai-chat-mapper.ts";
+import type { ReasoningDialect } from "./openai-chat-types.ts";
+import type { ModelProvider } from "./model-provider.ts";
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const MAX_ERROR_MESSAGE_LENGTH = 512;
+
+export interface OpenAiCompatibleProviderOptions {
+  /** Provider identity used by the registry and response metadata. */
+  id: ProviderId;
+
+  /** Base URL, for example https://api.deepseek.com or https://api.openai.com/v1. */
+  baseUrl: string;
+
+  /** Optional. When omitted, no Authorization header is sent. */
+  apiKey?: string;
+
+  /** Default: 60000 ms. Must be positive. */
+  timeoutMs?: number;
+
+  /** Injected for tests. Default: globalThis.fetch. */
+  fetch?: typeof fetch;
+
+  /** Additional headers. Reserved headers are rejected. */
+  extraHeaders?: Record<string, string>;
+
+  /**
+   * Reasoning used when ModelRequest.reasoning is omitted.
+   * Defaults to null, which omits reasoning fields and lets the endpoint decide.
+   */
+  defaultReasoning?: ReasoningRequest | null;
+
+  /**
+   * Wire dialect for reasoning fields.
+   * "openai" sends only reasoning_effort; "deepseek" also sends thinking.
+   * Defaults to "openai".
+   */
+  reasoningDialect?: ReasoningDialect;
+}
+
+interface StatusMapping {
+  code: ProviderErrorCode;
+  retryable: boolean;
+}
+
+function configurationError(
+  message: string,
+  providerId?: ProviderId
+): ProviderError {
+  return new ProviderError({
+    code: "configuration",
+    message,
+    retryable: false,
+    providerId,
+  });
+}
+
+function validateOptions(
+  options: OpenAiCompatibleProviderOptions,
+  fetchImpl: typeof fetch
+): void {
+  if (!isNonEmptyString(options.id)) {
+    throw configurationError("Provider id must be a non-empty string");
+  }
+  if (!isNonEmptyString(options.baseUrl)) {
+    throw configurationError(
+      "Provider baseUrl must be a non-empty string",
+      options.id
+    );
+  }
+  if (
+    options.apiKey !== undefined &&
+    !isNonEmptyString(options.apiKey)
+  ) {
+    throw configurationError(
+      "Provider apiKey must be a non-empty string when provided",
+      options.id
+    );
+  }
+  if (
+    options.timeoutMs !== undefined &&
+    (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)
+  ) {
+    throw configurationError(
+      "Provider timeoutMs must be a positive number",
+      options.id
+    );
+  }
+  if (typeof fetchImpl !== "function") {
+    throw configurationError(
+      "A fetch implementation is required",
+      options.id
+    );
+  }
+  if (
+    options.reasoningDialect !== undefined &&
+    options.reasoningDialect !== "openai" &&
+    options.reasoningDialect !== "deepseek"
+  ) {
+    throw configurationError(
+      "reasoningDialect must be openai or deepseek",
+      options.id
+    );
+  }
+  if (
+    options.defaultReasoning !== undefined &&
+    options.defaultReasoning !== null
+  ) {
+    if (
+      !isRecord(options.defaultReasoning) ||
+      typeof options.defaultReasoning.enabled !== "boolean"
+    ) {
+      throw configurationError(
+        "defaultReasoning.enabled must be a boolean",
+        options.id
+      );
+    }
+    if (
+      options.defaultReasoning.effort !== undefined &&
+      !isReasoningEffort(options.defaultReasoning.effort)
+    ) {
+      throw configurationError(
+        "defaultReasoning.effort must be low, medium, high, or max",
+        options.id
+      );
+    }
+    if (
+      options.defaultReasoning.enabled === false &&
+      options.defaultReasoning.effort !== undefined
+    ) {
+      throw configurationError(
+        "defaultReasoning.effort requires enabled to be true",
+        options.id
+      );
+    }
+    if ((options.reasoningDialect ?? "openai") === "openai") {
+      if (
+        options.defaultReasoning.enabled &&
+        options.defaultReasoning.effort === undefined
+      ) {
+        throw configurationError(
+          "defaultReasoning.effort is required when enabled for the openai dialect",
+          options.id
+        );
+      }
+      if (options.defaultReasoning.effort === "max") {
+        throw configurationError(
+          "defaultReasoning.effort max is only supported by the deepseek dialect",
+          options.id
+        );
+      }
+    }
+  }
+
+  const extraHeaders = options.extraHeaders ?? {};
+  if (!isRecord(extraHeaders)) {
+    throw configurationError("extraHeaders must be an object", options.id);
+  }
+
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    if (typeof value !== "string") {
+      throw configurationError(
+        `extraHeaders.${key} must be a string`,
+        options.id
+      );
+    }
+    const normalizedKey = key.toLowerCase();
+    if (normalizedKey === "content-type") {
+      throw configurationError(
+        "extraHeaders must not override Content-Type",
+        options.id
+      );
+    }
+    if (
+      normalizedKey === "authorization" &&
+      options.apiKey !== undefined
+    ) {
+      throw configurationError(
+        "extraHeaders.Authorization conflicts with apiKey",
+        options.id
+      );
+    }
+  }
+}
+
+function buildHeaders(
+  apiKey: string | undefined,
+  extraHeaders: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  if (apiKey !== undefined) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    headers[key] = value;
+  }
+
+  return headers;
+}
+
+function statusMapping(statusCode: number): StatusMapping {
+  switch (statusCode) {
+    case 400:
+      return { code: "invalid_request", retryable: false };
+    case 401:
+    case 403:
+      return { code: "auth", retryable: false };
+    case 404:
+      return { code: "invalid_request", retryable: false };
+    case 429:
+      return { code: "rate_limited", retryable: true };
+    case 500:
+    case 502:
+    case 503:
+    case 504:
+      return { code: "server", retryable: true };
+    default:
+      return { code: "server", retryable: false };
+  }
+}
+
+function truncate(value: string): string {
+  return value.length > MAX_ERROR_MESSAGE_LENGTH
+    ? value.slice(0, MAX_ERROR_MESSAGE_LENGTH)
+    : value;
+}
+
+function extractErrorMessage(bodyText: string): string | undefined {
+  const trimmed = bodyText.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
+        return truncate(parsed.error.message);
+      }
+      if (typeof parsed.message === "string") {
+        return truncate(parsed.message);
+      }
+    }
+  } catch {
+    // Fall through to the raw body.
+  }
+
+  return truncate(trimmed);
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (value === null) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+
+  const date = Date.parse(trimmed);
+  if (Number.isFinite(date)) {
+    return Math.max(0, date - Date.now());
+  }
+
+  return undefined;
+}
+
+function mapHttpError(
+  response: Response,
+  bodyText: string,
+  providerId: ProviderId
+): ProviderError {
+  const statusCode = response.status;
+  const mapping = statusMapping(statusCode);
+  const message =
+    extractErrorMessage(bodyText) ?? `Provider request failed with HTTP ${statusCode}`;
+
+  return new ProviderError({
+    code: mapping.code,
+    message,
+    retryable: mapping.retryable,
+    statusCode,
+    requestId: response.headers.get("x-request-id") ?? undefined,
+    providerId,
+    retryAfterMs:
+      statusCode === 429 || statusCode === 503
+        ? parseRetryAfter(response.headers.get("retry-after"))
+        : undefined,
+  });
+}
+
+function abortedError(
+  providerId: ProviderId,
+  message: string,
+  cause?: unknown
+): ProviderError {
+  return new ProviderError({
+    code: "aborted",
+    message,
+    retryable: false,
+    providerId,
+    cause,
+  });
+}
+
+function timeoutError(
+  providerId: ProviderId,
+  timeoutMs: number,
+  cause?: unknown
+): ProviderError {
+  return new ProviderError({
+    code: "timeout",
+    message: `Model request timed out after ${timeoutMs} ms`,
+    retryable: false,
+    providerId,
+    cause,
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function mapRequestError(
+  error: unknown,
+  providerId: ProviderId,
+  timeoutMs: number,
+  callerSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal
+): ProviderError {
+  if (isProviderError(error)) {
+    return error;
+  }
+
+  if (callerSignal?.aborted) {
+    return abortedError(providerId, "Model request was aborted", error);
+  }
+
+  if (timeoutSignal.aborted) {
+    return timeoutError(providerId, timeoutMs, error);
+  }
+
+  if (isAbortError(error)) {
+    return abortedError(providerId, "Model request was aborted", error);
+  }
+
+  return new ProviderError({
+    code: "network",
+    message: "Model request failed",
+    retryable: true,
+    providerId,
+    cause: error,
+  });
+}
+
+export function createOpenAiCompatibleProvider(
+  options: OpenAiCompatibleProviderOptions
+): ModelProvider {
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  validateOptions(options, fetchImpl);
+
+  const id = options.id;
+  const apiKey = options.apiKey;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const endpoint = `${options.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = buildHeaders(apiKey, options.extraHeaders ?? {});
+
+  return {
+    id,
+
+    async generate(request: ModelRequest, signal?: AbortSignal) {
+      validateModelRequest(request);
+
+      const body = toOpenAiChatRequest(
+        request,
+        options.defaultReasoning,
+        options.reasoningDialect ?? "openai"
+      );
+
+      if (signal?.aborted) {
+        throw abortedError(
+          id,
+          "Model request was aborted before it started"
+        );
+      }
+
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const combinedSignal =
+        signal === undefined
+          ? timeoutSignal
+          : AbortSignal.any([signal, timeoutSignal]);
+      const startedAt = Date.now();
+
+      try {
+        const response = await fetchImpl(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: combinedSignal,
+        });
+
+        if (!response.ok) {
+          const bodyText = await response.text();
+          throw mapHttpError(response, bodyText, id);
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = await response.json();
+        } catch (error) {
+          if (signal?.aborted) {
+            throw abortedError(
+              id,
+              "Model request was aborted while reading the response body",
+              error
+            );
+          }
+          if (timeoutSignal.aborted) {
+            throw timeoutError(id, timeoutMs, error);
+          }
+          throw new ProviderError({
+            code: "protocol",
+            message: "Provider returned invalid JSON",
+            retryable: false,
+            providerId: id,
+            cause: error,
+          });
+        }
+
+        return fromOpenAiChatResponse(parsed, request, {
+          providerId: id,
+          latencyMs: Date.now() - startedAt,
+          responseRequestId:
+            response.headers.get("x-request-id") ?? undefined,
+        });
+      } catch (error) {
+        throw mapRequestError(
+          error,
+          id,
+          timeoutMs,
+          signal,
+          timeoutSignal
+        );
+      }
+    },
+  };
+}

@@ -383,6 +383,44 @@ Never claim a review, test, or commit that did not happen.
     edge cases, explain the failure mode, likelihood, and cost, and
     obtain approval.
 
+### 7.1 Test Seams, TDD, and Coverage
+
+-   Use the `tdd` skill for feature work, bug fixes, and test
+    restructuring. Follow its red → green → refactor rules and
+    anti-patterns.
+-   Before writing or rewriting tests, state the seams under test and
+    what each seam catches and misses. Obtain confirmation for new or
+    changed seams.
+-   Write tests through agreed public or explicitly confirmed internal
+    seams, not private implementation details. Inject dependencies at
+    the seam; do not mock internal collaborators.
+-   Use independent expected values derived from the spec, a
+    known-good literal, or a worked example. Do not recompute the
+    expected value with the same logic as the implementation.
+-   Prefer table-driven tests with labeled cases. Failure output must
+    identify the case, input, or status that failed.
+-   Minimize the number of test blocks while maximizing behavioral and
+    branch coverage. Consolidate repeated setup and assertions into
+    tables instead of duplicating test bodies.
+-   Do not reduce test count by deleting coverage. When consolidating,
+    move each removed behavior into a table row or document why it is
+    no longer relevant.
+-   Record baseline and final coverage when restructuring an existing
+    suite. Do not silently drop covered behavior.
+-   For new or changed modules, target 100% line and function
+    coverage and at least 95% branch coverage. Document justified
+    exceptions and remaining defensive branches.
+-   Run the coverage command after test changes, for example:
+    `node --test --experimental-test-coverage "test/**/*.test.ts"`.
+-   Report line, branch, and function coverage in the task summary,
+    together with any uncovered branches.
+-   Do not trade away failure diagnostics for fewer test blocks.
+-   Coverage is a signal, not a target to game. Do not add
+    tautological tests or assertions that recompute implementation
+    logic.
+-   Test-only changes still follow the mandatory `code-review` gate.
+    Use `codebase-design` only when seams or module boundaries change.
+
 ## 8. Code Style
 
 -   Keep logic in one function unless extraction enables reuse,
