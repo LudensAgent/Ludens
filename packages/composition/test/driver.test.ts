@@ -1671,4 +1671,240 @@ describe("Session Driver", () => {
       await fx.cleanup();
     }
   });
+
+  it("sequences recordRunFinished -> flushLearning -> tick on wakeup_run_finished", async () => {
+    const order: string[] = [];
+    let listener: ((event: { kind: string; at: number; payload: unknown }) => void) | undefined;
+    let pendingEvents = 0;
+    const service = {
+      async get() {
+        return {
+          sessionKey: "s-learn",
+          phase: "running",
+          briefDelivered: true,
+          updatedAt: 1_000,
+        };
+      },
+      async spec() {
+        return {
+          driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 300 },
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+        };
+      },
+      async driverPort() {
+        return {
+          sessionId: "ses-learn",
+          drainSignals: () => [],
+          observer: {
+            subscribe(cb: (event: { kind: string; at: number; payload: unknown }) => void) {
+              listener = cb;
+              return () => undefined;
+            },
+          },
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return pendingEvents;
+            },
+            async processPendingEvents() {
+              order.push("processPendingEvents");
+              pendingEvents = 0;
+              return { wakeup: { started: true } };
+            },
+            async run() {
+              return { status: "completed" };
+            },
+          },
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {
+        order.push("recordRunFinished");
+      },
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      async flushLearning() {
+        order.push("flushLearning");
+        if (order.includes("recordRunFinished")) {
+          pendingEvents = 1;
+        }
+      },
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-learn");
+      order.length = 0;
+      listener?.({
+        kind: "wakeup_run_finished",
+        at: 2_000,
+        payload: {},
+      });
+      for (let i = 0; i < 40 && !order.includes("processPendingEvents"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(order.slice(0, 3), [
+        "recordRunFinished",
+        "flushLearning",
+        "processPendingEvents",
+      ]);
+
+      // Even if recordRunFinished throws on wakeup_run_finished, tick still runs.
+      order.length = 0;
+      service.recordRunFinished = async () => {
+        order.push("recordRunFinished:throw");
+        throw new Error("transient finish persist failure");
+      };
+      pendingEvents = 1;
+      listener?.({
+        kind: "wakeup_run_finished",
+        at: 3_000,
+        payload: {},
+      });
+      for (let i = 0; i < 40 && !order.includes("processPendingEvents"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(order.slice(0, 3), [
+        "recordRunFinished:throw",
+        "flushLearning",
+        "processPendingEvents",
+      ]);
+      assert.equal(driver.status("s-learn")?.lastError, "transient finish persist failure");
+    } finally {
+      await driver.stop("s-learn");
+    }
+  });
+
+  it("runOnce flushes learning before pending-event wakeup and does not re-queue consumed signals when flushLearning throws", async () => {
+    const order: string[] = [];
+    const seenSignalIds: string[][] = [];
+    let pendingEvents = 0;
+    let queuedServiceSignals = [
+      { id: "sig-once", kind: "event" as const, source: "test", summary: "hi", createdAt: 1_000 },
+    ];
+    let failFlushOnce = false;
+    const service = {
+      async get() {
+        return {
+          sessionKey: "s-runonce-learn",
+          phase: "running",
+          briefDelivered: true,
+          updatedAt: 1_000,
+        };
+      },
+      async spec() {
+        return {
+          driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 300 },
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+        };
+      },
+      async driverPort() {
+        return {
+          sessionId: "ses-runonce-learn",
+          drainSignals: () => {
+            const drained = queuedServiceSignals;
+            queuedServiceSignals = [];
+            return drained;
+          },
+          observer: { subscribe: () => () => undefined },
+          runtime: {
+            async getSessionStatus() {
+              return { activeRun: undefined, openExecutionIds: [] };
+            },
+            async getPendingEventCount() {
+              return pendingEvents;
+            },
+            async processPendingEvents() {
+              order.push("processPendingEvents");
+              pendingEvents = 0;
+              return { wakeup: { started: true } };
+            },
+            async run(input: { signals?: Array<{ id: string }> }) {
+              order.push("run");
+              seenSignalIds.push((input.signals ?? []).map((s) => s.id));
+              return { status: "completed" };
+            },
+          },
+        };
+      },
+      async openingRunInput() {
+        return null;
+      },
+      async markOpeningDelivered() {},
+      async recordRunFinished() {
+        order.push("recordRunFinished");
+      },
+      subscribeReflexTriggers() {
+        return () => undefined;
+      },
+      adapterHealth() {
+        return null;
+      },
+      async flushLearning() {
+        order.push("flushLearning");
+        if (failFlushOnce) {
+          failFlushOnce = false;
+          pendingEvents = 1;
+          throw new Error("transient learning flush error");
+        }
+      },
+    };
+    const driver = createSessionDriver({
+      service: service as never,
+      wakeups: {
+        async read() {
+          return null;
+        },
+        async clear() {},
+        subscribe() {
+          return () => undefined;
+        },
+      } as never,
+      clock: () => 1_000,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-runonce-learn");
+      order.length = 0;
+      failFlushOnce = true;
+      await driver.notifyReflexResult("s-runonce-learn");
+      for (let i = 0; i < 40 && !order.includes("processPendingEvents"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(order.includes("processPendingEvents"), true);
+      const runIndex = order.indexOf("run");
+      const finishIndex = order.indexOf("recordRunFinished", runIndex);
+      const flushIndex = order.indexOf("flushLearning", finishIndex);
+      const wakeupIndex = order.indexOf("processPendingEvents", flushIndex);
+      assert.ok(runIndex >= 0 && finishIndex > runIndex && flushIndex > finishIndex && wakeupIndex > flushIndex);
+      assert.equal(driver.status("s-runonce-learn")?.lastError, "transient learning flush error");
+      // Trigger a second runOnce and confirm sig-once was NOT re-queued despite flushLearning throwing.
+      await driver.notifyReflexResult("s-runonce-learn");
+      assert.deepEqual(seenSignalIds[0], ["sig-once"]);
+      assert.deepEqual(seenSignalIds[1], []);
+    } finally {
+      await driver.stop("s-runonce-learn");
+    }
+  });
 });
