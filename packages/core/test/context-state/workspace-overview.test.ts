@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   mergeWorkingContextFocus,
+  parseAssetCounts,
+  parsePosition3D,
   renderWorkingContextOverview,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
@@ -193,4 +195,144 @@ test("merges only the selected workspace into the focus", () => {
   );
   assert.equal("activeTaskIds" in noBase, false);
   assert.match(noBase.stateSummary ?? "", /Workspace ws_1/);
+});
+
+test("parsePosition3D extracts finite 3D coordinates and rejects non-coordinates", () => {
+  const cases: readonly {
+    readonly label: string;
+    readonly input: string;
+    readonly expected: readonly [number, number, number] | undefined;
+  }[] = [
+    {
+      label: "json object",
+      input: '{"x":-539.5,"y":67,"z":133.25}',
+      expected: [-539.5, 67, 133.25],
+    },
+    {
+      label: "parenthesized tuple with trailing label",
+      input: "(-545, -48, 140) deepslate frontier",
+      expected: [-545, -48, 140],
+    },
+    {
+      label: "labeled coordinates",
+      input: "x=12.5, y=-32, z=90",
+      expected: [12.5, -32, 90],
+    },
+    {
+      label: "non-coordinate landmark",
+      input: "north harbor",
+      expected: undefined,
+    },
+    {
+      label: "empty string",
+      input: "   ",
+      expected: undefined,
+    },
+  ];
+  for (const row of cases) {
+    assert.deepEqual(parsePosition3D(row.input), row.expected, row.label);
+  }
+});
+
+test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on opaque text", () => {
+  const multiStack = parseAssetCounts(
+    "iron_pickaxe x1 (240/250) [s36], torch x12 [s37], cobblestone x64 [s38], cobblestone x18 [s39] (32 empty, e.g. s9,s10)"
+  );
+  assert.ok(multiStack !== undefined);
+  assert.equal(multiStack.get("iron_pickaxe"), 1);
+  assert.equal(multiStack.get("torch"), 12);
+  assert.equal(multiStack.get("cobblestone"), 82);
+
+  const fullSummary = parseAssetCounts(
+    "coal x7 [s9], torch x2 [s10] (0 empty — INVENTORY FULL (slots 9..44))"
+  );
+  assert.ok(fullSummary !== undefined);
+  assert.equal(fullSummary.get("coal"), 7);
+  assert.equal(fullSummary.get("torch"), 2);
+
+  const emptySummary = parseAssetCounts("empty (36 empty, e.g. s9,s10)");
+  assert.ok(emptySummary !== undefined);
+  assert.equal(emptySummary.size, 0);
+
+  const jsonArray = parseAssetCounts(
+    '[{"name":"Wood Plank","count":8},{"resource":"wood-plank","quantity":4}]'
+  );
+  assert.ok(jsonArray !== undefined);
+  assert.equal(jsonArray.get("wood_plank"), 12);
+
+  const jsonMap = parseAssetCounts('{"rope":3,"ration":5}');
+  assert.ok(jsonMap !== undefined);
+  assert.equal(jsonMap.get("rope"), 3);
+  assert.equal(jsonMap.get("ration"), 5);
+
+  assert.equal(parseAssetCounts("unavailable"), undefined);
+  assert.equal(parseAssetCounts(""), undefined);
+});
+
+test("reconciles declared needs and annotates anchor distances when runtime facts are provided", () => {
+  const ws = workspaceOf({
+    anchors: [
+      {
+        id: "anc_1",
+        label: "mine_mouth",
+        location: "(-539, 67, 133)",
+        note: "surface entrance",
+        createdAt: 1,
+      },
+      {
+        id: "anc_2",
+        label: "deep_frontier",
+        location: "(-539, 49, 133)",
+        note: "tunnel bottom",
+        createdAt: 2,
+      },
+      {
+        id: "anc_3",
+        label: "landmark",
+        location: "north harbor",
+        createdAt: 3,
+      },
+    ],
+    needs: [
+      { resource: "iron_pickaxe", quantity: 1, note: "deep ore" },
+      { resource: "torches", quantity: 16 },
+      { resource: "ration", quantity: 5 },
+    ],
+  });
+
+  // Without runtime facts: honest budget-only fallback, no fabricated counts or distances.
+  const withoutFacts = renderWorkingContextOverview(ws);
+  assert.match(
+    withoutFacts,
+    /Declared needs \(budget only, not owned\): iron_pickaxe x1 \(deep ore\), torches x16, ration x5/
+  );
+  assert.equal(withoutFacts.includes("[~"), false);
+
+  // With runtime facts: read-only arithmetic for met/short status and anchor distance/dy.
+  const merged = mergeWorkingContextFocus(
+    {},
+    ws,
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    {
+      currentPosition: [-537, 67, 133],
+      assetCounts: new Map([
+        ["iron_pickaxe", 1],
+        ["torch", 4],
+      ]),
+    }
+  );
+  const text = merged.stateSummary ?? "";
+  assert.match(
+    text,
+    /- anc_1 \[mine_mouth\]: \(-539, 67, 133\) \[~2m, dy=0\] — surface entrance/
+  );
+  assert.match(
+    text,
+    /- anc_2 \[deep_frontier\]: \(-539, 49, 133\) \[~18m, dy=-18\] — tunnel bottom/
+  );
+  assert.match(text, /- anc_3 \[landmark\]: north harbor$/m);
+  assert.match(
+    text,
+    /Declared needs \(observed vs budget\): iron_pickaxe 1\/1 \[met\] \(deep ore\), torches 4\/16 \[short 12\], ration 0\/5 \[short 5\]/
+  );
 });

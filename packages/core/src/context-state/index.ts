@@ -29,7 +29,10 @@ export {
 } from "@ludens/core/context-state/workspace-tools.ts";
 export {
   mergeWorkingContextFocus,
+  parseAssetCounts,
+  parsePosition3D,
   renderWorkingContextOverview,
+  type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 export {
   createProjectionVerifier,
