@@ -1349,3 +1349,75 @@ test("invalid runtime guidance is rejected", async () => {
     await harness.cleanup();
   }
 });
+
+test("engine resolves open running executions downgraded to unknown in journal", async () => {
+  const harness = await createHarness();
+  try {
+    const turn = await harness.manager.createTurn(harness.session.id, {
+      type: "user_input",
+      content: "build",
+    });
+    const run = await harness.manager.createRun(
+      harness.session.id,
+      turn.id,
+      "fast"
+    );
+    await harness.manager.appendMessages(harness.session.id, [
+      {
+        id: "msg_user_build",
+        role: "user",
+        content: "build",
+        createdAt: 99,
+        metadata: { turnId: turn.id },
+      },
+      {
+        id: "msg_asst_exec",
+        role: "assistant",
+        content: "starting",
+        toolCalls: [
+          { id: "call_exec_1", name: "skill__sequence", arguments: {} },
+        ],
+        createdAt: 100,
+        metadata: { runId: run.id, turnId: turn.id },
+      },
+      {
+        id: "msg_tool_exec",
+        role: "tool",
+        toolCallId: "call_exec_1",
+        content: "running",
+        createdAt: 101,
+        metadata: {
+          runId: run.id,
+          turnId: turn.id,
+          toolResultStatus: "running",
+          externalExecutionId: "exec_unknown_1",
+        },
+      },
+    ]);
+    await harness.manager.recordExecutionRef({
+      externalExecutionId: "exec_unknown_1",
+      sessionId: harness.session.id,
+      turnId: turn.id,
+      runId: run.id,
+      toolCallId: "call_exec_1",
+      capability: "skill__sequence",
+      status: "running",
+      startedAt: 100,
+      updatedAt: 101,
+    });
+
+    const engine = createEngine(harness.manager, {
+      resolveExecutionStatus: async (id) =>
+        id === "exec_unknown_1" ? "unknown" : undefined,
+    });
+    const result = await engine.buildRequest(
+      buildInput(harness.session.id, { turnId: turn.id, runId: run.id })
+    );
+    const tailText = result.request.messages.at(-1)?.content ?? "";
+    assert.match(tailText, /Unconfirmed execution \(not active\)/);
+    assert.match(tailText, /exec_unknown_1 is unknown \(not confirmed running/);
+    assert.doesNotMatch(tailText, /exec_unknown_1 is running\./);
+  } finally {
+    await harness.cleanup();
+  }
+});

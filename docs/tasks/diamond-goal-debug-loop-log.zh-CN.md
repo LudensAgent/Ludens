@@ -17,7 +17,34 @@
 | Baseline (Probe 1) | `curio-dia-01` / `CurioDia01` | 1. 地下回程 `move.travel_to` 跨多区块失败且 60s 老化把旧矿道全判 `STALE`<br>2. `skill__status` 同轮忙等刷屏（76 次）<br>3. `skill__queue_next` 竞态同轮连发 + `already has an active run` 告警 | — | **~22 分钟自主挖到 2 颗钻石（`diamond x2`）**；返程阶段受阻于寻路卡在 `Y=-44` |
 | Batch 1 | `curio-dia-02` / `CurioDia01`（继承 `curio-dia-01` 体素图） | 针对 Probe 1 三类根因：多区块按需加载、取消 60s 假老化、封堵 `skill__status` 忙等与 `skill__queue_next`/`driver` 竞态 | `curio-minecraft-adapter`: `ed0fd10`<br>`Ludens`: `6edb4cb` | 轮询噪声大幅收敛（`skill__status=12`、`schedule_wakeup=0`、`busy=0`）；暴露地表草/农作物感知盲区、体素记忆未显式告知、以及 `Game progression` 劫持目标 |
 | Batch 2 | `curio-dia-03` / `CurioDia01`（继承 `curio-dia-02` 体素图） | 1. 地面草/高草/作物感知盲区导致找不到小麦种子<br>2. 每回合 `Game progression (unreached: ...)` 诱导 Agent 放弃农田转去挖煤/做铁镐/再挖钻石<br>3. 上下文未暴露体素记忆摘要导致 0 次 `resource__query(source="spatial")`<br>4. 耕地播种时方块变化发生在 `y+1`<br>5. `driver.ts` 残余 `already has an active run` 竞态 | `curio-minecraft-adapter`: `1a71450`<br>`Ludens`: `b05d1bc` | `resource__query` 从 0 升至 7、`skill__status` 降至 0、成功采草拿种子并种出小麦（解锁 `A Seedy Place`）；但暴露通用空间规划未生效：无平地/起伏摘要且 `blueprint__plan` 未预加载且需手抄观测 |
-| Batch 3 | `curio-dia-04` / `CurioDia01`（继承 `curio-dia-03` 体素图） | 1. `resource__query(source="spatial")` 只列材质零散坐标，缺少平地/起伏表面几何摘要<br>2. `spatial-blueprint`（`blueprint__plan`）说明局限于立体框架，且 `reconcile` 无法自动读取会话已观测体素记忆<br>3. `driver.ts` 中 `processPendingEvents` 残余 `already has an active run` 竞态 | `Ludens`: 见下节 | 即将启动 `curio-dia-04` 实机验证通用空间规划、整地/水边布局与蓝图持续核对 |
+| Batch 3 | `curio-dia-04` / `CurioDia01`（继承 `curio-dia-03` 体素图） | 1. `resource__query(source="spatial")` 只列材质零散坐标，缺少平地/起伏表面几何摘要<br>2. `spatial-blueprint`（`blueprint__plan`）说明局限于立体框架，且 `reconcile` 无法自动读取会话已观测体素记忆<br>3. `driver.ts` 中 `processPendingEvents` 残余 `already has an active run` 竞态 | `Ludens`: `40a5ece` | `curio-dia-04` 全程 0 `active run` 报错，自主按需加载 `spatial-blueprint` 并调用 `blueprint__plan` 12+ 次，借平地摘要选址 5×5 `farm_main` 并耕出 12/25 格；暴露游泳卡死、锄地 500ms 卡顿、`unknown` 幽灵执行及缺水桶流体交互 |
+| Batch 4 | `curio-dia-04` → 待 Batch 5 联动验证 | 1. 游泳 `surface` 稳定确认期松开 `jump` 沉水、`dry_shore` 水下顶墙、缺头顶遮挡检测<br>2. `use_item` 仅等物品数量变化导致非消耗工具（锄/打火石等）每次卡 500ms，触发异步切轮卡顿<br>3. `use_item` 拒绝水和岩浆，无法用桶舀/倒水与岩浆<br>4. Core `context-engine` 未查询 P6 journal，把已退出但结果为 `unknown` 的执行仍展示为 `running`，导致 Agent 误判 5 并发停工 | `curio-minecraft-adapter`: `eb09d4a`<br>`Ludens`: 见下节 | 适配器 119/119 通过并同步；Ludens Core 55/55 通过；即将进入 Batch 5（L5 蓝图设计 Subagent + 断点续建施工路线） |
+
+---
+
+## Batch 4 修复记录（水/岩浆流体交互 + 非消耗工具耐久秒确认 + 游泳物理修复 + Core `unknown` 执行真值展示）
+
+### Probe 4（`curio-dia-04`）实机观察摘要
+- 继承 `curio-dia-03` 体素图（`sections=91, places=11, resources=80`）运行 12.5 分钟（452 行 transcript，`err=none`，DeepSeek 缓存命中率 **85%**）：
+  - **Batch 3 明显生效**：Agent 开局即自主调用 `system_tools__load("spatial-blueprint")`，依据 `summarizeObservedSurfaces` 提供的 39 格平地摘要放弃有水坑的 9×9 选址并重划 5×5 `farm_main`，借助体素记忆自动对账耕出 12/25 格。
+  - **暴露的 4 类系统问题**：
+    1. **施工卡顿（非消耗工具 500ms 阻塞）**：`executeUseItem` 每次锄地后死等 500ms 物品数量变化（锄头只掉耐久不减数量），6 格序列直接超过 3s 同步窗被切进异步事件唤醒。
+    2. **`unknown` 执行误报为 `running` 导致停工**：`context-engine.ts` 只读 P1 `ExecutionRef`（仅存 `running`），未像 `stateSnapshot` 那样查询 P6 journal 的 `knowledge === "unknown"`，导致 5 个已终止的 `unknown` 执行在 Prompt 中全部被标成 `is running`，Agent 取消失败后停工空等。
+    3. **游泳卡住/溺水**：`move.swim` 在 `surface` 600ms 稳定确认期 `sleep` 松开 `jump` 导致反复下沉、`dry_shore` 水下顶墙不先上浮、缺少头顶方块 `ceiling_blocked` 提前上报。
+    4. **缺少水/岩浆流体桶交互**：`executeUseItem` 统一拒绝 `water`/`lava`，导致 Agent 无法舀水灌溉农田或处理岩浆。
+
+### 根因与修复详情
+1. **`curio-minecraft-adapter`（提交 `eb09d4a`）**
+   - **`src/actions/primitives.ts` & `src/base/action-templates.ts`**：
+     - 在 `executeUseItem` 中增加 `readHeldDurability`，将耐久变化纳入 `inventoryFresh` 判定，锄头/打火石等非消耗工具使用从 `~550ms` 降至 `~50ms` 且消除误报 `"consumption is unknown"`。
+     - 完整支持水与岩浆流体桶交互：`bucket` 瞄准 `water`/`lava` 源方块（`level=0`，流动液体拒绝并报 `not_fluid_source`）通过 `bot.look(..., true)` + `activateItem()` 舀取；`water_bucket`/`lava_bucket` 支持对实心方块表面或带相邻实心支撑的空格倒水/倒岩浆（悬空无支撑报 `no_adjacent_support`），同时监控库存容器互换与目标格流体回读（兼容 2×2 无限水）。非流体物品对水/岩浆仍保持 `unsupported_fluid_target`。
+   - **`src/capabilities/movement.ts`**：
+     - `surface` 稳定确认期保持按住 `{ jump: true }` 踩水（避免沉回水下），提升 `SWIM_BLOCK_MS` 至 `450ms`。
+     - 新增水下头顶实心方块检测（`surface` 提前返回 `ceiling_blocked`；`dry_shore`/`water_point` 游出顶棚前暂停上浮）与水下顶墙优先垂直上浮逻辑。
+   - **单测验证**：补齐耐久秒确认、水/岩浆舀取与倾倒/流动拒绝/无支撑拒绝、游泳踩水确认/顶棚阻挡/水下爬墙单测；`tsc --noEmit` 通过，119/119 通过，已 `npm run build` 并同步至 `Ludens/node_modules/@ludens/minecraft-adapter/`。
+2. **`Ludens`（核心层，100% 游戏无关）**
+   - **`packages/core/src/context/types.ts`、`context-engine.ts` & `packages/core/src/runtime/runtime.ts`**：为 `ContextEngineDeps` 增加可选 `resolveExecutionStatus` 回调并在 `runtime.ts` 中对接 `noticeSources`（与 `stateSnapshot`/`inspectSession` 同源），让 P6 中已转为 `unknown` 的开放执行引用激活 `selector.ts` 中已有的 `Unconfirmed execution (not active)` 分支，不再误显示为 `is running`。
+   - **单测验证**：在 `packages/core/test/context/engine.test.ts` 新增 `unknown` 执行状态映射回归用例；`tsc --noEmit` 通过，55/55 通过。
 
 ---
 
