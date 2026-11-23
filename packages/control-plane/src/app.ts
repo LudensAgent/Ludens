@@ -44,6 +44,10 @@ import {
   type DeploymentStores,
 } from "@ludens/composition/stores";
 import { createWakeupStore } from "@ludens/composition/wakeups";
+import {
+  createExternalSignalChannelRegistry,
+  type ExternalSignalChannelRegistry,
+} from "@ludens/composition/external-signals";
 import type { ModelProvider } from "@ludens/core/providers";
 import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
 import type { ControlPlaneConfig } from "@ludens/control-plane/config";
@@ -103,6 +107,8 @@ export interface CreateControlPlaneAppOptions {
   readonly states?: SessionStateStore;
   /** Admission-gate drain timeout; defaults to the gate's own default. */
   readonly gateTimeoutMs?: number;
+  /** Optional custom registry of external ambient signal channels. */
+  readonly externalSignalChannels?: ExternalSignalChannelRegistry;
 }
 
 export interface ControlPlaneApp {
@@ -120,6 +126,7 @@ export interface ControlPlaneApp {
   readonly driver: SessionDriver;
   readonly events: EventHub;
   readonly streamTickets: StreamTicketStore;
+  readonly externalSignalChannels: ExternalSignalChannelRegistry;
   /** Restores Sessions whose last phase was running/paused/degraded. */
   recoverSessions(): Promise<
     readonly {
@@ -213,6 +220,8 @@ export async function createControlPlaneApp(
     });
 
     const wakeups = createWakeupStore({ dataDir: options.config.dataDir });
+    const externalSignalChannels =
+      options.externalSignalChannels ?? createExternalSignalChannelRegistry();
     const events = createEventHub({
       bufferSize: options.eventBufferSize ?? 2_000,
       clock,
@@ -295,6 +304,7 @@ export async function createControlPlaneApp(
       modelFor,
       worldIdentityFor,
       wakeups,
+      externalSignalChannels,
       clock,
       ...(generateId === undefined ? {} : { generateId }),
       ...(options.workspaceStoreFor === undefined
@@ -430,6 +440,7 @@ export async function createControlPlaneApp(
       driver,
       events,
       streamTickets,
+      externalSignalChannels,
       async recoverSessions() {
         const report: Array<{
           sessionKey: string;

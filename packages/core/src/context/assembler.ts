@@ -31,6 +31,7 @@ const EXTERNAL_SOURCES: ReadonlySet<ContextEntry["source"]> = new Set([
   "skill",
   "session",
   "world",
+  "external",
 ]);
 
 function invalidRequest(message: string): ContextError {

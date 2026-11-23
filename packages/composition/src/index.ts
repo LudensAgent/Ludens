@@ -6,6 +6,7 @@
  * read-only Session observer for F4.
  */
 
+export * from "@ludens/composition/action-thought";
 export * from "@ludens/composition/adapter-module";
 export * from "@ludens/composition/access-policy";
 export * from "@ludens/composition/base-implementations";
@@ -14,6 +15,7 @@ export * from "@ludens/composition/connection-schema";
 export * from "@ludens/composition/driver";
 export * from "@ludens/composition/cognition";
 export * from "@ludens/composition/events";
+export * from "@ludens/composition/external-signals";
 export * from "@ludens/composition/grants";
 export * from "@ludens/composition/learning-detectors";
 export * from "@ludens/composition/learning-signals";

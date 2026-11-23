@@ -19,6 +19,10 @@ import type { SessionService } from "@ludens/composition/session-service";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 import type { SessionStateRecord } from "@ludens/composition/session-state";
 import type { DeploymentStores } from "@ludens/composition/stores";
+import {
+  MAX_EXTERNAL_SIGNAL_INGEST_BATCH,
+  type ExternalSignalInput,
+} from "@ludens/composition/external-signals";
 import { API_PREFIX } from "@ludens/control-plane/api-types";
 import { HttpError, type ControlRoute } from "@ludens/control-plane/http";
 import { sanitizeOperatorError } from "@ludens/control-plane/operator-errors";
@@ -65,6 +69,8 @@ const SESSION_UPDATE_FIELDS = new Set([
   "grants",
   "driver",
   "debug",
+  "actionThought",
+  "externalSignals",
   "profileId",
   "packageId",
   "worldKey",
@@ -276,6 +282,8 @@ export function createSessionRoutes(
             ? null
             : await port.runtime.getSessionStatus(port.sessionId);
         const driverStatus = driver.status(sessionKey);
+        const externalSignalsStatus =
+          (await service.externalSignalsStatus?.(sessionKey)) ?? null;
         return {
           status: 200,
           body: {
@@ -302,6 +310,9 @@ export function createSessionRoutes(
                     maxTokensPerHour: spec.limits.maxTokensPerHour ?? null,
                     maxCostPerDay: spec.limits.maxCostPerDay ?? null,
                   },
+            ...(externalSignalsStatus === null
+              ? {}
+              : { externalSignalsStatus }),
           },
         };
       },
@@ -764,6 +775,113 @@ export function createSessionRoutes(
         return {
           status: 200,
           body: { workspace: await service.workspace(sessionKey) },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/external-signal-channels`,
+      handler: () => ({
+        status: 200,
+        body: {
+          items: service.listExternalSignalChannels?.() ?? [],
+        },
+      }),
+    },
+    {
+      method: "POST",
+      path: `${API_PREFIX}/sessions/:sessionKey/external-signals`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        if (state.phase !== "running") {
+          throw new HttpError(
+            409,
+            "session_not_live",
+            `session ${sessionKey} is ${state.phase}`
+          );
+        }
+        const body = objectBody(context.body);
+        const rawItems = body["items"];
+        if (
+          !Array.isArray(rawItems) ||
+          rawItems.length === 0 ||
+          rawItems.length > MAX_EXTERNAL_SIGNAL_INGEST_BATCH
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            `items must be a non-empty array of at most ${MAX_EXTERNAL_SIGNAL_INGEST_BATCH} entries`
+          );
+        }
+        const items: ExternalSignalInput[] = rawItems.map((entry, index) => {
+          if (
+            typeof entry !== "object" ||
+            entry === null ||
+            Array.isArray(entry)
+          ) {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `items[${index}] must be an object`
+            );
+          }
+          const item = entry as Record<string, unknown>;
+          const text = item["text"];
+          if (typeof text !== "string") {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `items[${index}].text must be a string`
+            );
+          }
+          const sender = item["sender"];
+          if (sender !== undefined && typeof sender !== "string") {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `items[${index}].sender must be a string`
+            );
+          }
+          const tag = item["tag"];
+          if (tag !== undefined && typeof tag !== "string") {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `items[${index}].tag must be a string`
+            );
+          }
+          const receivedAt = item["receivedAt"];
+          if (
+            receivedAt !== undefined &&
+            (typeof receivedAt !== "number" ||
+              !Number.isFinite(receivedAt) ||
+              receivedAt < 0)
+          ) {
+            throw new HttpError(
+              400,
+              "invalid_input",
+              `items[${index}].receivedAt must be a non-negative finite number`
+            );
+          }
+          return {
+            text,
+            ...(sender === undefined ? {} : { sender }),
+            ...(tag === undefined ? {} : { tag }),
+            ...(receivedAt === undefined ? {} : { receivedAt }),
+          };
+        });
+        if (service.ingestExternalSignals === undefined) {
+          throw new HttpError(
+            409,
+            "external_signals_disabled",
+            "external signals are not enabled on this service"
+          );
+        }
+        const result = await service.ingestExternalSignals(sessionKey, items);
+        return {
+          status: 202,
+          body: result,
         };
       },
     },

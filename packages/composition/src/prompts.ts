@@ -12,6 +12,15 @@ import type {
   ContextPromptInput,
   ContextPromptSource,
 } from "@ludens/core/context";
+import { ACTION_THOUGHT_TOOL_NAMES } from "@ludens/composition/action-thought";
+import {
+  DEFAULT_ACTION_THOUGHT_MAX_CHARS,
+  type SessionActionThoughtConfig,
+} from "@ludens/composition/profiles";
+
+export interface CompositionPromptOptions {
+  readonly actionThought?: SessionActionThoughtConfig;
+}
 
 const STABLE_SYSTEM_PROMPT = [
   "Evidence rules:",
@@ -28,14 +37,36 @@ const STABLE_SYSTEM_PROMPT = [
   "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.",
 ].join("\n");
 
+function actionThoughtSection(
+  config: SessionActionThoughtConfig | undefined
+): string {
+  if (config?.enabled !== true) {
+    return "";
+  }
+  const maxChars = config.maxChars ?? DEFAULT_ACTION_THOUGHT_MAX_CHARS;
+  const guidance = config.promptGuidance?.trim() ?? "";
+  const toolList = [...ACTION_THOUGHT_TOOL_NAMES].join(", ");
+  return [
+    "Action thought output rule:",
+    `- Before executing an action tool (${toolList}), provide a brief one-sentence thought in the \`thought\` argument explaining your immediate intention (at most ${maxChars} characters, plain natural language, no tool names, IDs, or raw coordinates).`,
+    ...(guidance.length === 0 ? [] : [`- ${guidance}`]),
+  ].join("\n");
+}
+
 export function createCompositionPrompts(
-  persona?: string
+  persona?: string,
+  options?: CompositionPromptOptions
 ): ContextPromptSource {
   const trimmedPersona = persona?.trim() ?? "";
-  const systemPrompt =
-    trimmedPersona.length === 0
-      ? STABLE_SYSTEM_PROMPT
-      : `Operator-provided identity:\n${trimmedPersona}\n\n${STABLE_SYSTEM_PROMPT}`;
+  const thoughtRule = actionThoughtSection(options?.actionThought);
+  const parts = [
+    ...(trimmedPersona.length === 0
+      ? []
+      : [`Operator-provided identity:\n${trimmedPersona}`]),
+    STABLE_SYSTEM_PROMPT,
+    ...(thoughtRule.length === 0 ? [] : [thoughtRule]),
+  ];
+  const systemPrompt = parts.join("\n\n");
   return {
     systemPrompt(_input: ContextPromptInput): string {
       return systemPrompt;

@@ -111,7 +111,7 @@ export function readSkillStartArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillStartArguments {
   for (const key of Object.keys(value)) {
-    if (key !== "skill" && key !== "inputs") {
+    if (key !== "skill" && key !== "inputs" && key !== "thought") {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -402,7 +402,7 @@ export function readSkillSequenceArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
-    if (key !== "steps" && key !== "limits") {
+    if (key !== "steps" && key !== "limits" && key !== "thought") {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,

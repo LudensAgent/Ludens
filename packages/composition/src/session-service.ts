@@ -47,6 +47,22 @@ import {
 } from "@ludens/composition/mode-defaults";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
+import {
+  createGoalSnapshotWorkingContextStore,
+  wrapModelProviderForActionThought,
+} from "@ludens/composition/action-thought";
+import {
+  createExternalSignalChannelRegistry,
+  createExternalSignalSampler,
+  disabledExternalSignalsStatus,
+  resolveExternalSignalChannelFactory,
+  type ExternalSignalChannelDescriptor,
+  type ExternalSignalChannelRegistry,
+  type ExternalSignalInput,
+  type ExternalSignalSampler,
+  type ExternalSignalSamplerStatus,
+  type ExternalSignalTimerHost,
+} from "@ludens/composition/external-signals";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
   createFileLearningOpportunityStore,
@@ -127,9 +143,9 @@ import {
   CONTEXT_STATE_TOOL_NAMES,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
+  type WorkingContext,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
-import type { WorkingContext } from "@ludens/core/context-state/workspace-types.ts";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
   buildReasoningProfiles,
@@ -153,6 +169,8 @@ export class SessionServiceError extends Error {
     | "invalid_phase"
     | "not_found"
     | "session_not_live"
+    | "external_signals_disabled"
+    | "channel_not_pushable"
     | "run_active"
     | "restore_failed";
 
@@ -217,6 +235,10 @@ export interface SessionServiceOptions {
   readonly pauseTimeoutMs?: number;
   /** Reports a learning fact/delivery failure without changing the Run. */
   readonly onLearningError?: (sessionKey: string, error: unknown) => void;
+  /** Registry of available external ambient signal channels (defaults to builtin http_inbox). */
+  readonly externalSignalChannels?: ExternalSignalChannelRegistry;
+  /** Injectable interval timers for external signal sampling (tests). */
+  readonly externalSignalTimers?: ExternalSignalTimerHost;
 }
 
 export interface PauseOptions {
@@ -240,7 +262,14 @@ export interface SessionDriverPort {
 export type SessionUpdate = Partial<
   Pick<
     SessionSpec,
-    "connection" | "brief" | "limits" | "grants" | "driver" | "debug"
+    | "connection"
+    | "brief"
+    | "limits"
+    | "grants"
+    | "driver"
+    | "debug"
+    | "actionThought"
+    | "externalSignals"
   >
 >;
 
@@ -321,6 +350,21 @@ export interface SessionService {
   ): ((
     request: StandingOrderExecutionRequest
   ) => Promise<StandingOrderExecutionResult>) | null;
+  /** Lists registered external ambient signal channels. */
+  listExternalSignalChannels?(): readonly ExternalSignalChannelDescriptor[];
+  /** Pushes untrusted ambient signals to a running Session's pushable channel without waking a Run. */
+  ingestExternalSignals?(
+    sessionKey: string,
+    items: readonly ExternalSignalInput[]
+  ): Promise<{
+    readonly accepted: number;
+    readonly rejected: number;
+    readonly evicted: number;
+  }>;
+  /** Read-only status snapshot of a Session's external ambient signal sampler. */
+  externalSignalsStatus?(
+    sessionKey: string
+  ): Promise<ExternalSignalSamplerStatus | null>;
   close(): Promise<void>;
 }
 
@@ -351,6 +395,7 @@ interface LiveSession {
   };
   readonly reflexStore?: ReflexStore;
   readonly reflexEngine?: ReflexEngine;
+  readonly externalSignals?: ExternalSignalSampler;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -562,6 +607,18 @@ export function createSessionService(
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const wakeups =
     options.wakeups ?? createWakeupStore({ dataDir: options.dataDir });
+  const externalSignalChannels =
+    options.externalSignalChannels ?? createExternalSignalChannelRegistry();
+  const validateExternalSignalsForSpec = (
+    externalSignals: SessionSpec["externalSignals"]
+  ): void => {
+    if (externalSignals?.enabled === true) {
+      resolveExternalSignalChannelFactory(
+        externalSignals,
+        externalSignalChannels
+      );
+    }
+  };
   const workspaceStoreFor =
     options.workspaceStoreFor ??
     ((input: { readonly dataDir: string; readonly sessionKey: string }) =>
@@ -644,6 +701,8 @@ export function createSessionService(
       readonly grants?: unknown;
       readonly driver?: unknown;
       readonly debug?: unknown;
+      readonly actionThought?: unknown;
+      readonly externalSignals?: unknown;
       readonly profileId?: unknown;
       readonly packageId?: unknown;
       readonly worldKey?: unknown;
@@ -654,7 +713,9 @@ export function createSessionService(
       raw.limits === null ||
       raw.grants === null ||
       raw.driver === null ||
-      raw.debug === null
+      raw.debug === null ||
+      raw.actionThought === null ||
+      raw.externalSignals === null
     ) {
       throw new SessionServiceError(
         "invalid_configuration",
@@ -773,6 +834,12 @@ export function createSessionService(
       grants: spec.grants,
       driver: spec.driver,
       ...(spec.debug === undefined ? {} : { debug: spec.debug }),
+      ...(spec.actionThought === undefined
+        ? {}
+        : { actionThought: spec.actionThought }),
+      ...(spec.externalSignals === undefined
+        ? {}
+        : { externalSignals: spec.externalSignals }),
     });
     // An adoption is not an observation: keep `lastObservedAt` so the
     // offline interval still covers the real gap.
@@ -871,6 +938,7 @@ export function createSessionService(
       );
     }
     validateConnection(moduleEntry.module.connectionSchema, spec.connection);
+    validateExternalSignalsForSpec(spec.externalSignals);
     const plan = await options.lifecycle.plan(record.packageId);
     if (!plan.ok) {
       throw new SessionServiceError(
@@ -922,7 +990,19 @@ export function createSessionService(
             ),
           ].join("\n");
     let handle: SessionRuntimeHandle | undefined;
+    let externalSignals: ExternalSignalSampler | undefined;
     try {
+      if (spec.externalSignals?.enabled === true) {
+        externalSignals = createExternalSignalSampler({
+          sessionKey: record.sessionKey,
+          config: spec.externalSignals,
+          registry: externalSignalChannels,
+          clock,
+          ...(options.externalSignalTimers === undefined
+            ? {}
+            : { timers: options.externalSignalTimers }),
+        });
+      }
       const facts = await host.readEnvironmentIdentity();
       // Without an event source there are no adapter events; the opaque
       // environment id names the same adapter connection, not a fact.
@@ -958,9 +1038,19 @@ export function createSessionService(
       const modeDefaults = resolveModeDefaults(spec.driver);
       const secret = (await options.profiles.getSecret(record.profileId)) ?? {};
       const baseModel = await options.modelFor(profile, secret.apiKey);
+      const rawWorkspaceStore: WorkingContextStore = workspaceStoreFor({
+        dataDir: options.dataDir,
+        sessionKey: record.sessionKey,
+      });
+      const goalCachedWorkspace =
+        spec.actionThought?.enabled === true
+          ? createGoalSnapshotWorkingContextStore(rawWorkspaceStore)
+          : null;
+      const workspaceStore: WorkingContextStore =
+        goalCachedWorkspace === null ? rawWorkspaceStore : goalCachedWorkspace.store;
       // Operator debug tracing is local observability only. It is off unless
       // the Session explicitly enabled it, and it never changes the prompt.
-      const model =
+      const tracedBaseModel =
         spec.debug?.llmTrace === true
           ? createLlmTraceRecorder({
               dataDir: options.dataDir,
@@ -968,6 +1058,26 @@ export function createSessionService(
               clock,
             }).wrap(baseModel)
           : baseModel;
+      const model =
+        spec.actionThought?.enabled === true && goalCachedWorkspace !== null
+          ? wrapModelProviderForActionThought(tracedBaseModel, {
+              config: spec.actionThought,
+              readGoalSnapshot: goalCachedWorkspace.readGoalSnapshot,
+              resolveSkillHandle: (rawHandle) =>
+                handle?.resolveSkillHandle?.(rawHandle),
+              onThought: (event) => {
+                handle?.record({
+                  kind: "action:thought",
+                  at: clock(),
+                  payload: event,
+                  ...(event.runId === undefined ? {} : { runId: event.runId }),
+                  ...(event.turnId === undefined
+                    ? {}
+                    : { turnId: event.turnId }),
+                });
+              },
+            })
+          : tracedBaseModel;
       const grantRef = `session:${record.sessionKey}`;
       const binding: ExecutionBindingRef =
         options.bindingFor?.({
@@ -978,10 +1088,6 @@ export function createSessionService(
           portId: `${moduleEntry.adapterId}-port`,
           scopeId: record.world.worldKey,
         };
-      const workspaceStore: WorkingContextStore = workspaceStoreFor({
-        dataDir: options.dataDir,
-        sessionKey: record.sessionKey,
-      });
       const reflexEnabled = spec.driver.reflexEnabled === true;
       const reflexStore = reflexEnabled
         ? createReflexStore({ dataDir: options.dataDir })
@@ -1167,6 +1273,9 @@ export function createSessionService(
           };
         },
         clock,
+        ...(spec.actionThought?.enabled === true
+          ? { includeThoughtArgument: true }
+          : {}),
         ...(options.generateId === undefined
           ? {}
           : { generateId: options.generateId }),
@@ -1290,6 +1399,17 @@ export function createSessionService(
             normalizer: learning.eventSource.normalizerFor(context.sessionId),
           },
         ],
+        ...(externalSignals === undefined
+          ? {}
+          : (() => {
+              const sampler = externalSignals;
+              return {
+                readExternalSignals: () => {
+                  const signal = sampler.consumeForContext();
+                  return signal === undefined ? [] : [signal];
+                },
+              };
+            })()),
         ...(reflexEnabled
           ? {
               accessPolicy: createToolAccessPolicy({
@@ -1335,7 +1455,13 @@ export function createSessionService(
           },
         },
         model,
-        prompts: createCompositionPrompts(profile.persona),
+        blueprintModel: tracedBaseModel,
+        prompts: createCompositionPrompts(
+          profile.persona,
+          spec.actionThought === undefined
+            ? undefined
+            : { actionThought: spec.actionThought }
+        ),
         profiles: buildModels(profile),
         session:
           record.coreSessionId === undefined
@@ -1349,6 +1475,9 @@ export function createSessionService(
               }
             : { sessionId: record.coreSessionId as SessionId },
         clock,
+        ...(spec.actionThought?.enabled === true
+          ? { includeThoughtArgument: true }
+          : {}),
         ...(options.generateId === undefined
           ? {}
           : { generateId: options.generateId }),
@@ -1728,6 +1857,10 @@ export function createSessionService(
           }
         }
       });
+      if (spec.actionThought?.enabled === true) {
+        // Seed the active workspace cache once after runtime creation/restore.
+        await workspaceStore.getActive(handle.sessionId).catch(() => null);
+      }
       return {
         handle,
         host,
@@ -1743,8 +1876,10 @@ export function createSessionService(
         learning,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
+        ...(externalSignals === undefined ? {} : { externalSignals }),
       };
     } catch (error) {
+      await externalSignals?.close().catch(() => undefined);
       await handle?.close().catch(() => undefined);
       await host.shutdown().catch(() => undefined);
       throw error;
@@ -1837,6 +1972,7 @@ export function createSessionService(
 
   const closeRuntime = async (session: LiveSession): Promise<void> => {
     try {
+      await session.externalSignals?.close().catch(() => undefined);
       await session.handle.close();
     } finally {
       await session.host.shutdown().catch(() => undefined);
@@ -1888,6 +2024,7 @@ export function createSessionService(
         );
       }
       const partition = resolveMemoryPartition(profile, rawSpec.worldKey);
+      validateExternalSignalsForSpec(rawSpec.externalSignals);
       const persisted = await specStore.create(rawSpec, {
         profileId: profile.profileId,
         memoryScope: profile.memoryScope,
@@ -1963,6 +2100,15 @@ export function createSessionService(
       }
       const brief =
         update.brief === undefined ? persisted.brief : update.brief;
+      const nextActionThought =
+        update.actionThought === undefined
+          ? persisted.actionThought
+          : update.actionThought;
+      const nextExternalSignals =
+        update.externalSignals === undefined
+          ? persisted.externalSignals
+          : update.externalSignals;
+      validateExternalSignalsForSpec(nextExternalSignals);
       await options.specs.update(sessionKey, persisted.revision, {
         sessionKey,
         profileId: record.profileId,
@@ -1982,6 +2128,12 @@ export function createSessionService(
             ? {}
             : { debug: persisted.debug }
           : { debug: update.debug }),
+        ...(nextActionThought === undefined
+          ? {}
+          : { actionThought: nextActionThought }),
+        ...(nextExternalSignals === undefined
+          ? {}
+          : { externalSignals: nextExternalSignals }),
       });
       // Editing settings does not erase why a previous start failed, and it is
       // not an observation of the game world.
@@ -2055,6 +2207,7 @@ export function createSessionService(
         throw error;
       }
       live.set(sessionKey, session);
+      session.externalSignals?.start();
       return save(starting, {
         phase: "running",
         coreSessionId: session.handle.sessionId,
@@ -2069,6 +2222,7 @@ export function createSessionService(
       }
       const session = requireLive(sessionKey);
       await waitForRunToFinish(session, pauseOptions.interrupt === true);
+      session.externalSignals?.pause();
       await suspendRuntime(session);
       return withStateLock(sessionKey, async () => {
         const latest = await recordFor(sessionKey);
@@ -2131,6 +2285,7 @@ export function createSessionService(
       } else {
         await restoreRuntime(session);
       }
+      session.externalSignals?.resume();
       const pausedIntervals = intervalEnd(record.pausedIntervals, now);
       const last = pausedIntervals[pausedIntervals.length - 1];
       if (last !== undefined) {
@@ -2281,6 +2436,8 @@ export function createSessionService(
       const phase = record.phase === "paused" ? "paused" : "running";
       if (phase === "paused") {
         await suspendRuntime(session);
+      } else {
+        session.externalSignals?.start();
       }
       return save(recovering, {
         phase,
@@ -2665,6 +2822,54 @@ export function createSessionService(
           });
         }
       });
+    },
+
+    listExternalSignalChannels() {
+      return externalSignalChannels.list();
+    },
+
+    async ingestExternalSignals(sessionKey, items) {
+      const record = await recordFor(sessionKey);
+      const session = live.get(sessionKey);
+      if (record.phase !== "running" || session === undefined) {
+        throw new SessionServiceError(
+          "session_not_live",
+          `session ${sessionKey} is not running`
+        );
+      }
+      if (session.externalSignals === undefined) {
+        throw new SessionServiceError(
+          "external_signals_disabled",
+          `external signals are disabled for session ${sessionKey}`
+        );
+      }
+      if (!session.externalSignals.pushable) {
+        throw new SessionServiceError(
+          "channel_not_pushable",
+          `external signal channel "${session.externalSignals.channelId}" does not support HTTP push`
+        );
+      }
+      return session.externalSignals.ingest(items);
+    },
+
+    async externalSignalsStatus(sessionKey) {
+      const record = await states.get(sessionKey);
+      if (record === null) {
+        return null;
+      }
+      const session = live.get(sessionKey);
+      if (session !== undefined) {
+        return session.externalSignals?.status() ?? disabledExternalSignalsStatus();
+      }
+      const persisted = await options.specs.get(sessionKey);
+      if (persisted?.externalSignals?.enabled === true) {
+        return {
+          ...disabledExternalSignalsStatus(),
+          enabled: true,
+          channelId: persisted.externalSignals.channelId ?? null,
+        };
+      }
+      return disabledExternalSignalsStatus();
     },
 
     async close() {

@@ -500,11 +500,11 @@ export function createSkillExecutionTools(
     const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
       ...request,
       arguments: {
-        ...request.arguments,
         steps: rawSteps.map((step, index) => ({
           ...step,
           skill: args.steps[index]!.skill,
         })),
+        ...(args.limits === undefined ? {} : { limits: args.limits }),
       },
     };
     const plan: SequencePlan = {
@@ -829,6 +829,15 @@ export function createSkillExecutionTools(
             type: "object",
             description: "Skill inputs.",
           },
+          ...(options.includeThoughtArgument === true
+            ? {
+                thought: {
+                  description:
+                    "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                  oneOf: [{ type: "string" }, { type: "null" }],
+                },
+              }
+            : {}),
         },
         required: ["skill", "inputs"],
         additionalProperties: false,
@@ -923,6 +932,15 @@ export function createSkillExecutionTools(
             type: "object",
             description: "Optional tighter limits ({ maxCalls, maxDepth, maxLoopIterations }).",
           },
+          ...(options.includeThoughtArgument === true
+            ? {
+                thought: {
+                  description:
+                    "Optional brief inner thought or intention before executing this action (concise single sentence, <= 50 chars).",
+                  oneOf: [{ type: "string" }, { type: "null" }],
+                },
+              }
+            : {}),
         },
         required: ["steps"],
         additionalProperties: false,

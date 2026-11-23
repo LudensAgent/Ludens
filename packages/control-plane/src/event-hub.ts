@@ -28,6 +28,7 @@ export type ControlEventType =
   | "gate.state"
   | "adapter.health"
   | "skill.lifecycle"
+  | "agent.thought"
   | "gap";
 
 export interface ControlEvent {
