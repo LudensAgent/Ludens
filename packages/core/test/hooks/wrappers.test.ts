@@ -669,6 +669,9 @@ test("event wrapper observes decisions without changing results", async () => {
     async consume() {
       return [];
     },
+    async peekPending() {
+      return [];
+    },
     async pendingCount() {
       return 0;
     },

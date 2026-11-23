@@ -924,6 +924,9 @@ export function wrapEventManager(
     consume(sessionId: SessionId, limit?: number): Promise<MindEvent[]> {
       return manager.consume(sessionId, limit);
     },
+    peekPending(sessionId: SessionId, limit?: number): Promise<MindEvent[]> {
+      return manager.peekPending(sessionId, limit);
+    },
     pendingCount(sessionId: SessionId): Promise<number> {
       return manager.pendingCount(sessionId);
     },

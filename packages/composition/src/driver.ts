@@ -227,6 +227,20 @@ export function createSessionDriver(
       return await task;
     } finally {
       state.running = undefined;
+      if (
+        state.active &&
+        typeof port.runtime.getPendingEventCount === "function"
+      ) {
+        void port.runtime
+          .getPendingEventCount(port.sessionId)
+          .then((count) => {
+            if (count > 0 && state.active) {
+              return tick(sessionKey);
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
     }
   };
 
@@ -270,6 +284,22 @@ export function createSessionDriver(
     const status = await port.runtime.getSessionStatus(port.sessionId);
     if (status.activeRun !== undefined) {
       return;
+    }
+    if (
+      typeof port.runtime.getPendingEventCount === "function" &&
+      typeof port.runtime.processPendingEvents === "function"
+    ) {
+      const pendingEvents = await port.runtime.getPendingEventCount(
+        port.sessionId
+      );
+      if (pendingEvents > 0) {
+        const flushed = await port.runtime.processPendingEvents(
+          port.sessionId
+        );
+        if (flushed.wakeup?.started) {
+          return;
+        }
+      }
     }
     if (!record.briefDelivered) {
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
@@ -708,7 +738,7 @@ export function createSessionDriver(
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt =
             state.lastRunEndedAt + state.heartbeatIntervalMs;
-          void scheduleNext(sessionKey).catch((error: unknown) => {
+          void tick(sessionKey).catch((error: unknown) => {
             state.lastError =
               error instanceof Error ? error.message : String(error);
           });
