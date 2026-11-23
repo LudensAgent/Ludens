@@ -114,6 +114,7 @@ interface DriverSession {
   runTimestamps: number[];
   executionFirstSeen: Map<string, number>;
   prePlannedExecutionId: string | null;
+  pendingContinuationWakeup: boolean;
   consecutiveIdleHeartbeats: number;
   toolBatchCount: number;
 }
@@ -172,6 +173,7 @@ export function createSessionDriver(
       runTimestamps: [],
       executionFirstSeen: new Map(),
       prePlannedExecutionId: null,
+      pendingContinuationWakeup: false,
       consecutiveIdleHeartbeats: 0,
       toolBatchCount: 0,
       tickChain: undefined,
@@ -213,6 +215,7 @@ export function createSessionDriver(
           ],
         });
         state.pendingSignals.length = 0;
+        state.lastError = null;
         state.consecutiveFailures =
           result.status === "failed" ? state.consecutiveFailures + 1 : 0;
         state.lastRunEndedAt = clock();
@@ -310,6 +313,19 @@ export function createSessionDriver(
           return;
         }
       }
+    }
+    if (state.pendingContinuationWakeup) {
+      state.pendingContinuationWakeup = false;
+      if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
+        state.limited = true;
+        return;
+      }
+      state.limited = false;
+      state.consecutiveIdleHeartbeats = 0;
+      await runOnce(sessionKey, {
+        trigger: { type: "scheduled", reason: "continuation_result" },
+      });
+      return;
     }
     if (!record.briefDelivered) {
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
@@ -708,26 +724,10 @@ export function createSessionDriver(
       );
       state.unsubscribeContinuation =
         options.service.subscribeContinuationTriggers?.(sessionKey, () => {
-          void (async () => {
-            const current = sessions.get(sessionKey);
-            if (current === undefined || !current.active) return;
-            const rec = await options.service.get(sessionKey);
-            if (rec === null || rec.phase !== "running") return;
-            const livePort = await options.service.driverPort(sessionKey);
-            if (livePort === null) return;
-            const liveStatus = await livePort.runtime.getSessionStatus(
-              livePort.sessionId
-            );
-            if (liveStatus.activeRun !== undefined) {
-              void tick(sessionKey).catch(() => undefined);
-              return;
-            }
-            await runOnce(sessionKey, {
-              trigger: { type: "scheduled", reason: "continuation_result" },
-            });
-            current.consecutiveIdleHeartbeats = 0;
-            await scheduleNext(sessionKey);
-          })().catch((error: unknown) => {
+          const current = sessions.get(sessionKey);
+          if (current === undefined || !current.active) return;
+          current.pendingContinuationWakeup = true;
+          void tick(sessionKey).catch((error: unknown) => {
             state.lastError =
               error instanceof Error ? error.message : String(error);
           });

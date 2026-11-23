@@ -602,6 +602,16 @@ export function createSkillExecutionTools(
           lastStatusPollTurnId = turnId;
           runningPolledInTurn.clear();
         }
+        if (turnId !== null && runningPolledInTurn.has(executionId)) {
+          return {
+            status: "failed",
+            content: bounded(
+              `Execution ${executionId} was already checked as running in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
+            ),
+            externalExecutionId: executionId,
+            metadata: { errorCode: "redundant_status_poll" },
+          };
+        }
         const snapshot = await options.execution.getStatus(
           executionId,
           { sessionId: context.sessionId, actor },
@@ -611,16 +621,6 @@ export function createSkillExecutionTools(
           snapshot.status === "running" || snapshot.status === "queued";
         if (turnId !== null) {
           if (stillInFlight) {
-            if (runningPolledInTurn.has(executionId)) {
-              return {
-                status: "failed",
-                content: bounded(
-                  `Execution ${executionId} was already checked as ${snapshot.status} in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
-                ),
-                externalExecutionId: executionId,
-                metadata: { errorCode: "redundant_status_poll" },
-              };
-            }
             runningPolledInTurn.add(executionId);
           } else {
             runningPolledInTurn.delete(executionId);

@@ -91,5 +91,20 @@ describe("continuation queue and skill__queue_next", () => {
     assert.match(result.content, /queued_ses_1_next_1/);
     assert.equal(dispatched.length, 1);
     assert.equal(queue.peek("s1"), null);
+
+    // Repeating skill__queue_next in the same turn when still idle must not
+    // fire a second immediate continuation.
+    const repeatSameTurn = await tool.handler({ skill: "sk_1", inputs: { dir: "W" } }, TOOL_CTX);
+    assert.equal(repeatSameTurn.status, "failed");
+    assert.equal(repeatSameTurn.metadata?.errorCode, "no_active_execution");
+    assert.equal(dispatched.length, 1);
+
+    // A new turn can dispatch immediately again if a real handoff race occurs.
+    const nextTurn = await tool.handler(
+      { skill: "sk_1", inputs: { dir: "S" } },
+      { ...TOOL_CTX, turnId: "turn_2" }
+    );
+    assert.equal(nextTurn.status, "completed");
+    assert.equal(dispatched.length, 2);
   });
 });
