@@ -2595,6 +2595,64 @@ test("skill__status reminds the Agent not to poll while an execution is still ru
   }
 });
 
+test("skill__result suppresses in-flight JSON dumps and rejects repeated same-turn polling while returning full terminal reports", async () => {
+  let finish!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const value = fixture({
+    invoke: async (request) => {
+      await gate;
+      return {
+        operationId: request.operationId,
+        status: "completed" as const,
+        observedAt: 20,
+        summary: "done",
+        output: { ok: true },
+        evidence: [],
+        consumedEffects: [],
+        effectsKnown: true,
+      };
+    },
+  });
+  try {
+    const started = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "tree" } },
+      context(),
+    );
+    const executionId = started.externalExecutionId!;
+
+    const firstRunning = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+      { executionId },
+      context(),
+    );
+    assert.equal(firstRunning.status, "completed");
+    assert.equal(firstRunning.metadata?.executionStatus, "running");
+    assert.match(firstRunning.content, /no final report is available yet/i);
+    assert.equal(firstRunning.content.includes("\"budgetGranted\""), false);
+
+    const redundantPoll = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+      { executionId },
+      context(),
+    );
+    assert.equal(redundantPoll.status, "failed");
+    assert.equal(redundantPoll.metadata?.errorCode, "redundant_result_poll");
+
+    finish();
+    await waitForStatus(value, executionId, "completed");
+
+    const terminalReport = await tool(value.tools, SKILL_RESULT_TOOL_NAME).handler(
+      { executionId },
+      { ...context(), turnId: "turn-2" },
+    );
+    assert.equal(terminalReport.status, "completed");
+    assert.equal(terminalReport.metadata?.executionStatus, "completed");
+    assert.equal(terminalReport.content.includes("\"status\": \"completed\""), true);
+  } finally {
+    await value.execution.shutdown();
+  }
+});
+
 test("skill__execute rejects concurrent launches when getActiveExecution reports an in-flight execution", async () => {
   let activeExec: { readonly executionId: string; readonly label?: string } | null = null;
   let invokeCount = 0;

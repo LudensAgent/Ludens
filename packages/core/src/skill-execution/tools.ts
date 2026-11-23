@@ -567,6 +567,8 @@ export function createSkillExecutionTools(
 
   let lastStatusPollTurnId: string | null = null;
   const runningPolledInTurn = new Set<string>();
+  let lastResultPollTurnId: string | null = null;
+  const runningResultPolledInTurn = new Set<string>();
 
   const statusTool: RegisteredTool = {
     name: SKILL_STATUS_TOOL_NAME,
@@ -770,6 +772,28 @@ export function createSkillExecutionTools(
           args.cursor === undefined ? undefined : String(args.cursor);
         const maxBytes =
           typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+        const turnId =
+          typeof context.turnId === "string" && context.turnId.length > 0
+            ? context.turnId
+            : null;
+        if (turnId !== null && turnId !== lastResultPollTurnId) {
+          lastResultPollTurnId = turnId;
+          runningResultPolledInTurn.clear();
+        }
+        if (
+          cursor === undefined &&
+          turnId !== null &&
+          runningResultPolledInTurn.has(executionId)
+        ) {
+          return {
+            status: "failed",
+            content: bounded(
+              `Execution ${executionId} was already checked as running in this turn; no final report is available yet. Do not poll ${SKILL_RESULT_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
+            ),
+            externalExecutionId: executionId,
+            metadata: { errorCode: "redundant_result_poll" },
+          };
+        }
         const page = await options.runtime.readResult({
           executionId,
           sessionId: context.sessionId,
@@ -777,6 +801,34 @@ export function createSkillExecutionTools(
           ...(cursor === undefined ? {} : { cursor }),
           ...(maxBytes === undefined ? {} : { maxBytes }),
         });
+        const stillInFlight =
+          page.status === "running" || page.status === "queued";
+        if (cursor === undefined && stillInFlight) {
+          if (turnId !== null) {
+            runningResultPolledInTurn.add(executionId);
+          }
+          return {
+            status: "completed",
+            content: bounded(
+              `Execution ${executionId} is still ${page.status}; no final report is available yet. Do not poll ${SKILL_RESULT_TOOL_NAME} or ${SKILL_STATUS_TOOL_NAME} — end your turn with plain text and wait for the automatic completion event.`,
+            ),
+            externalExecutionId: executionId,
+            metadata: {
+              executionStatus: page.status,
+              completeness: page.completeness,
+              complete: page.complete,
+              totalBytes: page.totalBytes,
+              byteLength: page.byteLength,
+              sha256: page.sha256,
+              truncated: page.truncated,
+              resultRefs: [...page.resultRefs],
+              ...(page.cursor === undefined ? {} : { cursor: page.cursor }),
+            },
+          };
+        }
+        if (turnId !== null) {
+          runningResultPolledInTurn.delete(executionId);
+        }
         return {
           status: "completed",
           content: page.content,
