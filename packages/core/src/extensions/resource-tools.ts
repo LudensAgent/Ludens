@@ -582,7 +582,7 @@ export function createResourceTools(
     {
       name: "resource__query",
       description:
-        "Query one authorized external source (memory, knowledge, cognitive, worldState, spatial, capability). Returns compact entries with short ref handles (doc_N) and nextCursor (cur_N).",
+        "Query one authorized external source: knowledge (game mechanics, rules, values, and operation manuals), spatial (remembered map/landmarks/voxels), memory, cognitive, worldState, or capability. Returns compact entries with short ref handles (doc_N) and nextCursor (cur_N).",
       parameters: QUERY_PARAMETERS,
       category: "information",
       executionMode: "immediate",
