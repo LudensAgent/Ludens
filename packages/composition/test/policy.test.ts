@@ -256,11 +256,60 @@ describe("createToolAccessPolicy", () => {
 });
 
 describe("createCompositionPrompts", () => {
-  it("keeps the system prompt byte-stable and mode independent", () => {
+  const autonomyClosing =
+    "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.\n" +
+    "The framework provides capabilities, facts, constraints, and feedback; it does not choose your goals or strategy.";
+
+  it("places operator persona first, keeps the prompt byte-stable, and closes with autonomy rules", () => {
+    const cases: readonly {
+      label: string;
+      persona: string | undefined;
+      expectedPrefix: string;
+    }[] = [
+      {
+        label: "default (no persona)",
+        persona: undefined,
+        expectedPrefix: "Evidence rules:",
+      },
+      {
+        label: "whitespace-only persona",
+        persona: "   \n\t  ",
+        expectedPrefix: "Evidence rules:",
+      },
+      {
+        label: "trimmed operator persona",
+        persona: "  A careful explorer.  ",
+        expectedPrefix:
+          "Operator-provided identity:\nA careful explorer.\n\nEvidence rules:",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const prompts = createCompositionPrompts(testCase.persona);
+      const first = prompts.systemPrompt({} as ContextPromptInput);
+      const second = prompts.systemPrompt({} as ContextPromptInput);
+      assert.equal(first, second, `${testCase.label}: byte-stable`);
+      assert.ok(
+        first.startsWith(testCase.expectedPrefix),
+        `${testCase.label}: starts with expected prefix`
+      );
+      assert.ok(
+        first.endsWith(autonomyClosing),
+        `${testCase.label}: ends with autonomy statement`
+      );
+      assert.doesNotMatch(
+        first,
+        /skill__|knowledge body|gridworld/,
+        `${testCase.label}: excludes dynamic/game content`
+      );
+      assert.doesNotMatch(
+        first,
+        /^You are Ludens/,
+        `${testCase.label}: omits hardcoded Ludens intro`
+      );
+    }
+
     const prompts = createCompositionPrompts();
-    const first = prompts.systemPrompt({} as ContextPromptInput);
-    const second = prompts.systemPrompt({} as ContextPromptInput);
-    assert.equal(first, second);
     const fast = prompts.runtimeInstructions({
       profile: { mode: "fast" },
     } as ContextPromptInput);
@@ -270,19 +319,6 @@ describe("createCompositionPrompts", () => {
     assert.match(fast, /fast/);
     assert.match(deliberate, /deliberate/);
     assert.notEqual(fast, deliberate);
-    assert.doesNotMatch(first, /skill__|knowledge body|gridworld/);
-  });
-
-  it("appends the operator persona verbatim", () => {
-    const prompts = createCompositionPrompts("  A careful explorer.  ");
-    assert.match(
-      prompts.systemPrompt({} as ContextPromptInput),
-      /Operator-provided identity:\nA careful explorer\./
-    );
-    assert.equal(
-      prompts.systemPrompt({} as ContextPromptInput),
-      prompts.systemPrompt({} as ContextPromptInput)
-    );
   });
 });
 
