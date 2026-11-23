@@ -204,26 +204,50 @@ simplify timing.
     cross-layer architecture, explain the proposal and obtain approval
     before implementation.
 
-### 6.2 Review Skill Selection
+### 6.2 Review Tiers, Fast-Track, and Skill Selection
 
-Use review skills according to the kind of change. Specialized skills
-supplement the mandatory general review; they do not replace it.
+Use review depth and skills proportional to the risk of the change. Specialized skills supplement `code-review`; they do not replace it.
+
+#### Review tiers
+
+Choose the smallest review tier that matches the actual change:
+
+1.  **Full Review (Two-Axis `code-review`)** — mandatory when a change:
+    - modifies public contracts, shared types, module boundaries, or dependency direction;
+    - touches autonomy boundaries, permissions/sandbox, persistence/migration, or cross-layer architecture;
+    - adds a new feature/batch, or exceeds localized bug-fix scope (e.g., >150 non-test changed lines or >5 source files);
+    - merges a live-testing/fix branch into the main branch.
+2.  **Fast-Track Review (Live-Testing & Localized Bug Fixes)** — allowed during live-testing / bug-fixing when **all** of the following hold:
+    - localized bug fix, diagnostic/prompt wording refinement, or narrow edge-case fix;
+    - no public contract, schema, module-boundary, persistence, or autonomy-boundary changes;
+    - bounded diff (typically <=150 non-test changed lines across <=5 source files) with passing `typecheck` and focused regression tests.
+    - Runs `code-review` in **focused mode**:
+      - If there is no formal spec/issue document, explicitly pass `no spec` so the **Spec sub-agent is skipped** (instead of searching `docs/` or `ops/`).
+      - Standards sub-agent reads **only** `CODING_STANDARDS.md` (with the diff inlined when small).
+      - Only **Blocking** findings (correctness, failure/cancellation/evidence bugs, contract/type violations, autonomy leakage, missing/tautological tests) require rework. Non-blocking Fowler smells / minor style judgement calls are logged without blocking commit.
+3.  **Live-Testing Checkpoint Batching (Test Branches)** — allowed on dedicated testing/fix branches (e.g., `fix/live-*`, `fix/pre-stream-*`):
+    - While iterating rapidly against a live test environment, local `wip` / checkpoint commits are allowed after `npm run typecheck` (or affected workspace typecheck) and targeted tests pass, so fixes can be verified live immediately.
+    - Before merging the branch into the main branch (or at the end of a testing round), run **one consolidated Full Two-Axis `code-review`** across the branch's cumulative diff (`<base>...HEAD`) and resolve all blocking findings.
+    - Never merge unreviewed checkpoint/WIP commits into the main branch.
 
 #### Mandatory: `code-review`
 
-Every development task must use:
+All mainline commits and branch merges must pass:
 
 ```bash
 npx skills add mattpocock/skills --skill code-review
 ```
 
-Run the command as needed to install or update the skill, then actually
-invoke and follow the installed `code-review` skill. Installing the
-skill is not itself a review.
+Run the command as needed to install or update the skill, then actually invoke and follow the installed `code-review` skill. Installing the skill is not itself a review.
 
-The review must inspect the actual diff and the relevant surrounding
-code. Keep the review scope aligned with the task and changed behavior;
-do not expand a focused review into an unrelated repository-wide audit.
+The review must inspect the actual diff and the relevant surrounding code. Keep the review scope aligned with the task and changed behavior; do not expand a focused review into an unrelated repository-wide audit.
+
+**Speed and scoping rules for every `code-review` run:**
+
+-   **Standards allowlist:** Pass `CODING_STANDARDS.md` as the primary standards source (plus at most one directly affected contract/ADR file when public contracts change). Do **not** let sub-agents scan `docs/`, `ops/`, or `dev/`.
+-   **Explicit Spec input:** Pass the exact spec file path or a concise 5--10 line acceptance summary inline; if no spec exists (typical for live-testing bug fixes), explicitly declare `no spec` so the Spec axis is skipped cleanly. Never let a sub-agent search the repository blindly for a spec.
+-   **Narrow diff & clean context:** Pass the exact diff range (or inline the diff when small) and exclude lockfiles or generated artifacts from manual review input.
+-   **Sub-agent efficiency:** Run enabled axes in parallel; prefer a faster model or moderate reasoning effort for review sub-agents when supported by the runtime.
 
 Review applicable areas, including:
 
@@ -234,9 +258,7 @@ Review applicable areas, including:
 - evidence, state transitions, cancellation, and concurrency;
 - relevant tests, regressions, and unnecessary complexity.
 
-If installation or skill execution fails, stop before committing and
-report the blocker. Do not replace the skill review with self-review,
-tests, or a generic checklist.
+If installation or skill execution fails, stop before committing to mainline (or merging) and report the blocker. Do not replace the skill review with self-review, tests, or a generic checklist.
 
 #### Conditional: `codebase-design`
 
@@ -253,16 +275,11 @@ Install when needed:
 npx skills add mattpocock/skills --skill codebase-design
 ```
 
-Use it to assess whether responsibilities are cohesive, interfaces are
-appropriately small, dependencies point in the intended direction, and
-the design avoids unnecessary abstraction. Do not run it for routine,
-localized bug fixes or documentation-only changes.
+Use it to assess whether responsibilities are cohesive, interfaces are appropriately small, dependencies point in the intended direction, and the design avoids unnecessary abstraction. Do not run it for routine, localized bug fixes or documentation-only changes.
 
 #### Conditional: `diagnosing-bugs`
 
-Use this when the task is primarily root-cause analysis of a bug,
-intermittent failure, performance regression, deadlock, stuck execution,
-or unexpected state transition.
+Use this when the task is primarily root-cause analysis of a bug, intermittent failure, performance regression, deadlock, stuck execution, or unexpected state transition.
 
 Install when needed:
 
@@ -270,86 +287,60 @@ Install when needed:
 npx skills add mattpocock/skills --skill diagnosing-bugs
 ```
 
-Use it to establish a reproducible symptom, gather evidence, test
-competing hypotheses, identify the mechanism causing the failure, and
-add a focused regression test. Do not use it as a reason to broaden the
-task beyond the reported failure class.
+Use it to establish a reproducible symptom, gather evidence, test competing hypotheses, identify the mechanism causing the failure, and add a focused regression test. Do not use it as a reason to broaden the task beyond the reported failure class.
 
 #### Conditional: `differential-review`
 
-Use an available differential-review skill for security-sensitive
-changes, permission or sandbox changes, persistence/migration changes,
-or high-risk cross-layer modifications. Review the final diff against
-the base revision and relevant call paths. This is an additional
-independent audit, not a replacement for `code-review`.
+Use an available differential-review skill for security-sensitive changes, permission or sandbox changes, persistence/migration changes, or high-risk cross-layer modifications. Review the final diff against the base revision and relevant call paths. This is an additional independent audit, not a replacement for `code-review`.
 
-Only invoke this skill when it is installed and its instructions are
-available. Do not invent an installation command or claim it ran when
-it did not.
+Only invoke this skill when it is installed and its instructions are available. Do not invent an installation command or claim it ran when it did not.
 
 #### Skill selection rules
 
--   `code-review` is mandatory for every development task.
--   `codebase-design` is conditional on architectural or interface
-    changes.
--   `diagnosing-bugs` is conditional on root-cause bug or performance
-    investigations.
--   `differential-review` is conditional on security-sensitive or
-    otherwise high-risk diffs.
--   Do not invoke every review skill on every task. Choose the smallest
-    set that adequately covers the actual change.
--   If a required conditional skill is unavailable, report that
-    limitation and use the mandatory review process; do not pretend the
-    specialized review occurred.
--   Record which skills were selected and why in the task summary.
+-   `code-review` is mandatory for all mainline commits and branch merges (Full or Fast-Track tier as defined above).
+-   `codebase-design` is conditional on architectural or interface changes.
+-   `diagnosing-bugs` is conditional on root-cause bug or performance investigations.
+-   `differential-review` is conditional on security-sensitive or otherwise high-risk diffs.
+-   Do not invoke every review skill on every task. Choose the smallest set that adequately covers the actual change.
+-   If a required conditional skill is unavailable, report that limitation and use the mandatory review process; do not pretend the specialized review occurred.
+-   Record the review tier, selected skills, and reason in the task summary.
 
 ### 6.3 Review → Fix → Review loop
 
-This loop is mandatory:
+For mainline commits and branch merges, follow this loop:
 
 ```text
 Implement
   → Run relevant checks
-  → Run mandatory code-review skill
+  → Run code-review skill (Full or Fast-Track tier)
   → Run applicable specialized review skill(s)
-  → Fix valid findings within the approved scope
+  → Fix valid blocking findings within the approved scope
   → Run affected checks
-  → Re-run every review skill affected by the changes
-  → Repeat until the required reviews explicitly pass
+  → Re-review (incremental diff + affected axis for localized fixes; full re-review only if scope/contracts changed)
+  → Repeat until no valid blocking finding remains and the required review passes
   → Final diff and staging check
-  → Commit
+  → Commit / Merge
 ```
 
 Rules:
 
--   Every code change made in response to review requires another
-    review of the changed diff.
--   If a later edit changes the reviewed diff, review again.
--   Fix all valid findings. A finding may be rejected only with a
-    specific, documented reason.
--   Do not delete tests, hide code, weaken checks, or narrow review
-    scope to obtain approval.
--   If a finding requires changing product or architecture boundaries,
-    stop and ask for approval.
--   An empty result, failed tool call, ambiguous result, or "no
-    findings" without an explicit approval according to the skill is
-    not a pass.
+-   Fix all valid **Blocking** findings (hard violations, correctness/evidence/autonomy bugs, missing tests). A blocking finding may be rejected only with a specific, documented reason.
+-   Non-blocking judgement calls (such as advisory Fowler smells that do not hide a defect) may be noted and deferred without forcing an extra review round.
+-   **Incremental re-review:** When fixes in response to review are small and localized (e.g., fixing 1--2 bounded defects or adding a test), re-review only the incremental fix diff and the affected axis rather than re-running a full two-axis audit from scratch. Re-run full review if a later edit alters contracts, architecture, or wide surrounding code.
+-   Do not delete tests, hide code, weaken checks, or narrow review scope to obtain approval.
+-   If a finding requires changing product or architecture boundaries, stop and ask for approval.
+-   An empty result, failed tool call, ambiguous result, or "no findings" without an explicit approval according to the skill is not a pass.
 -   Tests and review are separate gates: both must pass.
--   Specialized review findings must be resolved or explicitly
-    documented; they cannot be ignored because the general review
-    passed.
--   **No commit is allowed until the latest mandatory code-review run
-    explicitly passes, all applicable specialized reviews pass, and
-    no valid blocking finding remains.**
+-   Specialized review findings must be resolved or explicitly documented; they cannot be ignored because the general review passed.
+-   **No mainline commit or branch merge is allowed until the required `code-review` run explicitly passes, all applicable specialized reviews pass, and no valid blocking finding remains.** (Local checkpoint/WIP commits on live-testing branches are deferred to the branch-level consolidated review before merge.)
 
 ### 6.4 Commit gate and report
 
 Before committing:
 
 -   Run relevant tests, type checks, lint, build, and contract checks.
--   Confirm the final diff is exactly the diff reviewed.
--   Stage only files changed for this task using explicit paths; never
-    use `git add .` or `git add -A`.
+-   For reviewed commits/merges, confirm the final diff is exactly the diff reviewed.
+-   Stage only files changed for this task using explicit paths; never use `git add .` or `git add -A`.
 -   Inspect `git status --short` and `git diff --cached`.
 -   Ensure no other contributor's work is staged.
 
@@ -357,13 +348,14 @@ Report the review in the task summary:
 
 ``` text
 Code Review
+- Review tier: [Full / Fast-Track / Checkpoint-WIP (deferred to branch merge)]
 - Mandatory skill: mattpocock/skills / code-review
 - Specialized skills: [name(s), or none]
 - Reason for specialized review: [architecture / root-cause / security-risk / not applicable]
-- Review rounds: N
-- Findings fixed: N
-- Remaining findings: none (or documented false positives)
-- Final result: PASS
+- Review rounds: N (note incremental rounds if any)
+- Blocking findings fixed: N
+- Remaining findings: none (or non-blocking / documented false positives)
+- Final result: PASS (or DEFERRED on live-testing branch)
 ```
 
 Never claim a review, test, or commit that did not happen.
@@ -418,8 +410,10 @@ Never claim a review, test, or commit that did not happen.
 -   Coverage is a signal, not a target to game. Do not add
     tautological tests or assertions that recompute implementation
     logic.
--   Test-only changes still follow the mandatory `code-review` gate.
-    Use `codebase-design` only when seams or module boundaries change.
+-   Test-only changes follow the applicable `code-review` tier (typically
+    Fast-Track for localized test-only updates, or deferred to branch merge
+    on live-testing branches). Use `codebase-design` only when seams or
+    module boundaries change.
 
 ## 8. Code Style
 
@@ -492,7 +486,10 @@ chore(scope): update development tooling
     text may explain the rationale.
 -   Never add Claude attribution, co-author lines, or generated-by
     markers. Never set Git author or committer to Claude.
--   Commit only after the mandatory review gate.
+-   Commit to mainline or merge a branch only after the required review
+    gate (Full or Fast-Track per Section 6.2). Local checkpoint/WIP commits
+    on live-testing branches are allowed after checks pass and must pass a
+    consolidated Full review before merging.
 -   Batch documentation follows the batch, not each edit. Keep progress,
     review, and other in-scope documentation updates uncommitted while a
     batch or phase is in progress, then commit them together with that
@@ -530,5 +527,6 @@ At the end of each task, report:
 The Agent chooses goals, strategies, trade-offs, and learning
 direction.**
 
-**Every development change follows: implement → test → code review → fix
-→ review again until approved → commit.**
+**Every mainline change or branch merge follows: implement → test →
+tiered code review (Full or Fast-Track) → fix blocking findings →
+incremental/full re-review until approved → commit/merge.**
