@@ -151,6 +151,8 @@ export function createQueueNextTool(
   const clock = options.clock ?? Date.now;
   const generateId =
     options.generateId ?? ((prefix: string) => `${prefix}_${randomUUID()}`);
+  let lastImmediateTurnId: string | null = null;
+  let immediateDispatchesInTurn = 0;
 
   return {
     name: SKILL_QUEUE_NEXT_TOOL_NAME,
@@ -200,7 +202,15 @@ export function createQueueNextTool(
     version: "1.0.0",
     permissions: [],
     timeoutMs: 10_000,
-    handler: async (args) => {
+    handler: async (args, context) => {
+      const turnId =
+        typeof context?.turnId === "string" && context.turnId.length > 0
+          ? context.turnId
+          : null;
+      if (turnId !== null && turnId !== lastImmediateTurnId) {
+        lastImmediateTurnId = turnId;
+        immediateDispatchesInTurn = 0;
+      }
       const operation =
         args.operation === undefined ? "set" : String(args.operation);
       if (operation === "read") {
@@ -278,6 +288,14 @@ export function createQueueNextTool(
 
       const activeNow = await options.hasActiveExecution();
       if (!activeNow && options.dispatchImmediately !== undefined) {
+        if (turnId !== null && immediateDispatchesInTurn >= 1) {
+          return {
+            status: "failed",
+            content:
+              "No execution is currently running, and skill__queue_next already started an immediate continuation in this turn. End your turn to receive completion events, or call skill__execute explicitly if you intend to start another action.",
+            metadata: { errorCode: "no_active_execution" },
+          };
+        }
         options.queue.clear(options.sessionKey);
         const started = await options.dispatchImmediately(item);
         if (!started.ok) {
@@ -286,6 +304,9 @@ export function createQueueNextTool(
             content: `No execution was running when queuing; immediate start failed: ${started.message}`,
             metadata: { errorCode: "execution_failed" },
           };
+        }
+        if (turnId !== null) {
+          immediateDispatchesInTurn += 1;
         }
         return {
           status: "completed",

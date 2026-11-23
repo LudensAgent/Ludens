@@ -2556,9 +2556,18 @@ test("skill__status reminds the Agent not to poll while an execution is still ru
 
     finish();
     await waitForStatus(value, executionId, "completed");
+    // Even after the execution finishes mid-turn, repeating skill__status in
+    // the SAME turn is still rejected so busy-waiting is never rewarded.
+    const sameTurnAfterFinish = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId },
+      { ...context(), turnId: "turn-2" },
+    );
+    assert.equal(sameTurnAfterFinish.status, "failed");
+    assert.equal(sameTurnAfterFinish.metadata?.errorCode, "redundant_status_poll");
+
     const doneStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
       { executionId },
-      context(),
+      { ...context(), turnId: "turn-3" },
     );
     assert.doesNotMatch(doneStatus.content, /do not poll skill__status again/i);
   } finally {
