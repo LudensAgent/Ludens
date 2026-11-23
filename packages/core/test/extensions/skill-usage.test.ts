@@ -142,12 +142,13 @@ test("isolates sessions and renders one bounded runtime signal", () => {
   });
 });
 
-test("projects skill contracts onto Session sk_N handles without sha256 noise", () => {
+test("projects skill contracts onto readable names and disambiguates hash collisions with sk_N handles", () => {
   const ledger = createSkillUsageLedger();
   const handles = createToolHandleStore();
   const ayeV1 = ref("aye", "sha256:a1");
   const ayeV2 = ref("aye", "sha256:a2");
   const bee = ref("bee", "sha256:b", "2.0.0");
+  const cee = ref("block.mine", "sha256:c");
   // Pre-register ayeV1 as sk_1 to verify the ledger reuses existing handles.
   const preProjected = handles.projectSkillRef(ayeV1);
   assert.equal(preProjected, "sk_1");
@@ -161,27 +162,35 @@ test("projects skill contracts onto Session sk_N handles without sha256 noise", 
   });
   ledger.record("ses_1", skillEntry(bee));
   ledger.record("ses_1", skillEntry(ayeV2));
+  ledger.record("ses_1", skillEntry(cee, "block.mine(x: int)"), {
+    providerId: "l6-skills",
+    documentId: "doc:mine:1",
+    version: "1.0.0",
+    contentHash: "sha256:c",
+  });
 
   const signal = ledger.signal("ses_1", 2_345, handles);
   assert.deepEqual(signal, {
     id: "session.skill-contracts-read",
     kind: "observation",
     summary: [
-      "Skill contracts read in this Session (use skill handle in skill__execute; most recent first):",
-      "- sk_2 (game/aye@1.0.0)",
-      "- sk_3 (game/bee@2.0.0)",
-      "- sk_1 (game/aye@1.0.0, ref: doc_1)",
+      "Skill contracts read in this Session (use skill name in skill__execute; most recent first):",
+      "- block.mine(x: int) [ref: doc_1]",
+      "- sk_3 (game/aye@1.0.0)",
+      "- bee",
+      "- sk_1 (game/aye@1.0.0, ref: doc_2)",
       "  aye(x: int)",
     ].join("\n"),
     source: "skill",
     createdAt: 2_345,
   });
   assert.equal(signal?.summary.includes("sha256:"), false);
+  assert.deepEqual(handles.resolveSkillRef("block.mine"), cee);
+  assert.deepEqual(handles.resolveSkillRef("bee"), bee);
   assert.deepEqual(handles.resolveSkillRef("sk_1"), ayeV1);
-  assert.deepEqual(handles.resolveSkillRef("sk_2"), ayeV2);
-  assert.deepEqual(handles.resolveSkillRef("sk_3"), bee);
-  // Stripped section means doc_1 matches the base document ref.
-  assert.deepEqual(handles.resolveDocumentRef("doc_1"), {
+  assert.deepEqual(handles.resolveSkillRef("sk_3"), ayeV2);
+  // Stripped section means doc_2 matches the base document ref.
+  assert.deepEqual(handles.resolveDocumentRef("doc_2"), {
     providerId: "l6-skills",
     documentId: "doc:aye:1",
     version: "1.0.0",
@@ -189,7 +198,7 @@ test("projects skill contracts onto Session sk_N handles without sha256 noise", 
   });
 });
 
-test("activeSkillHandlesSignal keeps recent discovered handles and skips already-read K4 contracts", () => {
+test("activeSkillHandlesSignal renders readable names, skips read contracts, and falls back to sk_N on hash collision", () => {
   const handles = createToolHandleStore({ scopeTag: "f00d" });
   assert.equal(activeSkillHandlesSignal(handles, 1_000), undefined);
 
@@ -211,8 +220,8 @@ test("activeSkillHandlesSignal keeps recent discovered handles and skips already
     id: "session.active-skill-handles",
     kind: "observation",
     summary: [
-      "Active skill handles in this Session (invoke via skill__execute; read contract via resource__read):",
-      "- game/move.step@1.0.0 -> skill: sk_f00d_2, ref: doc_f00d_1",
+      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
+      "- move.step (ref: doc_f00d_1)",
     ].join("\n"),
     source: "skill",
     createdAt: 2_000,
@@ -229,4 +238,20 @@ test("activeSkillHandlesSignal keeps recent discovered handles and skips already
     activeSkillHandlesSignal(handles, 2_000, [readSkill], -1),
     undefined,
   );
+
+  // Hash collision on the same namespace/skillId@version falls back to sk_ handle.
+  const altMove = ref("move.step", "sha256:r3");
+  handles.projectSkillRef(altMove);
+  const collided = activeSkillHandlesSignal(handles, 2_500, [readSkill]);
+  assert.deepEqual(collided, {
+    id: "session.active-skill-handles",
+    kind: "observation",
+    summary: [
+      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
+      "- game/move.step@1.0.0 -> skill: sk_f00d_3",
+      "- game/move.step@1.0.0 -> skill: sk_f00d_2, ref: doc_f00d_1",
+    ].join("\n"),
+    source: "skill",
+    createdAt: 2_500,
+  });
 });

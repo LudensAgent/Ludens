@@ -708,6 +708,17 @@ export function createExecutionRuntime(
       }
 
       if (!isKnownSnapshot(snapshot)) {
+        const message = unknownIssueMessage(snapshot);
+        if (
+          record.knowledge === "unknown" &&
+          record.lastIssue?.code === "unknown_status" &&
+          record.lastIssue.message === message
+        ) {
+          return {
+            snapshot: synthesizeSnapshot(record),
+            refSync: record.refSync === "synced" ? "synced" : "pending",
+          };
+        }
         const next: ExecutionControlRecord = {
           ...record,
           version: record.version + 1,
@@ -715,7 +726,7 @@ export function createExecutionRuntime(
           knowledge: "unknown",
           lastIssue: {
             code: "unknown_status",
-            message: unknownIssueMessage(snapshot),
+            message,
           },
         };
         await journal.compareAndSet(next, record.version);
@@ -1697,6 +1708,14 @@ export function createExecutionRuntime(
         // failure diagnostic.
         snapshot =
           current.lastKnown ?? observed ?? synthesizeSnapshot(current);
+        return;
+      }
+      if (
+        current.knowledge === "unknown" &&
+        current.lastIssue?.code === code &&
+        current.lastIssue.message === message
+      ) {
+        snapshot = current.lastKnown ?? observed ?? synthesizeSnapshot(current);
         return;
       }
       const next: ExecutionControlRecord = {

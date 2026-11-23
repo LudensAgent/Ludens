@@ -355,21 +355,23 @@ function focusEntries(
     );
   }
 
-  for (const execution of executions) {
-    const isUnknown = execution.status === "unknown";
+  const confirmedExecutions = executions.filter(
+    (execution) => execution.status !== "unknown"
+  );
+  const unconfirmedExecutions = executions.filter(
+    (execution) => execution.status === "unknown"
+  );
+
+  for (const execution of confirmedExecutions) {
     entries.push(
       runtimeEntry({
         id: `execution:${execution.externalExecutionId}`,
         type: "execution",
         source: "execution",
         sourceId: execution.externalExecutionId,
-        title: isUnknown
-          ? "Unconfirmed execution (not active)"
-          : "External execution",
+        title: "External execution",
         content: [
-          isUnknown
-            ? `External execution ${execution.externalExecutionId} is unknown (not confirmed running; its outcome is unconfirmed — verify current state directly rather than waiting for completion).`
-            : `External execution ${execution.externalExecutionId} is ${execution.status}.`,
+          `External execution ${execution.externalExecutionId} is ${execution.status}.`,
           ...(execution.capability === undefined
             ? []
             : [`Capability: ${execution.capability}`]),
@@ -377,6 +379,61 @@ function focusEntries(
         createdAt: now,
         importance: 2,
         references: [`execution:${execution.externalExecutionId}`],
+      }, "focus")
+    );
+  }
+
+  // Keep only the most recent unconfirmed executions detailed in the uncached
+  // tail so repeated unconfirmed outcomes cannot grow the tail unboundedly,
+  // while preserving a compact count + ID summary for any older ones.
+  const MAX_UNCONFIRMED_EXECUTIONS = 2;
+  const recentUnconfirmed = unconfirmedExecutions.slice(
+    -MAX_UNCONFIRMED_EXECUTIONS
+  );
+  const olderUnconfirmed = unconfirmedExecutions.slice(
+    0,
+    Math.max(0, unconfirmedExecutions.length - MAX_UNCONFIRMED_EXECUTIONS)
+  );
+
+  for (const execution of recentUnconfirmed) {
+    entries.push(
+      runtimeEntry({
+        id: `execution:${execution.externalExecutionId}`,
+        type: "execution",
+        source: "execution",
+        sourceId: execution.externalExecutionId,
+        title: "Unconfirmed execution (not active)",
+        content: [
+          `External execution ${execution.externalExecutionId} is unknown (not confirmed running; verify current state directly rather than waiting).`,
+          ...(execution.capability === undefined
+            ? []
+            : [`Capability: ${execution.capability}`]),
+        ].join("\n"),
+        createdAt: now,
+        importance: 2,
+        references: [`execution:${execution.externalExecutionId}`],
+      }, "focus")
+    );
+  }
+
+  if (olderUnconfirmed.length > 0) {
+    const sampleIds = olderUnconfirmed
+      .slice(-4)
+      .map((execution) => execution.externalExecutionId);
+    const suffix =
+      olderUnconfirmed.length > sampleIds.length
+        ? `, +${olderUnconfirmed.length - sampleIds.length} older`
+        : "";
+    entries.push(
+      runtimeEntry({
+        id: "execution:unconfirmed-overflow",
+        type: "execution",
+        source: "execution",
+        title: "Additional unconfirmed executions",
+        content: `${olderUnconfirmed.length} older unconfirmed execution(s) omitted from detail (not confirmed running; latest: ${sampleIds.join(", ")}${suffix}).`,
+        createdAt: now,
+        importance: 1,
+        references: sampleIds.map((id) => `execution:${id}`),
       }, "focus")
     );
   }
