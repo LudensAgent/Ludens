@@ -1,0 +1,19 @@
+{
+  "id": "chatcmpl-deepseek-reasoning",
+  "model": "deepseek-reasoner",
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_content": "thinking..."
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 5,
+    "completion_tokens": 2,
+    "total_tokens": 7
+  }
+}

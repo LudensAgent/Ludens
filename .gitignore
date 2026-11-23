@@ -3,3 +3,4 @@
 .agents
 dev/
 ops/
+node_modules/

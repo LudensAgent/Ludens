@@ -1,0 +1,23 @@
+{
+  "id": "chatcmpl-deepseek-cache",
+  "model": "deepseek-chat",
+  "choices": [
+    {
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "ok"
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 100,
+    "completion_tokens": 20,
+    "total_tokens": 120,
+    "prompt_cache_hit_tokens": 80,
+    "prompt_cache_miss_tokens": 20,
+    "completion_tokens_details": {
+      "reasoning_tokens": 3
+    }
+  }
+}
