@@ -409,6 +409,8 @@ export interface LearningEventSource {
 export interface LearningEventSourceOptions {
   readonly gameId: string;
   readonly clock?: () => number;
+  /** Optional factual list of loadable tool-package IDs in this Session. */
+  readonly availableToolPackages?: readonly string[];
 }
 
 /**
@@ -419,6 +421,16 @@ export function createLearningEventSource(
   options: LearningEventSourceOptions
 ): LearningEventSource {
   const clock = options.clock ?? Date.now;
+  const availableToolPackages =
+    options.availableToolPackages === undefined
+      ? []
+      : [
+          ...new Set(
+            options.availableToolPackages
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0)
+          ),
+        ];
   const listeners = new Set<(raw: unknown) => void>();
   let sequence = 0;
   const source: GameEventSource = {
@@ -465,6 +477,9 @@ export function createLearningEventSource(
         facts: opportunity.facts,
         evidenceRefs: opportunity.evidenceRefs,
         relatedSkills: opportunity.relatedSkills,
+        ...(availableToolPackages.length === 0
+          ? {}
+          : { availableToolPackages }),
       }),
       timestamp: clock(),
       payload: null,

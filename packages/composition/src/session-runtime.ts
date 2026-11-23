@@ -792,13 +792,28 @@ export async function createSessionRuntime(
     manifest: {
       id: "workspace-planning",
       version: "1.0.0",
-      title: "Workspace and spatial blueprint planning",
+      title: "Workspace planning",
       description:
-        "Maintain active goal, checklist, anchors, resource needs, and temporary detours via context__workspace; declare 3D target blueprints (solid targets vs required-\"empty\" openings) and reconcile them against observed world cells via blueprint__plan.",
-      tags: ["context", "workspace", "planning", "blueprint"],
-      toolNames: ["context__workspace", "blueprint__plan"],
+        "Maintain active goal, incremental checklist, reusable anchors, resource needs, and temporary detours via context__workspace.",
+      tags: ["context", "workspace", "planning"],
+      toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For multi-cell structures or layouts, call blueprint__plan(operation:\"define\") with exact integer cells (use expect:\"empty\" for required openings/clearances) and blueprint__plan(operation:\"reconcile\") with observed cells to see matched, missing (bottom-up Y order), misplaced, and unobserved cells.",
+        "context__workspace keeps your active goal, checklist (array of 3-6 short strings), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Call operation:\"create\" once at task start, then operation:\"update\" (with workspaceId + expectedRevision) using checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs. For side-trips (resupply/shelter/escape), record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming.",
+      documents: [],
+    },
+    documents: [],
+  };
+  const spatialBlueprintPackage = {
+    manifest: {
+      id: "spatial-blueprint",
+      version: "1.0.0",
+      title: "Spatial blueprint planning",
+      description:
+        "Declare 3D target blueprints (distinguishing solid targets from required-\"empty\" openings) and reconcile them read-only against observed world cells via blueprint__plan.",
+      tags: ["blueprint", "construction", "planning", "spatial"],
+      toolNames: ["blueprint__plan"],
+      quickGuide:
+        "Use blueprint__plan(operation:\"define\") to declare exact integer target cells (use expect:\"empty\" for required openings/clearances and material labels for solid targets), then call operation:\"reconcile\" with observed world cells to get matched, missing (sorted bottom-up by Y), misplaced (occupied_required_empty or wrong_material), and unobserved cells.",
       documents: [],
     },
     documents: [],
@@ -819,6 +834,7 @@ export async function createSessionRuntime(
         ...createCognitiveLearningToolPackages(),
         createSkillToolPackage(),
         workspacePlanningPackage,
+        spatialBlueprintPackage,
         ...(input.additionalToolPackages ?? []),
       ],
       // Preload baseline skill/resource packages plus lightweight caller-supplied

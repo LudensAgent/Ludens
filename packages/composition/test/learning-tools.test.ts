@@ -280,6 +280,7 @@ describe("learning tools and delivery", () => {
     const source = createLearningEventSource({
       gameId: "gridworld",
       clock: () => START,
+      availableToolPackages: ["cognitive-learning", "skill-access", "reflex"],
     });
     const raw: unknown[] = [];
     const unsubscribe = await source.source.subscribe((value) => {
@@ -307,6 +308,11 @@ describe("learning tools and delivery", () => {
     assert.equal(gameSignal.handlingHint, "deliberate_wakeup");
     assert.equal(gameSignal.sequence, 1);
     assertFactOnly(gameSignal.summary);
+    assert.deepEqual(
+      (JSON.parse(gameSignal.summary) as { availableToolPackages?: string[] })
+        .availableToolPackages,
+      ["cognitive-learning", "skill-access", "reflex"]
+    );
 
     unsubscribe();
     assert.equal(source.emit(wakeups[0]!), false);

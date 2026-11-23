@@ -1037,6 +1037,11 @@ export function createSessionService(
       const learningEventSource = createLearningEventSource({
         gameId: moduleEntry.gameId,
         clock,
+        availableToolPackages: [
+          "learning",
+          "cognitive-learning",
+          ...(reflexEnabled ? ["reflex"] : []),
+        ],
       });
       const learningNamespaces = [...spec.grants.allowedNamespaces];
       const learningReader =

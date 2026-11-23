@@ -202,8 +202,9 @@ export function createSessionDriver(
     state.runTimestamps.push(now);
     const serviceSignals = port.drainSignals();
     const task = (async () => {
+      let result: Awaited<ReturnType<typeof port.runtime.run>>;
       try {
-        const result = await port.runtime.run({
+        result = await port.runtime.run({
           ...input,
           signals: [
             ...(input.signals ?? []),
@@ -216,11 +217,17 @@ export function createSessionDriver(
           result.status === "failed" ? state.consecutiveFailures + 1 : 0;
         state.lastRunEndedAt = clock();
         await options.service.recordRunFinished(sessionKey);
-        return result.status;
       } catch (error) {
         state.pendingSignals.push(...serviceSignals);
         throw error;
       }
+      try {
+        await options.service.flushLearning?.(sessionKey);
+      } catch (error) {
+        state.lastError =
+          error instanceof Error ? error.message : String(error);
+      }
+      return result.status;
     })();
     state.running = task;
     try {
@@ -239,7 +246,10 @@ export function createSessionDriver(
             }
             return undefined;
           })
-          .catch(() => undefined);
+          .catch((error: unknown) => {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          });
       }
     }
   };
@@ -738,16 +748,21 @@ export function createSessionDriver(
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt =
             state.lastRunEndedAt + state.heartbeatIntervalMs;
-          void tick(sessionKey).catch((error: unknown) => {
+          // Sequence run-finish recording before ticking (which flushes
+          // learning opportunities and processes pending wakeups) so severe
+          // setbacks (e.g. death) wake reflection immediately.
+          void (async () => {
+            try {
+              await options.service.recordRunFinished(sessionKey);
+            } catch (error) {
+              state.lastError =
+                error instanceof Error ? error.message : String(error);
+            }
+            await tick(sessionKey);
+          })().catch((error: unknown) => {
             state.lastError =
               error instanceof Error ? error.message : String(error);
           });
-          void options.service
-            .recordRunFinished(sessionKey)
-            .catch((error: unknown) => {
-              state.lastError =
-                error instanceof Error ? error.message : String(error);
-            });
         }
         // A terminal execution is delivered once by the P6 Notice Bridge:
         // it persists the notice, publishes the observation, and starts the
