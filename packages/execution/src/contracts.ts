@@ -187,6 +187,11 @@ export interface SkillAdapterPort {
     request: AdapterEffectReserveRequest,
   ): Promise<AdapterEffectReserveReply>;
 
+  /**
+   * Release the reservation for exactly this operation. A recovery may retry
+   * settlement for the same operationId after a failed material write, so
+   * implementations must treat settlement as idempotent per operationId.
+   */
   settleEffect?(request: AdapterEffectSettleRequest): Promise<void>;
 }
 
@@ -320,6 +325,18 @@ export interface PendingOperation {
   readonly path: string;
   readonly operationId: string;
   readonly implementation: BaseImplementationIdentity;
+  /**
+   * IR call id for this operation. Reconciliation reports it instead of the
+   * call path so recovered call evidence keeps its authored identity. Older
+   * checkpoints may omit it; recovery then falls back to the path.
+   */
+  readonly callId?: string;
+  /**
+   * Exact base Skill ref for this operation. Reconciliation needs it to
+   * report a nested call's own identity rather than the root's. Older
+   * checkpoints may omit it; recovery then falls back to the root ref.
+   */
+  readonly ref?: SkillRef;
   readonly status: "prepared" | "dispatching";
   readonly preparedAt: number;
 }

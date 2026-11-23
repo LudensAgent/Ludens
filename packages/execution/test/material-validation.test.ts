@@ -159,6 +159,24 @@ const CASES: ReadonlyArray<{
       status: "dispatching",
     };
   } },
+  { label: "pending operation call id", code: "persistence_failure", mutate: (m) => {
+    record(m.program).pendingOperation = {
+      path: "root",
+      callId: "",
+      operationId: "op",
+      implementation: {},
+      status: "dispatching",
+    };
+  } },
+  { label: "pending operation ref", code: "persistence_failure", mutate: (m) => {
+    record(m.program).pendingOperation = {
+      path: "root",
+      operationId: "op",
+      implementation: {},
+      ref: { namespace: "", skillId: "s", version: "1", contentHash: "h" },
+      status: "dispatching",
+    };
+  } },
   { label: "program trace", code: "persistence_failure", mutate: (m) => {
     record(m.program).trace = [{ path: "", node: "call" }];
   } },
