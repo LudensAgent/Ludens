@@ -5350,18 +5350,115 @@ export function createMindRuntimeInst(
 
         await reconcilePendingCommits(composition, input.sessionId);
         const runs = await sessions.listRuns(input.sessionId);
-        let recentFailures = 0;
+        let consecutiveRunFailures = 0;
         for (let index = runs.length - 1; index >= 0; index -= 1) {
           if (runs[index].status !== "failed") {
             break;
           }
-          recentFailures += 1;
+          consecutiveRunFailures += 1;
         }
         const latestRun = runs[runs.length - 1];
         const phaseCompleted =
           latestRun !== undefined &&
           latestRun.reasoningMode === "deliberate" &&
           latestRun.status === "completed";
+
+        // Count consecutive failed skill executions since the last completed
+        // deliberate Run or successful skill execution so DefaultModePolicy
+        // can escalate fast -> deliberate on repeated operational failures,
+        // not only crashed Runs.
+        let lastCompletedDeliberateRun:
+          | { readonly id: string; readonly finishedAt: number | undefined }
+          | undefined;
+        for (let index = runs.length - 1; index >= 0; index -= 1) {
+          const candidate = runs[index];
+          if (
+            candidate.reasoningMode === "deliberate" &&
+            candidate.status === "completed"
+          ) {
+            lastCompletedDeliberateRun = {
+              id: candidate.id,
+              finishedAt: candidate.finishedAt,
+            };
+            break;
+          }
+        }
+        const transcript = await sessions.getTranscript(input.sessionId);
+        const seenFailedExecIds = new Set<string>();
+        let consecutiveExecutionFailures = 0;
+        const scanStart = Math.max(0, transcript.length - 60);
+        for (let index = transcript.length - 1; index >= scanStart; index -= 1) {
+          const message = transcript[index];
+          if (lastCompletedDeliberateRun !== undefined) {
+            if (message.metadata?.runId === lastCompletedDeliberateRun.id) {
+              break;
+            }
+            if (
+              lastCompletedDeliberateRun.finishedAt !== undefined &&
+              message.createdAt <= lastCompletedDeliberateRun.finishedAt
+            ) {
+              break;
+            }
+          }
+          if (message.role === "tool") {
+            const toolName = message.metadata?.toolName;
+            if (
+              toolName !== "skill__execute" &&
+              toolName !== "skill__sequence"
+            ) {
+              continue;
+            }
+            const rawMeta = message.metadata as Record<string, unknown> | undefined;
+            const execStatus =
+              typeof rawMeta?.executionStatus === "string"
+                ? rawMeta.executionStatus
+                : undefined;
+            const toolStatus = message.metadata?.toolResultStatus;
+            if (
+              execStatus === "completed" ||
+              (execStatus === undefined && toolStatus === "completed")
+            ) {
+              break;
+            }
+            if (execStatus === "failed" || toolStatus === "failed") {
+              const execId = message.metadata?.externalExecutionId;
+              if (typeof execId === "string" && execId.length > 0) {
+                if (seenFailedExecIds.has(execId)) continue;
+                seenFailedExecIds.add(execId);
+              }
+              consecutiveExecutionFailures += 1;
+            }
+            continue;
+          }
+          if (
+            message.role === "user" &&
+            message.metadata?.kind === "runtime_notice" &&
+            typeof message.content === "string"
+          ) {
+            if (/\btype:\s*execution_completed\b/.test(message.content)) {
+              break;
+            }
+            if (/\btype:\s*execution_failed\b/.test(message.content)) {
+              const execMatch = /Execution\s+(\S+)/.exec(message.content);
+              const execId = execMatch?.[1];
+              if (execId !== undefined) {
+                if (seenFailedExecIds.has(execId)) continue;
+                seenFailedExecIds.add(execId);
+              }
+              consecutiveExecutionFailures += 1;
+            }
+          }
+        }
+        if (
+          input.trigger.type === "execution_failed" &&
+          !seenFailedExecIds.has(input.trigger.externalExecutionId)
+        ) {
+          consecutiveExecutionFailures += 1;
+        }
+        const recentFailures = Math.max(
+          consecutiveRunFailures,
+          consecutiveExecutionFailures
+        );
 
         const existingTurn = input.wakeup?.existingTurn;
         const suggestedMode = input.wakeup?.suggestedMode;
@@ -5444,32 +5541,6 @@ export function createMindRuntimeInst(
         }
 
         if (
-          defaultMode !== undefined &&
-          defaultMode.mode === mode &&
-          !hadPendingModeRequest &&
-          !manualOverride &&
-          suggestedMode === undefined
-        ) {
-          // The default matches the current mode; still let the factual
-          // policy escalate on repeated failures or stalled progress.
-          const policyDecision = await modes.evaluate({
-            currentMode: mode,
-            trigger: input.trigger,
-            recentFailures,
-          });
-          if (policyDecision.changed) {
-            await modes.switchMode(
-              input.sessionId,
-              policyDecision.mode,
-              policyDecision.reason,
-              { source: policyDecision.source }
-            );
-            mode = policyDecision.mode;
-            modeDecisionSource = policyDecision.source;
-          }
-        }
-
-        if (
           suggestedMode !== undefined &&
           !manualOverride &&
           !hadPendingModeRequest
@@ -5494,6 +5565,32 @@ export function createMindRuntimeInst(
             );
             mode = decision.mode;
             modeDecisionSource = decision.source;
+          }
+        }
+
+        if (
+          mode === "fast" &&
+          recentFailures > 0 &&
+          !hadPendingModeRequest &&
+          !manualOverride &&
+          defaultMode?.source !== "agent"
+        ) {
+          // Even when the trigger default or event suggestion kept fast mode,
+          // let the factual policy escalate on repeated failures.
+          const policyDecision = await modes.evaluate({
+            currentMode: mode,
+            trigger: input.trigger,
+            recentFailures,
+          });
+          if (policyDecision.changed) {
+            await modes.switchMode(
+              input.sessionId,
+              policyDecision.mode,
+              policyDecision.reason,
+              { source: policyDecision.source }
+            );
+            mode = policyDecision.mode;
+            modeDecisionSource = policyDecision.source;
           }
         }
 

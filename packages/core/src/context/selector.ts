@@ -356,15 +356,20 @@ function focusEntries(
   }
 
   for (const execution of executions) {
+    const isUnknown = execution.status === "unknown";
     entries.push(
       runtimeEntry({
         id: `execution:${execution.externalExecutionId}`,
         type: "execution",
         source: "execution",
         sourceId: execution.externalExecutionId,
-        title: "External execution",
+        title: isUnknown
+          ? "Unconfirmed execution (not active)"
+          : "External execution",
         content: [
-          `External execution ${execution.externalExecutionId} is ${execution.status}.`,
+          isUnknown
+            ? `External execution ${execution.externalExecutionId} is unknown (not confirmed running; its outcome is unconfirmed — verify current state directly rather than waiting for completion).`
+            : `External execution ${execution.externalExecutionId} is ${execution.status}.`,
           ...(execution.capability === undefined
             ? []
             : [`Capability: ${execution.capability}`]),
