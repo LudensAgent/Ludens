@@ -1389,7 +1389,7 @@ export function parseSkill(value: unknown, path = "skill"): SkillSummaryView {
             return {
               releaseId: text(release["releaseId"], `${itemPath}.releaseId`),
               status: text(release["status"], `${itemPath}.status`),
-              publishedAt: number(
+              publishedAt: text(
                 release["publishedAt"],
                 `${itemPath}.publishedAt`
               ),

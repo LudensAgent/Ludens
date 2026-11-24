@@ -624,7 +624,7 @@ export interface WorldStateView {
 export interface SkillReleaseView {
   readonly releaseId: string;
   readonly status: string;
-  readonly publishedAt: number;
+  readonly publishedAt: string;
 }
 
 export interface SkillSummaryView {

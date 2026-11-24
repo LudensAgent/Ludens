@@ -420,7 +420,13 @@ describe("validator full paths", () => {
         version: "1",
         contentHash: "h",
         candidateRevision: 1,
-        releases: [{ releaseId: "r", status: "published", publishedAt: 1 }],
+        releases: [
+          {
+            releaseId: "r",
+            status: "published",
+            publishedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
       }).releases
     ).toHaveLength(1);
     expect(
