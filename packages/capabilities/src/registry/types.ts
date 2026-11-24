@@ -175,6 +175,7 @@ export type LifecycleOperation =
   | "publish"
   | "deprecate"
   | "disable"
+  | "enable"
   | "revoke";
 
 export type LifecycleObjectType =

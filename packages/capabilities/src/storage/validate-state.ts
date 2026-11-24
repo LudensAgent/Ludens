@@ -576,6 +576,7 @@ function parseLifecycle(
         "publish",
         "deprecate",
         "disable",
+        "enable",
         "revoke",
       ],
       path,

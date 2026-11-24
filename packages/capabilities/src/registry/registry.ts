@@ -153,6 +153,10 @@ export interface SkillRegistry {
     input: ReleaseLifecycleInput,
     context: RegistryContext,
   ): Promise<MutationOutcome>;
+  enable(
+    input: ReleaseLifecycleInput,
+    context: RegistryContext,
+  ): Promise<MutationOutcome>;
   revokeRegistration(
     input: ReleaseLifecycleInput,
     context: RegistryContext,
@@ -1109,9 +1113,9 @@ export function createSkillRegistry(
   const transitionRelease = (
     inputValue: unknown,
     contextValue: unknown,
-    operation: "deprecate" | "disable",
+    operation: "deprecate" | "disable" | "enable",
     allowedFrom: readonly ReleaseStatus[],
-    toStatus: "deprecated" | "disabled",
+    toStatus: "deprecated" | "disabled" | "active",
     allowRegistrationFallback: boolean,
   ): Promise<MutationOutcome> => {
     const context = readRegistryContext(contextValue);
@@ -1134,7 +1138,10 @@ export function createSkillRegistry(
           (release) => skillRefKey(release.ref) === key,
         );
         if (releases.length === 0) {
-          if (!allowRegistrationFallback || toStatus !== "disabled") {
+          if (
+            !allowRegistrationFallback ||
+            (toStatus !== "disabled" && toStatus !== "active")
+          ) {
             throw new RegistryError(
               "not_found",
               "release does not exist",
@@ -1151,7 +1158,11 @@ export function createSkillRegistry(
               { objectType: "base_registration", objectId: key },
             );
           }
-          if (registration.status !== "registered") {
+          const expectedRegistrationStatus =
+            toStatus === "disabled" ? "registered" : "disabled";
+          const nextRegistrationStatus =
+            toStatus === "disabled" ? ("disabled" as const) : ("registered" as const);
+          if (registration.status !== expectedRegistrationStatus) {
             throw new RegistryError(
               "release_conflict",
               "base registration status does not allow this operation",
@@ -1167,7 +1178,7 @@ export function createSkillRegistry(
             ref: registration.ref,
             operation,
             fromStatus: registration.status,
-            toStatus,
+            toStatus: nextRegistrationStatus,
             actorId: context.actorId,
             source: context.source,
             mutationId: input.mutationId,
@@ -1184,7 +1195,7 @@ export function createSkillRegistry(
                 ...committed.baseRegistrations,
                 [registration.registrationId]: deepFreeze({
                   ...registration,
-                  status: "disabled" as const,
+                  status: nextRegistrationStatus,
                 }),
               },
               lifecycle: [...committed.lifecycle, record],
@@ -1202,8 +1213,44 @@ export function createSkillRegistry(
           );
         }
 
+        let updatedBaseRegistrations: RegistryState["baseRegistrations"] | undefined;
+        if (toStatus === "active" && release.origin.type === "base") {
+          const registration =
+            committed.baseRegistrations[release.origin.registrationId];
+          if (registration !== undefined) {
+            if (registration.status === "revoked") {
+              throw new RegistryError(
+                "release_conflict",
+                "base registration is revoked and cannot be re-enabled",
+                {
+                  objectType: "base_registration",
+                  objectId: registration.registrationId,
+                },
+              );
+            }
+            if (registration.status === "disabled") {
+              updatedBaseRegistrations = {
+                ...committed.baseRegistrations,
+                [registration.registrationId]: deepFreeze({
+                  ...registration,
+                  status: "registered" as const,
+                }),
+              };
+            }
+          }
+        }
+
         const defaults = { ...committed.defaultReleases };
-        if (defaults[identity] === release.releaseId) {
+        if (toStatus === "active") {
+          const currentDefaultId = defaults[identity];
+          const currentDefault =
+            currentDefaultId === undefined
+              ? undefined
+              : committed.releases[currentDefaultId];
+          if (currentDefault === undefined || currentDefault.status !== "active") {
+            defaults[identity] = release.releaseId;
+          }
+        } else if (defaults[identity] === release.releaseId) {
           delete defaults[identity];
         }
         const record = lifecycleRecord(committed, {
@@ -1226,6 +1273,9 @@ export function createSkillRegistry(
           ref: release.ref,
           recordIds: [record.lifecycleId],
           changes: {
+            ...(updatedBaseRegistrations === undefined
+              ? {}
+              : { baseRegistrations: updatedBaseRegistrations }),
             releases: {
               ...committed.releases,
               [release.releaseId]: deepFreeze({
@@ -2284,6 +2334,17 @@ export function createSkillRegistry(
         "disable",
         ["active", "deprecated"],
         "disabled",
+        true,
+      );
+    },
+
+    enable(inputValue, contextValue) {
+      return transitionRelease(
+        inputValue,
+        contextValue,
+        "enable",
+        ["disabled"],
+        "active",
         true,
       );
     },

@@ -541,9 +541,9 @@ describe("enabled package drives the Session scope", () => {
       if (reinstall.ok) {
         assert.ok(
           reinstall.record.baseRegistrations.every(
-            (entry) => entry.releaseStatus === "disabled"
+            (entry) => entry.releaseStatus === "active"
           ),
-          "reinstall reuses the existing disabled release"
+          "reinstall reactivates previously disabled base releases"
         );
       }
       const reenabled = await fx.lifecycle.enable(PACKAGE_ID, OPERATOR);

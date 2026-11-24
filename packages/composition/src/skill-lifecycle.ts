@@ -52,6 +52,7 @@ export type SkillLifecycleOperation =
   | "publish"
   | "deprecate"
   | "disable"
+  | "enable"
   | "revoke"
   | "execution_completed"
   | "execution_failed"
@@ -1215,6 +1216,7 @@ const REGISTRY_OPERATION: Readonly<
   publish: "publish",
   deprecate: "deprecate",
   disable: "disable",
+  enable: "enable",
   revoke: "revoke",
 };
 
