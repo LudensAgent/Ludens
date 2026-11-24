@@ -944,4 +944,206 @@ describe("createCognitionLayer", () => {
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
+
+  it("re-binds spatialBlueprintReader bridge and scope when host sourceEpoch rotates", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-bp-epoch-"));
+    const stores = await createDeploymentStores({ dataDir, clock: () => 1_000 });
+    const module = createGridworldAdapterModule();
+    const baseHost = await module.createHost({
+      connection: { seed: 0, tokenCount: 1 },
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    const frameRef = {
+      providerId: "test:voxel",
+      resourceType: "spatial-frame" as const,
+      resourceId: "frame-1",
+      revision: "f1",
+    };
+    let currentEpoch = "epoch-1";
+    const seenEpochs: string[] = [];
+    const makeIdentity = (epoch: string) => ({
+      scope: {
+        worldId: WORLD.worldId,
+        worldKey: WORLD.worldKey,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        packageId: "pkg:gridworld",
+        gameId: "gridworld",
+        environmentBindingId: "envbind:test",
+        sourceId: "gridworld:source",
+        spaceId: "overworld",
+        representation: "voxel-3d" as const,
+        frameRef,
+        sourceProviderId: "test:voxel",
+        sourceEpoch: epoch,
+      },
+      binding: {
+        worldId: WORLD.worldId,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        packageId: "pkg:gridworld",
+        gameId: "gridworld",
+        worldKey: WORLD.worldKey,
+        environmentBindingId: "envbind:test",
+        sourceId: "gridworld:source",
+        sourceProviderId: "test:voxel",
+        sourceEpoch: epoch,
+      },
+    });
+    const host = {
+      ...baseHost,
+      readSpatialIdentity: () => makeIdentity(currentEpoch),
+      spatialFacts: {
+        providerId: "test:voxel",
+        async describe() {
+          return {
+            spaces: [
+              {
+                spaceId: "overworld",
+                representation: "voxel-3d" as const,
+                frame: {
+                  kind: "metric-3d" as const,
+                  axes: [
+                    { name: "x", unit: "block", direction: "+x" },
+                    { name: "y", unit: "block", direction: "+y" },
+                    { name: "z", unit: "block", direction: "+z" },
+                  ],
+                  unit: "block",
+                  resolution: 1,
+                  up: "+y",
+                  revision: "f1",
+                },
+                changeSubscription: false,
+              },
+            ],
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+        async readWindow(query: { readonly scope: { readonly sourceEpoch: string } }) {
+          seenEpochs.push(query.scope.sourceEpoch);
+          return {
+            snapshot: {
+              scope: query.scope,
+              revision: `rev-${query.scope.sourceEpoch}`,
+              sourceEpoch: query.scope.sourceEpoch,
+              elements: [
+                {
+                  partitionId: "p0",
+                  coordinates: [0, 0, 0],
+                  state: "occupied" as const,
+                  material: "stone",
+                  version: "v1",
+                },
+              ],
+              partitions: [],
+              interfaces: [],
+              coverage: {
+                requestedExtent: "bounds-3d:0,0,0:0,0,0",
+                readExtent: "bounds-3d:0,0,0:0,0,0",
+                elementCount: 1,
+                observedEmpty: 0,
+                observedOccupied: 1,
+                observedPresent: 0,
+                unknown: 0,
+                notResident: 0,
+                unreadable: 0,
+                unscanned: 0,
+                partitionsRead: 1,
+                gaps: [],
+                complete: true,
+              },
+              truncated: false,
+            },
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+        async validateRefs() {
+          return {
+            statuses: [],
+            diagnostics: {
+              completeness: "complete" as const,
+              failedProviderIds: [],
+              notQueriedProviderIds: [],
+              truncated: false,
+              issues: [],
+            },
+          };
+        },
+        async subscribeChanges() {
+          return { async close() {} };
+        },
+      },
+    };
+    try {
+      const initial = makeIdentity("epoch-1");
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "profile-bp",
+        partition: "shared",
+        stores,
+        host: host as never,
+        scope: { type: "agent", agentId: "agent-1" },
+        memoryScope: { kind: "shared", profileId: "profile-bp" },
+        world: WORLD,
+        environment: environment(),
+        spatial: {
+          sourceProviderId: "test:voxel",
+          space: { spaceId: "overworld", representation: "voxel-3d", frameRef },
+          target: {
+            kind: "metric-window",
+            bounds: { kind: "bounds-3d", frameRef, min: [0, 0, 0], max: [2, 2, 2] },
+          },
+          scope: initial.scope,
+          binding: initial.binding,
+        },
+        clock: () => 1_000,
+      });
+      const planTool = layer.tools.find((tool) => tool.name === "blueprint__plan");
+      assert.ok(planTool !== undefined);
+      const saved = await planTool.handler(
+        {
+          operation: "define",
+          blueprintId: "bp-epoch",
+          title: "Epoch test",
+          origin: { x: 0, y: 0, z: 0 },
+          cells: [{ x: 0, y: 0, z: 0, expect: "stone" }],
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(saved.status, "completed", saved.content);
+
+      const firstReconcile = await planTool.handler(
+        { operation: "reconcile", blueprintId: "bp-epoch" },
+        TOOL_CONTEXT
+      );
+      assert.equal(firstReconcile.status, "completed", firstReconcile.content);
+
+      // Rotate sourceEpoch (simulating adapter reconnect) and verify reconcile still succeeds.
+      currentEpoch = "epoch-2";
+      const secondReconcile = await planTool.handler(
+        { operation: "reconcile", blueprintId: "bp-epoch" },
+        TOOL_CONTEXT
+      );
+      assert.equal(secondReconcile.status, "completed", secondReconcile.content);
+      assert.deepEqual(seenEpochs, ["epoch-1", "epoch-2"]);
+    } finally {
+      await baseHost.shutdown();
+      await stores.close();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
 });

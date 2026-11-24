@@ -340,6 +340,13 @@ export function createToolExposureSnapshot(
     }
   }
 
+  const activeIdSet = new Set(activeIds);
+  const unloadedSummary = visible.has(TOOL_PACKAGE_TOOL_NAMES.discover)
+    ? catalog
+        .list()
+        .filter((pkg) => !activeIdSet.has(pkg.manifest.id))
+        .map((pkg) => `${pkg.manifest.id} (${pkg.manifest.title})`)
+    : [];
   const management = (
     Object.keys(TOOL_PACKAGE_TOOL_NAMES) as Array<
       keyof typeof TOOL_PACKAGE_TOOL_NAMES
@@ -350,7 +357,13 @@ export function createToolExposureSnapshot(
   const guidance = [
     ...(management.length === 0
       ? []
-      : [`System tool packages: ${management.join("; ")}.`]),
+      : [
+          `System tool packages: ${management.join("; ")}.${
+            unloadedSummary.length === 0
+              ? ""
+              : ` Unloaded packages: ${unloadedSummary.join("; ")}.`
+          }`,
+        ]),
     ...packageGuides,
   ].join("\n\n");
 

@@ -721,4 +721,103 @@ test("P7 spatial provider resolves dynamic target and summarizes observed materi
   assert.match(surfaceContent, /y=1 x=0\.\.1 z=0\.\.1 \(4 cells, 2x2 100% full/);
   assert.match(surfaceContent, /no anchors matched "surface"; other remembered anchors/);
   assert.match(surfaceContent, /\[station\] crafting_table @\(0,64,0\)/);
+  assert.match(surfaceContent, /observed open space \(empty cells=5\):/);
+
+  // Verify elevation slice summary, Unicode query preservation, and anchor isolation when readWindow fails.
+  const sliceRes = await surfaceProvider.query(
+    { query: "矿道 y=2 通道", limit: 4 },
+    service.createCallContext(),
+  );
+  const sliceContent = sliceRes.entries[0]!.content;
+  assert.match(sliceContent, /requested elevation slice \(2\): y=2: open=4 x=0\.\.1 z=0\.\.1 \| occupied: stone\(1\)/);
+  assert.ok(
+    sliceContent.indexOf("remembered anchors") < sliceContent.indexOf("observed materials"),
+    "anchors must precede material dump so truncation does not hide landmarks",
+  );
+
+  const degradedFactsProvider = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()),
+    scope: scope3d,
+    resourceScope: RESOURCE_SCOPE,
+    target: target3d,
+    facts: {
+      async readWindow() {
+        throw new DomainProviderError("timeout", "readWindow timed out", { retryable: true });
+      },
+      async searchAnchors() {
+        return {
+          anchors: [
+            {
+              id: "container:1,64,1",
+              category: "container",
+              label: "chest",
+              coordinates: [1, 64, 1],
+              observedAt: 10,
+              stale: false,
+            },
+          ],
+          truncated: false,
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    clock: () => 90,
+  });
+  const degradedRes = await degradedFactsProvider.query(
+    { query: "chest", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(degradedRes.completeness, "partial");
+  assert.match(
+    degradedRes.entries[0]!.content,
+    /\[container\] chest @\(1,64,1\)/,
+    "searchAnchors must still run when readWindow fails",
+  );
+
+  // Verify searchAnchors failure path: transient error -> partial issue; permission_denied -> rethrow.
+  const anchorErrProvider = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor()),
+    scope: scope3d,
+    resourceScope: RESOURCE_SCOPE,
+    target: target3d,
+    facts: {
+      async readWindow() {
+        return {
+          snapshot: {
+            scope: scope3d,
+            revision: "r3",
+            sourceEpoch: "epoch-1",
+            elements: [],
+            partitions: [],
+            interfaces: [],
+            coverage: PROJECTION.coverage,
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+      async searchAnchors(query) {
+        if (query.query === "denied") {
+          throw new DomainProviderError("permission_denied", "forbidden");
+        }
+        throw new Error("anchor store offline");
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+    clock: () => 95,
+  });
+  const transientAnchorRes = await anchorErrProvider.query(
+    { query: "chest", limit: 4 },
+    service.createCallContext(),
+  );
+  assert.equal(transientAnchorRes.completeness, "partial");
+  assert.ok(
+    transientAnchorRes.issues.some((i) => i.code === "spatial.anchors_read_failed"),
+    "transient searchAnchors failure must surface spatial.anchors_read_failed",
+  );
+  await assert.rejects(
+    () => anchorErrProvider.query({ query: "denied", limit: 4 }, service.createCallContext()),
+    (err: unknown) => err instanceof ExtensionError && err.code === "resource_access_denied",
+  );
 });
