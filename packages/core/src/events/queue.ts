@@ -9,7 +9,10 @@ import type {
   MindEvent,
   PublishResult,
 } from "@ludens/core/events/types.ts";
-import { validateMindEvent } from "@ludens/core/events/validation.ts";
+import {
+  EVENT_LIMITS,
+  validateMindEvent,
+} from "@ludens/core/events/validation.ts";
 import {
   isNonNegativeInteger,
   isPositiveInteger,
@@ -145,7 +148,9 @@ function mergeEvents(
     existing.id,
     ...(existing.coalescedEventIds ?? []),
     ...(incoming.coalescedEventIds ?? []),
-  ]).filter((id) => id !== incoming.id);
+  ])
+    .filter((id) => id !== incoming.id)
+    .slice(0, EVENT_LIMITS.maxCoalescedEventIds);
   const contextRequirements = mergeContextRequirements(
     existing.contextRequirements,
     incoming.contextRequirements
@@ -197,9 +202,10 @@ function assertLimit(limit: number): void {
 }
 
 /**
- * Queue-produced bookkeeping is self-consistent: the representative plus the
- * absorbed history equals `coalesceCount`. Internal publishers must not
- * fabricate a different count.
+ * Queue-produced bookkeeping is self-consistent: below the history cap, the
+ * representative plus absorbed history equals `coalesceCount`; once
+ * `coalescedEventIds` is capped at `maxCoalescedEventIds`, `coalesceCount`
+ * must still be at least `coalescedEventIds.length + 1`.
  */
 function assertBookkeeping(event: MindEvent): void {
   const history = event.coalescedEventIds ?? [];
@@ -209,9 +215,12 @@ function assertBookkeeping(event: MindEvent): void {
       "coalescedEventIds must not include the representative id"
     );
   }
-  if (count !== history.length + 1) {
+  const atCap = history.length === EVENT_LIMITS.maxCoalescedEventIds;
+  if (atCap ? count < history.length + 1 : count !== history.length + 1) {
     throw invalidEventInput(
-      "coalesceCount must equal coalescedEventIds length plus one"
+      atCap
+        ? "coalesceCount must be at least coalescedEventIds length plus one when history is capped"
+        : "coalesceCount must equal coalescedEventIds length plus one"
     );
   }
 }
