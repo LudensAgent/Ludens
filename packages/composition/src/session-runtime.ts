@@ -171,6 +171,7 @@ export interface StandingOrderExecutionRequest {
   readonly triggerIndex: number;
   readonly skill: SkillRef;
   readonly inputs: Readonly<Record<string, unknown>>;
+  readonly interruptActive?: boolean;
 }
 
 export interface StandingOrderResultEvent {

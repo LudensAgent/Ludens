@@ -12,8 +12,11 @@ import {
   createReflexEngine,
   createReflexStore,
   createReflexTools,
+  isAllowedSignalField,
   matchesOrder,
+  resolveOrderInputs,
   validateConditions,
+  validateOrderInputs,
   type StandingOrder,
 } from "@ludens/composition/reflex";
 
@@ -130,6 +133,7 @@ describe("reflex store", () => {
         { ...order(), triggerCount: -1 },
         { ...order(), createdAt: "now" },
         { ...order(), lastTriggeredAt: "now" },
+        { ...order(), interruptActive: "yes" },
       ];
       for (const [index, value] of bad.entries()) {
         await writeFile(
@@ -154,21 +158,31 @@ describe("reflex store", () => {
 });
 
 describe("reflex conditions", () => {
-  it("accepts the whitelisted fields and operators", () => {
+  it("accepts whitelisted top-level and bounded payload.* fields and operators", () => {
     const conditions = validateConditions([
       { field: "type", op: "eq", value: "hit" },
       { field: "source", op: "in", value: ["a", "b"] },
       { field: "urgency", op: "exists", value: true },
       { field: "category", op: "ne", value: "x" },
+      { field: "coalesceKey", op: "eq", value: "k" },
+      { field: "summary", op: "exists", value: true },
+      { field: "payload.sourceEntityId", op: "exists", value: true },
+      { field: "payload.nested.depth_3.value", op: "gt", value: 0 },
     ]);
-    assert.equal(conditions.length, 4);
+    assert.equal(conditions.length, 8);
+    assert.equal(isAllowedSignalField("payload.a.b.c.d"), true);
+    assert.equal(isAllowedSignalField("payload.a.b.c.d.e"), false);
   });
 
-  it("rejects payload fields and malformed conditions", () => {
+  it("rejects bare payload, prototype paths, and malformed conditions", () => {
     const cases: unknown[] = [
       "no",
       Array.from({ length: 9 }, () => ({ field: "type", op: "eq", value: 1 })),
       [{ field: "payload", op: "eq", value: 1 }],
+      [{ field: "payload.", op: "eq", value: 1 }],
+      [{ field: "payload.__proto__", op: "exists", value: true }],
+      [{ field: "payload.constructor.name", op: "eq", value: "Object" }],
+      [{ field: "payload.a.b.c.d.e", op: "eq", value: 1 }],
       [{ field: "type", op: "contains", value: 1 }],
       [{ field: "type", op: "in", value: "x" }],
       [{ field: "type", op: "exists", value: "yes" }],
@@ -182,6 +196,52 @@ describe("reflex conditions", () => {
         `invalid conditions[${index}]`
       );
     }
+  });
+
+  it("matches nested payload.* conditions and rejects missing/prototype paths", () => {
+    const withPayload = signal({
+      payload: {
+        sourceEntityId: "ent_9",
+        damage: 4,
+        meta: { hostile: true },
+      },
+    });
+    assert.equal(
+      matchesOrder(
+        order({
+          conditions: [
+            { field: "payload.sourceEntityId", op: "exists", value: true },
+            { field: "payload.damage", op: "gt", value: 2 },
+            { field: "payload.meta.hostile", op: "eq", value: true },
+          ],
+        }),
+        withPayload,
+        2_000
+      ),
+      true
+    );
+    assert.equal(
+      matchesOrder(
+        order({
+          conditions: [
+            { field: "payload.sourceEntityId", op: "exists", value: true },
+          ],
+        }),
+        signal({ payload: {} }),
+        2_000
+      ),
+      false
+    );
+    assert.equal(
+      matchesOrder(
+        order({
+          conditions: [{ field: "payload.toString", op: "exists", value: true }],
+        }),
+        withPayload,
+        2_000
+      ),
+      false
+    );
   });
 
   it("matches expiry, trigger cap, cooldown, type and conditions", () => {
@@ -333,6 +393,13 @@ describe("reflex tools and engine", () => {
           skill: SKILL,
           inputs: {},
           cooldownSeconds: -1,
+        },
+        {
+          eventType: "x",
+          conditions: [],
+          skill: SKILL,
+          inputs: {},
+          interruptActive: "yes",
         },
       ];
       for (const [index, args] of cases.entries()) {
@@ -488,6 +555,147 @@ describe("reflex tools and engine", () => {
       now += 6_000;
       await engine.handleSignal(signal({ id: "event-3" }));
       assert.equal(summaries.length, 2);
+    });
+  });
+
+  it("resolves readable skill identifiers, dynamic $event input bindings, and interruptActive", async () => {
+    await withDir(async (dataDir) => {
+      const store = createReflexStore({ dataDir });
+      const [set] = createReflexTools({
+        store,
+        sessionKey: "session-1",
+        clock: () => 10_000,
+        generateId: () => "order-dyn",
+        resolveSkill: (id) =>
+          id === "grid.move_step" || id === "sk_grid_move" ? SKILL : undefined,
+      });
+
+      // Rejects unknown skill identifier and malformed $event bindings.
+      const unknownSkill = await set.handler(
+        {
+          eventType: "entity_entered",
+          conditions: [],
+          skill: "grid.nonexistent",
+          inputs: {},
+        },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(unknownSkill.status, "failed");
+
+      assert.throws(
+        () => validateOrderInputs({ target: { $event: "payload.__proto__" } }),
+        ReflexError
+      );
+      assert.throws(
+        () =>
+          validateOrderInputs({
+            target: { $event: "payload.id", extra: true },
+          }),
+        ReflexError
+      );
+
+      // Creates order via readable skillId with dynamic $event binding & interruptActive.
+      const created = await set.handler(
+        {
+          eventType: "entity_entered",
+          conditions: [
+            { field: "payload.actorId", op: "exists", value: true },
+          ],
+          skill: "grid.move_step",
+          inputs: {
+            targetId: { $event: "payload.actorId" },
+            nested: [{ source: { $event: "source" } }],
+            mode: "direct",
+          },
+          interruptActive: true,
+          cooldownSeconds: 0,
+        },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(created.status, "completed");
+      const [stored] = await store.list("session-1");
+      assert.deepEqual(stored.skill, SKILL);
+      assert.equal(stored.interruptActive, true);
+
+      // Also accepts { skillId } object shorthand.
+      const [set2] = createReflexTools({
+        store,
+        sessionKey: "session-1",
+        clock: () => 10_000,
+        generateId: () => "order-shorthand",
+        resolveSkill: (id) => (id === "grid.move_step" ? SKILL : undefined),
+      });
+      const created2 = await set2.handler(
+        {
+          eventType: "other_event",
+          conditions: [],
+          skill: { skillId: "grid.move_step" },
+          inputs: { targetId: { $event: "payload.missingField" } },
+          cooldownSeconds: 0,
+        },
+        { signal: new AbortController().signal } as never
+      );
+      assert.equal(created2.status, "completed");
+
+      const receivedInputs: Readonly<Record<string, unknown>>[] = [];
+      const notices: { outcome: string; summary: string }[] = [];
+      const engine = createReflexEngine({
+        sessionKey: "session-1",
+        store,
+        clock: () => 11_000,
+        async execute(_order, _triggerIndex, resolvedInputs) {
+          receivedInputs.push(resolvedInputs);
+          return { kind: "accepted", executionId: "exec-dyn", status: "completed" };
+        },
+        onNotice: (notice) =>
+          notices.push({ outcome: notice.outcome, summary: notice.summary }),
+      });
+
+      // Bound payload field resolves cleanly into execute's resolvedInputs.
+      await engine.handleSignal(
+        signal({
+          id: "evt-dyn-1",
+          type: "entity_entered",
+          payload: { actorId: "ent_77" },
+        })
+      );
+      assert.deepEqual(receivedInputs, [
+        {
+          targetId: "ent_77",
+          nested: [{ source: "gridworld-events" }],
+          mode: "direct",
+        },
+      ]);
+      assert.equal(notices[0]?.outcome, "started");
+
+      // Missing or null $event field fails closed without executing or fabricating a value.
+      const directMissing = resolveOrderInputs(
+        { targetId: { $event: "payload.missingField" } },
+        signal({ payload: {} })
+      );
+      assert.deepEqual(directMissing, {
+        ok: false,
+        missingPath: "payload.missingField",
+      });
+      const directNull = resolveOrderInputs(
+        { targetId: { $event: "payload.nullField" } },
+        signal({ payload: { nullField: null } })
+      );
+      assert.deepEqual(directNull, {
+        ok: false,
+        missingPath: "payload.nullField",
+      });
+      await engine.handleSignal(
+        signal({
+          id: "evt-dyn-2",
+          type: "other_event",
+          payload: {},
+        })
+      );
+      assert.equal(receivedInputs.length, 1);
+      assert.equal(notices[1]?.outcome, "not_started");
+      assert.match(notices[1]?.summary ?? "", /missing_event_field/);
+      assert.match(notices[1]?.summary ?? "", /payload\.missingField/);
     });
   });
 });
