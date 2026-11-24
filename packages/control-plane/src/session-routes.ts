@@ -818,6 +818,283 @@ export function createSessionRoutes(
     },
     {
       method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/skill-activity`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        const rawJobs = (await service.skillAuthorJobs?.(sessionKey)) ?? [];
+        const authorJobs = [...rawJobs]
+          .sort((left, right) => right.updatedAt - left.updatedAt)
+          .map((job) => {
+            const safeError = sanitizeOperatorError(job.errorMessage);
+            return {
+              jobId: job.jobId,
+              sessionId: job.sessionId,
+              mode: job.mode,
+              intent: job.intent,
+              targetSkills: [...job.targetSkills],
+              ...(job.desiredSkillId === undefined
+                ? {}
+                : { desiredSkillId: job.desiredSkillId }),
+              status: job.status,
+              stage: job.stage,
+              createdAt: job.createdAt,
+              updatedAt: job.updatedAt,
+              ...(job.completedAt === undefined
+                ? {}
+                : { completedAt: job.completedAt }),
+              modelCalls: job.modelCalls,
+              toolCalls: job.toolCalls,
+              ...(job.candidateRef === undefined
+                ? {}
+                : { candidateRef: job.candidateRef }),
+              ...(job.validationStatus === undefined
+                ? {}
+                : { validationStatus: job.validationStatus }),
+              ...(job.summary === undefined ? {} : { summary: job.summary }),
+              ...(job.inputHint === undefined
+                ? {}
+                : { inputHint: job.inputHint }),
+              ...(job.trialSuggestion === undefined
+                ? {}
+                : { trialSuggestion: job.trialSuggestion }),
+              ...(job.errorCode === undefined
+                ? {}
+                : { errorCode: job.errorCode }),
+              ...(safeError === undefined ? {} : { errorMessage: safeError }),
+              ...(job.sourceRunId === undefined
+                ? {}
+                : { sourceRunId: job.sourceRunId }),
+            };
+          });
+        if (state.coreSessionId === undefined) {
+          return {
+            status: 200,
+            body: { authorJobs, manageCalls: [], learningTriggers: [] },
+          };
+        }
+        const extracted = await stores.sessionStorage.read(async (session) => {
+          const runs = await session.sessions.listRuns(state.coreSessionId!);
+          const turns = await session.sessions.listTurns(state.coreSessionId!);
+          const triggersByTurn = new Map(
+            turns.map((turn) => [turn.id, turn.trigger])
+          );
+          const learningTriggers = runs
+            .map((run) => {
+              const trigger = triggersByTurn.get(run.turnId) ?? null;
+              if (
+                trigger === null ||
+                trigger.type !== "game_event" ||
+                typeof trigger.event !== "string"
+              ) {
+                return null;
+              }
+              if (
+                trigger.event !== "ludens.learning.opportunity" &&
+                !trigger.event.startsWith("ludens.skill_author.")
+              ) {
+                return null;
+              }
+              const payload =
+                typeof trigger.payload === "object" && trigger.payload !== null
+                  ? (trigger.payload as Record<string, unknown>)
+                  : null;
+              const rawSummary =
+                payload !== null && typeof payload["summary"] === "string"
+                  ? payload["summary"]
+                  : undefined;
+              return {
+                runId: run.id,
+                at: run.createdAt,
+                event: trigger.event,
+                reasoningMode: run.reasoningMode,
+                status: run.status,
+                ...(rawSummary === undefined
+                  ? {}
+                  : { summary: rawSummary.slice(0, 320) }),
+              };
+            })
+            .filter((entry) => entry !== null)
+            .sort((left, right) => right.at - left.at)
+            .slice(0, 30);
+
+          const transcript = await session.transcript.read(
+            state.coreSessionId!
+          );
+          const toolResultByCallId = new Map<
+            string,
+            { readonly status: string; readonly summary: string }
+          >();
+          for (const entry of transcript) {
+            const msg = entry.message;
+            if (msg.role === "tool" && typeof msg.toolCallId === "string") {
+              const raw =
+                typeof msg.content === "string"
+                  ? msg.content
+                  : JSON.stringify(msg.content ?? "");
+              const authoritativeStatus =
+                typeof msg.metadata?.toolResultStatus === "string"
+                  ? msg.metadata.toolResultStatus
+                  : undefined;
+              let status: string = authoritativeStatus ?? "unknown";
+              if (authoritativeStatus === undefined || authoritativeStatus === "completed") {
+                try {
+                  const parsed = JSON.parse(raw) as unknown;
+                  if (
+                    typeof parsed === "object" &&
+                    parsed !== null &&
+                    "error" in parsed
+                  ) {
+                    status = "failed";
+                  } else if (
+                    typeof parsed === "object" &&
+                    parsed !== null &&
+                    "status" in parsed &&
+                    typeof (parsed as { status?: unknown }).status === "string"
+                  ) {
+                    status = (parsed as { status: string }).status;
+                  } else if (authoritativeStatus === undefined) {
+                    status = "completed";
+                  }
+                } catch {
+                  if (authoritativeStatus === undefined) {
+                    status = raw.toLowerCase().includes("failed")
+                      ? "failed"
+                      : "completed";
+                  }
+                }
+              }
+              toolResultByCallId.set(msg.toolCallId, {
+                status,
+                summary: raw.slice(0, 260),
+              });
+            }
+          }
+
+          const manageCalls: Array<{
+            readonly callId: string;
+            readonly runId?: string;
+            readonly turnId?: string;
+            readonly at: number;
+            readonly toolName: string;
+            readonly operation: string;
+            readonly targetSkill?: string;
+            readonly status: string;
+            readonly summary?: string;
+          }> = [];
+          for (const entry of transcript) {
+            const msg = entry.message;
+            if (msg.role !== "assistant" || !Array.isArray(msg.toolCalls)) {
+              continue;
+            }
+            for (const tc of msg.toolCalls) {
+              if (
+                tc.name !== "skill__manage" &&
+                tc.name !== "skill__author"
+              ) {
+                continue;
+              }
+              const args =
+                typeof tc.arguments === "object" && tc.arguments !== null
+                  ? (tc.arguments as Record<string, unknown>)
+                  : {};
+              const operation =
+                tc.name === "skill__manage"
+                  ? typeof args["op"] === "string"
+                    ? args["op"]
+                    : "unknown"
+                  : typeof args["operation"] === "string" &&
+                      args["operation"] !== "start"
+                    ? args["operation"]
+                    : typeof args["mode"] === "string"
+                      ? args["mode"]
+                      : "start";
+              let targetSkill: string | undefined;
+              if (tc.name === "skill__manage") {
+                const payload =
+                  typeof args["payload"] === "object" &&
+                  args["payload"] !== null
+                    ? (args["payload"] as Record<string, unknown>)
+                    : {};
+                const ref = payload["ref"];
+                const def = payload["definition"];
+                const target = payload["target"];
+                if (typeof ref === "string") {
+                  targetSkill = ref;
+                } else if (
+                  typeof ref === "object" &&
+                  ref !== null &&
+                  typeof (ref as { skillId?: unknown }).skillId === "string"
+                ) {
+                  targetSkill = (ref as { skillId: string }).skillId;
+                } else if (
+                  typeof def === "object" &&
+                  def !== null &&
+                  typeof (def as { skillId?: unknown }).skillId === "string"
+                ) {
+                  targetSkill = (def as { skillId: string }).skillId;
+                } else if (
+                  typeof target === "object" &&
+                  target !== null &&
+                  typeof (target as { skillId?: unknown }).skillId === "string"
+                ) {
+                  targetSkill = (target as { skillId: string }).skillId;
+                }
+              } else {
+                if (typeof args["desiredSkillId"] === "string") {
+                  targetSkill = args["desiredSkillId"];
+                } else if (
+                  Array.isArray(args["targetSkills"]) &&
+                  args["targetSkills"].length > 0
+                ) {
+                  targetSkill = args["targetSkills"]
+                    .filter((item): item is string => typeof item === "string")
+                    .slice(0, 3)
+                    .join(", ");
+                } else if (typeof args["jobId"] === "string") {
+                  targetSkill = args["jobId"];
+                }
+              }
+              const res = toolResultByCallId.get(tc.id);
+              const runId =
+                typeof msg.metadata?.runId === "string"
+                  ? msg.metadata.runId
+                  : undefined;
+              const turnId =
+                typeof msg.metadata?.turnId === "string"
+                  ? msg.metadata.turnId
+                  : undefined;
+              manageCalls.push({
+                callId: tc.id,
+                ...(runId === undefined ? {} : { runId }),
+                ...(turnId === undefined ? {} : { turnId }),
+                at: msg.createdAt ?? entry.appendedAt,
+                toolName: tc.name,
+                operation,
+                ...(targetSkill === undefined ? {} : { targetSkill }),
+                status: res?.status ?? "unknown",
+                ...(res?.summary === undefined ? {} : { summary: res.summary }),
+              });
+            }
+          }
+          manageCalls.sort((left, right) => right.at - left.at);
+          return {
+            manageCalls: manageCalls.slice(0, 50),
+            learningTriggers,
+          };
+        });
+        return {
+          status: 200,
+          body: {
+            authorJobs,
+            manageCalls: extracted.manageCalls,
+            learningTriggers: extracted.learningTriggers,
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
       path: `${API_PREFIX}/sessions/:sessionKey/workspace`,
       handler: async (context) => {
         const sessionKey = context.params["sessionKey"]!;

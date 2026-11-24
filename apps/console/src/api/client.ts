@@ -31,6 +31,7 @@ import type {
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
+  SkillActivityResponse,
   SkillSummaryView,
   StandingOrderView,
   StreamTicketResponse,
@@ -66,6 +67,7 @@ import {
   parseSessionDetail,
   parseSessionState,
   parseSkill,
+  parseSkillActivity,
   parseTicket,
   parseVoxelDatabaseSummary,
   parseVoxelRegionData,
@@ -330,6 +332,10 @@ export interface ApiClient {
     page?: PageOptions,
     options?: RequestOptions
   ): Promise<Paginated<SkillSummaryView>>;
+  getSkillActivity(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<SkillActivityResponse>;
   getWorkspace(
     sessionKey: string,
     options?: RequestOptions
@@ -890,6 +896,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/skills`,
         parsePaginated(parseSkill),
         { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getSkillActivity(sessionKey, options) {
+      return request<SkillActivityResponse>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/skill-activity`,
+        parseSkillActivity,
+        readOptions(options)
       );
     },
     getWorkspace(sessionKey, options) {

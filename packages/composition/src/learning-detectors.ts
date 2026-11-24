@@ -84,6 +84,7 @@ export interface GameEventFactData {
   readonly eventId: string;
   readonly type: string;
   readonly fields: Readonly<Record<string, unknown>>;
+  readonly summary?: string;
 }
 
 /** Data-only adapter mapping used by the setback pain meter. */
@@ -1142,7 +1143,14 @@ export function createSetbackDetector(
       if (declaration === undefined) {
         return [];
       }
-      const base: LearningFacts = { eventType: factText(data.type) };
+      const eventSummary =
+        typeof data.summary === "string" && data.summary.trim().length > 0
+          ? factText(data.summary.trim())
+          : undefined;
+      const base: LearningFacts = {
+        eventType: factText(data.type),
+        ...(eventSummary === undefined ? {} : { summary: eventSummary }),
+      };
       const reservedDerived =
         declaration.severity === "notable" &&
         declaration.magnitudeField !== undefined

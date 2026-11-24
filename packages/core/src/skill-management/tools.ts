@@ -111,7 +111,7 @@ export interface SkillManagementToolOptions {
   readonly authoringGuideHint?: string;
 }
 
-const MAX_CONTENT_CHARS = 8_000;
+const MAX_CONTENT_CHARS = 16_000;
 
 interface ManagementSuccess {
   readonly status: "completed";

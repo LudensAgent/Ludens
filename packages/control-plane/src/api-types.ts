@@ -637,6 +637,64 @@ export interface SkillSummaryView {
   readonly releases: readonly SkillReleaseView[] | null;
 }
 
+export interface SkillRefView {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly contentHash: string;
+}
+
+export interface SkillAuthorJobView {
+  readonly jobId: string;
+  readonly sessionId: string;
+  readonly mode: string;
+  readonly intent: string;
+  readonly targetSkills: readonly string[];
+  readonly desiredSkillId?: string;
+  readonly status: string;
+  readonly stage: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly completedAt?: number;
+  readonly modelCalls: number;
+  readonly toolCalls: number;
+  readonly candidateRef?: SkillRefView;
+  readonly validationStatus?: string;
+  readonly summary?: string;
+  readonly inputHint?: string;
+  readonly trialSuggestion?: string;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly sourceRunId?: string;
+}
+
+export interface SkillManageCallView {
+  readonly callId: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly at: number;
+  readonly toolName: string;
+  readonly operation: string;
+  readonly targetSkill?: string;
+  readonly status: string;
+  readonly summary?: string;
+}
+
+export interface SkillLearningTriggerView {
+  readonly runId: string;
+  readonly at: number;
+  readonly event: string;
+  readonly reasoningMode: string;
+  readonly status: string;
+  readonly summary?: string;
+}
+
+export interface SkillActivityResponse {
+  readonly authorJobs: readonly SkillAuthorJobView[];
+  readonly manageCalls: readonly SkillManageCallView[];
+  readonly learningTriggers: readonly SkillLearningTriggerView[];
+}
+
 export interface WorkingContextFindingView {
   readonly statement: string;
   readonly kind?: string;

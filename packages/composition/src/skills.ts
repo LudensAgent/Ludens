@@ -21,7 +21,18 @@ import {
 } from "@ludens/capabilities/registry";
 import type { GameVersion, SkillRef } from "@ludens/capabilities/contracts";
 import type { ExecutionMaterialStore } from "@ludens/execution";
-import { createSkillManagementTools } from "@ludens/core/skill-management";
+import type {
+  SkillAuthorJobRecord,
+  SkillAuthorJobStore,
+  SkillAuthorSubagentHandle,
+  SkillAuthorSubagentLimits,
+} from "@ludens/core/skill-management";
+import {
+  createSkillAuthorSubagent,
+  createSkillManagementTools,
+  SKILL_MANAGE_TOOL_NAME,
+} from "@ludens/core/skill-management";
+import type { ModelProvider } from "@ludens/core/providers";
 import {
   createSkillCapabilityProvider,
   type TrustedExecutionBinding,
@@ -171,9 +182,10 @@ export function createSkillToolPackage(): ToolPackageInput {
         "skill__cancel",
         "skill__result",
         "skill__manage",
+        "skill__author",
       ],
       quickGuide:
-        "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one skill__execute or skill__sequence per turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back with $from step refs and optional when. skill__status cancel result take executionId; skill__manage runs one asset op and system_tools__read packageId skill-access documentId skill-authoring-guide documents deriving and publishing Skills. Discover via capability__list and read inputs via resource__read section inputContract.",
+        "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one skill__execute or skill__sequence per turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back with $from step refs and optional when. skill__status cancel result take executionId. To author, revise, merge, or review derived Skills asynchronously without blocking live gameplay, call skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId? }) — returns immediately and auto-notifies when the candidate is validated. Use skill__manage for direct single ops (record_trial, publish, inspect, retire); system_tools__read packageId skill-access documentId skill-authoring-guide documents Schema-1 IR. Discover via capability__list and read inputs via resource__read section inputContract.",
       documents: [
         {
           id: SKILL_AUTHORING_GUIDE_DOC_ID,
@@ -239,6 +251,17 @@ export interface SkillLayerOptions {
   readonly executionBindings?: readonly TrustedExecutionBinding[];
   /** Optional hook notified when skill__manage creates, revises, or publishes a Skill. */
   readonly onSkillRefMutated?: (ref: SkillRef) => void;
+  /** Optional isolated asynchronous Skill authoring subagent configuration. */
+  readonly authoringSubagent?: {
+    readonly model: ModelProvider;
+    readonly modelName: string;
+    readonly principalKey: string;
+    readonly store?: SkillAuthorJobStore;
+    readonly storeScopeKey?: string;
+    readonly onJobUpdated?: (record: SkillAuthorJobRecord) => void;
+    readonly onJobCompleted?: (record: SkillAuthorJobRecord) => void;
+    readonly limits?: SkillAuthorSubagentLimits;
+  };
   readonly clock?: () => number;
 }
 
@@ -248,6 +271,7 @@ export interface SkillLayer {
   readonly resolver: ReturnType<typeof createSkillResolver>;
   readonly capabilityProvider: CapabilityProvider;
   readonly managementTools: readonly RegisteredTool[];
+  readonly skillAuthor?: SkillAuthorSubagentHandle;
   readonly readerContext: RegistryContext;
 }
 
@@ -404,12 +428,47 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       : { onSkillRefMutated: options.onSkillRefMutated }),
   });
 
+  const manageTool = managementTools.find(
+    (item) => item.name === SKILL_MANAGE_TOOL_NAME,
+  );
+  const skillAuthor =
+    options.authoringSubagent === undefined || manageTool === undefined
+      ? undefined
+      : createSkillAuthorSubagent({
+          model: options.authoringSubagent.model,
+          modelName: options.authoringSubagent.modelName,
+          capabilityProvider,
+          managementTool: manageTool,
+          principalKey: options.authoringSubagent.principalKey,
+          authoringGuideContent: SKILL_AUTHORING_GUIDE_CONTENT,
+          ...(options.authoringSubagent.store === undefined
+            ? {}
+            : { store: options.authoringSubagent.store }),
+          ...(options.authoringSubagent.storeScopeKey === undefined
+            ? {}
+            : { storeScopeKey: options.authoringSubagent.storeScopeKey }),
+          ...(options.authoringSubagent.onJobUpdated === undefined
+            ? {}
+            : { onJobUpdated: options.authoringSubagent.onJobUpdated }),
+          ...(options.authoringSubagent.onJobCompleted === undefined
+            ? {}
+            : { onJobCompleted: options.authoringSubagent.onJobCompleted }),
+          ...(options.authoringSubagent.limits === undefined
+            ? {}
+            : { limits: options.authoringSubagent.limits }),
+          clock,
+        });
+
   return {
     discovery,
     validator,
     resolver,
     capabilityProvider,
-    managementTools,
+    managementTools:
+      skillAuthor === undefined
+        ? managementTools
+        : [...managementTools, skillAuthor.tool],
+    ...(skillAuthor === undefined ? {} : { skillAuthor }),
     readerContext,
   };
 }

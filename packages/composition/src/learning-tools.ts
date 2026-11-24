@@ -14,6 +14,7 @@ import type {
   GameSignal,
 } from "@ludens/core/events";
 import type { SessionId } from "@ludens/core/protocol";
+import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
 import type { RegisteredTool } from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import type {
@@ -404,6 +405,8 @@ export interface LearningEventSource {
   normalizerFor(sessionId: SessionId): GameEventNormalizer;
   /** Sends one severe/escalated opportunity to subscribed P5 ingress. */
   emit(deliverable: LearningDeliverable): boolean;
+  /** Sends one terminal asynchronous `skill__author` subagent result to P5 ingress. */
+  emitSkillAuthorResult(record: SkillAuthorJobRecord): boolean;
 }
 
 export interface LearningEventSourceOptions {
@@ -450,7 +453,57 @@ export function createLearningEventSource(
     sessionId: SessionId,
     raw: unknown
   ): GameSignal | null => {
-    if (!isRecord(raw) || !isRecord(raw.deliverable)) {
+    if (!isRecord(raw)) {
+      return null;
+    }
+    const sequenceValue =
+      typeof raw.sequence === "number" ? raw.sequence : 0;
+    if (isRecord(raw.skillAuthorResult)) {
+      const job = raw.skillAuthorResult as unknown as SkillAuthorJobRecord;
+      if (typeof job.jobId !== "string" || typeof job.status !== "string") {
+        return null;
+      }
+      const eventType =
+        job.status === "completed"
+          ? "ludens.skill_author.completed"
+          : "ludens.skill_author.failed";
+      return {
+        id: `skill_author:${job.jobId}:${sequenceValue}`,
+        sessionId,
+        gameId: options.gameId,
+        source: LEARNING_EVENT_SOURCE_ID,
+        category: "learning",
+        type: eventType,
+        urgency: "normal",
+        summary: JSON.stringify({
+          jobId: job.jobId,
+          mode: job.mode,
+          status: job.status,
+          ...(job.candidateRef === undefined
+            ? {}
+            : { candidateRef: job.candidateRef }),
+          ...(job.validationStatus === undefined
+            ? {}
+            : { validationStatus: job.validationStatus }),
+          ...(job.summary === undefined ? {} : { summary: job.summary }),
+          ...(job.inputHint === undefined ? {} : { inputHint: job.inputHint }),
+          ...(job.trialSuggestion === undefined
+            ? {}
+            : { trialSuggestion: job.trialSuggestion }),
+          ...(job.errorCode === undefined ? {} : { errorCode: job.errorCode }),
+          ...(job.errorMessage === undefined
+            ? {}
+            : { errorMessage: job.errorMessage }),
+        }),
+        timestamp: clock(),
+        payload: null,
+        sourceEpoch: LEARNING_EVENT_SOURCE_EPOCH,
+        sourceEventId: String(sequenceValue),
+        sequence: sequenceValue,
+        handlingHint: "fast_wakeup",
+      };
+    }
+    if (!isRecord(raw.deliverable)) {
       return null;
     }
     const deliverable = raw.deliverable as unknown as LearningDeliverable;
@@ -458,8 +511,6 @@ export function createLearningEventSource(
       return null;
     }
     const opportunity = deliverable.opportunity;
-    const sequenceValue =
-      typeof raw.sequence === "number" ? raw.sequence : 0;
     return {
       id: `learning:${opportunity.opportunityId}:${sequenceValue}`,
       sessionId,
@@ -504,6 +555,17 @@ export function createLearningEventSource(
       }
       sequence += 1;
       const raw = { deliverable, sequence };
+      for (const listener of listeners) {
+        listener(raw);
+      }
+      return true;
+    },
+    emitSkillAuthorResult(record) {
+      if (listeners.size === 0) {
+        return false;
+      }
+      sequence += 1;
+      const raw = { skillAuthorResult: record, sequence };
       for (const listener of listeners) {
         listener(raw);
       }

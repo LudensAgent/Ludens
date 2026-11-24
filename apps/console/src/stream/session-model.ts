@@ -617,7 +617,19 @@ export function applySessionEvent(
       if (entry === null) {
         return { ...model, malformedEvents: model.malformedEvents + 1 };
       }
-      const skill = entry as unknown as SkillLifecycleEventView;
+      const rawRecorded = entry["recordedAt"];
+      const parsedRecorded =
+        typeof rawRecorded === "number" && Number.isFinite(rawRecorded)
+          ? rawRecorded
+          : typeof rawRecorded === "string" && Number.isFinite(Date.parse(rawRecorded))
+            ? Date.parse(rawRecorded)
+            : undefined;
+      const baseEntry = { ...(entry as Record<string, unknown>) };
+      delete baseEntry["recordedAt"];
+      const skill: SkillLifecycleEventView = {
+        ...(baseEntry as unknown as SkillLifecycleEventView),
+        ...(parsedRecorded === undefined ? {} : { recordedAt: parsedRecorded }),
+      };
       return { ...model, skillEvents: bounded(model.skillEvents, skill) };
     }
     case "context.built": {

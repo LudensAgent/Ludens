@@ -1,0 +1,776 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { CapabilityProvider } from "@ludens/core/extensions";
+import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import type { ModelProvider } from "@ludens/core/providers";
+import {
+  createMemorySkillAuthorJobStore,
+  createSkillAuthorSubagent,
+  formatSkillAuthorJobsTail,
+  type SkillAuthorJobRecord,
+} from "@ludens/core/skill-management";
+import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools";
+
+const BASE_REF: SkillRef = {
+  namespace: "minecraft",
+  skillId: "inventory.batch_drop",
+  version: "1.0.0",
+  contentHash: "sha256:" + "a".repeat(64),
+};
+
+const REVISED_REF: SkillRef = {
+  namespace: "minecraft",
+  skillId: "inventory.batch_drop",
+  version: "1.0.1",
+  contentHash: "sha256:" + "b".repeat(64),
+};
+
+const CONTEXT: ToolCallContext = {
+  sessionId: "ses_test_1",
+  turnId: "turn_1",
+  runId: "run_1",
+  toolCallId: "tc_1",
+  signal: new AbortController().signal,
+};
+
+function makeCapabilityProvider(): CapabilityProvider {
+  return {
+    id: "skills",
+    kind: "capability",
+    scope: "general",
+    async search() {
+      return {
+        entries: [],
+        references: [],
+        truncated: false,
+        completeness: "complete",
+        issues: [],
+      };
+    },
+    async list() {
+      return {
+        items: [
+          {
+            id: "minecraft/inventory.drop@1.0.0",
+            ownerId: "skills",
+            name: "inventory.drop",
+            description: "Drop one item stack",
+            kind: "skill",
+            availability: "available",
+            usage: { type: "tool", executionToolName: "skill__execute" },
+          },
+        ],
+        truncated: false,
+      };
+    },
+    async read(request) {
+      return {
+        ref: {
+          providerId: "skills",
+          documentId: request.ref.documentId,
+        },
+        entry: {
+          id: "doc_1",
+          type: "skill",
+          source: "skill",
+          title: request.ref.documentId,
+          content: JSON.stringify({ inputContract: { item: "string" } }),
+          createdAt: 1,
+          provenance: "source",
+          freshness: "current",
+        },
+        references: [],
+        truncated: false,
+      };
+    },
+  };
+}
+
+function makeModel(
+  handler: (
+    request: ModelRequest,
+    signal: AbortSignal | undefined,
+    callIndex: number,
+  ) => Promise<Omit<ModelResponse, "metadata">>,
+): ModelProvider {
+  let calls = 0;
+  return {
+    id: "test-model-provider",
+    async generate(request, signal) {
+      calls += 1;
+      const result = await handler(request, signal, calls);
+      return {
+        ...result,
+        metadata: {
+          model: request.model,
+          providerId: "test-model-provider",
+          latencyMs: 1,
+        },
+      };
+    },
+  };
+}
+
+function makeManageTool(
+  onCall?: (op: string, payload: Record<string, unknown>) => {
+    status: "completed" | "failed";
+    content: string;
+  },
+): RegisteredTool {
+  return {
+    name: "skill__manage",
+    description: "Manage skills",
+    parameters: { type: "object" },
+    category: "capability",
+    executionMode: "immediate",
+    sideEffect: "external",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    async handler(args) {
+      const op = String(args.op ?? "");
+      const payload = (args.payload as Record<string, unknown>) ?? {};
+      if (onCall !== undefined) {
+        return onCall(op, payload);
+      }
+      if (op === "derive") {
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: BASE_REF } }),
+        };
+      }
+      if (op === "revise") {
+        return {
+          status: "completed",
+          content: JSON.stringify({ outcome: { ref: REVISED_REF } }),
+        };
+      }
+      if (op === "validate") {
+        // Real recordCandidateValidation returns status: "passed" | "failed".
+        return {
+          status: "completed",
+          content: JSON.stringify({
+            validation: { status: "passed", recorded: true },
+          }),
+        };
+      }
+      return { status: "completed", content: JSON.stringify({ ok: true }) };
+    },
+  };
+}
+
+async function waitForTerminal(
+  subagent: ReturnType<typeof createSkillAuthorSubagent>,
+  sessionId: string,
+  jobId: string,
+): Promise<SkillAuthorJobRecord> {
+  const deadline = Date.now() + 2_500;
+  while (Date.now() < deadline) {
+    const found = subagent
+      .readJobs(sessionId)
+      .find((item) => item.jobId === jobId);
+    if (found !== undefined && found.status !== "running") {
+      return found;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for job ${jobId}`);
+}
+
+describe("createSkillAuthorSubagent", () => {
+  it("runs derive + validate ('passed') asynchronously, serializes concurrent starts, and formats tail", async () => {
+    const completed: SkillAuthorJobRecord[] = [];
+    let releaseFirstCall!: () => void;
+    const firstCallGate = new Promise<void>((resolve) => {
+      releaseFirstCall = resolve;
+    });
+
+    const model = makeModel(async (_request, _signal, callIndex) => {
+      if (callIndex === 1) {
+        await firstCallGate;
+        return {
+          content: "",
+          toolCalls: [
+            { id: "c1", name: "capability__list", arguments: { query: "drop" } },
+            {
+              id: "c2",
+              name: "resource__read",
+              arguments: { documentId: "doc_drop", section: "inputContract" },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }
+      if (callIndex === 2) {
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c3",
+              name: "skill__manage",
+              arguments: { op: "derive", payload: { definition: {} } },
+            },
+            {
+              id: "c4",
+              name: "skill__manage",
+              arguments: { op: "validate", payload: { ref: BASE_REF } },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "c5",
+            name: "author__finish",
+            arguments: {
+              status: "completed",
+              summary: "Derived and validated inventory.batch_drop.",
+              inputHint: "{ items: string[] }",
+              trialSuggestion: "Run with one dirt item.",
+            },
+          },
+        ],
+        finishReason: "tool_calls",
+      };
+    });
+
+    let now = 10_000;
+    const subagent = createSkillAuthorSubagent({
+      model,
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      clock: () => {
+        now += 100;
+        return now;
+      },
+      generateId: () => "skauth_job_1",
+      onJobCompleted: (job) => completed.push(job),
+    });
+
+    // Two concurrent starts must be serialized so only one worker spawns.
+    const [first, second] = await Promise.all([
+      subagent.tool.handler(
+        {
+          mode: "derive",
+          intent: "Batch drop a list of item names",
+          targetSkills: ["inventory.drop"],
+          desiredSkillId: "inventory.batch_drop",
+        },
+        CONTEXT,
+      ),
+      subagent.tool.handler(
+        { mode: "derive", intent: "Duplicate concurrent start" },
+        CONTEXT,
+      ),
+    ]);
+    assert.equal(first.status, "completed");
+    assert.equal(second.status, "completed");
+    const firstBody = JSON.parse(first.content) as Record<string, unknown>;
+    const secondBody = JSON.parse(second.content) as Record<string, unknown>;
+    assert.equal(firstBody.status, "running");
+    assert.equal(firstBody.jobId, "skauth_job_1");
+    assert.equal(secondBody.status, "already_running");
+    assert.equal(secondBody.jobId, "skauth_job_1");
+
+    releaseFirstCall();
+    const terminal = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_job_1",
+    );
+    assert.equal(terminal.status, "completed");
+    assert.deepEqual(terminal.candidateRef, BASE_REF);
+    assert.equal(terminal.validationStatus, "passed");
+    assert.equal(completed.length, 1);
+
+    const listRes = await subagent.tool.handler({ operation: "list" }, CONTEXT);
+    assert.equal(listRes.status, "completed");
+    const listed = JSON.parse(listRes.content) as { jobs: SkillAuthorJobRecord[] };
+    assert.equal(listed.jobs.length, 1);
+
+    const statusRes = await subagent.tool.handler(
+      { operation: "status", jobId: "skauth_job_1" },
+      CONTEXT,
+    );
+    assert.equal(statusRes.status, "completed");
+    const statusBody = JSON.parse(statusRes.content) as {
+      job: SkillAuthorJobRecord;
+    };
+    assert.equal(statusBody.job.candidateRef?.skillId, "inventory.batch_drop");
+
+    const tail = formatSkillAuthorJobsTail(
+      subagent.readJobs(CONTEXT.sessionId),
+      now + 1_000,
+    );
+    assert.ok(tail !== undefined);
+    assert.match(tail, /skauth_job_1/);
+    assert.match(tail, /validation=passed/);
+    await subagent.dispose();
+  });
+
+  it("clears stale validationStatus after revise and rejects unvalidated author__finish completed claims", async () => {
+    const model = makeModel(async (_request, _signal, callIndex) => {
+      if (callIndex === 1) {
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "c1",
+              name: "skill__manage",
+              arguments: { op: "derive", payload: {} },
+            },
+            {
+              id: "c2",
+              name: "skill__manage",
+              arguments: { op: "validate", payload: { ref: BASE_REF } },
+            },
+            {
+              id: "c3",
+              name: "skill__manage",
+              arguments: { op: "revise", payload: { ref: BASE_REF } },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "c4",
+            name: "author__finish",
+            arguments: {
+              status: "completed",
+              summary: "Claiming completed without re-validating revised ref.",
+            },
+          },
+        ],
+        finishReason: "tool_calls",
+      };
+    });
+
+    const subagent = createSkillAuthorSubagent({
+      model,
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      generateId: () => "skauth_stale_val",
+    });
+
+    await subagent.tool.handler(
+      { mode: "revise", intent: "Revise without re-validating" },
+      CONTEXT,
+    );
+    const terminal = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_stale_val",
+    );
+    assert.equal(terminal.status, "failed");
+    assert.equal(terminal.errorCode, "validation_required");
+    assert.deepEqual(terminal.candidateRef, REVISED_REF);
+    assert.equal(terminal.validationStatus, undefined);
+    await subagent.dispose();
+  });
+
+  it("blocks all forbidden skill__manage ops and unknown tools fail-closed, and reconciles disconnected jobs", async () => {
+    const forbiddenOps = [
+      "publish",
+      "record_trial",
+      "record_usage",
+      "deprecate",
+      "disable",
+      "revoke",
+    ];
+    const observedToolResults: string[] = [];
+    const executedOps: string[] = [];
+    const model = makeModel(async (request, _signal, callIndex) => {
+      if (callIndex === 1) {
+        return {
+          content: "",
+          toolCalls: [
+            ...forbiddenOps.map((op, index) => ({
+              id: `f_${index}`,
+              name: "skill__manage",
+              arguments: { op, payload: { ref: BASE_REF } },
+            })),
+            { id: "u_1", name: "skill__execute", arguments: {} },
+          ],
+          finishReason: "tool_calls",
+        };
+      }
+      for (const message of request.messages) {
+        if (message.role === "tool") {
+          observedToolResults.push(String(message.content));
+        }
+      }
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "done",
+            name: "author__finish",
+            arguments: {
+              status: "cannot_complete",
+              summary: "Blocked by permissions.",
+            },
+          },
+        ],
+        finishReason: "tool_calls",
+      };
+    });
+
+    const store = createMemorySkillAuthorJobStore();
+    await store.save("session-key-1", [
+      {
+        jobId: "skauth_orphaned",
+        sessionId: "ses_old",
+        mode: "derive",
+        intent: "Old interrupted job",
+        targetSkills: [],
+        status: "running",
+        stage: "authoring",
+        createdAt: 1_000,
+        updatedAt: 1_000,
+        modelCalls: 1,
+        toolCalls: 1,
+      },
+    ]);
+
+    const subagent = createSkillAuthorSubagent({
+      model,
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool((op) => {
+        executedOps.push(op);
+        return { status: "completed", content: "{}" };
+      }),
+      principalKey: "agent-1",
+      store,
+      storeScopeKey: "session-key-1",
+      generateId: () => "skauth_perm",
+    });
+
+    const reconciled = await subagent.reconcileDisconnected(CONTEXT.sessionId);
+    assert.equal(reconciled[0]?.status, "disconnected");
+
+    await subagent.tool.handler(
+      { mode: "derive", intent: "Test permission denials" },
+      CONTEXT,
+    );
+    const terminal = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_perm",
+    );
+    assert.equal(terminal.status, "failed");
+    assert.equal(terminal.errorCode, "cannot_complete");
+    assert.deepEqual(executedOps, []);
+    assert.equal(observedToolResults.length, forbiddenOps.length + 1);
+    assert.ok(
+      observedToolResults
+        .slice(0, forbiddenOps.length)
+        .every((text) => text.includes("permission_denied")),
+    );
+    assert.ok(observedToolResults[forbiddenOps.length]?.includes("unknown_tool"));
+    await subagent.dispose();
+  });
+
+  it("handles retire_review, timeout, budget exhaustion, cancel, dispose, and input validation errors", async () => {
+    // 1. Input validation table
+    const idleSubagent = createSkillAuthorSubagent({
+      model: makeModel(async () => ({ content: "ok", finishReason: "stop" })),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+    });
+    const invalidCases: Array<{
+      readonly label: string;
+      readonly args: Record<string, unknown>;
+      readonly code: string;
+    }> = [
+      { label: "bad operation", args: { operation: "bogus" }, code: "invalid_input" },
+      { label: "missing mode", args: { intent: "x" }, code: "invalid_input" },
+      { label: "empty intent", args: { mode: "derive", intent: "  " }, code: "invalid_input" },
+      {
+        label: "bad targetSkills",
+        args: { mode: "derive", intent: "x", targetSkills: [""] },
+        code: "invalid_input",
+      },
+      { label: "status empty", args: { operation: "status" }, code: "not_found" },
+      { label: "cancel empty", args: { operation: "cancel" }, code: "not_found" },
+    ];
+    for (const tc of invalidCases) {
+      const res = await idleSubagent.tool.handler(tc.args, CONTEXT);
+      assert.equal(res.status, "failed", tc.label);
+      assert.ok(res.content.includes(tc.code), `${tc.label}: ${res.content}`);
+    }
+    await idleSubagent.dispose();
+    const afterDispose = await idleSubagent.tool.handler(
+      { operation: "list" },
+      CONTEXT,
+    );
+    assert.equal(afterDispose.status, "failed");
+    assert.ok(afterDispose.content.includes("unavailable"));
+
+    // 2. retire_review succeeds without candidateRef
+    const retireSubagent = createSkillAuthorSubagent({
+      model: makeModel(async () => ({
+        content: "",
+        toolCalls: [
+          {
+            id: "r1",
+            name: "author__finish",
+            arguments: { status: "completed", summary: "Safe to deprecate v1." },
+          },
+        ],
+        finishReason: "tool_calls",
+      })),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      generateId: () => "skauth_retire",
+    });
+    await retireSubagent.tool.handler(
+      { mode: "retire_review", intent: "Check retirement of v1" },
+      CONTEXT,
+    );
+    const retireDone = await waitForTerminal(
+      retireSubagent,
+      CONTEXT.sessionId,
+      "skauth_retire",
+    );
+    assert.equal(retireDone.status, "completed");
+    await retireSubagent.dispose();
+
+    // 3. Budget exhaustion (maxModelCalls & maxToolCalls) + incomplete_handoff
+    const budgetSubagent = createSkillAuthorSubagent({
+      model: makeModel(async (_req, _sig, idx) => ({
+        content: "",
+        toolCalls: [
+          { id: `b_${idx}`, name: "capability__list", arguments: {} },
+          { id: `b2_${idx}`, name: "capability__list", arguments: {} },
+        ],
+        finishReason: "tool_calls",
+      })),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      limits: { maxModelCalls: 1, maxToolCalls: 1 },
+      generateId: () => "skauth_budget",
+    });
+    await budgetSubagent.tool.handler(
+      { mode: "derive", intent: "Exhaust budget" },
+      CONTEXT,
+    );
+    const budgetDone = await waitForTerminal(
+      budgetSubagent,
+      CONTEXT.sessionId,
+      "skauth_budget",
+    );
+    assert.equal(budgetDone.status, "failed");
+    assert.equal(budgetDone.errorCode, "budget_exceeded");
+    await budgetSubagent.dispose();
+
+    // 4. Timeout (`maxDurationMs`)
+    const timeoutSubagent = createSkillAuthorSubagent({
+      model: makeModel(
+        (_req, signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(new Error("aborted")),
+            );
+          }),
+      ),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      limits: { maxDurationMs: 1_000 },
+      generateId: () => "skauth_timeout",
+    });
+    await timeoutSubagent.tool.handler(
+      { mode: "derive", intent: "Trigger timeout" },
+      CONTEXT,
+    );
+    const timeoutDone = await waitForTerminal(
+      timeoutSubagent,
+      CONTEXT.sessionId,
+      "skauth_timeout",
+    );
+    assert.equal(timeoutDone.status, "failed");
+    assert.equal(timeoutDone.errorCode, "timeout");
+    await timeoutSubagent.dispose();
+
+    // 5. Explicit cancel + invalid_state cancel on finished job
+    const cancelSubagent = createSkillAuthorSubagent({
+      model: makeModel(
+        (_req, signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(new Error("aborted")),
+            );
+          }),
+      ),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      generateId: () => "skauth_cancel",
+    });
+    await cancelSubagent.tool.handler(
+      { mode: "merge", intent: "Long merge" },
+      CONTEXT,
+    );
+    const cancelRes = await cancelSubagent.tool.handler(
+      { operation: "cancel", jobId: "skauth_cancel" },
+      CONTEXT,
+    );
+    assert.equal(cancelRes.status, "completed");
+    const cancelDone = await waitForTerminal(
+      cancelSubagent,
+      CONTEXT.sessionId,
+      "skauth_cancel",
+    );
+    assert.equal(cancelDone.status, "cancelled");
+    const cancelAgain = await cancelSubagent.tool.handler(
+      { operation: "cancel", jobId: "skauth_cancel" },
+      CONTEXT,
+    );
+    assert.equal(cancelAgain.status, "failed");
+    assert.ok(cancelAgain.content.includes("invalid_state"));
+    await cancelSubagent.dispose();
+  });
+
+  it("uses relaxed authoring defaults and recovers from finishReason='length' truncation up to 2 retries", async () => {
+    // 1. Truncated turn recovers on retry, preserves >6000-char tool output, and uses 12288 maxOutputTokens.
+    const seenMaxOutputTokens: number[] = [];
+    let largeResultDelivered = false;
+    const largePayload = JSON.stringify({
+      artifact: "x".repeat(9_500),
+      outcome: { ref: BASE_REF },
+    });
+    const recoverModel = makeModel(async (request, _signal, callIndex) => {
+      if (request.maxOutputTokens !== undefined) {
+        seenMaxOutputTokens.push(request.maxOutputTokens);
+      }
+      if (callIndex === 1) {
+        return {
+          content: "partial truncated output...",
+          finishReason: "length",
+        };
+      }
+      if (callIndex === 2) {
+        return {
+          content: "",
+          toolCalls: [
+            { id: "d1", name: "skill__manage", arguments: { op: "derive", payload: {} } },
+            { id: "v1", name: "skill__manage", arguments: { op: "validate", payload: { ref: BASE_REF } } },
+          ],
+          finishReason: "tool_calls",
+        };
+      }
+      largeResultDelivered = request.messages.some(
+        (m) => m.role === "tool" && String(m.content).length > 8_000,
+      );
+      return {
+        content: "",
+        toolCalls: [
+          {
+            id: "f1",
+            name: "author__finish",
+            arguments: {
+              status: "completed",
+              summary: "Recovered after length truncation.",
+              inputHint: "i".repeat(800),
+            },
+          },
+        ],
+        finishReason: "tool_calls",
+      };
+    });
+
+    const subagent = createSkillAuthorSubagent({
+      model: recoverModel,
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool((op) =>
+        op === "derive"
+          ? { status: "completed", content: largePayload }
+          : {
+              status: "completed",
+              content: JSON.stringify({ validation: { status: "passed" } }),
+            },
+      ),
+      principalKey: "agent-1",
+      generateId: () => "skauth_len_ok",
+    });
+
+    // 17 targetSkills rejected, 16 accepted
+    const tooMany = await subagent.tool.handler(
+      {
+        mode: "merge",
+        intent: "Merge many skills",
+        targetSkills: Array.from({ length: 17 }, (_, i) => `s.${i}`),
+      },
+      CONTEXT,
+    );
+    assert.equal(tooMany.status, "failed");
+    assert.ok(tooMany.content.includes("invalid_input"));
+
+    const started = await subagent.tool.handler(
+      {
+        mode: "merge",
+        intent: "a".repeat(3_500),
+        targetSkills: Array.from({ length: 16 }, (_, i) => `s.${i}`),
+      },
+      CONTEXT,
+    );
+    assert.equal(started.status, "completed");
+    const done = await waitForTerminal(subagent, CONTEXT.sessionId, "skauth_len_ok");
+    assert.equal(done.status, "completed");
+    assert.equal(done.modelCalls, 3);
+    assert.equal(done.intent.length, 3_500);
+    assert.equal(done.inputHint?.length, 800);
+    assert.equal(seenMaxOutputTokens[0], 12_288);
+    assert.equal(largeResultDelivered, true);
+    await subagent.dispose();
+
+    // 2. Repeated length truncation past MAX_LENGTH_RECOVERY_RETRIES fails with output_truncated.
+    const truncSubagent = createSkillAuthorSubagent({
+      model: makeModel(async () => ({
+        content: "cut off...",
+        finishReason: "length",
+      })),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      generateId: () => "skauth_len_fail",
+    });
+    await truncSubagent.tool.handler(
+      { mode: "derive", intent: "Repeatedly truncated" },
+      CONTEXT,
+    );
+    const failed = await waitForTerminal(
+      truncSubagent,
+      CONTEXT.sessionId,
+      "skauth_len_fail",
+    );
+    assert.equal(failed.status, "failed");
+    assert.equal(failed.errorCode, "output_truncated");
+    assert.equal(failed.modelCalls, 3); // 1 initial + 2 recovery retries
+    await truncSubagent.dispose();
+  });
+});

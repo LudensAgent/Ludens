@@ -74,6 +74,7 @@ function build(options: {
   readonly mode?: string;
   readonly driverStatus?: Record<string, unknown> | null;
   readonly workspaceValue?: unknown;
+  readonly skillAuthorJobs?: readonly Record<string, unknown>[];
   readonly stateLastError?: string;
   readonly limits?: Record<string, unknown>;
   readonly onSessionLive?: () => Promise<void>;
@@ -204,6 +205,9 @@ function build(options: {
     },
     async workspace() {
       return options.workspaceValue ?? null;
+    },
+    async skillAuthorJobs() {
+      return options.skillAuthorJobs ?? [];
     },
   } as unknown as SessionService;
   let driverStartCalls = 0;
@@ -1034,5 +1038,140 @@ describe("LLM trace routes", () => {
     assert.equal(stopRes.status, 200);
     assert.equal(harness.stopCalls(), 1);
     assert.equal(harness.driverStopCalls(), 2);
+  });
+
+  it("projects persisted skill author jobs, manage/author calls, and learning triggers", async () => {
+    const { handler } = build({
+      skillAuthorJobs: [
+        {
+          jobId: "skauth_1",
+          sessionId: "ses_1",
+          mode: "derive",
+          intent: "Batch drop items",
+          targetSkills: ["inventory.drop"],
+          desiredSkillId: "batch_drop",
+          status: "failed",
+          stage: "authoring",
+          createdAt: 1005,
+          updatedAt: 1020,
+          completedAt: 1020,
+          modelCalls: 2,
+          toolCalls: 3,
+          errorCode: "subagent_error",
+          errorMessage: "ENOENT reading E:\\LudensAgent\\secret\\file.json",
+        },
+      ],
+      runs: [
+        {
+          id: "run-learn-1",
+          turnId: "turn-learn-1",
+          reasoningMode: "deliberate",
+          status: "completed",
+          createdAt: 1000,
+          modelCallCount: 2,
+          toolCallCount: 1,
+        },
+        {
+          id: "run-plain-1",
+          turnId: "turn-plain-1",
+          reasoningMode: "fast",
+          status: "completed",
+          createdAt: 900,
+          modelCallCount: 1,
+          toolCallCount: 0,
+        },
+      ],
+      turns: [
+        {
+          id: "turn-learn-1",
+          trigger: {
+            type: "game_event",
+            event: "ludens.learning.opportunity",
+            payload: { summary: "{\"kind\":\"setback\",\"severity\":\"severe\"}" },
+          },
+        },
+        {
+          id: "turn-plain-1",
+          trigger: { type: "scheduled" },
+        },
+      ],
+      transcript: [
+        {
+          sequence: 1,
+          message: {
+            id: "m1",
+            role: "assistant",
+            createdAt: 1010,
+            content: "",
+            metadata: { runId: "run-learn-1", turnId: "turn-learn-1" },
+            toolCalls: [
+              {
+                id: "tc-author",
+                name: "skill__author",
+                arguments: {
+                  mode: "derive",
+                  intent: "Batch drop items",
+                  desiredSkillId: "batch_drop",
+                },
+              },
+              {
+                id: "tc-manage-fail",
+                name: "skill__manage",
+                arguments: {
+                  op: "publish",
+                  payload: { ref: "batch_drop" },
+                },
+              },
+            ],
+          },
+        },
+        {
+          sequence: 2,
+          message: {
+            id: "m2",
+            role: "tool",
+            toolCallId: "tc-author",
+            createdAt: 1011,
+            metadata: { toolResultStatus: "completed" },
+            content: JSON.stringify({ status: "running", jobId: "skauth_1" }),
+          },
+        },
+        {
+          sequence: 3,
+          message: {
+            id: "m3",
+            role: "tool",
+            toolCallId: "tc-manage-fail",
+            createdAt: 1012,
+            metadata: { toolResultStatus: "failed" },
+            content: "unexpected revision for candidate batch_drop",
+          },
+        },
+      ],
+    });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey/skill-activity");
+    const response = await route.handler(context(route.params, undefined));
+    assert.equal(response.status, 200);
+    const body = response.body as {
+      authorJobs: { jobId: string; errorMessage?: string }[];
+      manageCalls: { toolName: string; operation: string; targetSkill?: string; status: string }[];
+      learningTriggers: { runId: string; event: string; reasoningMode: string }[];
+    };
+    assert.equal(body.authorJobs.length, 1);
+    assert.equal(body.authorJobs[0]?.jobId, "skauth_1");
+    assert.ok(!body.authorJobs[0]?.errorMessage?.includes("E:\\LudensAgent"));
+    assert.equal(body.manageCalls.length, 2);
+    const authorCall = body.manageCalls.find((item) => item.toolName === "skill__author");
+    const manageCall = body.manageCalls.find((item) => item.toolName === "skill__manage");
+    assert.equal(authorCall?.operation, "derive");
+    assert.equal(authorCall?.targetSkill, "batch_drop");
+    assert.equal(authorCall?.status, "running");
+    assert.equal(manageCall?.operation, "publish");
+    assert.equal(manageCall?.targetSkill, "batch_drop");
+    assert.equal(manageCall?.status, "failed");
+    assert.equal(body.learningTriggers.length, 1);
+    assert.equal(body.learningTriggers[0]?.runId, "run-learn-1");
+    assert.equal(body.learningTriggers[0]?.event, "ludens.learning.opportunity");
+    assert.equal(body.learningTriggers[0]?.reasoningMode, "deliberate");
   });
 });

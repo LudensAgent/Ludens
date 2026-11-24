@@ -32,6 +32,11 @@ import type {
   SessionDetailView,
   SessionSpecView,
   SessionStateView,
+  SkillActivityResponse,
+  SkillAuthorJobView,
+  SkillLearningTriggerView,
+  SkillManageCallView,
+  SkillRefView,
   SkillSummaryView,
   StandingOrderView,
   StreamTicketResponse,
@@ -1395,6 +1400,137 @@ export function parseSkill(value: unknown, path = "skill"): SkillSummaryView {
               ),
             };
           }),
+  };
+}
+
+function parseSkillRefView(value: unknown, path: string): SkillRefView {
+  const entry = object(value, path);
+  return {
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    skillId: text(entry["skillId"], `${path}.skillId`),
+    version: text(entry["version"], `${path}.version`),
+    contentHash: text(entry["contentHash"], `${path}.contentHash`),
+  };
+}
+
+function parseSkillAuthorJob(value: unknown, path: string): SkillAuthorJobView {
+  const entry = object(value, path);
+  const desiredSkillId = optionalText(
+    entry["desiredSkillId"],
+    `${path}.desiredSkillId`
+  );
+  const validationStatus = optionalText(
+    entry["validationStatus"],
+    `${path}.validationStatus`
+  );
+  const summary = optionalText(entry["summary"], `${path}.summary`);
+  const inputHint = optionalText(entry["inputHint"], `${path}.inputHint`);
+  const trialSuggestion = optionalText(
+    entry["trialSuggestion"],
+    `${path}.trialSuggestion`
+  );
+  const errorCode = optionalText(entry["errorCode"], `${path}.errorCode`);
+  const errorMessage = optionalText(
+    entry["errorMessage"],
+    `${path}.errorMessage`
+  );
+  const sourceRunId = optionalText(entry["sourceRunId"], `${path}.sourceRunId`);
+  return {
+    jobId: text(entry["jobId"], `${path}.jobId`),
+    sessionId: text(entry["sessionId"], `${path}.sessionId`),
+    mode: text(entry["mode"], `${path}.mode`),
+    intent: text(entry["intent"], `${path}.intent`),
+    targetSkills: parseArray(
+      entry["targetSkills"],
+      `${path}.targetSkills`,
+      text
+    ),
+    ...(desiredSkillId === undefined ? {} : { desiredSkillId }),
+    status: text(entry["status"], `${path}.status`),
+    stage: text(entry["stage"], `${path}.stage`),
+    createdAt: number(entry["createdAt"], `${path}.createdAt`),
+    updatedAt: number(entry["updatedAt"], `${path}.updatedAt`),
+    ...(entry["completedAt"] === undefined
+      ? {}
+      : {
+          completedAt: number(entry["completedAt"], `${path}.completedAt`),
+        }),
+    modelCalls: number(entry["modelCalls"], `${path}.modelCalls`),
+    toolCalls: number(entry["toolCalls"], `${path}.toolCalls`),
+    ...(entry["candidateRef"] === undefined
+      ? {}
+      : {
+          candidateRef: parseSkillRefView(
+            entry["candidateRef"],
+            `${path}.candidateRef`
+          ),
+        }),
+    ...(validationStatus === undefined ? {} : { validationStatus }),
+    ...(summary === undefined ? {} : { summary }),
+    ...(inputHint === undefined ? {} : { inputHint }),
+    ...(trialSuggestion === undefined ? {} : { trialSuggestion }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    ...(sourceRunId === undefined ? {} : { sourceRunId }),
+  };
+}
+
+function parseSkillManageCall(
+  value: unknown,
+  path: string
+): SkillManageCallView {
+  const entry = object(value, path);
+  const runId = optionalText(entry["runId"], `${path}.runId`);
+  const turnId = optionalText(entry["turnId"], `${path}.turnId`);
+  const targetSkill = optionalText(entry["targetSkill"], `${path}.targetSkill`);
+  const summary = optionalText(entry["summary"], `${path}.summary`);
+  return {
+    callId: text(entry["callId"], `${path}.callId`),
+    ...(runId === undefined ? {} : { runId }),
+    ...(turnId === undefined ? {} : { turnId }),
+    at: number(entry["at"], `${path}.at`),
+    toolName: text(entry["toolName"], `${path}.toolName`),
+    operation: text(entry["operation"], `${path}.operation`),
+    ...(targetSkill === undefined ? {} : { targetSkill }),
+    status: text(entry["status"], `${path}.status`),
+    ...(summary === undefined ? {} : { summary }),
+  };
+}
+
+function parseSkillLearningTrigger(
+  value: unknown,
+  path: string
+): SkillLearningTriggerView {
+  const entry = object(value, path);
+  const summary = optionalText(entry["summary"], `${path}.summary`);
+  return {
+    runId: text(entry["runId"], `${path}.runId`),
+    at: number(entry["at"], `${path}.at`),
+    event: text(entry["event"], `${path}.event`),
+    reasoningMode: text(entry["reasoningMode"], `${path}.reasoningMode`),
+    status: text(entry["status"], `${path}.status`),
+    ...(summary === undefined ? {} : { summary }),
+  };
+}
+
+export function parseSkillActivity(value: unknown): SkillActivityResponse {
+  const entry = object(value, "skillActivity");
+  return {
+    authorJobs: parseArray(
+      entry["authorJobs"],
+      "skillActivity.authorJobs",
+      parseSkillAuthorJob
+    ),
+    manageCalls: parseArray(
+      entry["manageCalls"],
+      "skillActivity.manageCalls",
+      parseSkillManageCall
+    ),
+    learningTriggers: parseArray(
+      entry["learningTriggers"],
+      "skillActivity.learningTriggers",
+      parseSkillLearningTrigger
+    ),
   };
 }
 
