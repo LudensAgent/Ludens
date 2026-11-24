@@ -51,6 +51,7 @@ import {
 import {
   mergeWorkingContextFocus,
   resolveParentProject,
+  resolveSuspendedStages,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
@@ -5810,6 +5811,11 @@ export function createMindRuntimeInst(
               input.sessionId,
               active
             );
+            const suspendedStages = await resolveSuspendedStages(
+              composition.workspace.store,
+              input.sessionId,
+              active.workspaceId
+            );
             let extraFacts: Partial<WorkspaceRuntimeFacts> | undefined;
             if (composition.workspace.readRuntimeFacts !== undefined) {
               try {
@@ -5823,12 +5829,24 @@ export function createMindRuntimeInst(
             const mergedRuntimeFacts: WorkspaceRuntimeFacts | undefined =
               latestWorkspaceRuntimeFacts === undefined &&
               parentProject === undefined &&
+              suspendedStages.length === 0 &&
               extraFacts === undefined
                 ? undefined
                 : {
                     ...extraFacts,
                     ...latestWorkspaceRuntimeFacts,
                     ...(parentProject === undefined ? {} : { parentProject }),
+                    ...(suspendedStages.length === 0
+                      ? {}
+                      : {
+                          suspendedStages,
+                          ...(composition.workspace.limits.maxSuspendedStages === undefined
+                            ? {}
+                            : {
+                                maxSuspendedStages:
+                                  composition.workspace.limits.maxSuspendedStages,
+                              }),
+                        }),
                   };
             return mergeWorkingContextFocus(
               base,

@@ -270,4 +270,112 @@ describe("createGoalProgressTracker", () => {
     tracker.recordRun({ workspace: null, hasToolCalls: true, at: 8 * 60_000 });
     assert.equal(tracker.snapshot(8 * 60_000), undefined);
   });
+
+  it("tracks activeStageRuns and detects unfinished stage-switching thrashing within the default 30-run window while exempting survival_urgent and blocked stages", () => {
+    const tracker = createGoalProgressTracker({
+      sessionKey: "session-switch",
+      thrashingSwitchesThreshold: 3,
+      signalCooldownRuns: 4,
+      escalationCooldownRuns: 8,
+    });
+
+    const stage = (id: string, overrides: Partial<WorkingContext> = {}) =>
+      workspace({
+        workspaceId: id,
+        checklist: [{ id: "chk_1", text: "Do step", status: "pending", updatedAt: 1_000 }],
+        ...overrides,
+      });
+
+    // Run 1 on stage A.
+    tracker.recordRun({ workspace: stage("ws_a"), hasToolCalls: true, at: 1_000 });
+    assert.equal(tracker.runtimeFacts(2_000)?.activeStageRuns, 1);
+    assert.equal(tracker.runtimeFacts(2_000)?.recentUnfinishedSwitches, 0);
+
+    // Run 2: survival_urgent switch to stage B does NOT count toward thrashing.
+    tracker.recordRun({
+      workspace: stage("ws_b", { switchKind: "survival_urgent" }),
+      hasToolCalls: true,
+      at: 3_000,
+    });
+    assert.equal(tracker.runtimeFacts(4_000)?.activeStageRuns, 1);
+    assert.equal(tracker.runtimeFacts(4_000)?.recentUnfinishedSwitches, 0);
+
+    // Run 3: switch #1 (reprioritize) -> ws_c.
+    tracker.recordRun({
+      workspace: stage("ws_c", { switchKind: "reprioritize" }),
+      hasToolCalls: true,
+      at: 5_000,
+    });
+    assert.equal(tracker.runtimeFacts(6_000)?.recentUnfinishedSwitches, 1);
+    assert.equal(tracker.consumeEscalation(), false);
+
+    // Run 4: switch #2 (prerequisite) -> ws_d.
+    tracker.recordRun({
+      workspace: stage("ws_d", { switchKind: "prerequisite" }),
+      hasToolCalls: true,
+      at: 7_000,
+    });
+    assert.equal(tracker.runtimeFacts(8_000)?.recentUnfinishedSwitches, 2);
+    assert.equal(tracker.consumeEscalation(), false);
+
+    // Run 5: switch #3 -> ws_e hits thrashing threshold (3 switches within 30 runs).
+    tracker.recordRun({
+      workspace: stage("ws_e", { switchKind: "reprioritize" }),
+      hasToolCalls: true,
+      at: 9_000,
+    });
+    assert.equal(tracker.runtimeFacts(10_000)?.recentUnfinishedSwitches, 3);
+    assert.equal(tracker.runtimeFacts(10_000)?.switchWindowRuns, 30);
+    assert.equal(tracker.consumeEscalation(), true);
+    const sig = tracker.signal(10_000);
+    assert.ok(sig !== undefined);
+    const parsed = JSON.parse(sig.summary) as Record<string, unknown>;
+    assert.equal(parsed.fact, "goal_switching_thrashing");
+    assert.equal(parsed.recentUnfinishedSwitches, 3);
+    assert.equal(parsed.switchWindowRuns, 30);
+
+    // Switching away from an all-blocked stage does NOT add to thrashing count.
+    const blockedStage = stage("ws_e", {
+      checklist: [{ id: "chk_1", text: "Blocked step", status: "blocked", updatedAt: 11_000 }],
+    });
+    tracker.recordRun({ workspace: blockedStage, hasToolCalls: true, at: 11_000 });
+    tracker.recordRun({
+      workspace: stage("ws_f", { switchKind: "blocked" }),
+      hasToolCalls: true,
+      at: 12_000,
+    });
+    assert.equal(tracker.runtimeFacts(12_500)?.recentUnfinishedSwitches, 3);
+
+    // Advancing 20 more runs on ws_f keeps old switches inside the 30-run window;
+    // 10 additional runs (30 total) expire them cleanly out of the 30-run window.
+    for (let i = 0; i < 20; i += 1) {
+      tracker.recordRun({
+        workspace: stage("ws_f"),
+        hasToolCalls: true,
+        at: 13_000 + i * 1_000,
+      });
+    }
+    assert.equal(tracker.runtimeFacts(33_000)?.recentUnfinishedSwitches, 3);
+    for (let i = 20; i < 30; i += 1) {
+      tracker.recordRun({
+        workspace: stage("ws_f"),
+        hasToolCalls: true,
+        at: 13_000 + i * 1_000,
+      });
+    }
+    assert.equal(tracker.runtimeFacts(50_000)?.recentUnfinishedSwitches, 0);
+
+    // Project workspaces keep activeStageRuns at 0 and switching away from a project never counts as an unfinished stage switch.
+    const proj = workspace({
+      workspaceId: "ws_proj",
+      horizon: "project",
+      checklist: undefined,
+      milestones: [{ id: "ms_1", title: "Milestone 1", status: "pending", updatedAt: 41_000 }],
+    });
+    tracker.recordRun({ workspace: proj, hasToolCalls: true, at: 41_000 });
+    assert.equal(tracker.runtimeFacts(42_000)?.activeStageRuns, 0);
+    tracker.recordRun({ workspace: stage("ws_g"), hasToolCalls: true, at: 43_000 });
+    assert.equal(tracker.runtimeFacts(44_000)?.activeStageRuns, 1);
+    assert.equal(tracker.runtimeFacts(44_000)?.recentUnfinishedSwitches, 0);
+  });
 });

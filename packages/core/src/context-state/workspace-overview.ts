@@ -6,6 +6,7 @@ import {
   type WorkingContext,
   type WorkingContextLimits,
   type WorkingContextStore,
+  type WorkingContextSummary,
 } from "@ludens/core/context-state/workspace-types.ts";
 
 const MAX_OVERVIEW_FINDINGS = 4;
@@ -18,6 +19,9 @@ export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
 const PROGRESS_FACT_RUN_THRESHOLD = 6;
 const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
+const COMMITMENT_DWELL_HINT_RUNS = 3;
+const SWITCH_FACT_MIN_COUNT = 2;
+const DEFAULT_SWITCH_WINDOW_RUNS = 20;
 
 function milestoneStatusGlyph(
   status: NonNullable<WorkingContext["milestones"]>[number]["status"]
@@ -48,12 +52,43 @@ export interface WorkspaceRuntimeFacts {
   readonly currentPosition?: readonly [number, number, number];
   /** Linked or active open long-horizon project workspace, rendered as a compact header. */
   readonly parentProject?: WorkingContext;
+  /** Compact list of currently suspended non-project stage workspaces for this session. */
+  readonly suspendedStages?: readonly WorkingContextSummary[];
+  /** Configured maximum number of simultaneously suspended stage workspaces. */
+  readonly maxSuspendedStages?: number;
   /** Online-adjusted wall clock timestamp (ms) used for progress/detour age facts. */
   readonly onlineNowMs?: number;
   /** Consecutive runs with tool activity since last checklist or milestone completion. */
   readonly runsSinceLastProgress?: number;
   /** Online duration (ms) that the active detour has remained open. */
   readonly detourOnlineMs?: number;
+  /** Number of active runs spent on the currently active stage workspace. */
+  readonly activeStageRuns?: number;
+  /** Count of unfinished non-blocked stage switches observed in the recent sliding window. */
+  readonly recentUnfinishedSwitches?: number;
+  /** Sliding window size in runs for `recentUnfinishedSwitches`. */
+  readonly switchWindowRuns?: number;
+}
+
+/**
+ * Resolves compact summaries of currently suspended stage workspaces so the
+ * Agent can see paused work without losing focus on the active stage.
+ */
+export async function resolveSuspendedStages(
+  store: WorkingContextStore,
+  sessionId: SessionId,
+  activeWorkspaceId?: string,
+  limit = DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!
+): Promise<readonly WorkingContextSummary[]> {
+  const listed = await store.list(sessionId, { limit: 32 });
+  return listed
+    .filter(
+      (entry) =>
+        entry.lifecycle === "suspended" &&
+        entry.horizon !== "project" &&
+        entry.workspaceId !== activeWorkspaceId
+    )
+    .slice(0, limit);
 }
 
 /**
@@ -88,7 +123,10 @@ export async function resolveParentProject(
   return loaded !== null && loaded.lifecycle === "open" ? loaded : undefined;
 }
 
-function renderProjectHeaderLines(project: WorkingContext): string[] {
+function renderProjectHeaderLines(
+  project: WorkingContext,
+  backgroundOnly = false
+): string[] {
   const heading = truncateOverviewText(
     project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
     120
@@ -101,10 +139,13 @@ function renderProjectHeaderLines(project: WorkingContext): string[] {
     milestones.length > 0
       ? ` (milestones ${doneCount}/${milestones.length} done)`
       : "";
+  const label = backgroundOnly
+    ? `Long-horizon project (background) ${project.workspaceId}`
+    : `Long-horizon project ${project.workspaceId}`;
   const lines = [
-    `Long-horizon project ${project.workspaceId} (rev ${project.revision}, ${project.lifecycle}): ${heading}${progressSuffix}`,
+    `${label} (rev ${project.revision}, ${project.lifecycle}): ${heading}${progressSuffix}`,
   ];
-  if (milestones.length > 0) {
+  if (!backgroundOnly && milestones.length > 0) {
     const compact = milestones
       .slice(0, 5)
       .map(
@@ -349,12 +390,6 @@ export function renderWorkingContextOverview(
   runtimeFacts?: WorkspaceRuntimeFacts
 ): string {
   const lines: string[] = [];
-  if (
-    runtimeFacts?.parentProject !== undefined &&
-    runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
-  ) {
-    lines.push(...renderProjectHeaderLines(runtimeFacts.parentProject));
-  }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
   const parentTag =
@@ -369,6 +404,23 @@ export function renderWorkingContextOverview(
   }
   if (workspace.goal !== undefined && workspace.goal.length > 0) {
     lines.push(`Goal: ${workspace.goal}`);
+  }
+  if (
+    workspace.switchKind !== undefined ||
+    workspace.exitCriterion !== undefined ||
+    workspace.resumeWorkspaceId !== undefined
+  ) {
+    const parts: string[] = [];
+    if (workspace.switchKind !== undefined) {
+      parts.push(`mode=${workspace.switchKind}`);
+    }
+    if (workspace.exitCriterion !== undefined) {
+      parts.push(`exit when: ${truncateOverviewText(workspace.exitCriterion, MAX_OVERVIEW_LINE_CHARS)}`);
+    }
+    if (workspace.resumeWorkspaceId !== undefined) {
+      parts.push(`resume after exit: ${workspace.resumeWorkspaceId}`);
+    }
+    lines.push(`Stage scope: ${parts.join(" | ")}`);
   }
   if (workspace.detour !== undefined) {
     const resume =
@@ -591,6 +643,70 @@ export function renderWorkingContextOverview(
     for (const item of workspace.uncertainties.slice(0, 4)) {
       lines.push(`- ${truncateOverviewText(item, MAX_OVERVIEW_LINE_CHARS)}`);
     }
+  }
+  if (
+    workspace.horizon !== "project" &&
+    runtimeFacts?.activeStageRuns !== undefined &&
+    runtimeFacts.activeStageRuns > 0 &&
+    runtimeFacts.activeStageRuns < COMMITMENT_DWELL_HINT_RUNS
+  ) {
+    const activeItems = (workspace.checklist ?? []).filter(
+      (item) => item.status !== "dropped"
+    );
+    const doneItems = activeItems.filter((item) => item.status === "done").length;
+    const pendingItems = activeItems.filter((item) => item.status === "pending").length;
+    if (doneItems === 0 && pendingItems > 0) {
+      lines.push(
+        `Commitment fact: active stage has run ${runtimeFacts.activeStageRuns} run(s) with 0 completed steps.`
+      );
+    }
+  }
+  if (
+    runtimeFacts?.recentUnfinishedSwitches !== undefined &&
+    runtimeFacts.recentUnfinishedSwitches >= SWITCH_FACT_MIN_COUNT
+  ) {
+    const windowRuns = runtimeFacts.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
+    lines.push(
+      `Goal switching fact: ${runtimeFacts.recentUnfinishedSwitches} unfinished stage switch(es) in the last ${windowRuns} run(s).`
+    );
+  }
+  if (
+    runtimeFacts?.suspendedStages !== undefined &&
+    runtimeFacts.suspendedStages.length > 0
+  ) {
+    const maxSuspended =
+      runtimeFacts.maxSuspendedStages ??
+      limits.maxSuspendedStages ??
+      DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!;
+    lines.push(
+      `Suspended stages (${runtimeFacts.suspendedStages.length}/${maxSuspended}):`
+    );
+    for (const suspended of runtimeFacts.suspendedStages.slice(0, maxSuspended)) {
+      const label = truncateOverviewText(
+        suspended.goal ?? suspended.summary ?? suspended.taskRef ?? "(untitled)",
+        80
+      );
+      const progress =
+        suspended.checklistTotal !== undefined && suspended.checklistTotal > 0
+          ? ` (${suspended.checklistDone ?? 0}/${suspended.checklistTotal} done)`
+          : "";
+      lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
+    }
+  }
+  if (
+    runtimeFacts?.parentProject !== undefined &&
+    runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
+  ) {
+    const isPreemptiveSideStage =
+      workspace.horizon !== "project" &&
+      (workspace.switchKind !== undefined ||
+        workspace.resumeWorkspaceId !== undefined);
+    lines.push(
+      ...renderProjectHeaderLines(
+        runtimeFacts.parentProject,
+        isPreemptiveSideStage
+      )
+    );
   }
   lines.push(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`

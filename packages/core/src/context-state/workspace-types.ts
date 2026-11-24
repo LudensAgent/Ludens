@@ -23,6 +23,12 @@ export type WorkingContextLifecycle = "open" | "suspended" | "closed";
 
 export type WorkingContextHorizon = "project" | "stage";
 
+export type WorkingContextSwitchKind =
+  | "survival_urgent"
+  | "prerequisite"
+  | "blocked"
+  | "reprioritize";
+
 export type WorkingContextChecklistStatus =
   | "pending"
   | "done"
@@ -175,6 +181,13 @@ export interface WorkingContext {
   summaryRevision?: number;
   summaryUpdatedAt?: number;
   goal?: string;
+  /** Verifiable completion/exit condition for a stage workspace. */
+  exitCriterion?: string;
+  /** Categorized reason when this stage preempted or switched from another stage. */
+  switchKind?: WorkingContextSwitchKind;
+  switchReason?: string;
+  /** Previously active stage workspace auto-suspended when switching into this stage. */
+  resumeWorkspaceId?: string;
   milestones?: WorkingContextMilestone[];
   checklist?: WorkingContextChecklistItem[];
   currentMethod?: string;
@@ -212,6 +225,10 @@ export interface WorkingContextSummary {
   horizon?: WorkingContextHorizon;
   parentWorkspaceId?: string;
   goal?: string;
+  exitCriterion?: string;
+  resumeWorkspaceId?: string;
+  checklistDone?: number;
+  checklistTotal?: number;
   lifecycle: WorkingContextLifecycle;
   revision: number;
   summary: string;
@@ -238,6 +255,9 @@ export interface CreateWorkingContextInput {
   parentWorkspaceId?: string;
   summary?: string;
   goal?: string;
+  exitCriterion?: string;
+  switchKind?: WorkingContextSwitchKind;
+  switchReason?: string;
   milestones?: Array<string | WorkingContextMilestoneInput>;
   checklist?: string[];
   currentMethod?: string;
@@ -246,6 +266,13 @@ export interface CreateWorkingContextInput {
 
   /** Defaults to true. A newly created workspace becomes the active one. */
   select?: boolean;
+}
+
+export interface SelectWorkingContextOptions {
+  readonly switchKind?: WorkingContextSwitchKind;
+  readonly switchReason?: string;
+  /** When true, reopens a suspended target workspace to lifecycle "open" in the same step. */
+  readonly reopen?: boolean;
 }
 
 export interface UpdateWorkingContextInput {
@@ -260,6 +287,9 @@ export interface UpdateWorkingContextInput {
   lifecycle?: "open" | "suspended";
   parentWorkspaceId?: string | null;
   goal?: string;
+  exitCriterion?: string;
+  switchKind?: WorkingContextSwitchKind;
+  switchReason?: string;
   currentMethod?: string;
   /** Required when changing goal with unfinished checklist items or dropping an unfinished item/milestone. */
   revisionReason?: string;
@@ -286,6 +316,9 @@ export interface SetWorkingContextLifecycleInput {
   expectedRevision: number;
   operationId: string;
   lifecycle: "suspended" | "closed";
+  switchKind?: WorkingContextSwitchKind;
+  switchReason?: string;
+  revisionReason?: string;
 }
 
 export interface ListWorkingContextsOptions {
@@ -314,7 +347,8 @@ export interface WorkingContextStore {
   ): Promise<WorkingContext>;
   select(
     sessionId: SessionId,
-    workspaceId: string
+    workspaceId: string,
+    options?: SelectWorkingContextOptions
   ): Promise<WorkingContext>;
   getActive(sessionId: SessionId): Promise<WorkingContext | null>;
 
@@ -352,6 +386,7 @@ export interface WorkingContextStore {
 
 export interface WorkingContextLimits {
   maxWorkspacesPerSession: number;
+  maxSuspendedStages?: number;
   maxFindings: number;
   maxConstraints: number;
   maxUncertainties: number;
@@ -374,6 +409,7 @@ export interface WorkingContextLimits {
 
 export const DEFAULT_WORKING_CONTEXT_LIMITS: WorkingContextLimits = {
   maxWorkspacesPerSession: 32,
+  maxSuspendedStages: 3,
   maxFindings: 64,
   maxConstraints: 32,
   maxUncertainties: 32,

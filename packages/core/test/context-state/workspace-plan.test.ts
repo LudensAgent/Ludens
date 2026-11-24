@@ -8,6 +8,7 @@ import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   renderWorkingContextOverview,
   resolveParentProject,
+  resolveSuspendedStages,
 } from "@ludens/core/context-state";
 import type { ToolCallContext } from "@ludens/core/tools";
 
@@ -541,6 +542,7 @@ test("dual-horizon project + linked stage workspaces, milestoneOps, stale summar
     goal: "Prepare mine",
     currentMethod: "Chop birch logs for charcoal",
     summary: "Initial plan",
+    select: false,
   });
   assert.equal(withOldMethod.currentMethodRevision, 1);
   assert.doesNotMatch(renderWorkingContextOverview(withOldMethod), /Current method \(stale:/);
@@ -595,4 +597,254 @@ test("dual-horizon project + linked stage workspaces, milestoneOps, stale summar
       assert.doesNotMatch(rendered, /Current method \(stale:/, tc.label);
     }
   }
+});
+
+test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic preemption, and rebalanced overview", async () => {
+  let now = 5_000_000;
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: () => now,
+  });
+  const tools = createWorkspaceTools({
+    store,
+    limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+  });
+  const tool = tools.find((entry) => entry.name === "context__workspace");
+  assert.ok(tool);
+  const callCtx = (id: string): ToolCallContext => ({
+    sessionId: "ses_switch_test",
+    turnId: "turn_switch",
+    runId: "run_switch",
+    toolCallId: id,
+    signal: new AbortController().signal,
+  });
+
+  // Create background long-horizon project and an active mining stage with pending steps.
+  const project = await store.create({
+    sessionId: "ses_switch_test",
+    horizon: "project",
+    goal: "Main line: mine iron -> diamonds -> nether -> dragon",
+    milestones: ["Iron gear", "Diamond pickaxe", "Nether portal"],
+    select: false,
+  });
+  const miningStage = await store.create({
+    sessionId: "ses_switch_test",
+    horizon: "stage",
+    parentWorkspaceId: project.workspaceId,
+    goal: "Mine iron ore underground",
+    checklist: ["Dig to y=16", "Collect 12 raw iron"],
+  });
+
+  // 1. Commitment gate: creating a new active stage while current stage has pending steps requires switchKind, switchReason, and exitCriterion.
+  const missingGate = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "stage",
+      goal: "Build a wheat farm",
+      checklist: ["Till 12 dirt", "Plant seeds"],
+    },
+    callCtx("tc_sw_gate_fail")
+  );
+  assert.equal(missingGate.status, "failed");
+
+  // 2. Valid preemptive switch atomically suspends miningStage and records resumeWorkspaceId.
+  now += 10_000;
+  const farmRes = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "stage",
+      parentWorkspaceId: project.workspaceId,
+      goal: "Build a 5x5 wheat farm for reliable food",
+      checklist: ["Clear grass near water", "Till 12 blocks and plant wheat"],
+      switchKind: "prerequisite",
+      switchReason: "Low food reserves prevent safe deep mining",
+      exitCriterion: "12 wheat planted and 16 food items stored",
+    },
+    callCtx("tc_sw_farm")
+  );
+  assert.equal(farmRes.status, "completed");
+  const farmReceipt = JSON.parse(farmRes.content) as Record<string, unknown>;
+  assert.equal(farmReceipt.switchKind, "prerequisite");
+  assert.equal(farmReceipt.switchReason, "Low food reserves prevent safe deep mining");
+  assert.equal(farmReceipt.exitCriterion, "12 wheat planted and 16 food items stored");
+  assert.equal(farmReceipt.resumeWorkspaceId, miningStage.workspaceId);
+  const farmActive = await store.getActive("ses_switch_test");
+  assert.ok(farmActive !== null);
+  assert.equal(farmActive.switchKind, "prerequisite");
+  assert.equal(farmActive.exitCriterion, "12 wheat planted and 16 food items stored");
+  assert.equal(farmActive.resumeWorkspaceId, miningStage.workspaceId);
+
+  const suspendedMining = await store.get("ses_switch_test", miningStage.workspaceId);
+  assert.equal(suspendedMining?.lifecycle, "suspended");
+
+  // 3. Rebalanced overview puts active farm stage FIRST, shows Stage scope, suspended stage list, commitment/switch facts,
+  //    and collapses main-quest project into a single bottom background line (no milestone expansion pulling attention away).
+  const suspendedStages = await resolveSuspendedStages(
+    store,
+    "ses_switch_test",
+    farmActive.workspaceId
+  );
+  assert.equal(suspendedStages.length, 1);
+  const overview = renderWorkingContextOverview(
+    farmActive,
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    {
+      parentProject: project,
+      suspendedStages,
+      maxSuspendedStages: DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages,
+      activeStageRuns: 1,
+      recentUnfinishedSwitches: 2,
+      switchWindowRuns: 20,
+    }
+  );
+  const wsIndex = overview.indexOf(`Workspace ${farmActive.workspaceId}`);
+  const projectIndex = overview.indexOf(`Long-horizon project (background) ${project.workspaceId}`);
+  assert.ok(wsIndex >= 0 && projectIndex > wsIndex, "active stage must appear before background project");
+  assert.match(overview, /Stage scope: mode=prerequisite \| exit when: 12 wheat planted and 16 food items stored \| resume after exit:/);
+  assert.match(overview, /Commitment fact: active stage has run 1 run\(s\) with 0 completed steps/);
+  assert.match(overview, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
+  assert.match(overview, /Suspended stages \(1\/3\):/);
+  assert.doesNotMatch(overview, /\[ \] ms_1: Iron gear/);
+
+  // 4. Fill up to 3 suspended stages, then verify a 4th suspended stage is rejected with suspended_stage_limit_reached.
+  const stage3 = await store.create({
+    sessionId: "ses_switch_test",
+    horizon: "stage",
+    goal: "Fence animal pen",
+    checklist: ["Craft fences"],
+    switchKind: "reprioritize",
+    switchReason: "Found cows nearby",
+    exitCriterion: "4 cows enclosed",
+  });
+  const stage4 = await store.create({
+    sessionId: "ses_switch_test",
+    horizon: "stage",
+    goal: "Build bridge across river",
+    checklist: ["Place slabs"],
+    switchKind: "reprioritize",
+    switchReason: "Shorten return route",
+    exitCriterion: "Bridge spans river",
+  });
+  assert.equal((await resolveSuspendedStages(store, "ses_switch_test", stage4.workspaceId)).length, 3);
+
+  await assert.rejects(
+    store.create({
+      sessionId: "ses_switch_test",
+      horizon: "stage",
+      goal: "Dig boat canal",
+      checklist: ["Dig trench"],
+      switchKind: "reprioritize",
+      switchReason: "Another side project",
+      exitCriterion: "Canal connects pond",
+    }),
+    (error: unknown) =>
+      error instanceof Error &&
+      "code" in error &&
+      (error as { code?: string }).code === "suspended_stage_limit_reached"
+  );
+
+  // 5. select away from unfinished stage without switchKind/switchReason fails; with reopen:true swaps into suspended stage cleanly without exceeding the 3-slot cap.
+  await assert.rejects(
+    store.select("ses_switch_test", miningStage.workspaceId),
+    /switching away from an unfinished stage requires switchKind and switchReason/
+  );
+  const resumedMining = await store.select("ses_switch_test", miningStage.workspaceId, {
+    switchKind: "reprioritize",
+    switchReason: "Resuming suspended mining stage",
+    reopen: true,
+  });
+  assert.equal(resumedMining.lifecycle, "open");
+  assert.equal((await store.get("ses_switch_test", stage4.workspaceId))?.lifecycle, "suspended");
+  assert.equal((await store.get("ses_switch_test", stage3.workspaceId))?.lifecycle, "suspended");
+
+  // 6. Suspending an unfinished stage via setLifecycle or update requires switchReason or revisionReason, and enforces the 3-slot cap.
+  await assert.rejects(
+    store.setLifecycle({
+      sessionId: "ses_switch_test",
+      workspaceId: resumedMining.workspaceId,
+      expectedRevision: resumedMining.revision,
+      operationId: "tc_sw_susp_no_reason",
+      lifecycle: "suspended",
+    }),
+    /suspending an unfinished stage requires switchReason or revisionReason/
+  );
+  await assert.rejects(
+    store.update({
+      sessionId: "ses_switch_test",
+      workspaceId: resumedMining.workspaceId,
+      expectedRevision: resumedMining.revision,
+      operationId: "tc_sw_upd_susp_no_reason",
+      lifecycle: "suspended",
+    }),
+    /suspending an unfinished stage requires switchReason or revisionReason/
+  );
+  // Already at 3 suspended stages -> suspending resumedMining via update or tool fails with suspended_stage_limit_reached.
+  await assert.rejects(
+    store.update({
+      sessionId: "ses_switch_test",
+      workspaceId: resumedMining.workspaceId,
+      expectedRevision: resumedMining.revision,
+      operationId: "tc_sw_upd_susp_cap",
+      lifecycle: "suspended",
+      switchReason: "Pause mining",
+    }),
+    (error: unknown) =>
+      error instanceof Error &&
+      "code" in error &&
+      (error as { code?: string }).code === "suspended_stage_limit_reached"
+  );
+
+  // 7. Boundary validation on select: non-boolean reopen and oversized switchReason are rejected;
+  //    selecting the parent project workspace does NOT auto-suspend the active stage.
+  await assert.rejects(
+    store.select("ses_switch_test", stage3.workspaceId, {
+      reopen: "yes" as unknown as boolean,
+    }),
+    /reopen must be a boolean/
+  );
+  await assert.rejects(
+    store.select("ses_switch_test", stage3.workspaceId, {
+      switchKind: "reprioritize",
+      switchReason: "x".repeat(241),
+    }),
+    (error: unknown) =>
+      error instanceof Error &&
+      "code" in error &&
+      (error as { code?: string }).code === "budget_exceeded"
+  );
+  await store.select("ses_switch_test", project.workspaceId);
+  assert.equal((await store.get("ses_switch_test", resumedMining.workspaceId))?.lifecycle, "open");
+
+  // 8. Tool-level select (with reopen:true) and suspend with switchReason work cleanly once a slot is freed.
+  const closeStage3 = await tool!.handler(
+    {
+      operation: "close",
+      workspaceId: stage3.workspaceId,
+      expectedRevision: (await store.get("ses_switch_test", stage3.workspaceId))!.revision,
+    },
+    callCtx("tc_sw_close_s3")
+  );
+  assert.equal(closeStage3.status, "completed");
+  const selectBack = await tool!.handler(
+    {
+      operation: "select",
+      workspaceId: resumedMining.workspaceId,
+      reopen: true,
+    },
+    callCtx("tc_sw_sel_back")
+  );
+  assert.equal(selectBack.status, "completed");
+  const suspendResumed = await tool!.handler(
+    {
+      operation: "suspend",
+      workspaceId: resumedMining.workspaceId,
+      expectedRevision: (await store.get("ses_switch_test", resumedMining.workspaceId))!.revision,
+      switchKind: "reprioritize",
+      switchReason: "Done inspecting mining stage for now",
+    },
+    callCtx("tc_sw_susp_ok")
+  );
+  assert.equal(suspendResumed.status, "completed");
+  const suspReceipt = JSON.parse(suspendResumed.content) as Record<string, unknown>;
+  assert.equal(suspReceipt.switchReason, "Done inspecting mining stage for now");
 });

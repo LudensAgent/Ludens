@@ -17,6 +17,7 @@ import {
   type WorkingContextMilestoneOp,
   type WorkingContextNeedInput,
   type WorkingContextStore,
+  type WorkingContextSwitchKind,
 } from "@ludens/core/context-state/workspace-types.ts";
 import { WorkingContextError } from "@ludens/core/context-state/workspace-errors.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
@@ -263,6 +264,25 @@ function optionalHorizon(
   return value;
 }
 
+function optionalSwitchKind(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextSwitchKind | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (
+    value !== "survival_urgent" &&
+    value !== "prerequisite" &&
+    value !== "blocked" &&
+    value !== "reprioritize"
+  ) {
+    throw invalid(
+      `${key} must be survival_urgent, prerequisite, blocked, or reprioritize`
+    );
+  }
+  return value;
+}
+
 function optionalMilestones(
   args: Record<string, unknown>,
   key: string
@@ -426,12 +446,35 @@ function workspaceParameters(
         description:
           "For create: defaults to true. Pass false when creating a background project workspace without switching away from your current active stage.",
       },
+      reopen: {
+        type: "boolean",
+        description:
+          "For select: when true, also reopens a suspended workspace to lifecycle 'open' in one step.",
+      },
       summary: { type: "string", maxLength: limits.maxSummaryChars },
       goal: {
         type: "string",
         maxLength: 240,
         description:
           "One focused current-stage objective or project outcome (use horizon:'project' for a multi-stage initiative with milestones, or horizon:'stage' for one focused stage).",
+      },
+      exitCriterion: {
+        type: "string",
+        maxLength: 240,
+        description:
+          "Verifiable completion/exit condition for a stage workspace (required when creating a stage that switches away from an unfinished active stage).",
+      },
+      switchKind: {
+        type: "string",
+        enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
+        description:
+          "Categorized reason when switching away from an unfinished active stage via create/select/suspend.",
+      },
+      switchReason: {
+        type: "string",
+        maxLength: 240,
+        description:
+          "Brief explanation required when switching away from or suspending an unfinished active stage.",
       },
       milestones: {
         type: "array",
@@ -637,6 +680,10 @@ interface WorkspaceWriteReceipt {
   readonly parentWorkspaceId?: string;
   readonly taskRef?: string;
   readonly goal?: string;
+  readonly exitCriterion?: string;
+  readonly switchKind?: WorkingContext["switchKind"];
+  readonly switchReason?: string;
+  readonly resumeWorkspaceId?: string;
   readonly milestoneIds?: readonly string[];
   readonly milestoneProgress?: string;
   readonly checklistIds?: readonly string[];
@@ -679,6 +726,18 @@ function workspaceWriteReceipt(
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
     ...(workspace.taskRef === undefined ? {} : { taskRef: workspace.taskRef }),
     ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(workspace.exitCriterion === undefined
+      ? {}
+      : { exitCriterion: workspace.exitCriterion }),
+    ...(workspace.switchKind === undefined
+      ? {}
+      : { switchKind: workspace.switchKind }),
+    ...(workspace.switchReason === undefined
+      ? {}
+      : { switchReason: workspace.switchReason }),
+    ...(workspace.resumeWorkspaceId === undefined
+      ? {}
+      : { resumeWorkspaceId: workspace.resumeWorkspaceId }),
     ...(milestones.length === 0
       ? {}
       : {
@@ -747,6 +806,9 @@ export function createWorkspaceTools(
                       })();
               const summary = optionalString(args, "summary");
               const goal = optionalString(args, "goal");
+              const exitCriterion = optionalString(args, "exitCriterion");
+              const switchKind = optionalSwitchKind(args, "switchKind");
+              const switchReason = optionalString(args, "switchReason");
               const milestones = optionalMilestones(args, "milestones");
               const checklist = optionalStringArray(args, "checklist");
               const currentMethod = optionalString(args, "currentMethod");
@@ -762,6 +824,9 @@ export function createWorkspaceTools(
                 ...(select === undefined ? {} : { select }),
                 ...(summary === undefined ? {} : { summary }),
                 ...(goal === undefined ? {} : { goal }),
+                ...(exitCriterion === undefined ? {} : { exitCriterion }),
+                ...(switchKind === undefined ? {} : { switchKind }),
+                ...(switchReason === undefined ? {} : { switchReason }),
                 ...(milestones === undefined ? {} : { milestones }),
                 ...(checklist === undefined ? {} : { checklist }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
@@ -779,9 +844,28 @@ export function createWorkspaceTools(
               );
             }
             case "select": {
+              const switchKind = optionalSwitchKind(args, "switchKind");
+              const switchReason = optionalString(args, "switchReason");
+              const reopen =
+                args.reopen === undefined
+                  ? undefined
+                  : typeof args.reopen === "boolean"
+                    ? args.reopen
+                    : (() => {
+                        throw invalid("reopen must be a boolean");
+                      })();
               const workspace = await store.select(
                 context.sessionId,
-                requiredString(args, "workspaceId")
+                requiredString(args, "workspaceId"),
+                switchKind === undefined &&
+                  switchReason === undefined &&
+                  reopen === undefined
+                  ? undefined
+                  : {
+                      ...(switchKind === undefined ? {} : { switchKind }),
+                      ...(switchReason === undefined ? {} : { switchReason }),
+                      ...(reopen === undefined ? {} : { reopen }),
+                    }
               );
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
@@ -836,6 +920,9 @@ export function createWorkspaceTools(
                     ? null
                     : requiredString(args, "parentWorkspaceId");
               const goal = optionalString(args, "goal");
+              const exitCriterion = optionalString(args, "exitCriterion");
+              const switchKind = optionalSwitchKind(args, "switchKind");
+              const switchReason = optionalString(args, "switchReason");
               const currentMethod = optionalString(args, "currentMethod");
               const revisionReason = optionalString(args, "revisionReason");
               const milestoneOps = optionalMilestoneOps(args, "milestoneOps");
@@ -897,6 +984,9 @@ export function createWorkspaceTools(
                 summary !== undefined ||
                 parentWorkspaceId !== undefined ||
                 goal !== undefined ||
+                exitCriterion !== undefined ||
+                switchKind !== undefined ||
+                switchReason !== undefined ||
                 currentMethod !== undefined ||
                 milestoneOps !== undefined ||
                 checklistOps !== undefined ||
@@ -927,6 +1017,9 @@ export function createWorkspaceTools(
                   ? {}
                   : { parentWorkspaceId }),
                 ...(goal === undefined ? {} : { goal }),
+                ...(exitCriterion === undefined ? {} : { exitCriterion }),
+                ...(switchKind === undefined ? {} : { switchKind }),
+                ...(switchReason === undefined ? {} : { switchReason }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
                 ...(milestoneOps === undefined ? {} : { milestoneOps }),
@@ -978,12 +1071,18 @@ export function createWorkspaceTools(
               if (expectedRevision === undefined) {
                 throw invalid("expectedRevision is required");
               }
+              const switchKind = optionalSwitchKind(args, "switchKind");
+              const switchReason = optionalString(args, "switchReason");
+              const revisionReason = optionalString(args, "revisionReason");
               const workspace = await store.setLifecycle({
                 sessionId: context.sessionId,
                 workspaceId,
                 expectedRevision,
                 operationId: context.toolCallId,
                 lifecycle: operation === "suspend" ? "suspended" : "closed",
+                ...(switchKind === undefined ? {} : { switchKind }),
+                ...(switchReason === undefined ? {} : { switchReason }),
+                ...(revisionReason === undefined ? {} : { revisionReason }),
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
@@ -1039,8 +1138,9 @@ export function createContextManagementPackage(): ToolPackageInput {
         "context__workspace manages persistent task workspaces whose long-horizon project header, active stage goal, milestones/checklist, detour, anchors, needs, constraints, and findings stay visible in the ephemeral runtime tail without breaking prompt prefix cache.",
         "Dual-horizon planning: use horizon:'project' with milestones for a multi-stage initiative (pinned as a compact header above active stages), and scope each stage workspace to one focused current-stage objective or project slice (linked via parentWorkspaceId) with 3-6 near-term verifiable checklist outcomes; close the workspace when that stage finishes and advance the project milestone.",
         "update requires workspaceId and expectedRevision. Use milestoneOps (add, activate, mark_done, defer, drop) and checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished items or dropping an unfinished item/milestone requires revisionReason.",
-        "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or project; clearDetour when resuming.",
-        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal. Write operations return a compact receipt; keep summary brief and update or clear stale summaries so old notes never contradict live observations.",
+        "For brief (<5 min) single-step side-trips (resupply, repair, shelter), record anchors and use setDetour (with resumeAnchorId); clearDetour when resuming.",
+        "For multi-step prerequisite or side stages, create a focused horizon:'stage' workspace with switchKind ('survival_urgent'|'prerequisite'|'blocked'|'reprioritize'), switchReason, and a verifiable exitCriterion — this automatically suspends your current unfinished stage (up to 3 suspended stages) and records resumeWorkspaceId so you can close the side stage when done and select the suspended stage (with reopen:true) to resume cleanly without losing progress.",
+        "select switches the active workspace (pass reopen:true to reopen a suspended stage in one step); read inspects the full workspace; suspend/close change lifecycle without completing a goal. Switching away from an unfinished stage requires switchKind + switchReason; avoid rapid back-and-forth stage switching.",
         "context__commit stages structured findings and constraints with evidence ranges and coverage. A revision_conflict means another update won; read the current revision and retry.",
       ].join("\n"),
       documents: [],

@@ -3,6 +3,7 @@ export type WorkingContextErrorCode =
   | "workspace_not_found"
   | "no_active_workspace"
   | "workspace_closed"
+  | "suspended_stage_limit_reached"
   | "revision_conflict"
   | "budget_exceeded"
   | "workspace_corrupt"
