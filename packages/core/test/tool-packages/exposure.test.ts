@@ -231,11 +231,11 @@ test("exposure navigation mentions only management tools that are visible", () =
   });
   assert.match(
     withUnloaded.guidance ?? "",
-    /Unloaded packages: spatial-blueprint \(spatial-blueprint tools\)\./
+    /Unloaded: spatial-blueprint\./
   );
   assert.doesNotMatch(
     withUnloaded.guidance ?? "",
-    /Unloaded packages:.*active-pkg/
+    /Unloaded:.*active-pkg/
   );
 
   const hiddenDiscover = createToolExposureSnapshot({
@@ -247,7 +247,7 @@ test("exposure navigation mentions only management tools that are visible", () =
     activePackageIds: [],
     revision: 0,
   });
-  assert.doesNotMatch(hiddenDiscover.guidance ?? "", /Unloaded packages:/);
+  assert.doesNotMatch(hiddenDiscover.guidance ?? "", /Unloaded:/);
 
   const none = createToolExposureSnapshot({
     registry: registryWith(["resident__tool"]),

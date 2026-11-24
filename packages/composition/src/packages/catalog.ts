@@ -8,6 +8,7 @@
  * catalog: adding a module is a deployment change plus restart.
  */
 
+import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
 import type { GameAdapterModule } from "@ludens/composition/adapter-module";
 import {
   createPackageLoader,
@@ -23,6 +24,7 @@ import type {
 export interface CatalogAdapterPackage {
   readonly module: GameAdapterModule;
   readonly manifest: GamePackageManifest;
+  readonly contracts: readonly ContractDefinition[];
   readonly packageId: string;
   readonly packageVersion: string;
   readonly adapterId: string;
@@ -158,6 +160,7 @@ export async function createAdapterCatalog(
     const entry: CatalogAdapterPackage = Object.freeze({
       module,
       manifest: plan.manifest,
+      contracts: Object.freeze(plan.contracts.map((c) => c.definition)),
       packageId: plan.packageId,
       packageVersion: plan.packageVersion,
       adapterId: plan.adapterId,

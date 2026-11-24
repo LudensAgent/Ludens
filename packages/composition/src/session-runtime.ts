@@ -904,6 +904,16 @@ export async function createSessionRuntime(
       "an explicit enabled namespace scope is required"
     );
   }
+  const liveSkillRefsByKey = new Map<string, SkillRef>();
+  let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
+  const indexLiveSkillRef = (ref: SkillRef): void => {
+    liveSkillRefsByKey.set(`${ref.namespace}/${ref.skillId}`, ref);
+    resolveInstalledSkillImpl = buildInstalledSkillResolver([
+      ...liveSkillRefsByKey.values(),
+    ]);
+  };
+  const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
+    resolveInstalledSkillImpl(handle);
   const skills = createSkillLayer({
     registry: input.stores.registry,
     namespaces: allowedNamespaces,
@@ -913,12 +923,12 @@ export async function createSessionRuntime(
       ? {}
       : { gameVersion: actualGameVersion }),
     executionBindings,
+    onSkillRefMutated: indexLiveSkillRef,
     clock,
   });
   // Index unambiguous active Skills once at runtime startup so readable names
   // (e.g. `move.descend`, `move.travel_to`, `block.mine`) stay resolvable
   // across restarts without pre-populating the bounded active-handles signal.
-  const installedSkillRefs: SkillRef[] = [];
   {
     let cursor: string | undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
@@ -934,14 +944,19 @@ export async function createSessionRuntime(
         const isActiveRelease =
           item.release !== null && item.release.status === "active";
         if (isActiveBase || isActiveRelease) {
-          installedSkillRefs.push(item.ref);
+          liveSkillRefsByKey.set(
+            `${item.ref.namespace}/${item.ref.skillId}`,
+            item.ref
+          );
         }
       }
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
+    resolveInstalledSkillImpl = buildInstalledSkillResolver([
+      ...liveSkillRefsByKey.values(),
+    ]);
   }
-  const resolveInstalledSkill = buildInstalledSkillResolver(installedSkillRefs);
   const cognition = await createCognitionLayer({
     dataDir: input.stores.dataDir,
     profileId: input.profileId,
@@ -1170,7 +1185,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your active goal, checklist (3-6 short near-term steps), currentMethod, reusable anchors ([{label, location, note?}]), declared needs ([{resource, quantity, note?}]), and temporary detours visible in the runtime context tail without breaking prompt cache. Scope each workspace to ONE focused current-stage objective or project (never a multi-stage or whole-run roadmap copied from long-term identity): call operation:\"create\" for the current stage, update incrementally via operation:\"update\" (workspaceId + expectedRevision) with checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) and anchors/needs, and call operation:\"close\" when that stage finishes before creating a fresh workspace for the next stage. Keep summary brief—do not copy live state-snapshot coordinates or inventory into it; write ops return compact receipts (use operation:\"read\" for the full document). For side-trips, record your frontier in anchors and call setDetour (with resumeAnchorId) instead of overwriting your goal; call clearDetour when resuming. For multi-cell layouts, leveling pads, plots, enclosures, or 3D structures, load \"spatial-blueprint\" via system_tools__load for blueprint__design and blueprint__plan.",
+        "context__workspace keeps your active goal, checklist of 3 to 6 short steps, currentMethod, anchors, needs, and detours visible in the runtime tail without breaking prompt cache. Scope each workspace to one current stage objective: create for the stage, update incrementally with workspaceId, expectedRevision, checklistOps (add, mark_done, mark_blocked, reopen, drop), anchors, or needs, and close when the stage finishes. Keep summary brief without copying live coordinates or inventory; write ops return compact receipts and read returns the full document. For side trips record your frontier in anchors and call setDetour with resumeAnchorId, then clearDetour when resuming. For multi cell layouts, leveling pads, plots, enclosures, or 3D structures load spatial-blueprint via system_tools__load for blueprint__design and blueprint__plan.",
       documents: [],
     },
     documents: [],
