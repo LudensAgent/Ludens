@@ -37,6 +37,16 @@ import type {
   StreamTicketResponse,
   TimeIntervalView,
   TranscriptEntryView,
+  VoxelBoundsView,
+  VoxelCellEvidenceView,
+  VoxelCellView,
+  VoxelChunkTileView,
+  VoxelDatabaseSummaryView,
+  VoxelFactMarkerView,
+  VoxelRegionDataView,
+  VoxelRegionQueryView,
+  VoxelScopeSummaryView,
+  VoxelVec3View,
   WorldStateView,
   WorkingContextView,
 } from "@ludens/control-plane/api-types";
@@ -1620,5 +1630,242 @@ export function parseTicket(value: unknown): StreamTicketResponse {
     ticket: text(entry["ticket"], "ticket.ticket"),
     expiresAt: number(entry["expiresAt"], "ticket.expiresAt"),
     sessions: parseArray(entry["sessions"], "ticket.sessions", text),
+  };
+}
+
+function parseVoxelVec3(value: unknown, path: string): VoxelVec3View {
+  const entry = object(value, path);
+  return {
+    x: number(entry["x"], `${path}.x`),
+    y: number(entry["y"], `${path}.y`),
+    z: number(entry["z"], `${path}.z`),
+  };
+}
+
+function parseVoxelBounds(value: unknown, path: string): VoxelBoundsView {
+  const entry = object(value, path);
+  return {
+    minX: number(entry["minX"], `${path}.minX`),
+    maxX: number(entry["maxX"], `${path}.maxX`),
+    minY: number(entry["minY"], `${path}.minY`),
+    maxY: number(entry["maxY"], `${path}.maxY`),
+    minZ: number(entry["minZ"], `${path}.minZ`),
+    maxZ: number(entry["maxZ"], `${path}.maxZ`),
+  };
+}
+
+function parseVoxelChunkTile(value: unknown, path: string): VoxelChunkTileView {
+  const entry = object(value, path);
+  return {
+    cx: number(entry["cx"], `${path}.cx`),
+    cz: number(entry["cz"], `${path}.cz`),
+    sections: number(entry["sections"], `${path}.sections`),
+    observedCells: number(entry["observedCells"], `${path}.observedCells`),
+  };
+}
+
+function parseVoxelScopeSummary(
+  value: unknown,
+  path: string
+): VoxelScopeSummaryView {
+  const entry = object(value, path);
+  return {
+    worldId: text(entry["worldId"], `${path}.worldId`),
+    dimension: text(entry["dimension"], `${path}.dimension`),
+    sections: number(entry["sections"], `${path}.sections`),
+    observedCells: number(entry["observedCells"], `${path}.observedCells`),
+    bounds: parseVoxelBounds(entry["bounds"], `${path}.bounds`),
+    suggestedCenter: parseVoxelVec3(
+      entry["suggestedCenter"],
+      `${path}.suggestedCenter`
+    ),
+    chunks: parseArray(entry["chunks"], `${path}.chunks`, parseVoxelChunkTile),
+  };
+}
+
+export function parseVoxelDatabaseSummary(
+  value: unknown
+): VoxelDatabaseSummaryView {
+  const entry = object(value, "voxelSummary");
+  return {
+    fileName: text(entry["fileName"], "voxelSummary.fileName"),
+    fileBytes: number(entry["fileBytes"], "voxelSummary.fileBytes"),
+    schemaVersion: number(entry["schemaVersion"], "voxelSummary.schemaVersion"),
+    scopes: parseArray(
+      entry["scopes"],
+      "voxelSummary.scopes",
+      parseVoxelScopeSummary
+    ),
+  };
+}
+
+function parseVoxelCellEvidence(
+  value: unknown,
+  path: string
+): VoxelCellEvidenceView {
+  const entry = object(value, path);
+  return {
+    stateComplete: boolean(entry["stateComplete"], `${path}.stateComplete`),
+    evidence: oneOf(entry["evidence"], `${path}.evidence`, [
+      "seen",
+      "contact",
+      "confirmed_effect",
+    ] as const),
+    observedAt: number(entry["observedAt"], `${path}.observedAt`),
+    ...(entry["observedWorldTick"] === undefined
+      ? {}
+      : {
+          observedWorldTick: number(
+            entry["observedWorldTick"],
+            `${path}.observedWorldTick`
+          ),
+        }),
+    source: oneOf(entry["source"], `${path}.source`, [
+      "vision",
+      "agent_action",
+      "local_rescan",
+    ] as const),
+    sessionId: text(entry["sessionId"], `${path}.sessionId`),
+    ...(entry["originObservationId"] === undefined
+      ? {}
+      : {
+          originObservationId: number(
+            entry["originObservationId"],
+            `${path}.originObservationId`
+          ),
+        }),
+    sequence: number(entry["sequence"], `${path}.sequence`),
+    ...(entry["actionId"] === undefined
+      ? {}
+      : { actionId: text(entry["actionId"], `${path}.actionId`) }),
+    revision: number(entry["revision"], `${path}.revision`),
+    freshness: oneOf(entry["freshness"], `${path}.freshness`, [
+      "FRESH",
+      "STALE",
+    ] as const),
+    ...(entry["staleReason"] === undefined
+      ? {}
+      : {
+          staleReason: oneOf(entry["staleReason"], `${path}.staleReason`, [
+            "unloaded",
+            "observation_gap",
+            "expired",
+            "pending_effect",
+            "conflict",
+          ] as const),
+        }),
+    validUntil: number(entry["validUntil"], `${path}.validUntil`),
+  };
+}
+
+function parseVoxelCell(value: unknown, path: string): VoxelCellView {
+  const entry = object(value, path);
+  return {
+    x: number(entry["x"], `${path}.x`),
+    y: number(entry["y"], `${path}.y`),
+    z: number(entry["z"], `${path}.z`),
+    state: text(entry["state"], `${path}.state`),
+    observedAt: number(entry["observedAt"], `${path}.observedAt`),
+    source: text(entry["source"], `${path}.source`),
+    evidence: text(entry["evidence"], `${path}.evidence`),
+    stateComplete: boolean(entry["stateComplete"], `${path}.stateComplete`),
+    freshness: text(entry["freshness"], `${path}.freshness`),
+    ...(entry["staleReason"] === undefined
+      ? {}
+      : { staleReason: text(entry["staleReason"], `${path}.staleReason`) }),
+    sessionId: text(entry["sessionId"], `${path}.sessionId`),
+    traversed: boolean(entry["traversed"], `${path}.traversed`),
+    modified: boolean(entry["modified"], `${path}.modified`),
+    risk: boolean(entry["risk"], `${path}.risk`),
+    ...(entry["snapshotEvidence"] === undefined
+      ? {}
+      : {
+          snapshotEvidence: parseVoxelCellEvidence(
+            entry["snapshotEvidence"],
+            `${path}.snapshotEvidence`
+          ),
+        }),
+  };
+}
+
+function parseVoxelFactMarker(
+  value: unknown,
+  path: string
+): VoxelFactMarkerView {
+  const entry = object(value, path);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    type: oneOf(entry["type"], `${path}.type`, [
+      "resource",
+      "container",
+      "portal",
+      "place",
+    ] as const),
+    kind: text(entry["kind"], `${path}.kind`),
+    label: text(entry["label"], `${path}.label`),
+    worldId: text(entry["worldId"], `${path}.worldId`),
+    dimension: text(entry["dimension"], `${path}.dimension`),
+    pos: parseVoxelVec3(entry["pos"], `${path}.pos`),
+    locationKind: oneOf(entry["locationKind"], `${path}.locationKind`, [
+      "exact",
+      "area",
+    ] as const),
+    ...(entry["radius"] === undefined
+      ? {}
+      : { radius: number(entry["radius"], `${path}.radius`) }),
+    observedAt: number(entry["observedAt"], `${path}.observedAt`),
+    source: text(entry["source"], `${path}.source`),
+    gone: boolean(entry["gone"], `${path}.gone`),
+    data: parseRecord(entry["data"], `${path}.data`),
+  };
+}
+
+function parseVoxelRegionQuery(
+  value: unknown,
+  path: string
+): VoxelRegionQueryView {
+  const entry = object(value, path);
+  return {
+    worldId: text(entry["worldId"], `${path}.worldId`),
+    dimension: text(entry["dimension"], `${path}.dimension`),
+    bounds: parseVoxelBounds(entry["bounds"], `${path}.bounds`),
+    ...(entry["limitPreset"] === undefined
+      ? {}
+      : {
+          limitPreset: oneOf(entry["limitPreset"], `${path}.limitPreset`, [
+            "standard",
+            "expanded",
+          ] as const),
+        }),
+  };
+}
+
+export function parseVoxelRegionData(value: unknown): VoxelRegionDataView {
+  const entry = object(value, "voxelRegion");
+  const stats = object(entry["stats"], "voxelRegion.stats");
+  return {
+    query: parseVoxelRegionQuery(entry["query"], "voxelRegion.query"),
+    bounds: parseVoxelBounds(entry["bounds"], "voxelRegion.bounds"),
+    cells: parseArray(entry["cells"], "voxelRegion.cells", parseVoxelCell),
+    markers: parseArray(
+      entry["markers"],
+      "voxelRegion.markers",
+      parseVoxelFactMarker
+    ),
+    stats: {
+      sections: number(stats["sections"], "voxelRegion.stats.sections"),
+      observedCells: number(
+        stats["observedCells"],
+        "voxelRegion.stats.observedCells"
+      ),
+      airCells: number(stats["airCells"], "voxelRegion.stats.airCells"),
+      solidCells: number(stats["solidCells"], "voxelRegion.stats.solidCells"),
+      staleCells: number(stats["staleCells"], "voxelRegion.stats.staleCells"),
+      latestObservedAt: nullable(
+        stats["latestObservedAt"],
+        "voxelRegion.stats.latestObservedAt",
+        number
+      ),
+    },
   };
 }

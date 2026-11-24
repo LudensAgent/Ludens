@@ -24,6 +24,20 @@ describe("resolveView", () => {
     { name: "profile detail", hash: "#/profiles/new", view: { page: "profiles", id: "new" } },
     { name: "models", hash: "#/models", view: { page: "models" } },
     { name: "audit", hash: "#/audit", view: { page: "audit" } },
+    { name: "voxel atlas", hash: "#/voxel-atlas", view: { page: "voxel-atlas" } },
+    {
+      name: "voxel atlas with session",
+      hash: "#/voxel-atlas?session=alpha",
+      view: { page: "voxel-atlas", sessionKey: "alpha" },
+    },
+    {
+      name: "voxel atlas with encoded session",
+      hash: "#/voxel-atlas?session=a%20b",
+      view: { page: "voxel-atlas", sessionKey: "a b" },
+    },
+    { name: "voxel atlas rejects extra segment", hash: "#/voxel-atlas/alpha", view: { page: "missing" } },
+    { name: "voxel atlas rejects slash in session", hash: "#/voxel-atlas?session=a%2Fb", view: { page: "missing" } },
+    { name: "voxel atlas rejects blank session", hash: "#/voxel-atlas?session=%20", view: { page: "missing" } },
     { name: "encoded id", hash: "#/profiles/a%20b", view: { page: "profiles", id: "a b" } },
     { name: "login", hash: "#/login", view: { page: "login" } },
     {
@@ -60,6 +74,8 @@ describe("isProtectedHash", () => {
   it("accepts console routes and rejects login/missing", () => {
     expect(isProtectedHash("#/overview")).toBe(true);
     expect(isProtectedHash("#/sessions/alpha")).toBe(true);
+    expect(isProtectedHash("#/voxel-atlas")).toBe(true);
+    expect(isProtectedHash("#/voxel-atlas?session=alpha")).toBe(true);
     expect(isProtectedHash("#/login")).toBe(false);
     expect(isProtectedHash("#/missing")).toBe(false);
     expect(isProtectedHash("#/adapters/a/b")).toBe(false);

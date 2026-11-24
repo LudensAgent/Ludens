@@ -163,6 +163,74 @@ export const worldSample = {
   summary: "",
 };
 
+export const voxelSummarySample = {
+  fileName: "alpha · spatial.sqlite",
+  fileBytes: 4096,
+  schemaVersion: 2,
+  scopes: [
+    {
+      worldId: "world",
+      dimension: "overworld",
+      sections: 1,
+      observedCells: 2,
+      bounds: { minX: 0, maxX: 15, minY: 64, maxY: 79, minZ: 0, maxZ: 15 },
+      suggestedCenter: { x: 8, y: 72, z: 8 },
+      chunks: [{ cx: 0, cz: 0, sections: 1, observedCells: 2 }],
+    },
+  ],
+};
+
+export const voxelRegionSample = {
+  query: {
+    worldId: "world",
+    dimension: "overworld",
+    bounds: { minX: -16, maxX: 32, minY: 64, maxY: 79, minZ: -16, maxZ: 32 },
+    limitPreset: "expanded" as const,
+  },
+  bounds: { minX: -16, maxX: 32, minY: 64, maxY: 79, minZ: -16, maxZ: 32 },
+  cells: [
+    {
+      x: 1,
+      y: 64,
+      z: 2,
+      state: "minecraft:stone",
+      observedAt: 1_700_000_000_000,
+      source: "vision",
+      evidence: "seen",
+      stateComplete: true,
+      freshness: "FRESH",
+      sessionId: "sess-1",
+      traversed: false,
+      modified: false,
+      risk: false,
+    },
+  ],
+  markers: [
+    {
+      id: "res-1",
+      type: "resource" as const,
+      kind: "ore",
+      label: "iron_ore",
+      worldId: "world",
+      dimension: "overworld",
+      pos: { x: 2, y: 64, z: 3 },
+      locationKind: "exact" as const,
+      observedAt: 1_700_000_000_000,
+      source: "scan",
+      gone: false,
+      data: { id: "res-1", label: "iron_ore" },
+    },
+  ],
+  stats: {
+    sections: 1,
+    observedCells: 1,
+    airCells: 0,
+    solidCells: 1,
+    staleCells: 0,
+    latestObservedAt: 1_700_000_000_000,
+  },
+};
+
 export function sampleBodyFor(url: string, method: string): unknown {
   const path = url.split("?", 2)[0] ?? "";
   if (path.endsWith("/api/v1/health")) return healthSample;
@@ -221,6 +289,8 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/executions")) return { items: [] };
   if (path.endsWith("/skills")) return { items: [] };
   if (path.endsWith("/reflexes")) return { items: [] };
+  if (path.endsWith("/voxel-map/summary")) return voxelSummarySample;
+  if (path.endsWith("/voxel-map/region")) return voxelRegionSample;
   if (/\/sessions\/[^/]+\/llm-traces$/.test(path)) {
     return { items: [llmTraceSummarySample] };
   }

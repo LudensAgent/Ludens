@@ -33,6 +33,12 @@ import {
   pageInput,
   requiredString,
 } from "@ludens/control-plane/route-utils";
+import {
+  readSessionVoxelRegion,
+  readSessionVoxelSummary,
+  resolveSessionVoxelDbPath,
+  VoxelMapReaderError,
+} from "@ludens/control-plane/voxel-map-reader";
 
 export interface SessionRoutesOptions {
   readonly service: SessionService;
@@ -90,6 +96,44 @@ function reasonText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0
     ? value
     : undefined;
+}
+
+function requiredIntegerParam(
+  params: URLSearchParams,
+  name: string
+): number {
+  const raw = params.get(name);
+  if (raw === null || !/^-?\d+$/.test(raw.trim())) {
+    throw new HttpError(
+      400,
+      "invalid_input",
+      `query parameter ${name} must be an integer`
+    );
+  }
+  const value = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(value)) {
+    throw new HttpError(
+      400,
+      "invalid_input",
+      `query parameter ${name} must be a safe integer`
+    );
+  }
+  return value;
+}
+
+function requiredStringParam(
+  params: URLSearchParams,
+  name: string
+): string {
+  const raw = params.get(name);
+  if (raw === null || raw.trim().length === 0) {
+    throw new HttpError(
+      400,
+      "invalid_input",
+      `query parameter ${name} must be a non-empty string`
+    );
+  }
+  return raw;
 }
 
 export function createSessionRoutes(
@@ -905,6 +949,97 @@ export function createSessionRoutes(
             pageInput(context.url)
           ),
         };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/voxel-map/summary`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        const entry = catalog.get(state.packageId);
+        if (entry === undefined) {
+          throw new HttpError(
+            404,
+            "package_not_found",
+            "the Session package is no longer in the catalog"
+          );
+        }
+        try {
+          const dbPath = resolveSessionVoxelDbPath(
+            dataDir,
+            entry.adapterId,
+            state.sessionKey
+          );
+          const summary = await readSessionVoxelSummary(
+            dbPath,
+            `${state.sessionKey} · spatial.sqlite`
+          );
+          return { status: 200, body: summary };
+        } catch (error) {
+          if (error instanceof VoxelMapReaderError) {
+            throw error.toHttpError();
+          }
+          throw error;
+        }
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/voxel-map/region`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        const entry = catalog.get(state.packageId);
+        if (entry === undefined) {
+          throw new HttpError(
+            404,
+            "package_not_found",
+            "the Session package is no longer in the catalog"
+          );
+        }
+        const params = context.url.searchParams;
+        const worldId = requiredStringParam(params, "worldId");
+        const dimension = requiredStringParam(params, "dimension");
+        const bounds = {
+          minX: requiredIntegerParam(params, "minX"),
+          maxX: requiredIntegerParam(params, "maxX"),
+          minY: requiredIntegerParam(params, "minY"),
+          maxY: requiredIntegerParam(params, "maxY"),
+          minZ: requiredIntegerParam(params, "minZ"),
+          maxZ: requiredIntegerParam(params, "maxZ"),
+        };
+        const rawPreset = params.get("limitPreset");
+        if (
+          rawPreset !== null &&
+          rawPreset !== "standard" &&
+          rawPreset !== "expanded"
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "query parameter limitPreset must be standard or expanded"
+          );
+        }
+        try {
+          const dbPath = resolveSessionVoxelDbPath(
+            dataDir,
+            entry.adapterId,
+            state.sessionKey
+          );
+          const region = await readSessionVoxelRegion(dbPath, {
+            worldId,
+            dimension,
+            bounds,
+            ...(rawPreset === null ? {} : { limitPreset: rawPreset }),
+          });
+          return { status: 200, body: region };
+        } catch (error) {
+          if (error instanceof VoxelMapReaderError) {
+            throw error.toHttpError();
+          }
+          throw error;
+        }
       },
     },
   ];

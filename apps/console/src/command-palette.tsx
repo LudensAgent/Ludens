@@ -13,6 +13,7 @@ import {
   IconActivity,
   IconArrowUpRight,
   IconCpu,
+  IconCube,
   IconDashboard,
   IconMoon,
   IconPanelLeft,
@@ -121,6 +122,15 @@ function CommandPaletteDialog({
         keywords: "new create session 新建 创建",
         icon: <IconPlus size={15} />,
         run: () => navigate("#/sessions/new"),
+      },
+      {
+        id: "nav-voxel-atlas",
+        group: "页面",
+        title: "体素地图",
+        subtitle: "查看 Session 的三维空间体素记忆、事实标记与红石寻路模拟",
+        keywords: "voxel atlas map 3d spatial tools 体素 地图 空间 工具",
+        icon: <IconCube size={15} />,
+        run: () => navigate("#/voxel-atlas"),
       },
       {
         id: "nav-adapters",

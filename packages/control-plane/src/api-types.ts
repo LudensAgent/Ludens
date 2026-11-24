@@ -875,3 +875,123 @@ export interface GapEventView {
   readonly since: number;
   readonly reason: string;
 }
+
+export interface VoxelVec3View {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export interface VoxelBoundsView {
+  readonly minX: number;
+  readonly maxX: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly minZ: number;
+  readonly maxZ: number;
+}
+
+export type VoxelRegionLimitPreset = "standard" | "expanded";
+
+export interface VoxelCellEvidenceView {
+  readonly stateComplete: boolean;
+  readonly evidence: "seen" | "contact" | "confirmed_effect";
+  readonly observedAt: number;
+  readonly observedWorldTick?: number;
+  readonly source: "vision" | "agent_action" | "local_rescan";
+  readonly sessionId: string;
+  readonly originObservationId?: number;
+  readonly sequence: number;
+  readonly actionId?: string;
+  readonly revision: number;
+  readonly freshness: "FRESH" | "STALE";
+  readonly staleReason?:
+    | "unloaded"
+    | "observation_gap"
+    | "expired"
+    | "pending_effect"
+    | "conflict";
+  readonly validUntil: number;
+}
+
+export interface VoxelCellView {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly state: string;
+  readonly observedAt: number;
+  readonly source: string;
+  readonly evidence: string;
+  readonly stateComplete: boolean;
+  readonly freshness: string;
+  readonly staleReason?: string;
+  readonly sessionId: string;
+  readonly traversed: boolean;
+  readonly modified: boolean;
+  readonly risk: boolean;
+  readonly snapshotEvidence?: VoxelCellEvidenceView;
+}
+
+export interface VoxelFactMarkerView {
+  readonly id: string;
+  readonly type: "resource" | "container" | "portal" | "place";
+  readonly kind: string;
+  readonly label: string;
+  readonly worldId: string;
+  readonly dimension: string;
+  readonly pos: VoxelVec3View;
+  readonly locationKind: "exact" | "area";
+  readonly radius?: number;
+  readonly observedAt: number;
+  readonly source: string;
+  readonly gone: boolean;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface VoxelChunkTileView {
+  readonly cx: number;
+  readonly cz: number;
+  readonly sections: number;
+  readonly observedCells: number;
+}
+
+export interface VoxelScopeSummaryView {
+  readonly worldId: string;
+  readonly dimension: string;
+  readonly sections: number;
+  readonly observedCells: number;
+  readonly bounds: VoxelBoundsView;
+  readonly suggestedCenter: VoxelVec3View;
+  readonly chunks: readonly VoxelChunkTileView[];
+}
+
+export interface VoxelDatabaseSummaryView {
+  readonly fileName: string;
+  readonly fileBytes: number;
+  readonly schemaVersion: number;
+  readonly scopes: readonly VoxelScopeSummaryView[];
+}
+
+export interface VoxelRegionQueryView {
+  readonly worldId: string;
+  readonly dimension: string;
+  readonly bounds: VoxelBoundsView;
+  readonly limitPreset?: VoxelRegionLimitPreset;
+}
+
+export interface VoxelRegionStatsView {
+  readonly sections: number;
+  readonly observedCells: number;
+  readonly airCells: number;
+  readonly solidCells: number;
+  readonly staleCells: number;
+  readonly latestObservedAt: number | null;
+}
+
+export interface VoxelRegionDataView {
+  readonly query: VoxelRegionQueryView;
+  readonly bounds: VoxelBoundsView;
+  readonly cells: readonly VoxelCellView[];
+  readonly markers: readonly VoxelFactMarkerView[];
+  readonly stats: VoxelRegionStatsView;
+}

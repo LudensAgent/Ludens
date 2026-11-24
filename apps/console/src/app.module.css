@@ -440,6 +440,13 @@
   padding: 22px clamp(16px, 2.4vw, 32px) 40px;
 }
 
+.contentFull {
+  width: 100%;
+  height: calc(100dvh - 54px);
+  padding: 0;
+  overflow: hidden;
+}
+
 /* Probing Gate */
 .gate {
   display: grid;

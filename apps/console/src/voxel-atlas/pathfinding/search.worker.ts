@@ -1,0 +1,21 @@
+import { simulateRoute } from "./simulate";
+import type { SimulationReply, SimulationRequest } from "./types";
+
+const scope = self as unknown as {
+  onmessage: ((event: MessageEvent<SimulationRequest>) => void) | null;
+  postMessage(message: SimulationReply): void;
+};
+
+scope.onmessage = ({ data }: MessageEvent<SimulationRequest>) => {
+  try {
+    scope.postMessage({
+      ok: true,
+      result: simulateRoute(data.region, data.options),
+    } satisfies SimulationReply);
+  } catch (error) {
+    scope.postMessage({
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    } satisfies SimulationReply);
+  }
+};
