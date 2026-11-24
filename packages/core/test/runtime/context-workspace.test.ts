@@ -857,3 +857,49 @@ test("reconciles a pending commit on the next Run", async (t) => {
   );
   await runtime.closeSession(session.id);
 });
+
+test("renders linked long-horizon project header and injected runtime progress facts in model focus", async (t) => {
+  const provider = createFakeProvider([textResponse("ready")]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    contextState: {
+      enabled: true,
+      workspace: {
+        store,
+        readRuntimeFacts: () => ({
+          runsSinceLastProgress: 8,
+          onlineNowMs: 1_000_000,
+          detourOnlineMs: 6 * 60_000,
+        }),
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_dual_horizon",
+  });
+  const project = await store.create({
+    sessionId: session.id,
+    horizon: "project",
+    goal: "Build permanent base",
+    milestones: ["Secure shelter", "Build crop plot"],
+    select: false,
+  });
+  await store.create({
+    sessionId: session.id,
+    horizon: "stage",
+    parentWorkspaceId: project.workspaceId,
+    goal: "Clear plot terrain",
+    checklist: ["Flatten ground"],
+    summary: "Stage note",
+  });
+  const result = await runOnce(runtime);
+  assert.equal(result.endReason, "final_response");
+  const focusText = dynamicContext(provider.requests[0]);
+  assert.match(focusText, /Long-horizon project ws_.*Build permanent base/);
+  assert.match(focusText, /Progress fact: 8 run\(s\)/);
+  await runtime.closeSession(session.id);
+});

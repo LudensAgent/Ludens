@@ -1,9 +1,11 @@
 import type { ContextFocus } from "@ludens/core/context/types.ts";
+import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
   type WorkingContextLimits,
+  type WorkingContextStore,
 } from "@ludens/core/context-state/workspace-types.ts";
 
 const MAX_OVERVIEW_FINDINGS = 4;
@@ -11,6 +13,26 @@ const MAX_OVERVIEW_FINDING_CHARS = 140;
 const MAX_OVERVIEW_LINE_CHARS = 140;
 const MAX_OVERVIEW_EVIDENCE_CHARS = 80;
 const MAX_OVERVIEW_SUMMARY_CHARS = 240;
+const MAX_PROJECT_HEADER_CHARS = 420;
+export const STALE_SUMMARY_REVISION_LAG = 3;
+const STALE_SUMMARY_NEWER_FINDINGS = 2;
+const PROGRESS_FACT_RUN_THRESHOLD = 6;
+const DETOUR_AGE_FACT_MIN_MS = 5 * 60_000;
+
+function milestoneStatusGlyph(
+  status: NonNullable<WorkingContext["milestones"]>[number]["status"]
+): string {
+  switch (status) {
+    case "done":
+      return "[x]";
+    case "active":
+      return "[>]";
+    case "deferred":
+      return "[~]";
+    default:
+      return "[ ]";
+  }
+}
 
 function truncateOverviewText(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
@@ -18,12 +40,83 @@ function truncateOverviewText(text: string, maxChars: number): string {
 
 /**
  * Optional read-only runtime facts observed for the current model call.
- * Used strictly for factual arithmetic (anchor distance and declared-need
- * inventory comparison); never creates goals, tasks, or strategies.
+ * Used strictly for factual arithmetic, parent-project recall, and elapsed
+ * online duration; never creates goals, tasks, or strategies.
  */
 export interface WorkspaceRuntimeFacts {
   readonly assetCounts?: ReadonlyMap<string, number>;
   readonly currentPosition?: readonly [number, number, number];
+  /** Linked or active open long-horizon project workspace, rendered as a compact header. */
+  readonly parentProject?: WorkingContext;
+  /** Online-adjusted wall clock timestamp (ms) used for progress/detour age facts. */
+  readonly onlineNowMs?: number;
+  /** Consecutive runs with tool activity since last checklist or milestone completion. */
+  readonly runsSinceLastProgress?: number;
+  /** Online duration (ms) that the active detour has remained open. */
+  readonly detourOnlineMs?: number;
+}
+
+/**
+ * Resolves the compact long-horizon project header for an active stage
+ * workspace without widening the WorkingContextStore seam.
+ */
+export async function resolveParentProject(
+  store: WorkingContextStore,
+  sessionId: SessionId,
+  active: WorkingContext
+): Promise<WorkingContext | undefined> {
+  if (active.horizon === "project") {
+    return undefined;
+  }
+  if (active.parentWorkspaceId !== undefined) {
+    const linked = await store.get(sessionId, active.parentWorkspaceId);
+    return linked !== null && linked.lifecycle !== "closed"
+      ? linked
+      : undefined;
+  }
+  const listed = await store.list(sessionId, { limit: 16 });
+  const openProject = listed.find(
+    (entry) =>
+      entry.horizon === "project" &&
+      entry.lifecycle === "open" &&
+      entry.workspaceId !== active.workspaceId
+  );
+  if (openProject === undefined) {
+    return undefined;
+  }
+  const loaded = await store.get(sessionId, openProject.workspaceId);
+  return loaded !== null && loaded.lifecycle === "open" ? loaded : undefined;
+}
+
+function renderProjectHeaderLines(project: WorkingContext): string[] {
+  const heading = truncateOverviewText(
+    project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
+    120
+  );
+  const milestones = (project.milestones ?? []).filter(
+    (item) => item.status !== "dropped"
+  );
+  const doneCount = milestones.filter((item) => item.status === "done").length;
+  const progressSuffix =
+    milestones.length > 0
+      ? ` (milestones ${doneCount}/${milestones.length} done)`
+      : "";
+  const lines = [
+    `Long-horizon project ${project.workspaceId} (rev ${project.revision}, ${project.lifecycle}): ${heading}${progressSuffix}`,
+  ];
+  if (milestones.length > 0) {
+    const compact = milestones
+      .slice(0, 5)
+      .map(
+        (item) =>
+          `${milestoneStatusGlyph(item.status)} ${item.id}: ${truncateOverviewText(item.title, 48)}`
+      )
+      .join(" | ");
+    const overflow =
+      milestones.length > 5 ? ` (+${milestones.length - 5} more)` : "";
+    lines.push(`- ${truncateOverviewText(`${compact}${overflow}`, MAX_PROJECT_HEADER_CHARS - 80)}`);
+  }
+  return lines;
 }
 
 const LABELED_COORD_RE =
@@ -255,9 +348,22 @@ export function renderWorkingContextOverview(
   limits: WorkingContextLimits = DEFAULT_WORKING_CONTEXT_LIMITS,
   runtimeFacts?: WorkspaceRuntimeFacts
 ): string {
-  const lines = [
-    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle})`,
-  ];
+  const lines: string[] = [];
+  if (
+    runtimeFacts?.parentProject !== undefined &&
+    runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
+  ) {
+    lines.push(...renderProjectHeaderLines(runtimeFacts.parentProject));
+  }
+  const horizonTag =
+    workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
+  const parentTag =
+    workspace.parentWorkspaceId === undefined
+      ? ""
+      : `, parent ${workspace.parentWorkspaceId}`;
+  lines.push(
+    `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag})`
+  );
   if (workspace.taskRef !== undefined) {
     lines.push(`Task: ${workspace.taskRef}`);
   }
@@ -272,6 +378,41 @@ export function renderWorkingContextOverview(
     const note =
       workspace.detour.note === undefined ? "" : ` — ${workspace.detour.note}`;
     lines.push(`Active detour: ${workspace.detour.reason}${resume}${note}`);
+    if (
+      runtimeFacts?.detourOnlineMs !== undefined &&
+      runtimeFacts.detourOnlineMs >= DETOUR_AGE_FACT_MIN_MS
+    ) {
+      const minutes = Math.max(1, Math.round(runtimeFacts.detourOnlineMs / 60_000));
+      lines.push(
+        `Detour age fact: active detour has remained open for ~${minutes}m online.`
+      );
+    }
+  }
+  if (workspace.milestones !== undefined && workspace.milestones.length > 0) {
+    const activeMilestones = workspace.milestones.filter(
+      (item) => item.status !== "dropped"
+    );
+    const doneCount = activeMilestones.filter(
+      (item) => item.status === "done"
+    ).length;
+    lines.push(`Milestones (${doneCount}/${activeMilestones.length} done):`);
+    for (const item of activeMilestones.slice(0, 8)) {
+      const box = milestoneStatusGlyph(item.status);
+      const criterion =
+        item.successCriterion === undefined
+          ? ""
+          : ` [done when: ${truncateOverviewText(item.successCriterion, MAX_OVERVIEW_EVIDENCE_CHARS)}]`;
+      const detail =
+        item.status === "done" && item.evidence !== undefined
+          ? ` (evidence: ${truncateOverviewText(item.evidence, MAX_OVERVIEW_EVIDENCE_CHARS)})`
+          : item.note !== undefined
+            ? ` (${truncateOverviewText(item.note, MAX_OVERVIEW_EVIDENCE_CHARS)})`
+            : "";
+      lines.push(`- ${box} ${item.id}: ${item.title}${criterion}${detail}`);
+    }
+    if (activeMilestones.length > 8) {
+      lines.push(`- ... ${activeMilestones.length - 8} more milestones`);
+    }
   }
   if (workspace.checklist !== undefined && workspace.checklist.length > 0) {
     const activeItems = workspace.checklist.filter(
@@ -302,7 +443,15 @@ export function renderWorkingContextOverview(
     workspace.currentMethod !== undefined &&
     workspace.currentMethod.length > 0
   ) {
-    lines.push(`Current method: ${workspace.currentMethod}`);
+    const methodRev = workspace.currentMethodRevision ?? 1;
+    const summaryRev = workspace.summaryRevision ?? 1;
+    const methodLag = Math.max(0, workspace.revision - methodRev);
+    const staleMethodTag =
+      (workspace.summary.length > 0 && summaryRev > methodRev) ||
+      methodLag >= STALE_SUMMARY_REVISION_LAG
+        ? ` (stale: rev ${methodRev}, ${methodLag} newer revision(s) — verify or update with ${CONTEXT_STATE_TOOL_NAMES.workspace})`
+        : "";
+    lines.push(`Current method${staleMethodTag}: ${workspace.currentMethod}`);
   }
   if (workspace.anchors !== undefined && workspace.anchors.length > 0) {
     lines.push("Anchors (reusable checkpoints/routes):");
@@ -349,6 +498,32 @@ export function renderWorkingContextOverview(
       `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
   }
+  if (
+    runtimeFacts?.runsSinceLastProgress !== undefined &&
+    runtimeFacts.runsSinceLastProgress >= PROGRESS_FACT_RUN_THRESHOLD
+  ) {
+    const elapsedMs =
+      runtimeFacts.onlineNowMs !== undefined &&
+      workspace.lastProgressAt !== undefined &&
+      runtimeFacts.onlineNowMs > workspace.lastProgressAt
+        ? runtimeFacts.onlineNowMs - workspace.lastProgressAt
+        : undefined;
+    const elapsedSuffix =
+      elapsedMs !== undefined && elapsedMs >= 60_000
+        ? ` (~${Math.round(elapsedMs / 60_000)}m online)`
+        : "";
+    const checklistItems = (workspace.checklist ?? []).filter(
+      (item) => item.status !== "dropped"
+    );
+    const blockedCount = checklistItems.filter(
+      (item) => item.status === "blocked"
+    ).length;
+    const blockedSuffix =
+      blockedCount > 0 ? `, ${blockedCount} blocked` : "";
+    lines.push(
+      `Progress fact: ${runtimeFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}.`
+    );
+  }
   if (workspace.constraints.length > 0) {
     lines.push("Constraints:");
     for (const constraint of workspace.constraints) {
@@ -388,8 +563,21 @@ export function renderWorkingContextOverview(
     }
   }
   if (workspace.summary.length > 0) {
+    const summaryRev = workspace.summaryRevision ?? 1;
+    const revLag = Math.max(0, workspace.revision - summaryRev);
+    const newerFindings =
+      workspace.summaryUpdatedAt === undefined
+        ? 0
+        : workspace.findings.filter(
+            (finding) => finding.createdAt > workspace.summaryUpdatedAt!
+          ).length;
+    const staleTag =
+      revLag >= STALE_SUMMARY_REVISION_LAG ||
+      newerFindings >= STALE_SUMMARY_NEWER_FINDINGS
+        ? ` (stale: rev ${summaryRev}, ${revLag} newer revision(s)${newerFindings > 0 ? `, ${newerFindings} newer finding(s)` : ""} — verify against live observations)`
+        : "";
     lines.push(
-      `Summary: ${truncateOverviewText(workspace.summary, MAX_OVERVIEW_SUMMARY_CHARS)}`
+      `Summary${staleTag}: ${truncateOverviewText(workspace.summary, MAX_OVERVIEW_SUMMARY_CHARS)}`
     );
   }
   if (workspace.pendingQueries.length > 0) {

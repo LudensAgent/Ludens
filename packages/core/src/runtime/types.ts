@@ -202,6 +202,17 @@ export interface MindRuntimeContextStateWorkspaceOptions {
 
   /** Limits for the runtime-owned in-memory store and overview rendering. */
   limits?: Partial<WorkingContextLimits>;
+
+  /**
+   * Optional read-only runtime facts (such as online-adjusted progress or
+   * detour age) merged into the rendered workspace overview. Must not perform
+   * I/O, choose goals, or mutate state.
+   */
+  readRuntimeFacts?: (
+    sessionId: SessionId
+  ) => Partial<
+    import("@ludens/core/context-state/workspace-overview.ts").WorkspaceRuntimeFacts
+  > | undefined;
 }
 
 /**

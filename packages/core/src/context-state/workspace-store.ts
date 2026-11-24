@@ -49,8 +49,12 @@ import {
   type WorkingContextDetour,
   type WorkingContextFinding,
   type WorkingContextFindingInput,
+  type WorkingContextHorizon,
   type WorkingContextLifecycle,
   type WorkingContextLimits,
+  type WorkingContextMilestone,
+  type WorkingContextMilestoneInput,
+  type WorkingContextMilestoneStatus,
   type WorkingContextNeed,
   type WorkingContextNeedInput,
   type WorkingContextStore,
@@ -58,16 +62,25 @@ import {
 } from "@ludens/core/context-state/workspace-types.ts";
 
 const MAX_CHECKLIST_ITEMS = 16;
+const MAX_MILESTONES = 12;
 const MAX_ANCHORS = 12;
 const MAX_NEEDS = 12;
 const MAX_PLAN_TEXT_CHARS = 240;
 const MAX_ANCHOR_LABEL_CHARS = 80;
 const MAX_ANCHOR_LOCATION_CHARS = 120;
 const MAX_RESOURCE_NAME_CHARS = 80;
+const HORIZONS: ReadonlySet<string> = new Set(["project", "stage"]);
 const CHECKLIST_STATUSES: ReadonlySet<string> = new Set([
   "pending",
   "done",
   "blocked",
+  "dropped",
+]);
+const MILESTONE_STATUSES: ReadonlySet<string> = new Set([
+  "pending",
+  "active",
+  "done",
+  "deferred",
   "dropped",
 ]);
 
@@ -96,7 +109,10 @@ function pruneClosedChecklistItems(
   return items.filter((_, index) => !toRemove.has(index));
 }
 
-function nextPlanId(existingIds: readonly string[], prefix: "chk" | "anc"): string {
+function nextPlanId(
+  existingIds: readonly string[],
+  prefix: "chk" | "anc" | "ms"
+): string {
   let max = 0;
   const pattern = new RegExp(`^${prefix}_(\\d+)$`);
   for (const id of existingIds) {
@@ -465,6 +481,45 @@ function parseNeeds(
   });
 }
 
+function parseMilestones(
+  value: unknown,
+  workspaceId: string
+): WorkingContextMilestone[] {
+  if (!Array.isArray(value)) {
+    throw corrupt(workspaceId);
+  }
+  return value.map((candidate) => {
+    if (
+      !isRecord(candidate) ||
+      !isNonEmptyString(candidate.id) ||
+      !isNonEmptyString(candidate.title) ||
+      typeof candidate.status !== "string" ||
+      !MILESTONE_STATUSES.has(candidate.status) ||
+      (candidate.successCriterion !== undefined &&
+        !isNonEmptyString(candidate.successCriterion)) ||
+      (candidate.evidence !== undefined &&
+        !isNonEmptyString(candidate.evidence)) ||
+      (candidate.note !== undefined && !isNonEmptyString(candidate.note)) ||
+      !isNonNegativeInteger(candidate.updatedAt)
+    ) {
+      throw corrupt(workspaceId);
+    }
+    return {
+      id: candidate.id,
+      title: candidate.title,
+      status: candidate.status as WorkingContextMilestoneStatus,
+      ...(candidate.successCriterion === undefined
+        ? {}
+        : { successCriterion: candidate.successCriterion }),
+      ...(candidate.evidence === undefined
+        ? {}
+        : { evidence: candidate.evidence }),
+      ...(candidate.note === undefined ? {} : { note: candidate.note }),
+      updatedAt: candidate.updatedAt,
+    };
+  });
+}
+
 function parseWorkspace(
   value: unknown,
   expectedSessionId: SessionId,
@@ -478,13 +533,24 @@ function parseWorkspace(
     value.sessionId !== expectedSessionId ||
     !isPositiveInteger(value.revision) ||
     (value.taskRef !== undefined && !isNonEmptyString(value.taskRef)) ||
+    (value.horizon !== undefined &&
+      (typeof value.horizon !== "string" || !HORIZONS.has(value.horizon))) ||
+    (value.parentWorkspaceId !== undefined &&
+      (!isNonEmptyString(value.parentWorkspaceId) ||
+        !WORKSPACE_ID_PATTERN.test(value.parentWorkspaceId))) ||
     (value.lifecycle !== "open" &&
       value.lifecycle !== "suspended" &&
       value.lifecycle !== "closed") ||
     typeof value.summary !== "string" ||
+    (value.summaryRevision !== undefined &&
+      !isPositiveInteger(value.summaryRevision)) ||
+    (value.summaryUpdatedAt !== undefined &&
+      !isNonNegativeInteger(value.summaryUpdatedAt)) ||
     (value.goal !== undefined && !isNonEmptyString(value.goal)) ||
     (value.currentMethod !== undefined &&
       !isNonEmptyString(value.currentMethod)) ||
+    (value.currentMethodRevision !== undefined &&
+      !isPositiveInteger(value.currentMethodRevision)) ||
     (value.unfinishedRevisions !== undefined &&
       !isNonNegativeInteger(value.unfinishedRevisions)) ||
     (value.lastProgressAt !== undefined &&
@@ -501,15 +567,33 @@ function parseWorkspace(
     sessionId: value.sessionId,
     revision: value.revision,
     ...(value.taskRef === undefined ? {} : { taskRef: value.taskRef }),
+    ...(value.horizon === undefined
+      ? {}
+      : { horizon: value.horizon as WorkingContextHorizon }),
+    ...(value.parentWorkspaceId === undefined
+      ? {}
+      : { parentWorkspaceId: value.parentWorkspaceId }),
     lifecycle: value.lifecycle,
     summary: value.summary,
+    ...(value.summaryRevision === undefined
+      ? {}
+      : { summaryRevision: value.summaryRevision }),
+    ...(value.summaryUpdatedAt === undefined
+      ? {}
+      : { summaryUpdatedAt: value.summaryUpdatedAt }),
     ...(value.goal === undefined ? {} : { goal: value.goal }),
+    ...(value.milestones === undefined
+      ? {}
+      : { milestones: parseMilestones(value.milestones, expectedWorkspaceId) }),
     ...(value.checklist === undefined
       ? {}
       : { checklist: parseChecklist(value.checklist, expectedWorkspaceId) }),
     ...(value.currentMethod === undefined
       ? {}
       : { currentMethod: value.currentMethod }),
+    ...(value.currentMethodRevision === undefined
+      ? {}
+      : { currentMethodRevision: value.currentMethodRevision }),
     ...(value.detour === undefined
       ? {}
       : { detour: parseDetour(value.detour, expectedWorkspaceId) }),
@@ -872,6 +956,13 @@ function summaryOf(workspace: WorkingContext): WorkingContextSummary {
     ...(workspace.taskRef === undefined
       ? {}
       : { taskRef: workspace.taskRef }),
+    ...(workspace.horizon === undefined
+      ? {}
+      : { horizon: workspace.horizon }),
+    ...(workspace.parentWorkspaceId === undefined
+      ? {}
+      : { parentWorkspaceId: workspace.parentWorkspaceId }),
+    ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
     lifecycle: workspace.lifecycle,
     revision: workspace.revision,
     summary: workspace.summary,
@@ -948,6 +1039,13 @@ function mergeDraft(
   nextConstraintId: () => string
 ): void {
   workspace.summary = draft.summary;
+  if (draft.summary.length > 0) {
+    workspace.summaryRevision = workspace.revision + 1;
+    workspace.summaryUpdatedAt = now;
+  } else {
+    delete workspace.summaryRevision;
+    delete workspace.summaryUpdatedAt;
+  }
   const findingIds = new Set(
     workspace.findings.map((finding) => finding.id)
   );
@@ -1091,10 +1189,12 @@ function enforceWorkspaceBounds(
       );
     }
   }
+  const milestones = workspace.milestones ?? [];
   const checklist = workspace.checklist ?? [];
   const anchors = workspace.anchors ?? [];
   const needs = workspace.needs ?? [];
   const counts: Array<[string, number, number]> = [
+    ["milestones", milestones.length, MAX_MILESTONES],
     ["checklist", checklist.length, MAX_CHECKLIST_ITEMS],
     ["anchors", anchors.length, MAX_ANCHORS],
     ["needs", needs.length, MAX_NEEDS],
@@ -1118,6 +1218,26 @@ function enforceWorkspaceBounds(
         `${field} exceeds ${limit} entries`,
         { field, limit, actual }
       );
+    }
+  }
+  for (const item of milestones) {
+    enforceStringBounds(item.title, "milestones.title", MAX_PLAN_TEXT_CHARS);
+    if (item.successCriterion !== undefined) {
+      enforceStringBounds(
+        item.successCriterion,
+        "milestones.successCriterion",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
+    if (item.evidence !== undefined) {
+      enforceStringBounds(
+        item.evidence,
+        "milestones.evidence",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
+    if (item.note !== undefined) {
+      enforceStringBounds(item.note, "milestones.note", MAX_PLAN_TEXT_CHARS);
     }
   }
   for (const item of checklist) {
@@ -1790,6 +1910,30 @@ export function createWorkingContextStore(
     }
   };
 
+  const assertOpenParentWorkspace = async (
+    sessionId: SessionId,
+    parentWorkspaceId: string,
+    selfWorkspaceId?: string
+  ): Promise<void> => {
+    assertWorkspaceId(parentWorkspaceId);
+    if (selfWorkspaceId !== undefined && parentWorkspaceId === selfWorkspaceId) {
+      throw invalidRequest("parentWorkspaceId cannot reference itself");
+    }
+    const parent = await loadRecord(sessionId, parentWorkspaceId);
+    if (parent === null) {
+      throw workspaceError(
+        "workspace_not_found",
+        `parent workspace ${parentWorkspaceId} does not exist`
+      );
+    }
+    if (parent.workspace.lifecycle === "closed") {
+      throw workspaceError(
+        "workspace_closed",
+        `parent workspace ${parentWorkspaceId} is closed`
+      );
+    }
+  };
+
   const create = async (
     input: CreateWorkingContextInput
   ): Promise<WorkingContext> => {
@@ -1806,6 +1950,15 @@ export function createWorkingContextStore(
     }
     if (input.summary !== undefined && typeof input.summary !== "string") {
       throw invalidRequest("summary is invalid");
+    }
+    if (
+      input.horizon !== undefined &&
+      (typeof input.horizon !== "string" || !HORIZONS.has(input.horizon))
+    ) {
+      throw invalidRequest("horizon must be project or stage");
+    }
+    if (input.parentWorkspaceId !== undefined) {
+      await assertOpenParentWorkspace(input.sessionId, input.parentWorkspaceId);
     }
     if (input.select !== undefined && typeof input.select !== "boolean") {
       throw invalidRequest("select must be a boolean");
@@ -1837,6 +1990,49 @@ export function createWorkingContextStore(
       );
     }
     const now = clock();
+    const initialMilestones: WorkingContextMilestone[] | undefined =
+      input.milestones === undefined
+        ? undefined
+        : (() => {
+            if (!Array.isArray(input.milestones)) {
+              throw invalidRequest("milestones must be an array");
+            }
+            return input.milestones.map((entry, index) => {
+              if (typeof entry === "string") {
+                if (!isNonEmptyString(entry)) {
+                  throw invalidRequest(
+                    `milestones[${index}] must be a non-empty string`
+                  );
+                }
+                return {
+                  id: `ms_${index + 1}`,
+                  title: entry,
+                  status: "pending" as const,
+                  updatedAt: now,
+                };
+              }
+              if (
+                !isRecord(entry) ||
+                !isNonEmptyString(entry.title) ||
+                (entry.successCriterion !== undefined &&
+                  !isNonEmptyString(entry.successCriterion)) ||
+                (entry.note !== undefined && !isNonEmptyString(entry.note))
+              ) {
+                throw invalidRequest(`milestones[${index}] is invalid`);
+              }
+              const ms: WorkingContextMilestoneInput = entry;
+              return {
+                id: `ms_${index + 1}`,
+                title: ms.title,
+                status: "pending" as const,
+                ...(ms.successCriterion === undefined
+                  ? {}
+                  : { successCriterion: ms.successCriterion }),
+                ...(ms.note === undefined ? {} : { note: ms.note }),
+                updatedAt: now,
+              };
+            });
+          })();
     const initialChecklist: WorkingContextChecklistItem[] | undefined =
       input.checklist === undefined
         ? undefined
@@ -1878,20 +2074,34 @@ export function createWorkingContextStore(
     ) {
       throw invalidRequest("currentMethod must be a non-empty string");
     }
+    const initialSummary = input.summary ?? "";
     const workspace: WorkingContext = {
       workspaceId,
       sessionId: input.sessionId,
       revision: 1,
       ...(input.taskRef === undefined ? {} : { taskRef: input.taskRef }),
+      ...(input.horizon === undefined ? {} : { horizon: input.horizon }),
+      ...(input.parentWorkspaceId === undefined
+        ? {}
+        : { parentWorkspaceId: input.parentWorkspaceId }),
       lifecycle: "open",
-      summary: input.summary ?? "",
+      summary: initialSummary,
+      ...(initialSummary.length === 0
+        ? {}
+        : { summaryRevision: 1, summaryUpdatedAt: now }),
       ...(input.goal === undefined ? {} : { goal: input.goal }),
+      ...(initialMilestones === undefined
+        ? {}
+        : { milestones: initialMilestones }),
       ...(initialChecklist === undefined
         ? {}
-        : { checklist: initialChecklist, lastProgressAt: now }),
+        : { checklist: initialChecklist }),
+      ...(initialChecklist === undefined && initialMilestones === undefined
+        ? {}
+        : { lastProgressAt: now }),
       ...(input.currentMethod === undefined
         ? {}
-        : { currentMethod: input.currentMethod }),
+        : { currentMethod: input.currentMethod, currentMethodRevision: 1 }),
       ...(initialAnchors === undefined ? {} : { anchors: initialAnchors }),
       ...(initialNeeds === undefined ? {} : { needs: initialNeeds }),
       findings: [],
@@ -2063,14 +2273,168 @@ export function createWorkingContextStore(
     ) {
       throw invalidRequest("lifecycle must be open or suspended");
     }
+    if (
+      input.parentWorkspaceId !== undefined &&
+      input.parentWorkspaceId !== null
+    ) {
+      await assertOpenParentWorkspace(
+        input.sessionId,
+        input.parentWorkspaceId,
+        input.workspaceId
+      );
+    }
     return mutateWorkspace(input, (workspace, now) => {
       if (input.summary !== undefined) {
         if (typeof input.summary !== "string") {
           throw invalidRequest("summary must be a string");
         }
         workspace.summary = input.summary;
+        if (input.summary.length > 0) {
+          workspace.summaryRevision = workspace.revision + 1;
+          workspace.summaryUpdatedAt = now;
+        } else {
+          delete workspace.summaryRevision;
+          delete workspace.summaryUpdatedAt;
+        }
+      }
+      if (input.parentWorkspaceId === null) {
+        delete workspace.parentWorkspaceId;
+      } else if (input.parentWorkspaceId !== undefined) {
+        workspace.parentWorkspaceId = input.parentWorkspaceId;
       }
       const hasReason = isNonEmptyString(input.revisionReason);
+      if (input.milestoneOps !== undefined) {
+        if (!Array.isArray(input.milestoneOps) || input.milestoneOps.length === 0) {
+          throw invalidRequest("milestoneOps must be a non-empty array");
+        }
+        const items = workspace.milestones ?? [];
+        for (const op of input.milestoneOps) {
+          if (!isRecord(op) || typeof op.op !== "string") {
+            throw invalidRequest("invalid milestone operation");
+          }
+          switch (op.op) {
+            case "add": {
+              if (!isNonEmptyString(op.title)) {
+                throw invalidRequest("milestone add requires non-empty title");
+              }
+              if (
+                op.successCriterion !== undefined &&
+                !isNonEmptyString(op.successCriterion)
+              ) {
+                throw invalidRequest(
+                  "milestone add successCriterion must be a non-empty string"
+                );
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("milestone add note must be a non-empty string");
+              }
+              items.push({
+                id: nextPlanId(
+                  items.map((item) => item.id),
+                  "ms"
+                ),
+                title: op.title,
+                status: "pending",
+                ...(op.successCriterion === undefined
+                  ? {}
+                  : { successCriterion: op.successCriterion }),
+                ...(op.note === undefined ? {} : { note: op.note }),
+                updatedAt: now,
+              });
+              workspace.lastProgressAt ??= now;
+              break;
+            }
+            case "activate": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`milestone ${String(op.id)} does not exist`);
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest(
+                  "milestone activate note must be a non-empty string"
+                );
+              }
+              for (const item of items) {
+                if (item.id !== target.id && item.status === "active") {
+                  item.status = "pending";
+                  item.updatedAt = now;
+                }
+              }
+              target.status = "active";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            case "mark_done": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`milestone ${String(op.id)} does not exist`);
+              }
+              if (op.evidence !== undefined && !isNonEmptyString(op.evidence)) {
+                throw invalidRequest(
+                  "milestone mark_done evidence must be a non-empty string"
+                );
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest(
+                  "milestone mark_done note must be a non-empty string"
+                );
+              }
+              target.status = "done";
+              if (op.evidence !== undefined) target.evidence = op.evidence;
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              workspace.unfinishedRevisions = 0;
+              workspace.lastProgressAt = now;
+              break;
+            }
+            case "defer": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`milestone ${String(op.id)} does not exist`);
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest(
+                  "milestone defer note must be a non-empty string"
+                );
+              }
+              target.status = "deferred";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            case "drop": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`milestone ${String(op.id)} does not exist`);
+              }
+              if (target.status === "pending" || target.status === "active") {
+                if (!hasReason) {
+                  throw invalidRequest(
+                    "dropping an unfinished milestone requires revisionReason"
+                  );
+                }
+                workspace.unfinishedRevisions =
+                  (workspace.unfinishedRevisions ?? 0) + 1;
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest(
+                  "milestone drop note must be a non-empty string"
+                );
+              }
+              target.status = "dropped";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
+            default:
+              throw invalidRequest(
+                `unknown milestone op: ${String((op as { op?: unknown }).op)}`
+              );
+          }
+        }
+        workspace.milestones = items;
+      }
       if (input.goal !== undefined) {
         if (!isNonEmptyString(input.goal)) {
           throw invalidRequest("goal must be a non-empty string");
@@ -2094,6 +2458,7 @@ export function createWorkingContextStore(
           throw invalidRequest("currentMethod must be a non-empty string");
         }
         workspace.currentMethod = input.currentMethod;
+        workspace.currentMethodRevision = workspace.revision + 1;
       }
       if (input.checklistOps !== undefined) {
         if (!Array.isArray(input.checklistOps) || input.checklistOps.length === 0) {

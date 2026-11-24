@@ -1,0 +1,401 @@
+/**
+ * Game-agnostic goal-level progress and stagnation fact tracker.
+ *
+ * Tracks consecutive runs with tool activity since the last checklist or
+ * milestone completion, detour online duration, and stale summary lag for the
+ * active workspace. Surfaces purely factual signals and a bounded deliberate-
+ * mode escalation hint; never creates, edits, or selects goals or strategies.
+ */
+
+import type { ContextSignal } from "@ludens/core/context";
+import {
+  STALE_SUMMARY_REVISION_LAG,
+  type WorkingContext,
+  type WorkspaceRuntimeFacts,
+} from "@ludens/core/context-state";
+
+export interface OfflineTimeInterval {
+  readonly from: number;
+  readonly to?: number;
+}
+
+export interface GoalProgressTrackerOptions {
+  /** Runs with tool activity without checklist/milestone completion before surfacing stagnation facts. */
+  readonly stagnationRunsThreshold?: number;
+  /** Runs spent inside an active detour before surfacing detour-duration facts. */
+  readonly detourRunsThreshold?: number;
+  /** Runs without completion when all remaining checklist items are blocked. */
+  readonly allBlockedRunsThreshold?: number;
+  /** Minimum run spacing between repeated stagnation signals. */
+  readonly signalCooldownRuns?: number;
+  /** Minimum run spacing between deliberate-mode escalations. */
+  readonly escalationCooldownRuns?: number;
+  readonly sessionKey: string;
+}
+
+export interface GoalProgressRunObservation {
+  readonly workspace: WorkingContext | null;
+  readonly hasToolCalls: boolean;
+  readonly at: number;
+  readonly offlineIntervals?: readonly OfflineTimeInterval[];
+}
+
+export interface GoalProgressSnapshot {
+  readonly workspaceId: string;
+  readonly runsSinceLastProgress: number;
+  readonly onlineMsSinceLastProgress?: number;
+  readonly blockedCount: number;
+  readonly pendingCount: number;
+  readonly detourOnlineMs?: number;
+  readonly runsInDetour: number;
+  readonly staleSummaryLag: number;
+}
+
+export interface GoalProgressTracker {
+  recordRun(observation: GoalProgressRunObservation): void;
+  snapshot(
+    now: number,
+    offlineIntervals?: readonly OfflineTimeInterval[]
+  ): GoalProgressSnapshot | undefined;
+  runtimeFacts(
+    now: number,
+    offlineIntervals?: readonly OfflineTimeInterval[]
+  ): Partial<WorkspaceRuntimeFacts> | undefined;
+  signal(
+    now: number,
+    offlineIntervals?: readonly OfflineTimeInterval[]
+  ): ContextSignal | undefined;
+  consumeEscalation(): boolean;
+  reset(): void;
+}
+
+const DEFAULT_STAGNATION_RUNS = 8;
+const DEFAULT_DETOUR_RUNS = 6;
+const DEFAULT_ALL_BLOCKED_RUNS = 3;
+const DEFAULT_SIGNAL_COOLDOWN_RUNS = 4;
+const DEFAULT_ESCALATION_COOLDOWN_RUNS = 8;
+
+/**
+ * Computes online elapsed milliseconds between `from` and `to`, subtracting
+ * any overlapping offline intervals. Never counts offline time as gameplay.
+ */
+export function computeOnlineElapsedMs(
+  from: number,
+  to: number,
+  offlineIntervals?: readonly OfflineTimeInterval[]
+): number {
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+    return 0;
+  }
+  let offlineMs = 0;
+  if (offlineIntervals !== undefined && offlineIntervals.length > 0) {
+    const merged: Array<{ start: number; end: number }> = [];
+    const sorted = offlineIntervals
+      .map((interval) => ({
+        start: Math.max(from, interval.from),
+        end: Math.min(to, interval.to ?? to),
+      }))
+      .filter((interval) => interval.end > interval.start)
+      .sort((a, b) => a.start - b.start);
+    for (const current of sorted) {
+      const prev = merged[merged.length - 1];
+      if (prev !== undefined && current.start <= prev.end) {
+        prev.end = Math.max(prev.end, current.end);
+      } else {
+        merged.push({ ...current });
+      }
+    }
+    for (const interval of merged) {
+      offlineMs += interval.end - interval.start;
+    }
+  }
+  return Math.max(0, to - from - offlineMs);
+}
+
+function progressSignature(workspace: WorkingContext): {
+  readonly doneCount: number;
+  readonly pendingCount: number;
+  readonly blockedCount: number;
+  readonly lastProgressAt?: number;
+} {
+  const checklist = (workspace.checklist ?? []).filter(
+    (item) => item.status !== "dropped"
+  );
+  const milestones = (workspace.milestones ?? []).filter(
+    (item) => item.status !== "dropped"
+  );
+  const doneCount =
+    checklist.filter((item) => item.status === "done").length +
+    milestones.filter((item) => item.status === "done").length;
+  const pendingCount = checklist.filter(
+    (item) => item.status === "pending"
+  ).length;
+  const blockedCount = checklist.filter(
+    (item) => item.status === "blocked"
+  ).length;
+  return {
+    doneCount,
+    pendingCount,
+    blockedCount,
+    ...(workspace.lastProgressAt === undefined
+      ? {}
+      : { lastProgressAt: workspace.lastProgressAt }),
+  };
+}
+
+export function createGoalProgressTracker(
+  options: GoalProgressTrackerOptions
+): GoalProgressTracker {
+  const stagnationThreshold =
+    options.stagnationRunsThreshold ?? DEFAULT_STAGNATION_RUNS;
+  const detourThreshold = options.detourRunsThreshold ?? DEFAULT_DETOUR_RUNS;
+  const allBlockedThreshold =
+    options.allBlockedRunsThreshold ?? DEFAULT_ALL_BLOCKED_RUNS;
+  const signalCooldown =
+    options.signalCooldownRuns ?? DEFAULT_SIGNAL_COOLDOWN_RUNS;
+  const escalationCooldown =
+    options.escalationCooldownRuns ?? DEFAULT_ESCALATION_COOLDOWN_RUNS;
+
+  let trackedWorkspaceId: string | null = null;
+  let lastDoneCount = 0;
+  let lastProgressAt: number | undefined;
+  let runsSinceLastProgress = 0;
+  let trackedDetourStartedAt: number | undefined;
+  let trackedDetourReason: string | undefined;
+  let runsInDetour = 0;
+  let blockedCount = 0;
+  let pendingCount = 0;
+  let staleSummaryLag = 0;
+  let lastSignalAtRuns = -Infinity;
+  let lastEscalationAtRuns = -Infinity;
+  let pendingEscalation = false;
+  let pendingPlanningEscalation = false;
+  let hasSeenOpenWorkspace = false;
+  let escalatedEmptyWorkspace = false;
+  let escalatedProjectWorkspaceId: string | null = null;
+  let signalSeq = 0;
+
+  const clearStagnation = (): void => {
+    trackedWorkspaceId = null;
+    lastDoneCount = 0;
+    lastProgressAt = undefined;
+    runsSinceLastProgress = 0;
+    trackedDetourStartedAt = undefined;
+    trackedDetourReason = undefined;
+    runsInDetour = 0;
+    blockedCount = 0;
+    pendingCount = 0;
+    staleSummaryLag = 0;
+    lastSignalAtRuns = -Infinity;
+    lastEscalationAtRuns = -Infinity;
+    pendingEscalation = false;
+  };
+
+  const clearState = (): void => {
+    clearStagnation();
+    pendingPlanningEscalation = false;
+    hasSeenOpenWorkspace = false;
+    escalatedEmptyWorkspace = false;
+    escalatedProjectWorkspaceId = null;
+  };
+
+  const meetsStagnationCondition = (): boolean => {
+    const allBlocked = pendingCount === 0 && blockedCount > 0;
+    return (
+      runsSinceLastProgress >= stagnationThreshold ||
+      runsInDetour >= detourThreshold ||
+      (allBlocked && runsSinceLastProgress >= allBlockedThreshold)
+    );
+  };
+
+  return {
+    recordRun(observation) {
+      const ws = observation.workspace;
+      if (ws === null || ws.lifecycle !== "open") {
+        clearStagnation();
+        escalatedProjectWorkspaceId = null;
+        if (hasSeenOpenWorkspace && !escalatedEmptyWorkspace) {
+          pendingPlanningEscalation = true;
+          escalatedEmptyWorkspace = true;
+        }
+        return;
+      }
+      hasSeenOpenWorkspace = true;
+      escalatedEmptyWorkspace = false;
+      if (ws.horizon === "project") {
+        if (escalatedProjectWorkspaceId !== ws.workspaceId) {
+          pendingPlanningEscalation = true;
+          escalatedProjectWorkspaceId = ws.workspaceId;
+        }
+      } else {
+        escalatedProjectWorkspaceId = null;
+      }
+      const sig = progressSignature(ws);
+      const switchedWorkspace = trackedWorkspaceId !== ws.workspaceId;
+      const progressed =
+        !switchedWorkspace &&
+        (sig.doneCount > lastDoneCount ||
+          (sig.lastProgressAt !== undefined &&
+            (lastProgressAt === undefined || sig.lastProgressAt > lastProgressAt)));
+
+      if (switchedWorkspace || progressed) {
+        trackedWorkspaceId = ws.workspaceId;
+        lastDoneCount = sig.doneCount;
+        lastProgressAt = sig.lastProgressAt ?? ws.createdAt;
+        runsSinceLastProgress =
+          switchedWorkspace && !progressed && observation.hasToolCalls ? 1 : 0;
+        lastSignalAtRuns = -Infinity;
+        lastEscalationAtRuns = -Infinity;
+        pendingEscalation = false;
+      } else if (observation.hasToolCalls) {
+        runsSinceLastProgress += 1;
+      }
+
+      if (ws.detour === undefined) {
+        trackedDetourStartedAt = undefined;
+        trackedDetourReason = undefined;
+        runsInDetour = 0;
+      } else if (
+        switchedWorkspace ||
+        trackedDetourStartedAt !== ws.detour.startedAt
+      ) {
+        trackedDetourStartedAt = ws.detour.startedAt;
+        trackedDetourReason = ws.detour.reason;
+        runsInDetour = observation.hasToolCalls ? 1 : 0;
+      } else if (observation.hasToolCalls) {
+        runsInDetour += 1;
+      }
+
+      blockedCount = sig.blockedCount;
+      pendingCount = sig.pendingCount;
+      staleSummaryLag =
+        ws.summary.length === 0
+          ? 0
+          : Math.max(0, ws.revision - (ws.summaryRevision ?? 1));
+
+      const allBlocked = pendingCount === 0 && blockedCount > 0;
+      const escalationDue =
+        (runsSinceLastProgress >= stagnationThreshold &&
+          runsSinceLastProgress - lastEscalationAtRuns >= escalationCooldown) ||
+        (allBlocked &&
+          runsSinceLastProgress >= allBlockedThreshold &&
+          lastEscalationAtRuns < 0);
+      if (escalationDue) {
+        pendingEscalation = true;
+      }
+    },
+
+    snapshot(now, offlineIntervals) {
+      if (trackedWorkspaceId === null) {
+        return undefined;
+      }
+      const onlineMsSinceLastProgress =
+        lastProgressAt === undefined
+          ? undefined
+          : computeOnlineElapsedMs(lastProgressAt, now, offlineIntervals);
+      const detourOnlineMs =
+        trackedDetourStartedAt === undefined
+          ? undefined
+          : computeOnlineElapsedMs(trackedDetourStartedAt, now, offlineIntervals);
+      return {
+        workspaceId: trackedWorkspaceId,
+        runsSinceLastProgress,
+        ...(onlineMsSinceLastProgress === undefined
+          ? {}
+          : { onlineMsSinceLastProgress }),
+        blockedCount,
+        pendingCount,
+        ...(detourOnlineMs === undefined ? {} : { detourOnlineMs }),
+        runsInDetour,
+        staleSummaryLag,
+      };
+    },
+
+    runtimeFacts(now, offlineIntervals) {
+      const snap = this.snapshot(now, offlineIntervals);
+      if (snap === undefined) {
+        return undefined;
+      }
+      return {
+        onlineNowMs:
+          lastProgressAt === undefined ||
+          snap.onlineMsSinceLastProgress === undefined
+            ? now
+            : lastProgressAt + snap.onlineMsSinceLastProgress,
+        runsSinceLastProgress: snap.runsSinceLastProgress,
+        ...(snap.detourOnlineMs === undefined
+          ? {}
+          : { detourOnlineMs: snap.detourOnlineMs }),
+      };
+    },
+
+    signal(now, offlineIntervals) {
+      if (trackedWorkspaceId === null || !meetsStagnationCondition()) {
+        return undefined;
+      }
+      const currentProgressCount = Math.max(runsSinceLastProgress, runsInDetour);
+      if (currentProgressCount - lastSignalAtRuns < signalCooldown) {
+        return undefined;
+      }
+      lastSignalAtRuns = currentProgressCount;
+      signalSeq += 1;
+      const snap = this.snapshot(now, offlineIntervals);
+      const facts: Record<string, unknown> = {
+        fact: "goal_progress_stagnation",
+        workspaceId: trackedWorkspaceId,
+        runsSinceLastProgress,
+        ...(snap?.onlineMsSinceLastProgress === undefined
+          ? {}
+          : {
+              onlineMinutesSinceProgress: Math.round(
+                snap.onlineMsSinceLastProgress / 60_000
+              ),
+            }),
+        pendingChecklistItems: pendingCount,
+        blockedChecklistItems: blockedCount,
+        ...(trackedDetourReason === undefined
+          ? {}
+          : {
+              activeDetour: trackedDetourReason,
+              runsInDetour,
+              ...(snap?.detourOnlineMs === undefined
+                ? {}
+                : {
+                    detourOnlineMinutes: Math.round(
+                      snap.detourOnlineMs / 60_000
+                    ),
+                  }),
+            }),
+        ...(staleSummaryLag >= STALE_SUMMARY_REVISION_LAG
+          ? { staleSummaryRevisionLag: staleSummaryLag }
+          : {}),
+        note: "Factual progress report only; the runtime never changes your goal or strategy.",
+      };
+      return {
+        id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,
+        kind: "event",
+        source: "goal_progress_facts",
+        summary: JSON.stringify(facts),
+        createdAt: now,
+      };
+    },
+
+    consumeEscalation() {
+      if (pendingEscalation) {
+        pendingEscalation = false;
+        pendingPlanningEscalation = false;
+        lastEscalationAtRuns = runsSinceLastProgress;
+        return true;
+      }
+      if (pendingPlanningEscalation) {
+        pendingPlanningEscalation = false;
+        return true;
+      }
+      return false;
+    },
+
+    reset() {
+      clearState();
+    },
+  };
+}

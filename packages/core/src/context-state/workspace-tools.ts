@@ -11,7 +11,10 @@ import {
   type WorkingContextConstraintInput,
   type WorkingContextDetourInput,
   type WorkingContextFindingInput,
+  type WorkingContextHorizon,
   type WorkingContextLimits,
+  type WorkingContextMilestoneInput,
+  type WorkingContextMilestoneOp,
   type WorkingContextNeedInput,
   type WorkingContextStore,
 } from "@ludens/core/context-state/workspace-types.ts";
@@ -248,6 +251,103 @@ function optionalAnchors(
   });
 }
 
+function optionalHorizon(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextHorizon | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (value !== "project" && value !== "stage") {
+    throw invalid(`${key} must be project or stage`);
+  }
+  return value;
+}
+
+function optionalMilestones(
+  args: Record<string, unknown>,
+  key: string
+): Array<string | WorkingContextMilestoneInput> | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw invalid(`${key} must be an array`);
+  }
+  return value.map((candidate, index) => {
+    if (typeof candidate === "string") {
+      if (candidate.length === 0) {
+        throw invalid(`${key}[${index}] must be a non-empty string`);
+      }
+      return candidate;
+    }
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw invalid(`${key}[${index}] must be a string or object`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const title = requiredString(rec, "title");
+    const successCriterion = optionalString(rec, "successCriterion");
+    const note = optionalString(rec, "note");
+    return {
+      title,
+      ...(successCriterion === undefined ? {} : { successCriterion }),
+      ...(note === undefined ? {} : { note }),
+    };
+  });
+}
+
+function optionalMilestoneOps(
+  args: Record<string, unknown>,
+  key: string
+): WorkingContextMilestoneOp[] | undefined {
+  const value = args[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw invalid(`${key} must be a non-empty array`);
+  }
+  return value.map((candidate, index) => {
+    if (
+      typeof candidate !== "object" ||
+      candidate === null ||
+      Array.isArray(candidate)
+    ) {
+      throw invalid(`${key}[${index}] must be an object`);
+    }
+    const rec = candidate as Record<string, unknown>;
+    const op = rec.op;
+    if (op === "add") {
+      const title = requiredString(rec, "title");
+      const successCriterion = optionalString(rec, "successCriterion");
+      const note = optionalString(rec, "note");
+      return {
+        op,
+        title,
+        ...(successCriterion === undefined ? {} : { successCriterion }),
+        ...(note === undefined ? {} : { note }),
+      };
+    }
+    if (op === "mark_done") {
+      const id = requiredString(rec, "id");
+      const evidence = optionalString(rec, "evidence");
+      const note = optionalString(rec, "note");
+      return {
+        op,
+        id,
+        ...(evidence === undefined ? {} : { evidence }),
+        ...(note === undefined ? {} : { note }),
+      };
+    }
+    if (op === "activate" || op === "defer" || op === "drop") {
+      const id = requiredString(rec, "id");
+      const note = optionalString(rec, "note");
+      return { op, id, ...(note === undefined ? {} : { note }) };
+    }
+    throw invalid(`${key}[${index}].op is invalid`);
+  });
+}
+
 function optionalNeeds(
   args: Record<string, unknown>,
   key: string
@@ -307,12 +407,73 @@ function workspaceParameters(
         maxLength: WORKSPACE_ID_MAX_CHARS,
       },
       taskRef: { type: "string", maxLength: limits.maxTaskRefChars },
+      horizon: {
+        type: "string",
+        enum: ["project", "stage"],
+        description:
+          "Optional horizon scope: 'project' for a multi-stage long-horizon initiative with milestones (rendered compactly above active stages), or 'stage' for one current focused execution slice.",
+      },
+      parentWorkspaceId: {
+        oneOf: [
+          { type: "string", maxLength: WORKSPACE_ID_MAX_CHARS },
+          { type: "null" },
+        ],
+        description:
+          "Optional parent project workspaceId to keep the long-horizon project visible while working on a stage; pass null on update to unlink.",
+      },
+      select: {
+        type: "boolean",
+        description:
+          "For create: defaults to true. Pass false when creating a background project workspace without switching away from your current active stage.",
+      },
       summary: { type: "string", maxLength: limits.maxSummaryChars },
       goal: {
         type: "string",
         maxLength: 240,
         description:
-          "One focused current-stage objective or project (not a multi-stage or whole-run roadmap); close this workspace when the stage finishes and create a new one for the next stage.",
+          "One focused current-stage objective or project outcome (use horizon:'project' for a multi-stage initiative with milestones, or horizon:'stage' for one focused stage).",
+      },
+      milestones: {
+        type: "array",
+        maxItems: 12,
+        description:
+          "For create (typically horizon:'project'): ordered long-horizon milestones (strings or { title, successCriterion?, note? }).",
+        items: {
+          oneOf: [
+            { type: "string", maxLength: 240 },
+            {
+              type: "object",
+              properties: {
+                title: { type: "string", maxLength: 240 },
+                successCriterion: { type: "string", maxLength: 240 },
+                note: { type: "string", maxLength: 240 },
+              },
+              required: ["title"],
+              additionalProperties: false,
+            },
+          ],
+        },
+      },
+      milestoneOps: {
+        type: "array",
+        maxItems: 12,
+        description: "Incremental milestone updates (add, activate, mark_done, defer, drop).",
+        items: {
+          type: "object",
+          properties: {
+            op: {
+              type: "string",
+              enum: ["add", "activate", "mark_done", "defer", "drop"],
+            },
+            id: { type: "string", maxLength: 32 },
+            title: { type: "string", maxLength: 240 },
+            successCriterion: { type: "string", maxLength: 240 },
+            evidence: { type: "string", maxLength: 240 },
+            note: { type: "string", maxLength: 240 },
+          },
+          required: ["op"],
+          additionalProperties: false,
+        },
       },
       checklist: {
         ...stringArraySchema(16, 240),
@@ -472,8 +633,12 @@ interface WorkspaceWriteReceipt {
   readonly workspaceId: string;
   readonly revision: number;
   readonly lifecycle: WorkingContext["lifecycle"];
+  readonly horizon?: WorkingContext["horizon"];
+  readonly parentWorkspaceId?: string;
   readonly taskRef?: string;
   readonly goal?: string;
+  readonly milestoneIds?: readonly string[];
+  readonly milestoneProgress?: string;
   readonly checklistIds?: readonly string[];
   readonly checklistProgress?: string;
   readonly anchorIds?: readonly string[];
@@ -495,6 +660,9 @@ function workspaceWriteReceipt(
   operation: WorkspaceWriteReceipt["operation"],
   workspace: WorkingContext
 ): WorkspaceWriteReceipt {
+  const milestones = workspace.milestones ?? [];
+  const activeMilestones = milestones.filter((item) => item.status !== "dropped");
+  const doneMilestones = activeMilestones.filter((item) => item.status === "done").length;
   const checklist = workspace.checklist ?? [];
   const activeItems = checklist.filter((item) => item.status !== "dropped");
   const doneCount = activeItems.filter((item) => item.status === "done").length;
@@ -505,8 +673,18 @@ function workspaceWriteReceipt(
     workspaceId: workspace.workspaceId,
     revision: workspace.revision,
     lifecycle: workspace.lifecycle,
+    ...(workspace.horizon === undefined ? {} : { horizon: workspace.horizon }),
+    ...(workspace.parentWorkspaceId === undefined
+      ? {}
+      : { parentWorkspaceId: workspace.parentWorkspaceId }),
     ...(workspace.taskRef === undefined ? {} : { taskRef: workspace.taskRef }),
     ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(milestones.length === 0
+      ? {}
+      : {
+          milestoneIds: milestones.map((item) => item.id),
+          milestoneProgress: `${doneMilestones}/${activeMilestones.length} done`,
+        }),
     ...(checklist.length === 0
       ? {}
       : {
@@ -554,8 +732,22 @@ export function createWorkspaceTools(
           switch (operation) {
             case "create": {
               const taskRef = optionalString(args, "taskRef");
+              const horizon = optionalHorizon(args, "horizon");
+              const parentWorkspaceId = optionalString(
+                args,
+                "parentWorkspaceId"
+              );
+              const select =
+                args.select === undefined
+                  ? undefined
+                  : typeof args.select === "boolean"
+                    ? args.select
+                    : (() => {
+                        throw invalid("select must be a boolean");
+                      })();
               const summary = optionalString(args, "summary");
               const goal = optionalString(args, "goal");
+              const milestones = optionalMilestones(args, "milestones");
               const checklist = optionalStringArray(args, "checklist");
               const currentMethod = optionalString(args, "currentMethod");
               const anchors = optionalAnchors(args, "anchors");
@@ -563,8 +755,14 @@ export function createWorkspaceTools(
               const workspace = await store.create({
                 sessionId: context.sessionId,
                 ...(taskRef === undefined ? {} : { taskRef }),
+                ...(horizon === undefined ? {} : { horizon }),
+                ...(parentWorkspaceId === undefined
+                  ? {}
+                  : { parentWorkspaceId }),
+                ...(select === undefined ? {} : { select }),
                 ...(summary === undefined ? {} : { summary }),
                 ...(goal === undefined ? {} : { goal }),
+                ...(milestones === undefined ? {} : { milestones }),
                 ...(checklist === undefined ? {} : { checklist }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(anchors === undefined ? {} : { anchors }),
@@ -631,9 +829,16 @@ export function createWorkspaceTools(
                 throw invalid("expectedRevision is required");
               }
               const summary = optionalString(args, "summary");
+              const parentWorkspaceId =
+                args.parentWorkspaceId === undefined
+                  ? undefined
+                  : args.parentWorkspaceId === null
+                    ? null
+                    : requiredString(args, "parentWorkspaceId");
               const goal = optionalString(args, "goal");
               const currentMethod = optionalString(args, "currentMethod");
               const revisionReason = optionalString(args, "revisionReason");
+              const milestoneOps = optionalMilestoneOps(args, "milestoneOps");
               const checklistOps = optionalChecklistOps(args, "checklistOps");
               const setDetour = optionalDetour(args, "setDetour");
               const clearDetour =
@@ -690,8 +895,10 @@ export function createWorkspaceTools(
               );
               const hasChange =
                 summary !== undefined ||
+                parentWorkspaceId !== undefined ||
                 goal !== undefined ||
                 currentMethod !== undefined ||
+                milestoneOps !== undefined ||
                 checklistOps !== undefined ||
                 setDetour !== undefined ||
                 clearDetour === true ||
@@ -716,9 +923,13 @@ export function createWorkspaceTools(
                 expectedRevision,
                 operationId: context.toolCallId,
                 ...(summary === undefined ? {} : { summary }),
+                ...(parentWorkspaceId === undefined
+                  ? {}
+                  : { parentWorkspaceId }),
                 ...(goal === undefined ? {} : { goal }),
                 ...(currentMethod === undefined ? {} : { currentMethod }),
                 ...(revisionReason === undefined ? {} : { revisionReason }),
+                ...(milestoneOps === undefined ? {} : { milestoneOps }),
                 ...(checklistOps === undefined ? {} : { checklistOps }),
                 ...(setDetour === undefined ? {} : { setDetour }),
                 ...(clearDetour === undefined ? {} : { clearDetour }),
@@ -825,11 +1036,11 @@ export function createContextManagementPackage(): ToolPackageInput {
         CONTEXT_STATE_TOOL_NAMES.commit,
       ],
       quickGuide: [
-        "context__workspace manages persistent task workspaces whose goal, checklist, active detour, reusable anchors, needs, constraints, and findings stay visible in the ephemeral runtime context tail without breaking prompt prefix cache.",
-        "create starts a workspace and selects it; keep each workspace scoped to one focused current-stage objective or project with 3-6 near-term verifiable checklist outcomes (close the workspace when that stage finishes and create a new one for the next stage rather than packing a multi-stage or endgame roadmap into one workspace). You can also set currentMethod, anchors (reusable checkpoints/routes), and needs (declared resource budget).",
-        "update requires workspaceId and expectedRevision. Use checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished checklist items or dropping an unfinished item requires revisionReason.",
-        "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or checklist; clearDetour when resuming from the recorded anchor.",
-        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal. Write operations return a compact receipt; keep summary brief and avoid copying live state-snapshot coordinates or inventory into it.",
+        "context__workspace manages persistent task workspaces whose long-horizon project header, active stage goal, milestones/checklist, detour, anchors, needs, constraints, and findings stay visible in the ephemeral runtime tail without breaking prompt prefix cache.",
+        "Dual-horizon planning: use horizon:'project' with milestones for a multi-stage initiative (pinned as a compact header above active stages), and scope each stage workspace to one focused current-stage objective or project slice (linked via parentWorkspaceId) with 3-6 near-term verifiable checklist outcomes; close the workspace when that stage finishes and advance the project milestone.",
+        "update requires workspaceId and expectedRevision. Use milestoneOps (add, activate, mark_done, defer, drop) and checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished items or dropping an unfinished item/milestone requires revisionReason.",
+        "For temporary side-trips (resupply, repair, shelter), record your reached frontier with anchors and use setDetour (with resumeAnchorId) instead of replacing your goal or project; clearDetour when resuming.",
+        "select switches the active workspace; read inspects the full workspace; suspend/close change lifecycle without completing a goal. Write operations return a compact receipt; keep summary brief and update or clear stale summaries so old notes never contradict live observations.",
         "context__commit stages structured findings and constraints with evidence ranges and coverage. A revision_conflict means another update won; read the current revision and retry.",
       ].join("\n"),
       documents: [],
