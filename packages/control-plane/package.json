@@ -14,6 +14,7 @@
     "./auth": "./src/auth.ts",
     "./cli": "./src/cli.ts",
     "./config": "./src/config.ts",
+    "./daemon": "./src/daemon.ts",
     "./event-hub": "./src/event-hub.ts",
     "./fs-errors": "./src/fs-errors.ts",
     "./guards": "./src/guards.ts",

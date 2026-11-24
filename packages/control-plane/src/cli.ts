@@ -26,9 +26,23 @@ import {
 } from "@ludens/control-plane/app";
 import { loadOrCreateConsoleToken } from "@ludens/control-plane/auth";
 import {
+  ControlPlaneConfigError,
   loadControlPlaneConfig,
   type ControlPlaneConfig,
 } from "@ludens/control-plane/config";
+import {
+  EXIT_FATAL_CRASH,
+  parseDaemonArgs,
+  parseSuperviseArgs,
+  readDaemonStatus,
+  restartDaemon,
+  runSupervisor,
+  startDaemon,
+  stopDaemon,
+  writeCrashRecordSync,
+  type ChildIpcMessage,
+  type SupervisorIpcMessage,
+} from "@ludens/control-plane/daemon";
 import {
   createControlPlaneServer,
   type ControlPlaneServer,
@@ -489,6 +503,127 @@ export async function startControlPlane(
   }
 }
 
+const FATAL_SHUTDOWN_HARD_TIMEOUT_MS = 5_000;
+
+function sendParentIpc(message: ChildIpcMessage): void {
+  if (typeof process.send === "function" && process.connected) {
+    try {
+      process.send(message);
+    } catch {
+      // Disconnected IPC channel must not mask the original event.
+    }
+  }
+}
+
+function classifyStartupError(
+  error: unknown
+): { readonly retryable: boolean; readonly code: string; readonly message: string } {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isLockConflict(error)) {
+    return { retryable: false, code: "storage_busy", message };
+  }
+  if (error instanceof ControlPlaneConfigError) {
+    return { retryable: false, code: error.code, message };
+  }
+  if (
+    /catalog .* must export/i.test(message) ||
+    /Cannot find module/i.test(message) ||
+    /ERR_MODULE_NOT_FOUND/i.test(message)
+  ) {
+    return { retryable: false, code: "catalog_invalid", message };
+  }
+  if (isErrno(error, "EADDRINUSE")) {
+    return { retryable: false, code: "port_in_use", message };
+  }
+  return { retryable: true, code: "startup_failed", message };
+}
+
+export interface FatalErrorHandlersOptions {
+  readonly dataDir: string;
+  readonly startedAt?: number;
+  readonly shutdown: (code: number) => Promise<void>;
+  readonly exit: (code: number) => void;
+  readonly sendIpc?: (message: ChildIpcMessage) => void;
+  readonly clock?: () => number;
+  readonly hardTimeoutMs?: number;
+}
+
+/**
+ * Captures `uncaughtException` and `unhandledRejection` so the process writes
+ * structured diagnostics to `last-crash.json`, notifies its supervisor via IPC,
+ * attempts bounded graceful shutdown, and exits with `EXIT_FATAL_CRASH` (70).
+ */
+export function createFatalErrorHandlers(options: FatalErrorHandlersOptions): {
+  readonly onUncaughtException: (error: unknown) => void;
+  readonly onUnhandledRejection: (reason: unknown) => void;
+} {
+  const clock = options.clock ?? Date.now;
+  const startedAt = options.startedAt ?? clock();
+  const hardTimeoutMs =
+    options.hardTimeoutMs ?? FATAL_SHUTDOWN_HARD_TIMEOUT_MS;
+  const sendIpc = options.sendIpc ?? sendParentIpc;
+  let handling = false;
+
+  const handleFatal = (kind: string, error: unknown): void => {
+    if (handling) {
+      return;
+    }
+    handling = true;
+    const now = clock();
+    const message = error instanceof Error ? error.message : String(error);
+    const name = error instanceof Error ? error.name : undefined;
+    const stack = error instanceof Error ? error.stack : undefined;
+    console.error(`[ludens] fatal ${kind}: ${message}`);
+    writeCrashRecordSync(options.dataDir, {
+      at: now,
+      pid: process.pid,
+      kind,
+      message,
+      ...(name === undefined ? {} : { name }),
+      ...(stack === undefined ? {} : { stack }),
+      uptimeMs: Math.max(0, now - startedAt),
+      exitCode: EXIT_FATAL_CRASH,
+    });
+    sendIpc({ type: "fatal_crash", kind, message });
+    const hardTimer = setTimeout(() => {
+      options.exit(EXIT_FATAL_CRASH);
+    }, hardTimeoutMs);
+    hardTimer.unref?.();
+    void options
+      .shutdown(EXIT_FATAL_CRASH)
+      .catch(() => {
+        options.exit(EXIT_FATAL_CRASH);
+      })
+      .finally(() => {
+        clearTimeout(hardTimer);
+      });
+  };
+
+  return {
+    onUncaughtException: (error) => handleFatal("uncaughtException", error),
+    onUnhandledRejection: (reason) => handleFatal("unhandledRejection", reason),
+  };
+}
+
+export function createIpcMessageHandler(
+  shutdown: (code: number) => void
+): (message: unknown) => void {
+  return (raw) => {
+    if (typeof raw !== "object" || raw === null) {
+      return;
+    }
+    const message = raw as Partial<SupervisorIpcMessage>;
+    if (message.type === "shutdown") {
+      const exitCode =
+        typeof message.exitCode === "number" &&
+        Number.isSafeInteger(message.exitCode)
+          ? message.exitCode
+          : 0;
+      shutdown(exitCode);
+    }
+  };
+}
+
 export function createShutdown(
   current: () => RunningControlPlane | undefined,
   exit: (code: number) => void
@@ -510,41 +645,182 @@ export function createSignalHandlers(
   };
 }
 
+const USAGE_TEXT = [
+  "usage:",
+  "  ludens serve --data <dir> --catalog <adapters.catalog.ts> [--host 127.0.0.1] [--port 7777] [--allow-remote] [--static <dir>] [--no-auth] [--no-recover] [--no-reclaim-lock] [--heartbeat-file <path>]",
+  "  ludens supervise --data <dir> --catalog <adapters.catalog.ts> [serve options...] [--stall-seconds 30] [--shutdown-grace-seconds 90] [--max-restarts 10] [--restart-window-seconds 300] [--log-file <path>]",
+  "  ludens daemon <start|stop|restart|status> --data <dir> [supervise options...]",
+].join("\n");
+
 export async function main(argv: readonly string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (command === undefined || command === "--help" || command === "-h") {
-    console.log(
-      "usage: ludens serve --data <dir> --catalog <adapters.catalog.ts> [--host 127.0.0.1] [--port 7777] [--allow-remote] [--static <dir>] [--no-auth] [--no-recover] [--no-reclaim-lock] [--heartbeat-file <path>]"
-    );
+    console.log(USAGE_TEXT);
     return command === undefined ? 1 : 0;
+  }
+  if (command === "supervise") {
+    try {
+      const options = parseSuperviseArgs(rest);
+      parseServeArgs(options.serveArgs);
+      return await runSupervisor(options);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[ludens] supervise failed: ${message}`);
+      return 1;
+    }
+  }
+  if (command === "daemon") {
+    try {
+      const parsed = parseDaemonArgs(rest);
+      if (parsed.action === "start") {
+        parseServeArgs(parsed.superviseOptions!.serveArgs);
+        const status = await startDaemon(parsed.superviseOptions!, {
+          ...(parsed.timeoutSeconds === undefined
+            ? {}
+            : { timeoutSeconds: parsed.timeoutSeconds }),
+        });
+        console.log(
+          JSON.stringify(
+            {
+              status: "running",
+              supervisorPid: status.record?.supervisorPid ?? null,
+              childPid: status.record?.childPid ?? null,
+              url: status.record?.url ?? null,
+              logFile: status.record?.logFile ?? null,
+            },
+            null,
+            2
+          )
+        );
+        return 0;
+      }
+      if (parsed.action === "stop") {
+        const status = await stopDaemon(parsed.dataDir, {
+          ...(parsed.timeoutSeconds === undefined
+            ? {}
+            : { timeoutSeconds: parsed.timeoutSeconds }),
+        });
+        console.log(
+          JSON.stringify(
+            {
+              status: status.running ? "running" : "stopped",
+              supervisorAlive: status.supervisorAlive,
+              childAlive: status.childAlive,
+            },
+            null,
+            2
+          )
+        );
+        return status.running ? 1 : 0;
+      }
+      if (parsed.action === "restart") {
+        const status = await restartDaemon(parsed.dataDir, {
+          ...(parsed.timeoutSeconds === undefined
+            ? {}
+            : { timeoutSeconds: parsed.timeoutSeconds }),
+        });
+        console.log(
+          JSON.stringify(
+            {
+              status: "running",
+              supervisorPid: status.record?.supervisorPid ?? null,
+              childPid: status.record?.childPid ?? null,
+              restartCount: status.record?.restartCount ?? 0,
+              url: status.record?.url ?? null,
+            },
+            null,
+            2
+          )
+        );
+        return 0;
+      }
+      const status = await readDaemonStatus(parsed.dataDir);
+      console.log(JSON.stringify(status, null, 2));
+      return status.running ? 0 : 1;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[ludens] daemon failed: ${message}`);
+      return 1;
+    }
   }
   if (command !== "serve") {
     console.error(`unknown command: ${command}`);
     return 1;
   }
+  let serveOptions: ServeOptions;
+  try {
+    serveOptions = parseServeArgs(rest);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    sendParentIpc({
+      type: "startup_error",
+      retryable: false,
+      code: "invalid_args",
+      message,
+    });
+    console.error(`[ludens] startup failed: ${message}`);
+    return 1;
+  }
+  const startedAt = Date.now();
   let running: RunningControlPlane | undefined;
-  const shutdown = createShutdown(
+  let shutdownPromise: Promise<void> | undefined;
+  const rawShutdown = createShutdown(
     () => running,
     (code) => process.exit(code)
   );
+  const shutdown = (code: number): Promise<void> => {
+    if (shutdownPromise !== undefined) {
+      return shutdownPromise;
+    }
+    shutdownPromise = rawShutdown(code);
+    return shutdownPromise;
+  };
   const handlers = createSignalHandlers((code) => {
     void shutdown(code);
   });
+  const ipcHandler = createIpcMessageHandler((code) => {
+    void shutdown(code);
+  });
+  const fatalHandlers = createFatalErrorHandlers({
+    dataDir: serveOptions.dataDir,
+    startedAt,
+    shutdown,
+    exit: (code) => process.exit(code),
+  });
   process.once("SIGINT", handlers.onInterrupt);
   process.once("SIGTERM", handlers.onTerminate);
+  process.on("message", ipcHandler);
+  process.on("uncaughtException", fatalHandlers.onUncaughtException);
+  process.on("unhandledRejection", fatalHandlers.onUnhandledRejection);
   try {
-    running = await startControlPlane(parseServeArgs(rest));
-    // Keep serving until a signal calls shutdown().
+    running = await startControlPlane(serveOptions);
+    sendParentIpc({
+      type: "ready",
+      url: running.url,
+      pid: process.pid,
+    });
+    // Keep serving until a signal or supervisor IPC calls shutdown().
     await new Promise<void>(() => undefined);
     return 0;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    process.off("SIGINT", handlers.onInterrupt);
+    process.off("SIGTERM", handlers.onTerminate);
+    process.off("message", ipcHandler);
+    process.off("uncaughtException", fatalHandlers.onUncaughtException);
+    process.off("unhandledRejection", fatalHandlers.onUnhandledRejection);
+    const classified = classifyStartupError(error);
+    sendParentIpc({
+      type: "startup_error",
+      retryable: classified.retryable,
+      code: classified.code,
+      message: classified.message,
+    });
     if (isLockConflict(error)) {
       console.error(
-        `[ludens] another process holds the deployment lock: ${message}`
+        `[ludens] another process holds the deployment lock: ${classified.message}`
       );
     } else {
-      console.error(`[ludens] startup failed: ${message}`);
+      console.error(`[ludens] startup failed: ${classified.message}`);
     }
     return 1;
   }

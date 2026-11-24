@@ -16,6 +16,13 @@ ludens serve --data <dir> --catalog <adapters.catalog.ts>
   [--host 127.0.0.1] [--port 7777] [--allow-remote]
   [--static <dir>] [--no-auth] [--no-recover] [--no-reclaim-lock]
   [--heartbeat-file <path>]
+
+ludens supervise --data <dir> --catalog <adapters.catalog.ts> [serve options...]
+  [--stall-seconds 30] [--shutdown-grace-seconds 90]
+  [--max-restarts 10] [--restart-window-seconds 300]
+  [--log-file <path>] [--log-max-bytes 10485760] [--log-max-backups 3]
+
+ludens daemon <start|stop|restart|status> --data <dir> [supervise options...]
 ```
 
 - `--data` is required. All deployment state lives under it:
@@ -525,6 +532,7 @@ and is never inferred from time or from the latest Run. For a model call,
 | `gate.state` | Admission gate | `{state, activeRuns}` |
 | `adapter.health` | Adapter host | `{state, since, detail?}` |
 | `skill.lifecycle` | F3a skill lifecycle | `{observationId, source, operation, ref, objectId, recordedAt, status, mutationId?, executionId?}` plus correlation labels when present |
+| `session.supervision` | Session supervisor | `{sessionKey, event, status, detail?}` where `event` is `armed\|disarmed\|degraded\|backoff_scheduled\|recovering\|reconnected\|restarted\|recovery_failed\|stable_reset\|exhausted\|non_retryable` and `status` is `{enabled, state, attempt, maxAttempts, nextRetryAt, lastFailure, lastRecoveryAt, totalRecoveries, nonRetryable?}` |
 | `gap` | Stream | `{since, reason:"buffer_overflow"}` |
 
 All events are observations of committed facts or bounded hook projections;
@@ -547,6 +555,18 @@ secrets are never included.
   Windows stops as crash recovery and rely on the stale-lock startup path.
   The supervisor's SIGKILL escalation applies only where real signals are
   delivered.
+- `ludens supervise` and `ludens daemon <start|stop|restart|status>`:
+  - `ludens supervise` runs a foreground supervisor with IPC lifecycle messages (`ready`, `startup_error`, `fatal_crash`, and cross-platform `shutdown`), heartbeat stall detection, exponential backoff (`1s -> 30s`, reset after `60s` stable uptime), and a sliding-window crash-loop circuit breaker (default `maxRestarts: 10` within `300s`). Non-retryable startup errors (config errors, live deployment lock conflict, invalid catalog, `EADDRINUSE`) stop the supervisor without crash-looping.
+  - `ludens daemon start|stop|restart|status` launches `ludens supervise` detached with size-rotated logs under `<data>/deployment/logs/ludens.log`, persists `<data>/deployment/daemon.json`, and exposes a local control channel (UNIX socket on POSIX, named pipe on Windows) for graceful stop/restart.
+  - Uncaught exceptions and unhandled rejections in `ludens serve` synchronously write `<data>/deployment/last-crash.json`, notify the supervisor via IPC, run bounded cleanup, and exit with status `70`.
+  - `GET /api/v1/health` optionally includes a read-only `supervision` summary when supervised or when a crash record is present.
+- Per-Session supervision (`SessionSpec.supervision`, default disabled, editable while non-live via `PUT /api/v1/sessions/:sessionKey`):
+  - Live Sessions undergo passive `checkHealth()` polling so adapter disconnects truthfully enter `degraded`.
+  - When `supervision.enabled === true`, the Session supervisor recovers from adapter disconnects and retryable runtime errors with exponential backoff (`initialBackoffSeconds`..`maxBackoffSeconds`), stability reset (`stableResetSeconds`), and `maxAttempts` exhaustion:
+    1. Stage 1: in-place `host.reconnect()` when supported by the adapter.
+    2. Stage 2: runtime rebuild preserving `coreSessionId` and recording real `offlineIntervals` (`gameStateChange: "unknown"`).
+    3. Stage 3: cold restart when no `coreSessionId` exists or the prior core Session cannot be restored.
+  - Non-retryable configuration/permission errors abort immediately without retry. Explicit operator `stop`, `pause`, and `delete` immediately disarm supervision. Gameplay failures never trigger Session restarts. Recovery transitions are emitted on SSE (`session.supervision`) and audited with `actor: "system:supervisor"`.
 - `scripts/supervise.mjs [--heartbeat <file>] [--stall-seconds 30]
   [--shutdown-grace-seconds 90] -- <command>`: restarts on crash, signal
   exit, exit code 75, and missing/stale heartbeat, with 1s→30s exponential

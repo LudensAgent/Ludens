@@ -286,6 +286,7 @@ export type SessionUpdate = Partial<
     | "debug"
     | "actionThought"
     | "externalSignals"
+    | "supervision"
   >
 >;
 
@@ -312,6 +313,22 @@ export interface SessionService {
   stop(sessionKey: string): Promise<SessionStateRecord>;
   /** Re-creates runtime state after a process restart. */
   restore(sessionKey: string): Promise<SessionStateRecord>;
+  /** True when the live Session's adapter host exposes an in-place reconnect method. */
+  canReconnect(sessionKey: string): boolean;
+  /**
+   * Attempts an in-place adapter reconnect on a live degraded/running Session,
+   * preserving the core Session id and closing the recorded offline interval.
+   */
+  reconnect(sessionKey: string): Promise<SessionStateRecord>;
+  /**
+   * Rebuilds a failed or degraded Session runtime after an infrastructure or
+   * adapter error. Preserves the existing core Session by default so the Agent's
+   * Workspace and transcript survive while recording the offline interval.
+   */
+  restartFromError(
+    sessionKey: string,
+    options?: { readonly preserveCoreSession?: boolean }
+  ): Promise<SessionStateRecord>;
   /** Facts collected while paused/offline; the next Run consumes them. */
   drainSignals(sessionKey: string): readonly ContextSignal[];
   /**
@@ -859,6 +876,7 @@ export function createSessionService(
       readonly debug?: unknown;
       readonly actionThought?: unknown;
       readonly externalSignals?: unknown;
+      readonly supervision?: unknown;
       readonly profileId?: unknown;
       readonly packageId?: unknown;
       readonly worldKey?: unknown;
@@ -871,7 +889,8 @@ export function createSessionService(
       raw.driver === null ||
       raw.debug === null ||
       raw.actionThought === null ||
-      raw.externalSignals === null
+      raw.externalSignals === null ||
+      raw.supervision === null
     ) {
       throw new SessionServiceError(
         "invalid_configuration",
@@ -996,6 +1015,9 @@ export function createSessionService(
       ...(spec.externalSignals === undefined
         ? {}
         : { externalSignals: spec.externalSignals }),
+      ...(spec.supervision === undefined
+        ? {}
+        : { supervision: spec.supervision }),
     });
     // An adoption is not an observation: keep `lastObservedAt` so the
     // offline interval still covers the real gap.
@@ -2400,6 +2422,10 @@ export function createSessionService(
         update.externalSignals === undefined
           ? persisted.externalSignals
           : update.externalSignals;
+      const nextSupervision =
+        update.supervision === undefined
+          ? persisted.supervision
+          : update.supervision;
       validateExternalSignalsForSpec(nextExternalSignals);
       await options.specs.update(sessionKey, persisted.revision, {
         sessionKey,
@@ -2426,6 +2452,9 @@ export function createSessionService(
         ...(nextExternalSignals === undefined
           ? {}
           : { externalSignals: nextExternalSignals }),
+        ...(nextSupervision === undefined
+          ? {}
+          : { supervision: nextSupervision }),
       });
       // Editing settings does not erase why a previous start failed, and it is
       // not an observation of the game world.
@@ -2771,6 +2800,167 @@ export function createSessionService(
       });
     },
 
+    canReconnect(sessionKey) {
+      return typeof live.get(sessionKey)?.host.reconnect === "function";
+    },
+
+    async reconnect(sessionKey) {
+      const record = await recordFor(sessionKey);
+      if (record.phase !== "degraded" && record.phase !== "running") {
+        throw phaseError(sessionKey, record.phase);
+      }
+      const session = requireLive(sessionKey);
+      if (typeof session.host.reconnect !== "function") {
+        throw new SessionServiceError(
+          "invalid_configuration",
+          `adapter host for session ${sessionKey} does not support in-place reconnect`
+        );
+      }
+      let current = record;
+      const lastInterval =
+        current.offlineIntervals[current.offlineIntervals.length - 1];
+      if (lastInterval === undefined || lastInterval.to !== undefined) {
+        current = await saveChange(current, {
+          phase: "degraded",
+          offlineIntervals: [
+            ...current.offlineIntervals,
+            { from: current.lastObservedAt ?? current.updatedAt },
+          ],
+        });
+      }
+      try {
+        await session.host.reconnect();
+      } catch (error) {
+        await saveChange(current, {
+          phase: "degraded",
+          lastError: errorText(error),
+        });
+        throw error;
+      }
+      const health = session.host.readHealth();
+      if (health.state !== "ready") {
+        const message =
+          health.detail ??
+          `adapter health is ${health.state} after reconnect`;
+        await saveChange(current, { phase: "degraded", lastError: message });
+        throw new SessionServiceError("activation_failed", message);
+      }
+      const now = clock();
+      const offlineIntervals = intervalEnd(current.offlineIntervals, now);
+      const closed = offlineIntervals[offlineIntervals.length - 1];
+      session.offlineIntervals.current = offlineIntervals;
+      session.signals.push(
+        sessionFactSignal({
+          sessionKey,
+          kind: "reconnected",
+          fact: "adapter_reconnected",
+          source: "adapter_health",
+          at: now,
+          ...(closed === undefined ? {} : { interval: closed }),
+          idAt: closed?.from ?? now,
+        })
+      );
+      return save(current, {
+        phase: "running",
+        offlineIntervals,
+        lastError: undefined,
+      });
+    },
+
+    async restartFromError(sessionKey, restartOptions = {}) {
+      let record = await recordFor(sessionKey);
+      if (
+        record.phase !== "failed" &&
+        record.phase !== "degraded" &&
+        record.phase !== "running"
+      ) {
+        throw phaseError(sessionKey, record.phase);
+      }
+      const existing = live.get(sessionKey);
+      const preserveCore =
+        restartOptions.preserveCoreSession !== false &&
+        record.coreSessionId !== undefined;
+      if (existing !== undefined) {
+        continuationQueue.clear(sessionKey);
+        existing.continuation.inFlight = null;
+        await waitForRunToFinish(
+          existing,
+          true,
+          "supervisor_restart",
+          stopTimeoutMs
+        ).catch(() => undefined);
+        if (!preserveCore) {
+          await runtimeOf(existing)
+            .closeSession(existing.handle.sessionId)
+            .catch(() => undefined);
+        }
+        await closeRuntime(existing, { timeoutMs: stopTimeoutMs }).catch(
+          () => undefined
+        );
+        modeDecisions.delete(existing.handle.sessionId);
+        live.delete(sessionKey);
+      }
+      let persisted = await options.specs.get(sessionKey);
+      if (persisted === null) {
+        throw new SessionServiceError(
+          "not_found",
+          `session ${sessionKey} has no spec`
+        );
+      }
+      const adopted = await adoptLatestProfile(record, persisted, {
+        persistState: false,
+      });
+      record = adopted.record;
+      persisted = adopted.spec;
+      const recovering = await saveChange(record, {
+        phase: "recovering",
+        ...(preserveCore ? {} : { coreSessionId: undefined }),
+      });
+      let session: LiveSession;
+      try {
+        session = await assembleRuntime(recovering, persisted, !preserveCore);
+      } catch (error) {
+        // Keep lastObservedAt intact when recovery fails so offlineIntervals
+        // continue to start from the last actual observation.
+        await saveChange(recovering, {
+          phase: "failed",
+          lastError: errorText(error),
+        });
+        throw error;
+      }
+      live.set(sessionKey, session);
+      const now = clock();
+      const lastOpen =
+        record.offlineIntervals[record.offlineIntervals.length - 1];
+      const nextOffline: readonly TimeInterval[] =
+        lastOpen !== undefined && lastOpen.to === undefined
+          ? intervalEnd(record.offlineIntervals, now)
+          : [
+              ...record.offlineIntervals,
+              { from: record.lastObservedAt ?? record.updatedAt, to: now },
+            ];
+      const closedInterval = nextOffline[nextOffline.length - 1]!;
+      session.offlineIntervals.current = nextOffline;
+      session.signals.push(
+        sessionFactSignal({
+          sessionKey,
+          kind: "offline",
+          fact: "session_not_observing",
+          source: "session_offline",
+          at: now,
+          interval: closedInterval,
+          idAt: closedInterval.from,
+        })
+      );
+      session.externalSignals?.start();
+      return save(recovering, {
+        phase: "running",
+        coreSessionId: session.handle.sessionId,
+        offlineIntervals: nextOffline,
+        lastError: undefined,
+      });
+    },
+
     drainSignals(sessionKey) {
       const session = live.get(sessionKey);
       if (session === undefined) {
@@ -2782,51 +2972,56 @@ export function createSessionService(
     },
 
     async checkHealth(sessionKey) {
-      const record = await recordFor(sessionKey);
-      const session = live.get(sessionKey);
-      if (
-        session === undefined ||
-        (record.phase !== "running" && record.phase !== "degraded")
-      ) {
+      return withStateLock(sessionKey, async () => {
+        const record = await recordFor(sessionKey);
+        const session = live.get(sessionKey);
+        if (
+          session === undefined ||
+          (record.phase !== "running" && record.phase !== "degraded")
+        ) {
+          return record;
+        }
+        const health = session.host.readHealth();
+        const now = clock();
+        if (
+          record.phase === "running" &&
+          (health.state === "disconnected" || health.state === "failed")
+        ) {
+          return saveChange(record, {
+            phase: "degraded",
+            // The connection is still down; close this interval on recovery.
+            offlineIntervals: [
+              ...record.offlineIntervals,
+              { from: record.lastObservedAt ?? record.updatedAt },
+            ],
+          });
+        }
+        if (record.phase === "degraded" && health.state === "ready") {
+          const offlineIntervals = intervalEnd(record.offlineIntervals, now);
+          session.offlineIntervals.current = offlineIntervals;
+          session.signals.push(
+            sessionFactSignal({
+              sessionKey,
+              kind: "reconnected",
+              fact: "adapter_reconnected",
+              source: "adapter_health",
+              at: now,
+              idAt: now,
+            })
+          );
+          return save(record, {
+            phase: "running",
+            offlineIntervals,
+            lastError: undefined,
+          });
+        }
+        if (record.phase === "running" && health.state === "ready") {
+          // A successful observation refreshes the point where a later
+          // disconnection starts, instead of reusing the previous save time.
+          return save(record);
+        }
         return record;
-      }
-      const health = session.host.readHealth();
-      const now = clock();
-      if (
-        record.phase === "running" &&
-        (health.state === "disconnected" || health.state === "failed")
-      ) {
-        return save(record, {
-          phase: "degraded",
-          // The connection is still down; close this interval on recovery.
-          offlineIntervals: [
-            ...record.offlineIntervals,
-            { from: record.lastObservedAt ?? record.updatedAt },
-          ],
-        });
-      }
-      if (record.phase === "degraded" && health.state === "ready") {
-        session.signals.push(
-          sessionFactSignal({
-            sessionKey,
-            kind: "reconnected",
-            fact: "adapter_reconnected",
-            source: "adapter_health",
-            at: now,
-            idAt: now,
-          })
-        );
-        return save(record, {
-          phase: "running",
-          offlineIntervals: intervalEnd(record.offlineIntervals, now),
-        });
-      }
-      if (record.phase === "running" && health.state === "ready") {
-        // A successful observation refreshes the point where a later
-        // disconnection starts, instead of reusing the previous save time.
-        return save(record);
-      }
-      return record;
+      });
     },
 
     lastModeDecision(sessionKey) {

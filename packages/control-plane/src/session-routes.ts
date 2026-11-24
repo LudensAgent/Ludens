@@ -18,6 +18,7 @@ import { createReflexStore } from "@ludens/composition/reflex";
 import type { SessionService } from "@ludens/composition/session-service";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 import type { SessionStateRecord } from "@ludens/composition/session-state";
+import type { SessionSupervisor } from "@ludens/composition/session-supervisor";
 import type { DeploymentStores } from "@ludens/composition/stores";
 import {
   MAX_EXTERNAL_SIGNAL_INGEST_BATCH,
@@ -43,6 +44,12 @@ import {
 export interface SessionRoutesOptions {
   readonly service: SessionService;
   readonly driver: SessionDriver;
+  readonly supervisor?: SessionSupervisor;
+  /** Shared per-Session lifecycle lock so routes and supervision never race. */
+  readonly serialize?: <T>(
+    sessionKey: string,
+    action: () => Promise<T>
+  ) => Promise<T>;
   readonly stores: DeploymentStores;
   readonly catalog: AdapterCatalog;
   readonly dataDir: string;
@@ -77,6 +84,7 @@ const SESSION_UPDATE_FIELDS = new Set([
   "debug",
   "actionThought",
   "externalSignals",
+  "supervision",
   "profileId",
   "packageId",
   "worldKey",
@@ -139,29 +147,28 @@ function requiredStringParam(
 export function createSessionRoutes(
   options: SessionRoutesOptions
 ): readonly ControlRoute[] {
-  const { service, driver, stores, catalog, dataDir } = options;
+  const { service, driver, supervisor, stores, catalog, dataDir } = options;
   const clock = options.clock ?? Date.now;
   const lifecycleLocks = new Map<string, Promise<unknown>>();
 
   /** Serializes lifecycle actions per Session; a double start cannot race. */
-  const serializeSession = <T>(
-    sessionKey: string,
-    action: () => Promise<T>
-  ): Promise<T> => {
-    const previous = lifecycleLocks.get(sessionKey) ?? Promise.resolve();
-    const run = previous.then(action, action);
-    const settled = run.then(
-      () => undefined,
-      () => undefined
-    );
-    lifecycleLocks.set(sessionKey, settled);
-    void settled.finally(() => {
-      if (lifecycleLocks.get(sessionKey) === settled) {
-        lifecycleLocks.delete(sessionKey);
-      }
+  const serializeSession =
+    options.serialize ??
+    (<T>(sessionKey: string, action: () => Promise<T>): Promise<T> => {
+      const previous = lifecycleLocks.get(sessionKey) ?? Promise.resolve();
+      const run = previous.then(action, action);
+      const settled = run.then(
+        () => undefined,
+        () => undefined
+      );
+      lifecycleLocks.set(sessionKey, settled);
+      void settled.finally(() => {
+        if (lifecycleLocks.get(sessionKey) === settled) {
+          lifecycleLocks.delete(sessionKey);
+        }
+      });
+      return run;
     });
-    return run;
-  };
 
   const requireSession = async (
     sessionKey: string
@@ -216,7 +223,16 @@ export function createSessionRoutes(
       await requireSession(sessionKey);
       return serializeSession(sessionKey, async () => {
         if (action === "start") {
-          const state = await service.start(sessionKey);
+          supervisor?.disarm(sessionKey);
+          let state: SessionStateRecord;
+          try {
+            state = await service.start(sessionKey);
+          } catch (error) {
+            await supervisor
+              ?.notifyError(sessionKey, error)
+              .catch(() => undefined);
+            throw error;
+          }
           try {
             await options.onSessionLive?.(sessionKey);
             // The committed running state is published before the Driver
@@ -226,6 +242,7 @@ export function createSessionRoutes(
               waitForFirstRun: false,
               triggerInitialRun: true,
             });
+            await supervisor?.arm(sessionKey);
           } catch (error) {
             await service.stop(sessionKey).catch(() => undefined);
             await Promise.resolve(
@@ -244,6 +261,7 @@ export function createSessionRoutes(
           const state = await service.pause(sessionKey, {
             interrupt: body["interrupt"] === true,
           });
+          supervisor?.disarm(sessionKey);
           await driver.stop(sessionKey, { timeoutMs: 5_000 });
           const finalState = (await service.get(sessionKey)) ?? state;
           void Promise.resolve(
@@ -252,7 +270,16 @@ export function createSessionRoutes(
           return { status: 200, body: publicState(finalState) };
         }
         if (action === "resume") {
-          const state = await service.resume(sessionKey);
+          supervisor?.disarm(sessionKey);
+          let state: SessionStateRecord;
+          try {
+            state = await service.resume(sessionKey);
+          } catch (error) {
+            await supervisor
+              ?.notifyError(sessionKey, error)
+              .catch(() => undefined);
+            throw error;
+          }
           try {
             await options.onSessionLive?.(sessionKey);
             await options.onSessionState?.(state, "resume");
@@ -260,6 +287,7 @@ export function createSessionRoutes(
               waitForFirstRun: false,
               triggerInitialRun: true,
             });
+            await supervisor?.arm(sessionKey);
           } catch (error) {
             await service
               .pause(sessionKey, { interrupt: true })
@@ -271,9 +299,9 @@ export function createSessionRoutes(
           }
           return { status: 200, body: publicState(state) };
         }
-        // Freeze Driver timers/subscriptions first so interrupting the active
-        // Run cannot race with a Driver-scheduled follow-up Run; then stop the
-        // live runtime and finish draining the Driver and SSE observers.
+        // Disarm supervision and freeze Driver timers/subscriptions first so
+        // interrupting the active Run cannot race with a follow-up Run or auto-restart.
+        supervisor?.disarm(sessionKey);
         await driver.stop(sessionKey, { timeoutMs: 0 }).catch(() => undefined);
         let state;
         try {
@@ -334,6 +362,28 @@ export function createSessionRoutes(
         const driverStatus = driver.status(sessionKey);
         const externalSignalsStatus =
           (await service.externalSignalsStatus?.(sessionKey)) ?? null;
+        const rawSupervision = supervisor?.status(sessionKey) ?? null;
+        const supervision =
+          rawSupervision !== null
+            ? {
+                ...rawSupervision,
+                lastFailure:
+                  rawSupervision.lastFailure === null
+                    ? null
+                    : sanitizeOperatorError(rawSupervision.lastFailure) ?? null,
+              }
+            : spec?.supervision?.enabled === true
+              ? {
+                  enabled: true,
+                  state: "idle" as const,
+                  attempt: 0,
+                  maxAttempts: spec.supervision.maxAttempts ?? 10,
+                  nextRetryAt: null,
+                  lastFailure: null,
+                  lastRecoveryAt: null,
+                  totalRecoveries: 0,
+                }
+              : null;
         return {
           status: 200,
           body: {
@@ -363,6 +413,7 @@ export function createSessionRoutes(
             ...(externalSignalsStatus === null
               ? {}
               : { externalSignalsStatus }),
+            ...(supervision === null ? {} : { supervision }),
           },
         };
       },
@@ -419,6 +470,7 @@ export function createSessionRoutes(
           // The service validates phase/live state first; a refused delete
           // must not stop the Driver or detach observers as a side effect.
           await service.deleteSession(sessionKey);
+          supervisor?.disarm(sessionKey);
           await driver.stop(sessionKey).catch(() => undefined);
           await Promise.resolve(
             options.onSessionStopped?.(sessionKey)

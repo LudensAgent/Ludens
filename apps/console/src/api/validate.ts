@@ -181,6 +181,47 @@ export function parseHealth(value: unknown): HealthResponse {
     ...(entry["activeRuns"] === undefined
       ? {}
       : { activeRuns: number(entry["activeRuns"], "health.activeRuns") }),
+    ...(entry["supervision"] === undefined
+      ? {}
+      : {
+          supervision: (() => {
+            const sup = object(entry["supervision"], "health.supervision");
+            return {
+              supervised: boolean(
+                sup["supervised"],
+                "health.supervision.supervised"
+              ),
+              ...(sup["supervisorPid"] === undefined
+                ? {}
+                : {
+                    supervisorPid: number(
+                      sup["supervisorPid"],
+                      "health.supervision.supervisorPid"
+                    ),
+                  }),
+              restartCount: number(
+                sup["restartCount"],
+                "health.supervision.restartCount"
+              ),
+              ...(sup["lastCrashAt"] === undefined
+                ? {}
+                : {
+                    lastCrashAt: number(
+                      sup["lastCrashAt"],
+                      "health.supervision.lastCrashAt"
+                    ),
+                  }),
+              ...(sup["lastCrashKind"] === undefined
+                ? {}
+                : {
+                    lastCrashKind: text(
+                      sup["lastCrashKind"],
+                      "health.supervision.lastCrashKind"
+                    ),
+                  }),
+            };
+          })(),
+        }),
   };
 }
 
@@ -1011,6 +1052,64 @@ export function parseSessionSpec(
             };
           })(),
         }),
+    ...(entry["supervision"] === undefined
+      ? {}
+      : {
+          supervision: (() => {
+            const sup = object(entry["supervision"], `${path}.supervision`);
+            return {
+              enabled: boolean(sup["enabled"], `${path}.supervision.enabled`),
+              ...(sup["healthCheckIntervalSeconds"] === undefined
+                ? {}
+                : {
+                    healthCheckIntervalSeconds: number(
+                      sup["healthCheckIntervalSeconds"],
+                      `${path}.supervision.healthCheckIntervalSeconds`
+                    ),
+                  }),
+              ...(sup["initialBackoffSeconds"] === undefined
+                ? {}
+                : {
+                    initialBackoffSeconds: number(
+                      sup["initialBackoffSeconds"],
+                      `${path}.supervision.initialBackoffSeconds`
+                    ),
+                  }),
+              ...(sup["maxBackoffSeconds"] === undefined
+                ? {}
+                : {
+                    maxBackoffSeconds: number(
+                      sup["maxBackoffSeconds"],
+                      `${path}.supervision.maxBackoffSeconds`
+                    ),
+                  }),
+              ...(sup["maxAttempts"] === undefined
+                ? {}
+                : {
+                    maxAttempts: number(
+                      sup["maxAttempts"],
+                      `${path}.supervision.maxAttempts`
+                    ),
+                  }),
+              ...(sup["stableResetSeconds"] === undefined
+                ? {}
+                : {
+                    stableResetSeconds: number(
+                      sup["stableResetSeconds"],
+                      `${path}.supervision.stableResetSeconds`
+                    ),
+                  }),
+              ...(sup["restartOnDriverLimit"] === undefined
+                ? {}
+                : {
+                    restartOnDriverLimit: boolean(
+                      sup["restartOnDriverLimit"],
+                      `${path}.supervision.restartOnDriverLimit`
+                    ),
+                  }),
+            };
+          })(),
+        }),
     ...(entry["memoryPartition"] === undefined
       ? {}
       : {
@@ -1114,6 +1213,73 @@ export function parseSessionDetail(value: unknown): SessionDetailView {
                     "session.limits.maxCostPerDay"
                   ),
           },
+    ...(entry["supervision"] === undefined
+      ? {}
+      : {
+          supervision:
+            entry["supervision"] === null
+              ? null
+              : (() => {
+                  const sup = object(
+                    entry["supervision"],
+                    "session.supervision"
+                  );
+                  return {
+                    enabled: boolean(
+                      sup["enabled"],
+                      "session.supervision.enabled"
+                    ),
+                    state: oneOf(sup["state"], "session.supervision.state", [
+                      "idle",
+                      "monitoring",
+                      "backoff",
+                      "recovering",
+                      "exhausted",
+                    ] as const),
+                    attempt: number(
+                      sup["attempt"],
+                      "session.supervision.attempt"
+                    ),
+                    maxAttempts: number(
+                      sup["maxAttempts"],
+                      "session.supervision.maxAttempts"
+                    ),
+                    nextRetryAt:
+                      sup["nextRetryAt"] === null
+                        ? null
+                        : number(
+                            sup["nextRetryAt"],
+                            "session.supervision.nextRetryAt"
+                          ),
+                    lastFailure:
+                      sup["lastFailure"] === null
+                        ? null
+                        : text(
+                            sup["lastFailure"],
+                            "session.supervision.lastFailure"
+                          ),
+                    lastRecoveryAt:
+                      sup["lastRecoveryAt"] === null
+                        ? null
+                        : number(
+                            sup["lastRecoveryAt"],
+                            "session.supervision.lastRecoveryAt"
+                          ),
+                    totalRecoveries: number(
+                      sup["totalRecoveries"],
+                      "session.supervision.totalRecoveries"
+                    ),
+                    ...(sup["nonRetryable"] === undefined
+                      ? {}
+                      : {
+                          nonRetryable: boolean(
+                            sup["nonRetryable"],
+                            "session.supervision.nonRetryable"
+                          ),
+                        }),
+                  };
+                })(),
+        }),
   };
 }
 

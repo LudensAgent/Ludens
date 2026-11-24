@@ -30,6 +30,7 @@ export * from "@ludens/composition/reflex";
 export * from "@ludens/composition/session-runtime";
 export * from "@ludens/composition/session-service";
 export * from "@ludens/composition/session-state";
+export * from "@ludens/composition/session-supervisor";
 export * from "@ludens/composition/skill-lifecycle";
 export * from "@ludens/composition/skills";
 export * from "@ludens/composition/stores";

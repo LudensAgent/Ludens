@@ -235,6 +235,11 @@ export interface GameAdapterHost {
    */
   readSpatialIdentity?(spaceId: string): AdapterSpatialIdentity | undefined;
   readHealth(): AdapterHealth;
+  /**
+   * Optional in-place reconnect preserving the host instance and shared
+   * eventSource object. Absent means a supervisor rebuilds the runtime instead.
+   */
+  reconnect?(): void | Promise<void>;
   shutdown(): Promise<void>;
 }
 
@@ -519,6 +524,9 @@ function checkHost(host: GameAdapterHost): AdapterModuleValidation | undefined {
   }
   if (!isFunction(host.shutdown)) {
     return failure("invalid_host", "host.shutdown must be a function");
+  }
+  if (host.reconnect !== undefined && !isFunction(host.reconnect)) {
+    return failure("invalid_host", "host.reconnect must be a function");
   }
   if (host.eventSource !== undefined) {
     if (!isRecord(host.eventSource)) {

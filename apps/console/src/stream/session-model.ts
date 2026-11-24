@@ -12,6 +12,7 @@ import type {
   RunStartedEventView,
   RunTriggerView,
   SessionStateEventView,
+  SessionSupervisionStatusView,
   SkillLifecycleEventView,
 } from "@ludens/control-plane/api-types";
 import type { StreamEvent } from "@ludens/console/stream/store";
@@ -133,6 +134,7 @@ export interface SessionLiveModel {
   readonly skillEvents: readonly SkillLifecycleEventView[];
   readonly heartbeats: readonly { readonly id: number; readonly at: number; readonly reason?: string }[];
   readonly adapterHealth?: AdapterHealthEventView;
+  readonly supervision?: SessionSupervisionStatusView;
   readonly malformedEvents: number;
 }
 
@@ -738,6 +740,54 @@ export function applySessionEvent(
         paired: true,
       };
       return { ...model, toolBatches: next };
+    }
+    case "session.supervision": {
+      const entry = record(event.data);
+      const rawStatus = entry === null ? null : record(entry["status"]);
+      const enabled = rawStatus === null ? undefined : bool(rawStatus["enabled"]);
+      const state = rawStatus === null ? undefined : str(rawStatus["state"]);
+      const attempt = rawStatus === null ? undefined : num(rawStatus["attempt"]);
+      const maxAttempts =
+        rawStatus === null ? undefined : num(rawStatus["maxAttempts"]);
+      const totalRecoveries =
+        rawStatus === null ? undefined : num(rawStatus["totalRecoveries"]);
+      if (
+        rawStatus === null ||
+        enabled === undefined ||
+        (state !== "idle" &&
+          state !== "monitoring" &&
+          state !== "backoff" &&
+          state !== "recovering" &&
+          state !== "exhausted") ||
+        attempt === undefined ||
+        maxAttempts === undefined ||
+        totalRecoveries === undefined
+      ) {
+        return { ...model, malformedEvents: model.malformedEvents + 1 };
+      }
+      const nextRetryAt =
+        rawStatus["nextRetryAt"] === null ? null : num(rawStatus["nextRetryAt"]) ?? null;
+      const lastFailure =
+        rawStatus["lastFailure"] === null ? null : str(rawStatus["lastFailure"]) ?? null;
+      const lastRecoveryAt =
+        rawStatus["lastRecoveryAt"] === null
+          ? null
+          : num(rawStatus["lastRecoveryAt"]) ?? null;
+      const nonRetryable = bool(rawStatus["nonRetryable"]);
+      return {
+        ...model,
+        supervision: {
+          enabled,
+          state,
+          attempt,
+          maxAttempts,
+          nextRetryAt,
+          lastFailure,
+          lastRecoveryAt,
+          totalRecoveries,
+          ...(nonRetryable === undefined ? {} : { nonRetryable }),
+        },
+      };
     }
     case "gate.state":
     case "package.lifecycle":

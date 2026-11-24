@@ -3,6 +3,11 @@ import type { SessionDetailView } from "@ludens/control-plane/api-types";
 import { useConsole } from "@ludens/console/console-context";
 import {
   DEFAULT_ACTION_THOUGHT_GUIDANCE,
+  DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS,
+  DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS,
+  DEFAULT_SUPERVISION_MAX_ATTEMPTS,
+  DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS,
+  DEFAULT_SUPERVISION_STABLE_RESET_SECONDS,
   DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS,
   MAX_ACTION_THOUGHT_MAX_CHARS,
   MAX_ACTION_THOUGHT_PROMPT_CHARS,
@@ -10,6 +15,7 @@ import {
   parseIntegerInput,
   splitNamespaces,
   validateActionThoughtDraft,
+  validateSupervisionDraft,
 } from "@ludens/console/pages/session-draft";
 import { useAction } from "@ludens/console/pages/use-action";
 import { useToast } from "@ludens/console/toast";
@@ -78,6 +84,41 @@ export function SessionSettingsModal({
   const [actionThoughtEmitTextOnly, setActionThoughtEmitTextOnly] = useState(
     existingThought?.emitOnTextOnlyStep ?? thoughtWasEnabled
   );
+  const existingSupervision = spec?.supervision;
+  const [supervisionEnabled, setSupervisionEnabled] = useState(
+    existingSupervision?.enabled === true
+  );
+  const [supervisionHealthInterval, setSupervisionHealthInterval] = useState(
+    String(
+      existingSupervision?.healthCheckIntervalSeconds ??
+        DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS
+    )
+  );
+  const [supervisionInitialBackoff, setSupervisionInitialBackoff] = useState(
+    String(
+      existingSupervision?.initialBackoffSeconds ??
+        DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS
+    )
+  );
+  const [supervisionMaxBackoff, setSupervisionMaxBackoff] = useState(
+    String(
+      existingSupervision?.maxBackoffSeconds ??
+        DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS
+    )
+  );
+  const [supervisionMaxAttempts, setSupervisionMaxAttempts] = useState(
+    String(
+      existingSupervision?.maxAttempts ?? DEFAULT_SUPERVISION_MAX_ATTEMPTS
+    )
+  );
+  const [supervisionStableReset, setSupervisionStableReset] = useState(
+    String(
+      existingSupervision?.stableResetSeconds ??
+        DEFAULT_SUPERVISION_STABLE_RESET_SECONDS
+    )
+  );
+  const [supervisionRestartOnDriverLimit, setSupervisionRestartOnDriverLimit] =
+    useState(existingSupervision?.restartOnDriverLimit === true);
   const [notice, setNotice] = useState("");
   const [validationError, setValidationError] = useState("");
   const action = useAction();
@@ -142,6 +183,23 @@ export function SessionSettingsModal({
       return;
     }
 
+    const supervisionParsed = validateSupervisionDraft({
+      enabled: supervisionEnabled,
+      healthCheckIntervalSeconds: supervisionHealthInterval,
+      initialBackoffSeconds: supervisionInitialBackoff,
+      maxBackoffSeconds: supervisionMaxBackoff,
+      maxAttempts: supervisionMaxAttempts,
+      stableResetSeconds: supervisionStableReset,
+      restartOnDriverLimit: supervisionRestartOnDriverLimit,
+    });
+    const firstSupervisionError = Object.values(supervisionParsed.errors).find(
+      (message) => message !== undefined
+    );
+    if (firstSupervisionError !== undefined) {
+      setValidationError(firstSupervisionError);
+      return;
+    }
+
     const sendConnection = connectionEdited && connection.trim().length > 0;
     let parsedConnection: Record<string, unknown> | undefined;
     if (sendConnection) {
@@ -181,6 +239,10 @@ export function SessionSettingsModal({
         (!thoughtParsed.value.enabled && existingThought === undefined)
           ? {}
           : { actionThought: thoughtParsed.value }),
+        ...(supervisionParsed.value === undefined ||
+        (!supervisionParsed.value.enabled && existingSupervision === undefined)
+          ? {}
+          : { supervision: supervisionParsed.value }),
       })
     );
     if (result !== undefined) {
@@ -249,6 +311,14 @@ export function SessionSettingsModal({
             <Badge tone={spec.actionThought?.enabled ? "info" : "neutral"}>
               {spec.actionThought?.enabled
                 ? `已开启（≤ ${spec.actionThought.maxChars ?? 50} 字）`
+                : "关闭"}
+            </Badge>
+          </dd>
+          <dt>异常自动重连/重启</dt>
+          <dd>
+            <Badge tone={spec.supervision?.enabled ? "positive" : "neutral"}>
+              {spec.supervision?.enabled
+                ? `已开启（巡检 ${spec.supervision.healthCheckIntervalSeconds ?? DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS}s · 上限 ${(spec.supervision.maxAttempts ?? DEFAULT_SUPERVISION_MAX_ATTEMPTS) === 0 ? "不限" : `${spec.supervision.maxAttempts ?? DEFAULT_SUPERVISION_MAX_ATTEMPTS} 次`}）`
                 : "关闭"}
             </Badge>
           </dd>
@@ -410,6 +480,108 @@ export function SessionSettingsModal({
                     onChange={(event) => setActionThoughtEmitTextOnly(event.currentTarget.checked)}
                   />
                   纯文本回复步也推送内心想法（关闭则仅推送独立 thought 字段）
+                </label>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className={styles.settingsGroup}>
+          <h3>Session 守护（异常自动重连与重启）</h3>
+          <div className="stack-sm">
+            <label className={styles.check}>
+              <input
+                type="checkbox"
+                checked={supervisionEnabled}
+                onChange={(event) =>
+                  setSupervisionEnabled(event.currentTarget.checked)
+                }
+              />
+              Session 因连接断开或运行错误退出时自动重连、重启（默认关闭）
+            </label>
+            {supervisionEnabled && (
+              <div className="form-grid">
+                <label className="field">
+                  <span>健康巡检间隔（秒，2–300）</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={300}
+                    step={1}
+                    required
+                    value={supervisionHealthInterval}
+                    onChange={(event) =>
+                      setSupervisionHealthInterval(event.currentTarget.value)
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>初始退避时长（秒，1–300）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={300}
+                    step={1}
+                    required
+                    value={supervisionInitialBackoff}
+                    onChange={(event) =>
+                      setSupervisionInitialBackoff(event.currentTarget.value)
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>最大退避时长（秒，5–3600）</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={3600}
+                    step={1}
+                    required
+                    value={supervisionMaxBackoff}
+                    onChange={(event) =>
+                      setSupervisionMaxBackoff(event.currentTarget.value)
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>最大连续重试次数（0 表示不限，0–100）</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    required
+                    value={supervisionMaxAttempts}
+                    onChange={(event) =>
+                      setSupervisionMaxAttempts(event.currentTarget.value)
+                    }
+                  />
+                </label>
+                <label className="field">
+                  <span>稳定运行重置时长（秒，10–3600）</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={3600}
+                    step={1}
+                    required
+                    value={supervisionStableReset}
+                    onChange={(event) =>
+                      setSupervisionStableReset(event.currentTarget.value)
+                    }
+                  />
+                </label>
+                <label className={styles.check}>
+                  <input
+                    type="checkbox"
+                    checked={supervisionRestartOnDriverLimit}
+                    onChange={(event) =>
+                      setSupervisionRestartOnDriverLimit(
+                        event.currentTarget.checked
+                      )
+                    }
+                  />
+                  Driver 连续运行失败达到上限时也触发重启（默认关闭）
                 </label>
               </div>
             )}
