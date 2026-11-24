@@ -31,11 +31,21 @@ export const REFLEX_FIELDS = [
   "category",
   "urgency",
   "timestamp",
+  "coalesceKey",
+  "summary",
 ] as const;
 export const REFLEX_OPERATORS = ["eq", "ne", "lt", "gt", "in", "exists"] as const;
 
-export type ReflexField = (typeof REFLEX_FIELDS)[number];
+export type ReflexTopLevelField = (typeof REFLEX_FIELDS)[number];
+export type ReflexPayloadField = `payload.${string}`;
+export type ReflexField = ReflexTopLevelField | ReflexPayloadField;
 export type ReflexOperator = (typeof REFLEX_OPERATORS)[number];
+
+const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+const PAYLOAD_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
+const MAX_PAYLOAD_DEPTH = 4;
+const MAX_FIELD_LENGTH = 128;
+const MAX_INPUT_DEPTH = 6;
 
 export interface ReflexCondition {
   readonly field: ReflexField;
@@ -49,6 +59,7 @@ export interface StandingOrder {
   readonly conditions: readonly ReflexCondition[];
   readonly skill: SkillRef;
   readonly inputs: Readonly<Record<string, unknown>>;
+  readonly interruptActive?: boolean;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly maxTriggers: number;
@@ -80,14 +91,93 @@ function invalid(message: string): never {
   throw new ReflexError("invalid_input", message);
 }
 
+/** Returns true when `field` is a whitelisted top-level or bounded `payload.*` signal path. */
+export function isAllowedSignalField(field: string): field is ReflexField {
+  if ((REFLEX_FIELDS as readonly string[]).includes(field)) {
+    return true;
+  }
+  if (!field.startsWith("payload.") || field.length > MAX_FIELD_LENGTH) {
+    return false;
+  }
+  const segments = field.slice("payload.".length).split(".");
+  if (segments.length === 0 || segments.length > MAX_PAYLOAD_DEPTH) {
+    return false;
+  }
+  return segments.every(
+    (segment) =>
+      PAYLOAD_SEGMENT_PATTERN.test(segment) &&
+      !FORBIDDEN_PATH_SEGMENTS.has(segment)
+  );
+}
+
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+function isEventBinding(
+  value: unknown
+): value is { readonly $event: ReflexField } {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  return (
+    keys.length === 1 &&
+    keys[0] === "$event" &&
+    typeof value.$event === "string" &&
+    isAllowedSignalField(value.$event)
+  );
+}
+
+function validateInputNode(value: unknown, path: string, depth: number): void {
+  if (depth > MAX_INPUT_DEPTH) {
+    invalid(`${path} exceeds maximum nesting depth (${MAX_INPUT_DEPTH})`);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      validateInputNode(value[i], `${path}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (!isRecord(value)) {
+    return;
+  }
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(key)) {
+      invalid(`${path}.${key} is not allowed`);
+    }
+  }
+  if (hasOwn(value, "$event")) {
+    if (keys.length !== 1) {
+      invalid(`${path} with $event must not contain sibling properties`);
+    }
+    if (typeof value.$event !== "string" || !isAllowedSignalField(value.$event)) {
+      invalid(`${path}.$event must reference an allowed signal field`);
+    }
+    return;
+  }
+  for (const key of keys) {
+    validateInputNode(value[key], `${path}.${key}`, depth + 1);
+  }
+}
+
+/** Validates standing-order inputs, including any `{ "$event": "<field>" }` bindings. */
+export function validateOrderInputs(
+  value: unknown
+): Readonly<Record<string, unknown>> {
+  if (!isRecord(value)) {
+    invalid("inputs must be an object");
+  }
+  validateInputNode(value, "inputs", 0);
+  return value;
+}
+
 function assertCondition(value: unknown, index: number): ReflexCondition {
   if (!isRecord(value)) {
     invalid(`conditions[${index}] must be an object`);
   }
-  if (
-    typeof value.field !== "string" ||
-    !(REFLEX_FIELDS as readonly string[]).includes(value.field)
-  ) {
+  if (typeof value.field !== "string" || !isAllowedSignalField(value.field)) {
     invalid(`conditions[${index}].field is not allowed`);
   }
   if (
@@ -101,7 +191,7 @@ function assertCondition(value: unknown, index: number): ReflexCondition {
     if (typeof value.value !== "boolean") {
       invalid(`conditions[${index}].value must be a boolean for exists`);
     }
-    return { field: value.field as ReflexField, op, value: value.value };
+    return { field: value.field, op, value: value.value };
   }
   if (op === "in") {
     if (
@@ -110,7 +200,7 @@ function assertCondition(value: unknown, index: number): ReflexCondition {
     ) {
       invalid(`conditions[${index}].value must be a string array for in`);
     }
-    return { field: value.field as ReflexField, op, value: value.value };
+    return { field: value.field, op, value: value.value };
   }
   if (
     typeof value.value !== "string" &&
@@ -125,7 +215,7 @@ function assertCondition(value: unknown, index: number): ReflexCondition {
   ) {
     invalid(`conditions[${index}].value must be a number for ${op}`);
   }
-  return { field: value.field as ReflexField, op, value: value.value };
+  return { field: value.field, op, value: value.value };
 }
 
 /** Validates a condition list once at the tool boundary. */
@@ -140,7 +230,87 @@ export function validateConditions(value: unknown): readonly ReflexCondition[] {
 }
 
 function signalField(signal: GameSignal, field: ReflexField): unknown {
-  return signal[field];
+  if (!field.startsWith("payload.")) {
+    return signal[field as ReflexTopLevelField];
+  }
+  const segments = field.slice("payload.".length).split(".");
+  let current: unknown = signal.payload;
+  for (const segment of segments) {
+    if (!isRecord(current) || !hasOwn(current, segment)) {
+      return undefined;
+    }
+    current = current[segment];
+  }
+  return current;
+}
+
+export type ResolvedOrderInputsResult =
+  | {
+      readonly ok: true;
+      readonly inputs: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly missingPath: string;
+    };
+
+function resolveInputNode(
+  value: unknown,
+  signal: GameSignal,
+  depth: number
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly missingPath: string } {
+  if (depth > MAX_INPUT_DEPTH) {
+    return { ok: true, value };
+  }
+  if (isEventBinding(value)) {
+    const resolved = signalField(signal, value.$event);
+    if (resolved === undefined || resolved === null) {
+      return { ok: false, missingPath: value.$event };
+    }
+    return { ok: true, value: resolved };
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const resolved = resolveInputNode(item, signal, depth + 1);
+      if (!resolved.ok) {
+        return resolved;
+      }
+      out.push(resolved.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (!isRecord(value)) {
+    return { ok: true, value };
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const resolved = resolveInputNode(entry, signal, depth + 1);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    out[key] = resolved.value;
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * Resolves `{ "$event": "<field>" }` bindings inside standing-order inputs
+ * against the triggering GameSignal. Fails closed when a bound field is
+ * absent or null rather than fabricating a fallback value.
+ */
+export function resolveOrderInputs(
+  inputs: Readonly<Record<string, unknown>>,
+  signal: GameSignal
+): ResolvedOrderInputsResult {
+  const resolved = resolveInputNode(inputs, signal, 0);
+  if (!resolved.ok) {
+    return resolved;
+  }
+  return {
+    ok: true,
+    inputs: resolved.value as Readonly<Record<string, unknown>>,
+  };
 }
 
 function matchesCondition(signal: GameSignal, condition: ReflexCondition): boolean {
@@ -225,9 +395,17 @@ function parseOrder(value: unknown): StandingOrder {
   if (!isRecord(skill)) {
     throw new ReflexError("corrupt", "standing order skill is invalid");
   }
-  const inputs = value.inputs;
-  if (!isRecord(inputs)) {
+  let inputs: Readonly<Record<string, unknown>>;
+  try {
+    inputs = validateOrderInputs(value.inputs);
+  } catch {
     throw new ReflexError("corrupt", "standing order inputs are invalid");
+  }
+  if (
+    value.interruptActive !== undefined &&
+    typeof value.interruptActive !== "boolean"
+  ) {
+    throw new ReflexError("corrupt", "standing order interruptActive is invalid");
   }
   const numeric = (field: string): number => {
     const entry = value[field];
@@ -252,12 +430,14 @@ function parseOrder(value: unknown): StandingOrder {
     value.lastTriggeredAt === undefined
       ? undefined
       : numeric("lastTriggeredAt");
+  const interruptActive = value.interruptActive;
   return {
     id,
     eventType,
     conditions,
     skill: skill as unknown as SkillRef,
     inputs,
+    ...(interruptActive === undefined ? {} : { interruptActive }),
     createdAt: numeric("createdAt"),
     expiresAt: numeric("expiresAt"),
     maxTriggers: numeric("maxTriggers"),
@@ -390,11 +570,15 @@ export interface ReflexToolOptions {
   readonly generateId?: () => string;
   /** Default cooldown when the Agent does not set one. */
   readonly defaultCooldownSeconds?: number;
+  /** Optional resolver mapping a readable skillId or `sk_...` handle to its pinned SkillRef. */
+  readonly resolveSkill?: (
+    identifier: string
+  ) => SkillRef | undefined | Promise<SkillRef | undefined>;
 }
 
 function skillRefOf(value: unknown): SkillRef {
   if (!isRecord(value)) {
-    return invalid("skill must be an object");
+    return invalid("skill must be an object or skill identifier");
   }
   for (const field of ["namespace", "skillId", "version", "contentHash"]) {
     if (typeof value[field] !== "string" || value[field].length === 0) {
@@ -407,6 +591,34 @@ function skillRefOf(value: unknown): SkillRef {
     version: value.version as string,
     contentHash: value.contentHash as string,
   };
+}
+
+async function resolveSkillArgument(
+  value: unknown,
+  resolveSkill: ReflexToolOptions["resolveSkill"]
+): Promise<SkillRef> {
+  const shorthand =
+    typeof value === "string"
+      ? { raw: value, label: "skill identifier" }
+      : isRecord(value) &&
+          Object.keys(value).length === 1 &&
+          typeof value.skillId === "string"
+        ? { raw: value.skillId, label: "skill.skillId" }
+        : null;
+  if (shorthand !== null) {
+    const trimmed = shorthand.raw.trim();
+    if (trimmed.length === 0) {
+      invalid(`${shorthand.label} must be a non-empty string`);
+    }
+    const resolved = await resolveSkill?.(trimmed);
+    if (resolved === undefined) {
+      invalid(
+        `unknown or ambiguous skill identifier "${trimmed}"; discover a skill via capability__list or pass a full SkillRef`
+      );
+    }
+    return skillRefOf(resolved);
+  }
+  return skillRefOf(value);
 }
 
 /** Creates the Agent-only standing-response tools. */
@@ -429,7 +641,7 @@ export function createReflexTools(
     ...base,
     name: REFLEX_TOOL_NAMES.set,
     description:
-      "Register one standing response: when a matching game event arrives, the system executes exactly this Skill with these inputs. It is your own authorization; it expires and has a trigger limit. It never selects a new goal.",
+      "Register one standing response: when a matching game event arrives, the system executes exactly this Skill with these inputs. Conditions support top-level signal fields (type, source, category, urgency, timestamp, coalesceKey, summary) and dotted payload.<field> paths. Inputs support static values and dynamic event bindings like { \"$event\": \"payload.<field>\" } (skipped if absent). Skill accepts a readable skillId, sk_... handle, or full SkillRef. Set interruptActive: true to cancel an active non-reflex execution before running. It is your own authorization; it expires, enforces cooldown/maxTriggers, and never selects a new goal.",
     parameters: {
       type: "object",
       properties: {
@@ -438,8 +650,34 @@ export function createReflexTools(
           type: "array",
           items: { type: "object" },
         },
-        skill: { type: "object" },
-        inputs: { type: "object" },
+        skill: {
+          description:
+            "Discovered Skill name (e.g. domain.action), sk_... handle, { skillId }, or exact SkillRef { namespace, skillId, version, contentHash }.",
+          oneOf: [
+            { type: "string" },
+            {
+              type: "object",
+              properties: {
+                namespace: { type: "string" },
+                skillId: { type: "string" },
+                version: { type: "string" },
+                contentHash: { type: "string" },
+              },
+              required: ["skillId"],
+              additionalProperties: false,
+            },
+          ],
+        },
+        inputs: {
+          type: "object",
+          description:
+            "Skill inputs; values may be static or dynamic event-field bindings { \"$event\": \"payload.<field>\" }.",
+        },
+        interruptActive: {
+          type: "boolean",
+          description:
+            "When true, cancels an active non-reflex execution in this session before starting this standing order. Defaults to false.",
+        },
         expiresInSeconds: { type: "integer", minimum: 1, maximum: 86_400 },
         maxTriggers: { type: "integer", minimum: 1, maximum: 100 },
         cooldownSeconds: { type: "integer", minimum: 0, maximum: 3_600 },
@@ -453,9 +691,16 @@ export function createReflexTools(
           invalid("eventType must be a non-empty string");
         }
         const conditions = validateConditions(args.conditions);
-        const skill = skillRefOf(args.skill);
-        if (!isRecord(args.inputs)) {
-          invalid("inputs must be an object");
+        const skill = await resolveSkillArgument(
+          args.skill,
+          options.resolveSkill
+        );
+        const inputs = validateOrderInputs(args.inputs);
+        if (
+          args.interruptActive !== undefined &&
+          typeof args.interruptActive !== "boolean"
+        ) {
+          invalid("interruptActive must be a boolean");
         }
         const expiresInSeconds =
           typeof args.expiresInSeconds === "number"
@@ -494,7 +739,8 @@ export function createReflexTools(
           eventType: args.eventType,
           conditions,
           skill,
-          inputs: args.inputs as Readonly<Record<string, unknown>>,
+          inputs,
+          ...(args.interruptActive === true ? { interruptActive: true } : {}),
           createdAt: now,
           expiresAt: now + expiresInSeconds * 1_000,
           maxTriggers,
@@ -595,7 +841,8 @@ export interface ReflexEngineOptions {
   readonly store: ReflexStore;
   readonly execute: (
     order: StandingOrder,
-    triggerIndex: number
+    triggerIndex: number,
+    resolvedInputs: Readonly<Record<string, unknown>>
   ) => Promise<ReflexExecutionResult>;
   /** Factual notice for the Agent (the Driver decides when to think). */
   readonly onNotice: (notice: {
@@ -647,19 +894,28 @@ export function createReflexEngine(
         inFlight.add(order.id);
         try {
           const triggerIndex = order.triggerCount + 1;
-          executing += 1;
+          const bound = resolveOrderInputs(order.inputs, signal);
           let result: ReflexExecutionResult;
-          try {
-            result = await options.execute(order, triggerIndex);
-          } catch (error) {
+          if (!bound.ok) {
             result = {
               kind: "rejected",
-              code: "execution_error",
-              reason:
-                error instanceof Error ? error.message : String(error),
+              code: "missing_event_field",
+              reason: `event field ${bound.missingPath} was absent`,
             };
-          } finally {
-            executing -= 1;
+          } else {
+            executing += 1;
+            try {
+              result = await options.execute(order, triggerIndex, bound.inputs);
+            } catch (error) {
+              result = {
+                kind: "rejected",
+                code: "execution_error",
+                reason:
+                  error instanceof Error ? error.message : String(error),
+              };
+            } finally {
+              executing -= 1;
+            }
           }
           const updated = await options.store.recordTrigger(
             options.sessionKey,

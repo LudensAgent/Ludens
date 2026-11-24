@@ -3311,6 +3311,231 @@ describe("SessionService", () => {
     });
   });
 
+  it("preloads reflex tools when reflexEnabled is true and resolves readable skillId without system_tools__load", async () => {
+    const responses: ModelResponse[] = [
+      {
+        finishReason: "tool_calls",
+        toolCalls: [
+          {
+            id: "set-reflex-direct",
+            name: "reflex__set",
+            arguments: {
+              eventType: "entity_entered",
+              conditions: [{ field: "type", op: "eq", value: "entity_entered" }],
+              skill: "grid.move_step",
+              inputs: { target: "east" },
+              maxTriggers: 1,
+              cooldownSeconds: 0,
+            },
+          },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+      {
+        finishReason: "stop",
+        content: "registered directly",
+        metadata: { providerId: "fake", model: "fast-model" },
+      },
+    ];
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return (
+              responses.shift() ?? {
+                finishReason: "stop",
+                content: "done",
+                metadata: { providerId: "fake", model: "fast-model" },
+              }
+            );
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ driver: { reflexEnabled: true } })
+        );
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        const run = await port.runtime.run({
+          trigger: { type: "user_input", content: "register reflex directly" },
+        });
+        assert.equal(run.status, "completed");
+        const reflexStore = (
+          await import("@ludens/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        const orders = await reflexStore.list("session-1");
+        assert.equal(orders.length, 1);
+        assert.equal(orders[0].skill.skillId, "grid.move_step");
+        assert.equal(orders[0].skill.namespace, "gridworld");
+        const executor = fx.service.standingOrderExecutor("session-1");
+        assert.ok(executor);
+        const escalated = await executor({
+          orderId: orders[0].id,
+          triggerIndex: 1,
+          skill: orders[0].skill,
+          inputs: orders[0].inputs,
+          interruptActive: true,
+        });
+        assert.equal(escalated.ok, false);
+        assert.equal(escalated.code, "not_authorized");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("preempts an active non-reflex execution when interruptActive is true without cancelling standing executions", async () => {
+    const skill = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(skill);
+    const definition = withContentHash(
+      gridworldBaseDefinitionFor(skill.skillId)
+    );
+    const skillRef = {
+      namespace: definition.namespace,
+      skillId: definition.skillId,
+      version: definition.version,
+      contentHash: definition.contentHash,
+    };
+    const moveResponse = (id: string): ModelResponse => ({
+      finishReason: "tool_calls",
+      toolCalls: [
+        {
+          id,
+          name: "skill__execute",
+          arguments: { skill: skillRef, inputs: { target: "east" } },
+        },
+      ],
+      metadata: { providerId: "fake", model: "fast-model" },
+    });
+    const responses: ModelResponse[] = [
+      moveResponse("move-1"),
+      stopResponse(),
+      moveResponse("move-2"),
+      stopResponse(),
+    ];
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(): Promise<ModelResponse> {
+            return responses.shift() ?? stopResponse();
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({ driver: { reflexEnabled: true } })
+        );
+        const reflexStore = (
+          await import("@ludens/composition/reflex")
+        ).createReflexStore({ dataDir: fx.dataDir });
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+
+        await reflexStore.create(
+          "session-1",
+          {
+            id: "order-preempt",
+            eventType: "entity_entered",
+            conditions: [],
+            skill: skillRef,
+            inputs: { target: "east" },
+            interruptActive: true,
+            createdAt: fx.now.value,
+            expiresAt: fx.now.value + 60_000,
+            maxTriggers: 2,
+            cooldownSeconds: 0,
+            triggerCount: 0,
+          },
+          "agent_tool"
+        );
+
+        const cancelCalls: { executionId: string; reason: string }[] = [];
+        const origCancel = fx.stores.l4.cancel.bind(fx.stores.l4);
+        fx.stores.l4.cancel = async (executionId, req) => {
+          cancelCalls.push({ executionId, reason: req.reason });
+          return origCancel(executionId, req);
+        };
+
+        let nextPreemptTarget: string | null = "exec-non-reflex-1";
+        let activePreemptTarget: string | null = null;
+        const origStart = fx.stores.l4.start.bind(fx.stores.l4);
+        fx.stores.l4.start = async (req) => {
+          if (
+            !req.executionId.startsWith(`standing_${port.sessionId}_`) &&
+            nextPreemptTarget !== null
+          ) {
+            activePreemptTarget = nextPreemptTarget;
+          }
+          return origStart(req);
+        };
+
+        const origStatus = port.runtime.getSessionStatus.bind(port.runtime);
+        port.runtime.getSessionStatus = async (sessionId) => {
+          const base = await origStatus(sessionId);
+          if (activePreemptTarget === null) {
+            return base;
+          }
+          return {
+            ...base,
+            runningExecutionIds: [activePreemptTarget],
+          };
+        };
+
+        const waitForTriggerCount = async (expected: number): Promise<void> => {
+          const deadline = Date.now() + 3_000;
+          let notices: ReturnType<typeof fx.service.drainSignals> = [];
+          while (Date.now() < deadline) {
+            const orders = await reflexStore.list("session-1");
+            notices = [...notices, ...fx.service.drainSignals("session-1")];
+            if (
+              orders[0]?.triggerCount === expected &&
+              notices.some((s) =>
+                String(s.summary).includes("standing_order_finished")
+              )
+            ) {
+              return;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          const orders = await reflexStore.list("session-1");
+          assert.equal(orders[0]?.triggerCount, expected);
+        };
+
+        // 1. Active non-reflex execution must be cancelled before starting the standing order.
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "trigger move 1" },
+        });
+        await waitForTriggerCount(1);
+        assert.deepEqual(cancelCalls, [
+          {
+            executionId: "exec-non-reflex-1",
+            reason: "preempted_by_agent_standing_order",
+          },
+        ]);
+
+        // 2. Active standing execution must never be cancelled by another standing order.
+        activePreemptTarget = null;
+        nextPreemptTarget = `standing_${port.sessionId}_other_1`;
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "trigger move 2" },
+        });
+        await waitForTriggerCount(2);
+        assert.equal(cancelCalls.length, 1);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("reports invalid phases for restore and close is idempotent", async () => {
     await fixture().then(async (fx) => {
       try {

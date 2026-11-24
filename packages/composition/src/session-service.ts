@@ -1140,6 +1140,8 @@ export function createSessionService(
               store: reflexStore,
               sessionKey: record.sessionKey,
               clock,
+              resolveSkill: (identifier) =>
+                handle?.resolveSkillHandle?.(identifier),
               ...(spec.driver.reflexCooldownSeconds === undefined
                 ? {}
                 : {
@@ -1158,7 +1160,7 @@ export function createSessionService(
                 "Register, list and clear your own event-triggered standing responses.",
               toolNames: Object.values(REFLEX_TOOL_NAMES),
               quickGuide:
-                "reflex__set records an event condition and one exact Skill; the system executes it and reports the result. It expires and has a trigger limit.",
+                "reflex__set records an eventType, optional conditions (including payload.<field> paths), one Skill (readable skillId, sk_... handle, or full SkillRef), and inputs (static values or { \"$event\": \"payload.<field>\" } dynamic bindings). Set interruptActive: true only when you want the standing order to cancel an active non-reflex execution before running. Orders expire, enforce cooldown/maxTriggers, and report factual results.",
               documents: [],
             },
             documents: [],
@@ -1440,7 +1442,7 @@ export function createSessionService(
           ...(reflexPackage === undefined ? [] : [reflexPackage]),
           learningPackage,
         ],
-        additionalPreloadedPackageIds: [],
+        additionalPreloadedPackageIds: reflexEnabled ? ["reflex"] : [],
         additionalSources: (context) => [
           {
             source: learning.eventSource.source,
@@ -1563,16 +1565,51 @@ export function createSessionService(
           store: reflexStore,
           clock,
           isExecutionInFlight: standingInFlight,
-          execute: async (order, triggerIndex) => {
+          execute: async (order, triggerIndex, resolvedInputs) => {
             const pendingId = `pending:${order.id}:${triggerIndex}`;
             trackStanding(pendingId);
-            const result = await executor({
-              orderId: order.id,
-              triggerIndex,
-              skill: order.skill,
-              inputs: order.inputs,
-            });
-            releaseStanding(pendingId);
+            let result: StandingOrderExecutionResult;
+            try {
+              if (order.interruptActive === true && handle !== undefined) {
+                const standingPrefix = `standing_${handle.sessionId}_`;
+                const toCancel = new Set<string>();
+                if (continuation.inFlight !== null) {
+                  const queuedExecId = continuation.inFlight.executionId;
+                  continuation.inFlight = null;
+                  if (!queuedExecId.startsWith(standingPrefix)) {
+                    toCancel.add(queuedExecId);
+                  }
+                }
+                const active = await getActiveExecution();
+                if (
+                  active !== null &&
+                  !active.executionId.startsWith(standingPrefix)
+                ) {
+                  toCancel.add(active.executionId);
+                }
+                for (const executionId of toCancel) {
+                  await options.stores.l4
+                    .cancel(executionId, {
+                      requestId: `reflex-preempt:${order.id}:${triggerIndex}:${executionId}:${clock()}`,
+                      reason: "preempted_by_agent_standing_order",
+                    })
+                    .catch((error: unknown) => {
+                      options.onReflexError?.(record.sessionKey, error);
+                    });
+                }
+              }
+              result = await executor({
+                orderId: order.id,
+                triggerIndex,
+                skill: order.skill,
+                inputs: resolvedInputs,
+                ...(order.interruptActive === true
+                  ? { interruptActive: true }
+                  : {}),
+              });
+            } finally {
+              releaseStanding(pendingId);
+            }
             if (result.ok && result.executionId !== undefined) {
               trackStanding(result.executionId);
             }
@@ -2742,7 +2779,8 @@ export function createSessionService(
           order.skill.skillId !== request.skill.skillId ||
           order.skill.version !== request.skill.version ||
           order.skill.contentHash !== request.skill.contentHash ||
-          JSON.stringify(order.inputs) !== JSON.stringify(request.inputs)
+          JSON.stringify(order.inputs) !== JSON.stringify(request.inputs) ||
+          (request.interruptActive === true && order.interruptActive !== true)
         ) {
           return {
             ok: false,
