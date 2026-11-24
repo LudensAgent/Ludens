@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -3841,6 +3841,165 @@ describe("SessionService", () => {
         assert.equal(await fx.service.driverPort("session-1"), null);
         releaseInterrupt();
         await run;
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("deduplicates unchanged world_ingest assertions and safely handles non-canonical values like -0", async () => {
+    let emitBatch:
+      | ((batch: Parameters<NonNullable<GameAdapterHost["subscribeObservations"]>>[0] extends (b: infer B) => void ? B : never) => void)
+      | undefined;
+    type Batch = Parameters<NonNullable<GameAdapterHost["subscribeObservations"]>>[0] extends (b: infer B) => void ? B : never;
+    let firstBatch: Batch | undefined;
+
+    await fixture({
+      hostFactory: async ({ module, host }) => {
+        const inner = await module.createHost(
+          host as import("@ludens/composition/adapter-module").AdapterHostInput
+        );
+        return new Proxy(inner, {
+          get(target, prop, receiver) {
+            if (prop === "subscribeObservations" && typeof inner.subscribeObservations === "function") {
+              return (listener: (batch: Batch) => void) => {
+                emitBatch = listener;
+                return inner.subscribeObservations!((batch: Batch) => {
+                  if (firstBatch === undefined && batch.observations.some((o) => o.kind === "assertion")) {
+                    firstBatch = structuredClone(batch);
+                  }
+                  listener(batch);
+                });
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        assert.ok(emitBatch !== undefined, "expected subscribeObservations listener");
+        assert.ok(firstBatch !== undefined, "expected initial gridworld observation batch");
+        const baseAssertion = firstBatch.observations.find(
+          (o): o is Extract<Batch["observations"][number], { kind: "assertion" }> =>
+            o.kind === "assertion"
+        );
+        assert.ok(baseAssertion !== undefined);
+        const loPath = join(fx.dataDir, "sessions", "session-1", "learning-opportunities.json");
+        const baseSeq =
+          typeof baseAssertion.sourceSequence === "number"
+            ? baseAssertion.sourceSequence
+            : 100;
+        const makeAssertion = (
+          seqOffset: number,
+          property: { readonly namespace: string; readonly name: string },
+          value:
+            | { readonly type: "json"; readonly schemaId: string; readonly value: unknown }
+            | { readonly type: "number"; readonly value: number }
+        ) => {
+          const id = `obs-dedupe-${seqOffset}`;
+          return {
+            ...baseAssertion,
+            observationId: id,
+            idempotencyKey: id,
+            sourceSequence: baseSeq + seqOffset,
+            observedAt: fx.now.value + seqOffset * 10,
+            subject: keySubject,
+            property,
+            value,
+          };
+        };
+
+        // 1) Initial custom assertion with structurally fresh object + a -0 assertion.
+        const keySubject = {
+          kind: "entity" as const,
+          entityId: "dedupe-probe",
+          worldId: firstBatch.world.worldId,
+        };
+        const keyProp = { namespace: "probe", name: "pos" };
+        const negZeroProp = { namespace: "probe", name: "negzero" };
+        emitBatch({
+          ...firstBatch,
+          observations: [
+            makeAssertion(1, keyProp, {
+              type: "json",
+              schemaId: "probe.pos",
+              value: { x: 1, y: 2 },
+            }),
+            makeAssertion(2, negZeroProp, { type: "number", value: -0 }),
+          ],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+
+        // 2) Repeat with structurally identical fresh object (reversed key order) and same -0:
+        // must NOT throw on -0 and must NOT record a world_ingest transition in effect-reverted.
+        emitBatch({
+          ...firstBatch,
+          observations: [
+            makeAssertion(3, keyProp, {
+              type: "json",
+              schemaId: "probe.pos",
+              value: { y: 2, x: 1 },
+            }),
+            makeAssertion(4, negZeroProp, { type: "number", value: -0 }),
+          ],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        await fx.service.flushLearning!("session-1");
+
+        const beforeChange = existsSync(loPath)
+          ? (JSON.parse(await readFile(loPath, "utf8")) as {
+              detectors?: {
+                "effect-reverted"?: {
+                  entries?: readonly { readonly key: string; readonly values: readonly { readonly value: unknown }[] }[];
+                };
+              };
+            })
+          : null;
+        const probeBefore = (
+          beforeChange?.detectors?.["effect-reverted"]?.entries ?? []
+        ).filter((entry) => entry.key.includes("dedupe-probe"));
+        assert.deepEqual(
+          probeBefore,
+          [],
+          "unchanged structurally equal assertions must not emit world_ingest facts"
+        );
+
+        // 3) Emit an actually changed value: MUST emit world_ingest with previousValue -> value.
+        emitBatch({
+          ...firstBatch,
+          observations: [
+            makeAssertion(5, keyProp, {
+              type: "json",
+              schemaId: "probe.pos",
+              value: { x: 3, y: 4 },
+            }),
+          ],
+        });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        await fx.service.flushLearning!("session-1");
+
+        const afterChange = JSON.parse(await readFile(loPath, "utf8")) as {
+          detectors?: {
+            "effect-reverted"?: {
+              entries?: readonly { readonly key: string; readonly values: readonly { readonly value: unknown }[] }[];
+            };
+          };
+        };
+        const entries = afterChange.detectors?.["effect-reverted"]?.entries ?? [];
+        const probeEntry = entries.find(
+          (entry) => entry.key.includes("dedupe-probe") && entry.key.includes("pos")
+        );
+        assert.ok(probeEntry !== undefined, "changed assertion must record world_ingest transition");
+        assert.deepEqual(
+          probeEntry.values.map((v) => v.value),
+          [
+            { type: "json", schemaId: "probe.pos", value: { x: 1, y: 2 } },
+            { type: "json", schemaId: "probe.pos", value: { x: 3, y: 4 } },
+          ]
+        );
       } finally {
         await fx.cleanup();
       }

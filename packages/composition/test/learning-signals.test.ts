@@ -2267,4 +2267,82 @@ describe("learning signal hub", () => {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("coalesces burst persistence across queued observe calls and skips saves for unsubscribed stateful sources", async () => {
+    const saved: LearningHubSnapshot[] = [];
+    const store = {
+      async load() {
+        return saved.length === 0 ? null : saved[saved.length - 1]!;
+      },
+      async save(_sessionKey: string, snapshot: LearningHubSnapshot) {
+        saved.push(snapshot);
+      },
+    };
+    const hub = createLearningSignalHub({
+      clock: () => START,
+      store,
+      limits: limits(),
+    });
+    hub.registerDetector({
+      id: "world-only",
+      create() {
+        let count = 0;
+        return {
+          id: "world-only",
+          subscribes: ["world_ingest"],
+          onFact() {
+            count += 1;
+            return [];
+          },
+          snapshot() {
+            return { count };
+          },
+          restore(value: unknown) {
+            if (
+              typeof value === "object" &&
+              value !== null &&
+              typeof (value as { count?: unknown }).count === "number"
+            ) {
+              count = (value as { count: number }).count;
+            }
+          },
+        };
+      },
+    });
+
+    // Unsubscribed source should not dirty or persist stateful detectors.
+    await hub.observe("burst", {
+      source: "event",
+      at: START,
+      data: { type: "noise" },
+    });
+    assert.equal(saved.length, 0);
+
+    // A concurrent burst of 20 subscribed facts followed by drainPassive should
+    // coalesce disk persistence instead of writing 20 separate snapshots.
+    const ops: Promise<unknown>[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      ops.push(
+        hub.observe("burst", {
+          source: "world_ingest",
+          at: START + i,
+          data: { n: i },
+        })
+      );
+    }
+    ops.push(hub.drainPassive("burst", START + 25));
+    await Promise.all(ops);
+
+    assert.equal(saved.length, 1, "burst + drainPassive should flush once");
+    assert.deepEqual(saved[0]!.detectors["world-only"], { count: 20 });
+
+    // A single awaited observe call still persists immediately before returning.
+    await hub.observe("burst", {
+      source: "world_ingest",
+      at: START + 30,
+      data: { n: 20 },
+    });
+    assert.equal(saved.length, 2);
+    assert.deepEqual(saved[1]!.detectors["world-only"], { count: 21 });
+  });
 });
