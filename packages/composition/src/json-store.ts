@@ -34,11 +34,13 @@ export async function readJsonFile(
 export async function writeJsonAtomic(
   path: string,
   value: unknown,
-  options: { readonly mode?: number } = {}
+  options: { readonly mode?: number; readonly compact?: boolean } = {}
 ): Promise<void> {
   const directory = dirname(path);
   await mkdir(directory, { recursive: true });
-  const text = JSON.stringify(value, null, 2);
+  const text = options.compact
+    ? JSON.stringify(value)
+    : JSON.stringify(value, null, 2);
   const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`;
   const handle = await open(
     temporary,

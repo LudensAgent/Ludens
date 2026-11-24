@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -2251,6 +2251,15 @@ describe("learning signal hub", () => {
         limits: limits(),
       });
       assert.equal((await reloaded.list("file")).length, 1);
+      const rawSnapshot = await readFile(
+        join(dataDir, "sessions", "file", "learning-opportunities.json"),
+        "utf8"
+      );
+      assert.equal(
+        rawSnapshot.includes("\n"),
+        false,
+        "learning-opportunities.json should be persisted as compact JSON"
+      );
 
       await writeFile(
         join(dataDir, "sessions", "file", "learning-opportunities.json"),

@@ -35,7 +35,7 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 import {
   DomainProviderError,
@@ -263,13 +263,6 @@ function factValues(address: WorldFactAddress): readonly string[] {
     address.property.namespace,
     address.property.name,
   ];
-}
-
-function factFilter(address: WorldFactAddress): SqlFilter {
-  return {
-    sql: FACT_COLUMNS.map((column) => `${column} = ?`).join(" AND "),
-    params: factValues(address),
-  };
 }
 
 function partitionFilter(partition: WorldPartition): SqlFilter {
@@ -562,46 +555,264 @@ function parseRevision(row: Row): WorldStateRevision {
   return revision;
 }
 
+interface PreparedStatements {
+  readonly healthCheck: StatementSync;
+  readonly findObservation: StatementSync;
+  readonly findObservationByIdempotencyKey: StatementSync;
+  readonly hasNullSequenceForFactSource: StatementSync;
+  readonly hasNonNullSequenceForFactSource: StatementSync;
+  readonly hasNullObservedAtForFactSource: StatementSync;
+  readonly latestFactSourceAssertionsBySequence: StatementSync;
+  readonly latestFactSourceAssertionsByObservedAt: StatementSync;
+  readonly allFactSourceObservations: StatementSync;
+  readonly listActiveAssertions: StatementSync;
+  readonly getProjection: StatementSync;
+  readonly listTrackedProperties: StatementSync;
+  readonly getCurrentRevision: StatementSync;
+  readonly getRevisionRecord: StatementSync;
+  readonly getSourceCursor: StatementSync;
+  readonly appendObservation: StatementSync;
+  readonly setObservationActive: StatementSync;
+  readonly putProjection: StatementSync;
+  readonly appendChange: StatementSync;
+  readonly upsertRevision: StatementSync;
+  readonly upsertPartition: StatementSync;
+  readonly setSourceCursor: StatementSync;
+}
+
+const FACT_WHERE_SQL =
+  "partition_key = ? AND subject_kind = ? AND subject_id = ? AND property_namespace = ? AND property_name = ?";
+const FACT_SOURCE_ASSERTION_WHERE_SQL =
+  `${FACT_WHERE_SQL} AND COALESCE(source_id, 'anonymous') = ? AND json_extract(observation_json, '$.kind') = 'assertion'`;
+
+function createPreparedStatements(database: DatabaseSync): PreparedStatements {
+  return {
+    healthCheck: database.prepare("SELECT 1"),
+    findObservation: database.prepare(
+      "SELECT * FROM world_observations WHERE observation_id = ?",
+    ),
+    findObservationByIdempotencyKey: database.prepare(
+      "SELECT * FROM world_observations WHERE partition_key = ? AND idempotency_key = ?",
+    ),
+    hasNullSequenceForFactSource: database.prepare(
+      `SELECT 1 FROM world_observations
+       WHERE ${FACT_SOURCE_ASSERTION_WHERE_SQL}
+         AND source_sequence IS NULL
+       LIMIT 1`,
+    ),
+    hasNonNullSequenceForFactSource: database.prepare(
+      `SELECT 1 FROM world_observations
+       WHERE ${FACT_SOURCE_ASSERTION_WHERE_SQL}
+         AND source_sequence IS NOT NULL
+       LIMIT 1`,
+    ),
+    hasNullObservedAtForFactSource: database.prepare(
+      `SELECT 1 FROM world_observations
+       WHERE ${FACT_SOURCE_ASSERTION_WHERE_SQL}
+         AND source_sequence IS NULL
+         AND json_extract(observation_json, '$.observedAt') IS NULL
+       LIMIT 1`,
+    ),
+    latestFactSourceAssertionsBySequence: database.prepare(
+      `SELECT * FROM world_observations
+       WHERE ${FACT_SOURCE_ASSERTION_WHERE_SQL}
+       ORDER BY source_sequence DESC, json_extract(observation_json, '$.observedAt') DESC, observation_id DESC`,
+    ),
+    latestFactSourceAssertionsByObservedAt: database.prepare(
+      `SELECT *, json_extract(observation_json, '$.observedAt') AS _observed_at
+       FROM world_observations
+       WHERE ${FACT_SOURCE_ASSERTION_WHERE_SQL}
+         AND source_sequence IS NULL
+       ORDER BY json_extract(observation_json, '$.observedAt') DESC, observation_id DESC`,
+    ),
+    allFactSourceObservations: database.prepare(
+      `SELECT * FROM world_observations
+       WHERE ${FACT_WHERE_SQL}
+         AND COALESCE(source_id, 'anonymous') = ?`,
+    ),
+    listActiveAssertions: database.prepare(
+      `SELECT * FROM world_observations
+       WHERE ${FACT_WHERE_SQL}
+         AND active = 1`,
+    ),
+    getProjection: database.prepare(
+      `SELECT * FROM world_projection WHERE ${FACT_WHERE_SQL}`,
+    ),
+    listTrackedProperties: database.prepare(
+      `SELECT property_namespace, property_name FROM world_observations
+       WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?
+       UNION
+       SELECT property_namespace, property_name FROM world_projection
+       WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?`,
+    ),
+    getCurrentRevision: database.prepare(
+      "SELECT revision FROM world_partitions WHERE partition_key = ?",
+    ),
+    getRevisionRecord: database.prepare(
+      "SELECT * FROM world_revisions WHERE partition_key = ? AND revision = ?",
+    ),
+    getSourceCursor: database.prepare(
+      "SELECT cursor FROM world_source_cursors WHERE partition_key = ? AND source_id = ?",
+    ),
+    appendObservation: database.prepare(
+      `INSERT INTO world_observations(
+        observation_id, partition_key, scope_json,
+        subject_kind, subject_id, property_namespace, property_name,
+        source_id, source_sequence, active, late, superseded_by,
+        accepted_revision, semantic_hash, idempotency_key,
+        observation_json, observation_ref_json
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ),
+    setObservationActive: database.prepare(
+      "UPDATE world_observations SET active = ?, superseded_by = ? WHERE observation_id = ?",
+    ),
+    putProjection: database.prepare(
+      `INSERT INTO world_projection(
+        partition_key, subject_kind, subject_id,
+        property_namespace, property_name, sort_key, status,
+        origins_json, search_text, record_json
+      ) VALUES(?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(partition_key, subject_kind, subject_id, property_namespace, property_name)
+      DO UPDATE SET sort_key = excluded.sort_key,
+                    status = excluded.status,
+                    origins_json = excluded.origins_json,
+                    search_text = excluded.search_text,
+                    record_json = excluded.record_json`,
+    ),
+    appendChange: database.prepare(
+      `INSERT INTO world_changes(
+        event_id, partition_key, revision_number, recorded_at,
+        subject_key, kind, event_json
+      ) VALUES(?,?,?,?,?,?,?)`,
+    ),
+    upsertRevision: database.prepare(
+      `INSERT INTO world_revisions(partition_key, revision, revision_number, record_json)
+       VALUES(?,?,?,?)
+       ON CONFLICT(partition_key, revision) DO UPDATE SET record_json = excluded.record_json`,
+    ),
+    upsertPartition: database.prepare(
+      `INSERT INTO world_partitions(partition_key, revision)
+       VALUES(?,?)
+       ON CONFLICT(partition_key) DO UPDATE SET revision = excluded.revision`,
+    ),
+    setSourceCursor: database.prepare(
+      `INSERT INTO world_source_cursors(partition_key, source_id, cursor)
+       VALUES(?,?,?)
+       ON CONFLICT(partition_key, source_id) DO UPDATE SET cursor = excluded.cursor`,
+    ),
+  };
+}
+
 function createTransaction(
   database: DatabaseSync,
+  statements: PreparedStatements,
   providerId: string,
 ): WorldStoreTransaction {
   return {
     findObservation(observationId) {
-      const row = database
-        .prepare(
-          "SELECT * FROM world_observations WHERE observation_id = ?",
-        )
-        .get(observationId) as Row | undefined;
+      const row = statements.findObservation.get(observationId) as
+        | Row
+        | undefined;
       return row === undefined ? null : parseObservation(row, providerId);
     },
 
     findObservationByIdempotencyKey(partition, idempotencyKey) {
-      const row = database
-        .prepare(
-          "SELECT * FROM world_observations WHERE partition_key = ? AND idempotency_key = ?",
-        )
-        .get(
-          sqlPartitionKey(partition),
-          idempotencyKey,
-        ) as Row | undefined;
+      const row = statements.findObservationByIdempotencyKey.get(
+        sqlPartitionKey(partition),
+        idempotencyKey,
+      ) as Row | undefined;
       return row === undefined ? null : parseObservation(row, providerId);
     },
 
     latestSourceAssertion(address, sourceId) {
-      const where = combineFilters([
-        factFilter(address),
-        {
-          sql: "COALESCE(source_id, 'anonymous') = ?",
-          params: [sourceId],
-        },
-      ]);
-      const rows = database
-        .prepare(
-          `SELECT * FROM world_observations WHERE ${where.sql}`,
-        )
-        .all(...where.params) as Row[];
+      const fact = factValues(address);
+      const hasNullSequence = statements.hasNullSequenceForFactSource.get(
+        ...fact,
+        sourceId,
+      );
       let latest: WorldStoredObservation | null = null;
+      if (hasNullSequence === undefined) {
+        // Every assertion for this (fact, source) carries a finite
+        // source_sequence, so compareWorldObservationOrder ranks strictly by
+        // source_sequence first and iteration can stop once it drops.
+        let bestSequence: number | undefined;
+        for (const rawRow of statements.latestFactSourceAssertionsBySequence.iterate(
+          ...fact,
+          sourceId,
+        )) {
+          const row = rawRow as Row;
+          if (
+            bestSequence !== undefined &&
+            typeof row.source_sequence === "number" &&
+            row.source_sequence < bestSequence
+          ) {
+            break;
+          }
+          const record = parseObservation(row, providerId);
+          if (record.observation.kind !== "assertion") {
+            continue;
+          }
+          if (
+            latest === null ||
+            compareWorldObservationOrder(
+              record.observation,
+              latest.observation,
+            ) > 0
+          ) {
+            latest = record;
+            bestSequence = record.observation.sourceSequence;
+          }
+        }
+        return latest;
+      }
+
+      const hasNonNullSequence = statements.hasNonNullSequenceForFactSource.get(
+        ...fact,
+        sourceId,
+      );
+      const hasNullObservedAt =
+        hasNonNullSequence === undefined
+          ? statements.hasNullObservedAtForFactSource.get(...fact, sourceId)
+          : undefined;
+      if (hasNonNullSequence === undefined && hasNullObservedAt === undefined) {
+        // Every assertion for this (fact, source) omits source_sequence and
+        // carries a finite observedAt, so compareWorldObservationOrder ranks
+        // strictly by observedAt first.
+        let bestObservedAt: number | undefined;
+        for (const rawRow of statements.latestFactSourceAssertionsByObservedAt.iterate(
+          ...fact,
+          sourceId,
+        )) {
+          const row = rawRow as Row;
+          if (
+            bestObservedAt !== undefined &&
+            typeof row._observed_at === "number" &&
+            row._observed_at < bestObservedAt
+          ) {
+            break;
+          }
+          const record = parseObservation(row, providerId);
+          if (record.observation.kind !== "assertion") {
+            continue;
+          }
+          if (
+            latest === null ||
+            compareWorldObservationOrder(
+              record.observation,
+              latest.observation,
+            ) > 0
+          ) {
+            latest = record;
+            bestObservedAt = record.observation.observedAt;
+          }
+        }
+        return latest;
+      }
+
+      const rows = statements.allFactSourceObservations.all(
+        ...fact,
+        sourceId,
+      ) as Row[];
       for (const row of rows) {
         const record = parseObservation(row, providerId);
         if (record.observation.kind !== "assertion") {
@@ -621,15 +832,9 @@ function createTransaction(
     },
 
     listActiveAssertions(address) {
-      const where = combineFilters([
-        factFilter(address),
-        { sql: "active = 1", params: [] },
-      ]);
-      const rows = database
-        .prepare(
-          `SELECT * FROM world_observations WHERE ${where.sql}`,
-        )
-        .all(...where.params) as Row[];
+      const rows = statements.listActiveAssertions.all(
+        ...factValues(address),
+      ) as Row[];
       return rows
         .map((row) => parseObservation(row, providerId))
         .filter((record) => record.observation.kind === "assertion")
@@ -642,12 +847,9 @@ function createTransaction(
     },
 
     getProjection(address) {
-      const where = factFilter(address);
-      const row = database
-        .prepare(
-          `SELECT * FROM world_projection WHERE ${where.sql}`,
-        )
-        .get(...where.params) as Row | undefined;
+      const row = statements.getProjection.get(...factValues(address)) as
+        | Row
+        | undefined;
       return row === undefined ? null : parseProjection(row);
     },
 
@@ -685,22 +887,16 @@ function createTransaction(
     },
 
     listTrackedProperties(partition, subject) {
-      const rows = database
-        .prepare(
-          `SELECT property_namespace, property_name FROM world_observations
-           WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?
-           UNION
-           SELECT property_namespace, property_name FROM world_projection
-           WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?`,
-        )
-        .all(
-          sqlPartitionKey(partition),
-          subject.kind,
-          worldSubjectId(subject),
-          sqlPartitionKey(partition),
-          subject.kind,
-          worldSubjectId(subject),
-        ) as Row[];
+      const partitionKey = sqlPartitionKey(partition);
+      const subjectId = worldSubjectId(subject);
+      const rows = statements.listTrackedProperties.all(
+        partitionKey,
+        subject.kind,
+        subjectId,
+        partitionKey,
+        subject.kind,
+        subjectId,
+      ) as Row[];
       const properties = new Map<string, WorldPropertyKey>();
       for (const row of rows) {
         const property = {
@@ -715,11 +911,9 @@ function createTransaction(
     },
 
     getCurrentRevision(partition) {
-      const row = database
-        .prepare(
-          "SELECT revision FROM world_partitions WHERE partition_key = ?",
-        )
-        .get(sqlPartitionKey(partition)) as Row | undefined;
+      const row = statements.getCurrentRevision.get(
+        sqlPartitionKey(partition),
+      ) as Row | undefined;
       if (row === undefined) {
         return {
           revision: worldRevisionToken(0),
@@ -737,11 +931,10 @@ function createTransaction(
     },
 
     getRevisionRecord(partition, revision) {
-      const row = database
-        .prepare(
-          "SELECT * FROM world_revisions WHERE partition_key = ? AND revision = ?",
-        )
-        .get(sqlPartitionKey(partition), revision) as Row | undefined;
+      const row = statements.getRevisionRecord.get(
+        sqlPartitionKey(partition),
+        revision,
+      ) as Row | undefined;
       return row === undefined ? null : parseRevision(row);
     },
 
@@ -820,48 +1013,34 @@ function createTransaction(
     },
 
     getSourceCursor(partition, sourceId) {
-      const row = database
-        .prepare(
-          "SELECT cursor FROM world_source_cursors WHERE partition_key = ? AND source_id = ?",
-        )
-        .get(
-          sqlPartitionKey(partition),
-          sourceId,
-        ) as Row | undefined;
+      const row = statements.getSourceCursor.get(
+        sqlPartitionKey(partition),
+        sourceId,
+      ) as Row | undefined;
       return row === undefined ? undefined : rowString(row, "cursor");
     },
 
     appendObservation(record) {
       try {
-        database
-          .prepare(
-            `INSERT INTO world_observations(
-              observation_id, partition_key, scope_json,
-              subject_kind, subject_id, property_namespace, property_name,
-              source_id, source_sequence, active, late, superseded_by,
-              accepted_revision, semantic_hash, idempotency_key,
-              observation_json, observation_ref_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            record.observation.observationId,
-            sqlPartitionKey(addressOfStored(record)),
-            JSON.stringify(record.scope),
-            record.observation.subject.kind,
-            worldSubjectId(record.observation.subject),
-            record.observation.property.namespace,
-            record.observation.property.name,
-            record.observation.source.sourceId ?? null,
-            record.observation.sourceSequence ?? null,
-            record.active ? 1 : 0,
-            record.late ? 1 : 0,
-            record.supersededBy ?? null,
-            record.acceptedRevision,
-            record.semanticHash,
-            record.observation.idempotencyKey ?? null,
-            JSON.stringify(record.observation),
-            JSON.stringify(record.observationRef),
-          );
+        statements.appendObservation.run(
+          record.observation.observationId,
+          sqlPartitionKey(addressOfStored(record)),
+          JSON.stringify(record.scope),
+          record.observation.subject.kind,
+          worldSubjectId(record.observation.subject),
+          record.observation.property.namespace,
+          record.observation.property.name,
+          record.observation.source.sourceId ?? null,
+          record.observation.sourceSequence ?? null,
+          record.active ? 1 : 0,
+          record.late ? 1 : 0,
+          record.supersededBy ?? null,
+          record.acceptedRevision,
+          record.semanticHash,
+          record.observation.idempotencyKey ?? null,
+          JSON.stringify(record.observation),
+          JSON.stringify(record.observationRef),
+        );
       } catch (error) {
         throw storageError(
           "could not persist world observation",
@@ -872,15 +1051,11 @@ function createTransaction(
     },
 
     setObservationActive(observationId, active, supersededBy) {
-      const result = database
-        .prepare(
-          "UPDATE world_observations SET active = ?, superseded_by = ? WHERE observation_id = ?",
-        )
-        .run(
-          active ? 1 : 0,
-          supersededBy ?? null,
-          observationId,
-        );
+      const result = statements.setObservationActive.run(
+        active ? 1 : 0,
+        supersededBy ?? null,
+        observationId,
+      );
       if (Number(result.changes) === 0) {
         throw storageError(
           `observation ${observationId} does not exist`,
@@ -892,32 +1067,18 @@ function createTransaction(
 
     putProjection(record) {
       const address = addressOfRecord(record);
-      database
-        .prepare(
-          `INSERT INTO world_projection(
-            partition_key, subject_kind, subject_id,
-            property_namespace, property_name, sort_key, status,
-            origins_json, search_text, record_json
-          ) VALUES(?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(partition_key, subject_kind, subject_id, property_namespace, property_name)
-          DO UPDATE SET sort_key = excluded.sort_key,
-                        status = excluded.status,
-                        origins_json = excluded.origins_json,
-                        search_text = excluded.search_text,
-                        record_json = excluded.record_json`,
-        )
-        .run(
-          sqlPartitionKey(address),
-          address.subject.kind,
-          worldSubjectId(address.subject),
-          address.property.namespace,
-          address.property.name,
-          worldStateResourceId(address),
-          record.state.status,
-          JSON.stringify(worldProjectionOrigins(record.state)),
-          worldProjectionSearchText(record),
-          JSON.stringify(record),
-        );
+      statements.putProjection.run(
+        sqlPartitionKey(address),
+        address.subject.kind,
+        worldSubjectId(address.subject),
+        address.property.namespace,
+        address.property.name,
+        worldStateResourceId(address),
+        record.state.status,
+        JSON.stringify(worldProjectionOrigins(record.state)),
+        worldProjectionSearchText(record),
+        JSON.stringify(record),
+      );
     },
 
     appendChange(event) {
@@ -930,22 +1091,15 @@ function createTransaction(
         );
       }
       try {
-        database
-          .prepare(
-            `INSERT INTO world_changes(
-              event_id, partition_key, revision_number, recorded_at,
-              subject_key, kind, event_json
-            ) VALUES(?,?,?,?,?,?,?)`,
-          )
-          .run(
-            event.eventId,
-            sqlPartitionKey(partitionOfChange(event)),
-            revision,
-            event.recordedAt,
-            changeSubjectKey(event.subject),
-            event.kind,
-            JSON.stringify(event),
-          );
+        statements.appendChange.run(
+          event.eventId,
+          sqlPartitionKey(partitionOfChange(event)),
+          revision,
+          event.recordedAt,
+          changeSubjectKey(event.subject),
+          event.kind,
+          JSON.stringify(event),
+        );
       } catch (error) {
         throw storageError(
           "could not persist world change",
@@ -971,11 +1125,9 @@ function createTransaction(
         generation: revision.generation,
       };
       const key = sqlPartitionKey(partition);
-      const current = database
-        .prepare(
-          "SELECT revision FROM world_partitions WHERE partition_key = ?",
-        )
-        .get(key) as Row | undefined;
+      const current = statements.getCurrentRevision.get(key) as
+        | Row
+        | undefined;
       if (current !== undefined && number < rowNumber(current, "revision")) {
         throw storageError(
           "revision must not move backwards",
@@ -983,30 +1135,21 @@ function createTransaction(
           false,
         );
       }
-      database
-        .prepare(
-          `INSERT INTO world_revisions(partition_key, revision, revision_number, record_json)
-           VALUES(?,?,?,?)
-           ON CONFLICT(partition_key, revision) DO UPDATE SET record_json = excluded.record_json`,
-        )
-        .run(key, revision.revision, number, JSON.stringify(revision));
-      database
-        .prepare(
-          `INSERT INTO world_partitions(partition_key, revision)
-           VALUES(?,?)
-           ON CONFLICT(partition_key) DO UPDATE SET revision = excluded.revision`,
-        )
-        .run(key, number);
+      statements.upsertRevision.run(
+        key,
+        revision.revision,
+        number,
+        JSON.stringify(revision),
+      );
+      statements.upsertPartition.run(key, number);
     },
 
     setSourceCursor(partition, sourceId, cursor) {
-      database
-        .prepare(
-          `INSERT INTO world_source_cursors(partition_key, source_id, cursor)
-           VALUES(?,?,?)
-           ON CONFLICT(partition_key, source_id) DO UPDATE SET cursor = excluded.cursor`,
-        )
-        .run(sqlPartitionKey(partition), sourceId, cursor);
+      statements.setSourceCursor.run(
+        sqlPartitionKey(partition),
+        sourceId,
+        cursor,
+      );
     },
   };
 }
@@ -1049,11 +1192,13 @@ export function createSqliteWorldStore(
     mkdirSync(dirname(options.filePath), { recursive: true });
   }
   const database = new DatabaseSync(options.filePath);
+  let statements: PreparedStatements;
   try {
     database.exec("PRAGMA journal_mode = WAL");
     database.exec("PRAGMA synchronous = NORMAL");
     database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     applyWorldStoreSchema(database, providerId);
+    statements = createPreparedStatements(database);
   } catch (error) {
     try {
       database.close();
@@ -1076,7 +1221,7 @@ export function createSqliteWorldStore(
         return { status: "unavailable", reason: "provider is closing" };
       }
       try {
-        database.prepare("SELECT 1").get();
+        statements.healthCheck.get();
         return { status: "healthy" };
       } catch {
         return {
@@ -1095,7 +1240,9 @@ export function createSqliteWorldStore(
         try {
           transactionOptions?.signal?.throwIfAborted();
           database.exec("BEGIN IMMEDIATE");
-          const result = await work(createTransaction(database, providerId));
+          const result = await work(
+            createTransaction(database, statements, providerId),
+          );
           transactionOptions?.signal?.throwIfAborted();
           const elapsedMs = Date.now() - startedAt;
           if (elapsedMs > maxTransactionDurationMs) {
