@@ -1051,7 +1051,7 @@ export function createSqliteWorldStore(
   const database = new DatabaseSync(options.filePath);
   try {
     database.exec("PRAGMA journal_mode = WAL");
-    database.exec("PRAGMA synchronous = FULL");
+    database.exec("PRAGMA synchronous = NORMAL");
     database.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     applyWorldStoreSchema(database, providerId);
   } catch (error) {
