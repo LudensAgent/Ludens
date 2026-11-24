@@ -441,6 +441,34 @@ function focusEntries(
   return entries;
 }
 
+const MAX_TRIGGER_SUMMARY_CHARS = 1_200;
+
+/**
+ * Extracts the bounded factual summary from a P5 `buildGameEventTrigger`
+ * metadata payload (`{ eventIds: string[], summary: string, urgency?: ... }`).
+ * Arbitrary unknown payloads without `eventIds` are never serialized.
+ */
+function readWakeupTriggerSummary(payload: unknown): string | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return undefined;
+  }
+  const record = payload as Record<string, unknown>;
+  if (
+    !Array.isArray(record.eventIds) ||
+    !record.eventIds.every((id) => typeof id === "string") ||
+    typeof record.summary !== "string"
+  ) {
+    return undefined;
+  }
+  const normalized = record.summary.replace(/[\r\n\u0085\u2028\u2029]+/g, " ").trim();
+  if (normalized.length === 0) {
+    return undefined;
+  }
+  return normalized.length <= MAX_TRIGGER_SUMMARY_CHARS
+    ? normalized
+    : `${normalized.slice(0, MAX_TRIGGER_SUMMARY_CHARS - 3)}...`;
+}
+
 function triggerEntry(
   trigger: MindTrigger,
   now: number
@@ -448,7 +476,8 @@ function triggerEntry(
   switch (trigger.type) {
     case "user_input":
       return undefined;
-    case "game_event":
+    case "game_event": {
+      const summary = readWakeupTriggerSummary(trigger.payload);
       return runtimeEntry({
         id: "trigger:event",
         type: "event",
@@ -456,11 +485,14 @@ function triggerEntry(
         title: "Game event",
         content: [
           `Game event: ${trigger.event}`,
-          "Payload omitted: unknown payloads are not serialized into context.",
+          summary !== undefined
+            ? `Summary: ${summary}`
+            : "Payload omitted: unknown payloads are not serialized into context.",
         ].join("\n"),
         createdAt: now,
         importance: 2,
       }, "trigger");
+    }
     case "execution_completed":
     case "execution_failed": {
       const reference = `execution:${trigger.externalExecutionId}`;

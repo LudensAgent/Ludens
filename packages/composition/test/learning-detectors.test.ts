@@ -429,6 +429,62 @@ describe("learning detectors", () => {
       false
     );
 
+    // 4) Within-run single-skill batching (4 calls in one run) + unrelated read-only skip
+    const inRunBatch = createRepeatedSuccessSequenceDetector();
+    const refRead: SkillRef = {
+      ...REF_A,
+      skillId: "inspect",
+      contentHash: `sha256:${"r".repeat(64)}`,
+    };
+    const inRunSignals: LearningSignal[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      inRunSignals.push(
+        ...inRunBatch.onFact(
+          executionFact(i * 10_000, {
+            executionId: `ir-${i}`,
+            runId: "single-run",
+            skillRef: REF_A,
+            inputSignature: `slot-${i}`,
+            worldChanged: true,
+          }),
+          context(i * 10_000)
+        )
+      );
+      if (i === 2) {
+        inRunSignals.push(
+          ...inRunBatch.onFact(
+            executionFact(i * 10_000 + 500, {
+              executionId: "ir-inspect",
+              runId: "single-run",
+              skillRef: refRead,
+              inputSignature: "box-1",
+              worldChanged: false,
+            }),
+            context(i * 10_000 + 500)
+          )
+        );
+      }
+    }
+    assert.equal(inRunSignals.length, 1);
+    assert.equal(inRunSignals[0]!.facts.pattern, "single_skill_batch");
+    assert.equal(inRunSignals[0]!.facts.repetitions, 4);
+
+    // 5) Mixed/within-run 2-step structural cycle repeated 4 times across varying inputs
+    const structDet = createRepeatedSuccessSequenceDetector();
+    let structSignals: readonly LearningSignal[] = [];
+    for (let r = 1; r <= 4; r += 1) {
+      structSignals = feedRun(structDet, {
+        runId: `sr-${r}`,
+        at: r * 10_000,
+        signature: `coord-${r}`,
+        refs: [REF_A, REF_B],
+      });
+    }
+    assert.equal(
+      structSignals.some((s) => s.facts.pattern === "structural_cycle"),
+      true
+    );
+
     // Invalid recentExecutions snapshot fails closed on restore.
     const badRestore = createRepeatedSuccessSequenceDetector();
     assert.throws(() =>
