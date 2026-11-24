@@ -164,6 +164,81 @@ export interface LearningDetectorRegistration {
   create(sessionKey: string): LearningDetector;
 }
 
+const NOISY_ALARM_TIER = 2;
+
+const KIND_PRIORITY: Readonly<Record<LearningSignalKind, number>> = {
+  untried_candidate: 0,
+  repeated_success_sequence: 0,
+  agent_flagged: 0,
+  effect_reverted: 1,
+  catalog_hygiene: 1,
+  setback: 1,
+  skill_underperforming: NOISY_ALARM_TIER,
+  skill_thrash: NOISY_ALARM_TIER,
+  recurring_failure: NOISY_ALARM_TIER,
+};
+
+function primarySkillKey(opportunity: LearningOpportunity): string | null {
+  const first = opportunity.relatedSkills[0];
+  return first === undefined ? null : `${first.namespace}/${first.skillId}`;
+}
+
+function compareReadyOpportunities(
+  left: LearningOpportunity,
+  right: LearningOpportunity
+): number {
+  const tierDiff = KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind];
+  if (tierDiff !== 0) {
+    return tierDiff;
+  }
+  const freshDiff =
+    (left.deliveryCount > 0 ? 1 : 0) - (right.deliveryCount > 0 ? 1 : 0);
+  if (freshDiff !== 0) {
+    return freshDiff;
+  }
+  const recencyDiff =
+    Date.parse(right.lastSeenAt) - Date.parse(left.lastSeenAt);
+  if (Number.isFinite(recencyDiff) && recencyDiff !== 0) {
+    return recencyDiff;
+  }
+  return left.opportunityId.localeCompare(right.opportunityId);
+}
+
+function selectDiversePassiveBatch(
+  sorted: readonly LearningOpportunity[],
+  batchMax: number
+): LearningOpportunity[] {
+  if (sorted.length <= batchMax) {
+    return [...sorted];
+  }
+  const selected: LearningOpportunity[] = [];
+  const deferred: LearningOpportunity[] = [];
+  const noisySkillSeen = new Set<string>();
+  for (const opportunity of sorted) {
+    if (selected.length >= batchMax) {
+      break;
+    }
+    if (KIND_PRIORITY[opportunity.kind] === NOISY_ALARM_TIER) {
+      const skillKey = primarySkillKey(opportunity);
+      if (skillKey !== null && noisySkillSeen.has(skillKey)) {
+        deferred.push(opportunity);
+        continue;
+      }
+      if (skillKey !== null) {
+        noisySkillSeen.add(skillKey);
+      }
+    }
+    selected.push(opportunity);
+  }
+  for (const opportunity of deferred) {
+    if (selected.length >= batchMax) {
+      break;
+    }
+    selected.push(opportunity);
+  }
+  return selected;
+}
+
 export interface LearningHubLimits {
   readonly keyCooldownMs: number;
   readonly severeKeyCooldownMs: number;
@@ -1256,14 +1331,12 @@ export function createLearningSignalHub(
     const ready = [...state.opportunities.values()]
       .filter((opportunity) => isReady(opportunity, onlineAt, wallAt))
       .filter(targets)
-      .sort((left, right) =>
-        left.opportunityId.localeCompare(right.opportunityId)
-      );
+      .sort(compareReadyOpportunities);
     if (mode === "wakeup") {
       return ready;
     }
     if (ready.length >= limits.batchMax) {
-      return ready.slice(0, limits.batchMax);
+      return selectDiversePassiveBatch(ready, limits.batchMax);
     }
     const firstReady = ready[0];
     if (firstReady === undefined) {

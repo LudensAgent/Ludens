@@ -317,6 +317,11 @@ describe("createCompositionPrompts", () => {
         /Call independent read-only\/lookup tools in parallel/,
         `${testCase.label}: includes parallel lookup and sequence guidance`
       );
+      assert.match(
+        first,
+        /asynchronous skill-authoring tools are visible.*without blocking ongoing actions/i,
+        `${testCase.label}: documents non-blocking skill authoring without leaking tool names`
+      );
     }
 
     const prompts = createCompositionPrompts();
