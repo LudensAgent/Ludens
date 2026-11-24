@@ -142,7 +142,11 @@ import {
   isMindRuntimeError,
   type MindRuntimeRunInput,
 } from "@ludens/core/runtime";
-import type { ModeChangeRecord } from "@ludens/core/reasoning";
+import {
+  createDefaultModePolicy,
+  type ModeChangeRecord,
+  type ModePolicy,
+} from "@ludens/core/reasoning";
 import {
   CONTEXT_MANAGEMENT_PACKAGE_ID,
   CONTEXT_STATE_TOOL_NAMES,
@@ -388,6 +392,98 @@ interface LearningRuntime {
   readonly executionWorldStart: Map<string, number>;
   observationCount: number;
   pendingWakeups: LearningDeliverable[];
+  readonly pendingDeliberatePrefixes: Set<string>;
+}
+
+const MAX_PENDING_DELIBERATE_LEARNING_PREFIXES = 32;
+
+function emitLearningWakeups(
+  learning: LearningRuntime,
+  wakeups: readonly LearningDeliverable[]
+): void {
+  const buffered = [...learning.pendingWakeups];
+  learning.pendingWakeups = [];
+  for (const delivery of [...buffered, ...wakeups]) {
+    if (!learning.eventSource.emit(delivery)) {
+      learning.pendingWakeups.push(delivery);
+      if (learning.pendingWakeups.length > 32) {
+        learning.pendingWakeups.shift();
+      }
+      continue;
+    }
+    if (delivery.delivery === "deliberate_wakeup") {
+      const prefix = `learning:${delivery.opportunity.opportunityId}:`;
+      learning.pendingDeliberatePrefixes.delete(prefix);
+      learning.pendingDeliberatePrefixes.add(prefix);
+      if (
+        learning.pendingDeliberatePrefixes.size >
+        MAX_PENDING_DELIBERATE_LEARNING_PREFIXES
+      ) {
+        const oldest = learning.pendingDeliberatePrefixes.values().next().value;
+        if (oldest !== undefined) {
+          learning.pendingDeliberatePrefixes.delete(oldest);
+        }
+      }
+    }
+  }
+}
+
+export function createLearningAwareModePolicy(
+  pendingDeliberatePrefixes: Set<string>
+): ModePolicy {
+  const base = createDefaultModePolicy();
+  return {
+    evaluate(input) {
+      const decision = base.evaluate(input);
+      if (
+        input.suggestedMode !== "deliberate" ||
+        input.suggestionSource !== "event" ||
+        pendingDeliberatePrefixes.size === 0
+      ) {
+        return decision;
+      }
+      const trigger = input.trigger;
+      if (
+        trigger === undefined ||
+        trigger.type !== "game_event" ||
+        !isRecord(trigger.payload) ||
+        !Array.isArray(trigger.payload.eventIds)
+      ) {
+        return decision;
+      }
+      const matched: string[] = [];
+      for (const id of trigger.payload.eventIds) {
+        if (typeof id !== "string") continue;
+        for (const prefix of pendingDeliberatePrefixes) {
+          if (id.startsWith(prefix)) {
+            matched.push(prefix);
+          }
+        }
+      }
+      if (matched.length === 0) {
+        return decision;
+      }
+      // Consume matched learning wakeup tickets unconditionally so budget
+      // pressure or already-deliberate runs cannot leak credits to later events.
+      for (const prefix of matched) {
+        pendingDeliberatePrefixes.delete(prefix);
+      }
+      if (
+        input.currentMode === "fast" &&
+        !decision.changed &&
+        input.budgetPressure !== true
+      ) {
+        return {
+          mode: "deliberate",
+          previousMode: input.currentMode,
+          changed: true,
+          reason: input.suggestionReason ?? "learning deliberate wakeup",
+          source: "event_suggestion",
+        };
+      }
+      return decision;
+    },
+  };
 }
 
 function safeCanonicalValue(value: unknown): string | undefined {
@@ -1240,6 +1336,7 @@ export function createSessionService(
         executionWorldStart: new Map(),
         observationCount: 0,
         pendingWakeups: [],
+        pendingDeliberatePrefixes: new Set(),
       };
       const signalListeners = new Set<(signal: GameSignal) => void>();
       const reflexTriggerListeners = new Set<(sessionKey: string) => void>();
@@ -1493,8 +1590,8 @@ export function createSessionService(
             }
           : {}),
         onSignal: (signal) => {
-          void learning.hub
-            .observe(record.sessionKey, {
+          void (async () => {
+            const observed = await learning.hub.observe(record.sessionKey, {
               source: "event",
               at: clock(),
               data: {
@@ -1502,10 +1599,17 @@ export function createSessionService(
                 type: signal.type,
                 fields: isRecord(signal.payload) ? signal.payload : {},
               },
-            })
-            .catch((error: unknown) =>
-              options.onLearningError?.(record.sessionKey, error)
-            );
+            });
+            if (observed.some((entry) => entry.severity === "severe")) {
+              const wakeups = await learning.hub.drainWakeups(
+                record.sessionKey,
+                clock()
+              );
+              emitLearningWakeups(learning, wakeups);
+            }
+          })().catch((error: unknown) =>
+            options.onLearningError?.(record.sessionKey, error)
+          );
           for (const listener of signalListeners) {
             try {
               listener(signal);
@@ -1520,6 +1624,9 @@ export function createSessionService(
           }
         },
         reasoning: {
+          policy: createLearningAwareModePolicy(
+            learning.pendingDeliberatePrefixes
+          ),
           modeDefaults: (trigger) =>
             defaultModeForTrigger(trigger, modeDefaults),
           onModeChange: (record) => {
@@ -3010,16 +3117,7 @@ export function createSessionService(
         );
         session.signals.push(...learningContextSignals(passive, clock));
         const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
-        const pending = [...learning.pendingWakeups];
-        learning.pendingWakeups = [];
-        for (const delivery of [...wakeups, ...pending]) {
-          if (!learning.eventSource.emit(delivery)) {
-            learning.pendingWakeups.push(delivery);
-            if (learning.pendingWakeups.length > 32) {
-              learning.pendingWakeups.shift();
-            }
-          }
-        }
+        emitLearningWakeups(learning, wakeups);
       } catch (error) {
         options.onLearningError?.(sessionKey, error);
       }
