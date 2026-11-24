@@ -2249,4 +2249,336 @@ describe("Session Driver", () => {
       }
     }
   });
+
+  it("clears a future wakeup scheduled before an offline interval and reports cleared_after_offline", async () => {
+    let now = 5_000;
+    const signalsSeen: unknown[] = [];
+    let storedWakeup: { id: string; at: number; scheduledAt: number; note?: string } | null = {
+      id: "w-offline-stale",
+      at: 3_605_000,
+      scheduledAt: 1_000,
+      note: "still offline, probe later",
+    };
+    const driver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-offline",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: 4_000,
+          offlineIntervals: [{ from: 2_000, to: 4_500 }],
+        }),
+        spec: async () => ({
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          driver: { idleHeartbeatSeconds: 30 },
+        }),
+        driverPort: async () => ({
+          sessionId: "core-offline",
+          runtime: {
+            getSessionStatus: async () => ({ openExecutionIds: [] }),
+            run: async (input: { signals?: unknown[] }) => {
+              signalsSeen.push(...(input.signals ?? []));
+              return { status: "completed" };
+            },
+          },
+          observer: { subscribe: () => () => undefined },
+          drainSignals: () => [],
+        }),
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => undefined,
+        adapterHealth: () => ({ state: "ready", since: 4_500 }),
+        subscribeReflexTriggers: () => () => undefined,
+      } as never,
+      wakeups: {
+        read: async () => storedWakeup,
+        clear: async () => {
+          storedWakeup = null;
+        },
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-offline");
+      assert.equal(storedWakeup, null, "stale pre-offline wakeup must be cleared");
+      now += 30_000;
+      await driver.tick("s-offline");
+      assert.equal(signalsSeen.length >= 2, true, "heartbeat and cleared_after_offline signal delivered");
+      const joined = JSON.stringify(signalsSeen);
+      assert.match(joined, /cleared_after_offline/);
+      assert.match(joined, /still offline, probe later/);
+    } finally {
+      await driver.stop("s-offline");
+    }
+  });
+
+  it("resumes idle heartbeats after an interrupting event run supersedes an earlier sleep wakeup", async () => {
+    let now = 10_000;
+    let runCount = 0;
+    let observerListener: ((event: { kind: string; at: number; payload: unknown }) => void) | undefined;
+    let wakeupListener: ((sessionKey: string) => void) | undefined;
+    let storedWakeup: { id: string; at: number; scheduledAt: number; note?: string } | null = null;
+    const driver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-interrupt",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: 9_000,
+          offlineIntervals: [],
+        }),
+        spec: async () => ({
+          limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 5 },
+          driver: { idleHeartbeatSeconds: 30 },
+        }),
+        driverPort: async () => ({
+          sessionId: "core-interrupt",
+          runtime: {
+            getSessionStatus: async () => ({ openExecutionIds: [] }),
+            run: async () => {
+              runCount += 1;
+              return { status: "completed" };
+            },
+          },
+          observer: {
+            subscribe: (listener: (event: { kind: string; at: number; payload: unknown }) => void) => {
+              observerListener = listener;
+              return () => undefined;
+            },
+          },
+          drainSignals: () => [],
+        }),
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => undefined,
+        adapterHealth: () => ({ state: "ready", since: 9_000 }),
+        subscribeReflexTriggers: () => () => undefined,
+      } as never,
+      wakeups: {
+        read: async () => storedWakeup,
+        clear: async () => {
+          storedWakeup = null;
+        },
+        schedule: async () => undefined,
+        subscribe: (listener: (sessionKey: string) => void) => {
+          wakeupListener = listener;
+          return () => undefined;
+        },
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-interrupt");
+      // Agent intentionally sleeps for 1 hour: idle heartbeat stays suppressed.
+      storedWakeup = { id: "w-sleep", at: now + 3_600_000, scheduledAt: now };
+      wakeupListener?.("s-interrupt");
+      now += 60_000;
+      await driver.tick("s-interrupt");
+      assert.equal(runCount, 0, "fresh sleep wakeup suppresses idle_heartbeat");
+
+      // An external event wakes the Agent and finishes without re-scheduling sleep.
+      observerListener?.({ kind: "wakeup_run_accepted", at: now, payload: {} });
+      observerListener?.({ kind: "wakeup_run_finished", at: now, payload: {} });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      now += 30_000;
+      await driver.tick("s-interrupt");
+      assert.equal(runCount, 1, "idle_heartbeat resumes after interrupting event run");
+      assert.equal(storedWakeup?.id, "w-sleep", "scheduled reminder remains stored until due or replaced");
+
+      // Conversely, a wakeup scheduled *during* an event run keeps suppressing idle_heartbeat.
+      observerListener?.({ kind: "wakeup_run_accepted", at: now, payload: {} });
+      storedWakeup = { id: "w-sleep-2", at: now + 3_600_000, scheduledAt: now };
+      wakeupListener?.("s-interrupt");
+      observerListener?.({ kind: "wakeup_run_finished", at: now, payload: {} });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      now += 60_000;
+      await driver.tick("s-interrupt");
+      assert.equal(runCount, 1, "wakeup scheduled during an event run stays active and suppresses idle_heartbeat");
+    } finally {
+      await driver.stop("s-interrupt");
+    }
+  });
+
+  it("distinguishes productive wall-clock timeouts from consecutive failures and clears failure lock on non-failed wakeup_run_finished", async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly runResult: {
+        readonly status: "failed";
+        readonly endReason: "timeout" | "provider_error";
+        readonly modelCallCount: number;
+        readonly toolCallCount: number;
+      };
+      readonly expectedLimitedAfter2Runs: boolean;
+      readonly expectedRunCountAfter3Ticks: number;
+    }> = [
+      {
+        label: "productive wall-clock timeout with tool calls does not trip maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "timeout",
+          modelCallCount: 10,
+          toolCallCount: 10,
+        },
+        expectedLimitedAfter2Runs: false,
+        expectedRunCountAfter3Ticks: 3,
+      },
+      {
+        label: "productive wall-clock timeout with multi-turn model progress does not trip maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "timeout",
+          modelCallCount: 2,
+          toolCallCount: 0,
+        },
+        expectedLimitedAfter2Runs: false,
+        expectedRunCountAfter3Ticks: 3,
+      },
+      {
+        label: "zero-progress first-call timeout still trips maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "timeout",
+          modelCallCount: 1,
+          toolCallCount: 0,
+        },
+        expectedLimitedAfter2Runs: true,
+        expectedRunCountAfter3Ticks: 2,
+      },
+      {
+        label: "provider_error after tool calls still trips maxConsecutiveFailedRuns",
+        runResult: {
+          status: "failed",
+          endReason: "provider_error",
+          modelCallCount: 5,
+          toolCallCount: 4,
+        },
+        expectedLimitedAfter2Runs: true,
+        expectedRunCountAfter3Ticks: 2,
+      },
+    ];
+
+    for (const tc of cases) {
+      let now = 10_000;
+      let runCount = 0;
+      let observerListener:
+        | ((event: { kind: string; at: number; payload: unknown }) => void)
+        | undefined;
+      const driver = createSessionDriver({
+        service: {
+          get: async () => ({
+            sessionKey: "s-timeout",
+            phase: "running",
+            briefDelivered: true,
+            updatedAt: now,
+          }),
+          spec: async () => ({
+            limits: { maxRunsPerHour: 100, maxConsecutiveFailedRuns: 2 },
+            driver: { idleHeartbeatSeconds: 30, maxIdleHeartbeatSeconds: 300 },
+          }),
+          workspace: async () => null,
+          driverPort: async () => ({
+            sessionId: "ses-timeout",
+            runtime: {
+              getSessionStatus: async () => ({ openExecutionIds: [] }),
+              run: async () => {
+                runCount += 1;
+                return tc.runResult;
+              },
+            },
+            observer: {
+              subscribe: (
+                listener: (event: { kind: string; at: number; payload: unknown }) => void
+              ) => {
+                observerListener = listener;
+                return () => undefined;
+              },
+            },
+            drainSignals: () => [],
+          }),
+          openingRunInput: async () => null,
+          markOpeningDelivered: async () => undefined,
+          recordRunFinished: async () => undefined,
+          adapterHealth: () => ({ state: "ready", since: 9_000 }),
+          subscribeReflexTriggers: () => () => undefined,
+        } as never,
+        wakeups: {
+          read: async () => null,
+          clear: async () => undefined,
+          schedule: async () => undefined,
+          subscribe: () => () => undefined,
+        } as never,
+        clock: () => now,
+        timer: { schedule: () => () => undefined },
+      });
+      try {
+        await driver.start("s-timeout", { triggerInitialRun: true });
+        assert.equal(runCount, 1, `${tc.label}: initial run`);
+        // Advance past both 3s budget follow-up and 30s heartbeat so run #2 executes.
+        now += 35_000;
+        await driver.tick("s-timeout");
+        assert.equal(runCount, 2, `${tc.label}: second run`);
+        // Advance past backoff so tick #3 tests whether circuit breaker tripped.
+        now += 120_000;
+        await driver.tick("s-timeout");
+        assert.equal(
+          driver.status("s-timeout")?.limited,
+          tc.expectedLimitedAfter2Runs,
+          `${tc.label}: limited flag after 2 runs`
+        );
+        assert.equal(
+          runCount,
+          tc.expectedRunCountAfter3Ticks,
+          `${tc.label}: run count after 3rd tick`
+        );
+
+        if (tc.expectedLimitedAfter2Runs) {
+          // A failed wakeup_run_finished must NOT clear the failure lock.
+          observerListener?.({
+            kind: "wakeup_run_finished",
+            at: now,
+            payload: { error: new Error("provider still down") },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(
+            driver.status("s-timeout")?.limited,
+            true,
+            `${tc.label}: failed wakeup_run_finished keeps failure lock`
+          );
+
+          // A completed wakeup_run_finished proves recovery and clears the lock.
+          observerListener?.({
+            kind: "wakeup_run_finished",
+            at: now,
+            payload: {
+              result: {
+                status: "completed",
+                endReason: "final_response",
+                modelCallCount: 2,
+                toolCallCount: 1,
+              },
+            },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          assert.equal(
+            driver.status("s-timeout")?.limited,
+            false,
+            `${tc.label}: completed wakeup_run_finished clears failure lock`
+          );
+          now += 35_000;
+          await driver.tick("s-timeout");
+          assert.equal(
+            runCount,
+            3,
+            `${tc.label}: driver resumes ticks after completed wakeup_run_finished`
+          );
+        }
+      } finally {
+        await driver.stop("s-timeout");
+      }
+    }
+  });
 });

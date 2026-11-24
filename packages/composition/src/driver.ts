@@ -131,6 +131,9 @@ interface DriverSession {
   lastRunBudgetExhausted: boolean;
   consecutiveBudgetFollowups: number;
   toolBatchCount: number;
+  wakeupChangeSeq: number;
+  wakeupSeqAtRunStart: number | null;
+  supersededSleepWakeupId: string | null;
 }
 
 const defaultTimer: DriverTimer = {
@@ -139,6 +142,62 @@ const defaultTimer: DriverTimer = {
     return () => clearTimeout(handle);
   },
 };
+
+function isProductiveRunTimeout(result: {
+  readonly status?: string;
+  readonly endReason?: string;
+  readonly toolCallCount?: number;
+  readonly modelCallCount?: number;
+}): boolean {
+  return (
+    result.status === "failed" &&
+    result.endReason === "timeout" &&
+    ((result.toolCallCount ?? 0) > 0 || (result.modelCallCount ?? 0) > 1)
+  );
+}
+
+function readWakeupFinishOutcome(payload: unknown): {
+  readonly failed: boolean;
+  readonly budgetExhausted: boolean;
+} {
+  if (typeof payload !== "object" || payload === null) {
+    return { failed: false, budgetExhausted: false };
+  }
+  const record = payload as Record<string, unknown>;
+  if ("error" in record && record.error !== undefined) {
+    return { failed: true, budgetExhausted: false };
+  }
+  const result = record.result;
+  if (typeof result !== "object" || result === null) {
+    return { failed: false, budgetExhausted: false };
+  }
+  const runResult = result as Record<string, unknown>;
+  const status =
+    typeof runResult.status === "string" ? runResult.status : undefined;
+  const endReason =
+    typeof runResult.endReason === "string" ? runResult.endReason : undefined;
+  const toolCallCount =
+    typeof runResult.toolCallCount === "number"
+      ? runResult.toolCallCount
+      : undefined;
+  const modelCallCount =
+    typeof runResult.modelCallCount === "number"
+      ? runResult.modelCallCount
+      : undefined;
+  if (status === "budget_exhausted") {
+    return { failed: false, budgetExhausted: true };
+  }
+  if (status === "failed") {
+    const productiveTimeout = isProductiveRunTimeout({
+      status,
+      endReason,
+      toolCallCount,
+      modelCallCount,
+    });
+    return { failed: !productiveTimeout, budgetExhausted: productiveTimeout };
+  }
+  return { failed: false, budgetExhausted: false };
+}
 
 function signal(input: {
   readonly sessionKey: string;
@@ -194,6 +253,9 @@ export function createSessionDriver(
       lastRunBudgetExhausted: false,
       consecutiveBudgetFollowups: 0,
       toolBatchCount: 0,
+      wakeupChangeSeq: 0,
+      wakeupSeqAtRunStart: null,
+      supersededSleepWakeupId: null,
       tickChain: undefined,
       lastError: null,
       consecutiveFailures: 0,
@@ -228,8 +290,10 @@ export function createSessionDriver(
     pruneRuns(state, now);
     state.runTimestamps.push(now);
     const serviceSignals = port.drainSignals();
+    const seqAtStart = state.wakeupChangeSeq;
     const task = (async () => {
       let result: Awaited<ReturnType<typeof port.runtime.run>>;
+      let productiveTimeout = false;
       try {
         result = await port.runtime.run({
           ...input,
@@ -241,13 +305,34 @@ export function createSessionDriver(
         });
         state.pendingSignals.length = 0;
         state.lastError = null;
+        // A wall-clock timeout after real tool or multi-turn progress behaves
+        // like budget exhaustion rather than a broken provider failure.
+        productiveTimeout = isProductiveRunTimeout(result);
         state.consecutiveFailures =
-          result.status === "failed" ? state.consecutiveFailures + 1 : 0;
-        state.lastRunBudgetExhausted = result.status === "budget_exhausted";
+          result.status === "failed" && !productiveTimeout
+            ? state.consecutiveFailures + 1
+            : 0;
+        state.lastRunBudgetExhausted =
+          result.status === "budget_exhausted" || productiveTimeout;
         if (!state.lastRunBudgetExhausted) {
           state.consecutiveBudgetFollowups = 0;
         }
         state.lastRunEndedAt = clock();
+        if (state.wakeupChangeSeq === seqAtStart) {
+          try {
+            const existingWakeup = await options.wakeups.read(sessionKey);
+            if (
+              existingWakeup !== null &&
+              state.active &&
+              state.wakeupChangeSeq === seqAtStart
+            ) {
+              state.supersededSleepWakeupId = existingWakeup.id;
+            }
+          } catch (error) {
+            state.lastError =
+              error instanceof Error ? error.message : String(error);
+          }
+        }
         await options.service.recordRunFinished(sessionKey);
       } catch (error) {
         state.pendingSignals.push(...serviceSignals);
@@ -263,7 +348,7 @@ export function createSessionDriver(
         state.lastError =
           error instanceof Error ? error.message : String(error);
       }
-      return result.status;
+      return productiveTimeout ? "budget_exhausted" : result.status;
     })();
     state.running = task;
     try {
@@ -569,9 +654,11 @@ export function createSessionDriver(
                 ACTIVE_WORKSPACE_FOLLOWUP_MS
             )
           : state.nextHeartbeatAt;
+    const activeSleepWakeup =
+      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
     if (
       heartbeatSeconds <= 0 ||
-      wakeup !== null ||
+      activeSleepWakeup ||
       effectiveHeartbeatAt === null ||
       now < effectiveHeartbeatAt ||
       now - (state.lastRunEndedAt ?? state.startedAt) < effectiveMinWaitMs ||
@@ -592,7 +679,8 @@ export function createSessionDriver(
         state.lastRunEndedAt === null
           ? null
           : new Date(state.lastRunEndedAt).toISOString(),
-      scheduledWakeup: null,
+      scheduledWakeup:
+        wakeup === null ? null : new Date(wakeup.at).toISOString(),
       adapterHealth: health,
       ...(unfinishedWorkspaceIdle
         ? {
@@ -766,7 +854,16 @@ export function createSessionDriver(
   ): Promise<void> => {
     const state = stateFor(sessionKey);
     const wakeup: ScheduledWakeup | null = await options.wakeups.read(sessionKey);
-    if (wakeup === null || wakeup.at > startedAt) {
+    if (wakeup === null) {
+      return;
+    }
+    const persisted = await options.service.get(sessionKey);
+    const recoveredFromOffline =
+      persisted?.offlineIntervals.some(
+        (interval) =>
+          interval.to !== undefined && interval.to > wakeup.scheduledAt
+      ) === true;
+    if (wakeup.at > startedAt && !recoveredFromOffline) {
       return;
     }
     await options.wakeups.clear(sessionKey);
@@ -776,7 +873,10 @@ export function createSessionDriver(
         kind: "missed_wakeup",
         source: "agent_wakeup",
         summary: JSON.stringify({
-          fact: "missed_while_offline",
+          fact:
+            wakeup.at <= startedAt
+              ? "missed_while_offline"
+              : "cleared_after_offline",
           scheduledAt: new Date(wakeup.scheduledAt).toISOString(),
           dueAt: new Date(wakeup.at).toISOString(),
           note: wakeup.note ?? null,
@@ -807,9 +907,14 @@ export function createSessionDriver(
       state.prePlannedExecutionId = null;
       state.pendingContinuationWakeup = false;
       state.pendingReflexWakeup = false;
+      state.wakeupChangeSeq += 1;
+      state.wakeupSeqAtRunStart = null;
+      state.supersededSleepWakeupId = null;
       state.pendingInitialRun = startOptions.triggerInitialRun === true;
       state.unsubscribe = options.wakeups.subscribe((changed) => {
         if (changed === sessionKey) {
+          state.wakeupChangeSeq += 1;
+          state.supersededSleepWakeupId = null;
           void tick(sessionKey).catch((error: unknown) => {
             state.lastError =
               error instanceof Error ? error.message : String(error);
@@ -852,18 +957,45 @@ export function createSessionDriver(
             state.lastError =
               error instanceof Error ? error.message : String(error);
           });
+        } else if (event.kind === "wakeup_run_accepted") {
+          state.wakeupSeqAtRunStart = state.wakeupChangeSeq;
         } else if (event.kind === "wakeup_run_finished") {
+          const wakeupOutcome = readWakeupFinishOutcome(event.payload);
           state.lastRunEndedAt = clock();
           state.consecutiveIdleHeartbeats = 0;
-          state.lastRunBudgetExhausted = false;
-          state.consecutiveBudgetFollowups = 0;
+          if (!wakeupOutcome.failed) {
+            state.consecutiveFailures = 0;
+            state.limited = false;
+          }
+          state.lastRunBudgetExhausted = wakeupOutcome.budgetExhausted;
+          if (!wakeupOutcome.budgetExhausted) {
+            state.consecutiveBudgetFollowups = 0;
+          }
           state.heartbeatIntervalMs = baseSeconds * 1_000;
           state.nextHeartbeatAt =
             state.lastRunEndedAt + state.heartbeatIntervalMs;
+          const seqAtStart =
+            state.wakeupSeqAtRunStart ?? state.wakeupChangeSeq;
+          state.wakeupSeqAtRunStart = null;
           // Sequence run-finish recording before ticking (which flushes
           // learning opportunities and processes pending wakeups) so severe
           // setbacks (e.g. death) wake reflection immediately.
           void (async () => {
+            if (state.wakeupChangeSeq === seqAtStart) {
+              try {
+                const existingWakeup = await options.wakeups.read(sessionKey);
+                if (
+                  existingWakeup !== null &&
+                  state.active &&
+                  state.wakeupChangeSeq === seqAtStart
+                ) {
+                  state.supersededSleepWakeupId = existingWakeup.id;
+                }
+              } catch (error) {
+                state.lastError =
+                  error instanceof Error ? error.message : String(error);
+              }
+            }
             try {
               await options.service.recordRunFinished(sessionKey);
             } catch (error) {
@@ -936,6 +1068,9 @@ export function createSessionDriver(
       state.pendingReflexWakeup = false;
       state.lastRunBudgetExhausted = false;
       state.consecutiveBudgetFollowups = 0;
+      state.wakeupChangeSeq += 1;
+      state.wakeupSeqAtRunStart = null;
+      state.supersededSleepWakeupId = null;
       state.nextHeartbeatAt = null;
       state.cancelTimer?.();
       state.cancelTimer = undefined;
