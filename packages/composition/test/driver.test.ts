@@ -2677,4 +2677,167 @@ describe("Session Driver", () => {
       await driver.stop("s-runid");
     }
   });
+
+  it("escalates idle_heartbeat to deliberate mode when goal stagnation escalation is pending", async () => {
+    let now = 10_000;
+    const triggers: unknown[] = [];
+    let escalationPending = true;
+    const driver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-stag",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: now - 30_000,
+          offlineIntervals: [],
+        }),
+        spec: async () => ({
+          limits: { maxRunsPerHour: 100 },
+          driver: {
+            idleHeartbeatSeconds: 5,
+            maxIdleHeartbeatSeconds: 60,
+          },
+        }),
+        workspace: async () => ({
+          workspaceId: "ws_1",
+          lifecycle: "open",
+        }),
+        consumeGoalStagnationEscalation: () => {
+          if (!escalationPending) return false;
+          escalationPending = false;
+          return true;
+        },
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => undefined,
+        subscribeReflexTriggers: () => () => undefined,
+        adapterHealth: () => ({ state: "ready", observedAt: now }),
+        flushLearning: async () => undefined,
+        driverPort: async () => ({
+          sessionId: "ses_stag",
+          observer: { subscribe: () => () => undefined, history: () => [] },
+          runtime: {
+            getSessionStatus: async () => ({
+              openExecutionIds: [],
+              runningExecutionIds: [],
+            }),
+            run: async (input: { readonly trigger: unknown }) => {
+              triggers.push(input.trigger);
+              return { runId: `run_${triggers.length}`, status: "completed", endReason: "final_response" };
+            },
+          },
+          drainSignals: () => [],
+        }),
+      } as never,
+      wakeups: {
+        read: async () => null,
+        clear: async () => undefined,
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-stag");
+      now += 10_000;
+      await driver.tick("s-stag");
+      now += 10_000;
+      await driver.tick("s-stag");
+      assert.equal(triggers.length, 2);
+      assert.deepEqual(triggers[0], {
+        type: "scheduled",
+        reason: "idle_heartbeat",
+        mode: "deliberate",
+      });
+      assert.deepEqual(triggers[1], {
+        type: "scheduled",
+        reason: "idle_heartbeat",
+      });
+    } finally {
+      await driver.stop("s-stag");
+    }
+  });
+
+  it("escalates idle_heartbeat to deliberate mode when no active stage workspace is open and planning escalation is pending", async () => {
+    let now = 10_000;
+    const triggers: unknown[] = [];
+    let pending = true;
+    const driver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-empty-stage",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: now - 30_000,
+          offlineIntervals: [],
+        }),
+        spec: async () => ({
+          limits: { maxRunsPerHour: 100 },
+          driver: {
+            idleHeartbeatSeconds: 5,
+            maxIdleHeartbeatSeconds: 60,
+          },
+        }),
+        workspace: async () => null,
+        consumeGoalStagnationEscalation: () => {
+          if (!pending) return false;
+          pending = false;
+          return true;
+        },
+        openingRunInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async () => undefined,
+        subscribeReflexTriggers: () => () => undefined,
+        adapterHealth: () => ({ state: "ready", observedAt: now }),
+        flushLearning: async () => undefined,
+        driverPort: async () => ({
+          sessionId: "ses_empty_stage",
+          observer: { subscribe: () => () => undefined, history: () => [] },
+          runtime: {
+            getSessionStatus: async () => ({
+              openExecutionIds: [],
+              runningExecutionIds: [],
+            }),
+            run: async (input: { readonly trigger: unknown }) => {
+              triggers.push(input.trigger);
+              return {
+                runId: `run_${triggers.length}`,
+                status: "completed",
+                endReason: "final_response",
+              };
+            },
+          },
+          drainSignals: () => [],
+        }),
+      } as never,
+      wakeups: {
+        read: async () => null,
+        clear: async () => undefined,
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-empty-stage");
+      now += 10_000;
+      await driver.tick("s-empty-stage");
+      now += 10_000;
+      await driver.tick("s-empty-stage");
+      assert.equal(triggers.length, 2);
+      assert.deepEqual(triggers[0], {
+        type: "scheduled",
+        reason: "idle_heartbeat",
+        mode: "deliberate",
+      });
+      assert.deepEqual(triggers[1], {
+        type: "scheduled",
+        reason: "idle_heartbeat",
+      });
+    } finally {
+      await driver.stop("s-empty-stage");
+    }
+  });
 });

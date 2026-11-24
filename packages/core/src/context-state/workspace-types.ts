@@ -21,11 +21,48 @@ export interface WorkingContextCoverage {
 
 export type WorkingContextLifecycle = "open" | "suspended" | "closed";
 
+export type WorkingContextHorizon = "project" | "stage";
+
 export type WorkingContextChecklistStatus =
   | "pending"
   | "done"
   | "blocked"
   | "dropped";
+
+export type WorkingContextMilestoneStatus =
+  | "pending"
+  | "active"
+  | "done"
+  | "deferred"
+  | "dropped";
+
+/**
+ * One Agent-authored long-horizon milestone inside a project workspace.
+ * The framework records milestone transitions chosen by the Agent; it never
+ * creates, selects, or completes milestones on the Agent's behalf.
+ */
+export interface WorkingContextMilestone {
+  id: string;
+  title: string;
+  status: WorkingContextMilestoneStatus;
+  successCriterion?: string;
+  evidence?: string;
+  note?: string;
+  updatedAt: number;
+}
+
+export interface WorkingContextMilestoneInput {
+  title: string;
+  successCriterion?: string;
+  note?: string;
+}
+
+export type WorkingContextMilestoneOp =
+  | { op: "add"; title: string; successCriterion?: string; note?: string }
+  | { op: "activate"; id: string; note?: string }
+  | { op: "mark_done"; id: string; evidence?: string; note?: string }
+  | { op: "defer"; id: string; note?: string }
+  | { op: "drop"; id: string; note?: string };
 
 /**
  * One Agent-authored verifiable stage outcome inside a task workspace.
@@ -131,17 +168,23 @@ export interface WorkingContext {
   sessionId: SessionId;
   revision: number;
   taskRef?: string;
+  horizon?: WorkingContextHorizon;
+  parentWorkspaceId?: string;
   lifecycle: WorkingContextLifecycle;
   summary: string;
+  summaryRevision?: number;
+  summaryUpdatedAt?: number;
   goal?: string;
+  milestones?: WorkingContextMilestone[];
   checklist?: WorkingContextChecklistItem[];
   currentMethod?: string;
+  currentMethodRevision?: number;
   detour?: WorkingContextDetour;
   anchors?: WorkingContextAnchor[];
   needs?: WorkingContextNeed[];
   /** Factual count of unfinished goal/checklist revisions since the last completed item. */
   unfinishedRevisions?: number;
-  /** Timestamp of the most recent checklist completion (or checklist creation). */
+  /** Timestamp of the most recent checklist or milestone completion (or creation). */
   lastProgressAt?: number;
   findings: WorkingContextFinding[];
   constraints: WorkingContextConstraint[];
@@ -166,6 +209,9 @@ export interface WorkingContext {
 export interface WorkingContextSummary {
   workspaceId: string;
   taskRef?: string;
+  horizon?: WorkingContextHorizon;
+  parentWorkspaceId?: string;
+  goal?: string;
   lifecycle: WorkingContextLifecycle;
   revision: number;
   summary: string;
@@ -188,8 +234,11 @@ export interface WorkingContextConstraintInput {
 export interface CreateWorkingContextInput {
   sessionId: SessionId;
   taskRef?: string;
+  horizon?: WorkingContextHorizon;
+  parentWorkspaceId?: string;
   summary?: string;
   goal?: string;
+  milestones?: Array<string | WorkingContextMilestoneInput>;
   checklist?: string[];
   currentMethod?: string;
   anchors?: WorkingContextAnchorInput[];
@@ -209,10 +258,12 @@ export interface UpdateWorkingContextInput {
 
   summary?: string;
   lifecycle?: "open" | "suspended";
+  parentWorkspaceId?: string | null;
   goal?: string;
   currentMethod?: string;
-  /** Required when changing goal with unfinished checklist items or dropping an unfinished item. */
+  /** Required when changing goal with unfinished checklist items or dropping an unfinished item/milestone. */
   revisionReason?: string;
+  milestoneOps?: WorkingContextMilestoneOp[];
   checklistOps?: WorkingContextChecklistOp[];
   setDetour?: WorkingContextDetourInput;
   clearDetour?: boolean;

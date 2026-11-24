@@ -49,7 +49,9 @@ export type DriverServicePort = Pick<
   | "adapterHealth"
   | "flushLearning"
 > &
-  Partial<Pick<SessionService, "workspace">> & {
+  Partial<
+    Pick<SessionService, "workspace" | "consumeGoalStagnationEscalation">
+  > & {
     readonly continuationState?: (
       sessionKey: string
     ) => ContinuationStateSnapshot | null;
@@ -723,12 +725,16 @@ export function createSessionDriver(
     };
     const escalateUnfinishedWorkspaceIdle =
       unfinishedWorkspace && state.consecutiveIdleHeartbeats >= 2;
+    const escalateGoalStagnation =
+      options.service.consumeGoalStagnationEscalation?.(sessionKey) ?? false;
+    const escalateDeliberate =
+      escalateUnfinishedWorkspaceIdle || escalateGoalStagnation;
     const toolBatchesBefore = state.toolBatchCount;
     const runStatus = await runOnce(sessionKey, {
       trigger: {
         type: "scheduled",
         reason: "idle_heartbeat",
-        ...(escalateUnfinishedWorkspaceIdle ? { mode: "deliberate" as const } : {}),
+        ...(escalateDeliberate ? { mode: "deliberate" as const } : {}),
       },
       signals: [
         signal({

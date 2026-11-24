@@ -7,6 +7,7 @@ import {
   createWorkspaceTools,
   DEFAULT_WORKING_CONTEXT_LIMITS,
   renderWorkingContextOverview,
+  resolveParentProject,
 } from "@ludens/core/context-state";
 import type { ToolCallContext } from "@ludens/core/tools";
 
@@ -251,4 +252,347 @@ test("workspace prunes oldest dropped/done checklist items when adding beyond 16
   assert.equal(ids.includes("chk_2"), false, "oldest done item should be pruned when needed");
   assert.equal(ids.includes("chk_17"), true);
   assert.equal(ids.includes("chk_18"), true);
+});
+
+test("dual-horizon project + linked stage workspaces, milestoneOps, stale summary tagging, and progress/detour facts", async () => {
+  let now = 10_000;
+  const store = createWorkingContextStore({
+    persistence: createInMemoryWorkingContextPersistence(),
+    clock: () => now,
+  });
+  const [tool] = createWorkspaceTools({
+    store,
+    limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+  });
+
+  // 1. Create long-horizon project workspace with structured milestones.
+  const projCreated = await tool!.handler(
+    {
+      operation: "create",
+      taskRef: "sustainable-base",
+      horizon: "project",
+      goal: "Establish sustainable base and steady food supply",
+      milestones: [
+        { title: "Build sheltered workroom", successCriterion: "Enclosed lit room with storage" },
+        "Build irrigated crop plot",
+        "Upgrade to durable tools",
+      ],
+      summary: "Initial project charter",
+    },
+    callCtx("tc_dh_1")
+  );
+  assert.equal(projCreated.status, "completed");
+  const projReceipt = JSON.parse(projCreated.content);
+  assert.equal(projReceipt.horizon, "project");
+  assert.deepEqual(projReceipt.milestoneIds, ["ms_1", "ms_2", "ms_3"]);
+  assert.equal(projReceipt.milestoneProgress, "0/3 done");
+
+  // Activate ms_1, then switch active to ms_2 (ms_1 demotes back to pending), then mark ms_1 done.
+  now = 20_000;
+  const msUpdate1 = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: projReceipt.workspaceId,
+      expectedRevision: 1,
+      milestoneOps: [{ op: "activate", id: "ms_1" }],
+    },
+    callCtx("tc_dh_2")
+  );
+  assert.equal(msUpdate1.status, "completed");
+
+  now = 30_000;
+  const msUpdate2 = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: projReceipt.workspaceId,
+      expectedRevision: 2,
+      milestoneOps: [
+        { op: "mark_done", id: "ms_1", evidence: "room enclosed and lit" },
+        { op: "activate", id: "ms_2" },
+        { op: "defer", id: "ms_3", note: "wait for surplus iron" },
+      ],
+    },
+    callCtx("tc_dh_3")
+  );
+  assert.equal(msUpdate2.status, "completed");
+  assert.equal(JSON.parse(msUpdate2.content).milestoneProgress, "1/3 done");
+
+  // Dropping an unfinished milestone without revisionReason fails closed; with revisionReason and add works.
+  const msDropFail = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: projReceipt.workspaceId,
+      expectedRevision: 3,
+      milestoneOps: [{ op: "drop", id: "ms_2" }],
+    },
+    callCtx("tc_dh_4")
+  );
+  assert.equal(msDropFail.status, "failed");
+  assert.match(msDropFail.content, /revisionReason/);
+
+  const msAddAndDrop = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: projReceipt.workspaceId,
+      expectedRevision: 3,
+      revisionReason: "Replacing milestone 3 scope and adding exploration milestone",
+      milestoneOps: [
+        { op: "add", title: "Map surrounding biome", successCriterion: "4 directions charted" },
+        { op: "drop", id: "ms_3", note: "superseded" },
+      ],
+    },
+    callCtx("tc_dh_4b")
+  );
+  assert.equal(msAddAndDrop.status, "completed");
+  const projFull = await store.get("ses_plan_test", projReceipt.workspaceId);
+  assert.ok(projFull !== null);
+  const projectOverview = renderWorkingContextOverview(projFull);
+  assert.match(projectOverview, /Milestones \(1\/3 done\):/);
+  assert.match(projectOverview, /\[x\] ms_1: Build sheltered workroom \[done when: Enclosed lit room with storage\] \(evidence: room enclosed and lit\)/);
+  assert.match(projectOverview, /\[>\] ms_2: Build irrigated crop plot/);
+  assert.match(projectOverview, /\[ \] ms_4: Map surrounding biome \[done when: 4 directions charted\]/);
+  assert.doesNotMatch(projectOverview, /ms_3/);
+
+  // 2. Create a linked stage workspace while project remains open.
+  // Reject non-existent parentWorkspaceId on create.
+  const missingParentCreate = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "stage",
+      parentWorkspaceId: "ws_missing_parent",
+      goal: "Should fail",
+    },
+    callCtx("tc_dh_4c")
+  );
+  assert.equal(missingParentCreate.status, "failed");
+
+  now = 40_000;
+  const stageCreated = await tool!.handler(
+    {
+      operation: "create",
+      taskRef: "irrigate-plot",
+      horizon: "stage",
+      parentWorkspaceId: projReceipt.workspaceId,
+      goal: "Level and irrigate 9x9 plot",
+      summary: "Old note: 2 seeds only, blocked",
+      checklist: ["Clear topsoil", "Place center water", "Plant seeds"],
+    },
+    callCtx("tc_dh_5")
+  );
+  assert.equal(stageCreated.status, "completed");
+  const stageReceipt = JSON.parse(stageCreated.content);
+  assert.equal(stageReceipt.horizon, "stage");
+  assert.equal(stageReceipt.parentWorkspaceId, projReceipt.workspaceId);
+
+  // Reject linking to self, non-existent, or closed parent on update/create.
+  const badParentSelf = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: stageReceipt.workspaceId,
+      expectedRevision: 1,
+      parentWorkspaceId: stageReceipt.workspaceId,
+    },
+    callCtx("tc_dh_6")
+  );
+  assert.equal(badParentSelf.status, "failed");
+
+  const badParentMissing = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: stageReceipt.workspaceId,
+      expectedRevision: 1,
+      parentWorkspaceId: "ws_does_not_exist",
+    },
+    callCtx("tc_dh_6b")
+  );
+  assert.equal(badParentMissing.status, "failed");
+
+  const closedParent = await store.create({
+    sessionId: "ses_plan_test",
+    horizon: "project",
+    goal: "Temp closed project",
+    select: false,
+  });
+  await store.setLifecycle({
+    sessionId: "ses_plan_test",
+    workspaceId: closedParent.workspaceId,
+    expectedRevision: 1,
+    operationId: "tc_dh_close_parent",
+    lifecycle: "closed",
+  });
+  const badParentClosed = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: stageReceipt.workspaceId,
+      expectedRevision: 1,
+      parentWorkspaceId: closedParent.workspaceId,
+    },
+    callCtx("tc_dh_6c")
+  );
+  assert.equal(badParentClosed.status, "failed");
+  const badParentClosedCreate = await tool!.handler(
+    {
+      operation: "create",
+      horizon: "stage",
+      parentWorkspaceId: closedParent.workspaceId,
+      goal: "Should fail closed parent",
+      select: false,
+    },
+    callCtx("tc_dh_6d")
+  );
+  assert.equal(badParentClosedCreate.status, "failed");
+
+  // Advance stage 3 revisions with newer findings WITHOUT updating summary -> triggers stale summary tag.
+  for (let rev = 1; rev <= 3; rev += 1) {
+    now += 60_000;
+    const upd = await tool!.handler(
+      {
+        operation: "update",
+        workspaceId: stageReceipt.workspaceId,
+        expectedRevision: rev,
+        addFindings: [
+          {
+            statement: `Observed finding #${rev}: 12 seeds available in backpack`,
+            kind: "extracted",
+          },
+        ],
+        ...(rev === 2
+          ? { setDetour: { reason: "Recover health before nightfall" } }
+          : {}),
+      },
+      callCtx(`tc_dh_stale_${rev}`)
+    );
+    assert.equal(upd.status, "completed");
+  }
+
+  const activeStage = await store.getActive("ses_plan_test");
+  assert.ok(activeStage !== null);
+  const parent = await resolveParentProject(store, "ses_plan_test", activeStage);
+  assert.equal(parent?.workspaceId, projReceipt.workspaceId);
+
+  // Render overview with parentProject, stale summary, progress fact, and detour age fact.
+  const overview = renderWorkingContextOverview(
+    activeStage,
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    {
+      parentProject: parent,
+      onlineNowMs: now + 10 * 60_000,
+      runsSinceLastProgress: 9,
+      detourOnlineMs: 7 * 60_000,
+    }
+  );
+  assert.match(overview, /Long-horizon project ws_.*milestones 1\/3 done/);
+  assert.match(overview, /\[x\] ms_1: Build sheltered workroom/);
+  assert.match(overview, /\[>\] ms_2: Build irrigated crop plot/);
+  assert.match(overview, /\[ \] ms_4: Map surrounding biome/);
+  assert.doesNotMatch(overview, /ms_3/);
+  assert.match(overview, /Detour age fact: active detour has remained open for ~7m online/);
+  assert.match(overview, /Progress fact: 9 run\(s\).*since last checklist\/milestone completion/);
+  assert.match(overview, /Summary \(stale: rev 1, 3 newer revision\(s\), 3 newer finding\(s\) — verify against live observations\):/);
+
+  // Refreshing summary clears the stale tag.
+  now += 60_000;
+  const refreshed = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: stageReceipt.workspaceId,
+      expectedRevision: 4,
+      summary: "12 seeds ready; resuming plot after healing",
+    },
+    callCtx("tc_dh_refresh")
+  );
+  assert.equal(refreshed.status, "completed");
+  const refreshedStage = await store.getActive("ses_plan_test");
+  assert.ok(refreshedStage !== null);
+  const freshOverview = renderWorkingContextOverview(refreshedStage);
+  assert.doesNotMatch(freshOverview, /Summary \(stale:/);
+  assert.match(freshOverview, /Summary: 12 seeds ready/);
+
+  // Implicit open project fallback works when stage has no explicit parentWorkspaceId.
+  const unlinked = await tool!.handler(
+    {
+      operation: "update",
+      workspaceId: stageReceipt.workspaceId,
+      expectedRevision: 5,
+      parentWorkspaceId: null,
+    },
+    callCtx("tc_dh_unlink")
+  );
+  assert.equal(unlinked.status, "completed");
+  const unlinkedStage = await store.getActive("ses_plan_test");
+  assert.ok(unlinkedStage !== null);
+  assert.equal(unlinkedStage.parentWorkspaceId, undefined);
+  const implicitParent = await resolveParentProject(
+    store,
+    "ses_plan_test",
+    unlinkedStage
+  );
+  assert.equal(implicitParent?.workspaceId, projReceipt.workspaceId);
+  // Active project never resolves itself as its own parent.
+  assert.equal(
+    await resolveParentProject(store, "ses_plan_test", parent!),
+    undefined
+  );
+
+  // Stale currentMethod detection: lags behind newer summary or >=3 revisions, clears on refresh.
+  const withOldMethod = await store.create({
+    sessionId: "ses_plan_test",
+    horizon: "stage",
+    goal: "Prepare mine",
+    currentMethod: "Chop birch logs for charcoal",
+    summary: "Initial plan",
+  });
+  assert.equal(withOldMethod.currentMethodRevision, 1);
+  assert.doesNotMatch(renderWorkingContextOverview(withOldMethod), /Current method \(stale:/);
+
+  const summaryAdvanced = await store.update({
+    sessionId: "ses_plan_test",
+    workspaceId: withOldMethod.workspaceId,
+    expectedRevision: 1,
+    operationId: "tc_method_stale_1",
+    summary: "Torches crafted from coal; charcoal no longer needed",
+  });
+  assert.match(
+    renderWorkingContextOverview(summaryAdvanced),
+    /Current method \(stale: rev 1, 1 newer revision\(s\) — verify or update with context__workspace\): Chop birch logs for charcoal/
+  );
+
+  const methodRefreshed = await store.update({
+    sessionId: "ses_plan_test",
+    workspaceId: withOldMethod.workspaceId,
+    expectedRevision: 2,
+    operationId: "tc_method_refresh_1",
+    currentMethod: "Dig sandstone staircase down to y<=32",
+  });
+  assert.equal(methodRefreshed.currentMethodRevision, 3);
+  const refreshedMethodOverview = renderWorkingContextOverview(methodRefreshed);
+  assert.doesNotMatch(refreshedMethodOverview, /Current method \(stale:/);
+  assert.match(refreshedMethodOverview, /Current method: Dig sandstone staircase down to y<=32/);
+
+  // Cover legacy undefined currentMethodRevision/summaryRevision fallbacks and revision-lag branch.
+  const lagCases = [
+    {
+      label: "legacy undefined currentMethodRevision at rev 1 stays fresh",
+      ws: { ...methodRefreshed, revision: 1, summary: "", summaryRevision: undefined, currentMethodRevision: undefined },
+      expectStale: false,
+    },
+    {
+      label: "legacy undefined currentMethodRevision at rev 4 with empty summary triggers lag staleness",
+      ws: { ...methodRefreshed, revision: 4, summary: "", summaryRevision: undefined, currentMethodRevision: undefined },
+      expectStale: true,
+    },
+    {
+      label: "explicit currentMethodRevision=2 at rev 4 with undefined summaryRevision stays fresh",
+      ws: { ...methodRefreshed, revision: 4, summary: "note", summaryRevision: undefined, currentMethodRevision: 2 },
+      expectStale: false,
+    },
+  ] as const;
+  for (const tc of lagCases) {
+    const rendered = renderWorkingContextOverview(tc.ws);
+    if (tc.expectStale) {
+      assert.match(rendered, /Current method \(stale: rev 1, 3 newer revision\(s\)/, tc.label);
+    } else {
+      assert.doesNotMatch(rendered, /Current method \(stale:/, tc.label);
+    }
+  }
 });

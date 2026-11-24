@@ -296,6 +296,31 @@ test("fails closed on corrupt or unknown stored records", async () => {
     brokenStore.get(SESSION, "ws_1"),
     "workspace_corrupt"
   );
+
+  // Invalid persisted currentMethodRevision fails closed; legacy record without it loads cleanly.
+  await broken.save(SESSION, {
+    ...original,
+    workspace: {
+      ...original.workspace,
+      currentMethod: "Legacy method",
+      currentMethodRevision: 0,
+    },
+  });
+  await expectWorkspaceError(
+    brokenStore.get(SESSION, "ws_1"),
+    "workspace_corrupt"
+  );
+
+  await broken.save(SESSION, {
+    ...original,
+    workspace: {
+      ...original.workspace,
+      currentMethod: "Legacy method",
+    },
+  });
+  const legacyLoaded = await brokenStore.get(SESSION, "ws_1");
+  assert.equal(legacyLoaded?.currentMethod, "Legacy method");
+  assert.equal(legacyLoaded?.currentMethodRevision, undefined);
 });
 
 test("persists records and selection through a file backend", async (t) => {

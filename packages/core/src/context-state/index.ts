@@ -28,10 +28,12 @@ export {
   type WorkspaceToolsOptions,
 } from "@ludens/core/context-state/workspace-tools.ts";
 export {
+  STALE_SUMMARY_REVISION_LAG,
   mergeWorkingContextFocus,
   parseAssetCounts,
   parsePosition3D,
   renderWorkingContextOverview,
+  resolveParentProject,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 export {

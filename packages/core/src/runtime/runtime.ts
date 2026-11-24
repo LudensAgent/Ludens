@@ -50,6 +50,7 @@ import {
 } from "@ludens/core/runtime/projection-plan.ts";
 import {
   mergeWorkingContextFocus,
+  resolveParentProject,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
@@ -417,6 +418,9 @@ interface WorkspaceLimitsConfig {
 
 interface ResolvedWorkspaceState extends WorkspaceLimitsConfig {
   store?: WorkingContextStore;
+  readRuntimeFacts?: (
+    sessionId: SessionId
+  ) => Partial<WorkspaceRuntimeFacts> | undefined;
 }
 
 interface ProjectionRuntimeConfig {
@@ -442,6 +446,9 @@ interface ArtifactRuntimeConfig {
 
 interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
   store: WorkingContextStore;
+  readRuntimeFacts?: (
+    sessionId: SessionId
+  ) => Partial<WorkspaceRuntimeFacts> | undefined;
 }
 
 interface CompositionContext {
@@ -961,6 +968,24 @@ function resolveContextState(
     if (!isRecord(value.workspace)) {
       throw invalidConfiguration("contextState.workspace must be an object");
     }
+    const readRuntimeFacts = value.workspace.readRuntimeFacts;
+    if (
+      readRuntimeFacts !== undefined &&
+      typeof readRuntimeFacts !== "function"
+    ) {
+      throw invalidConfiguration(
+        "contextState.workspace.readRuntimeFacts must be a function"
+      );
+    }
+    const runtimeFactsProp =
+      readRuntimeFacts === undefined
+        ? {}
+        : {
+            readRuntimeFacts:
+              readRuntimeFacts as NonNullable<
+                ResolvedWorkspaceState["readRuntimeFacts"]
+              >,
+          };
     if (value.workspace.store !== undefined) {
       assertMethods(value.workspace.store, "contextState.workspace.store", [
         "create",
@@ -979,6 +1004,7 @@ function resolveContextState(
       workspace = {
         store: value.workspace.store as unknown as WorkingContextStore,
         limits: DEFAULT_WORKING_CONTEXT_LIMITS,
+        ...runtimeFactsProp,
       };
     } else {
       if (
@@ -1001,7 +1027,7 @@ function resolveContextState(
           error
         );
       }
-      workspace = { limits: workspaceLimits };
+      workspace = { limits: workspaceLimits, ...runtimeFactsProp };
     }
   }
   return {
@@ -1895,7 +1921,13 @@ async function createSessionComposition(
         session.id,
         (task) => fence(session.id, task)
       );
-      workspace = { store, limits: context.workspace.limits };
+      workspace = {
+        store,
+        limits: context.workspace.limits,
+        ...(context.workspace.readRuntimeFacts === undefined
+          ? {}
+          : { readRuntimeFacts: context.workspace.readRuntimeFacts }),
+      };
       for (const tool of createWorkspaceTools({
         store,
         limits: context.workspace.limits,
@@ -3991,6 +4023,12 @@ export function createMindRuntimeInst(
                 : { worldBindingKey: artifactWorldBindingKey }),
             }),
           limits: resolvedContextState.workspace.limits,
+          ...(resolvedContextState.workspace.readRuntimeFacts === undefined
+            ? {}
+            : {
+                readRuntimeFacts:
+                  resolvedContextState.workspace.readRuntimeFacts,
+              }),
         };
 
   const compositionContext: CompositionContext = {
@@ -5764,14 +5802,40 @@ export function createMindRuntimeInst(
             const active = await composition.workspace.store.getActive(
               input.sessionId
             );
-            return active === null
-              ? base
-              : mergeWorkingContextFocus(
-                  base,
-                  active,
-                  composition.workspace.limits,
-                  latestWorkspaceRuntimeFacts
+            if (active === null) {
+              return base;
+            }
+            const parentProject = await resolveParentProject(
+              composition.workspace.store,
+              input.sessionId,
+              active
+            );
+            let extraFacts: Partial<WorkspaceRuntimeFacts> | undefined;
+            if (composition.workspace.readRuntimeFacts !== undefined) {
+              try {
+                extraFacts = composition.workspace.readRuntimeFacts(
+                  input.sessionId
                 );
+              } catch (error) {
+                reportObservationError(error, input.sessionId);
+              }
+            }
+            const mergedRuntimeFacts: WorkspaceRuntimeFacts | undefined =
+              latestWorkspaceRuntimeFacts === undefined &&
+              parentProject === undefined &&
+              extraFacts === undefined
+                ? undefined
+                : {
+                    ...extraFacts,
+                    ...latestWorkspaceRuntimeFacts,
+                    ...(parentProject === undefined ? {} : { parentProject }),
+                  };
+            return mergeWorkingContextFocus(
+              base,
+              active,
+              composition.workspace.limits,
+              mergedRuntimeFacts
+            );
           },
           signals: async (resolution) => {
             latestWorkspaceRuntimeFacts = undefined;

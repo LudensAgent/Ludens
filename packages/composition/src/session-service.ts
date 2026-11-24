@@ -94,6 +94,11 @@ import {
   DEFAULT_ALLOWED_TOOLS,
 } from "@ludens/composition/access-policy";
 import {
+  createGoalProgressTracker,
+  type GoalProgressTracker,
+  type OfflineTimeInterval,
+} from "@ludens/composition/goal-progress";
+import {
   REFLEX_TOOL_NAMES,
   createReflexEngine,
   createReflexStore,
@@ -313,6 +318,8 @@ export interface SessionService {
   checkHealth(sessionKey: string): Promise<SessionStateRecord>;
   /** Last committed mode change for this Session, if any. */
   lastModeDecision(sessionKey: string): ModeChangeRecord | null;
+  /** Consumes one pending deliberate-mode escalation when goal progress stagnates. */
+  consumeGoalStagnationEscalation?(sessionKey: string): boolean;
   /** Current adapter connection facts for the Driver's heartbeat signal. */
   adapterHealth(sessionKey: string): AdapterHealth | null;
   /**
@@ -421,6 +428,10 @@ interface LiveSession {
   readonly reflexStore?: ReflexStore;
   readonly reflexEngine?: ReflexEngine;
   readonly externalSignals?: ExternalSignalSampler;
+  readonly goalProgress: GoalProgressTracker;
+  readonly workspaceStore: WorkingContextStore;
+  readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
+  readonly toolActivity: { seenInRun: boolean };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1330,6 +1341,13 @@ export function createSessionService(
           ? {}
           : { generateId: options.generateId }),
       });
+      const goalProgress = createGoalProgressTracker({
+        sessionKey: record.sessionKey,
+      });
+      const offlineIntervalsRef = {
+        current: record.offlineIntervals as readonly OfflineTimeInterval[],
+      };
+      const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
       handle = await createSessionRuntime({
         module: moduleEntry.module,
@@ -1392,7 +1410,11 @@ export function createSessionService(
           : { allowedNamespaces: spec.grants.allowedNamespaces }),
         contextState: {
           enabled: true,
-          workspace: { store: workspaceStore },
+          workspace: {
+            store: workspaceStore,
+            readRuntimeFacts: () =>
+              goalProgress.runtimeFacts(clock(), offlineIntervalsRef.current),
+          },
           // Bound large tool results into projected artifacts. Without this
           // option the runtime leaves every result inline, and one orientation
           // turn can exhaust the Model Call input budget. Small observation
@@ -1924,6 +1946,10 @@ export function createSessionService(
           }
           return;
         }
+        if (event.kind === "tool:batch_after") {
+          toolActivity.seenInRun = true;
+          return;
+        }
         if (event.kind === "execution:progress") {
           const payload = event.payload as { readonly executionId?: unknown };
           if (
@@ -1988,6 +2014,10 @@ export function createSessionService(
         activeStandingExecutions,
         continuation,
         learning,
+        goalProgress,
+        workspaceStore,
+        offlineIntervals: offlineIntervalsRef,
+        toolActivity,
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
         ...(externalSignals === undefined ? {} : { externalSignals }),
@@ -2663,6 +2693,10 @@ export function createSessionService(
       return modeDecisions.get(session.handle.sessionId) ?? null;
     },
 
+    consumeGoalStagnationEscalation(sessionKey) {
+      return live.get(sessionKey)?.goalProgress.consumeEscalation() ?? false;
+    },
+
     subscribeReflexTriggers(sessionKey, listener) {
       const session = live.get(sessionKey);
       if (session === undefined) {
@@ -2900,6 +2934,7 @@ export function createSessionService(
     },
 
     async recordRunFinished(sessionKey, runId) {
+      let latestOfflineIntervals: readonly OfflineTimeInterval[] = [];
       await withStateLock(sessionKey, async () => {
         const record = await recordFor(sessionKey);
         if (record.phase !== "running" && record.phase !== "degraded") {
@@ -2909,9 +2944,32 @@ export function createSessionService(
         // have been online and observing. Later offline intervals start here,
         // so facts observed during the Run stay current until re-observation.
         const at = clock();
+        latestOfflineIntervals = record.offlineIntervals;
         await states.save(recordedAt(record, { lastRunEndedAt: at }, at));
       });
       const session = live.get(sessionKey);
+      if (session !== undefined) {
+        session.offlineIntervals.current = latestOfflineIntervals;
+        const hadTools = session.toolActivity.seenInRun;
+        session.toolActivity.seenInRun = false;
+        const activeWorkspace = await session.workspaceStore
+          .getActive(session.handle.sessionId)
+          .catch(() => null);
+        const now = clock();
+        session.goalProgress.recordRun({
+          workspace: activeWorkspace,
+          hasToolCalls: hadTools,
+          at: now,
+          offlineIntervals: latestOfflineIntervals,
+        });
+        const progressSignal = session.goalProgress.signal(
+          now,
+          latestOfflineIntervals
+        );
+        if (progressSignal !== undefined) {
+          session.signals.push(progressSignal);
+        }
+      }
       if (session?.learning !== undefined) {
         const resolvedRunId =
           typeof runId === "string" && runId.length > 0
