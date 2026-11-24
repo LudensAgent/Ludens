@@ -604,6 +604,43 @@ export function createSkillExecutionTools(
           lastStatusPollTurnId = turnId;
           runningPolledInTurn.clear();
         }
+        const inFlight = options.getActiveContinuation?.() ?? null;
+        if (inFlight !== null && inFlight.executionId === executionId) {
+          if (turnId !== null && runningPolledInTurn.has(executionId)) {
+            return {
+              status: "failed",
+              content: bounded(
+                `Staged continuation ${executionId} (${inFlight.skillLabel}) was already checked as running in this turn. Do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text and wait for the automatic completion event.`,
+              ),
+              externalExecutionId: executionId,
+              metadata: { errorCode: "redundant_status_poll" },
+            };
+          }
+          if (turnId !== null) {
+            runningPolledInTurn.add(executionId);
+          }
+          return {
+            status: "completed",
+            content: bounded(
+              `Staged continuation ${inFlight.executionId} (${inFlight.skillLabel}) is running in flight. Auto-notified on completion (do not poll ${SKILL_STATUS_TOOL_NAME} again; end your turn now with plain text, or cancel it with ${SKILL_CANCEL_TOOL_NAME}({ executionId: "${inFlight.executionId}" })).`,
+            ),
+            externalExecutionId: inFlight.executionId,
+            metadata: { executionStatus: "running" },
+          };
+        }
+        if (
+          options.getActiveContinuation !== undefined &&
+          executionId.startsWith("queued_")
+        ) {
+          return {
+            status: "failed",
+            content: bounded(
+              `Staged continuation ${executionId} is not currently running in flight (it may have already finished, failed, or been cancelled; check your latest event observations instead of polling ${SKILL_STATUS_TOOL_NAME}).`,
+            ),
+            externalExecutionId: executionId,
+            metadata: { errorCode: "continuation_not_in_flight" },
+          };
+        }
         if (turnId !== null && runningPolledInTurn.has(executionId)) {
           return {
             status: "failed",

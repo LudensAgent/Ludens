@@ -23,7 +23,7 @@ import type {
 } from "@ludens/composition/wakeups";
 
 /** Minimum elapsed runtime before launching one non-blocking pre-plan Run. */
-const PRE_PLAN_DELAY_MS = 4_000;
+const PRE_PLAN_DELAY_MS = 12_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */

@@ -17,6 +17,8 @@ import {
   isRecord,
 } from "@ludens/core/protocol/guards.ts";
 
+const DIRECT_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*__[a-z][a-z0-9_]*$/;
+
 export type SkillHandleResolver = (handle: string) => SkillRef | undefined;
 
 export interface SkillStartArguments {
@@ -52,6 +54,12 @@ function readSkillRef(
       throw new ExecutionError(
         "invalid_input",
         "skill must be a discovered Skill name, short skill handle (sk_...), or a SkillRef JSON object, not a JSON-encoded string",
+      );
+    }
+    if (DIRECT_TOOL_NAME_PATTERN.test(value)) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${boundedHandle} is a direct tool name, not a skill identifier; invoke ${boundedHandle} directly as a tool instead of passing it to skill__execute or skill__sequence`,
       );
     }
     throw new ExecutionError(
