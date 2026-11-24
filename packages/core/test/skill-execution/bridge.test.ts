@@ -2459,11 +2459,21 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
     assert.deepEqual(seqTool.parameters.required, ["steps"]);
     assert.equal(seqTool.parameters.additionalProperties, false);
 
-    // Cross-kind & JSON-string SkillRef errors are explicit.
+    // Cross-kind, direct-tool-name & JSON-string SkillRef errors are explicit.
     for (const [label, badSkill, pattern] of [
       ["doc handle", docHandle, /document handle for resource__read/],
       ["cursor handle", curHandle, /pagination cursor/],
       ["json string", JSON.stringify(pickupRef), /not a JSON-encoded string/],
+      [
+        "direct tool name resource__query",
+        "resource__query",
+        /direct tool name, not a skill identifier; invoke resource__query directly/,
+      ],
+      [
+        "direct tool name skill__sequence",
+        "skill__sequence",
+        /direct tool name, not a skill identifier; invoke skill__sequence directly/,
+      ],
       ["stale boot handle", "sk_9999_1", /handles reset across restarts/],
     ] as const) {
       const issues = execTool.validateArguments?.(
@@ -2473,6 +2483,17 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
       assert.ok((issues?.length ?? 0) > 0, label);
       assert.match(issues![0]!.message, pattern, label);
     }
+
+    // skill__sequence steps also reject direct tool names with clear guidance.
+    const seqToolIssues = seqTool.validateArguments?.(
+      { steps: [{ id: "q1", skill: "resource__query", inputs: {} }] },
+      seqTool,
+    );
+    assert.ok((seqToolIssues?.length ?? 0) > 0, "sequence direct tool name");
+    assert.match(
+      seqToolIssues![0]!.message,
+      /direct tool name, not a skill identifier; invoke resource__query directly/,
+    );
 
     // Single skill__execute rejection includes resolved skill name and field.
     const execFailed = await execTool.handler(
@@ -2550,6 +2571,22 @@ test("skill__execute blocks while a staged continuation is in flight and skill__
     assert.match(blocked.content, /queued_ses_1_next_1/);
     assert.match(blocked.content, /already running in flight/);
 
+    const contStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId: "queued_ses_1_next_1" },
+      context(),
+    );
+    assert.equal(contStatus.status, "completed");
+    assert.equal(contStatus.metadata?.executionStatus, "running");
+    assert.match(contStatus.content, /queued_ses_1_next_1/);
+    assert.match(contStatus.content, /running in flight/i);
+
+    const contRepeat = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId: "queued_ses_1_next_1" },
+      context(),
+    );
+    assert.equal(contRepeat.status, "failed");
+    assert.equal(contRepeat.metadata?.errorCode, "redundant_status_poll");
+
     const cancelled = await tool(value.tools, SKILL_CANCEL_TOOL_NAME).handler(
       { executionId: "queued_ses_1_next_1" },
       context(),
@@ -2557,6 +2594,17 @@ test("skill__execute blocks while a staged continuation is in flight and skill__
     assert.equal(cancelled.status, "completed");
     assert.deepEqual(cancelledIds, ["queued_ses_1_next_1"]);
     assert.match(cancelled.content, /Cancellation of staged continuation queued_ses_1_next_1/);
+
+    const afterCancelStatus = await tool(value.tools, SKILL_STATUS_TOOL_NAME).handler(
+      { executionId: "queued_ses_1_next_1" },
+      { ...context(), turnId: "turn-2" },
+    );
+    assert.equal(afterCancelStatus.status, "failed");
+    assert.equal(
+      afterCancelStatus.metadata?.errorCode,
+      "continuation_not_in_flight",
+    );
+    assert.match(afterCancelStatus.content, /not currently running in flight/i);
 
     const resumed = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
       { skill: REF, inputs: { target: "tree" } },

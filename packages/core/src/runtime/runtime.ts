@@ -4553,6 +4553,15 @@ export function createMindRuntimeInst(
   // Installed once: the single AgentLoop sees the wrapped provider, and the
   // wrappers never wrap another wrapper inside this runtime instance.
   const modelProvider = wrapModelProvider(options.model, telemetry);
+  const noProgressGuardErrorCodes = new Set([
+    "redundant_status_poll",
+    "redundant_result_poll",
+    "no_active_execution",
+    "duplicate_wakeup_in_turn",
+    "execution_in_progress",
+  ]);
+  let redundantPollRunId: string | null = null;
+  let consecutiveRedundantPollBatches = 0;
   const loop = createAgentLoop({
     sessions,
     tools: routedRegistry,
@@ -4568,6 +4577,39 @@ export function createMindRuntimeInst(
           results: input.results,
         });
       }
+    },
+    afterToolBatchCommitted: ({ runId, results }) => {
+      // If the Agent ignores a no-progress guard error (redundant
+      // skill__status/skill__result poll, repeated skill__queue_next
+      // no_active_execution, or repeated session__schedule_wakeup
+      // duplicate_wakeup_in_turn/execution_in_progress) and loops exclusively
+      // on those errors a second consecutive time in the same Run, yield the
+      // turn cleanly so it stops spinning instead of burning tool calls.
+      const pureNoProgressGuard =
+        results.length > 0 &&
+        results.every(
+          (result) =>
+            result.status === "failed" &&
+            typeof result.metadata?.errorCode === "string" &&
+            noProgressGuardErrorCodes.has(result.metadata.errorCode)
+        );
+      if (!pureNoProgressGuard) {
+        if (redundantPollRunId === runId) {
+          consecutiveRedundantPollBatches = 0;
+        }
+        return undefined;
+      }
+      if (redundantPollRunId !== runId) {
+        redundantPollRunId = runId;
+        consecutiveRedundantPollBatches = 1;
+        return undefined;
+      }
+      consecutiveRedundantPollBatches += 1;
+      if (consecutiveRedundantPollBatches >= 2) {
+        consecutiveRedundantPollBatches = 0;
+        return { endRun: true };
+      }
+      return undefined;
     },
     ...(artifacts === undefined
       ? {}

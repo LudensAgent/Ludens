@@ -1398,3 +1398,138 @@ test("failed deliberate run de-escalates to fast without re-escalating on stale 
   );
   await runtime.closeSession(session.id);
 });
+
+test("repeated consecutive no-progress guard batches end the Run cleanly while allowing one grace pivot", async (t) => {
+  const statusTool = testTool({
+    name: "skill__status",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "already checked as running",
+      metadata: { errorCode: "redundant_status_poll" },
+    }),
+  });
+  const resultTool = testTool({
+    name: "skill__result",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "already checked as running; no final report yet",
+      metadata: { errorCode: "redundant_result_poll" },
+    }),
+  });
+  const queueNextTool = testTool({
+    name: "skill__queue_next",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "no execution is currently running",
+      metadata: { errorCode: "no_active_execution" },
+    }),
+  });
+  const dupWakeupTool = testTool({
+    name: "session__schedule_wakeup",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "wakeup already scheduled in this turn",
+      metadata: { errorCode: "duplicate_wakeup_in_turn" },
+    }),
+  });
+  const activeExecWakeupTool = testTool({
+    name: "session__schedule_wakeup_active",
+    handler: async () => ({
+      status: "failed" as const,
+      content: "execution already running",
+      metadata: { errorCode: "execution_in_progress" },
+    }),
+  });
+  const pivotTool = testTool({
+    name: "context__workspace",
+    handler: async () => ({
+      status: "completed" as const,
+      content: "updated",
+    }),
+  });
+
+  const provider = createFakeProvider([
+    // Run 1: redundant_status_poll #1 -> agent pivots to context__workspace -> resets counter -> finishes normally
+    toolResponse([{ id: "p1", name: "skill__status", arguments: {} }]),
+    toolResponse([{ id: "p2", name: "context__workspace", arguments: {} }]),
+    toolResponse([{ id: "p3", name: "skill__status", arguments: {} }]),
+    textResponse("pivoted cleanly"),
+    // Run 2: redundant_status_poll #1 -> redundant_status_poll #2 -> yields immediately
+    toolResponse([{ id: "q1", name: "skill__status", arguments: {} }]),
+    toolResponse([{ id: "q2", name: "skill__status", arguments: {} }]),
+    // Run 3: redundant_result_poll #1 -> redundant_result_poll #2 -> yields immediately
+    toolResponse([{ id: "r1", name: "skill__result", arguments: {} }]),
+    toolResponse([{ id: "r2", name: "skill__result", arguments: {} }]),
+    // Run 4: no_active_execution #1 -> no_active_execution #2 -> yields immediately
+    toolResponse([{ id: "s1", name: "skill__queue_next", arguments: {} }]),
+    toolResponse([{ id: "s2", name: "skill__queue_next", arguments: {} }]),
+    // Run 5: duplicate_wakeup_in_turn #1 -> duplicate_wakeup_in_turn #2 -> yields immediately
+    toolResponse([{ id: "w1", name: "session__schedule_wakeup", arguments: {} }]),
+    toolResponse([{ id: "w2", name: "session__schedule_wakeup", arguments: {} }]),
+    // Run 6: execution_in_progress #1 -> execution_in_progress #2 -> yields immediately
+    toolResponse([{ id: "e1", name: "session__schedule_wakeup_active", arguments: {} }]),
+    toolResponse([{ id: "e2", name: "session__schedule_wakeup_active", arguments: {} }]),
+    // Run 7: mixed ping-pong (redundant_status_poll -> duplicate_wakeup_in_turn) -> yields immediately
+    toolResponse([{ id: "m1", name: "skill__status", arguments: {} }]),
+    toolResponse([{ id: "m2", name: "session__schedule_wakeup", arguments: {} }]),
+    textResponse("never reached"),
+  ]);
+
+  const loopProfiles = {
+    ...profiles,
+    fast: {
+      ...profiles.fast,
+      maxModelCalls: 8,
+      maxToolCalls: 8,
+    },
+  };
+  const harness = await createRuntimeHarness(provider, loopProfiles, {
+    tools: {
+      initial: [
+        statusTool,
+        resultTool,
+        queueNextTool,
+        dupWakeupTool,
+        activeExecWakeupTool,
+        pivotTool,
+      ],
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_redundant_poll_yield",
+  });
+
+  const run1 = await runtime.run({
+    trigger: { type: "user_input", content: "pivot case" },
+  });
+  assert.equal(run1.status, "completed");
+  assert.equal(provider.requests.length, 4);
+
+  const cases = [
+    ["redundant_status_poll loop", 6],
+    ["redundant_result_poll loop", 8],
+    ["no_active_execution loop", 10],
+    ["duplicate_wakeup_in_turn loop", 12],
+    ["execution_in_progress loop", 14],
+    ["mixed redundant_status_poll + duplicate_wakeup_in_turn ping-pong", 16],
+  ] as const;
+
+  for (const [label, expectedRequests] of cases) {
+    const run = await runtime.run({
+      trigger: { type: "user_input", content: label },
+    });
+    assert.equal(run.status, "completed", label);
+    assert.equal(run.endReason, "task_report", label);
+    assert.equal(
+      provider.requests.length,
+      expectedRequests,
+      `${label}: must yield after 2nd consecutive no-progress guard batch`,
+    );
+  }
+
+  await runtime.closeSession(session.id);
+});
