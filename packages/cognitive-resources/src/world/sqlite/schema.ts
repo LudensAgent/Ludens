@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS world_projection (
 CREATE INDEX IF NOT EXISTS world_projection_order
   ON world_projection(partition_key, sort_key);
 
+CREATE INDEX IF NOT EXISTS world_projection_property
+  ON world_projection(partition_key, property_name, sort_key);
+
+CREATE INDEX IF NOT EXISTS world_projection_subject
+  ON world_projection(partition_key, subject_kind, subject_id, sort_key);
+
 CREATE TABLE IF NOT EXISTS world_changes (
   row_id INTEGER PRIMARY KEY AUTOINCREMENT,
   event_id TEXT NOT NULL UNIQUE,
