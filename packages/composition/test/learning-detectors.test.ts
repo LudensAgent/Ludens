@@ -1727,4 +1727,151 @@ describe("learning detectors", () => {
       assert.throws(() => detector.restore!([]), Error, detector.id);
     }
   });
+
+  it("detects non-adjacent recurring multi-skill workflows across interstitial steps and transient failures", () => {
+    const detector = createRepeatedSuccessSequenceDetector();
+    const refC = { ...REF_A, skillId: "torch" };
+    const exec = (
+      id: string,
+      runId: string,
+      skillRef: typeof REF_A,
+      at: number,
+      opts: { status?: "completed" | "failed"; worldChanged?: boolean } = {}
+    ) =>
+      detector.onFact(
+        executionFact(at, {
+          executionId: id,
+          runId,
+          skillRef,
+          inputSignature: id,
+          status: opts.status ?? "completed",
+          worldChanged: opts.worldChanged ?? true,
+        }),
+        context(at)
+      );
+
+    const collected: LearningSignal[] = [
+      // Cycle 1: A -> B across r1, r2
+      ...exec("e1", "r1", REF_A, 1_000),
+      ...exec("e2", "r2", REF_B, 2_000),
+      // Interstitial unrelated step C in r3
+      ...exec("e3", "r3", refC, 3_000),
+      // Cycle 2: A -> B across r4, r5
+      ...exec("e4", "r4", REF_A, 4_000),
+      ...exec("e5", "r5", REF_B, 5_000),
+      // Transient failure in r6 must not erase workflow history
+      ...exec("e6", "r6", REF_B, 6_000, { status: "failed", worldChanged: false }),
+      // Read-only / non-world-changing inspection in r7 must not break workflow
+      ...exec("e7", "r7", refC, 7_000, { status: "completed", worldChanged: false }),
+      // Cycle 3: A -> B across r8, r9
+      ...exec("e8", "r8", REF_A, 8_000),
+      ...exec("e9", "r9", REF_B, 9_000),
+    ];
+
+    const workflowSignal = collected.find(
+      (entry) =>
+        entry.kind === "repeated_success_sequence" &&
+        entry.facts.pattern === "recurring_workflow"
+    );
+    assert.ok(workflowSignal !== undefined, "expected recurring_workflow signal");
+    assert.equal(workflowSignal.facts.sequenceLength, 2);
+    assert.equal(workflowSignal.facts.repetitions, 3);
+    assert.deepEqual(workflowSignal.relatedSkills, [REF_A, REF_B]);
+
+    // Snapshot & restore round-trip preserves workflowHistory.
+    const snap = detector.snapshot!();
+    const restored = createRepeatedSuccessSequenceDetector();
+    restored.restore!(snap);
+    assert.deepEqual(restored.snapshot!(), snap);
+
+    // 3-step non-adjacent workflow (A -> B -> C) across interstitial step & failure.
+    const det3 = createRepeatedSuccessSequenceDetector();
+    const refD = { ...REF_A, skillId: "eat" };
+    const exec3 = (
+      id: string,
+      runId: string,
+      skillRef: typeof REF_A,
+      at: number,
+      opts: { status?: "completed" | "failed"; worldChanged?: boolean } = {}
+    ) =>
+      det3.onFact(
+        executionFact(at, {
+          executionId: id,
+          runId,
+          skillRef,
+          inputSignature: id,
+          status: opts.status ?? "completed",
+          worldChanged: opts.worldChanged ?? true,
+        }),
+        context(at)
+      );
+    const seq3Signals: LearningSignal[] = [
+      ...exec3("t1", "w1", REF_A, 1_000),
+      ...exec3("t2", "w2", REF_B, 2_000),
+      ...exec3("t3", "w3", refC, 3_000),
+      ...exec3("t4", "w4", refD, 4_000),
+      ...exec3("t5", "w5", REF_A, 5_000),
+      ...exec3("t6", "w6", REF_B, 6_000),
+      ...exec3("t7", "w7", refC, 7_000),
+      ...exec3("t8", "w8", refC, 8_000, { status: "failed", worldChanged: false }),
+      ...exec3("t9", "w9", REF_A, 9_000),
+      ...exec3("t10", "w10", REF_B, 10_000),
+      ...exec3("t11", "w11", refC, 11_000),
+    ];
+    const wf3 = seq3Signals.find(
+      (entry) =>
+        entry.kind === "repeated_success_sequence" &&
+        entry.facts.pattern === "recurring_workflow" &&
+        entry.facts.sequenceLength === 3
+    );
+    assert.ok(wf3 !== undefined, "expected 3-step recurring_workflow signal");
+    assert.equal(wf3.facts.repetitions, 3);
+    assert.deepEqual(wf3.relatedSkills, [REF_A, REF_B, refC]);
+
+    // Oversized run (> REPEATED_SEQUENCE_MAX steps) prunes its own entries from workflowHistory.
+    const oversized = createRepeatedSuccessSequenceDetector();
+    for (let i = 0; i < 7; i += 1) {
+      oversized.onFact(
+        executionFact(i * 1_000, {
+          executionId: `ov-${i}`,
+          runId: "r-big",
+          skillRef: i % 2 === 0 ? REF_A : REF_B,
+          inputSignature: `sig-${i}`,
+          status: "completed",
+          worldChanged: true,
+        }),
+        context(i * 1_000)
+      );
+    }
+    const ovSnap = oversized.snapshot!() as { workflowHistory: unknown[] };
+    assert.equal(
+      ovSnap.workflowHistory.length,
+      0,
+      "oversized run must be pruned from workflowHistory"
+    );
+
+    // Malformed workflowHistory and runStepCount inputs fail closed on restore.
+    const badSnapshots: readonly { readonly label: string; readonly payload: Record<string, unknown> }[] = [
+      {
+        label: "non-array workflowHistory",
+        payload: { runId: null, steps: [], broken: false, window: [], workflowHistory: "bad" },
+      },
+      {
+        label: "invalid workflowHistory entry",
+        payload: { runId: null, steps: [], broken: false, window: [], workflowHistory: [{ skillKey: "" }] },
+      },
+      {
+        label: "negative runStepCount",
+        payload: { runId: null, steps: [], broken: false, window: [], runStepCount: -1 },
+      },
+      {
+        label: "fractional runStepCount",
+        payload: { runId: null, steps: [], broken: false, window: [], runStepCount: 1.5 },
+      },
+    ];
+    for (const bad of badSnapshots) {
+      const target = createRepeatedSuccessSequenceDetector();
+      assert.throws(() => target.restore!(bad.payload), Error, bad.label);
+    }
+  });
 });

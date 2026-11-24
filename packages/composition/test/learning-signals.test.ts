@@ -2354,4 +2354,145 @@ describe("learning signal hub", () => {
     assert.equal(saved.length, 2);
     assert.deepEqual(saved[1]!.detectors["world-only"], { count: 21 });
   });
+
+  it("prioritizes repeated_success_sequence and agent_flagged over noisy recurring_failure bursts and diversifies per skill", async () => {
+    let idSeq = 0;
+    const hub = createLearningSignalHub({
+      clock: () => START,
+      generateId: () => `opp_${String(++idSeq).padStart(4, "0")}`,
+      limits: limits({ batchMax: 4, batchWindowMs: 180_000, quotaPerHour: 12 }),
+    });
+    const skillAlpha = {
+      namespace: "game",
+      skillId: "alpha",
+      version: "1.0.0",
+      contentHash: "sha256:alpha",
+    };
+    const skillBeta = {
+      namespace: "game",
+      skillId: "beta",
+      version: "1.0.0",
+      contentHash: "sha256:beta",
+    };
+    hub.registerDetector(
+      emittingDetector("priority-feed", (data, at) => {
+        const input = data as Omit<Parameters<typeof signal>[0], "at"> & {
+          readonly relatedSkills?: readonly {
+            readonly namespace: string;
+            readonly skillId: string;
+            readonly version: string;
+            readonly contentHash: string;
+          }[];
+        };
+        return [
+          {
+            ...signal({ ...input, at }),
+            ...(input.relatedSkills === undefined
+              ? {}
+              : { relatedSkills: input.relatedSkills }),
+          },
+        ];
+      })
+    );
+
+    // Emit four noisy recurring_failure signals for skillAlpha first (lowest IDs).
+    for (let i = 0; i < 4; i += 1) {
+      await hub.observe(
+        "prio",
+        fact(START + i * 1000, {
+          key: `recurring:alpha:err_${i}`,
+          kind: "recurring_failure",
+          relatedSkills: [skillAlpha],
+        })
+      );
+    }
+    // Emit one recurring_failure for skillBeta, plus high-value authoring & flagged items.
+    await hub.observe(
+      "prio",
+      fact(START + 5_000, {
+        key: "recurring:beta:err_0",
+        kind: "recurring_failure",
+        relatedSkills: [skillBeta],
+      })
+    );
+    await hub.observe(
+      "prio",
+      fact(START + 6_000, {
+        key: "repeated-workflow:abc",
+        kind: "repeated_success_sequence",
+        relatedSkills: [skillAlpha, skillBeta],
+      })
+    );
+    await hub.observe(
+      "prio",
+      fact(START + 7_000, {
+        key: "agent:lesson_1",
+        kind: "agent_flagged",
+        source: "agent",
+      })
+    );
+
+    const batch = await hub.drainPassive("prio", START + 8_000);
+    assert.equal(batch.length, 4);
+    assert.deepEqual(
+      batch.map((d) => d.opportunity.kind),
+      [
+        "agent_flagged",
+        "repeated_success_sequence",
+        "recurring_failure",
+        "recurring_failure",
+      ]
+    );
+    // The two noisy failure slots in the batch must diversify across beta & alpha rather than taking two from alpha.
+    const failureSkills = batch
+      .slice(2)
+      .map((d) => d.opportunity.relatedSkills[0]?.skillId);
+    assert.deepEqual(failureSkills, ["beta", "alpha"]);
+
+    // Deferred backfill + freshness tie-breaker:
+    // Re-trigger beta (deliveryCount=1) and add a fresh beta error (deliveryCount=0)
+    // plus a skill-less Tier-2 item. Fresh beta beats re-delivered beta, and deferred
+    // same-skill items backfill up to batchMax.
+    await hub.observe(
+      "prio",
+      fact(START + 9_000, {
+        key: "recurring:no-skill:err",
+        kind: "recurring_failure",
+      })
+    );
+    await hub.observe(
+      "prio",
+      fact(START + 10_000, {
+        key: "recurring:beta:err_fresh",
+        kind: "recurring_failure",
+        relatedSkills: [skillBeta],
+      })
+    );
+    // Re-trigger previously delivered beta after its 10m recurring cooldown.
+    await hub.observe(
+      "prio",
+      fact(START + 11 * MINUTE, {
+        key: "recurring:beta:err_0",
+        kind: "recurring_failure",
+        relatedSkills: [skillBeta],
+      })
+    );
+    const secondBatch = await hub.drainPassive("prio", START + 11 * MINUTE);
+    assert.equal(secondBatch.length, 4, "deferred same-skill items backfill up to batchMax");
+    // Fresh beta (deliveryCount 0 -> 1) beats newer re-delivered beta (deliveryCount 1 -> 2),
+    // and deferred same-skill items backfill slot 4.
+    assert.equal(
+      secondBatch.some((entry) => entry.opportunity.key === "recurring:beta:err_fresh"),
+      true
+    );
+    assert.equal(
+      secondBatch.some((entry) => entry.opportunity.key === "recurring:no-skill:err"),
+      true
+    );
+    assert.equal(
+      secondBatch.every((entry) => entry.opportunity.deliveryCount === 1),
+      true,
+      "all four fresh Tier-2 items must beat the re-delivered beta item"
+    );
+  });
 });

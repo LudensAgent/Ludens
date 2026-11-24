@@ -316,7 +316,11 @@ interface RepeatedSequenceState {
     readonly skills: SkillRef[];
   }[];
   recentExecutions: CrossRunExecutionEntry[];
+  workflowHistory: CrossRunExecutionEntry[];
+  runStepCount: number;
 }
+
+const MAX_WORKFLOW_HISTORY = 32;
 
 /**
  * Detects repeated successful Agent skill patterns with World change evidence:
@@ -333,6 +337,8 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
     broken: false,
     window: [],
     recentExecutions: [],
+    workflowHistory: [],
+    runStepCount: 0,
   };
 
   const evaluateCrossRun = (
@@ -433,6 +439,78 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         break;
       }
     }
+
+    // Pattern 3: Non-adjacent or failure-interrupted 2–3 step multi-skill
+    // workflow recurring >=3 times across distinct runs within LEARNING_WINDOW_MS.
+    // Skipped when Pattern 1/2 already emitted or when all occurrences are
+    // strictly contiguous in `recentExecutions` (handled by within-run/Pattern 2).
+    const workflowHistory = state.workflowHistory;
+    if (signals.length === 0 && workflowHistory.length >= 2 * REPEATED_SEQUENCE_REPEATS) {
+      const latestAt = workflowHistory[workflowHistory.length - 1]!.at;
+      const inWindow = workflowHistory.filter(
+        (entry) => latestAt - entry.at < LEARNING_WINDOW_MS
+      );
+      const recentIds = new Set(history.map((entry) => entry.executionId));
+      for (const seqLen of [3, 2]) {
+        if (inWindow.length < seqLen * REPEATED_SEQUENCE_REPEATS) continue;
+        const targetSlice = inWindow.slice(-seqLen);
+        const targetKeys = targetSlice.map((entry) => entry.skillKey);
+        if (new Set(targetKeys).size < 2) continue;
+        const structuralSig = targetKeys.join(">");
+        const occurrences: { readonly start: number; readonly entries: CrossRunExecutionEntry[] }[] = [];
+        for (let idx = 0; idx <= inWindow.length - seqLen; ) {
+          let match = true;
+          for (let offset = 0; offset < seqLen; offset += 1) {
+            if (inWindow[idx + offset]!.skillKey !== targetKeys[offset]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            occurrences.push({ start: idx, entries: inWindow.slice(idx, idx + seqLen) });
+            idx += seqLen;
+          } else {
+            idx += 1;
+          }
+        }
+        const distinctStartRuns = new Set(
+          occurrences.map((occ) => occ.entries[0]!.runId)
+        );
+        if (
+          occurrences.length < REPEATED_SEQUENCE_REPEATS ||
+          distinctStartRuns.size < REPEATED_SEQUENCE_REPEATS
+        ) {
+          continue;
+        }
+        const allEntries = occurrences.flatMap((occ) => occ.entries);
+        const firstStart = occurrences[0]!.start;
+        const lastEnd = occurrences[occurrences.length - 1]!.start + seqLen;
+        const hasInterstitialGap = lastEnd - firstStart > allEntries.length;
+        const survivedFailureReset = allEntries.some(
+          (entry) => !recentIds.has(entry.executionId)
+        );
+        if (!hasInterstitialGap && !survivedFailureReset) {
+          continue;
+        }
+        signals.push({
+          kind: "repeated_success_sequence",
+          key: `repeated-workflow:${signatureHash(structuralSig)}`,
+          severity: "notable",
+          facts: {
+            pattern: "recurring_workflow",
+            sequenceLength: seqLen,
+            repetitions: occurrences.length,
+          },
+          evidenceRefs: allEntries
+            .map((entry) => evidenceForExecution(entry.executionId))
+            .slice(-10),
+          observedAt: observedAt(context),
+          source: "generic_detector",
+          relatedSkills: uniqueSkills(allEntries.map((entry) => entry.skillRef)),
+        });
+        break;
+      }
+    }
     return signals;
   };
 
@@ -526,16 +604,28 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           }
           return [];
         }
-        state.recentExecutions = state.recentExecutions
-          .filter((entry) => context.onlineAt - entry.at < LEARNING_WINDOW_MS)
-          .slice(-(MAX_CROSS_RUN_HISTORY - 1));
-        state.recentExecutions.push({
+        const entry: CrossRunExecutionEntry = {
           skillRef: data.skillRef,
           skillKey: key,
           executionId: data.executionId,
           runId: data.runId,
           at: context.onlineAt,
-        });
+        };
+        state.recentExecutions = state.recentExecutions
+          .filter((item) => context.onlineAt - item.at < LEARNING_WINDOW_MS)
+          .slice(-(MAX_CROSS_RUN_HISTORY - 1));
+        state.recentExecutions.push(entry);
+        state.runStepCount += 1;
+        if (state.runStepCount <= REPEATED_SEQUENCE_MAX) {
+          state.workflowHistory = state.workflowHistory
+            .filter((item) => context.onlineAt - item.at < LEARNING_WINDOW_MS)
+            .slice(-(MAX_WORKFLOW_HISTORY - 1));
+          state.workflowHistory.push(entry);
+        } else {
+          state.workflowHistory = state.workflowHistory.filter(
+            (item) => item.runId !== data.runId
+          );
+        }
         return evaluateCrossRun(context);
       };
       if (state.runId !== null && state.runId !== data.runId) {
@@ -544,6 +634,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         state.runId = data.runId;
         state.steps = [];
         state.broken = false;
+        state.runStepCount = 0;
         signals.push(...recordCrossRun());
         if (
           data.status !== "completed" ||
@@ -563,6 +654,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         state.runId = data.runId;
         state.steps = [];
         state.broken = false;
+        state.runStepCount = 0;
       }
       const crossRunSignals = recordCrossRun();
       if (
@@ -588,6 +680,8 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         broken: state.broken,
         window: state.window,
         recentExecutions: state.recentExecutions,
+        workflowHistory: state.workflowHistory,
+        runStepCount: state.runStepCount,
       };
     },
     restore(value: unknown) {
@@ -647,10 +741,18 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           };
         })
         .slice(-MAX_REPEATED_WINDOW);
-      if (value.recentExecutions === undefined) {
-        state.recentExecutions = [];
-      } else if (Array.isArray(value.recentExecutions)) {
-        state.recentExecutions = value.recentExecutions
+      const parseCrossRunEntries = (
+        raw: unknown,
+        field: string,
+        maxLength: number
+      ): CrossRunExecutionEntry[] => {
+        if (raw === undefined) {
+          return [];
+        }
+        if (!Array.isArray(raw)) {
+          throw new Error(`repeated sequence ${field} is invalid`);
+        }
+        return raw
           .map((entry, index) => {
             if (
               !isRecord(entry) ||
@@ -663,14 +765,12 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
               typeof entry.at !== "number" ||
               !Number.isFinite(entry.at)
             ) {
-              throw new Error(
-                `repeated sequence recentExecutions ${index} is invalid`
-              );
+              throw new Error(`repeated sequence ${field} ${index} is invalid`);
             }
             return {
               skillRef: readSkillRef(
                 entry.skillRef,
-                `recentExecutions ${index} skillRef`
+                `${field} ${index} skillRef`
               ),
               skillKey: entry.skillKey,
               executionId: entry.executionId,
@@ -678,9 +778,28 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
               at: entry.at,
             };
           })
-          .slice(-MAX_CROSS_RUN_HISTORY);
+          .slice(-maxLength);
+      };
+      state.recentExecutions = parseCrossRunEntries(
+        value.recentExecutions,
+        "recentExecutions",
+        MAX_CROSS_RUN_HISTORY
+      );
+      state.workflowHistory = parseCrossRunEntries(
+        value.workflowHistory,
+        "workflowHistory",
+        MAX_WORKFLOW_HISTORY
+      );
+      if (value.runStepCount === undefined) {
+        state.runStepCount = state.steps.length;
+      } else if (
+        typeof value.runStepCount === "number" &&
+        Number.isInteger(value.runStepCount) &&
+        value.runStepCount >= 0
+      ) {
+        state.runStepCount = value.runStepCount;
       } else {
-        throw new Error("repeated sequence recentExecutions is invalid");
+        throw new Error("repeated sequence runStepCount is invalid");
       }
     },
   };

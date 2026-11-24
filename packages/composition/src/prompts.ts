@@ -33,6 +33,7 @@ const STABLE_SYSTEM_PROMPT = [
   "- When a tool is needed, call it with exact arguments; do not invent identifiers.",
   "- On tool-call turns, keep prose empty or to one brief sentence; save detailed explanations for final responses or when reporting uncertainty or blockers.",
   "- Call independent read-only/lookup tools in parallel in one turn, but issue at most one action execution tool call per turn (never in parallel); use sequence tools for ordered multi-step chains.",
+  "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
   "- State uncertainty and missing evidence instead of presenting guesses as facts.",
   "",
   "You choose goals, methods, trade-offs, and when to continue, pause, or change direction.",
