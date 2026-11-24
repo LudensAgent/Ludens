@@ -71,6 +71,8 @@ export interface SessionDriverOptions {
 export interface DriverStatus {
   readonly active: boolean;
   readonly limited: boolean;
+  /** True only when consecutive runtime Run failures hit maxConsecutiveFailedRuns (not hourly run quotas). */
+  readonly failureLimited?: boolean;
   readonly lastRunEndedAt: number | null;
   readonly pendingMissedWakeups: number;
   readonly runsThisWindow: number;
@@ -109,6 +111,7 @@ export interface SessionDriver {
 interface DriverSession {
   active: boolean;
   limited: boolean;
+  failureLimited: boolean;
   cancelTimer?: () => void;
   unsubscribe?: () => void;
   unsubscribeObserver?: () => void;
@@ -268,6 +271,7 @@ export function createSessionDriver(
     const created: DriverSession = {
       active: false,
       limited: false,
+      failureLimited: false,
       running: undefined,
       lastRunEndedAt: null,
       startedAt: clock(),
@@ -413,10 +417,8 @@ export function createSessionDriver(
     now: number
   ): boolean => {
     pruneRuns(state, now);
-    return (
-      state.runTimestamps.length < maxRuns &&
-      state.consecutiveFailures < maxConsecutiveFailures
-    );
+    state.failureLimited = state.consecutiveFailures >= maxConsecutiveFailures;
+    return state.runTimestamps.length < maxRuns && !state.failureLimited;
   };
 
   const evaluate = async (sessionKey: string): Promise<void> => {
@@ -928,6 +930,10 @@ export function createSessionDriver(
         return;
       }
       state.active = true;
+      state.limited = false;
+      state.failureLimited = false;
+      state.consecutiveFailures = 0;
+      state.lastError = null;
       const persisted = await options.service.get(sessionKey);
       if (persisted?.lastRunEndedAt !== undefined) {
         state.lastRunEndedAt = persisted.lastRunEndedAt;
@@ -1001,6 +1007,7 @@ export function createSessionDriver(
           if (!wakeupOutcome.failed) {
             state.consecutiveFailures = 0;
             state.limited = false;
+            state.failureLimited = false;
           }
           state.lastRunBudgetExhausted = wakeupOutcome.budgetExhausted;
           if (!wakeupOutcome.budgetExhausted) {
@@ -1166,6 +1173,7 @@ export function createSessionDriver(
       return {
         active: state.active,
         limited: state.limited,
+        failureLimited: state.failureLimited,
         lastRunEndedAt: state.lastRunEndedAt,
         pendingMissedWakeups: state.pendingSignals.length,
         runsThisWindow: state.runTimestamps.length,

@@ -8,7 +8,14 @@ import type {
   AgentProfileView,
   SessionActionThoughtConfigView,
   SessionSpecView,
+  SessionSupervisionConfigView,
 } from "@ludens/control-plane/api-types";
+
+export const DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS = 5;
+export const DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS = 5;
+export const DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS = 120;
+export const DEFAULT_SUPERVISION_MAX_ATTEMPTS = 10;
+export const DEFAULT_SUPERVISION_STABLE_RESET_SECONDS = 60;
 
 export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
 export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
@@ -124,6 +131,104 @@ export function validateActionThoughtDraft(
   };
 }
 
+export interface SupervisionDraftInput {
+  readonly enabled: boolean;
+  readonly healthCheckIntervalSeconds: string;
+  readonly initialBackoffSeconds: string;
+  readonly maxBackoffSeconds: string;
+  readonly maxAttempts: string;
+  readonly stableResetSeconds: string;
+  readonly restartOnDriverLimit: boolean;
+}
+
+export interface SupervisionDraftResult {
+  readonly value?: SessionSupervisionConfigView;
+  readonly errors: {
+    readonly healthCheckIntervalSeconds?: string;
+    readonly initialBackoffSeconds?: string;
+    readonly maxBackoffSeconds?: string;
+    readonly maxAttempts?: string;
+    readonly stableResetSeconds?: string;
+  };
+}
+
+export function validateSupervisionDraft(
+  draft: SupervisionDraftInput
+): SupervisionDraftResult {
+  if (!draft.enabled) {
+    return { value: { enabled: false }, errors: {} };
+  }
+  const errors: {
+    healthCheckIntervalSeconds?: string;
+    initialBackoffSeconds?: string;
+    maxBackoffSeconds?: string;
+    maxAttempts?: string;
+    stableResetSeconds?: string;
+  } = {};
+  const health = parseIntegerInput(draft.healthCheckIntervalSeconds, {
+    label: "健康巡检间隔",
+    minimum: 2,
+    maximum: 300,
+  });
+  if (health.error !== undefined) {
+    errors.healthCheckIntervalSeconds = health.error;
+  }
+  const initialBackoff = parseIntegerInput(draft.initialBackoffSeconds, {
+    label: "初始退避时长",
+    minimum: 1,
+    maximum: 300,
+  });
+  if (initialBackoff.error !== undefined) {
+    errors.initialBackoffSeconds = initialBackoff.error;
+  }
+  const maxBackoff = parseIntegerInput(draft.maxBackoffSeconds, {
+    label: "最大退避时长",
+    minimum: 5,
+    maximum: 3_600,
+  });
+  if (maxBackoff.error !== undefined) {
+    errors.maxBackoffSeconds = maxBackoff.error;
+  }
+  if (
+    initialBackoff.value !== undefined &&
+    maxBackoff.value !== undefined &&
+    initialBackoff.value > maxBackoff.value
+  ) {
+    errors.initialBackoffSeconds = "「初始退避时长」不得大于「最大退避时长」。";
+  }
+  const maxAttempts = parseIntegerInput(draft.maxAttempts, {
+    label: "最大连续重试次数",
+    minimum: 0,
+    maximum: 100,
+  });
+  if (maxAttempts.error !== undefined) {
+    errors.maxAttempts = maxAttempts.error;
+  }
+  const stableReset = parseIntegerInput(draft.stableResetSeconds, {
+    label: "稳定运行重置时长",
+    minimum: 10,
+    maximum: 3_600,
+  });
+  if (stableReset.error !== undefined) {
+    errors.stableResetSeconds = stableReset.error;
+  }
+  if (Object.keys(errors).length > 0) {
+    return { errors };
+  }
+  return {
+    value: {
+      enabled: true,
+      healthCheckIntervalSeconds: health.value!,
+      initialBackoffSeconds: initialBackoff.value!,
+      maxBackoffSeconds: maxBackoff.value!,
+      maxAttempts: maxAttempts.value!,
+      stableResetSeconds: stableReset.value!,
+      restartOnDriverLimit: draft.restartOnDriverLimit,
+    },
+    errors: {},
+  };
+}
+
 export interface SessionDraftInput {
   readonly sessionKey: string;
   readonly profile: AgentProfileView;
@@ -141,6 +246,8 @@ export interface SessionDraftInput {
   readonly llmTrace?: boolean;
   /** Optional pre-execution Action Thought observability configuration. */
   readonly actionThought?: SessionActionThoughtConfigView;
+  /** Optional Session availability supervision (auto-reconnect/restart). */
+  readonly supervision?: SessionSupervisionConfigView;
   readonly allowedNamespaces: readonly string[];
 }
 
@@ -201,6 +308,9 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
     },
     ...(input.llmTrace === true ? { debug: { llmTrace: true } } : {}),
     ...(actionThought === undefined ? {} : { actionThought }),
+    ...(input.supervision?.enabled === true
+      ? { supervision: input.supervision }
+      : {}),
   };
 }
 

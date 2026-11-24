@@ -40,9 +40,15 @@ import {
   type SessionStateStore,
 } from "@ludens/composition/session-state";
 import {
+  createSessionSupervisor,
+  type SessionSupervisor,
+  type SupervisorTimer,
+} from "@ludens/composition/session-supervisor";
+import {
   createDeploymentStores,
   type DeploymentStores,
 } from "@ludens/composition/stores";
+import { readSupervisionHealthSummary } from "@ludens/control-plane/daemon";
 import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
 import { createWakeupStore } from "@ludens/composition/wakeups";
 import {
@@ -110,6 +116,8 @@ export interface CreateControlPlaneAppOptions {
   readonly gateTimeoutMs?: number;
   /** Optional custom registry of external ambient signal channels. */
   readonly externalSignalChannels?: ExternalSignalChannelRegistry;
+  /** Test seam for deterministic Session supervision timers. */
+  readonly supervisorTimer?: SupervisorTimer;
 }
 
 export interface ControlPlaneApp {
@@ -125,6 +133,7 @@ export interface ControlPlaneApp {
   readonly operations: OperationRegistry;
   readonly sessions: SessionService;
   readonly driver: SessionDriver;
+  readonly supervisor: SessionSupervisor;
   readonly events: EventHub;
   readonly streamTickets: StreamTicketStore;
   readonly externalSignalChannels: ExternalSignalChannelRegistry;
@@ -353,6 +362,92 @@ export async function createControlPlaneApp(
       adapterHealth: (sessionKey) => sessions.adapterHealth(sessionKey),
     });
     runEvents.start();
+    const sessionLifecycleLocks = new Map<string, Promise<unknown>>();
+    const serializeSession = <T>(
+      sessionKey: string,
+      action: () => Promise<T>
+    ): Promise<T> => {
+      const previous =
+        sessionLifecycleLocks.get(sessionKey) ?? Promise.resolve();
+      const run = previous.then(action, action);
+      const settled = run.then(
+        () => undefined,
+        () => undefined
+      );
+      sessionLifecycleLocks.set(sessionKey, settled);
+      void settled.finally(() => {
+        if (sessionLifecycleLocks.get(sessionKey) === settled) {
+          sessionLifecycleLocks.delete(sessionKey);
+        }
+      });
+      return run;
+    };
+    const supervisor = createSessionSupervisor({
+      service: sessions,
+      driver,
+      serialize: serializeSession,
+      onSessionLive: attachSession,
+      onSessionStopped: (sessionKey) => projector.detach(sessionKey),
+      onSessionState: (state, change) =>
+        runEvents.observeState(state, change),
+      clock,
+      ...(options.supervisorTimer === undefined
+        ? {}
+        : { timer: options.supervisorTimer }),
+      onEvent: (event) => {
+        const sanitizedStatus = {
+          ...event.status,
+          lastFailure:
+            event.status.lastFailure === null
+              ? null
+              : sanitizeOperatorError(event.status.lastFailure) ?? null,
+        };
+        const sanitizedDetail =
+          event.detail === undefined
+            ? null
+            : sanitizeOperatorError(event.detail) ?? null;
+        events.publish(
+          "session.supervision",
+          {
+            sessionKey: event.sessionKey,
+            event: event.event,
+            status: sanitizedStatus,
+            detail: sanitizedDetail,
+          },
+          { sessionKey: event.sessionKey }
+        );
+        if (
+          options.audit !== undefined &&
+          (event.event === "reconnected" ||
+            event.event === "restarted" ||
+            event.event === "recovery_failed" ||
+            event.event === "exhausted" ||
+            event.event === "non_retryable")
+        ) {
+          void options.audit
+            .append({
+              at: new Date(clock()).toISOString(),
+              actor: "system:supervisor",
+              action: `supervisor ${event.event}`,
+              target: event.sessionKey,
+              params: {
+                attempt: sanitizedStatus.attempt,
+                maxAttempts: sanitizedStatus.maxAttempts,
+                totalRecoveries: sanitizedStatus.totalRecoveries,
+                ...(sanitizedDetail === null ? {} : { detail: sanitizedDetail }),
+              },
+              result: {
+                ok:
+                  event.event === "reconnected" || event.event === "restarted",
+                ...(event.event === "reconnected" || event.event === "restarted"
+                  ? {}
+                  : { code: event.event }),
+              },
+            })
+            .catch(() => undefined);
+        }
+      },
+    });
     operations.subscribe((record) => {
       const result =
         typeof record.result === "object" && record.result !== null
@@ -419,6 +514,8 @@ export async function createControlPlaneApp(
       ...createSessionRoutes({
         service: sessions,
         driver,
+        supervisor,
+        serialize: serializeSession,
         stores,
         catalog,
         dataDir: options.config.dataDir,
@@ -452,6 +549,7 @@ export async function createControlPlaneApp(
       operations,
       sessions,
       driver,
+      supervisor,
       events,
       streamTickets,
       externalSignalChannels,
@@ -497,12 +595,16 @@ export async function createControlPlaneApp(
             if (state.phase === "running") {
               await attachSession(record.sessionKey);
               await driver.start(record.sessionKey);
+              await supervisor.arm(record.sessionKey);
             }
             report.push({
               sessionKey: record.sessionKey,
               phase: state.phase,
             });
           } catch (error) {
+            await supervisor
+              .notifyError(record.sessionKey, error)
+              .catch(() => undefined);
             report.push({
               sessionKey: record.sessionKey,
               error:
@@ -514,6 +616,9 @@ export async function createControlPlaneApp(
       },
       async health() {
         const records = await states.list();
+        const supervision = await readSupervisionHealthSummary(
+          options.config.dataDir
+        );
         return {
           packages: catalog.list().length,
           sessionCount: records.length,
@@ -524,6 +629,7 @@ export async function createControlPlaneApp(
           })),
           gate: gate.state(),
           activeRuns: gate.activeRuns(),
+          ...(supervision === null ? {} : { supervision }),
         };
       },
       async close() {
@@ -531,6 +637,7 @@ export async function createControlPlaneApp(
           return;
         }
         closed = true;
+        await supervisor.close().catch(() => undefined);
         runEvents.close();
         projector.close();
         let closeTask: Promise<void> | undefined;

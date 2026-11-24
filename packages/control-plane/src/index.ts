@@ -7,6 +7,7 @@ export * from "@ludens/control-plane/audit";
 export * from "@ludens/control-plane/audit-routes";
 export * from "@ludens/control-plane/auth";
 export * from "@ludens/control-plane/config";
+export * from "@ludens/control-plane/daemon";
 export * from "@ludens/control-plane/http";
 export * from "@ludens/control-plane/idempotency";
 export * from "@ludens/control-plane/operations";

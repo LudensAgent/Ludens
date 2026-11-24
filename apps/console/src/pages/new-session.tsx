@@ -15,6 +15,11 @@ import {
 import {
   buildSessionSpec,
   DEFAULT_ACTION_THOUGHT_GUIDANCE,
+  DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS,
+  DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS,
+  DEFAULT_SUPERVISION_MAX_ATTEMPTS,
+  DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS,
+  DEFAULT_SUPERVISION_STABLE_RESET_SECONDS,
   DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS,
   MAX_ACTION_THOUGHT_MAX_CHARS,
   MAX_ACTION_THOUGHT_PROMPT_CHARS,
@@ -23,6 +28,7 @@ import {
   sessionKeyError,
   splitNamespaces,
   validateActionThoughtDraft,
+  validateSupervisionDraft,
   worldKeyError,
 } from "@ludens/console/pages/session-draft";
 import { newWriteKey, useAction } from "@ludens/console/pages/use-action";
@@ -78,6 +84,24 @@ export function NewSessionPage() {
     DEFAULT_ACTION_THOUGHT_GUIDANCE
   );
   const [actionThoughtEmitTextOnly, setActionThoughtEmitTextOnly] = useState(false);
+  const [supervisionEnabled, setSupervisionEnabled] = useState(false);
+  const [supervisionHealthInterval, setSupervisionHealthInterval] = useState(
+    String(DEFAULT_SUPERVISION_HEALTH_CHECK_SECONDS)
+  );
+  const [supervisionInitialBackoff, setSupervisionInitialBackoff] = useState(
+    String(DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS)
+  );
+  const [supervisionMaxBackoff, setSupervisionMaxBackoff] = useState(
+    String(DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS)
+  );
+  const [supervisionMaxAttempts, setSupervisionMaxAttempts] = useState(
+    String(DEFAULT_SUPERVISION_MAX_ATTEMPTS)
+  );
+  const [supervisionStableReset, setSupervisionStableReset] = useState(
+    String(DEFAULT_SUPERVISION_STABLE_RESET_SECONDS)
+  );
+  const [supervisionRestartOnDriverLimit, setSupervisionRestartOnDriverLimit] =
+    useState(false);
   const [namespaces, setNamespaces] = useState("");
   const [schema, setSchema] = useState<ParsedConnectionSchema | undefined>(undefined);
   const [schemaError, setSchemaError] = useState<unknown>(undefined);
@@ -259,6 +283,20 @@ export function NewSessionPage() {
       if (thoughtCheck.errors.promptGuidance !== undefined) {
         next.actionThoughtGuidance = thoughtCheck.errors.promptGuidance;
       }
+      const supervisionCheck = validateSupervisionDraft({
+        enabled: supervisionEnabled,
+        healthCheckIntervalSeconds: supervisionHealthInterval,
+        initialBackoffSeconds: supervisionInitialBackoff,
+        maxBackoffSeconds: supervisionMaxBackoff,
+        maxAttempts: supervisionMaxAttempts,
+        stableResetSeconds: supervisionStableReset,
+        restartOnDriverLimit: supervisionRestartOnDriverLimit,
+      });
+      for (const [key, message] of Object.entries(supervisionCheck.errors)) {
+        if (message !== undefined) {
+          next[`supervision.${key}`] = message;
+        }
+      }
     }
     return next;
   };
@@ -292,6 +330,15 @@ export function NewSessionPage() {
       promptGuidance: actionThoughtGuidance,
       emitOnTextOnlyStep: actionThoughtEmitTextOnly,
     });
+    const supervisionDraft = validateSupervisionDraft({
+      enabled: supervisionEnabled,
+      healthCheckIntervalSeconds: supervisionHealthInterval,
+      initialBackoffSeconds: supervisionInitialBackoff,
+      maxBackoffSeconds: supervisionMaxBackoff,
+      maxAttempts: supervisionMaxAttempts,
+      stableResetSeconds: supervisionStableReset,
+      restartOnDriverLimit: supervisionRestartOnDriverLimit,
+    });
     return buildSessionSpec({
       sessionKey,
       profile: selectedProfile,
@@ -308,6 +355,9 @@ export function NewSessionPage() {
       ...(llmTrace ? { llmTrace: true } : {}),
       ...(actionThoughtEnabled && thoughtDraft.value !== undefined
         ? { actionThought: thoughtDraft.value }
+        : {}),
+      ...(supervisionEnabled && supervisionDraft.value !== undefined
+        ? { supervision: supervisionDraft.value }
         : {}),
       allowedNamespaces: splitNamespaces(namespaces),
     });
@@ -786,6 +836,109 @@ export function NewSessionPage() {
                 </label>
               </div>
             )}
+            <label className={styles.check}>
+              <input
+                name="supervisionEnabled"
+                type="checkbox"
+                checked={supervisionEnabled}
+                onChange={(event) =>
+                  setSupervisionEnabled(event.currentTarget.checked)
+                }
+              />
+              启用 Session 守护：因连接断开或运行错误退出时自动重连与重启（默认关闭）
+            </label>
+            {supervisionEnabled && (
+              <div className="form-grid">
+                <label className="field">健康巡检间隔（秒）
+                  <input
+                    name="supervisionHealthInterval"
+                    type="number"
+                    min={2}
+                    max={300}
+                    step={1}
+                    required
+                    value={supervisionHealthInterval}
+                    onChange={(event) =>
+                      setSupervisionHealthInterval(event.currentTarget.value)
+                    }
+                  />
+                  <FieldError message={errors["supervision.healthCheckIntervalSeconds"]} />
+                </label>
+                <label className="field">初始退避时长（秒）
+                  <input
+                    name="supervisionInitialBackoff"
+                    type="number"
+                    min={1}
+                    max={300}
+                    step={1}
+                    required
+                    value={supervisionInitialBackoff}
+                    onChange={(event) =>
+                      setSupervisionInitialBackoff(event.currentTarget.value)
+                    }
+                  />
+                  <FieldError message={errors["supervision.initialBackoffSeconds"]} />
+                </label>
+                <label className="field">最大退避时长（秒）
+                  <input
+                    name="supervisionMaxBackoff"
+                    type="number"
+                    min={5}
+                    max={3600}
+                    step={1}
+                    required
+                    value={supervisionMaxBackoff}
+                    onChange={(event) =>
+                      setSupervisionMaxBackoff(event.currentTarget.value)
+                    }
+                  />
+                  <FieldError message={errors["supervision.maxBackoffSeconds"]} />
+                </label>
+                <label className="field">最大连续重试次数（0 为不限）
+                  <input
+                    name="supervisionMaxAttempts"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    required
+                    value={supervisionMaxAttempts}
+                    onChange={(event) =>
+                      setSupervisionMaxAttempts(event.currentTarget.value)
+                    }
+                  />
+                  <FieldError message={errors["supervision.maxAttempts"]} />
+                </label>
+                <label className="field">稳定运行重置时长（秒）
+                  <input
+                    name="supervisionStableReset"
+                    type="number"
+                    min={10}
+                    max={3600}
+                    step={1}
+                    required
+                    value={supervisionStableReset}
+                    onChange={(event) =>
+                      setSupervisionStableReset(event.currentTarget.value)
+                    }
+                  />
+                  <FieldError message={errors["supervision.stableResetSeconds"]} />
+                </label>
+                <label className={styles.check}>
+                  <input
+                    name="supervisionRestartOnDriverLimit"
+                    type="checkbox"
+                    checked={supervisionRestartOnDriverLimit}
+                    onChange={(event) =>
+                      setSupervisionRestartOnDriverLimit(
+                        event.currentTarget.checked
+                      )
+                    }
+                  />
+                  Driver 连续失败达到上限时也触发自动重启（默认关闭）
+                </label>
+              </div>
+            )}
           </div>
         )}
         {step === 3 && profile !== undefined && adapter !== undefined && (
@@ -807,6 +960,12 @@ export function NewSessionPage() {
               <dd>
                 {actionThoughtEnabled
                   ? `开启（≤ ${actionThoughtMaxChars} 字${actionThoughtEmitTextOnly ? " · 含纯文本步" : " · 仅独立 thought 字段"}）`
+                  : "关闭"}
+              </dd>
+              <dt>异常自动重连/重启</dt>
+              <dd>
+                {supervisionEnabled
+                  ? `开启（巡检 ${supervisionHealthInterval}s · 退避 ${supervisionInitialBackoff}–${supervisionMaxBackoff}s · 上限 ${supervisionMaxAttempts === "0" ? "不限" : `${supervisionMaxAttempts} 次`}）`
                   : "关闭"}
               </dd>
               <dt>skill 授权</dt><dd>{splitNamespaces(namespaces).join(" · ") || "—"}</dd>

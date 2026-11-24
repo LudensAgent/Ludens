@@ -44,6 +44,12 @@ export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
 export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
 export const MAX_ACTION_THOUGHT_PROMPT_CHARS = 500;
 
+export const DEFAULT_SUPERVISION_HEALTH_CHECK_INTERVAL_SECONDS = 5;
+export const DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS = 5;
+export const DEFAULT_SUPERVISION_MAX_BACKOFF_SECONDS = 120;
+export const DEFAULT_SUPERVISION_MAX_ATTEMPTS = 10;
+export const DEFAULT_SUPERVISION_STABLE_RESET_SECONDS = 60;
+
 export type MemoryScope = "per_world" | "shared_across_worlds";
 
 export interface ProviderConfigRef {
@@ -182,6 +188,29 @@ export interface SessionSpec {
    * default; never wakes a Run or writes to persistent memory/workspace.
    */
   readonly externalSignals?: SessionExternalSignalsConfig;
+  /**
+   * Optional per-Session health monitoring and automatic reconnect/restart on
+   * runtime or adapter errors. Disabled by default; never makes gameplay
+   * decisions or overrides explicit operator stop/pause actions.
+   */
+  readonly supervision?: SessionSupervisionConfig;
+}
+
+export interface SessionSupervisionConfig {
+  /** Master switch; defaults to false. */
+  readonly enabled: boolean;
+  /** Adapter health check interval in seconds (2..300); defaults to 5. */
+  readonly healthCheckIntervalSeconds?: number;
+  /** Initial backoff before reconnect/restart in seconds (1..300); defaults to 5. */
+  readonly initialBackoffSeconds?: number;
+  /** Maximum backoff ceiling in seconds (5..3600); defaults to 120. */
+  readonly maxBackoffSeconds?: number;
+  /** Max consecutive recovery attempts (0 = unlimited, 1..100); defaults to 10. */
+  readonly maxAttempts?: number;
+  /** Continuous healthy duration in seconds to reset attempts & backoff (10..3600); defaults to 60. */
+  readonly stableResetSeconds?: number;
+  /** Also trigger a guarded restart when Driver hits maxConsecutiveFailedRuns; defaults to false. */
+  readonly restartOnDriverLimit?: boolean;
 }
 
 export interface SessionDebugConfig {
@@ -981,6 +1010,104 @@ function validateSessionExternalSignals(
   };
 }
 
+const SUPERVISION_KEYS = new Set([
+  "enabled",
+  "healthCheckIntervalSeconds",
+  "initialBackoffSeconds",
+  "maxBackoffSeconds",
+  "maxAttempts",
+  "stableResetSeconds",
+  "restartOnDriverLimit",
+]);
+
+function validateSessionSupervision(
+  value: unknown
+): SessionSupervisionConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) invalid("supervision must be an object");
+  for (const key of Object.keys(value)) {
+    if (!SUPERVISION_KEYS.has(key)) {
+      invalid(`supervision.${key} is not supported`);
+    }
+  }
+  if (typeof value.enabled !== "boolean") {
+    invalid("supervision.enabled must be a boolean");
+  }
+  const healthCheckIntervalSeconds =
+    value.healthCheckIntervalSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.healthCheckIntervalSeconds,
+          "supervision.healthCheckIntervalSeconds",
+          2,
+          300
+        );
+  const initialBackoffSeconds =
+    value.initialBackoffSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.initialBackoffSeconds,
+          "supervision.initialBackoffSeconds",
+          1,
+          300
+        );
+  const maxBackoffSeconds =
+    value.maxBackoffSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxBackoffSeconds,
+          "supervision.maxBackoffSeconds",
+          5,
+          3_600
+        );
+  if (
+    initialBackoffSeconds !== undefined &&
+    maxBackoffSeconds !== undefined &&
+    initialBackoffSeconds > maxBackoffSeconds
+  ) {
+    invalid(
+      "supervision.initialBackoffSeconds must not exceed maxBackoffSeconds"
+    );
+  }
+  const maxAttempts =
+    value.maxAttempts === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.maxAttempts,
+          "supervision.maxAttempts",
+          0,
+          100
+        );
+  const stableResetSeconds =
+    value.stableResetSeconds === undefined
+      ? undefined
+      : assertBoundedInteger(
+          value.stableResetSeconds,
+          "supervision.stableResetSeconds",
+          10,
+          3_600
+        );
+  if (
+    value.restartOnDriverLimit !== undefined &&
+    typeof value.restartOnDriverLimit !== "boolean"
+  ) {
+    invalid("supervision.restartOnDriverLimit must be a boolean");
+  }
+  return {
+    enabled: value.enabled,
+    ...(healthCheckIntervalSeconds === undefined
+      ? {}
+      : { healthCheckIntervalSeconds }),
+    ...(initialBackoffSeconds === undefined ? {} : { initialBackoffSeconds }),
+    ...(maxBackoffSeconds === undefined ? {} : { maxBackoffSeconds }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
+    ...(stableResetSeconds === undefined ? {} : { stableResetSeconds }),
+    ...(value.restartOnDriverLimit === undefined
+      ? {}
+      : { restartOnDriverLimit: value.restartOnDriverLimit }),
+  };
+}
+
 export function validateSessionSpec(input: unknown): SessionSpec {
   if (!isRecord(input)) {
     invalid("session spec must be an object");
@@ -998,6 +1125,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
   const debug = validateSessionDebug(input.debug);
   const actionThought = validateSessionActionThought(input.actionThought);
   const externalSignals = validateSessionExternalSignals(input.externalSignals);
+  const supervision = validateSessionSupervision(input.supervision);
   return {
     sessionKey,
     profileId,
@@ -1009,6 +1137,7 @@ export function validateSessionSpec(input: unknown): SessionSpec {
     ...(debug === undefined ? {} : { debug }),
     ...(actionThought === undefined ? {} : { actionThought }),
     ...(externalSignals === undefined ? {} : { externalSignals }),
+    ...(supervision === undefined ? {} : { supervision }),
     limits: validateLimits(input.limits),
     grants: validateGrants(input.grants),
     driver: validateDriverConfig(input.driver),

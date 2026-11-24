@@ -37,6 +37,14 @@ export interface HealthSessionSummary {
   readonly packageId: string;
 }
 
+export interface ProcessSupervisionHealthView {
+  readonly supervised: boolean;
+  readonly supervisorPid?: number;
+  readonly restartCount: number;
+  readonly lastCrashAt?: number;
+  readonly lastCrashKind?: string;
+}
+
 export interface HealthResponse {
   readonly status: "ok";
   readonly version: string;
@@ -47,6 +55,7 @@ export interface HealthResponse {
   readonly sessionCount?: number;
   readonly gate?: string;
   readonly activeRuns?: number;
+  readonly supervision?: ProcessSupervisionHealthView;
 }
 
 export interface AuditEntryBody {
@@ -393,6 +402,35 @@ export interface SessionExternalSignalsConfigView {
   readonly channelConfig?: Readonly<Record<string, unknown>>;
 }
 
+export interface SessionSupervisionConfigView {
+  readonly enabled: boolean;
+  readonly healthCheckIntervalSeconds?: number;
+  readonly initialBackoffSeconds?: number;
+  readonly maxBackoffSeconds?: number;
+  readonly maxAttempts?: number;
+  readonly stableResetSeconds?: number;
+  readonly restartOnDriverLimit?: boolean;
+}
+
+export type SessionSupervisionStateView =
+  | "idle"
+  | "monitoring"
+  | "backoff"
+  | "recovering"
+  | "exhausted";
+
+export interface SessionSupervisionStatusView {
+  readonly enabled: boolean;
+  readonly state: SessionSupervisionStateView;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly nextRetryAt: number | null;
+  readonly lastFailure: string | null;
+  readonly lastRecoveryAt: number | null;
+  readonly totalRecoveries: number;
+  readonly nonRetryable?: boolean;
+}
+
 export interface ExternalSignalChannelDescriptorView {
   readonly channelId: string;
   readonly description: string;
@@ -438,6 +476,7 @@ export interface SessionSpecView {
   };
   readonly actionThought?: SessionActionThoughtConfigView;
   readonly externalSignals?: SessionExternalSignalsConfigView;
+  readonly supervision?: SessionSupervisionConfigView;
   readonly createdAt?: string;
   readonly revision?: number;
 }
@@ -496,6 +535,7 @@ export interface SessionDetailView {
     readonly maxCostPerDay: number | null;
   } | null;
   readonly externalSignalsStatus?: ExternalSignalSamplerStatusView | null;
+  readonly supervision?: SessionSupervisionStatusView | null;
 }
 
 export interface RunTriggerView {
@@ -755,7 +795,26 @@ export type ControlEventTypeView =
   | "adapter.health"
   | "skill.lifecycle"
   | "agent.thought"
+  | "session.supervision"
   | "gap";
+
+export interface SessionSupervisionEventView {
+  readonly sessionKey: string;
+  readonly event:
+    | "armed"
+    | "disarmed"
+    | "degraded"
+    | "backoff_scheduled"
+    | "recovering"
+    | "reconnected"
+    | "restarted"
+    | "recovery_failed"
+    | "stable_reset"
+    | "exhausted"
+    | "non_retryable";
+  readonly status: SessionSupervisionStatusView;
+  readonly detail?: string | null;
+}
 
 export interface AgentThoughtEventView {
   readonly thought: string;

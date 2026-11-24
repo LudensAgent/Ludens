@@ -765,6 +765,41 @@ export function SessionPage({
         {detail.data?.spec?.debug?.llmTrace === true && (
           <Badge tone="positive">LLM 调试已开</Badge>
         )}
+        {(() => {
+          const sup = live.supervision ?? detail.data?.supervision ?? null;
+          if (sup === null || !sup.enabled) return null;
+          if (sup.state === "monitoring") {
+            return (
+              <Badge tone="positive" dot>
+                自动守护中
+                {sup.totalRecoveries > 0 ? `（已恢复 ${sup.totalRecoveries} 次）` : ""}
+              </Badge>
+            );
+          }
+          if (sup.state === "backoff") {
+            const limitLabel = sup.maxAttempts === 0 ? "∞" : String(sup.maxAttempts);
+            return (
+              <Badge tone="warning" dot>
+                自动重连退避中（{sup.attempt}/{limitLabel}）
+              </Badge>
+            );
+          }
+          if (sup.state === "recovering") {
+            return (
+              <Badge tone="info" dot live>
+                自动重连/重启中…
+              </Badge>
+            );
+          }
+          if (sup.state === "exhausted") {
+            return (
+              <Badge tone="critical" dot>
+                自动守护已停止{sup.nonRetryable ? "（不可重试错误）" : "（达到重试上限）"}
+              </Badge>
+            );
+          }
+          return <Badge tone="neutral">已开启自动守护</Badge>;
+        })()}
         {live.adapterHealth !== undefined && (
           <Badge
             tone={live.adapterHealth.state === "ready" ? "positive" : "warning"}
