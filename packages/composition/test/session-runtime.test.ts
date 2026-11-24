@@ -11,6 +11,8 @@ import {
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
 import {
+  buildInstalledSkillResolver,
+  createExecutionRepetitionTracker,
   createSessionRuntime,
   type CreateSessionRuntimeInput,
 } from "@ludens/composition/session-runtime";
@@ -24,6 +26,7 @@ import {
   GRIDWORLD_MANIFEST,
   GRIDWORLD_SPATIAL_FRAME,
   GRIDWORLD_SPATIAL_SPACE,
+  gridworldBaseDefinitionFor,
 } from "@ludens/gridworld-adapter";
 import type { BaseImplementationIdentity } from "@ludens/execution";
 import type { ModelProvider } from "@ludens/core/providers";
@@ -972,5 +975,311 @@ describe("createSessionRuntime", () => {
         await handle.close();
       }
     });
+  });
+
+  it("buildInstalledSkillResolver resolves unambiguous active names while rejecting ambiguous names and opaque handles", () => {
+    const moveDescend = {
+      namespace: "game.a",
+      skillId: "move.descend",
+      version: "1.0.0",
+      contentHash: "sha256:aaa",
+    };
+    const dupA = {
+      namespace: "game.a",
+      skillId: "shared.act",
+      version: "1.0.0",
+      contentHash: "sha256:bbb",
+    };
+    const dupB = {
+      namespace: "game.b",
+      skillId: "shared.act",
+      version: "1.0.0",
+      contentHash: "sha256:ccc",
+    };
+    const ver1 = {
+      namespace: "game.a",
+      skillId: "versioned.act",
+      version: "1.0.0",
+      contentHash: "sha256:v1",
+    };
+    const ver2 = {
+      namespace: "game.a",
+      skillId: "versioned.act",
+      version: "2.0.0",
+      contentHash: "sha256:v2",
+    };
+    const resolve = buildInstalledSkillResolver([
+      moveDescend,
+      dupA,
+      dupB,
+      ver1,
+      ver2,
+    ]);
+    assert.deepEqual(resolve("move.descend"), moveDescend);
+    assert.deepEqual(resolve("game.a/move.descend"), moveDescend);
+    assert.deepEqual(resolve("game.a/move.descend@1.0.0"), moveDescend);
+    assert.equal(resolve("shared.act"), undefined, "ambiguous bare name must not resolve");
+    assert.deepEqual(resolve("game.b/shared.act"), dupB);
+    assert.equal(resolve("versioned.act"), undefined, "ambiguous multi-version bare name");
+    assert.equal(resolve("game.a/versioned.act"), undefined, "ambiguous multi-version namespace/skillId");
+    assert.deepEqual(resolve("game.a/versioned.act@2.0.0"), ver2);
+    assert.equal(resolve(""), undefined, "empty identifier must not resolve");
+    assert.equal(resolve("sk_abcd_1"), undefined, "opaque skill handle stays session-local");
+    assert.equal(resolve("doc_abcd_1"), undefined, "opaque doc handle must not resolve");
+    assert.equal(resolve("cur_abcd_1"), undefined, "opaque cursor handle must not resolve");
+    assert.equal(resolve("nonexistent.skill"), undefined);
+  });
+
+  it("wires startup skill-name fallback and surfaces session.repetition-facts after queued/execution failures without double-counting", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
+        (entry) => entry.skillId === "grid.move_step"
+      );
+      assert.ok(moveSkill !== undefined);
+      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      await input.stores.registry.registerBase(
+        {
+          definition,
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: {
+            bindingKey: moveSkill.bindingKey,
+            implementationId: moveSkill.implementationId,
+            implementationVersion: moveSkill.implementationVersion,
+          },
+          mutationId: "m-grid-move-step",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      const seenContexts: string[] = [];
+      let l4Mode: "fail" | "unknown" | "rejected" | "throw" = "fail";
+      const originalStart = input.stores.l4.start.bind(input.stores.l4);
+      const l4Listeners = new Set<(event: unknown) => void>();
+      const originalSubscribe = input.stores.l4.subscribe.bind(input.stores.l4);
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        subscribe(listener) {
+          l4Listeners.add(listener as (event: unknown) => void);
+          const unsub = originalSubscribe(listener);
+          return () => {
+            l4Listeners.delete(listener as (event: unknown) => void);
+            unsub();
+          };
+        },
+        async start(startInput) {
+          if (l4Mode === "throw") {
+            throw new Error("l4 start exploded");
+          }
+          if (l4Mode === "rejected") {
+            return {
+              kind: "rejected",
+              executionId: startInput.executionId,
+              code: "busy",
+              reason: "adapter busy",
+            };
+          }
+          if (l4Mode === "unknown") {
+            return {
+              kind: "accepted",
+              executionId: startInput.executionId,
+              status: "unknown",
+              summary: "effect_unconfirmed: readback lost",
+              revision: 1,
+            };
+          }
+          if (l4Mode === "fail") {
+            // Emit both a synchronous terminal lifecycle event and a terminal
+            // start reply to verify atomic consumption prevents double-counting.
+            const evt = {
+              eventId: `evt_${startInput.executionId}`,
+              executionId: startInput.executionId,
+              revision: 1,
+              occurredAt: Date.now(),
+              type: "failed",
+              status: "failed",
+              summary: "blocked: cannot step into wall",
+              resultRefs: [],
+            };
+            for (const listener of l4Listeners) {
+              listener(evt);
+            }
+            return {
+              kind: "accepted",
+              executionId: startInput.executionId,
+              status: "failed",
+              summary: "blocked: cannot step into wall",
+              revision: 1,
+            };
+          }
+          return originalStart(startInput);
+        },
+      };
+
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
+        model: {
+          id: "fake",
+          async generate(request) {
+            seenContexts.push(JSON.stringify(request.messages));
+            return {
+              finishReason: "stop",
+              content: "observed",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        // Installed skill resolves immediately after startup without capability__list,
+        // while opaque handles remain strictly session-local.
+        const resolved = handle.resolveSkillHandle?.("grid.move_step");
+        assert.equal(resolved?.skillId, "grid.move_step");
+        assert.equal(handle.resolveSkillHandle?.("sk_dead_1"), undefined);
+        assert.equal(handle.resolveSkillHandle?.("doc_dead_1"), undefined);
+        assert.equal(handle.resolveSkillHandle?.("cur_dead_1"), undefined);
+        assert.ok(resolved !== undefined);
+        assert.ok(handle.dispatchQueuedSkill !== undefined);
+
+        // Rejected and thrown l4.start calls must clean up and never trigger repetition signal.
+        l4Mode = "rejected";
+        const rejected = await handle.dispatchQueuedSkill({
+          id: "q-rej",
+          skill: resolved,
+          inputs: { target: "east" },
+        });
+        assert.equal(rejected.ok, false);
+
+        l4Mode = "throw";
+        await assert.rejects(
+          () =>
+            handle.dispatchQueuedSkill!({
+              id: "q-throw",
+              skill: resolved,
+              inputs: { target: "east" },
+            }),
+          /l4 start exploded/
+        );
+
+        // 5 terminal samples (< REPETITION_MIN_SAMPLES=6) must NOT trigger even when
+        // both l4.subscribe and l4.start report terminal status (proves no double-counting).
+        l4Mode = "fail";
+        for (let i = 0; i < 4; i += 1) {
+          await handle.dispatchQueuedSkill({
+            id: `q-fail-${i}`,
+            skill: resolved,
+            inputs: { target: "east" },
+          });
+        }
+        l4Mode = "unknown";
+        await handle.dispatchQueuedSkill({
+          id: "q-unk-1",
+          skill: resolved,
+          inputs: { target: "east" },
+        });
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "check before threshold" },
+        });
+        assert.equal(
+          seenContexts[0]?.includes("session.repetition-facts"),
+          false,
+          "5 terminal executions must stay below min sample threshold (no double-counting)"
+        );
+
+        // 6th terminal sample crosses threshold -> surfaces factual repetition signal.
+        l4Mode = "fail";
+        await handle.dispatchQueuedSkill({
+          id: "q-fail-5",
+          skill: resolved,
+          inputs: { target: "east" },
+        });
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "check after threshold" },
+        });
+        assert.match(
+          seenContexts[1] ?? "",
+          /session\.repetition-facts[\s\S]*Repetition facts \(last 6 skill executions\): 6\/6 failed[\s\S]*grid\.move_step:blocked x5/
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("createExecutionRepetitionTracker stays silent on healthy progress and emits factual signal on failure bursts or target oscillation", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly samples: ReadonlyArray<{
+        readonly skillId: string;
+        readonly targetKey?: string;
+        readonly status: string;
+        readonly reason?: string;
+        readonly at: number;
+      }>;
+      readonly expectSignal: boolean;
+      readonly expectPattern?: RegExp;
+    }> = [
+      {
+        label: "healthy progression across distinct coordinates stays silent",
+        samples: Array.from({ length: 12 }, (_, i) => ({
+          skillId: i % 2 === 0 ? "block.mine" : "move.step",
+          targetKey: `(${i},50,0)`,
+          status: "completed",
+          at: 1_000 + i * 1_000,
+        })),
+        expectSignal: false,
+      },
+      {
+        label: "3 identical skill failures in window emit factual repetition signal",
+        samples: [
+          { skillId: "move.step", status: "completed", at: 1_000 },
+          { skillId: "move.step", status: "failed", reason: "blocked", at: 2_000 },
+          { skillId: "block.mine", targetKey: "(1,50,1)", status: "completed", at: 3_000 },
+          { skillId: "move.step", status: "failed", reason: "blocked", at: 4_000 },
+          { skillId: "block.pillar", status: "completed", at: 5_000 },
+          { skillId: "move.step", status: "failed", reason: "blocked", at: 6_000 },
+        ],
+        expectSignal: true,
+        expectPattern: /move\.step:blocked x3/,
+      },
+      {
+        label: "repeated identical target oscillation emits factual repetition signal",
+        samples: [
+          { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 1_000 },
+          { skillId: "block.pillar", status: "completed", at: 2_000 },
+          { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 3_000 },
+          { skillId: "move.step", status: "completed", at: 4_000 },
+          { skillId: "block.pillar", status: "completed", at: 5_000 },
+          { skillId: "block.mine", targetKey: "(-1163,51,399)", status: "completed", at: 6_000 },
+        ],
+        expectSignal: true,
+        expectPattern: /block\.mine@\(-1163,51,399\) x3/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const tracker = createExecutionRepetitionTracker();
+      for (const sample of tc.samples) {
+        tracker.record(sample);
+      }
+      const sig = tracker.signal(10_000);
+      if (!tc.expectSignal) {
+        assert.equal(sig, undefined, tc.label);
+      } else {
+        assert.notEqual(sig, undefined, tc.label);
+        assert.equal(sig?.id, "session.repetition-facts", tc.label);
+        assert.equal(sig?.kind, "observation", tc.label);
+        if (tc.expectPattern !== undefined) {
+          assert.match(sig!.summary, tc.expectPattern, tc.label);
+        }
+      }
+    }
   });
 });
