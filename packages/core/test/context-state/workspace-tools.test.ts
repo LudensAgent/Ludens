@@ -441,6 +441,19 @@ test("workspace tools declare session side effects and no permissions", () => {
   const { tool } = toolOf();
   assert.equal(tool.name, "context__workspace");
   assert.match(tool.description, /current-stage objective or project/);
+  const properties = tool.parameters.properties as Record<
+    string,
+    { description?: string }
+  >;
+  assert.match(
+    properties.goal?.description ?? "",
+    /current-stage objective or project/
+  );
+  assert.match(properties.checklist?.description ?? "", /single stage only/);
+  assert.match(
+    properties.checklistOps?.description ?? "",
+    /close the workspace and create a new one/
+  );
   assert.equal(tool.sideEffect, "session");
   assert.deepEqual(tool.permissions, []);
   assert.equal(tool.availability, "available");

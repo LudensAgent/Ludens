@@ -308,13 +308,24 @@ function workspaceParameters(
       },
       taskRef: { type: "string", maxLength: limits.maxTaskRefChars },
       summary: { type: "string", maxLength: limits.maxSummaryChars },
-      goal: { type: "string", maxLength: 240 },
-      checklist: stringArraySchema(16, 240),
+      goal: {
+        type: "string",
+        maxLength: 240,
+        description:
+          "One focused current-stage objective or project (not a multi-stage or whole-run roadmap); close this workspace when the stage finishes and create a new one for the next stage.",
+      },
+      checklist: {
+        ...stringArraySchema(16, 240),
+        description:
+          "3-6 near-term verifiable steps for this single stage only; avoid packing later stages or unrelated projects into one workspace.",
+      },
       currentMethod: { type: "string", maxLength: 240 },
       revisionReason: { type: "string", maxLength: 240 },
       checklistOps: {
         type: "array",
         maxItems: 16,
+        description:
+          "Incremental checklist updates for the current stage; when this stage finishes, close the workspace and create a new one instead of appending new stages here.",
         items: {
           type: "object",
           properties: {
