@@ -159,19 +159,36 @@ function isProductiveRunTimeout(result: {
 function readWakeupFinishOutcome(payload: unknown): {
   readonly failed: boolean;
   readonly budgetExhausted: boolean;
+  readonly runId?: string;
 } {
   if (typeof payload !== "object" || payload === null) {
     return { failed: false, budgetExhausted: false };
   }
   const record = payload as Record<string, unknown>;
+  const topRunId =
+    typeof record.runId === "string" && record.runId.length > 0
+      ? record.runId
+      : undefined;
   if ("error" in record && record.error !== undefined) {
-    return { failed: true, budgetExhausted: false };
+    return {
+      failed: true,
+      budgetExhausted: false,
+      ...(topRunId === undefined ? {} : { runId: topRunId }),
+    };
   }
   const result = record.result;
   if (typeof result !== "object" || result === null) {
-    return { failed: false, budgetExhausted: false };
+    return {
+      failed: false,
+      budgetExhausted: false,
+      ...(topRunId === undefined ? {} : { runId: topRunId }),
+    };
   }
   const runResult = result as Record<string, unknown>;
+  const runId =
+    typeof runResult.runId === "string" && runResult.runId.length > 0
+      ? runResult.runId
+      : topRunId;
   const status =
     typeof runResult.status === "string" ? runResult.status : undefined;
   const endReason =
@@ -185,7 +202,11 @@ function readWakeupFinishOutcome(payload: unknown): {
       ? runResult.modelCallCount
       : undefined;
   if (status === "budget_exhausted") {
-    return { failed: false, budgetExhausted: true };
+    return {
+      failed: false,
+      budgetExhausted: true,
+      ...(runId === undefined ? {} : { runId }),
+    };
   }
   if (status === "failed") {
     const productiveTimeout = isProductiveRunTimeout({
@@ -194,9 +215,17 @@ function readWakeupFinishOutcome(payload: unknown): {
       toolCallCount,
       modelCallCount,
     });
-    return { failed: !productiveTimeout, budgetExhausted: productiveTimeout };
+    return {
+      failed: !productiveTimeout,
+      budgetExhausted: productiveTimeout,
+      ...(runId === undefined ? {} : { runId }),
+    };
   }
-  return { failed: false, budgetExhausted: false };
+  return {
+    failed: false,
+    budgetExhausted: false,
+    ...(runId === undefined ? {} : { runId }),
+  };
 }
 
 function signal(input: {
@@ -333,7 +362,7 @@ export function createSessionDriver(
               error instanceof Error ? error.message : String(error);
           }
         }
-        await options.service.recordRunFinished(sessionKey);
+        await options.service.recordRunFinished(sessionKey, result.runId);
       } catch (error) {
         state.pendingSignals.push(...serviceSignals);
         if (isActiveRunRaceError(error)) {
@@ -997,7 +1026,10 @@ export function createSessionDriver(
               }
             }
             try {
-              await options.service.recordRunFinished(sessionKey);
+              await options.service.recordRunFinished(
+                sessionKey,
+                wakeupOutcome.runId
+              );
             } catch (error) {
               state.lastError =
                 error instanceof Error ? error.message : String(error);

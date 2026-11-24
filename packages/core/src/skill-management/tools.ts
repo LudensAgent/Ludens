@@ -94,6 +94,17 @@ export interface SkillManagementToolOptions {
   ) => Promise<SkillDataSchema | null>;
   readonly contexts: SkillManagementContexts;
   readonly limits?: SkillEvolutionLimits;
+  /** Optional readable-name resolver so tool calls can reference base/derived skills by name. */
+  readonly resolveSkillName?: (identifier: string) => Promise<SkillRef | null>;
+  /** Optional callback invoked when derive/revise/publish creates or publishes a SkillRef. */
+  readonly onSkillRefMutated?: (ref: SkillRef) => void;
+  /** Default contract ref applied when a derived Skill omits inputContract/outputContract. */
+  readonly defaultDerivedContract?: ContractRef;
+  /** Trusted game version used as default exact gameVersionRequirement for derived Skills. */
+  readonly defaultGameVersion?: {
+    readonly scheme: string;
+    readonly value: string;
+  };
 }
 
 const MAX_CONTENT_CHARS = 8_000;
@@ -168,6 +179,230 @@ function readPayload(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSkillRefObject(value: unknown): value is SkillRef {
+  return (
+    isPlainRecord(value) &&
+    typeof value.namespace === "string" &&
+    typeof value.skillId === "string" &&
+    typeof value.version === "string" &&
+    typeof value.contentHash === "string"
+  );
+}
+
+async function resolveSkillRefValue(
+  value: unknown,
+  path: string,
+  resolveSkillName?: (identifier: string) => Promise<SkillRef | null>,
+): Promise<SkillRef> {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || resolveSkillName === undefined) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path} must be an exact SkillRef`,
+      );
+    }
+    const resolved = await resolveSkillName(trimmed);
+    if (resolved === null) {
+      throw new ExecutionError(
+        "invalid_input",
+        `${path}: skill "${trimmed}" was not found or is ambiguous; pass an exact SkillRef or inspect an active skill name`,
+      );
+    }
+    return resolved;
+  }
+  return value as SkillRef;
+}
+
+async function resolveIrNodeTargets(
+  node: unknown,
+  resolveSkillName: ((identifier: string) => Promise<SkillRef | null>) | undefined,
+  collected: Map<string, SkillRef>,
+): Promise<unknown> {
+  if (!isPlainRecord(node)) return node;
+  const type = node.type;
+  if (type === "call") {
+    const target = await resolveSkillRefValue(
+      node.target,
+      "definition.execution.artifact.content.root.call.target",
+      resolveSkillName,
+    );
+    if (isSkillRefObject(target)) {
+      collected.set(
+        `${target.namespace}/${target.skillId}@${target.version}#${target.contentHash}`,
+        target,
+      );
+    }
+    return { ...node, target };
+  }
+  if (type === "sequence" && Array.isArray(node.steps)) {
+    const steps = await Promise.all(
+      node.steps.map((step) =>
+        resolveIrNodeTargets(step, resolveSkillName, collected),
+      ),
+    );
+    return { ...node, steps };
+  }
+  if (type === "if") {
+    return {
+      ...node,
+      then: await resolveIrNodeTargets(node.then, resolveSkillName, collected),
+      ...(node.else === undefined
+        ? {}
+        : {
+            else: await resolveIrNodeTargets(
+              node.else,
+              resolveSkillName,
+              collected,
+            ),
+          }),
+      ...(node.unknown === undefined
+        ? {}
+        : {
+            unknown: await resolveIrNodeTargets(
+              node.unknown,
+              resolveSkillName,
+              collected,
+            ),
+          }),
+    };
+  }
+  if ((type === "foreach" || type === "repeat") && node.body !== undefined) {
+    return {
+      ...node,
+      body: await resolveIrNodeTargets(node.body, resolveSkillName, collected),
+    };
+  }
+  return node;
+}
+
+async function normalizeDerivedPayload(
+  payload: Record<string, unknown>,
+  options: SkillManagementToolOptions,
+): Promise<Record<string, unknown>> {
+  if (!isPlainRecord(payload.definition)) return payload;
+  const def = payload.definition;
+  if (def.kind !== "derived") return payload;
+
+  const collectedTargets = new Map<string, SkillRef>();
+  let execution = def.execution;
+  if (
+    isPlainRecord(execution) &&
+    execution.type === "derived" &&
+    isPlainRecord(execution.artifact)
+  ) {
+    const rawContent = execution.artifact.content;
+    let parsedDoc: Record<string, unknown> | null = null;
+    if (isPlainRecord(rawContent)) {
+      parsedDoc = rawContent;
+    } else if (typeof rawContent === "string") {
+      try {
+        const parsed = JSON.parse(rawContent) as unknown;
+        if (isPlainRecord(parsed)) parsedDoc = parsed;
+      } catch {
+        // Leave malformed JSON string untouched so L6 validator reports the exact error.
+      }
+    }
+    if (parsedDoc !== null && parsedDoc.root !== undefined) {
+      const resolvedRoot = await resolveIrNodeTargets(
+        parsedDoc.root,
+        options.resolveSkillName,
+        collectedTargets,
+      );
+      execution = {
+        ...execution,
+        artifact: {
+          ...execution.artifact,
+          content: JSON.stringify({ ...parsedDoc, root: resolvedRoot }),
+        },
+      };
+    }
+  }
+
+  let dependencyRefs: unknown = def.dependencyRefs;
+  if (Array.isArray(dependencyRefs)) {
+    dependencyRefs = await Promise.all(
+      dependencyRefs.map((entry, idx) =>
+        resolveSkillRefValue(
+          entry,
+          `definition.dependencyRefs[${idx}]`,
+          options.resolveSkillName,
+        ),
+      ),
+    );
+  } else if (dependencyRefs === undefined && collectedTargets.size > 0) {
+    dependencyRefs = [...collectedTargets.values()];
+  }
+
+  let lineage: unknown = def.lineage;
+  if (isPlainRecord(lineage) && Array.isArray(lineage.sources)) {
+    lineage = {
+      ...lineage,
+      sources: await Promise.all(
+        lineage.sources.map((entry, idx) =>
+          resolveSkillRefValue(
+            entry,
+            `definition.lineage.sources[${idx}]`,
+            options.resolveSkillName,
+          ),
+        ),
+      ),
+    };
+  } else if (
+    lineage === undefined &&
+    Array.isArray(dependencyRefs) &&
+    dependencyRefs.length > 0
+  ) {
+    lineage = {
+      relation: dependencyRefs.length > 1 ? "combined-from" : "derived-from",
+      sources: dependencyRefs,
+    };
+  }
+
+  const defaultContract = options.defaultDerivedContract;
+  const defaultGameVersionRequirement =
+    options.defaultGameVersion === undefined
+      ? undefined
+      : {
+          type: "exact" as const,
+          scheme: options.defaultGameVersion.scheme,
+          value: options.defaultGameVersion.value,
+        };
+
+  return {
+    ...payload,
+    definition: {
+      ...def,
+      ...(def.inputContract === undefined && defaultContract !== undefined
+        ? { inputContract: defaultContract }
+        : {}),
+      ...(def.outputContract === undefined && defaultContract !== undefined
+        ? { outputContract: defaultContract }
+        : {}),
+      ...(def.gameVersionRequirement === undefined &&
+      defaultGameVersionRequirement !== undefined
+        ? { gameVersionRequirement: defaultGameVersionRequirement }
+        : {}),
+      ...(execution === undefined ? {} : { execution }),
+      ...(dependencyRefs === undefined ? {} : { dependencyRefs }),
+      ...(lineage === undefined ? {} : { lineage }),
+    },
+  };
+}
+
+function mutatedRefOf(value: unknown): SkillRef | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  if (isSkillRefObject(value.ref)) return value.ref;
+  if (isPlainRecord(value.outcome) && isSkillRefObject(value.outcome.ref)) {
+    return value.outcome.ref;
+  }
+  return undefined;
+}
+
 async function runOperation(
   options: SkillManagementToolOptions,
   operation: SkillManageOperation,
@@ -177,14 +412,19 @@ async function runOperation(
   const limits = options.limits;
   switch (operation) {
     case "inspect": {
+      const ref = await resolveSkillRefValue(
+        payload.ref,
+        "payload.ref",
+        options.resolveSkillName,
+      );
       const profiles = await readSkillBehaviorProfiles(options.reader, {
-        refs: [payload.ref as SkillRef],
+        refs: [ref],
         ...(payload.declared === undefined
           ? {}
           : {
               declared: [
                 {
-                  ref: payload.ref as SkillRef,
+                  ref,
                   behavior: payload.declared as never,
                 },
               ],
@@ -210,30 +450,53 @@ async function runOperation(
         ...(payload as unknown as SkillComparisonInput),
         ...(options.limits === undefined ? {} : { limits: options.limits }),
       });
-    case "derive":
-      return createDerivedCandidate(
+    case "derive": {
+      const normalized = await normalizeDerivedPayload(payload, options);
+      const result = await createDerivedCandidate(
         options.registry,
-        payload as unknown as DerivationRequest,
+        normalized as unknown as DerivationRequest,
         options.contexts.candidate,
       );
-    case "revise":
-      return reviseDerivedCandidate(
+      const ref = mutatedRefOf(result);
+      if (ref !== undefined) options.onSkillRefMutated?.(ref);
+      return result;
+    }
+    case "revise": {
+      const normalized = await normalizeDerivedPayload(payload, options);
+      const result = await reviseDerivedCandidate(
         options.registry,
-        payload as unknown as CandidateRevisionRequest,
+        normalized as unknown as CandidateRevisionRequest,
         options.contexts.candidate,
       );
-    case "validate":
+      const ref = mutatedRefOf(result);
+      if (ref !== undefined) options.onSkillRefMutated?.(ref);
+      return result;
+    }
+    case "validate": {
+      const ref = await resolveSkillRefValue(
+        payload.ref,
+        "payload.ref",
+        options.resolveSkillName,
+      );
       return recordCandidateValidation(
         options.registry,
         options.validator,
-        payload as unknown as {
-          readonly ref: SkillRef;
-          readonly mutationId: string;
-          readonly expectedRevision: number;
+        {
+          ...(payload as unknown as {
+            readonly mutationId: string;
+            readonly expectedRevision: number;
+          }),
+          ref,
         },
         options.contexts.evidence,
       );
+    }
     case "record_trial": {
+      const ref = await resolveSkillRefValue(
+        payload.ref,
+        "payload.ref",
+        options.resolveSkillName,
+      );
       const recorder = createSkillEvidenceRecorder({
         registry: options.registry,
         materialStore: options.materialStore,
@@ -242,6 +505,7 @@ async function runOperation(
       return recorder.recordTrial(
         {
           ...(payload as unknown as RecordTrialFromExecutionInput),
+          ref,
           sessionId: trustedSessionId,
           binding: undefined,
         },
@@ -249,6 +513,11 @@ async function runOperation(
       );
     }
     case "record_usage": {
+      const ref = await resolveSkillRefValue(
+        payload.ref,
+        "payload.ref",
+        options.resolveSkillName,
+      );
       const recorder = createSkillEvidenceRecorder({
         registry: options.registry,
         materialStore: options.materialStore,
@@ -257,21 +526,72 @@ async function runOperation(
       return recorder.recordUsage(
         {
           ...(payload as unknown as RecordUsageFromExecutionInput),
+          ref,
           sessionId: trustedSessionId,
           binding: undefined,
         },
         options.contexts.evidence,
       );
     }
-    case "publish":
-      return options.registry.publish(
-        payload as unknown as PublishInput,
+    case "publish": {
+      let publishPayload: Record<string, unknown> = payload;
+      if (isPlainRecord(payload.target) && payload.target.type === "base") {
+        const baseRef = await resolveSkillRefValue(
+          payload.target.ref,
+          "payload.target.ref",
+          options.resolveSkillName,
+        );
+        publishPayload = {
+          ...payload,
+          target: { ...payload.target, ref: baseRef },
+        };
+      } else if (payload.target === undefined && payload.ref !== undefined) {
+        const resolvedRef = await resolveSkillRefValue(
+          payload.ref,
+          "payload.ref",
+          options.resolveSkillName,
+        );
+        const summaries = await options.registry.listAuthorized(
+          { namespaces: [resolvedRef.namespace], includeCandidates: true },
+          options.contexts.candidate,
+        );
+        const candidateMatch = summaries.find(
+          (summary) =>
+            summary.namespace === resolvedRef.namespace &&
+            summary.skillId === resolvedRef.skillId &&
+            summary.version === resolvedRef.version &&
+            summary.contentHash === resolvedRef.contentHash &&
+            summary.candidateRevision !== undefined,
+        );
+        const target =
+          candidateMatch?.candidateRevision !== undefined
+            ? {
+                type: "candidate" as const,
+                namespace: resolvedRef.namespace,
+                skillId: resolvedRef.skillId,
+                candidateRevision: candidateMatch.candidateRevision,
+              }
+            : { type: "base" as const, ref: resolvedRef };
+        const { ref: _ignoredRef, ...rest } = payload;
+        publishPayload = { ...rest, target };
+      }
+      const result = await options.registry.publish(
+        publishPayload as unknown as PublishInput,
         options.contexts.publish,
       );
+      const publishedRef = mutatedRefOf(result);
+      if (publishedRef !== undefined) options.onSkillRefMutated?.(publishedRef);
+      return result;
+    }
     case "deprecate":
     case "disable":
     case "revoke": {
-      const input = payload as unknown as ReleaseLifecycleInput;
+      const ref = await resolveSkillRefValue(
+        payload.ref,
+        "payload.ref",
+        options.resolveSkillName,
+      );
+      const input = { ...(payload as unknown as ReleaseLifecycleInput), ref };
       if (operation === "deprecate") {
         return options.registry.deprecate(input, options.contexts.lifecycle);
       }

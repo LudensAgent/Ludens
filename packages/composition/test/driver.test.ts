@@ -2581,4 +2581,100 @@ describe("Session Driver", () => {
       }
     }
   });
+
+  it("forwards real runId to recordRunFinished for both direct runs and wakeup_run_finished events", async () => {
+    const recordedRunIds: Array<string | undefined> = [];
+    let observerListener:
+      | ((event: { readonly kind: string; readonly at: number; readonly payload: unknown }) => void)
+      | undefined;
+    let now = 1_000;
+    const driver = createSessionDriver({
+      service: {
+        get: async () => ({
+          sessionKey: "s-runid",
+          phase: "running",
+          briefDelivered: true,
+          lastRunEndedAt: null,
+        }),
+        spec: async () => ({
+          sessionKey: "s-runid",
+          driver: { idleHeartbeatSeconds: 30 },
+          limits: {},
+        }),
+        subscribeReflexTriggers: () => () => undefined,
+        openingInput: async () => null,
+        markOpeningDelivered: async () => undefined,
+        recordRunFinished: async (_sessionKey: string, runId?: string) => {
+          recordedRunIds.push(runId);
+        },
+        flushLearning: async () => undefined,
+        adapterHealth: () => ({ state: "ready", since: 1_000 }),
+        workspace: async () => null,
+        continuationState: () => null,
+        driverPort: async () => ({
+          sessionId: "ses_runid",
+          runtime: {
+            getSessionStatus: async () => ({
+              openExecutionIds: [],
+              runningExecutionIds: [],
+            }),
+            run: async () => ({
+              runId: "run_direct_1",
+              status: "completed",
+              endReason: "final_response",
+              modelCallCount: 1,
+              toolCallCount: 0,
+            }),
+          },
+          observer: {
+            subscribe: (
+              fn: (event: { readonly kind: string; readonly at: number; readonly payload: unknown }) => void
+            ) => {
+              observerListener = fn;
+              return () => undefined;
+            },
+          },
+          drainSignals: () => [],
+        }),
+      } as never,
+      wakeups: {
+        read: async () => null,
+        clear: async () => undefined,
+        schedule: async () => undefined,
+        subscribe: () => () => undefined,
+      } as never,
+      clock: () => now,
+      timer: { schedule: () => () => undefined },
+    });
+    try {
+      await driver.start("s-runid", { triggerInitialRun: true });
+      observerListener?.({
+        kind: "wakeup_run_finished",
+        at: now,
+        payload: {
+          result: {
+            runId: "run_wakeup_nested_2",
+            status: "completed",
+            endReason: "final_response",
+          },
+        },
+      });
+      observerListener?.({
+        kind: "wakeup_run_finished",
+        at: now,
+        payload: {
+          runId: "run_wakeup_error_3",
+          error: new Error("transient"),
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.deepEqual(recordedRunIds, [
+        "run_direct_1",
+        "run_wakeup_nested_2",
+        "run_wakeup_error_3",
+      ]);
+    } finally {
+      await driver.stop("s-runid");
+    }
+  });
 });

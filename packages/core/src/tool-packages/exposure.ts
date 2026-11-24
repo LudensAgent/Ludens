@@ -341,11 +341,11 @@ export function createToolExposureSnapshot(
   }
 
   const activeIdSet = new Set(activeIds);
-  const unloadedSummary = visible.has(TOOL_PACKAGE_TOOL_NAMES.discover)
+  const unloadedIds = visible.has(TOOL_PACKAGE_TOOL_NAMES.discover)
     ? catalog
         .list()
         .filter((pkg) => !activeIdSet.has(pkg.manifest.id))
-        .map((pkg) => `${pkg.manifest.id} (${pkg.manifest.title})`)
+        .map((pkg) => pkg.manifest.id)
     : [];
   const management = (
     Object.keys(TOOL_PACKAGE_TOOL_NAMES) as Array<
@@ -359,9 +359,9 @@ export function createToolExposureSnapshot(
       ? []
       : [
           `System tool packages: ${management.join("; ")}.${
-            unloadedSummary.length === 0
+            unloadedIds.length === 0
               ? ""
-              : ` Unloaded packages: ${unloadedSummary.join("; ")}.`
+              : ` Unloaded: ${unloadedIds.join(", ")}.`
           }`,
         ]),
     ...packageGuides,

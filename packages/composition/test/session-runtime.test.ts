@@ -1296,4 +1296,121 @@ describe("createSessionRuntime", () => {
       }
     }
   });
+
+  it("updates live readable skill-name resolution immediately when skill__manage derives a candidate", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
+        (entry) => entry.skillId === "grid.move_step"
+      );
+      assert.ok(moveSkill !== undefined);
+      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      await input.stores.registry.registerBase(
+        {
+          definition,
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: {
+            bindingKey: moveSkill.bindingKey,
+            implementationId: moveSkill.implementationId,
+            implementationVersion: moveSkill.implementationVersion,
+          },
+          mutationId: "m-grid-move-step-live",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      let turn = 0;
+      let toolReply = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        model: {
+          id: "fake",
+          async generate(request) {
+            turn += 1;
+            if (turn === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_derive_live",
+                    name: "skill__manage",
+                    arguments: {
+                      op: "derive",
+                      payload: {
+                        mutationId: "m-live-derive-1",
+                        expectedRevision: 0,
+                        changeSummary: "Step east once",
+                        definition: {
+                          kind: "derived",
+                          namespace: "gridworld",
+                          skillId: "grid.step_east_twice",
+                          version: "1.0.0",
+                          gameVersionRequirement: {
+                            type: "exact",
+                            scheme: "gridworld.semver",
+                            value: "1.0.0",
+                          },
+                          description: "Move east.",
+                          execution: {
+                            type: "derived",
+                            artifact: {
+                              id: "grid.step_east_twice",
+                              version: "1.0.0",
+                              content: {
+                                format: "ludens.skill-ir",
+                                schemaVersion: 1,
+                                root: {
+                                  type: "sequence",
+                                  steps: [
+                                    {
+                                      type: "call",
+                                      callId: "s1",
+                                      target: "grid.move_step",
+                                      inputs: { target: { type: "literal", value: "east" } },
+                                    },
+                                  ],
+                                },
+                                outputs: {
+                                  skill: { type: "literal", value: "grid.step_east_twice" },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            const toolMsg = request.messages.find((m) => m.role === "tool");
+            toolReply = typeof toolMsg?.content === "string" ? toolMsg.content : JSON.stringify(toolMsg);
+            return {
+              finishReason: "stop",
+              content: "derived",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        assert.equal(handle.resolveSkillHandle?.("grid.step_east_twice"), undefined);
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "derive a skill" },
+        });
+        const liveResolved = handle.resolveSkillHandle?.("grid.step_east_twice");
+        assert.equal(liveResolved?.skillId, "grid.step_east_twice", `toolReply=${toolReply}`);
+        assert.equal(liveResolved?.namespace, "gridworld");
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

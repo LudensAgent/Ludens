@@ -43,6 +43,7 @@ import {
   createDeploymentStores,
   type DeploymentStores,
 } from "@ludens/composition/stores";
+import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
 import { createWakeupStore } from "@ludens/composition/wakeups";
 import {
   createExternalSignalChannelRegistry,
@@ -144,12 +145,25 @@ export async function createControlPlaneApp(
 ): Promise<ControlPlaneApp> {
   const clock = options.clock ?? Date.now;
   const generateId = options.generateId;
+  const catalog = await createAdapterCatalog(options.modules);
+  let storesRef: DeploymentStores | undefined;
+  const lockedClosureValidator = createDeploymentLockedClosureValidator({
+    registry: () => {
+      if (storesRef === undefined) {
+        throw new Error("deployment registry is not initialized yet");
+      }
+      return storesRef.registry;
+    },
+    contracts: catalog.list().flatMap((entry) => entry.contracts),
+    namespaces: catalog.list().map((entry) => entry.manifest.skillNamespace),
+  });
   const stores = await createDeploymentStores({
     dataDir: options.config.dataDir,
     clock,
+    lockedClosureValidator,
   });
+  storesRef = stores;
   try {
-    const catalog = await createAdapterCatalog(options.modules);
     const stateStore = createPackageStateStore({
       path: join(options.config.dataDir, "deployment", "packages.json"),
     });

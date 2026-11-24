@@ -308,7 +308,7 @@ export interface SessionService {
   /** Marks the operator brief as delivered; never re-injected afterwards. */
   markOpeningDelivered(sessionKey: string): Promise<void>;
   /** Records that a Driver-observed Run ended at the current clock. */
-  recordRunFinished(sessionKey: string): Promise<void>;
+  recordRunFinished(sessionKey: string, runId?: string): Promise<void>;
   /** Re-reads adapter health and applies degraded/recovery transitions. */
   checkHealth(sessionKey: string): Promise<SessionStateRecord>;
   /** Last committed mode change for this Session, if any. */
@@ -433,6 +433,21 @@ function phaseError(sessionKey: string, phase: SessionPhase): SessionServiceErro
     `session ${sessionKey} is ${phase}`
   );
 }
+
+// Composition preloads skill-access, resource-access, workspace-planning, and
+// resident system tools (~15k conservative heuristic schema tokens before
+// provider calibration). Raising the default fast input budget from 16k to 24k
+// keeps the runtime tail budget large enough for signals and workspace focus.
+const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
+  ...DEFAULT_FAST_REASONING_TEMPLATE,
+  context: {
+    ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+    budget: {
+      ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+      maxInputTokens: 24_000,
+    },
+  },
+};
 
 function mergeTemplate(
   base: ReasoningProfileTemplate,
@@ -925,7 +940,7 @@ export function createSessionService(
         deliberate: profile.models.deliberate,
       },
       fast: mergeTemplate(
-        DEFAULT_FAST_REASONING_TEMPLATE,
+        SESSION_FAST_REASONING_TEMPLATE,
         profile.models.fastTemplate
       ),
       deliberate: mergeTemplate(
@@ -1171,6 +1186,7 @@ export function createSessionService(
         gameId: moduleEntry.gameId,
         clock,
         availableToolPackages: [
+          "skill-access",
           "learning",
           "cognitive-learning",
           ...(reflexEnabled ? ["reflex"] : []),
@@ -2845,7 +2861,7 @@ export function createSessionService(
       };
     },
 
-    async recordRunFinished(sessionKey) {
+    async recordRunFinished(sessionKey, runId) {
       await withStateLock(sessionKey, async () => {
         const record = await recordFor(sessionKey);
         if (record.phase !== "running" && record.phase !== "degraded") {
@@ -2859,10 +2875,14 @@ export function createSessionService(
       });
       const session = live.get(sessionKey);
       if (session?.learning !== undefined) {
+        const resolvedRunId =
+          typeof runId === "string" && runId.length > 0
+            ? runId
+            : `run-${clock()}`;
         await session.learning.hub.observe(sessionKey, {
           source: "session",
           at: clock(),
-          data: { kind: "run_finished", runId: `run-${clock()}` },
+          data: { kind: "run_finished", runId: resolvedRunId },
         });
       }
     },
