@@ -1,6 +1,8 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import type { HeightRange } from "./height-slider";
 import { factVisual } from "./icons";
+import { isDarkTheme, observeTheme } from "./theme";
 import type {
   FactMarker,
   RegionData,
@@ -30,6 +32,45 @@ type PickSource =
   | { type: "air"; cells: ViewerCell[] }
   | { type: "fact"; facts: FactMarker[] };
 
+type ScenePalette = {
+  readonly clear: number;
+  readonly hemiSky: number;
+  readonly hemiGround: number;
+  readonly hemiIntensity: number;
+  readonly sunColor: number;
+  readonly sunIntensity: number;
+  readonly gridCenter: number;
+  readonly gridLines: number;
+  readonly airColor: number;
+  readonly outlineColor: number;
+};
+
+const LIGHT_PALETTE: ScenePalette = {
+  clear: 0xeef2f7,
+  hemiSky: 0xf8fafc,
+  hemiGround: 0x94a3b8,
+  hemiIntensity: 1.95,
+  sunColor: 0xfff8eb,
+  sunIntensity: 1.75,
+  gridCenter: 0x94a3b8,
+  gridLines: 0xcbd5e1,
+  airColor: 0x3b82f6,
+  outlineColor: 0xf97316,
+};
+
+const DARK_PALETTE: ScenePalette = {
+  clear: 0x0d1017,
+  hemiSky: 0xdbeafe,
+  hemiGround: 0x334155,
+  hemiIntensity: 2.1,
+  sunColor: 0xfff3dc,
+  sunIntensity: 1.95,
+  gridCenter: 0x3b4a66,
+  gridLines: 0x1e2636,
+  airColor: 0x7cb3ff,
+  outlineColor: 0xfb923c,
+};
+
 const blockName = (state: string) =>
   state.replace(/^minecraft:/, "").split("[")[0] ?? state;
 const isAir = (state: string) =>
@@ -39,6 +80,52 @@ const isWater = (state: string) =>
 const isTransparent = (state: string) =>
   isWater(state) || /leaves|glass|ice/.test(blockName(state));
 const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`;
+
+/**
+ * Filters observed cells to the active Y height range and returns exposed solid
+ * surface cells plus air cells. Surface culling runs strictly within the slice
+ * so cut roofs and floors always expose solid cross-sections cleanly.
+ */
+export function selectVisibleSliceCells(
+  cells: readonly ViewerCell[],
+  heightRange: HeightRange | null
+): { readonly surfaceCells: ViewerCell[]; readonly airCells: ViewerCell[] } {
+  const visibleCells =
+    heightRange === null
+      ? cells
+      : cells.filter(
+          (cell) => cell.y >= heightRange.minY && cell.y <= heightRange.maxY
+        );
+  const solids: ViewerCell[] = [];
+  const airCells: ViewerCell[] = [];
+  const opaqueKeys = new Set<string>();
+  for (const cell of visibleCells) {
+    if (isAir(cell.state)) {
+      airCells.push(cell);
+    } else {
+      solids.push(cell);
+      if (!isTransparent(cell.state)) {
+        opaqueKeys.add(cellKey(cell.x, cell.y, cell.z));
+      }
+    }
+  }
+  const neighbors: readonly [number, number, number][] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ];
+  const surfaceCells = solids.filter(
+    (cell) =>
+      isTransparent(cell.state) ||
+      !neighbors.every(([dx, dy, dz]) =>
+        opaqueKeys.has(cellKey(cell.x + dx, cell.y + dy, cell.z + dz))
+      )
+  );
+  return { surfaceCells, airCells };
+}
 
 function blockColor(state: string): number {
   const name = blockName(state);
@@ -73,14 +160,15 @@ function blockColor(state: string): number {
   return 0x9ba99b;
 }
 
-/** One bounded region, rendered entirely from observed voxels and facts. */
+/** One bounded region, rendered from observed voxels/facts with live Y slicing and theme sync. */
 export function createVoxelScene(
   container: HTMLElement,
   onSelect: (selection: ViewerSelection) => void
 ) {
+  let palette: ScenePalette = isDarkTheme() ? DARK_PALETTE : LIGHT_PALETTE;
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setClearColor(0x111c1b);
+  renderer.setClearColor(palette.clear);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.domElement.style.cssText =
     "display:block;width:100%;height:100%;touch-action:none";
@@ -97,13 +185,19 @@ export function createVoxelScene(
   controls.enableDamping = false;
   controls.minDistance = 1;
   controls.maxPolarAngle = Math.PI * 0.98;
-  const ambient = new THREE.HemisphereLight(0xd7e6dc, 0x49524a, 2.3);
-  const sun = new THREE.DirectionalLight(0xfff1d4, 2.1);
+  const ambient = new THREE.HemisphereLight(
+    palette.hemiSky,
+    palette.hemiGround,
+    palette.hemiIntensity
+  );
+  const sun = new THREE.DirectionalLight(palette.sunColor, palette.sunIntensity);
   sun.position.set(-35, 65, 30);
   scene.add(ambient, sun);
 
   const content = new THREE.Group();
   scene.add(content);
+  const helpers = new THREE.Group();
+  scene.add(helpers);
   const navigation = new THREE.Group();
   scene.add(navigation);
   const search = new THREE.Group();
@@ -112,7 +206,7 @@ export function createVoxelScene(
     new THREE.BoxGeometry(1.035, 1.035, 1.035)
   );
   const outlineMaterial = new THREE.LineBasicMaterial({
-    color: 0xffcc74,
+    color: palette.outlineColor,
     depthTest: false,
   });
   const outline = new THREE.LineSegments(outlineGeometry, outlineMaterial);
@@ -136,6 +230,9 @@ export function createVoxelScene(
   const pickSources = new Map<THREE.Object3D, PickSource>();
   const factObjects: { object: THREE.Object3D; fact: FactMarker }[] = [];
   const iconTextures = new Map<string, THREE.Texture>();
+  let currentData: RegionData | null = null;
+  let heightRange: HeightRange | null = null;
+  let pendingHeightFrame = 0;
   let airPoints: THREE.Points | undefined;
   let playbackBody:
     | THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>
@@ -160,6 +257,30 @@ export function createVoxelScene(
   };
   const requestRender = () => {
     if (!disposed && !frame) frame = requestAnimationFrame(render);
+  };
+
+  const disposeGroup = (group: THREE.Group) => {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    group.traverse((object) => {
+      if (
+        object instanceof THREE.Mesh ||
+        object instanceof THREE.Line ||
+        object instanceof THREE.Points
+      ) {
+        geometries.add(object.geometry);
+        const values = Array.isArray(object.material)
+          ? object.material
+          : [object.material];
+        values.forEach((material) => materials.add(material));
+      } else if (object instanceof THREE.Sprite) {
+        materials.add(object.material);
+      }
+      if (object instanceof THREE.InstancedMesh) object.dispose();
+    });
+    geometries.forEach((geometry) => geometry.dispose());
+    materials.forEach((material) => material.dispose());
+    group.clear();
   };
 
   const clearNavigation = () => {
@@ -201,6 +322,45 @@ export function createVoxelScene(
     searchTrace = undefined;
     searchSampleIndices = [];
   };
+
+  const rebuildHelpers = () => {
+    disposeGroup(helpers);
+    if (extent.isEmpty()) return;
+    const size = extent.getSize(new THREE.Vector3());
+    const gridSize = Math.max(16, Math.ceil(Math.max(size.x, size.z) / 8) * 8);
+    const grid = new THREE.GridHelper(
+      gridSize,
+      Math.min(128, gridSize / 4),
+      palette.gridCenter,
+      palette.gridLines
+    );
+    const center = extent.getCenter(new THREE.Vector3());
+    grid.position.set(center.x, extent.min.y - 0.08, center.z);
+    helpers.add(grid);
+    const axes = new THREE.AxesHelper(Math.max(3, Math.min(gridSize / 8, 10)));
+    axes.position.set(extent.min.x, extent.min.y, extent.min.z);
+    helpers.add(axes);
+  };
+
+  const applyTheme = (dark: boolean) => {
+    palette = dark ? DARK_PALETTE : LIGHT_PALETTE;
+    renderer.setClearColor(palette.clear);
+    ambient.color.setHex(palette.hemiSky);
+    ambient.groundColor.setHex(palette.hemiGround);
+    ambient.intensity = palette.hemiIntensity;
+    sun.color.setHex(palette.sunColor);
+    sun.intensity = palette.sunIntensity;
+    outlineMaterial.color.setHex(palette.outlineColor);
+    if (airPoints) {
+      (airPoints.material as THREE.PointsMaterial).color.setHex(palette.airColor);
+    }
+    if (currentData !== null) {
+      rebuildHelpers();
+    }
+    requestRender();
+  };
+
+  const unobserveTheme = observeTheme(applyTheme);
 
   const setSearchProgress = (progress: number) => {
     if (!searchMesh || !searchTrace) return;
@@ -265,8 +425,8 @@ export function createVoxelScene(
       return;
     }
     for (const endpoint of [
-      { point: overlay.start, label: "A", color: "#91e6b8" },
-      { point: overlay.goal, label: "B", color: "#f29e7d" },
+      { point: overlay.start, label: "A", color: "#34d399" },
+      { point: overlay.goal, label: "B", color: "#fb923c" },
     ]) {
       if (!endpoint.point) continue;
       const { x, y, z } = endpoint.point;
@@ -289,7 +449,7 @@ export function createVoxelScene(
       context.beginPath();
       context.arc(32, 32, 27, 0, Math.PI * 2);
       context.fill();
-      context.fillStyle = "#13251e";
+      context.fillStyle = "#0f172a";
       context.font = "bold 38px sans-serif";
       context.textAlign = "center";
       context.textBaseline = "middle";
@@ -328,9 +488,9 @@ export function createVoxelScene(
     });
     if (playbackPath.length) {
       const dustMaterial = new THREE.MeshStandardMaterial({
-        color: overlay.partial ? 0x963b24 : 0xc92b24,
-        emissive: overlay.partial ? 0x56170a : 0xff2115,
-        emissiveIntensity: overlay.partial ? 0.25 : 0.8,
+        color: overlay.partial ? 0xb45309 : 0xdc2626,
+        emissive: overlay.partial ? 0x78350f : 0xef4444,
+        emissiveIntensity: overlay.partial ? 0.25 : 0.75,
         roughness: 1,
         depthTest: false,
         depthWrite: false,
@@ -356,7 +516,7 @@ export function createVoxelScene(
         const line = new THREE.Line(
           new THREE.BufferGeometry().setFromPoints(points),
           new THREE.LineDashedMaterial({
-            color: 0xb64b2d,
+            color: 0xd97706,
             dashSize: 0.42,
             gapSize: 0.3,
             depthTest: false,
@@ -399,7 +559,7 @@ export function createVoxelScene(
         const glow = new THREE.InstancedMesh(
           new THREE.BoxGeometry(0.5, 0.012, 0.5),
           new THREE.MeshBasicMaterial({
-            color: 0xff2817,
+            color: 0xef4444,
             transparent: true,
             opacity: 0.16,
             blending: THREE.AdditiveBlending,
@@ -420,9 +580,9 @@ export function createVoxelScene(
       playbackBody = new THREE.Mesh(
         new THREE.BoxGeometry(0.6, 1.8, 0.6),
         new THREE.MeshBasicMaterial({
-          color: 0xffdc8c,
+          color: 0x3b82f6,
           transparent: true,
-          opacity: 0.48,
+          opacity: 0.45,
           depthWrite: false,
         })
       );
@@ -472,7 +632,11 @@ export function createVoxelScene(
   const resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(container);
 
+  const inHeightRange = (y: number): boolean =>
+    heightRange === null || (y >= heightRange.minY && y <= heightRange.maxY);
+
   const visibleFact = (fact: FactMarker) =>
+    inHeightRange(fact.pos.y) &&
     (options.showGone || !fact.gone) &&
     (fact.type === "resource"
       ? options.showResources
@@ -496,7 +660,11 @@ export function createVoxelScene(
     if (selected?.type === "fact" && !visibleFact(selected.fact)) {
       clearSelection();
     }
-    if (selected?.type === "cell" && isAir(selected.cell.state) && !options.showAir) {
+    if (
+      selected?.type === "cell" &&
+      ((isAir(selected.cell.state) && !options.showAir) ||
+        !inHeightRange(selected.cell.y))
+    ) {
       clearSelection();
     }
     requestRender();
@@ -515,29 +683,9 @@ export function createVoxelScene(
   };
 
   const disposeContent = () => {
-    const geometries = new Set<THREE.BufferGeometry>();
-    const materials = new Set<THREE.Material>();
-    content.traverse((object) => {
-      if (
-        object instanceof THREE.Mesh ||
-        object instanceof THREE.Line ||
-        object instanceof THREE.Points
-      ) {
-        geometries.add(object.geometry);
-        const values = Array.isArray(object.material)
-          ? object.material
-          : [object.material];
-        values.forEach((material) => materials.add(material));
-      } else if (object instanceof THREE.Sprite) {
-        materials.add(object.material);
-      }
-      if (object instanceof THREE.InstancedMesh) object.dispose();
-    });
-    geometries.forEach((geometry) => geometry.dispose());
-    materials.forEach((material) => material.dispose());
+    disposeGroup(content);
     iconTextures.forEach((texture) => texture.dispose());
     iconTextures.clear();
-    content.clear();
     pickSources.clear();
     factObjects.length = 0;
     airPoints = undefined;
@@ -549,7 +697,8 @@ export function createVoxelScene(
     const radius = Math.max(size.length() / 2, 4);
     const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
     const distance =
-      (radius / Math.sin(Math.min(halfFov, Math.atan(Math.tan(halfFov) * camera.aspect)))) *
+      (radius /
+        Math.sin(Math.min(halfFov, Math.atan(Math.tan(halfFov) * camera.aspect)))) *
       1.1;
     controls.target.copy(center);
     camera.up.set(0, 1, 0);
@@ -564,38 +713,27 @@ export function createVoxelScene(
     requestRender();
   };
 
-  const setData = (data: RegionData) => {
+  /**
+   * Rebuilds visible voxel, air, and fact meshes for the active height slice.
+   * Surface culling is evaluated strictly within `[minY, maxY]` so sliced roofs
+   * and floors always expose solid cross-sections cleanly.
+   */
+  const rebuildContent = (recomputeExtent: boolean) => {
     disposeContent();
-    clearNavigation();
-    clearSearch();
-    clearSelection();
+    if (currentData === null) {
+      if (recomputeExtent) disposeGroup(helpers);
+      requestRender();
+      return;
+    }
+    const data = currentData;
     const { bounds } = data;
-    origin.set(
-      (bounds.minX + bounds.maxX + 1) / 2,
-      (bounds.minY + bounds.maxY + 1) / 2,
-      (bounds.minZ + bounds.maxZ + 1) / 2
-    );
-    extent.makeEmpty();
-    const solids = data.cells.filter((cell) => !isAir(cell.state));
-    const opaqueKeys = new Set(
-      solids
-        .filter((cell) => !isTransparent(cell.state))
-        .map((cell) => cellKey(cell.x, cell.y, cell.z))
-    );
-    const neighbors = [
-      [1, 0, 0],
-      [-1, 0, 0],
-      [0, 1, 0],
-      [0, -1, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-    ];
-    const surfaceCells = solids.filter(
-      (cell) =>
-        isTransparent(cell.state) ||
-        !neighbors.every(([dx, dy, dz]) =>
-          opaqueKeys.has(cellKey(cell.x + dx!, cell.y + dy!, cell.z + dz!))
-        )
+    if (recomputeExtent) {
+      extent.makeEmpty();
+    }
+
+    const { surfaceCells, airCells: air } = selectVisibleSliceCells(
+      data.cells,
+      heightRange
     );
     const transform = new THREE.Matrix4();
     const color = new THREE.Color();
@@ -623,12 +761,11 @@ export function createVoxelScene(
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingBox();
       mesh.computeBoundingSphere();
-      if (mesh.boundingBox) extent.union(mesh.boundingBox);
+      if (recomputeExtent && mesh.boundingBox) extent.union(mesh.boundingBox);
       content.add(mesh);
       pickSources.set(mesh, { type: "cell", cells });
     }
 
-    const air = data.cells.filter((cell) => isAir(cell.state));
     if (air.length) {
       const positions = new Float32Array(air.length * 3);
       air.forEach((cell, index) => {
@@ -641,10 +778,10 @@ export function createVoxelScene(
       airPoints = new THREE.Points(
         geometry,
         new THREE.PointsMaterial({
-          color: 0x9bbeb5,
+          color: palette.airColor,
           size: 0.11,
           transparent: true,
-          opacity: 0.38,
+          opacity: 0.4,
           depthWrite: false,
         })
       );
@@ -653,10 +790,10 @@ export function createVoxelScene(
     }
 
     const markerColors = {
-      resource: 0xe69b52,
-      container: 0xe2c565,
-      portal: 0xbc8dcc,
-      place: 0x66c4b4,
+      resource: 0xf97316,
+      container: 0xf59e0b,
+      portal: 0x8b5cf6,
+      place: 0x0ea5e9,
     };
     data.markers.forEach((fact) => {
       const group = new THREE.Group();
@@ -701,38 +838,61 @@ export function createVoxelScene(
       }
       content.add(group);
       factObjects.push({ object: group, fact });
-      if (visibleFact(fact)) extent.expandByPoint(marker.position);
+      if (recomputeExtent && visibleFact(fact)) {
+        extent.expandByPoint(marker.position);
+      }
     });
-    if (extent.isEmpty()) {
-      extent.set(
-        new THREE.Vector3(
-          bounds.minX - origin.x,
-          bounds.minY - origin.y,
-          bounds.minZ - origin.z
-        ),
-        new THREE.Vector3(
-          bounds.maxX + 1 - origin.x,
-          bounds.maxY + 1 - origin.y,
-          bounds.maxZ + 1 - origin.z
-        )
-      );
+
+    if (recomputeExtent) {
+      if (extent.isEmpty()) {
+        extent.set(
+          new THREE.Vector3(
+            bounds.minX - origin.x,
+            bounds.minY - origin.y,
+            bounds.minZ - origin.z
+          ),
+          new THREE.Vector3(
+            bounds.maxX + 1 - origin.x,
+            bounds.maxY + 1 - origin.y,
+            bounds.maxZ + 1 - origin.z
+          )
+        );
+      }
+      rebuildHelpers();
     }
-    const size = extent.getSize(new THREE.Vector3());
-    const gridSize = Math.max(16, Math.ceil(Math.max(size.x, size.z) / 8) * 8);
-    const grid = new THREE.GridHelper(
-      gridSize,
-      Math.min(128, gridSize / 4),
-      0x50635b,
-      0x2b3c36
-    );
-    const center = extent.getCenter(new THREE.Vector3());
-    grid.position.set(center.x, extent.min.y - 0.08, center.z);
-    content.add(grid);
-    const axes = new THREE.AxesHelper(Math.max(3, Math.min(gridSize / 8, 10)));
-    axes.position.set(extent.min.x, extent.min.y, extent.min.z);
-    content.add(axes);
     applyOptions();
+  };
+
+  const setData = (data: RegionData) => {
+    if (pendingHeightFrame) {
+      cancelAnimationFrame(pendingHeightFrame);
+      pendingHeightFrame = 0;
+    }
+    currentData = data;
+    heightRange = null;
+    clearNavigation();
+    clearSearch();
+    clearSelection();
+    const { bounds } = data;
+    origin.set(
+      (bounds.minX + bounds.maxX + 1) / 2,
+      (bounds.minY + bounds.maxY + 1) / 2,
+      (bounds.minZ + bounds.maxZ + 1) / 2
+    );
+    rebuildContent(true);
     fit();
+  };
+
+  const setHeightRange = (next: HeightRange | null) => {
+    heightRange = next === null ? null : { minY: next.minY, maxY: next.maxY };
+    if (currentData === null || disposed) return;
+    // Coalesce continuous drag updates to one geometry rebuild per animation frame.
+    if (!pendingHeightFrame) {
+      pendingHeightFrame = requestAnimationFrame(() => {
+        pendingHeightFrame = 0;
+        if (!disposed) rebuildContent(false);
+      });
+    }
   };
 
   const pointerDown = (event: PointerEvent) => {
@@ -809,6 +969,7 @@ export function createVoxelScene(
 
   return {
     setData,
+    setHeightRange,
     setNavigation,
     setPlayback,
     setSearchTrace,
@@ -830,7 +991,9 @@ export function createVoxelScene(
     dispose() {
       if (disposed) return;
       disposed = true;
+      unobserveTheme();
       if (frame) cancelAnimationFrame(frame);
+      if (pendingHeightFrame) cancelAnimationFrame(pendingHeightFrame);
       resizeObserver.disconnect();
       controls.removeEventListener("change", requestRender);
       controls.dispose();
@@ -838,6 +1001,7 @@ export function createVoxelScene(
       renderer.domElement.removeEventListener("pointerup", pointerUp);
       renderer.domElement.removeEventListener("pointercancel", cancelPointer);
       disposeContent();
+      disposeGroup(helpers);
       clearNavigation();
       clearSearch();
       outlineGeometry.dispose();

@@ -10,6 +10,7 @@ import { describeApiError } from "@ludens/console/api/errors";
 import type { ApiClient } from "@ludens/console/api/client";
 import type { SessionStateView } from "@ludens/control-plane/api-types";
 import { createDatabaseClient } from "./data/client";
+import { createHeightSlider, type HeightRange } from "./height-slider";
 import { factIconImage, hydrateIcons } from "./icons";
 import { createNavigationPanel } from "./navigation-panel";
 import {
@@ -151,6 +152,7 @@ export function mountVoxelAtlas(
           <button type="button" data-role="navigation-toggle" class="va-float-toggle" aria-expanded="false"><i class="va-fact-icon" data-icon="redstone" aria-hidden="true"></i><span data-toggle-label>红石寻路</span></button>
           <section class="va-float-panel va-navigation-panel" data-role="navigation-panel" hidden></section>
         </div>
+        <aside class="va-height-slider-float" data-role="height-slider" aria-label="渲染高度范围控制"></aside>
         <div class="va-observation-float">
           <button type="button" data-role="observation-toggle" class="va-float-toggle" aria-expanded="false">观测详情</button>
           <section data-role="observation-panel" class="va-float-panel va-observation-panel" hidden>
@@ -246,6 +248,7 @@ export function mountVoxelAtlas(
   let pendingBounds: Bounds | null = null;
   let boxSelected = false;
   let loaded: RegionData | null = null;
+  let renderHeightRange: HeightRange | null = null;
   let fileBusy = false;
   let regionBusy = false;
   let generation = 0;
@@ -279,6 +282,10 @@ export function mountVoxelAtlas(
       openPanels = openPanels.filter((previous) => previous !== item.name);
       if (expanded) openPanels.push(item.name);
     }
+    const rightOpen = panels.some(
+      (item) => item.name === "navigation" && !item.panel.hidden
+    );
+    root.dataset.rightPanelOpen = String(rightOpen);
   }
 
   const localClient = createDatabaseClient((progress) => {
@@ -322,6 +329,27 @@ export function mountVoxelAtlas(
     el<HTMLButtonElement>("navigation-toggle"),
     (open) => setPanel("navigation", open)
   );
+
+  function updateLoadedBoundsLabel() {
+    if (!loaded) {
+      loadedBoundsLabel.textContent = "未加载区域";
+      return;
+    }
+    const isSliced =
+      renderHeightRange !== null &&
+      (renderHeightRange.minY > loaded.bounds.minY ||
+        renderHeightRange.maxY < loaded.bounds.maxY);
+    loadedBoundsLabel.textContent = isSliced
+      ? `${boundsLabel(loaded.bounds)} · 渲染 Y ${renderHeightRange!.minY}..${renderHeightRange!.maxY}`
+      : boundsLabel(loaded.bounds);
+  }
+
+  const heightSlider = createHeightSlider(el("height-slider"), (range) => {
+    renderHeightRange = range;
+    scene?.setHeightRange(range);
+    updateLoadedBoundsLabel();
+    renderFacts();
+  });
 
   for (const item of panels) {
     item.toggle.addEventListener("click", () => {
@@ -401,9 +429,11 @@ export function mountVoxelAtlas(
     setPanel("observation", false);
     if (previousScope) scene?.setData(emptyRegion(previousScope));
     loaded = null;
+    renderHeightRange = null;
+    heightSlider.setBounds(null);
     regionBusy = false;
     emptyView.hidden = false;
-    loadedBoundsLabel.textContent = "未加载区域";
+    updateLoadedBoundsLabel();
     regionStatsEl.innerHTML =
       '<span><b>—</b> 体素格</span><span><b>—</b> 非空气</span><span><b>—</b> 记录点</span><span class="va-stat-note">未知位置不会补成空气或方块</span>';
     showSelection(null);
@@ -634,9 +664,14 @@ export function mountVoxelAtlas(
       if (disposed || request !== generation) return;
       scene?.setData(result);
       loaded = result;
+      renderHeightRange = null;
+      heightSlider.setBounds({
+        minY: result.bounds.minY,
+        maxY: result.bounds.maxY,
+      });
       navigation?.setRegion(result);
       emptyView.hidden = true;
-      loadedBoundsLabel.textContent = boundsLabel(result.bounds);
+      updateLoadedBoundsLabel();
       regionStatsEl.replaceChildren();
       const values: [number, string][] = [
         [result.stats.observedCells, "体素格"],
@@ -677,6 +712,12 @@ export function mountVoxelAtlas(
   }
 
   function visibleFact(fact: FactMarker) {
+    if (
+      renderHeightRange !== null &&
+      (fact.pos.y < renderHeightRange.minY || fact.pos.y > renderHeightRange.maxY)
+    ) {
+      return false;
+    }
     if (fact.gone && !layerInputs.showGone.checked) return false;
     return {
       resource: layerInputs.showResources,
@@ -1024,6 +1065,7 @@ export function mountVoxelAtlas(
       root.removeEventListener("dragover", onDragOver);
       root.removeEventListener("drop", onDrop);
       navigation?.dispose();
+      heightSlider.dispose();
       localClient.dispose();
       scene?.dispose();
       map.dispose();
