@@ -613,4 +613,361 @@ describe("createSkillLayer", () => {
       await registry.close();
     }
   });
+
+  it("supports parameterized foreach derived skills with inline inputSchema and omitted mutationId/expectedRevision", async () => {
+    const materialStore = createInMemoryExecutionMaterialStore();
+    let registryRef: ReturnType<typeof createSkillRegistry> | null = null;
+    const lockedClosureValidator = createDeploymentLockedClosureValidator({
+      registry: () => registryRef!,
+      contracts: CONTRACTS,
+      namespaces: ["test"],
+    });
+    const registry = createSkillRegistry({
+      store: createMemoryRegistryStore(),
+      lockedClosureValidator,
+    });
+    registryRef = registry;
+    await registry.open();
+    try {
+      const base = definition();
+      await registry.registerBase(
+        {
+          definition: base,
+          providerRegistrationRevision: "1",
+          contract: { id: "test.exec", version: "1" },
+          implementation: {
+            implementationId: "test.work.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/work",
+          },
+          mutationId: "m-base-param",
+          expectedRevision: 0,
+        },
+        PROVIDER
+      );
+      const layer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore,
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        clock: () => 2_000,
+      });
+      const manage = layer.managementTools[0]!;
+      const toolCtx = {
+        sessionId: "ses_param_e2e",
+        turnId: "turn_1",
+        runId: "run_1",
+        toolCallId: "tc_1",
+        signal: new AbortController().signal,
+      };
+
+      // 1) Derive parameterized foreach skill omitting mutationId & expectedRevision.
+      const deriveRes = await manage.handler(
+        {
+          op: "derive",
+          payload: {
+            changeSummary: "Batch work over caller-supplied entries",
+            definition: {
+              kind: "derived",
+              namespace: "test",
+              skillId: "work_batch",
+              version: "1.0.0",
+              description: "Run work once per entry in entries.",
+              inputSchema: {
+                type: "object",
+                fields: {
+                  entries: {
+                    type: "array",
+                    maxItems: 8,
+                    items: {
+                      type: "object",
+                      fields: { value: { type: "string" } },
+                    },
+                  },
+                },
+              },
+              execution: {
+                type: "derived",
+                artifact: {
+                  id: "work_batch",
+                  version: "1.0.0",
+                  content: {
+                    format: "ludens.skill-ir",
+                    schemaVersion: 1,
+                    root: {
+                      type: "foreach",
+                      over: { type: "ref", source: "input", path: ["entries"] },
+                      itemAs: "entry",
+                      maxItems: 8,
+                      body: {
+                        type: "call",
+                        callId: "step_work",
+                        target: "work",
+                        inputs: {
+                          value: { type: "ref", source: "item", path: ["value"] },
+                        },
+                      },
+                    },
+                    outputs: {
+                      skill: { type: "literal", value: "work_batch" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        toolCtx
+      );
+      assert.equal(deriveRes.status, "completed", deriveRes.content);
+      const derivedRef = (
+        JSON.parse(deriveRes.content) as {
+          readonly outcome: {
+            readonly ref: {
+              readonly namespace: string;
+              readonly skillId: string;
+              readonly version: string;
+              readonly contentHash: string;
+            };
+          };
+        }
+      ).outcome.ref;
+
+      // 2) Validate omitting mutationId & expectedRevision.
+      const valRes = await manage.handler(
+        { op: "validate", payload: { ref: "work_batch" } },
+        toolCtx
+      );
+      assert.equal(valRes.status, "completed", valRes.content);
+      assert.equal(
+        (JSON.parse(valRes.content) as { readonly status: string }).status,
+        "passed",
+        valRes.content
+      );
+
+      // 3) Invalid caller input is rejected against inline inputSchema.
+      const env = {
+        actualGameVersion: { scheme: "test.semver", value: "1.0.0" },
+        environmentRevision: "env-1",
+        allowedNamespaces: ["test"],
+        bindings: [
+          {
+            implementationId: "test.work.impl",
+            implementationVersion: "1",
+            bindingKey: "test/base/work",
+            available: true,
+          },
+        ],
+        authorization: { grantRef: "grant-1", allowedNamespaces: ["test"] },
+        budget: {
+          budgetRef: "b",
+          maxClosureNodes: 8,
+          maxDepth: 4,
+          maxCalls: 8,
+          maxLoopIterations: 8,
+        },
+      };
+      const badResolved = await layer.resolver.resolve(
+        derivedRef,
+        { entries: [{ value: 123 }] },
+        env
+      );
+      assert.equal(badResolved.status, "invalid");
+      assert.equal(badResolved.code, "contract_mismatch");
+
+      // 4) Valid caller input resolves and executes foreach body twice.
+      const resolved = await layer.resolver.resolve(
+        derivedRef,
+        { entries: [{ value: "alpha" }, { value: "beta" }] },
+        env
+      );
+      assert.equal(resolved.status, "resolved");
+      const seenValues: string[] = [];
+      const l4 = createSkillExecutionRuntime({ store: materialStore, clock: () => 2_000 });
+      const execId = "exec_trial_work_batch";
+      const terminal = new Promise<void>((resolve) => {
+        const unsub = l4.subscribe((event) => {
+          if (
+            event.executionId === execId &&
+            (event.type === "completed" ||
+              event.type === "failed" ||
+              event.type === "cancelled")
+          ) {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      const material = createExecutionMaterial({
+        materialRef: "mat_trial_work_batch",
+        sessionId: "ses_param_e2e",
+        origin: {
+          sessionId: "ses_param_e2e",
+          turnId: "turn_1",
+          runId: "run_1",
+          toolCallId: "tc_trial",
+        },
+        binding: { portId: "p1", scopeId: "s1" },
+        description: resolved.description,
+        environment: {
+          adapterId: "test-adapter",
+          gameVersion: { scheme: "test.semver", value: "1.0.0" },
+          environmentRevision: "env-1",
+        },
+        clock: () => 2_000,
+      });
+      await materialStore.create(material);
+      await l4.start({
+        executionId: execId,
+        materialRef: material.materialRef,
+        adapter: {
+          binding: { portId: "p1", scopeId: "s1" },
+          async getEnvironment() {
+            return {
+              adapterId: "test-adapter",
+              gameVersion: { scheme: "test.semver", value: "1.0.0" },
+              environmentRevision: "env-1",
+            };
+          },
+          async getBaseImplementation(identity) {
+            let opSeq = 0;
+            return {
+              identity,
+              async invoke(request) {
+                opSeq += 1;
+                const val = String((request.inputs as { value?: string }).value);
+                seenValues.push(val);
+                return {
+                  operationId: `op_batch_${opSeq}`,
+                  status: "completed",
+                  output: { value: `${val}!` },
+                  observedAt: 2_000,
+                  evidence: [
+                    {
+                      ref: `ev:batch:${opSeq}`,
+                      kind: "test",
+                      summary: "worked",
+                      observedAt: 2_000,
+                    },
+                  ],
+                  consumedEffects: [],
+                  effectsKnown: true,
+                  summary: "worked",
+                };
+              },
+            };
+          },
+        },
+        grantAuthority: {
+          async check() {
+            return {
+              allowed: true as const,
+              grantRef: "grant-1",
+              allowedNamespaces: ["test"],
+            };
+          },
+        },
+      });
+      await terminal;
+      await l4.shutdown();
+      assert.deepEqual(seenValues, ["alpha", "beta"]);
+
+      // 5) Record trial & publish omitting mutationId & expectedRevision.
+      const trialRes = await manage.handler(
+        { op: "record_trial", payload: { ref: "work_batch", executionId: execId } },
+        toolCtx
+      );
+      assert.equal(trialRes.status, "completed", trialRes.content);
+      const trialParsed = JSON.parse(trialRes.content) as {
+        readonly recorded: boolean;
+        readonly outcome: string;
+      };
+      assert.equal(trialParsed.recorded, true);
+      assert.equal(trialParsed.outcome, "observed");
+
+      const pubRes = await manage.handler(
+        { op: "publish", payload: { ref: "work_batch" } },
+        toolCtx
+      );
+      assert.equal(pubRes.status, "completed", pubRes.content);
+
+      // 6) Discovery & capabilityProvider project the inline inputSchema signature & inputContract section.
+      const service = createResourceService({
+        access: { sessionId: "ses_param_e2e", principalKey: "agent-1" },
+        view: () => ({
+          generation: 1,
+          providers: [layer.capabilityProvider],
+          info: {
+            generation: 1,
+            sessionId: "ses_param_e2e",
+            providerIds: [layer.capabilityProvider.id],
+            toolNames: [],
+            catalogRevision: "2",
+          },
+        }),
+      });
+      const call = service.createCallContext();
+      const listed = await service.listCapabilities({ limit: 10 }, call);
+      const batchItem = listed.items.find((entry) => entry.name === "work_batch");
+      assert.ok(batchItem !== undefined);
+      assert.match(batchItem.signature ?? "", /work_batch\(entries:/);
+      const read = await service.read(
+        {
+          ref: {
+            providerId: layer.capabilityProvider.id,
+            documentId: encodeSkillDocumentId(derivedRef),
+            version: derivedRef.version,
+            contentHash: derivedRef.contentHash,
+            section: "inputContract",
+          },
+          mode: "exact",
+        },
+        call
+      );
+      assert.ok(read !== null);
+      assert.match(read.entry.content, /entries/);
+
+      // 7) Negative: non-object inline inputSchema is rejected fail-closed at derive time.
+      const badDerive = await manage.handler(
+        {
+          op: "derive",
+          payload: {
+            changeSummary: "Bad non-object input schema",
+            definition: {
+              kind: "derived",
+              namespace: "test",
+              skillId: "work_bad_schema",
+              version: "1.0.0",
+              description: "Invalid schema test.",
+              inputSchema: { type: "string" },
+              execution: {
+                type: "derived",
+                artifact: {
+                  id: "work_bad_schema",
+                  version: "1.0.0",
+                  content: {
+                    format: "ludens.skill-ir",
+                    schemaVersion: 1,
+                    root: {
+                      type: "call",
+                      callId: "s1",
+                      target: "work",
+                      inputs: { value: { type: "literal", value: "ok" } },
+                    },
+                    outputs: { skill: { type: "literal", value: "work_bad_schema" } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        toolCtx
+      );
+      assert.equal(badDerive.status, "failed", badDerive.content);
+      assert.match(badDerive.content, /schema-1 Skill IR/i);
+    } finally {
+      await registry.close();
+    }
+  });
 });

@@ -289,6 +289,188 @@ describe("learning detectors", () => {
     assert.equal(signals.length, 1);
   });
 
+  it("detects cross-run single-skill batching and multi-skill cycles across varying inputs", () => {
+    // 1) Cross-run single-skill batching: 4 consecutive distinct runs within 5 min
+    const batchDetector = createRepeatedSuccessSequenceDetector();
+    const batchSignals: LearningSignal[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      batchSignals.push(
+        ...feedRun(batchDetector, {
+          runId: `batch-${i}`,
+          at: i * 30_000,
+          signature: `slot-${i}`,
+          refs: [REF_A],
+        })
+      );
+    }
+    assert.equal(batchSignals.length, 1);
+    assert.equal(batchSignals[0]!.kind, "repeated_success_sequence");
+    assert.equal(batchSignals[0]!.facts.pattern, "single_skill_batch");
+    assert.equal(batchSignals[0]!.facts.repetitions, 4);
+    assert.equal(batchSignals[0]!.evidenceRefs.length, 4);
+
+    // Negative: >5 min gap or failure breaks cross-run batching
+    const spacedDetector = createRepeatedSuccessSequenceDetector();
+    const spacedSignals: LearningSignal[] = [];
+    for (let i = 1; i <= 4; i += 1) {
+      spacedSignals.push(
+        ...feedRun(spacedDetector, {
+          runId: `spaced-${i}`,
+          at: i * 3 * MINUTE,
+          signature: `slot-${i}`,
+          refs: [REF_A],
+        })
+      );
+    }
+    assert.deepEqual(spacedSignals, []);
+
+    // 2) Cross-run 2-step multi-skill cycle across 6 distinct single-step runs with varying inputs
+    const cycleDetector = createRepeatedSuccessSequenceDetector();
+    const cycleSignals: LearningSignal[] = [];
+    const sequence = [REF_A, REF_B, REF_A, REF_B, REF_A, REF_B];
+    for (const [idx, ref] of sequence.entries()) {
+      cycleSignals.push(
+        ...feedRun(cycleDetector, {
+          runId: `cycle-${idx + 1}`,
+          at: idx * MINUTE,
+          signature: `coord-${idx}`,
+          refs: [ref],
+        })
+      );
+    }
+    assert.equal(cycleSignals.length, 1);
+    assert.equal(cycleSignals[0]!.kind, "repeated_success_sequence");
+    assert.equal(cycleSignals[0]!.facts.pattern, "cross_run_cycle");
+    assert.equal(cycleSignals[0]!.facts.sequenceLength, 2);
+    assert.equal(cycleSignals[0]!.facts.repetitions, 3);
+    assert.deepEqual(cycleSignals[0]!.relatedSkills, [REF_A, REF_B]);
+
+    // 3) Snapshot/restore preserves cross-run history and accepts legacy snapshots without recentExecutions
+    const partial = createRepeatedSuccessSequenceDetector();
+    for (let i = 1; i <= 3; i += 1) {
+      feedRun(partial, {
+        runId: `p-${i}`,
+        at: i * 20_000,
+        signature: `sig-${i}`,
+        refs: [REF_A],
+      });
+    }
+    const restored = createRepeatedSuccessSequenceDetector();
+    restored.restore!(partial.snapshot!());
+    const afterRestore = feedRun(restored, {
+      runId: "p-4",
+      at: 4 * 20_000,
+      signature: "sig-4",
+      refs: [REF_A],
+    });
+    assert.equal(afterRestore.length, 1);
+
+    const legacy = createRepeatedSuccessSequenceDetector();
+    legacy.restore!({ runId: null, steps: [], broken: false, window: [] });
+    assert.deepEqual(
+      feedRun(legacy, { runId: "leg-1", at: 0, signature: "s", refs: [REF_A] }),
+      []
+    );
+
+    // 3-step cross-run cycle: A, B, C repeated 3 times across 9 distinct runs.
+    const cycle3 = createRepeatedSuccessSequenceDetector();
+    const refC: SkillRef = {
+      ...REF_A,
+      skillId: "c",
+      contentHash: `sha256:${"c".repeat(64)}`,
+    };
+    const cycle3Refs = [REF_A, REF_B, refC];
+    let cycle3Signals: readonly LearningSignal[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      cycle3Signals = feedRun(cycle3, {
+        runId: `c3-${i}`,
+        at: i * 10_000,
+        signature: `sig-${i}`,
+        refs: [cycle3Refs[i % 3]!],
+      });
+    }
+    assert.equal(cycle3Signals.length, 1);
+    assert.equal(cycle3Signals[0]!.facts.pattern, "cross_run_cycle");
+    assert.equal(cycle3Signals[0]!.facts.sequenceLength, 3);
+
+    // Failed or worldChanged:false execution resets the cross-run streak.
+    const resetDet = createRepeatedSuccessSequenceDetector();
+    for (let i = 1; i <= 3; i += 1) {
+      feedRun(resetDet, { runId: `rs-${i}`, at: i * 10_000, signature: `s-${i}`, refs: [REF_A] });
+    }
+    resetDet.onFact(
+      executionFact(40_000, {
+        executionId: "rs-noop",
+        runId: "rs-4",
+        skillRef: REF_A,
+        inputSignature: "s-4",
+        worldChanged: false,
+      }),
+      context(40_000)
+    );
+    assert.deepEqual(
+      feedRun(resetDet, { runId: "rs-5", at: 50_000, signature: "s-5", refs: [REF_A] }),
+      []
+    );
+
+    // Multi-step within-run executions do not trigger cross_run_cycle (distinct runIds check).
+    const sameRunDet = createRepeatedSuccessSequenceDetector();
+    let multiStepSignals: readonly LearningSignal[] = [];
+    for (let r = 1; r <= 3; r += 1) {
+      multiStepSignals = feedRun(sameRunDet, {
+        runId: `mr-${r}`,
+        at: r * 10_000,
+        signature: `var-${r}`,
+        refs: [REF_A, REF_B],
+      });
+    }
+    assert.equal(
+      multiStepSignals.some((s) => s.facts.pattern === "cross_run_cycle"),
+      false
+    );
+
+    // Invalid recentExecutions snapshot fails closed on restore.
+    const badRestore = createRepeatedSuccessSequenceDetector();
+    assert.throws(() =>
+      badRestore.restore!({
+        runId: null,
+        steps: [],
+        broken: false,
+        window: [],
+        recentExecutions: "not-an-array",
+      })
+    );
+    assert.throws(() =>
+      badRestore.restore!({
+        runId: null,
+        steps: [],
+        broken: false,
+        window: [],
+        recentExecutions: [
+          { skillRef: REF_A, skillKey: "k", executionId: "", runId: "r1", at: 1 },
+        ],
+      })
+    );
+
+    // Restoring oversized recentExecutions clamps to bounded history.
+    const bounded = createRepeatedSuccessSequenceDetector();
+    bounded.restore!({
+      runId: null,
+      steps: [],
+      broken: false,
+      window: [],
+      recentExecutions: Array.from({ length: 100 }, (_, i) => ({
+        skillRef: REF_A,
+        skillKey: "game.alpha/a@1.0.0",
+        executionId: `e-${i}`,
+        runId: `r-${i}`,
+        at: i * 1_000,
+      })),
+    });
+    const snap = bounded.snapshot!() as { recentExecutions: unknown[] };
+    assert.ok(snap.recentExecutions.length <= 24);
+  });
+
   it("detects recurring failures and excludes cancelled or invalid inputs", () => {
     const detector = createRecurringFailureDetector();
     assert.deepEqual(failure(detector, { executionId: "e1", at: 0 }), []);

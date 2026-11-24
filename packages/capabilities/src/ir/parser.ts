@@ -32,6 +32,7 @@ import {
   SkillValidationFailure,
   failure,
 } from "@ludens/capabilities/validation/diagnostics";
+import { readSkillDataSchema } from "@ludens/capabilities/validation/contracts";
 
 const MAX_PATH_SEGMENT_CHARS = 200;
 const MAX_PATH_SEGMENTS = 16;
@@ -544,7 +545,11 @@ function parseDocument(
   limits: ResolvedSkillIrLimits,
 ): SkillIrParseResult {
   const object = readRecord(value, "ir");
-  assertKnownKeys(object, ["format", "schemaVersion", "root", "outputs"], "ir");
+  assertKnownKeys(
+    object,
+    ["format", "schemaVersion", "inputSchema", "root", "outputs"],
+    "ir",
+  );
   if (object.format !== SKILL_IR_FORMAT) {
     throw failure(
       "unsupported_ir_format",
@@ -558,6 +563,21 @@ function parseDocument(
       "ir.schemaVersion",
       `must be ${SKILL_IR_SCHEMA_VERSION}`,
     );
+  }
+  let inputSchema: SkillIrDocument["inputSchema"];
+  if (object.inputSchema !== undefined) {
+    const parsedSchema = readSkillDataSchema(
+      object.inputSchema,
+      "ir.inputSchema",
+    );
+    if (parsedSchema.type !== "object") {
+      throw failure(
+        "invalid_ir",
+        "ir.inputSchema.type",
+        'must be "object"',
+      );
+    }
+    inputSchema = parsedSchema;
   }
   const state: ParseState = {
     limits,
@@ -585,6 +605,7 @@ function parseDocument(
   const document: SkillIrDocument = deepFreeze({
     format: SKILL_IR_FORMAT,
     schemaVersion: SKILL_IR_SCHEMA_VERSION,
+    ...(inputSchema === undefined ? {} : { inputSchema }),
     root,
     outputs: parsedOutputs,
   });

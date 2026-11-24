@@ -6,6 +6,8 @@
  * starts a trial, and never changes a default pointer implicitly.
  */
 
+import { randomUUID } from "node:crypto";
+
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   analyzeSkillConflicts,
@@ -105,6 +107,8 @@ export interface SkillManagementToolOptions {
     readonly scheme: string;
     readonly value: string;
   };
+  /** Optional composition-supplied hint pointing callers to the Skill authoring guide. */
+  readonly authoringGuideHint?: string;
 }
 
 const MAX_CONTENT_CHARS = 8_000;
@@ -308,16 +312,26 @@ async function normalizeDerivedPayload(
       }
     }
     if (parsedDoc !== null && parsedDoc.root !== undefined) {
+      if (def.inputSchema !== undefined && parsedDoc.inputSchema !== undefined) {
+        throw new ExecutionError(
+          "invalid_input",
+          "Specify inputSchema in either execution.artifact.content.inputSchema or definition.inputSchema, not both.",
+        );
+      }
       const resolvedRoot = await resolveIrNodeTargets(
         parsedDoc.root,
         options.resolveSkillName,
         collectedTargets,
       );
+      const mergedDoc =
+        def.inputSchema !== undefined
+          ? { ...parsedDoc, inputSchema: def.inputSchema, root: resolvedRoot }
+          : { ...parsedDoc, root: resolvedRoot };
       execution = {
         ...execution,
         artifact: {
           ...execution.artifact,
-          content: JSON.stringify({ ...parsedDoc, root: resolvedRoot }),
+          content: JSON.stringify(mergedDoc),
         },
       };
     }
@@ -373,10 +387,11 @@ async function normalizeDerivedPayload(
           value: options.defaultGameVersion.value,
         };
 
+  const { inputSchema: _hoistedInputSchema, ...restDef } = def;
   return {
     ...payload,
     definition: {
-      ...def,
+      ...restDef,
       ...(def.inputContract === undefined && defaultContract !== undefined
         ? { inputContract: defaultContract }
         : {}),
@@ -392,6 +407,77 @@ async function normalizeDerivedPayload(
       ...(lineage === undefined ? {} : { lineage }),
     },
   };
+}
+
+function ensureMutationId(
+  payload: Record<string, unknown>,
+  operation: SkillManageOperation,
+): string {
+  if (payload.mutationId === undefined) {
+    return `auto_${operation}_${randomUUID().slice(0, 8)}`;
+  }
+  if (
+    typeof payload.mutationId !== "string" ||
+    payload.mutationId.trim().length === 0
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      "mutationId must be a non-empty string when provided",
+    );
+  }
+  return payload.mutationId;
+}
+
+async function resolveExpectedRevisionForRef(
+  options: SkillManagementToolOptions,
+  payload: Record<string, unknown>,
+  ref: SkillRef,
+  context: RegistryContext,
+): Promise<number> {
+  if (payload.expectedRevision !== undefined) {
+    return payload.expectedRevision as number;
+  }
+  const view = await options.registry.getExact(ref, context);
+  return view.aggregateRevision;
+}
+
+async function resolveExpectedRevisionForDerivation(
+  options: SkillManagementToolOptions,
+  namespace: unknown,
+  skillId: unknown,
+  explicitRevision: unknown,
+): Promise<number> {
+  if (explicitRevision !== undefined) {
+    return explicitRevision as number;
+  }
+  if (
+    typeof namespace !== "string" ||
+    namespace.trim().length === 0 ||
+    typeof skillId !== "string" ||
+    skillId.trim().length === 0
+  ) {
+    return 0;
+  }
+  const summaries = await options.registry.listAuthorized(
+    { namespaces: [namespace], includeCandidates: true },
+    options.contexts.candidate,
+  );
+  const match = summaries.find(
+    (entry) => entry.namespace === namespace && entry.skillId === skillId,
+  );
+  if (match === undefined) {
+    return 0;
+  }
+  const view = await options.registry.getExact(
+    {
+      namespace: match.namespace,
+      skillId: match.skillId,
+      version: match.version,
+      contentHash: match.contentHash,
+    },
+    options.contexts.candidate,
+  );
+  return view.aggregateRevision;
 }
 
 function mutatedRefOf(value: unknown): SkillRef | undefined {
@@ -452,9 +538,23 @@ async function runOperation(
       });
     case "derive": {
       const normalized = await normalizeDerivedPayload(payload, options);
+      const mutationId = ensureMutationId(normalized, operation);
+      const def = isPlainRecord(normalized.definition)
+        ? normalized.definition
+        : undefined;
+      const expectedRevision = await resolveExpectedRevisionForDerivation(
+        options,
+        def?.namespace,
+        def?.skillId,
+        normalized.expectedRevision,
+      );
       const result = await createDerivedCandidate(
         options.registry,
-        normalized as unknown as DerivationRequest,
+        {
+          ...normalized,
+          mutationId,
+          expectedRevision,
+        } as unknown as DerivationRequest,
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
@@ -463,9 +563,23 @@ async function runOperation(
     }
     case "revise": {
       const normalized = await normalizeDerivedPayload(payload, options);
+      const mutationId = ensureMutationId(normalized, operation);
+      const def = isPlainRecord(normalized.definition)
+        ? normalized.definition
+        : undefined;
+      const expectedRevision = await resolveExpectedRevisionForDerivation(
+        options,
+        normalized.namespace ?? def?.namespace,
+        normalized.skillId ?? def?.skillId,
+        normalized.expectedRevision,
+      );
       const result = await reviseDerivedCandidate(
         options.registry,
-        normalized as unknown as CandidateRevisionRequest,
+        {
+          ...normalized,
+          mutationId,
+          expectedRevision,
+        } as unknown as CandidateRevisionRequest,
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
@@ -478,6 +592,13 @@ async function runOperation(
         "payload.ref",
         options.resolveSkillName,
       );
+      const mutationId = ensureMutationId(payload, operation);
+      const expectedRevision = await resolveExpectedRevisionForRef(
+        options,
+        payload,
+        ref,
+        options.contexts.evidence,
+      );
       return recordCandidateValidation(
         options.registry,
         options.validator,
@@ -486,6 +607,8 @@ async function runOperation(
             readonly mutationId: string;
             readonly expectedRevision: number;
           }),
+          mutationId,
+          expectedRevision,
           ref,
         },
         options.contexts.evidence,
@@ -497,6 +620,22 @@ async function runOperation(
         "payload.ref",
         options.resolveSkillName,
       );
+      const mutationId = ensureMutationId(payload, operation);
+      const expectedRevision =
+        payload.expectedRevision !== undefined
+          ? (payload.expectedRevision as number)
+          : typeof payload.executionId === "string" &&
+              payload.executionId.length > 0 &&
+              (await options.materialStore.findByExecutionId(
+                payload.executionId,
+              )) !== null
+            ? await resolveExpectedRevisionForRef(
+                options,
+                payload,
+                ref,
+                options.contexts.evidence,
+              )
+            : 0;
       const recorder = createSkillEvidenceRecorder({
         registry: options.registry,
         materialStore: options.materialStore,
@@ -505,6 +644,8 @@ async function runOperation(
       return recorder.recordTrial(
         {
           ...(payload as unknown as RecordTrialFromExecutionInput),
+          mutationId,
+          expectedRevision,
           ref,
           sessionId: trustedSessionId,
           binding: undefined,
@@ -518,6 +659,22 @@ async function runOperation(
         "payload.ref",
         options.resolveSkillName,
       );
+      const mutationId = ensureMutationId(payload, operation);
+      const expectedRevision =
+        payload.expectedRevision !== undefined
+          ? (payload.expectedRevision as number)
+          : typeof payload.executionId === "string" &&
+              payload.executionId.length > 0 &&
+              (await options.materialStore.findByExecutionId(
+                payload.executionId,
+              )) !== null
+            ? await resolveExpectedRevisionForRef(
+                options,
+                payload,
+                ref,
+                options.contexts.evidence,
+              )
+            : 0;
       const recorder = createSkillEvidenceRecorder({
         registry: options.registry,
         materialStore: options.materialStore,
@@ -526,6 +683,8 @@ async function runOperation(
       return recorder.recordUsage(
         {
           ...(payload as unknown as RecordUsageFromExecutionInput),
+          mutationId,
+          expectedRevision,
           ref,
           sessionId: trustedSessionId,
           binding: undefined,
@@ -534,23 +693,69 @@ async function runOperation(
       );
     }
     case "publish": {
-      let publishPayload: Record<string, unknown> = payload;
+      const mutationId = ensureMutationId(payload, operation);
+      let publishPayload: Record<string, unknown> = {
+        ...payload,
+        mutationId,
+      };
+      let resolvedRefForRevision: SkillRef | undefined;
+      let revisionLookupContext: RegistryContext = options.contexts.publish;
       if (isPlainRecord(payload.target) && payload.target.type === "base") {
         const baseRef = await resolveSkillRefValue(
           payload.target.ref,
           "payload.target.ref",
           options.resolveSkillName,
         );
+        resolvedRefForRevision = baseRef;
+        revisionLookupContext = options.contexts.publish;
         publishPayload = {
-          ...payload,
+          ...publishPayload,
           target: { ...payload.target, ref: baseRef },
         };
+      } else if (
+        isPlainRecord(payload.target) &&
+        payload.target.type === "candidate" &&
+        publishPayload.expectedRevision === undefined &&
+        typeof payload.target.namespace === "string" &&
+        payload.target.namespace.trim().length > 0 &&
+        typeof payload.target.skillId === "string" &&
+        payload.target.skillId.trim().length > 0 &&
+        typeof payload.target.candidateRevision === "number" &&
+        Number.isInteger(payload.target.candidateRevision) &&
+        payload.target.candidateRevision >= 1
+      ) {
+        const candidateTarget = payload.target;
+        // Candidate metadata requires candidate-read visibility; use contexts.candidate.
+        const summaries = await options.registry.listAuthorized(
+          {
+            namespaces: [candidateTarget.namespace as string],
+            includeCandidates: true,
+          },
+          options.contexts.candidate,
+        );
+        const match = summaries.find(
+          (summary) =>
+            summary.namespace === candidateTarget.namespace &&
+            summary.skillId === candidateTarget.skillId &&
+            summary.candidateRevision === candidateTarget.candidateRevision,
+        );
+        if (match !== undefined) {
+          resolvedRefForRevision = {
+            namespace: match.namespace,
+            skillId: match.skillId,
+            version: match.version,
+            contentHash: match.contentHash,
+          };
+          revisionLookupContext = options.contexts.candidate;
+        }
       } else if (payload.target === undefined && payload.ref !== undefined) {
         const resolvedRef = await resolveSkillRefValue(
           payload.ref,
           "payload.ref",
           options.resolveSkillName,
         );
+        resolvedRefForRevision = resolvedRef;
+        // Candidate lookup requires candidate-read visibility; use contexts.candidate.
         const summaries = await options.registry.listAuthorized(
           { namespaces: [resolvedRef.namespace], includeCandidates: true },
           options.contexts.candidate,
@@ -563,6 +768,10 @@ async function runOperation(
             summary.contentHash === resolvedRef.contentHash &&
             summary.candidateRevision !== undefined,
         );
+        revisionLookupContext =
+          candidateMatch !== undefined
+            ? options.contexts.candidate
+            : options.contexts.publish;
         const target =
           candidateMatch?.candidateRevision !== undefined
             ? {
@@ -572,8 +781,22 @@ async function runOperation(
                 candidateRevision: candidateMatch.candidateRevision,
               }
             : { type: "base" as const, ref: resolvedRef };
-        const { ref: _ignoredRef, ...rest } = payload;
+        const { ref: _ignoredRef, ...rest } = publishPayload;
         publishPayload = { ...rest, target };
+      }
+      if (
+        publishPayload.expectedRevision === undefined &&
+        resolvedRefForRevision !== undefined
+      ) {
+        publishPayload = {
+          ...publishPayload,
+          expectedRevision: await resolveExpectedRevisionForRef(
+            options,
+            publishPayload,
+            resolvedRefForRevision,
+            revisionLookupContext,
+          ),
+        };
       }
       const result = await options.registry.publish(
         publishPayload as unknown as PublishInput,
@@ -591,7 +814,19 @@ async function runOperation(
         "payload.ref",
         options.resolveSkillName,
       );
-      const input = { ...(payload as unknown as ReleaseLifecycleInput), ref };
+      const mutationId = ensureMutationId(payload, operation);
+      const expectedRevision = await resolveExpectedRevisionForRef(
+        options,
+        payload,
+        ref,
+        options.contexts.lifecycle,
+      );
+      const input = {
+        ...(payload as unknown as ReleaseLifecycleInput),
+        mutationId,
+        expectedRevision,
+        ref,
+      };
       if (operation === "deprecate") {
         return options.registry.deprecate(input, options.contexts.lifecycle);
       }
@@ -613,10 +848,15 @@ async function runOperation(
 export function createSkillManagementTools(
   options: SkillManagementToolOptions,
 ): RegisteredTool[] {
+  const guideSuffix =
+    options.authoringGuideHint !== undefined &&
+    options.authoringGuideHint.trim().length > 0
+      ? ` ${options.authoringGuideHint.trim()}`
+      : "";
   const tool: RegisteredTool = {
     name: SKILL_MANAGE_TOOL_NAME,
     description:
-      "Perform exactly one Skill asset operation selected by the Agent: inspect, conflict analysis, comparison, derive/revise candidate, validate, record trial/usage evidence from a real execution, publish, lifecycle, or publish/retirement assessment. It never chains steps or chooses strategy. When metadata.truncated is true, content is a JSON envelope {truncated, preview}, not the operation result.",
+      `Author, validate, trial-record, publish, inspect, or retire reusable derived Skills (one op per call; never chains steps). Supports parameterized derived Skills via IR \`inputSchema\` + \`foreach\`/\`if\`/\`repeat\`/\`sequence\`. Core lifecycle: \`derive\` ({changeSummary, definition:{kind:'derived', namespace, skillId, version, description, inputSchema?, execution:{type:'derived', artifact:{id, version, content:{format:'ludens.skill-ir', schemaVersion:1, inputSchema?, root, outputs:{skill:{type:'literal', value:skillId}}}}}}}) -> \`validate\` ({ref}) -> \`skill__execute\` trial -> \`record_trial\` ({ref, executionId}) -> \`publish\` ({ref}). Readable skill names (\`domain.action\`) are accepted for \`ref\` and IR call \`target\`; \`mutationId\` and \`expectedRevision\` are optional (auto-resolved when omitted).${guideSuffix} When metadata.truncated is true, content is a JSON envelope {truncated, preview}.`,
     parameters: {
       type: "object",
       properties: {
@@ -628,7 +868,7 @@ export function createSkillManagementTools(
         payload: {
           type: "object",
           description:
-            "Operation-specific exact payload. All ids are exact SkillRefs; permissions and actor identity are supplied by trusted composition.",
+            "Operation payload. Accepts readable skill names or exact SkillRefs for `ref` and IR call targets; `mutationId` and `expectedRevision` may be omitted for automatic resolution. Examples: inspect `{ref}`, derive `{changeSummary, definition}`, validate `{ref}`, record_trial `{ref, executionId}`, publish `{ref}`.",
         },
       },
       required: ["op", "payload"],

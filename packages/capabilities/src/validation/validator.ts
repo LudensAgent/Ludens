@@ -504,9 +504,14 @@ function validateDefinition(
     }
   }
 
+  const effectiveInputContract = applyInlineInputSchema(
+    contracts.input,
+    parsed.document.inputSchema,
+  );
+
   validateIrDocument({
     document: parsed.document,
-    input: contracts.input.input,
+    input: effectiveInputContract.input,
     output: contracts.output.output,
     callContracts,
   });
@@ -518,10 +523,21 @@ function validateDefinition(
     maxDepth: parsed.maxDepth,
     callSites: parsed.callSites,
     directDependencyRefs: definition.dependencyRefs,
-    inputContract: contracts.input,
+    inputContract: effectiveInputContract,
     outputContract: contracts.output,
     callContracts,
   };
+}
+
+function applyInlineInputSchema(
+  base: ContractDefinition,
+  inlineSchema: Extract<SkillDataSchema, { readonly type: "object" }> | undefined,
+): ContractDefinition {
+  if (inlineSchema === undefined) {
+    return base;
+  }
+  const { inputConstraints: _droppedConstraints, ...rest } = base;
+  return { ...rest, input: inlineSchema };
 }
 
 export function createSkillValidator(
@@ -630,11 +646,33 @@ export function createSkillValidator(
                 "call target resolved to a different identity",
               );
             }
-            const targetInput = await resolveContract(
+            const baseTargetInput = await resolveContract(
               options.contractResolver,
               targetView.definition.inputContract,
               "call.target.inputContract",
             );
+            let targetInput = baseTargetInput;
+            if (
+              targetView.definition.kind === "derived" &&
+              targetView.definition.execution.type === "derived"
+            ) {
+              const targetIr = parseSkillIr(
+                targetView.definition.execution.artifact.content,
+                limits.ir,
+              );
+              if (!targetIr.ok) {
+                const first = targetIr.diagnostics[0]!;
+                throw new SkillValidationFailure(
+                  first.code,
+                  first.path,
+                  first.message,
+                );
+              }
+              targetInput = applyInlineInputSchema(
+                baseTargetInput,
+                targetIr.document.inputSchema,
+              );
+            }
             const targetOutput = await resolveContract(
               options.contractResolver,
               targetView.definition.outputContract,

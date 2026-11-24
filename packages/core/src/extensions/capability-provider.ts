@@ -17,6 +17,7 @@ import {
   readContractDefinition,
   type ContractDefinition,
   type ContractResolver,
+  type SkillDataSchema,
 } from "@ludens/capabilities/validation/contracts";
 import {
   describeDataSchema,
@@ -858,10 +859,14 @@ export function createSkillCapabilityProvider(
   const signatureOf = async (
     ref: SkillRef,
     inputContract: ContractRef | undefined,
+    inlineInputSchema?: SkillDataSchema,
   ): Promise<string | undefined> => {
     const resolver = resolved.contractResolver;
     if (resolver === undefined || inputContract === undefined) {
       return undefined;
+    }
+    if (inlineInputSchema !== undefined) {
+      return signatureText(ref.skillId, describeSignature(inlineInputSchema));
     }
     const key = `${inputContract.id}@${inputContract.version}`;
     let params = signatureParams.get(key);
@@ -922,7 +927,14 @@ export function createSkillCapabilityProvider(
           `input contract ${contractRef.id}@${contractRef.version} is unavailable`,
         );
       }
-      contract = readContractDefinition(value, contractRef);
+      const resolvedContract = readContractDefinition(value, contractRef);
+      if (document.inlineInputSchema !== undefined) {
+        const { inputConstraints: _droppedConstraints, ...rest } =
+          resolvedContract;
+        contract = { ...rest, input: document.inlineInputSchema };
+      } else {
+        contract = resolvedContract;
+      }
     } catch (error) {
       if (call.signal.aborted) {
         throw new ExtensionError(
@@ -1110,7 +1122,9 @@ export function createSkillCapabilityProvider(
       // Skill and the page is already bounded. A late abort is re-checked
       // before any descriptor is returned.
       const signatures = await Promise.all(
-        page.items.map((item) => signatureOf(item.ref, item.inputContract)),
+        page.items.map((item) =>
+          signatureOf(item.ref, item.inputContract, item.inlineInputSchema),
+        ),
       );
       ensureNotCancelled(call);
 
@@ -1229,6 +1243,7 @@ export function createSkillCapabilityProvider(
       const signature = await signatureOf(
         document.ref,
         document.inputContract,
+        document.inlineInputSchema,
       );
       ensureNotCancelled(call);
       const entry: ContextEntry = {

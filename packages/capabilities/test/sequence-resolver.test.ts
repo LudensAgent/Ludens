@@ -10,8 +10,10 @@ import {
 import {
   agentContext,
   assertResolved,
+  contractRef,
   createClosureFixture,
   expectFailure,
+  refOf,
   trustedBudget,
   trustedEnv,
 } from "./closure-helpers.ts";
@@ -321,5 +323,99 @@ test("resolver enforces namespace and budget for every sequence step", async (t)
     "denied",
     "budget_exceeded",
     "budget"
+  );
+});
+
+test("resolver enforces inline inputSchema on derived steps in resolveSequence", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  const inlineDef = {
+    kind: "derived" as const,
+    namespace: "fixture.game",
+    skillId: "seq-inline",
+    version: "1.0.0",
+    gameVersionRequirement: {
+      type: "exact" as const,
+      scheme: "fixture-build",
+      value: "r1",
+    },
+    description: "Derived skill with inline inputSchema for sequence test.",
+    inputContract: contractRef("fixture.base.input"),
+    outputContract: contractRef("fixture.base.output"),
+    execution: {
+      type: "derived" as const,
+      artifact: {
+        id: "seq-inline-ir",
+        version: "1",
+        content: JSON.stringify({
+          format: "ludens.skill-ir",
+          schemaVersion: 1,
+          inputSchema: {
+            type: "object",
+            fields: {
+              label: { type: "string" },
+            },
+            additional: false,
+          },
+          root: {
+            type: "call",
+            callId: "c1",
+            target: fixture.refs.base,
+            inputs: {
+              target: { type: "ref", source: "input", path: ["label"] },
+            },
+          },
+          outputs: {
+            result: { type: "ref", source: "call", callId: "c1", path: ["result"] },
+          },
+        }),
+      },
+    },
+    dependencyRefs: [fixture.refs.base],
+    lineage: { relation: "derived-from" as const, sources: [fixture.refs.base] },
+  };
+  const inlineRef = refOf(inlineDef);
+  await fixture.registry.createCandidate(
+    {
+      definition: inlineDef,
+      changeSummary: "inline schema for sequence",
+      mutationId: "m-seq-inline",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+  const resolver = resolverFor(fixture);
+  const okRes = await resolver.resolveSequence(
+    {
+      planId: "p-inline-ok",
+      steps: [
+        {
+          callId: "s1",
+          ref: inlineRef,
+          inputs: { label: { type: "literal", value: "oak" } },
+        },
+      ],
+    },
+    trustedEnv(),
+  );
+  assertResolved(okRes, "inline schema sequence valid");
+
+  expectFailure(
+    await resolver.resolveSequence(
+      {
+        planId: "p-inline-bad",
+        steps: [
+          {
+            callId: "s1",
+            ref: inlineRef,
+            inputs: { label: { type: "literal", value: 123 } },
+          },
+        ],
+      },
+      trustedEnv(),
+    ),
+    "invalid",
+    "contract_mismatch",
+    "inline schema sequence rejects invalid input type",
   );
 });
