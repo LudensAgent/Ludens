@@ -341,23 +341,21 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
     const history = state.recentExecutions;
     const signals: LearningSignal[] = [];
 
-    // Pattern 1: >=4 consecutive distinct runs invoking the same skill within 5 min
-    // (e.g., fragmented single-slot inventory tossing or repeated one-off actions).
+    // Pattern 1: >=4 consecutive completed world-changing calls of the same
+    // skill within 5 min (across distinct runs or within one multi-step run,
+    // e.g., fragmented single-slot inventory tossing or repeated one-off edits).
     if (history.length >= CROSS_RUN_BATCH_REPEATS) {
       const last = history[history.length - 1]!;
-      let runCount = 0;
-      const runIds = new Set<string>();
+      let count = 0;
       const matched: CrossRunExecutionEntry[] = [];
       for (let idx = history.length - 1; idx >= 0; idx -= 1) {
         const entry = history[idx]!;
         if (entry.skillKey !== last.skillKey) break;
         if (last.at - entry.at > CROSS_RUN_BATCH_WINDOW_MS) break;
-        if (runIds.has(entry.runId)) break;
-        runIds.add(entry.runId);
         matched.unshift(entry);
-        runCount += 1;
+        count += 1;
       }
-      if (runCount >= CROSS_RUN_BATCH_REPEATS) {
+      if (count >= CROSS_RUN_BATCH_REPEATS) {
         signals.push({
           kind: "repeated_success_sequence",
           key: `repeated-batch:${signatureHash(last.skillKey)}`,
@@ -366,7 +364,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
             pattern: "single_skill_batch",
             skillId: factText(last.skillRef.skillId),
             sequenceLength: 1,
-            repetitions: runCount,
+            repetitions: count,
           },
           evidenceRefs: matched
             .map((entry) => evidenceForExecution(entry.executionId))
@@ -378,41 +376,46 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
       }
     }
 
-    // Pattern 2: 2–3 step multi-skill structural cycle repeated 3 times consecutively
-    // across distinct single-step runs (e.g. r1:A, r2:B, r3:A, r4:B, r5:A, r6:B).
+    // Pattern 2: 2–3 step multi-skill structural cycle repeated 3 times
+    // consecutively across distinct single-step runs (e.g. r1:A, r2:B, ..., r6:B),
+    // or repeated 4 times consecutively across mixed/within-run multi-step calls
+    // (ignoring varying target/slot inputs).
     for (const cycleLen of [2, 3]) {
-      const needed = cycleLen * REPEATED_SEQUENCE_REPEATS;
-      if (history.length < needed) continue;
-      const tail = history.slice(-needed);
-      if (tail[tail.length - 1]!.at - tail[0]!.at >= LEARNING_WINDOW_MS) {
-        continue;
-      }
-      // Require every step in the cycle window to come from a distinct runId so
-      // multi-step within-run sequences remain governed by exact-signature matching.
-      if (new Set(tail.map((entry) => entry.runId)).size !== needed) {
-        continue;
-      }
-      const baseKeys = tail.slice(0, cycleLen).map((entry) => entry.skillKey);
-      if (new Set(baseKeys).size < 2) {
-        continue;
-      }
-      let matches = true;
-      for (let i = cycleLen; i < needed; i += 1) {
-        if (tail[i]!.skillKey !== baseKeys[i % cycleLen]) {
-          matches = false;
-          break;
+      const checkCycle = (
+        repeats: number,
+        requireDistinctRuns: boolean,
+        pattern: "cross_run_cycle" | "structural_cycle"
+      ): boolean => {
+        const needed = cycleLen * repeats;
+        if (history.length < needed) return false;
+        const tail = history.slice(-needed);
+        if (tail[tail.length - 1]!.at - tail[0]!.at >= LEARNING_WINDOW_MS) {
+          return false;
         }
-      }
-      if (matches) {
+        if (
+          requireDistinctRuns &&
+          new Set(tail.map((entry) => entry.runId)).size !== needed
+        ) {
+          return false;
+        }
+        const baseKeys = tail.slice(0, cycleLen).map((entry) => entry.skillKey);
+        if (new Set(baseKeys).size < 2) {
+          return false;
+        }
+        for (let i = cycleLen; i < needed; i += 1) {
+          if (tail[i]!.skillKey !== baseKeys[i % cycleLen]) {
+            return false;
+          }
+        }
         const structuralSig = baseKeys.join(">");
         signals.push({
           kind: "repeated_success_sequence",
           key: `repeated-cycle:${signatureHash(structuralSig)}`,
           severity: "notable",
           facts: {
-            pattern: "cross_run_cycle",
+            pattern,
             sequenceLength: cycleLen,
-            repetitions: REPEATED_SEQUENCE_REPEATS,
+            repetitions: repeats,
           },
           evidenceRefs: tail
             .map((entry) => evidenceForExecution(entry.executionId))
@@ -421,6 +424,12 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           source: "generic_detector",
           relatedSkills: uniqueSkills(tail.map((entry) => entry.skillRef)),
         });
+        return true;
+      };
+      if (checkCycle(REPEATED_SEQUENCE_REPEATS, true, "cross_run_cycle")) {
+        break;
+      }
+      if (checkCycle(REPEATED_SEQUENCE_REPEATS + 1, false, "structural_cycle")) {
         break;
       }
     }
@@ -502,8 +511,19 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         return [];
       }
       const recordCrossRun = (): LearningSignal[] => {
-        if (data.status !== "completed" || !data.worldChanged) {
+        if (data.status !== "completed") {
           state.recentExecutions = [];
+          return [];
+        }
+        const key = skillKeyOf(data.skillRef);
+        if (!data.worldChanged) {
+          // A no-op execution of the same skill breaks its repetition streak,
+          // while an unrelated read-only/inspection skill (e.g. look or inspect)
+          // is skipped without discarding the active workflow history.
+          const last = state.recentExecutions[state.recentExecutions.length - 1];
+          if (last !== undefined && last.skillKey === key) {
+            state.recentExecutions = [];
+          }
           return [];
         }
         state.recentExecutions = state.recentExecutions
@@ -511,7 +531,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           .slice(-(MAX_CROSS_RUN_HISTORY - 1));
         state.recentExecutions.push({
           skillRef: data.skillRef,
-          skillKey: skillKeyOf(data.skillRef),
+          skillKey: key,
           executionId: data.executionId,
           runId: data.runId,
           at: context.onlineAt,

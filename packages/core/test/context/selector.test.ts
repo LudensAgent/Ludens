@@ -602,10 +602,51 @@ test("triggers become explicit dynamic facts without unknown payloads", () => {
   );
   assert.equal(gameEvent.dynamicEntries[0].id, "trigger:event");
   assert.match(gameEvent.dynamicEntries[0].content, /rain started/);
+  assert.match(gameEvent.dynamicEntries[0].content, /Payload omitted/);
   assert.equal(
     gameEvent.dynamicEntries[0].content.includes("secret"),
     false
   );
+
+  const wakeupEvent = selectContext(
+    request({
+      trigger: {
+        type: "game_event",
+        event: "ludens.learning.opportunity",
+        payload: {
+          eventIds: ["evt_1"],
+          summary: "opportunityId=opp_1\nkind=repeated_success_sequence",
+          urgency: "high",
+          secret: "never serialized",
+        },
+      },
+    })
+  );
+  assert.equal(wakeupEvent.dynamicEntries[0].id, "trigger:event");
+  assert.match(
+    wakeupEvent.dynamicEntries[0].content,
+    /Game event: ludens\.learning\.opportunity\nSummary: opportunityId=opp_1 kind=repeated_success_sequence/
+  );
+  assert.equal(wakeupEvent.dynamicEntries[0].content.includes("secret"), false);
+  assert.equal(
+    wakeupEvent.dynamicEntries[0].content.includes("Payload omitted"),
+    false
+  );
+
+  const truncatedWakeup = selectContext(
+    request({
+      trigger: {
+        type: "game_event",
+        event: "ludens.learning.opportunity",
+        payload: {
+          eventIds: ["evt_2"],
+          summary: "x".repeat(2_000),
+        },
+      },
+    })
+  );
+  assert.ok(truncatedWakeup.dynamicEntries[0].content.endsWith("..."));
+  assert.ok(truncatedWakeup.dynamicEntries[0].content.length < 1_300);
 
   const withSignal = selectContext(
     request({
