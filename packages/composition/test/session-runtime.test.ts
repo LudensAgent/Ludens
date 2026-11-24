@@ -749,9 +749,23 @@ describe("createSessionRuntime", () => {
             },
           },
         });
+        const initialSpatial = {
+          sourceProviderId: "gridworld.spatial",
+          space: GRIDWORLD_SPATIAL_SPACE,
+          target: {
+            kind: "metric-window" as const,
+            bounds: {
+              kind: "bounds-3d" as const,
+              frameRef: GRIDWORLD_SPATIAL_FRAME,
+              min: [0, 0, 0] as const,
+              max: [2, 0, 2] as const,
+            },
+          },
+        };
         let turn = 0;
         const handle = await createSessionRuntime({
           ...input,
+          spatial: initialSpatial,
           host,
           leaseManager: createLeaseManager(host),
           module: {

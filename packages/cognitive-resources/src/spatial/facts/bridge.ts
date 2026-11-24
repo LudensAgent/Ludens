@@ -94,6 +94,10 @@ export interface SpatialFactsBridge {
     listener: SpatialChangeListener,
     context: SpatialFactsContext,
   ): Promise<SpatialSubscription>;
+  searchAnchors?(
+    query: SpatialAnchorSearchQuery,
+    context: SpatialFactsContext,
+  ): Promise<SpatialAnchorSearchResult>;
   stats(): SpatialFactsBridgeStats;
 }
 

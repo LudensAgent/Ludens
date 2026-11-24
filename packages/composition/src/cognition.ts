@@ -389,23 +389,27 @@ export async function createCognitionLayer(
 
   let spatialBlueprintReader:
     | {
-        readonly bridge: ReturnType<typeof createSpatialFactsBridge>;
-        readonly scope: SpatialScope;
+        readonly resolveContext: () => {
+          readonly bridge: ReturnType<typeof createSpatialFactsBridge>;
+          readonly scope: SpatialScope;
+        };
         readonly limits: SpatialWorkLimits;
       }
     | undefined;
   if (options.spatial !== undefined && options.host.spatialFacts !== undefined) {
     const spatial = options.spatial;
+    const spatialPort = options.host.spatialFacts;
+    const initialBinding =
+      spatial.binding ??
+      mapL3SpatialWorldBinding(options.environment, {
+        sourceProviderId: spatial.sourceProviderId,
+        allowDefaultGeneration: true,
+      });
     const bridge = createSpatialFactsBridge({
-      port: options.host.spatialFacts,
+      port: spatialPort,
       // The adapter validates its own binding; echo it when supplied. The L3
       // mapping remains the fallback for adapters without a native binding.
-      binding:
-        spatial.binding ??
-        mapL3SpatialWorldBinding(options.environment, {
-          sourceProviderId: spatial.sourceProviderId,
-          allowDefaultGeneration: true,
-        }),
+      binding: initialBinding,
       clock,
     });
     const spatialProvider = createSpatialCognitionProvider({
@@ -414,9 +418,29 @@ export async function createCognitionLayer(
     });
     const resolvedScope = spatialTargetScope(options.environment, spatial);
     const resolvedLimits = spatial.limits ?? SPATIAL_DEFAULT_LIMITS;
+    let cachedBridge = bridge;
+    let cachedEpoch = initialBinding.sourceEpoch;
+    let cachedSpaceId = resolvedScope.spaceId;
     spatialBlueprintReader = {
-      bridge,
-      scope: resolvedScope,
+      resolveContext: () => {
+        const live = options.host.readSpatialIdentity?.(spatial.space.spaceId);
+        if (live === undefined) {
+          return { bridge, scope: resolvedScope };
+        }
+        if (
+          live.binding.sourceEpoch !== cachedEpoch ||
+          live.scope.spaceId !== cachedSpaceId
+        ) {
+          cachedBridge = createSpatialFactsBridge({
+            port: spatialPort,
+            binding: live.binding,
+            clock,
+          });
+          cachedEpoch = live.binding.sourceEpoch;
+          cachedSpaceId = live.scope.spaceId;
+        }
+        return { bridge: cachedBridge, scope: live.scope };
+      },
       limits: resolvedLimits,
     };
     providers.push(
@@ -706,8 +730,8 @@ export async function createCognitionLayer(
           bounds: SpatialBlueprintBounds,
           signal?: AbortSignal
         ): Promise<readonly SpatialBlueprintObservedCell[]> => {
-          const { bridge, scope: spatialScope, limits } =
-            spatialBlueprintReader;
+          const { resolveContext, limits } = spatialBlueprintReader;
+          const { bridge, scope: spatialScope } = resolveContext();
           const snapshot = await bridge.readWindow(
             {
               scope: spatialScope,

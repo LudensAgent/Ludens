@@ -958,7 +958,7 @@ export async function createSessionRuntime(
       : {
           spatial: {
             ...spatial,
-            ...(wantsSpatialBinding
+            ...(hasAdapterSpatialHooks
               ? {
                   resolveTarget: () =>
                     resolveDynamicSpatialOptions()?.target ?? spatial.target,
