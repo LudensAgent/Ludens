@@ -29,6 +29,8 @@ import type {
   SkillDiscoveryOwner,
   SkillDiscoveryRelease,
 } from "@ludens/capabilities/discovery/types";
+import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import { RegistryError } from "@ludens/capabilities/registry/errors";
 import {
   deepFreeze,
@@ -591,11 +593,25 @@ function timestampOf(entry: HydratedCatalogEntry): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function inlineInputSchemaOf(
+  entry: HydratedCatalogEntry,
+): SkillDataSchema | undefined {
+  if (
+    entry.definition.kind !== "derived" ||
+    entry.definition.execution.type !== "derived"
+  ) {
+    return undefined;
+  }
+  const parsed = parseSkillIr(entry.definition.execution.artifact.content);
+  return parsed.ok ? parsed.document.inputSchema : undefined;
+}
+
 export function toDiscoveryItem(
   entry: HydratedCatalogEntry,
   actualGameVersion: GameVersion | undefined,
 ): SkillDiscoveryItem {
   const createdAt = timestampOf(entry);
+  const inlineInputSchema = inlineInputSchemaOf(entry);
   return {
     ref: entry.ref,
     kind: entry.kind,
@@ -610,6 +626,7 @@ export function toDiscoveryItem(
     owner: ownerOf(entry),
     documentId: encodeSkillDocumentId(entry.ref),
     inputContract: entry.definition.inputContract,
+    ...(inlineInputSchema === undefined ? {} : { inlineInputSchema }),
     ...(createdAt === undefined ? {} : { createdAt }),
   };
 }
@@ -726,6 +743,7 @@ export function toDiscoveryDocument(
   ];
   const bounded = boundText(lines.join("\n"), limits.maxDocumentChars);
   const createdAt = timestampOf(entry);
+  const inlineInputSchema = inlineInputSchemaOf(entry);
 
   return {
     ref: entry.ref,
@@ -739,6 +757,7 @@ export function toDiscoveryDocument(
     lineage,
     dependencyRefs: entry.definition.dependencyRefs,
     inputContract: entry.definition.inputContract,
+    ...(inlineInputSchema === undefined ? {} : { inlineInputSchema }),
     outputContract: entry.definition.outputContract,
     execution: executionOf(entry, limits.maxArtifactChars),
     evidence: {

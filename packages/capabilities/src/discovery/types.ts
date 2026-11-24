@@ -13,6 +13,7 @@ import type {
   SkillKind,
   SkillRef,
 } from "@ludens/capabilities/contracts";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import type {
   ContractRef,
   LineageRelation,
@@ -152,6 +153,13 @@ export interface SkillDiscoveryItem {
   readonly inputContract?: ContractRef;
 
   /**
+   * Optional inline input schema parsed from a derived Skill's IR document.
+   * When present, discovery and capability providers project it as the
+   * Skill's effective input schema.
+   */
+  readonly inlineInputSchema?: SkillDataSchema;
+
+  /**
    * Epoch milliseconds from the release/candidate record. Absent when no
    * record exists or the stored timestamp is invalid; absence is not 1970.
    */
@@ -235,6 +243,7 @@ export interface SkillDiscoveryDocument {
   readonly lineage: SkillDiscoveryLineage | null;
   readonly dependencyRefs: readonly SkillRef[];
   readonly inputContract: ContractRef;
+  readonly inlineInputSchema?: SkillDataSchema;
   readonly outputContract: ContractRef;
   readonly execution: SkillDiscoveryExecution;
   readonly evidence: SkillDiscoveryEvidence;

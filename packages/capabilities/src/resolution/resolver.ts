@@ -941,49 +941,8 @@ export function createSkillResolver(
         const rootNode = closure.nodes.find(
           (node) => skillRefKey(node.ref) === skillRefKey(step.ref),
         )!;
-        let input: ContractDefinition;
-        let output: ContractDefinition;
-        try {
-          const inputValue = await options.contractResolver.resolve(
-            rootNode.definition.inputContract,
-          );
-          const outputValue = await options.contractResolver.resolve(
-            rootNode.definition.outputContract,
-          );
-          if (inputValue === null || outputValue === null) {
-            return failureResult(
-              "unavailable",
-              "validation_unavailable",
-              step.ref,
-              "contract",
-              "a step contract is unavailable",
-              [step.ref],
-            );
-          }
-          input = readContractDefinition(
-            inputValue,
-            rootNode.definition.inputContract,
-          );
-          output = readContractDefinition(
-            outputValue,
-            rootNode.definition.outputContract,
-          );
-        } catch (error) {
-          const diagnosed =
-            error instanceof SkillValidationFailure
-              ? error
-              : new SkillValidationFailure(
-                  "validation_unavailable",
-                  "contract",
-                  error instanceof Error ? error.message : String(error),
-                );
-          return {
-            status: "unavailable",
-            code: diagnosed.code,
-            root: step.ref,
-            diagnostics: [diagnosed.diagnostic()],
-          };
-        }
+        const input = rootNode.analysis.inputContract;
+        const output = rootNode.analysis.outputContract;
         closures.push(closure);
         callContracts.set(skillRefKey(step.ref), { input, output });
       }

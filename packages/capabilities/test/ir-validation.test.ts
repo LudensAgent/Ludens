@@ -1581,3 +1581,133 @@ test("validator rejects inconsistent base registration facts", async (t) => {
     "identity mismatch",
   );
 });
+
+test("validator enforces inline inputSchema on nested derived call targets and fails closed on corrupt target IR", async (t) => {
+  const fixture = await createFixture();
+  t.after(() => fixture.registry.close());
+  const childDoc = {
+    format: "ludens.skill-ir",
+    schemaVersion: 1,
+    inputSchema: {
+      type: "object",
+      fields: {
+        label: { type: "string" },
+      },
+      additional: false,
+    },
+    root: call("c1", fixture.baseRef, { target: inputRef(["label"]) }),
+    outputs: { result: { type: "ref", source: "call", callId: "c1", path: ["result"] } },
+  };
+  const childDef: SkillDefinitionInput = {
+    kind: "derived",
+    namespace: "fixture.game",
+    skillId: "child-inline",
+    version: "1.0.0",
+    gameVersionRequirement: { type: "exact", scheme: "fixture-build", value: "r1" },
+    description: "Child derived skill with inline inputSchema.",
+    inputContract: contractRef("fixture.derived.input"),
+    outputContract: contractRef("fixture.derived.output"),
+    execution: {
+      type: "derived",
+      artifact: {
+        id: "child-inline-ir",
+        version: "1",
+        content: JSON.stringify(childDoc),
+      },
+    },
+    dependencyRefs: [fixture.baseRef],
+    lineage: { relation: "derived-from", sources: [fixture.baseRef] },
+  };
+  const childRef = refOf(childDef);
+  await fixture.registry.createCandidate(
+    {
+      definition: childDef,
+      changeSummary: "child inline",
+      mutationId: "m-child-inline",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+
+  const makeParent = (skillId: string, labelValue: unknown, targetRef: SkillRef): SkillDefinitionInput => ({
+    kind: "derived",
+    namespace: "fixture.game",
+    skillId,
+    version: "1.0.0",
+    gameVersionRequirement: { type: "exact", scheme: "fixture-build", value: "r1" },
+    description: "Parent calling derived target.",
+    inputContract: contractRef("fixture.derived.input"),
+    outputContract: contractRef("fixture.derived.output"),
+    execution: {
+      type: "derived",
+      artifact: {
+        id: `${skillId}-ir`,
+        version: "1",
+        content: JSON.stringify({
+          format: "ludens.skill-ir",
+          schemaVersion: 1,
+          root: call("nested", targetRef, {
+            label: { type: "literal", value: labelValue },
+          }),
+          outputs: { result: { type: "ref", source: "call", callId: "nested", path: ["result"] } },
+        }),
+      },
+    },
+    dependencyRefs: [targetRef],
+    lineage: { relation: "derived-from", sources: [targetRef] },
+  });
+
+  const validator = createSkillValidator({
+    reader: fixture.reader,
+    contractResolver: fixture.contractResolver,
+  });
+  const okParentDef = makeParent("parent-ok", "birch", childRef);
+  const okParentRef = refOf(okParentDef);
+  await fixture.registry.createCandidate(
+    { definition: okParentDef, changeSummary: "ok parent", mutationId: "m-parent-ok", expectedRevision: 0 },
+    agentContext,
+  );
+  const okOutcome = await validator.validate(okParentRef);
+  assert.equal(okOutcome.status, "valid");
+
+  const badParentDef = makeParent("parent-bad", 42, childRef);
+  const badParentRef = refOf(badParentDef);
+  await fixture.registry.createCandidate(
+    { definition: badParentDef, changeSummary: "bad parent", mutationId: "m-parent-bad", expectedRevision: 0 },
+    agentContext,
+  );
+  expectDiagnostic(
+    await validator.validate(badParentRef),
+    "contract_mismatch",
+    "mismatched input type to nested derived skill",
+  );
+
+  // Corrupt target IR must fail closed rather than falling back to baseTargetInput.
+  const corruptTargetView = await fixture.registry.getExact(childRef, agentContext);
+  assert.equal(corruptTargetView.definition.kind, "derived");
+  const corruptReader: SkillExactReader = {
+    async getExact(ref) {
+      if (ref.skillId === "child-inline" && corruptTargetView.definition.kind === "derived") {
+        return {
+          ...corruptTargetView,
+          definition: {
+            ...corruptTargetView.definition,
+            execution: {
+              type: "derived",
+              artifact: { id: "corrupt", version: "1", content: "{not-json" },
+            },
+          },
+        };
+      }
+      return fixture.reader.getExact(ref);
+    },
+  };
+  expectDiagnostic(
+    await createSkillValidator({
+      reader: corruptReader,
+      contractResolver: fixture.contractResolver,
+    }).validate(okParentRef),
+    "invalid_ir",
+    "corrupt derived call target IR fails closed",
+  );
+});

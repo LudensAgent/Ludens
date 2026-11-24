@@ -12,6 +12,7 @@ import type {
   SkillValueExpression,
 } from "@ludens/capabilities/ir/types";
 import {
+  SkillValidationFailure,
   failure,
 } from "@ludens/capabilities/validation/diagnostics";
 import { deepFreeze } from "@ludens/capabilities/registry/identity";
@@ -413,6 +414,24 @@ function readDataSchema(
     `${path}.type`,
     "is not a supported data schema",
   );
+}
+
+/**
+ * Parse and validate an inline `SkillDataSchema` declared by a derived Skill
+ * IR document, reclassifying schema errors as `invalid_ir`.
+ */
+export function readSkillDataSchema(
+  value: unknown,
+  path: string,
+): SkillDataSchema {
+  try {
+    return readDataSchema(value, path, 0);
+  } catch (error) {
+    if (error instanceof SkillValidationFailure) {
+      throw failure("invalid_ir", error.path, error.message);
+    }
+    throw error;
+  }
 }
 
 /**

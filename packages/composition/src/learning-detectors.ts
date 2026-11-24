@@ -35,6 +35,18 @@ export const FACT_FIELD_MAX_CHARS = 200;
 export const FACT_FIELD_MAX_KEYS = 16;
 export const MAX_TRACKED_KEYS = 256;
 export const MAX_REPEATED_WINDOW = 64;
+const MAX_TIMESTAMPS_PER_ENTRY = 64;
+const MAX_EVIDENCE_PER_ENTRY = 10;
+const MAX_THRASH_EMITTED = 16;
+const MAX_REVERT_VALUES = 4;
+
+function latestTimestamp(values: readonly number[]): number {
+  let max = -Infinity;
+  for (const value of values) {
+    if (value > max) max = value;
+  }
+  return max;
+}
 
 export type ExecutionStatus = "completed" | "failed" | "cancelled";
 export type ExecutionPerformer = "agent_tool" | "agent_standing_order";
@@ -280,6 +292,18 @@ interface RepeatedStep {
   readonly executionId: string;
 }
 
+interface CrossRunExecutionEntry {
+  readonly skillRef: SkillRef;
+  readonly skillKey: string;
+  readonly executionId: string;
+  readonly runId: string;
+  readonly at: number;
+}
+
+const CROSS_RUN_BATCH_REPEATS = 4;
+const CROSS_RUN_BATCH_WINDOW_MS = 5 * 60_000;
+const MAX_CROSS_RUN_HISTORY = 24;
+
 interface RepeatedSequenceState {
   runId: string | null;
   steps: RepeatedStep[];
@@ -290,11 +314,16 @@ interface RepeatedSequenceState {
     readonly executionIds: string[];
     readonly skills: SkillRef[];
   }[];
+  recentExecutions: CrossRunExecutionEntry[];
 }
 
 /**
- * A Run that performed the same 2–6 step Agent sequence (every step completed
- * with World change evidence) at least three times in 30 online minutes.
+ * Detects repeated successful Agent skill patterns with World change evidence:
+ * 1. Within-run 2–6 step exact sequences repeated >=3 times in 30 online min.
+ * 2. Cross-run single-skill batching (>=4 consecutive distinct runs of the
+ *    same skill within 5 online min, even with varying slot/target inputs).
+ * 3. Cross-run 2–3 step multi-skill structural routines (>=2 distinct skills
+ *    repeated 3 times consecutively across distinct runs in 30 online min).
  */
 export function createRepeatedSuccessSequenceDetector(): LearningDetector {
   const state: RepeatedSequenceState = {
@@ -302,6 +331,99 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
     steps: [],
     broken: false,
     window: [],
+    recentExecutions: [],
+  };
+
+  const evaluateCrossRun = (
+    context: LearningDetectorContext
+  ): LearningSignal[] => {
+    const history = state.recentExecutions;
+    const signals: LearningSignal[] = [];
+
+    // Pattern 1: >=4 consecutive distinct runs invoking the same skill within 5 min
+    // (e.g., fragmented single-slot inventory tossing or repeated one-off actions).
+    if (history.length >= CROSS_RUN_BATCH_REPEATS) {
+      const last = history[history.length - 1]!;
+      let runCount = 0;
+      const runIds = new Set<string>();
+      const matched: CrossRunExecutionEntry[] = [];
+      for (let idx = history.length - 1; idx >= 0; idx -= 1) {
+        const entry = history[idx]!;
+        if (entry.skillKey !== last.skillKey) break;
+        if (last.at - entry.at > CROSS_RUN_BATCH_WINDOW_MS) break;
+        if (runIds.has(entry.runId)) break;
+        runIds.add(entry.runId);
+        matched.unshift(entry);
+        runCount += 1;
+      }
+      if (runCount >= CROSS_RUN_BATCH_REPEATS) {
+        signals.push({
+          kind: "repeated_success_sequence",
+          key: `repeated-batch:${signatureHash(last.skillKey)}`,
+          severity: "notable",
+          facts: {
+            pattern: "single_skill_batch",
+            skillId: factText(last.skillRef.skillId),
+            sequenceLength: 1,
+            repetitions: runCount,
+          },
+          evidenceRefs: matched
+            .map((entry) => evidenceForExecution(entry.executionId))
+            .slice(-10),
+          observedAt: observedAt(context),
+          source: "generic_detector",
+          relatedSkills: [last.skillRef],
+        });
+      }
+    }
+
+    // Pattern 2: 2–3 step multi-skill structural cycle repeated 3 times consecutively
+    // across distinct single-step runs (e.g. r1:A, r2:B, r3:A, r4:B, r5:A, r6:B).
+    for (const cycleLen of [2, 3]) {
+      const needed = cycleLen * REPEATED_SEQUENCE_REPEATS;
+      if (history.length < needed) continue;
+      const tail = history.slice(-needed);
+      if (tail[tail.length - 1]!.at - tail[0]!.at >= LEARNING_WINDOW_MS) {
+        continue;
+      }
+      // Require every step in the cycle window to come from a distinct runId so
+      // multi-step within-run sequences remain governed by exact-signature matching.
+      if (new Set(tail.map((entry) => entry.runId)).size !== needed) {
+        continue;
+      }
+      const baseKeys = tail.slice(0, cycleLen).map((entry) => entry.skillKey);
+      if (new Set(baseKeys).size < 2) {
+        continue;
+      }
+      let matches = true;
+      for (let i = cycleLen; i < needed; i += 1) {
+        if (tail[i]!.skillKey !== baseKeys[i % cycleLen]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        const structuralSig = baseKeys.join(">");
+        signals.push({
+          kind: "repeated_success_sequence",
+          key: `repeated-cycle:${signatureHash(structuralSig)}`,
+          severity: "notable",
+          facts: {
+            pattern: "cross_run_cycle",
+            sequenceLength: cycleLen,
+            repetitions: REPEATED_SEQUENCE_REPEATS,
+          },
+          evidenceRefs: tail
+            .map((entry) => evidenceForExecution(entry.executionId))
+            .slice(-10),
+          observedAt: observedAt(context),
+          source: "generic_detector",
+          relatedSkills: uniqueSkills(tail.map((entry) => entry.skillRef)),
+        });
+        break;
+      }
+    }
+    return signals;
   };
 
   const closeRun = (
@@ -319,7 +441,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
       .join(">");
     state.window = state.window
       .filter((entry) => context.onlineAt - entry.at < LEARNING_WINDOW_MS)
-      .slice(-MAX_REPEATED_WINDOW);
+      .slice(-(MAX_REPEATED_WINDOW - 1));
     state.window.push({
       signature,
       at: context.onlineAt,
@@ -378,12 +500,30 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
       if (data === null || data.performedBy !== "agent_tool") {
         return [];
       }
+      const recordCrossRun = (): LearningSignal[] => {
+        if (data.status !== "completed" || !data.worldChanged) {
+          state.recentExecutions = [];
+          return [];
+        }
+        state.recentExecutions = state.recentExecutions
+          .filter((entry) => context.onlineAt - entry.at < LEARNING_WINDOW_MS)
+          .slice(-(MAX_CROSS_RUN_HISTORY - 1));
+        state.recentExecutions.push({
+          skillRef: data.skillRef,
+          skillKey: skillKeyOf(data.skillRef),
+          executionId: data.executionId,
+          runId: data.runId,
+          at: context.onlineAt,
+        });
+        return evaluateCrossRun(context);
+      };
       if (state.runId !== null && state.runId !== data.runId) {
-        const signals = closeRun(context);
+        const signals = [...closeRun(context)];
         // Start the new Run after closing the previous one.
         state.runId = data.runId;
         state.steps = [];
         state.broken = false;
+        signals.push(...recordCrossRun());
         if (
           data.status !== "completed" ||
           !data.worldChanged
@@ -403,6 +543,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         state.steps = [];
         state.broken = false;
       }
+      const crossRunSignals = recordCrossRun();
       if (
         state.broken ||
         state.steps.length >= REPEATED_SEQUENCE_MAX ||
@@ -410,14 +551,14 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         !data.worldChanged
       ) {
         state.broken = true;
-        return [];
+        return crossRunSignals;
       }
       state.steps.push({
         skillRef: data.skillRef,
         inputSignature: data.inputSignature,
         executionId: data.executionId,
       });
-      return [];
+      return crossRunSignals;
     },
     snapshot() {
       return {
@@ -425,6 +566,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         steps: state.steps,
         broken: state.broken,
         window: state.window,
+        recentExecutions: state.recentExecutions,
       };
     },
     restore(value: unknown) {
@@ -442,42 +584,83 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
               throw new Error("repeated sequence runId is invalid");
             })();
       state.broken = value.broken === true;
-      state.steps = value.steps.map((step, index) => {
-        if (
-          !isRecord(step) ||
-          typeof step.inputSignature !== "string" ||
-          typeof step.executionId !== "string"
-        ) {
-          throw new Error(`repeated sequence step ${index} is invalid`);
-        }
-        return {
-          skillRef: readSkillRef(step.skillRef, `step ${index} skillRef`),
-          inputSignature: step.inputSignature,
-          executionId: step.executionId,
-        };
-      });
-      state.window = value.window.map((entry, index) => {
-        if (
-          !isRecord(entry) ||
-          typeof entry.signature !== "string" ||
-          typeof entry.at !== "number" ||
-          !Number.isFinite(entry.at) ||
-          !Array.isArray(entry.skills)
-        ) {
-          throw new Error(`repeated sequence window ${index} is invalid`);
-        }
-        return {
-          signature: entry.signature,
-          at: entry.at,
-          executionIds: readStringArray(
-            entry.executionIds,
-            `window ${index} executionIds`
-          ),
-          skills: entry.skills.map((skill, skillIndex) =>
-            readSkillRef(skill, `window ${index} skill ${skillIndex}`)
-          ),
-        };
-      });
+      state.steps = value.steps
+        .map((step, index) => {
+          if (
+            !isRecord(step) ||
+            typeof step.inputSignature !== "string" ||
+            typeof step.executionId !== "string"
+          ) {
+            throw new Error(`repeated sequence step ${index} is invalid`);
+          }
+          return {
+            skillRef: readSkillRef(step.skillRef, `step ${index} skillRef`),
+            inputSignature: step.inputSignature,
+            executionId: step.executionId,
+          };
+        })
+        .slice(-REPEATED_SEQUENCE_MAX);
+      state.window = value.window
+        .map((entry, index) => {
+          if (
+            !isRecord(entry) ||
+            typeof entry.signature !== "string" ||
+            typeof entry.at !== "number" ||
+            !Number.isFinite(entry.at) ||
+            !Array.isArray(entry.skills)
+          ) {
+            throw new Error(`repeated sequence window ${index} is invalid`);
+          }
+          return {
+            signature: entry.signature,
+            at: entry.at,
+            executionIds: readStringArray(
+              entry.executionIds,
+              `window ${index} executionIds`
+            ).slice(-MAX_EVIDENCE_PER_ENTRY),
+            skills: entry.skills
+              .map((skill, skillIndex) =>
+                readSkillRef(skill, `window ${index} skill ${skillIndex}`)
+              )
+              .slice(-REPEATED_SEQUENCE_MAX),
+          };
+        })
+        .slice(-MAX_REPEATED_WINDOW);
+      if (value.recentExecutions === undefined) {
+        state.recentExecutions = [];
+      } else if (Array.isArray(value.recentExecutions)) {
+        state.recentExecutions = value.recentExecutions
+          .map((entry, index) => {
+            if (
+              !isRecord(entry) ||
+              typeof entry.skillKey !== "string" ||
+              entry.skillKey.length === 0 ||
+              typeof entry.executionId !== "string" ||
+              entry.executionId.length === 0 ||
+              typeof entry.runId !== "string" ||
+              entry.runId.length === 0 ||
+              typeof entry.at !== "number" ||
+              !Number.isFinite(entry.at)
+            ) {
+              throw new Error(
+                `repeated sequence recentExecutions ${index} is invalid`
+              );
+            }
+            return {
+              skillRef: readSkillRef(
+                entry.skillRef,
+                `recentExecutions ${index} skillRef`
+              ),
+              skillKey: entry.skillKey,
+              executionId: entry.executionId,
+              runId: entry.runId,
+              at: entry.at,
+            };
+          })
+          .slice(-MAX_CROSS_RUN_HISTORY);
+      } else {
+        throw new Error("repeated sequence recentExecutions is invalid");
+      }
     },
   };
 }
@@ -519,11 +702,13 @@ export function createRecurringFailureDetector(): LearningDetector {
       const ats = [
         ...(existing?.ats ?? []),
         context.onlineAt,
-      ].filter((at) => context.onlineAt - at < LEARNING_WINDOW_MS);
+      ]
+        .filter((at) => context.onlineAt - at < LEARNING_WINDOW_MS)
+        .slice(-MAX_TIMESTAMPS_PER_ENTRY);
       const executionIds = [
         ...(existing?.executionIds ?? []),
         data.executionId,
-      ].slice(-10);
+      ].slice(-MAX_EVIDENCE_PER_ENTRY);
       entries.set(key, {
         skillRef: data.skillRef,
         errorCode: data.errorCode,
@@ -531,7 +716,7 @@ export function createRecurringFailureDetector(): LearningDetector {
         executionIds,
       });
       pruneBoundedKeys(entries, context.onlineAt, (entry) =>
-        Math.max(...entry.ats)
+        latestTimestamp(entry.ats)
       );
       if (ats.length < RECURRING_FAILURE_THRESHOLD) {
         return [];
@@ -566,7 +751,7 @@ export function createRecurringFailureDetector(): LearningDetector {
         throw new Error("recurring failure state is invalid");
       }
       entries.clear();
-      for (const entry of value.entries) {
+      for (const entry of value.entries.slice(-MAX_TRACKED_KEYS)) {
         if (!isRecord(entry) || typeof entry.key !== "string") {
           throw new Error("recurring failure entry is invalid");
         }
@@ -582,11 +767,13 @@ export function createRecurringFailureDetector(): LearningDetector {
             "recurring failure skillRef"
           ),
           errorCode: entry.errorCode,
-          ats: readNumberArray(entry.ats, "recurring failure ats"),
+          ats: readNumberArray(entry.ats, "recurring failure ats").slice(
+            -MAX_TIMESTAMPS_PER_ENTRY
+          ),
           executionIds: readStringArray(
             entry.executionIds,
             "recurring failure executionIds"
-          ),
+          ).slice(-MAX_EVIDENCE_PER_ENTRY),
         });
       }
     },
@@ -672,19 +859,25 @@ export function createEffectRevertedDetector(): LearningDetector {
       if (reverted) {
         reverts.push(context.onlineAt);
       }
+      const boundedReverts = reverts.slice(-MAX_TIMESTAMPS_PER_ENTRY);
       const executionIds = [
         ...existing.executionIds,
         ...(data.executionId === undefined ? [] : [data.executionId]),
-      ].slice(-10);
+      ].slice(-MAX_EVIDENCE_PER_ENTRY);
       const revisions = [
         ...existing.revisions,
         ...(data.revision === undefined ? [] : [data.revision]),
-      ].slice(-10);
-      entries.set(key, { values, reverts, executionIds, revisions });
+      ].slice(-MAX_EVIDENCE_PER_ENTRY);
+      entries.set(key, {
+        values,
+        reverts: boundedReverts,
+        executionIds,
+        revisions,
+      });
       pruneBoundedKeys(entries, context.onlineAt, (entry) =>
-        Math.max(...entry.values.map((value) => value.at))
+        latestTimestamp(entry.values.map((value) => value.at))
       );
-      if (!reverted || reverts.length < EFFECT_REVERT_THRESHOLD) {
+      if (!reverted || boundedReverts.length < EFFECT_REVERT_THRESHOLD) {
         return [];
       }
       return [
@@ -693,7 +886,7 @@ export function createEffectRevertedDetector(): LearningDetector {
           key: `reverted:${data.subjectKey}:${data.propertyKey}`,
           severity: "notable",
           facts: {
-            reverts: reverts.length,
+            reverts: boundedReverts.length,
             subject: factText(data.subjectKey),
             property: factText(data.propertyKey),
           },
@@ -724,7 +917,7 @@ export function createEffectRevertedDetector(): LearningDetector {
         throw new Error("effect reverted state is invalid");
       }
       entries.clear();
-      for (const entry of value.entries) {
+      for (const entry of value.entries.slice(-MAX_TRACKED_KEYS)) {
         if (!isRecord(entry) || typeof entry.key !== "string") {
           throw new Error("effect reverted entry is invalid");
         }
@@ -732,36 +925,38 @@ export function createEffectRevertedDetector(): LearningDetector {
           throw new Error("effect reverted values are invalid");
         }
         entries.set(entry.key, {
-          values: entry.values.map((value, index) => {
-            if (
-              !isRecord(value) ||
-              typeof value.at !== "number" ||
-              !Number.isFinite(value.at) ||
-              (value.executionId !== undefined &&
-                typeof value.executionId !== "string")
-            ) {
-              throw new Error(`effect reverted value ${index} is invalid`);
-            }
-            return {
-              value: value.value,
-              at: value.at,
-              ...(value.executionId === undefined
-                ? {}
-                : { executionId: value.executionId }),
-            };
-          }),
+          values: entry.values
+            .map((value, index) => {
+              if (
+                !isRecord(value) ||
+                typeof value.at !== "number" ||
+                !Number.isFinite(value.at) ||
+                (value.executionId !== undefined &&
+                  typeof value.executionId !== "string")
+              ) {
+                throw new Error(`effect reverted value ${index} is invalid`);
+              }
+              return {
+                value: value.value,
+                at: value.at,
+                ...(value.executionId === undefined
+                  ? {}
+                  : { executionId: value.executionId }),
+              };
+            })
+            .slice(-MAX_REVERT_VALUES),
           reverts: readNumberArray(
             entry.reverts,
             "effect reverted reverts"
-          ),
+          ).slice(-MAX_TIMESTAMPS_PER_ENTRY),
           executionIds: readStringArray(
             entry.executionIds,
             "effect reverted executionIds"
-          ),
+          ).slice(-MAX_EVIDENCE_PER_ENTRY),
           revisions: readStringArray(
             entry.revisions,
             "effect reverted revisions"
-          ),
+          ).slice(-MAX_EVIDENCE_PER_ENTRY),
         });
       }
     },
@@ -867,7 +1062,7 @@ export function createSkillThrashDetector(): LearningDetector {
         throw new Error("skill thrash state is invalid");
       }
       runs.clear();
-      for (const entry of value.runs) {
+      for (const entry of value.runs.slice(-MAX_TRACKED_KEYS)) {
         if (!isRecord(entry) || typeof entry.key !== "string") {
           throw new Error("skill thrash entry is invalid");
         }
@@ -879,25 +1074,27 @@ export function createSkillThrashDetector(): LearningDetector {
           throw new Error("skill thrash state entry is invalid");
         }
         runs.set(entry.key, {
-          steps: entry.steps.map((step, index) => {
-            if (
-              !isRecord(step) ||
-              typeof step.executionId !== "string"
-            ) {
-              throw new Error(`skill thrash step ${index} is invalid`);
-            }
-            return {
-              skillRef: readSkillRef(
-                step.skillRef,
-                `skill thrash step ${index} skillRef`
-              ),
-              executionId: step.executionId,
-            };
-          }),
+          steps: entry.steps
+            .map((step, index) => {
+              if (
+                !isRecord(step) ||
+                typeof step.executionId !== "string"
+              ) {
+                throw new Error(`skill thrash step ${index} is invalid`);
+              }
+              return {
+                skillRef: readSkillRef(
+                  step.skillRef,
+                  `skill thrash step ${index} skillRef`
+                ),
+                executionId: step.executionId,
+              };
+            })
+            .slice(-(SKILL_THRASH_TRANSITIONS + 1)),
           emitted: readStringArray(
             entry.emitted,
             "skill thrash emitted"
-          ),
+          ).slice(-MAX_THRASH_EMITTED),
           lastAt: entry.lastAt,
         });
       }
@@ -1026,7 +1223,10 @@ export function createSetbackDetector(
         throw new Error("setback state is invalid");
       }
       entries.clear();
-      for (const entry of value.entries) {
+      const declaredTypes = new Set(
+        options.declarations.map((declaration) => declaration.eventType)
+      );
+      for (const entry of value.entries.slice(-MAX_TRACKED_KEYS)) {
         if (!isRecord(entry) || typeof entry.key !== "string") {
           throw new Error("setback entry is invalid");
         }
@@ -1041,6 +1241,9 @@ export function createSetbackDetector(
           entry.variance < 0
         ) {
           throw new Error("setback state entry is invalid");
+        }
+        if (!declaredTypes.has(entry.key)) {
+          continue;
         }
         entries.set(entry.key, {
           count: entry.count,

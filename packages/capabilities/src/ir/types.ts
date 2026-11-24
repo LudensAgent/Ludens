@@ -8,6 +8,7 @@
  */
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import type { SkillValidationDiagnostic } from "@ludens/capabilities/validation/diagnostics";
 
 export const SKILL_IR_FORMAT = "ludens.skill-ir" as const;
@@ -130,6 +131,12 @@ export type SkillIrNode =
 export interface SkillIrDocument {
   readonly format: typeof SKILL_IR_FORMAT;
   readonly schemaVersion: typeof SKILL_IR_SCHEMA_VERSION;
+  /**
+   * Optional bounded object schema declaring caller input fields for a derived
+   * Skill. When present, static validation, resolution, and discovery use this
+   * schema as the derived Skill's effective input schema.
+   */
+  readonly inputSchema?: Extract<SkillDataSchema, { readonly type: "object" }>;
   readonly root: SkillIrNode;
   /**
    * Root output mapping. Each value is a typed expression (including

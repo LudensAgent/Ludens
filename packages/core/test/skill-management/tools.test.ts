@@ -873,3 +873,147 @@ test("record_trial uses the tool-context session, not the payload session", asyn
     "binding_mismatch",
   );
 });
+
+test("skill__manage auto-resolves revisions across derive/revise/publish(candidate), fails closed on dual inputSchema or blank mutationId, and appends authoringGuideHint", async () => {
+  const { registry, tool } = await fixture();
+  const [hintedTool] = createSkillManagementTools({
+    registry,
+    reader: { getExact: (ref) => registry.getExact(ref, readContext) },
+    evidenceReader: {
+      getEvidenceRecord: (id) => registry.getEvidenceRecord(id, readContext),
+    },
+    validator: {
+      validate: async (ref) => ({
+        status: "valid",
+        root: ref,
+        contentHash: ref.contentHash,
+        validatorId: "validator-1",
+        validatorVersion: "1",
+        diagnostics: [] as [],
+        dependencyRefs: [] as [],
+        analysis: {} as never,
+      }),
+    },
+    materialStore: { async findByExecutionId() { return null; } } as never,
+    resolveOutputContract: async () => ({
+      type: "object",
+      fields: {},
+      additional: true,
+    }),
+    contexts: {
+      candidate: candidateContext,
+      evidence: evidenceContext,
+      publish: publisherContext,
+      lifecycle: lifecycleContext,
+    },
+    authoringGuideHint: "Read custom guide via test_guide.",
+  });
+  assert.ok(hintedTool!.description.includes("Read custom guide via test_guide."));
+  assert.ok(!tool.description.includes("skill-authoring-guide"));
+
+  // Blank explicit mutationId fails closed.
+  const blankMutation = await call(tool, "derive", {
+    definition: derivedDefinition("blank-mut"),
+    changeSummary: "blank mutationId",
+    mutationId: "   ",
+  });
+  assert.equal(blankMutation.status, "failed");
+  assert.equal(
+    (blankMutation.metadata as { errorCode?: string }).errorCode,
+    "invalid_input",
+  );
+
+  // Dual inputSchema on definition and IR fails closed.
+  const baseDef = derivedDefinition("dual-schema");
+  const baseArtifact =
+    baseDef.execution.type === "derived"
+      ? JSON.parse(baseDef.execution.artifact.content) as Record<string, unknown>
+      : {};
+  const dualSchemaRes = await call(tool, "derive", {
+    definition: {
+      ...baseDef,
+      inputSchema: { type: "object", fields: { a: { type: "string" } }, additional: false },
+      execution: {
+        type: "derived",
+        artifact: {
+          id: "dual-ir",
+          version: "1",
+          content: JSON.stringify({
+            ...baseArtifact,
+            inputSchema: { type: "object", fields: { b: { type: "number" } }, additional: false },
+          }),
+        },
+      },
+    },
+    changeSummary: "conflicting schemas",
+  });
+  assert.equal(dualSchemaRes.status, "failed");
+  assert.equal(
+    (dualSchemaRes.metadata as { errorCode?: string }).errorCode,
+    "invalid_input",
+  );
+
+  // derive (rev 0 -> 1) -> revise with inputSchema (auto-resolves rev 1 -> 2) -> validate (auto rev 2 -> 3) -> trial -> publish({ target: { type: "candidate", ... } }) without expectedRevision (auto rev 4 -> 5).
+  const initialDef = derivedDefinition("auto-rev");
+  const deriveRes = await call(tool, "derive", {
+    definition: initialDef,
+    changeSummary: "initial candidate",
+  });
+  assert.equal(deriveRes.status, "completed");
+
+  const revisedDef = {
+    ...initialDef,
+    version: "1.0.1",
+    description: "Revised with inline inputSchema",
+  };
+  const reviseRes = await call(tool, "revise", {
+    namespace: "fixture.game",
+    skillId: "auto-rev",
+    candidateRevision: 1,
+    definition: {
+      ...revisedDef,
+      inputSchema: {
+        type: "object",
+        fields: { target: { type: "string" } },
+        additional: false,
+      },
+    },
+    changeSummary: "revise candidate with inputSchema",
+  });
+  assert.equal(reviseRes.status, "completed");
+  const revisedRef = (
+    JSON.parse(reviseRes.content) as { outcome: { ref: SkillRef } }
+  ).outcome.ref;
+
+  const validateRes = await call(tool, "validate", { ref: revisedRef });
+  assert.equal(validateRes.status, "completed");
+
+  const viewBeforeTrial = await registry.getExact(revisedRef, readContext);
+  await registry.recordTrial(
+    {
+      ref: revisedRef,
+      outcome: "observed",
+      environment: {
+        gameVersion: { scheme: "fixture-build", value: "r1" },
+        environmentRevision: "env-1",
+      },
+      evidenceRefs: ["report:trial-auto"],
+      mutationId: "m-trial-auto",
+      expectedRevision: viewBeforeTrial.aggregateRevision,
+    },
+    evidenceContext,
+  );
+
+  // Canonical candidate publish target with omitted expectedRevision & mutationId.
+  const publishRes = await call(tool, "publish", {
+    target: {
+      type: "candidate",
+      namespace: "fixture.game",
+      skillId: "auto-rev",
+      candidateRevision: 2,
+    },
+  });
+  assert.equal(publishRes.status, "completed");
+  const publishedView = await registry.getExact(revisedRef, readContext);
+  assert.equal(publishedView.releases[0]?.status, "active");
+});
