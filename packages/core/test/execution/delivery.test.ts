@@ -1891,3 +1891,123 @@ test("inline unknown tool result suppresses duplicate unknown important_event wi
     }
   }
 });
+
+test("stale progress important_event notices settle without publishing or waking after terminal settlement", async () => {
+  const cases = [
+    {
+      name: "inline terminal receiptStatus suppresses pending_observation important_event",
+      stage: "pending_observation" as const,
+      receiptStatus: "completed" as const,
+      closed: false,
+      terminalRevision: undefined,
+      expectPublished: 0,
+      expectWakeup: 0,
+      expectedReason:
+        "the execution already settled in the tool result before this progress notice was delivered",
+    },
+    {
+      name: "newer terminal notice suppresses pending_observation important_event",
+      stage: "pending_observation" as const,
+      receiptStatus: undefined,
+      closed: true,
+      terminalRevision: 6,
+      expectPublished: 0,
+      expectWakeup: 0,
+      expectedReason:
+        "a newer terminal notice already supersedes this progress notice",
+    },
+    {
+      name: "newer terminal notice suppresses pending_wakeup important_event retry",
+      stage: "pending_wakeup" as const,
+      receiptStatus: undefined,
+      closed: true,
+      terminalRevision: 6,
+      expectPublished: 0,
+      expectWakeup: 0,
+      expectedReason:
+        "a newer terminal notice already supersedes this progress notice",
+    },
+    {
+      name: "active running execution with running receiptStatus still publishes progress important_event",
+      stage: "pending_observation" as const,
+      receiptStatus: "running" as const,
+      closed: false,
+      terminalRevision: undefined,
+      expectPublished: 1,
+      expectWakeup: 0,
+      expectedReason: undefined,
+    },
+  ];
+
+  for (const item of cases) {
+    const progressNotice = notice({
+      id: "execnotice_1",
+      type: "important_event",
+      revision: 5,
+      summary: "travel_to is nearing completion (50%)",
+    });
+    const entry = delivery({
+      notice: progressNotice,
+      stage: item.stage,
+      ...(item.stage === "pending_wakeup"
+        ? { observationMessageIds: ["msg_obs_progress"] }
+        : {}),
+    });
+    const harness = await bridgeHarness({
+      entry,
+      inspection: {
+        state: "settled",
+        receiptMessageId: "msg_tool",
+        externalExecutionId: "exec_1",
+        ...(item.receiptStatus === undefined
+          ? {}
+          : { receiptStatus: item.receiptStatus }),
+      },
+      events: fakeEvents({ processed: settledProcess }),
+    });
+    const stored = await harness.journal.get("exec_1");
+    assert.ok(stored !== null, item.name);
+    const terminalEntry =
+      item.terminalRevision === undefined
+        ? []
+        : [
+            delivery({
+              notice: notice({
+                id: "execnotice_terminal",
+                type: "completed",
+                revision: item.terminalRevision,
+                summary: "completed",
+              }),
+              stage: "settled",
+              observationMessageIds: [],
+            }),
+          ];
+    await harness.journal.compareAndSet(
+      {
+        ...stored,
+        version: stored.version + 1,
+        lastKnown: {
+          executionId: "exec_1",
+          status: item.closed ? "completed" : "running",
+          revision: item.terminalRevision ?? 5,
+          observedAt: 2_000,
+          summary: item.closed ? "completed" : "running",
+        },
+        notifications: [entry, ...terminalEntry],
+      },
+      stored.version
+    );
+
+    const out = await harness.sink.deliver(progressNotice);
+    assert.equal(out.stage, "observed", item.name);
+    assert.equal(harness.events.counts.publish, item.expectPublished, item.name);
+    assert.equal(harness.events.counts.wakeup, item.expectWakeup, item.name);
+    if (item.expectedReason !== undefined && out.stage === "observed") {
+      assert.deepEqual(
+        out.wakeup,
+        { state: "not_required", reason: item.expectedReason },
+        item.name
+      );
+    }
+  }
+});

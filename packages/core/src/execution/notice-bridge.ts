@@ -8,6 +8,8 @@ import {
 } from "@ludens/core/execution/tool-handler.ts";
 import {
   isExecutionClosed,
+  isExecutionTerminalStatus,
+  type ExecutionControlRecord,
   type ExecutionNotice,
   type ExecutionNoticeDeliveryResult,
   type ExecutionNoticeSink,
@@ -462,12 +464,40 @@ export function createExecutionNoticeBridge(
     return event;
   };
 
+  const supersededByTerminal = (
+    currentRecord: ExecutionControlRecord | null,
+    notice: ExecutionNotice
+  ): boolean =>
+    currentRecord !== null &&
+    isExecutionClosed(currentRecord) &&
+    currentRecord.notifications.some(
+      (entry) =>
+        entry.notice.type !== "important_event" &&
+        entry.notice.revision !== undefined &&
+        (notice.revision === undefined ||
+          entry.notice.revision > notice.revision)
+    );
+
   const retryWakeup = async (
     delivery: NoticeDeliveryRecord,
     signal: AbortSignal | undefined
   ): Promise<ExecutionNoticeDeliveryResult> => {
     const notice = delivery.notice;
     const sessionId = notice.origin.sessionId;
+    if (notice.type === "important_event") {
+      const currentRecord = await journal.get(notice.executionId);
+      if (supersededByTerminal(currentRecord, notice)) {
+        return settle(
+          delivery,
+          { observationMessageIds: delivery.observationMessageIds },
+          {
+            state: "not_required",
+            reason:
+              "a newer terminal notice already supersedes this progress notice",
+          }
+        );
+      }
+    }
     let event: MindEvent;
     try {
       event = await eventFor(notice);
@@ -568,13 +598,37 @@ export function createExecutionNoticeBridge(
       );
     }
 
-    if (
-      notice.type === "important_event" &&
-      inspection.receiptUnknownOutcome === true &&
-      inspection.externalExecutionId === notice.executionId
-    ) {
-      const currentRecord = await journal.get(notice.executionId);
+    if (notice.type === "important_event") {
       if (
+        inspection.receiptStatus !== undefined &&
+        isExecutionTerminalStatus(inspection.receiptStatus) &&
+        inspection.externalExecutionId === notice.executionId
+      ) {
+        return settle(
+          delivery,
+          { observationMessageIds: [] },
+          {
+            state: "not_required",
+            reason:
+              "the execution already settled in the tool result before this progress notice was delivered",
+          }
+        );
+      }
+      const currentRecord = await journal.get(notice.executionId);
+      if (supersededByTerminal(currentRecord, notice)) {
+        return settle(
+          delivery,
+          { observationMessageIds: [] },
+          {
+            state: "not_required",
+            reason:
+              "a newer terminal notice already supersedes this progress notice",
+          }
+        );
+      }
+      if (
+        inspection.receiptUnknownOutcome === true &&
+        inspection.externalExecutionId === notice.executionId &&
         currentRecord !== null &&
         !isExecutionClosed(currentRecord) &&
         currentRecord.knowledge === "unknown" &&
