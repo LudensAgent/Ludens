@@ -10,7 +10,10 @@ import {
 } from "@ludens/core/extensions";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state";
 import { LEARNING_TOOL_NAMES } from "@ludens/core/extensions";
-import { SKILL_MANAGE_TOOL_NAME } from "@ludens/core/skill-management";
+import {
+  SKILL_AUTHOR_TOOL_NAME,
+  SKILL_MANAGE_TOOL_NAME,
+} from "@ludens/core/skill-management";
 import {
   SKILL_CANCEL_TOOL_NAME,
   SKILL_EXECUTE_TOOL_NAME,
@@ -35,6 +38,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   SKILL_CANCEL_TOOL_NAME,
   SKILL_RESULT_TOOL_NAME,
   SKILL_MANAGE_TOOL_NAME,
+  SKILL_AUTHOR_TOOL_NAME,
   BLUEPRINT_TOOL_NAMES.plan,
   BLUEPRINT_TOOL_NAMES.design,
   COGNITIVE_TOOL_NAMES.analyze,

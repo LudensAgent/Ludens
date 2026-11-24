@@ -36,6 +36,7 @@
     "./session-runtime": "./src/session-runtime.ts",
     "./session-service": "./src/session-service.ts",
     "./session-state": "./src/session-state.ts",
+    "./skill-author-store": "./src/skill-author-store.ts",
     "./skill-lifecycle": "./src/skill-lifecycle.ts",
     "./skills": "./src/skills.ts",
     "./stores": "./src/stores.ts",

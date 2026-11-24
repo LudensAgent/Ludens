@@ -37,6 +37,11 @@ import {
   createSkillToolPackage,
 } from "@ludens/composition/skills";
 import {
+  formatSkillAuthorJobsTail,
+  type SkillAuthorJobRecord,
+  type SkillAuthorJobStore,
+} from "@ludens/core/skill-management";
+import {
   createCognitiveLearningToolPackages,
   createReferenceToolPackages,
 } from "@ludens/core/tool-packages";
@@ -308,6 +313,14 @@ export interface CreateSessionRuntimeInput {
    * observe subagent JSON/text outputs. Defaults to `model`.
    */
   readonly blueprintModel?: ModelProvider;
+  /** Optional durable job store for the asynchronous `skill__author` subagent. */
+  readonly skillAuthorStore?: SkillAuthorJobStore;
+  /** Optional stable persistence scope key (e.g. sessionKey) for `skill__author`. */
+  readonly skillAuthorScopeKey?: string;
+  /** Optional live observer notified when a `skill__author` job changes state. */
+  readonly onSkillAuthorUpdated?: (record: SkillAuthorJobRecord) => void;
+  /** Optional hook notified when a `skill__author` job reaches a terminal state. */
+  readonly onSkillAuthorCompleted?: (record: SkillAuthorJobRecord) => void;
   readonly prompts: ContextPromptSource;
   readonly profiles: ReasoningProfiles;
   readonly spatial?: CognitionSpatialOptions;
@@ -834,6 +847,7 @@ export async function createSessionRuntime(
   const observerState = createObserver();
   let stopObservations: (() => void) | undefined;
   let stopExecution: (() => void) | undefined;
+  let disposeSkillAuthor: (() => Promise<void>) | undefined;
   let runtime: MindRuntimeInst | undefined;
   const activeExecMeta = new Map<
     string,
@@ -925,8 +939,28 @@ export async function createSessionRuntime(
       : { gameVersion: actualGameVersion }),
     executionBindings,
     onSkillRefMutated: indexLiveSkillRef,
+    authoringSubagent: {
+      model: input.blueprintModel ?? input.model,
+      modelName: input.profiles.deliberate.model,
+      principalKey: input.profileId,
+      ...(input.skillAuthorStore === undefined
+        ? {}
+        : { store: input.skillAuthorStore }),
+      ...(input.skillAuthorScopeKey === undefined
+        ? {}
+        : { storeScopeKey: input.skillAuthorScopeKey }),
+      ...(input.onSkillAuthorUpdated === undefined
+        ? {}
+        : { onJobUpdated: input.onSkillAuthorUpdated }),
+      ...(input.onSkillAuthorCompleted === undefined
+        ? {}
+        : { onJobCompleted: input.onSkillAuthorCompleted }),
+    },
     clock,
   });
+  disposeSkillAuthor = async () => {
+    await skills.skillAuthor?.dispose();
+  };
   // Index unambiguous active Skills once at runtime startup so readable names
   // (e.g. `move.descend`, `move.travel_to`, `block.mine`) stay resolvable
   // across restarts without pre-populating the bounded active-handles signal.
@@ -1278,6 +1312,7 @@ export async function createSessionRuntime(
   let activeHandles:
     | { resolveSkillRef(handle: string): SkillRef | undefined }
     | undefined;
+  let activeSessionIdForTail: SessionId | undefined;
   const runtimeOptions = {
     model: input.model,
     storage: input.stores.sessionStorage,
@@ -1354,6 +1389,26 @@ export async function createSessionRuntime(
             source: "spatial_blueprint_design",
             createdAt: latestJobUpdatedAt || clock(),
           });
+        }
+        if (
+          skills.skillAuthor !== undefined &&
+          activeSessionIdForTail !== undefined
+        ) {
+          const authorJobs = skills.skillAuthor.readJobs(activeSessionIdForTail);
+          const authorTail = formatSkillAuthorJobsTail(authorJobs, clock());
+          if (authorTail !== undefined) {
+            const latestAuthorAt = authorJobs.reduce(
+              (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+              0
+            );
+            out.push({
+              id: "skill:author_jobs",
+              kind: "observation" as const,
+              summary: authorTail,
+              source: "skill_author_subagent",
+              createdAt: latestAuthorAt || clock(),
+            });
+          }
         }
         const repetitionSignal = repetitionTracker.signal(clock());
         if (repetitionSignal !== undefined) {
@@ -1530,6 +1585,8 @@ export async function createSessionRuntime(
                 input.module.descriptor.adapterId,
             })
           ).id;
+    activeSessionIdForTail = sessionId;
+    await skills.skillAuthor?.reconcileDisconnected(sessionId);
     activeGrantAuthority = createSessionGrantAuthority(
       input.grants,
       sessionId
@@ -1820,6 +1877,7 @@ export async function createSessionRuntime(
       },
       ...(restored === undefined ? {} : { restore: restored }),
       async close(closeOptions?: { readonly timeoutMs?: number }) {
+        await skills.skillAuthor?.dispose();
         stopObservations?.();
         stopExecution?.();
         stopStandingOrderResults();
@@ -1838,6 +1896,7 @@ export async function createSessionRuntime(
       },
     };
   } catch (error) {
+    await disposeSkillAuthor?.();
     stopObservations?.();
     stopExecution?.();
     activeExecMeta.clear();

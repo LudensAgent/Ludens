@@ -4,6 +4,7 @@ import type {
   CatalogEntryView,
   RunDetailView,
   SessionStateView,
+  SkillActivityResponse,
   SkillSummaryView,
   StandingOrderView,
   WorkingContextView,
@@ -407,6 +408,13 @@ export function SessionPage({
         : Promise.resolve(null),
     [sessionKey, shouldLoadSkills]
   );
+  const skillActivityRes = useResource(
+    (signal) =>
+      shouldLoadSkills
+        ? api.getSkillActivity(sessionKey, { signal })
+        : Promise.resolve(null),
+    [sessionKey, shouldLoadSkills]
+  );
   const workspaceRes = useResource(
     (signal) => api.getWorkspace(sessionKey, { signal }),
     [sessionKey]
@@ -430,7 +438,10 @@ export function SessionPage({
     runsRes.reload();
     executionsRes.reload();
     worldRes.reload();
-    if (shouldLoadSkills) skillsRes.reload();
+    if (shouldLoadSkills) {
+      skillsRes.reload();
+      skillActivityRes.reload();
+    }
     workspaceRes.reload();
     if (shouldLoadReflexes) reflexesRes.reload();
   }, [
@@ -440,6 +451,7 @@ export function SessionPage({
     worldRes.reload,
     shouldLoadSkills,
     skillsRes.reload,
+    skillActivityRes.reload,
     workspaceRes.reload,
     shouldLoadReflexes,
     reflexesRes.reload,
@@ -1125,7 +1137,18 @@ export function SessionPage({
           reflexes={reflexes}
         />
       ) : activeTab === "skills" ? (
-        <SkillsTab skills={skills} error={skillsRes.error} />
+        <SkillsTab
+          sessionKey={sessionKey}
+          skills={skills}
+          error={skillsRes.error}
+          activity={skillActivityRes.data ?? null}
+          activityError={skillActivityRes.error}
+          live={live}
+          onRefresh={() => {
+            skillsRes.reload();
+            skillActivityRes.reload();
+          }}
+        />
       ) : activeTab === "events" ? (
         <EventsTab live={live} />
       ) : activeTab === "llm" ? (
@@ -1590,108 +1613,394 @@ function WorkspaceTab({
   );
 }
 
+function skillRefLabel(ref: unknown): string | null {
+  if (typeof ref !== "object" || ref === null) return null;
+  const r = ref as Record<string, unknown>;
+  const ns = typeof r["namespace"] === "string" ? r["namespace"] : "";
+  const id = typeof r["skillId"] === "string" ? r["skillId"] : "";
+  const ver = typeof r["version"] === "string" ? r["version"] : "";
+  if (id.length === 0) return null;
+  return `${ns.length > 0 ? `${ns}.` : ""}${id}${ver.length > 0 ? `@${ver}` : ""}`;
+}
+
 function SkillsTab({
+  sessionKey,
   skills,
   error,
+  activity,
+  activityError,
+  live,
+  onRefresh,
 }: {
+  readonly sessionKey: string;
   readonly skills: readonly SkillSummaryView[];
   readonly error: unknown;
+  readonly activity: SkillActivityResponse | null;
+  readonly activityError: unknown;
+  readonly live: SessionLiveModel;
+  readonly onRefresh: () => void;
 }) {
   const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<"all" | "derived" | "candidate" | "base">("all");
+
+  const counts = useMemo(() => {
+    let derived = 0;
+    let candidate = 0;
+    let base = 0;
+    for (const skill of skills) {
+      if (skill.kind === "derived") derived += 1;
+      else if (skill.kind === "base") base += 1;
+      if (skill.candidateRevision !== undefined) candidate += 1;
+    }
+    return { total: skills.length, derived, candidate, base };
+  }, [skills]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (q.length === 0) return skills;
-    return skills.filter((skill) =>
-      `${skill.namespace}.${skill.skillId}@${skill.version}`
-        .toLowerCase()
-        .includes(q) || (skill.kind?.toLowerCase().includes(q) ?? false)
-    );
-  }, [skills, query]);
+    const list = skills.filter((skill) => {
+      if (kindFilter === "derived" && skill.kind !== "derived") return false;
+      if (kindFilter === "base" && skill.kind !== "base") return false;
+      if (kindFilter === "candidate" && skill.candidateRevision === undefined) return false;
+      if (q.length === 0) return true;
+      return (
+        `${skill.namespace}.${skill.skillId}@${skill.version}`
+          .toLowerCase()
+          .includes(q) || (skill.kind?.toLowerCase().includes(q) ?? false)
+      );
+    });
+    return [...list].sort((a, b) => {
+      const aDerived = a.kind === "derived" ? 0 : 1;
+      const bDerived = b.kind === "derived" ? 0 : 1;
+      if (aDerived !== bDerived) return aDerived - bDerived;
+      return a.skillId.localeCompare(b.skillId);
+    });
+  }, [skills, query, kindFilter]);
+
+  const authorJobs = activity?.authorJobs ?? [];
+  const manageCalls = activity?.manageCalls ?? [];
+  const learningTriggers = activity?.learningTriggers ?? [];
+  const liveManageEvents = useMemo(
+    () =>
+      [...live.skillEvents]
+        .reverse()
+        .filter(
+          (ev) =>
+            ev.source === "registry" ||
+            ev.source === "subagent" ||
+            (ev.operation !== undefined &&
+              !ev.operation.startsWith("execution_"))
+        ),
+    [live.skillEvents]
+  );
 
   return (
-    <section className="panel stack view-enter">
-      <div className={styles.sectionHead}>
-        <h2>可见 Skill</h2>
-        <div className="toolbar">
-          <Badge>{skills.length} 个</Badge>
-          <Badge>只读</Badge>
+    <div className="stack view-enter">
+      {/* Async Skill Authoring Subagent Jobs */}
+      <section className="panel stack">
+        <div className={styles.sectionHead}>
+          <h2>异步 Skill Subagent 任务（skill__author）</h2>
+          <div className="toolbar">
+            <Badge tone={authorJobs.some((j) => j.status === "running") ? "info" : "neutral"}>
+              {authorJobs.filter((j) => j.status === "running").length} 运行中 / {authorJobs.length} 条记录
+            </Badge>
+            <button className="button sm" type="button" onClick={onRefresh}>
+              <IconRefresh size={13} />
+              <span>刷新</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <ErrorNote error={error} />
-      {skills.length > 0 && (
-        <input
-          type="search"
-          aria-label="筛选技能"
-          placeholder="搜索命名空间 / 技能名称 / 类型…"
-          value={query}
-          onChange={(event) => setQuery(event.currentTarget.value)}
-          className={styles.searchInput}
-        />
-      )}
-      {skills.length === 0 ? (
-        <EmptyState
-          icon={<IconWrench size={18} />}
-          title="没有可见的 Skill"
-          description="请检查该 Session 的命名空间授权或对应适配器包状态。"
-        />
-      ) : filtered.length === 0 ? (
-        <p className="muted">没有匹配当前搜索条件的技能。</p>
-      ) : (
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th scope="col">技能</th>
-                <th scope="col">来源</th>
-                <th scope="col">状态</th>
-                <th scope="col">发布历史</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((skill) => (
-                <tr key={`${skill.namespace}.${skill.skillId}@${skill.version}`}>
-                  <th scope="row">
-                    <code>
-                      {skill.namespace}.{skill.skillId}@{skill.version}
-                    </code>
-                  </th>
-                  <td>
-                    <Badge tone={skill.kind === "base" ? "info" : "neutral"}>
-                      {skill.kind ?? "unknown"}
-                    </Badge>
-                  </td>
-                  <td>
-                    <Badge
-                      tone={skill.candidateRevision === undefined ? "positive" : "warning"}
-                    >
-                      {skill.candidateRevision === undefined
-                        ? "已发布"
-                        : `候选 rev ${skill.candidateRevision}`}
-                    </Badge>
-                  </td>
-                  <td>
-                    {skill.releases === null ? (
-                      "未知"
-                    ) : skill.releases.length === 0 ? (
-                      "无"
-                    ) : (
-                      <div className={styles.traceRow}>
-                        {skill.releases.map((release) => (
-                          <code key={release.releaseId}>{release.status}</code>
-                        ))}
-                      </div>
-                    )}
-                  </td>
+        <ErrorNote error={activityError} />
+        {authorJobs.length === 0 ? (
+          <p className="muted">
+            尚无后台 Skill 编写/合并任务。Agent 调用 <code>skill__author</code> 后会在此实时展示后台状态与校验结果，不阻塞主线程。
+          </p>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">模式 / 阶段</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">意图与产出</th>
+                  <th scope="col">消耗</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {authorJobs.map((job) => (
+                  <tr key={job.jobId}>
+                    <td className="mono">{shortTime(job.updatedAt)}</td>
+                    <td>
+                      <div className={styles.traceRow}>
+                        <Badge tone="info">{job.mode}</Badge>
+                        <code className="muted">{job.stage}</code>
+                      </div>
+                    </td>
+                    <td>
+                      <Badge tone={statusTone(job.status)}>{job.status}</Badge>
+                      {job.validationStatus !== undefined && (
+                        <div className="muted">校验: {job.validationStatus}</div>
+                      )}
+                    </td>
+                    <td>
+                      <div>{job.intent}</div>
+                      {job.candidateRef !== undefined && (
+                        <div className="mono">
+                          候选: <code>{job.candidateRef.namespace}.{job.candidateRef.skillId}@{job.candidateRef.version}</code>
+                        </div>
+                      )}
+                      {job.summary !== undefined && (
+                        <small className="muted">{job.summary}</small>
+                      )}
+                      {job.errorMessage !== undefined && (
+                        <small className="muted">
+                          [{job.errorCode ?? "error"}] {job.errorMessage}
+                        </small>
+                      )}
+                    </td>
+                    <td className="mono">
+                      LLM {job.modelCalls} / 工具 {job.toolCalls}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Persisted Skill Management Calls & Learning Triggers */}
+      <section className="panel stack">
+        <div className={styles.sectionHead}>
+          <h2>技能管理调用与学习触发记录</h2>
+          <div className="toolbar">
+            <Badge>{manageCalls.length} 次管理调用</Badge>
+            <Badge>{learningTriggers.length} 次学习触发</Badge>
+            {liveManageEvents.length > 0 && (
+              <Badge tone="info">{liveManageEvents.length} 实时变更</Badge>
+            )}
+          </div>
         </div>
-      )}
-      <small className="muted">
-        验证、试验与发布历史按控制面已公开的只读字段展示。知识可见域未由控制面在此单独公开；以启用包的知识域为准。
-      </small>
-    </section>
+        {manageCalls.length === 0 && learningTriggers.length === 0 && liveManageEvents.length === 0 ? (
+          <p className="muted">
+            当前 Session 尚未观测到 <code>skill__manage</code> / <code>skill__author</code> 调用或学习反思触发。
+          </p>
+        ) : (
+          <div className="stack">
+            {manageCalls.length > 0 && (
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">工具 / 操作</th>
+                      <th scope="col">目标技能</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">Run / 返回摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {manageCalls.map((call) => (
+                      <tr key={call.callId}>
+                        <td className="mono">{shortTime(call.at)}</td>
+                        <td>
+                          <code>{call.toolName}</code> · <Badge tone="info">{call.operation}</Badge>
+                        </td>
+                        <td className="mono">{call.targetSkill ?? "—"}</td>
+                        <td>
+                          <Badge tone={statusTone(call.status)}>{call.status}</Badge>
+                        </td>
+                        <td>
+                          {call.runId !== undefined && (
+                            <a
+                              href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(call.runId)}`}
+                              className="mono"
+                            >
+                              {compactRunId(call.runId)}
+                            </a>
+                          )}{" "}
+                          <small className="muted">{call.summary ?? ""}</small>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {learningTriggers.length > 0 && (
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">触发时间</th>
+                      <th scope="col">学习事件</th>
+                      <th scope="col">心智模式</th>
+                      <th scope="col">Run 状态</th>
+                      <th scope="col">Run / 摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {learningTriggers.map((item) => (
+                      <tr key={item.runId}>
+                        <td className="mono">{shortTime(item.at)}</td>
+                        <td><code>{item.event}</code></td>
+                        <td>
+                          <Badge tone={item.reasoningMode === "deliberate" ? "info" : "neutral"}>
+                            {MODE_LABELS[item.reasoningMode] ?? item.reasoningMode}
+                          </Badge>
+                        </td>
+                        <td>
+                          <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                        </td>
+                        <td>
+                          <a
+                            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=overview&run=${encodeURIComponent(item.runId)}`}
+                            className="mono"
+                          >
+                            {compactRunId(item.runId)}
+                          </a>{" "}
+                          <small className="muted">{item.summary ?? ""}</small>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {liveManageEvents.length > 0 && (
+              <ul className={styles.recordList}>
+                {liveManageEvents.slice(0, 15).map((ev, index) => (
+                  <li key={`${ev.observationId ?? "ev"}-${index}`}>
+                    <span>
+                      <strong>{ev.operation ?? "更新"}</strong>
+                      {skillRefLabel(ev.ref) !== null && (
+                        <> · <code>{skillRefLabel(ev.ref)}</code></>
+                      )}
+                      {" "}({ev.source ?? "unknown"})
+                    </span>
+                    <div className={styles.traceRow}>
+                      <Badge tone={statusTone(ev.status ?? "unknown")}>{ev.status ?? "unknown"}</Badge>
+                      <span className="muted mono">{formatTime(ev.recordedAt)}</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Skill Registry Catalog */}
+      <section className="panel stack">
+        <div className={styles.sectionHead}>
+          <h2>可见 Skill 目录</h2>
+          <div className="toolbar">
+            <Badge tone={counts.derived > 0 ? "positive" : "neutral"}>
+              自学习 {counts.derived}
+            </Badge>
+            <Badge>{counts.total} 个</Badge>
+          </div>
+        </div>
+        <ErrorNote error={error} />
+        <div className={styles.listToolbar}>
+          <div className="filter-pills" role="group" aria-label="按技能类型筛选">
+            {(
+              [
+                ["all", `全部 (${counts.total})`],
+                ["derived", `自学习 Derived (${counts.derived})`],
+                ["candidate", `候选 (${counts.candidate})`],
+                ["base", `基础 Base (${counts.base})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className="filter-pill"
+                aria-pressed={kindFilter === key}
+                onClick={() => setKindFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {skills.length > 0 && (
+            <input
+              type="search"
+              aria-label="筛选技能"
+              placeholder="搜索命名空间 / 技能名称 / 类型…"
+              value={query}
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              className={styles.searchInput}
+            />
+          )}
+        </div>
+        {skills.length === 0 ? (
+          <EmptyState
+            icon={<IconWrench size={18} />}
+            title="没有可见的 Skill"
+            description="请检查该 Session 的命名空间授权或对应适配器包状态。"
+          />
+        ) : filtered.length === 0 ? (
+          <p className="muted">没有匹配当前筛选条件的技能。</p>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">技能</th>
+                  <th scope="col">来源</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">发布历史</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((skill) => (
+                  <tr key={`${skill.namespace}.${skill.skillId}@${skill.version}.${skill.contentHash.slice(0, 12)}`}>
+                    <th scope="row">
+                      <code>
+                        {skill.namespace}.{skill.skillId}@{skill.version}
+                      </code>
+                    </th>
+                    <td>
+                      <Badge tone={skill.kind === "derived" ? "positive" : skill.kind === "base" ? "info" : "neutral"}>
+                        {skill.kind ?? "unknown"}
+                      </Badge>
+                    </td>
+                    <td>
+                      <Badge
+                        tone={skill.candidateRevision === undefined ? "positive" : "warning"}
+                      >
+                        {skill.candidateRevision === undefined
+                          ? "已发布"
+                          : `候选 rev ${skill.candidateRevision}`}
+                      </Badge>
+                    </td>
+                    <td>
+                      {skill.releases === null ? (
+                        "未知"
+                      ) : skill.releases.length === 0 ? (
+                        "无"
+                      ) : (
+                        <div className={styles.traceRow}>
+                          {skill.releases.map((release) => (
+                            <code key={release.releaseId}>{release.status}</code>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <small className="muted">
+          自学习（derived）技能优先置顶展示；验证、试验与发布历史按控制面只读字段展示。
+        </small>
+      </section>
+    </div>
   );
 }
 
@@ -1952,7 +2261,11 @@ function EventsTab({ live }: { readonly live: SessionLiveModel }) {
                   key={`${skill.observationId ?? skill.executionId ?? "skill"}-${skill.recordedAt ?? 0}-${index}`}
                 >
                   <span>
-                    {skill.operation ?? "更新"} · {skill.source ?? "unknown"}
+                    {skill.operation ?? "更新"}
+                    {skillRefLabel(skill.ref) !== null && (
+                      <> · <code>{skillRefLabel(skill.ref)}</code></>
+                    )}
+                    {" "}· {skill.source ?? "unknown"}
                   </span>
                   <div className={styles.traceRow}>
                     <Badge>{skill.status ?? "unknown"}</Badge>

@@ -27,3 +27,23 @@ export {
   SKILL_MANAGE_OPERATIONS,
   SKILL_MANAGE_TOOL_NAME,
 } from "@ludens/core/skill-management/tools.ts";
+export type {
+  SkillAuthorJobRecord,
+  SkillAuthorJobStatus,
+  SkillAuthorJobStore,
+  SkillAuthorMode,
+  SkillAuthorOperation,
+  SkillAuthorSubagentHandle,
+  SkillAuthorSubagentLimits,
+  SkillAuthorSubagentOptions,
+} from "@ludens/core/skill-management/author-subagent.ts";
+export {
+  createMemorySkillAuthorJobStore,
+  createSkillAuthorSubagent,
+  formatSkillAuthorJobsTail,
+  SKILL_AUTHOR_ALLOWED_MANAGE_OPS,
+  SKILL_AUTHOR_JOB_STATUSES,
+  SKILL_AUTHOR_MODES,
+  SKILL_AUTHOR_OPERATIONS,
+  SKILL_AUTHOR_TOOL_NAME,
+} from "@ludens/core/skill-management/author-subagent.ts";

@@ -75,6 +75,11 @@ import {
   type SetbackDeclaration,
 } from "@ludens/composition/learning-detectors";
 import {
+  createFileSkillAuthorJobStore,
+  readPersistedSkillAuthorJobs,
+} from "@ludens/composition/skill-author-store";
+import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
+import {
   createRegistryLearningDetectorRegistrations,
   createSkillLifecycleReader,
   type SkillLifecycleReader,
@@ -355,6 +360,8 @@ export interface SessionService {
   spec(sessionKey: string): Promise<PersistedSessionSpec | null>;
   /** Active Workspace for a live or persisted Session, read-only. */
   workspace(sessionKey: string): Promise<WorkingContext | null>;
+  /** Persisted asynchronous `skill__author` subagent jobs for a Session, read-only. */
+  skillAuthorJobs?(sessionKey: string): Promise<readonly SkillAuthorJobRecord[]>;
   /** Controlled seam for the Driver; the Session phase still gates Runs. */
   driverPort(sessionKey: string): Promise<SessionDriverPort | null>;
   /** Executes one Agent-authored standing order through L4 (reflex). */
@@ -1598,6 +1605,10 @@ export function createSessionService(
                 eventId: signal.id,
                 type: signal.type,
                 fields: isRecord(signal.payload) ? signal.payload : {},
+                ...(typeof signal.summary === "string" &&
+                signal.summary.trim().length > 0
+                  ? { summary: signal.summary }
+                  : {}),
               },
             });
             if (observed.some((entry) => entry.severity === "severe")) {
@@ -1635,6 +1646,32 @@ export function createSessionService(
         },
         model,
         blueprintModel: tracedBaseModel,
+        skillAuthorStore: createFileSkillAuthorJobStore({
+          dataDir: options.dataDir,
+        }),
+        skillAuthorScopeKey: record.sessionKey,
+        onSkillAuthorUpdated: (job) => {
+          handle?.record({
+            kind: "skill:lifecycle",
+            at: clock(),
+            payload: {
+              observationId: `skauth:${job.jobId}:${job.updatedAt}`,
+              source: "subagent",
+              operation: `author_${job.mode}`,
+              ...(job.candidateRef === undefined
+                ? {}
+                : { ref: job.candidateRef }),
+              objectId: job.jobId,
+              recordedAt: job.updatedAt,
+              status: job.status,
+            },
+          });
+        },
+        onSkillAuthorCompleted: (job) => {
+          if (job.status === "completed" || job.status === "failed") {
+            learning.eventSource.emitSkillAuthorResult(job);
+          }
+        },
         prompts: createCompositionPrompts(
           profile.persona,
           spec.actionThought === undefined
@@ -2887,6 +2924,10 @@ export function createSessionService(
         }
       }
       return { ...persisted, connection };
+    },
+
+    async skillAuthorJobs(sessionKey) {
+      return readPersistedSkillAuthorJobs(options.dataDir, sessionKey);
     },
 
     async workspace(sessionKey) {

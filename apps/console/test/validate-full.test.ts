@@ -23,6 +23,7 @@ import {
   parseSessionSpec,
   parseSessionState,
   parseSkill,
+  parseSkillActivity,
   parseTicket,
   parseWorkspace,
   parseWorld,
@@ -438,6 +439,60 @@ describe("validator full paths", () => {
         releases: null,
       }).releases
     ).toBeNull();
+
+    const parsedActivity = parseSkillActivity({
+      authorJobs: [
+        {
+          jobId: "skauth_1",
+          sessionId: "ses_1",
+          mode: "derive",
+          intent: "Batch drop items",
+          targetSkills: ["item.toss"],
+          status: "completed",
+          stage: "finished",
+          createdAt: 100,
+          updatedAt: 200,
+          completedAt: 200,
+          modelCalls: 2,
+          toolCalls: 3,
+          candidateRef: {
+            namespace: "minecraft.java",
+            skillId: "batch_drop",
+            version: "1.0.0",
+            contentHash: "sha256:abc",
+          },
+          validationStatus: "valid",
+          summary: "Validated candidate.",
+        },
+      ],
+      manageCalls: [
+        {
+          callId: "tc_1",
+          runId: "run_1",
+          at: 150,
+          toolName: "skill__author",
+          operation: "derive",
+          targetSkill: "batch_drop",
+          status: "running",
+          summary: "started",
+        },
+      ],
+      learningTriggers: [
+        {
+          runId: "run_1",
+          at: 140,
+          event: "ludens.learning.opportunity",
+          reasoningMode: "deliberate",
+          status: "completed",
+          summary: "{\"kind\":\"setback\"}",
+        },
+      ],
+    });
+    expect(parsedActivity.authorJobs).toHaveLength(1);
+    expect(parsedActivity.manageCalls[0]?.toolName).toBe("skill__author");
+    expect(parsedActivity.learningTriggers[0]?.event).toBe(
+      "ludens.learning.opportunity"
+    );
 
     expect(parseWorkspace({ workspace }).workspace?.findings?.[0]?.statement).toBe(
       "f"
