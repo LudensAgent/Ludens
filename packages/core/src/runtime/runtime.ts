@@ -5450,10 +5450,25 @@ export function createMindRuntimeInst(
         const runs = await sessions.listRuns(input.sessionId);
         let consecutiveRunFailures = 0;
         for (let index = runs.length - 1; index >= 0; index -= 1) {
-          if (runs[index].status !== "failed") {
+          const candidate = runs[index];
+          if (
+            candidate.status !== "failed" ||
+            candidate.reasoningMode === "deliberate"
+          ) {
             break;
           }
           consecutiveRunFailures += 1;
+        }
+        let consecutiveDeliberateFailures = 0;
+        for (let index = runs.length - 1; index >= 0; index -= 1) {
+          const candidate = runs[index];
+          if (
+            candidate.reasoningMode !== "deliberate" ||
+            candidate.status !== "failed"
+          ) {
+            break;
+          }
+          consecutiveDeliberateFailures += 1;
         }
         const latestRun = runs[runs.length - 1];
         const phaseCompleted =
@@ -5461,20 +5476,21 @@ export function createMindRuntimeInst(
           latestRun.reasoningMode === "deliberate" &&
           latestRun.status === "completed";
 
-        // Count consecutive failed skill executions since the last completed
-        // deliberate Run or successful skill execution so DefaultModePolicy
-        // can escalate fast -> deliberate on repeated operational failures,
-        // not only crashed Runs.
-        let lastCompletedDeliberateRun:
+        // Count consecutive failed skill executions since the last settled
+        // deliberate Run (completed or failed) or successful skill execution so
+        // DefaultModePolicy can escalate fast -> deliberate on repeated
+        // operational failures without re-escalating on pre-deliberate failures
+        // after a deliberate Run completes or de-escalates on failure.
+        let lastDeliberateRun:
           | { readonly id: string; readonly finishedAt: number | undefined }
           | undefined;
         for (let index = runs.length - 1; index >= 0; index -= 1) {
           const candidate = runs[index];
           if (
             candidate.reasoningMode === "deliberate" &&
-            candidate.status === "completed"
+            (candidate.status === "completed" || candidate.status === "failed")
           ) {
-            lastCompletedDeliberateRun = {
+            lastDeliberateRun = {
               id: candidate.id,
               finishedAt: candidate.finishedAt,
             };
@@ -5487,13 +5503,13 @@ export function createMindRuntimeInst(
         const scanStart = Math.max(0, transcript.length - 60);
         for (let index = transcript.length - 1; index >= scanStart; index -= 1) {
           const message = transcript[index];
-          if (lastCompletedDeliberateRun !== undefined) {
-            if (message.metadata?.runId === lastCompletedDeliberateRun.id) {
+          if (lastDeliberateRun !== undefined) {
+            if (message.metadata?.runId === lastDeliberateRun.id) {
               break;
             }
             if (
-              lastCompletedDeliberateRun.finishedAt !== undefined &&
-              message.createdAt <= lastCompletedDeliberateRun.finishedAt
+              lastDeliberateRun.finishedAt !== undefined &&
+              message.createdAt <= lastDeliberateRun.finishedAt
             ) {
               break;
             }
@@ -5666,9 +5682,42 @@ export function createMindRuntimeInst(
           }
         }
 
+        let deescalatedFromFailedDeliberate = false;
+        if (
+          mode === "deliberate" &&
+          consecutiveDeliberateFailures > 0 &&
+          !hadPendingModeRequest &&
+          !manualOverride &&
+          defaultMode?.mode !== "deliberate"
+        ) {
+          // A failed deliberate Run (e.g. timeout or output truncation) must
+          // not trap the session in deliberate mode forever; return to fast
+          // unless an explicit pending or manual mode override requested it.
+          const decision = await modes.evaluate({
+            currentMode: mode,
+            trigger: input.trigger,
+            suggestedMode: "fast",
+            suggestionSource: "runtime",
+            suggestionReason:
+              "deliberate run failed; de-escalating to fast mode",
+          });
+          if (decision.changed) {
+            await modes.switchMode(
+              input.sessionId,
+              decision.mode,
+              decision.reason,
+              { source: decision.source }
+            );
+            mode = decision.mode;
+            modeDecisionSource = decision.source;
+            deescalatedFromFailedDeliberate = true;
+          }
+        }
+
         if (
           mode === "fast" &&
           recentFailures > 0 &&
+          !deescalatedFromFailedDeliberate &&
           defaultMode?.suppressFailureEscalation !== true &&
           !hadPendingModeRequest &&
           !manualOverride &&

@@ -1300,3 +1300,101 @@ test("modeDefaults.suppressFailureEscalation keeps a trigger fast despite recent
   );
   await runtime.closeSession(session.id);
 });
+
+test("failed deliberate run de-escalates to fast without re-escalating on stale failures, while honoring manual override", async (t) => {
+  let calls = 0;
+  const failingSkill = testTool({
+    name: "skill__execute",
+    handler: async () => {
+      calls += 1;
+      return {
+        status: "failed" as const,
+        content: "failed",
+        metadata: {
+          toolName: "skill__execute",
+          executionStatus: "failed",
+          externalExecutionId: `exec_delib_fail_${calls}`,
+        },
+      };
+    },
+  });
+
+  const provider = createFakeProvider([
+    // Runs 1-3 (fast): 3 consecutive skill failures
+    toolResponse([{ id: "c1", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 1"),
+    toolResponse([{ id: "c2", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 2"),
+    toolResponse([{ id: "c3", name: "skill__execute", arguments: {} }]),
+    textResponse("fail 3"),
+    // Run 4 (escalates to deliberate): provider fails (simulating timeout / truncation)
+    () => {
+      throw new Error("deliberate timed out");
+    },
+    // Run 5: must de-escalate back to fast (not stay trapped in deliberate!)
+    textResponse("recovered in fast"),
+    // Run 6: another failed deliberate via manual override
+    () => {
+      throw new Error("manual deliberate failed");
+    },
+    // Run 7: explicit manual override to deliberate is still honored
+    textResponse("manual deliberate honored"),
+  ]);
+
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: { initial: [failingSkill] },
+    reasoning: {
+      modeDefaults: () => ({
+        mode: "fast",
+        reason: "default fast",
+        source: "event",
+      }),
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+
+  const session = await runtime.createSession({
+    worldSessionId: "world_delib_fail_deescalate",
+  });
+
+  await runtime.run({ trigger: { type: "user_input", content: "1" } });
+  await runtime.run({ trigger: { type: "user_input", content: "2" } });
+  await runtime.run({ trigger: { type: "user_input", content: "3" } });
+  // Run 4 escalates to deliberate and fails
+  const run4 = await runtime.run({
+    trigger: {
+      type: "execution_failed",
+      externalExecutionId: "exec_delib_fail_3",
+      error: "blocked",
+    },
+  });
+  assert.equal(run4.status, "failed");
+  // Run 5 must de-escalate to fast and NOT re-escalate on the old 3 execution failures
+  const run5 = await runtime.run({
+    trigger: { type: "scheduled", reason: "idle_heartbeat" },
+  });
+  assert.equal(run5.status, "completed");
+
+  // Run 6: manually enter deliberate and fail
+  await runtime.setNextRunMode(session.id, "deliberate", "operator test 1");
+  const run6 = await runtime.run({
+    trigger: { type: "user_input", content: "6" },
+  });
+  assert.equal(run6.status, "failed");
+
+  // Run 7: explicit manual override after a failed deliberate run must still be honored
+  await runtime.setNextRunMode(session.id, "deliberate", "operator test 2");
+  const run7 = await runtime.run({
+    trigger: { type: "user_input", content: "7" },
+  });
+  assert.equal(run7.status, "completed");
+
+  const records = await readSessionRecords(harness.storage, session.id);
+  assert.deepEqual(
+    records.runs.map((run) => run.reasoningMode),
+    ["fast", "fast", "fast", "deliberate", "fast", "deliberate", "deliberate"]
+  );
+  await runtime.closeSession(session.id);
+});

@@ -32,6 +32,7 @@ import {
   createSkillManagementTools,
   SKILL_MANAGE_TOOL_NAME,
 } from "@ludens/core/skill-management";
+import type { ReasoningRequest } from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
   createSkillCapabilityProvider,
@@ -255,6 +256,7 @@ export interface SkillLayerOptions {
   readonly authoringSubagent?: {
     readonly model: ModelProvider;
     readonly modelName: string;
+    readonly reasoning?: ReasoningRequest;
     readonly principalKey: string;
     readonly store?: SkillAuthorJobStore;
     readonly storeScopeKey?: string;
@@ -437,6 +439,9 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       : createSkillAuthorSubagent({
           model: options.authoringSubagent.model,
           modelName: options.authoringSubagent.modelName,
+          ...(options.authoringSubagent.reasoning === undefined
+            ? {}
+            : { reasoning: options.authoringSubagent.reasoning }),
           capabilityProvider,
           managementTool: manageTool,
           principalKey: options.authoringSubagent.principalKey,

@@ -675,4 +675,64 @@ describe("session routes", { timeout: 30_000 }, () => {
       await stopApp(harness);
     }
   });
+
+  it("defaults deliberate reasoning effort to low for deepseek providers when unset", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let notifyFirstCall!: () => void;
+    const firstCallSeen = new Promise<void>((resolve) => {
+      notifyFirstCall = resolve;
+    });
+    const capturingFetch: typeof fetch = async (_input, init) => {
+      if (typeof init?.body === "string") {
+        seenBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        notifyFirstCall();
+      }
+      return MODEL_FETCH(_input, init);
+    };
+    const harness = await startApp({ providerFetch: capturingFetch });
+    try {
+      await prepare(harness);
+      // Register a deepseek provider with no explicit reasoningEffort
+      await harness.app.providers.create(
+        {
+          providerId: "ds-default-low",
+          kind: "deepseek",
+          baseUrl: "https://api.deepseek.com",
+        },
+        { apiKey: "sk-test-key" }
+      );
+      await harness.app.profiles.create({
+        ...(profileDraft() as AgentProfileDraft),
+        profileId: "p-ds-low",
+        displayName: "DS Low",
+        models: {
+          provider: { providerId: "ds-default-low" },
+          fast: "deepseek-chat",
+          deliberate: "deepseek-chat",
+        },
+      });
+      const sessRes = await postJson(harness.url, "/api/v1/sessions", {
+        session: {
+          ...SESSION,
+          sessionKey: "s-ds-low",
+          profileId: "p-ds-low",
+          worldKey: "w-ds-low",
+        },
+      });
+      assert.equal(sessRes.status, 201);
+      const startRes = await postJson(
+        harness.url,
+        "/api/v1/sessions/s-ds-low/start",
+        {}
+      );
+      assert.equal(startRes.status, 200);
+      await firstCallSeen;
+      const firstBody = seenBodies[0]!;
+      assert.deepEqual(firstBody.thinking, { type: "enabled" });
+      assert.equal(firstBody.reasoning_effort, "low");
+      await postJson(harness.url, "/api/v1/sessions/s-ds-low/stop", {});
+    } finally {
+      await stopApp(harness);
+    }
+  });
 });

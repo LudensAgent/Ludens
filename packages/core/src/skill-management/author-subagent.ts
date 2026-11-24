@@ -32,6 +32,7 @@ import {
   errorMessage,
   type MindMessage,
   type ModelCallId,
+  type ReasoningRequest,
   type SessionId,
   type ToolDefinition,
 } from "@ludens/core/protocol";
@@ -127,6 +128,7 @@ export interface SkillAuthorSubagentLimits {
 export interface SkillAuthorSubagentOptions {
   readonly model: ModelProvider;
   readonly modelName: string;
+  readonly reasoning?: ReasoningRequest;
   readonly capabilityProvider: CapabilityProvider;
   readonly managementTool: RegisteredTool;
   readonly principalKey: string;
@@ -636,6 +638,9 @@ export function createSkillAuthorSubagent(
             messages,
             tools,
             maxOutputTokens,
+            ...(options.reasoning === undefined
+              ? {}
+              : { reasoning: options.reasoning }),
             metadata: {
               subagent: SKILL_AUTHOR_TOOL_NAME,
               jobId: job.jobId,

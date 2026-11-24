@@ -330,6 +330,119 @@ test("maps reasoning dialects and effort", () => {
   );
 });
 
+test("omits DeepSeek reasoning_content from assistant messages before the latest user message", () => {
+  const toolCall: ToolCall = {
+    id: "call_1",
+    name: "query_state",
+    arguments: { key: "v" },
+  };
+  const cases: Array<{
+    name: string;
+    dialect: ReasoningDialect;
+    messages: MindMessage[];
+    expectedReasoningByIndex: Record<number, string | undefined>;
+  }> = [
+    {
+      name: "multi-turn keeps only reasoning_content after the latest user message",
+      dialect: "deepseek",
+      messages: [
+        { id: "s", role: "system", content: "sys", createdAt: 0 },
+        { id: "u1", role: "user", content: "turn 1", createdAt: 1 },
+        {
+          id: "a1",
+          role: "assistant",
+          content: "done 1",
+          reasoningContent: "stale thinking from turn 1",
+          toolCalls: [toolCall],
+          createdAt: 2,
+        },
+        { id: "t1", role: "tool", toolCallId: "call_1", content: "ok1", createdAt: 3 },
+        { id: "u2", role: "user", content: "turn 2", createdAt: 4 },
+        {
+          id: "a2",
+          role: "assistant",
+          content: "working 2",
+          reasoningContent: "active thinking in turn 2",
+          toolCalls: [toolCall],
+          createdAt: 5,
+        },
+        { id: "t2", role: "tool", toolCallId: "call_1", content: "ok2", createdAt: 6 },
+      ],
+      expectedReasoningByIndex: {
+        2: undefined,
+        5: "active thinking in turn 2",
+      },
+    },
+    {
+      name: "trailing runtime context user message strips prior reasoning_content",
+      dialect: "deepseek",
+      messages: [
+        { id: "u1", role: "user", content: "turn 1", createdAt: 1 },
+        {
+          id: "a1",
+          role: "assistant",
+          content: "step 1",
+          reasoningContent: "previous step thinking",
+          toolCalls: [toolCall],
+          createdAt: 2,
+        },
+        { id: "t1", role: "tool", toolCallId: "call_1", content: "ok", createdAt: 3 },
+        { id: "ctx", role: "user", content: "<runtime_context>", createdAt: 4 },
+      ],
+      expectedReasoningByIndex: { 1: undefined },
+    },
+    {
+      name: "messages without any user message preserve reasoning_content for deepseek",
+      dialect: "deepseek",
+      messages: [
+        {
+          id: "a1",
+          role: "assistant",
+          content: "only assistant",
+          reasoningContent: "kept",
+          createdAt: 1,
+        },
+      ],
+      expectedReasoningByIndex: { 0: "kept" },
+    },
+    {
+      name: "openai dialect never serializes reasoning_content",
+      dialect: "openai",
+      messages: [
+        { id: "u1", role: "user", content: "hi", createdAt: 1 },
+        {
+          id: "a1",
+          role: "assistant",
+          content: "hello",
+          reasoningContent: "private",
+          createdAt: 2,
+        },
+      ],
+      expectedReasoningByIndex: { 1: undefined },
+    },
+  ];
+
+  for (const testCase of cases) {
+    const body = toOpenAiChatRequest(
+      baseRequest({ messages: testCase.messages }),
+      undefined,
+      testCase.dialect
+    );
+    for (const [rawIndex, expected] of Object.entries(
+      testCase.expectedReasoningByIndex
+    )) {
+      const msg = body.messages[Number(rawIndex)];
+      assert.equal(msg?.role, "assistant", testCase.name);
+      if (msg?.role === "assistant") {
+        assert.equal(msg.reasoning_content, expected, `${testCase.name} [${rawIndex}]`);
+        if (expected === undefined) {
+          assert.equal("reasoning_content" in msg, false, `${testCase.name} [${rawIndex}] key omitted`);
+        }
+      }
+    }
+  }
+});
+
 test("parses normal responses and usage", async () => {
   const text = fromOpenAiChatResponse(
     await readFixture("openai-chat/text-response.json"),
