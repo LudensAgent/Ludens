@@ -190,8 +190,7 @@ v1 是单进程单写入者（D6）；CAS 不是跨进程锁。
 |---|---|
 | 外部/第三方可执行包 | 只支持随宿主构建的 builtin 运行时；无沙箱、签名、运行时下载 |
 | 从网页端上传代码 | 不支持 |
-| 物理删除 | 不删除 L5 文档、L6 注册或 release（append-only） |
-| 重新启用已 disable 的 release | L6 没有 re-enable；同内容重装会复用现有 release 并如实记录状态 |
+| 物理删除 | 不删除 L5 文档、L6 注册或 release（append-only）；`revoked` 状态不可恢复，`disabled` 状态可通过 `registry.enable` 在同内容重装时恢复为 `active` |
 | 升级执行 | 只标记 `upgradeAvailable`；v1 没有升级操作，需要新的 package/skill 版本与单独流程 |
 | 运行中 Session 热替换 | 不支持；重启/重建 Session 才应用新可见性 |
 | 跨进程并发写 | 不支持；单进程单写入者 |

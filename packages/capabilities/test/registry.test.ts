@@ -2170,3 +2170,200 @@ test("candidate summaries report only a caller-visible head", async () => {
 
   await registry.close();
 });
+
+test("enable reactivates disabled releases and base registrations while refusing active or revoked targets", async () => {
+  const store = createMemoryRegistryStore();
+  const registry = createSkillRegistry({ store });
+  await registry.open();
+
+  await registerBase(registry);
+  await registry.recordValidation(
+    {
+      ref: baseRef,
+      validatorId: "validator",
+      validatorVersion: "1",
+      status: "passed",
+      mutationId: "m-enable-val",
+      expectedRevision: 1,
+    },
+    validatorContext,
+  );
+  await registry.publish(
+    {
+      target: { type: "base", ref: baseRef },
+      mutationId: "m-enable-pub",
+      expectedRevision: 2,
+    },
+    publisherContext,
+  );
+  await registry.disable(
+    {
+      ref: baseRef,
+      reason: "package_uninstalled",
+      mutationId: "m-enable-dis",
+      expectedRevision: 3,
+    },
+    lifecycleContext,
+  );
+
+  const disabledView = await registry.getExact(baseRef, readerContext);
+  assert.equal(disabledView.releases[0]?.status, "disabled");
+  assert.equal(disabledView.defaultReleaseId, null);
+
+  // Missing registry.lifecycle permission fails closed.
+  await assert.rejects(
+    async () =>
+      registry.enable(
+        {
+          ref: baseRef,
+          reason: "unauthorized",
+          mutationId: "m-enable-unauth",
+          expectedRevision: disabledView.aggregateRevision,
+        },
+        readerContext,
+      ),
+    expectCode("permission_denied"),
+  );
+
+  // Reactivating a disabled release restores active status and defaultReleaseId.
+  await registry.enable(
+    {
+      ref: baseRef,
+      reason: "package_reinstalled",
+      mutationId: "m-enable-ok",
+      expectedRevision: disabledView.aggregateRevision,
+    },
+    lifecycleContext,
+  );
+  const reactivated = await registry.getExact(baseRef, readerContext);
+  assert.equal(reactivated.releases[0]?.status, "active");
+  assert.equal(reactivated.defaultReleaseId, reactivated.releases[0]?.releaseId);
+  assert.equal(reactivated.lifecycle.at(-1)?.operation, "enable");
+  assert.equal(reactivated.lifecycle.at(-1)?.fromStatus, "disabled");
+  assert.equal(reactivated.lifecycle.at(-1)?.toStatus, "active");
+
+  // Re-enabling an already active release fails with release_conflict.
+  await assert.rejects(
+    registry.enable(
+      {
+        ref: baseRef,
+        reason: "already_active",
+        mutationId: "m-enable-dup",
+        expectedRevision: reactivated.aggregateRevision,
+      },
+      lifecycleContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  // Re-enabling a deprecated release fails with release_conflict.
+  await registry.deprecate(
+    {
+      ref: baseRef,
+      reason: "mark_deprecated",
+      mutationId: "m-enable-dep",
+      expectedRevision: reactivated.aggregateRevision,
+    },
+    lifecycleContext,
+  );
+  const deprecatedView = await registry.getExact(baseRef, readerContext);
+  await assert.rejects(
+    registry.enable(
+      {
+        ref: baseRef,
+        reason: "cannot_enable_deprecated",
+        mutationId: "m-enable-from-dep",
+        expectedRevision: deprecatedView.aggregateRevision,
+      },
+      lifecycleContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  // Revoked base registration and release can never be re-enabled.
+  await registry.revokeRegistration(
+    {
+      ref: baseRef,
+      reason: "permanently_revoked",
+      mutationId: "m-enable-rev",
+      expectedRevision: deprecatedView.aggregateRevision,
+    },
+    lifecycleContext,
+  );
+  const revokedView = await registry.getExact(baseRef, readerContext);
+  await assert.rejects(
+    registry.enable(
+      {
+        ref: baseRef,
+        reason: "cannot_restore_revoked",
+        mutationId: "m-enable-after-rev",
+        expectedRevision: revokedView.aggregateRevision,
+      },
+      lifecycleContext,
+    ),
+    expectCode("release_conflict"),
+  );
+
+  // Disabled unpublished base registration can also be re-enabled back to registered.
+  const unpublishedDef = {
+    ...baseDefinition,
+    skillId: "unpublished_move",
+  } satisfies SkillDefinitionInput;
+  const unpublishedHashed = withContentHash(unpublishedDef);
+  const unpublishedRef: SkillRef = {
+    namespace: unpublishedHashed.namespace,
+    skillId: unpublishedHashed.skillId,
+    version: unpublishedHashed.version,
+    contentHash: unpublishedHashed.contentHash,
+  };
+  await registry.registerBase(
+    {
+      definition: unpublishedDef,
+      providerRegistrationRevision: "rev-unpub",
+      contract: unpublishedDef.execution.contract,
+      implementation: {
+        bindingKey: "fixture/unpublished_move",
+        implementationId: "fixture.impl",
+        implementationVersion: "1.0.0",
+      },
+      mutationId: "m-unpub-reg",
+      expectedRevision: 0,
+    },
+    providerContext,
+  );
+  await registry.disable(
+    {
+      ref: unpublishedRef,
+      reason: "package_uninstalled",
+      mutationId: "m-unpub-dis",
+      expectedRevision: 1,
+    },
+    lifecycleContext,
+  );
+  assert.equal(
+    (await registry.getExact(unpublishedRef, readerContext)).baseRegistration?.status,
+    "disabled",
+  );
+  await registry.enable(
+    {
+      ref: unpublishedRef,
+      reason: "package_reinstalled",
+      mutationId: "m-unpub-en",
+      expectedRevision: 2,
+    },
+    lifecycleContext,
+  );
+  const restoredReg = await registry.getExact(unpublishedRef, readerContext);
+  assert.equal(restoredReg.baseRegistration?.status, "registered");
+  assert.equal(restoredReg.lifecycle.at(-1)?.operation, "enable");
+  assert.equal(restoredReg.lifecycle.at(-1)?.toStatus, "registered");
+
+  await registry.close();
+
+  // State round-trip validation accepts persisted "enable" lifecycle records.
+  const reopened = createSkillRegistry({ store });
+  await reopened.open();
+  const reloaded = await reopened.getExact(unpublishedRef, readerContext);
+  assert.equal(reloaded.baseRegistration?.status, "registered");
+  await reopened.close();
+});

@@ -511,7 +511,7 @@ describe("package lifecycle", () => {
     }
   });
 
-  it("reinstalls after uninstall, skipping completed steps", async () => {
+  it("reinstalls after uninstall, reactivating disabled releases while skipping earlier steps", async () => {
     const fx = await fixture();
     try {
       await installGridworld(fx.lifecycle);
@@ -528,19 +528,123 @@ describe("package lifecycle", () => {
             ["knowledge", "skipped"],
             ["register", "skipped"],
             ["validate", "skipped"],
-            ["publish", "skipped"],
+            ["publish", "done"],
             ["commit", "done"],
           ]
         );
-        // L6 has no re-enable operation; the disabled release stays recorded.
         assert.ok(
           reinstall.record.baseRegistrations.every(
-            (entry) => entry.releaseStatus === "disabled"
+            (entry) => entry.releaseStatus === "active"
           )
+        );
+        assert.equal(
+          await releaseStatus(fx.stores, "grid.move_step"),
+          "active"
         );
       }
       const enabled = await fx.lifecycle.enable(PACKAGE_ID, OPERATOR);
       assert.equal(enabled.ok, true);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("reinstalls under publishBase:false by reactivating disabled base registrations", async () => {
+    const fx = await fixture({ publishBase: false });
+    try {
+      await installGridworld(fx.lifecycle);
+      const first = fx.stateStore.read().packages[PACKAGE_ID]!.baseRegistrations[0]!;
+      const view = await fx.stores.registry.getExact(first.skillRef, {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read"],
+      });
+      await fx.stores.registry.disable(
+        {
+          ref: first.skillRef,
+          reason: "disable_unpublished_base",
+          mutationId: "disable-unpub-base-1",
+          expectedRevision: view.aggregateRevision,
+        },
+        {
+          actorId: "operator",
+          source: "test",
+          permissions: ["registry.read", "registry.lifecycle"],
+        }
+      );
+      await fx.lifecycle.uninstall(PACKAGE_ID, OPERATOR);
+      const reinstall = await fx.lifecycle.install(PACKAGE_ID, OPERATOR);
+      assert.equal(reinstall.ok, true, JSON.stringify(reinstall));
+      if (reinstall.ok) {
+        const tail = reinstall.record.steps.slice(-5);
+        assert.deepEqual(
+          tail.map((step) => [step.step, step.status]),
+          [
+            ["knowledge", "skipped"],
+            ["register", "done"],
+            ["validate", "skipped"],
+            ["publish", "skipped"],
+            ["commit", "done"],
+          ]
+        );
+        assert.ok(
+          reinstall.record.baseRegistrations.every(
+            (entry) => entry.releaseStatus === "registered"
+          )
+        );
+      }
+      const restored = await fx.stores.registry.getExact(first.skillRef, {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read"],
+      });
+      assert.equal(restored.baseRegistration?.status, "registered");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("reactivates releases disabled directly in L6 even when cached package record still says active", async () => {
+    const fx = await fixture();
+    try {
+      await installGridworld(fx.lifecycle);
+      const first = fx.stateStore.read().packages[PACKAGE_ID]!.baseRegistrations[0]!;
+      const view = await fx.stores.registry.getExact(first.skillRef, {
+        actorId: "operator",
+        source: "test",
+        permissions: ["registry.read"],
+      });
+      await fx.stores.registry.disable(
+        {
+          ref: first.skillRef,
+          reason: "out_of_band_disable",
+          mutationId: "oob-disable-1",
+          expectedRevision: view.aggregateRevision,
+        },
+        {
+          actorId: "operator",
+          source: "test",
+          permissions: ["registry.read", "registry.lifecycle"],
+        }
+      );
+      // Simulate a stale cached PackageRecord left in available state with releaseStatus still "active".
+      const stale = fx.stateStore.read().packages[PACKAGE_ID]!;
+      await fx.stateStore.mutate((state) => ({
+        next: {
+          revision: state.revision + 1,
+          packages: {
+            ...state.packages,
+            [PACKAGE_ID]: { ...stale, state: "available" },
+          },
+        },
+        value: undefined,
+      }));
+      const reinstall = await fx.lifecycle.install(PACKAGE_ID, OPERATOR);
+      assert.equal(reinstall.ok, true, JSON.stringify(reinstall));
+      assert.equal(
+        await releaseStatus(fx.stores, first.skillRef.skillId),
+        "active"
+      );
     } finally {
       await fx.cleanup();
     }
@@ -1049,8 +1153,12 @@ describe("package lifecycle", () => {
         );
         assert.ok(
           installed.record.baseRegistrations.every(
-            (entry) => entry.releaseStatus === "disabled"
+            (entry) => entry.releaseStatus === "active"
           )
+        );
+        assert.equal(
+          await releaseStatus(fx.stores, "grid.move_step"),
+          "active"
         );
       }
     } finally {

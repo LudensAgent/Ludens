@@ -123,7 +123,7 @@ function stepCompleted(record: PackageRecord, step: InstallStep): boolean {
 function mutationId(
   packageId: string,
   version: string,
-  step: InstallStep | "disable",
+  step: InstallStep | "disable" | "enable",
   skillId: string,
   attempt: number
 ): string {
@@ -620,6 +620,18 @@ export function createPackageLifecycle(
 
     let currentStep: InstallStep = "knowledge";
     try {
+      let liveDisabledRegistration = false;
+      let liveDisabledRelease = false;
+      for (const skill of plan.baseSkills) {
+        const view = await readExact(exactRefFor(skill.definition));
+        if (view === null) continue;
+        if (view.baseRegistration?.status === "disabled") {
+          liveDisabledRegistration = true;
+        }
+        if (view.releases[0]?.status === "disabled") {
+          liveDisabledRelease = true;
+        }
+      }
       for (const step of [
         "knowledge",
         "register",
@@ -627,7 +639,10 @@ export function createPackageLifecycle(
         "publish",
       ] as const) {
         currentStep = step;
-        if (stepCompleted(existing ?? working, step)) {
+        const mustReactivate =
+          (step === "register" && liveDisabledRegistration) ||
+          (step === "publish" && publishBase && liveDisabledRelease);
+        if (!mustReactivate && stepCompleted(existing ?? working, step)) {
           await recordStep(step, "skipped", "already completed");
           continue;
         }
@@ -671,6 +686,36 @@ export function createPackageLifecycle(
                   "register",
                   `base registration for ${skill.asset.skillId} does not match the package declaration`
                 );
+              }
+              if (registration.status === "disabled") {
+                await registry.enable(
+                  {
+                    ref,
+                    reason: "package_reinstalled",
+                    mutationId: mutationId(
+                      packageId,
+                      plan.packageVersion,
+                      "enable",
+                      skill.asset.skillId,
+                      stepAttempt(working, "register")
+                    ),
+                    expectedRevision: found!.aggregateRevision,
+                  },
+                  contextFor(plan.manifest.skillNamespace, [
+                    "registry.read",
+                    "registry.lifecycle",
+                  ])
+                );
+                const enabledView = await readExact(ref);
+                registrations.set(
+                  skillKey(ref),
+                  registrationRecord(
+                    enabledView!.baseRegistration!.ref,
+                    enabledView!.baseRegistration!.registrationId,
+                    enabledView!.baseRegistration!.status
+                  )
+                );
+                continue;
               }
               registrations.set(
                 skillKey(ref),
@@ -798,6 +843,10 @@ export function createPackageLifecycle(
           "registry.read",
           "registry.publish",
         ]);
+        const enableContext = contextFor(plan.manifest.skillNamespace, [
+          "registry.read",
+          "registry.lifecycle",
+        ]);
         let published = 0;
         let reused = 0;
         for (const skill of plan.baseSkills) {
@@ -812,6 +861,34 @@ export function createPackageLifecycle(
           }
           const existingRelease = view.releases[0];
           if (existingRelease !== undefined) {
+            if (publishBase && existingRelease.status === "disabled") {
+              await registry.enable(
+                {
+                  ref,
+                  reason: "package_reinstalled",
+                  mutationId: mutationId(
+                    packageId,
+                    plan.packageVersion,
+                    "enable",
+                    skill.asset.skillId,
+                    stepAttempt(working, "publish")
+                  ),
+                  expectedRevision: view.aggregateRevision,
+                },
+                enableContext
+              );
+              const enabledView = await readExact(ref);
+              published += 1;
+              registrations.set(
+                skillKey(ref),
+                registrationRecord(
+                  enabledView!.baseRegistration!.ref,
+                  enabledView!.baseRegistration!.registrationId,
+                  enabledView!.releases[0]?.status ?? "active"
+                )
+              );
+              continue;
+            }
             reused += 1;
             registrations.set(
               skillKey(ref),
