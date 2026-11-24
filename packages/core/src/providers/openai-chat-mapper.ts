@@ -173,7 +173,8 @@ function toOpenAiTool(tool: ToolDefinition): OpenAiTool {
 
 function toOpenAiMessage(
   message: MindMessage,
-  dialect: ReasoningDialect
+  dialect: ReasoningDialect,
+  includeReasoningContent: boolean
 ): OpenAiChatMessage {
   switch (message.role) {
     case "system":
@@ -229,6 +230,7 @@ function toOpenAiMessage(
         role: "assistant",
         content: message.content ?? null,
         ...(dialect !== "deepseek" ||
+        !includeReasoningContent ||
         message.reasoningContent === undefined
           ? {}
           : { reasoning_content: message.reasoningContent }),
@@ -278,13 +280,26 @@ export function toOpenAiChatRequest(
     throw invalidRequest("request.maxOutputTokens must be a positive integer");
   }
 
+  // DeepSeek thinking+tool-call protocol: only assistant messages in the
+  // active turn (after the latest user message) should carry reasoning_content.
+  // Sending historical reasoning_content from prior user turns bloats prompt
+  // tokens and triggers cascading cache misses and output truncation.
+  let lastUserIndex = -1;
+  for (let index = request.messages.length - 1; index >= 0; index -= 1) {
+    const candidate = request.messages[index];
+    if (isRecord(candidate) && candidate.role === "user") {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
   const body: OpenAiChatRequest = {
     model: request.model,
     messages: request.messages.map((message, index) => {
       if (!isRecord(message)) {
         throw invalidRequest(`messages[${index}] must be an object`);
       }
-      return toOpenAiMessage(message, dialect);
+      return toOpenAiMessage(message, dialect, index > lastUserIndex);
     }),
     max_tokens: request.maxOutputTokens,
     ...(cache?.promptCacheKey === undefined

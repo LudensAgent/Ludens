@@ -285,8 +285,9 @@ export async function createControlPlaneApp(
           : { fetch: options.providerFetch }),
       });
       // The deliberate template enables reasoning without an effort; an
-      // OpenAI-compatible wire call requires one. The operator can override
-      // the default through the Provider configuration.
+      // OpenAI-compatible wire call requires one. Default to "low" (DeepSeek
+      // maps "medium" to "high", which causes excessive thinking latency);
+      // operators can still override this via the Provider configuration.
       return {
         id: provider.id,
         async generate(request, signal) {
@@ -295,7 +296,7 @@ export async function createControlPlaneApp(
             request.reasoning.effort === undefined
               ? {
                   ...request.reasoning,
-                  effort: configured.reasoningEffort ?? "medium",
+                  effort: configured.reasoningEffort ?? "low",
                 }
               : request.reasoning;
           return provider.generate(

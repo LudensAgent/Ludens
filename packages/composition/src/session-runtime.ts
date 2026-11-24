@@ -942,6 +942,14 @@ export async function createSessionRuntime(
     authoringSubagent: {
       model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
+      ...(input.profiles.deliberate.reasoning?.enabled === true
+        ? {
+            reasoning: {
+              enabled: true,
+              effort: input.profiles.deliberate.reasoning.effort ?? "low",
+            },
+          }
+        : {}),
       principalKey: input.profileId,
       ...(input.skillAuthorStore === undefined
         ? {}

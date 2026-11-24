@@ -773,4 +773,43 @@ describe("createSkillAuthorSubagent", () => {
     assert.equal(failed.modelCalls, 3); // 1 initial + 2 recovery retries
     await truncSubagent.dispose();
   });
+
+  it("forwards configured low reasoning effort to authoring model calls", async () => {
+    const seenReasoning: Array<ModelRequest["reasoning"]> = [];
+    const subagent = createSkillAuthorSubagent({
+      model: makeModel(async (req) => {
+        seenReasoning.push(req.reasoning);
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "tc_fin",
+              name: "author__finish",
+              arguments: { status: "completed", summary: "done" },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      reasoning: { enabled: true, effort: "low" },
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      generateId: () => "skauth_low_reasoning",
+    });
+
+    await subagent.tool.handler(
+      { mode: "retire_review", intent: "Review with low reasoning" },
+      CONTEXT,
+    );
+    const done = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_low_reasoning",
+    );
+    assert.equal(done.status, "completed");
+    assert.deepEqual(seenReasoning, [{ enabled: true, effort: "low" }]);
+    await subagent.dispose();
+  });
 });
