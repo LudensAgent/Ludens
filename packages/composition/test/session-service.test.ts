@@ -24,6 +24,7 @@ import {
   type SessionSpecStore,
 } from "@ludens/composition/profiles";
 import {
+  createLearningAwareModePolicy,
   createSessionService,
   SessionServiceError,
   type SessionService,
@@ -4229,6 +4230,199 @@ describe("SessionService", () => {
         await fx.cleanup();
       }
     });
+  });
+
+  it("immediately flushes a severe setback wakeup and upgrades the reflection run to deliberate mode", async () => {
+    const move = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(move);
+    const base = withContentHash(gridworldBaseDefinitionFor(move.skillId));
+    const moveRef = {
+      namespace: base.namespace,
+      skillId: base.skillId,
+      version: base.version,
+      contentHash: base.contentHash,
+    };
+    const seenModels: { readonly model: string; readonly hasLearningOpp: boolean }[] = [];
+    let callIndex = 0;
+    await fixture({
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(request): Promise<ModelResponse> {
+            callIndex += 1;
+            const serialized = JSON.stringify(request.messages);
+            seenModels.push({
+              model: request.model,
+              hasLearningOpp: serialized.includes("ludens.learning.opportunity"),
+            });
+            if (callIndex === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "move-into-trap-immediate",
+                    name: "skill__execute",
+                    arguments: { skill: moveRef, inputs: { target: "east" } },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "reflected on trap setback",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await seedProfile(fx);
+        await fx.service.createSession(
+          spec({
+            connection: {
+              seed: 0,
+              tokenCount: 0,
+              traps: [{ x: 2, y: 1 }],
+            },
+          })
+        );
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        // Opening run moves east into the trap. Never call flushLearning() manually.
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening !== null);
+        await port.runtime.run(opening);
+
+        const deadline = Date.now() + 8_000;
+        let sawDeliberateLearning = false;
+        while (Date.now() < deadline) {
+          await port.runtime
+            .processPendingEvents(port.sessionId)
+            .catch(() => undefined);
+          if (
+            seenModels.some(
+              (entry) => entry.hasLearningOpp && entry.model === "deliberate-model"
+            )
+          ) {
+            sawDeliberateLearning = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(
+          sawDeliberateLearning,
+          true,
+          `expected severe setback to flush immediately and run in deliberate-model; observed: ${JSON.stringify(seenModels)}`
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("createLearningAwareModePolicy enforces learning provenance, budgetPressure, and ticket consumption", () => {
+    const cases = [
+      {
+        name: "matching learning eventId upgrades fast to deliberate and consumes ticket",
+        initialPrefixes: ["learning:opp_1:"],
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          suggestionReason: "deliberate wakeup suggested by event",
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_1:1"] },
+          },
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedRemaining: 0,
+      },
+      {
+        name: "non-learning eventId does not upgrade and preserves pending learning ticket",
+        initialPrefixes: ["learning:opp_1:"],
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          trigger: {
+            type: "game_event" as const,
+            event: "player.hurt",
+            payload: { eventIds: ["evt_hurt_1"] },
+          },
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedRemaining: 1,
+      },
+      {
+        name: "empty prefix set does not upgrade event suggestion without general evidence",
+        initialPrefixes: [] as string[],
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_1:2"] },
+          },
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedRemaining: 0,
+      },
+      {
+        name: "budgetPressure suppresses upgrade and consumes ticket without leaking credit",
+        initialPrefixes: ["learning:opp_2:"],
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          budgetPressure: true,
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_2:1"] },
+          },
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedRemaining: 0,
+      },
+      {
+        name: "already-deliberate mode consumes matching ticket and preserves base policy decision",
+        initialPrefixes: ["learning:opp_3:"],
+        input: {
+          currentMode: "deliberate" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_3:1"] },
+          },
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: false,
+        expectedRemaining: 0,
+      },
+    ];
+
+    for (const c of cases) {
+      const prefixes = new Set(c.initialPrefixes);
+      const policy = createLearningAwareModePolicy(prefixes);
+      const decision = policy.evaluate(c.input);
+      assert.equal(decision.mode, c.expectedMode, c.name);
+      assert.equal(decision.changed, c.expectedChanged, c.name);
+      assert.equal(prefixes.size, c.expectedRemaining, c.name);
+    }
   });
 
 });
