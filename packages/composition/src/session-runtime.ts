@@ -89,6 +89,9 @@ import {
   deriveExecutionBindingKey,
   formatActiveBlueprintsTail,
   formatBlueprintDesignJobsTail,
+  isCursorHandle,
+  isDocumentHandle,
+  isSkillHandle,
   WORLD_STATUS_TOOL_NAME,
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
@@ -441,6 +444,220 @@ function createObserver(): {
   };
 }
 
+const REPETITION_WINDOW_SIZE = 12;
+const REPETITION_MIN_SAMPLES = 6;
+const AMBIGUOUS_SKILL_KEY = Symbol("ambiguous_skill_key");
+
+function skillRefIdentityKey(ref: SkillRef): string {
+  return `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`;
+}
+
+/**
+ * Builds an O(1) lookup for unambiguous active installed Skills so readable
+ * skill identifiers (e.g. `move.descend`, `namespace/move.descend`) continue
+ * resolving after a runtime restart without pre-loading every skill into the
+ * bounded `session.active-skill-handles` context signal. Opaque handles
+ * (`sk_...`, `doc_...`, `cur_...`) remain strictly Session-local.
+ */
+export function buildInstalledSkillResolver(
+  refs: readonly SkillRef[]
+): (identifier: string) => SkillRef | undefined {
+  const index = new Map<string, SkillRef | typeof AMBIGUOUS_SKILL_KEY>();
+  const register = (key: string, ref: SkillRef): void => {
+    if (key.length === 0) return;
+    const existing = index.get(key);
+    if (existing === undefined) {
+      index.set(key, ref);
+      return;
+    }
+    if (
+      existing !== AMBIGUOUS_SKILL_KEY &&
+      skillRefIdentityKey(existing) !== skillRefIdentityKey(ref)
+    ) {
+      index.set(key, AMBIGUOUS_SKILL_KEY);
+    }
+  };
+  for (const ref of refs) {
+    register(`${ref.namespace}/${ref.skillId}@${ref.version}`, ref);
+    register(`${ref.namespace}/${ref.skillId}`, ref);
+    register(ref.skillId, ref);
+  }
+  return (identifier: string): SkillRef | undefined => {
+    if (
+      identifier.length === 0 ||
+      isSkillHandle(identifier) ||
+      isDocumentHandle(identifier) ||
+      isCursorHandle(identifier)
+    ) {
+      return undefined;
+    }
+    const entry = index.get(identifier);
+    return entry === undefined || entry === AMBIGUOUS_SKILL_KEY
+      ? undefined
+      : { ...entry };
+  };
+}
+
+function formatGenericPoint(value: unknown): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.x === "number" &&
+    Number.isFinite(record.x) &&
+    typeof record.y === "number" &&
+    Number.isFinite(record.y) &&
+    typeof record.z === "number" &&
+    Number.isFinite(record.z)
+  ) {
+    return `(${Math.floor(record.x)},${Math.floor(record.y)},${Math.floor(record.z)})`;
+  }
+  return undefined;
+}
+
+function extractGenericTargetKey(inputs: unknown): string | undefined {
+  if (typeof inputs !== "object" || inputs === null) return undefined;
+  const record = inputs as Record<string, unknown>;
+  const direct =
+    formatGenericPoint(record.position) ??
+    formatGenericPoint(record.target) ??
+    formatGenericPoint(record.destination);
+  if (direct !== undefined) return direct;
+  if (typeof record.target === "object" && record.target !== null) {
+    const nested = formatGenericPoint(
+      (record.target as Record<string, unknown>).position
+    );
+    if (nested !== undefined) return nested;
+  }
+  if (typeof record.target === "string" && record.target.length > 0) {
+    return record.target.slice(0, 32);
+  }
+  if (typeof record.id === "string" && record.id.length > 0) {
+    return record.id.slice(0, 32);
+  }
+  return undefined;
+}
+
+function extractFailureReasonCode(summary: string): string {
+  const colonIdx = summary.indexOf(":");
+  if (colonIdx > 0 && colonIdx <= 40) {
+    const prefix = summary.slice(0, colonIdx).trim();
+    if (/^[a-z][a-z0-9_.-]{1,39}$/.test(prefix)) {
+      return prefix;
+    }
+  }
+  const stopMatch = /stop=([a-z][a-z0-9_.-]{1,39})/.exec(summary);
+  if (stopMatch?.[1] !== undefined) {
+    return stopMatch[1];
+  }
+  return "failed";
+}
+
+export interface ExecutionRepetitionSample {
+  readonly skillId: string;
+  readonly targetKey?: string;
+  readonly status: string;
+  readonly reason?: string;
+  readonly at: number;
+}
+
+/**
+ * Game-agnostic sliding-window tracker that surfaces purely factual repetition
+ * and failure-burst counts into `<runtime_context>` when recent executions
+ * oscillate or repeatedly fail. Never chooses goals, targets, or strategies.
+ */
+export function createExecutionRepetitionTracker(
+  windowSize = REPETITION_WINDOW_SIZE
+): {
+  record(sample: ExecutionRepetitionSample): void;
+  signal(now: number): ContextSignal | undefined;
+} {
+  const samples: ExecutionRepetitionSample[] = [];
+  return {
+    record(sample) {
+      samples.push(sample);
+      if (samples.length > windowSize) {
+        samples.shift();
+      }
+    },
+    signal(now) {
+      if (samples.length < REPETITION_MIN_SAMPLES) {
+        return undefined;
+      }
+      const recent10 = samples.slice(-10);
+      const failureCount10 = recent10.filter(
+        (entry) => entry.status === "failed" || entry.status === "unknown"
+      ).length;
+      const failurePairs = new Map<string, number>();
+      for (const entry of recent10) {
+        if (entry.status !== "failed" && entry.status !== "unknown") continue;
+        const key = `${entry.skillId}:${entry.reason ?? entry.status}`;
+        failurePairs.set(key, (failurePairs.get(key) ?? 0) + 1);
+      }
+      const targetCounts = new Map<string, number>();
+      const skillCounts = new Map<string, number>();
+      let totalFailures = 0;
+      for (const entry of samples) {
+        if (entry.status === "failed" || entry.status === "unknown") {
+          totalFailures += 1;
+        }
+        skillCounts.set(entry.skillId, (skillCounts.get(entry.skillId) ?? 0) + 1);
+        if (entry.targetKey !== undefined) {
+          const tk = `${entry.skillId}@${entry.targetKey}`;
+          targetCounts.set(tk, (targetCounts.get(tk) ?? 0) + 1);
+        }
+      }
+      const maxSameFailure = Math.max(0, ...failurePairs.values());
+      const maxSameTarget = Math.max(0, ...targetCounts.values());
+      const topTwoSkillCount = [...skillCounts.values()]
+        .sort((a, b) => b - a)
+        .slice(0, 2)
+        .reduce((sum, n) => sum + n, 0);
+      const lowDiversityLoop =
+        samples.length >= windowSize &&
+        topTwoSkillCount >= windowSize - 3 &&
+        (totalFailures >= 2 || maxSameTarget >= 2);
+      if (
+        maxSameFailure < 3 &&
+        failureCount10 < 5 &&
+        maxSameTarget < 3 &&
+        !lowDiversityLoop
+      ) {
+        return undefined;
+      }
+      const topFailures = [...failurePairs.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([label, count]) => `${label} x${count}`);
+      const topTargets = [...targetCounts.entries()]
+        .filter(([, count]) => count >= 2)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([label, count]) => `${label} x${count}`);
+      const topSkills = [...skillCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([label, count]) => `${label} x${count}`);
+      const parts = [
+        `Repetition facts (last ${samples.length} skill executions): ${totalFailures}/${samples.length} failed`,
+      ];
+      if (topFailures.length > 0) {
+        parts[0] = `${parts[0]} (${topFailures.join(", ")})`;
+      }
+      if (topTargets.length > 0) {
+        parts.push(`repeated targets: ${topTargets.join(", ")}`);
+      }
+      parts.push(`actions: ${topSkills.join(", ")}`);
+      return {
+        id: "session.repetition-facts",
+        kind: "observation",
+        source: "runtime",
+        summary: `${parts.join("; ")}. Recent repeated attempts may not be advancing; reconsider whether a different skill, multi-step sequence (skill__sequence), or approach is needed.`,
+        createdAt: samples[samples.length - 1]?.at ?? now,
+      };
+    },
+  };
+}
+
 export function assertAdapterEnvironment(
   facts: {
     readonly world: AdapterWorldIdentity;
@@ -617,6 +834,10 @@ export async function createSessionRuntime(
   let stopObservations: (() => void) | undefined;
   let stopExecution: (() => void) | undefined;
   let runtime: MindRuntimeInst | undefined;
+  const activeExecMeta = new Map<
+    string,
+    { readonly skillId: string; readonly targetKey?: string }
+  >();
   let activeGrantAuthority: SkillGrantAuthority | undefined;
   const grantAuthority: SkillGrantAuthority = {
     async check(request, signal) {
@@ -694,6 +915,33 @@ export async function createSessionRuntime(
     executionBindings,
     clock,
   });
+  // Index unambiguous active Skills once at runtime startup so readable names
+  // (e.g. `move.descend`, `move.travel_to`, `block.mine`) stay resolvable
+  // across restarts without pre-populating the bounded active-handles signal.
+  const installedSkillRefs: SkillRef[] = [];
+  {
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+      const page = await skills.discovery.list({
+        compatibility: "compatible_or_unknown",
+        limit: 100,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const item of page.items) {
+        const isActiveBase =
+          item.kind === "base" &&
+          item.owner.registration?.status === "registered";
+        const isActiveRelease =
+          item.release !== null && item.release.status === "active";
+        if (isActiveBase || isActiveRelease) {
+          installedSkillRefs.push(item.ref);
+        }
+      }
+      if (page.nextCursor === undefined) break;
+      cursor = page.nextCursor;
+    }
+  }
+  const resolveInstalledSkill = buildInstalledSkillResolver(installedSkillRefs);
   const cognition = await createCognitionLayer({
     dataDir: input.stores.dataDir,
     profileId: input.profileId,
@@ -743,13 +991,98 @@ export async function createSessionRuntime(
     clock,
   });
 
-  const executionPort = createSkillExecutionPort({
+  const rawExecutionPort = createSkillExecutionPort({
     runtime: input.stores.l4,
     materialStore: input.stores.materialStore,
     adapter: lease.skillAdapterPort,
     grantAuthority,
     clock,
   });
+  const repetitionTracker = createExecutionRepetitionTracker();
+  const registerActiveExecMeta = (
+    executionId: string,
+    meta: { readonly skillId: string; readonly targetKey?: string }
+  ): void => {
+    if (activeExecMeta.size >= 64) {
+      const oldest = activeExecMeta.keys().next().value;
+      if (oldest !== undefined) activeExecMeta.delete(oldest);
+    }
+    activeExecMeta.set(executionId, meta);
+  };
+  const consumeTerminalExecMeta = (
+    executionId: string,
+    status: string,
+    summary: string,
+    at: number
+  ): void => {
+    if (
+      status !== "completed" &&
+      status !== "failed" &&
+      status !== "cancelled" &&
+      status !== "unknown"
+    ) {
+      return;
+    }
+    const meta = activeExecMeta.get(executionId);
+    if (meta === undefined) return;
+    activeExecMeta.delete(executionId);
+    repetitionTracker.record({
+      skillId: meta.skillId,
+      ...(meta.targetKey === undefined ? {} : { targetKey: meta.targetKey }),
+      status,
+      ...(status === "failed"
+        ? { reason: extractFailureReasonCode(summary) }
+        : {}),
+      at,
+    });
+  };
+  const executionPort: typeof rawExecutionPort = {
+    binding: rawExecutionPort.binding,
+    async start(request, signal) {
+      const materialRef = deriveMaterialRef({
+        sessionId: request.sessionId,
+        idempotencyKey: request.idempotencyKey,
+      });
+      const material = await input.stores.materialStore.get(materialRef);
+      const targetKey =
+        material === null
+          ? undefined
+          : extractGenericTargetKey(material.description.inputs);
+      const meta =
+        material === null
+          ? undefined
+          : {
+              skillId: material.description.root.skillId,
+              ...(targetKey === undefined ? {} : { targetKey }),
+            };
+      if (meta !== undefined) {
+        registerActiveExecMeta(request.executionId, meta);
+      }
+      let reply;
+      try {
+        reply = await rawExecutionPort.start(request, signal);
+      } catch (error) {
+        activeExecMeta.delete(request.executionId);
+        throw error;
+      }
+      if (reply.kind === "rejected") {
+        activeExecMeta.delete(request.executionId);
+        return reply;
+      }
+      consumeTerminalExecMeta(
+        request.executionId,
+        reply.snapshot.status,
+        reply.snapshot.summary,
+        clock()
+      );
+      return reply;
+    },
+    getStatus: (executionId, signal) =>
+      rawExecutionPort.getStatus(executionId, signal),
+    cancel: (executionId, request, signal) =>
+      rawExecutionPort.cancel(executionId, request, signal),
+    subscribe: (listener) => rawExecutionPort.subscribe(listener),
+  };
 
   const envFor = async (): Promise<TrustedResolveEnvironment> => {
     const snapshot = await lease.skillAdapterPort.getEnvironment();
@@ -803,6 +1136,18 @@ export async function createSessionRuntime(
     });
   }
   stopExecution = input.stores.l4.subscribe((event) => {
+    if (
+      event.type === "completed" ||
+      event.type === "failed" ||
+      event.type === "cancelled"
+    ) {
+      consumeTerminalExecMeta(
+        event.executionId,
+        event.status,
+        event.summary,
+        event.occurredAt
+      );
+    }
     observer.push({
       kind: `execution:${event.type}`,
       at: event.occurredAt,
@@ -914,11 +1259,6 @@ export async function createSessionRuntime(
   const readRunObservations =
     input.host.readRunObservations?.bind(input.host);
   const readProgression = input.host.readProgression?.bind(input.host);
-  const hasEphemeralObservations =
-    readRunObservations !== undefined ||
-    readProgression !== undefined ||
-    cognition.readActiveBlueprints !== undefined ||
-    input.readExternalSignals !== undefined;
   let activeHandles:
     | { resolveSkillRef(handle: string): SkillRef | undefined }
     | undefined;
@@ -927,91 +1267,90 @@ export async function createSessionRuntime(
     storage: input.stores.sessionStorage,
     prompts: input.prompts,
     profiles: input.profiles,
-    ...(!hasEphemeralObservations
-      ? {}
-      : {
-          // The host owns freshness and scope; composition maps neutral
-          // observation, progression, and active blueprint facts into the
-          // ephemeral per-call runtime context tail so system/tools/history
-          // prefix caches stay intact.
-          runObservations: {
-            read: (): readonly ContextSignal[] => {
-              const out: ContextSignal[] =
-                readRunObservations === undefined
-                  ? []
-                  : readRunObservations().map((observation) => ({
-                      id: observation.id,
-                      kind: "observation" as const,
-                      summary: observation.summary,
-                      source:
-                        observation.source ?? input.module.descriptor.adapterId,
-                      createdAt: observation.observedAt,
-                    }));
-              const progression = readProgression?.();
-              if (
-                progression !== undefined &&
-                (progression.status === "available" ||
-                  progression.status === "partial") &&
-                progression.total > 0
-              ) {
-                const trackParts = progression.tracks
-                  .slice(0, 6)
-                  .map((track) => `${track.label} ${track.reached}/${track.total}`)
-                  .join("; ");
-                const recent =
-                  progression.recentUnlocks !== undefined &&
-                  progression.recentUnlocks.length > 0
-                    ? ` | recent: ${progression.recentUnlocks.slice(-3).join(", ")}`
-                    : "";
-                const partialTag =
-                  progression.status === "partial" ? ", partial" : "";
-                out.push({
-                  id: "adapter:progression",
-                  kind: "observation" as const,
-                  summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
-                  source: "game_progression",
-                  createdAt: progression.observedAt,
-                });
-              }
-              const activeBlueprints = cognition.readActiveBlueprints();
-              const blueprintTail = formatActiveBlueprintsTail(activeBlueprints);
-              if (blueprintTail !== undefined) {
-                const latestUpdatedAt = activeBlueprints.reduce(
-                  (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
-                  0
-                );
-                out.push({
-                  id: "blueprint:active",
-                  kind: "observation" as const,
-                  summary: blueprintTail,
-                  source: "spatial_blueprint",
-                  createdAt: latestUpdatedAt || clock(),
-                });
-              }
-              const designJobs = cognition.readBlueprintDesignJobs();
-              const designJobsTail = formatBlueprintDesignJobsTail(designJobs);
-              if (designJobsTail !== undefined) {
-                const latestJobUpdatedAt = designJobs.reduce(
-                  (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
-                  0
-                );
-                out.push({
-                  id: "blueprint:design_jobs",
-                  kind: "observation" as const,
-                  summary: designJobsTail,
-                  source: "spatial_blueprint_design",
-                  createdAt: latestJobUpdatedAt || clock(),
-                });
-              }
-              if (input.readExternalSignals !== undefined) {
-                for (const signal of input.readExternalSignals()) {
-                  out.push(signal);
-                }
-              }
-              return out;
-            },
-          },
-        }),
+    // Always supply runObservations so game-agnostic repetition facts can
+    // surface into the ephemeral runtime context tail without breaking prompt
+    // caches (emits 0 signals when healthy).
+    runObservations: {
+      read: (): readonly ContextSignal[] => {
+        const out: ContextSignal[] =
+          readRunObservations === undefined
+            ? []
+            : readRunObservations().map((observation) => ({
+                id: observation.id,
+                kind: "observation" as const,
+                summary: observation.summary,
+                source:
+                  observation.source ?? input.module.descriptor.adapterId,
+                createdAt: observation.observedAt,
+              }));
+        const progression = readProgression?.();
+        if (
+          progression !== undefined &&
+          (progression.status === "available" ||
+            progression.status === "partial") &&
+          progression.total > 0
+        ) {
+          const trackParts = progression.tracks
+            .slice(0, 6)
+            .map((track) => `${track.label} ${track.reached}/${track.total}`)
+            .join("; ");
+          const recent =
+            progression.recentUnlocks !== undefined &&
+            progression.recentUnlocks.length > 0
+              ? ` | recent: ${progression.recentUnlocks.slice(-3).join(", ")}`
+              : "";
+          const partialTag =
+            progression.status === "partial" ? ", partial" : "";
+          out.push({
+            id: "adapter:progression",
+            kind: "observation" as const,
+            summary: `Game progression (observed milestones${partialTag}, reference facts only — not mandatory goals): ${progression.reached}/${progression.total} reached${trackParts.length > 0 ? ` | ${trackParts}` : ""}${recent}`,
+            source: "game_progression",
+            createdAt: progression.observedAt,
+          });
+        }
+        const activeBlueprints = cognition.readActiveBlueprints();
+        const blueprintTail = formatActiveBlueprintsTail(activeBlueprints);
+        if (blueprintTail !== undefined) {
+          const latestUpdatedAt = activeBlueprints.reduce(
+            (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+            0
+          );
+          out.push({
+            id: "blueprint:active",
+            kind: "observation" as const,
+            summary: blueprintTail,
+            source: "spatial_blueprint",
+            createdAt: latestUpdatedAt || clock(),
+          });
+        }
+        const designJobs = cognition.readBlueprintDesignJobs();
+        const designJobsTail = formatBlueprintDesignJobsTail(designJobs);
+        if (designJobsTail !== undefined) {
+          const latestJobUpdatedAt = designJobs.reduce(
+            (max, entry) => (entry.updatedAt > max ? entry.updatedAt : max),
+            0
+          );
+          out.push({
+            id: "blueprint:design_jobs",
+            kind: "observation" as const,
+            summary: designJobsTail,
+            source: "spatial_blueprint_design",
+            createdAt: latestJobUpdatedAt || clock(),
+          });
+        }
+        const repetitionSignal = repetitionTracker.signal(clock());
+        if (repetitionSignal !== undefined) {
+          out.push(repetitionSignal);
+        }
+        if (input.readExternalSignals !== undefined) {
+          for (const signal of input.readExternalSignals()) {
+            out.push(signal);
+          }
+        }
+        return out;
+      },
+    },
     stateSnapshot: {
       ...(environmentFacts.stateSnapshot === undefined
         ? {}
@@ -1084,7 +1423,10 @@ export async function createSessionRuntime(
       journal: input.stores.journal,
       port: executionPort,
       tools: (executionRuntime: ExecutionRuntime, { handles }) => {
-        activeHandles = handles;
+        activeHandles = {
+          resolveSkillRef: (handle) =>
+            handles.resolveSkillRef(handle) ?? resolveInstalledSkill(handle),
+        };
         return createSkillExecutionTools({
           execution: executionRuntime,
           runtime: input.stores.l4,
@@ -1122,7 +1464,7 @@ export async function createSessionRuntime(
                   : { thoughtMaxChars: input.thoughtMaxChars }),
               }
             : {}),
-          handles,
+          handles: activeHandles,
           clock,
         });
       },
@@ -1364,25 +1706,44 @@ export async function createSessionRuntime(
         };
       }
       const executionId = `queued_${sessionId}_${request.id}`;
-      const outcome = await input.stores.l4.start({
-        executionId,
-        materialRef,
-        adapter: lease.skillAdapterPort,
-        grantAuthority,
+      const queuedTargetKey = extractGenericTargetKey(request.inputs);
+      registerActiveExecMeta(executionId, {
+        skillId: request.skill.skillId,
+        ...(queuedTargetKey === undefined ? {} : { targetKey: queuedTargetKey }),
       });
-      return outcome.kind === "rejected"
-        ? {
-            ok: false,
-            executionId,
-            code: outcome.code,
-            reason: outcome.reason,
-          }
-        : {
-            ok: true,
-            executionId,
-            status: outcome.status,
-            summary: outcome.summary,
-          };
+      let outcome;
+      try {
+        outcome = await input.stores.l4.start({
+          executionId,
+          materialRef,
+          adapter: lease.skillAdapterPort,
+          grantAuthority,
+        });
+      } catch (error) {
+        activeExecMeta.delete(executionId);
+        throw error;
+      }
+      if (outcome.kind === "rejected") {
+        activeExecMeta.delete(executionId);
+        return {
+          ok: false,
+          executionId,
+          code: outcome.code,
+          reason: outcome.reason,
+        };
+      }
+      consumeTerminalExecMeta(
+        executionId,
+        outcome.status,
+        outcome.summary,
+        clock()
+      );
+      return {
+        ok: true,
+        executionId,
+        status: outcome.status,
+        summary: outcome.summary,
+      };
     };
     const stopStandingOrderResults = input.stores.l4.subscribe((event) => {
       if (
@@ -1448,6 +1809,7 @@ export async function createSessionRuntime(
         stopStandingOrderResults();
         standingOrderListeners.clear();
         queuedResultListeners.clear();
+        activeExecMeta.clear();
         try {
           await runtimeInstance.shutdown(
             closeOptions?.timeoutMs === undefined
@@ -1462,6 +1824,7 @@ export async function createSessionRuntime(
   } catch (error) {
     stopObservations?.();
     stopExecution?.();
+    activeExecMeta.clear();
     if (runtime !== undefined) {
       await runtime.shutdown().catch(() => undefined);
     }
