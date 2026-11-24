@@ -511,3 +511,37 @@ test("conflict report ids persist as candidate lifecycle evidence", async () => 
     },
   );
 });
+
+test("derivation surfaces exact schema-1 IR parser diagnostics on malformed IR", async () => {
+  const { registry } = await fixture();
+  const invalidIr = JSON.stringify({
+    format: "ludens.skill-ir",
+    schemaVersion: 1,
+    root: {
+      type: "sequence",
+      steps: [{ type: "bogus_node" }],
+    },
+    outputs: { skill: { type: "literal", value: "bad" } },
+  });
+  await assert.rejects(
+    () =>
+      createDerivedCandidate(
+        registry,
+        candidateRequest(
+          derivedDefinition({
+            skillId: "invalid-ir-detail",
+            content: invalidIr,
+          }),
+        ),
+        agentContext,
+      ),
+    (error: unknown) => {
+      assert.ok(error instanceof RegistryError);
+      assert.equal(error.code, "invalid_input");
+      assert.match(error.message, /must be a valid schema-1 Skill IR document/);
+      assert.match(error.message, /ir\.root\.steps\[0\]\.type/);
+      assert.match(error.message, /bogus_node/);
+      return true;
+    },
+  );
+});

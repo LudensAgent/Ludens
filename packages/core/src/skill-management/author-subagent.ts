@@ -133,6 +133,7 @@ export interface SkillAuthorSubagentOptions {
   readonly managementTool: RegisteredTool;
   readonly principalKey: string;
   readonly authoringGuideContent?: string;
+  readonly allowedNamespaces?: readonly string[];
   readonly store?: SkillAuthorJobStore;
   /**
    * Optional stable persistence key (e.g. sessionKey) shared across core
@@ -344,7 +345,10 @@ function buildSubagentTools(): ToolDefinition[] {
   ];
 }
 
-function buildSystemPrompt(authoringGuideContent?: string): string {
+function buildSystemPrompt(
+  authoringGuideContent?: string,
+  allowedNamespaces?: readonly string[],
+): string {
   const parts = [
     "You are an isolated asynchronous Skill Authoring Subagent working for a parent Agent.",
     "Your job is to inspect existing Skills/contracts and author, revise, merge, or review derived Skills WITHOUT blocking the parent Agent's live gameplay.",
@@ -352,9 +356,18 @@ function buildSystemPrompt(authoringGuideContent?: string): string {
     "1. You CANNOT execute game actions, publish Skills, record trials, or retire releases. Only produce and validate a candidate (or produce an analysis report for `retire_review`).",
     "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR call input matches the real contract.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
-    "4. After `derive` or `revise`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })`. If validation reports errors, read the diagnostics and `revise` until `validate` succeeds (within budget).",
-    "5. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
+    "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the Schema-1 Skill IR reference below directly and author the real candidate.",
+    "5. After `derive` or `revise`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` (passing the exact `ref` object returned by `derive`/`revise` or the `skillId`). If validation reports errors, read the diagnostics and `revise` until `validate` succeeds (within budget). Once `validate` passes on your real candidate, call `author__finish` immediately.",
+    "6. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
+  const namespaces = (allowedNamespaces ?? []).filter(
+    (entry) => entry.trim().length > 0,
+  );
+  if (namespaces.length > 0) {
+    parts.push(
+      `Authorized Skill namespaces for this session: ${namespaces.join(", ")}. Always set \`definition.namespace\` to one of these namespaces (never invent a namespace from the skillId prefix).`,
+    );
+  }
   if (
     authoringGuideContent !== undefined &&
     authoringGuideContent.trim().length > 0
@@ -569,7 +582,10 @@ export function createSkillAuthorSubagent(
       {
         id: `msg_sys_${job.jobId}`,
         role: "system",
-        content: buildSystemPrompt(options.authoringGuideContent),
+        content: buildSystemPrompt(
+          options.authoringGuideContent,
+          options.allowedNamespaces,
+        ),
         createdAt: clock(),
       },
       {
@@ -716,6 +732,38 @@ export function createSkillAuthorSubagent(
                 : "skill authoring job was cancelled",
             });
             return;
+          }
+
+          if (call.argumentsError !== undefined) {
+            if (call.name !== "author__finish" && toolCalls >= maxToolCalls) {
+              messages.push({
+                id: `msg_tool_${job.jobId}_${toolCalls}`,
+                role: "tool",
+                toolCallId: call.id,
+                content: JSON.stringify({
+                  error: "budget_exceeded",
+                  message: `tool call budget (${maxToolCalls}) exhausted; call author__finish now.`,
+                }),
+                createdAt: clock(),
+                metadata: { toolName: call.name },
+              });
+              continue;
+            }
+            if (call.name !== "author__finish") {
+              toolCalls += 1;
+            }
+            messages.push({
+              id: `msg_tool_${job.jobId}_argerr_${call.id}`,
+              role: "tool",
+              toolCallId: call.id,
+              content: JSON.stringify({
+                error: "invalid_arguments",
+                message: `Invalid arguments JSON for ${call.name}: ${call.argumentsError}. Re-emit valid JSON matching the tool schema.`,
+              }),
+              createdAt: clock(),
+              metadata: { toolName: call.name },
+            });
+            continue;
           }
 
           if (call.name === "author__finish") {
@@ -960,6 +1008,19 @@ export function createSkillAuthorSubagent(
             content: toolResultContent,
             createdAt: clock(),
             metadata: { toolName: call.name },
+          });
+        }
+
+        if (maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {
+          messages.push({
+            id: `msg_usr_${job.jobId}_budget_final`,
+            role: "user",
+            content:
+              candidateRef !== undefined &&
+              isPassingValidationStatus(validationStatus)
+                ? `Budget notice: 1 model call remaining. You already have a validated candidate (${candidateRef.namespace}/${candidateRef.skillId}@${candidateRef.version}). Call author__finish(status: 'completed', ...) now.`
+                : "Budget notice: 1 model call remaining. Call author__finish now (status: 'completed' only if you have a validated candidate, otherwise 'cannot_complete' with factual blockers).",
+            createdAt: clock(),
           });
         }
       }

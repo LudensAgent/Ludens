@@ -387,11 +387,34 @@ async function normalizeDerivedPayload(
           value: options.defaultGameVersion.value,
         };
 
+  const readableNamespaces = options.contexts.candidate.readableNamespaces;
+  let namespace: unknown = def.namespace;
+  if (
+    (namespace === undefined ||
+      (typeof namespace === "string" && namespace.trim().length === 0)) &&
+    readableNamespaces !== undefined &&
+    readableNamespaces.length === 1
+  ) {
+    namespace = readableNamespaces[0];
+  } else if (
+    typeof namespace === "string" &&
+    namespace.trim().length > 0 &&
+    readableNamespaces !== undefined &&
+    readableNamespaces.length > 0 &&
+    !readableNamespaces.includes(namespace)
+  ) {
+    throw new ExecutionError(
+      "invalid_input",
+      `definition.namespace "${namespace}" is not authorized in this session; use one of: ${readableNamespaces.join(", ")}`,
+    );
+  }
+
   const { inputSchema: _hoistedInputSchema, ...restDef } = def;
   return {
     ...payload,
     definition: {
       ...restDef,
+      ...(namespace === undefined ? {} : { namespace }),
       ...(def.inputContract === undefined && defaultContract !== undefined
         ? { inputContract: defaultContract }
         : {}),
