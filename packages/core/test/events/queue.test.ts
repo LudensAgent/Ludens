@@ -7,6 +7,10 @@ import {
   createInMemoryEventQueue,
   type EventQueue,
 } from "@ludens/core/events/queue.ts";
+import {
+  EVENT_LIMITS,
+  validateMindEvent,
+} from "@ludens/core/events/validation.ts";
 
 function event(overrides: Partial<MindEvent> = {}): MindEvent {
   return {
@@ -739,5 +743,47 @@ test("queue construction rejects invalid capacity and clock values", async () =>
       assert.equal(error.code, "invalid_input");
       return true;
     }
+  );
+});
+
+test("coalescing beyond maxCoalescedEventIds bounds history while keeping coalesceCount valid", async () => {
+  const queue = createQueue();
+  const total = EVENT_LIMITS.maxCoalescedEventIds + 20;
+  for (let i = 1; i <= total; i += 1) {
+    await queue.enqueue(
+      event({
+        id: `evt_burst_${i}`,
+        coalesceKey: "burst",
+        createdAt: 1_000 + i,
+      })
+    );
+  }
+
+  const [merged] = await queue.peekBatch("ses_1", 1);
+  assert.equal(merged.id, `evt_burst_${total}`);
+  assert.equal(merged.coalesceCount, total);
+  assert.equal(
+    merged.coalescedEventIds?.length,
+    EVENT_LIMITS.maxCoalescedEventIds
+  );
+  assert.equal(merged.coalescedEventIds?.[0], `evt_burst_${total - 1}`);
+  // Must remain valid for downstream policy/wakeup validation.
+  const validated = validateMindEvent(merged);
+  assert.equal(validated.coalesceCount, total);
+  assert.equal(
+    validated.coalescedEventIds?.length,
+    EVENT_LIMITS.maxCoalescedEventIds
+  );
+
+  // Re-enqueuing a capped event into a fresh queue accepts count >= max + 1,
+  // while rejecting an impossibly small count below max + 1.
+  const fresh = createQueue();
+  const reaccepted = await fresh.enqueue(validated);
+  assert.equal(reaccepted.accepted, true);
+  await expectRejectedInput(
+    createQueue().enqueue({
+      ...validated,
+      coalesceCount: EVENT_LIMITS.maxCoalescedEventIds,
+    })
   );
 });
