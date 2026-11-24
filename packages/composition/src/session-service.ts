@@ -374,10 +374,33 @@ interface LearningRuntime {
   readonly hub: LearningSignalHub;
   readonly eventSource: LearningEventSource;
   readonly reader?: SkillLifecycleReader;
-  readonly observationValues: Map<string, unknown>;
+  readonly observationValues: Map<
+    string,
+    { readonly value: unknown; readonly canonical: string | undefined }
+  >;
   readonly executionWorldStart: Map<string, number>;
   observationCount: number;
   pendingWakeups: LearningDeliverable[];
+}
+
+function safeCanonicalValue(value: unknown): string | undefined {
+  if (value === undefined) {
+    return "undefined";
+  }
+  try {
+    return canonicalizeJson(value);
+  } catch {
+    try {
+      // JSON serialization normalizes -0 to 0 and drops undefined fields so
+      // structurally equal observation payloads still deduplicate safely.
+      const serialized = JSON.stringify(value);
+      return serialized === undefined
+        ? undefined
+        : canonicalizeJson(JSON.parse(serialized));
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 interface LiveSession {
@@ -1796,16 +1819,40 @@ export function createSessionService(
             learning.observationCount += 1;
           }
           const revision = payload.result?.revision;
-          for (const observation of payload.batch?.observations ?? []) {
-            if (observation.kind !== "assertion") {
+          const results = payload.result?.results ?? [];
+          for (
+            let index = 0;
+            index < (payload.batch?.observations ?? []).length;
+            index += 1
+          ) {
+            const observation = payload.batch!.observations![index];
+            if (observation === undefined || observation.kind !== "assertion") {
               continue;
             }
-            const subjectKey = canonicalizeJson(observation.subject);
-            const propertyKey = canonicalizeJson(observation.property);
+            const entryStatus = results[index]?.status;
+            if (entryStatus !== undefined && entryStatus !== "accepted") {
+              continue;
+            }
+            const subjectKey = safeCanonicalValue(observation.subject);
+            const propertyKey = safeCanonicalValue(observation.property);
+            if (subjectKey === undefined || propertyKey === undefined) {
+              continue;
+            }
             const key = `${subjectKey}|${propertyKey}`;
-            const previousValue = learning.observationValues.get(key);
-            learning.observationValues.set(key, observation.value);
-            if (previousValue === undefined) {
+            const valueCanonical = safeCanonicalValue(observation.value);
+            const previous = learning.observationValues.get(key);
+            learning.observationValues.set(key, {
+              value: observation.value,
+              canonical: valueCanonical,
+            });
+            if (previous === undefined) {
+              continue;
+            }
+            const unchanged =
+              valueCanonical !== undefined && previous.canonical !== undefined
+                ? previous.canonical === valueCanonical
+                : Object.is(previous.value, observation.value);
+            if (unchanged) {
               continue;
             }
             void learning.hub
@@ -1815,7 +1862,7 @@ export function createSessionService(
                 data: {
                   subjectKey,
                   propertyKey,
-                  previousValue,
+                  previousValue: previous.value,
                   value: observation.value,
                   ...(revision === undefined ? {} : { revision }),
                 },

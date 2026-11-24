@@ -993,19 +993,38 @@ export function createLearningSignalHub(
   };
 
   const queues = new Map<string, Promise<unknown>>();
+  const pendingCounts = new Map<string, number>();
+  const hasQueuedFollowup = (sessionKey: string): boolean =>
+    (pendingCounts.get(sessionKey) ?? 0) > 1;
   const serialize = <T>(
     sessionKey: string,
     task: () => Promise<T>
   ): Promise<T> => {
+    pendingCounts.set(sessionKey, (pendingCounts.get(sessionKey) ?? 0) + 1);
     const previous = queues.get(sessionKey) ?? Promise.resolve();
-    const next = previous.then(task, task);
-    queues.set(
-      sessionKey,
-      next.then(
-        () => undefined,
-        () => undefined
-      )
+    const run = async (): Promise<T> => {
+      try {
+        return await task();
+      } finally {
+        const remaining = (pendingCounts.get(sessionKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          pendingCounts.delete(sessionKey);
+        } else {
+          pendingCounts.set(sessionKey, remaining);
+        }
+      }
+    };
+    const next = previous.then(run, run);
+    const tail = next.then(
+      () => undefined,
+      () => undefined
     );
+    queues.set(sessionKey, tail);
+    void tail.finally(() => {
+      if (queues.get(sessionKey) === tail) {
+        queues.delete(sessionKey);
+      }
+    });
     return next;
   };
 
@@ -1418,10 +1437,21 @@ export function createLearningSignalHub(
         const touched = validated.map((signal) =>
           mergeSignal(state, signal, state.onlineMs, wallAt)
         );
-        if (state.detectors.some((detector) => detector.snapshot !== undefined)) {
+        if (
+          state.detectors.some(
+            (detector) =>
+              detector.snapshot !== undefined &&
+              detector.subscribes.includes(fact.source)
+          )
+        ) {
           state.dirty = true;
         }
-        if (state.dirty) {
+        // Coalesce burst disk writes across queued operations while keeping
+        // single awaited calls and newly-created signals immediately durable.
+        if (
+          state.dirty &&
+          (touched.length > 0 || !hasQueuedFollowup(sessionKey))
+        ) {
           await save(sessionKey, state);
         }
         return touched;
@@ -1440,10 +1470,18 @@ export function createLearningSignalHub(
         const touched = validated.map((signal) =>
           mergeSignal(state, signal, state.onlineMs, wallAt)
         );
-        if (state.detectors.some((detector) => detector.snapshot !== undefined)) {
+        if (
+          state.detectors.some(
+            (detector) =>
+              detector.snapshot !== undefined && detector.tick !== undefined
+          )
+        ) {
           state.dirty = true;
         }
-        if (state.dirty) {
+        if (
+          state.dirty &&
+          (touched.length > 0 || !hasQueuedFollowup(sessionKey))
+        ) {
           await save(sessionKey, state);
         }
         return touched;
