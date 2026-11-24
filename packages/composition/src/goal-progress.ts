@@ -30,6 +30,10 @@ export interface GoalProgressTrackerOptions {
   readonly signalCooldownRuns?: number;
   /** Minimum run spacing between deliberate-mode escalations. */
   readonly escalationCooldownRuns?: number;
+  /** Sliding window in runs used to detect repeated unfinished stage switching. */
+  readonly switchWindowRuns?: number;
+  /** Unfinished stage switches within `switchWindowRuns` before emitting thrashing facts & escalating. */
+  readonly thrashingSwitchesThreshold?: number;
   readonly sessionKey: string;
 }
 
@@ -49,6 +53,9 @@ export interface GoalProgressSnapshot {
   readonly detourOnlineMs?: number;
   readonly runsInDetour: number;
   readonly staleSummaryLag: number;
+  readonly activeStageRuns: number;
+  readonly recentUnfinishedSwitches: number;
+  readonly switchWindowRuns: number;
 }
 
 export interface GoalProgressTracker {
@@ -74,6 +81,8 @@ const DEFAULT_DETOUR_RUNS = 6;
 const DEFAULT_ALL_BLOCKED_RUNS = 3;
 const DEFAULT_SIGNAL_COOLDOWN_RUNS = 4;
 const DEFAULT_ESCALATION_COOLDOWN_RUNS = 8;
+const DEFAULT_SWITCH_WINDOW_RUNS = 30;
+const DEFAULT_THRASHING_SWITCHES = 3;
 
 /**
  * Computes online elapsed milliseconds between `from` and `to`, subtracting
@@ -155,11 +164,22 @@ export function createGoalProgressTracker(
     options.signalCooldownRuns ?? DEFAULT_SIGNAL_COOLDOWN_RUNS;
   const escalationCooldown =
     options.escalationCooldownRuns ?? DEFAULT_ESCALATION_COOLDOWN_RUNS;
+  const switchWindowRuns =
+    options.switchWindowRuns ?? DEFAULT_SWITCH_WINDOW_RUNS;
+  const thrashingThreshold =
+    options.thrashingSwitchesThreshold ?? DEFAULT_THRASHING_SWITCHES;
 
   let trackedWorkspaceId: string | null = null;
+  let trackedHorizon: WorkingContext["horizon"];
+  let trackedPendingCount = 0;
   let lastDoneCount = 0;
   let lastProgressAt: number | undefined;
   let runsSinceLastProgress = 0;
+  let activeStageRuns = 0;
+  let totalRuns = 0;
+  let unfinishedSwitchRuns: number[] = [];
+  let lastThrashingSignalAtRun = -Infinity;
+  let lastThrashingEscalationAtRun = -Infinity;
   let trackedDetourStartedAt: number | undefined;
   let trackedDetourReason: string | undefined;
   let runsInDetour = 0;
@@ -175,11 +195,21 @@ export function createGoalProgressTracker(
   let escalatedProjectWorkspaceId: string | null = null;
   let signalSeq = 0;
 
+  const pruneSwitchWindow = (): void => {
+    const cutoff = totalRuns - switchWindowRuns;
+    if (unfinishedSwitchRuns.length > 0) {
+      unfinishedSwitchRuns = unfinishedSwitchRuns.filter((run) => run > cutoff);
+    }
+  };
+
   const clearStagnation = (): void => {
     trackedWorkspaceId = null;
+    trackedHorizon = undefined;
+    trackedPendingCount = 0;
     lastDoneCount = 0;
     lastProgressAt = undefined;
     runsSinceLastProgress = 0;
+    activeStageRuns = 0;
     trackedDetourStartedAt = undefined;
     trackedDetourReason = undefined;
     runsInDetour = 0;
@@ -193,6 +223,10 @@ export function createGoalProgressTracker(
 
   const clearState = (): void => {
     clearStagnation();
+    totalRuns = 0;
+    unfinishedSwitchRuns = [];
+    lastThrashingSignalAtRun = -Infinity;
+    lastThrashingEscalationAtRun = -Infinity;
     pendingPlanningEscalation = false;
     hasSeenOpenWorkspace = false;
     escalatedEmptyWorkspace = false;
@@ -210,6 +244,10 @@ export function createGoalProgressTracker(
 
   return {
     recordRun(observation) {
+      if (observation.hasToolCalls) {
+        totalRuns += 1;
+        pruneSwitchWindow();
+      }
       const ws = observation.workspace;
       if (ws === null || ws.lifecycle !== "open") {
         clearStagnation();
@@ -232,6 +270,19 @@ export function createGoalProgressTracker(
       }
       const sig = progressSignature(ws);
       const switchedWorkspace = trackedWorkspaceId !== ws.workspaceId;
+      if (
+        switchedWorkspace &&
+        trackedWorkspaceId !== null &&
+        trackedHorizon !== "project" &&
+        ws.horizon !== "project" &&
+        trackedPendingCount > 0 &&
+        ws.switchKind !== "survival_urgent"
+      ) {
+        // Outgoing unfinished non-blocked stage switched away without survival urgency.
+        const switchRunMark = totalRuns === 0 ? 1 : totalRuns;
+        unfinishedSwitchRuns.push(switchRunMark);
+        pruneSwitchWindow();
+      }
       const progressed =
         !switchedWorkspace &&
         (sig.doneCount > lastDoneCount ||
@@ -240,15 +291,26 @@ export function createGoalProgressTracker(
 
       if (switchedWorkspace || progressed) {
         trackedWorkspaceId = ws.workspaceId;
+        trackedHorizon = ws.horizon;
         lastDoneCount = sig.doneCount;
         lastProgressAt = sig.lastProgressAt ?? ws.createdAt;
         runsSinceLastProgress =
           switchedWorkspace && !progressed && observation.hasToolCalls ? 1 : 0;
+        if (ws.horizon === "project") {
+          activeStageRuns = 0;
+        } else if (switchedWorkspace) {
+          activeStageRuns = observation.hasToolCalls ? 1 : 0;
+        } else if (observation.hasToolCalls) {
+          activeStageRuns += 1;
+        }
         lastSignalAtRuns = -Infinity;
         lastEscalationAtRuns = -Infinity;
         pendingEscalation = false;
       } else if (observation.hasToolCalls) {
         runsSinceLastProgress += 1;
+        if (ws.horizon !== "project") {
+          activeStageRuns += 1;
+        }
       }
 
       if (ws.detour === undefined) {
@@ -268,20 +330,28 @@ export function createGoalProgressTracker(
 
       blockedCount = sig.blockedCount;
       pendingCount = sig.pendingCount;
+      trackedPendingCount = sig.pendingCount;
       staleSummaryLag =
         ws.summary.length === 0
           ? 0
           : Math.max(0, ws.revision - (ws.summaryRevision ?? 1));
 
       const allBlocked = pendingCount === 0 && blockedCount > 0;
+      const thrashingDue =
+        unfinishedSwitchRuns.length >= thrashingThreshold &&
+        totalRuns - lastThrashingEscalationAtRun >= escalationCooldown;
       const escalationDue =
         (runsSinceLastProgress >= stagnationThreshold &&
           runsSinceLastProgress - lastEscalationAtRuns >= escalationCooldown) ||
         (allBlocked &&
           runsSinceLastProgress >= allBlockedThreshold &&
-          lastEscalationAtRuns < 0);
+          lastEscalationAtRuns < 0) ||
+        thrashingDue;
       if (escalationDue) {
         pendingEscalation = true;
+        if (thrashingDue) {
+          lastThrashingEscalationAtRun = totalRuns;
+        }
       }
     },
 
@@ -289,6 +359,7 @@ export function createGoalProgressTracker(
       if (trackedWorkspaceId === null) {
         return undefined;
       }
+      pruneSwitchWindow();
       const onlineMsSinceLastProgress =
         lastProgressAt === undefined
           ? undefined
@@ -308,6 +379,9 @@ export function createGoalProgressTracker(
         ...(detourOnlineMs === undefined ? {} : { detourOnlineMs }),
         runsInDetour,
         staleSummaryLag,
+        activeStageRuns,
+        recentUnfinishedSwitches: unfinishedSwitchRuns.length,
+        switchWindowRuns,
       };
     },
 
@@ -323,6 +397,9 @@ export function createGoalProgressTracker(
             ? now
             : lastProgressAt + snap.onlineMsSinceLastProgress,
         runsSinceLastProgress: snap.runsSinceLastProgress,
+        activeStageRuns: snap.activeStageRuns,
+        recentUnfinishedSwitches: snap.recentUnfinishedSwitches,
+        switchWindowRuns: snap.switchWindowRuns,
         ...(snap.detourOnlineMs === undefined
           ? {}
           : { detourOnlineMs: snap.detourOnlineMs }),
@@ -330,7 +407,33 @@ export function createGoalProgressTracker(
     },
 
     signal(now, offlineIntervals) {
-      if (trackedWorkspaceId === null || !meetsStagnationCondition()) {
+      if (trackedWorkspaceId === null) {
+        return undefined;
+      }
+      pruneSwitchWindow();
+      if (
+        unfinishedSwitchRuns.length >= thrashingThreshold &&
+        totalRuns - lastThrashingSignalAtRun >= signalCooldown
+      ) {
+        lastThrashingSignalAtRun = totalRuns;
+        signalSeq += 1;
+        const facts: Record<string, unknown> = {
+          fact: "goal_switching_thrashing",
+          workspaceId: trackedWorkspaceId,
+          recentUnfinishedSwitches: unfinishedSwitchRuns.length,
+          switchWindowRuns,
+          activeStageRuns,
+          note: "Factual switching report only; the runtime never changes your goal or strategy.",
+        };
+        return {
+          id: `session:${options.sessionKey}:goal-progress-facts:${signalSeq}`,
+          kind: "event",
+          source: "goal_progress_facts",
+          summary: JSON.stringify(facts),
+          createdAt: now,
+        };
+      }
+      if (!meetsStagnationCondition()) {
         return undefined;
       }
       const currentProgressCount = Math.max(runsSinceLastProgress, runsInDetour);

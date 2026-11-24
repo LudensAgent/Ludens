@@ -34,6 +34,7 @@ export {
   parsePosition3D,
   renderWorkingContextOverview,
   resolveParentProject,
+  resolveSuspendedStages,
   type WorkspaceRuntimeFacts,
 } from "@ludens/core/context-state/workspace-overview.ts";
 export {

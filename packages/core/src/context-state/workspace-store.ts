@@ -36,6 +36,7 @@ import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type CreateWorkingContextInput,
   type ListWorkingContextsOptions,
+  type SelectWorkingContextOptions,
   type SetWorkingContextLifecycleInput,
   type UpdateWorkingContextInput,
   type WorkingContext,
@@ -59,6 +60,7 @@ import {
   type WorkingContextNeedInput,
   type WorkingContextStore,
   type WorkingContextSummary,
+  type WorkingContextSwitchKind,
 } from "@ludens/core/context-state/workspace-types.ts";
 
 const MAX_CHECKLIST_ITEMS = 16;
@@ -70,6 +72,12 @@ const MAX_ANCHOR_LABEL_CHARS = 80;
 const MAX_ANCHOR_LOCATION_CHARS = 120;
 const MAX_RESOURCE_NAME_CHARS = 80;
 const HORIZONS: ReadonlySet<string> = new Set(["project", "stage"]);
+const SWITCH_KINDS: ReadonlySet<string> = new Set([
+  "survival_urgent",
+  "prerequisite",
+  "blocked",
+  "reprioritize",
+]);
 const CHECKLIST_STATUSES: ReadonlySet<string> = new Set([
   "pending",
   "done",
@@ -240,6 +248,12 @@ export function validateWorkingContextLimits(
     if (!isPositiveInteger(limits[key])) {
       throw invalidRequest(`${key} must be a positive integer`);
     }
+  }
+  if (
+    limits.maxSuspendedStages !== undefined &&
+    !isPositiveInteger(limits.maxSuspendedStages)
+  ) {
+    throw invalidRequest("maxSuspendedStages must be a positive integer");
   }
   return limits;
 }
@@ -547,6 +561,16 @@ function parseWorkspace(
     (value.summaryUpdatedAt !== undefined &&
       !isNonNegativeInteger(value.summaryUpdatedAt)) ||
     (value.goal !== undefined && !isNonEmptyString(value.goal)) ||
+    (value.exitCriterion !== undefined &&
+      !isNonEmptyString(value.exitCriterion)) ||
+    (value.switchKind !== undefined &&
+      (typeof value.switchKind !== "string" ||
+        !SWITCH_KINDS.has(value.switchKind))) ||
+    (value.switchReason !== undefined &&
+      !isNonEmptyString(value.switchReason)) ||
+    (value.resumeWorkspaceId !== undefined &&
+      (!isNonEmptyString(value.resumeWorkspaceId) ||
+        !WORKSPACE_ID_PATTERN.test(value.resumeWorkspaceId))) ||
     (value.currentMethod !== undefined &&
       !isNonEmptyString(value.currentMethod)) ||
     (value.currentMethodRevision !== undefined &&
@@ -582,6 +606,18 @@ function parseWorkspace(
       ? {}
       : { summaryUpdatedAt: value.summaryUpdatedAt }),
     ...(value.goal === undefined ? {} : { goal: value.goal }),
+    ...(value.exitCriterion === undefined
+      ? {}
+      : { exitCriterion: value.exitCriterion }),
+    ...(value.switchKind === undefined
+      ? {}
+      : { switchKind: value.switchKind as WorkingContextSwitchKind }),
+    ...(value.switchReason === undefined
+      ? {}
+      : { switchReason: value.switchReason }),
+    ...(value.resumeWorkspaceId === undefined
+      ? {}
+      : { resumeWorkspaceId: value.resumeWorkspaceId }),
     ...(value.milestones === undefined
       ? {}
       : { milestones: parseMilestones(value.milestones, expectedWorkspaceId) }),
@@ -951,6 +987,12 @@ function parseStoredRecord(
 }
 
 function summaryOf(workspace: WorkingContext): WorkingContextSummary {
+  const activeChecklist = (workspace.checklist ?? []).filter(
+    (item) => item.status !== "dropped"
+  );
+  const doneChecklist = activeChecklist.filter(
+    (item) => item.status === "done"
+  ).length;
   return {
     workspaceId: workspace.workspaceId,
     ...(workspace.taskRef === undefined
@@ -963,6 +1005,15 @@ function summaryOf(workspace: WorkingContext): WorkingContextSummary {
       ? {}
       : { parentWorkspaceId: workspace.parentWorkspaceId }),
     ...(workspace.goal === undefined ? {} : { goal: workspace.goal }),
+    ...(workspace.exitCriterion === undefined
+      ? {}
+      : { exitCriterion: workspace.exitCriterion }),
+    ...(workspace.resumeWorkspaceId === undefined
+      ? {}
+      : { resumeWorkspaceId: workspace.resumeWorkspaceId }),
+    ...(activeChecklist.length === 0
+      ? {}
+      : { checklistDone: doneChecklist, checklistTotal: activeChecklist.length }),
     lifecycle: workspace.lifecycle,
     revision: workspace.revision,
     summary: workspace.summary,
@@ -1167,6 +1218,20 @@ function enforceWorkspaceBounds(
   }
   if (workspace.goal !== undefined) {
     enforceStringBounds(workspace.goal, "goal", MAX_PLAN_TEXT_CHARS);
+  }
+  if (workspace.exitCriterion !== undefined) {
+    enforceStringBounds(
+      workspace.exitCriterion,
+      "exitCriterion",
+      MAX_PLAN_TEXT_CHARS
+    );
+  }
+  if (workspace.switchReason !== undefined) {
+    enforceStringBounds(
+      workspace.switchReason,
+      "switchReason",
+      MAX_PLAN_TEXT_CHARS
+    );
   }
   if (workspace.currentMethod !== undefined) {
     enforceStringBounds(
@@ -1934,6 +1999,58 @@ export function createWorkingContextStore(
     }
   };
 
+  function hasUnfinishedPendingChecklist(workspace: WorkingContext): boolean {
+    if (workspace.horizon === "project") {
+      return false;
+    }
+    return (workspace.checklist ?? []).some((item) => item.status === "pending");
+  }
+
+  async function listSuspendedStages(
+    sessionId: SessionId,
+    excludeWorkspaceId?: string
+  ): Promise<WorkingContext[]> {
+    const ids = await persistence.listWorkspaceIds(sessionId);
+    const suspended: WorkingContext[] = [];
+    for (const id of ids) {
+      if (id === excludeWorkspaceId) continue;
+      assertWorkspaceId(id);
+      const record = await loadRecord(sessionId, id);
+      if (
+        record !== null &&
+        record.workspace.lifecycle === "suspended" &&
+        record.workspace.horizon !== "project"
+      ) {
+        suspended.push(record.workspace);
+      }
+    }
+    return suspended;
+  }
+
+  async function assertSuspendedStageCapacity(
+    sessionId: SessionId,
+    excludeWorkspaceId?: string
+  ): Promise<void> {
+    const maxSuspended =
+      limits.maxSuspendedStages ??
+      DEFAULT_WORKING_CONTEXT_LIMITS.maxSuspendedStages!;
+    const suspended = await listSuspendedStages(sessionId, excludeWorkspaceId);
+    if (suspended.length >= maxSuspended) {
+      const summaryList = suspended
+        .map((s) => `${s.workspaceId} ("${s.goal ?? s.summary}")`)
+        .join(", ");
+      throw workspaceError(
+        "suspended_stage_limit_reached",
+        `suspended stage limit (${maxSuspended}) reached: ${summaryList}; resume or close an existing suspended stage first`,
+        {
+          limit: maxSuspended,
+          actual: suspended.length,
+          suspendedWorkspaceIds: suspended.map((s) => s.workspaceId),
+        }
+      );
+    }
+  }
+
   const create = async (
     input: CreateWorkingContextInput
   ): Promise<WorkingContext> => {
@@ -2069,11 +2186,59 @@ export function createWorkingContextStore(
       throw invalidRequest("goal must be a non-empty string");
     }
     if (
+      input.exitCriterion !== undefined &&
+      !isNonEmptyString(input.exitCriterion)
+    ) {
+      throw invalidRequest("exitCriterion must be a non-empty string");
+    }
+    if (
+      input.switchKind !== undefined &&
+      (typeof input.switchKind !== "string" ||
+        !SWITCH_KINDS.has(input.switchKind))
+    ) {
+      throw invalidRequest(
+        "switchKind must be survival_urgent, prerequisite, blocked, or reprioritize"
+      );
+    }
+    if (
+      input.switchReason !== undefined &&
+      !isNonEmptyString(input.switchReason)
+    ) {
+      throw invalidRequest("switchReason must be a non-empty string");
+    }
+    if (
       input.currentMethod !== undefined &&
       !isNonEmptyString(input.currentMethod)
     ) {
       throw invalidRequest("currentMethod must be a non-empty string");
     }
+
+    let preemptedActiveRecord: StoredWorkingContextRecord | null = null;
+    if (input.select !== false && input.horizon !== "project") {
+      const currentActiveId = await persistence.loadActive(input.sessionId);
+      if (currentActiveId !== null) {
+        assertWorkspaceId(currentActiveId);
+        const activeRecord = await loadRecord(input.sessionId, currentActiveId);
+        if (
+          activeRecord !== null &&
+          activeRecord.workspace.lifecycle === "open" &&
+          hasUnfinishedPendingChecklist(activeRecord.workspace)
+        ) {
+          if (
+            input.switchKind === undefined ||
+            !isNonEmptyString(input.switchReason) ||
+            !isNonEmptyString(input.exitCriterion)
+          ) {
+            throw invalidRequest(
+              "switching away from an unfinished stage requires switchKind, switchReason, and exitCriterion"
+            );
+          }
+          await assertSuspendedStageCapacity(input.sessionId, currentActiveId);
+          preemptedActiveRecord = activeRecord;
+        }
+      }
+    }
+
     const initialSummary = input.summary ?? "";
     const workspace: WorkingContext = {
       workspaceId,
@@ -2090,6 +2255,18 @@ export function createWorkingContextStore(
         ? {}
         : { summaryRevision: 1, summaryUpdatedAt: now }),
       ...(input.goal === undefined ? {} : { goal: input.goal }),
+      ...(input.exitCriterion === undefined
+        ? {}
+        : { exitCriterion: input.exitCriterion }),
+      ...(input.switchKind === undefined
+        ? {}
+        : { switchKind: input.switchKind }),
+      ...(input.switchReason === undefined
+        ? {}
+        : { switchReason: input.switchReason }),
+      ...(preemptedActiveRecord === null
+        ? {}
+        : { resumeWorkspaceId: preemptedActiveRecord.workspace.workspaceId }),
       ...(initialMilestones === undefined
         ? {}
         : { milestones: initialMilestones }),
@@ -2117,6 +2294,16 @@ export function createWorkingContextStore(
       updatedAt: now,
     };
     enforceWorkspaceBounds(workspace, limits);
+    if (preemptedActiveRecord !== null) {
+      const suspendedActive = cloneWorkspace(preemptedActiveRecord.workspace);
+      suspendedActive.lifecycle = "suspended";
+      suspendedActive.revision += 1;
+      suspendedActive.updatedAt = now;
+      await persistence.save(input.sessionId, {
+        ...preemptedActiveRecord,
+        workspace: suspendedActive,
+      });
+    }
     await persistence.save(input.sessionId, {
       formatVersion: 1,
       workspace,
@@ -2282,6 +2469,25 @@ export function createWorkingContextStore(
         input.parentWorkspaceId,
         input.workspaceId
       );
+    }
+    if (input.lifecycle === "suspended") {
+      const existing = await loadRecord(input.sessionId, input.workspaceId);
+      if (
+        existing !== null &&
+        existing.workspace.lifecycle === "open" &&
+        existing.workspace.horizon !== "project"
+      ) {
+        if (
+          hasUnfinishedPendingChecklist(existing.workspace) &&
+          !isNonEmptyString(input.switchReason) &&
+          !isNonEmptyString(input.revisionReason)
+        ) {
+          throw invalidRequest(
+            "suspending an unfinished stage requires switchReason or revisionReason"
+          );
+        }
+        await assertSuspendedStageCapacity(input.sessionId, input.workspaceId);
+      }
     }
     return mutateWorkspace(input, (workspace, now) => {
       if (input.summary !== undefined) {
@@ -2452,6 +2658,29 @@ export function createWorkingContextStore(
             (workspace.unfinishedRevisions ?? 0) + 1;
         }
         workspace.goal = input.goal;
+      }
+      if (input.exitCriterion !== undefined) {
+        if (!isNonEmptyString(input.exitCriterion)) {
+          throw invalidRequest("exitCriterion must be a non-empty string");
+        }
+        workspace.exitCriterion = input.exitCriterion;
+      }
+      if (input.switchKind !== undefined) {
+        if (
+          typeof input.switchKind !== "string" ||
+          !SWITCH_KINDS.has(input.switchKind)
+        ) {
+          throw invalidRequest(
+            "switchKind must be survival_urgent, prerequisite, blocked, or reprioritize"
+          );
+        }
+        workspace.switchKind = input.switchKind;
+      }
+      if (input.switchReason !== undefined) {
+        if (!isNonEmptyString(input.switchReason)) {
+          throw invalidRequest("switchReason must be a non-empty string");
+        }
+        workspace.switchReason = input.switchReason;
       }
       if (input.currentMethod !== undefined) {
         if (!isNonEmptyString(input.currentMethod)) {
@@ -2720,10 +2949,54 @@ export function createWorkingContextStore(
     if (input.lifecycle !== "suspended" && input.lifecycle !== "closed") {
       throw invalidRequest("lifecycle must be suspended or closed");
     }
+    if (
+      input.switchKind !== undefined &&
+      (typeof input.switchKind !== "string" ||
+        !SWITCH_KINDS.has(input.switchKind))
+    ) {
+      throw invalidRequest(
+        "switchKind must be survival_urgent, prerequisite, blocked, or reprioritize"
+      );
+    }
+    if (input.switchReason !== undefined) {
+      if (!isNonEmptyString(input.switchReason)) {
+        throw invalidRequest("switchReason must be a non-empty string");
+      }
+      enforceStringBounds(
+        input.switchReason,
+        "switchReason",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
+    if (input.lifecycle === "suspended") {
+      const existing = await loadRecord(input.sessionId, input.workspaceId);
+      if (
+        existing !== null &&
+        existing.workspace.lifecycle === "open" &&
+        existing.workspace.horizon !== "project"
+      ) {
+        if (
+          hasUnfinishedPendingChecklist(existing.workspace) &&
+          !isNonEmptyString(input.switchReason) &&
+          !isNonEmptyString(input.revisionReason)
+        ) {
+          throw invalidRequest(
+            "suspending an unfinished stage requires switchReason or revisionReason"
+          );
+        }
+        await assertSuspendedStageCapacity(input.sessionId, input.workspaceId);
+      }
+    }
     return mutateWorkspace(
       input,
       (workspace) => {
         workspace.lifecycle = input.lifecycle;
+        if (input.switchKind !== undefined) {
+          workspace.switchKind = input.switchKind;
+        }
+        if (input.switchReason !== undefined) {
+          workspace.switchReason = input.switchReason;
+        }
       },
       {
         enforceBounds: false,
@@ -2734,10 +3007,39 @@ export function createWorkingContextStore(
 
   const select = async (
     sessionId: SessionId,
-    workspaceId: string
+    workspaceId: string,
+    options?: SelectWorkingContextOptions
   ): Promise<WorkingContext> => {
     assertSessionId(sessionId);
     assertWorkspaceId(workspaceId);
+    if (options !== undefined && !isRecord(options)) {
+      throw invalidRequest("select options are invalid");
+    }
+    if (
+      options?.reopen !== undefined &&
+      typeof options.reopen !== "boolean"
+    ) {
+      throw invalidRequest("reopen must be a boolean");
+    }
+    if (
+      options?.switchKind !== undefined &&
+      (typeof options.switchKind !== "string" ||
+        !SWITCH_KINDS.has(options.switchKind))
+    ) {
+      throw invalidRequest(
+        "switchKind must be survival_urgent, prerequisite, blocked, or reprioritize"
+      );
+    }
+    if (options?.switchReason !== undefined) {
+      if (!isNonEmptyString(options.switchReason)) {
+        throw invalidRequest("switchReason must be a non-empty string");
+      }
+      enforceStringBounds(
+        options.switchReason,
+        "switchReason",
+        MAX_PLAN_TEXT_CHARS
+      );
+    }
     const record = await loadRecord(sessionId, workspaceId);
     if (record === null) {
       throw workspaceError(
@@ -2751,8 +3053,73 @@ export function createWorkingContextStore(
         `workspace ${workspaceId} is closed`
       );
     }
+
+    const now = clock();
+    let preemptedActiveRecord: StoredWorkingContextRecord | null = null;
+    const currentActiveId = await persistence.loadActive(sessionId);
+    // Selecting a long-horizon project workspace inspects/manages milestones without auto-suspending the active stage.
+    if (
+      record.workspace.horizon !== "project" &&
+      currentActiveId !== null &&
+      currentActiveId !== workspaceId
+    ) {
+      assertWorkspaceId(currentActiveId);
+      const activeRecord = await loadRecord(sessionId, currentActiveId);
+      if (
+        activeRecord !== null &&
+        activeRecord.workspace.lifecycle === "open" &&
+        hasUnfinishedPendingChecklist(activeRecord.workspace)
+      ) {
+        if (
+          options?.switchKind === undefined ||
+          !isNonEmptyString(options.switchReason)
+        ) {
+          throw invalidRequest(
+            "switching away from an unfinished stage requires switchKind and switchReason"
+          );
+        }
+        const targetFreesSuspendedSlot =
+          options?.reopen === true &&
+          record.workspace.lifecycle === "suspended";
+        if (!targetFreesSuspendedSlot) {
+          await assertSuspendedStageCapacity(sessionId, currentActiveId);
+        }
+        preemptedActiveRecord = activeRecord;
+      }
+    }
+
+    if (preemptedActiveRecord !== null) {
+      const suspendedActive = cloneWorkspace(preemptedActiveRecord.workspace);
+      suspendedActive.lifecycle = "suspended";
+      suspendedActive.revision += 1;
+      suspendedActive.updatedAt = now;
+      if (options?.switchKind !== undefined) {
+        suspendedActive.switchKind = options.switchKind as WorkingContextSwitchKind;
+      }
+      if (options?.switchReason !== undefined) {
+        suspendedActive.switchReason = options.switchReason;
+      }
+      await persistence.save(sessionId, {
+        ...preemptedActiveRecord,
+        workspace: suspendedActive,
+      });
+    }
+
+    let selectedWorkspace = record.workspace;
+    if (options?.reopen === true && record.workspace.lifecycle === "suspended") {
+      const reopened = cloneWorkspace(record.workspace);
+      reopened.lifecycle = "open";
+      reopened.revision += 1;
+      reopened.updatedAt = now;
+      await persistence.save(sessionId, {
+        ...record,
+        workspace: reopened,
+      });
+      selectedWorkspace = reopened;
+    }
+
     await persistence.saveActive(sessionId, workspaceId);
-    return cloneWorkspace(record.workspace);
+    return cloneWorkspace(selectedWorkspace);
   };
 
   const getActive = async (
@@ -3106,9 +3473,9 @@ export function createFencedWorkingContextStore(
       assertOwned(sessionOf(input));
       return fence(() => store.setLifecycle(input));
     },
-    async select(requestedSessionId, workspaceId) {
+    async select(requestedSessionId, workspaceId, options) {
       assertOwned(requestedSessionId);
-      return fence(() => store.select(requestedSessionId, workspaceId));
+      return fence(() => store.select(requestedSessionId, workspaceId, options));
     },
     async getActive(requestedSessionId) {
       assertOwned(requestedSessionId);
