@@ -322,4 +322,27 @@ describe("api client", () => {
       sessions: ["alpha"],
     });
   });
+
+  it("fetches Session voxel map summary and region with encoded query parameters", async () => {
+    const { calls, fetchImpl } = recorder((call) =>
+      jsonResponse(sampleBodyFor(call.url, call.init.method ?? "GET"))
+    );
+    const api = createApiClient({ fetch: fetchImpl });
+
+    const summary = await api.getSessionVoxelSummary("session one");
+    expect(summary.schemaVersion).toBe(2);
+    expect(summary.scopes).toHaveLength(1);
+
+    const region = await api.getSessionVoxelRegion("session one", {
+      worldId: "world",
+      dimension: "overworld",
+      bounds: { minX: -16, maxX: 32, minY: 64, maxY: 79, minZ: -16, maxZ: 32 },
+      limitPreset: "standard",
+    });
+    expect(region.stats.observedCells).toBe(1);
+    expect(calls[0]!.url).toBe("/api/v1/sessions/session%20one/voxel-map/summary");
+    expect(calls[1]!.url).toBe(
+      "/api/v1/sessions/session%20one/voxel-map/region?worldId=world&dimension=overworld&minX=-16&maxX=32&minY=64&maxY=79&minZ=-16&maxZ=32&limitPreset=standard"
+    );
+  });
 });

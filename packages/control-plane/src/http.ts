@@ -395,6 +395,7 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".ico": "image/x-icon",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".wasm": "application/wasm",
   ".map": "application/json; charset=utf-8",
 };
 
@@ -451,6 +452,10 @@ export async function serveStaticFile(
       "content-type":
         CONTENT_TYPES[extname(target).toLowerCase()] ??
         "application/octet-stream",
+      // Required so the console's browser-local SQLite WASM / OPFS viewer works
+      // under `ludens serve` without needing an external proxy.
+      "cross-origin-opener-policy": "same-origin",
+      "cross-origin-embedder-policy": "require-corp",
     },
   };
 }

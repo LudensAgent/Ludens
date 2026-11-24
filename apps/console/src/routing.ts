@@ -19,6 +19,7 @@ export type View =
   | { readonly page: "models" }
   | { readonly page: "profiles"; readonly id?: string }
   | { readonly page: "audit" }
+  | { readonly page: "voxel-atlas"; readonly sessionKey?: string }
   | { readonly page: "login"; readonly returnTo?: string }
   | { readonly page: "missing" };
 
@@ -88,6 +89,23 @@ export function resolveView(hash: string): View {
       return id === undefined ? { page } : { page: "missing" };
     case "audit":
       return id === undefined ? { page } : { page: "missing" };
+    case "voxel-atlas": {
+      if (id !== undefined) {
+        return { page: "missing" };
+      }
+      const rawSession = new URLSearchParams(query).get("session");
+      if (rawSession === null) {
+        return { page };
+      }
+      if (
+        rawSession.includes("/") ||
+        rawSession.includes("\\") ||
+        rawSession.trim().length === 0
+      ) {
+        return { page: "missing" };
+      }
+      return { page, sessionKey: rawSession };
+    }
     case "adapters":
     case "profiles":
       return { page, ...(id === undefined ? {} : { id }) };

@@ -12,9 +12,11 @@ export const messages = {
   "nav.models": "模型",
   "nav.profiles": "档案",
   "nav.audit": "审计",
+  "nav.voxelAtlas": "体素地图",
   "nav.label": "控制台主导航",
   "nav.content": "控制台内容",
   "nav.group.observe": "工作台",
+  "nav.group.tools": "工具",
   "nav.group.configure": "配置",
   "nav.group.system": "系统",
   "nav.collapseRail": "收起侧边栏",
@@ -87,6 +89,9 @@ export const messages = {
   "error.idempotency_conflict": "相同的幂等键已用于不同请求。",
   "error.idempotency_in_progress": "相同请求仍在处理中，请稍后查看结果。",
   "error.too_many_streams": "事件流数量已达部署上限。",
+  "error.voxel_map_not_found": "该 Session 尚无空间体素地图数据。",
+  "error.voxel_map_capacity": "所选区域超过体素加载上限，请缩小选区或调整加载上限。",
+  "error.voxel_map_unsupported": "该体素数据库结构不受当前查看器支持。",
   "error.internal_error": "控制面内部错误，请查看服务日志。",
 } as const;
 

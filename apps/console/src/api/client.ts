@@ -34,6 +34,9 @@ import type {
   SkillSummaryView,
   StandingOrderView,
   StreamTicketResponse,
+  VoxelDatabaseSummaryView,
+  VoxelRegionDataView,
+  VoxelRegionQueryView,
   WorldStateView,
   WorkingContextView,
 } from "@ludens/control-plane/api-types";
@@ -64,6 +67,8 @@ import {
   parseSessionState,
   parseSkill,
   parseTicket,
+  parseVoxelDatabaseSummary,
+  parseVoxelRegionData,
   parseWorkspace,
   parseWorld,
 } from "@ludens/console/api/validate";
@@ -334,6 +339,15 @@ export interface ApiClient {
     page?: PageOptions,
     options?: RequestOptions
   ): Promise<Paginated<StandingOrderView>>;
+  getSessionVoxelSummary(
+    sessionKey: string,
+    options?: RequestOptions
+  ): Promise<VoxelDatabaseSummaryView>;
+  getSessionVoxelRegion(
+    sessionKey: string,
+    query: VoxelRegionQueryView,
+    options?: RequestOptions
+  ): Promise<VoxelRegionDataView>;
 
   listAudit(
     page?: PageOptions,
@@ -892,6 +906,35 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/reflexes`,
         parsePaginated(parseReflex),
         { ...readOptions(options), query: pageQuery(page) }
+      );
+    },
+    getSessionVoxelSummary(sessionKey, options) {
+      return request<VoxelDatabaseSummaryView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/voxel-map/summary`,
+        parseVoxelDatabaseSummary,
+        readOptions(options)
+      );
+    },
+    getSessionVoxelRegion(sessionKey, query, options) {
+      return request<VoxelRegionDataView>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/voxel-map/region`,
+        parseVoxelRegionData,
+        {
+          ...readOptions(options),
+          query: queryString({
+            worldId: query.worldId,
+            dimension: query.dimension,
+            minX: query.bounds.minX,
+            maxX: query.bounds.maxX,
+            minY: query.bounds.minY,
+            maxY: query.bounds.maxY,
+            minZ: query.bounds.minZ,
+            maxZ: query.bounds.maxZ,
+            limitPreset: query.limitPreset,
+          }),
+        }
       );
     },
 

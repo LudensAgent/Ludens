@@ -19,6 +19,7 @@ import {
   IconArrowUpRight,
   IconBrain,
   IconClock,
+  IconCube,
   IconGlobe,
   IconLayers,
   IconPause,
@@ -306,6 +307,12 @@ export function SessionsPage() {
                           </a>
                           <a className="button sm text" href={`${url}?tab=llm`}>
                             LLM
+                          </a>
+                          <a
+                            className="button sm text"
+                            href={`#/voxel-atlas?session=${encodeURIComponent(session.sessionKey)}`}
+                          >
+                            体素地图
                           </a>
                         </div>
                       </td>
@@ -691,6 +698,13 @@ export function SessionPage({
                 <span>{settingsEditable ? "Session 设置" : "查看配置"}</span>
               </button>
             )}
+            <a
+              className="button sm"
+              href={`#/voxel-atlas?session=${encodeURIComponent(sessionKey)}`}
+            >
+              <IconCube size={13} />
+              <span>体素地图</span>
+            </a>
             <button
               className="button sm"
               type="button"
