@@ -501,7 +501,7 @@ function openDatabase(filePath: string): DatabaseSync {
   try {
     database = new DatabaseSync(filePath);
     database.exec("PRAGMA journal_mode = WAL");
-    database.exec("PRAGMA synchronous = FULL");
+    database.exec("PRAGMA synchronous = NORMAL");
     database.exec("PRAGMA busy_timeout = 5000");
     applyMemoryStoreSchema(database);
     return database;

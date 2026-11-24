@@ -632,7 +632,7 @@ export function createFileLearningOpportunityStore(
       }
     },
     async save(sessionKey, snapshot) {
-      await writeJsonAtomic(pathFor(sessionKey), snapshot);
+      await writeJsonAtomic(pathFor(sessionKey), snapshot, { compact: true });
     },
   };
 }

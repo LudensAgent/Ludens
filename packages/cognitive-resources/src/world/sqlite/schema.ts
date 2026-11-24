@@ -63,6 +63,20 @@ CREATE INDEX IF NOT EXISTS world_observations_fact
 CREATE INDEX IF NOT EXISTS world_observations_source
   ON world_observations(partition_key, source_id, source_sequence);
 
+CREATE INDEX IF NOT EXISTS world_observations_fact_source
+  ON world_observations(
+    partition_key,
+    subject_kind,
+    subject_id,
+    property_namespace,
+    property_name,
+    COALESCE(source_id, 'anonymous'),
+    json_extract(observation_json, '$.kind'),
+    source_sequence DESC,
+    json_extract(observation_json, '$.observedAt') DESC,
+    observation_id DESC
+  );
+
 CREATE TABLE IF NOT EXISTS world_projection (
   partition_key TEXT NOT NULL,
   subject_kind TEXT NOT NULL,
@@ -108,6 +122,15 @@ CREATE INDEX IF NOT EXISTS world_changes_order
 
 CREATE INDEX IF NOT EXISTS world_changes_time
   ON world_changes(partition_key, recorded_at, row_id);
+
+CREATE INDEX IF NOT EXISTS world_changes_partition_row
+  ON world_changes(partition_key, row_id);
+
+CREATE INDEX IF NOT EXISTS world_changes_subject
+  ON world_changes(partition_key, subject_key, row_id);
+
+CREATE INDEX IF NOT EXISTS world_changes_kind
+  ON world_changes(partition_key, kind, row_id);
 
 CREATE TABLE IF NOT EXISTS world_revisions (
   partition_key TEXT NOT NULL,

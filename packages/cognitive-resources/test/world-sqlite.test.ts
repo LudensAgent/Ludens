@@ -1331,9 +1331,19 @@ test("SQLite recreates query indexes on reopen", async () => {
     await first.provider.ingest(batch([assertion()]), WORLD_CONTEXT);
     await first.provider.close?.();
 
+    const expectedIndexes = [
+      "world_projection_order",
+      "world_changes_order",
+      "world_observations_fact_source",
+      "world_changes_partition_row",
+      "world_changes_subject",
+      "world_changes_kind",
+    ] as const;
+
     const dropped = new DatabaseSync(file);
-    dropped.exec("DROP INDEX world_projection_order");
-    dropped.exec("DROP INDEX world_changes_order");
+    for (const name of expectedIndexes) {
+      dropped.exec(`DROP INDEX ${name}`);
+    }
     dropped.close();
 
     const second = setupSqlite(file);
@@ -1345,12 +1355,255 @@ test("SQLite recreates query indexes on reopen", async () => {
     await second.provider.close?.();
 
     const inspect = new DatabaseSync(file);
+    const placeholders = expectedIndexes.map(() => "?").join(", ");
     const indexes = inspect
       .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('world_projection_order', 'world_changes_order')",
+        `SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (${placeholders})`,
       )
-      .all();
+      .all(...expectedIndexes);
     inspect.close();
-    assert.equal(indexes.length, 2);
+    assert.equal(indexes.length, expectedIndexes.length);
+  });
+});
+
+test("SQLite latestSourceAssertion resolves exact latest assertion across sequence, observedAt, retraction and mixed fallback regimes", async () => {
+  const cases = [
+    {
+      label: "sourceSequence fast-path skips higher-sequence retractions and preserves latest assertion",
+      setup: async (provider: WorldModelProvider) => {
+        await provider.ingest(
+          batch([
+            assertion({
+              observationId: "seq-1",
+              sourceSequence: 1,
+              observedAt: 1_000,
+              recordedAt: 1_000,
+              value: { type: "number", value: 1 },
+            }),
+            assertion({
+              observationId: "seq-2",
+              sourceSequence: 2,
+              observedAt: 1_010,
+              recordedAt: 1_010,
+              value: { type: "number", value: 2 },
+            }),
+            assertion({
+              observationId: "seq-3",
+              sourceSequence: 3,
+              observedAt: 1_020,
+              recordedAt: 1_020,
+              value: { type: "number", value: 3 },
+            }),
+            retraction({
+              observationId: "ret-4",
+              targetObservationId: "seq-3",
+              sourceSequence: 4,
+              recordedAt: 1_030,
+            }),
+          ]),
+          WORLD_CONTEXT,
+        );
+      },
+      expectedId: "seq-3",
+    },
+    {
+      label: "observedAt fast-path (sourceSequence omitted) skips retractions and returns latest assertion",
+      setup: async (provider: WorldModelProvider) => {
+        await provider.ingest(
+          batch([
+            assertion({
+              observationId: "obs-t1",
+              observedAt: 2_000,
+              recordedAt: 2_000,
+              value: { type: "number", value: 10 },
+            }),
+            assertion({
+              observationId: "obs-t2a",
+              observedAt: 2_050,
+              recordedAt: 2_050,
+              value: { type: "number", value: 20 },
+            }),
+            assertion({
+              observationId: "obs-t2b",
+              observedAt: 2_060,
+              recordedAt: 2_060,
+              value: { type: "number", value: 21 },
+            }),
+            retraction({
+              observationId: "ret-t3",
+              targetObservationId: "obs-t2b",
+              recordedAt: 2_070,
+            }),
+          ]),
+          WORLD_CONTEXT,
+        );
+      },
+      expectedId: "obs-t2b",
+    },
+    {
+      label: "mixed sourceSequence and null-sequence observations fall back to full comparator",
+      setup: async (provider: WorldModelProvider) => {
+        await provider.ingest(
+          batch([
+            assertion({
+              observationId: "mix-null",
+              observedAt: 3_000,
+              recordedAt: 3_000,
+              value: { type: "number", value: 1 },
+            }),
+            assertion({
+              observationId: "mix-seq",
+              sourceSequence: 1,
+              observedAt: 3_500,
+              recordedAt: 3_500,
+              value: { type: "number", value: 2 },
+            }),
+          ]),
+          WORLD_CONTEXT,
+        );
+      },
+      expectedId: "mix-seq",
+    },
+    {
+      label: "assertedAt-only observations without observedAt fall back cleanly",
+      setup: async (provider: WorldModelProvider) => {
+        await provider.ingest(
+          batch([
+            assertion({
+              observationId: "assert-1",
+              origin: "reported",
+              observedAt: undefined,
+              assertedAt: 4_000,
+              recordedAt: 4_000,
+              source: {
+                kind: "adapter_report",
+                sourceId: "adapter:reporter",
+                recordedAt: 4_000,
+              },
+              value: { type: "number", value: 5 },
+            }),
+            assertion({
+              observationId: "assert-2",
+              origin: "reported",
+              observedAt: undefined,
+              assertedAt: 4_100,
+              recordedAt: 4_100,
+              source: {
+                kind: "adapter_report",
+                sourceId: "adapter:reporter",
+                recordedAt: 4_100,
+              },
+              value: { type: "number", value: 6 },
+            }),
+          ]),
+          WORLD_CONTEXT,
+        );
+      },
+      sourceId: "adapter:reporter",
+      expectedId: "assert-2",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await withDatabase(async (file) => {
+      const { store, provider } = setupSqlite(file);
+      try {
+        await item.setup(provider);
+        const sourceId = "sourceId" in item ? item.sourceId : "adapter:fixture";
+        const latest = await store.transaction((tx) =>
+          tx.latestSourceAssertion(ADDRESS, sourceId),
+        );
+        assert.equal(latest?.observation.observationId, item.expectedId, item.label);
+      } finally {
+        await provider.close?.();
+      }
+    });
+  }
+});
+
+test("SQLite query plans use composite indexes without temp B-tree sorts on hot paths", async () => {
+  await withDatabase(async (file) => {
+    const { provider } = setupSqlite(file);
+    await provider.ingest(
+      batch([
+        assertion({ observationId: "p-1", observedAt: 1_000, recordedAt: 1_000 }),
+        assertion({
+          observationId: "p-2",
+          observedAt: 1_010,
+          recordedAt: 1_010,
+          value: { type: "number", value: 21 },
+        }),
+      ]),
+      WORLD_CONTEXT,
+    );
+    await provider.close?.();
+
+    const inspect = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = inspect
+        .prepare("SELECT partition_key FROM world_observations LIMIT 1")
+        .get() as { partition_key: string };
+      const partitionKey = row.partition_key;
+      const subjectId = worldSubjectId(SUBJECT);
+      const subjectKey = `${SUBJECT.kind}:${subjectId}`;
+
+      const planCases = [
+        {
+          label: "latestSourceAssertion observedAt index scan",
+          sql: `EXPLAIN QUERY PLAN SELECT *, json_extract(observation_json, '$.observedAt') AS _observed_at
+                FROM world_observations
+                WHERE partition_key = ? AND subject_kind = ? AND subject_id = ?
+                  AND property_namespace = ? AND property_name = ?
+                  AND COALESCE(source_id, 'anonymous') = ?
+                  AND json_extract(observation_json, '$.kind') = 'assertion'
+                  AND source_sequence IS NULL
+                ORDER BY json_extract(observation_json, '$.observedAt') DESC, observation_id DESC`,
+          params: [
+            partitionKey,
+            SUBJECT.kind,
+            subjectId,
+            PROPERTY.namespace,
+            PROPERTY.name,
+            "adapter:fixture",
+          ],
+          expectedIndex: "world_observations_fact_source",
+        },
+        {
+          label: "listChanges by subject ordered by row_id",
+          sql: `EXPLAIN QUERY PLAN SELECT * FROM world_changes
+                WHERE (partition_key = ?) AND (subject_key IN (?)) AND row_id > ?
+                ORDER BY row_id LIMIT ?`,
+          params: [partitionKey, subjectKey, 0, 21],
+          expectedIndex: "world_changes_subject",
+        },
+        {
+          label: "listChanges by kind ordered by row_id",
+          sql: `EXPLAIN QUERY PLAN SELECT * FROM world_changes
+                WHERE (partition_key = ?) AND (kind IN (?)) AND row_id > ?
+                ORDER BY row_id LIMIT ?`,
+          params: [partitionKey, "state_changed", 0, 21],
+          expectedIndex: "world_changes_kind",
+        },
+        {
+          label: "listChanges by partition ordered by row_id",
+          sql: `EXPLAIN QUERY PLAN SELECT * FROM world_changes
+                WHERE (partition_key = ?) AND row_id > ?
+                ORDER BY row_id LIMIT ?`,
+          params: [partitionKey, 0, 21],
+          expectedIndex: "world_changes_partition_row",
+        },
+      ] as const;
+
+      for (const planCase of planCases) {
+        const rows = inspect.prepare(planCase.sql).all(...planCase.params) as {
+          detail: string;
+        }[];
+        const details = rows.map((entry) => entry.detail).join(" | ");
+        assert.match(details, new RegExp(planCase.expectedIndex), planCase.label);
+        assert.doesNotMatch(details, /TEMP B-TREE/i, planCase.label);
+      }
+    } finally {
+      inspect.close();
+    }
   });
 });
