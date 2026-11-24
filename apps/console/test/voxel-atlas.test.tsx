@@ -8,6 +8,7 @@ import { createAuthStore } from "@ludens/console/auth/store";
 import { createStreamStore, type EventSourceLike } from "@ludens/console/stream/store";
 import { createDatabaseClient } from "../src/voxel-atlas/data/client";
 import type { WorkerRequest, WorkerResponse } from "../src/voxel-atlas/data/protocol";
+import { createHeightSlider, type HeightRange } from "../src/voxel-atlas/height-slider";
 import {
   bitsRequired,
   getBit,
@@ -17,6 +18,8 @@ import {
 } from "../src/voxel-atlas/palette-bits";
 import { collisionProvider } from "../src/voxel-atlas/pathfinding/collision";
 import { simulateRoute } from "../src/voxel-atlas/pathfinding/simulate";
+import { selectVisibleSliceCells } from "../src/voxel-atlas/scene";
+import { isDarkTheme, observeTheme } from "../src/voxel-atlas/theme";
 import type { RegionData, ViewerCell } from "../src/voxel-atlas/types";
 import {
   healthSample,
@@ -260,6 +263,430 @@ describe("Voxel Atlas integration in Ludens Console", () => {
     await flush();
     expect(window.location.hash).toBe("#/voxel-atlas");
     expect(container.textContent).toContain("未加载数据源");
+  });
+
+  it("slices rendered facts and bounds in real time via the right-side height slider", async () => {
+    const layeredRegion: RegionData = {
+      ...voxelRegionSample,
+      bounds: { minX: -16, maxX: 16, minY: 60, maxY: 80, minZ: -16, maxZ: 16 },
+      markers: [
+        {
+          ...voxelRegionSample.markers[0]!,
+          id: "res-low",
+          label: "copper_vein",
+          pos: { x: 2, y: 64, z: 2 },
+        },
+        {
+          ...voxelRegionSample.markers[0]!,
+          id: "res-high",
+          label: "sky_beacon",
+          pos: { x: 3, y: 78, z: 3 },
+        },
+      ],
+    };
+    window.location.hash = "#/voxel-atlas?session=alpha";
+    const backend = createBackend((url) => {
+      if (url.endsWith("/health")) return json(healthSample);
+      if (url.includes("/api/v1/sessions") && !url.includes("/sessions/")) {
+        return json({ items: [sessionStateSample] });
+      }
+      if (url.endsWith("/voxel-map/summary")) return json(voxelSummarySample);
+      if (url.includes("/voxel-map/region")) return json(layeredRegion);
+      return json(sampleBodyFor(url, "GET"));
+    });
+
+    await act(async () => {
+      root.render(<ConsoleApp backend={backend} />);
+    });
+    await flush();
+
+    const sliderCard = container.querySelector<HTMLElement>(".va-height-slider-card")!;
+    const maxThumb = container.querySelector<HTMLButtonElement>('[data-role="hs-thumb-max"]')!;
+    const resetBtn = container.querySelector<HTMLButtonElement>('[data-role="hs-reset"]')!;
+    const loadedBounds = container.querySelector<HTMLElement>('[data-role="loaded-bounds"]')!;
+    const factsList = container.querySelector<HTMLElement>('[data-role="facts-list"]')!;
+    const factsCount = container.querySelector<HTMLElement>('[data-role="facts-count"]')!;
+
+    expect(sliderCard.dataset.disabled).toBe("false");
+    expect(maxThumb.getAttribute("aria-valuenow")).toBe("80");
+    expect(resetBtn.disabled).toBe(true);
+    expect(factsCount.textContent).toBe("2");
+    expect(factsList.textContent).toContain("copper_vein");
+    expect(factsList.textContent).toContain("sky_beacon");
+
+    // Slice upper height down by 10 blocks (80 -> 70) via PageDown on max thumb.
+    await act(async () => {
+      maxThumb.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "PageDown", bubbles: true })
+      );
+    });
+
+    expect(maxThumb.getAttribute("aria-valuenow")).toBe("70");
+    expect(resetBtn.disabled).toBe(false);
+    expect(loadedBounds.textContent).toContain("渲染 Y 60..70");
+    expect(factsCount.textContent).toBe("1");
+    expect(factsList.textContent).toContain("copper_vein");
+    expect(factsList.textContent).not.toContain("sky_beacon");
+
+    // Reset restores full Y bounds and both facts.
+    await act(async () => {
+      resetBtn.click();
+    });
+    expect(maxThumb.getAttribute("aria-valuenow")).toBe("80");
+    expect(resetBtn.disabled).toBe(true);
+    expect(factsCount.textContent).toBe("2");
+    expect(factsList.textContent).toContain("sky_beacon");
+
+    // Only the right-side navigation panel shifts the height slider; left observation panel does not.
+    const atlasRoot = container.querySelector<HTMLElement>(".voxel-atlas-root")!;
+    const obsToggle = container.querySelector<HTMLButtonElement>(
+      '[data-role="observation-toggle"]'
+    )!;
+    const navToggle = container.querySelector<HTMLButtonElement>(
+      '[data-role="navigation-toggle"]'
+    )!;
+    await act(async () => {
+      obsToggle.click();
+    });
+    expect(atlasRoot.dataset.rightPanelOpen).toBe("false");
+    await act(async () => {
+      navToggle.click();
+    });
+    expect(atlasRoot.dataset.rightPanelOpen).toBe("true");
+    await act(async () => {
+      navToggle.click();
+    });
+    expect(atlasRoot.dataset.rightPanelOpen).toBe("false");
+
+    // Clearing the data source disables the height slider again.
+    const clearButton = container.querySelector<HTMLButtonElement>(
+      '[data-role="clear-file"]'
+    )!;
+    await act(async () => {
+      clearButton.click();
+    });
+    await flush();
+    expect(sliderCard.dataset.disabled).toBe("true");
+    expect(maxThumb.disabled).toBe(true);
+  });
+});
+
+describe("Voxel Atlas theme sync and vertical height slider", () => {
+  afterEach(() => {
+    document.documentElement.removeAttribute("data-theme");
+  });
+
+  it("tracks Ludens data-theme light/dark attribute changes and cleans up observer", async () => {
+    document.documentElement.setAttribute("data-theme", "light");
+    expect(isDarkTheme()).toBe(false);
+
+    const seen: boolean[] = [];
+    const stop = observeTheme((dark) => seen.push(dark));
+
+    document.documentElement.setAttribute("data-theme", "dark");
+    await Promise.resolve();
+    expect(isDarkTheme()).toBe(true);
+    expect(seen).toEqual([true]);
+
+    // Redundant dark write does not re-emit.
+    document.documentElement.setAttribute("data-theme", "dark");
+    await Promise.resolve();
+    expect(seen).toEqual([true]);
+
+    document.documentElement.setAttribute("data-theme", "light");
+    await Promise.resolve();
+    expect(isDarkTheme()).toBe(false);
+    expect(seen).toEqual([true, false]);
+
+    stop();
+    document.documentElement.setAttribute("data-theme", "dark");
+    await Promise.resolve();
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("falls back to prefers-color-scheme media query when data-theme is unset and listens for changes", () => {
+    const originalMatchMedia = window.matchMedia;
+    let matches = false;
+    const listeners = new Set<() => void>();
+    window.matchMedia = (() =>
+      ({
+        get matches() {
+          return matches;
+        },
+        addEventListener: (_type: string, cb: () => void) => listeners.add(cb),
+        removeEventListener: (_type: string, cb: () => void) => listeners.delete(cb),
+      }) as unknown as MediaQueryList) as typeof window.matchMedia;
+
+    try {
+      document.documentElement.removeAttribute("data-theme");
+      expect(isDarkTheme()).toBe(false);
+
+      const seen: boolean[] = [];
+      const stop = observeTheme((dark) => seen.push(dark));
+
+      matches = true;
+      for (const cb of listeners) cb();
+      expect(isDarkTheme()).toBe(true);
+      expect(seen).toEqual([true]);
+
+      stop();
+      matches = false;
+      for (const cb of listeners) cb();
+      expect(seen).toEqual([true]);
+      expect(listeners.size).toBe(0);
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it("supports pointer dragging, panning, track clicks, collapsed-thumb separation, keyboard steps, single-layer bounds, and disposal", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const changes: HeightRange[] = [];
+    const slider = createHeightSlider(host, (range) => changes.push(range));
+
+    const track = host.querySelector<HTMLElement>('[data-role="hs-track"]')!;
+    const fill = host.querySelector<HTMLElement>('[data-role="hs-fill"]')!;
+    const thumbMax = host.querySelector<HTMLButtonElement>('[data-role="hs-thumb-max"]')!;
+    const thumbMin = host.querySelector<HTMLButtonElement>('[data-role="hs-thumb-min"]')!;
+    const resetBtn = host.querySelector<HTMLButtonElement>('[data-role="hs-reset"]')!;
+
+    // Track geometry: top=100, height=200 => clientY=100 is maxY, clientY=300 is minY.
+    track.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 300,
+        left: 0,
+        right: 24,
+        width: 24,
+        height: 200,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const pointerEvent = (type: string, clientY: number) =>
+      new MouseEvent(type, { bubbles: true, button: 0, clientY });
+
+    // Disabled initially.
+    expect(slider.getRange()).toBeNull();
+    expect(thumbMax.disabled).toBe(true);
+
+    // Enable with Y 40..80 (span=40 -> 5px per block).
+    slider.setBounds({ minY: 40, maxY: 80 });
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 80 });
+    expect(thumbMax.disabled).toBe(false);
+    expect(resetBtn.disabled).toBe(true);
+
+    // Non-finite values are ignored by setRange and setBounds.
+    slider.setRange(Number.NaN, 70);
+    slider.setBounds({ minY: Number.NaN, maxY: 80 });
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 80 });
+
+    // Programmatic setRange clamps and emits.
+    slider.setRange(30, 75);
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 75 });
+
+    // Drag upper thumb to clientY=150 (ratio 0.75 -> Y=70), cancelled via pointercancel.
+    thumbMax.dispatchEvent(pointerEvent("pointerdown", 100));
+    window.dispatchEvent(pointerEvent("pointermove", 150));
+    window.dispatchEvent(pointerEvent("pointercancel", 150));
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 70 });
+
+    // Drag lower thumb to clientY=250 (ratio 0.25 -> Y=50).
+    thumbMin.dispatchEvent(pointerEvent("pointerdown", 300));
+    window.dispatchEvent(pointerEvent("pointermove", 250));
+    window.dispatchEvent(pointerEvent("pointerup", 250));
+    expect(slider.getRange()).toEqual({ minY: 50, maxY: 70 });
+
+    // Drag middle fill bar up by 25px (+5 blocks) keeping thickness 20: 50..70 -> 55..75.
+    fill.dispatchEvent(pointerEvent("pointerdown", 200));
+    window.dispatchEvent(pointerEvent("pointermove", 175));
+    window.dispatchEvent(pointerEvent("pointerup", 175));
+    expect(slider.getRange()).toEqual({ minY: 55, maxY: 75 });
+
+    // Table-driven keyboard adjustments covering all supported keys on both thumbs.
+    const keyCases: readonly {
+      readonly label: string;
+      readonly target: HTMLButtonElement;
+      readonly key: string;
+      readonly shiftKey?: boolean;
+      readonly expected: HeightRange;
+    }[] = [
+      {
+        label: "min ArrowUp +1",
+        target: thumbMin,
+        key: "ArrowUp",
+        expected: { minY: 56, maxY: 75 },
+      },
+      {
+        label: "min Shift+ArrowRight +5",
+        target: thumbMin,
+        key: "ArrowRight",
+        shiftKey: true,
+        expected: { minY: 61, maxY: 75 },
+      },
+      {
+        label: "min ArrowLeft -1",
+        target: thumbMin,
+        key: "ArrowLeft",
+        expected: { minY: 60, maxY: 75 },
+      },
+      {
+        label: "min PageUp +10",
+        target: thumbMin,
+        key: "PageUp",
+        expected: { minY: 70, maxY: 75 },
+      },
+      {
+        label: "min End -> current.maxY (collapse)",
+        target: thumbMin,
+        key: "End",
+        expected: { minY: 75, maxY: 75 },
+      },
+      {
+        label: "max End -> bounds.maxY",
+        target: thumbMax,
+        key: "End",
+        expected: { minY: 75, maxY: 80 },
+      },
+      {
+        label: "max ArrowDown -1",
+        target: thumbMax,
+        key: "ArrowDown",
+        expected: { minY: 75, maxY: 79 },
+      },
+      {
+        label: "max Home -> current.minY",
+        target: thumbMax,
+        key: "Home",
+        expected: { minY: 75, maxY: 75 },
+      },
+      {
+        label: "min Home -> bounds.minY",
+        target: thumbMin,
+        key: "Home",
+        expected: { minY: 40, maxY: 75 },
+      },
+      {
+        label: "max PageDown -10",
+        target: thumbMax,
+        key: "PageDown",
+        expected: { minY: 40, maxY: 65 },
+      },
+      {
+        label: "unhandled key does nothing",
+        target: thumbMax,
+        key: "Tab",
+        expected: { minY: 40, maxY: 65 },
+      },
+    ];
+    for (const c of keyCases) {
+      c.target.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: c.key,
+          shiftKey: c.shiftKey ?? false,
+          bubbles: true,
+        })
+      );
+      expect(slider.getRange(), c.label).toEqual(c.expected);
+    }
+
+    // Track click near bottom jumps min thumb; click near top jumps max thumb.
+    track.dispatchEvent(pointerEvent("pointerdown", 275));
+    window.dispatchEvent(pointerEvent("pointerup", 275));
+    expect(slider.getRange()).toEqual({ minY: 45, maxY: 65 });
+
+    track.dispatchEvent(pointerEvent("pointerdown", 125));
+    window.dispatchEvent(pointerEvent("pointerup", 125));
+    expect(slider.getRange()).toEqual({ minY: 45, maxY: 75 });
+
+    // Collapsed thumbs at Y=80: clicking below separates min thumb downward.
+    slider.setRange(80, 80);
+    track.dispatchEvent(pointerEvent("pointerdown", 200));
+    window.dispatchEvent(pointerEvent("pointerup", 200));
+    expect(slider.getRange()).toEqual({ minY: 60, maxY: 80 });
+
+    // Collapsed thumbs at Y=40: clicking above separates max thumb upward.
+    slider.setRange(40, 40);
+    track.dispatchEvent(pointerEvent("pointerdown", 200));
+    window.dispatchEvent(pointerEvent("pointerup", 200));
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 60 });
+
+    // Reset restores full bounds.
+    resetBtn.click();
+    expect(slider.getRange()).toEqual({ minY: 40, maxY: 80 });
+    expect(resetBtn.disabled).toBe(true);
+
+    // Single-layer bounds (span === 0) render safely without NaN and ignore pan.
+    slider.setBounds({ minY: 64, maxY: 64 });
+    expect(slider.getRange()).toEqual({ minY: 64, maxY: 64 });
+    fill.dispatchEvent(pointerEvent("pointerdown", 200));
+    window.dispatchEvent(pointerEvent("pointermove", 150));
+    window.dispatchEvent(pointerEvent("pointerup", 150));
+    expect(slider.getRange()).toEqual({ minY: 64, maxY: 64 });
+
+    // setBounds(null) disables slider cleanly.
+    slider.setBounds(null);
+    expect(slider.getRange()).toBeNull();
+    expect(thumbMax.disabled).toBe(true);
+
+    // After dispose, pointer events no longer emit changes.
+    slider.setBounds({ minY: 40, maxY: 80 });
+    const countBeforeDispose = changes.length;
+    slider.dispose();
+    thumbMax.dispatchEvent(pointerEvent("pointerdown", 100));
+    window.dispatchEvent(pointerEvent("pointermove", 200));
+    window.dispatchEvent(pointerEvent("pointerup", 200));
+    expect(changes.length).toBe(countBeforeDispose);
+
+    host.remove();
+  });
+
+  it("re-evaluates solid surface culling inside the active Y slice to expose cross-sections", () => {
+    const makeSolid = (x: number, y: number, z: number, state = "minecraft:stone"): ViewerCell => ({
+      x,
+      y,
+      z,
+      state,
+      observedAt: 1_700_000_000_000,
+      source: "vision",
+      evidence: "seen",
+      stateComplete: true,
+      freshness: "FRESH",
+      sessionId: "sess-1",
+      traversed: false,
+      modified: false,
+      risk: false,
+    });
+
+    // Build a solid 3x3x3 cube centered at (0, 64, 0) plus one air cell at (0, 66, 0).
+    const cells: ViewerCell[] = [];
+    for (let x = -1; x <= 1; x += 1) {
+      for (let y = 63; y <= 65; y += 1) {
+        for (let z = -1; z <= 1; z += 1) {
+          cells.push(makeSolid(x, y, z));
+        }
+      }
+    }
+    cells.push(makeSolid(0, 66, 0, "minecraft:air"));
+
+    // Full range: interior center cell (0, 64, 0) is completely occluded (26 of 27 solids visible).
+    const full = selectVisibleSliceCells(cells, null);
+    expect(full.airCells).toHaveLength(1);
+    expect(full.surfaceCells).toHaveLength(26);
+    expect(
+      full.surfaceCells.some((c) => c.x === 0 && c.y === 64 && c.z === 0)
+    ).toBe(false);
+
+    // Slicing off the top layer (maxY = 64) excludes Y=65 & Y=66 and exposes (0, 64, 0) on the cut plane.
+    const sliced = selectVisibleSliceCells(cells, { minY: 63, maxY: 64 });
+    expect(sliced.airCells).toHaveLength(0);
+    expect(sliced.surfaceCells.every((c) => c.y >= 63 && c.y <= 64)).toBe(true);
+    expect(
+      sliced.surfaceCells.some((c) => c.x === 0 && c.y === 64 && c.z === 0)
+    ).toBe(true);
+    expect(sliced.surfaceCells).toHaveLength(18);
   });
 });
 

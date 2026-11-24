@@ -1,8 +1,9 @@
+import { isDarkTheme, observeTheme } from "./theme";
 import type { Bounds, ScopeSummary } from "./types";
 
 type MapSelection = Pick<Bounds, "minX" | "maxX" | "minZ" | "maxZ">;
 
-/** Directory-only XZ map. Selecting a rectangle does not decode any sections. */
+/** Directory-only XZ map styled to match Ludens light and dark themes. */
 export function createRegionMap(
   canvas: HTMLCanvasElement,
   onSelect: (bounds: MapSelection) => void
@@ -54,15 +55,23 @@ export function createRegionMap(
     width = rect.width;
     height = rect.height;
     if (!width || !height) return;
+    const dark = isDarkTheme();
+    const bg = dark ? "#11151e" : "#f8f9fb";
+    const grid = dark ? "#232c3d" : "#e6e8ec";
+    const emptyChunk = dark ? "#1f2737" : "#e6e8ec";
+    const axisText = dark ? "#8b95a7" : "#5b6473";
+    const selFill = dark ? "rgba(56, 189, 248, 0.18)" : "rgba(37, 99, 235, 0.14)";
+    const selStroke = dark ? "#38bdf8" : "#2563eb";
+
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.round(width * ratio);
     canvas.height = Math.round(height * ratio);
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.fillStyle = "#e9ebe3";
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
-    ctx.font = "10px Consolas, monospace";
+    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
     if (!scope) {
-      ctx.strokeStyle = "#d9ddd2";
+      ctx.strokeStyle = grid;
       ctx.lineWidth = 1;
       for (let x = 12; x < width; x += 24) {
         ctx.beginPath();
@@ -76,8 +85,8 @@ export function createRegionMap(
         ctx.lineTo(width, y);
         ctx.stroke();
       }
-      ctx.fillStyle = "#6c7769";
-      ctx.font = '13px "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = axisText;
+      ctx.font = '12px "Inter", "Microsoft YaHei UI", sans-serif';
       ctx.textAlign = "center";
       ctx.fillText("加载 Session 或导入文件后显示已保存区块", width / 2, height / 2);
       return;
@@ -98,8 +107,10 @@ export function createRegionMap(
       const density = Math.sqrt(chunk.observedCells / maxDensity);
       ctx.fillStyle =
         chunk.observedCells > 0
-          ? `rgba(79,109,70,${0.24 + 0.66 * density})`
-          : "#d9ddd2";
+          ? dark
+            ? `rgba(56, 189, 248, ${0.24 + 0.62 * density})`
+            : `rgba(37, 99, 235, ${0.2 + 0.64 * density})`
+          : emptyChunk;
       ctx.fillRect(
         p.x + 0.4,
         p.y + 0.4,
@@ -110,12 +121,12 @@ export function createRegionMap(
     if (selection) {
       const a = pointAt(selection.minX, selection.minZ);
       const b = pointAt(selection.maxX + 1, selection.maxZ + 1);
-      ctx.fillStyle = "rgba(218,142,71,.19)";
+      ctx.fillStyle = selFill;
       ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
-      ctx.strokeStyle = "#b86d33";
+      ctx.strokeStyle = selStroke;
       ctx.lineWidth = 2;
       ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
-      ctx.fillStyle = "#b86d33";
+      ctx.fillStyle = selStroke;
       for (const [x, y] of [
         [a.x, a.y],
         [b.x, a.y],
@@ -129,13 +140,13 @@ export function createRegionMap(
     const step = Math.max(16, 16 * 2 ** Math.ceil(Math.log2(58 / (16 * scale))));
     const start = worldAt(pad, pad);
     const end = worldAt(width - pad, height - pad);
-    ctx.fillStyle = "#e9ebe3";
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, pad);
     ctx.fillRect(0, 0, pad, height);
     ctx.fillRect(0, height - pad, width, pad);
     ctx.fillRect(width - pad, 0, pad, height);
-    ctx.fillStyle = "#66735e";
-    ctx.font = "10px Consolas, monospace";
+    ctx.fillStyle = axisText;
+    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
     ctx.textAlign = "center";
     for (let x = Math.ceil(start.x / step) * step; x <= end.x; x += step) {
       ctx.fillText(String(x), pointAt(x, 0).x, height - 9);
@@ -152,6 +163,7 @@ export function createRegionMap(
   const schedule = () => {
     if (!frame) frame = requestAnimationFrame(draw);
   };
+  const unobserveTheme = observeTheme(() => schedule());
   const down = (event: PointerEvent) => {
     if (!scope) return;
     const p = pointer(event);
@@ -248,6 +260,7 @@ export function createRegionMap(
       schedule();
     },
     dispose() {
+      unobserveTheme();
       observer?.disconnect();
       cancelAnimationFrame(frame);
       canvas.removeEventListener("pointerdown", down);
