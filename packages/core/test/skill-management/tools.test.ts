@@ -696,7 +696,7 @@ test("compare is available and oversized results are marked truncated", async ()
 
   const derived = {
     ...derivedDefinition("long-description"),
-    description: "x".repeat(9_000),
+    description: "x".repeat(17_000),
   };
   await call(tool, "derive", {
     definition: derived,
@@ -1016,4 +1016,73 @@ test("skill__manage auto-resolves revisions across derive/revise/publish(candida
   assert.equal(publishRes.status, "completed");
   const publishedView = await registry.getExact(revisedRef, readContext);
   assert.equal(publishedView.releases[0]?.status, "active");
+});
+
+test("skill__manage defaults omitted namespace in single-namespace sessions and rejects unauthorized namespaces fail-closed", async () => {
+  const { registry } = await fixture();
+  const scopedCandidateContext = {
+    ...candidateContext,
+    readableNamespaces: ["fixture.game"],
+  };
+  const [scopedTool] = createSkillManagementTools({
+    registry,
+    reader: { getExact: (ref) => registry.getExact(ref, readContext) },
+    evidenceReader: {
+      getEvidenceRecord: (id) => registry.getEvidenceRecord(id, readContext),
+    },
+    validator: {
+      validate: async (ref) => ({
+        status: "valid",
+        root: ref,
+        contentHash: ref.contentHash,
+        validatorId: "validator-1",
+        validatorVersion: "1",
+        diagnostics: [] as [],
+        dependencyRefs: [] as [],
+        analysis: {} as never,
+      }),
+    },
+    materialStore: createInMemoryExecutionMaterialStore(),
+    resolveOutputContract: async () => ({
+      type: "object",
+      fields: {},
+      additional: true,
+    }),
+    contexts: {
+      candidate: scopedCandidateContext,
+      evidence: evidenceContext,
+      publish: publisherContext,
+      lifecycle: lifecycleContext,
+    },
+  });
+  assert.ok(scopedTool !== undefined);
+
+  // 1. Unauthorized namespace is rejected immediately before creating an unreadable candidate.
+  const wrongNsDef = {
+    ...derivedDefinition("wrong-ns"),
+    namespace: "invented.ns",
+  };
+  const wrongNsRes = await call(scopedTool, "derive", {
+    definition: wrongNsDef,
+    changeSummary: "attempt unauthorized namespace",
+  });
+  assert.equal(wrongNsRes.status, "failed");
+  assert.equal(
+    (wrongNsRes.metadata as { errorCode?: string }).errorCode,
+    "invalid_input",
+  );
+  assert.match(wrongNsRes.content, /invented\.ns/);
+  assert.match(wrongNsRes.content, /fixture\.game/);
+
+  // 2. Omitted namespace defaults to the single authorized session namespace.
+  const { namespace: _omitted, ...omittedNsDef } = derivedDefinition("default-ns");
+  const defaultNsRes = await call(scopedTool, "derive", {
+    definition: omittedNsDef,
+    changeSummary: "omit namespace in single-namespace session",
+  });
+  assert.equal(defaultNsRes.status, "completed", defaultNsRes.content);
+  const createdRef = (
+    JSON.parse(defaultNsRes.content) as { outcome: { ref: SkillRef } }
+  ).outcome.ref;
+  assert.equal(createdRef.namespace, "fixture.game");
 });

@@ -966,6 +966,15 @@ describe("createSkillLayer", () => {
       );
       assert.equal(badDerive.status, "failed", badDerive.content);
       assert.match(badDerive.content, /schema-1 Skill IR/i);
+      assert.match(badDerive.content, /ir\.inputSchema\.type/);
+
+      // 8) Authoring guide documents full Schema-1 IR node types and conditions.
+      const pkg = createSkillToolPackage();
+      const guideDoc = pkg.documents.find((doc) => doc.id === "skill-authoring-guide");
+      const guideText = guideDoc?.sections.map((s) => s.content).join("\n") ?? "";
+      for (const token of ["`call`", "`sequence`", "`if`", "`foreach`", "`repeat`", '"compare"', '"exists"']) {
+        assert.ok(guideText.includes(token), `skill-authoring-guide must document ${token}`);
+      }
     } finally {
       await registry.close();
     }

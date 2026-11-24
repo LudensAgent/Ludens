@@ -812,4 +812,105 @@ describe("createSkillAuthorSubagent", () => {
     assert.deepEqual(seenReasoning, [{ enabled: true, effort: "low" }]);
     await subagent.dispose();
   });
+
+  it("reports invalid_arguments on malformed tool JSON, surfaces allowedNamespaces, and nudges author__finish on the final model turn", async () => {
+    const seenSystemPrompts: string[] = [];
+    const seenToolErrors: string[] = [];
+    const seenBudgetNotices: string[] = [];
+    const subagent = createSkillAuthorSubagent({
+      model: makeModel(async (req, _sig, callIndex) => {
+        if (callIndex === 1) {
+          seenSystemPrompts.push(String(req.messages[0]?.content ?? ""));
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "tc_bad_json",
+                name: "skill__manage",
+                arguments: {},
+                rawArguments: '{"op": "derive", "payload": {}} extra',
+                argumentsError: "Unexpected non-whitespace character after JSON",
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        if (callIndex === 2) {
+          const toolMsg = req.messages.find((m) => m.role === "tool");
+          seenToolErrors.push(String(toolMsg?.content ?? ""));
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "tc_derive",
+                name: "skill__manage",
+                arguments: { op: "derive", payload: {} },
+              },
+              {
+                id: "tc_val",
+                name: "skill__manage",
+                arguments: { op: "validate", payload: { ref: BASE_REF } },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        const lastMsg = req.messages[req.messages.length - 1];
+        if (lastMsg?.role === "user") {
+          seenBudgetNotices.push(String(lastMsg.content));
+        }
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "tc_fin",
+              name: "author__finish",
+              arguments: {
+                status: "completed",
+                summary: "Recovered from JSON error and finished on budget notice.",
+              },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool((op) =>
+        op === "derive"
+          ? {
+              status: "completed",
+              content: JSON.stringify({ outcome: { ref: BASE_REF } }),
+            }
+          : {
+              status: "completed",
+              content: JSON.stringify({ validation: { status: "passed" } }),
+            },
+      ),
+      principalKey: "agent-1",
+      allowedNamespaces: ["minecraft.java"],
+      limits: { maxModelCalls: 3 },
+      generateId: () => "skauth_json_recover",
+    });
+
+    await subagent.tool.handler(
+      { mode: "derive", intent: "Recover from malformed JSON" },
+      CONTEXT,
+    );
+    const done = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_json_recover",
+    );
+    assert.equal(done.status, "completed");
+    assert.match(seenSystemPrompts[0] ?? "", /Authorized Skill namespaces for this session: minecraft\.java/);
+    assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
+    assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
+    assert.match(seenToolErrors[0] ?? "", /Unexpected non-whitespace character after JSON/);
+    assert.match(
+      seenBudgetNotices[0] ?? "",
+      /Budget notice: 1 model call remaining.*minecraft\/inventory\.batch_drop@1\.0\.0/,
+    );
+    await subagent.dispose();
+  });
 });

@@ -9,6 +9,7 @@
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import { irFactsOfDefinition } from "@ludens/capabilities/evolution/ir-facts";
+import { parseSkillIr } from "@ludens/capabilities/ir/parser";
 import type {
   HistoricalDefinition,
   CandidateRevisionRequest,
@@ -84,9 +85,19 @@ function assertLineageCardinality(
 function assertDependencySeparation(definition: SkillDefinition): void {
   const facts = irFactsOfDefinition(definition);
   if (facts === null) {
+    let detail = "";
+    if (definition.kind === "derived") {
+      const parsed = parseSkillIr(definition.execution.artifact.content);
+      if (!parsed.ok && parsed.diagnostics.length > 0) {
+        detail = ` (${parsed.diagnostics
+          .slice(0, 3)
+          .map((entry) => `${entry.path}: ${entry.message}`)
+          .join("; ")})`;
+      }
+    }
     throw invalidInput(
       "definition.execution.artifact.content",
-      "must be a valid schema-1 Skill IR document",
+      `must be a valid schema-1 Skill IR document${detail}`,
     );
   }
   const targetKeys = new Set(facts.summary.callTargets.map(skillRefKey));
