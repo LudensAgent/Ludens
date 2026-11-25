@@ -616,7 +616,7 @@ describe("learning detectors", () => {
         revision: `r${at}`,
       });
     assert.deepEqual(detector.onFact(change(0, "A", "B", "e1"), context(0)), []);
-    assert.deepEqual(detector.onFact(change(MINUTE, "B", "A"), context(MINUTE)), []);
+    assert.equal(detector.onFact(change(MINUTE, "B", "A"), context(MINUTE))[0]?.facts.reverts, 1);
     assert.deepEqual(
       detector.onFact(change(2 * MINUTE, "A", "B", "e2"), context(2 * MINUTE)),
       []
@@ -642,6 +642,29 @@ describe("learning detectors", () => {
       uncorrelated.onFact(change(3 * MINUTE, "B", "A"), context(3 * MINUTE)),
       []
     );
+  });
+
+  it("correlates a revert with the forward execution within its online window", () => {
+    for (const [delay, reverseExecution, expected] of [
+      [1, undefined, 1], [MINUTE, "second", 1], [LEARNING_WINDOW_MS, "second", 0],
+    ] as const) {
+      const detector = createEffectRevertedDetector();
+      const property = { subjectKey: "asset", propertyKey: "quantity" };
+      detector.onFact(worldFact(0, {
+        ...property, previousValue: 1, value: 2, executionId: "first", revision: "r1", skillRef: REF_A,
+      }), context(0));
+      const signals = detector.onFact(worldFact(delay, {
+        ...property, previousValue: 2, value: 1, revision: "r2",
+        ...(reverseExecution ? { executionId: reverseExecution, skillRef: REF_B } : {}),
+      }), context(delay));
+      assert.equal(signals.length, expected, `delay=${delay}`);
+      if (expected) {
+        assert.deepEqual(signals[0]?.relatedSkills, [REF_A]);
+        assert.deepEqual(signals[0]?.facts, { subject: "asset", property: "quantity", reverts: 1 });
+        assert.ok(signals[0]?.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === "first"));
+        assert.ok(signals[0]?.evidenceRefs.some(ref => ref.type === "world_revision" && ref.revision === "r2"));
+      }
+    }
   });
 
   it("restores reverted windows", () => {

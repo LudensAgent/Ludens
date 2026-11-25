@@ -322,6 +322,44 @@ describe("createSkillAuthorSubagent", () => {
     await subagent.dispose();
   });
 
+  it("hands off the revised JS signature after a failed validation is corrected", async () => {
+    const calls: string[] = [];
+    const subagent = createSkillAuthorSubagent({
+      modelName: "test", principalKey: "owner", capabilityProvider: makeCapabilityProvider(),
+      model: makeModel(async (request, _signal, round) => {
+        if (round === 2) assert.match(JSON.stringify(request.messages), /line 2/);
+        const op = round === 1 ? "derive" : "revise";
+        return { content: "", finishReason: "tool_calls", toolCalls: round < 3 ? [
+          { id: op, name: "skill__manage", arguments: { op, payload: {} } },
+          { id: `validate${round}`, name: "skill__manage", arguments: { op: "validate", payload: {} } },
+        ] : [{ id: "finish", name: "author__finish", arguments: {
+          status: "completed", summary: "Validated", inputHint: "fabricated", hasVerify: false,
+        } }] };
+      }),
+      managementTool: makeManageTool((op) => {
+        calls.push(op);
+        const revised = calls.includes("revise");
+        return { status: "completed", content: JSON.stringify(op === "validate" ? {
+          status: revised ? "passed" : "failed", diagnostics: revised ? [] : ["line 2: invalid call input"],
+        } : {
+          outcome: { ref: revised ? REVISED_REF : BASE_REF }, format: "ludens.skill-js",
+          hasVerify: revised, inputSignature: revised ? "count: number" : "n: number",
+        }) };
+      }),
+      generateId: () => "js-revise",
+    });
+    await subagent.tool.handler({ mode: "derive", intent: "Count observed entries" }, CONTEXT);
+    const job = await waitForTerminal(subagent, CONTEXT.sessionId, "js-revise");
+    assert.deepEqual(calls, ["derive", "validate", "revise", "validate"]);
+    assert.equal(job.status, "completed", job.errorMessage);
+    assert.deepEqual(job.candidateRef, REVISED_REF);
+    assert.equal(job.artifactFormat, "ludens.skill-js");
+    assert.equal(job.hasVerify, true);
+    assert.equal(job.inputHint, `${REVISED_REF.skillId}(count: number)`);
+    assert.match(job.trialSuggestion ?? "", /skill__execute.*promote_after_trial/);
+    await subagent.dispose();
+  });
+
   it("clears stale validationStatus after revise and rejects unvalidated author__finish completed claims", async () => {
     const model = makeModel(async (_request, _signal, callIndex) => {
       if (callIndex === 1) {
@@ -390,6 +428,7 @@ describe("createSkillAuthorSubagent", () => {
 
   it("blocks all forbidden skill__manage ops and unknown tools fail-closed, and reconciles disconnected jobs", async () => {
     const forbiddenOps = [
+      "promote_after_trial",
       "publish",
       "record_trial",
       "record_usage",

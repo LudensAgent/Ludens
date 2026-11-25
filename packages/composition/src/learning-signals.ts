@@ -174,7 +174,7 @@ const KIND_PRIORITY: Readonly<Record<LearningSignalKind, number>> = {
   catalog_hygiene: 1,
   setback: 1,
   skill_underperforming: NOISY_ALARM_TIER,
-  skill_thrash: NOISY_ALARM_TIER,
+  skill_thrash: 1,
   recurring_failure: NOISY_ALARM_TIER,
 };
 
@@ -283,6 +283,7 @@ export interface LearningHubSnapshot {
   readonly detectors: Readonly<Record<string, unknown>>;
   /** Online milliseconds of non-severe deliveries within the last hour. */
   readonly deliveries: readonly number[];
+  readonly noisyDeliveries?: readonly number[];
 }
 
 export interface LearningOpportunityStore {
@@ -552,6 +553,7 @@ interface SessionState {
   lastWallAt: number;
   opportunities: Map<string, LearningOpportunity>;
   deliveries: number[];
+  noisyDeliveries: number[];
   detectors: LearningDetector[];
   loading: Promise<void> | undefined;
   dirty: boolean;
@@ -800,6 +802,7 @@ function parseSnapshot(
   if (
     !Array.isArray(value.opportunities) ||
     !Array.isArray(value.deliveries) ||
+    (value.noisyDeliveries !== undefined && !Array.isArray(value.noisyDeliveries)) ||
     !isRecord(value.detectors)
   ) {
     return invalid("snapshot is incomplete");
@@ -812,6 +815,11 @@ function parseSnapshot(
       parseOpportunity(entry, limits)
     ),
     detectors: value.detectors,
+    // Older snapshots only recorded totals. Charge unknown deliveries to the
+    // diagnostic allowance until they age out of this online hour.
+    noisyDeliveries: (value.noisyDeliveries ?? value.deliveries).map((entry: unknown, index: number) =>
+      assertFiniteInteger(entry, `noisyDeliveries[${index}]`)
+    ),
     deliveries: value.deliveries.map((entry, index) =>
       assertFiniteInteger(entry, `deliveries[${index}]`)
     ),
@@ -1003,6 +1011,7 @@ export function createLearningSignalHub(
       lastWallAt: clock(),
       opportunities: new Map(),
       deliveries: [],
+      noisyDeliveries: [],
       detectors: createDetectors(sessionKey),
       loading: undefined,
       dirty: false,
@@ -1031,6 +1040,7 @@ export function createLearningSignalHub(
         // Never count the wall-clock gap since the last save as online time.
         state.lastWallAt = clock();
         state.deliveries = [...snapshot.deliveries];
+        state.noisyDeliveries = [...(snapshot.noisyDeliveries ?? [])];
         for (const opportunity of snapshot.opportunities) {
           state.opportunities.set(opportunity.opportunityId, {
             ...cloneOpportunity(opportunity),
@@ -1134,6 +1144,7 @@ export function createLearningSignalHub(
       opportunities: [...state.opportunities.values()].map(cloneOpportunity),
       detectors: detectorState,
       deliveries: [...state.deliveries],
+      noisyDeliveries: [...state.noisyDeliveries],
     });
     state.dirty = false;
   };
@@ -1273,6 +1284,9 @@ export function createLearningSignalHub(
     state.opportunities.set(updated.opportunityId, updated);
     if (opportunity.severity !== "severe") {
       state.deliveries.push(onlineAt);
+      if (KIND_PRIORITY[opportunity.kind] === NOISY_ALARM_TIER) {
+        state.noisyDeliveries.push(onlineAt);
+      }
     }
     state.dirty = true;
     return cloneOpportunity(updated);
@@ -1285,6 +1299,7 @@ export function createLearningSignalHub(
     state.deliveries = state.deliveries.filter(
       (value) => onlineAt - value < HOUR_MS
     );
+    state.noisyDeliveries = state.noisyDeliveries.filter(value => onlineAt - value < HOUR_MS);
     return state.deliveries.length;
   };
 
@@ -1392,7 +1407,9 @@ export function createLearningSignalHub(
     let remaining = limits.quotaPerHour - pruneDeliveries(state, onlineAt);
     for (const candidate of eligible) {
       const quotaExempt = candidate.severity === "severe";
-      if (!quotaExempt && remaining <= 0) {
+      const noisyBudgetSpent = KIND_PRIORITY[candidate.kind] === NOISY_ALARM_TIER &&
+        state.noisyDeliveries.length >= Math.floor(limits.quotaPerHour / 2);
+      if (!quotaExempt && (remaining <= 0 || noisyBudgetSpent)) {
         continue;
       }
       if (!quotaExempt) {

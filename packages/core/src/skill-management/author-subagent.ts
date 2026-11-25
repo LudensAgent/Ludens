@@ -102,6 +102,8 @@ export interface SkillAuthorJobRecord {
   readonly candidateRef?: SkillRef;
   readonly validationStatus?: string;
   readonly summary?: string;
+  readonly artifactFormat?: "ludens.skill-ir" | "ludens.skill-js";
+  readonly hasVerify?: boolean;
   readonly inputHint?: string;
   readonly trialSuggestion?: string;
   readonly errorCode?: string;
@@ -382,8 +384,11 @@ function buildSystemPrompt(
     "Hard rules:",
     "1. You CANNOT execute game actions, publish Skills, record trials, or retire releases. Only produce and validate a candidate (or produce an analysis report for `retire_review`).",
     "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR call input matches the real contract.",
+    "Prefer ludens.skill-js for arithmetic, filtering/sorting arrays, dynamic branching, settling waits, or read-only verification. Use ludens.skill-ir for requested IR or simple declarative compositions.",
+    "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits. Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
+    "In retire_review, use inspect and assess_retirement and return objective facts. For merge declare lineage {relation:'combined-from', sources} using the exact source refs.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
-    "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the Schema-1 Skill IR reference below directly and author the real candidate.",
+    "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the authoring reference below directly and author the real candidate.",
     "5. After `derive` or `revise`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` (passing the exact `ref` object returned by `derive`/`revise` or the `skillId`). If validation reports errors, read the diagnostics and `revise` until `validate` succeeds (within budget). Once `validate` passes on your real candidate, call `author__finish` immediately.",
     "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
     "7. Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
@@ -412,6 +417,9 @@ function extractManageFacts(
 ): {
   readonly candidateRef?: SkillRef;
   readonly validationStatus?: string;
+  readonly artifactFormat?: "ludens.skill-ir" | "ludens.skill-js";
+  readonly hasVerify?: boolean;
+  readonly inputSignature?: string;
 } {
   if (result.status !== "completed") {
     return {};
@@ -425,13 +433,18 @@ function extractManageFacts(
   if (!isPlainRecord(parsed)) {
     return {};
   }
-  if (op === "derive" || op === "revise") {
+  if (op === "derive" || op === "revise" || op === "inspect") {
     const ref = isSkillRefObject(parsed.ref)
       ? parsed.ref
       : isPlainRecord(parsed.outcome) && isSkillRefObject(parsed.outcome.ref)
         ? parsed.outcome.ref
         : undefined;
-    return ref === undefined ? {} : { candidateRef: ref };
+    return ref === undefined ? {} : {
+      candidateRef: ref,
+      ...(parsed.format === "ludens.skill-js" || parsed.format === "ludens.skill-ir" ? { artifactFormat: parsed.format } : {}),
+      ...(typeof parsed.hasVerify === "boolean" ? { hasVerify: parsed.hasVerify } : {}),
+      ...(typeof parsed.inputSignature === "string" ? { inputSignature: parsed.inputSignature } : {}),
+    };
   }
   if (op === "validate") {
     const validation = isPlainRecord(parsed.validation)
@@ -439,7 +452,7 @@ function extractManageFacts(
       : parsed;
     const status =
       typeof validation.status === "string" ? validation.status : undefined;
-    const ref = isSkillRefObject(validation.root)
+    const ref = isSkillRefObject(parsed.ref) ? parsed.ref : isSkillRefObject(validation.root)
       ? validation.root
       : isPlainRecord(parsed.outcome) && isSkillRefObject(parsed.outcome.ref)
         ? parsed.outcome.ref
@@ -574,6 +587,7 @@ export function createSkillAuthorSubagent(
     let toolCalls = 0;
     let lengthRetries = 0;
     let candidateRef: SkillRef | undefined;
+    const artifacts = new Map<string, ReturnType<typeof extractManageFacts>>();
     let validationStatus: string | undefined;
     let timedOut = false;
 
@@ -690,9 +704,18 @@ export function createSkillAuthorSubagent(
       },
     ): Promise<void> => {
       const now = clock();
+      const artifact = candidateRef && artifacts.get(candidateRef.contentHash);
       job = {
         ...job,
         ...patch,
+        ...(artifact?.artifactFormat ? { artifactFormat: artifact.artifactFormat } : {}),
+        ...(artifact?.hasVerify === undefined ? {} : { hasVerify: artifact.hasVerify }),
+        ...(candidateRef && artifact?.inputSignature !== undefined
+          ? { inputHint: boundedText(`${candidateRef.skillId}(${artifact.inputSignature})`, MAX_INPUT_HINT_CHARS) }
+          : {}),
+        ...(candidateRef && artifact && patch.status === "completed" && isPassingValidationStatus(validationStatus) ? {
+          trialSuggestion: `Call skill__execute with the exact candidateRef as skill and inputs matching inputHint. After completion call skill__manage with op "promote_after_trial" and payload {ref: candidateRef, executionId}, or use record_trial followed by publish.`,
+        } : {}),
         modelCalls,
         toolCalls,
         ...(candidateRef === undefined ? {} : { candidateRef }),
@@ -1054,6 +1077,7 @@ export function createSkillAuthorSubagent(
                   },
                 );
                 const facts = extractManageFacts(op, manageResult);
+                if (facts.candidateRef && facts.artifactFormat) artifacts.set(facts.candidateRef.contentHash, facts);
                 if (op === "derive" || op === "revise") {
                   if (facts.candidateRef !== undefined) {
                     candidateRef = facts.candidateRef;
@@ -1061,7 +1085,7 @@ export function createSkillAuthorSubagent(
                     // validation evidence until `validate` runs on this ref.
                     validationStatus = undefined;
                   }
-                } else {
+                } else if (op === "validate") {
                   if (facts.candidateRef !== undefined) {
                     candidateRef = facts.candidateRef;
                   }
@@ -1161,7 +1185,7 @@ export function createSkillAuthorSubagent(
   const tool: RegisteredTool = {
     name: SKILL_AUTHOR_TOOL_NAME,
     description:
-      "Run derived Skill authoring, revision, merging, or retirement review in an async background subagent without blocking gameplay. Start returns {status:'running', jobId} and notifies on completion with any validated candidateRef; never executes game actions or publishes (trial via skill__execute, then record_trial/publish via skill__manage). Use operation:'status'|'list'|'cancel' to inspect or stop jobs.",
+      "Run derived Skill authoring, revision, merging, or retirement review in an async background subagent without blocking gameplay. Start returns {status:'running', jobId} and notifies on completion with any validated candidateRef; never executes game actions or publishes (trial via skill__execute, then promote_after_trial via skill__manage). Use operation:'status'|'list'|'cancel' to inspect or stop jobs.",
     parameters: {
       type: "object",
       properties: {

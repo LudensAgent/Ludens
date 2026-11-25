@@ -9,6 +9,8 @@
 
 import { createHash } from "node:crypto";
 
+import type { SkillJsDocument } from "@ludens/capabilities/js/types";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import type {
   GameVersionRequirement,
   SkillKind,
@@ -85,6 +87,10 @@ export interface SkillClosureNode {
   readonly definition: SkillDefinition;
   readonly gameVersionRequirement: GameVersionRequirement;
   readonly analysis: SkillValidationAnalysis;
+  readonly js?: SkillJsDocument;
+  readonly outputSchema?: SkillDataSchema;
+  readonly dependencyInputSchemas?: Readonly<Record<string, SkillDataSchema>>;
+  readonly verifyCallTargets?: readonly SkillRef[];
 }
 
 export interface SkillClosureEdge {
@@ -254,8 +260,9 @@ function fingerprintOf(
           : [
               derived.id,
               derived.version,
-              // A validated derived node always has a parsed IR.
-              node.analysis.ir!.schemaVersion,
+              ...(node.js
+                ? [node.js.format, node.js.schemaVersion]
+                : [node.analysis.ir!.schemaVersion]),
               node.analysis.callSites,
               node.analysis.maxDepth,
             ],
@@ -432,9 +439,21 @@ export async function buildSkillClosure(
       ref,
       kind: analysis.view.definition.kind,
       definition: analysis.view.definition,
-      gameVersionRequirement:
-        analysis.view.definition.gameVersionRequirement,
+      gameVersionRequirement: analysis.view.definition.gameVersionRequirement,
       analysis,
+      ...(analysis.js
+        ? {
+            js: analysis.js,
+            outputSchema: analysis.outputContract.output,
+            dependencyInputSchemas: Object.fromEntries(
+              Object.entries(analysis.js.dependencies).map(([alias, ref]) => [
+                alias,
+                analysis.callContracts.get(skillRefKey(ref))!.input.input,
+              ]),
+            ),
+            verifyCallTargets: analysis.verifyCallTargets ?? [],
+          }
+        : {}),
     });
 
     stackKeys.push(key);

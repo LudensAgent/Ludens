@@ -59,6 +59,7 @@ const MAX_INPUT_NODES = 256;
 const MAX_INPUT_DEPTH = 16;
 
 export interface TrustedBindingView {
+  readonly readOnly?: boolean;
   readonly bindingKey: string;
   readonly implementationId: string;
   readonly implementationVersion: string;
@@ -225,6 +226,11 @@ function closureEnvironmentFailure(
       "game-version compatibility is unknown (no trusted actual game version)",
     );
   }
+  const verifyTargets = new Set(
+    closure.nodes
+      .flatMap((node) => node.verifyCallTargets ?? [])
+      .map(skillRefKey),
+  );
   for (const node of closure.nodes) {
     if (!env.allowedNamespaces.includes(node.ref.namespace)) {
       return failureResult(
@@ -298,6 +304,19 @@ function closureEnvironmentFailure(
           root,
           "baseRegistration.implementation",
           "the trusted binding identity does not match the registration",
+          [node.ref],
+        );
+      }
+      if (
+        binding.readOnly === false &&
+        verifyTargets.has(skillRefKey(node.ref))
+      ) {
+        return failureResult(
+          "denied",
+          "permission_denied",
+          root,
+          "environment.bindings",
+          "verification requires a read-only binding",
           [node.ref],
         );
       }
@@ -393,7 +412,13 @@ function readBindings(value: unknown): TrustedBindingView[] {
     const object = readRecord(entry, path);
     assertKnownKeys(
       object,
-      ["bindingKey", "implementationId", "implementationVersion", "available"],
+      [
+        "bindingKey",
+        "implementationId",
+        "implementationVersion",
+        "available",
+        "readOnly",
+      ],
       path,
     );
     const bindingKey = readString(object.bindingKey, `${path}.bindingKey`);
@@ -401,6 +426,9 @@ function readBindings(value: unknown): TrustedBindingView[] {
       throw failure("invalid_input", `${path}.bindingKey`, "must be unique");
     }
     seen.add(bindingKey);
+    if (object.readOnly !== undefined && typeof object.readOnly !== "boolean") {
+      throw failure("invalid_input", path + ".readOnly", "must be a boolean");
+    }
     if (typeof object.available !== "boolean") {
       throw failure("invalid_input", `${path}.available`, "must be a boolean");
     }
@@ -415,6 +443,7 @@ function readBindings(value: unknown): TrustedBindingView[] {
         `${path}.implementationVersion`,
       ),
       available: object.available,
+      ...(object.readOnly === undefined ? {} : { readOnly: object.readOnly }),
     };
   });
 }

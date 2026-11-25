@@ -29,7 +29,7 @@ import type {
   SkillDiscoveryOwner,
   SkillDiscoveryRelease,
 } from "@ludens/capabilities/discovery/types";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
 import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import { RegistryError } from "@ludens/capabilities/registry/errors";
 import {
@@ -593,17 +593,28 @@ function timestampOf(entry: HydratedCatalogEntry): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function inlineInputSchemaOf(
-  entry: HydratedCatalogEntry,
-): SkillDataSchema | undefined {
+function derivedArtifactFactsOf(entry: HydratedCatalogEntry): {
+  readonly inlineInputSchema?: SkillDataSchema;
+  readonly artifactFormat?: "ludens.skill-ir" | "ludens.skill-js";
+  readonly hasVerify?: boolean;
+} {
   if (
     entry.definition.kind !== "derived" ||
     entry.definition.execution.type !== "derived"
   ) {
-    return undefined;
+    return {};
   }
-  const parsed = parseSkillIr(entry.definition.execution.artifact.content);
-  return parsed.ok ? parsed.document.inputSchema : undefined;
+  const content = entry.definition.execution.artifact.content;
+  const parsed = parseDerivedArtifact(content);
+  if (!parsed.ok) {
+    return {};
+  }
+  const doc = parsed.document;
+  return {
+    ...(doc.inputSchema === undefined ? {} : { inlineInputSchema: doc.inputSchema }),
+    artifactFormat: doc.format,
+    ...(doc.format === "ludens.skill-js" ? { hasVerify: doc.verify !== undefined } : {}),
+  };
 }
 
 export function toDiscoveryItem(
@@ -611,7 +622,7 @@ export function toDiscoveryItem(
   actualGameVersion: GameVersion | undefined,
 ): SkillDiscoveryItem {
   const createdAt = timestampOf(entry);
-  const inlineInputSchema = inlineInputSchemaOf(entry);
+  const artifactFacts = derivedArtifactFactsOf(entry);
   return {
     ref: entry.ref,
     kind: entry.kind,
@@ -626,7 +637,7 @@ export function toDiscoveryItem(
     owner: ownerOf(entry),
     documentId: encodeSkillDocumentId(entry.ref),
     inputContract: entry.definition.inputContract,
-    ...(inlineInputSchema === undefined ? {} : { inlineInputSchema }),
+    ...artifactFacts,
     ...(createdAt === undefined ? {} : { createdAt }),
   };
 }
@@ -743,7 +754,7 @@ export function toDiscoveryDocument(
   ];
   const bounded = boundText(lines.join("\n"), limits.maxDocumentChars);
   const createdAt = timestampOf(entry);
-  const inlineInputSchema = inlineInputSchemaOf(entry);
+  const { inlineInputSchema } = derivedArtifactFactsOf(entry);
 
   return {
     ref: entry.ref,

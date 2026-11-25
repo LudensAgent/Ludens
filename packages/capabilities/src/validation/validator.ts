@@ -7,10 +7,18 @@
  * an Adapter, or mutates the Registry.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
 import {
-  parseSkillIr,
-} from "@ludens/capabilities/ir/parser";
+  SKILL_JS_FORMAT,
+  SKILL_JS_LIMIT_KEYS,
+  type SkillJsLimits,
+  type SkillJsDocument,
+} from "@ludens/capabilities/js/types";
+import {
+  validateJsDependencies,
+  validateJsDocument,
+} from "@ludens/capabilities/js/validator";
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import { SKILL_IR_LIMIT_KEYS } from "@ludens/capabilities/ir/types";
 import type {
   SkillIrDocument,
@@ -51,12 +59,13 @@ export interface SkillExactReader {
   getExact(ref: SkillRef): Promise<ExactSkillView>;
 }
 
-export interface SkillValidationLimits extends SkillIrLimits {
+export interface SkillValidationLimits extends SkillIrLimits, SkillJsLimits {
   readonly maxDiagnostics?: number;
 }
 
 export const SKILL_VALIDATION_LIMIT_KEYS = [
   ...SKILL_IR_LIMIT_KEYS,
+  ...SKILL_JS_LIMIT_KEYS,
   "maxDiagnostics",
 ] as const;
 
@@ -108,6 +117,8 @@ export interface SkillCallContract {
 export interface SkillValidationAnalysis {
   readonly view: ExactSkillView;
   readonly ir: SkillIrDocument | null;
+  readonly js: SkillJsDocument | null;
+  readonly verifyCallTargets?: readonly SkillRef[];
   readonly nodeCount: number;
   readonly maxDepth: number;
   readonly callSites: number;
@@ -149,6 +160,7 @@ export interface SkillValidator {
 
 interface ResolvedValidationLimits {
   readonly ir: SkillIrLimits;
+  readonly js: SkillJsLimits;
   readonly maxDiagnostics: number;
 }
 
@@ -156,7 +168,7 @@ function resolveValidationLimits(
   limits: SkillValidationLimits | undefined,
 ): ResolvedValidationLimits {
   if (limits === undefined) {
-    return { ir: {}, maxDiagnostics: 64 };
+    return { ir: {}, js: {}, maxDiagnostics: 64 };
   }
   if (typeof limits !== "object" || limits === null || Array.isArray(limits)) {
     throw failure("invalid_input", "limits", "must be an object");
@@ -180,7 +192,8 @@ function resolveValidationLimits(
     );
   }
   const ir: Record<string, number> = {};
-  for (const key of SKILL_IR_LIMIT_KEYS) {
+  const js: Record<string, number> = {};
+  for (const key of [...SKILL_IR_LIMIT_KEYS, ...SKILL_JS_LIMIT_KEYS]) {
     const value = limits[key];
     if (value === undefined) {
       continue;
@@ -192,9 +205,12 @@ function resolveValidationLimits(
         "must be a positive integer",
       );
     }
-    ir[key] = value;
+    if ((SKILL_IR_LIMIT_KEYS as readonly string[]).includes(key))
+      ir[key] = value;
+    if ((SKILL_JS_LIMIT_KEYS as readonly string[]).includes(key))
+      js[key] = value;
   }
-  return { ir, maxDiagnostics };
+  return { ir, js, maxDiagnostics };
 }
 
 function failureStatus(
@@ -412,7 +428,8 @@ function validateDefinition(
     readonly output: ContractDefinition;
   },
   callContracts: ReadonlyMap<string, SkillCallContract>,
-  limits: SkillIrLimits,
+  limits: SkillJsLimits,
+  js: SkillJsDocument | undefined,
   parsedIr: SkillIrParseSuccess | undefined,
 ): SkillValidationAnalysis {
   const definition = view.definition;
@@ -467,6 +484,7 @@ function validateDefinition(
     return {
       view,
       ir: null,
+      js: null,
       nodeCount: 0,
       maxDepth: 0,
       callSites: 0,
@@ -479,6 +497,37 @@ function validateDefinition(
 
   // The factory validates the derived execution representation and parses the
   // artifact before calling this function.
+  if (js) {
+    const inputContract = applyInlineInputSchema(
+      contracts.input,
+      js.inputSchema,
+    );
+    const outputContract = js.outputSchema
+      ? { ...contracts.output, output: js.outputSchema }
+      : contracts.output;
+    const { nodeCount, maxDepth, callSites, verifyCallTargets } =
+      validateJsDocument({
+        document: js,
+        dependencyRefs: definition.dependencyRefs,
+        input: inputContract.input,
+        output: outputContract.output,
+        callContracts,
+        limits,
+      });
+    return {
+      view,
+      js,
+      ir: null,
+      inputContract,
+      outputContract,
+      callContracts,
+      nodeCount,
+      maxDepth,
+      callSites,
+      verifyCallTargets,
+      directDependencyRefs: definition.dependencyRefs,
+    };
+  }
   const parsed = parsedIr as SkillIrParseSuccess;
 
   const targets: SkillRef[] = [];
@@ -519,6 +568,7 @@ function validateDefinition(
   return {
     view,
     ir: parsed.document,
+    js: null,
     nodeCount: parsed.nodeCount,
     maxDepth: parsed.maxDepth,
     callSites: parsed.callSites,
@@ -531,7 +581,7 @@ function validateDefinition(
 
 function applyInlineInputSchema(
   base: ContractDefinition,
-  inlineSchema: Extract<SkillDataSchema, { readonly type: "object" }> | undefined,
+  inlineSchema: SkillDataSchema | undefined,
 ): ContractDefinition {
   if (inlineSchema === undefined) {
     return base;
@@ -606,6 +656,7 @@ export function createSkillValidator(
         );
 
         const callContracts = new Map<string, SkillCallContract>();
+        let js: SkillJsDocument | undefined;
         let parsedIr: SkillIrParseSuccess | undefined;
         if (definition.kind === "derived") {
           if (definition.execution.type !== "derived") {
@@ -617,21 +668,25 @@ export function createSkillValidator(
           }
           // Read every direct target before analysis so input/output contract
           // lookups are resolved once and stay exact.
-          const rootIr = parseSkillIr(
-            definition.execution.artifact.content,
-            limits.ir,
-          );
-          if (!rootIr.ok) {
-            const first = rootIr.diagnostics[0]!;
+          const content = definition.execution.artifact.content;
+          const rootArtifact = parseDerivedArtifact(content, limits);
+          if (!rootArtifact.ok) {
+            const first = rootArtifact.diagnostics[0]!;
             throw new SkillValidationFailure(
               first.code,
               first.path,
               first.message,
             );
           }
-          parsedIr = rootIr;
           const targets: SkillRef[] = [];
-          collectCallTargets(rootIr.document.root, targets, new Set());
+          if ("nodeCount" in rootArtifact) {
+            parsedIr = rootArtifact;
+            collectCallTargets(rootArtifact.document.root, targets, new Set());
+          } else {
+            js = rootArtifact.document;
+            validateJsDependencies(js, definition.dependencyRefs);
+            targets.push(...definition.dependencyRefs);
+          }
           for (const target of targets) {
             const targetKey = skillRefKey(target);
             const targetView = await readExact(
@@ -652,25 +707,26 @@ export function createSkillValidator(
               "call.target.inputContract",
             );
             let targetInput = baseTargetInput;
+            let inlineOutput: SkillDataSchema | undefined;
             if (
               targetView.definition.kind === "derived" &&
               targetView.definition.execution.type === "derived"
             ) {
-              const targetIr = parseSkillIr(
-                targetView.definition.execution.artifact.content,
-                limits.ir,
-              );
-              if (!targetIr.ok) {
-                const first = targetIr.diagnostics[0]!;
+              const content = targetView.definition.execution.artifact.content;
+              const targetArtifact = parseDerivedArtifact(content, limits);
+              if (!targetArtifact.ok) {
+                const first = targetArtifact.diagnostics[0]!;
                 throw new SkillValidationFailure(
                   first.code,
                   first.path,
                   first.message,
                 );
               }
+              if (targetArtifact.document.format === SKILL_JS_FORMAT)
+                inlineOutput = targetArtifact.document.outputSchema;
               targetInput = applyInlineInputSchema(
                 baseTargetInput,
-                targetIr.document.inputSchema,
+                targetArtifact.document.inputSchema,
               );
             }
             const targetOutput = await resolveContract(
@@ -680,7 +736,9 @@ export function createSkillValidator(
             );
             callContracts.set(targetKey, {
               input: targetInput,
-              output: targetOutput,
+              output: inlineOutput
+                ? { ...targetOutput, output: inlineOutput }
+                : targetOutput,
             });
           }
         }
@@ -690,7 +748,8 @@ export function createSkillValidator(
           root,
           { input: inputContract, output: outputContract },
           callContracts,
-          limits.ir,
+          limits.js,
+          js,
           parsedIr,
         );
         return {

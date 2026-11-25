@@ -7,6 +7,7 @@
  * immutable evidence record.
  */
 
+import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   irFactsOfDefinition,
@@ -137,8 +138,20 @@ async function materialFor(
   return material;
 }
 
-function trialFact(material: ExecutionMaterial): TrialExecutionFact {
+function trialFact(
+  material: ExecutionMaterial,
+  hasRootVerifier: boolean,
+): TrialExecutionFact {
   const report = material.report;
+  const rootVerifyRef = `js-verify:${report.executionId}:root`;
+  const checks = hasRootVerifier
+    ? report.domainValidations.filter((entry) =>
+        entry.evidence.some(
+          (item) =>
+            item.kind === "skill_js_verify" && item.ref === rootVerifyRef,
+        ),
+      )
+    : [];
   const evidenceRefs = [
     ...new Set([...report.evidenceRefs, resultRefFor(material.materialRef)]),
   ];
@@ -155,6 +168,7 @@ function trialFact(material: ExecutionMaterial): TrialExecutionFact {
         ? null
         : report.environment.environmentRevision,
     ...(report.error === undefined ? {} : { errorCode: report.error.code }),
+    ...(checks.length ? { verifyPassed: checks.every((entry) => entry.valid) } : {}),
     callStatuses: report.calls.map((call) => call.status),
   };
 }
@@ -185,17 +199,26 @@ export function createSkillEvidenceRecorder(
         return { recorded: false, reason: "execution_not_terminal" };
       }
       const view = await options.registry.getExact(input.ref, context);
-      const irFacts = irFactsOfDefinition(view.definition);
+      const parsed = view.definition.kind === "derived"
+        ? parseDerivedArtifact(view.definition.execution.artifact.content)
+        : undefined;
+      const js = parsed?.ok && parsed.document.format === "ludens.skill-js"
+        ? parsed.document
+        : undefined;
+      const irFacts = js ? null : irFactsOfDefinition(view.definition);
+      // The schema already checks required JS fields and permits omitted optional fields.
       const requiredOutputKeys = irFacts?.outputKeys ?? [];
       const expectedLiterals = irFacts?.literalOutputs ?? {};
-      const outputSchema = await options.resolveOutputContract(
-        view.definition.outputContract,
-      );
+      const outputSchema = js?.outputSchema ??
+        await options.resolveOutputContract(view.definition.outputContract);
       const verification: TrialVerification | null =
         outputSchema === null
           ? null
           : { outputSchema, requiredOutputKeys, expectedLiterals };
-      const evidence = mapTrialEvidence(trialFact(material), verification);
+      const evidence = mapTrialEvidence(
+        trialFact(material, js?.verify !== undefined),
+        verification,
+      );
       const recorded = await options.registry.recordTrial(
         {
           ref: input.ref,

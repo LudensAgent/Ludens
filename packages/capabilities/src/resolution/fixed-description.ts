@@ -13,6 +13,12 @@
  * do not build a description from an unchecked closure.
  */
 
+import {
+  DEFAULT_SKILL_JS_LIMITS,
+  type SKILL_JS_SCHEMA_VERSION,
+  type SkillJsDocument,
+} from "@ludens/capabilities/js/types";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import { createHash } from "node:crypto";
 
 import type {
@@ -68,7 +74,26 @@ export interface FixedBaseExecution {
   readonly bindingAvailability: "available";
 }
 
-export interface FixedDerivedExecution {
+export type FixedDerivedExecution =
+  | FixedDerivedIrExecution
+  | FixedDerivedJsExecution;
+
+export interface FixedDerivedJsExecution {
+  readonly kind: "js";
+  readonly artifactId: string;
+  readonly artifactVersion: string;
+  readonly jsSchemaVersion: typeof SKILL_JS_SCHEMA_VERSION;
+  readonly js: SkillJsDocument;
+  readonly outputSchema: SkillDataSchema;
+  readonly dependencyInputSchemas: Readonly<Record<string, SkillDataSchema>>;
+  readonly maxDepth: number;
+  readonly callSites: number;
+  readonly maxCalls: number;
+  readonly maxDurationMs: number;
+}
+
+export interface FixedDerivedIrExecution {
+  readonly kind?: "ir";
   readonly artifactId: string;
   readonly artifactVersion: string;
   readonly irSchemaVersion: number;
@@ -158,15 +183,48 @@ function loopBounds(node: SkillIrNode): number {
   }
 }
 
+function closureNodeBudgetDepth(
+  node: SkillClosureNode,
+  byKey: ReadonlyMap<string, SkillClosureNode>,
+  memo: Map<string, number>,
+): number {
+  const key = skillRefKey(node.ref);
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+  if (!node.js) {
+    memo.set(key, node.analysis.maxDepth);
+    return node.analysis.maxDepth;
+  }
+  if (node.analysis.callSites === 0) {
+    memo.set(key, 0);
+    return 0;
+  }
+  // Cycle-free closure is guaranteed by buildSkillClosure; guard memo defensively.
+  memo.set(key, 1);
+  let childMax = 0;
+  for (const dep of Object.values(node.js.dependencies)) {
+    const target = byKey.get(skillRefKey(dep));
+    if (target !== undefined) {
+      childMax = Math.max(childMax, closureNodeBudgetDepth(target, byKey, memo));
+    }
+  }
+  const depth = 1 + childMax;
+  memo.set(key, depth);
+  return depth;
+}
+
 export function computeStaticBudgetRequest(
   nodes: readonly SkillClosureNode[],
 ): StaticBudgetRequest {
+  const byKey = new Map(nodes.map((node) => [skillRefKey(node.ref), node]));
+  const depthMemo = new Map<string, number>();
   const maxDepth = nodes.reduce(
-    (max, node) => Math.max(max, node.analysis.maxDepth),
+    (max, node) => Math.max(max, closureNodeBudgetDepth(node, byKey, depthMemo)),
     0,
   );
   const maxCalls = nodes.reduce(
-    (sum, node) => sum + node.analysis.callSites,
+    (sum, node) =>
+      sum + Math.max(node.analysis.callSites, node.js?.limits?.maxCalls ?? 0),
     0,
   );
   const maxLoopIterations = nodes.reduce(
@@ -179,7 +237,8 @@ export function computeStaticBudgetRequest(
     maxDepth,
     maxCalls,
     maxLoopIterations,
-    runtimeEnforcementRequired: maxCalls > 0 || maxLoopIterations > 0,
+    runtimeEnforcementRequired:
+      nodes.some((node) => node.js) || maxCalls > 0 || maxLoopIterations > 0,
   };
 }
 
@@ -195,8 +254,7 @@ function fixedNode(node: SkillClosureNode): FixedExecutionNode {
       base: {
         registrationId: registration.registrationId,
         providerId: registration.providerId,
-        providerRegistrationRevision:
-          registration.providerRegistrationRevision,
+        providerRegistrationRevision: registration.providerRegistrationRevision,
         contract: {
           id: registration.contract.id,
           version: registration.contract.version,
@@ -212,7 +270,7 @@ function fixedNode(node: SkillClosureNode): FixedExecutionNode {
     };
   }
 
-  // A validated derived node always has a derived execution and parsed IR.
+  // Validation pinned this artifact and its effective contracts.
   const execution = node.definition.execution as Extract<
     typeof node.definition.execution,
     { readonly type: "derived" }
@@ -223,14 +281,30 @@ function fixedNode(node: SkillClosureNode): FixedExecutionNode {
     kind: "derived",
     gameVersionRequirement: node.gameVersionRequirement,
     versionMatch: { status: "compatible" },
-    derived: {
-      artifactId: execution.artifact.id,
-      artifactVersion: execution.artifact.version,
-      irSchemaVersion: ir.schemaVersion,
-      ir,
-      maxDepth: node.analysis.maxDepth,
-      callSites: node.analysis.callSites,
-    },
+    derived: node.js
+      ? {
+          kind: "js",
+          artifactId: execution.artifact.id,
+          artifactVersion: execution.artifact.version,
+          jsSchemaVersion: node.js.schemaVersion,
+          js: node.js,
+          outputSchema: node.outputSchema!,
+          dependencyInputSchemas: node.dependencyInputSchemas!,
+          maxDepth: node.analysis.maxDepth,
+          callSites: node.analysis.callSites,
+          maxCalls: node.js.limits?.maxCalls ?? node.analysis.callSites,
+          maxDurationMs:
+            node.js.limits?.maxDurationMs ??
+            DEFAULT_SKILL_JS_LIMITS.maxExecutionMs,
+        }
+      : {
+          artifactId: execution.artifact.id,
+          artifactVersion: execution.artifact.version,
+          irSchemaVersion: ir.schemaVersion,
+          ir,
+          maxDepth: node.analysis.maxDepth,
+          callSites: node.analysis.callSites,
+        },
   };
 }
 
@@ -422,6 +496,7 @@ export function sequenceMatchesDescription(
   if (rootNode?.kind !== "derived") {
     return false;
   }
+  if (rootNode.derived.kind === "js") return false;
   const root = rootNode.derived.ir.root;
   if (root.type !== "sequence" || root.steps.length !== steps.length) {
     return false;

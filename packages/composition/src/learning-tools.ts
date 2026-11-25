@@ -361,6 +361,8 @@ export function createLearningToolPackage(): ToolPackageInput {
   };
 }
 
+type PassiveLearningContextSignal = ContextSignal & { readonly opportunity?: LearningOpportunity };
+
 /**
  * Passive opportunities become fact-only ContextSignals for the next Run
  * tail. At most three are shown; the rest remain delivered but hidden.
@@ -368,32 +370,39 @@ export function createLearningToolPackage(): ToolPackageInput {
 export function learningContextSignals(
   deliverables: readonly LearningDeliverable[],
   clock: () => number
-): ContextSignal[] {
+): PassiveLearningContextSignal[] {
   const shown = deliverables.slice(0, LEARNING_TAIL_LIMIT);
-  const signals: ContextSignal[] = shown.map((deliverable) => ({
-    id: `learning:${deliverable.opportunity.opportunityId}`,
-    kind: "event",
-    source: "learning_opportunity",
-    summary: JSON.stringify({
-      opportunityId: deliverable.opportunity.opportunityId,
-      kind: deliverable.opportunity.kind,
-      key: deliverable.opportunity.key,
-      severity: deliverable.opportunity.severity,
-      occurrences: deliverable.opportunity.occurrences,
-      facts: deliverable.opportunity.facts,
-      evidenceRefs: deliverable.opportunity.evidenceRefs,
-      relatedSkills: deliverable.opportunity.relatedSkills,
-    }),
-    createdAt: clock(),
-  }));
+  const signals: PassiveLearningContextSignal[] = shown.map(({ opportunity }) => {
+    const evidence = opportunity.evidenceRefs.map(({ type, ...ref }) =>
+      `${type}:${Object.values(ref)[0]}`
+    );
+    const facts = Object.entries(opportunity.facts).slice(0, 5).map(([name, value]) =>
+      `${name}=${String(value).replace(/\s+/g, " ").slice(0, 100)}`
+    );
+    const skills = opportunity.relatedSkills.map(ref => `${ref.namespace}/${ref.skillId}@${ref.version}`);
+    return {
+      id: `learning:${opportunity.opportunityId}`,
+      kind: "event",
+      source: "learning_opportunity",
+      summary: [
+        `[${opportunity.kind}] (${opportunity.opportunityId})`,
+        `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
+        ...facts,
+        ...skills,
+        ...evidence.slice(0, 3),
+        "Options: inspect (learning__opportunities read) / skill__author / skill__manage",
+      ].join(" | "),
+      opportunity,
+      references: evidence,
+      createdAt: clock(),
+    };
+  });
   if (deliverables.length > LEARNING_TAIL_LIMIT) {
     signals.push({
       id: "learning:additional-count",
       kind: "event",
       source: "learning_opportunity",
-      summary: JSON.stringify({
-        additionalOpportunities: deliverables.length - LEARNING_TAIL_LIMIT,
-      }),
+      summary: `Additional learning opportunities: ${deliverables.length - LEARNING_TAIL_LIMIT}`,
       createdAt: clock(),
     });
   }

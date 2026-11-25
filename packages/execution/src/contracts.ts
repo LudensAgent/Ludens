@@ -22,6 +22,8 @@ export const EXECUTION_MATERIAL_FORMAT = "ludens.execution-material" as const;
 export const EXECUTION_MATERIAL_SCHEMA_VERSION = 1 as const;
 export const SUPPORTED_FIXED_EXECUTION_SCHEMA_VERSION = 1 as const;
 export const INTERPRETER_VERSION = "l4-ir-schema-1" as const;
+export const JS_INTERPRETER_VERSION = "l4-js-schema-1" as const;
+export const SUPPORTED_INTERPRETER_VERSIONS = [INTERPRETER_VERSION, JS_INTERPRETER_VERSION] as const;
 
 export interface ExecutionBindingRef {
   readonly portId: string;
@@ -166,6 +168,7 @@ export interface AdapterEffectSettleRequest {
  * Adapter operation; it does not start another Skill or choose a strategy.
  */
 export interface BaseSkillImplementation {
+  readonly readOnly?: boolean;
   readonly identity: BaseImplementationIdentity;
 
   /** Trusted effect declaration used for pre-side-effect budgeting. */
@@ -482,6 +485,8 @@ export interface ExecutionReport {
   /** Declared expectations; kept separate from observations. */
   readonly expectedEffects: readonly AdapterEffectDeclaration[];
 
+  /** Bounded diagnostic messages authored by JS skills during this execution. */
+  readonly jsLogs?: readonly string[];
   readonly domainValidations: readonly AdapterValidationResult[];
   readonly budgetRequested: StaticBudgetRequest;
   readonly budgetGranted: StaticBudgetGrant;

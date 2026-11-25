@@ -82,6 +82,7 @@ test("resolver builds one fixed sequence with a synthetic root", async (t) => {
   if (rootNode?.kind !== "derived") {
     assert.fail("the synthetic root must be a derived node");
   }
+  assert.equal(rootNode.derived.kind, undefined);
   assert.deepEqual(JSON.parse(JSON.stringify(rootNode.derived.ir.root)), {
     type: "sequence",
     steps: [

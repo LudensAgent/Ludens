@@ -100,6 +100,7 @@ test("resolver binds a valid closure, inputs, environment, grant, and budget", a
   }
   const derivedNode = description.nodes.find((node) => node.kind === "derived");
   if (derivedNode?.kind === "derived") {
+    assert.equal(derivedNode.derived.kind, undefined);
     assert.equal(derivedNode.derived.ir.format, "ludens.skill-ir");
     assert.equal(derivedNode.derived.irSchemaVersion, 1);
     assert.equal(Object.isFrozen(derivedNode.derived.ir), true);

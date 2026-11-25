@@ -31,6 +31,7 @@ export type NodeOutcome =
     }
   | {
       readonly status: "failed" | "unknown" | "cancelled";
+      readonly output?: unknown;
       readonly code: string;
       readonly message: string;
     };
@@ -58,14 +59,19 @@ export interface InterpreterHooks {
   callBase(
     request: CallRequest,
     node: Extract<FixedExecutionNode, { kind: "base" }>,
+    signal?: AbortSignal,
+    readOnly?: boolean,
   ): Promise<NodeOutcome>;
-  recordDerivedCall(
+  callJsDerived?(
     request: CallRequest,
-    outcome: NodeOutcome,
-  ): Promise<void>;
+    node: Extract<FixedExecutionNode, { kind: "derived" }>,
+  ): Promise<NodeOutcome>;
+  recordDerivedCall(request: CallRequest, outcome: NodeOutcome): Promise<void>;
 }
 
 export interface InterpreterInput {
+  /** Mixed JS execution grants count the first child at depth one. */
+  readonly countChildDepth?: boolean;
   readonly nodes: ReadonlyMap<string, FixedExecutionNode>;
   readonly hooks: InterpreterHooks;
 }
@@ -478,12 +484,16 @@ async function interpretNode(
         };
       }
       hooks.checkCancelled();
+      const callDepth =
+        input.countChildDepth || (target.kind === "derived" && target.derived.kind === "js")
+          ? depth + 1
+          : depth;
       const request: CallRequest = {
         path,
         callId: node.callId,
         ref: node.target,
         inputs: evaluated.inputs,
-        depth,
+        depth: callDepth,
       };
       if (target.kind === "base") {
         const outcome = await hooks.callBase(request, target);
@@ -492,14 +502,24 @@ async function interpretNode(
         }
         return { outcome, scope, untriedPaths: [] };
       }
-      await hooks.accountCall(depth);
-      const nested = await interpretSkillIr(
-        input,
-        target.derived.ir,
-        evaluated.inputs,
-        childPath(path, "call"),
-        depth + 1,
-      );
+      await hooks.accountCall(callDepth);
+      const nested =
+        target.derived.kind === "js"
+          ? {
+              outcome: (await hooks.callJsDerived?.(request, target)) ?? {
+                status: "failed" as const,
+                code: "js_runtime_error",
+                message: "JS interpreter unavailable",
+              },
+              untriedPaths: [],
+            }
+          : await interpretSkillIr(
+              input,
+              target.derived.ir,
+              evaluated.inputs,
+              childPath(path, "call"),
+              depth + 1,
+            );
       await hooks.recordDerivedCall(request, nested.outcome);
       if (nested.outcome.status === "completed") {
         scope.calls.set(node.callId, nested.outcome.output);

@@ -98,6 +98,7 @@ import {
   type LearningEventSource,
 } from "@ludens/composition/learning-tools";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { RegistryContext } from "@ludens/capabilities/registry";
 import {
   createToolAccessPolicy,
@@ -421,6 +422,7 @@ interface LearningRuntime {
     { readonly value: unknown; readonly canonical: string | undefined }
   >;
   readonly executionWorldStart: Map<string, number>;
+  pendingWorldChanges: Promise<void>;
   observationCount: number;
   pendingWakeups: LearningDeliverable[];
   readonly pendingDeliberatePrefixes: Set<string>;
@@ -643,17 +645,34 @@ function mergeTemplate(
 export function buildSessionReasoningProfiles(
   models: AgentProfileModels
 ): ReturnType<typeof buildReasoningProfiles> {
+  const sameModel = models.fast === models.deliberate;
+  let fastOverrides = models.fastTemplate;
+  let deliberateOverrides = models.deliberateTemplate;
+  if (sameModel) {
+    const fastReasoning = fastOverrides?.reasoning;
+    const deliberateReasoning = deliberateOverrides?.reasoning;
+    if (fastReasoning !== undefined && deliberateReasoning === undefined) {
+      deliberateOverrides = {
+        ...deliberateOverrides,
+        reasoning: structuredClone(fastReasoning),
+      };
+    } else if (deliberateReasoning !== undefined && fastReasoning === undefined) {
+      fastOverrides = {
+        ...fastOverrides,
+        reasoning: structuredClone(deliberateReasoning),
+      };
+    }
+  }
   const deliberateTemplate = mergeTemplate(
     SESSION_DELIBERATE_REASONING_TEMPLATE,
-    models.deliberateTemplate
+    deliberateOverrides
   );
   // When fast and deliberate point to the exact same model and no explicit fast
   // context template is configured, align message-count watermarks so mode
   // switches do not shift `messages[2]` (`32 <-> 80`) and invalidate the shared
   // KV cache; fast's 24k token budget still bounds history size via hysteresis.
   const defaultFastTemplate =
-    models.fast === models.deliberate &&
-    models.fastTemplate?.context === undefined
+    sameModel && fastOverrides?.context === undefined
       ? {
           ...SESSION_FAST_REASONING_TEMPLATE,
           context: {
@@ -670,7 +689,7 @@ export function buildSessionReasoningProfiles(
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    fast: mergeTemplate(defaultFastTemplate, models.fastTemplate),
+    fast: mergeTemplate(defaultFastTemplate, fastOverrides),
     deliberate: deliberateTemplate,
   });
 }
@@ -1446,6 +1465,7 @@ export function createSessionService(
         ...(learningReader === undefined ? {} : { reader: learningReader }),
         observationValues: new Map(),
         executionWorldStart: new Map(),
+        pendingWorldChanges: Promise.resolve(),
         observationCount: 0,
         pendingWakeups: [],
         pendingDeliberatePrefixes: new Set(),
@@ -1643,7 +1663,7 @@ export function createSessionService(
             minProjectedChars: 8_192,
             boundaryMinProjectedChars: 1_000,
             boundaryKeepRecentMessages: 12,
-            maxEntries: 128,
+            maxEntries: 512,
           },
         },
         packages: options.lifecycle,
@@ -1967,13 +1987,29 @@ export function createSessionService(
       const reportLearningError = (error: unknown): void => {
         options.onLearningError?.(record.sessionKey, error);
       };
+      let recentCompletions: {
+        executionId: string;
+        completedAt: number;
+        skill: Promise<SkillRef | undefined>;
+      }[] = [];
+      const attributionWindowMs = 15_000;
       const emitExecutionFact = async (payload: unknown): Promise<void> => {
         if (!isRecord(payload) || typeof payload.executionId !== "string") {
           return;
         }
         const executionId = payload.executionId;
-        const material =
-          await options.stores.materialStore.findByExecutionId(executionId);
+        const completedAt = clock();
+        const lookup = options.stores.materialStore.findByExecutionId(executionId);
+        if (payload.type === "completed") {
+          recentCompletions = recentCompletions.filter(entry =>
+            completedAt - entry.completedAt <= attributionWindowMs
+          ).slice(0, 15);
+          recentCompletions.unshift({
+            executionId, completedAt,
+            skill: lookup.then(material => material?.description.root, () => undefined),
+          });
+        }
+        const material = await lookup;
         if (material === null) {
           return;
         }
@@ -2207,19 +2243,26 @@ export function createSessionService(
             if (unchanged) {
               continue;
             }
-            void learning.hub
-              .observe(record.sessionKey, {
+            const at = clock();
+            const completion = recentCompletions.find(entry =>
+              at >= entry.completedAt && at - entry.completedAt <= attributionWindowMs
+            );
+            learning.pendingWorldChanges = learning.pendingWorldChanges.then(async () => {
+              const skillRef = await completion?.skill;
+              await learning.hub.observe(record.sessionKey, {
                 source: "world_ingest",
-                at: clock(),
+                at,
                 data: {
                   subjectKey,
                   propertyKey,
                   previousValue: previous.value,
                   value: observation.value,
+                  ...(completion === undefined ? {} : { executionId: completion.executionId }),
+                  ...(skillRef === undefined ? {} : { skillRef }),
                   ...(revision === undefined ? {} : { revision }),
                 },
-              })
-              .catch(reportLearningError);
+              });
+            }).catch(reportLearningError);
           }
           return;
         }
@@ -3473,6 +3516,7 @@ export function createSessionService(
         return;
       }
       try {
+        await learning.pendingWorldChanges;
         if (learning.reader !== undefined) {
           const result = await learning.reader.poll();
           for (const observation of result.observations) {

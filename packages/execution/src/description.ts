@@ -24,6 +24,9 @@ import {
 } from "@ludens/execution/contracts";
 import { executionFailure } from "@ludens/execution/errors";
 
+import { readRuntimeLimits } from "@ludens/capabilities/js/parser";
+import { readSkillDataSchema } from "@ludens/capabilities/validation/contracts";
+
 const SHA256_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 export function skillRefKey(ref: SkillRef): string {
@@ -80,7 +83,7 @@ function assertRef(ref: unknown, path: string): asserts ref is SkillRef {
   }
 }
 
-function collectIrTargets(
+export function collectIrTargets(
   node: SkillIrNode,
   targets: SkillRef[],
 ): void {
@@ -222,9 +225,9 @@ function assertNode(
     }
     return;
   }
-  if (candidate.kind === "derived") {
-    const derived = candidate.derived as Record<string, unknown> | undefined;
-    if (derived === undefined) {
+  if (node.kind === "derived") {
+    const derived = node.derived;
+    if (!derived || typeof derived !== "object") {
       throw executionFailure(
         "invalid_description",
         `${path}.derived is required for a derived node`,
@@ -239,6 +242,68 @@ function assertNode(
         `${path}.derived artifact identity is malformed`,
       );
     }
+    if (derived.kind === "js") {
+      const {
+        js,
+        jsSchemaVersion,
+        maxCalls,
+        maxDurationMs,
+        outputSchema,
+        dependencyInputSchemas,
+      } = derived;
+      if (
+        jsSchemaVersion !== 1 ||
+        js?.format !== "ludens.skill-js" ||
+        js.schemaVersion !== 1 ||
+        typeof js.code !== "string" ||
+        !js.code.trim() ||
+        (js.verify !== undefined &&
+          (typeof js.verify !== "string" || !js.verify.trim())) ||
+        !Number.isSafeInteger(maxCalls) ||
+        maxCalls < 0 ||
+        !Number.isSafeInteger(maxDurationMs) ||
+        maxDurationMs < 1 ||
+        !js.dependencies ||
+        typeof js.dependencies !== "object" ||
+        Array.isArray(js.dependencies) ||
+        !dependencyInputSchemas ||
+        typeof dependencyInputSchemas !== "object" ||
+        Array.isArray(dependencyInputSchemas)
+      ) {
+        throw executionFailure(
+          "invalid_description",
+          `${path} contains an invalid JS artifact`,
+        );
+      }
+      try {
+        if (js.limits !== undefined) readRuntimeLimits(js.limits);
+        readSkillDataSchema(outputSchema, "outputSchema");
+        if (
+          Object.keys(dependencyInputSchemas).length !==
+          Object.keys(js.dependencies).length
+        )
+          throw Error("dependency schema count differs from alias count");
+        for (const [alias, ref] of Object.entries(js.dependencies)) {
+          assertRef(ref, alias);
+          if (
+            !knownRefs.has(skillRefKey(ref)) ||
+            !Object.hasOwn(dependencyInputSchemas, alias)
+          )
+            throw Error(
+              `missing fixed dependency or input schema for ${alias}`,
+            );
+          readSkillDataSchema(dependencyInputSchemas[alias], alias);
+        }
+      } catch (error) {
+        throw executionFailure("invalid_description", String(error));
+      }
+      return;
+    }
+    if (derived.kind !== undefined && derived.kind !== "ir")
+      throw executionFailure(
+        "unsupported_schema",
+        "Unsupported derived artifact kind",
+      );
     assertIrDocument(derived.ir, `${path}.derived.ir`, knownRefs);
     return;
   }
@@ -365,6 +430,25 @@ export function verifyFixedDescription(
     }
   }
 
+  for (const node of nodes.values()) {
+    if (node.kind !== "derived" || node.derived.kind !== "js") continue;
+    const aliases = new Set(
+      Object.values(node.derived.js.dependencies).map(skillRefKey),
+    );
+    const edges = new Set(
+      description.edges
+        .filter((edge) => sameSkillRef(edge.from, node.ref))
+        .map((edge) => skillRefKey(edge.to)),
+    );
+    if (
+      aliases.size !== edges.size ||
+      [...aliases].some((key) => !edges.has(key))
+    )
+      throw executionFailure(
+        "invalid_description",
+        "JS dependencies differ from fixed edges",
+      );
+  }
   const request = description.budget?.request;
   const granted = description.budget?.granted;
   if (request === undefined || granted === undefined) {

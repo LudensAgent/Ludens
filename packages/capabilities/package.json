@@ -11,6 +11,8 @@
     "./registry/*": "./src/registry/*.ts",
     "./discovery": "./src/discovery/index.ts",
     "./discovery/*": "./src/discovery/*.ts",
+    "./js": "./src/js/index.ts",
+    "./js/*": "./src/js/*.ts",
     "./ir/*": "./src/ir/*.ts",
     "./validation/*": "./src/validation/*.ts",
     "./resolution": "./src/resolution/index.ts",
@@ -24,7 +26,9 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
+    "@types/node": "24.19.2"
+  },
+  "dependencies": {
     "typescript": "5.9.3"
   }
 }

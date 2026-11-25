@@ -27,7 +27,7 @@ export const REPEATED_SEQUENCE_MIN = 2;
 export const REPEATED_SEQUENCE_MAX = 6;
 export const REPEATED_SEQUENCE_REPEATS = 3;
 export const RECURRING_FAILURE_THRESHOLD = 3;
-export const EFFECT_REVERT_THRESHOLD = 2;
+export const EFFECT_REVERT_THRESHOLD = 1;
 export const SKILL_THRASH_TRANSITIONS = 3;
 export const SETBACK_EMA_ALPHA = 0.2;
 export const SETBACK_MIN_SAMPLES = 5;
@@ -73,6 +73,7 @@ export interface RunFinishedFactData {
 export interface WorldChangeFactData {
   readonly subjectKey: string;
   readonly propertyKey: string;
+  readonly skillRef?: SkillRef;
   readonly previousValue: unknown;
   readonly value: unknown;
   readonly executionId?: string;
@@ -925,6 +926,7 @@ interface RevertedEntry {
     readonly value: unknown;
     readonly at: number;
     readonly executionId?: string;
+    readonly skillRef?: SkillRef;
   }[];
   readonly reverts: number[];
   readonly executionIds: string[];
@@ -936,7 +938,7 @@ interface RevertedState {
 }
 
 /**
- * One subject/property returned to an earlier value twice in 30 online
+ * One subject/property returned to an earlier value in 30 online
  * minutes, with the forward change correlated to an execution.
  */
 export function createEffectRevertedDetector(): LearningDetector {
@@ -950,6 +952,7 @@ export function createEffectRevertedDetector(): LearningDetector {
       }
       const data = fact.data as unknown as WorldChangeFactData;
       if (
+        (data.skillRef !== undefined && !isSkillRef(data.skillRef)) ||
         typeof data.subjectKey !== "string" ||
         typeof data.propertyKey !== "string" ||
         (data.executionId !== undefined &&
@@ -978,6 +981,7 @@ export function createEffectRevertedDetector(): LearningDetector {
         ...history,
         {
           value: data.value,
+          ...(data.skillRef === undefined ? {} : { skillRef: data.skillRef }),
           at: context.onlineAt,
           ...(data.executionId === undefined
             ? {}
@@ -995,6 +999,7 @@ export function createEffectRevertedDetector(): LearningDetector {
         sameValue(previous.value, data.previousValue) &&
         sameValue(beforePrevious.value, data.value) &&
         !sameValue(previous.value, data.value) &&
+        context.onlineAt - previous.at < LEARNING_WINDOW_MS &&
         previous.executionId !== undefined;
       if (reverted) {
         reverts.push(context.onlineAt);
@@ -1023,6 +1028,7 @@ export function createEffectRevertedDetector(): LearningDetector {
       return [
         {
           kind: "effect_reverted",
+          ...(previous.skillRef === undefined ? {} : { relatedSkills: [previous.skillRef] }),
           key: `reverted:${data.subjectKey}:${data.propertyKey}`,
           severity: "notable",
           facts: {
@@ -1030,15 +1036,14 @@ export function createEffectRevertedDetector(): LearningDetector {
             subject: factText(data.subjectKey),
             property: factText(data.propertyKey),
           },
-          evidenceRefs: executionIds
+          evidenceRefs: [...new Set([...executionIds].reverse())].slice(0, 5)
             .map(evidenceForExecution)
             .concat(
-              revisions.map((revision) => ({
+              [...new Set([...revisions].reverse())].slice(0, 5).map((revision) => ({
                 type: "world_revision" as const,
                 revision,
               }))
-            )
-            .slice(-10),
+            ),
           observedAt: observedAt(context),
           source: "generic_detector",
         },
@@ -1078,6 +1083,7 @@ export function createEffectRevertedDetector(): LearningDetector {
               }
               return {
                 value: value.value,
+                ...(value.skillRef === undefined ? {} : { skillRef: readSkillRef(value.skillRef, "effect skillRef") }),
                 at: value.at,
                 ...(value.executionId === undefined
                   ? {}

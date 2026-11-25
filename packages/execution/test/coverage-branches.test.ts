@@ -88,6 +88,7 @@ test("description verification covers malformed refs, nodes, and IR envelopes", 
     FixedExecutionDescription["nodes"][number],
     { kind: "derived" }
   >;
+  if (derivedNode.derived.kind === "js") throw Error("Expected IR fixture");
 
   expectInvalid("root ref null", {
     ...base,
@@ -222,6 +223,7 @@ test("derived IR target collection accepts sequence/if/foreach/repeat nodes", ()
     FixedExecutionDescription["nodes"][number],
     { kind: "derived" }
   >;
+  if (node.derived.kind === "js") throw Error("Expected IR fixture");
   const condition = {
     op: "compare",
     cmp: "eq",
@@ -778,6 +780,7 @@ test("cancelling a derived root between IR steps records partial evidence", asyn
     FixedExecutionDescription["nodes"][number],
     { kind: "derived" }
   >;
+  if (derivedNode.derived.kind === "js") throw Error("Expected IR fixture");
   const { fingerprint: _fingerprint, ...body } = description;
   const sequenced = sealDescription({
     ...body,

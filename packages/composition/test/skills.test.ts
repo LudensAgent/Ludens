@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { describeSignature } from "@ludens/capabilities/validation/schema-description";
 import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
 import { createSkillRegistry } from "@ludens/capabilities/registry";
@@ -683,6 +684,39 @@ describe("createSkillLayer", () => {
         signal: new AbortController().signal,
       };
 
+      const js = {
+        format: "ludens.skill-js", schemaVersion: 1,
+        dependencies: { work: "work", duplicate: "work" },
+        limits: { maxCalls: 2 },
+        code: "await api.call('work', {value:inputs.value}); return {value:inputs.value};",
+        outputSchema: { type: "object", fields: { value: { type: "string" }, note: { type: "string" } }, optional: ["note"] },
+        verify: "return {ok:output.value === inputs.value};",
+      };
+      for (const [op, version, content] of [
+        ["derive", "1.0.0", js], ["revise", "1.0.1", JSON.stringify(js)],
+      ] as const) {
+        const response = await manage.handler({ op, payload: {
+          changeSummary: op,
+          definition: {
+            kind: "derived", skillId: "parameterized_js", version, description: "Return the requested value.",
+            inputSchema: { type: "object", fields: { value: { type: "string" } } },
+            execution: { type: "derived", artifact: { id: "parameterized_js", version, content } },
+          },
+        } }, toolCtx);
+        assert.equal(response.status, "completed", response.content);
+        const { ref } = JSON.parse(response.content).outcome;
+        const inspect = await manage.handler({ op: "inspect", payload: { ref } }, toolCtx);
+        const details = JSON.parse(inspect.content);
+        assert.equal(details.format, "ludens.skill-js", op);
+        assert.equal(details.hasVerify, true, op);
+        assert.match(details.inputSignature, /value: string/, op);
+        const view = await registry.getExact(ref, layer.readerContext);
+        assert.equal(view.definition.dependencyRefs.length, 1, op);
+        assert.deepEqual(view.definition.lineage, { relation: "derived-from", sources: view.definition.dependencyRefs });
+        const validated = await manage.handler({ op: "validate", payload: { ref } }, toolCtx);
+        assert.equal(JSON.parse(validated.content).status, "passed", validated.content);
+      }
+
       // 1) Derive parameterized foreach skill omitting mutationId & expectedRevision.
       const deriveRes = await manage.handler(
         {
@@ -907,11 +941,59 @@ describe("createSkillLayer", () => {
       assert.equal(trialParsed.recorded, true);
       assert.equal(trialParsed.outcome, "observed");
 
-      const pubRes = await manage.handler(
-        { op: "publish", payload: { ref: "work_batch" } },
-        toolCtx
-      );
-      assert.equal(pubRes.status, "completed", pubRes.content);
+      const jsCandidate = await manage.handler({ op: "inspect", payload: { ref: "parameterized_js" } }, toolCtx);
+      const jsRef = JSON.parse(jsCandidate.content).ref;
+      const discovered = await layer.discovery.read(jsRef);
+      assert.ok(discovered?.inlineInputSchema);
+      assert.equal(describeSignature(discovered.inlineInputSchema), "value: string");
+      const jsResolution = await layer.resolver.resolve(jsRef, { value: "alpha" }, {
+        ...env, budget: { ...env.budget, maxDepth: 24 },
+      });
+      assert.equal(jsResolution.status, "resolved", JSON.stringify(jsResolution));
+      const settled = await materialStore.findByExecutionId(execId);
+      assert.ok(settled);
+      for (const [label, checks, output, expected] of [
+        ["passed", [true], { value: "alpha" }, "observed"],
+        ["failed", [true, false], { value: "alpha" }, "failed"],
+        ["absent", [], { value: "alpha" }, "inconclusive"],
+        ["invalid_output", [true], { value: 42 }, "failed"],
+      ] as const) {
+        const executionId = `exec_js_${label}`;
+        const materialRef = `material_js_${label}`;
+        const description = jsResolution.description;
+        const report = {
+          ...settled.report, executionId, materialRef, output, root: jsRef,
+          descriptionFingerprint: description.fingerprint,
+          domainValidations: checks.map((valid) => ({ valid, summary: label, evidence: [
+            { kind: "skill_js_verify", ref: `js-verify:${executionId}:root`, observedAt: 2000 },
+          ] })),
+        };
+        await materialStore.create({ ...settled, executionId, materialRef, version: 0,
+          description, descriptionFingerprint: description.fingerprint, report });
+        const result = await manage.handler({ op: "record_trial", payload: { ref: jsRef, executionId } }, toolCtx);
+        assert.equal(result.status, "completed", result.content);
+        assert.equal(JSON.parse(result.content).outcome, expected, label);
+      }
+      for (const [status, outcome] of [["failed", "failed"], ["unknown", "inconclusive"]] as const) {
+        const executionId = `exec_${status}`;
+        const materialRef = `material_${status}`;
+        const copy = { ...settled, executionId, materialRef, version: 0,
+          report: { ...settled.report, executionId, materialRef, status } };
+        await materialStore.create(copy);
+        const refused = await manage.handler({ op: "promote_after_trial", payload: { ref: derivedRef, executionId } }, toolCtx);
+        assert.equal(refused.status, "completed", refused.content);
+        const result = JSON.parse(refused.content);
+        assert.deepEqual([result.promoted, result.reason, result.trial.outcome], [false, "trial_not_observed", outcome]);
+      }
+      const promoted = await manage.handler({ op: "promote_after_trial", payload: { ref: derivedRef, executionId: execId } }, toolCtx);
+      assert.equal(promoted.status, "completed", promoted.content);
+      const promotion = JSON.parse(promoted.content);
+      assert.equal(promotion.promoted, true);
+      const released = await registry.getExact(derivedRef, layer.readerContext);
+      const release = released.releases.find((item) => item.releaseId === promotion.publish.recordIds[0]);
+      assert.ok(release);
+      assert.ok(release.trialRecordIds.includes(promotion.trial.recordId));
+      assert.ok(release.validationRecordIds.length > 0);
 
       // 6) Discovery & capabilityProvider project the inline inputSchema signature & inputContract section.
       const service = createResourceService({
@@ -1022,13 +1104,20 @@ describe("createSkillLayer", () => {
                 const usr = request.messages.find((m) => m.role === "user");
                 seenUserPrompts.push(String(usr?.content ?? ""));
               }
+              if (authorCall === 1) return {
+                finishReason: "tool_calls",
+                toolCalls: [{ id: "validate", name: "skill__manage", arguments: {
+                  op: "validate", payload: { ref: "work_revised" },
+                } }],
+                metadata: { providerId: "fake-author", model: request.model },
+              };
               return {
                 finishReason: "tool_calls",
                 toolCalls: [
                   {
                     id: `fin_${authorCall}`,
                     name: "author__finish",
-                    arguments: { status: "cannot_complete", summary: "inspection only" },
+                    arguments: { status: "completed", summary: "Validated the selected revision" },
                   },
                 ],
                 metadata: { providerId: "fake-author", model: request.model },
@@ -1059,7 +1148,12 @@ describe("createSkillLayer", () => {
           artifact: {
             id: "work_revised",
             version,
-            content: {
+            content: version === "1.0.1" ? {
+              format: "ludens.skill-js", schemaVersion: 1,
+              inputSchema: { type: "object", fields: { label: { type: "string" } } },
+              dependencies: { work: "work" },
+              code: "await api.call('work', {value:inputs.label}); return {skill:'work_revised'};",
+            } : {
               format: "ludens.skill-ir",
               schemaVersion: 1,
               inputSchema: {
@@ -1105,6 +1199,9 @@ describe("createSkillLayer", () => {
         if (job !== undefined && job.status !== "running") break;
         await new Promise((r) => setTimeout(r, 15));
       }
+      const completed = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+      assert.equal(completed?.status, "completed", completed?.errorMessage);
+      assert.equal(completed.inputHint, "work_revised(label: string)");
       await layer.skillAuthor!.dispose();
       const prompt = seenUserPrompts[0] ?? "";
       assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string\)/);

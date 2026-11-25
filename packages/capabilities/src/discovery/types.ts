@@ -153,11 +153,17 @@ export interface SkillDiscoveryItem {
   readonly inputContract?: ContractRef;
 
   /**
-   * Optional inline input schema parsed from a derived Skill's IR document.
+   * Optional inline input schema parsed from a derived Skill's artifact.
    * When present, discovery and capability providers project it as the
    * Skill's effective input schema.
    */
   readonly inlineInputSchema?: SkillDataSchema;
+
+  /** Derived artifact format when the Skill is derived and parseable. */
+  readonly artifactFormat?: "ludens.skill-ir" | "ludens.skill-js";
+
+  /** Whether a derived JS Skill includes a post-execution read-only verifier. */
+  readonly hasVerify?: boolean;
 
   /**
    * Epoch milliseconds from the release/candidate record. Absent when no

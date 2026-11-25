@@ -393,6 +393,7 @@ export interface SkillEvidenceReader {
  * the trusted report.
  */
 export interface TrialExecutionFact {
+  readonly verifyPassed?: boolean;
   readonly executionId: string;
   readonly root: SkillRef;
   readonly status:
