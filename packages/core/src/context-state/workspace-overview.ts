@@ -38,6 +38,35 @@ function milestoneStatusGlyph(
   }
 }
 
+function selectVisibleProgressItems<T extends { readonly status: string }>(
+  activeItems: readonly T[],
+  maxVisible: number
+): {
+  readonly visible: readonly T[];
+  readonly omittedEarlierDoneCount: number;
+  readonly omittedTrailingCount: number;
+} {
+  if (activeItems.length <= maxVisible) {
+    return {
+      visible: activeItems,
+      omittedEarlierDoneCount: 0,
+      omittedTrailingCount: 0,
+    };
+  }
+  const unfinished = activeItems.filter((item) => item.status !== "done");
+  const done = activeItems.filter((item) => item.status === "done");
+  const visibleUnfinished = unfinished.slice(0, maxVisible);
+  const remainingSlots = Math.max(0, maxVisible - visibleUnfinished.length);
+  const recentDone =
+    remainingSlots > 0 ? done.slice(done.length - remainingSlots) : [];
+  const selected = new Set<T>([...recentDone, ...visibleUnfinished]);
+  return {
+    visible: activeItems.filter((item) => selected.has(item)),
+    omittedEarlierDoneCount: done.length - recentDone.length,
+    omittedTrailingCount: unfinished.length - visibleUnfinished.length,
+  };
+}
+
 function truncateOverviewText(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
 }
@@ -447,8 +476,14 @@ export function renderWorkingContextOverview(
     const doneCount = activeMilestones.filter(
       (item) => item.status === "done"
     ).length;
+    const selection = selectVisibleProgressItems(activeMilestones, 8);
     lines.push(`Milestones (${doneCount}/${activeMilestones.length} done):`);
-    for (const item of activeMilestones.slice(0, 8)) {
+    if (selection.omittedEarlierDoneCount > 0) {
+      lines.push(
+        `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed ${selection.omittedEarlierDoneCount === 1 ? "milestone" : "milestones"}`
+      );
+    }
+    for (const item of selection.visible) {
       const box = milestoneStatusGlyph(item.status);
       const criterion =
         item.successCriterion === undefined
@@ -462,8 +497,8 @@ export function renderWorkingContextOverview(
             : "";
       lines.push(`- ${box} ${item.id}: ${item.title}${criterion}${detail}`);
     }
-    if (activeMilestones.length > 8) {
-      lines.push(`- ... ${activeMilestones.length - 8} more milestones`);
+    if (selection.omittedTrailingCount > 0) {
+      lines.push(`- ... ${selection.omittedTrailingCount} more milestones`);
     }
   }
   if (workspace.checklist !== undefined && workspace.checklist.length > 0) {
@@ -471,8 +506,14 @@ export function renderWorkingContextOverview(
       (item) => item.status !== "dropped"
     );
     const doneCount = activeItems.filter((item) => item.status === "done").length;
+    const selection = selectVisibleProgressItems(activeItems, 10);
     lines.push(`Checklist (${doneCount}/${activeItems.length} done):`);
-    for (const item of activeItems.slice(0, 10)) {
+    if (selection.omittedEarlierDoneCount > 0) {
+      lines.push(
+        `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed checklist ${selection.omittedEarlierDoneCount === 1 ? "item" : "items"}`
+      );
+    }
+    for (const item of selection.visible) {
       const box =
         item.status === "done"
           ? "[x]"
@@ -487,8 +528,8 @@ export function renderWorkingContextOverview(
             : "";
       lines.push(`- ${box} ${item.id}: ${item.text}${detail}`);
     }
-    if (activeItems.length > 10) {
-      lines.push(`- ... ${activeItems.length - 10} more checklist items`);
+    if (selection.omittedTrailingCount > 0) {
+      lines.push(`- ... ${selection.omittedTrailingCount} more checklist items`);
     }
   }
   if (

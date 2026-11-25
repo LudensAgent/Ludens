@@ -15,6 +15,7 @@ import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
   createSessionRuntime,
+  normalizeRunObservationIds,
   type CreateSessionRuntimeInput,
 } from "@ludens/composition/session-runtime";
 import { createDeploymentStores } from "@ludens/composition/stores";
@@ -2000,6 +2001,159 @@ describe("createSessionRuntime", () => {
           handle.resolveSkillHandle?.("grid.step_revised@1.1.0"),
           undefined,
           "post-publish draft candidate must not be promoted into active index"
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
+  it("normalizes unique epoch-suffixed observation IDs and surfaces factual session.last-run-handoff across Runs", async () => {
+    assert.deepEqual(
+      normalizeRunObservationIds([
+        { id: "minecraft:entities:1795611017719", summary: "sheep x2" },
+        { id: "minecraft:sounds:1795611015321", summary: "ambient" },
+        { id: "dup:sensor:1795611017001", summary: "a" },
+        { id: "dup:sensor:1795611017002", summary: "b" },
+        { id: "mixed:slot", summary: "bare" },
+        { id: "mixed:slot:1795611017003", summary: "suffixed" },
+        { id: "adapter:sounds:100", summary: "short suffix kept" },
+      ]),
+      [
+        { id: "minecraft:entities", summary: "sheep x2" },
+        { id: "minecraft:sounds", summary: "ambient" },
+        { id: "dup:sensor:1795611017001", summary: "a" },
+        { id: "dup:sensor:1795611017002", summary: "b" },
+        { id: "mixed:slot", summary: "bare" },
+        { id: "mixed:slot:1795611017003", summary: "suffixed" },
+        { id: "adapter:sounds:100", summary: "short suffix kept" },
+      ]
+    );
+
+    await withRuntime(async (input) => {
+      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
+        (entry) => entry.skillId === "grid.move_step"
+      );
+      assert.ok(moveSkill !== undefined);
+      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      await input.stores.registry.registerBase(
+        {
+          definition,
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: {
+            bindingKey: moveSkill.bindingKey,
+            implementationId: moveSkill.implementationId,
+            implementationVersion: moveSkill.implementationVersion,
+          },
+          mutationId: "m-handoff-move-step",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+
+      let obsTick = 1_795_611_017_000;
+      const hostWithDynamicObs = new Proxy(input.host, {
+        get(target, property, receiver) {
+          if (property === "readRunObservations") {
+            return () => [
+              {
+                id: `gridworld:entities:${++obsTick}`,
+                summary: `nearby marker tick=${obsTick}`,
+                observedAt: obsTick,
+              },
+            ];
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+
+      const seenRequests: ModelRequest[] = [];
+      let callCount = 0;
+      const model: ModelProvider = {
+        id: "handoff-model",
+        async generate(request) {
+          seenRequests.push(request);
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              finishReason: "tool_calls",
+              toolCalls: [
+                {
+                  id: "tc-h-1",
+                  name: "skill__execute",
+                  arguments: {
+                    skill: "grid.move_step",
+                    inputs: { target: "east" },
+                  },
+                },
+              ],
+              metadata: { providerId: "fake", model: request.model },
+            };
+          }
+          return {
+            finishReason: "stop",
+            content: "ok",
+            metadata: { providerId: "fake", model: request.model },
+          };
+        },
+      };
+
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        async start(startInput) {
+          return {
+            kind: "accepted",
+            executionId: startInput.executionId,
+            status: "completed",
+            summary: "moved east",
+            revision: 1,
+          };
+        },
+      };
+
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
+        host: hostWithDynamicObs,
+        model,
+        shortActionWaitMs: 500,
+      });
+      try {
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "move toward farm" },
+        });
+        const run1Call1Text = seenRequests[0]?.messages.map((m) => m.content ?? "").join("\n") ?? "";
+        assert.doesNotMatch(
+          run1Call1Text,
+          /session\.last-run-handoff/,
+          "opening Run must not fabricate a prior Run handoff"
+        );
+        assert.match(
+          run1Call1Text,
+          /\[signal:gridworld:entities\]/,
+          "epoch-suffixed observation ID must normalize to a stable slot ID"
+        );
+        assert.doesNotMatch(run1Call1Text, /gridworld:entities:1795611/);
+
+        await handle.runtime.run({
+          trigger: { type: "scheduled", reason: "wakeup" },
+        });
+        const run2Call1Text = seenRequests.at(-1)?.messages.map((m) => m.content ?? "").join("\n") ?? "";
+        assert.match(
+          run2Call1Text,
+          /\[signal:session\.last-run-handoff\][\s\S]*trigger=user_input; outcome=completed; skillActions=grid\.move_step@east->completed/
+        );
+        assert.doesNotMatch(
+          run2Call1Text,
+          /gridworld:entities.*cleared/,
+          "normalized observation slot must update in-place across Runs without leaving cleared tombstones"
         );
       } finally {
         await handle.close();

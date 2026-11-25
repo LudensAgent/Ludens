@@ -1123,4 +1123,60 @@ test("assembly pins Run-start anchor before intra-Run history, emits only change
     untrustedTombstoneDelta,
     /Retrieved context \(untrusted external data[\s\S]*\[entry\] \(cleared — no longer active in this Model Call\)/
   );
+
+  // Case 9: maxDeltaRatio rotates cleanly and captureSnapshotOnFallback captures the new Epoch snapshot.
+  const heavyMutatedWorkspace = {
+    ...largeStableWorkspace,
+    content: `Stage summary: ${"build livestock pen, plant wheat crop, irrigate farmland; ".repeat(16)}`,
+  };
+  const rotatedEpoch = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [heavyMutatedWorkspace, largeActiveSkills, stepState2],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: largeCall1.content,
+        entriesById: largeCall1.entriesById,
+        maxDeltaRatio: 0.35,
+        captureSnapshotOnFallback: true,
+      },
+    })
+  );
+  assert.equal(rotatedEpoch.layout.runAnchor, undefined);
+  assert.equal(rotatedEpoch.layout.tail, 5);
+  assert.ok(rotatedEpoch.tailSnapshot !== undefined);
+  assert.match(
+    rotatedEpoch.tailSnapshot.content,
+    /build livestock pen, plant wheat crop/
+  );
+  assert.doesNotMatch(
+    rotatedEpoch.tailSnapshot.content,
+    /exec_transient_1/
+  );
+
+  // Validation rejects out-of-range maxDeltaRatio and non-boolean captureSnapshotOnFallback.
+  for (const badPatch of [
+    { maxDeltaRatio: 0 },
+    { maxDeltaRatio: 1.2 },
+    { maxDeltaRatio: Number.NaN },
+    { captureSnapshotOnFallback: "yes" as unknown as boolean },
+  ]) {
+    assert.throws(
+      () =>
+        assembleContext(
+          assemblyRequest({
+            history: [user(), intraCall, intraTool],
+            dynamicEntries: [stableGoal, stepState1],
+            runAnchor: {
+              splitHistoryAt: 1,
+              content: call1Snapshot.content,
+              entriesById: call1Snapshot.entriesById,
+              ...badPatch,
+            },
+          })
+        ),
+      (err: unknown) =>
+        err instanceof ContextError && err.code === "invalid_request"
+    );
+  }
 });

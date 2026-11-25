@@ -418,7 +418,8 @@ export interface LearningEventSourceOptions {
 
 /**
  * A composition-owned P5 source for severe/escalated opportunities. The
- * normalizer emits a `deliberate_wakeup` hint with fact-only summary text.
+ * normalizer emits `deliberate_wakeup` for severe opportunities and
+ * `fast_wakeup` for escalated non-severe opportunities with fact-only text.
  */
 export function createLearningEventSource(
   options: LearningEventSourceOptions
@@ -537,7 +538,10 @@ export function createLearningEventSource(
       sourceEpoch: LEARNING_EVENT_SOURCE_EPOCH,
       sourceEventId: String(sequenceValue),
       sequence: sequenceValue,
-      handlingHint: "deliberate_wakeup",
+      handlingHint:
+        opportunity.severity === "severe"
+          ? "deliberate_wakeup"
+          : "fast_wakeup",
     };
   };
   return {

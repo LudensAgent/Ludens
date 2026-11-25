@@ -442,7 +442,10 @@ function emitLearningWakeups(
       }
       continue;
     }
-    if (delivery.delivery === "deliberate_wakeup") {
+    if (
+      delivery.delivery === "deliberate_wakeup" &&
+      delivery.opportunity.severity === "severe"
+    ) {
       const prefix = `learning:${delivery.opportunity.opportunityId}:`;
       learning.pendingDeliberatePrefixes.delete(prefix);
       learning.pendingDeliberatePrefixes.add(prefix);
@@ -589,6 +592,7 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
     },
     maxHistoryMessages: 32,
     historyRetainMessages: 10,
+    maxDynamicEntries: 16,
   },
   // Disable automatic memory recall on high-frequency fast Runs so remote
   // memory backends (e.g. Hindsight) never add multi-second latency to every
@@ -639,17 +643,35 @@ function mergeTemplate(
 export function buildSessionReasoningProfiles(
   models: AgentProfileModels
 ): ReturnType<typeof buildReasoningProfiles> {
+  const deliberateTemplate = mergeTemplate(
+    SESSION_DELIBERATE_REASONING_TEMPLATE,
+    models.deliberateTemplate
+  );
+  // When fast and deliberate point to the exact same model and no explicit fast
+  // context template is configured, align message-count watermarks so mode
+  // switches do not shift `messages[2]` (`32 <-> 80`) and invalidate the shared
+  // KV cache; fast's 24k token budget still bounds history size via hysteresis.
+  const defaultFastTemplate =
+    models.fast === models.deliberate &&
+    models.fastTemplate?.context === undefined
+      ? {
+          ...SESSION_FAST_REASONING_TEMPLATE,
+          context: {
+            ...SESSION_FAST_REASONING_TEMPLATE.context,
+            maxHistoryMessages: deliberateTemplate.context.maxHistoryMessages,
+            historyRetainMessages:
+              deliberateTemplate.context.historyRetainMessages,
+          },
+        }
+      : SESSION_FAST_REASONING_TEMPLATE;
   return buildReasoningProfiles({
     provider: models.provider.providerId,
     models: {
       fast: models.fast,
       deliberate: models.deliberate,
     },
-    fast: mergeTemplate(SESSION_FAST_REASONING_TEMPLATE, models.fastTemplate),
-    deliberate: mergeTemplate(
-      SESSION_DELIBERATE_REASONING_TEMPLATE,
-      models.deliberateTemplate
-    ),
+    fast: mergeTemplate(defaultFastTemplate, models.fastTemplate),
+    deliberate: deliberateTemplate,
   });
 }
 

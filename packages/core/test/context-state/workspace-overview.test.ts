@@ -6,6 +6,7 @@ import {
   parseAssetCounts,
   parsePosition3D,
   renderWorkingContextOverview,
+  resolveParentProject,
 } from "@ludens/core/context-state/workspace-overview.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -291,6 +292,85 @@ test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on o
 
   assert.equal(parseAssetCounts("unavailable"), undefined);
   assert.equal(parseAssetCounts(""), undefined);
+
+  assert.deepEqual(
+    parsePosition3D("{not-json} x=4, y=65, z=-12"),
+    [4, 65, -12]
+  );
+  const idArray = parseAssetCounts(
+    '[null,{"id":"wheat_seed","count":6},{"id":"   ","count":2},{"id":"bad","count":-1}]'
+  );
+  assert.equal(idArray?.get("wheat_seed"), 6);
+  const fallbackText = parseAssetCounts("{not-json}, oak_sapling x5, +3 more");
+  assert.equal(fallbackText?.get("oak_sapling"), 5);
+  const singularSReconciled = mergeWorkingContextFocus(
+    {},
+    workspaceOf({ needs: [{ resource: "wheat_seeds", quantity: 6 }] }),
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    { assetCounts: idArray }
+  );
+  assert.match(singularSReconciled.stateSummary ?? "", /wheat_seeds 6\/6 \[met\]/);
+});
+
+test("resolveParentProject returns undefined when no open project or linked parent exists and covers project header branches", async () => {
+  const emptyStore = {
+    async list() {
+      return [];
+    },
+    async get() {
+      return null;
+    },
+  } as unknown as Parameters<typeof resolveParentProject>[0];
+  assert.equal(
+    await resolveParentProject(emptyStore, "ses_1", workspaceOf({ horizon: "stage" })),
+    undefined
+  );
+  assert.equal(
+    await resolveParentProject(
+      emptyStore,
+      "ses_1",
+      workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_missing" })
+    ),
+    undefined
+  );
+  const withBgProject = mergeWorkingContextFocus(
+    {},
+    workspaceOf({ horizon: "stage", resumeWorkspaceId: "ws_prev" }),
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    {
+      parentProject: workspaceOf({
+        workspaceId: "ws_proj",
+        horizon: "project",
+        goal: "Establish farm",
+        milestones: Array.from({ length: 6 }, (_, i) => ({
+          id: `m_${i + 1}`,
+          title: `M${i + 1}`,
+          status: i === 0 ? ("done" as const) : ("pending" as const),
+          updatedAt: 1,
+        })),
+      }),
+    }
+  );
+  assert.match(withBgProject.stateSummary ?? "", /Long-horizon project \(background\) ws_proj.*Establish farm \(milestones 1\/6 done\)/);
+  const withLinkedProject = mergeWorkingContextFocus(
+    {},
+    workspaceOf({ horizon: "stage", parentWorkspaceId: "ws_proj" }),
+    DEFAULT_WORKING_CONTEXT_LIMITS,
+    {
+      parentProject: workspaceOf({
+        workspaceId: "ws_proj",
+        horizon: "project",
+        goal: "Establish farm",
+        milestones: Array.from({ length: 6 }, (_, i) => ({
+          id: `m_${i + 1}`,
+          title: `M${i + 1}`,
+          status: "pending" as const,
+          updatedAt: 1,
+        })),
+      }),
+    }
+  );
+  assert.match(withLinkedProject.stateSummary ?? "", /Long-horizon project ws_proj.*Establish farm.*\(\+1 more\)/s);
 });
 
 test("reconciles declared needs and annotates anchor distances when runtime facts are provided", () => {
@@ -451,6 +531,146 @@ test("emits factual planning scope note only when active workspace is a multi-mi
       assert.doesNotMatch(overview, /with no focused stage child/, label);
     } else {
       assert.doesNotMatch(overview, /Planning scope fact:/, label);
+    }
+  }
+});
+
+test("prioritizes unfinished checklist items and milestones over earlier completed ones when exceeding display caps", () => {
+  const checklistCases: readonly {
+    readonly label: string;
+    readonly checklist: NonNullable<WorkingContext["checklist"]>;
+    readonly milestones?: NonNullable<WorkingContext["milestones"]>;
+    readonly expectedPresent: readonly RegExp[];
+    readonly expectedAbsent: readonly RegExp[];
+  }[] = [
+    {
+      label: "10 done + 5 unfinished checklist items surfaces all 5 unfinished and summarizes 5 earlier completed",
+      checklist: [
+        ...Array.from({ length: 10 }, (_, i) => ({
+          id: `chk_${i + 1}`,
+          text: `Completed step ${i + 1}`,
+          status: "done" as const,
+          updatedAt: i + 1,
+        })),
+        { id: "chk_11", text: "Find sheep and cows", status: "pending" as const, updatedAt: 11 },
+        { id: "chk_12", text: "Plant wheat near water", status: "blocked" as const, note: "need hoe", updatedAt: 12 },
+        { id: "chk_13", text: "Fence animal pen", status: "pending" as const, updatedAt: 13 },
+        { id: "chk_14", text: "Light farm perimeter", status: "pending" as const, updatedAt: 14 },
+        { id: "chk_15", text: "Harvest first crop", status: "pending" as const, updatedAt: 15 },
+      ],
+      expectedPresent: [
+        /Checklist \(10\/15 done\):/,
+        /- \[x\] \.\.\. 5 earlier completed checklist items/,
+        /- \[x\] chk_6: Completed step 6/,
+        /- \[x\] chk_10: Completed step 10/,
+        /- \[ \] chk_11: Find sheep and cows/,
+        /- \[!\] chk_12: Plant wheat near water \(need hoe\)/,
+        /- \[ \] chk_15: Harvest first crop/,
+      ],
+      expectedAbsent: [
+        /chk_1: Completed step 1/,
+        /chk_5: Completed step 5/,
+        /more checklist items/,
+      ],
+    },
+    {
+      label: "1 done + 10 unfinished uses singular earlier-completed summary",
+      checklist: [
+        { id: "chk_1", text: "Done first", status: "done" as const, updatedAt: 1 },
+        ...Array.from({ length: 10 }, (_, i) => ({
+          id: `chk_${i + 2}`,
+          text: `Open step ${i + 2}`,
+          status: "pending" as const,
+          updatedAt: i + 2,
+        })),
+      ],
+      expectedPresent: [
+        /- \[x\] \.\.\. 1 earlier completed checklist item$/m,
+        /- \[ \] chk_2: Open step 2/,
+        /- \[ \] chk_11: Open step 11/,
+      ],
+      expectedAbsent: [/chk_1: Done first/, /more checklist items/],
+    },
+    {
+      label: "3 done + 12 unfinished shows first 10 unfinished plus trailing unfinished overflow count",
+      checklist: [
+        ...Array.from({ length: 3 }, (_, i) => ({
+          id: `chk_${i + 1}`,
+          text: `Done ${i + 1}`,
+          status: "done" as const,
+          updatedAt: i + 1,
+        })),
+        ...Array.from({ length: 12 }, (_, i) => ({
+          id: `chk_${i + 4}`,
+          text: `Pending ${i + 4}`,
+          status: "pending" as const,
+          updatedAt: i + 4,
+        })),
+      ],
+      expectedPresent: [
+        /- \[x\] \.\.\. 3 earlier completed checklist items/,
+        /- \[ \] chk_4: Pending 4/,
+        /- \[ \] chk_13: Pending 13/,
+        /- \.\.\. 2 more checklist items/,
+      ],
+      expectedAbsent: [/chk_1: Done 1/, /chk_14: Pending 14/],
+    },
+    {
+      label: "milestones >8 prioritize active and pending milestones over earlier done ones",
+      checklist: [],
+      milestones: [
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: `ms_${i + 1}`,
+          title: `Finished milestone ${i + 1}`,
+          status: "done" as const,
+          updatedAt: i + 1,
+        })),
+        { id: "ms_9", title: "Build surface farm", status: "active" as const, updatedAt: 9 },
+        { id: "ms_10", title: "Breed livestock", status: "deferred" as const, updatedAt: 10 },
+      ],
+      expectedPresent: [
+        /Milestones \(8\/10 done\):/,
+        /- \[x\] \.\.\. 2 earlier completed milestones/,
+        /- \[x\] ms_3: Finished milestone 3/,
+        /- \[>\] ms_9: Build surface farm/,
+        /- \[~\] ms_10: Breed livestock/,
+      ],
+      expectedAbsent: [/ms_1: Finished milestone 1/, /ms_2: Finished milestone 2/, /more milestones/],
+    },
+    {
+      label: "1 done + 8 pending milestones uses singular earlier-completed milestone line and trailing overflow when >8 unfinished",
+      checklist: [],
+      milestones: [
+        { id: "ms_1", title: "Bootstrapped", status: "done" as const, updatedAt: 1 },
+        ...Array.from({ length: 9 }, (_, i) => ({
+          id: `ms_${i + 2}`,
+          title: `Open milestone ${i + 2}`,
+          status: "pending" as const,
+          updatedAt: i + 2,
+        })),
+      ],
+      expectedPresent: [
+        /- \[x\] \.\.\. 1 earlier completed milestone$/m,
+        /- \[ \] ms_2: Open milestone 2/,
+        /- \[ \] ms_9: Open milestone 9/,
+        /- \.\.\. 1 more milestones/,
+      ],
+      expectedAbsent: [/ms_1: Bootstrapped/, /ms_10: Open milestone 10/],
+    },
+  ];
+
+  for (const row of checklistCases) {
+    const rendered = renderWorkingContextOverview(
+      workspaceOf({
+        checklist: row.checklist,
+        ...(row.milestones === undefined ? {} : { milestones: row.milestones }),
+      })
+    );
+    for (const pattern of row.expectedPresent) {
+      assert.match(rendered, pattern, `${row.label} (missing ${pattern})`);
+    }
+    for (const pattern of row.expectedAbsent) {
+      assert.doesNotMatch(rendered, pattern, `${row.label} (unexpected ${pattern})`);
     }
   }
 });

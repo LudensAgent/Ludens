@@ -580,6 +580,66 @@ function extractFailureReasonCode(summary: string): string {
   return "failed";
 }
 
+const TRAILING_OBSERVATION_EPOCH_RE = /:\d{10,}$/;
+
+/**
+ * Strips trailing epoch-millisecond suffixes (`:<10+ digits>`) from adapter
+ * run-observation IDs when the stripped base ID is unique within the current
+ * batch, keeping `<runtime_context>` slot IDs stable across calls instead of
+ * churning timestamped tombstones.
+ */
+export function normalizeRunObservationIds<T extends { readonly id: string }>(
+  observations: readonly T[]
+): readonly T[] {
+  const slotCounts = new Map<string, number>();
+  let hasStrippable = false;
+  for (const observation of observations) {
+    const baseId = observation.id.replace(TRAILING_OBSERVATION_EPOCH_RE, "");
+    const targetId = baseId.length > 0 ? baseId : observation.id;
+    if (targetId !== observation.id) {
+      hasStrippable = true;
+    }
+    slotCounts.set(targetId, (slotCounts.get(targetId) ?? 0) + 1);
+  }
+  if (!hasStrippable) {
+    return observations;
+  }
+  return observations.map((observation) => {
+    const baseId = observation.id.replace(TRAILING_OBSERVATION_EPOCH_RE, "");
+    return baseId !== observation.id &&
+      baseId.length > 0 &&
+      slotCounts.get(baseId) === 1
+      ? { ...observation, id: baseId }
+      : observation;
+  });
+}
+
+function describeTriggerForHandoff(trigger: {
+  readonly type: string;
+  readonly reason?: unknown;
+  readonly event?: unknown;
+  readonly externalExecutionId?: unknown;
+}): string {
+  switch (trigger.type) {
+    case "scheduled":
+      return typeof trigger.reason === "string" && trigger.reason.length > 0
+        ? `scheduled:${trigger.reason}`
+        : "scheduled";
+    case "game_event":
+      return typeof trigger.event === "string" && trigger.event.length > 0
+        ? `game_event:${trigger.event}`
+        : "game_event";
+    case "execution_completed":
+    case "execution_failed":
+      return typeof trigger.externalExecutionId === "string" &&
+        trigger.externalExecutionId.length > 0
+        ? `${trigger.type}:${trigger.externalExecutionId}`
+        : trigger.type;
+    default:
+      return trigger.type;
+  }
+}
+
 export interface ExecutionRepetitionSample {
   readonly skillId: string;
   readonly targetKey?: string;
@@ -679,7 +739,7 @@ export function createExecutionRepetitionTracker(
         id: "session.repetition-facts",
         kind: "observation",
         source: "runtime",
-        summary: `${parts.join("; ")}. Repeated attempts may not be advancing; reconsider current approach.`,
+        summary: `${parts.join("; ")}. Factual execution telemetry only; verify preconditions or failure reasons if retrying identical inputs.`,
         createdAt: samples[samples.length - 1]?.at ?? now,
       };
     },
@@ -1134,6 +1194,76 @@ export async function createSessionRuntime(
     clock,
   });
   const repetitionTracker = createExecutionRepetitionTracker();
+  interface RunActionSample {
+    readonly executionId: string;
+    readonly skillId: string;
+    readonly targetKey?: string;
+    status: string;
+    reason?: string;
+  }
+  let activeRunTrace:
+    | {
+        runId: string;
+        readonly trigger: string;
+        readonly actions: RunActionSample[];
+      }
+    | undefined;
+  let lastRunHandoff:
+    | {
+        readonly runId: string;
+        readonly trigger: string;
+        readonly status: string;
+        readonly actions: readonly RunActionSample[];
+        readonly endedAt: number;
+      }
+    | undefined;
+  const beginRunHandoffTrace = (
+    runId: string,
+    trigger: {
+      readonly type: string;
+      readonly reason?: unknown;
+      readonly event?: unknown;
+      readonly externalExecutionId?: unknown;
+    }
+  ): void => {
+    activeRunTrace = {
+      runId,
+      trigger: describeTriggerForHandoff(trigger),
+      actions: [],
+    };
+  };
+  const discardRunActionSample = (executionId: string): void => {
+    if (activeRunTrace === undefined) return;
+    const idx = activeRunTrace.actions.findIndex(
+      (item) => item.executionId === executionId
+    );
+    if (idx >= 0) {
+      activeRunTrace.actions.splice(idx, 1);
+    }
+  };
+  const finishRunHandoffTrace = (
+    runId: string,
+    status: string,
+    endedAt: number,
+    fallbackTrigger: {
+      readonly type: string;
+      readonly reason?: unknown;
+      readonly event?: unknown;
+      readonly externalExecutionId?: unknown;
+    }
+  ): void => {
+    const matched = activeRunTrace?.runId === runId ? activeRunTrace : undefined;
+    lastRunHandoff = {
+      runId,
+      trigger: matched?.trigger ?? describeTriggerForHandoff(fallbackTrigger),
+      status,
+      actions: (matched?.actions ?? []).slice(-3).map((item) => ({ ...item })),
+      endedAt,
+    };
+    if (matched !== undefined) {
+      activeRunTrace = undefined;
+    }
+  };
   const registerActiveExecMeta = (
     executionId: string,
     meta: { readonly skillId: string; readonly targetKey?: string }
@@ -1143,6 +1273,17 @@ export async function createSessionRuntime(
       if (oldest !== undefined) activeExecMeta.delete(oldest);
     }
     activeExecMeta.set(executionId, meta);
+    if (activeRunTrace !== undefined) {
+      if (activeRunTrace.actions.length >= 8) {
+        activeRunTrace.actions.shift();
+      }
+      activeRunTrace.actions.push({
+        executionId,
+        skillId: meta.skillId,
+        ...(meta.targetKey === undefined ? {} : { targetKey: meta.targetKey }),
+        status: "running",
+      });
+    }
   };
   const consumeTerminalExecMeta = (
     executionId: string,
@@ -1158,9 +1299,26 @@ export async function createSessionRuntime(
     ) {
       return;
     }
+    const failureReason =
+      status === "failed" ? extractFailureReasonCode(summary) : undefined;
     if (runningSkill?.executionId === executionId) {
       runningSkill = undefined;
     }
+    const updateActionList = (
+      items: readonly RunActionSample[] | undefined
+    ): void => {
+      if (items === undefined) return;
+      for (const item of items) {
+        if (item.executionId === executionId) {
+          item.status = status;
+          if (failureReason !== undefined) {
+            item.reason = failureReason;
+          }
+        }
+      }
+    };
+    updateActionList(activeRunTrace?.actions);
+    updateActionList(lastRunHandoff?.actions);
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
@@ -1168,9 +1326,7 @@ export async function createSessionRuntime(
       skillId: meta.skillId,
       ...(meta.targetKey === undefined ? {} : { targetKey: meta.targetKey }),
       status,
-      ...(status === "failed"
-        ? { reason: extractFailureReasonCode(summary) }
-        : {}),
+      ...(failureReason === undefined ? {} : { reason: failureReason }),
       at,
     });
   };
@@ -1201,10 +1357,12 @@ export async function createSessionRuntime(
         reply = await rawExecutionPort.start(request, signal);
       } catch (error) {
         activeExecMeta.delete(request.executionId);
+        discardRunActionSample(request.executionId);
         throw error;
       }
       if (reply.kind === "rejected") {
         activeExecMeta.delete(request.executionId);
+        discardRunActionSample(request.executionId);
         if (
           input.skillMetrics !== undefined &&
           material !== null &&
@@ -1512,14 +1670,16 @@ export async function createSessionRuntime(
         const out: ContextSignal[] =
           readRunObservations === undefined
             ? []
-            : readRunObservations().map((observation) => ({
-                id: observation.id,
-                kind: "observation" as const,
-                summary: observation.summary,
-                source:
-                  observation.source ?? input.module.descriptor.adapterId,
-                createdAt: observation.observedAt,
-              }));
+            : normalizeRunObservationIds(readRunObservations()).map(
+                (observation) => ({
+                  id: observation.id,
+                  kind: "observation" as const,
+                  summary: observation.summary,
+                  source:
+                    observation.source ?? input.module.descriptor.adapterId,
+                  createdAt: observation.observedAt,
+                })
+              );
         const inFlight = input.getActiveContinuation?.() ??
           (input.getActiveExecution === undefined ? undefined : runningSkill);
         if (inFlight !== undefined) {
@@ -1529,6 +1689,24 @@ export async function createSessionRuntime(
             source: "execution",
             summary: `Execution ${inFlight.executionId} (${inFlight.skillLabel}) is running. skill__execute is busy until completion. You can end the turn for automatic notification.${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
             createdAt: clock(),
+          });
+        }
+        if (lastRunHandoff !== undefined) {
+          const actionsSummary =
+            lastRunHandoff.actions.length === 0
+              ? "none"
+              : lastRunHandoff.actions
+                  .map(
+                    (item) =>
+                      `${item.skillId}${item.targetKey === undefined ? "" : `@${item.targetKey}`}->${item.status}${item.reason === undefined ? "" : `:${item.reason}`}`
+                  )
+                  .join(", ");
+          out.push({
+            id: "session.last-run-handoff",
+            kind: "observation" as const,
+            summary: `Previous Run handoff (factual continuity only — not a mandatory goal): trigger=${lastRunHandoff.trigger}; outcome=${lastRunHandoff.status}; skillActions=${actionsSummary}`,
+            source: "runtime",
+            createdAt: lastRunHandoff.endedAt,
           });
         }
         const progression = readProgression?.();
@@ -1668,18 +1846,28 @@ export async function createSessionRuntime(
         ...(input.additionalSources?.(context) ?? []),
       ],
       wakeupDelivery: input.stores.wakeupDelivery,
-      onWakeupRunAccepted: (observation) =>
+      onWakeupRunAccepted: (observation) => {
+        beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",
           at: clock(),
           payload: observation,
-        }),
-      onWakeupRunFinished: (observation) =>
+        });
+      },
+      onWakeupRunFinished: (observation) => {
+        finishRunHandoffTrace(
+          observation.runId,
+          observation.result?.status ??
+            (observation.error !== undefined ? "failed" : "completed"),
+          clock(),
+          observation.trigger
+        );
         observer.push({
           kind: "wakeup_run_finished",
           at: clock(),
           payload: observation,
-        }),
+        });
+      },
       onEventDiagnostic: (diagnostic) =>
         observer.push({
           kind: "event_diagnostic",
@@ -2156,11 +2344,13 @@ export async function createSessionRuntime(
         });
       } catch (error) {
         activeExecMeta.delete(executionId);
+        discardRunActionSample(executionId);
         queuedExecSource.delete(executionId);
         throw error;
       }
       if (outcome.kind === "rejected") {
         activeExecMeta.delete(executionId);
+        discardRunActionSample(executionId);
         queuedExecSource.delete(executionId);
         if (
           input.skillMetrics !== undefined &&
@@ -2239,8 +2429,42 @@ export async function createSessionRuntime(
         }
       }
     });
+    const runtimeFacade: typeof runtimeInstance = {
+      ...runtimeInstance,
+      async run(runInput) {
+        let acceptedRunId: string | undefined;
+        const callerOnAccepted = runInput.onAccepted;
+        try {
+          const result = await runtimeInstance.run({
+            ...runInput,
+            onAccepted: async (accepted) => {
+              acceptedRunId = accepted.runId;
+              beginRunHandoffTrace(accepted.runId, runInput.trigger);
+              await callerOnAccepted?.(accepted);
+            },
+          });
+          finishRunHandoffTrace(
+            result.runId,
+            result.status,
+            clock(),
+            runInput.trigger
+          );
+          return result;
+        } catch (error) {
+          if (acceptedRunId !== undefined) {
+            finishRunHandoffTrace(
+              acceptedRunId,
+              "failed",
+              clock(),
+              runInput.trigger
+            );
+          }
+          throw error;
+        }
+      },
+    };
     return {
-      runtime: runtimeInstance,
+      runtime: runtimeFacade,
       sessionId,
       observer: observer.observer,
       record: (event) => observer.push(event),

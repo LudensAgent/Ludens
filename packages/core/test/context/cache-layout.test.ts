@@ -1074,6 +1074,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
     // Also verify empty pre-Run history (splitHistoryAt === 0) + empty-tail retry cleanup.
     const bareRun = await createHarness(undefined, []);
     try {
+      const bareFocus = `Autonomous run workspace: ${"gather resources, check perimeter, maintain torches; ".repeat(8)}`;
       const bareStep1 = await bareRun.engine.buildRequest({
         sessionId: bareRun.session.id,
         turnId: "turn_bare",
@@ -1082,7 +1083,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
         model: "fake-model",
         profile,
         trigger: { type: "scheduled", reason: "tick" },
-        focus: { stateSummary: "Autonomous run workspace." },
+        focus: { stateSummary: bareFocus },
       });
       const bareCall1Tail = bareStep1.request.messages.at(-1)?.content ?? "";
       await bareRun.manager.appendMessages(bareRun.session.id, [
@@ -1110,12 +1111,37 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
         model: "fake-model",
         profile,
         trigger: { type: "scheduled", reason: "tick" },
-        focus: { stateSummary: "Autonomous run workspace." },
+        focus: { stateSummary: bareFocus },
       });
       assert.equal(bareStep2.request.messages[2]?.content, bareCall1Tail);
       assert.equal(
         bareStep2.trace.cache?.cacheablePrefixTokens,
         bareStep1.trace.cache?.totalTokens
+      );
+      await bareRun.manager.appendMessages(bareRun.session.id, [
+        {
+          id: "msg_bare_a2",
+          role: "assistant",
+          content: "done step",
+          createdAt: 3,
+          metadata: { runId: "run_bare" },
+        },
+      ]);
+      const bareNextRun = await bareRun.engine.buildRequest({
+        sessionId: bareRun.session.id,
+        turnId: "turn_bare_2",
+        runId: "run_bare_2",
+        modelCallId: "mcall_bare_2_1",
+        model: "fake-model",
+        profile,
+        trigger: { type: "scheduled", reason: "wakeup" },
+        focus: { stateSummary: bareFocus },
+      });
+      assert.equal(bareNextRun.request.messages[2]?.content, bareCall1Tail);
+      assert.equal(
+        bareNextRun.trace.cache?.cacheablePrefixTokens,
+        bareStep2.trace.cache?.totalTokens,
+        "empty-pre-history Epoch anchor stays pinned across consecutive autonomous Runs"
       );
 
       // Retrying a new Run's Call 1 when dynamicEntries becomes empty clears any prior snapshot
@@ -1206,5 +1232,363 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
     }
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("Session Epoch Anchor preserves prefix across Runs, keeps recalled memories warm on fast Runs, and rotates when delta exceeds 65%", async () => {
+  const base = await createInMemoryHarness();
+  let memorySearchCalls = 0;
+  let memorySummary = "Remembered sheep flock at (-120, 68, 45) and river farmland at (-98, 63, 30).";
+  try {
+    const session = await base.manager.create("world_epoch_continuity");
+    await base.manager.appendMessages(session.id, [
+      {
+        ...user("msg_epoch_u0", "establish surface farm and animal pen"),
+        metadata: { turnId: "turn_A", runId: "run_A", source: "user" },
+      },
+    ]);
+    let nextCtx = 0;
+    const engine = createContextEngine({
+      sessions: base.manager,
+      prompts: {
+        systemPrompt: () => "Stable system identity.",
+        runtimeInstructions: () => "Stable runtime instructions.",
+      },
+      ports: {
+        memory: {
+          async search() {
+            memorySearchCalls += 1;
+            return {
+              entries: [
+                {
+                  id: "memory:farm_notes",
+                  type: "memory",
+                  source: "memory",
+                  sourceId: "doc_farm_notes",
+                  title: "Farm Notes",
+                  content: memorySummary,
+                  createdAt: 5,
+                  provenance: "source",
+                  freshness: "recent",
+                  references: ["doc_farm_notes"],
+                },
+              ],
+              references: [
+                {
+                  id: "ref_farm_notes",
+                  source: "knowledge",
+                  documentId: "doc_farm_notes",
+                  contentHash: "hash_farm_notes",
+                  title: "Farm Notes",
+                },
+              ],
+            };
+          },
+        },
+      },
+      tokenEstimator: estimator,
+      validateModelRequest,
+      clock: () => 100,
+      generateMessageId: (prefix) => `${prefix}_ep_${++nextCtx}`,
+    });
+
+    const longStableWorkspace =
+      `Workspace ws_farm (revision 4, open): ${"Fence livestock pen near (-120,68,45), craft wooden hoe, plant 24 wheat seeds by river, light corners with torches. ".repeat(6)}`;
+    const baseSignals = (pos: string) => [
+      {
+        id: "session.state-snapshot",
+        kind: "observation" as const,
+        summary: `position: ${pos} | inventory: oak_fence x24, wheat_seeds x16`,
+        createdAt: 10,
+      },
+      {
+        id: "session.active-skill-handles",
+        kind: "observation" as const,
+        summary: `Active skills: ${"move.travel_to, block.place, block.till, entity.lure, craft.recipe, ".repeat(5)}`,
+        createdAt: 10,
+      },
+    ];
+
+    // Run A (deliberate, user_input with metadata.runId="run_A" already on msg_epoch_u0):
+    // Verify a discarded Call-1 retry overwrites cleanly and Call 1 still captures Epoch_1 + warm memories.
+    await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_A",
+      runId: "run_A",
+      modelCallId: "mcall_A1_discarded",
+      model: "shared-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "user_input", content: "establish surface farm and animal pen" },
+      focus: { stateSummary: "Stale discarded Call 1 focus." },
+      signals: [],
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    const runA1 = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_A",
+      runId: "run_A",
+      modelCallId: "mcall_A1",
+      model: "shared-model",
+      profile: { ...profile, mode: "deliberate", retrieval: "full" },
+      trigger: { type: "user_input", content: "establish surface farm and animal pen" },
+      focus: { stateSummary: longStableWorkspace },
+      signals: baseSignals("-100,64,32"),
+      retrievalPlan: { sources: ["memory"], query: "farm sheep" },
+      tools: [tool],
+    });
+    assert.equal(memorySearchCalls, 1);
+    assert.equal(runA1.trace.retrievalSnapshotStatus, "fresh");
+    assert.ok(runA1.selectedEntryIds.includes("memory:farm_notes"));
+    assert.equal(runA1.documentRefs.some((r) => r.documentId === "doc_farm_notes"), true);
+    const epoch1AnchorText = runA1.request.messages.at(-1)?.content ?? "";
+    assert.match(epoch1AnchorText, /Remembered sheep flock/);
+
+    // Run A appends tool turn + final assistant text.
+    await base.manager.appendMessages(session.id, [
+      {
+        id: "msg_A_asst1",
+        role: "assistant",
+        createdAt: 11,
+        toolCalls: [{ id: "tc_A1", name: "inspect", arguments: {} }],
+        metadata: { turnId: "turn_A", runId: "run_A" },
+      },
+      {
+        id: "msg_A_tool1",
+        role: "tool",
+        toolCallId: "tc_A1",
+        content: "inspected river bank",
+        createdAt: 12,
+        metadata: { turnId: "turn_A", runId: "run_A" },
+      },
+      {
+        id: "msg_A_asst2",
+        role: "assistant",
+        content: "Heading to sheep flock next.",
+        createdAt: 13,
+        metadata: { turnId: "turn_A", runId: "run_A" },
+      },
+    ]);
+
+    // Run B (fast, retrievalPlan: { sources: [] }) Call 1:
+    // 1) Zero memory port calls; 2) memory:farm_notes stays warm in Epoch_1 anchor (no cleared tombstone);
+    // 3) Epoch_1 stays pinned at messages[3] so 100% of Run A's history stays inside the KV-cached prefix!
+    const runB1 = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_B",
+      runId: "run_B",
+      modelCallId: "mcall_B1",
+      model: "shared-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "scheduled", reason: "wakeup" },
+      focus: { stateSummary: longStableWorkspace },
+      signals: baseSignals("-108,65,38"),
+      reasoning: { enabled: false },
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    assert.equal(memorySearchCalls, 1, "fast Run with { sources: [] } must not query external memory");
+    assert.equal(runB1.trace.retrievalSnapshotStatus, undefined);
+    assert.ok(runB1.selectedEntryIds.includes("memory:farm_notes"));
+    assert.equal(runB1.documentRefs.some((r) => r.documentId === "doc_farm_notes"), true);
+    assert.equal(runB1.request.messages[3]?.content, epoch1AnchorText);
+    assert.equal(
+      runB1.trace.cache?.cacheablePrefixTokens,
+      runA1.trace.cache?.totalTokens,
+      "Run B Call 1 reuses 100% of Run A Call 1 (including Epoch_1 anchor)"
+    );
+    const runB1Delta = runB1.request.messages.at(-1)?.content ?? "";
+    assert.match(runB1Delta, /-108,65,38/);
+    assert.doesNotMatch(runB1Delta, /farm_notes.*cleared/);
+    assert.doesNotMatch(runB1Delta, /Remembered sheep flock/);
+
+    // Run B Step 2: appends tool turn in Run B -> Run A's entire history + Epoch_1 are now in cached prefix!
+    await base.manager.appendMessages(session.id, [
+      {
+        id: "msg_B_asst1",
+        role: "assistant",
+        createdAt: 20,
+        toolCalls: [{ id: "tc_B1", name: "inspect", arguments: {} }],
+        metadata: { turnId: "turn_B", runId: "run_B" },
+      },
+      {
+        id: "msg_B_tool1",
+        role: "tool",
+        toolCallId: "tc_B1",
+        content: "reached (-120,68,45)",
+        createdAt: 21,
+        metadata: { turnId: "turn_B", runId: "run_B" },
+      },
+    ]);
+    const runB2 = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_B",
+      runId: "run_B",
+      modelCallId: "mcall_B2",
+      model: "shared-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "scheduled", reason: "wakeup" },
+      focus: { stateSummary: longStableWorkspace },
+      signals: baseSignals("-120,68,45"),
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    const runB1PrefixWithoutTail =
+      (runB1.trace.cache?.totalTokens ?? 0) -
+      estimator.estimateMessage(runB1.request.messages.at(-1)!);
+    assert.equal(
+      runB2.trace.cache?.cacheablePrefixTokens,
+      runB1PrefixWithoutTail,
+      "Run B Step 2 hits 100% of system + Epoch_1 + Run A history"
+    );
+
+    await base.manager.appendMessages(session.id, [
+      {
+        id: "msg_B_asst2",
+        role: "assistant",
+        content: "Sheep enclosed.",
+        createdAt: 22,
+        metadata: { turnId: "turn_B", runId: "run_B" },
+      },
+    ]);
+
+    // Run C (user_input with metadata.runId="run_C" pre-appended, fresh retrieval while keeping Epoch_1 pinned)
+    // updates warm memories for Run D (fast).
+    await base.manager.appendMessages(session.id, [
+      {
+        ...user("msg_C_u0", "now irrigate wheat plot"),
+        metadata: { turnId: "turn_C", runId: "run_C", source: "user" },
+      },
+    ]);
+    memorySummary = "Remembered sheep enclosed at (-120, 68, 45); next irrigate wheat plot.";
+    const runC1 = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_C",
+      runId: "run_C",
+      modelCallId: "mcall_C1",
+      model: "shared-model",
+      profile: { ...profile, mode: "deliberate", retrieval: "full" },
+      trigger: { type: "user_input", content: "now irrigate wheat plot" },
+      focus: { stateSummary: longStableWorkspace },
+      signals: baseSignals("-120,68,45"),
+      retrievalPlan: { sources: ["memory"], query: "wheat plot" },
+      tools: [tool],
+    });
+    assert.equal(memorySearchCalls, 2);
+    assert.equal(runC1.request.messages[3]?.content, epoch1AnchorText);
+    assert.match(runC1.request.messages.at(-1)?.content ?? "", /next irrigate wheat plot/);
+
+    await base.manager.appendMessages(session.id, [
+      {
+        id: "msg_C_asst1",
+        role: "assistant",
+        content: "Moving to river plot.",
+        createdAt: 25,
+        metadata: { turnId: "turn_C", runId: "run_C" },
+      },
+    ]);
+
+    // Run D (fast) sees Run C's updated memory AND rotates cleanly to Epoch_2 when >65% of tail changed!
+    const completelyNewStageWorkspace =
+      `Workspace ws_stage_2 (revision 1, open): ${"Irrigate 9x9 riverbank plot at (-98,63,30), till hydrated soil, plant 16 wheat seeds, add scarecrow torches. ".repeat(6)}`;
+    const mutatedSignals = [
+      {
+        id: "session.state-snapshot",
+        kind: "observation" as const,
+        summary: "position: -98,63,30 | inventory: stone_hoe x1, wheat_seeds x16, bucket x1",
+        createdAt: 30,
+      },
+      {
+        id: "session.active-skill-handles",
+        kind: "observation" as const,
+        summary: `Active skills: ${"water.collect, water.place, block.till, crop.plant, torch.place, ".repeat(5)}`,
+        createdAt: 30,
+      },
+    ];
+    const runD1Rotated = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_D",
+      runId: "run_D",
+      modelCallId: "mcall_D1",
+      model: "shared-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "scheduled", reason: "wakeup" },
+      focus: { stateSummary: completelyNewStageWorkspace },
+      signals: mutatedSignals,
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    assert.equal(memorySearchCalls, 2, "Run D fast still makes 0 external retrieval calls");
+    const runD1Joined = runD1Rotated.request.messages.map((m) => m.content ?? "").join("\n");
+    assert.doesNotMatch(
+      runD1Joined,
+      /Workspace ws_farm/,
+      "exceeding 65% delta ratio rotates away from Epoch_1 cleanly"
+    );
+    assert.match(runD1Joined, /next irrigate wheat plot/);
+    const epoch2AnchorText = runD1Rotated.request.messages.at(-1)?.content ?? "";
+
+    // Run D Step 2 pins the newly rotated Epoch_2 anchor!
+    await base.manager.appendMessages(session.id, [
+      {
+        id: "msg_D_asst1",
+        role: "assistant",
+        createdAt: 31,
+        toolCalls: [{ id: "tc_D1", name: "inspect", arguments: {} }],
+        metadata: { turnId: "turn_D", runId: "run_D" },
+      },
+      {
+        id: "msg_D_tool1",
+        role: "tool",
+        toolCallId: "tc_D1",
+        content: "tilled 4 blocks",
+        createdAt: 32,
+        metadata: { turnId: "turn_D", runId: "run_D" },
+      },
+    ]);
+    const runD2 = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_D",
+      runId: "run_D",
+      modelCallId: "mcall_D2",
+      model: "shared-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "scheduled", reason: "wakeup" },
+      focus: { stateSummary: completelyNewStageWorkspace },
+      signals: mutatedSignals,
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    assert.equal(
+      runD2.trace.cache?.cacheablePrefixTokens,
+      runD1Rotated.trace.cache?.totalTokens,
+      "Step 2 after Epoch rotation reuses 100% of rotated Epoch_2 prefix"
+    );
+    assert.ok(runD2.request.messages.some((m) => m.content === epoch2AnchorText));
+
+    // Switching to a different model/reasoning cache bucket rotates cleanly on Call 1 while keeping warm memory.
+    const runE1DifferentModel = await engine.buildRequest({
+      sessionId: session.id,
+      turnId: "turn_E",
+      runId: "run_E",
+      modelCallId: "mcall_E1",
+      model: "other-provider-model",
+      profile: { ...profile, mode: "fast", retrieval: "minimal" },
+      trigger: { type: "scheduled", reason: "wakeup" },
+      focus: { stateSummary: completelyNewStageWorkspace },
+      signals: mutatedSignals,
+      retrievalPlan: { sources: [] },
+      tools: [tool],
+    });
+    assert.equal(
+      runE1DifferentModel.request.messages.filter((m) =>
+        (m.content ?? "").includes("<runtime_context>")
+      ).length,
+      1,
+      "switching model bucket starts a fresh merged Epoch anchor instead of splitting across a cold model cache"
+    );
+    assert.ok(runE1DifferentModel.selectedEntryIds.includes("memory:farm_notes"));
+  } finally {
+    await base.cleanup();
   }
 });

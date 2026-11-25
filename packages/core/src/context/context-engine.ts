@@ -93,8 +93,9 @@ import type {
  */
 const MAX_TRACKED_CACHE_SESSIONS = 64;
 const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
-const MAX_TRACKED_RUN_TAIL_SNAPSHOTS = 64;
+const MAX_TRACKED_EPOCH_ANCHORS = 64;
 const MAX_TRACKED_HISTORY_STARTS = 64;
+const MAX_EPOCH_DELTA_RATIO = 0.65;
 
 /** Inserts or promotes an entry in a bounded least-recently-used map. */
 function rememberBounded<K, V>(
@@ -111,6 +112,10 @@ function rememberBounded<K, V>(
   }
   map.delete(key);
   map.set(key, value);
+}
+
+function isPostCall1RunMessage(message: MindMessage, runId: string): boolean {
+  return message.role !== "user" && message.metadata?.runId === runId;
 }
 
 function invalidRequest(message: string): ContextError {
@@ -351,14 +356,19 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     planKey: string;
     result: ContextRetrievalResult;
   }
-  interface RunTailSnapshot {
+  interface EpochAnchorSnapshot {
+    readonly originRunId: string;
+    readonly cacheModelKey: string;
     readonly activeContextVersion: number;
+    readonly anchorFirstHistoryId?: string;
     readonly anchorAfterMessageId?: string;
     readonly content: string;
     readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+    readonly retrievedEntries: readonly ContextEntry[];
+    readonly retrievedReferences: readonly DocumentReference[];
   }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
-  const runTailSnapshots = new Map<string, RunTailSnapshot>();
+  const epochAnchors = new Map<string, EpochAnchorSnapshot>();
   const cacheFingerprints = new Map<string, ContextCacheSegments>();
   const historyStarts = new Map<string, string>();
 
@@ -558,6 +568,14 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       const hasRetrievalSources = sourceCount > 0;
       const retrievalKey = `${sessionId}\u0000${input.runId}`;
       const planKey = JSON.stringify(input.retrievalPlan ?? null);
+      const cachedEpoch = epochAnchors.get(sessionId);
+      const hasLoadedSameRunMessage =
+        active.items.some((item) =>
+          isPostCall1RunMessage(item.message, input.runId)
+        ) ||
+        tail.some((entry) => isPostCall1RunMessage(entry.message, input.runId));
+      const isSameRunRetryBeforeHistory =
+        cachedEpoch?.originRunId === input.runId && !hasLoadedSameRunMessage;
       const cachedRetrieval = hasRetrievalSources
         ? retrievalSnapshots.get(retrievalKey)
         : undefined;
@@ -569,6 +587,24 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       ) {
         retrieval = cachedRetrieval.result;
         retrievalSnapshotStatus = "reused";
+      } else if (
+        !hasRetrievalSources &&
+        input.retrievalPlan !== undefined &&
+        cachedEpoch !== undefined &&
+        !isSameRunRetryBeforeHistory &&
+        cachedEpoch.activeContextVersion === active.version &&
+        cachedEpoch.retrievedEntries.length > 0
+      ) {
+        // Explicit zero-source plans (such as fast-mode Runs) keep memories
+        // recalled earlier in the same Session Epoch warm at zero retrieval I/O
+        // cost, avoiding both memory blindness and cleared-entry tombstones.
+        retrieval = {
+          entries: cachedEpoch.retrievedEntries.map((entry) => ({ ...entry })),
+          references: [...cachedEpoch.retrievedReferences],
+          unavailableSources: [],
+          traces: [],
+        };
+        retrievalSnapshotStatus = undefined;
       } else {
         retrieval = await retriever.retrieve({
           sessionId,
@@ -644,25 +680,75 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
       let intraRunStart = selection.history.length;
       while (
         intraRunStart > 0 &&
-        selection.history[intraRunStart - 1]?.metadata?.runId === input.runId
+        isPostCall1RunMessage(
+          selection.history[intraRunStart - 1]!,
+          input.runId
+        )
       ) {
         intraRunStart -= 1;
       }
       const hasPriorSameRunMessage = selection.history
         .slice(0, intraRunStart)
-        .some((message) => message.metadata?.runId === input.runId);
-      const cachedRunTail = runTailSnapshots.get(retrievalKey);
-      const preRunLastMessageId =
-        intraRunStart === 0
-          ? undefined
-          : selection.history[intraRunStart - 1]?.id;
-      const canPinRunTail =
-        cachedRunTail !== undefined &&
+        .some((message) => isPostCall1RunMessage(message, input.runId));
+      const isCall1OfRun =
+        !hasPriorSameRunMessage && intraRunStart === selection.history.length;
+      const isSameRunCall1Retry =
+        isCall1OfRun && cachedEpoch?.originRunId === input.runId;
+      const isCrossRunBoundary =
+        isCall1OfRun &&
+        cachedEpoch !== undefined &&
+        cachedEpoch.originRunId !== input.runId;
+      let priorRunsHistoryEnd = intraRunStart;
+      while (
+        priorRunsHistoryEnd > 0 &&
+        selection.history[priorRunsHistoryEnd - 1]?.metadata?.runId ===
+          input.runId
+      ) {
+        priorRunsHistoryEnd -= 1;
+      }
+      const cacheModelKey = JSON.stringify([
+        input.model,
+        input.reasoning?.enabled ?? false,
+        input.reasoning?.effort ?? null,
+      ]);
+
+      let anchorSplitAt: number | undefined;
+      if (
+        cachedEpoch !== undefined &&
+        !isSameRunCall1Retry &&
         !hasPriorSameRunMessage &&
-        intraRunStart < selection.history.length &&
-        selection.history[intraRunStart]?.role === "assistant" &&
-        cachedRunTail.activeContextVersion === active.version &&
-        cachedRunTail.anchorAfterMessageId === preRunLastMessageId;
+        cachedEpoch.cacheModelKey === cacheModelKey &&
+        cachedEpoch.activeContextVersion === active.version
+      ) {
+        if (cachedEpoch.anchorAfterMessageId === undefined) {
+          if (
+            unreadHistory === undefined &&
+            selection.trimmedMessageIds.length === 0 &&
+            selection.history.length > 0 &&
+            selection.history[0]?.role === "assistant" &&
+            selection.history[0]?.metadata?.runId === cachedEpoch.originRunId &&
+            (!isCrossRunBoundary || priorRunsHistoryEnd >= 2)
+          ) {
+            anchorSplitAt = 0;
+          }
+        } else if (
+          selection.history[0]?.id === cachedEpoch.anchorFirstHistoryId
+        ) {
+          const anchorIndex = selection.history.findIndex(
+            (message) => message.id === cachedEpoch.anchorAfterMessageId
+          );
+          const candidateSplitAt = anchorIndex + 1;
+          if (
+            anchorIndex >= 0 &&
+            candidateSplitAt < selection.history.length &&
+            selection.history[candidateSplitAt]?.role === "assistant" &&
+            (!isCrossRunBoundary ||
+              priorRunsHistoryEnd - candidateSplitAt >= 2)
+          ) {
+            anchorSplitAt = candidateSplitAt;
+          }
+        }
+      }
 
       const assembled = assembleContext(
         {
@@ -677,12 +763,18 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(runtimeGuidance.length === 0 ? {} : { runtimeGuidance }),
           history: selection.history,
           dynamicEntries: selection.dynamicEntries,
-          ...(canPinRunTail && cachedRunTail !== undefined
+          ...(anchorSplitAt !== undefined && cachedEpoch !== undefined
             ? {
                 runAnchor: {
-                  splitHistoryAt: intraRunStart,
-                  content: cachedRunTail.content,
-                  entriesById: cachedRunTail.entriesById,
+                  splitHistoryAt: anchorSplitAt,
+                  content: cachedEpoch.content,
+                  entriesById: cachedEpoch.entriesById,
+                  ...(isCrossRunBoundary
+                    ? {
+                        maxDeltaRatio: MAX_EPOCH_DELTA_RATIO,
+                        captureSnapshotOnFallback: true,
+                      }
+                    : {}),
                 },
               }
             : {}),
@@ -993,31 +1085,54 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           MAX_TRACKED_RETRIEVAL_SNAPSHOTS
         );
       }
-      if (!hasPriorSameRunMessage && intraRunStart === selection.history.length) {
+      if (assembled.layout.runAnchor !== undefined && cachedEpoch !== undefined) {
+        rememberBounded(
+          epochAnchors,
+          sessionId,
+          hasRetrievalSources
+            ? {
+                ...cachedEpoch,
+                retrievedEntries: extraction.entries.map((entry) => ({
+                  ...entry,
+                })),
+                retrievedReferences: mergeDocumentRefs(
+                  retrieval.references,
+                  extraction.references
+                ),
+              }
+            : cachedEpoch,
+          MAX_TRACKED_EPOCH_ANCHORS
+        );
+      } else if (isCall1OfRun) {
         if (assembled.tailSnapshot !== undefined) {
           rememberBounded(
-            runTailSnapshots,
-            retrievalKey,
+            epochAnchors,
+            sessionId,
             {
+              originRunId: input.runId,
+              cacheModelKey,
               activeContextVersion: active.version,
               ...(selection.history.length === 0
                 ? {}
-                : { anchorAfterMessageId: selection.history.at(-1)!.id }),
+                : {
+                    anchorFirstHistoryId: selection.history[0]!.id,
+                    anchorAfterMessageId: selection.history.at(-1)!.id,
+                  }),
               content: assembled.tailSnapshot.content,
               entriesById: assembled.tailSnapshot.entriesById,
+              retrievedEntries: extraction.entries.map((entry) => ({
+                ...entry,
+              })),
+              retrievedReferences: mergeDocumentRefs(
+                retrieval.references,
+                extraction.references
+              ),
             },
-            MAX_TRACKED_RUN_TAIL_SNAPSHOTS
+            MAX_TRACKED_EPOCH_ANCHORS
           );
         } else {
-          runTailSnapshots.delete(retrievalKey);
+          epochAnchors.delete(sessionId);
         }
-      } else if (assembled.layout.runAnchor !== undefined && cachedRunTail !== undefined) {
-        rememberBounded(
-          runTailSnapshots,
-          retrievalKey,
-          cachedRunTail,
-          MAX_TRACKED_RUN_TAIL_SNAPSHOTS
-        );
       }
       // The token boundary is in-memory. After a restart the first build
       // recomputes it from the full candidates by trimming to the low

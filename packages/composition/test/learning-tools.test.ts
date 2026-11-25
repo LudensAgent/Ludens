@@ -322,8 +322,9 @@ describe("learning tools and delivery", () => {
     assert.equal(source.emit(notable), true);
     const notableSignal = source.normalizerFor("ses_1" as never).normalize({
       deliverable: notable,
-    }) as { urgency: string } | null;
+    }) as { urgency: string; handlingHint: string } | null;
     assert.equal(notableSignal?.urgency, "high");
+    assert.equal(notableSignal?.handlingHint, "fast_wakeup");
     const noSequence = source.normalizerFor("ses_1" as never).normalize({
       deliverable: notable,
       sequence: "not-a-number",

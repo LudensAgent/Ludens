@@ -116,6 +116,23 @@ function validateInput(
         throw invalidRequest("assembly request.runAnchor.entriesById is invalid");
       }
     }
+    if (
+      request.runAnchor.maxDeltaRatio !== undefined &&
+      (typeof request.runAnchor.maxDeltaRatio !== "number" ||
+        !Number.isFinite(request.runAnchor.maxDeltaRatio) ||
+        request.runAnchor.maxDeltaRatio <= 0 ||
+        request.runAnchor.maxDeltaRatio > 1)
+    ) {
+      throw invalidRequest("assembly request.runAnchor.maxDeltaRatio is invalid");
+    }
+    if (
+      request.runAnchor.captureSnapshotOnFallback !== undefined &&
+      typeof request.runAnchor.captureSnapshotOnFallback !== "boolean"
+    ) {
+      throw invalidRequest(
+        "assembly request.runAnchor.captureSnapshotOnFallback is invalid"
+      );
+    }
   }
   if (!Array.isArray(request.tools)) {
     throw invalidRequest("assembly request.tools is invalid");
@@ -249,7 +266,7 @@ const TAIL_OPENING =
   "This is the runtime state snapshot for this Model Call. It is not part of the conversation history.";
 const DELTA_TAIL_OPENING =
   "<runtime_context>\n" +
-  "Updated runtime context for this Model Call (supersedes matching [id] entries in the Run-start <runtime_context> above; entries marked cleared are no longer active; unchanged Run-start entries remain in effect. Not part of the conversation history.)";
+  "Updated runtime context for this Model Call (supersedes matching [id] entries in the earlier <runtime_context> snapshot above; entries marked cleared are no longer active; unchanged earlier entries remain in effect. Not part of the conversation history.)";
 const TAIL_CLOSING = "</runtime_context>";
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
@@ -491,12 +508,18 @@ export function assembleContext(
       deltaSnapshots,
       DELTA_TAIL_OPENING
     );
+    const withinDeltaRatio =
+      input.runAnchor.maxDeltaRatio === undefined ||
+      deltaContent.length === 0 ||
+      (orderedSnapshots.length > 0 &&
+        deltaContent.length <=
+          getMergedTailContent().length * input.runAnchor.maxDeltaRatio);
     const tombstonesWorthPinning =
       clearedSnapshots.length === 0 ||
       (orderedSnapshots.length > 0 &&
         deltaContent.length < getMergedTailContent().length);
 
-    if (tombstonesWorthPinning) {
+    if (withinDeltaRatio && tombstonesWorthPinning) {
       const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
       const deltaCandidate =
         deltaContent.length === 0
@@ -528,7 +551,10 @@ export function assembleContext(
     const tailContent = getMergedTailContent();
     if (tailContent.length > 0) {
       tailMessage = syntheticMessage(tailContent, "user");
-      if (input.runAnchor === undefined) {
+      if (
+        input.runAnchor === undefined ||
+        input.runAnchor.captureSnapshotOnFallback === true
+      ) {
         tailSnapshot = {
           content: tailContent,
           entriesById: currentEntriesById,
