@@ -786,5 +786,70 @@ test("state snapshot collapses consecutive identical last executions and compact
     summary,
     /- last: skill__execute unknown x3 \(latest observedAt 930\)/
   );
-  assert.equal(summary.match(/- last:/g)?.length, 1);
+  assert.equal(
+     summary.match(/- last:/g)?.length,
+    1
+  );
+});
+
+test("inventory slot coalesces duplicate qualifier-free stacks while preserving qualified items and raw runtime facts", () => {
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly raw: string;
+    readonly expected: string;
+  }> = [
+    {
+      label: "coalesces repeated stacks and keeps durability-qualified items and empty suffix",
+      raw: "iron_pickaxe x1 (240/250) [s36], stick x16 [s11], stick x1 [s16], cobblestone x10 [s19], cobblestone x64 [s39], cobblestone x62 [s44], torch x12 [s37] (2 empty, e.g. s30,s33)",
+      expected:
+        "iron_pickaxe x1 (240/250) [s36], stick x17 [s11:16,s16:1], cobblestone x136 [s19:10,s39:64,s44:62], torch x12 [s37] (2 empty, e.g. s30,s33)",
+    },
+    {
+      label: "unique stacks stay unchanged",
+      raw: "torch x12 [s37], bread x4 [s38] (34 empty, e.g. s9,s10)",
+      expected: "torch x12 [s37], bread x4 [s38] (34 empty, e.g. s9,s10)",
+    },
+    {
+      label: "single stack with comma only inside trailing empty suffix stays unchanged",
+      raw: "torch x12 [s37] (34 empty, e.g. s9,s10)",
+      expected: "torch x12 [s37] (34 empty, e.g. s9,s10)",
+    },
+    {
+      label: "oversized integer quantity stays verbatim alongside coalesced stacks",
+      raw: "stick x99999999999999999999 [s1], torch x2 [s2], torch x3 [s3]",
+      expected: "stick x99999999999999999999 [s1], torch x5 [s2:2,s3:3]",
+    },
+    {
+      label: "json and non-slot summaries stay unchanged",
+      raw: '{"wood": 5, "stone": 12}',
+      expected: '{"wood": 5, "stone": 12}',
+    },
+  ];
+
+  for (const tc of cases) {
+    const entry = fact(SELF, "inventory.slots", tc.raw, 1_000);
+    const signal = createStateSnapshotSignal({
+      declaration: { selfSubject: SELF, fields: { inventory: "inventory.slots" } },
+      facts: [entry],
+      executions: [],
+      online: true,
+      now: 2_000,
+    });
+    assert.equal(
+      signal?.summary,
+      `Runtime state snapshot (facts only; online: online).\n- inventory: ${tc.expected} (observedAt 1000)`,
+      tc.label
+    );
+  }
+
+  const multiStackEntry = fact(
+    SELF,
+    "inventory.slots",
+    "cobblestone x10 [s19], cobblestone x64 [s39] (2 empty)"
+  );
+  const runtimeFacts = extractWorkspaceRuntimeFacts([multiStackEntry], {
+    selfSubject: SELF,
+    fields: { inventory: "inventory.slots" },
+  });
+  assert.equal(runtimeFacts?.assetCounts?.get("cobblestone"), 74);
 });

@@ -24,6 +24,7 @@ import {
   type SessionSpecStore,
 } from "@ludens/composition/profiles";
 import {
+  buildSessionReasoningProfiles,
   createLearningAwareModePolicy,
   createSessionService,
   SessionServiceError,
@@ -1805,7 +1806,16 @@ describe("SessionService", () => {
             provider: { providerId: "fake" },
             fast: "fast-model",
             deliberate: "deliberate-model",
-            fastTemplate: { maxModelCalls: 3 },
+            fastTemplate: {
+              maxModelCalls: 3,
+              context: {
+                mode: "fast",
+                budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+                maxHistoryMessages: 100,
+                maxDynamicEntries: 16,
+                retrieval: "minimal",
+              },
+            },
             deliberateTemplate: { maxModelCalls: 4 },
           },
           memoryScope: "shared_across_worlds",
@@ -4610,6 +4620,63 @@ describe("SessionService", () => {
       assert.equal(decision.changed, c.expectedChanged, c.name);
       assert.equal(prefixes.size, c.expectedRemaining, c.name);
     }
+  });
+
+  it("buildSessionReasoningProfiles applies 0.30 history retain defaults and honors explicit or zero watermarks", () => {
+    const baseModels = {
+      provider: { providerId: "fake" },
+      fast: "fast-model",
+      deliberate: "deliberate-model",
+    } as const;
+
+    const defaults = buildSessionReasoningProfiles(baseModels);
+    assert.equal(defaults.fast.context.budget.maxInputTokens, 24_000);
+    assert.equal(defaults.fast.context.maxHistoryMessages, 32);
+    assert.equal(defaults.fast.context.historyRetainMessages, 10);
+    assert.deepEqual(defaults.fast.retrievalPlan?.sources, []);
+    assert.equal(defaults.deliberate.context.maxHistoryMessages, 80);
+    assert.equal(defaults.deliberate.context.historyRetainMessages, 24);
+    assert.ok((defaults.deliberate.retrievalPlan?.sources.length ?? 0) > 0);
+
+    const derived = buildSessionReasoningProfiles({
+      ...baseModels,
+      fastTemplate: {
+        context: {
+          mode: "fast",
+          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+          maxHistoryMessages: 100,
+          maxDynamicEntries: 16,
+          retrieval: "minimal",
+        },
+      },
+      deliberateTemplate: {
+        context: {
+          mode: "deliberate",
+          budget: { maxInputTokens: 64_000, maxOutputTokens: 8_000 },
+          maxHistoryMessages: 160,
+          historyRetainMessages: 60,
+          maxDynamicEntries: 24,
+          retrieval: "full",
+        },
+      },
+    });
+    assert.equal(derived.fast.context.historyRetainMessages, 30);
+    assert.equal(derived.deliberate.context.historyRetainMessages, 60);
+
+    const zeroHistory = buildSessionReasoningProfiles({
+      ...baseModels,
+      fastTemplate: {
+        context: {
+          mode: "fast",
+          budget: { maxInputTokens: 24_000, maxOutputTokens: 2_000 },
+          maxHistoryMessages: 0,
+          maxDynamicEntries: 8,
+          retrieval: "minimal",
+        },
+      },
+    });
+    assert.equal(zeroHistory.fast.context.maxHistoryMessages, 0);
+    assert.equal(zeroHistory.fast.context.historyRetainMessages, undefined);
   });
 
 });

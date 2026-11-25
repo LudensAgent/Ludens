@@ -444,18 +444,25 @@ function focusEntries(
 const MAX_TRIGGER_SUMMARY_CHARS = 1_200;
 
 /**
- * Extracts the bounded factual summary from a P5 `buildGameEventTrigger`
+ * Extracts validated `{ eventIds, summary }` from a P5 `buildGameEventTrigger`
  * metadata payload (`{ eventIds: string[], summary: string, urgency?: ... }`).
- * Arbitrary unknown payloads without `eventIds` are never serialized.
+ * Arbitrary unknown payloads without non-empty `eventIds` and `summary` are
+ * never serialized.
  */
-function readWakeupTriggerSummary(payload: unknown): string | undefined {
+function readWakeupTriggerPayload(payload: unknown):
+  | {
+      readonly eventIds: readonly string[];
+      readonly summary: string;
+    }
+  | undefined {
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
     return undefined;
   }
   const record = payload as Record<string, unknown>;
   if (
     !Array.isArray(record.eventIds) ||
-    !record.eventIds.every((id) => typeof id === "string") ||
+    record.eventIds.length === 0 ||
+    !record.eventIds.every((id) => typeof id === "string" && id.length > 0) ||
     typeof record.summary !== "string"
   ) {
     return undefined;
@@ -464,20 +471,25 @@ function readWakeupTriggerSummary(payload: unknown): string | undefined {
   if (normalized.length === 0) {
     return undefined;
   }
-  return normalized.length <= MAX_TRIGGER_SUMMARY_CHARS
-    ? normalized
-    : `${normalized.slice(0, MAX_TRIGGER_SUMMARY_CHARS - 3)}...`;
+  return {
+    eventIds: record.eventIds,
+    summary:
+      normalized.length <= MAX_TRIGGER_SUMMARY_CHARS
+        ? normalized
+        : `${normalized.slice(0, MAX_TRIGGER_SUMMARY_CHARS - 3)}...`,
+  };
 }
 
 function triggerEntry(
   trigger: MindTrigger,
-  now: number
+  now: number,
+  wakeup?: ReturnType<typeof readWakeupTriggerPayload>
 ): ContextEntry | undefined {
   switch (trigger.type) {
     case "user_input":
       return undefined;
     case "game_event": {
-      const summary = readWakeupTriggerSummary(trigger.payload);
+      const parsed = wakeup ?? readWakeupTriggerPayload(trigger.payload);
       return runtimeEntry({
         id: "trigger:event",
         type: "event",
@@ -485,8 +497,8 @@ function triggerEntry(
         title: "Game event",
         content: [
           `Game event: ${trigger.event}`,
-          summary !== undefined
-            ? `Summary: ${summary}`
+          parsed !== undefined
+            ? `Summary: ${parsed.summary}`
             : "Payload omitted: unknown payloads are not serialized into context.",
         ].join("\n"),
         createdAt: now,
@@ -668,7 +680,11 @@ export function selectContext(
     }
     focusIds.add(entry.id);
   }
-  const derivedTrigger = triggerEntry(trigger, now);
+  const wakeupPayload =
+    trigger.type === "game_event"
+      ? readWakeupTriggerPayload(trigger.payload)
+      : undefined;
+  const derivedTrigger = triggerEntry(trigger, now, wakeupPayload);
   const requiredDynamic = [
     ...focusDynamic,
     ...(derivedTrigger === undefined ? [] : [derivedTrigger]),
@@ -913,8 +929,39 @@ export function selectContext(
   const history = historyGroups.flatMap((group) => group.messages);
   const selectedGroupIds = historyGroups.map((group) => group.id);
 
+  let effectiveTrigger = derivedTrigger;
+  if (derivedTrigger !== undefined && wakeupPayload !== undefined) {
+    const historyRefs = new Set<string>();
+    for (const message of history) {
+      const refs = message.metadata?.contextRefs;
+      if (Array.isArray(refs)) {
+        for (const ref of refs) {
+          if (typeof ref === "string") {
+            historyRefs.add(ref);
+          }
+        }
+      }
+    }
+    if (
+      trigger.type === "game_event" &&
+      wakeupPayload.eventIds.every((id) => historyRefs.has(id))
+    ) {
+      const compactTrigger: ContextEntry = {
+        ...derivedTrigger,
+        content: `Game event: ${trigger.event}\nDetails: in history.`,
+      };
+      if (
+        estimateEntryTokens(compactTrigger, estimator) <
+        estimateEntryTokens(derivedTrigger, estimator)
+      ) {
+        effectiveTrigger = compactTrigger;
+      }
+    }
+  }
+
   const dynamicEntries = [
-    ...requiredDynamic,
+    ...focusDynamic,
+    ...(effectiveTrigger === undefined ? [] : [effectiveTrigger]),
     ...selectedSignals,
     ...selectedRetrieved,
   ];

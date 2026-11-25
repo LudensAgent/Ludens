@@ -105,13 +105,99 @@ function formatScalarFloat(raw: string): string | undefined {
   return Object.is(rounded, -0) ? "0" : String(rounded);
 }
 
+const QUALIFIER_FREE_STACK_RE =
+  /^([A-Za-z0-9_.: -]+?)\s+x(\d+)\s+\[([A-Za-z0-9_.:-]+)\]$/;
+const TRAILING_EMPTY_SLOTS_RE = /\s+(\(\s*\d+\s+empty\b.*\))$/i;
+
+/**
+ * Coalesces duplicate qualifier-free `<item> x<qty> [<slot>]` entries in a
+ * comma-separated inventory summary into `<item> x<total> [<slot>:<qty>,...]`,
+ * preserving order of first appearance, per-slot quantities, qualified items
+ * (such as durability annotations), and trailing capacity notes.
+ */
+function compactInventorySummary(raw: string): string {
+  if (
+    raw.startsWith("{") ||
+    raw.startsWith("[") ||
+    raw.startsWith("json ") ||
+    !raw.includes(",")
+  ) {
+    return raw;
+  }
+  const suffixMatch = TRAILING_EMPTY_SLOTS_RE.exec(raw);
+  const trailingSuffix = suffixMatch?.[0] ?? "";
+  const body =
+    suffixMatch === null ? raw : raw.slice(0, raw.length - trailingSuffix.length);
+  const segments = body.split(",");
+  if (segments.length < 2) {
+    return raw;
+  }
+
+  interface StackItem {
+    readonly label: string;
+    readonly qty: number;
+    readonly slot: string;
+    readonly rawSegment: string;
+  }
+  const grouped = new Map<string, StackItem[]>();
+  const order: Array<
+    | { readonly kind: "group"; readonly label: string }
+    | { readonly kind: "verbatim"; readonly text: string }
+  > = [];
+  let hasDuplicateStack = false;
+
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    const match = QUALIFIER_FREE_STACK_RE.exec(trimmed);
+    if (match === null) {
+      order.push({ kind: "verbatim", text: trimmed });
+      continue;
+    }
+    const label = match[1]!;
+    const qty = Number(match[2]!);
+    const slot = match[3]!;
+    if (!Number.isSafeInteger(qty) || qty < 0) {
+      order.push({ kind: "verbatim", text: trimmed });
+      continue;
+    }
+    const existing = grouped.get(label);
+    if (existing === undefined) {
+      grouped.set(label, [{ label, qty, slot, rawSegment: trimmed }]);
+      order.push({ kind: "group", label });
+    } else {
+      existing.push({ label, qty, slot, rawSegment: trimmed });
+      hasDuplicateStack = true;
+    }
+  }
+
+  if (!hasDuplicateStack) {
+    return raw;
+  }
+
+  const rendered = order.map((node) => {
+    if (node.kind === "verbatim") {
+      return node.text;
+    }
+    const stacks = grouped.get(node.label)!;
+    if (stacks.length === 1) {
+      return stacks[0]!.rawSegment;
+    }
+    const total = stacks.reduce((sum, item) => sum + item.qty, 0);
+    const slots = stacks.map((item) => `${item.slot}:${item.qty}`).join(",");
+    return `${node.label} x${total} [${slots}]`;
+  });
+
+  return `${rendered.join(", ")}${trailingSuffix}`;
+}
+
 /**
  * Compacts schema-tagged JSON 3D coordinate objects (`json <schema> {"x":..,"y":..,"z":..}`)
  * for display by rounding coordinates to 1 decimal place when the payload
- * contains exclusively finite numeric `x`, `y`, `z` fields, and rounds
- * high-precision scalar decimals (>= 3 fractional digits) to 2 decimals. Extra
- * fields or non-JSON formats stay verbatim, and the underlying `ContextEntry`
- * retains full precision for `extractWorkspaceRuntimeFacts`.
+ * contains exclusively finite numeric `x`, `y`, `z` fields, coalesces duplicate
+ * qualifier-free inventory stacks, and rounds high-precision scalar decimals
+ * (>= 3 fractional digits) to 2 decimals. Extra fields or non-JSON formats stay
+ * verbatim, and the underlying `ContextEntry` retains full precision for
+ * `extractWorkspaceRuntimeFacts`.
  */
 function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
   if (slot === "position" && raw.startsWith("json ")) {
@@ -137,6 +223,9 @@ function formatSnapshotValue(raw: string, slot?: StateSnapshotField): string {
         // Keep raw value when JSON cannot be parsed.
       }
     }
+  }
+  if (slot === "inventory") {
+    return truncateValue(compactInventorySummary(raw));
   }
   const compactScalar = formatScalarFloat(raw);
   if (compactScalar !== undefined) {

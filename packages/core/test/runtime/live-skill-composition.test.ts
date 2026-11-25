@@ -275,7 +275,7 @@ test("MindRuntime shares Session short handles across capability__list, resource
         .join("\n");
       assert.match(
         runtimeContext,
-        new RegExp(`Discovered skills in this Session[\\s\\S]*- ${LIVE_BASE_SKILL_ID} \\(ref: ${baseItem.ref}\\)`),
+        new RegExp(`Discovered skills in this Session[\\s\\S]*${LIVE_BASE_SKILL_ID} \\(ref: ${baseItem.ref}\\)`),
         "runtime context must preserve active skill->doc mapping",
       );
       assert.doesNotMatch(

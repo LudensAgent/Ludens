@@ -630,8 +630,8 @@ export function createExecutionRepetitionTracker(
         .reduce((sum, n) => sum + n, 0);
       const lowDiversityLoop =
         samples.length >= windowSize &&
-        topTwoSkillCount >= windowSize - 3 &&
-        (totalFailures >= 2 || maxSameTarget >= 2);
+        topTwoSkillCount >= windowSize - 2 &&
+        (totalFailures >= 5 || (totalFailures >= 3 && maxSameTarget >= 2));
       if (
         maxSameFailure < 3 &&
         failureCount10 < 5 &&
@@ -667,7 +667,7 @@ export function createExecutionRepetitionTracker(
         id: "session.repetition-facts",
         kind: "observation",
         source: "runtime",
-        summary: `${parts.join("; ")}. Recent repeated attempts may not be advancing; reconsider whether a different skill, multi-step sequence (skill__sequence), or approach is needed.`,
+        summary: `${parts.join("; ")}. Repeated attempts may not be advancing; reconsider current approach.`,
         createdAt: samples[samples.length - 1]?.at ?? now,
       };
     },

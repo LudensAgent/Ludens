@@ -204,6 +204,7 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
 
   const readSkill = ref("observe", "sha256:r1");
   const listedSkill = ref("move.step", "sha256:r2");
+  const secondListed = ref("block.mine", "sha256:r4");
   const listedDoc = {
     providerId: "l6-skills",
     documentId: "doc:move",
@@ -212,6 +213,7 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
   };
   handles.projectSkillRef(readSkill);
   handles.projectSkillRef(listedSkill);
+  handles.projectSkillRef(secondListed);
   handles.projectDocumentRef(listedDoc);
   handles.rememberSkillDocument(listedSkill, listedDoc);
 
@@ -220,14 +222,18 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
     id: "session.active-skill-handles",
     kind: "observation",
     summary: [
-      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
-      "- move.step (ref: doc_f00d_1)",
+      "Discovered skills in this Session (skill__execute / resource__read):",
+      "- block.mine; move.step (ref: doc_f00d_1)",
     ].join("\n"),
     source: "skill",
     createdAt: 2_000,
   });
   assert.equal(
-    activeSkillHandlesSignal(handles, 2_000, [readSkill, listedSkill]),
+    activeSkillHandlesSignal(handles, 2_000, [
+      readSkill,
+      listedSkill,
+      secondListed,
+    ]),
     undefined,
   );
   assert.equal(
@@ -242,13 +248,16 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
   // Hash collision on the same namespace/skillId@version falls back to sk_ handle.
   const altMove = ref("move.step", "sha256:r3");
   handles.projectSkillRef(altMove);
-  const collided = activeSkillHandlesSignal(handles, 2_500, [readSkill]);
+  const collided = activeSkillHandlesSignal(handles, 2_500, [
+    readSkill,
+    secondListed,
+  ]);
   assert.deepEqual(collided, {
     id: "session.active-skill-handles",
     kind: "observation",
     summary: [
-      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
-      "- game/move.step@1.0.0 -> skill: sk_f00d_3",
+      "Discovered skills in this Session (skill__execute / resource__read):",
+      "- game/move.step@1.0.0 -> skill: sk_f00d_4",
       "- game/move.step@1.0.0 -> skill: sk_f00d_2, ref: doc_f00d_1",
     ].join("\n"),
     source: "skill",
