@@ -89,6 +89,7 @@ function build(options: {
     state: SessionStateRecord,
     change: string
   ) => void | Promise<void>;
+  readonly skillReleasesByVersion?: Readonly<Record<string, readonly { readonly releaseId: string; readonly status: string; readonly publishedAt: string }[]>>;
 }) {
   const interruptCalls: string[] = [];
   const modeCalls: Array<{ mode: string; reason: string | undefined }> = [];
@@ -268,9 +269,12 @@ function build(options: {
       async listAuthorized() {
         return options.skillSummaries ?? [];
       },
-      async getExact() {
+      async getExact(ref: { readonly version: string }) {
         if (options.skillLookupFails === true) {
           throw new Error("registry read failed");
+        }
+        if (options.skillReleasesByVersion !== undefined) {
+          return { releases: options.skillReleasesByVersion[ref.version] ?? [] };
         }
         return {
           releases: [
@@ -591,6 +595,41 @@ describe("session route edge cases", () => {
       }).items[0]!["releases"],
       null
     );
+  });
+
+  it("hides unreleased superseded candidate revisions while retaining head candidates and published releases", async () => {
+    const hash = (ch: string) => `sha256:${ch.repeat(64)}`;
+    const summaries = [
+      { kind: "base", namespace: "minecraft.java", skillId: "move.step", version: "1.0.0", contentHash: hash("1") },
+      { kind: "derived", namespace: "minecraft.java", skillId: "move.water_escape", version: "1.0.0", contentHash: hash("a"), candidateRevision: 1 },
+      { kind: "derived", namespace: "minecraft.java", skillId: "move.water_escape", version: "1.0.1", contentHash: hash("b"), candidateRevision: 2 },
+      { kind: "derived", namespace: "minecraft.java", skillId: "move.water_escape", version: "1.0.2", contentHash: hash("c"), candidateRevision: 3 },
+    ];
+    const { handler } = build({
+      namespaces: ["minecraft.java"],
+      skillSummaries: summaries,
+      skillReleasesByVersion: {
+        "1.0.0": [],
+        "1.0.1": [{ releaseId: "rel-published", status: "active", publishedAt: "2026-01-02T00:00:00.000Z" }],
+        "1.0.2": [],
+      },
+    });
+    const route = handler("GET", "/api/v1/sessions/:sessionKey/skills");
+    const response = await route.handler(context(route.params, undefined, "GET"));
+    const items = (response.body as { items: Array<{ skillId: string; version: string }> }).items;
+    assert.deepEqual(items.map((item) => `${item.skillId}@${item.version}`), ["move.step@1.0.0", "move.water_escape@1.0.1", "move.water_escape@1.0.2"]);
+
+    // Unknown release status (failed getExact) must fail safe and retain the entry with releases: null.
+    const failing = build({
+      namespaces: ["minecraft.java"],
+      skillSummaries: summaries,
+      skillLookupFails: true,
+    });
+    const failRoute = failing.handler("GET", "/api/v1/sessions/:sessionKey/skills");
+    const failRes = await failRoute.handler(context(failRoute.params, undefined, "GET"));
+    const failItems = (failRes.body as { items: Array<{ skillId: string; version: string; releases: unknown }> }).items;
+    assert.equal(failItems.length, 4);
+    assert.equal(failItems.find((i) => i.version === "1.0.0" && i.skillId === "move.water_escape")?.releases, null);
   });
 
   it("enriches Session detail with mode, counters, limits and redaction", async () => {

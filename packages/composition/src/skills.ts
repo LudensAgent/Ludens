@@ -8,6 +8,7 @@
  */
 
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { describeSignature } from "@ludens/capabilities/validation/schema-description";
 import { createSkillValidator } from "@ludens/capabilities/validation/validator";
 import { createSkillDiscovery } from "@ludens/capabilities/discovery";
 import {
@@ -91,6 +92,8 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "- `inputContract` / `outputContract` default to `{ \"id\": \"ludens.core/derived\", \"version\": \"1.0.0\" }` when omitted.",
   "- `definition.namespace` MUST be one of this session's authorized namespaces (same namespace as base Skills returned by `capability__list`/`inspect`; omitted defaults automatically when a single namespace is active). Never invent a namespace from the `skillId` prefix.",
   "- To accept caller inputs (`source: \"input\"`) and iterate over arrays (`type: \"foreach\"` with `source: \"item\"`), declare an object `inputSchema` directly inside the IR document (or on `definition.inputSchema`). It is statically type-checked, persisted with the Skill, and exposed in `capability__list` and `resource__read(section: \"inputContract\")`.",
+  "- Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`).",
+  "- Reuse, `revise`, or `merge` existing open candidates for the same task instead of creating duplicate skillIds under a different category prefix, and never derive probe/temporary dummy skills (`*_probe*`, `*_tmp`).",
   "- `gameVersionRequirement`, `dependencyRefs`, and `lineage` default automatically from the session version and IR call targets when omitted (at least one `call` node is required so `lineage` can be derived).",
   "- IMPORTANT: IR `outputs` MUST include at least one literal field (e.g. `\"skill\": { \"type\": \"literal\", \"value\": \"<skillId>\" }`) so `record_trial` records `outcome: \"observed\"` instead of `inconclusive`.",
   "",
@@ -269,7 +272,10 @@ export interface SkillLayerOptions {
    */
   readonly executionBindings?: readonly TrustedExecutionBinding[];
   /** Optional hook notified when skill__manage creates, revises, or publishes a Skill. */
-  readonly onSkillRefMutated?: (ref: SkillRef) => void;
+  readonly onSkillRefMutated?: (
+    ref: SkillRef,
+    kind?: "candidate" | "release",
+  ) => void;
   /** Optional isolated asynchronous Skill authoring subagent configuration. */
   readonly authoringSubagent?: {
     readonly model: ModelProvider;
@@ -462,6 +468,95 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
   const manageTool = managementTools.find(
     (item) => item.name === SKILL_MANAGE_TOOL_NAME,
   );
+  const listOpenCandidates = async () => {
+    const activeKeys = new Set<string>();
+    const headByKey = new Map<
+      string,
+      {
+        readonly ref: SkillRef;
+        readonly candidateRevision: number;
+        readonly description: string;
+        readonly signature?: string;
+      }
+    >();
+    let cursor: string | undefined;
+    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+      const page = await discovery.list({
+        includeCandidates: true,
+        compatibility: "compatible_or_unknown",
+        limit: 50,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      for (const item of page.items) {
+        const key = `${item.ref.namespace}/${item.ref.skillId}`;
+        const isActiveBase =
+          item.kind === "base" &&
+          item.owner.registration?.status === "registered";
+        const isActiveRelease =
+          item.release !== null && item.release.status === "active";
+        if (isActiveBase || isActiveRelease) {
+          activeKeys.add(key);
+          headByKey.delete(key);
+          continue;
+        }
+        if (item.candidate === null || item.release !== null || activeKeys.has(key)) {
+          continue;
+        }
+        const prev = headByKey.get(key);
+        if (prev !== undefined && item.candidate.candidateRevision <= prev.candidateRevision) {
+          continue;
+        }
+        const signature =
+          item.inlineInputSchema === undefined
+            ? undefined
+            : describeSignature(item.inlineInputSchema);
+        headByKey.set(key, {
+          ref: item.ref,
+          candidateRevision: item.candidate.candidateRevision,
+          description: item.description,
+          ...(signature === undefined ? {} : { signature }),
+        });
+      }
+      if (page.nextCursor === undefined) break;
+      cursor = page.nextCursor;
+    }
+    const heads = [...headByKey.values()].slice(0, 24);
+    const out: {
+      readonly ref: SkillRef;
+      readonly candidateRevision: number;
+      readonly description: string;
+      readonly signature?: string;
+      readonly validationStatus?: string;
+    }[] = [];
+    for (const head of heads) {
+      const doc = await discovery.read(head.ref).catch(() => null);
+      const validationIds = doc?.evidence.candidateValidationRecordIds ?? [];
+      const latestValidationId = validationIds[validationIds.length - 1];
+      let validationStatus: string | undefined;
+      if (latestValidationId !== undefined) {
+        const record = await options.registry
+          .getEvidenceRecord(latestValidationId, readerContext)
+          .catch(() => null);
+        if (record !== null && "validationId" in record) {
+          validationStatus = record.status;
+        }
+      }
+      out.push({
+        ...head,
+        ...(validationStatus === undefined ? {} : { validationStatus }),
+      });
+    }
+    return out;
+  };
+  const readCandidateSignature = async (
+    ref: SkillRef,
+  ): Promise<string | undefined> => {
+    const doc = await discovery.read(ref).catch(() => null);
+    if (doc?.inlineInputSchema === undefined) {
+      return undefined;
+    }
+    return describeSignature(doc.inlineInputSchema);
+  };
   const skillAuthor =
     options.authoringSubagent === undefined || manageTool === undefined
       ? undefined
@@ -476,6 +571,8 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
           principalKey: options.authoringSubagent.principalKey,
           authoringGuideContent: SKILL_AUTHORING_GUIDE_CONTENT,
           allowedNamespaces: options.namespaces,
+          listOpenCandidates,
+          readCandidateSignature,
           ...(options.authoringSubagent.store === undefined
             ? {}
             : { store: options.authoringSubagent.store }),

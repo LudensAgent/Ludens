@@ -32,6 +32,7 @@ export type {
   SkillAuthorJobStatus,
   SkillAuthorJobStore,
   SkillAuthorMode,
+  SkillAuthorOpenCandidateSummary,
   SkillAuthorOperation,
   SkillAuthorSubagentHandle,
   SkillAuthorSubagentLimits,

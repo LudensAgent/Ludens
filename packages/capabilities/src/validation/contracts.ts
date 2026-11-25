@@ -769,11 +769,17 @@ export function validateDataValue(
         const present = Object.hasOwn(value, name);
         if (!present) {
           if (!isOptionalField(schema, name)) {
-            throw failure(
-              "contract_mismatch",
-              `${path}.${name}`,
-              `is required (expected ${compactSchemaHint(fieldSchema)})`,
+            const missingRequired = Object.keys(schema.fields).filter(
+              (fieldName) =>
+                !Object.hasOwn(value, fieldName) &&
+                !isOptionalField(schema, fieldName),
             );
+            const objectHint = compactSchemaHint(schema);
+            const message =
+              missingRequired.length > 1
+                ? `is required (missing required fields: ${missingRequired.join(", ")}; expected ${objectHint})`
+                : `is required (expected ${compactSchemaHint(fieldSchema)}); object expects ${objectHint}`;
+            throw failure("contract_mismatch", `${path}.${name}`, message);
           }
           continue;
         }

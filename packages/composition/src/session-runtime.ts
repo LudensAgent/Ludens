@@ -921,14 +921,32 @@ export async function createSessionRuntime(
       "an explicit enabled namespace scope is required"
     );
   }
-  const liveSkillRefsByIdentity = new Map<string, SkillRef>();
+  const activeSkillRefsByIdentity = new Map<string, SkillRef>();
+  const openCandidateHeadByKey = new Map<string, SkillRef>();
   const activeSkillKeys = new Set<string>();
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
-  const indexLiveSkillRef = (ref: SkillRef): void => {
-    liveSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
+  const rebuildInstalledSkillResolver = (): void => {
     resolveInstalledSkillImpl = buildInstalledSkillResolver([
-      ...liveSkillRefsByIdentity.values(),
+      ...activeSkillRefsByIdentity.values(),
+      ...openCandidateHeadByKey.values(),
     ]);
+  };
+  const indexLiveSkillRef = (
+    ref: SkillRef,
+    kind: "candidate" | "release" = "candidate"
+  ): void => {
+    const key = `${ref.namespace}/${ref.skillId}`;
+    if (kind === "release") {
+      activeSkillKeys.add(key);
+      openCandidateHeadByKey.delete(key);
+      activeSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
+    } else if (!activeSkillKeys.has(key)) {
+      // L6.1 keeps at most one open candidate head per (namespace, skillId);
+      // revising supersedes prior revisions, so replace instead of appending
+      // to avoid self-poisoning the bare skill name as ambiguous.
+      openCandidateHeadByKey.set(key, ref);
+    }
+    rebuildInstalledSkillResolver();
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
     resolveInstalledSkillImpl(handle);
@@ -972,11 +990,15 @@ export async function createSessionRuntime(
   disposeSkillAuthor = async () => {
     await skills.skillAuthor?.dispose();
   };
-  // Index unambiguous active Skills (and open candidates that do not shadow an
-  // active release) once at runtime startup so readable names stay resolvable
-  // across restarts without pre-populating the bounded active-handles signal.
+  // Index unambiguous active Skills (and open candidate heads that do not
+  // shadow an active release) once at runtime startup so readable names stay
+  // resolvable across restarts without pre-populating the bounded
+  // active-handles signal.
   {
-    const openCandidates: SkillRef[] = [];
+    const openCandidates: {
+      readonly ref: SkillRef;
+      readonly revision: number;
+    }[] = [];
     let cursor: string | undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
       const page = await skills.discovery.list({
@@ -993,26 +1015,28 @@ export async function createSessionRuntime(
           item.release !== null && item.release.status === "active";
         if (isActiveBase || isActiveRelease) {
           activeSkillKeys.add(`${item.ref.namespace}/${item.ref.skillId}`);
-          liveSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
+          activeSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
         } else if (item.candidate !== null) {
-          openCandidates.push(item.ref);
+          openCandidates.push({
+            ref: item.ref,
+            revision: item.candidate.candidateRevision,
+          });
         }
       }
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
-    for (const candidateRef of openCandidates) {
-      const key = `${candidateRef.namespace}/${candidateRef.skillId}`;
-      if (!activeSkillKeys.has(key)) {
-        liveSkillRefsByIdentity.set(
-          skillRefIdentityKey(candidateRef),
-          candidateRef
-        );
+    const highestOpenCandidateRevision = new Map<string, number>();
+    for (const entry of openCandidates) {
+      const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
+      if (activeSkillKeys.has(key)) continue;
+      const previousRevision = highestOpenCandidateRevision.get(key) ?? -1;
+      if (entry.revision >= previousRevision) {
+        highestOpenCandidateRevision.set(key, entry.revision);
+        openCandidateHeadByKey.set(key, entry.ref);
       }
     }
-    resolveInstalledSkillImpl = buildInstalledSkillResolver([
-      ...liveSkillRefsByIdentity.values(),
-    ]);
+    rebuildInstalledSkillResolver();
   }
   const cognition = await createCognitionLayer({
     dataDir: input.stores.dataDir,

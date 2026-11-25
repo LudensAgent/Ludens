@@ -1000,4 +1000,118 @@ describe("createSkillLayer", () => {
       await registry.close();
     }
   });
+
+  it("wires deduplicated open candidate heads and authoritative signature into skill__author", async () => {
+    const { registry } = await createLayer();
+    const materialStore = createInMemoryExecutionMaterialStore();
+    try {
+      const seenUserPrompts: string[] = [];
+      let authorCall = 0;
+      const layer = createSkillLayer({
+        registry,
+        namespaces: ["test"],
+        contracts: CONTRACTS,
+        materialStore,
+        gameVersion: { scheme: "test.semver", value: "1.0.0" },
+        authoringSubagent: {
+          model: {
+            id: "fake-author",
+            async generate(request) {
+              authorCall += 1;
+              if (authorCall === 1) {
+                const usr = request.messages.find((m) => m.role === "user");
+                seenUserPrompts.push(String(usr?.content ?? ""));
+              }
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: `fin_${authorCall}`,
+                    name: "author__finish",
+                    arguments: { status: "cannot_complete", summary: "inspection only" },
+                  },
+                ],
+                metadata: { providerId: "fake-author", model: request.model },
+              };
+            },
+          },
+          modelName: "fake-author",
+          principalKey: "agent-1",
+        },
+      });
+      const manage = layer.managementTools.find((t) => t.name === "skill__manage")!;
+      const authorTool = layer.skillAuthor!.tool;
+      const toolCtx = {
+        sessionId: "ses_author_dedup",
+        turnId: "turn_1",
+        runId: "run_1",
+        toolCallId: "tc_1",
+        signal: new AbortController().signal,
+      };
+      const candidateDef = (version: string, literal: string) => ({
+        kind: "derived",
+        namespace: "test",
+        skillId: "work_revised",
+        version,
+        description: `Work revised ${version}.`,
+        execution: {
+          type: "derived",
+          artifact: {
+            id: "work_revised",
+            version,
+            content: {
+              format: "ludens.skill-ir",
+              schemaVersion: 1,
+              inputSchema: {
+                type: "object",
+                fields: { label: { type: "string" } },
+              },
+              root: {
+                type: "call",
+                callId: "s1",
+                target: "work",
+                inputs: { value: { type: "literal", value: literal } },
+              },
+              outputs: { skill: { type: "literal", value: "work_revised" } },
+            },
+          },
+        },
+      });
+      // Derive rev 1 (1.0.0), then revise to rev 2 (1.0.1) and validate rev 2.
+      const d1 = await manage.handler(
+        { op: "derive", payload: { changeSummary: "v1", definition: candidateDef("1.0.0", "a") } },
+        toolCtx
+      );
+      assert.equal(d1.status, "completed", d1.content);
+      const r2 = await manage.handler(
+        { op: "revise", payload: { changeSummary: "v2", definition: candidateDef("1.0.1", "b") } },
+        toolCtx
+      );
+      assert.equal(r2.status, "completed", r2.content);
+      const v2 = await manage.handler(
+        { op: "validate", payload: { ref: "work_revised" } },
+        toolCtx
+      );
+      assert.equal(v2.status, "completed", v2.content);
+
+      const startRes = await authorTool.handler(
+        { mode: "derive", intent: "Check open candidate deduplication" },
+        toolCtx
+      );
+      assert.equal(startRes.status, "completed", startRes.content);
+      const { jobId } = JSON.parse(startRes.content) as { jobId: string };
+      for (let i = 0; i < 40; i += 1) {
+        const job = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
+        if (job !== undefined && job.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await layer.skillAuthor!.dispose();
+      const prompt = seenUserPrompts[0] ?? "";
+      assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string\)/);
+      assert.doesNotMatch(prompt, /work_revised@1\.0\.0/, "superseded rev 1 must be excluded from prompt");
+      assert.doesNotMatch(prompt, /test\/work@/, "active base skill must not appear as open candidate");
+    } finally {
+      await registry.close();
+    }
+  });
 });
