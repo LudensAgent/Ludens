@@ -125,6 +125,14 @@ export interface SkillAuthorSubagentLimits {
   readonly maxStoredJobs?: number;
 }
 
+export interface SkillAuthorOpenCandidateSummary {
+  readonly ref: SkillRef;
+  readonly candidateRevision: number;
+  readonly description: string;
+  readonly signature?: string;
+  readonly validationStatus?: string;
+}
+
 export interface SkillAuthorSubagentOptions {
   readonly model: ModelProvider;
   readonly modelName: string;
@@ -134,6 +142,21 @@ export interface SkillAuthorSubagentOptions {
   readonly principalKey: string;
   readonly authoringGuideContent?: string;
   readonly allowedNamespaces?: readonly string[];
+  /**
+   * Optional read-only listing of currently open derived candidates in this
+   * session so the subagent can reuse, revise, or merge existing candidates
+   * instead of inventing duplicate skillIds under different category prefixes.
+   */
+  readonly listOpenCandidates?: () => Promise<
+    readonly SkillAuthorOpenCandidateSummary[]
+  >;
+  /**
+   * Optional read-only helper that projects the authoritative compact input
+   * signature of a validated candidate into `inputHint` on completion.
+   */
+  readonly readCandidateSignature?: (
+    ref: SkillRef,
+  ) => Promise<string | undefined>;
   readonly store?: SkillAuthorJobStore;
   /**
    * Optional stable persistence key (e.g. sessionKey) shared across core
@@ -257,7 +280,11 @@ export function formatSkillAuthorJobsTail(
       job.summary === undefined
         ? ""
         : ` — ${boundedText(job.summary, MAX_TAIL_SUMMARY_CHARS)}`;
-    return `- [${job.status}] ${job.jobId} (${job.mode}, stage=${job.stage}${refPart}${valPart}${errPart})${summaryPart}`;
+    const inputPart =
+      job.status === "completed" && job.inputHint !== undefined
+        ? ` | inputs: ${boundedText(job.inputHint, MAX_TAIL_SUMMARY_CHARS)}`
+        : "";
+    return `- [${job.status}] ${job.jobId} (${job.mode}, stage=${job.stage}${refPart}${valPart}${errPart})${summaryPart}${inputPart}`;
   });
   return [
     "Background Skill authoring subagent status (facts only; use skill__author(operation:\"status\", jobId) for details):",
@@ -358,7 +385,9 @@ function buildSystemPrompt(
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
     "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the Schema-1 Skill IR reference below directly and author the real candidate.",
     "5. After `derive` or `revise`, ALWAYS call `skill__manage({ op: 'validate', payload: { ref } })` (passing the exact `ref` object returned by `derive`/`revise` or the `skillId`). If validation reports errors, read the diagnostics and `revise` until `validate` succeeds (within budget). Once `validate` passes on your real candidate, call `author__finish` immediately.",
-    "6. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
+    "6. Keep `inputSchema` minimal and ergonomic (prefer <= 4 required top-level fields; bake constant tuning knobs as IR literals and mark rarely-overridden parameters in `optional`) so the parent Agent can call the Skill reliably in live play.",
+    "7. Before calling `derive`, check any existing open derived candidates listed in the prompt: reuse, `revise`, or `merge` an existing candidate for the same task instead of inventing duplicate skillIds under a different category prefix (e.g. `category_b.<task>` when `category_a.<task>` already exists). Never create probe or temporary dummy skills (`*_probe*`, `*_tmp`).",
+    "8. Never fabricate validation results or refs. When finished (or blocked), call `author__finish` once with a concise factual handoff.",
   ];
   const namespaces = (allowedNamespaces ?? []).filter(
     (entry) => entry.trim().length > 0,
@@ -564,6 +593,33 @@ export function createSkillAuthorSubagent(
       limits: DEFAULT_RESOURCE_QUERY_LIMITS,
     });
 
+    let existingCandidates: readonly SkillAuthorOpenCandidateSummary[] = [];
+    if (options.listOpenCandidates !== undefined) {
+      try {
+        existingCandidates = (await options.listOpenCandidates()).slice(0, 24);
+      } catch {
+        existingCandidates = [];
+      }
+    }
+    const existingCandidateLines =
+      existingCandidates.length === 0
+        ? []
+        : [
+            "",
+            "Existing open derived candidates in this session (inspect, revise, or merge instead of creating duplicates under another category prefix):",
+            ...existingCandidates.map((entry) => {
+              const val =
+                entry.validationStatus === undefined
+                  ? ""
+                  : `, validation=${entry.validationStatus}`;
+              const sig =
+                entry.signature === undefined
+                  ? ""
+                  : `, inputs: ${boundedText(entry.signature, 160)}`;
+              return `- ${entry.ref.namespace}/${entry.ref.skillId}@${entry.ref.version} (rev ${entry.candidateRevision}${val}${sig}) — ${boundedText(entry.description, 100)}`;
+            }),
+          ];
+
     const userPromptLines = [
       `Mode: ${job.mode}`,
       `Intent: ${job.intent}`,
@@ -574,6 +630,7 @@ export function createSkillAuthorSubagent(
         ? []
         : [`Target Skills: ${job.targetSkills.join(", ")}`]),
       ...(constraints === undefined ? [] : [`Constraints: ${constraints}`]),
+      ...existingCandidateLines,
       "",
       "Begin by inspecting relevant existing Skills/contracts, then perform the requested non-publishing operation and call `author__finish`.",
     ];
@@ -596,6 +653,35 @@ export function createSkillAuthorSubagent(
       },
     ];
     const tools = buildSubagentTools();
+
+    const resolveAuthoritativeInputHint = async (
+      modelInputHint: string | undefined,
+    ): Promise<string | undefined> => {
+      if (
+        candidateRef === undefined ||
+        !isPassingValidationStatus(validationStatus) ||
+        options.readCandidateSignature === undefined
+      ) {
+        return modelInputHint;
+      }
+      let signature: string | undefined;
+      try {
+        signature = await options.readCandidateSignature(candidateRef);
+      } catch {
+        return modelInputHint;
+      }
+      if (signature === undefined || signature.trim().length === 0) {
+        return modelInputHint;
+      }
+      const sigLabel = `${candidateRef.skillId}(${signature.trim()})`;
+      if (modelInputHint === undefined) {
+        return boundedText(sigLabel, MAX_INPUT_HINT_CHARS);
+      }
+      if (modelInputHint.includes(signature.trim())) {
+        return modelInputHint;
+      }
+      return boundedText(`${sigLabel} | ${modelInputHint}`, MAX_INPUT_HINT_CHARS);
+    };
 
     const finishJob = async (
       patch: Partial<SkillAuthorJobRecord> & {
@@ -701,10 +787,16 @@ export function createSkillAuthorSubagent(
             job.mode === "retire_review" ||
             (candidateRef !== undefined &&
               isPassingValidationStatus(validationStatus));
+          const resolvedInputHint = hasValidatedCandidate
+            ? await resolveAuthoritativeInputHint(undefined)
+            : undefined;
           await finishJob({
             status: hasValidatedCandidate ? "completed" : "failed",
             stage: "finished",
             summary: boundedText(fallbackSummary, MAX_SUMMARY_CHARS),
+            ...(resolvedInputHint === undefined
+              ? {}
+              : { inputHint: resolvedInputHint }),
             ...(hasValidatedCandidate
               ? {}
               : {
@@ -810,11 +902,17 @@ export function createSkillAuthorSubagent(
               });
               return;
             }
+            const resolvedInputHint =
+              reportStatus === "completed"
+                ? await resolveAuthoritativeInputHint(inputHint)
+                : inputHint;
             await finishJob({
               status: reportStatus === "completed" ? "completed" : "failed",
               stage: "finished",
               summary,
-              ...(inputHint === undefined ? {} : { inputHint }),
+              ...(resolvedInputHint === undefined
+                ? {}
+                : { inputHint: resolvedInputHint }),
               ...(trialSuggestion === undefined ? {} : { trialSuggestion }),
               ...(reportStatus === "cannot_complete"
                 ? {

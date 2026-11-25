@@ -297,6 +297,63 @@ test("concrete input values are validated without coercion", () => {
     );
   }
 
+  // Missing required field diagnostics report all missing required fields and
+  // the compact object shape (up to 6 fields) so callers can recover in one
+  // retry without guessing fields one at a time.
+  const wideObjectSchema: SkillDataSchema = {
+    type: "object",
+    fields: {
+      a: stringSchema,
+      b: { type: "number", integer: true },
+      c: { type: "boolean" },
+      d: stringSchema,
+      e: stringSchema,
+      f: stringSchema,
+      g: stringSchema,
+      h: stringSchema,
+      opt: { type: "boolean" },
+    },
+    optional: ["opt"],
+  };
+  const missingHintCases: Array<{
+    readonly label: string;
+    readonly input: Record<string, unknown>;
+    readonly expectedPath: string;
+    readonly expectedPatterns: readonly RegExp[];
+  }> = [
+    {
+      label: "single missing required field includes object shape",
+      input: { a: "x", b: 1, c: true, d: "d", e: "e", f: "f", g: "g" },
+      expectedPath: "input.h",
+      expectedPatterns: [
+        /is required \(expected string\); object expects \{a: string, b: int, c: boolean, d: string, e: string, f: string, \.\.\.\}/,
+      ],
+    },
+    {
+      label: "multiple missing required fields list all missing keys and compact object hint",
+      input: { a: "x" },
+      expectedPath: "input.b",
+      expectedPatterns: [
+        /missing required fields: b, c, d, e, f, g, h/,
+        /expected \{a: string, b: int, c: boolean, d: string, e: string, f: string, \.\.\.\}/,
+      ],
+    },
+  ];
+  for (const tc of missingHintCases) {
+    let caught: unknown;
+    try {
+      validateDataValue(wideObjectSchema, tc.input, "input");
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof SkillValidationFailure, tc.label);
+    assert.equal(caught.code, "contract_mismatch", tc.label);
+    assert.equal(caught.path, tc.expectedPath, tc.label);
+    for (const pattern of tc.expectedPatterns) {
+      assert.match(caught.message, pattern, tc.label);
+    }
+  }
+
   validateDataValue({ type: "null" }, null, "value");
   expectFailure(() => validateDataValue({ type: "null" }, 0, "value"), "contract_mismatch", "null");
   validateDataValue({ type: "string" }, "x", "value");

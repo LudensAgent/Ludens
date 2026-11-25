@@ -99,7 +99,10 @@ export interface SkillManagementToolOptions {
   /** Optional readable-name resolver so tool calls can reference base/derived skills by name. */
   readonly resolveSkillName?: (identifier: string) => Promise<SkillRef | null>;
   /** Optional callback invoked when derive/revise/publish creates or publishes a SkillRef. */
-  readonly onSkillRefMutated?: (ref: SkillRef) => void;
+  readonly onSkillRefMutated?: (
+    ref: SkillRef,
+    kind?: "candidate" | "release",
+  ) => void;
   /** Default contract ref applied when a derived Skill omits inputContract/outputContract. */
   readonly defaultDerivedContract?: ContractRef;
   /** Trusted game version used as default exact gameVersionRequirement for derived Skills. */
@@ -587,7 +590,7 @@ async function runOperation(
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
-      if (ref !== undefined) options.onSkillRefMutated?.(ref);
+      if (ref !== undefined) options.onSkillRefMutated?.(ref, "candidate");
       return result;
     }
     case "revise": {
@@ -643,7 +646,7 @@ async function runOperation(
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
-      if (ref !== undefined) options.onSkillRefMutated?.(ref);
+      if (ref !== undefined) options.onSkillRefMutated?.(ref, "candidate");
       return result;
     }
     case "validate": {
@@ -863,7 +866,9 @@ async function runOperation(
         options.contexts.publish,
       );
       const publishedRef = mutatedRefOf(result);
-      if (publishedRef !== undefined) options.onSkillRefMutated?.(publishedRef);
+      if (publishedRef !== undefined) {
+        options.onSkillRefMutated?.(publishedRef, "release");
+      }
       return result;
     }
     case "deprecate":

@@ -830,20 +830,63 @@ export function createSessionRoutes(
           { namespaces: [...namespaces], includeCandidates: true },
           registryContext
         );
-        const page = paginate(summaries, pageInput(context.url));
+        const maxCandidateRevisionBySkill = new Map<string, number>();
+        for (const summary of summaries) {
+          if (summary.candidateRevision === undefined) continue;
+          const skillKey = `${summary.namespace}/${summary.skillId}`;
+          const prev = maxCandidateRevisionBySkill.get(skillKey) ?? -1;
+          if (summary.candidateRevision > prev) {
+            maxCandidateRevisionBySkill.set(skillKey, summary.candidateRevision);
+          }
+        }
+        const viewCache = new Map<
+          string,
+          Awaited<ReturnType<typeof stores.registry.getExact>> | null
+        >();
+        const readExactCached = async (
+          summary: (typeof summaries)[number]
+        ) => {
+          const cacheKey = `${summary.namespace}/${summary.skillId}@${summary.version}#${summary.contentHash}`;
+          if (viewCache.has(cacheKey)) {
+            return viewCache.get(cacheKey)!;
+          }
+          const view = await stores.registry
+            .getExact(
+              {
+                namespace: summary.namespace,
+                skillId: summary.skillId,
+                version: summary.version,
+                contentHash: summary.contentHash,
+              },
+              registryContext
+            )
+            .catch(() => null);
+          viewCache.set(cacheKey, view);
+          return view;
+        };
+        // Hide unreleased historical candidate revisions that have been
+        // superseded by a newer revision of the same (namespace, skillId).
+        const visibleSummaries: (typeof summaries)[number][] = [];
+        for (const summary of summaries) {
+          if (summary.candidateRevision !== undefined) {
+            const maxRev = maxCandidateRevisionBySkill.get(
+              `${summary.namespace}/${summary.skillId}`
+            );
+            if (maxRev !== undefined && summary.candidateRevision < maxRev) {
+              const view = await readExactCached(summary);
+              // Keep the entry if detail lookup failed (unknown release status);
+              // only hide confirmed unreleased historical revisions.
+              if (view !== null && view.releases.length === 0) {
+                continue;
+              }
+            }
+          }
+          visibleSummaries.push(summary);
+        }
+        const page = paginate(visibleSummaries, pageInput(context.url));
         const items = await Promise.all(
           page.items.map(async (summary) => {
-            const view = await stores.registry
-              .getExact(
-                {
-                  namespace: summary.namespace,
-                  skillId: summary.skillId,
-                  version: summary.version,
-                  contentHash: summary.contentHash,
-                },
-                registryContext
-              )
-              .catch(() => null);
+            const view = await readExactCached(summary);
             return {
               ...summary,
               releases:

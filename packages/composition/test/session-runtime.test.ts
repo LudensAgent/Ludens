@@ -10,6 +10,7 @@ import {
 } from "@ludens/composition/adapter-module";
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createCompositionPrompts } from "@ludens/composition/prompts";
+import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
 import {
   buildInstalledSkillResolver,
   createExecutionRepetitionTracker,
@@ -120,7 +121,16 @@ async function withRuntime(
   world: typeof WORLD = WORLD
 ): Promise<void> {
   const dataDir = await mkdtemp(join(tmpdir(), "ludens-session-"));
-  const stores = await createDeploymentStores({ dataDir });
+  let storesRef: Awaited<ReturnType<typeof createDeploymentStores>> | undefined;
+  const stores = await createDeploymentStores({
+    dataDir,
+    lockedClosureValidator: createDeploymentLockedClosureValidator({
+      registry: () => storesRef!.registry,
+      contracts: GRIDWORLD_CONTRACTS,
+      namespaces: ["gridworld"],
+    }),
+  });
+  storesRef = stores;
   const module = createGridworldAdapterModule();
   const host = await module.createHost({
     connection: { seed: 0, tokenCount: 2 },
@@ -1611,6 +1621,276 @@ describe("createSessionRuntime", () => {
         );
       } finally {
         await restartedMulti.close();
+      }
+    });
+  });
+
+  it("revising a derived candidate updates live readable resolution without self-poisoning as ambiguous", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
+        (entry) => entry.skillId === "grid.move_step"
+      );
+      assert.ok(moveSkill !== undefined);
+      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      await input.stores.registry.registerBase(
+        {
+          definition,
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: {
+            bindingKey: moveSkill.bindingKey,
+            implementationId: moveSkill.implementationId,
+            implementationVersion: moveSkill.implementationVersion,
+          },
+          mutationId: "m-grid-move-step-revise-live",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      const derivedPayload = (version: string, stepTarget: string) => ({
+        changeSummary: `Version ${version}`,
+        definition: {
+          kind: "derived",
+          namespace: "gridworld",
+          skillId: "grid.step_revised",
+          version,
+          gameVersionRequirement: {
+            type: "exact",
+            scheme: "gridworld.semver",
+            value: "1.0.0",
+          },
+          description: `Step ${stepTarget}.`,
+          execution: {
+            type: "derived",
+            artifact: {
+              id: "grid.step_revised",
+              version,
+              content: {
+                format: "ludens.skill-ir",
+                schemaVersion: 1,
+                root: {
+                  type: "sequence",
+                  steps: [
+                    {
+                      type: "call",
+                      callId: "s1",
+                      target: "grid.move_step",
+                      inputs: { target: { type: "literal", value: stepTarget } },
+                    },
+                  ],
+                },
+                outputs: {
+                  skill: { type: "literal", value: "grid.step_revised" },
+                },
+              },
+            },
+          },
+        },
+      });
+      let step = 0;
+      const toolReplies: string[] = [];
+      const handle = await createSessionRuntime({
+        ...input,
+        model: {
+          id: "fake",
+          async generate(request) {
+            step += 1;
+            const lastTool = [...request.messages].reverse().find((m) => m.role === "tool");
+            if (lastTool !== undefined && step % 2 === 0) {
+              toolReplies.push(String(lastTool.content ?? ""));
+            }
+            if (step === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_d1",
+                    name: "skill__manage",
+                    arguments: { op: "derive", payload: derivedPayload("1.0.0", "east") },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 3) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_r1",
+                    name: "skill__manage",
+                    arguments: { op: "revise", payload: derivedPayload("1.0.1", "north") },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 5) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_r2",
+                    name: "skill__manage",
+                    arguments: { op: "revise", payload: derivedPayload("1.0.2", "south") },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 7) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_val",
+                    name: "skill__manage",
+                    arguments: { op: "validate", payload: { ref: "grid.step_revised" } },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 9) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_pub",
+                    name: "skill__manage",
+                    arguments: { op: "publish", payload: { ref: "grid.step_revised" } },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (step === 11) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "tc_draft_post_pub",
+                    name: "skill__manage",
+                    arguments: { op: "revise", payload: derivedPayload("1.1.0", "west") },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "derive v1.0.0" },
+        });
+        assert.equal(handle.resolveSkillHandle?.("grid.step_revised")?.version, "1.0.0");
+
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "revise v1.0.1" },
+        });
+        assert.equal(handle.resolveSkillHandle?.("grid.step_revised")?.version, "1.0.1");
+
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "revise v1.0.2" },
+        });
+        // Bare and qualified readable names must resolve unambiguously to the
+        // latest open candidate head (1.0.2), never AMBIGUOUS_SKILL_KEY.
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised")?.version,
+          "1.0.2"
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("gridworld/grid.step_revised")?.version,
+          "1.0.2"
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised@1.0.2")?.version,
+          "1.0.2"
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised@1.0.0"),
+          undefined,
+          "superseded candidate revision must be evicted from live resolver"
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised@1.0.1"),
+          undefined,
+          "superseded candidate revision must be evicted from live resolver"
+        );
+
+        // Validate -> observed trial -> publish promotes to active release
+        // (`kind: "release"`), and a subsequent draft candidate must NOT shadow
+        // the active release.
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "validate v1.0.2" },
+        });
+        const v102Ref = handle.resolveSkillHandle?.("grid.step_revised");
+        assert.ok(v102Ref !== undefined);
+        const exactView = await input.stores.registry.getExact(v102Ref, {
+          actorId: "test",
+          source: "test",
+          permissions: ["registry.read", "registry.candidate.read"],
+          readableNamespaces: ["gridworld"],
+        });
+        await input.stores.registry.recordTrial(
+          {
+            ref: v102Ref,
+            outcome: "observed",
+            environment: {
+              gameVersion: { scheme: "gridworld.semver", value: "1.0.0" },
+              environmentRevision: "rev-1",
+            },
+            evidenceRefs: ["execution:exec-trial-1"],
+            mutationId: "m-trial-v102",
+            expectedRevision: exactView.aggregateRevision,
+          },
+          {
+            actorId: "test",
+            source: "test",
+            permissions: ["registry.read", "registry.candidate.read", "registry.evidence.trial"],
+            readableNamespaces: ["gridworld"],
+          }
+        );
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "publish v1.0.2" },
+        });
+        assert.match(
+          toolReplies[4] ?? "",
+          /"operation":"publish"/,
+          `publish must succeed: replies=${JSON.stringify(toolReplies)}`
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised")?.version,
+          "1.0.2",
+          "published release must resolve unambiguously"
+        );
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "draft v1.1.0 after publish" },
+        });
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised")?.version,
+          "1.0.2",
+          "post-publish draft candidate must not shadow active release"
+        );
+        assert.equal(
+          handle.resolveSkillHandle?.("grid.step_revised@1.1.0"),
+          undefined,
+          "post-publish draft candidate must not be promoted into active index"
+        );
+      } finally {
+        await handle.close();
       }
     });
   });

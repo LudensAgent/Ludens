@@ -913,4 +913,204 @@ describe("createSkillAuthorSubagent", () => {
     );
     await subagent.dispose();
   });
+
+  it("injects open candidate summaries into prompt, enriches authoritative signature on completion, and degrades safely on lookup failure", async () => {
+    const seenUserPrompts: string[] = [];
+    const subagent = createSkillAuthorSubagent({
+      model: makeModel(async (req, _signal, callIndex) => {
+        if (callIndex === 1) {
+          const usr = req.messages.find((m) => m.role === "user");
+          seenUserPrompts.push(String(usr?.content ?? ""));
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "tc_d",
+                name: "skill__manage",
+                arguments: { op: "derive", payload: {} },
+              },
+              {
+                id: "tc_v",
+                name: "skill__manage",
+                arguments: { op: "validate", payload: { ref: BASE_REF } },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "tc_f",
+              name: "author__finish",
+              arguments: {
+                status: "completed",
+                summary: "Validated concise candidate.",
+              },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool((op) =>
+        op === "derive"
+          ? {
+              status: "completed",
+              content: JSON.stringify({ outcome: { ref: BASE_REF } }),
+            }
+          : {
+              status: "completed",
+              content: JSON.stringify({ validation: { status: "passed" } }),
+            },
+      ),
+      principalKey: "agent-1",
+      listOpenCandidates: async () => [
+        {
+          ref: {
+            namespace: "minecraft.java",
+            skillId: "move.water_escape",
+            version: "1.0.2",
+            contentHash: "sha256:" + "b".repeat(64),
+          },
+          candidateRevision: 3,
+          description: "Escape flooded shaft.",
+          signature: "target: {x: int, y: int, z: int}",
+          validationStatus: "passed",
+        },
+      ],
+      readCandidateSignature: async () => "items: array<string>, count?: int",
+      generateId: () => "skauth_cand_ctx",
+    });
+
+    await subagent.tool.handler(
+      { mode: "derive", intent: "Improve water escape" },
+      CONTEXT,
+    );
+    const done = await waitForTerminal(
+      subagent,
+      CONTEXT.sessionId,
+      "skauth_cand_ctx",
+    );
+    assert.equal(done.status, "completed");
+    assert.match(
+      seenUserPrompts[0] ?? "",
+      /Existing open derived candidates.*move\.water_escape@1\.0\.2 \(rev 3, validation=passed, inputs: target: \{x: int, y: int, z: int\}\)/s,
+    );
+    assert.equal(
+      done.inputHint,
+      "inventory.batch_drop(items: array<string>, count?: int)",
+    );
+    const tail = formatSkillAuthorJobsTail([done], done.updatedAt + 1_000);
+    assert.ok(tail !== undefined);
+    assert.match(
+      tail,
+      /inputs: inventory\.batch_drop\(items: array<string>, count\?: int\)/,
+    );
+    await subagent.dispose();
+
+    // Lookup errors from listOpenCandidates / readCandidateSignature never crash authoring.
+    const resilient = createSkillAuthorSubagent({
+      model: makeModel(async (_req, _signal, callIndex) => {
+        if (callIndex === 1) {
+          return {
+            content: "",
+            toolCalls: [
+              { id: "d1", name: "skill__manage", arguments: { op: "derive", payload: {} } },
+              { id: "v1", name: "skill__manage", arguments: { op: "validate", payload: { ref: BASE_REF } } },
+            ],
+            finishReason: "tool_calls",
+          };
+        }
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "f1",
+              name: "author__finish",
+              arguments: { status: "completed", summary: "ok", inputHint: "manual hint" },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool((op) =>
+        op === "derive"
+          ? { status: "completed", content: JSON.stringify({ outcome: { ref: BASE_REF } }) }
+          : { status: "completed", content: JSON.stringify({ validation: { status: "passed" } }) },
+      ),
+      principalKey: "agent-1",
+      listOpenCandidates: async () => {
+        throw new Error("discovery unavailable");
+      },
+      readCandidateSignature: async () => {
+        throw new Error("signature unavailable");
+      },
+      generateId: () => "skauth_resilient",
+    });
+    await resilient.tool.handler({ mode: "derive", intent: "Resilient test" }, CONTEXT);
+    const resDone = await waitForTerminal(resilient, CONTEXT.sessionId, "skauth_resilient");
+    assert.equal(resDone.status, "completed");
+    assert.equal(resDone.inputHint, "manual hint");
+    await resilient.dispose();
+
+    // Verify inputHint merge vs already-includes-signature branches.
+    for (const tc of [
+      {
+        id: "skauth_merge_hint",
+        modelHint: "pass array of item names",
+        expected: "inventory.batch_drop(items: array<string>) | pass array of item names",
+      },
+      {
+        id: "skauth_dedup_hint",
+        modelHint: "Call with items: array<string>",
+        expected: "Call with items: array<string>",
+      },
+    ]) {
+      const sub = createSkillAuthorSubagent({
+        model: makeModel(async (_req, _signal, callIndex) => {
+          if (callIndex === 1) {
+            return {
+              content: "",
+              toolCalls: [
+                { id: "d1", name: "skill__manage", arguments: { op: "derive", payload: {} } },
+                { id: "v1", name: "skill__manage", arguments: { op: "validate", payload: { ref: BASE_REF } } },
+              ],
+              finishReason: "tool_calls",
+            };
+          }
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "f1",
+                name: "author__finish",
+                arguments: { status: "completed", summary: "ok", inputHint: tc.modelHint },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }),
+        modelName: "test-model",
+        capabilityProvider: makeCapabilityProvider(),
+        managementTool: makeManageTool((op) =>
+          op === "derive"
+            ? { status: "completed", content: JSON.stringify({ outcome: { ref: BASE_REF } }) }
+            : { status: "completed", content: JSON.stringify({ validation: { status: "passed" } }) },
+        ),
+        principalKey: "agent-1",
+        readCandidateSignature: async () => "items: array<string>",
+        generateId: () => tc.id,
+      });
+      await sub.tool.handler({ mode: "derive", intent: tc.id }, CONTEXT);
+      const finished = await waitForTerminal(sub, CONTEXT.sessionId, tc.id);
+      assert.equal(finished.status, "completed", tc.id);
+      assert.equal(finished.inputHint, tc.expected, tc.id);
+      await sub.dispose();
+    }
+  });
 });
