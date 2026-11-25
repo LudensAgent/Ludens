@@ -72,6 +72,18 @@ function worldFact(at: number, data: WorldChangeFactData): LearningFact {
   return { source: "world_ingest", at, data };
 }
 
+function changeProperty(
+  detector: LearningDetector,
+  at: number,
+  previousValue: unknown,
+  value: unknown,
+  details: Partial<Omit<WorldChangeFactData, "previousValue" | "value">> = {}
+) {
+  return detector.onFact(worldFact(at, {
+    subjectKey: "asset", propertyKey: "quantity", previousValue, value, ...details,
+  }), context(at));
+}
+
 function eventFact(at: number, data: GameEventFactData): LearningFact {
   return { source: "event", at, data };
 }
@@ -172,8 +184,19 @@ describe("learning detectors", () => {
     assert.equal(signal.severity, "notable");
     assert.equal(signal.facts.sequenceLength, 2);
     assert.equal(signal.facts.repetitions, 3);
+    assert.equal(signal.facts.steps, "a -> b");
     assert.equal(signal.evidenceRefs.length, 6);
     assert.deepEqual(signal.relatedSkills, [REF_A, REF_B]);
+  });
+
+  it("keeps repeated steps in order when a long within-run sequence reaches the 200-character fact limit", () => {
+    const detector = createRepeatedSuccessSequenceDetector();
+    const refs = [REF_B, REF_B, { ...REF_A, skillId: "x".repeat(200) }];
+    const signals = ["r1", "r2", "r3"].flatMap((runId, index) =>
+      feedRun(detector, { runId, at: index * MINUTE, signature: "s", refs })
+    );
+    const threeStepRun = signals.find(entry => entry.facts.sequenceLength === 3);
+    assert.equal(threeStepRun?.facts.steps, `b -> b -> ${"x".repeat(190)}`);
   });
 
   it("rejects repeated sequences without evidence or with failed steps", () => {
@@ -341,6 +364,7 @@ describe("learning detectors", () => {
     assert.equal(cycleSignals.length, 1);
     assert.equal(cycleSignals[0]!.kind, "repeated_success_sequence");
     assert.equal(cycleSignals[0]!.facts.pattern, "cross_run_cycle");
+    assert.equal(cycleSignals[0]!.facts.steps, "a -> b");
     assert.equal(cycleSignals[0]!.facts.sequenceLength, 2);
     assert.equal(cycleSignals[0]!.facts.repetitions, 3);
     assert.deepEqual(cycleSignals[0]!.relatedSkills, [REF_A, REF_B]);
@@ -392,6 +416,7 @@ describe("learning detectors", () => {
     assert.equal(cycle3Signals.length, 1);
     assert.equal(cycle3Signals[0]!.facts.pattern, "cross_run_cycle");
     assert.equal(cycle3Signals[0]!.facts.sequenceLength, 3);
+    assert.equal(cycle3Signals[0]!.facts.steps, "a -> b -> c");
 
     // Failed or worldChanged:false execution resets the cross-run streak.
     const resetDet = createRepeatedSuccessSequenceDetector();
@@ -480,10 +505,8 @@ describe("learning detectors", () => {
         refs: [REF_A, REF_B],
       });
     }
-    assert.equal(
-      structSignals.some((s) => s.facts.pattern === "structural_cycle"),
-      true
-    );
+    const structuralCycle = structSignals.find((s) => s.facts.pattern === "structural_cycle");
+    assert.equal(structuralCycle?.facts.steps, "a -> b");
 
     // Invalid recentExecutions snapshot fails closed on restore.
     const badRestore = createRepeatedSuccessSequenceDetector();
@@ -599,98 +622,63 @@ describe("learning detectors", () => {
     );
   });
 
-  it("detects an effect reverted twice when the forward change came from an execution", () => {
+  it("emits effect_reverted starting with the third execution-correlated revert", () => {
     const detector = createEffectRevertedDetector();
-    const change = (
-      at: number,
-      previousValue: string,
-      value: string,
-      executionId?: string
-    ): LearningFact =>
-      worldFact(at, {
-        subjectKey: "agent",
-        propertyKey: "position",
-        previousValue,
-        value,
-        ...(executionId === undefined ? {} : { executionId }),
-        revision: `r${at}`,
-      });
-    assert.deepEqual(detector.onFact(change(0, "A", "B", "e1"), context(0)), []);
-    assert.equal(detector.onFact(change(MINUTE, "B", "A"), context(MINUTE))[0]?.facts.reverts, 1);
-    assert.deepEqual(
-      detector.onFact(change(2 * MINUTE, "A", "B", "e2"), context(2 * MINUTE)),
-      []
-    );
-    const signals = detector.onFact(
-      change(3 * MINUTE, "B", "A"),
-      context(3 * MINUTE)
-    );
-    assert.equal(signals.length, 1);
-    assert.equal(signals[0]!.kind, "effect_reverted");
-    assert.equal(signals[0]!.facts.reverts, 2);
-    assert.ok(
-      signals[0]!.evidenceRefs.some(
-        (ref) => ref.type === "execution" && ref.executionId === "e1"
-      )
-    );
-
     const uncorrelated = createEffectRevertedDetector();
-    uncorrelated.onFact(change(0, "A", "B"), context(0));
-    uncorrelated.onFact(change(MINUTE, "B", "A"), context(MINUTE));
-    uncorrelated.onFact(change(2 * MINUTE, "A", "B"), context(2 * MINUTE));
-    assert.deepEqual(
-      uncorrelated.onFact(change(3 * MINUTE, "B", "A"), context(3 * MINUTE)),
-      []
-    );
+    for (const [revert, expected] of [[1, []], [2, []], [3, [3]], [4, [4]]] as const) {
+      const at = 2 * revert * MINUTE;
+      const label = `revert ${revert}`;
+      assert.deepEqual(changeProperty(detector, at, 1, 2, { executionId: `e${revert}` }), [], label);
+      const signals = changeProperty(detector, at + MINUTE, 2, 1);
+      assert.deepEqual(signals.map(signal => signal.facts.reverts), expected, label);
+      assert.deepEqual(changeProperty(uncorrelated, at, 1, 2), [], label);
+      assert.deepEqual(changeProperty(uncorrelated, at + MINUTE, 2, 1), [], `uncorrelated ${label}`);
+    }
   });
 
-  it("correlates a revert with the forward execution within its online window", () => {
-    for (const [delay, reverseExecution, expected] of [
-      [1, undefined, 1], [MINUTE, "second", 1], [LEARNING_WINDOW_MS, "second", 0],
+  it("correlates only recent forward executions and counts reverts within the online window", () => {
+    for (const [label, firstReturn, lastReturn, reverseExecution, expected] of [
+      ["unattributed return", 1, 5, undefined, 1],
+      ["return during another execution", MINUTE, MINUTE + 4, "second", 1],
+      ["oldest revert just inside window", 1, LEARNING_WINDOW_MS, "second", 1],
+      ["oldest revert expired", 1, LEARNING_WINDOW_MS + 1, "second", 0],
+      ["forward execution expired", LEARNING_WINDOW_MS, LEARNING_WINDOW_MS + 4, "second", 0],
     ] as const) {
       const detector = createEffectRevertedDetector();
-      const property = { subjectKey: "asset", propertyKey: "quantity" };
-      detector.onFact(worldFact(0, {
-        ...property, previousValue: 1, value: 2, executionId: "first", revision: "r1", skillRef: REF_A,
-      }), context(0));
-      const signals = detector.onFact(worldFact(delay, {
-        ...property, previousValue: 2, value: 1, revision: "r2",
+      changeProperty(detector, 0, 1, 2, { executionId: "seed-1" });
+      changeProperty(detector, firstReturn, 2, 1);
+      changeProperty(detector, lastReturn - 3, 1, 2, { executionId: "seed-2" });
+      changeProperty(detector, lastReturn - 2, 2, 1);
+      changeProperty(detector, lastReturn - 1, 1, 2, { executionId: "first", revision: "r1", skillRef: REF_A });
+      const signals = changeProperty(detector, lastReturn, 2, 1, {
+        revision: "r2",
         ...(reverseExecution ? { executionId: reverseExecution, skillRef: REF_B } : {}),
-      }), context(delay));
-      assert.equal(signals.length, expected, `delay=${delay}`);
+      });
+      assert.equal(signals.length, expected, label);
       if (expected) {
-        assert.deepEqual(signals[0]?.relatedSkills, [REF_A]);
-        assert.deepEqual(signals[0]?.facts, { subject: "asset", property: "quantity", reverts: 1 });
-        assert.ok(signals[0]?.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === "first"));
-        assert.ok(signals[0]?.evidenceRefs.some(ref => ref.type === "world_revision" && ref.revision === "r2"));
+        const [signal] = signals;
+        assert.ok(signal, label);
+        assert.equal(signal.kind, "effect_reverted", label);
+        assert.equal(signal.severity, "notable", label);
+        assert.deepEqual(signal.relatedSkills, [REF_A], label);
+        assert.deepEqual(signal.facts, { subject: "asset", property: "quantity", reverts: 3 }, label);
+        assert.ok(signal.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === "seed-1"), label);
+        assert.ok(signal.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === "first"), label);
+        assert.ok(signal.evidenceRefs.some(ref => ref.type === "world_revision" && ref.revision === "r2"), label);
       }
     }
   });
 
   it("restores reverted windows", () => {
     const first = createEffectRevertedDetector();
-    const change = (
-      at: number,
-      previousValue: string,
-      value: string,
-      executionId?: string
-    ): LearningFact =>
-      worldFact(at, {
-        subjectKey: "agent",
-        propertyKey: "position",
-        previousValue,
-        value,
-        ...(executionId === undefined ? {} : { executionId }),
-      });
-    first.onFact(change(0, "A", "B", "e1"), context(0));
-    first.onFact(change(MINUTE, "B", "A"), context(MINUTE));
+    changeProperty(first, 0, 1, 2, { executionId: "e1" });
+    changeProperty(first, MINUTE, 2, 1);
+    changeProperty(first, 2 * MINUTE, 1, 2, { executionId: "e2" });
+    changeProperty(first, 3 * MINUTE, 2, 1);
+    changeProperty(first, 4 * MINUTE, 1, 2, { executionId: "e3" });
     const second = createEffectRevertedDetector();
     second.restore!(first.snapshot!());
-    second.onFact(change(2 * MINUTE, "A", "B", "e2"), context(2 * MINUTE));
-    assert.equal(
-      second.onFact(change(3 * MINUTE, "B", "A"), context(3 * MINUTE)).length,
-      1
-    );
+    assert.equal(changeProperty(second, 5 * MINUTE, 2, 1)[0]?.facts.reverts, 3);
   });
 
   it("detects alternating skill thrash once per Run and pair", () => {
@@ -1490,23 +1478,10 @@ describe("learning detectors", () => {
     assert.equal(thrashSignal[0]!.facts.run, long.slice(0, 200));
 
     const effect = createEffectRevertedDetector();
-    const change = (
-      at: number,
-      previousValue: string,
-      value: string,
-      executionId?: string
-    ): LearningFact =>
-      worldFact(at, {
-        subjectKey: long,
-        propertyKey: "p",
-        previousValue,
-        value,
-        ...(executionId === undefined ? {} : { executionId }),
-      });
-    effect.onFact(change(0, "A", "B", "e1"), context(0));
-    effect.onFact(change(1, "B", "A"), context(1));
-    effect.onFact(change(2, "A", "B", "e2"), context(2));
-    const effectSignal = effect.onFact(change(3, "B", "A"), context(3));
+    const effectSignal = [0, 2, 4].flatMap(at => {
+      changeProperty(effect, at, 1, 2, { subjectKey: long, executionId: `e${at}` });
+      return changeProperty(effect, at + 1, 2, 1, { subjectKey: long });
+    });
     assert.equal(effectSignal[0]!.facts.subject, long.slice(0, 200));
 
     const factFields = Array.from(
@@ -1547,37 +1522,23 @@ describe("learning detectors", () => {
 
   it("compares structured World values structurally", () => {
     const detector = createEffectRevertedDetector();
-    const change = (
-      at: number,
-      previousValue: unknown,
-      value: unknown,
-      executionId?: string
-    ): LearningFact =>
-      worldFact(at, {
-        subjectKey: "agent",
-        propertyKey: "position",
-        previousValue,
-        value,
-        ...(executionId === undefined ? {} : { executionId }),
-      });
-    detector.onFact(change(0, { x: 1 }, { x: 2 }, "e1"), context(0));
-    detector.onFact(change(1, { x: 2 }, { x: 1 }), context(1));
-    detector.onFact(change(2, { x: 1 }, { x: 2 }, "e2"), context(2));
-    assert.equal(
-      detector.onFact(change(3, { x: 2 }, { x: 1 }), context(3)).length,
-      1
-    );
+    const property = { propertyKey: "configuration" };
+    const signals = [0, 2, 4].flatMap(at => {
+      changeProperty(detector, at, { x: 1 }, { x: 2 }, { ...property, executionId: `e${at}` });
+      return changeProperty(detector, at + 1, { x: 2 }, { x: 1 }, property);
+    });
+    assert.deepEqual(signals.map(signal => signal.facts.reverts), [3]);
 
     const cyclicLeft: Record<string, unknown> = {};
     cyclicLeft.self = cyclicLeft;
     const cyclicRight: Record<string, unknown> = {};
     cyclicRight.self = cyclicRight;
     assert.deepEqual(
-      detector.onFact(change(4, cyclicLeft, { x: 1 }, "e3"), context(4)),
+      changeProperty(detector, 6, cyclicLeft, { x: 1 }, { ...property, executionId: "cyclic" }),
       []
     );
     assert.deepEqual(
-      detector.onFact(change(5, { x: 1 }, cyclicRight), context(5)),
+      changeProperty(detector, 7, { x: 1 }, cyclicRight, property),
       []
     );
   });
@@ -1797,6 +1758,7 @@ describe("learning detectors", () => {
         entry.facts.pattern === "recurring_workflow"
     );
     assert.ok(workflowSignal !== undefined, "expected recurring_workflow signal");
+    assert.equal(workflowSignal.facts.steps, "a -> b");
     assert.equal(workflowSignal.facts.sequenceLength, 2);
     assert.equal(workflowSignal.facts.repetitions, 3);
     assert.deepEqual(workflowSignal.relatedSkills, [REF_A, REF_B]);
@@ -1848,6 +1810,7 @@ describe("learning detectors", () => {
         entry.facts.sequenceLength === 3
     );
     assert.ok(wf3 !== undefined, "expected 3-step recurring_workflow signal");
+    assert.equal(wf3.facts.steps, "a -> b -> torch");
     assert.equal(wf3.facts.repetitions, 3);
     assert.deepEqual(wf3.relatedSkills, [REF_A, REF_B, refC]);
 

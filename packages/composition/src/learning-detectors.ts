@@ -27,7 +27,7 @@ export const REPEATED_SEQUENCE_MIN = 2;
 export const REPEATED_SEQUENCE_MAX = 6;
 export const REPEATED_SEQUENCE_REPEATS = 3;
 export const RECURRING_FAILURE_THRESHOLD = 3;
-export const EFFECT_REVERT_THRESHOLD = 1;
+export const EFFECT_REVERT_THRESHOLD = 3;
 export const SKILL_THRASH_TRANSITIONS = 3;
 export const SETBACK_EMA_ALPHA = 0.2;
 export const SETBACK_MIN_SAMPLES = 5;
@@ -245,6 +245,10 @@ function factText(value: string): string {
   return value.slice(0, FACT_FIELD_MAX_CHARS);
 }
 
+function sequenceStepText(steps: readonly { readonly skillRef: SkillRef }[]): string {
+  return factText(steps.map((step) => step.skillRef.skillId).join(" -> "));
+}
+
 /** Structural equality for JSON world values; primitives use Object.is. */
 function sameValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) {
@@ -405,7 +409,8 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         ) {
           return false;
         }
-        const baseKeys = tail.slice(0, cycleLen).map((entry) => entry.skillKey);
+        const cycle = tail.slice(0, cycleLen);
+        const baseKeys = cycle.map((entry) => entry.skillKey);
         if (new Set(baseKeys).size < 2) {
           return false;
         }
@@ -421,6 +426,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           severity: "notable",
           facts: {
             pattern,
+            steps: sequenceStepText(cycle),
             sequenceLength: cycleLen,
             repetitions: repeats,
           },
@@ -499,6 +505,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
           severity: "notable",
           facts: {
             pattern: "recurring_workflow",
+            steps: sequenceStepText(targetSlice),
             sequenceLength: seqLen,
             repetitions: occurrences.length,
           },
@@ -549,6 +556,7 @@ export function createRepeatedSuccessSequenceDetector(): LearningDetector {
         key: `repeated:${signatureHash(signature)}`,
         severity: "notable",
         facts: {
+          steps: sequenceStepText(steps),
           sequenceLength: steps.length,
           repetitions: matching.length,
         },
@@ -938,8 +946,8 @@ interface RevertedState {
 }
 
 /**
- * One subject/property returned to an earlier value in 30 online
- * minutes, with the forward change correlated to an execution.
+ * One subject/property repeatedly returned to an earlier value within
+ * 30 online minutes, with each forward change correlated to an execution.
  */
 export function createEffectRevertedDetector(): LearningDetector {
   const entries: RevertedState["entries"] = new Map();

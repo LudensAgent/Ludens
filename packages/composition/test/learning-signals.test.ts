@@ -290,13 +290,34 @@ describe("learning signal hub", () => {
     let hub = create();
     for (const [key, expected] of [
       ["recurring_failure/1", 1], ["skill_underperforming/2", 1], ["recurring_failure/3", 0],
-      ["skill_underperforming/4", 0], ["effect_reverted/5", 1], ["skill_thrash/6", 1],
-      ["repeated_success_sequence/7", 1], ["effect_reverted/8", 0],
+      ["skill_underperforming/4", 0], ["effect_reverted/5", 0], ["skill_thrash/6", 0],
+      ["repeated_success_sequence/7", 1], ["setback/8", 1], ["agent_flagged/9", 1],
+      ["untried_candidate/10", 0],
     ] as const) {
       await hub.observe("budget", fact(START, key));
       const delivered = await hub.drainPassive("budget", START);
       assert.deepEqual(delivered.map(entry => entry.opportunity.key), expected ? [key] : [], key);
       hub = create();
+    }
+  });
+
+  it("charges skill thrash to the shared alarm budget and reserves slots for later success sequences", async () => {
+    const hub = createLearningSignalHub({
+      clock: () => START,
+      limits: limits({ quotaPerHour: 5, batchMax: 6 }),
+    });
+    hub.registerDetector(emittingDetector("burst", data => data as LearningSignal[]));
+    for (const [kind, observed, expected] of [
+      ["skill_thrash", 6, 2],
+      ["effect_reverted", 1, 0],
+      ["repeated_success_sequence", 4, 3],
+    ] as const) {
+      const burst = Array.from({ length: observed }, (_, index) =>
+        signal({ kind, key: `${kind}/${index}`, at: START })
+      );
+      await hub.observe("alarm-budget", fact(START, burst));
+      const delivered = await hub.drainPassive("alarm-budget", START);
+      assert.deepEqual(delivered.map(entry => entry.opportunity.kind), Array(expected).fill(kind), kind);
     }
   });
 
@@ -310,7 +331,7 @@ describe("learning signal hub", () => {
         if (typeof data === "object" && data !== null) {
           return data as LearningSignal[];
         }
-        return [signal({ key: `quota:${String(data)}`, kind: "effect_reverted", at })];
+        return [signal({ key: `quota:${String(data)}`, kind: "setback", at })];
       })
     );
 
@@ -322,21 +343,19 @@ describe("learning signal hub", () => {
       (await hub.list("quota", { status: "open" })).length,
       1
     );
+    await hub.observe(
+      "quota",
+      fact(START + 1, [
+        signal({ key: "severe", at: START + 1, severity: "severe" }),
+      ])
+    );
+    const wakeups = await hub.drainWakeups("quota", START + 1);
+    assert.equal(wakeups.length, 1);
+    assert.equal(wakeups[0]!.delivery, "deliberate_wakeup");
     assert.equal(
       (await hub.drainPassive("quota", START + 3_600_000)).length,
       1
     );
-
-    // Quota is now exhausted again, but a severe opportunity still wakes.
-    await hub.observe(
-      "quota",
-      fact(START + 3_600_001, [
-        signal({ key: "severe", at: START + 3_600_001, severity: "severe" }),
-      ])
-    );
-    const wakeups = await hub.drainWakeups("quota", START + 3_600_001);
-    assert.equal(wakeups.length, 1);
-    assert.equal(wakeups[0]!.delivery, "deliberate_wakeup");
   });
 
   it("applies the 2 minute severe cooldown to the same key", async () => {
@@ -2378,6 +2397,51 @@ describe("learning signal hub", () => {
     });
     assert.equal(saved.length, 2);
     assert.deepEqual(saved[1]!.detectors["world-only"], { count: 21 });
+  });
+
+  it("delivers higher-priority opportunities ahead of newer effect reverts in three-slot passive batches", async () => {
+    const hub = createLearningSignalHub({ clock: () => START });
+    hub.registerDetector(emittingDetector("echo", data => data as LearningSignal[]));
+    const kinds = [
+      "untried_candidate", "agent_flagged", "repeated_success_sequence", "skill_thrash", "setback",
+      "effect_reverted", "effect_reverted", "effect_reverted",
+    ] as const;
+    for (const [index, kind] of kinds.entries()) {
+      const at = START + index;
+      await hub.observe("tail", fact(at, [signal({ key: `signal-${index}`, kind, at })]));
+    }
+    for (const expected of [
+      ["repeated_success_sequence", "agent_flagged", "untried_candidate"],
+      ["setback", "effect_reverted", "effect_reverted"],
+    ]) {
+      const batch = await hub.drainPassive("tail", START + kinds.length, 3);
+      assert.deepEqual(batch.map(entry => entry.opportunity.kind), expected);
+    }
+  });
+
+  it("ranks an older redelivered workflow ahead of a fresh single-skill batch within the sequence slots", async () => {
+    const hub = createLearningSignalHub({
+      clock: () => START,
+      limits: limits({ batchMax: 3, keyCooldownMs: 0 }),
+    });
+    hub.registerDetector(emittingDetector("sequences", (data, at) => {
+      const pattern = String(data);
+      return [signal({ key: pattern, kind: "repeated_success_sequence", facts: { pattern }, at })];
+    }));
+    await hub.observe("patterns", fact(START, "recurring_workflow"));
+    assert.equal((await hub.drainPassive("patterns", START)).length, 1);
+
+    await hub.observe("patterns", fact(START + 1, "recurring_workflow"));
+    await hub.flag("patterns", {
+      note: "observed",
+      evidenceRefs: [{ type: "event", eventId: "event-1" }],
+    }, START + 2);
+    await hub.observe("patterns", fact(START + 3, "single_skill_batch"));
+    const batch = await hub.drainPassive("patterns", START + 3);
+    assert.deepEqual(
+      batch.map(({ opportunity }) => [opportunity.facts.pattern ?? opportunity.kind, opportunity.deliveryCount]),
+      [["recurring_workflow", 2], ["agent_flagged", 1], ["single_skill_batch", 1]]
+    );
   });
 
   it("prioritizes repeated_success_sequence and agent_flagged over noisy recurring_failure bursts and diversifies per skill", async () => {
