@@ -564,6 +564,28 @@ export const CONTEXT_HISTORY_TRIM_REASONS = [
 export type ContextHistoryTrimReasonKind =
   (typeof CONTEXT_HISTORY_TRIM_REASONS)[number];
 
+export interface ContextRunTailEntrySnapshot {
+  readonly untrusted: boolean;
+  readonly rendered: string;
+}
+
+export interface ContextRunTailAnchor {
+  /**
+   * Index in `history` (`0 <= splitHistoryAt < history.length`) where messages
+   * generated during the current Run begin. The frozen Run-start snapshot is
+   * placed immediately before `history[splitHistoryAt]` so all pre-Run history
+   * and the Run-start `<runtime_context>` stay inside the KV-cached prefix
+   * across intra-Run steps.
+   */
+  readonly splitHistoryAt: number;
+
+  /** Exact `<runtime_context>` message content rendered on Call 1 of this Run. */
+  readonly content: string;
+
+  /** Rendered entry text and trust bucket keyed by `entry.id` from Call 1. */
+  readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+}
+
 export interface ContextAssemblyRequest {
   sessionId: SessionId;
   turnId: TurnId;
@@ -577,14 +599,21 @@ export interface ContextAssemblyRequest {
   runtimeInstructions: string;
 
   /**
-   * Caller-derived usage guidance for the visible tools. After C1 it is
-   * rendered inside the ephemeral tail, not in the stable runtime message.
+   * Caller-derived usage guidance for the visible tools. Composed into
+   * `system2` so steady-state calls keep a stable prefix.
    */
   runtimeGuidance?: string;
 
   history: MindMessage[];
   dynamicEntries: ContextEntry[];
   tools: ToolDefinition[];
+
+  /**
+   * Optional Run-start `<runtime_context>` anchor for multi-step Runs. When
+   * supplied, unchanged entries stay pinned at `splitHistoryAt` while only
+   * changed or newly added entries are emitted in the trailing step tail.
+   */
+  runAnchor?: ContextRunTailAnchor;
 
   reasoning?: ReasoningRequest;
 
@@ -604,6 +633,16 @@ export interface ContextAssemblyResult {
 
   /** Segment boundaries of the assembled request, used for cache attribution. */
   layout: ContextRequestLayout;
+
+  /**
+   * Rendered `<runtime_context>` snapshot produced when `runAnchor` was not
+   * active and the tail was non-empty, allowing `ContextEngine` to record the
+   * Run-start anchor without re-rendering entries.
+   */
+  tailSnapshot?: {
+    readonly content: string;
+    readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+  };
 }
 
 /**
@@ -639,6 +678,12 @@ export interface ContextRequestLayout {
 
   /** Exclusive history end; the ephemeral tail starts here. */
   historyEnd: number;
+
+  /**
+   * Index inside `[historyStart, historyEnd)` of the synthetic Run-start
+   * `<runtime_context>` anchor when intra-Run prefix pinning is active.
+   */
+  runAnchor?: number;
 
   /** Index of the ephemeral user-message tail, when present. */
   tail?: number;
