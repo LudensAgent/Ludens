@@ -371,7 +371,7 @@ export function createMemoryTools(
             maxResponseBytes,
             {
               resourceId: result.ref.resourceId,
-              kind: writeInput.kind,
+              memoryKind: writeInput.kind,
               claim: writeInput.claim,
               category: writeInput.category,
             },

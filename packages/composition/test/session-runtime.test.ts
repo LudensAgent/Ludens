@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +36,7 @@ import type { ModelProvider } from "@ludens/core/providers";
 import type {
   ModelRequest,
   ModelResponse,
+  ToolCall,
 } from "@ludens/core/protocol";
 import {
   buildReasoningProfiles,
@@ -84,7 +86,7 @@ function environment(
   };
 }
 
-function modelProvider(): ModelProvider {
+function modelProvider(firstToolCall?: ToolCall): ModelProvider {
   let calls = 0;
   return {
     id: "fake",
@@ -94,7 +96,7 @@ function modelProvider(): ModelProvider {
         return {
           finishReason: "tool_calls",
           toolCalls: [
-            {
+            firstToolCall ?? {
               id: "call-1",
               name: "skill__execute",
               arguments: {
@@ -211,6 +213,61 @@ async function withRuntime(
 }
 
 describe("createSessionRuntime", () => {
+  for (const [label, reasoning, expectedEffort] of [
+    ["deliberate reasoning is disabled", { enabled: false }, "low"],
+    ["deliberate reasoning uses medium effort", { enabled: true, effort: "medium" }, "medium"],
+    ["deliberate reasoning has no explicit effort", { enabled: true }, "low"],
+    ["deliberate reasoning is unspecified", undefined, "low"],
+  ] as const) {
+    it(`skill__author requests ${expectedEffort} reasoning when ${label}`, async () => {
+      await withRuntime(async (input) => {
+        const authorReasoning: ModelRequest["reasoning"][] = [];
+        const authorJobs = new EventEmitter();
+        const handle = await createSessionRuntime({
+          ...input,
+          profiles: {
+            ...input.profiles,
+            deliberate: { ...input.profiles.deliberate, reasoning },
+          },
+          model: modelProvider({
+            id: "start-author",
+            name: "skill__author",
+            arguments: { mode: "derive", intent: "Derive a skill from available capabilities." },
+          }),
+          blueprintModel: {
+            id: "author",
+            async generate(request) {
+              authorReasoning.push(request.reasoning);
+              const toolCall = authorReasoning.length === 1
+                ? { id: "list-skills", name: "capability__list", arguments: {} }
+                : {
+                    id: "finish",
+                    name: "author__finish",
+                    arguments: { status: "cannot_complete", summary: "No base skills are registered." },
+                  };
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [toolCall],
+                metadata: { providerId: "author", model: request.model },
+              };
+            },
+          },
+          onSkillAuthorCompleted: () => authorJobs.emit("completed"),
+        });
+        try {
+          await Promise.all([
+            once(authorJobs, "completed", { signal: AbortSignal.timeout(5_000) }),
+            handle.runtime.run({ trigger: { type: "user_input", content: "Author a skill." } }),
+          ]);
+          const expected = { enabled: true, effort: expectedEffort };
+          assert.deepEqual(authorReasoning, [expected, expected]);
+        } finally {
+          await handle.close();
+        }
+      });
+    });
+  }
+
   it("shows an in-flight continuation only while it is active", async () => {
     await withRuntime(async (input) => {
       const tails: string[] = [];

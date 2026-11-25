@@ -19,6 +19,7 @@ import type { SessionStorage } from "@ludens/core/session/storage.ts";
 import {
   createFakeProvider,
   delayedResponse,
+  metadataOf,
   textResponse,
   toolResponse,
 } from "../agent/helpers.ts";
@@ -1236,6 +1237,201 @@ test("repeated consecutive skill execution failures in fast mode escalate to del
   );
   await runtime.closeSession(session.id);
 });
+
+for (const [trigger, expectedSource] of [
+  [
+    { type: "execution_completed", externalExecutionId: "exec_next", result: {} },
+    "event_suggestion",
+  ],
+  [
+    { type: "execution_failed", externalExecutionId: "exec_next", error: "failed" },
+    "event_suggestion",
+  ],
+  [{ type: "game_event", event: "observation", payload: {} }, "policy"],
+] as const) {
+  test(`${trigger.type} returns to fast after a deliberate Run exhausts its model calls`, async (t) => {
+    const provider = createFakeProvider([
+      toolResponse(
+        ["one", "two", "three"].map((id) => ({ id, name: "skill__execute" }))
+      ),
+      textResponse("three executions failed"),
+      toolResponse([{ id: "inspect", name: "test__noop" }]),
+      textResponse("follow-up complete"),
+    ]);
+    const limitedProfiles = {
+      ...profiles,
+      deliberate: { ...profiles.deliberate, maxModelCalls: 1 },
+    };
+    const harness = await createRuntimeHarness(provider, limitedProfiles, {
+      tools: {
+        initial: [
+          testTool({
+            name: "skill__execute",
+            handler: async (_args, { toolCallId }) => ({
+              status: "failed",
+              content: "execution failed",
+              externalExecutionId: `exec_${toolCallId}`,
+            }),
+          }),
+          testTool(),
+        ],
+      },
+      reasoning: {
+        modeDefaults: (input) =>
+          input.type === "execution_completed" || input.type === "execution_failed"
+            ? { mode: "fast", source: "event", reason: "execution update" }
+            : undefined,
+      },
+    });
+    t.after(harness.cleanup);
+    const runtime = createMindRuntimeInst(harness.options);
+    t.after(() => runtime.shutdown());
+    const session = await runtime.createSession({
+      worldSessionId: "world_mode_budget",
+    });
+
+    await runtime.run({ trigger: { type: "user_input", content: "start" } });
+    const deliberate = await runtime.run({
+      trigger: { type: "user_input", content: "inspect" },
+    });
+    assert.equal(deliberate.status, "budget_exhausted");
+    assert.equal(deliberate.modelCallCount, 1);
+    const followup = await runtime.run({ trigger });
+    assert.equal(followup.status, "completed");
+
+    const { runs } = await readSessionRecords(harness.storage, session.id);
+    assert.deepEqual(
+      runs.map((run) => [run.reasoningMode, run.status, run.modeDecisionSource]),
+      [
+        ["fast", "completed", undefined],
+        ["deliberate", "completed", "policy"],
+        ["fast", "completed", expectedSource],
+      ],
+    );
+  });
+}
+
+for (const [choice, expectedMode, expectedSource] of [
+  ["completion policy", "fast", "policy"],
+  ["session request", "deliberate", "agent_request"],
+  ["manual override", "deliberate", "manual"],
+] as const) {
+  test(`the ${choice} selects ${expectedMode} after an interrupted deliberate phase completes`, async (t) => {
+    const stayDeliberate = toolResponse([{
+      id: "stay",
+      name: "reasoning__request_mode",
+      arguments: { mode: "deliberate", scope: "session", reason: "stay deliberate" },
+    }]);
+    const provider = createFakeProvider([
+      ...(choice === "session request" ? [stayDeliberate] : []),
+      textResponse("finish the interrupted phase"),
+      textResponse("new phase"),
+      textResponse("continue"),
+    ]);
+    const harness = await createRuntimeHarness(provider, profiles, {
+      reasoning: {
+        policy: createDefaultModePolicy({ failureThreshold: 1 }),
+        modeDefaults: (trigger) => {
+          if (trigger.type === "execution_failed") {
+            return { mode: "deliberate", source: "event", reason: "execution failure" };
+          }
+          if (trigger.type === "execution_completed") {
+            return { mode: "fast", source: "event", reason: "execution completion" };
+          }
+        },
+      },
+    });
+    t.after(harness.cleanup);
+    const runtime = createMindRuntimeInst(harness.options);
+    t.after(() => runtime.shutdown());
+    const session = await runtime.createSession({ worldSessionId: "world_interrupted_phase" });
+
+    const interrupted = await runtime.run({
+      trigger: { type: "execution_failed", externalExecutionId: "exec_1", error: "failed" },
+      signal: AbortSignal.abort(),
+    });
+    assert.equal(interrupted.status, "interrupted");
+    await runtime.run({
+      trigger: { type: "execution_completed", externalExecutionId: "exec_2", result: {} },
+    });
+    if (choice === "manual override") {
+      await runtime.setNextRunMode(session.id, "deliberate", "stay deliberate");
+    }
+    const trigger = { type: "game_event", event: "observation", payload: {} } as const;
+    await runtime.run({ trigger });
+    await runtime.run({ trigger });
+
+    const { runs } = await readSessionRecords(harness.storage, session.id);
+    assert.equal(runs[0].modeDecisionSource, "event_suggestion");
+    assert.equal(runs[2].modeDecisionSource, expectedSource);
+    assert.deepEqual(
+      runs.map((run) => [run.reasoningMode, run.status]),
+      [
+        ["deliberate", "interrupted"],
+        ["deliberate", "completed"],
+        [expectedMode, "completed"],
+        [expectedMode, "completed"],
+      ],
+    );
+  });
+}
+
+for (const name of ["skill__execute", "skill__sequence"]) {
+  test(`${name} escalates only after three distinct admitted executions fail`, async (t) => {
+    const batches = [
+      { label: "three invalid inputs", values: [1, 2, 3] },
+      { label: "two failures and a duplicate", values: ["exec_1", "exec_1", "exec_2"] },
+      { label: "invalid input and a third failure", values: [4, "exec_3"] },
+    ];
+    const provider = createFakeProvider([
+      ...batches.flatMap(({ label, values }, batch) => [
+        toolResponse(values.map((value, index) => ({
+          id: `call_${batch}_${index}`,
+          name,
+          arguments: { value },
+        }))),
+        textResponse(label),
+      ]),
+      textResponse("reconsider the failures"),
+    ]);
+    const harness = await createRuntimeHarness(provider, profiles, {
+      tools: {
+        initial: [testTool({
+          name,
+          handler: async ({ value }) => ({
+            status: "completed",
+            content: "execution failed",
+            externalExecutionId: String(value),
+            metadata: { executionStatus: "failed" },
+          }),
+        })],
+      },
+    });
+    t.after(harness.cleanup);
+    const runtime = createMindRuntimeInst(harness.options);
+    t.after(() => runtime.shutdown());
+    const session = await runtime.createSession({ worldSessionId: "world_skill_rejections" });
+
+    for (const { label } of batches) {
+      await runtime.run({ trigger: { type: "user_input", content: label } });
+    }
+    await runtime.run({ trigger: { type: "user_input", content: "reconsider" } });
+
+    const rejections = provider.requests[1].messages.filter(
+      (message) => message.role === "tool"
+    );
+    assert.equal(rejections.length, 3);
+    for (const message of rejections) {
+      assert.equal(metadataOf(message).errorCode, "invalid_arguments", message.toolCallId);
+      assert.equal(message.metadata?.externalExecutionId, undefined, message.toolCallId);
+    }
+    const { runs } = await readSessionRecords(harness.storage, session.id);
+    assert.deepEqual(
+      runs.map((run) => run.reasoningMode),
+      ["fast", "fast", "fast", "deliberate"]
+    );
+  });
+}
 
 test("modeDefaults.suppressFailureEscalation keeps a trigger fast despite recent execution failures", async (t) => {
   let calls = 0;

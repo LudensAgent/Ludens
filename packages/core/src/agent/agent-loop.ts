@@ -396,12 +396,18 @@ function toToolMessage(
   ids: RunIds
 ): MindMessage {
   const message = toolResultToMessage(result, messageId, createdAt);
+  // The runtime owns synthetic message markers and context/model references.
+  const {
+    kind: _kind,
+    synthetic: _synthetic,
+    contextRefs: _contextRefs,
+    modelCallId: _modelCallId,
+    ...toolEvidence
+  } = result.metadata ?? {};
   return {
     ...message,
     metadata: {
-      // Preserve tool evidence (errorCode, issues, toolName, durationMs) while
-      // keeping P1's authoritative status and execution fields.
-      ...(result.metadata ?? {}),
+      ...toolEvidence,
       ...message.metadata,
       sessionId: ids.sessionId,
       turnId: ids.turnId,

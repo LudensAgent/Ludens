@@ -16,6 +16,13 @@ import {
   MEMORY_TOOL_NAMES,
 } from "@ludens/core/extensions/memory-tools.ts";
 import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+import {
+  createAgentHarness,
+  metadataOf,
+  runInputOf,
+  textResponse,
+  toolResponse,
+} from "../agent/helpers.ts";
 
 const AGENT_SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
 const SESSION_SCOPE: ResourceScope = { type: "session", sessionId: "ses_1" };
@@ -154,6 +161,8 @@ describe("createMemoryTools (memory__record)", () => {
       const callCtx = context();
       const res = await tool!.handler(testCase.args as Record<string, unknown>, callCtx);
       assert.equal(res.status, "completed", `${testCase.label}: ${res.content}`);
+      assert.equal(res.metadata?.memoryKind, testCase.args.kind, testCase.label);
+      assert.equal(Object.hasOwn(res.metadata ?? {}, "kind"), false, testCase.label);
       const parsed = JSON.parse(res.content) as {
         ref: { resourceId: string; resourceType: string };
         recordedAt: number;
@@ -174,6 +183,37 @@ describe("createMemoryTools (memory__record)", () => {
     assert.equal(writes[2]?.supersedes?.resourceId, "mem_1");
     assert.equal(writes[2]?.supersedes?.resourceType, "memory");
     assert.equal(writes[0]?.idempotencyKey, "k-storage-1");
+  });
+
+  it("appends each memory kind to the session transcript as tool evidence", async (t) => {
+    const kinds = ["experience", "semantic", "procedural"];
+    const { provider } = fakeMemoryProvider();
+    const harness = await createAgentHarness({
+      tools: createMemoryTools({ provider, scope: AGENT_SCOPE }),
+      accessPolicy: { check: async () => ({ allowed: true }) },
+      responses: [
+        toolResponse(
+          kinds.map((kind) => ({
+            id: `call_${kind}`,
+            name: MEMORY_TOOL_NAMES.record,
+            arguments: {
+              kind,
+              claim: "fact",
+              category: "storage",
+              content: "The depot is empty.",
+            },
+          })),
+        ),
+        textResponse("Recorded."),
+      ],
+    });
+    t.after(harness.cleanup);
+
+    const run = await harness.loop.run(runInputOf(harness), new AbortController().signal);
+    assert.equal(run.status, "completed", harness.runUpdates.at(-1)?.failure?.message);
+    const transcript = await harness.manager.getTranscript(harness.session.id);
+    const receipts = transcript.filter((message) => message.role === "tool");
+    assert.deepEqual(receipts.map((message) => metadataOf(message).memoryKind), kinds);
   });
 
   it("enforces session binding construction, rejects unknown/model-supplied trusted fields, invalid args, and cancellation", async () => {

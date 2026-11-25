@@ -93,6 +93,48 @@ test("runs model, multiple tools, results, and final response in one session", a
   }
 });
 
+test("persists tool evidence while omitting reserved message metadata from the handler", async (t) => {
+  const harness = await createAgentHarness({
+    tools: [
+      testTool({
+        name: "test__evidence",
+        handler: async () => ({
+          status: "completed",
+          content: "Operation completed",
+          metadata: {
+            kind: "experience",
+            synthetic: true,
+            contextRefs: ["bad"],
+            modelCallId: "bad",
+            externalExecutionId: "exec_from_metadata",
+            executionStatus: "completed",
+          },
+        }),
+      }),
+    ],
+    responses: [
+      toolResponse([{ id: "call_1", name: "test__evidence" }]),
+      textResponse("Done."),
+    ],
+  });
+  t.after(harness.cleanup);
+
+  const run = await harness.loop.run(runInputOf(harness), signal());
+  assert.equal(run.status, "completed", harness.runUpdates.at(-1)?.failure?.message);
+  const transcript = await harness.manager.getTranscript(harness.session.id);
+  const message = transcript.find(
+    (item) => item.role === "tool" && item.toolCallId === "call_1"
+  );
+  assert.ok(message);
+  const metadata = metadataOf(message);
+  for (const key of ["kind", "synthetic", "contextRefs", "modelCallId"]) {
+    assert.equal(Object.hasOwn(metadata, key), false, key);
+  }
+  assert.equal(metadata.externalExecutionId, "exec_from_metadata");
+  assert.equal(metadata.executionStatus, "completed");
+  assert.equal(metadata.toolName, "test__evidence");
+});
+
 test("pairs every tool failure with a result and continues to the model", async () => {
   let boomCalls = 0;
   const harness = await createAgentHarness({
