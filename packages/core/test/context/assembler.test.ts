@@ -837,7 +837,8 @@ test("assembly places runtimeGuidance in system2 and preserves empty tail", () =
 });
 
 test("cross-Run anchor retention weighs post-anchor history against the anchor within the input budget", () => {
-  const previous = entry("status", { content: "Initial reading" });
+  // The old reading covers four compact deltas, so the anchor sets the threshold.
+  const previous = entry("status", { content: "1".repeat(650) });
   const current = { ...previous, content: "Updated reading" };
   const external = entry("status", { content: "External reading", origin: "retrieval" });
   const transient = entry("transient");
@@ -891,7 +892,7 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
   // Cold-start anchor growth: cross-Run boundaries (`maxDeltaRatio !== undefined`)
   // amortize net changed + new dynamic growth over 24 calls, while intra-Run
   // steps (`maxDeltaRatio === undefined`) amortize brand-new unanchored slots over 8 calls.
-  const catalogEntry = entry("catalog", { content: "9".repeat(400) });
+  const catalogEntry = entry("catalog", { content: "9".repeat(1_100) });
   const expanded = [current, transient, catalogEntry];
   const crossRunChangedTokens = assembleContext(
     assemblyRequest({ dynamicEntries: [current, catalogEntry] })
@@ -953,6 +954,49 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
       })
     );
     assert.equal(result.layout.runAnchor, expectedPinned ? 3 : undefined, label);
+  }
+});
+
+test("cross-Run retention prices four calls of a large delta even when the anchor has not grown", () => {
+  const previous = entry("status", { content: "1".repeat(3_000) });
+  const current = { ...previous, content: "2".repeat(2_900) };
+  const snapshot = snapshotRenderedRuntimeTail([previous]);
+  const withTransient = snapshotRenderedRuntimeTail([previous, entry("transient")]);
+  const anchorOptions = { splitHistoryAt: 1, captureSnapshotOnFallback: true };
+  const input = assemblyRequest({
+    profile: profile(20_000),
+    history: [user(), assistant("after", "3".repeat(4_000))],
+    dynamicEntries: [current],
+    runAnchor: { ...snapshot, ...anchorOptions },
+  });
+  const sameRun = assembleContext(input);
+  assert.equal(sameRun.request.messages[3]?.content, snapshot.content);
+  const delta = sameRun.request.messages.at(-1)!;
+  assert.match(delta.content ?? "", /Updated runtime context/);
+  assert.ok(delta.content?.includes(current.content));
+
+  // Price the delta actually sent, including the delta-specific header.
+  const fourCalls = 4 * estimator.estimateMessage(delta);
+  const mergedContent = snapshotRenderedRuntimeTail([current]).content;
+  for (const { name, anchor, historyTokens, pinned } of [
+    { name: "history covers the old anchor", anchor: snapshot, historyTokens: 4_000, pinned: false },
+    { name: "one token short of four deltas", anchor: snapshot, historyTokens: fourCalls - 1, pinned: false },
+    { name: "history covers four deltas", anchor: snapshot, historyTokens: fourCalls, pinned: true },
+    { name: "a cleared entry adds to each delta", anchor: withTransient, historyTokens: fourCalls, pinned: false },
+  ]) {
+    const result = assembleContext({
+      ...input,
+      history: [user(), assistant("after", "3".repeat(historyTokens))],
+      runAnchor: { ...anchor, ...anchorOptions, maxDeltaRatio: 0.65 },
+    });
+    assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, name);
+    if (pinned) {
+      assert.equal(result.request.messages[3]?.content, snapshot.content, name);
+      assert.equal(result.request.messages.at(-1)?.content, delta.content, name);
+    } else {
+      assert.equal(result.tailSnapshot?.content, mergedContent, name);
+      assert.equal(result.request.messages.at(-1)?.content, mergedContent, name);
+    }
   }
 });
 

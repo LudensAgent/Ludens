@@ -1243,8 +1243,12 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
 });
 
 test("cross-Run retention prices the selected tool result when an execution clears", async (t) => {
-  for (const projected of [false, true]) {
-    await t.test(projected ? "compact reference" : "full tool result", async (t) => {
+  for (const { name, projected, stateSummary, pinned } of [
+    { name: "full tool result pays for a small delta", projected: false, stateSummary: "Updated", pinned: true },
+    { name: "compact reference falls below the anchor cost", projected: true, stateSummary: "Updated", pinned: false },
+    { name: "full tool result falls below four large deltas", projected: false, stateSummary: "2".repeat(650), pinned: false },
+  ]) {
+    await t.test(name, async (t) => {
       const harness = await createHarness(undefined, [], {
         projectionVerifier: acceptingVerifier,
         tokenCalibration: { factor: () => 1.25 },
@@ -1296,19 +1300,21 @@ test("cross-Run retention prices the selected tool result when an execution clea
       await manager.recordExecutionRef({ ...execution, status: "completed", updatedAt: 2 });
       const next = await harness.build({
         runId: "run_B",
-        focus: { stateSummary: "2".repeat(650) },
+        focus: { stateSummary },
         projection,
       });
       const tail = next.request.messages.at(-1)?.content ?? "";
       if (projected) {
         assert.equal(next.trace.projection?.applied, 1);
-        assert.equal(next.request.messages[anchorIndex]?.id, "msg_assistant");
-        assert.match(tail, /This is the runtime state snapshot/);
-        assert.doesNotMatch(tail, /exec_scan/);
-      } else {
+      }
+      if (pinned) {
         assert.equal(next.request.messages[anchorIndex]?.content, anchor);
         assert.equal(next.trace.cache?.cacheablePrefixTokens, previous.breakdown.total);
         assert.match(tail, /\[execution:exec_scan\] \(cleared/);
+      } else {
+        assert.equal(next.request.messages[anchorIndex]?.id, "msg_assistant");
+        assert.match(tail, /This is the runtime state snapshot/);
+        assert.doesNotMatch(tail, /exec_scan/);
       }
     });
   }

@@ -429,8 +429,8 @@ export interface LearningEventSourceOptions {
 
 /**
  * A composition-owned P5 source for severe/escalated opportunities. The
- * normalizer emits `deliberate_wakeup` for severe opportunities and
- * `fast_wakeup` for escalated non-severe opportunities with fact-only text.
+ * first occurrence of a severe opportunity requests a deliberate wakeup.
+ * Repeated severe and escalated non-severe opportunities request a fast wakeup.
  */
 export function createLearningEventSource(
   options: LearningEventSourceOptions
@@ -550,7 +550,7 @@ export function createLearningEventSource(
       sourceEventId: String(sequenceValue),
       sequence: sequenceValue,
       handlingHint:
-        opportunity.severity === "severe"
+        opportunity.severity === "severe" && opportunity.occurrences <= 1
           ? "deliberate_wakeup"
           : "fast_wakeup",
     };
