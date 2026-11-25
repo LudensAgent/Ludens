@@ -862,3 +862,349 @@ test("tool additions are attributed as appends and reorders separately", async (
     await harness.cleanup();
   }
 });
+
+test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits only changed step deltas", async () => {
+  const harness = await createHarness(undefined, [user("msg_u1", "mine oak")]);
+  const stableWorkspace = "Active workspace ws_1: gather 16 oak_log and craft planks.";
+  try {
+    // Step 1 (Call 1 of run_multi): simulate a provider retry before any assistant
+    // message is appended — Attempt 2 of Call 1 must overwrite Attempt 1's snapshot!
+    await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_multi",
+      runId: "run_multi",
+      modelCallId: "mcall_s1_discarded",
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: "Stale discarded attempt 1 workspace." },
+      signals: [],
+      tools: [tool],
+    });
+    const step1 = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_multi",
+      runId: "run_multi",
+      modelCallId: "mcall_s1",
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      signals: [
+        {
+          id: "session.state-snapshot",
+          kind: "observation",
+          summary: "position: 0,64,0 | inventory: empty",
+          createdAt: 10,
+        },
+        {
+          id: "storage.overworld",
+          kind: "observation",
+          summary: "Chest@(2,64,2): cobblestone x64, torch x32",
+          createdAt: 10,
+        },
+      ],
+      tools: [tool],
+    });
+    const call1Tail = step1.request.messages.at(-1)?.content ?? "";
+    assert.match(call1Tail, /gather 16 oak_log/);
+    assert.match(call1Tail, /Chest@\(2,64,2\)/);
+
+    // Append intra-Run tool call & result (tagged with runId: "run_multi", matching AgentLoop).
+    await harness.manager.appendMessages(harness.session.id, [
+      {
+        id: "msg_asst_s1",
+        role: "assistant",
+        createdAt: 11,
+        toolCalls: [{ id: "call_s1", name: "inspect", arguments: {} }],
+        metadata: { turnId: "turn_multi", runId: "run_multi" },
+      },
+      {
+        id: "msg_tool_s1",
+        role: "tool",
+        toolCallId: "call_s1",
+        content: "inspected",
+        createdAt: 12,
+        metadata: { turnId: "turn_multi", runId: "run_multi" },
+      },
+    ]);
+
+    // Step 2 (Call 2 of run_multi, unchanged signals after read-only inspect):
+    // Call 1's entire <runtime_context> stays in the cached prefix; trailing delta is omitted.
+    const step2 = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_multi",
+      runId: "run_multi",
+      modelCallId: "mcall_s2",
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      signals: [
+        {
+          id: "session.state-snapshot",
+          kind: "observation",
+          summary: "position: 0,64,0 | inventory: empty",
+          createdAt: 10,
+        },
+        {
+          id: "storage.overworld",
+          kind: "observation",
+          summary: "Chest@(2,64,2): cobblestone x64, torch x32",
+          createdAt: 10,
+        },
+      ],
+      tools: [tool],
+    });
+    assert.equal(step2.request.messages[3]?.content, call1Tail);
+    assert.equal(step2.request.messages.at(-1)?.id, "msg_tool_s1");
+    assert.equal(step2.trace.cache?.segments.tail, undefined);
+    // Prefix tokens on Step 2 must include Call 1's entire <runtime_context> anchor!
+    assert.equal(
+      step2.trace.cache?.cacheablePrefixTokens,
+      step1.trace.cache?.totalTokens,
+      "Step 2 reuses 100% of Step 1 (including the Run-start runtime_context) as cached prefix"
+    );
+    const step2Validation = await harness.engine.validate({
+      sessionId: harness.session.id,
+      request: step2.request,
+      turnId: "turn_multi",
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      profile,
+      dynamicEntries: [],
+    });
+    assert.deepEqual(step2Validation, { valid: true, issues: [] });
+
+    // Append Step 2 tool call & result, and mutate state-snapshot for Step 3.
+    await harness.manager.appendMessages(harness.session.id, [
+      {
+        id: "msg_asst_s2",
+        role: "assistant",
+        createdAt: 13,
+        toolCalls: [{ id: "call_s2", name: "inspect", arguments: {} }],
+        metadata: { turnId: "turn_multi", runId: "run_multi" },
+      },
+      {
+        id: "msg_tool_s2",
+        role: "tool",
+        toolCallId: "call_s2",
+        content: "moved",
+        createdAt: 14,
+        metadata: { turnId: "turn_multi", runId: "run_multi" },
+      },
+    ]);
+
+    const step3 = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_multi",
+      runId: "run_multi",
+      modelCallId: "mcall_s3",
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      signals: [
+        {
+          id: "session.state-snapshot",
+          kind: "observation",
+          summary: "position: 8,64,3 | inventory: oak_log x4",
+          createdAt: 15,
+        },
+        {
+          id: "storage.overworld",
+          kind: "observation",
+          summary: "Chest@(2,64,2): cobblestone x64, torch x32",
+          createdAt: 10,
+        },
+      ],
+      tools: [tool],
+    });
+    assert.equal(step3.request.messages[3]?.content, call1Tail);
+    const step3Delta = step3.request.messages.at(-1)?.content ?? "";
+    assert.match(step3Delta, /Updated runtime context for this Model Call/);
+    assert.match(step3Delta, /oak_log x4/);
+    assert.doesNotMatch(step3Delta, /Chest@\(2,64,2\)/);
+    assert.doesNotMatch(step3Delta, /gather 16 oak_log/);
+    assert.equal(
+      step3.trace.cache?.cacheablePrefixTokens,
+      step2.trace.cache?.totalTokens,
+      "Step 3 reuses Step 2's full prefix (including Run-start anchor and Step 1 tool turn)"
+    );
+    const step3Validation = await harness.engine.validate({
+      sessionId: harness.session.id,
+      request: step3.request,
+      turnId: "turn_multi",
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      profile,
+      dynamicEntries: [],
+    });
+    assert.deepEqual(step3Validation, { valid: true, issues: [] });
+
+    // Step 4: If an anchored signal is removed mid-Run, engine falls back cleanly without stale facts.
+    const step4Removed = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_multi",
+      runId: "run_multi",
+      modelCallId: "mcall_s4",
+      model: "fake-model",
+      profile,
+      trigger: { type: "user_input", content: "mine oak" },
+      focus: { stateSummary: stableWorkspace },
+      signals: [
+        {
+          id: "session.state-snapshot",
+          kind: "observation",
+          summary: "position: 0,70,0 (the_nether) | inventory: oak_log x4",
+          createdAt: 16,
+        },
+      ],
+      tools: [tool],
+    });
+    const fullRequestText = step4Removed.request.messages
+      .map((m) => m.content ?? "")
+      .join("\n");
+    assert.doesNotMatch(
+      fullRequestText,
+      /Chest@\(2,64,2\)/,
+      "removed signal must not linger in a frozen Run anchor"
+    );
+
+    // Also verify empty pre-Run history (splitHistoryAt === 0) + empty-tail retry cleanup.
+    const bareRun = await createHarness(undefined, []);
+    try {
+      const bareStep1 = await bareRun.engine.buildRequest({
+        sessionId: bareRun.session.id,
+        turnId: "turn_bare",
+        runId: "run_bare",
+        modelCallId: "mcall_bare_1",
+        model: "fake-model",
+        profile,
+        trigger: { type: "scheduled", reason: "tick" },
+        focus: { stateSummary: "Autonomous run workspace." },
+      });
+      const bareCall1Tail = bareStep1.request.messages.at(-1)?.content ?? "";
+      await bareRun.manager.appendMessages(bareRun.session.id, [
+        {
+          id: "msg_bare_a1",
+          role: "assistant",
+          createdAt: 1,
+          toolCalls: [{ id: "tc_b1", name: "inspect", arguments: {} }],
+          metadata: { runId: "run_bare" },
+        },
+        {
+          id: "msg_bare_t1",
+          role: "tool",
+          toolCallId: "tc_b1",
+          content: "ok",
+          createdAt: 2,
+          metadata: { runId: "run_bare" },
+        },
+      ]);
+      const bareStep2 = await bareRun.engine.buildRequest({
+        sessionId: bareRun.session.id,
+        turnId: "turn_bare",
+        runId: "run_bare",
+        modelCallId: "mcall_bare_2",
+        model: "fake-model",
+        profile,
+        trigger: { type: "scheduled", reason: "tick" },
+        focus: { stateSummary: "Autonomous run workspace." },
+      });
+      assert.equal(bareStep2.request.messages[2]?.content, bareCall1Tail);
+      assert.equal(
+        bareStep2.trace.cache?.cacheablePrefixTokens,
+        bareStep1.trace.cache?.totalTokens
+      );
+
+      // Retrying a new Run's Call 1 when dynamicEntries becomes empty clears any prior snapshot
+      // so Step 2 of that Run cannot pin the discarded Attempt 1 focus.
+      const emptyRetry = await createHarness(undefined, [
+        user("msg_er_u1", "mine oak"),
+      ]);
+      try {
+        const erAttempt1 = await emptyRetry.engine.buildRequest({
+          sessionId: emptyRetry.session.id,
+          turnId: "turn_empty_retry",
+          runId: "run_empty_retry",
+          modelCallId: "mcall_er1",
+          model: "fake-model",
+          profile,
+          trigger: { type: "user_input", content: "mine oak" },
+          focus: { stateSummary: "Temporary focus" },
+        });
+        assert.match(
+          erAttempt1.request.messages.at(-1)?.content ?? "",
+          /Temporary focus/
+        );
+        const erAttempt2 = await emptyRetry.engine.buildRequest({
+          sessionId: emptyRetry.session.id,
+          turnId: "turn_empty_retry",
+          runId: "run_empty_retry",
+          modelCallId: "mcall_er2",
+          model: "fake-model",
+          profile,
+          trigger: { type: "user_input", content: "mine oak" },
+          focus: {},
+        });
+        assert.equal(
+          erAttempt2.request.messages.length,
+          3,
+          "retried Call 1 with trailing matching user_input and empty focus has no runtime_context tail"
+        );
+        await emptyRetry.manager.appendMessages(emptyRetry.session.id, [
+          {
+            id: "msg_er_a1",
+            role: "assistant",
+            createdAt: 20,
+            toolCalls: [{ id: "tc_er1", name: "inspect", arguments: {} }],
+            metadata: { runId: "run_empty_retry" },
+          },
+          {
+            id: "msg_er_t1",
+            role: "tool",
+            toolCallId: "tc_er1",
+            content: "ok",
+            createdAt: 21,
+            metadata: { runId: "run_empty_retry" },
+          },
+        ]);
+        const erStep2 = await emptyRetry.engine.buildRequest({
+          sessionId: emptyRetry.session.id,
+          turnId: "turn_empty_retry",
+          runId: "run_empty_retry",
+          modelCallId: "mcall_er3",
+          model: "fake-model",
+          profile,
+          trigger: { type: "user_input", content: "mine oak" },
+          focus: { stateSummary: "Post-retry step 2 focus" },
+        });
+        const erStep2Joined = erStep2.request.messages
+          .map((m) => m.content ?? "")
+          .join("\n");
+        assert.doesNotMatch(
+          erStep2Joined,
+          /Temporary focus/,
+          "discarded Call 1 attempt snapshot must be deleted when retried Call 1 has empty tail"
+        );
+        const erStep2Tail = erStep2.request.messages.at(-1)?.content ?? "";
+        assert.match(
+          erStep2Tail,
+          /This is the runtime state snapshot for this Model Call/
+        );
+        assert.doesNotMatch(
+          erStep2Tail,
+          /Updated runtime context for this Model Call/
+        );
+        assert.match(erStep2Tail, /Post-retry step 2 focus/);
+      } finally {
+        await emptyRetry.cleanup();
+      }
+    } finally {
+      await bareRun.cleanup();
+    }
+  } finally {
+    await harness.cleanup();
+  }
+});

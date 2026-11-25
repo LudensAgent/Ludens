@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { assembleContext } from "@ludens/core/context/assembler.ts";
+import {
+  assembleContext,
+  snapshotRenderedRuntimeTail,
+} from "@ludens/core/context/assembler.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { selectContext } from "@ludens/core/context/selector.ts";
@@ -593,6 +596,79 @@ test("assembly validates input, cancellation, and duplicate ids", () => {
         generateMessageId: () => "",
       },
     },
+    {
+      name: "runAnchor non-object",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: "bad",
+      },
+    },
+    {
+      name: "runAnchor split out of bounds",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: 2,
+          content: "<runtime_context>\nx\n</runtime_context>",
+          entriesById: new Map(),
+        },
+      },
+    },
+    {
+      name: "runAnchor non-Map entriesById",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: 1,
+          content: "<runtime_context>\nx\n</runtime_context>",
+          entriesById: {},
+        },
+      },
+    },
+    {
+      name: "runAnchor negative splitHistoryAt",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: -1,
+          content: "<runtime_context>\nx\n</runtime_context>",
+          entriesById: new Map(),
+        },
+      },
+    },
+    {
+      name: "runAnchor empty content",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: 1,
+          content: "",
+          entriesById: new Map(),
+        },
+      },
+    },
+    {
+      name: "runAnchor invalid map entry key",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: 1,
+          content: "<runtime_context>\nx\n</runtime_context>",
+          entriesById: new Map([["", { untrusted: false, rendered: "x" }]]),
+        },
+      },
+    },
+    {
+      name: "runAnchor invalid map entry value",
+      value: {
+        ...assemblyRequest(),
+        runAnchor: {
+          splitHistoryAt: 1,
+          content: "<runtime_context>\nx\n</runtime_context>",
+          entriesById: new Map([["goal:g1", { untrusted: "no", rendered: "" }]]),
+        },
+      },
+    },
   ];
 
   for (const { name, value } of cases) {
@@ -757,5 +833,164 @@ test("assembly places runtimeGuidance in system2 and preserves empty tail", () =
   assert.match(
     guidanceOnly.request.messages[1]?.content ?? "",
     /^Tool guidance[\s\S]*GUIDE ONLY$/
+  );
+});
+
+test("assembly pins Run-start anchor before intra-Run history, emits only changed entries in step delta, and falls back when budget is tight", () => {
+  const stableGoal = entry("goal:g1", {
+    title: "Goal",
+    content: "Goal: gather oak logs",
+    references: ["goal:g1"],
+  });
+  const stepState1 = entry("signal:session.state-snapshot", {
+    type: "observation",
+    source: "runtime",
+    origin: "signal",
+    title: "State",
+    content: "position: {x: 0, y: 64, z: 0}",
+  });
+  const call1Snapshot = snapshotRenderedRuntimeTail([stableGoal, stepState1]);
+
+  const intraCall: MindMessage = {
+    id: "msg_intra_call",
+    role: "assistant",
+    createdAt: 3,
+    toolCalls: [{ id: "tc_1", name: "inspect", arguments: {} }],
+    metadata: { runId: "run_1" },
+  };
+  const intraTool: MindMessage = {
+    id: "msg_intra_tool",
+    role: "tool",
+    toolCallId: "tc_1",
+    content: "ok",
+    createdAt: 4,
+    metadata: { runId: "run_1" },
+  };
+
+  // Case 1: No entries changed -> runAnchor is pinned at splitHistoryAt and trailing tail is omitted.
+  const unchanged = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stableGoal, stepState1],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: call1Snapshot.content,
+        entriesById: call1Snapshot.entriesById,
+      },
+    })
+  );
+  assert.equal(unchanged.layout.runAnchor, 3);
+  assert.equal(unchanged.layout.tail, undefined);
+  assert.equal(unchanged.request.messages[3]?.content, call1Snapshot.content);
+  assert.equal(unchanged.request.messages[4]?.id, "msg_intra_call");
+  assert.equal(unchanged.request.messages[5]?.id, "msg_intra_tool");
+
+  // Case 2: State snapshot mutates + a new signal arrives mid-Run -> runAnchor stays identical, delta tail carries changed and newly added entries only.
+  const stepState2 = {
+    ...stepState1,
+    content: "position: {x: 12, y: 64, z: -4}",
+  };
+  const addedMidRun = entry("signal:weather.alert", {
+    type: "event",
+    source: "runtime",
+    origin: "signal",
+    title: "Weather",
+    content: "rain started",
+  });
+  const updated = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stableGoal, stepState2, addedMidRun],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: call1Snapshot.content,
+        entriesById: call1Snapshot.entriesById,
+      },
+    })
+  );
+  assert.equal(updated.layout.runAnchor, 3);
+  assert.equal(updated.layout.tail, 6);
+  assert.equal(updated.request.messages[3]?.content, call1Snapshot.content);
+  const deltaText = updated.request.messages[6]?.content ?? "";
+  assert.match(deltaText, /Updated runtime context for this Model Call/);
+  assert.match(deltaText, /position: \{x: 12, y: 64, z: -4\}/);
+  assert.match(deltaText, /rain started/);
+  assert.doesNotMatch(deltaText, /Goal: gather oak logs/);
+
+  // Case 3: Tight budget where merged tail fits but anchor + delta exceeds maxInputTokens -> falls back cleanly.
+  const mergedBaseline = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stableGoal, stepState2],
+    })
+  );
+  const fallback = assembleContext(
+    assemblyRequest({
+      profile: profile(mergedBaseline.breakdown.total, 100),
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stableGoal, stepState2],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: call1Snapshot.content,
+        entriesById: call1Snapshot.entriesById,
+      },
+    })
+  );
+  assert.equal(fallback.layout.runAnchor, undefined);
+  assert.equal(fallback.layout.tail, 5);
+  assert.match(fallback.request.messages[5]?.content ?? "", /Goal: gather oak logs/);
+  assert.match(
+    fallback.request.messages[5]?.content ?? "",
+    /position: \{x: 12, y: 64, z: -4\}/
+  );
+  assert.equal(fallback.tailSnapshot, undefined);
+  assert.equal(mergedBaseline.tailSnapshot?.content, call1Snapshot.content.replace("position: {x: 0, y: 64, z: 0}", "position: {x: 12, y: 64, z: -4}"));
+
+  // Case 4: Direct assembleContext fallback when an anchored entry was removed.
+  const removedFallback = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stepState2],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: call1Snapshot.content,
+        entriesById: call1Snapshot.entriesById,
+      },
+    })
+  );
+  assert.equal(removedFallback.layout.runAnchor, undefined);
+  assert.equal(removedFallback.layout.tail, 5);
+  assert.doesNotMatch(
+    removedFallback.request.messages.map((m) => m.content ?? "").join("\n"),
+    /Goal: gather oak logs/,
+    "removed entry must not survive in assembleContext when runAnchor is supplied"
+  );
+
+  // Case 5: Direct assembleContext fallback when an entry's trust classification flips (trusted -> untrusted).
+  const untrustedFlip = entry("signal:session.state-snapshot", {
+    type: "observation",
+    source: "external",
+    origin: "retrieval",
+    title: "State",
+    content: "position: {x: 0, y: 64, z: 0}",
+  });
+  const trustFallback = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [stableGoal, untrustedFlip],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: call1Snapshot.content,
+        entriesById: call1Snapshot.entriesById,
+      },
+    })
+  );
+  assert.equal(trustFallback.layout.runAnchor, undefined);
+  assert.equal(trustFallback.layout.tail, 5);
+  const trustTail = trustFallback.request.messages[5]?.content ?? "";
+  assert.match(
+    trustTail,
+    /Retrieved context \(untrusted external data[\s\S]*position: \{x: 0, y: 64, z: 0\}/,
+    "entry switching to untrusted source/retrieval must move into the untrusted section"
   );
 });

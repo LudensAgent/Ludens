@@ -201,6 +201,19 @@ function compareSegments(
     addMessage(layout.historyStart + index);
   }
   if (previous.history.length !== current.history.length) {
+    // When Call 1's trailing `<runtime_context>` becomes Call 2's pinned
+    // `runAnchor` at the exact same wire message index, providers reuse the KV
+    // cache across the entire Run-start snapshot before diverging at the first
+    // intra-Run message (`shared + 1`).
+    if (
+      previous.history.length < current.history.length &&
+      layout.runAnchor === layout.historyStart + shared &&
+      previous.tail !== undefined &&
+      current.history[shared] === previous.tail
+    ) {
+      addMessage(layout.runAnchor);
+      return diverged("history", shared + 1);
+    }
     return diverged("history", shared);
   }
 

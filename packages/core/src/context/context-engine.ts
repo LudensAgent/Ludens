@@ -78,6 +78,7 @@ import type {
   ContextEngineDeps,
   ContextEntry,
   ContextRetrievalResult,
+  ContextRunTailEntrySnapshot,
   ContextValidationInput,
   ContextValidationResult,
   DocumentReference,
@@ -92,6 +93,7 @@ import type {
  */
 const MAX_TRACKED_CACHE_SESSIONS = 64;
 const MAX_TRACKED_RETRIEVAL_SNAPSHOTS = 64;
+const MAX_TRACKED_RUN_TAIL_SNAPSHOTS = 64;
 const MAX_TRACKED_HISTORY_STARTS = 64;
 
 /** Inserts or promotes an entry in a bounded least-recently-used map. */
@@ -349,7 +351,14 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
     planKey: string;
     result: ContextRetrievalResult;
   }
+  interface RunTailSnapshot {
+    readonly activeContextVersion: number;
+    readonly anchorAfterMessageId?: string;
+    readonly content: string;
+    readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+  }
   const retrievalSnapshots = new Map<string, RetrievalSnapshot>();
+  const runTailSnapshots = new Map<string, RunTailSnapshot>();
   const cacheFingerprints = new Map<string, ContextCacheSegments>();
   const historyStarts = new Map<string, string>();
 
@@ -632,6 +641,29 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         now,
       });
 
+      let intraRunStart = selection.history.length;
+      while (
+        intraRunStart > 0 &&
+        selection.history[intraRunStart - 1]?.metadata?.runId === input.runId
+      ) {
+        intraRunStart -= 1;
+      }
+      const hasPriorSameRunMessage = selection.history
+        .slice(0, intraRunStart)
+        .some((message) => message.metadata?.runId === input.runId);
+      const cachedRunTail = runTailSnapshots.get(retrievalKey);
+      const preRunLastMessageId =
+        intraRunStart === 0
+          ? undefined
+          : selection.history[intraRunStart - 1]?.id;
+      const canPinRunTail =
+        cachedRunTail !== undefined &&
+        !hasPriorSameRunMessage &&
+        intraRunStart < selection.history.length &&
+        selection.history[intraRunStart]?.role === "assistant" &&
+        cachedRunTail.activeContextVersion === active.version &&
+        cachedRunTail.anchorAfterMessageId === preRunLastMessageId;
+
       const assembled = assembleContext(
         {
           sessionId,
@@ -645,6 +677,15 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(runtimeGuidance.length === 0 ? {} : { runtimeGuidance }),
           history: selection.history,
           dynamicEntries: selection.dynamicEntries,
+          ...(canPinRunTail && cachedRunTail !== undefined
+            ? {
+                runAnchor: {
+                  splitHistoryAt: intraRunStart,
+                  content: cachedRunTail.content,
+                  entriesById: cachedRunTail.entriesById,
+                },
+              }
+            : {}),
           tools,
           ...(input.reasoning === undefined
             ? {}
@@ -950,6 +991,32 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           retrievalKey,
           { planKey, result: retrieval },
           MAX_TRACKED_RETRIEVAL_SNAPSHOTS
+        );
+      }
+      if (!hasPriorSameRunMessage && intraRunStart === selection.history.length) {
+        if (assembled.tailSnapshot !== undefined) {
+          rememberBounded(
+            runTailSnapshots,
+            retrievalKey,
+            {
+              activeContextVersion: active.version,
+              ...(selection.history.length === 0
+                ? {}
+                : { anchorAfterMessageId: selection.history.at(-1)!.id }),
+              content: assembled.tailSnapshot.content,
+              entriesById: assembled.tailSnapshot.entriesById,
+            },
+            MAX_TRACKED_RUN_TAIL_SNAPSHOTS
+          );
+        } else {
+          runTailSnapshots.delete(retrievalKey);
+        }
+      } else if (assembled.layout.runAnchor !== undefined && cachedRunTail !== undefined) {
+        rememberBounded(
+          runTailSnapshots,
+          retrievalKey,
+          cachedRunTail,
+          MAX_TRACKED_RUN_TAIL_SNAPSHOTS
         );
       }
       // The token boundary is in-memory. After a restart the first build
