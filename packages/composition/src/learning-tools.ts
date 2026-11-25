@@ -390,7 +390,9 @@ export function learningContextSignals(
         ...facts,
         ...skills,
         ...evidence.slice(0, 3),
-        "Options: inspect (learning__opportunities read) / skill__author / skill__manage",
+        opportunity.kind === "repeated_success_sequence"
+          ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
+          : "Options: inspect (learning__opportunities read) / skill__author / skill__manage",
       ].join(" | "),
       opportunity,
       references: evidence,

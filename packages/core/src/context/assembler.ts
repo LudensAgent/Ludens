@@ -520,9 +520,13 @@ export function assembleContext(
         deltaContent.length < getMergedTailContent().length);
 
     // Removing the anchor also invalidates the cached history that follows it,
-    // unless unanchored tail growth beyond the anchor outstrips that history
-    // over a short amortization horizon (e.g. an undersized cold-start anchor).
-    const ANCHOR_GROWTH_AMORTIZATION_CALLS = 8;
+    // unless net dynamic growth beyond the anchor outstrips that history over
+    // the amortization horizon (e.g. an undersized cold-start anchor after
+    // workspace/catalog/storage slots expand). Cross-Run boundaries measure
+    // all changed + new entries over a wider horizon; intra-Run steps only
+    // consider brand-new unanchored slots so active loops stay pinned.
+    const isCrossRunAnchor = input.runAnchor.maxDeltaRatio !== undefined;
+    const growthAmortizationCalls = isCrossRunAnchor ? 24 : 8;
     const postAnchorHistoryTokens = historyMessageTokens
       .slice(input.runAnchor.splitHistoryAt)
       .reduce((total, tokens) => total + tokens, 0);
@@ -532,27 +536,28 @@ export function assembleContext(
       content: input.runAnchor.content,
       createdAt: input.now,
     });
-    const unanchoredSnapshots = dynamicEntries.flatMap((entry) =>
-      input.runAnchor!.entriesById.has(entry.id)
-        ? []
-        : [currentEntriesById.get(entry.id)!]
-    );
-    const unanchoredEstimatedTokens =
-      unanchoredSnapshots.length === 0
+    const growthProbeSnapshots = isCrossRunAnchor
+      ? changedSnapshots
+      : dynamicEntries.flatMap((entry) =>
+          input.runAnchor!.entriesById.has(entry.id)
+            ? []
+            : [currentEntriesById.get(entry.id)!]
+        );
+    const growthProbeTokens =
+      growthProbeSnapshots.length === 0
         ? 0
         : input.estimator.estimateMessage({
-            id: "ctx_unanchored_probe",
+            id: "ctx_growth_probe",
             role: "user",
-            content: renderTailFromSnapshots(unanchoredSnapshots, TAIL_OPENING),
+            content: renderTailFromSnapshots(growthProbeSnapshots, TAIL_OPENING),
             createdAt: input.now,
           });
-    const unanchoredGrowthTokens = Math.max(
+    const netGrowthTokens = Math.max(
       0,
-      unanchoredEstimatedTokens - anchorEstimatedTokens
+      growthProbeTokens - anchorEstimatedTokens
     );
     const retentionThresholdTokens =
-      anchorEstimatedTokens +
-      unanchoredGrowthTokens * ANCHOR_GROWTH_AMORTIZATION_CALLS;
+      anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls;
     const protectPostAnchorHistory =
       orderedSnapshots.length > 0 &&
       postAnchorHistoryTokens >= retentionThresholdTokens;

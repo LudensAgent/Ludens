@@ -260,7 +260,7 @@ export const DEFAULT_LEARNING_HUB_LIMITS: LearningHubLimits = Object.freeze({
   severeKeyCooldownMs: 2 * 60_000,
   batchMax: 4,
   batchWindowMs: 180_000,
-  quotaPerHour: 12,
+  quotaPerHour: 24,
   recurringBackoffMs: Object.freeze([
     10 * 60_000,
     20 * 60_000,
@@ -1408,7 +1408,7 @@ export function createLearningSignalHub(
     for (const candidate of eligible) {
       const quotaExempt = candidate.severity === "severe";
       const noisyBudgetSpent = KIND_PRIORITY[candidate.kind] === NOISY_ALARM_TIER &&
-        state.noisyDeliveries.length >= Math.floor(limits.quotaPerHour / 2);
+        state.noisyDeliveries.length >= Math.min(6, Math.floor(limits.quotaPerHour / 2));
       if (!quotaExempt && (remaining <= 0 || noisyBudgetSpent)) {
         continue;
       }

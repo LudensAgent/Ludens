@@ -888,20 +888,57 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
     }
   }
 
-  // Cold-start anchor growth: when new unanchored entries expand beyond the
-  // undersized anchor, retention amortizes unanchored growth over 8 calls
-  // (`anchorTokens + (unanchoredTokens - anchorTokens) * 8`).
+  // Cold-start anchor growth: cross-Run boundaries (`maxDeltaRatio !== undefined`)
+  // amortize net changed + new dynamic growth over 24 calls, while intra-Run
+  // steps (`maxDeltaRatio === undefined`) amortize brand-new unanchored slots over 8 calls.
   const catalogEntry = entry("catalog", { content: "9".repeat(400) });
   const expanded = [current, transient, catalogEntry];
+  const crossRunChangedTokens = assembleContext(
+    assemblyRequest({ dynamicEntries: [current, catalogEntry] })
+  ).breakdown.dynamic;
+  assert.ok(crossRunChangedTokens > anchorTokens);
+  const crossGrowthThreshold =
+    anchorTokens + (crossRunChangedTokens - anchorTokens) * 24;
   const unanchoredTokens = assembleContext(
     assemblyRequest({ dynamicEntries: [catalogEntry] })
   ).breakdown.dynamic;
-  assert.ok(unanchoredTokens > anchorTokens);
-  const growthThreshold = anchorTokens + (unanchoredTokens - anchorTokens) * 8;
-  for (const [label, postHistoryTokens, expectedPinned] of [
-    ["one token below cold-start amortized threshold rotates anchor", growthThreshold - 1, false],
-    ["at cold-start amortized threshold retains anchor", growthThreshold, true],
-  ] as const) {
+  const intraGrowthThreshold =
+    anchorTokens + (unanchoredTokens - anchorTokens) * 8;
+  const intraRunAnchor = {
+    splitHistoryAt: 1,
+    content: opening.tailSnapshot!.content,
+    entriesById: opening.tailSnapshot!.entriesById,
+  };
+  for (const { label, postHistoryTokens, entries, anchor, expectedPinned } of [
+    {
+      label: "one token below cross-Run amortized threshold rotates anchor",
+      postHistoryTokens: crossGrowthThreshold - 1,
+      entries: expanded,
+      anchor: runAnchor,
+      expectedPinned: false,
+    },
+    {
+      label: "at cross-Run amortized threshold retains anchor",
+      postHistoryTokens: crossGrowthThreshold,
+      entries: expanded,
+      anchor: runAnchor,
+      expectedPinned: true,
+    },
+    {
+      label: "intra-Run below 8x unanchored threshold falls back",
+      postHistoryTokens: intraGrowthThreshold - 1,
+      entries: [current, catalogEntry],
+      anchor: intraRunAnchor,
+      expectedPinned: false,
+    },
+    {
+      label: "intra-Run at 8x unanchored threshold keeps anchor pinned",
+      postHistoryTokens: intraGrowthThreshold,
+      entries: [current, catalogEntry],
+      anchor: intraRunAnchor,
+      expectedPinned: true,
+    },
+  ]) {
     const history = [
       user("before", "1".repeat(1_000)),
       assistant("after_growth_1", "2".repeat(Math.floor(postHistoryTokens / 2))),
@@ -909,9 +946,10 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
     ];
     const result = assembleContext(
       assemblyRequest({
+        profile: profile(20_000),
         history,
-        dynamicEntries: expanded,
-        runAnchor,
+        dynamicEntries: entries,
+        runAnchor: anchor,
       })
     );
     assert.equal(result.layout.runAnchor, expectedPinned ? 3 : undefined, label);

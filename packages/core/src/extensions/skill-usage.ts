@@ -172,6 +172,8 @@ export function createSkillUsageLedger(): SkillUsageLedger {
   };
 }
 
+const MAX_RENDERED_SIGNATURES = 6;
+
 function handleSequenceNumber(handle: string): number {
   const parsed = Number.parseInt(handle.slice(handle.lastIndexOf("_") + 1), 10);
   return Number.isSafeInteger(parsed) ? parsed : 0;
@@ -179,9 +181,12 @@ function handleSequenceNumber(handle: string): number {
 
 /**
  * Bounded runtime fact preserving recent discovered Skills and `ref: doc_...`
- * handles from this Session across context compaction. It excludes Skills
- * already listed in `session.skill-contracts-read` and never implies a
- * contract was read.
+ * handles from this Session across context compaction. Compact parameter
+ * signatures are rendered for at most `MAX_RENDERED_SIGNATURES` entries
+ * (prioritizing used/published Skills first via `recentSkillMappings`), keeping
+ * extra catalog-browsed handles lightweight so discovery pages do not bloat the
+ * runtime tail. It excludes Skills already listed in
+ * `session.skill-contracts-read` and never implies a contract was read.
  */
 export function activeSkillHandlesSignal(
   handles: ToolHandleStore,
@@ -200,6 +205,12 @@ export function activeSkillHandlesSignal(
   if (selectedMappings.length === 0) {
     return undefined;
   }
+  const signatureAllowedHandles = new Set(
+    selectedMappings
+      .filter((mapping) => mapping.signature !== undefined)
+      .slice(0, MAX_RENDERED_SIGNATURES)
+      .map((mapping) => mapping.skillHandle),
+  );
   // Render by discovery order so resolving an active handle keeps the summary stable.
   const mappings = [...selectedMappings].sort(
     (left, right) =>
@@ -210,7 +221,9 @@ export function activeSkillHandlesSignal(
   const collidedLines: string[] = [];
   for (const mapping of mappings) {
     const identifier = handles.preferredSkillIdentifier(mapping.skillRef);
-    const signature = mapping.signature;
+    const signature = signatureAllowedHandles.has(mapping.skillHandle)
+      ? mapping.signature
+      : undefined;
     const hint = signature === undefined
       ? ""
       : signature.startsWith(`${mapping.skillRef.skillId}(`)

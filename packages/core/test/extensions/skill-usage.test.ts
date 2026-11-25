@@ -366,10 +366,10 @@ test("disclosed signatures stay with their exact live handles and fit the recall
   const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
   const first = ref("sample", "hash-a");
   const second = ref("sample", "hash-b");
-  const limitSignature = "x".repeat(480);
+  const limitSignature = "x".repeat(240);
   handles.projectSkillRef(first, "sample(target: string)");
   handles.projectSkillRef(second, limitSignature);
-  handles.projectSkillRef(second, "x".repeat(481));
+  handles.projectSkillRef(second, "x".repeat(241));
   const signal = activeSkillHandlesSignal(handles, 1000);
   assert.ok(signal);
   assert.ok(signal.summary.includes("skill: sk_1 inputs(target: string)"));
@@ -379,4 +379,29 @@ test("disclosed signatures stay with their exact live handles and fit the recall
   handles.projectSkillRef(ref("other", "hash-c"));
   handles.projectSkillRef(first);
   assert.ok(!activeSkillHandlesSignal(handles, 1001)?.summary.includes("target: string"));
+
+  // Beyond 6 signature slots, used skills keep their signatures while extra
+  // catalog-browsed handles render compact bare names without schema bloat.
+  const capped = createToolHandleStore();
+  for (let i = 1; i <= 6; i += 1) {
+    capped.projectSkillRef(
+      ref(`used.s${i}`, `hu-${i}`),
+      `used.s${i}(slot: number)`,
+      { markUsed: true },
+    );
+  }
+  for (let i = 1; i <= 4; i += 1) {
+    capped.projectSkillRef(
+      ref(`browsed.c${i}`, `hc-${i}`),
+      `browsed.c${i}(verbose: string)`,
+    );
+  }
+  const cappedSummary = activeSkillHandlesSignal(capped, 1002)?.summary ?? "";
+  for (let i = 1; i <= 6; i += 1) {
+    assert.match(cappedSummary, new RegExp(`used\\.s${i} inputs\\(slot: number\\)`));
+  }
+  for (let i = 1; i <= 4; i += 1) {
+    assert.match(cappedSummary, new RegExp(`browsed\\.c${i}(?:;|$)`));
+    assert.doesNotMatch(cappedSummary, new RegExp(`browsed\\.c${i} inputs`));
+  }
 });
