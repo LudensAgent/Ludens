@@ -197,14 +197,16 @@ describe("wakeup store and tool", () => {
     });
   });
 
-  it("rejects duplicate same-turn wakeups and zero-delay wakeups while an execution is active", async () => {
+  it("allows one revised same-turn wakeup replacement while rejecting identical or spinning repeats and zero-delay wakeups during active execution", async () => {
     await withDir(async (dataDir) => {
       const store = createWakeupStore({ dataDir });
       let active = true;
+      let seq = 0;
       const tool = createScheduleWakeupTool({
         store,
         sessionKey: "session-1",
         clock: () => 50_000,
+        generateId: (prefix) => `${prefix}-${(seq += 1)}`,
         hasActiveExecution: async () => active,
       });
 
@@ -220,13 +222,32 @@ describe("wakeup store and tool", () => {
         { turnId: "turn-1", signal: new AbortController().signal } as never
       );
       assert.equal(delayedWhileActive.status, "completed");
+      assert.match(String(delayedWhileActive.content), /auto-notifies on completion/);
 
-      const duplicateSameTurn = await tool.handler(
-        { afterSeconds: 20, note: "again" },
+      // Identical repeat in the same turn is rejected immediately.
+      const identicalSameTurn = await tool.handler(
+        { afterSeconds: 10, note: "check later" },
         { turnId: "turn-1", signal: new AbortController().signal } as never
       );
-      assert.equal(duplicateSameTurn.status, "failed");
-      assert.equal(duplicateSameTurn.metadata?.errorCode, "duplicate_wakeup_in_turn");
+      assert.equal(identicalSameTurn.status, "failed");
+      assert.equal(identicalSameTurn.metadata?.errorCode, "duplicate_wakeup_in_turn");
+
+      // One genuine revision in the same turn replaces the appointment in place.
+      const revisedSameTurn = await tool.handler(
+        { afterSeconds: 20, note: "revised reminder" },
+        { turnId: "turn-1", signal: new AbortController().signal } as never
+      );
+      assert.equal(revisedSameTurn.status, "completed");
+      assert.equal(revisedSameTurn.metadata?.replacedId, "wakeup-1");
+      assert.equal((await store.read("session-1"))?.at, 70_000);
+
+      // A third call in the same turn is capped to prevent spin loops.
+      const thirdSameTurn = await tool.handler(
+        { afterSeconds: 30, note: "spin attempt" },
+        { turnId: "turn-1", signal: new AbortController().signal } as never
+      );
+      assert.equal(thirdSameTurn.status, "failed");
+      assert.equal(thirdSameTurn.metadata?.errorCode, "duplicate_wakeup_in_turn");
 
       active = false;
       const nextTurnZero = await tool.handler(

@@ -22,8 +22,8 @@ import type {
   WakeupStore,
 } from "@ludens/composition/wakeups";
 
-/** Minimum elapsed runtime before launching one non-blocking pre-plan Run. */
-const PRE_PLAN_DELAY_MS = 12_000;
+/** Minimum elapsed quiet runtime before launching one non-blocking pre-plan Run. */
+const PRE_PLAN_DELAY_MS = 20_000;
 /** Short active-workspace follow-up interval when an analysis-only turn ends. */
 const ACTIVE_WORKSPACE_FOLLOWUP_MS = 3_000;
 /** Cap consecutive fast follow-ups after budget-exhausted runs to avoid runaway loops. */
@@ -598,6 +598,9 @@ export function createSessionDriver(
       return;
     }
 
+    const activeSleepWakeup =
+      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
+
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const runningIds = status.runningExecutionIds ?? status.openExecutionIds;
     const newestOpenExecId =
@@ -614,15 +617,18 @@ export function createSessionDriver(
           : now;
         state.executionFirstSeen.set(activeExecId, seenAt);
       }
-      // Think-while-acting: once a long execution has been running for
-      // PRE_PLAN_DELAY_MS and no next skill is staged yet, offer one fast,
-      // non-blocking planning turn so the Agent can stage its follow-up via
+      const quietSince = Math.max(seenAt, state.lastRunEndedAt ?? 0);
+      // Think-while-acting: once a long execution has been running quietly for
+      // PRE_PLAN_DELAY_MS after the latest Run ended, no Agent sleep wakeup is
+      // active, and no next skill is staged yet, offer one fast, non-blocking
+      // planning turn so the Agent can stage its follow-up via
       // `skill__queue_next` (or update `context__workspace`) in parallel.
       if (
+        !activeSleepWakeup &&
         continuation !== null &&
         continuation.queued === null &&
         state.prePlannedExecutionId !== activeExecId &&
-        now - seenAt >= PRE_PLAN_DELAY_MS &&
+        now - quietSince >= PRE_PLAN_DELAY_MS &&
         canRun(state, maxRuns, maxConsecutiveFailures, now)
       ) {
         state.prePlannedExecutionId = activeExecId;
@@ -687,8 +693,6 @@ export function createSessionDriver(
                 ACTIVE_WORKSPACE_FOLLOWUP_MS
             )
           : state.nextHeartbeatAt;
-    const activeSleepWakeup =
-      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
     if (
       heartbeatSeconds <= 0 ||
       activeSleepWakeup ||
@@ -821,6 +825,8 @@ export function createSessionDriver(
           ACTIVE_WORKSPACE_FOLLOWUP_MS
         : Number.POSITIVE_INFINITY;
     const wakeup = await options.wakeups.read(sessionKey);
+    const activeSleepWakeup =
+      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     const heartbeatAt = Math.min(
       state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY,
@@ -828,7 +834,7 @@ export function createSessionDriver(
     );
     let prePlanAt = Number.POSITIVE_INFINITY;
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
-    if (continuation !== null && continuation.queued === null) {
+    if (!activeSleepWakeup && continuation !== null && continuation.queued === null) {
       const port = await options.service.driverPort(sessionKey);
       const openStatus =
         port === null
@@ -853,7 +859,7 @@ export function createSessionDriver(
               : now;
           state.executionFirstSeen.set(activeExecId, seenAt);
         }
-        prePlanAt = seenAt + PRE_PLAN_DELAY_MS;
+        prePlanAt = Math.max(seenAt, state.lastRunEndedAt ?? 0) + PRE_PLAN_DELAY_MS;
       }
     }
     const next = Math.min(wakeupAt, heartbeatAt, prePlanAt);

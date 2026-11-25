@@ -2840,4 +2840,125 @@ describe("Session Driver", () => {
       await driver.stop("s-empty-stage");
     }
   });
+
+  it("gates pre_plan on quiet time since lastRunEndedAt and suppresses it when an Agent sleep wakeup is active", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly execStartedAt: number;
+      readonly lastRunEndedAt: number;
+      readonly activeWakeupAt: number | null;
+      readonly advanceToMs: number;
+      readonly expectPrePlan: boolean;
+    }[] = [
+      {
+        label: "fires after 20s of quiet runtime following lastRunEndedAt",
+        execStartedAt: 10_000,
+        lastRunEndedAt: 12_000,
+        activeWakeupAt: null,
+        advanceToMs: 32_000,
+        expectPrePlan: true,
+      },
+      {
+        label: "waits when execution started 22s ago but previous Run only ended 5s ago",
+        execStartedAt: 10_000,
+        lastRunEndedAt: 27_000,
+        activeWakeupAt: null,
+        advanceToMs: 32_000,
+        expectPrePlan: false,
+      },
+      {
+        label: "suppresses pre_plan when Agent already scheduled an active future wakeup",
+        execStartedAt: 10_000,
+        lastRunEndedAt: 11_000,
+        activeWakeupAt: 60_000,
+        advanceToMs: 35_000,
+        expectPrePlan: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      let now = tc.lastRunEndedAt;
+      const triggers: unknown[] = [];
+      const driver = createSessionDriver({
+        service: {
+          get: async () => ({
+            sessionKey: "s-preplan",
+            phase: "running",
+            briefDelivered: true,
+            lastRunEndedAt: tc.lastRunEndedAt,
+            offlineIntervals: [],
+          }),
+          spec: async () => ({
+            limits: { maxRunsPerHour: 100 },
+            driver: { idleHeartbeatSeconds: 60, maxIdleHeartbeatSeconds: 120 },
+          }),
+          continuationState: () => ({
+            inFlight: {
+              executionId: "exec_long_1",
+              skillId: "move.goto",
+              startedAt: tc.execStartedAt,
+            },
+            queued: null,
+          }),
+          openingRunInput: async () => null,
+          markOpeningDelivered: async () => undefined,
+          recordRunFinished: async () => undefined,
+          subscribeReflexTriggers: () => () => undefined,
+          adapterHealth: () => ({ state: "ready", observedAt: now }),
+          flushLearning: async () => undefined,
+          driverPort: async () => ({
+            sessionId: "ses_preplan",
+            observer: { subscribe: () => () => undefined, history: () => [] },
+            runtime: {
+              getSessionStatus: async () => ({
+                openExecutionIds: ["exec_long_1"],
+                runningExecutionIds: ["exec_long_1"],
+              }),
+              run: async (input: { readonly trigger: unknown }) => {
+                triggers.push(input.trigger);
+                return {
+                  runId: `run_${triggers.length}`,
+                  status: "completed",
+                  endReason: "final_response",
+                };
+              },
+            },
+            drainSignals: () => [],
+          }),
+        } as never,
+        wakeups: {
+          read: async () =>
+            tc.activeWakeupAt === null
+              ? null
+              : {
+                  id: "w-active",
+                  at: tc.activeWakeupAt,
+                  scheduledAt: tc.lastRunEndedAt,
+                },
+          clear: async () => undefined,
+          schedule: async () => undefined,
+          subscribe: () => () => undefined,
+        } as never,
+        clock: () => now,
+        timer: { schedule: () => () => undefined },
+      });
+      try {
+        await driver.start("s-preplan");
+        now = tc.advanceToMs;
+        await driver.tick("s-preplan");
+        assert.equal(
+          triggers.some(
+            (t) =>
+              typeof t === "object" &&
+              t !== null &&
+              (t as { reason?: string }).reason === "pre_plan"
+          ),
+          tc.expectPrePlan,
+          tc.label
+        );
+      } finally {
+        await driver.stop("s-preplan");
+      }
+    }
+  });
 });
