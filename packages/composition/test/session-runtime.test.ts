@@ -1030,13 +1030,17 @@ describe("createSessionRuntime", () => {
       ver2,
     ]);
     assert.deepEqual(resolve("move.descend"), moveDescend);
+    assert.deepEqual(resolve("move.descend@1.0.0"), moveDescend);
     assert.deepEqual(resolve("game.a/move.descend"), moveDescend);
     assert.deepEqual(resolve("game.a/move.descend@1.0.0"), moveDescend);
+    assert.deepEqual(resolve("game.a/move.descend@1.0.0#sha256:aaa"), moveDescend);
     assert.equal(resolve("shared.act"), undefined, "ambiguous bare name must not resolve");
     assert.deepEqual(resolve("game.b/shared.act"), dupB);
     assert.equal(resolve("versioned.act"), undefined, "ambiguous multi-version bare name");
     assert.equal(resolve("game.a/versioned.act"), undefined, "ambiguous multi-version namespace/skillId");
+    assert.deepEqual(resolve("versioned.act@2.0.0"), ver2);
     assert.deepEqual(resolve("game.a/versioned.act@2.0.0"), ver2);
+    assert.deepEqual(resolve("game.a/versioned.act@2.0.0#sha256:v2"), ver2);
     assert.equal(resolve(""), undefined, "empty identifier must not resolve");
     assert.equal(resolve("sk_abcd_1"), undefined, "opaque skill handle stays session-local");
     assert.equal(resolve("doc_abcd_1"), undefined, "opaque doc handle must not resolve");
@@ -1408,8 +1412,182 @@ describe("createSessionRuntime", () => {
         const liveResolved = handle.resolveSkillHandle?.("grid.step_east_twice");
         assert.equal(liveResolved?.skillId, "grid.step_east_twice", `toolReply=${toolReply}`);
         assert.equal(liveResolved?.namespace, "gridworld");
+        assert.equal(
+          handle.resolveSkillHandle?.("gridworld/grid.step_east_twice@1.0.0")?.skillId,
+          "grid.step_east_twice"
+        );
       } finally {
         await handle.close();
+      }
+      // Re-opening a fresh runtime must still resolve open unpublished candidates
+      // for trial execution by both bare and versioned names.
+      const restarted = await createSessionRuntime({
+        ...input,
+        session: { sessionId: handle.sessionId },
+        model: {
+          id: "fake",
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: "ok",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        for (const id of [
+          "grid.step_east_twice",
+          "grid.step_east_twice@1.0.0",
+          "gridworld/grid.step_east_twice@1.0.0",
+        ]) {
+          assert.equal(
+            restarted.resolveSkillHandle?.(id)?.skillId,
+            "grid.step_east_twice",
+            `restarted startup resolver must keep candidate ${id}`
+          );
+        }
+        // Active base skill remains resolvable and unshadowed.
+        assert.equal(
+          restarted.resolveSkillHandle?.("grid.move_step")?.skillId,
+          "grid.move_step"
+        );
+      } finally {
+        await restarted.close();
+      }
+      // Register a second open candidate for the same unpublished skillId
+      // (v1.1.0) AND an open candidate for the already-active base skill
+      // (grid.move_step v1.1.0), then restart to verify:
+      // 1) Multiple open candidates fail closed on bare names while resolving by @version.
+      // 2) An open candidate never shadows an active base/release skill at startup.
+      const baseRef = {
+        namespace: "gridworld",
+        skillId: "grid.move_step",
+        version: definition.version,
+        contentHash: (
+          await input.stores.registry.listAuthorized(
+            { namespaces: ["gridworld"] },
+            {
+              actorId: "test",
+              source: "test",
+              permissions: ["registry.read"],
+              readableNamespaces: ["gridworld"],
+            }
+          )
+        ).find((s) => s.skillId === "grid.move_step")!.contentHash,
+      };
+      const candidateCtx = {
+        actorId: "test",
+        source: "test",
+        permissions: ["registry.read", "registry.candidate.write"] as const,
+        readableNamespaces: ["gridworld"],
+      };
+      const derivedDef = (skillId: string, version: string) => ({
+        kind: "derived" as const,
+        namespace: "gridworld",
+        skillId,
+        version,
+        gameVersionRequirement: {
+          type: "exact" as const,
+          scheme: "gridworld.semver",
+          value: "1.0.0",
+        },
+        description: `Derived ${skillId}@${version}.`,
+        inputContract: { id: "ludens.derived.any", version: "1" },
+        outputContract: { id: "ludens.derived.any", version: "1" },
+        execution: {
+          type: "derived" as const,
+          artifact: {
+            id: skillId,
+            version,
+            content: JSON.stringify({
+              format: "ludens.skill-ir",
+              schemaVersion: 1,
+              root: {
+                type: "sequence",
+                steps: [
+                  {
+                    type: "call",
+                    callId: "s1",
+                    target: baseRef,
+                    inputs: { target: { type: "literal", value: "east" } },
+                  },
+                ],
+              },
+              outputs: {
+                skill: { type: "literal", value: skillId },
+              },
+            }),
+          },
+        },
+        dependencyRefs: [baseRef],
+        lineage: {
+          relation: "derived-from" as const,
+          sources: [baseRef],
+        },
+      });
+      await input.stores.registry.reviseCandidate(
+        {
+          namespace: "gridworld",
+          skillId: "grid.step_east_twice",
+          candidateRevision: 1,
+          definition: derivedDef("grid.step_east_twice", "1.1.0"),
+          changeSummary: "Revised open candidate v1.1.0",
+          mutationId: "m-cand-v110",
+          expectedRevision: 1,
+        },
+        candidateCtx
+      );
+      await input.stores.registry.createCandidate(
+        {
+          definition: derivedDef("grid.move_step", "1.1.0"),
+          changeSummary: "Candidate alongside active base skill",
+          mutationId: "m-cand-shadow",
+          expectedRevision: 1,
+        },
+        candidateCtx
+      );
+      const restartedMulti = await createSessionRuntime({
+        ...input,
+        session: { sessionId: handle.sessionId },
+        model: {
+          id: "fake",
+          async generate(request) {
+            return {
+              finishReason: "stop",
+              content: "ok",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        // Revised open candidate head (v1.1.0) replaces superseded v1.0.0 cleanly at startup.
+        assert.equal(
+          restartedMulti.resolveSkillHandle?.("grid.step_east_twice")?.version,
+          "1.1.0"
+        );
+        assert.equal(
+          restartedMulti.resolveSkillHandle?.("gridworld/grid.step_east_twice@1.1.0")?.version,
+          "1.1.0"
+        );
+        assert.equal(
+          restartedMulti.resolveSkillHandle?.("gridworld/grid.step_east_twice@1.0.0"),
+          undefined,
+          "superseded candidate v1.0.0 must not resolve after restart"
+        );
+        // Non-shadowing: active base skill remains unambiguously resolvable despite open candidate.
+        assert.equal(
+          restartedMulti.resolveSkillHandle?.("grid.move_step")?.version,
+          definition.version
+        );
+        assert.equal(
+          restartedMulti.resolveSkillHandle?.("gridworld/grid.move_step@1.1.0"),
+          undefined,
+          "open candidate for active skill must not shadow active base at startup"
+        );
+      } finally {
+        await restartedMulti.close();
       }
     });
   });

@@ -593,6 +593,27 @@ describe("createSkillLayer", () => {
       assert.equal(ambiguousValidate.status, "failed");
       assert.match(ambiguousValidate.content, /ambiguous/i);
 
+      // Versioned and content-hashed readable names disambiguate active release vs open candidate.
+      for (const [label, versionedRef, expectedVersion, expectedHash] of [
+        ["qualified@version candidate", `test/work_twice@1.1.0`, "1.1.0", v2Ref.contentHash],
+        ["short@version candidate", `work_twice@1.1.0`, "1.1.0", v2Ref.contentHash],
+        ["qualified@version#hash candidate", `test/work_twice@1.1.0#${v2Ref.contentHash}`, "1.1.0", v2Ref.contentHash],
+        ["qualified@version active release", `test/work_twice@1.0.0`, "1.0.0", undefined],
+      ] as const) {
+        const inspectRes = await manage.handler(
+          { op: "inspect", payload: { ref: versionedRef } },
+          toolCtx
+        );
+        assert.equal(inspectRes.status, "completed", `${label}: ${inspectRes.content}`);
+        const inspected = JSON.parse(inspectRes.content) as {
+          readonly ref: { readonly version: string; readonly contentHash: string };
+        };
+        assert.equal(inspected.ref.version, expectedVersion, label);
+        if (expectedHash !== undefined) {
+          assert.equal(inspected.ref.contentHash, expectedHash, label);
+        }
+      }
+
       const exactValidate = await manage.handler(
         {
           op: "validate",

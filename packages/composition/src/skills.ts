@@ -104,7 +104,7 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "Allowed `<Expr>` forms:",
   "- `{ \"type\": \"literal\", \"value\": string | number | boolean | null }`",
   "- `{ \"type\": \"ref\", \"source\": \"input\" | \"item\", \"path\": [\"field\", ...] }`",
-  "- `{ \"type\": \"ref\", \"source\": \"call\", \"callId\": \"<priorCallId>\", \"path\": [\"field\", ...] }`",
+  "- `{ \"type\": \"ref\", \"source\": \"call\", \"callId\": \"<priorCallId>\", \"path\": [\"field\", ...] }` (only fields declared in the target Skill's outputContract — check `inspect` `verify.outputKeys` first; if empty, do not read call outputs in IR)",
   "- `{ \"type\": \"object\", \"fields\": { \"<k>\": <Expr> } }` | `{ \"type\": \"array\", \"items\": [ <Expr>, ... ] }` (non-empty)",
   "Allowed `<Cond>` forms:",
   "- `{ \"op\": \"compare\", \"cmp\": \"eq\"|\"neq\"|\"lt\"|\"lte\"|\"gt\"|\"gte\", \"left\": <Expr>, \"right\": <Expr> }`",
@@ -174,6 +174,7 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "",
   "## Follow-up Ops",
   "- `validate`: `{ \"ref\": \"my.batch_routine\" }`",
+  "- `revise` (fix validation/logic issues on an existing candidate): `{ \"changeSummary\": \"...\", \"definition\": { ..., \"version\": \"1.0.1\" } }` (`namespace`, `skillId`, `candidateRevision`, `mutationId`, and `expectedRevision` are auto-resolved when omitted; always bump `definition.version` and `artifact.version` on content changes to avoid `identity_conflict`).",
   "- Trial: `skill__execute({ \"skill\": \"my.batch_routine\", \"inputs\": { \"entries\": [...] } })` -> note `executionId`",
   "- `record_trial`: `{ \"ref\": \"my.batch_routine\", \"executionId\": \"exec_...\" }`",
   "- `publish`: `{ \"ref\": \"my.batch_routine\" }`",
@@ -367,12 +368,23 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
       });
       for (const item of page.items) {
         const qualified = `${item.ref.namespace}/${item.ref.skillId}`;
-        if (item.ref.skillId !== trimmed && qualified !== trimmed) continue;
+        const versioned = `${qualified}@${item.ref.version}`;
+        const shortVersioned = `${item.ref.skillId}@${item.ref.version}`;
+        const exact = `${versioned}#${item.ref.contentHash}`;
+        if (
+          item.ref.skillId !== trimmed &&
+          qualified !== trimmed &&
+          versioned !== trimmed &&
+          shortVersioned !== trimmed &&
+          exact !== trimmed
+        ) {
+          continue;
+        }
         const active =
           (item.kind === "base" &&
             item.owner.registration?.status === "registered") ||
           (item.release !== null && item.release.status === "active");
-        const openCandidate = item.candidate !== null;
+        const openCandidate = !active && item.candidate !== null;
         matches.push({ ref: item.ref, active, openCandidate });
       }
       if (page.nextCursor === undefined) break;

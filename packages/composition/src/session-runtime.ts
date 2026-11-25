@@ -492,7 +492,9 @@ export function buildInstalledSkillResolver(
     }
   };
   for (const ref of refs) {
+    register(`${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`, ref);
     register(`${ref.namespace}/${ref.skillId}@${ref.version}`, ref);
+    register(`${ref.skillId}@${ref.version}`, ref);
     register(`${ref.namespace}/${ref.skillId}`, ref);
     register(ref.skillId, ref);
   }
@@ -919,12 +921,13 @@ export async function createSessionRuntime(
       "an explicit enabled namespace scope is required"
     );
   }
-  const liveSkillRefsByKey = new Map<string, SkillRef>();
+  const liveSkillRefsByIdentity = new Map<string, SkillRef>();
+  const activeSkillKeys = new Set<string>();
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
   const indexLiveSkillRef = (ref: SkillRef): void => {
-    liveSkillRefsByKey.set(`${ref.namespace}/${ref.skillId}`, ref);
+    liveSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
     resolveInstalledSkillImpl = buildInstalledSkillResolver([
-      ...liveSkillRefsByKey.values(),
+      ...liveSkillRefsByIdentity.values(),
     ]);
   };
   const resolveInstalledSkill = (handle: string): SkillRef | undefined =>
@@ -969,13 +972,15 @@ export async function createSessionRuntime(
   disposeSkillAuthor = async () => {
     await skills.skillAuthor?.dispose();
   };
-  // Index unambiguous active Skills once at runtime startup so readable names
-  // (e.g. `move.descend`, `move.travel_to`, `block.mine`) stay resolvable
+  // Index unambiguous active Skills (and open candidates that do not shadow an
+  // active release) once at runtime startup so readable names stay resolvable
   // across restarts without pre-populating the bounded active-handles signal.
   {
+    const openCandidates: SkillRef[] = [];
     let cursor: string | undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
       const page = await skills.discovery.list({
+        includeCandidates: true,
         compatibility: "compatible_or_unknown",
         limit: 100,
         ...(cursor === undefined ? {} : { cursor }),
@@ -987,17 +992,26 @@ export async function createSessionRuntime(
         const isActiveRelease =
           item.release !== null && item.release.status === "active";
         if (isActiveBase || isActiveRelease) {
-          liveSkillRefsByKey.set(
-            `${item.ref.namespace}/${item.ref.skillId}`,
-            item.ref
-          );
+          activeSkillKeys.add(`${item.ref.namespace}/${item.ref.skillId}`);
+          liveSkillRefsByIdentity.set(skillRefIdentityKey(item.ref), item.ref);
+        } else if (item.candidate !== null) {
+          openCandidates.push(item.ref);
         }
       }
       if (page.nextCursor === undefined) break;
       cursor = page.nextCursor;
     }
+    for (const candidateRef of openCandidates) {
+      const key = `${candidateRef.namespace}/${candidateRef.skillId}`;
+      if (!activeSkillKeys.has(key)) {
+        liveSkillRefsByIdentity.set(
+          skillRefIdentityKey(candidateRef),
+          candidateRef
+        );
+      }
+    }
     resolveInstalledSkillImpl = buildInstalledSkillResolver([
-      ...liveSkillRefsByKey.values(),
+      ...liveSkillRefsByIdentity.values(),
     ]);
   }
   const cognition = await createCognitionLayer({
