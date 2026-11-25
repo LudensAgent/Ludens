@@ -993,4 +993,79 @@ test("assembly pins Run-start anchor before intra-Run history, emits only change
     /Retrieved context \(untrusted external data[\s\S]*position: \{x: 0, y: 64, z: 0\}/,
     "entry switching to untrusted source/retrieval must move into the untrusted section"
   );
+
+  // Case 6: Large multi-entry Run keeps Run-start anchor pinned and emits compact cleared tombstones when transient entries end.
+  const largeStableWorkspace = entry("focus:workspace", {
+    title: "Workspace",
+    content: `Stage summary: ${"gather stone, smelt charcoal, craft torches; ".repeat(16)}`,
+  });
+  const largeActiveSkills = entry("signal:session.active-skill-handles", {
+    type: "observation",
+    source: "runtime",
+    origin: "signal",
+    title: "Active Skills",
+    content: `Discovered skills: ${"block.mine; craft.recipe; move.step; entity.engage; ".repeat(10)}`,
+  });
+  const transientExec = entry("execution:exec_transient_1", {
+    type: "observation",
+    source: "runtime",
+    origin: "signal",
+    title: "Active Execution",
+    content: "exec_transient_1 is running.",
+  });
+  const transientSound1 = entry("signal:adapter:sounds:100", {
+    type: "observation",
+    source: "runtime",
+    origin: "signal",
+    title: "Sounds",
+    content: "Heard ambient footsteps nearby (observedAt 100).",
+  });
+  const transientSound2 = entry("signal:adapter:sounds:200", {
+    type: "observation",
+    source: "runtime",
+    origin: "signal",
+    title: "Sounds",
+    content: "Heard water flowing nearby (observedAt 200).",
+  });
+  const largeCall1 = snapshotRenderedRuntimeTail([
+    largeStableWorkspace,
+    largeActiveSkills,
+    stepState1,
+    transientExec,
+    transientSound1,
+  ]);
+  const tombstoneStep = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [
+        largeStableWorkspace,
+        largeActiveSkills,
+        stepState2,
+        transientSound2,
+      ],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: largeCall1.content,
+        entriesById: largeCall1.entriesById,
+      },
+    })
+  );
+  assert.equal(tombstoneStep.layout.runAnchor, 3);
+  assert.equal(tombstoneStep.layout.tail, 6);
+  assert.equal(tombstoneStep.request.messages[3]?.content, largeCall1.content);
+  const tombstoneDelta = tombstoneStep.request.messages[6]?.content ?? "";
+  assert.ok(
+    tombstoneDelta.length < largeCall1.content.length * 0.5,
+    "delta with tombstones must stay substantially smaller than full Run-start tail"
+  );
+  assert.match(
+    tombstoneDelta,
+    /\[execution:exec_transient_1\] \(cleared — no longer active in this Model Call\)/
+  );
+  assert.match(
+    tombstoneDelta,
+    /\[signal:adapter:sounds:100\] \(cleared — no longer active in this Model Call\)/
+  );
+  assert.match(tombstoneDelta, /\[signal:adapter:sounds:200\]/);
+  assert.doesNotMatch(tombstoneDelta, /Stage summary:/);
 });
