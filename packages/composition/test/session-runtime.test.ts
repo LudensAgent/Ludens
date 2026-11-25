@@ -2160,4 +2160,137 @@ describe("createSessionRuntime", () => {
       }
     });
   });
+
+  it("propagates BaseSkillImplementation.readOnly into TrustedBindingView for JS verify fail-fast resolution", async () => {
+    for (const [label, implState, expectOk, errorPattern] of [
+      ["writable base binding denies verify at resolution", false, false, /read-only binding/],
+      ["read-only base binding permits verify at resolution", true, true, undefined],
+      ["missing base implementation reports unavailable instead of available", null, false, /unavailable/],
+    ] as const) {
+      await withRuntime(async (input) => {
+        const baseSkill = GRIDWORLD_BASE_SKILLS.find(
+          (entry) => entry.skillId === "grid.move_step",
+        );
+        assert.ok(baseSkill !== undefined);
+        const baseDef = gridworldBaseDefinitionFor(baseSkill.skillId);
+        const registered = await input.stores.registry.registerBase(
+          {
+            definition: baseDef,
+            providerRegistrationRevision: "r1",
+            contract: baseDef.execution.contract,
+            implementation: {
+              bindingKey: baseSkill.bindingKey,
+              implementationId: baseSkill.implementationId,
+              implementationVersion: baseSkill.implementationVersion,
+            },
+            mutationId: `m-base-ro-${String(implState)}`,
+            expectedRevision: 0,
+          },
+          {
+            actorId: "installer",
+            source: "test",
+            providerId: "gridworld-package",
+            permissions: ["registry.read", "registry.base.register"],
+            readableNamespaces: ["gridworld"],
+          },
+        );
+        const baseRef = registered.ref;
+        const jsCandidate = await input.stores.registry.createCandidate(
+          {
+            definition: {
+              kind: "derived" as const,
+              namespace: "gridworld",
+              skillId: "grid.checked_move",
+              version: "1.0.0",
+              gameVersionRequirement: {
+                type: "exact" as const,
+                scheme: "gridworld.semver",
+                value: "1.0.0",
+              },
+              description: "JS skill verifying via base skill.",
+              inputContract: { id: "ludens.core/derived", version: "1.0.0" },
+              outputContract: { id: "ludens.core/derived", version: "1.0.0" },
+              execution: {
+                type: "derived" as const,
+                artifact: {
+                  id: "grid.checked_move",
+                  version: "1.0.0",
+                  content: JSON.stringify({
+                    format: "ludens.skill-js",
+                    schemaVersion: 1,
+                    dependencies: { step: baseRef },
+                    code: "const r = await api.call('step', { target: 'east' }); return { skill: 'grid.checked_move', ok: r.ok };",
+                    verify:
+                      "const r = await api.call('step', { target: 'east' }); return { ok: r.ok };",
+                  }),
+                },
+              },
+              dependencyRefs: [baseRef],
+              lineage: { relation: "derived-from" as const, sources: [baseRef] },
+            },
+            changeSummary: "JS verify binding readOnly test",
+            mutationId: `m-js-ro-${String(implState)}`,
+            expectedRevision: 0,
+          },
+          {
+            actorId: "agent:ses",
+            source: "test",
+            permissions: ["registry.read", "registry.candidate.write"],
+            readableNamespaces: ["gridworld"],
+          },
+        );
+        const wrappedLeaseManager = {
+          ...input.leaseManager,
+          acquire(req: Parameters<typeof input.leaseManager.acquire>[0]) {
+            const lease = input.leaseManager.acquire(req);
+            return {
+              ...lease,
+              skillAdapterPort: {
+                ...lease.skillAdapterPort,
+                async getBaseImplementation(
+                  identity: Parameters<
+                    typeof lease.skillAdapterPort.getBaseImplementation
+                  >[0],
+                ) {
+                  if (implState === null) return null;
+                  const raw =
+                    await lease.skillAdapterPort.getBaseImplementation(
+                      identity,
+                    );
+                  if (raw === null) return null;
+                  return { ...raw, readOnly: implState };
+                },
+              },
+            };
+          },
+        };
+        const handle = await createSessionRuntime({
+          ...input,
+          leaseManager: wrappedLeaseManager,
+          model: {
+            id: "fake",
+            async generate(request) {
+              return {
+                finishReason: "stop",
+                content: "ok",
+                metadata: { providerId: "fake", model: request.model },
+              };
+            },
+          },
+        });
+        try {
+          const checked = await handle.validateQueuedSkill?.(
+            jsCandidate.ref,
+            {},
+          );
+          assert.equal(checked?.ok, expectOk, label);
+          if (!expectOk && checked !== undefined && !checked.ok && errorPattern !== undefined) {
+            assert.match(checked.message, errorPattern, label);
+          }
+        } finally {
+          await handle.close();
+        }
+      });
+    }
+  });
 });
