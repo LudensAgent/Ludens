@@ -1415,18 +1415,47 @@ export async function createSessionRuntime(
     subscribe: (listener) => rawExecutionPort.subscribe(listener),
   };
 
+  const bindingReadOnlyCache = new Map<string, boolean>();
+  const inspectBindingEntry = async (
+    identity: BaseImplementationCatalogInput["entries"][number]["identity"],
+  ): Promise<{ readonly available: boolean; readonly readOnly?: boolean }> => {
+    const key = `${identity.registrationId}\u0000${identity.bindingKey}`;
+    const cached = bindingReadOnlyCache.get(key);
+    if (cached !== undefined) {
+      return { available: true, readOnly: cached };
+    }
+    try {
+      const impl = await lease.skillAdapterPort.getBaseImplementation(identity);
+      if (impl === null) {
+        return { available: false };
+      }
+      const readOnly = impl.readOnly === true;
+      bindingReadOnlyCache.set(key, readOnly);
+      return { available: true, readOnly };
+    } catch {
+      return { available: false };
+    }
+  };
+
   const envFor = async (): Promise<TrustedResolveEnvironment> => {
     const snapshot = await lease.skillAdapterPort.getEnvironment();
+    const bindings = await Promise.all(
+      input.baseImplementations.entries.map(async (entry) => {
+        const state = await inspectBindingEntry(entry.identity);
+        return {
+          implementationId: entry.identity.implementationId,
+          implementationVersion: entry.identity.implementationVersion,
+          bindingKey: entry.identity.bindingKey,
+          available: state.available,
+          ...(state.readOnly === undefined ? {} : { readOnly: state.readOnly }),
+        };
+      }),
+    );
     return {
       actualGameVersion: snapshot.gameVersion,
       environmentRevision: snapshot.environmentRevision,
       allowedNamespaces: [...allowedNamespaces],
-      bindings: input.baseImplementations.entries.map((entry) => ({
-        implementationId: entry.identity.implementationId,
-        implementationVersion: entry.identity.implementationVersion,
-        bindingKey: entry.identity.bindingKey,
-        available: true,
-      })),
+      bindings,
       authorization: {
         grantRef: input.primaryGrantRef,
         allowedNamespaces: [...allowedNamespaces],
