@@ -42,6 +42,9 @@ function skillAdapterPortView(port: SkillAdapterPort): SkillAdapterPort {
     ...(port.validate === undefined
       ? {}
       : { validate: (request) => port.validate!(request) }),
+    ...(port.validateInputs === undefined
+      ? {}
+      : { validateInputs: (request) => port.validateInputs!(request) }),
     ...(port.getOperationStatus === undefined
       ? {}
       : {

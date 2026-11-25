@@ -47,6 +47,9 @@ function fullSkillPort(binding: ExecutionBindingRef): SkillAdapterPort {
     async validate() {
       return { valid: true, summary: "ok", evidence: [] };
     },
+    async validateInputs() {
+      return { valid: true, issues: [] };
+    },
     async getOperationStatus() {
       return { status: "unknown" };
     },
@@ -339,6 +342,19 @@ describe("createLeaseManager", () => {
         observed: {},
       }))?.valid,
       true
+    );
+    assert.deepEqual(
+      await lease.skillAdapterPort.validateInputs?.({
+        implementation: {
+          registrationId: "r",
+          providerRegistrationRevision: "1",
+          bindingKey: "b",
+          implementationId: "i",
+          implementationVersion: "1",
+        },
+        inputs: {},
+      }),
+      { valid: true, issues: [] }
     );
     assert.equal(
       (await lease.skillAdapterPort.getOperationStatus?.("op"))?.status,

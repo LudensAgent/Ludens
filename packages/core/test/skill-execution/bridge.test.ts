@@ -2426,6 +2426,7 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
       status: "invalid",
       code: "contract_mismatch",
       root: ref,
+      inputSignature: "item.pickup(radius?: number [0.5,8], maxItems?: int [1,64])",
       diagnostics: [
         {
           code: "contract_mismatch",
@@ -2439,6 +2440,7 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
       status: "invalid",
       code: "contract_mismatch",
       root: plan.steps[0]!.ref,
+      inputSignature: "item.pickup(distance: int [1,8])",
       diagnostics: [
         {
           code: "contract_mismatch",
@@ -2503,8 +2505,12 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
     assert.equal(execFailed.status, "failed");
     assert.match(execFailed.content, /inputs\.direction: is not a contract field/);
     assert.match(execFailed.content, /example\.game\/item\.pickup@1\.0\.0/);
+    assert.match(
+      execFailed.content,
+      /expected inputContract: item\.pickup\(radius\?: number \[0\.5,8\], maxItems\?: int \[1,64\]\)/,
+    );
 
-    // Sequence rejection includes normalized step path, step id, skill name, and reason.
+    // Sequence rejection includes normalized step path, step id, skill name, reason, and step inputContract.
     const seqFailed = await seqTool.handler(
       {
         steps: [
@@ -2516,6 +2522,10 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
     assert.equal(seqFailed.status, "failed");
     assert.match(seqFailed.content, /steps\[0\]\.inputs\.distance: may exceed the maximum 8/);
     assert.match(seqFailed.content, /step "move_1", skill: example\.game\/item\.pickup@1\.0\.0/);
+    assert.match(
+      seqFailed.content,
+      /expected inputContract: item\.pickup\(distance: int \[1,8\]\)/,
+    );
 
     // Cancel on an already-terminal execution reports already_terminal clearly.
     const terminalFx = fixture({});
@@ -2782,5 +2792,74 @@ test("skill__execute rejects concurrent launches when getActiveExecution reports
     assert.notEqual(allowed.metadata?.errorCode, "resource_busy");
   } finally {
     await value.execution.shutdown();
+  }
+});
+
+test("validateAdapterInputs appends expected inputContract when resolver supplies inputSignature", async () => {
+  const baseFx = fixture();
+  const adapterWithValidate: SkillAdapterPort = {
+    ...baseFx.adapter,
+    async validateInputs() {
+      return {
+        valid: false,
+        issues: [{ path: "inputs.target", message: "unknown block id" }],
+      };
+    },
+  };
+  const tools = createSkillExecutionTools({
+    execution: baseFx.execution,
+    runtime: createSkillExecutionRuntime({ store: baseFx.store }),
+    materialStore: baseFx.store,
+    adapter: adapterWithValidate,
+    resolve: {
+      resolve: async () => ({
+        status: "resolved",
+        description: fixedDescription(),
+        inputSignature: "gather(target: string, count?: int [1,64])",
+      }),
+      resolveSequence: async () => ({
+        status: "resolved",
+        description: fixedDescription(),
+      }),
+    },
+    environmentFor: async () => ({
+      actualGameVersion: { scheme: "example.semver", value: "1.0.0" },
+      environmentRevision: "env-r1",
+      allowedNamespaces: ["example.game"],
+      bindings: [
+        {
+          bindingKey: "binding.gather",
+          implementationId: "impl.gather",
+          implementationVersion: "1.0.0",
+          available: true,
+        },
+      ],
+      authorization: {
+        grantRef: "grant-1",
+        allowedNamespaces: ["example.game"],
+      },
+      budget: {
+        budgetRef: "budget-1",
+        maxClosureNodes: 10,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 8,
+      },
+    }),
+    clock: () => 3_000,
+  });
+  try {
+    const rejected = await tool(tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs: { target: "invalid_block" } },
+      context(),
+    );
+    assert.equal(rejected.status, "failed");
+    assert.equal(rejected.metadata?.errorCode, "invalid_input");
+    assert.match(
+      rejected.content,
+      /at inputs\.target: unknown block id; expected inputContract: gather\(target: string, count\?: int \[1,64\]\)/,
+    );
+  } finally {
+    await baseFx.execution.shutdown();
   }
 });

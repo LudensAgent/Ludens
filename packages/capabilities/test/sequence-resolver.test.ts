@@ -208,11 +208,12 @@ test("resolver rejects duplicate ids, forward references and bad inputs", async 
     ref: fixture.refs.base,
     inputs: { target: { type: "literal", value: "oak" } },
   });
-  const cases: Array<[string, SequencePlan, string]> = [
+  const cases: Array<[string, SequencePlan, string, string | undefined]> = [
     [
       "duplicate id",
       { planId: "p", steps: [base("same"), base("same")] },
       "invalid_input",
+      undefined,
     ],
     [
       "forward reference",
@@ -235,6 +236,7 @@ test("resolver rejects duplicate ids, forward references and bad inputs", async 
         ],
       },
       "dataflow_invalid",
+      undefined,
     ],
     [
       "wrong literal type",
@@ -249,15 +251,74 @@ test("resolver rejects duplicate ids, forward references and bad inputs", async 
         ],
       },
       "contract_mismatch",
+      "base(target: string)",
+    ],
+    [
+      "guarded step condition failure",
+      {
+        planId: "p",
+        steps: [
+          base("first"),
+          {
+            callId: "guarded",
+            ref: fixture.refs.base,
+            inputs: { target: { type: "literal", value: "oak" } },
+            condition: {
+              op: "compare",
+              cmp: "lt",
+              left: {
+                type: "ref",
+                source: "call",
+                callId: "first",
+                path: ["result"],
+              },
+              right: { type: "literal", value: "oak" },
+            },
+          },
+        ],
+      },
+      "dataflow_invalid",
+      undefined,
+    ],
+    [
+      "guarded step input mismatch",
+      {
+        planId: "p",
+        steps: [
+          base("first"),
+          {
+            callId: "guarded",
+            ref: fixture.refs.base,
+            inputs: { target: { type: "literal", value: 99 } },
+            condition: {
+              op: "compare",
+              cmp: "eq",
+              left: {
+                type: "ref",
+                source: "call",
+                callId: "first",
+                path: ["result"],
+              },
+              right: { type: "literal", value: "oak" },
+            },
+          },
+        ],
+      },
+      "contract_mismatch",
+      "base(target: string)",
     ],
   ];
-  for (const [label, plan, code] of cases) {
+  for (const [label, plan, code, expectedSig] of cases) {
+    const failed = await resolver.resolveSequence(plan, trustedEnv());
     expectFailure(
-      await resolver.resolveSequence(plan, trustedEnv()),
+      failed,
       "invalid",
       code as never,
       label
     );
+    if (failed.status !== "resolved") {
+      assert.equal(failed.inputSignature, expectedSig, label);
+    }
   }
 });
 
@@ -400,22 +461,26 @@ test("resolver enforces inline inputSchema on derived steps in resolveSequence",
   );
   assertResolved(okRes, "inline schema sequence valid");
 
+  const badInlineRes = await resolver.resolveSequence(
+    {
+      planId: "p-inline-bad",
+      steps: [
+        {
+          callId: "s1",
+          ref: inlineRef,
+          inputs: { label: { type: "literal", value: 123 } },
+        },
+      ],
+    },
+    trustedEnv(),
+  );
   expectFailure(
-    await resolver.resolveSequence(
-      {
-        planId: "p-inline-bad",
-        steps: [
-          {
-            callId: "s1",
-            ref: inlineRef,
-            inputs: { label: { type: "literal", value: 123 } },
-          },
-        ],
-      },
-      trustedEnv(),
-    ),
+    badInlineRes,
     "invalid",
     "contract_mismatch",
     "inline schema sequence rejects invalid input type",
   );
+  if (badInlineRes.status !== "resolved") {
+    assert.equal(badInlineRes.inputSignature, "seq-inline(label: string)");
+  }
 });

@@ -1603,8 +1603,42 @@ describe("createSessionRuntime", () => {
         },
         candidateCtx
       );
+      let rejectAdapterTarget = false;
+      const wrappedLeaseManager = {
+        ...input.leaseManager,
+        acquire(req: Parameters<typeof input.leaseManager.acquire>[0]) {
+          const lease = input.leaseManager.acquire(req);
+          return {
+            ...lease,
+            skillAdapterPort: {
+              ...lease.skillAdapterPort,
+              async validateInputs(
+                checkReq: Parameters<
+                  NonNullable<typeof lease.skillAdapterPort.validateInputs>
+                >[0]
+              ) {
+                if (rejectAdapterTarget) {
+                  return {
+                    valid: false,
+                    issues: [
+                      {
+                        path: "inputs.target",
+                        message: "adapter blocked target",
+                      },
+                    ],
+                  };
+                }
+                return lease.skillAdapterPort.validateInputs !== undefined
+                  ? lease.skillAdapterPort.validateInputs(checkReq)
+                  : { valid: true, issues: [] };
+              },
+            },
+          };
+        },
+      };
       const restartedMulti = await createSessionRuntime({
         ...input,
+        leaseManager: wrappedLeaseManager,
         session: { sessionId: handle.sessionId },
         model: {
           id: "fake",
@@ -1642,6 +1676,30 @@ describe("createSessionRuntime", () => {
           undefined,
           "open candidate for active skill must not shadow active base at startup"
         );
+        const activeMoveRef = restartedMulti.resolveSkillHandle?.("grid.move_step");
+        assert.ok(activeMoveRef !== undefined);
+        const badQueued = await restartedMulti.validateQueuedSkill?.(activeMoveRef, {
+          bogusField: 1,
+        });
+        assert.equal(badQueued?.ok, false);
+        if (badQueued !== undefined && !badQueued.ok) {
+          assert.match(
+            badQueued.message,
+            /; expected inputContract: grid\.move_step\(target: string\)$/
+          );
+        }
+        rejectAdapterTarget = true;
+        const adapterChecked = await restartedMulti.validateQueuedSkill?.(
+          activeMoveRef,
+          { target: "east" }
+        );
+        assert.equal(adapterChecked?.ok, false);
+        if (adapterChecked !== undefined && !adapterChecked.ok) {
+          assert.equal(
+            adapterChecked.message,
+            "adapter rejected inputs at inputs.target: adapter blocked target; expected inputContract: grid.move_step(target: string)"
+          );
+        }
       } finally {
         await restartedMulti.close();
       }

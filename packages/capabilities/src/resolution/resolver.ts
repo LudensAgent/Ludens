@@ -48,6 +48,7 @@ import {
   type ContractDefinition,
   type SkillDataSchema,
 } from "@ludens/capabilities/validation/contracts";
+import { describeSignature } from "@ludens/capabilities/validation/schema-description";
 import {
   validateIrDocument,
   type SkillCallContract,
@@ -107,12 +108,16 @@ export interface ResolveFailure {
   readonly code: SkillResolutionErrorCode;
   readonly root: SkillRef | null;
   readonly diagnostics: readonly SkillValidationDiagnostic[];
+  /** Compact 1-line trusted inputContract signature when an input check failed. */
+  readonly inputSignature?: string;
 }
 
 export type ResolveResult =
   | {
       readonly status: "resolved";
       readonly description: FixedExecutionDescription;
+      /** Compact 1-line root inputContract signature for downstream input error hints. */
+      readonly inputSignature?: string;
     }
   | ResolveFailure;
 
@@ -150,6 +155,31 @@ export interface SequencePlan {
 export const MAX_SEQUENCE_STEPS = 16;
 const EMPTY_OBJECT_SCHEMA: SkillDataSchema = { type: "object", fields: {} };
 export const SEQUENCE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const MAX_RESOLVE_SIGNATURE_CHARS = 240;
+const RESOLVE_SIGNATURE_TRUNCATION = " ...(truncated; read inputContract)";
+const SEQUENCE_DIAGNOSTIC_STEP_RE =
+  /^(?:ir\.root\.)?steps\[(\d+)\](?:\.then)?\.inputs(?:$|\.|\[)/;
+
+function boundedInputSignature(
+  skillId: string,
+  schema: SkillDataSchema,
+): string {
+  const text = `${skillId}(${describeSignature(schema)})`;
+  if (text.length <= MAX_RESOLVE_SIGNATURE_CHARS) {
+    return text;
+  }
+  const limit =
+    MAX_RESOLVE_SIGNATURE_CHARS - RESOLVE_SIGNATURE_TRUNCATION.length;
+  const insideSurrogatePair =
+    limit > 0 &&
+    limit < text.length &&
+    text.charCodeAt(limit) >= 0xdc00 &&
+    text.charCodeAt(limit) <= 0xdfff &&
+    text.charCodeAt(limit - 1) >= 0xd800 &&
+    text.charCodeAt(limit - 1) <= 0xdbff;
+  const end = insideSurrogatePair ? limit - 1 : limit;
+  return `${text.slice(0, end)}${RESOLVE_SIGNATURE_TRUNCATION}`;
+}
 
 function skillClosureFailure(
   closure: Exclude<SkillClosureResult, { status: "valid" }>,
@@ -711,6 +741,14 @@ export function createSkillResolver(
         return envFailure;
       }
 
+      const rootNode = closure.nodes.find(
+        (node) => skillRefKey(node.ref) === skillRefKey(root),
+      )!;
+      const rootInputSignature = boundedInputSignature(
+        root.skillId,
+        rootNode.analysis.inputContract.input,
+      );
+
       let inputs: unknown;
       try {
         const state = { nodes: 0 };
@@ -730,9 +768,6 @@ export function createSkillResolver(
             "input exceeds the byte limit",
           );
         }
-        const rootNode = closure.nodes.find(
-          (node) => skillRefKey(node.ref) === skillRefKey(root),
-        )!;
         validateDataValue(
           rootNode.analysis.inputContract.input,
           clone,
@@ -753,6 +788,9 @@ export function createSkillResolver(
           code: diagnosed.code,
           root,
           diagnostics: [diagnosed.diagnostic()],
+          ...(diagnosed.code === "contract_mismatch"
+            ? { inputSignature: rootInputSignature }
+            : {}),
         };
       }
 
@@ -786,6 +824,7 @@ export function createSkillResolver(
           budgetRequest,
           budgetGrant: env.budget,
         }),
+        inputSignature: rootInputSignature,
       };
     },
 
@@ -1007,11 +1046,31 @@ export function createSkillResolver(
                 "ir",
                 error instanceof Error ? error.message : String(error),
               );
+        const stepMatch =
+          diagnosed.code === "contract_mismatch"
+            ? SEQUENCE_DIAGNOSTIC_STEP_RE.exec(diagnosed.path)
+            : null;
+        const failingStep =
+          stepMatch === null ? undefined : steps[Number(stepMatch[1])];
+        const stepContract =
+          failingStep === undefined
+            ? undefined
+            : callContracts.get(skillRefKey(failingStep.ref));
+        const stepSignature =
+          failingStep !== undefined && stepContract !== undefined
+            ? boundedInputSignature(
+                failingStep.ref.skillId,
+                stepContract.input.input,
+              )
+            : undefined;
         return {
           status: "invalid",
           code: diagnosed.code,
           root: steps[0]!.ref,
           diagnostics: [diagnosed.diagnostic()],
+          ...(stepSignature === undefined
+            ? {}
+            : { inputSignature: stepSignature }),
         };
       }
 

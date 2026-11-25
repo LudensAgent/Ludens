@@ -105,6 +105,7 @@ async function validateAdapterInputs(
   adapter: SkillAdapterPort,
   description: FixedExecutionDescription,
   signal?: AbortSignal,
+  inputSignature?: string,
 ): Promise<void> {
   if (adapter.validateInputs === undefined) {
     return;
@@ -148,12 +149,24 @@ async function validateAdapterInputs(
   }
   const first = result.issues[0];
   const skillLabel = formatSkillLabel(root);
+  const sigHint =
+    typeof inputSignature === "string" && inputSignature.length > 0
+      ? `; expected inputContract: ${inputSignature}`
+      : "";
   throw new ExecutionError(
     "invalid_input",
     first === undefined
-      ? `the Adapter rejected the Skill inputs for ${skillLabel}`
-      : `the Adapter rejected inputs for ${skillLabel} at ${first.path}: ${first.message}`,
-    { details: { issues: result.issues.slice(0, 8), skill: skillLabel } },
+      ? `the Adapter rejected the Skill inputs for ${skillLabel}${sigHint}`
+      : `the Adapter rejected inputs for ${skillLabel} at ${first.path}: ${first.message}${sigHint}`,
+    {
+      details: {
+        issues: result.issues.slice(0, 8),
+        skill: skillLabel,
+        ...(typeof inputSignature === "string" && inputSignature.length > 0
+          ? { inputSignature }
+          : {}),
+      },
+    },
   );
 }
 
@@ -179,9 +192,14 @@ function resolutionError(
       : resolvedRef !== undefined
         ? ` (skill: ${formatSkillLabel(resolvedRef)})`
         : "";
+  const sigHint =
+    typeof result.inputSignature === "string" &&
+    result.inputSignature.length > 0
+      ? `; expected inputContract: ${result.inputSignature}`
+      : "";
   return new ExecutionError(
     code,
-    `skill resolution ${result.status}: ${result.code}${detail.suffix}${targetNote}`,
+    `skill resolution ${result.status}: ${result.code}${detail.suffix}${targetNote}${sigHint}`,
     {
       details: {
         resolutionStatus: result.status,
@@ -190,6 +208,10 @@ function resolutionError(
           ? {}
           : { skill: formatSkillLabel(resolvedRef) }),
         ...(detail.step === undefined ? {} : { stepId: detail.step.callId }),
+        ...(typeof result.inputSignature === "string" &&
+        result.inputSignature.length > 0
+          ? { inputSignature: result.inputSignature }
+          : {}),
         diagnostics: result.diagnostics.slice(0, 8),
       },
     },
@@ -314,7 +336,10 @@ export function createSkillExecutionTools(
     ref: SkillRef,
     describe: (
       env: TrustedResolveEnvironment,
-    ) => Promise<FixedExecutionDescription>,
+    ) => Promise<{
+      readonly description: FixedExecutionDescription;
+      readonly inputSignature?: string;
+    }>,
     signal?: AbortSignal,
   ): Promise<string> => {
     const env = await options.environmentFor({
@@ -324,7 +349,7 @@ export function createSkillExecutionTools(
       toolCallId: request.toolCallId,
       ref,
     });
-    const description = await describe(env);
+    const { description, inputSignature } = await describe(env);
     let environment;
     try {
       environment = await options.adapter.getEnvironment(signal);
@@ -357,7 +382,12 @@ export function createSkillExecutionTools(
     }
     // A duplicate request reuses the admitted execution; only a new request
     // runs the read-only Adapter check before material and P6 admission.
-    await validateAdapterInputs(options.adapter, description, signal);
+    await validateAdapterInputs(
+      options.adapter,
+      description,
+      signal,
+      inputSignature,
+    );
     const material = createExecutionMaterial({
       materialRef,
       sessionId: request.sessionId,
@@ -474,7 +504,12 @@ export function createSkillExecutionTools(
         if (resolved.status !== "resolved") {
           throw resolutionError(resolved, { skill: args.skill });
         }
-        return resolved.description;
+        return {
+          description: resolved.description,
+          ...(resolved.inputSignature === undefined
+            ? {}
+            : { inputSignature: resolved.inputSignature }),
+        };
       },
       signal,
     );
@@ -530,7 +565,7 @@ export function createSkillExecutionTools(
         if (resolved.status !== "resolved") {
           throw resolutionError(resolved, { steps: args.steps });
         }
-        return resolved.description;
+        return { description: resolved.description };
       },
       signal,
     );
