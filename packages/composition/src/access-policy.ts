@@ -6,6 +6,7 @@
 import {
   BLUEPRINT_TOOL_NAMES,
   COGNITIVE_TOOL_NAMES,
+  MEMORY_TOOL_NAMES,
   WORLD_STATUS_TOOL_NAME,
 } from "@ludens/core/extensions";
 import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state";
@@ -42,6 +43,7 @@ export const DEFAULT_ALLOWED_TOOLS: readonly string[] = Object.freeze([
   BLUEPRINT_TOOL_NAMES.plan,
   BLUEPRINT_TOOL_NAMES.design,
   COGNITIVE_TOOL_NAMES.analyze,
+  MEMORY_TOOL_NAMES.record,
   LEARNING_TOOL_NAMES.propose,
   LEARNING_TOOL_NAMES.review,
   LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,

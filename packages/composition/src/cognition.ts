@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import type {
   EvidenceRef,
+  Freshness,
   ResourceDiagnostics,
   ResourceRef,
   ResourceScope,
@@ -78,6 +79,7 @@ import {
   createLearningTools,
   createMemoryContextPort,
   createMemoryResourceProvider,
+  createMemoryTools,
   createSpatialResourceProvider,
   createWorldStateResourceProvider,
   mapL3SpatialWorldBinding,
@@ -565,14 +567,103 @@ export async function createCognitionLayer(
       };
     },
   };
+  const worldObservationReader: LearningEvidenceReader | undefined =
+    worldProvider === undefined
+      ? undefined
+      : {
+          sourceKind: "observation",
+          providerIds: [worldProvider.identity.providerId],
+          async read(ref, context) {
+            const worldIdentity: WorldIdentity = {
+              adapterId: options.environment.adapterId,
+              worldId: options.world.worldId,
+              generation: options.world.generation,
+            };
+            const current = await readAllCurrentWorldFacts(
+              worldProvider,
+              worldIdentity,
+              context.scope,
+              context.signal
+            );
+            const matched = current.items.find(
+              (item) =>
+                sameResource(item.ref, ref) &&
+                (ref.revision === undefined ||
+                  item.ref.revision === ref.revision) &&
+                (ref.contentHash === undefined ||
+                  item.ref.contentHash === ref.contentHash)
+            );
+            if (matched === undefined) {
+              return null;
+            }
+            if (matched.state.status !== "known") {
+              return {
+                ref: matched.ref,
+                recordedAt: clock(),
+                claimOrigin: "unknown",
+                completeness: "partial",
+                resolution: "partial",
+              };
+            }
+            const freshness = matched.state.freshness;
+            const claimOrigin =
+              matched.state.origin === "observed"
+                ? ("observed" as const)
+                : matched.state.origin === "reported"
+                  ? ("reported" as const)
+                  : matched.state.origin === "inferred"
+                    ? ("inferred" as const)
+                    : ("unknown" as const);
+            if (freshness.status === "unknown") {
+              return {
+                ref: matched.ref,
+                recordedAt: clock(),
+                claimOrigin,
+                completeness: "partial",
+                resolution: "partial",
+              };
+            }
+            const occurredAt = verifiedAtOf(freshness);
+            const offlineSinceMs = await options.offlineSince?.();
+            const resolution =
+              freshness.status === "stale" ||
+              isBeforeOffline(freshness, offlineSinceMs)
+                ? ("stale" as const)
+                : ("resolved" as const);
+            return {
+              ref: matched.ref,
+              recordedAt: occurredAt ?? clock(),
+              ...(occurredAt === undefined ? {} : { occurredAt }),
+              claimOrigin,
+              completeness: "complete",
+              resolution,
+            };
+          },
+        };
   const evidence = createLearningEvidenceBridge({
-    readers: [memoryReader, cognitiveReader],
+    readers: [
+      memoryReader,
+      cognitiveReader,
+      ...(worldObservationReader === undefined ? [] : [worldObservationReader]),
+    ],
     scope: options.scope,
     clock,
   });
+  const sessionBinding =
+    options.scope.type === "session"
+      ? { sessionId: options.scope.sessionId }
+      : {};
   const learningTools = createLearningTools({
     service: learningService,
     evidence,
+    ...sessionBinding,
+  });
+  const memoryTools = createMemoryTools({
+    provider: memory,
+    scope: options.scope,
+    actorId: options.profileId,
+    ...sessionBinding,
+    clock,
   });
 
   const states = options.cognitiveStates ?? new Map<string, unknown>();
@@ -615,6 +706,7 @@ export async function createCognitionLayer(
             },
             options.scope,
             clock,
+            await options.offlineSince?.(),
             signal
           );
           if (liveEconomics !== undefined) {
@@ -696,7 +788,10 @@ export async function createCognitionLayer(
     },
     clock,
   });
-  const cognitiveTools = createCognitiveTools({ port: analysisPort });
+  const cognitiveTools = createCognitiveTools({
+    port: analysisPort,
+    ...sessionBinding,
+  });
   const cognitiveDir = join(
     options.dataDir,
     "profiles",
@@ -847,7 +942,7 @@ export async function createCognitionLayer(
   return {
     contextPorts,
     providers,
-    tools: [...cognitiveTools, ...blueprintTools, ...learningTools],
+    tools: [...cognitiveTools, ...memoryTools, ...blueprintTools, ...learningTools],
     cognitiveStore,
     memoryProvider: memory,
     knowledgeProvider: knowledge,
@@ -1208,19 +1303,48 @@ async function readAllCurrentWorldFacts(
   return { items, truncated };
 }
 
+function verifiedAtOf(freshness: Freshness): number | undefined {
+  switch (freshness.status) {
+    case "current":
+    case "recent":
+      return freshness.verifiedAt;
+    case "stale":
+      return freshness.lastVerifiedAt;
+    case "historical":
+      return freshness.recordedAt;
+    case "unknown":
+      return undefined;
+  }
+}
+
+function isBeforeOffline(
+  freshness: Freshness,
+  offlineSinceMs: number | undefined
+): boolean {
+  if (offlineSinceMs === undefined) {
+    return false;
+  }
+  const ts = verifiedAtOf(freshness);
+  return ts !== undefined && ts < offlineSinceMs;
+}
+
 /**
- * Derives a game-agnostic EconomicCognitionState snapshot from current observed
+ * Derives a game-agnostic EconomicCognitionState snapshot from observed
  * countable resource facts in the World Model (both avatar inventory and
- * located container objects). Returns undefined when no observed resource
- * counts exist so games without inventory semantics keep reporting
- * `state_not_supplied` honestly. Only `observed` holdings are populated;
- * `accessible` is never fabricated from raw observation.
+ * located container objects). Stale or pre-offline entity facts remain
+ * excluded; stale or pre-offline located container objects are kept separately
+ * as remembered/unverified (`estimated`) so storage holdings do not disappear
+ * between visits or across restarts. Returns undefined when no observed
+ * resource counts exist so games without inventory semantics keep reporting
+ * `state_not_supplied` honestly. `accessible` is never fabricated from raw
+ * observation.
  */
 async function deriveLiveEconomicState(
   worldProvider: WorldModelProvider,
   world: WorldIdentity,
   scope: ResourceScope,
   clock: () => number,
+  offlineSinceMs?: number,
   signal?: AbortSignal
 ): Promise<
   | {
@@ -1238,17 +1362,42 @@ async function deriveLiveEconomicState(
   );
   const totals = new Map<
     string,
-    { count: number; refs: ResourceRef[]; evidence: EvidenceRef[] }
+    {
+      carried: number;
+      freshStorage: number;
+      rememberedStorage: number;
+      hasCarried: boolean;
+      hasFreshStorage: boolean;
+      refs: ResourceRef[];
+      freshEvidence: EvidenceRef[];
+      rememberedEvidence: EvidenceRef[];
+    }
   >();
   const retrievedRefs: ResourceRef[] = [];
   for (const item of result.items) {
     if (item.state.status !== "known") continue;
     if (item.state.origin !== "observed") continue;
     if (item.state.value.type !== "json") continue;
-    if (
-      item.state.freshness.status !== "current" &&
-      item.state.freshness.status !== "recent"
-    ) {
+    const isObject = item.subject.kind === "object";
+    const payloadRec =
+      typeof item.state.value.value === "object" &&
+      item.state.value.value !== null &&
+      !Array.isArray(item.state.value.value)
+        ? (item.state.value.value as Record<string, unknown>)
+        : null;
+    const preOffline = isBeforeOffline(item.state.freshness, offlineSinceMs);
+    const payloadMarksStale =
+      isObject &&
+      (payloadRec?.stale === true || payloadRec?.fromPriorSession === true);
+    const isFreshStatus =
+      item.state.freshness.status === "current" ||
+      item.state.freshness.status === "recent";
+    const isFresh = isFreshStatus && !preOffline && !payloadMarksStale;
+    const isRememberedStorage =
+      isObject &&
+      (item.state.freshness.status === "stale" ||
+        (isFreshStatus && (preOffline || payloadMarksStale)));
+    if (!isFresh && !isRememberedStorage) {
       continue;
     }
     const pairs = extractResourcePairs(
@@ -1263,19 +1412,42 @@ async function deriveLiveEconomicState(
       relation: "observed_at",
     };
     for (const pair of pairs) {
-      const existing = totals.get(pair.resourceId);
+      let existing = totals.get(pair.resourceId);
       if (existing === undefined) {
-        totals.set(pair.resourceId, {
-          count: pair.count,
-          refs: [item.ref],
-          evidence: [refEvidence],
-        });
-      } else {
-        existing.count += pair.count;
-        if (!existing.refs.some((r) => r.resourceId === item.ref.resourceId)) {
-          existing.refs.push(item.ref);
-          existing.evidence.push(refEvidence);
+        existing = {
+          carried: 0,
+          freshStorage: 0,
+          rememberedStorage: 0,
+          hasCarried: false,
+          hasFreshStorage: false,
+          refs: [],
+          freshEvidence: [],
+          rememberedEvidence: [],
+        };
+        totals.set(pair.resourceId, existing);
+      }
+      if (isRememberedStorage) {
+        existing.rememberedStorage += pair.count;
+        if (
+          !existing.rememberedEvidence.some((ev) => ev.id === refEvidence.id)
+        ) {
+          existing.rememberedEvidence.push(refEvidence);
         }
+      } else if (isObject) {
+        existing.freshStorage += pair.count;
+        existing.hasFreshStorage = true;
+        if (!existing.freshEvidence.some((ev) => ev.id === refEvidence.id)) {
+          existing.freshEvidence.push(refEvidence);
+        }
+      } else {
+        existing.carried += pair.count;
+        existing.hasCarried = true;
+        if (!existing.freshEvidence.some((ev) => ev.id === refEvidence.id)) {
+          existing.freshEvidence.push(refEvidence);
+        }
+      }
+      if (!existing.refs.some((r) => r.resourceId === item.ref.resourceId)) {
+        existing.refs.push(item.ref);
       }
     }
   }
@@ -1290,18 +1462,53 @@ async function deriveLiveEconomicState(
       resourceType: "world.resource",
       resourceId,
     };
-    const amount = {
-      status: "known" as const,
-      value: entry.count,
-      unit: "count",
-      source: "observed" as const,
-      evidence: entry.evidence,
-    };
+    const hasFresh = entry.freshEvidence.length > 0;
+    const hasRemembered = entry.rememberedEvidence.length > 0;
+    const freshTotal = entry.carried + entry.freshStorage;
+    const allEvidence = [...entry.freshEvidence, ...entry.rememberedEvidence];
+    const parts: string[] = [];
+    if (entry.carried > 0 || (entry.hasCarried && !entry.hasFreshStorage && !hasRemembered)) {
+      parts.push(`${entry.carried} carried`);
+    }
+    if (entry.freshStorage > 0 || (entry.hasFreshStorage && !entry.hasCarried && !hasRemembered)) {
+      parts.push(`${entry.freshStorage} in observed storage`);
+    }
+    if (hasRemembered) {
+      parts.push(
+        `${entry.rememberedStorage} in remembered storage (unverified)`
+      );
+    }
+    const breakdown =
+      parts.length > 0
+        ? `${resourceId}: ${parts.join(", ")}; reserves/commitments not modeled`
+        : `${resourceId}: 0 observed; reserves/commitments not modeled`;
     snapshots.push({
       id: `live-econ-${resourceId}`,
       resource: resourceRef,
-      observed: amount,
-      evidence: entry.evidence,
+      ...(hasFresh
+        ? {
+            observed: {
+              status: "known" as const,
+              value: freshTotal,
+              unit: "count",
+              source: "observed" as const,
+              evidence: entry.freshEvidence,
+            },
+          }
+        : {}),
+      ...(hasRemembered
+        ? {
+            estimated: {
+              status: "known" as const,
+              value: entry.rememberedStorage,
+              unit: "count",
+              source: "estimated" as const,
+              evidence: entry.rememberedEvidence,
+            },
+          }
+        : {}),
+      unknownReason: breakdown,
+      evidence: allEvidence,
       asOf,
       sourceRefs: entry.refs,
     });

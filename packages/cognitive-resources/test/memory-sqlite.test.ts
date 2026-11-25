@@ -1269,3 +1269,53 @@ test("database failures during read, query and store are storage errors", async 
     }
   });
 });
+
+test("retrieve matches bounded multi-token queries across content and category with AND semantics", async () => {
+  await withStore(async (filePath) => {
+    const provider = await createSqliteMemoryProvider({ filePath });
+    try {
+      await provider.store(
+        {
+          ...BASE_INPUT,
+          category: "economics",
+          content: "Round trip to north depot costs 2 tools and yields 12 alloy.",
+        },
+        CONTEXT,
+      );
+      await provider.store(
+        {
+          ...BASE_INPUT,
+          category: "route",
+          content: "South ridge avoids flood hazard.",
+        },
+        CONTEXT,
+      );
+
+      const cases: readonly {
+        readonly label: string;
+        readonly query: string;
+        readonly expectedCount: number;
+      }[] = [
+        { label: "cross-field category + content tokens match", query: "economics alloy depot", expectedCount: 1 },
+        { label: "case-insensitive duplicate tokens match", query: "ALLOY alloy DEPOT", expectedCount: 1 },
+        { label: "AND semantics rejects partial token miss", query: "economics flood", expectedCount: 0 },
+        { label: "whitespace-only query returns all scoped records", query: "   ", expectedCount: 2 },
+        {
+          label: "tokens beyond the 8-token cap are bounded cleanly",
+          query: "round trip north depot costs tools yields alloy extra_ninth_token",
+          expectedCount: 1,
+        },
+      ];
+
+      for (const testCase of cases) {
+        const result = await provider.retrieve(
+          { query: testCase.query, scope: SCOPE },
+          CONTEXT,
+        );
+        assert.equal(result.items.length, testCase.expectedCount, testCase.label);
+      }
+    } finally {
+      await closeProvider(provider);
+    }
+  });
+});

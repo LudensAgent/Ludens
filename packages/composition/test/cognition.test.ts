@@ -862,9 +862,319 @@ describe("createCognitionLayer", () => {
       );
       assert.equal(combinedRes.status, "completed", combinedRes.content);
       assert.doesNotMatch(combinedRes.content, /state_not_supplied/);
-      assert.match(combinedRes.content, /crystal/);
+      assert.match(combinedRes.content, /crystal: 2 in observed storage/);
+      assert.match(combinedRes.content, /ore: 5 carried/);
       assert.match(combinedRes.content, /observed-facilities/);
       assert.match(combinedRes.content, /game%3Ablock%3A12%2C64%2C-8/);
+
+      // Ingest a prior-session/stale-marked container fact (including an overlapping
+      // resource `alloy` and a zero-count remembered resource `empty_slot`) and verify:
+      // 1) remembered storage surfaces honestly without inflating fresh observed counts,
+      // 2) remembered-only zero-count entries never emit fresh observed counts.
+      await layer.worldProvider.ingest(
+        {
+          world: worldRef,
+          cursor: "c3",
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-prior-furnace",
+              world: worldRef,
+              subject: {
+                kind: "object",
+                worldId: WORLD.worldId,
+                objectId: "game:block:-10,60,4",
+              },
+              property: { namespace: "game", name: "container.contents" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: {
+                kind: "direct_observation",
+                recordedAt: now,
+                sourceId: "gridworld",
+              },
+              evidenceRefs: [],
+              value: {
+                type: "json",
+                schemaId: "container_contents.v1",
+                value: {
+                  block: "furnace",
+                  stale: true,
+                  fromPriorSession: true,
+                  items: { raw_metal: 4, alloy: 3, empty_slot: 0 },
+                },
+              },
+            },
+          ],
+        },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+
+      const rememberedRes = await analyze.handler(
+        {
+          operation: "context",
+          moduleIds: ["economics"],
+          inputRefs: [],
+          topic: "remembered storage holdings",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(rememberedRes.status, "completed", rememberedRes.content);
+      assert.doesNotMatch(rememberedRes.content, /state_not_supplied/);
+      assert.match(
+        rememberedRes.content,
+        /raw_metal: 4 in remembered storage \(unverified\)/
+      );
+      assert.match(
+        rememberedRes.content,
+        /alloy: 10 in observed storage, 3 in remembered storage \(unverified\)/
+      );
+      assert.match(
+        rememberedRes.content,
+        /empty_slot: 0 in remembered storage \(unverified\)/
+      );
+      assert.doesNotMatch(rememberedRes.content, /empty_slot: 0 observed/);
+      assert.doesNotMatch(rememberedRes.content, /stale_gem/);
+      assert.doesNotMatch(rememberedRes.content, /"accessible"/);
+
+      // Verify worldObservationReader resolves a live world-state observation ref
+      // in learning__propose even when memory_records is empty (no chicken-and-egg deadlock),
+      // and rejects an anchor mismatch cleanly.
+      const worldSnapshot = await layer.worldProvider.getCurrent(
+        { world: worldRef, limit: 16 },
+        { scope: { type: "agent", agentId: "agent-1" } }
+      );
+      const depotFact = worldSnapshot.items.find(
+        (item) => item.subject.kind === "object" && item.subject.objectId === "game:block:12,64,-8"
+      );
+      assert.ok(depotFact !== undefined);
+      const propose = layer.tools.find((tool) => tool.name === "learning__propose");
+      assert.ok(propose !== undefined);
+      const proposed = await propose.handler(
+        {
+          input: {
+            summary: "Remember storage crate location",
+            claim: { kind: "fact", statement: "Storage crate holds crystal and alloy." },
+            unresolved: [],
+            target: {
+              kind: "memory-write",
+              memoryKind: "semantic",
+              category: "storage",
+              content: "Storage crate at (12,64,-8) held alloy and crystal.",
+              occurredAt: now,
+            },
+          },
+          evidence: [
+            {
+              ref: depotFact.ref,
+              sourceKind: "observation",
+              relation: "supports",
+            },
+          ],
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(proposed.status, "completed", proposed.content);
+      const proposedBody = JSON.parse(proposed.content) as {
+        approvable: boolean;
+        evidence: Array<{ resolution: string; claimOrigin: string }>;
+      };
+      assert.equal(proposedBody.approvable, true);
+      assert.equal(proposedBody.evidence[0]?.claimOrigin, "observed");
+      assert.equal(proposedBody.evidence[0]?.resolution, "resolved");
+
+      const mismatched = await propose.handler(
+        {
+          input: {
+            summary: "Stale anchor check",
+            claim: { kind: "fact", statement: "Anchor mismatch should stay unapprovable." },
+            unresolved: [],
+            target: {
+              kind: "memory-write",
+              memoryKind: "semantic",
+              category: "storage",
+              content: "Should not be approvable.",
+              occurredAt: now,
+            },
+          },
+          evidence: [
+            {
+              ref: { ...depotFact.ref, revision: "r_wrong" },
+              sourceKind: "observation",
+              relation: "supports",
+            },
+          ],
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(mismatched.status, "completed", mismatched.content);
+      const mismatchedBody = JSON.parse(mismatched.content) as {
+        approvable: boolean;
+        evidence: Array<{ resolution: string }>;
+      };
+      assert.equal(mismatchedBody.approvable, false);
+      assert.equal(mismatchedBody.evidence[0]?.resolution, "unavailable");
+
+      // Verify memory__record persists directly to SQLite MemoryProvider, supports
+      // cross-field category+content multi-token recall, and supports supersedes end-to-end.
+      const recordMemory = layer.tools.find((tool) => tool.name === "memory__record");
+      assert.ok(recordMemory !== undefined);
+      const recorded = await recordMemory.handler(
+        {
+          kind: "semantic",
+          claim: "interpretation",
+          category: "economics",
+          content: "Round trip to storage crate costs minimal supplies; batch haul alloy and crystal.",
+          confidence: "medium",
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(recorded.status, "completed", recorded.content);
+      const recordedBody = JSON.parse(recorded.content) as {
+        ref: { providerId: string; resourceType: string; resourceId: string; revision?: string; contentHash?: string };
+      };
+      assert.equal(recordedBody.ref.resourceType, "memory");
+
+      const superseded = await recordMemory.handler(
+        {
+          kind: "semantic",
+          claim: "interpretation",
+          category: "economics",
+          content: "Updated haul note: batch haul alloy, crystal, and raw metal together.",
+          confidence: "high",
+          supersedes: recordedBody.ref,
+        },
+        TOOL_CONTEXT
+      );
+      assert.equal(superseded.status, "completed", superseded.content);
+
+      assert.ok(layer.contextPorts.memory !== undefined);
+      const recalled = await layer.contextPorts.memory.search({
+        query: "economics batch haul",
+        limit: 5,
+      });
+      assert.equal(recalled.entries.length, 2);
+      assert.match(recalled.entries[0]?.content ?? "", /batch haul/);
+    } finally {
+      await host.shutdown();
+      await stores.close();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("honors offlineSince in deriveLiveEconomicState and worldObservationReader and supports session-scoped memory__record", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-cognition-offline-"));
+    let now = 10_000;
+    let offlineSince: number | undefined;
+    const stores = await createDeploymentStores({ dataDir, clock: () => now });
+    const module = createGridworldAdapterModule();
+    const host = await module.createHost({
+      connection: { seed: 0, tokenCount: 1 },
+      dataDir: join(dataDir, "adapter"),
+      worldIdentity: WORLD,
+      baseImplementations: { entries: [] },
+    });
+    try {
+      const sessionScope = { type: "session" as const, sessionId: "session-1" };
+      const layer = await createCognitionLayer({
+        dataDir,
+        profileId: "profile-offline",
+        partition: "shared",
+        stores,
+        host,
+        scope: sessionScope,
+        memoryScope: { kind: "shared", profileId: "profile-offline" },
+        world: WORLD,
+        environment: environment(),
+        offlineSince: () => offlineSince,
+        clock: () => now,
+      });
+      assert.ok(layer.worldProvider !== undefined);
+      const worldRef = {
+        worldId: WORLD.worldId,
+        generation: WORLD.generation,
+        adapterId: "gridworld",
+        gameId: "gridworld",
+      };
+      await layer.worldProvider.ingest(
+        {
+          world: worldRef,
+          cursor: "c0",
+          observations: [
+            {
+              kind: "assertion",
+              observationId: "obs-pre-offline-entity",
+              world: worldRef,
+              subject: { kind: "entity", worldId: WORLD.worldId, entityId: "self" },
+              property: { namespace: "game", name: "inventory" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", recordedAt: now, sourceId: "gridworld" },
+              evidenceRefs: [],
+              value: { type: "json", schemaId: "inv.v1", value: { items: [{ name: "torch", count: 5 }] } },
+            },
+            {
+              kind: "assertion",
+              observationId: "obs-pre-offline-chest",
+              world: worldRef,
+              subject: { kind: "object", worldId: WORLD.worldId, objectId: "chest-1" },
+              property: { namespace: "game", name: "container.contents" },
+              origin: "observed",
+              observedAt: now,
+              recordedAt: now,
+              source: { kind: "direct_observation", recordedAt: now, sourceId: "gridworld" },
+              evidenceRefs: [],
+              value: { type: "json", schemaId: "box.v1", value: { items: { coal: 12 } } },
+            },
+          ],
+        },
+        { scope: sessionScope }
+      );
+
+      // Simulate an offline boundary after the observation: pre-offline entity fact is excluded,
+      // pre-offline container fact becomes remembered/unverified, and worldObservationReader reports stale.
+      now = 20_000;
+      offlineSince = 15_000;
+
+      const analyze = layer.tools.find((tool) => tool.name === "cognitive__analyze");
+      assert.ok(analyze !== undefined);
+      const econRes = await analyze.handler(
+        { operation: "context", moduleIds: ["economics"], inputRefs: [], topic: "post-offline" },
+        TOOL_CONTEXT
+      );
+      assert.equal(econRes.status, "completed", econRes.content);
+      assert.doesNotMatch(econRes.content, /torch/);
+      assert.match(econRes.content, /coal: 12 in remembered storage \(unverified\)/);
+
+      const snapshot = await layer.worldProvider.getCurrent(
+        { world: worldRef, limit: 8 },
+        { scope: sessionScope }
+      );
+      const chestFact = snapshot.items.find((item) => item.subject.kind === "object");
+      assert.ok(chestFact !== undefined);
+      const resolvedEvidence = await layer.evidence.resolve({
+        ref: chestFact.ref,
+        sourceKind: "observation",
+        relation: "supports",
+      });
+      assert.equal(resolvedEvidence.resolution, "stale");
+
+      // Session-scoped memory__record succeeds for matching sessionId and denies mismatched sessionId.
+      const recordMemory = layer.tools.find((tool) => tool.name === "memory__record");
+      assert.ok(recordMemory !== undefined);
+      const okWrite = await recordMemory.handler(
+        { kind: "experience", claim: "fact", category: "route", content: "Session scoped write works." },
+        TOOL_CONTEXT
+      );
+      assert.equal(okWrite.status, "completed", okWrite.content);
+      const deniedWrite = await recordMemory.handler(
+        { kind: "experience", claim: "fact", category: "route", content: "Wrong session denied." },
+        { ...TOOL_CONTEXT, sessionId: "session-other" }
+      );
+      assert.equal(deniedWrite.status, "failed");
+      assert.equal(deniedWrite.metadata?.errorCode, "memory_access_denied");
     } finally {
       await host.shutdown();
       await stores.close();
