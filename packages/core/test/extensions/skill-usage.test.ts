@@ -104,7 +104,7 @@ test("omits a non-string or oversized signature instead of trusting it", () => {
     ...skillEntry(ref("survey", "sha256:b")),
     metadata: {
       skillRef: ref("survey", "sha256:b"),
-      signature: "x".repeat(301),
+      signature: "x".repeat(481),
     },
   });
   assert.deepEqual(ledger.snapshot("ses_1"), [
@@ -270,17 +270,17 @@ test("active skill summaries stay stable across resolutions and retain recently 
     {
       scopeTag: undefined,
       limit: undefined,
-      expected: "- skill7; skill6; skill5; skill4; skill3; skill1",
+      expected: "- skill11; skill10; skill9; skill8; skill7; skill6; skill5; skill4; skill3; skill1",
     },
     {
       scopeTag: "f00d",
-      limit: 10,
-      expected: "- skill11; skill10; skill9; skill8; skill7; skill6; skill5; skill4; skill3; skill1",
+      limit: 6,
+      expected: "- skill7; skill6; skill5; skill4; skill3; skill1",
     },
   ];
   for (const { scopeTag, limit, expected } of cases) {
     const handles = createToolHandleStore({ scopeTag });
-    const count = limit ?? 6;
+    const count = limit ?? 10;
     const projected = Array.from({ length: count }, (_, index) =>
       handles.projectSkillRef(ref(`skill${index + 1}`, `hash-${index + 1}`)),
     );
@@ -302,6 +302,53 @@ test("active skill summaries stay stable across resolutions and retain recently 
   }
 });
 
+test("used and newly published skills survive catalog browsing and bounded handle eviction", () => {
+  const handles = createToolHandleStore();
+  const mineHandle = handles.projectSkillRef(ref("block.mine", "h-mine"), "block.mine(x: number)");
+  handles.projectSkillRef(ref("block.place", "h-place"), "block.place(item: string)");
+  assert.ok(handles.resolveSkillRef(mineHandle));
+  assert.ok(handles.resolveSkillRef("game/block.place"));
+  handles.projectSkillRef(
+    ref("craft.derived_plank", "h-derived"),
+    "craft.derived_plank(count: number)",
+    { markUsed: true },
+  );
+
+  for (let i = 1; i <= 15; i += 1) {
+    handles.projectSkillRef(ref(`catalog.unused_${i}`, `h-cat-${i}`));
+  }
+
+  assert.deepEqual(handles.recentSkillMappings(0), []);
+  assert.deepEqual(
+    handles.recentSkillMappings(2).map((entry) => entry.skillRef.skillId),
+    ["craft.derived_plank", "block.place"],
+  );
+  assert.deepEqual(
+    handles.recentSkillMappings().map((entry) => entry.skillRef.skillId),
+    [
+      "craft.derived_plank",
+      "block.place",
+      "block.mine",
+      "catalog.unused_15",
+      "catalog.unused_14",
+      "catalog.unused_13",
+      "catalog.unused_12",
+      "catalog.unused_11",
+      "catalog.unused_10",
+      "catalog.unused_9",
+    ],
+  );
+
+  const bounded = createToolHandleStore({ maxEntriesPerKind: 2 });
+  bounded.projectSkillRef(ref("evicted.used", "h-1"), "evicted.used()", { markUsed: true });
+  bounded.projectSkillRef(ref("kept.a", "h-2"));
+  bounded.projectSkillRef(ref("kept.b", "h-3"));
+  assert.deepEqual(
+    bounded.recentSkillMappings().map((entry) => entry.skillRef.skillId),
+    ["kept.b", "kept.a"],
+  );
+});
+
 test("active skill summaries keep unnumbered handles in order after numbered handles", () => {
   const handles = {
     ...createToolHandleStore(),
@@ -319,10 +366,10 @@ test("disclosed signatures stay with their exact live handles and fit the recall
   const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
   const first = ref("sample", "hash-a");
   const second = ref("sample", "hash-b");
-  const limitSignature = "x".repeat(300);
+  const limitSignature = "x".repeat(480);
   handles.projectSkillRef(first, "sample(target: string)");
   handles.projectSkillRef(second, limitSignature);
-  handles.projectSkillRef(second, "x".repeat(301));
+  handles.projectSkillRef(second, "x".repeat(481));
   const signal = activeSkillHandlesSignal(handles, 1000);
   assert.ok(signal);
   assert.ok(signal.summary.includes("skill: sk_1 inputs(target: string)"));

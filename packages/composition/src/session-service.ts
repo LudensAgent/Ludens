@@ -94,6 +94,7 @@ import {
   createLearningToolPackage,
   createLearningTools,
   learningContextSignals,
+  LEARNING_OPPORTUNITY_TOOL_NAMES,
   LEARNING_TAIL_DRAIN_LIMIT,
   type LearningEventSource,
 } from "@ludens/composition/learning-tools";
@@ -423,6 +424,8 @@ interface LearningRuntime {
   >;
   readonly executionWorldStart: Map<string, number>;
   pendingWorldChanges: Promise<void>;
+  pendingFlush: Promise<void>;
+  closing: boolean;
   observationCount: number;
   pendingWakeups: LearningDeliverable[];
   readonly pendingDeliberatePrefixes: Set<string>;
@@ -569,6 +572,41 @@ interface LiveSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isAttributableWorldAssertion(
+  subject: unknown,
+  property: unknown
+): boolean {
+  if (isRecord(subject)) {
+    if (subject.kind === "world") {
+      return false;
+    }
+    const subjectId =
+      typeof subject.entityId === "string"
+        ? subject.entityId
+        : typeof subject.objectId === "string"
+          ? subject.objectId
+          : undefined;
+    if (subjectId === "world" || subjectId?.endsWith(":world") === true) {
+      return false;
+    }
+  }
+  if (isRecord(property) && typeof property.name === "string") {
+    const name = property.name;
+    if (
+      name === "summary" ||
+      name.endsWith(".summary") ||
+      name.endsWith("_summary") ||
+      name === "entities.count" ||
+      name.endsWith(".entities.count") ||
+      name === "time_of_day" ||
+      name.endsWith(".time_of_day")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function phaseError(sessionKey: string, phase: SessionPhase): SessionServiceError {
@@ -1466,6 +1504,8 @@ export function createSessionService(
         observationValues: new Map(),
         executionWorldStart: new Map(),
         pendingWorldChanges: Promise.resolve(),
+        pendingFlush: Promise.resolve(),
+        closing: false,
         observationCount: 0,
         pendingWakeups: [],
         pendingDeliberatePrefixes: new Set(),
@@ -1660,7 +1700,7 @@ export function createSessionService(
           // and listing pages stay inline so the Agent need not spend a
           // separate read merely to see them.
           projection: {
-            minProjectedChars: 8_192,
+            minProjectedChars: 16_384,
             boundaryMinProjectedChars: 1_000,
             boundaryKeepRecentMessages: 12,
             maxEntries: 512,
@@ -1699,7 +1739,12 @@ export function createSessionService(
           SCHEDULE_WAKEUP_TOOL_NAME,
           SKILL_QUEUE_NEXT_TOOL_NAME,
           CONTEXT_STATE_TOOL_NAMES.workspace,
+          LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities,
         ],
+        drainWakeupSignals: () => service.drainSignals(record.sessionKey),
+        onWakeupRunCompleted: async () => {
+          await service.flushLearning?.(record.sessionKey);
+        },
         additionalToolPackages: [
           ...(reflexPackage === undefined ? [] : [reflexPackage]),
           learningPackage,
@@ -2244,9 +2289,16 @@ export function createSessionService(
               continue;
             }
             const at = clock();
-            const completion = recentCompletions.find(entry =>
-              at >= entry.completedAt && at - entry.completedAt <= attributionWindowMs
-            );
+            const completion = isAttributableWorldAssertion(
+              observation.subject,
+              observation.property
+            )
+              ? recentCompletions.find(
+                  (entry) =>
+                    at >= entry.completedAt &&
+                    at - entry.completedAt <= attributionWindowMs
+                )
+              : undefined;
             learning.pendingWorldChanges = learning.pendingWorldChanges.then(async () => {
               const skillRef = await completion?.skill;
               await learning.hub.observe(record.sessionKey, {
@@ -2440,9 +2492,14 @@ export function createSessionService(
     session: LiveSession,
     closeOptions?: { readonly timeoutMs?: number }
   ): Promise<void> => {
+    if (session.learning !== undefined) {
+      session.learning.closing = true;
+    }
     try {
       await session.externalSignals?.close().catch(() => undefined);
       await session.handle.close(closeOptions);
+      await session.learning?.pendingFlush.catch(() => undefined);
+      await session.learning?.pendingWorldChanges.catch(() => undefined);
     } finally {
       await session.host.shutdown().catch(() => undefined);
     }
@@ -3512,35 +3569,50 @@ export function createSessionService(
     async flushLearning(sessionKey) {
       const session = live.get(sessionKey);
       const learning = session?.learning;
-      if (session === undefined || learning === undefined) {
+      if (
+        session === undefined ||
+        learning === undefined ||
+        learning.closing ||
+        closing !== undefined
+      ) {
         return;
       }
-      try {
-        await learning.pendingWorldChanges;
-        if (learning.reader !== undefined) {
-          const result = await learning.reader.poll();
-          for (const observation of result.observations) {
-            session.handle.record({
-              kind: "skill:lifecycle",
-              at: clock(),
-              payload: observation,
-            });
-          }
-          for (const fact of result.facts) {
-            await learning.hub.observe(sessionKey, fact);
-          }
+      const runFlush = learning.pendingFlush.then(async () => {
+        if (learning.closing || closing !== undefined || !live.has(sessionKey)) {
+          return;
         }
-        const passive = await learning.hub.drainPassive(
-          sessionKey,
-          clock(),
-          LEARNING_TAIL_DRAIN_LIMIT
-        );
-        session.signals.push(...learningContextSignals(passive, clock));
-        const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
-        emitLearningWakeups(learning, wakeups);
-      } catch (error) {
-        options.onLearningError?.(sessionKey, error);
-      }
+        try {
+          await learning.pendingWorldChanges;
+          if (learning.closing || closing !== undefined) {
+            return;
+          }
+          if (learning.reader !== undefined) {
+            const result = await learning.reader.poll();
+            for (const observation of result.observations) {
+              session.handle.record({
+                kind: "skill:lifecycle",
+                at: clock(),
+                payload: observation,
+              });
+            }
+            for (const fact of result.facts) {
+              await learning.hub.observe(sessionKey, fact);
+            }
+          }
+          const passive = await learning.hub.drainPassive(
+            sessionKey,
+            clock(),
+            LEARNING_TAIL_DRAIN_LIMIT
+          );
+          session.signals.push(...learningContextSignals(passive, clock));
+          const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
+          emitLearningWakeups(learning, wakeups);
+        } catch (error) {
+          options.onLearningError?.(sessionKey, error);
+        }
+      });
+      learning.pendingFlush = runFlush.catch(() => undefined);
+      await runFlush;
     },
 
     async markOpeningDelivered(sessionKey) {

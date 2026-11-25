@@ -887,6 +887,35 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
       assert.equal(result.breakdown.total, merged.breakdown.total, name);
     }
   }
+
+  // Cold-start anchor growth: when new unanchored entries expand beyond the
+  // undersized anchor, retention amortizes unanchored growth over 8 calls
+  // (`anchorTokens + (unanchoredTokens - anchorTokens) * 8`).
+  const catalogEntry = entry("catalog", { content: "9".repeat(400) });
+  const expanded = [current, transient, catalogEntry];
+  const unanchoredTokens = assembleContext(
+    assemblyRequest({ dynamicEntries: [catalogEntry] })
+  ).breakdown.dynamic;
+  assert.ok(unanchoredTokens > anchorTokens);
+  const growthThreshold = anchorTokens + (unanchoredTokens - anchorTokens) * 8;
+  for (const [label, postHistoryTokens, expectedPinned] of [
+    ["one token below cold-start amortized threshold rotates anchor", growthThreshold - 1, false],
+    ["at cold-start amortized threshold retains anchor", growthThreshold, true],
+  ] as const) {
+    const history = [
+      user("before", "1".repeat(1_000)),
+      assistant("after_growth_1", "2".repeat(Math.floor(postHistoryTokens / 2))),
+      user("after_growth_2", "3".repeat(postHistoryTokens - Math.floor(postHistoryTokens / 2))),
+    ];
+    const result = assembleContext(
+      assemblyRequest({
+        history,
+        dynamicEntries: expanded,
+        runAnchor,
+      })
+    );
+    assert.equal(result.layout.runAnchor, expectedPinned ? 3 : undefined, label);
+  }
 });
 
 test("assembly pins Run-start anchor before intra-Run history, emits only changed entries in step delta, and falls back when budget is tight", () => {

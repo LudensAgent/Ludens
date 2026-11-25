@@ -108,6 +108,7 @@ export interface SkillManagementToolOptions {
   readonly onSkillRefMutated?: (
     ref: SkillRef,
     kind?: "candidate" | "release",
+    details?: { readonly inputSignature?: string },
   ) => void;
   /** Default contract ref applied when a derived Skill omits inputContract/outputContract. */
   readonly defaultDerivedContract?: ContractRef;
@@ -634,9 +635,10 @@ async function runOperation(
       );
       const ref = mutatedRefOf(result);
       if (ref === undefined) return result;
-      options.onSkillRefMutated?.(ref, "candidate");
       const view = await options.registry.getExact(ref, options.contexts.candidate);
-      return { ...result, ...artifactDetails(view.definition) };
+      const details = artifactDetails(view.definition);
+      options.onSkillRefMutated?.(ref, "candidate", details);
+      return { ...result, ...details };
     }
     case "revise": {
       const normalized = await normalizeDerivedPayload(payload, options);
@@ -692,9 +694,10 @@ async function runOperation(
       );
       const ref = mutatedRefOf(result);
       if (ref === undefined) return result;
-      options.onSkillRefMutated?.(ref, "candidate");
       const view = await options.registry.getExact(ref, options.contexts.candidate);
-      return { ...result, ...artifactDetails(view.definition) };
+      const details = artifactDetails(view.definition);
+      options.onSkillRefMutated?.(ref, "candidate", details);
+      return { ...result, ...details };
     }
     case "validate": {
       const ref = await resolveSkillRefValue(
@@ -799,7 +802,11 @@ async function runOperation(
         },
         options.contexts.publish,
       );
-      options.onSkillRefMutated?.(ref, "release");
+      options.onSkillRefMutated?.(
+        ref,
+        "release",
+        artifactDetails(candidate.definition),
+      );
       return { promoted: true, trial, publish };
     }
     case "record_usage": {
@@ -953,7 +960,16 @@ async function runOperation(
       );
       const publishedRef = mutatedRefOf(result);
       if (publishedRef !== undefined) {
-        options.onSkillRefMutated?.(publishedRef, "release");
+        const publishedView = await options.registry
+          .getExact(publishedRef, options.contexts.publish)
+          .catch(() => null);
+        options.onSkillRefMutated?.(
+          publishedRef,
+          "release",
+          publishedView === null
+            ? undefined
+            : artifactDetails(publishedView.definition),
+        );
       }
       return result;
     }

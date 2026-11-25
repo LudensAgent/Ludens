@@ -151,6 +151,8 @@ export interface MindEventContext {
   activeTurnId?: TurnId;
   activeRunId?: RunId;
   activeRunStatus?: RunStatus;
+  /** Open, non-unknown game execution ids currently running or queued in this Session. */
+  runningExecutionIds?: readonly string[];
 
   currentMode?: ReasoningMode;
 
