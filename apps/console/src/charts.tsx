@@ -25,6 +25,8 @@ export interface ChartRow {
   readonly value: number;
   readonly hit?: number;
   readonly miss?: number;
+  /** Optional generic secondary comparison value (used when `secondaryLabel` is set). */
+  readonly secondary?: number;
 }
 
 export type AreaAccent = "sky" | "emerald" | "coral";
@@ -127,11 +129,13 @@ function ChartTooltip({
   unit,
   anchorX,
   width,
+  secondaryLabel,
 }: {
   readonly row: ChartRow;
   readonly unit: string;
   readonly anchorX: number;
   readonly width: number;
+  readonly secondaryLabel?: string;
 }) {
   const ratio = anchorX / width;
   const side: "left" | "right" = ratio > 0.52 ? "left" : "right";
@@ -151,10 +155,19 @@ function ChartTooltip({
       <strong className="chart-tooltip-value">
         {formatFull(row.value)} <small>{unit}</small>
       </strong>
-      {row.hit !== undefined && row.value > 0 && (
-        <span className="chart-tooltip-accent">
-          命中 {Math.round((row.hit / row.value) * 100)}%
-        </span>
+      {secondaryLabel !== undefined ? (
+        (row.secondary ?? row.hit) !== undefined && (
+          <span className="chart-tooltip-accent">
+            {secondaryLabel} {formatFull((row.secondary ?? row.hit)!)} {unit}
+          </span>
+        )
+      ) : (
+        row.hit !== undefined &&
+        row.value > 0 && (
+          <span className="chart-tooltip-accent">
+            命中 {Math.round((row.hit / row.value) * 100)}%
+          </span>
+        )
       )}
     </div>
   );
@@ -236,11 +249,13 @@ function ChartDataTable({
   unit,
   legend,
   rows,
+  secondaryLabel,
 }: {
   readonly dataLabel: string;
   readonly unit: string;
   readonly legend: readonly string[];
   readonly rows: readonly ChartRow[];
+  readonly secondaryLabel?: string;
 }) {
   return (
     <details className="chart-details">
@@ -252,10 +267,14 @@ function ChartDataTable({
               <th scope="col">样本</th>
               <th scope="col">{unit}</th>
               {legend.length > 0 && (
-                <>
-                  <th scope="col">命中</th>
-                  <th scope="col">未命中</th>
-                </>
+                secondaryLabel !== undefined ? (
+                  <th scope="col">{secondaryLabel}</th>
+                ) : (
+                  <>
+                    <th scope="col">命中</th>
+                    <th scope="col">未命中</th>
+                  </>
+                )
               )}
             </tr>
           </thead>
@@ -265,16 +284,24 @@ function ChartDataTable({
                 <th scope="row">
                   {row.label === undefined ? row.id : `${row.label} · ${row.id}`}
                 </th>
-                <td className="mono">{fmt.format(row.value)}</td>
+                <td className="mono">{formatFull(row.value)}</td>
                 {legend.length > 0 && (
-                  <>
+                  secondaryLabel !== undefined ? (
                     <td className="mono">
-                      {row.hit === undefined ? "未知" : fmt.format(row.hit)}
+                      {(row.secondary ?? row.hit) === undefined
+                        ? "未知"
+                        : formatFull((row.secondary ?? row.hit)!)}
                     </td>
-                    <td className="mono">
-                      {row.miss === undefined ? "未知" : fmt.format(row.miss)}
-                    </td>
-                  </>
+                  ) : (
+                    <>
+                      <td className="mono">
+                        {row.hit === undefined ? "未知" : fmt.format(row.hit)}
+                      </td>
+                      <td className="mono">
+                        {row.miss === undefined ? "未知" : fmt.format(row.miss)}
+                      </td>
+                    </>
+                  )
                 )}
               </tr>
             ))}
@@ -297,6 +324,7 @@ export function InteractiveAreaChart({
   dataLabel,
   empty,
   accent = "sky",
+  secondaryLabel,
 }: {
   readonly unit: string;
   readonly legend: readonly string[];
@@ -304,12 +332,18 @@ export function InteractiveAreaChart({
   readonly dataLabel: string;
   readonly empty: string;
   readonly accent?: AreaAccent;
+  readonly secondaryLabel?: string;
 }) {
   const [hovered, setHovered] = useState<number | null>(null);
   const [wrapRef, { width, height }] = useChartSize();
   const gradId = useId();
   const color = AREA_COLORS[accent];
-  const max = Math.max(...rows.map((row) => row.value), 1);
+  const secondaryFor = (row: ChartRow): number | undefined =>
+    secondaryLabel !== undefined ? (row.secondary ?? row.hit) : row.hit;
+  const max = Math.max(
+    ...rows.map((row) => Math.max(row.value, secondaryFor(row) ?? 0)),
+    1
+  );
   const activeIndex =
     hovered !== null && hovered < rows.length ? hovered : null;
   const activeRow = activeIndex === null ? undefined : rows[activeIndex];
@@ -328,10 +362,11 @@ export function InteractiveAreaChart({
         ? padLeft + plotW / 2
         : padLeft + (index / (rows.length - 1)) * plotW;
     const y = padTop + plotH - (row.value / max) * plotH;
+    const secVal = secondaryFor(row);
     const hitY =
-      row.hit === undefined
+      secVal === undefined
         ? undefined
-        : padTop + plotH - (Math.min(row.hit, max) / max) * plotH;
+        : padTop + plotH - (Math.min(secVal, max) / max) * plotH;
     return { x, y, hitY, row };
   });
 
@@ -344,10 +379,15 @@ export function InteractiveAreaChart({
       ? `${linePath} L ${lastPt.x.toFixed(1)} ${baselineY.toFixed(1)} L ${firstPt.x.toFixed(1)} ${baselineY.toFixed(1)} Z`
       : "";
 
+  const secondaryPoints = coords.flatMap((pt) =>
+    pt.hitY === undefined ? [] : [[pt.x, pt.hitY] as const]
+  );
   const hasSecondarySeries =
-    coords.length > 1 && coords.every((pt) => pt.hitY !== undefined);
+    secondaryLabel !== undefined
+      ? secondaryPoints.length > 1
+      : coords.length > 1 && coords.every((pt) => pt.hitY !== undefined);
   const secondaryPath = hasSecondarySeries
-    ? buildSmoothPath(coords.map((pt) => [pt.x, pt.hitY!] as const))
+    ? buildSmoothPath(secondaryPoints)
     : "";
 
   const activePoint = activeIndex === null ? undefined : coords[activeIndex];
@@ -386,6 +426,7 @@ export function InteractiveAreaChart({
               unit={unit}
               anchorX={activePoint.x}
               width={width}
+              secondaryLabel={secondaryLabel}
             />
           )}
 
@@ -540,6 +581,7 @@ export function InteractiveAreaChart({
         unit={unit}
         legend={legend}
         rows={rows}
+        secondaryLabel={secondaryLabel}
       />
     </div>
   );

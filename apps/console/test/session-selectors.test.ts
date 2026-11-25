@@ -31,6 +31,7 @@ import {
   runDurations,
   sessionTimeline,
   statusTone,
+  stehSummary,
   summarizeToolBatches,
   summarizeToolRecord,
   tokenSummary,
@@ -1112,5 +1113,253 @@ describe("session facts", () => {
     expect(compactRunId("run_91d46291-cca5-498b-928c-f06110fb9ba3")).toBe(
       "run_91d46291…9ba3"
     );
+  });
+});
+
+describe("stehSummary real-time estimation", () => {
+  it("returns unavailable when no model calls with positive inputTokens exist", () => {
+    expect(
+      stehSummary({
+        modelCalls: [
+          { id: 1, at: 1_000, paired: true },
+          { id: 2, at: 2_000, inputTokens: 0, paired: true },
+        ],
+        traceSummaries: [
+          {
+            callId: "mcall_no_usage",
+            at: "2026-11-25T10:00:00.000Z",
+            atMs: 500,
+            model: "deepseek-flash",
+            messageCount: 1,
+            toolCount: 0,
+            maxOutputTokens: 100,
+            durationMs: 10,
+            status: "success",
+          },
+        ],
+      })
+    ).toEqual({
+      available: false,
+      confidence: "provisional",
+      activeWindows: 0,
+      standbyWindows: 0,
+      rows: [],
+    });
+  });
+
+  it("discards <105s trailing fragments from average STEH while still reporting live instantaneous rate", () => {
+    // 4 calls spanning 0..60s (< 105s minimum standardized window span)
+    // ETok per call: 0.1*20000 + 1.0*4000 + 1.5*200 = 6,300 ETok; total = 25,200 ETok over 60s -> 1.51 M/h instantaneous
+    const shortCalls: LiveModelCall[] = [0, 20_000, 40_000, 60_000].map(
+      (at, idx) => ({
+        id: idx + 1,
+        at,
+        inputTokens: 24_000,
+        outputTokens: 200,
+        cacheReadTokens: 20_000,
+        cacheMissTokens: 4_000,
+        paired: true,
+      })
+    );
+    const shortResult = stehSummary({
+      modelCalls: shortCalls,
+      toolBatches: [
+        {
+          id: 1,
+          at: 10_000,
+          phase: "after",
+          toolNames: ["skill__execute", "skill__sequence", "skill__queue_next"],
+          paired: true,
+        },
+      ],
+    });
+    expect(shortResult.available).toBe(true);
+    expect(shortResult.instantaneousMegaETokPerHour).toBe(1.51);
+    expect(shortResult.averageMegaETokPerHour).toBeUndefined();
+    expect(shortResult.eTokPerCallIqm).toBeUndefined();
+    expect(shortResult.activeWindows).toBe(0);
+    expect(shortResult.rows).toEqual([]);
+  });
+
+  it("computes instantaneous and duty-cycle STEH across backfill, SSE calls, crossed/open intervals, and standby gating", () => {
+    // Backfilled trace at t=0..110_000 (110s >= 105s window; 4 actions -> 130.9 actions/h Cruise)
+    // ETok per call: 0.1*20000 + 1.0*4000 + 1.5*200 = 6,300 ETok; 4 * 6,300 * (3600/110) = 824,727 -> 0.82 M/h
+    const traceSummaries = [0, 35_000, 70_000, 110_000].map((atMs, idx) => ({
+      callId: `mcall_${idx}`,
+      at: new Date(atMs).toISOString(),
+      atMs,
+      model: "deepseek-flash",
+      messageCount: 20,
+      toolCount: 25,
+      maxOutputTokens: 2000,
+      durationMs: 1200,
+      status: "success" as const,
+      usage: {
+        inputTokens: 24_000,
+        outputTokens: 200,
+        totalTokens: 24_200,
+        cacheReadTokens: 20_000,
+        cacheMissTokens: 4_000,
+      },
+    }));
+
+    // Segment 2 split by crossed pausedInterval [125_000, 140_000] (even though 150_000 - 110_000 = 40s <= 120s!)
+    // Live calls at 500_000..610_000 (110s >= 105s window; 20 actions -> 654.5 actions/h Normal) + trailing 640_000 (<105s tail discarded!)
+    // Missing cacheMissTokens/outputTokens fallback exercised on first call:
+    // Call ETok: 0.1*25000 + 1.0*(28000-25000) + 1.5*200 = 5,800 ETok
+    const liveCalls: LiveModelCall[] = [
+      500_000,
+      535_000,
+      570_000,
+      610_000,
+      640_000,
+    ].map((at, idx) => ({
+      id: idx + 1,
+      at,
+      inputTokens: 28_000,
+      outputTokens: 200,
+      cacheReadTokens: 25_000,
+      ...(idx === 0 ? {} : { cacheMissTokens: 3_000 }),
+      paired: true,
+    }));
+    // Calls inside closed paused interval and open-ended offline interval must be ignored
+    const excludedCalls: LiveModelCall[] = [
+      {
+        id: 98,
+        at: 130_000,
+        inputTokens: 99_000,
+        paired: true,
+      },
+      {
+        id: 99,
+        at: 900_000,
+        inputTokens: 99_000,
+        paired: true,
+      },
+    ];
+
+    const toolBatches: LiveToolBatch[] = Array.from({ length: 20 }, (_, idx) => ({
+      id: idx + 1,
+      at: 500_000 + idx * 5_000,
+      phase: "after",
+      toolNames: ["skill__execute", "resource__read"],
+      paired: true,
+    }));
+
+    const executions = [10_000, 35_000, 65_000, 95_000].map((startedAt) => ({
+      startedAt,
+    }));
+
+    const result = stehSummary({
+      modelCalls: [...liveCalls, ...excludedCalls],
+      toolBatches,
+      traceSummaries,
+      executions,
+      pausedIntervals: [{ from: 125_000, to: 140_000 }],
+      offlineIntervals: [{ from: 850_000, to: null }],
+    });
+
+    expect(result.available).toBe(true);
+    expect(result.confidence).toBe("provisional");
+    expect(result.activeWindows).toBe(2);
+    expect(result.standbyWindows).toBe(0);
+    // Trailing call at 640_000 (20s into 2nd window < 105s) is discarded from standardized windows!
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0]?.value).toBe(0.82);
+    // Window 2 spans [500_000, 620_000) with endAt=640_000 -> full 120s span: 4 * 5,800 * 30 = 696,000 -> 0.70 M/h
+    expect(result.rows[1]?.value).toBe(0.7);
+    expect(result.rows[1]?.secondary).toBeDefined();
+    expect(result.averageMegaETokPerHour).toBeGreaterThan(0.7);
+    expect(result.averageMegaETokPerHour).toBeLessThan(0.83);
+    expect(result.eTokPerCallIqm).toBe(6050);
+
+    // Pure standby window (< 90 actions/h, including 0-action SSE stream) is excluded from G_active and average STEH
+    const pureStandby = stehSummary({
+      modelCalls: liveCalls.slice(0, 4),
+      toolBatches: [],
+    });
+    expect(pureStandby.standbyWindows).toBe(1);
+    expect(pureStandby.activeWindows).toBe(0);
+    expect(pureStandby.averageMegaETokPerHour).toBeUndefined();
+    expect(pureStandby.eTokPerCallIqm).toBeUndefined();
+    expect(pureStandby.rows[0]?.secondary).toBeUndefined();
+
+    // No-action-telemetry fallback (neither toolBatches nor executions supplied)
+    const noActionTelemetry = stehSummary({ modelCalls: liveCalls.slice(0, 4) });
+    expect(noActionTelemetry.activeWindows).toBe(1);
+    expect(noActionTelemetry.averageMegaETokPerHour).toBe(0.76);
+  });
+
+  it("reaches standard confidence across >=10 active windows covering cruise, normal, and burst with IQM outlier trimming", () => {
+    // 12 contiguous 2-minute windows (0 .. 1,430,000 ms):
+    // - Windows 0..3: Cruise (4 actions/2m = 120/h), with extreme outliers in w0 (low) and w3 (high) trimmed by IQM!
+    // - Windows 4..7: Normal (20 actions/2m = 600/h)
+    // - Windows 8..11: Burst (30 actions/2m = 900/h > 780/h)
+    // - Window 12 (after >120s gap at 1,600,000..1,715,000): Standby (1 action/2m = 31.3/h < 90/h), excluded from G_active
+    const calls: LiveModelCall[] = [];
+    const batches: LiveToolBatch[] = [];
+    let id = 1;
+
+    const windowConfigs = [
+      // Cruise (4 windows -> IQM trims index 0 and index 3, averaging middle 2: 4,000 ETok/call * 4 calls * 30 = 0.48 M/h)
+      { actions: 4, input: 1_000 },
+      { actions: 4, input: 4_000 },
+      { actions: 4, input: 4_000 },
+      { actions: 4, input: 50_000 },
+      // Normal (4 windows -> 6,000 * 4 * 30 = 0.72 M/h)
+      { actions: 20, input: 2_000 },
+      { actions: 20, input: 6_000 },
+      { actions: 20, input: 6_000 },
+      { actions: 20, input: 40_000 },
+      // Burst (4 windows -> 8,000 * 4 * 30 = 0.96 M/h)
+      { actions: 30, input: 3_000 },
+      { actions: 30, input: 8_000 },
+      { actions: 30, input: 8_000 },
+      { actions: 30, input: 60_000 },
+    ];
+
+    windowConfigs.forEach((cfg, wIdx) => {
+      const base = wIdx * 120_000;
+      for (const offset of [0, 35_000, 75_000, 115_000]) {
+        calls.push({
+          id: id++,
+          at: base + offset,
+          inputTokens: cfg.input,
+          paired: true,
+        });
+      }
+      batches.push({
+        id: wIdx + 1,
+        at: base + 10_000,
+        phase: "after",
+        toolNames: Array.from({ length: cfg.actions }, () => "skill__queue_next"),
+        paired: true,
+      });
+    });
+
+    // Separate standby segment after >120s gap (1,435,000 -> 1,600,000 = 165s gap)
+    for (const offset of [0, 60_000, 115_000]) {
+      calls.push({
+        id: id++,
+        at: 1_600_000 + offset,
+        inputTokens: 90_000,
+        paired: true,
+      });
+    }
+    batches.push({
+      id: 99,
+      at: 1_610_000,
+      phase: "after",
+      toolNames: ["skill__sequence"],
+      paired: true,
+    });
+
+    const summary = stehSummary({ modelCalls: calls, toolBatches: batches });
+    expect(summary.available).toBe(true);
+    expect(summary.confidence).toBe("standard");
+    expect(summary.activeWindows).toBe(12);
+    expect(summary.standbyWindows).toBe(1);
+    // Expected duty-cycle STEH: 0.25 * 0.48 + 0.55 * 0.72 + 0.20 * 0.96 = 0.12 + 0.396 + 0.192 = 0.708 -> 0.71 M ETok/h
+    expect(summary.averageMegaETokPerHour).toBe(0.71);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseCatalogEntry,
   parseHealth,
+  parseLlmTraceSummary,
   parsePackageDetail,
   parsePaginated,
   parseProfile,
@@ -164,4 +165,48 @@ describe("response validation", () => {
       expect(testCase.parse).toThrow(ResponseValidationError);
     });
   }
+
+  it("parses optional usage on llm trace summaries and rejects invalid usage fields", () => {
+    const summary = parseLlmTraceSummary({
+      callId: "mcall_1",
+      at: "2026-11-25T10:00:00.000Z",
+      atMs: 1_795_600_800_000,
+      model: "deepseek-flash",
+      messageCount: 12,
+      toolCount: 25,
+      maxOutputTokens: 2000,
+      durationMs: 900,
+      status: "success",
+      usage: {
+        inputTokens: 10_000,
+        outputTokens: 120,
+        totalTokens: 10_120,
+        cacheReadTokens: 8_960,
+        cacheMissTokens: 1_040,
+        cacheWriteTokens: 512,
+      },
+    });
+    expect(summary.usage).toEqual({
+      inputTokens: 10_000,
+      outputTokens: 120,
+      totalTokens: 10_120,
+      cacheReadTokens: 8_960,
+      cacheMissTokens: 1_040,
+      cacheWriteTokens: 512,
+    });
+    expect(() =>
+      parseLlmTraceSummary({
+        callId: "mcall_bad",
+        at: "2026-11-25T10:00:00.000Z",
+        atMs: 1,
+        model: "m",
+        messageCount: 1,
+        toolCount: 0,
+        maxOutputTokens: 100,
+        durationMs: 10,
+        status: "success",
+        usage: { inputTokens: "bad", outputTokens: 0, totalTokens: 0 },
+      })
+    ).toThrow();
+  });
 });

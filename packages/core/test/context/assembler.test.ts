@@ -1068,4 +1068,59 @@ test("assembly pins Run-start anchor before intra-Run history, emits only change
   );
   assert.match(tombstoneDelta, /\[signal:adapter:sounds:200\]/);
   assert.doesNotMatch(tombstoneDelta, /Stage summary:/);
+
+  // Case 7: Total dynamic wipeout (dynamicEntries: []) falls back cleanly instead of emitting a pure-tombstone delta.
+  const wipedFallback = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: largeCall1.content,
+        entriesById: largeCall1.entriesById,
+      },
+    })
+  );
+  assert.equal(wipedFallback.layout.runAnchor, undefined);
+  assert.equal(wipedFallback.layout.tail, undefined);
+
+  // Case 8: Cleared untrusted retrieval entry stays in the untrusted section and opaque/unbracketed headers fall back safely.
+  const opaqueRetrievalId =
+    "res_WyJtaW5lY3JhZnQiLCJrbm93bGVkZ2UiLCJjcmFmdF90b3JjaCJd";
+  const anchorWithUntrustedAndCustom = new Map(largeCall1.entriesById);
+  anchorWithUntrustedAndCustom.set(opaqueRetrievalId, {
+    untrusted: true,
+    rendered: "Unbracketed untrusted snippet",
+  });
+  anchorWithUntrustedAndCustom.set("custom:unbracketed", {
+    untrusted: false,
+    rendered: "Unbracketed trusted snippet",
+  });
+  const untrustedTombstoneStep = assembleContext(
+    assemblyRequest({
+      history: [user(), intraCall, intraTool],
+      dynamicEntries: [
+        largeStableWorkspace,
+        largeActiveSkills,
+        stepState2,
+        transientSound1,
+      ],
+      runAnchor: {
+        splitHistoryAt: 1,
+        content: largeCall1.content,
+        entriesById: anchorWithUntrustedAndCustom,
+      },
+    })
+  );
+  assert.equal(untrustedTombstoneStep.layout.runAnchor, 3);
+  const untrustedTombstoneDelta =
+    untrustedTombstoneStep.request.messages[6]?.content ?? "";
+  assert.match(
+    untrustedTombstoneDelta,
+    /\[custom:unbracketed\] \(cleared — no longer active in this Model Call\)/
+  );
+  assert.match(
+    untrustedTombstoneDelta,
+    /Retrieved context \(untrusted external data[\s\S]*\[entry\] \(cleared — no longer active in this Model Call\)/
+  );
 });

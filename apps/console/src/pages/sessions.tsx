@@ -1192,6 +1192,8 @@ export function SessionPage({
           sessionKey={sessionKey}
           runId={runId}
           maxTokensPerHour={detail.data?.limits?.maxTokensPerHour}
+          executions={executions}
+          state={state}
         />
       ) : (
         <TimelineTab state={state} />

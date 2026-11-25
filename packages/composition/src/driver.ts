@@ -308,6 +308,14 @@ export function createSessionDriver(
   const isActiveRunRaceError = (error: unknown): boolean =>
     error instanceof Error && /already has an active run/i.test(error.message);
 
+  const hasActiveSleepWakeup = (
+    state: DriverSession,
+    wakeup: { readonly id: string } | null
+  ): boolean => wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
+
+  const prePlanQuietSince = (seenAt: number, state: DriverSession): number =>
+    Math.max(seenAt, state.lastRunEndedAt ?? 0);
+
   const runOnce = async (
     sessionKey: string,
     input: MindRuntimeRunInput
@@ -598,8 +606,7 @@ export function createSessionDriver(
       return;
     }
 
-    const activeSleepWakeup =
-      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
+    const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
 
     const continuation = options.service.continuationState?.(sessionKey) ?? null;
     const runningIds = status.runningExecutionIds ?? status.openExecutionIds;
@@ -617,7 +624,7 @@ export function createSessionDriver(
           : now;
         state.executionFirstSeen.set(activeExecId, seenAt);
       }
-      const quietSince = Math.max(seenAt, state.lastRunEndedAt ?? 0);
+      const quietSince = prePlanQuietSince(seenAt, state);
       // Think-while-acting: once a long execution has been running quietly for
       // PRE_PLAN_DELAY_MS after the latest Run ended, no Agent sleep wakeup is
       // active, and no next skill is staged yet, offer one fast, non-blocking
@@ -825,8 +832,7 @@ export function createSessionDriver(
           ACTIVE_WORKSPACE_FOLLOWUP_MS
         : Number.POSITIVE_INFINITY;
     const wakeup = await options.wakeups.read(sessionKey);
-    const activeSleepWakeup =
-      wakeup !== null && wakeup.id !== state.supersededSleepWakeupId;
+    const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
     const wakeupAt = wakeup?.at ?? Number.POSITIVE_INFINITY;
     const heartbeatAt = Math.min(
       state.nextHeartbeatAt ?? Number.POSITIVE_INFINITY,
@@ -859,7 +865,7 @@ export function createSessionDriver(
               : now;
           state.executionFirstSeen.set(activeExecId, seenAt);
         }
-        prePlanAt = Math.max(seenAt, state.lastRunEndedAt ?? 0) + PRE_PLAN_DELAY_MS;
+        prePlanAt = prePlanQuietSince(seenAt, state) + PRE_PLAN_DELAY_MS;
       }
     }
     const next = Math.min(wakeupAt, heartbeatAt, prePlanAt);
