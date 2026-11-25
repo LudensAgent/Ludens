@@ -1288,6 +1288,29 @@ describe("createSessionRuntime", () => {
         expectSignal: false,
       },
       {
+        label: "healthy 2-skill progression with 2 incidental failures stays silent",
+        samples: Array.from({ length: 12 }, (_, i) => ({
+          skillId: i % 2 === 0 ? "block.excavate" : "move.travel_to",
+          targetKey: `(${i},64,0)`,
+          status: i === 3 || i === 8 ? "failed" : "completed",
+          reason: i === 3 ? "out_of_reach" : i === 8 ? "timeout" : undefined,
+          at: 1_000 + i * 1_000,
+        })),
+        expectSignal: false,
+      },
+      {
+        label: "low-diversity 2-skill loop with repeated target and 3 failures emits factual signal",
+        samples: Array.from({ length: 12 }, (_, i) => ({
+          skillId: i % 2 === 0 ? "block.excavate" : "move.travel_to",
+          targetKey: i === 0 || i === 4 ? "(10,64,10)" : `(${i},64,0)`,
+          status: i === 1 || i === 5 || i === 9 ? "failed" : "completed",
+          reason: i === 1 ? "blocked" : i === 5 ? "timeout" : i === 9 ? "no_path" : undefined,
+          at: 1_000 + i * 1_000,
+        })),
+        expectSignal: true,
+        expectPattern: /Repetition facts \(last 12 skill executions\): 3\/12 failed/,
+      },
+      {
         label: "3 identical skill failures in window emit factual repetition signal",
         samples: [
           { skillId: "move.step", status: "completed", at: 1_000 },

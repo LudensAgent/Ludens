@@ -648,6 +648,111 @@ test("triggers become explicit dynamic facts without unknown payloads", () => {
   assert.ok(truncatedWakeup.dynamicEntries[0].content.endsWith("..."));
   assert.ok(truncatedWakeup.dynamicEntries[0].content.length < 1_300);
 
+  for (const invalidPayload of [
+    undefined,
+    { eventIds: ["evt_bad"], summary: 123 },
+    { eventIds: ["evt_blank"], summary: "   \n  " },
+  ]) {
+    const omitted = selectContext(
+      request({
+        trigger: {
+          type: "game_event",
+          event: "ludens.malformed",
+          payload: invalidPayload,
+        },
+      })
+    );
+    assert.match(omitted.dynamicEntries[0].content, /Payload omitted/);
+  }
+
+  // Wakeup summary deduplication against selected history observations:
+  const longSummary =
+    "kind=skill_execution_completed executionId=exec_99 capability=move.travel_to status=completed observedAt=1764042000000";
+  const dedupCases: ReadonlyArray<{
+    readonly label: string;
+    readonly eventIds: readonly string[];
+    readonly summary: string;
+    readonly historyRefs: ReadonlyArray<readonly string[]>;
+    readonly maxHistoryMessages?: number;
+    readonly expectCompact: boolean;
+  }> = [
+    {
+      label: "single eventId present in selected history omits duplicate summary",
+      eventIds: ["evt_obs_1"],
+      summary: longSummary,
+      historyRefs: [["evt_obs_1"]],
+      expectCompact: true,
+    },
+    {
+      label: "coalesced eventIds all present across selected history messages omit summary",
+      eventIds: ["evt_obs_1", "evt_obs_2"],
+      summary: longSummary,
+      historyRefs: [["evt_obs_1"], ["evt_obs_2", "evt_obs_3"]],
+      expectCompact: true,
+    },
+    {
+      label: "missing eventId after history trim restores full wakeup summary",
+      eventIds: ["evt_obs_old", "evt_obs_new"],
+      summary: longSummary,
+      historyRefs: [["evt_obs_old"], ["evt_obs_new"]],
+      maxHistoryMessages: 1,
+      expectCompact: false,
+    },
+    {
+      label: "tiny summary shorter than compact placeholder stays verbatim",
+      eventIds: ["evt_tiny"],
+      summary: "ok",
+      historyRefs: [["evt_tiny"]],
+      expectCompact: false,
+    },
+  ];
+  for (const tc of dedupCases) {
+    const groups = groupMessages({
+      estimator,
+      entries: tc.historyRefs.map((refs, idx) =>
+        at(
+          user(`msg_ev_${idx}`, "[Event observation]", {
+            metadata: { kind: "runtime_notice", contextRefs: [...refs] },
+          }),
+          idx + 1
+        )
+      ),
+    });
+    const out = selectContext(
+      request({
+        groups,
+        profile: profile({
+          ...(tc.maxHistoryMessages === undefined
+            ? {}
+            : { maxHistoryMessages: tc.maxHistoryMessages }),
+        }),
+        trigger: {
+          type: "game_event",
+          event: "ludens.execution.completed",
+          payload: {
+            eventIds: [...tc.eventIds],
+            summary: tc.summary,
+          },
+        },
+      })
+    );
+    const triggerFact = out.dynamicEntries.find((e) => e.id === "trigger:event");
+    assert.ok(triggerFact !== undefined, tc.label);
+    if (tc.expectCompact) {
+      assert.equal(
+        triggerFact.content,
+        "Game event: ludens.execution.completed\nDetails: in history.",
+        tc.label
+      );
+    } else {
+      assert.equal(
+        triggerFact.content,
+        `Game event: ludens.execution.completed\nSummary: ${tc.summary}`,
+        tc.label
+      );
+    }
+  }
+
   const withSignal = selectContext(
     request({
       trigger: { type: "game_event", event: "rain started", payload: {} },

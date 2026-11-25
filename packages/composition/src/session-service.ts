@@ -29,6 +29,7 @@ import type {
 import type { PackageRecord } from "@ludens/composition/packages/types";
 import type {
   AgentProfile,
+  AgentProfileModels,
   PersistedSessionSpec,
   ProfileStore,
   SessionSpec,
@@ -569,6 +570,8 @@ function phaseError(sessionKey: string, phase: SessionPhase): SessionServiceErro
 // resident system tools (~15k conservative heuristic schema tokens before
 // provider calibration). Raising the default fast input budget from 16k to 24k
 // keeps the runtime tail budget large enough for signals and workspace focus.
+const DEFAULT_HISTORY_RETAIN_RATIO = 0.3;
+
 const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
   ...DEFAULT_FAST_REASONING_TEMPLATE,
   context: {
@@ -577,6 +580,8 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
       ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
       maxInputTokens: 24_000,
     },
+    maxHistoryMessages: 32,
+    historyRetainMessages: 10,
   },
   // Disable automatic memory recall on high-frequency fast Runs so remote
   // memory backends (e.g. Hindsight) never add multi-second latency to every
@@ -587,11 +592,58 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
   },
 };
 
+const SESSION_DELIBERATE_REASONING_TEMPLATE: ReasoningProfileTemplate = {
+  ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+  context: {
+    ...DEFAULT_DELIBERATE_REASONING_TEMPLATE.context,
+    historyRetainMessages: 24,
+  },
+};
+
 function mergeTemplate(
   base: ReasoningProfileTemplate,
   overrides?: Partial<ReasoningProfileTemplate>
 ): ReasoningProfileTemplate {
-  return overrides === undefined ? base : { ...base, ...overrides };
+  if (overrides === undefined) {
+    return base;
+  }
+  if (
+    overrides.context !== undefined &&
+    overrides.context.historyRetainMessages === undefined &&
+    overrides.context.maxHistoryMessages > 0
+  ) {
+    return {
+      ...base,
+      ...overrides,
+      context: {
+        ...overrides.context,
+        historyRetainMessages: Math.max(
+          1,
+          Math.floor(
+            overrides.context.maxHistoryMessages * DEFAULT_HISTORY_RETAIN_RATIO
+          )
+        ),
+      },
+    };
+  }
+  return { ...base, ...overrides };
+}
+
+export function buildSessionReasoningProfiles(
+  models: AgentProfileModels
+): ReturnType<typeof buildReasoningProfiles> {
+  return buildReasoningProfiles({
+    provider: models.provider.providerId,
+    models: {
+      fast: models.fast,
+      deliberate: models.deliberate,
+    },
+    fast: mergeTemplate(SESSION_FAST_REASONING_TEMPLATE, models.fastTemplate),
+    deliberate: mergeTemplate(
+      SESSION_DELIBERATE_REASONING_TEMPLATE,
+      models.deliberateTemplate
+    ),
+  });
 }
 
 function intervalEnd(
@@ -1076,21 +1128,7 @@ export function createSessionService(
   const buildModels = (
     profile: AgentProfile
   ): ReturnType<typeof buildReasoningProfiles> =>
-    buildReasoningProfiles({
-      provider: profile.models.provider.providerId,
-      models: {
-        fast: profile.models.fast,
-        deliberate: profile.models.deliberate,
-      },
-      fast: mergeTemplate(
-        SESSION_FAST_REASONING_TEMPLATE,
-        profile.models.fastTemplate
-      ),
-      deliberate: mergeTemplate(
-        DEFAULT_DELIBERATE_REASONING_TEMPLATE,
-        profile.models.deliberateTemplate
-      ),
-    });
+    buildSessionReasoningProfiles(profile.models);
 
   const assembleRuntime = async (
     record: SessionStateRecord,

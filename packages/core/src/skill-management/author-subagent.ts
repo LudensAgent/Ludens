@@ -192,9 +192,9 @@ const MAX_SUMMARY_CHARS = 1_600;
 const MAX_INPUT_HINT_CHARS = 1_000;
 const MAX_TRIAL_SUGGESTION_CHARS = 800;
 const MAX_LIMITATIONS_CHARS = 1_000;
-const MAX_TAIL_SUMMARY_CHARS = 180;
+const MAX_TAIL_SUMMARY_CHARS = 120;
 const MAX_LENGTH_RECOVERY_RETRIES = 2;
-const RECENT_TAIL_WINDOW_MS = 10 * 60_000;
+const RECENT_TAIL_WINDOW_MS = 2 * 60_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

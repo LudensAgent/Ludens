@@ -312,6 +312,13 @@ describe("createSkillAuthorSubagent", () => {
     assert.ok(tail !== undefined);
     assert.match(tail, /skauth_job_1/);
     assert.match(tail, /validation=passed/);
+    assert.equal(
+      formatSkillAuthorJobsTail(
+        subagent.readJobs(CONTEXT.sessionId),
+        now + 121_000,
+      ),
+      undefined,
+    );
     await subagent.dispose();
   });
 

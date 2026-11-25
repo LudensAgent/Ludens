@@ -200,24 +200,31 @@ export function activeSkillHandlesSignal(
   if (mappings.length === 0) {
     return undefined;
   }
+  const readableItems: string[] = [];
+  const collidedLines: string[] = [];
+  for (const mapping of mappings) {
+    const identifier = handles.preferredSkillIdentifier(mapping.skillRef);
+    const docPart =
+      mapping.documentHandle === undefined
+        ? undefined
+        : `ref: ${mapping.documentHandle}`;
+    if (isSkillHandle(identifier)) {
+      collidedLines.push(
+        `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${identifier}${docPart === undefined ? "" : `, ${docPart}`}`,
+      );
+    } else {
+      readableItems.push(
+        docPart === undefined ? identifier : `${identifier} (${docPart})`,
+      );
+    }
+  }
   return {
     id: "session.active-skill-handles",
     kind: "observation",
     summary: [
-      "Discovered skills in this Session (invoke via skill__execute; read contract via resource__read):",
-      ...mappings.map((mapping) => {
-        const identifier = handles.preferredSkillIdentifier(mapping.skillRef);
-        const docPart =
-          mapping.documentHandle === undefined
-            ? undefined
-            : `ref: ${mapping.documentHandle}`;
-        if (isSkillHandle(identifier)) {
-          return `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${identifier}${docPart === undefined ? "" : `, ${docPart}`}`;
-        }
-        return docPart === undefined
-          ? `- ${identifier}`
-          : `- ${identifier} (${docPart})`;
-      }),
+      "Discovered skills in this Session (skill__execute / resource__read):",
+      ...(readableItems.length === 0 ? [] : [`- ${readableItems.join("; ")}`]),
+      ...collidedLines,
     ].join("\n"),
     source: "skill",
     createdAt,
