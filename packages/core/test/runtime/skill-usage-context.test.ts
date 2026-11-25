@@ -28,6 +28,30 @@ function countOf(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
+test("discovery and a rejected exact invocation retain input signatures without recording a document read", async () => {
+  for (const source of ["mismatch", "list"] as const) {
+    const catalog = await createLiveSkillCatalog();
+    const provider = createQueuedProvider();
+    const composition = await createLiveComposition({ catalog, provider });
+    try {
+      const session = await createSessionWhenIdle(composition, `world-${source}`);
+      const call = source === "list"
+        ? toolCall("list", "capability__list", { limit: 20 })
+        : toolCall("mismatch", "skill__execute", { skill: catalog.baseRef, inputs: {} });
+      provider.push(toolResponse([call]), textResponse("done"));
+      await runWhenIdle(composition, { trigger: { type: "user_input", content: source } });
+      if (source === "mismatch") {
+        assert.match((await toolResult(composition, session, call.id)).content ?? "", /expected inputContract: observe\(target: string\)/);
+      }
+      const tail = runtimeContextOf(provider.requests.at(-1));
+      assert.match(tail, /Discovered skills in this Session[^]*observe[^\n]*target: string/, source);
+      assert.doesNotMatch(tail, /Skill contracts read in this Session/, source);
+    } finally {
+      await composition.shutdown();
+    }
+  }
+});
+
 test("a read Skill contract persists once in the runtime context", async () => {
   const catalog = await createLiveSkillCatalog();
   const provider = createQueuedProvider();

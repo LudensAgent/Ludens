@@ -228,6 +228,7 @@ import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
 import type {
   ToolAccessPolicy,
   ToolDispatcher,
+  ToolDispatcherDeps,
 } from "@ludens/core/tools/dispatcher.ts";
 import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import type { ToolRegistry } from "@ludens/core/tools/registry.ts";
@@ -482,6 +483,7 @@ interface CompositionContext {
   hooks?: HookManager;
   metrics?: MetricsCollector;
   accessPolicy?: ToolAccessPolicy;
+  onInvalidArguments?: ToolDispatcherDeps["onInvalidArguments"];
   defaultTimeoutMs?: number;
   ports?: ContextPorts;
   toolPackages?: ResolvedToolPackages;
@@ -1970,6 +1972,7 @@ async function createSessionComposition(
   const dispatcher = wrapToolDispatcher(
     createToolDispatcher({
       registry: tools,
+      onInvalidArguments: context.onInvalidArguments,
       ...(sessionAccessPolicy === undefined
         ? {}
         : { accessPolicy: sessionAccessPolicy }),
@@ -4095,6 +4098,7 @@ export function createMindRuntimeInst(
     ...(options.tools?.defaultTimeoutMs === undefined
       ? {}
       : { defaultTimeoutMs: options.tools.defaultTimeoutMs }),
+    onInvalidArguments: options.tools?.onInvalidArguments,
     ...(pinnedPorts === undefined ? {} : { ports: pinnedPorts }),
   };
 

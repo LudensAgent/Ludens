@@ -264,3 +264,22 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
     createdAt: 2_500,
   });
 });
+
+test("disclosed signatures stay with their exact live handles and fit the recall limit", () => {
+  const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
+  const first = ref("sample", "hash-a");
+  const second = ref("sample", "hash-b");
+  const limitSignature = "x".repeat(300);
+  handles.projectSkillRef(first, "sample(target: string)");
+  handles.projectSkillRef(second, limitSignature);
+  handles.projectSkillRef(second, "x".repeat(301));
+  const signal = activeSkillHandlesSignal(handles, 1000);
+  assert.ok(signal);
+  assert.ok(signal.summary.includes("skill: sk_1 inputs(target: string)"));
+  assert.ok(signal.summary.includes(`skill: sk_2 ${limitSignature}\n`));
+  assert.deepEqual(handles.resolveSkillRef("sk_1", false), first);
+  assert.equal(handles.recentSkillMappings(1)[0]?.skillHandle, "sk_2");
+  handles.projectSkillRef(ref("other", "hash-c"));
+  handles.projectSkillRef(first);
+  assert.ok(!activeSkillHandlesSignal(handles, 1001)?.summary.includes("target: string"));
+});

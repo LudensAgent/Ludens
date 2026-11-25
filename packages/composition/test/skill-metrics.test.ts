@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -474,6 +474,34 @@ describe("aggregateSkillMetrics pure math and grouping", () => {
 });
 
 describe("SkillMetricsRecorder material decomposition, tool wrapping, and isolation", () => {
+  it("records a thrown skill failure once and preserves the thrown error", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-throw-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const recorder = createSkillMetricsRecorder({ dataDir: dir, sessionKey: "s1" });
+    const error = new TypeError("unusable input");
+    for (const name of ["skill__execute", "skill__sequence"]) {
+      const [tool] = recorder.wrapTools([fakeTool(name, async () => { throw error; })]);
+      const args = name === "skill__execute"
+        ? { skill: "sample" }
+        : { steps: [{ id: "first", skill: "sample" }] };
+      await assert.rejects(
+        tool!.handler(args, { ...CALL_CONTEXT, toolCallId: name }),
+        (thrown) => thrown === error
+      );
+    }
+    await recorder.flush();
+    const jsonl = await readFile(join(dir, "sessions", "s1", "skill-metrics", "invocations.jsonl"), "utf8");
+    assert.equal(jsonl.trimEnd().split("\n").length, 2);
+    const { failures, totalRecorded } = await recorder.query();
+    assert.equal(totalRecorded, 2);
+    for (const failure of failures) {
+      assert.equal(failure.skillId, "sample");
+      assert.equal(failure.errorCode, "TypeError");
+      assert.equal(failure.errorMessage, "unusable input");
+      assert.equal(failure.status, "rejected");
+    }
+  });
+
   it("decomposes base, sequence, derived, admission-rejected, and unconfirmed-cancel materials while ignoring non-terminal ones", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-"));
     try {
@@ -1749,6 +1777,43 @@ describe("SessionService debug.skillMetrics end-to-end gating and isolation", ()
         snapshot.failures.every((f) => f.skillId === "grid.move_step"),
         true
       );
+
+      scriptedQueue = [{
+        finishReason: "tool_calls",
+        toolCalls: [
+          { id: "unknown-name", name: "skill__execute", arguments: { skill: "unlisted", inputs: {} } },
+          { id: "bad-step", name: "skill__sequence", arguments: { steps: [
+            { id: "move", skill: "grid.move_step", inputs: { target: "east" } },
+            { id: "pick", skill: "grid.pick" },
+          ] } },
+          { id: "bad-json", name: "skill__sequence", arguments: {}, argumentsError: "unterminated object" },
+          { id: "bad-exec-json", name: "skill__execute", arguments: {}, argumentsError: "unterminated object" },
+          { id: "empty-name", name: "skill__execute", arguments: { skill: "@1", inputs: {} } },
+          { id: "bad-step-shape", name: "skill__sequence", arguments: { steps: [
+            { id: "move", skill: "grid.move_step", inputs: {} }, null,
+          ] } },
+          { id: "unrelated", name: "resource__read", arguments: {}, argumentsError: "unterminated object" },
+        ],
+        metadata: { providerId: "fake", model: "fast-model" },
+      }];
+      const invalidRun = await portOn.runtime.run({
+        sessionId: portOn.sessionId,
+        trigger: { type: "scheduled", reason: "invalid arguments" },
+      });
+      await service.flushSkillMetrics?.("s-on");
+      const invalid = await reader.query({ runId: invalidRun.runId });
+      const invocations = await readFile(join(dataDir, "sessions", "s-on", "skill-metrics", "invocations.jsonl"), "utf8");
+      assert.equal(invocations.trimEnd().split("\n").length, 10);
+      assert.deepEqual(invalid.failures.map((f) =>
+        [f.toolCallId, f.source, f.skillId, f.errorCode, f.status]
+      ).sort(), [
+        ["bad-exec-json", "execute", "unknown", "invalid_arguments", "rejected"],
+        ["bad-json", "sequence", "sequence", "invalid_arguments", "rejected"],
+        ["bad-step", "sequence", "grid.pick", "invalid_arguments", "rejected"],
+        ["bad-step-shape", "sequence", "sequence", "invalid_arguments", "rejected"],
+        ["empty-name", "execute", "unknown", "invalid_arguments", "rejected"],
+        ["unknown-name", "execute", "unlisted", "invalid_arguments", "rejected"],
+      ]);
 
       // Stopping and deleting the Session cleans up skill-metrics on disk
       await service.stop("s-on");

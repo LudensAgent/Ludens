@@ -70,7 +70,8 @@ export interface SkillExecutionToolOptions {
    * Session-scoped handle store shared with `capability__list` for resolving
    * `sk_N` handles and unambiguous discovered Skill identifiers.
    */
-  readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
+  readonly handles?: Pick<ToolHandleStore, "resolveSkillRef"> &
+    Partial<Pick<ToolHandleStore, "projectSkillRef">>;
   /** Optional continuation-staging tool name surfaced when an execution remains running. */
   readonly queueNextToolName?: string;
   /**

@@ -56,6 +56,12 @@ export interface ToolAccessPolicy {
 export interface ToolDispatcherDeps {
   registry: ToolRegistry;
   accessPolicy?: ToolAccessPolicy;
+  /** Observes a rejected argument payload before a handler is invoked. */
+  onInvalidArguments?: (
+    call: Readonly<ToolCall>,
+    context: ToolCallContext,
+    message: string
+  ) => void;
   /** Used when a tool does not declare timeoutMs. Must be a positive integer. */
   defaultTimeoutMs?: number;
 }
@@ -452,11 +458,22 @@ export function createToolDispatcher(
     activeRegistry: ToolRegistry
   ): Promise<ToolResult> => {
     const startedAt = Date.now();
+    const callContext: ToolCallContext = { ...context, toolCallId: call.id };
+    const rejectArguments = (
+      message: string,
+      tool: RegisteredTool | undefined,
+      metadata: Record<string, unknown>
+    ): ToolResult => {
+      try {
+        deps.onInvalidArguments?.(call, callContext, message);
+      } catch {
+        // A diagnostic observer cannot override validation.
+      }
+      return failedResult(call.id, "invalid_arguments", message, tool, metadata);
+    };
 
     if (call.argumentsError !== undefined) {
-      return failedResult(
-        call.id,
-        "invalid_arguments",
+      return rejectArguments(
         `Invalid arguments JSON for ${call.name}: ${call.argumentsError}`,
         undefined,
         callMetadata(call, startedAt)
@@ -495,7 +512,6 @@ export function createToolDispatcher(
       );
     }
 
-    const callContext: ToolCallContext = { ...context, toolCallId: call.id };
     const accessFailure = await checkAccess(tool, callContext);
     if (accessFailure !== undefined) {
       return accessFailure;
@@ -503,9 +519,7 @@ export function createToolDispatcher(
 
     const issues = collectArgumentIssues(tool, call.arguments);
     if (issues.length > 0) {
-      return failedResult(
-        call.id,
-        "invalid_arguments",
+      return rejectArguments(
         `Invalid arguments for ${tool.name}: ${formatIssues(issues)}`,
         tool,
         { issues }

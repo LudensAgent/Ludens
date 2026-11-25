@@ -206,6 +206,37 @@ async function withRuntime(
 }
 
 describe("createSessionRuntime", () => {
+  it("shows an in-flight continuation only while it is active", async () => {
+    await withRuntime(async (input) => {
+      const tails: string[] = [];
+      let running = false;
+      const handle = await createSessionRuntime({
+        ...input,
+        getActiveContinuation: () => running
+          ? { executionId: "queued-47", skillLabel: "sample/observe@1" }
+          : null,
+        model: {
+          id: "fake",
+          async generate(request) {
+            tails.push(request.messages
+              .filter((m) => m.content?.includes("<runtime_context>"))
+              .map((m) => m.content).join("\n"));
+            return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+          },
+        },
+      });
+      try {
+        for (const active of [true, false]) {
+          running = active;
+          await handle.runtime.run({ trigger: { type: "user_input", content: "observe" } });
+        }
+        assert.match(tails[0]!, /session\.in-flight-execution[^]*queued-47[^]*sample\/observe@1[^]*skill__execute[^]*busy/);
+        assert.doesNotMatch(tails[1]!, /session\.in-flight-execution/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
   it("subscribes composition-owned additional event sources", async () => {
     await withRuntime(async (input) => {
       let subscribed = false;
