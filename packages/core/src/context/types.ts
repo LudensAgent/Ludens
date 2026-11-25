@@ -572,18 +572,33 @@ export interface ContextRunTailEntrySnapshot {
 export interface ContextRunTailAnchor {
   /**
    * Index in `history` (`0 <= splitHistoryAt < history.length`) where messages
-   * generated during the current Run begin. The frozen Run-start snapshot is
-   * placed immediately before `history[splitHistoryAt]` so all pre-Run history
-   * and the Run-start `<runtime_context>` stay inside the KV-cached prefix
-   * across intra-Run steps.
+   * generated after the anchor snapshot begin. The frozen `<runtime_context>`
+   * anchor is placed immediately before `history[splitHistoryAt]` so all
+   * post-anchor history stays at identical message indices across intra-Run
+   * steps and consecutive Runs in the same Session Epoch.
    */
   readonly splitHistoryAt: number;
 
-  /** Exact `<runtime_context>` message content rendered on Call 1 of this Run. */
+  /** Exact `<runtime_context>` message content rendered when the Epoch opened. */
   readonly content: string;
 
-  /** Rendered entry text and trust bucket keyed by `entry.id` from Call 1. */
+  /** Rendered entry text and trust bucket keyed by `entry.id` when the Epoch opened. */
   readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
+
+  /**
+   * Optional upper bound (`0 < maxDeltaRatio <= 1`) on `deltaContent.length /
+   * mergedTailContent.length`. Used at cross-Run boundaries so accumulated
+   * delta drift rotates cleanly to a fresh Epoch anchor instead of growing.
+   */
+  readonly maxDeltaRatio?: number;
+
+  /**
+   * When true and assembly falls back from `runAnchor` to a single merged
+   * `<runtime_context>` tail (for example when `maxDeltaRatio` or input budget
+   * is exceeded on a new Run's Call 1), populate `tailSnapshot` on the result
+   * so `ContextEngine` can promote it as the new Epoch anchor.
+   */
+  readonly captureSnapshotOnFallback?: boolean;
 }
 
 export interface ContextAssemblyRequest {

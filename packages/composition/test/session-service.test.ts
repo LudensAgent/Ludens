@@ -4633,10 +4633,21 @@ describe("SessionService", () => {
     assert.equal(defaults.fast.context.budget.maxInputTokens, 24_000);
     assert.equal(defaults.fast.context.maxHistoryMessages, 32);
     assert.equal(defaults.fast.context.historyRetainMessages, 10);
+    assert.equal(defaults.fast.context.maxDynamicEntries, 16);
     assert.deepEqual(defaults.fast.retrievalPlan?.sources, []);
     assert.equal(defaults.deliberate.context.maxHistoryMessages, 80);
     assert.equal(defaults.deliberate.context.historyRetainMessages, 24);
     assert.ok((defaults.deliberate.retrievalPlan?.sources.length ?? 0) > 0);
+
+    const sameModelDefaults = buildSessionReasoningProfiles({
+      provider: { providerId: "fake" },
+      fast: "shared-model",
+      deliberate: "shared-model",
+    });
+    assert.equal(sameModelDefaults.fast.context.maxHistoryMessages, 80);
+    assert.equal(sameModelDefaults.fast.context.historyRetainMessages, 24);
+    assert.equal(sameModelDefaults.fast.context.maxDynamicEntries, 16);
+    assert.deepEqual(sameModelDefaults.fast.retrievalPlan?.sources, []);
 
     const derived = buildSessionReasoningProfiles({
       ...baseModels,

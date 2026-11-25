@@ -651,7 +651,7 @@ export function createSessionDriver(
                 fact: "execution_in_flight",
                 executionId: activeExecId,
                 elapsedMs: Math.max(0, now - seenAt),
-                note: "Execution in flight (auto-notified on completion). Stage the next step with skill__queue_next or update context__workspace if helpful; otherwise end with plain text. Do not call skill__execute or poll skill__status.",
+                note: "Execution in flight (auto-notified on completion). Optional lookahead turn for the active stage only: stage the immediate follow-up with skill__queue_next or update context__workspace if helpful, otherwise end with plain text. Do not call skill__execute, poll skill__status, or switch to unrelated side activities while this execution is running.",
               }),
               createdAt: now,
             }),
