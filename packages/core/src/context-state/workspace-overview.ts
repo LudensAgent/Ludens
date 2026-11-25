@@ -550,6 +550,19 @@ export function renderWorkingContextOverview(
       `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
   }
+  if (workspace.horizon === "project") {
+    const openMilestones = (workspace.milestones ?? []).filter(
+      (item) => item.status !== "dropped" && item.status !== "done"
+    );
+    const activeChecklist = (workspace.checklist ?? []).filter(
+      (item) => item.status !== "dropped" && item.status !== "done"
+    );
+    if (openMilestones.length >= 2 && activeChecklist.length >= 3) {
+      lines.push(
+        `Planning scope fact: active workspace is a multi-milestone project (${openMilestones.length} open milestones, ${activeChecklist.length} unfinished checklist items); if focusing on one near-term milestone, a bounded horizon:"stage" workspace can be linked via parentWorkspaceId:"${workspace.workspaceId}" while keeping this project pinned as the long-horizon header.`
+      );
+    }
+  }
   if (
     runtimeFacts?.runsSinceLastProgress !== undefined &&
     runtimeFacts.runsSinceLastProgress >= PROGRESS_FACT_RUN_THRESHOLD

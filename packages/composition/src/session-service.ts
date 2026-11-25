@@ -1088,7 +1088,8 @@ export function createSessionService(
   const assembleRuntime = async (
     record: SessionStateRecord,
     spec: PersistedSessionSpec,
-    restarting = false
+    restarting = false,
+    previousCoreSessionId?: string
   ): Promise<LiveSession> => {
     if (
       record.profileId !== spec.profileId ||
@@ -1725,6 +1726,16 @@ export function createSessionService(
           ? {}
           : { generateId: options.generateId }),
       });
+      if (
+        previousCoreSessionId !== undefined &&
+        previousCoreSessionId !== handle.sessionId &&
+        workspaceStore.carryOverSession !== undefined
+      ) {
+        await workspaceStore.carryOverSession(
+          previousCoreSessionId as SessionId,
+          handle.sessionId
+        );
+      }
       if (persistedGoal !== undefined) {
         const existing = await workspaceStore.getActive(handle.sessionId);
         if (existing === null) {
@@ -2513,16 +2524,29 @@ export function createSessionService(
       record = adopted.record;
       persisted = adopted.spec;
       const restarting = record.phase === "failed" || record.phase === "stopped";
+      const previousCoreSessionId = restarting
+        ? (record.coreSessionId ?? record.carryOverFromCoreSessionId)
+        : undefined;
       const starting = await save(record, {
         phase: "starting",
         lastError: undefined,
         // A stopped/failed runtime was closed; the next start gets a fresh
         // core Session while keeping the same Session spec, world and memory.
-        ...(restarting ? { coreSessionId: undefined } : {}),
+        ...(restarting
+          ? {
+              coreSessionId: undefined,
+              carryOverFromCoreSessionId: previousCoreSessionId,
+            }
+          : {}),
       });
       let session: LiveSession;
       try {
-        session = await assembleRuntime(starting, persisted, restarting);
+        session = await assembleRuntime(
+          starting,
+          persisted,
+          restarting,
+          previousCoreSessionId
+        );
       } catch (error) {
         await recordFailure(starting, error);
         throw error;
@@ -2532,6 +2556,7 @@ export function createSessionService(
       return save(starting, {
         phase: "running",
         coreSessionId: session.handle.sessionId,
+        carryOverFromCoreSessionId: undefined,
         lastError: undefined,
       });
     },
@@ -2912,13 +2937,26 @@ export function createSessionService(
       });
       record = adopted.record;
       persisted = adopted.spec;
+      const previousCoreSessionId = !preserveCore
+        ? (record.coreSessionId ?? record.carryOverFromCoreSessionId)
+        : undefined;
       const recovering = await saveChange(record, {
         phase: "recovering",
-        ...(preserveCore ? {} : { coreSessionId: undefined }),
+        ...(preserveCore
+          ? {}
+          : {
+              coreSessionId: undefined,
+              carryOverFromCoreSessionId: previousCoreSessionId,
+            }),
       });
       let session: LiveSession;
       try {
-        session = await assembleRuntime(recovering, persisted, !preserveCore);
+        session = await assembleRuntime(
+          recovering,
+          persisted,
+          !preserveCore,
+          previousCoreSessionId
+        );
       } catch (error) {
         // Keep lastObservedAt intact when recovery fails so offlineIntervals
         // continue to start from the last actual observation.
@@ -2956,6 +2994,7 @@ export function createSessionService(
       return save(recovering, {
         phase: "running",
         coreSessionId: session.handle.sessionId,
+        carryOverFromCoreSessionId: undefined,
         offlineIntervals: nextOffline,
         lastError: undefined,
       });

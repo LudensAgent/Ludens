@@ -3390,6 +3390,82 @@ export function createWorkingContextStore(
     return candidate === undefined ? null : structuredClone(candidate);
   };
 
+  const carryOverSession = async (
+    fromSessionId: SessionId,
+    toSessionId: SessionId
+  ): Promise<number> => {
+    assertSessionId(fromSessionId);
+    assertSessionId(toSessionId);
+    if (fromSessionId === toSessionId) {
+      return 0;
+    }
+    const existingIds = await persistence.listWorkspaceIds(toSessionId);
+    if (existingIds.length > 0) {
+      return 0;
+    }
+    const sourceIds = await persistence.listWorkspaceIds(fromSessionId);
+    if (sourceIds.length === 0) {
+      return 0;
+    }
+    const sourceActiveId = await persistence.loadActive(fromSessionId);
+    const now = clock();
+    // Phase 1: validate and load all source records before any write so a
+    // corrupt record never leaves the target session half-migrated.
+    const staged: StoredWorkingContextRecord[] = [];
+    const carriedIds = new Set<string>();
+    for (const workspaceId of sourceIds) {
+      assertWorkspaceId(workspaceId);
+      const record = await loadRecord(fromSessionId, workspaceId);
+      if (record === null || record.workspace.lifecycle === "closed") {
+        continue;
+      }
+      const carriedWorkspace: WorkingContext = {
+        ...cloneWorkspace(record.workspace),
+        sessionId: toSessionId,
+        pendingQueries: [],
+        decisionRefs: [],
+        artifactRefs: [],
+        updatedAt: now,
+      };
+      delete carriedWorkspace.coverage;
+      delete carriedWorkspace.releaseCandidates;
+      staged.push({
+        formatVersion: 1,
+        workspace: carriedWorkspace,
+        operations: [],
+        candidates: [],
+      });
+      carriedIds.add(workspaceId);
+    }
+    if (staged.length === 0) {
+      return 0;
+    }
+    // Phase 2: prune references to skipped (closed/missing) workspaces so the
+    // target session never carries dangling parent or resume pointers.
+    for (const entry of staged) {
+      if (
+        entry.workspace.parentWorkspaceId !== undefined &&
+        !carriedIds.has(entry.workspace.parentWorkspaceId)
+      ) {
+        delete entry.workspace.parentWorkspaceId;
+      }
+      if (
+        entry.workspace.resumeWorkspaceId !== undefined &&
+        !carriedIds.has(entry.workspace.resumeWorkspaceId)
+      ) {
+        delete entry.workspace.resumeWorkspaceId;
+      }
+    }
+    // Phase 3: persist all validated records and active selection.
+    for (const entry of staged) {
+      await persistence.save(toSessionId, entry);
+    }
+    if (sourceActiveId !== null && carriedIds.has(sourceActiveId)) {
+      await persistence.saveActive(toSessionId, sourceActiveId);
+    }
+    return carriedIds.size;
+  };
+
   return {
     create,
     get,
@@ -3402,6 +3478,7 @@ export function createWorkingContextStore(
     publishCandidate,
     getCandidate,
     hasPublishedOperation,
+    carryOverSession,
   };
 }
 

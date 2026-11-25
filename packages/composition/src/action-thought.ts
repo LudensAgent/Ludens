@@ -324,6 +324,24 @@ export function createGoalSnapshotWorkingContextStore(
         inner.hasPublishedOperation(sessionId, workspaceId, operationId),
       getCandidate: (sessionId, workspaceId, operationId) =>
         inner.getCandidate(sessionId, workspaceId, operationId),
+      ...(inner.carryOverSession === undefined
+        ? {}
+        : (() => {
+            const carryOver = inner.carryOverSession;
+            return {
+              async carryOverSession(fromSessionId, toSessionId) {
+                const count = await carryOver(fromSessionId, toSessionId);
+                if (count > 0) {
+                  const active = await inner.getActive(toSessionId);
+                  cachedActive =
+                    active !== null && active.lifecycle === "open"
+                      ? active
+                      : null;
+                }
+                return count;
+              },
+            };
+          })()),
     },
   };
 }

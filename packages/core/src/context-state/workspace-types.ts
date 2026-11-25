@@ -382,6 +382,16 @@ export interface WorkingContextStore {
     operationId: string
   ): Promise<StoredDistillationCandidate | null>;
 
+  /**
+   * Carries open and suspended workspaces (and active selection) forward from
+   * a closed prior core Session into a freshly created Session for the same
+   * logical Session/world. No-op when the target already has workspaces.
+   */
+  carryOverSession?(
+    fromSessionId: SessionId,
+    toSessionId: SessionId
+  ): Promise<number>;
+
 }
 
 export interface WorkingContextLimits {

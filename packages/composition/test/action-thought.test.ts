@@ -752,5 +752,28 @@ describe("Action Thought sanitization, extraction, prompt caching, and pre-execu
       goal: "Explore deep cave",
       nextStep: null,
     });
+
+    // carryOverSession forwards to inner store and refreshes cachedActive when count > 0,
+    // while keeping cachedActive unchanged when count === 0.
+    const carriedCount = await store.carryOverSession?.("ses_1", "ses_2");
+    assert.equal(carriedCount, 1);
+    assert.deepEqual(readGoalSnapshot(), {
+      goal: "Explore deep cave",
+      nextStep: null,
+    });
+    assert.equal(await store.carryOverSession?.("ses_1", "ses_2"), 0);
+    assert.deepEqual(readGoalSnapshot(), {
+      goal: "Explore deep cave",
+      nextStep: null,
+    });
+
+    // Carrying over a session whose only open workspace is unselected clears cachedActive to null.
+    await store.create({
+      sessionId: "ses_3",
+      goal: "Unselected goal",
+      select: false,
+    });
+    assert.equal(await store.carryOverSession?.("ses_3", "ses_4"), 1);
+    assert.deepEqual(readGoalSnapshot(), { goal: null, nextStep: null });
   });
 });
