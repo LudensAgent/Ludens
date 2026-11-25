@@ -813,19 +813,12 @@ export function createSkillExecutionTools(
     parameters: {
       type: "object",
       properties: {
-        executionId: {
-          type: "string",
-          description: "External execution id returned by skill__execute.",
-        },
+        executionId: { type: "string" },
         cursor: {
           type: "string",
-          description:
-            "Opaque cursor from a previous page. It is bound to the report revision; a changed report returns stale_cursor.",
+          description: "Page cursor from a prior read.",
         },
-        maxBytes: {
-          type: "integer",
-          description: "Maximum bytes to return (bounded by the reader).",
-        },
+        maxBytes: { type: "integer" },
       },
       required: ["executionId"],
       additionalProperties: false,
@@ -933,7 +926,7 @@ export function createSkillExecutionTools(
         properties: {
           skill: {
             description:
-              "Discovered Skill name (e.g. domain.action or namespace/skillId@version), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}.",
+              "Skill name, sk_... handle, or exact SkillRef.",
             oneOf: [
               { type: "string" },
               {
@@ -949,10 +942,7 @@ export function createSkillExecutionTools(
               },
             ],
           },
-          inputs: {
-            type: "object",
-            description: "Skill inputs.",
-          },
+          inputs: { type: "object" },
           ...(options.includeThoughtArgument === true
             ? {
                 thought: {
@@ -1000,19 +990,11 @@ export function createSkillExecutionTools(
         properties: {
           steps: {
             type: "array",
-            minItems: 1,
-            maxItems: 16,
-            description: "Ordered list of 1-16 Skill steps to execute back-to-back.",
             items: {
               type: "object",
               properties: {
-                id: {
-                  type: "string",
-                  description: "Unique step identifier within this sequence (e.g. 's1', 's2').",
-                },
+                id: { type: "string" },
                 skill: {
-                  description:
-                    "Discovered Skill name (e.g. domain.action or namespace/skillId@version), sk_... handle, or exact SkillRef {namespace, skillId, version, contentHash}.",
                   oneOf: [
                     { type: "string" },
                     {
@@ -1024,18 +1006,12 @@ export function createSkillExecutionTools(
                         contentHash: { type: "string" },
                       },
                       required: ["namespace", "skillId", "version", "contentHash"],
-                      additionalProperties: false,
                     },
                   ],
                 },
-                inputs: {
-                  type: "object",
-                  description: "Skill inputs for this step.",
-                },
+                inputs: { type: "object" },
                 when: {
                   type: "object",
-                  description:
-                    "Optional guard on a prior step's output: { step, path, cmp: 'eq'|'neq'|'gt'|'gte'|'lt'|'lte'|'exists'|'truthy', value? }.",
                   properties: {
                     step: { type: "string" },
                     path: { type: "string" },
@@ -1053,7 +1029,7 @@ export function createSkillExecutionTools(
           },
           limits: {
             type: "object",
-            description: "Optional tighter limits ({ maxCalls, maxDepth, maxLoopIterations }).",
+            description: "Tighter { maxCalls, maxDepth, maxLoopIterations }.",
           },
           ...(options.includeThoughtArgument === true
             ? {

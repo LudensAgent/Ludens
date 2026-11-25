@@ -28,8 +28,6 @@ export interface WorkspaceToolsOptions {
   readonly limits: WorkingContextLimits;
 }
 
-const WORKSPACE_ID_MAX_CHARS = 128;
-
 function invalid(message: string): WorkingContextError {
   return new WorkingContextError("invalid_request", message);
 }
@@ -396,17 +394,11 @@ function optionalNeeds(
   });
 }
 
-function workspaceParameters(
-  limits: WorkingContextLimits
-): Record<string, unknown> {
-  const stringArraySchema = (
-    maxItems: number,
-    maxLength: number
-  ): Record<string, unknown> => ({
+function workspaceParameters(): Record<string, unknown> {
+  const stringArraySchema: Record<string, unknown> = {
     type: "array",
-    maxItems,
-    items: { type: "string", maxLength },
-  });
+    items: { type: "string" },
+  };
   return {
     type: "object",
     properties: {
@@ -422,85 +414,48 @@ function workspaceParameters(
           "list",
         ],
       },
-      workspaceId: {
-        type: "string",
-        maxLength: WORKSPACE_ID_MAX_CHARS,
-      },
-      taskRef: { type: "string", maxLength: limits.maxTaskRefChars },
+      workspaceId: { type: "string" },
+      taskRef: { type: "string" },
       horizon: {
         type: "string",
         enum: ["project", "stage"],
-        description:
-          "Optional horizon scope: 'project' for a multi-stage long-horizon initiative with milestones (rendered compactly above active stages), or 'stage' for one current focused execution slice.",
       },
       parentWorkspaceId: {
-        oneOf: [
-          { type: "string", maxLength: WORKSPACE_ID_MAX_CHARS },
-          { type: "null" },
-        ],
-        description:
-          "Optional parent project workspaceId to keep the long-horizon project visible while working on a stage; pass null on update to unlink.",
+        oneOf: [{ type: "string" }, { type: "null" }],
       },
-      select: {
-        type: "boolean",
-        description:
-          "For create: defaults to true. Pass false when creating a background project workspace without switching away from your current active stage.",
-      },
-      reopen: {
-        type: "boolean",
-        description:
-          "For select: when true, also reopens a suspended workspace to lifecycle 'open' in one step.",
-      },
-      summary: { type: "string", maxLength: limits.maxSummaryChars },
+      select: { type: "boolean" },
+      reopen: { type: "boolean" },
+      summary: { type: "string" },
       goal: {
         type: "string",
-        maxLength: 240,
         description:
-          "One focused current-stage objective or project outcome (use horizon:'project' for a multi-stage initiative with milestones, or horizon:'stage' for one focused stage).",
+          "Focused current-stage objective or project outcome.",
       },
-      exitCriterion: {
-        type: "string",
-        maxLength: 240,
-        description:
-          "Verifiable completion/exit condition for a stage workspace (required when creating a stage that switches away from an unfinished active stage).",
-      },
+      exitCriterion: { type: "string" },
       switchKind: {
         type: "string",
         enum: ["survival_urgent", "prerequisite", "blocked", "reprioritize"],
-        description:
-          "Categorized reason when switching away from an unfinished active stage via create/select/suspend.",
       },
-      switchReason: {
-        type: "string",
-        maxLength: 240,
-        description:
-          "Brief explanation required when switching away from or suspending an unfinished active stage.",
-      },
+      switchReason: { type: "string" },
       milestones: {
         type: "array",
-        maxItems: 12,
-        description:
-          "For create (typically horizon:'project'): ordered long-horizon milestones (strings or { title, successCriterion?, note? }).",
         items: {
           oneOf: [
-            { type: "string", maxLength: 240 },
+            { type: "string" },
             {
               type: "object",
               properties: {
-                title: { type: "string", maxLength: 240 },
-                successCriterion: { type: "string", maxLength: 240 },
-                note: { type: "string", maxLength: 240 },
+                title: { type: "string" },
+                successCriterion: { type: "string" },
+                note: { type: "string" },
               },
               required: ["title"],
-              additionalProperties: false,
             },
           ],
         },
       },
       milestoneOps: {
         type: "array",
-        maxItems: 12,
-        description: "Incremental milestone updates (add, activate, mark_done, defer, drop).",
         items: {
           type: "object",
           properties: {
@@ -508,28 +463,26 @@ function workspaceParameters(
               type: "string",
               enum: ["add", "activate", "mark_done", "defer", "drop"],
             },
-            id: { type: "string", maxLength: 32 },
-            title: { type: "string", maxLength: 240 },
-            successCriterion: { type: "string", maxLength: 240 },
-            evidence: { type: "string", maxLength: 240 },
-            note: { type: "string", maxLength: 240 },
+            id: { type: "string" },
+            title: { type: "string" },
+            successCriterion: { type: "string" },
+            evidence: { type: "string" },
+            note: { type: "string" },
           },
           required: ["op"],
-          additionalProperties: false,
         },
       },
       checklist: {
-        ...stringArraySchema(16, 240),
+        ...stringArraySchema,
         description:
-          "3-6 near-term verifiable steps for this single stage only; avoid packing later stages or unrelated projects into one workspace.",
+          "3-6 verifiable steps for this single stage only.",
       },
-      currentMethod: { type: "string", maxLength: 240 },
-      revisionReason: { type: "string", maxLength: 240 },
+      currentMethod: { type: "string" },
+      revisionReason: { type: "string" },
       checklistOps: {
         type: "array",
-        maxItems: 16,
         description:
-          "Incremental checklist updates for the current stage; when this stage finishes, close the workspace and create a new one instead of appending new stages here.",
+          "Incremental stage checklist updates; when done, close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
@@ -537,21 +490,20 @@ function workspaceParameters(
               type: "string",
               enum: ["add", "mark_done", "mark_blocked", "reopen", "drop"],
             },
-            id: { type: "string", maxLength: 32 },
-            text: { type: "string", maxLength: 240 },
-            evidence: { type: "string", maxLength: 240 },
-            note: { type: "string", maxLength: 240 },
+            id: { type: "string" },
+            text: { type: "string" },
+            evidence: { type: "string" },
+            note: { type: "string" },
           },
           required: ["op"],
-          additionalProperties: false,
         },
       },
       setDetour: {
         type: "object",
         properties: {
-          reason: { type: "string", maxLength: 240 },
-          resumeAnchorId: { type: "string", maxLength: 32 },
-          note: { type: "string", maxLength: 240 },
+          reason: { type: "string" },
+          resumeAnchorId: { type: "string" },
+          note: { type: "string" },
         },
         required: ["reason"],
         additionalProperties: false,
@@ -559,111 +511,63 @@ function workspaceParameters(
       clearDetour: { type: "boolean" },
       anchors: {
         type: "array",
-        maxItems: 12,
         items: {
           type: "object",
           properties: {
-            label: { type: "string", maxLength: 80 },
-            location: { type: "string", maxLength: 120 },
-            note: { type: "string", maxLength: 240 },
+            label: { type: "string" },
+            location: { type: "string" },
+            note: { type: "string" },
           },
           required: ["label", "location"],
-          additionalProperties: false,
         },
       },
-      removeAnchorIds: stringArraySchema(12, 32),
+      removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
-        maxItems: 12,
         items: {
           type: "object",
           properties: {
-            resource: { type: "string", maxLength: 80 },
-            quantity: { type: "number", exclusiveMinimum: 0 },
-            note: { type: "string", maxLength: 240 },
+            resource: { type: "string" },
+            quantity: { type: "number" },
+            note: { type: "string" },
           },
           required: ["resource", "quantity"],
-          additionalProperties: false,
         },
       },
-      expectedRevision: { type: "integer", minimum: 1 },
+      expectedRevision: { type: "integer" },
       lifecycle: { type: "string", enum: ["open", "suspended"] },
-      limit: {
-        type: "integer",
-        minimum: 1,
-        maximum: limits.maxListItems,
-      },
+      limit: { type: "integer" },
       addFindings: {
         type: "array",
-        maxItems: limits.maxFindings,
         items: {
           type: "object",
           properties: {
-            statement: {
-              type: "string",
-              maxLength: limits.maxStatementChars,
-            },
+            statement: { type: "string" },
             kind: { type: "string", enum: ["extracted", "inferred"] },
-            evidenceRefs: stringArraySchema(
-              limits.maxEvidenceRefs,
-              limits.maxRefChars
-            ),
-            assumptions: stringArraySchema(
-              limits.maxFindings,
-              limits.maxStatementChars
-            ),
-            applicability: stringArraySchema(
-              limits.maxFindings,
-              limits.maxStatementChars
-            ),
+            evidenceRefs: stringArraySchema,
+            assumptions: stringArraySchema,
+            applicability: stringArraySchema,
           },
           required: ["statement", "kind"],
-          additionalProperties: false,
         },
       },
       addConstraints: {
         type: "array",
-        maxItems: limits.maxConstraints,
         items: {
           type: "object",
           properties: {
-            text: {
-              type: "string",
-              maxLength: limits.maxConstraintChars,
-            },
-            evidenceRefs: stringArraySchema(
-              limits.maxEvidenceRefs,
-              limits.maxRefChars
-            ),
+            text: { type: "string" },
+            evidenceRefs: stringArraySchema,
           },
           required: ["text"],
-          additionalProperties: false,
         },
       },
-      addUncertainties: stringArraySchema(
-        limits.maxUncertainties,
-        limits.maxStatementChars
-      ),
-      addConflicts: stringArraySchema(
-        limits.maxConflicts,
-        limits.maxStatementChars
-      ),
-      addPendingQueries: stringArraySchema(
-        limits.maxPendingQueries,
-        limits.maxStatementChars
-      ),
-      addDecisionRefs: stringArraySchema(
-        limits.maxDecisionRefs,
-        limits.maxRefChars
-      ),
-      addEvidenceRefs: stringArraySchema(
-        limits.maxEvidenceRefs,
-        limits.maxRefChars
-      ),
-      addArtifactRefs: stringArraySchema(
-        limits.maxArtifactRefs,
-        limits.maxRefChars
-      ),
+      addUncertainties: stringArraySchema,
+      addConflicts: stringArraySchema,
+      addPendingQueries: stringArraySchema,
+      addDecisionRefs: stringArraySchema,
+      addEvidenceRefs: stringArraySchema,
+      addArtifactRefs: stringArraySchema,
     },
     required: ["operation"],
     additionalProperties: false,
@@ -771,13 +675,12 @@ export function createWorkspaceTools(
   options: WorkspaceToolsOptions
 ): RegisteredTool[] {
   const store = options.store;
-  const limits = options.limits;
   return [
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Create, select, read, update, suspend, close, or list bounded task workspaces. Scope each workspace to one focused current-stage objective or project rather than a whole-run roadmap; close it when that stage finishes and create the next. Writes use expectedRevision for CAS; retries are idempotent by tool call id. Closing a workspace never completes a goal.",
-      parameters: workspaceParameters(limits),
+        "Manage bounded task workspaces (create, select, read, update, suspend, close, list) scoped to one current-stage objective or project. Writes use expectedRevision (idempotent by tool call id); closing never completes a goal.",
+      parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",
       sideEffect: "session",
@@ -1135,13 +1038,12 @@ export function createContextManagementPackage(): ToolPackageInput {
         CONTEXT_STATE_TOOL_NAMES.commit,
       ],
       quickGuide: [
-        "context__workspace manages persistent task workspaces whose long-horizon project header, active stage goal, milestones/checklist, detour, anchors, needs, constraints, and findings stay visible in the ephemeral runtime tail without breaking prompt prefix cache.",
-        "Dual-horizon planning: use horizon:'project' with milestones for a multi-stage initiative (pinned as a compact header above active stages), and scope each stage workspace to one focused current-stage objective or project slice (linked via parentWorkspaceId) with 3-6 near-term verifiable checklist outcomes; close the workspace when that stage finishes and advance the project milestone.",
-        "update requires workspaceId and expectedRevision. Use milestoneOps (add, activate, mark_done, defer, drop) and checklistOps (add, mark_done with evidence, mark_blocked, reopen, drop) for incremental progress instead of rewriting the plan. Changing goal with unfinished items or dropping an unfinished item/milestone requires revisionReason.",
-        "For brief (<5 min) single-step side-trips (resupply, repair, shelter), record anchors and use setDetour (with resumeAnchorId); clearDetour when resuming.",
-        "For multi-step prerequisite or side stages, create a focused horizon:'stage' workspace with switchKind ('survival_urgent'|'prerequisite'|'blocked'|'reprioritize'), switchReason, and a verifiable exitCriterion — this automatically suspends your current unfinished stage (up to 3 suspended stages) and records resumeWorkspaceId so you can close the side stage when done and select the suspended stage (with reopen:true) to resume cleanly without losing progress.",
-        "select switches the active workspace (pass reopen:true to reopen a suspended stage in one step); read inspects the full workspace; suspend/close change lifecycle without completing a goal. Switching away from an unfinished stage requires switchKind + switchReason; avoid rapid back-and-forth stage switching.",
-        "context__commit stages structured findings and constraints with evidence ranges and coverage. A revision_conflict means another update won; read the current revision and retry.",
+        "context__workspace projects active project/stage goals, milestones, checklist, detour, anchors, needs, and findings into runtime context.",
+        "Horizons: horizon:'project' (select:false if background) holds milestones; horizon:'stage' (parentWorkspaceId, null to unlink) scopes one current-stage objective or project slice to 3-6 steps — close the workspace when that stage finishes and advance the milestone.",
+        "update requires workspaceId + expectedRevision; use milestoneOps/checklistOps (revisionReason required to change goal or drop open items).",
+        "Side work: use anchors + setDetour/clearDetour for brief detours; for multi-step prerequisites, create a horizon:'stage' workspace with switchKind, switchReason, and exitCriterion (suspends up to 3 stages; close when done and select prior workspace with reopen:true).",
+        "Leaving an unfinished stage via create/select/suspend requires switchKind + switchReason; suspend/close never complete a goal.",
+        "context__commit stages findings/constraints with read-verified evidence ranges; on revision_conflict, read and retry.",
       ].join("\n"),
       documents: [],
     },

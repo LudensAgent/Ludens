@@ -921,19 +921,18 @@ export function createSkillManagementTools(
   const tool: RegisteredTool = {
     name: SKILL_MANAGE_TOOL_NAME,
     description:
-      `Author, validate, trial-record, publish, inspect, or retire reusable derived Skills (one op per call; never chains steps). Supports parameterized derived Skills via IR \`inputSchema\` + \`foreach\`/\`if\`/\`repeat\`/\`sequence\`. Core lifecycle: \`derive\` ({changeSummary, definition:{kind:'derived', namespace, skillId, version, description, inputSchema?, execution:{type:'derived', artifact:{id, version, content:{format:'ludens.skill-ir', schemaVersion:1, inputSchema?, root, outputs:{skill:{type:'literal', value:skillId}}}}}}}) -> \`validate\` ({ref}) -> \`skill__execute\` trial -> \`record_trial\` ({ref, executionId}) -> \`publish\` ({ref}). Readable skill names (\`domain.action\`) are accepted for \`ref\` and IR call \`target\`; \`mutationId\` and \`expectedRevision\` are optional (auto-resolved when omitted).${guideSuffix} When metadata.truncated is true, content is a JSON envelope {truncated, preview}.`,
+      `Manage derived Skills (one op per call; never chains steps). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> record_trial ({ref, executionId}) -> publish ({ref}). Accepts readable skill names or SkillRef for ref and IR call target; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
     parameters: {
       type: "object",
       properties: {
         op: {
           type: "string",
           enum: [...SKILL_MANAGE_OPERATIONS],
-          description: "The single management operation to perform.",
         },
         payload: {
           type: "object",
           description:
-            "Operation payload. Accepts readable skill names or exact SkillRefs for `ref` and IR call targets; `mutationId` and `expectedRevision` may be omitted for automatic resolution. Examples: inspect `{ref}`, derive `{changeSummary, definition}`, validate `{ref}`, record_trial `{ref, executionId}`, publish `{ref}`.",
+            "Operation arguments (e.g. {ref}, {ref, executionId}, or {changeSummary, definition}).",
         },
       },
       required: ["op", "payload"],

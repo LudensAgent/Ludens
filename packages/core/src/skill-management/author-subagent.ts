@@ -1161,42 +1161,42 @@ export function createSkillAuthorSubagent(
   const tool: RegisteredTool = {
     name: SKILL_AUTHOR_TOOL_NAME,
     description:
-      "Delegate derived Skill authoring, revision, merging, or retirement review to an isolated asynchronous background Subagent so live gameplay is NEVER blocked. Call `skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId?, constraints? })` — returns immediately with `jobId` (`status: 'running'`) and auto-notifies you upon completion with the validated candidate ref. The subagent never executes game actions or publishes; you test the validated candidate via `skill__execute` and `record_trial`/`publish` via `skill__manage`. Use `operation: 'status' | 'list' | 'cancel'` to inspect or stop background jobs.",
+      "Run derived Skill authoring, revision, merging, or retirement review in an async background subagent without blocking gameplay. Start returns {status:'running', jobId} and notifies on completion with any validated candidateRef; never executes game actions or publishes (trial via skill__execute, then record_trial/publish via skill__manage). Use operation:'status'|'list'|'cancel' to inspect or stop jobs.",
     parameters: {
       type: "object",
       properties: {
         operation: {
           type: "string",
           enum: [...SKILL_AUTHOR_OPERATIONS],
-          description: "Defaults to 'start'.",
+          description: "Default 'start'.",
         },
         mode: {
           type: "string",
           enum: [...SKILL_AUTHOR_MODES],
-          description: "Required for operation='start'.",
+          description: "Required when operation='start'.",
         },
         intent: {
           type: "string",
           description:
-            "Clear description of the Skill to derive, revise, merge, or review.",
+            "Skill goal and behavior to author, revise, merge, or review.",
         },
         targetSkills: {
           type: "array",
           items: { type: "string" },
           description:
-            "Optional readable skill names or refs to compose, revise, or merge (max 16).",
+            "Skill names or refs to compose, revise, or merge (max 16).",
         },
         desiredSkillId: {
           type: "string",
-          description: "Optional preferred skillId for the derived candidate.",
+          description: "Preferred skillId for the candidate.",
         },
         constraints: {
           type: "string",
-          description: "Optional parameter, safety, or scoping constraints.",
+          description: "Parameter, safety, or scope constraints.",
         },
         jobId: {
           type: "string",
-          description: "Target jobId for operation='status' or 'cancel'.",
+          description: "Job id for status or cancel.",
         },
       },
       additionalProperties: false,

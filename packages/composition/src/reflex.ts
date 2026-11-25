@@ -641,7 +641,7 @@ export function createReflexTools(
     ...base,
     name: REFLEX_TOOL_NAMES.set,
     description:
-      "Register one standing response: when a matching game event arrives, the system executes exactly this Skill with these inputs. Conditions support top-level signal fields (type, source, category, urgency, timestamp, coalesceKey, summary) and dotted payload.<field> paths. Inputs support static values and dynamic event bindings like { \"$event\": \"payload.<field>\" } (skipped if absent). Skill accepts a readable skillId, sk_... handle, or full SkillRef. Set interruptActive: true to cancel an active non-reflex execution before running. It is your own authorization; it expires, enforces cooldown/maxTriggers, and never selects a new goal.",
+      "Register an Agent-authorized standing response executing one Skill when a matching game event arrives. Conditions support top-level signal fields (type, source, category, urgency, timestamp, coalesceKey, summary) and payload.<field> paths. Enforces expiry, cooldown, and maxTriggers; never chains or selects goals.",
     parameters: {
       type: "object",
       properties: {
@@ -652,7 +652,7 @@ export function createReflexTools(
         },
         skill: {
           description:
-            "Discovered Skill name (e.g. domain.action), sk_... handle, { skillId }, or exact SkillRef { namespace, skillId, version, contentHash }.",
+            "Skill name, sk_... handle, {skillId}, or full SkillRef.",
           oneOf: [
             { type: "string" },
             {
@@ -671,12 +671,12 @@ export function createReflexTools(
         inputs: {
           type: "object",
           description:
-            "Skill inputs; values may be static or dynamic event-field bindings { \"$event\": \"payload.<field>\" }.",
+            "Static values or { \"$event\": \"payload.<field>\" } bindings (skipped if absent).",
         },
         interruptActive: {
           type: "boolean",
           description:
-            "When true, cancels an active non-reflex execution in this session before starting this standing order. Defaults to false.",
+            "Cancel active non-reflex execution before running (default false).",
         },
         expiresInSeconds: { type: "integer", minimum: 1, maximum: 86_400 },
         maxTriggers: { type: "integer", minimum: 1, maximum: 100 },

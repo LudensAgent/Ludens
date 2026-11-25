@@ -410,6 +410,10 @@ test("the management package describes the workspace tool", () => {
     assert.match(index.quickGuide, /context__workspace/);
     assert.match(index.quickGuide, /current-stage objective or project/);
     assert.match(index.quickGuide, /close the workspace when that stage finishes/);
+    assert.ok(
+      index.quickGuide.length <= 1_100,
+      `expected compact quickGuide <= 1100 chars, got ${index.quickGuide.length}`
+    );
     assert.deepEqual(index.toolNames, [
       "context__workspace",
       "context__commit",
