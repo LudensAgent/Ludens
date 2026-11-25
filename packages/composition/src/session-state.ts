@@ -41,6 +41,13 @@ export interface SessionStateRecord {
   readonly sessionKey: string;
   readonly phase: SessionPhase;
   readonly coreSessionId?: string;
+  /**
+   * Core Session id from which open workspaces should be carried over on the
+   * next fresh-core restart. Persisted across failed restart attempts so a
+   * transient startup error does not orphan prior workspaces, then cleared
+   * once the new core Session is running.
+   */
+  readonly carryOverFromCoreSessionId?: string;
   readonly profileId: string;
   readonly profileRevision: number;
   readonly packageId: string;
@@ -206,11 +213,18 @@ function parseRecord(value: unknown): SessionStateRecord {
       ? undefined
       : requiredNumber(value, "lastRunEndedAt");
   const coreSessionId = optionalString(value, "coreSessionId");
+  const carryOverFromCoreSessionId = optionalString(
+    value,
+    "carryOverFromCoreSessionId"
+  );
   const lastError = optionalString(value, "lastError");
   return {
     sessionKey: requiredString(value, "sessionKey"),
     phase: phase as SessionPhase,
     ...(coreSessionId === undefined ? {} : { coreSessionId }),
+    ...(carryOverFromCoreSessionId === undefined
+      ? {}
+      : { carryOverFromCoreSessionId }),
     profileId: requiredString(value, "profileId"),
     profileRevision: requiredNumber(value, "profileRevision"),
     packageId: requiredString(value, "packageId"),

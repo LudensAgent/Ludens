@@ -18,6 +18,7 @@ import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContextStore,
 } from "@ludens/core/context-state/workspace-types.ts";
+import type { SessionId } from "@ludens/core/protocol/ids.ts";
 import { createClock } from "../session/helpers.ts";
 import {
   SESSION,
@@ -1920,4 +1921,225 @@ test("trims the operation log when publishing a candidate", async () => {
     "call_publish"
   );
   assert.equal(published.revision, 3);
+});
+
+test("carryOverSession copies open and suspended workspaces, clears session-local state, prunes closed refs, and stays atomic/idempotent", async () => {
+  const { store } = createTestStore();
+  const NEXT_SESSION = "ses_next" as SessionId;
+  const EMPTY_SESSION = "ses_empty" as SessionId;
+
+  // Empty source session is a no-op; invalid session ids fail closed.
+  assert.equal(await store.carryOverSession?.(EMPTY_SESSION, NEXT_SESSION), 0);
+  await expectWorkspaceError(
+    store.carryOverSession!(("" as unknown) as SessionId, NEXT_SESSION),
+    "invalid_request"
+  );
+
+  const project = await store.create({
+    sessionId: SESSION,
+    horizon: "project",
+    goal: "Build long-term outpost",
+    milestones: [{ title: "Iron tools" }, { title: "Nether portal" }],
+    select: true,
+  });
+  const closedParent = await store.create({
+    sessionId: SESSION,
+    horizon: "project",
+    goal: "Retired campaign",
+    select: false,
+  });
+  const closedStage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    goal: "Finished gathering",
+    parentWorkspaceId: project.workspaceId,
+    checklist: ["Collect ore"],
+    select: true,
+  });
+  // Switching from closedStage to suspendedStage auto-suspends closedStage and sets suspendedStage.resumeWorkspaceId = closedStage.workspaceId.
+  const suspendedStage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    goal: "Pauseable side mission",
+    parentWorkspaceId: closedParent.workspaceId,
+    checklist: ["Scout nearby cavern"],
+    exitCriterion: "Cavern mapped",
+    switchKind: "prerequisite",
+    switchReason: "preempt for side mission",
+    select: true,
+  });
+  assert.equal(suspendedStage.resumeWorkspaceId, closedStage.workspaceId);
+  await store.update({
+    sessionId: SESSION,
+    workspaceId: suspendedStage.workspaceId,
+    expectedRevision: suspendedStage.revision,
+    operationId: "op_setup_suspended",
+    setDetour: { reason: "resupply", note: "fetch torches" },
+    addConstraints: [{ text: "keep exit clear" }],
+  });
+  // Close both closedStage and closedParent so suspendedStage holds dangling refs to closed workspaces.
+  const closedStageCurrent = await store.get(SESSION, closedStage.workspaceId);
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: closedStage.workspaceId,
+    expectedRevision: closedStageCurrent!.revision,
+    operationId: "op_close_stage",
+    lifecycle: "closed",
+  });
+  await store.setLifecycle({
+    sessionId: SESSION,
+    workspaceId: closedParent.workspaceId,
+    expectedRevision: closedParent.revision,
+    operationId: "op_close_parent",
+    lifecycle: "closed",
+  });
+  // Switching from suspendedStage to activeStage auto-suspends suspendedStage and sets activeStage.resumeWorkspaceId = suspendedStage.workspaceId.
+  const activeStage = await store.create({
+    sessionId: SESSION,
+    horizon: "stage",
+    goal: "Smelt iron ingots",
+    parentWorkspaceId: project.workspaceId,
+    exitCriterion: "6 iron ingots smelted",
+    switchKind: "prerequisite",
+    switchReason: "smelt iron before continuing",
+    checklist: ["Fetch raw iron from furnace", "Smelt 6 ingots"],
+    select: true,
+  });
+  assert.equal(activeStage.resumeWorkspaceId, suspendedStage.workspaceId);
+  await store.update({
+    sessionId: SESSION,
+    workspaceId: activeStage.workspaceId,
+    expectedRevision: 1,
+    operationId: "op_add_finding",
+    addFindings: [{ statement: "4 raw iron observed in furnace", kind: "extracted" }],
+    addPendingQueries: ["check fuel supply"],
+    addDecisionRefs: ["dec_1"],
+    addArtifactRefs: ["art_1"],
+  });
+  // Stage and publish a distillation candidate (populates coverage + published operations), then stage another pending candidate.
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: activeStage.workspaceId,
+    expectedRevision: 2,
+    operationId: "op_distill_pub",
+    draft: draftOf({
+      workspaceId: activeStage.workspaceId,
+      expectedRevision: 2,
+      summary: "Smelt iron ingots",
+    }) as never,
+  });
+  await publishOf(store, SESSION, activeStage.workspaceId, "op_distill_pub");
+  await store.submitCandidate({
+    sessionId: SESSION,
+    workspaceId: activeStage.workspaceId,
+    expectedRevision: 3,
+    operationId: "op_distill_pending",
+    draft: draftOf({
+      workspaceId: activeStage.workspaceId,
+      expectedRevision: 3,
+      summary: "Pending draft",
+      findings: [],
+    }) as never,
+  });
+
+  // Same-session carry-over is a no-op.
+  assert.equal(await store.carryOverSession?.(SESSION, SESSION), 0);
+
+  // Carry-over copies open project, suspended stage, and active open stage; skips closed ones.
+  const count = await store.carryOverSession?.(SESSION, NEXT_SESSION);
+  assert.equal(count, 3);
+
+  const carriedActive = await store.getActive(NEXT_SESSION);
+  assert.ok(carriedActive !== null);
+  assert.equal(carriedActive.workspaceId, activeStage.workspaceId);
+  assert.equal(carriedActive.sessionId, NEXT_SESSION);
+  assert.equal(carriedActive.parentWorkspaceId, project.workspaceId);
+  assert.equal(carriedActive.resumeWorkspaceId, suspendedStage.workspaceId);
+  assert.equal(carriedActive.findings.length, 2);
+  assert.equal(carriedActive.findings[0]!.statement, "4 raw iron observed in furnace");
+  // All session-local fields are cleared.
+  assert.deepEqual(carriedActive.pendingQueries, []);
+  assert.deepEqual(carriedActive.decisionRefs, []);
+  assert.deepEqual(carriedActive.artifactRefs, []);
+  assert.equal(carriedActive.coverage, undefined);
+  assert.equal(carriedActive.releaseCandidates, undefined);
+  assert.equal(
+    await store.hasPublishedOperation(NEXT_SESSION, activeStage.workspaceId, "op_distill_pub"),
+    false
+  );
+  assert.equal(
+    await store.getCandidate(NEXT_SESSION, activeStage.workspaceId, "op_distill_pending"),
+    null
+  );
+
+  // Suspended stage is preserved as suspended with detour + constraints, and dangling refs to closed workspaces are pruned.
+  const carriedSuspended = await store.get(NEXT_SESSION, suspendedStage.workspaceId);
+  assert.ok(carriedSuspended !== null);
+  assert.equal(carriedSuspended.lifecycle, "suspended");
+  assert.equal(carriedSuspended.detour?.reason, "resupply");
+  assert.equal(carriedSuspended.constraints.length, 1);
+  assert.equal(carriedSuspended.parentWorkspaceId, undefined);
+  assert.equal(carriedSuspended.resumeWorkspaceId, undefined);
+
+  const carriedProject = await store.get(NEXT_SESSION, project.workspaceId);
+  assert.ok(carriedProject !== null);
+  assert.equal(carriedProject.horizon, "project");
+  assert.equal(carriedProject.milestones?.length, 2);
+
+  assert.equal(await store.get(NEXT_SESSION, closedStage.workspaceId), null);
+  assert.equal(await store.get(NEXT_SESSION, closedParent.workspaceId), null);
+
+  // Deep-clone isolation: mutating carried workspace does not mutate source session.
+  await store.update({
+    sessionId: NEXT_SESSION,
+    workspaceId: activeStage.workspaceId,
+    expectedRevision: carriedActive.revision,
+    operationId: "op_mutate_next",
+    addFindings: [{ statement: "new-session finding", kind: "extracted" }],
+  });
+  const sourceAfter = await store.get(SESSION, activeStage.workspaceId);
+  assert.equal(sourceAfter?.findings.length, 2);
+
+  // Calling carryOverSession again when target already has workspaces is a safe no-op.
+  assert.equal(await store.carryOverSession?.(SESSION, NEXT_SESSION), 0);
+
+  // All-closed source session carries 0 workspaces and leaves target active empty.
+  const ONLY_CLOSED = "ses_only_closed" as SessionId;
+  const TARGET_FROM_CLOSED = "ses_from_closed" as SessionId;
+  const solo = await store.create({ sessionId: ONLY_CLOSED, goal: "Done", select: true });
+  await store.setLifecycle({
+    sessionId: ONLY_CLOSED,
+    workspaceId: solo.workspaceId,
+    expectedRevision: 1,
+    operationId: "op_close_solo",
+    lifecycle: "closed",
+  });
+  assert.equal(await store.carryOverSession?.(ONLY_CLOSED, TARGET_FROM_CLOSED), 0);
+  assert.equal(await store.getActive(TARGET_FROM_CLOSED), null);
+});
+
+test("carryOverSession is two-phase atomic and leaves target empty if a source record is corrupt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "ludens-ws-carry-corrupt-"));
+  try {
+    const persistence = createFileWorkingContextPersistence({ dataDir: dir });
+    const store = createWorkingContextStore({ persistence });
+    const SRC = "ses_src" as SessionId;
+    const DST = "ses_dst" as SessionId;
+    await store.create({ sessionId: SRC, goal: "Valid one", select: true });
+    const second = await store.create({ sessionId: SRC, goal: "Will corrupt", select: false });
+    await writeFile(
+      join(dir, SRC, `${second.workspaceId}.json`),
+      "{not-valid-json",
+      "utf8"
+    );
+    await expectWorkspaceError(
+      store.carryOverSession!(SRC, DST),
+      "workspace_corrupt"
+    );
+    // Target must remain completely empty so no partial migration occurs.
+    assert.deepEqual(await store.list(DST), []);
+    assert.equal(await store.getActive(DST), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -360,3 +360,97 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
     /Declared needs \(observed vs budget\): iron_pickaxe 1\/1 \[met\] \(deep ore\), torches 4\/16 \[short 12\], ration 0\/5 \[short 5\]/
   );
 });
+
+test("emits factual planning scope note only when active workspace is a multi-milestone project with >=3 unfinished checklist items", () => {
+  const twoOpenMilestones = [
+    { id: "ms_1", title: "Phase 1", status: "pending" as const, updatedAt: 1 },
+    { id: "ms_2", title: "Phase 2", status: "active" as const, updatedAt: 2 },
+  ];
+  const threeUnfinishedChecklist = [
+    { id: "chk_1", text: "Step A", status: "pending" as const, updatedAt: 1 },
+    { id: "chk_2", text: "Step B", status: "blocked" as const, updatedAt: 2 },
+    { id: "chk_3", text: "Step C", status: "pending" as const, updatedAt: 3 },
+  ];
+
+  const cases = [
+    [
+      "multi-milestone project with 3 unfinished checklist items emits fact",
+      workspaceOf({
+        workspaceId: "ws_proj_big",
+        horizon: "project",
+        milestones: twoOpenMilestones,
+        checklist: threeUnfinishedChecklist,
+      }),
+      true,
+    ],
+    [
+      "done and dropped checklist items do not count toward the >=3 threshold",
+      workspaceOf({
+        workspaceId: "ws_proj_done",
+        horizon: "project",
+        milestones: twoOpenMilestones,
+        checklist: [
+          { id: "chk_1", text: "Step A", status: "done" as const, updatedAt: 1 },
+          { id: "chk_2", text: "Step B", status: "pending" as const, updatedAt: 2 },
+          { id: "chk_3", text: "Step C", status: "pending" as const, updatedAt: 3 },
+          { id: "chk_4", text: "Step D", status: "dropped" as const, updatedAt: 4 },
+        ],
+      }),
+      false,
+    ],
+    [
+      "project with only 2 unfinished checklist items stays quiet",
+      workspaceOf({
+        workspaceId: "ws_proj_small",
+        horizon: "project",
+        milestones: twoOpenMilestones,
+        checklist: threeUnfinishedChecklist.slice(0, 2),
+      }),
+      false,
+    ],
+    [
+      "project with only 1 open milestone (other done/dropped) stays quiet",
+      workspaceOf({
+        workspaceId: "ws_proj_one_ms",
+        horizon: "project",
+        milestones: [
+          { id: "ms_1", title: "Phase 1", status: "done" as const, updatedAt: 1 },
+          { id: "ms_2", title: "Phase 2", status: "pending" as const, updatedAt: 2 },
+          { id: "ms_3", title: "Phase 3", status: "dropped" as const, updatedAt: 3 },
+        ],
+        checklist: threeUnfinishedChecklist,
+      }),
+      false,
+    ],
+    [
+      "stage workspace with checklist never emits project scope fact",
+      workspaceOf({
+        workspaceId: "ws_stage_1",
+        horizon: "stage",
+        milestones: twoOpenMilestones,
+        checklist: threeUnfinishedChecklist,
+      }),
+      false,
+    ],
+    [
+      "workspace without horizon stays quiet",
+      workspaceOf({
+        workspaceId: "ws_unscoped",
+        milestones: twoOpenMilestones,
+        checklist: threeUnfinishedChecklist,
+      }),
+      false,
+    ],
+  ] as const;
+
+  for (const [label, ws, shouldEmit] of cases) {
+    const overview = renderWorkingContextOverview(ws);
+    if (shouldEmit) {
+      assert.match(overview, /Planning scope fact: active workspace is a multi-milestone project/, label);
+      assert.match(overview, /parentWorkspaceId:"ws_proj_big"/, label);
+      assert.doesNotMatch(overview, /with no focused stage child/, label);
+    } else {
+      assert.doesNotMatch(overview, /Planning scope fact:/, label);
+    }
+  }
+});

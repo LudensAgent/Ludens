@@ -703,6 +703,138 @@ describe("SessionService", () => {
     });
   });
 
+  it("carries over open project and stage workspaces across a stopped Session restart", async () => {
+    await fixture().then(async (fx) => {
+      try {
+        const first = await createAndStart(fx);
+        assert.ok(first.coreSessionId);
+        const store = createWorkingContextStore({
+          persistence: createFileWorkingContextPersistence({
+            dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+          }),
+        });
+        const project = await store.create({
+          sessionId: first.coreSessionId,
+          horizon: "project",
+          summary: "Build coastal harbor",
+          milestones: [
+            { title: "Survey shoreline" },
+            { title: "Gather timber" },
+          ],
+        });
+        const stage = await store.create({
+          sessionId: first.coreSessionId,
+          horizon: "stage",
+          parentWorkspaceId: project.workspaceId,
+          summary: "Stage 2: gather 16 timber",
+          checklist: ["Harvest nearby trees"],
+          anchors: [{ label: "Shoreline camp", location: "x=10,z=-4" }],
+          needs: [{ resource: "timber", quantity: 16 }],
+          select: true,
+        });
+        const closed = await store.create({
+          sessionId: first.coreSessionId,
+          summary: "Finished prologue",
+          select: false,
+        });
+        await store.setLifecycle({
+          sessionId: first.coreSessionId,
+          workspaceId: closed.workspaceId,
+          expectedRevision: closed.revision,
+          operationId: "op_close_prologue",
+          lifecycle: "closed",
+        });
+
+        await fx.service.stop("session-1");
+        const restarted = await fx.service.start("session-1");
+        assert.equal(restarted.phase, "running");
+        assert.ok(restarted.coreSessionId);
+        assert.notEqual(restarted.coreSessionId, first.coreSessionId);
+
+        const active = await fx.service.workspace("session-1");
+        assert.equal(active?.workspaceId, stage.workspaceId);
+        assert.equal(active?.parentWorkspaceId, project.workspaceId);
+        assert.equal(active?.summary, "Stage 2: gather 16 timber");
+        assert.equal(active?.anchors?.length, 1);
+        assert.equal(active?.anchors?.[0]?.label, "Shoreline camp");
+        assert.equal(active?.anchors?.[0]?.location, "x=10,z=-4");
+        assert.deepEqual(active?.needs, [{ resource: "timber", quantity: 16 }]);
+
+        const verifyStore = createWorkingContextStore({
+          persistence: createFileWorkingContextPersistence({
+            dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+          }),
+        });
+        const carried = await verifyStore.list(restarted.coreSessionId);
+        assert.deepEqual(
+          carried.map((w) => w.workspaceId).sort(),
+          [project.workspaceId, stage.workspaceId].sort()
+        );
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
+  it("preserves workspace carry-over source across a failed restart attempt and clears it once running", async () => {
+    let failModel = false;
+    await fixture({
+      modelFor: () => {
+        if (failModel) {
+          throw new Error("transient startup outage");
+        }
+        return stopModel();
+      },
+    }).then(async (fx) => {
+      try {
+        const first = await createAndStart(fx);
+        assert.ok(first.coreSessionId);
+        const store = createWorkingContextStore({
+          persistence: createFileWorkingContextPersistence({
+            dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+          }),
+        });
+        const ws = await store.create({
+          sessionId: first.coreSessionId,
+          horizon: "project",
+          summary: "Survive failed restart",
+          select: true,
+        });
+
+        await fx.service.stop("session-1");
+        failModel = true;
+        await assert.rejects(
+          () => fx.service.start("session-1"),
+          /transient startup outage/
+        );
+        const failed = await fx.service.get("session-1");
+        assert.equal(failed?.phase, "failed");
+        assert.equal(failed?.carryOverFromCoreSessionId, first.coreSessionId);
+
+        failModel = false;
+        const recovered = await fx.service.start("session-1");
+        assert.equal(recovered.phase, "running");
+        assert.equal(recovered.carryOverFromCoreSessionId, undefined);
+        const active = await fx.service.workspace("session-1");
+        assert.equal(active?.workspaceId, ws.workspaceId);
+        assert.equal(active?.summary, "Survive failed restart");
+
+        // Fresh-core restartFromError also carries over workspaces to the new core session.
+        const rotated = await fx.service.restartFromError("session-1", {
+          preserveCoreSession: false,
+        });
+        assert.equal(rotated.phase, "running");
+        assert.notEqual(rotated.coreSessionId, recovered.coreSessionId);
+        assert.equal(rotated.carryOverFromCoreSessionId, undefined);
+        const afterRotate = await fx.service.workspace("session-1");
+        assert.equal(afterRotate?.workspaceId, ws.workspaceId);
+        assert.equal(afterRotate?.summary, "Survive failed restart");
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("retries a failed start and clears the previous error", async () => {
     let fail = true;
     await fixture({
