@@ -16,7 +16,7 @@ const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
 
 /** Bounds for one trusted projection entry. */
-export const MAX_PROJECTION_ENTRIES = 128;
+export const MAX_PROJECTION_ENTRIES = 512;
 export const MAX_PROJECTION_REFS = 32;
 export const MAX_PROJECTION_RANGES = 16;
 export const MAX_PROJECTION_FINDINGS = 6;

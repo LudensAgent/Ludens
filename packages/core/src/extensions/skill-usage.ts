@@ -172,6 +172,11 @@ export function createSkillUsageLedger(): SkillUsageLedger {
   };
 }
 
+function handleSequenceNumber(handle: string): number {
+  const parsed = Number.parseInt(handle.slice(handle.lastIndexOf("_") + 1), 10);
+  return Number.isSafeInteger(parsed) ? parsed : 0;
+}
+
 /**
  * Bounded runtime fact preserving recent discovered Skills and `ref: doc_...`
  * handles from this Session across context compaction. It excludes Skills
@@ -188,13 +193,19 @@ export function activeSkillHandlesSignal(
     return undefined;
   }
   const excluded = new Set(excludedRefs.map(skillRefKey));
-  const mappings = handles
+  const selectedMappings = handles
     .recentSkillMappings(limit + excluded.size)
     .filter((mapping) => !excluded.has(skillRefKey(mapping.skillRef)))
     .slice(0, limit);
-  if (mappings.length === 0) {
+  if (selectedMappings.length === 0) {
     return undefined;
   }
+  // Render by discovery order so resolving an active handle keeps the summary stable.
+  const mappings = [...selectedMappings].sort(
+    (left, right) =>
+      handleSequenceNumber(right.skillHandle) -
+      handleSequenceNumber(left.skillHandle),
+  );
   const readableItems: string[] = [];
   const collidedLines: string[] = [];
   for (const mapping of mappings) {

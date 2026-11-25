@@ -10,6 +10,7 @@ import type {
   ContextBuildRequest,
   ContextBuildResult,
   ContextEngine,
+  ContextEngineDeps,
   ContextProfile,
 } from "@ludens/core/context/types.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
@@ -17,7 +18,8 @@ import type { ToolDefinition } from "@ludens/core/protocol/model.ts";
 import { validateModelRequest } from "@ludens/core/protocol/validation.ts";
 import type { SessionManager } from "@ludens/core/session/session-manager.ts";
 import type { MindSession } from "@ludens/core/session/types.ts";
-import { createInMemoryHarness } from "../session/helpers.ts";
+import { assistantToolCall, createInMemoryHarness, toolResultMessage } from "../session/helpers.ts";
+import { LARGE_CONTENT, acceptingVerifier, plan } from "./projection-helpers.ts";
 
 const estimator = createTokenEstimator({
   asciiCharsPerToken: 4,
@@ -84,7 +86,11 @@ async function createHarness(
     systemPrompt: "SYSTEM PROMPT",
     runtimeInstructions: "RUNTIME INSTRUCTIONS",
   },
-  messages: MindMessage[] = [user(), assistant()]
+  messages: MindMessage[] = [user(), assistant()],
+  options: Pick<
+    ContextEngineDeps,
+    "ports" | "projectionVerifier" | "resolveExecutionStatus" | "tokenCalibration"
+  > = {}
 ): Promise<CacheHarness> {
   const base = await createInMemoryHarness();
   const session = await base.manager.create("world_1");
@@ -94,6 +100,7 @@ async function createHarness(
   let sequence = 0;
   const engine = createContextEngine({
     sessions: base.manager,
+    ...options,
     prompts: {
       systemPrompt: () => prompts.systemPrompt,
       runtimeInstructions: () => prompts.runtimeInstructions,
@@ -1235,7 +1242,244 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
   }
 });
 
-test("Session Epoch Anchor preserves prefix across Runs, keeps recalled memories warm on fast Runs, and rotates when delta exceeds 65%", async () => {
+test("cross-Run retention prices the selected tool result when an execution clears", async (t) => {
+  for (const projected of [false, true]) {
+    await t.test(projected ? "compact reference" : "full tool result", async (t) => {
+      const harness = await createHarness(undefined, [], {
+        projectionVerifier: acceptingVerifier,
+        tokenCalibration: { factor: () => 1.25 },
+        resolveExecutionStatus: async () => {
+          throw new Error("journal unavailable");
+        },
+      });
+      t.after(harness.cleanup);
+      const { manager, session } = harness;
+      const turn = await manager.createTurn(session.id, { type: "scheduled", reason: "tick" });
+      const run = await manager.createRun(session.id, turn.id, "fast");
+      const owner = { metadata: { turnId: turn.id, runId: run.id } };
+      await manager.appendMessages(session.id, [
+        assistantToolCall("start", "call_start", undefined, owner),
+        toolResultMessage("receipt", "call_start", undefined, {
+          content: "running",
+          metadata: { ...owner.metadata, toolResultStatus: "running", externalExecutionId: "exec_scan" },
+        }),
+      ]);
+      const execution = {
+        externalExecutionId: "exec_scan",
+        sessionId: session.id,
+        ...owner.metadata,
+        toolCallId: "call_start",
+        capability: "query_state",
+        startedAt: 1,
+        updatedAt: 1,
+      };
+      await manager.recordExecutionRef({ ...execution, status: "running" });
+
+      // The anchor costs more than the compact reference and less than the
+      // full 1,000-digit tool result with this estimator.
+      const focus = { stateSummary: "1".repeat(650) };
+      const opening = await harness.build({ runId: "run_A", focus });
+      const anchorIndex = opening.request.messages.length - 1;
+      const anchor = opening.request.messages[anchorIndex]?.content ?? "";
+      assert.match(anchor, /exec_scan is running/);
+      const step = { metadata: { runId: "run_A" } };
+      await manager.appendMessages(session.id, [
+        assistantToolCall("msg_assistant", "call_scan", undefined, step),
+        toolResultMessage("msg_tool", "call_scan", undefined, {
+          content: LARGE_CONTENT,
+          metadata: { ...step.metadata, toolResultStatus: "completed" },
+        }),
+      ]);
+      const projection = projected ? plan({ sourceSequence: 4 }) : undefined;
+      const previous = await harness.build({ runId: "run_A", focus, projection });
+      assert.equal(previous.request.messages.at(-1)?.id, "msg_tool");
+      await manager.recordExecutionRef({ ...execution, status: "completed", updatedAt: 2 });
+      const next = await harness.build({
+        runId: "run_B",
+        focus: { stateSummary: "2".repeat(650) },
+        projection,
+      });
+      const tail = next.request.messages.at(-1)?.content ?? "";
+      if (projected) {
+        assert.equal(next.trace.projection?.applied, 1);
+        assert.equal(next.request.messages[anchorIndex]?.id, "msg_assistant");
+        assert.match(tail, /This is the runtime state snapshot/);
+        assert.doesNotMatch(tail, /exec_scan/);
+      } else {
+        assert.equal(next.request.messages[anchorIndex]?.content, anchor);
+        assert.equal(next.trace.cache?.cacheablePrefixTokens, previous.breakdown.total);
+        assert.match(tail, /\[execution:exec_scan\] \(cleared/);
+      }
+    });
+  }
+});
+
+test("an Epoch opened with empty history survives a temporary mid-Run budget fallback", async (t) => {
+  const harness = await createHarness(undefined, []);
+  t.after(harness.cleanup);
+  const focus = { stateSummary: "Original observation. ".repeat(24) };
+  const opening = await harness.build({ focus });
+  const anchor = opening.request.messages.at(-1)?.content;
+  assert.match(anchor ?? "", /Original observation/);
+  const run = { metadata: { runId: "run_1" } };
+  await harness.manager.appendMessages(harness.session.id, [
+    assistantToolCall("first_reply", "call_1", undefined, run),
+    toolResultMessage("first_tool", "call_1", undefined, run),
+  ]);
+
+  const fallback = await harness.build({
+    focus: { stateSummary: "Temporary change" },
+    profile: {
+      ...profile,
+      budget: { ...profile.budget, maxInputTokens: opening.breakdown.total },
+    },
+  });
+  assert.equal(fallback.request.messages[2]?.id, "first_reply");
+  assert.match(fallback.request.messages.at(-1)?.content ?? "", /Temporary change/);
+  const resumed = await harness.build({ focus });
+  assert.equal(resumed.request.messages[2]?.content, anchor, "the original anchor still precedes history");
+  assert.equal(resumed.request.messages.at(-1)?.id, "first_tool");
+});
+
+test("a mid-Run history reset pins its merged tail on the next call and across Runs", async (t) => {
+  const cases = [
+    { name: "history window trim", trim: true },
+    { name: "retry after a history window trim", trim: true, retry: true },
+    { name: "Active Context version bump with the same first message", trim: false },
+    { name: "retry clears the entire tail after a version bump", trim: false, retry: true, clear: true },
+  ];
+  for (const { name, trim, retry, clear } of cases) {
+    await t.test(name, async (t) => {
+      const history = [
+        user("old_1"), assistant("old_2"), user("old_3"), assistant("old_4"), user("old_5"),
+      ];
+      let searches = 0;
+      const harness = await createHarness(undefined, history, {
+        ports: {
+          memory: {
+            async search() {
+              searches += 1;
+              return {
+                entries: [{
+                  id: "memory:note",
+                  type: "memory",
+                  source: "memory",
+                  content: "Remembered observation",
+                  createdAt: 1,
+                  provenance: "source",
+                  freshness: "recent",
+                  references: ["doc_note"],
+                }],
+                references: [{
+                  id: "ref_note",
+                  source: "knowledge",
+                  documentId: "doc_note",
+                  contentHash: "hash_note",
+                }],
+                diagnostics: {
+                  completeness: "partial",
+                  failedProviderIds: ["archive"],
+                  notQueriedProviderIds: [],
+                  truncated: false,
+                  issues: [{
+                    providerId: "archive",
+                    code: "provider_unavailable",
+                    retryable: true,
+                    message: "Archive unavailable",
+                  }],
+                },
+              };
+            },
+          },
+        },
+      });
+      t.after(harness.cleanup);
+      const build = (
+        stateSummary: string | undefined,
+        overrides: Partial<ContextBuildRequest> = {}
+      ) => harness.build({
+        runId: "run_A",
+        turnId: "turn_A",
+        profile: trim
+          ? { ...profile, maxHistoryMessages: 8, historyRetainMessages: 2 }
+          : profile,
+        focus: { stateSummary },
+        retrievalPlan: { sources: [] },
+        ...overrides,
+      });
+      const run = { metadata: { turnId: "turn_A", runId: "run_A" } };
+      const appendStep = (step: number) => harness.manager.appendMessages(harness.session.id, [
+        assistantToolCall(`assistant_${step}`, `call_${step}`, undefined, run),
+        toolResultMessage(`tool_${step}`, `call_${step}`, undefined, run),
+      ]);
+
+      const call1 = await build("Original state");
+      await appendStep(1);
+      const call2 = await build("Original state");
+      assert.equal(call2.trace.cache?.cacheablePrefixTokens, call1.breakdown.total);
+      await appendStep(2);
+      if (!trim) {
+        const active = await harness.manager.getActiveContext(harness.session.id);
+        await harness.manager.saveActiveContext(harness.session.id, {
+          ...active,
+          transcriptAnchor: 1,
+          items: [{ message: history[0], transcriptSequence: 1 }],
+        });
+      }
+
+      const firstAttempt = await build(retry ? "Discarded state" : "New state", {
+        retrievalPlan: { sources: ["memory"] },
+      });
+      assert.equal(firstAttempt.retrievalDiagnostics?.[0]?.completeness, "partial");
+      if (clear) {
+        const empty = await build(undefined, {
+          trigger: { type: "user_input", content: "go" },
+          retrievalPlan: undefined,
+        });
+        assert.equal(empty.trace.cache?.segments.tail, undefined);
+        await appendStep(3);
+        const resumed = await build("New state");
+        assert.ok(!resumed.selectedEntryIds.includes("memory:note"));
+        assert.match(resumed.request.messages.at(-1)?.content ?? "", /This is the runtime state snapshot/);
+        return;
+      }
+      const call3 = retry ? await build("New state") : firstAttempt;
+      if (trim) {
+        assert.deepEqual(call3.trace.unreadHistory, { fromSequence: 1, toSequence: 7 });
+        assert.deepEqual(
+          call3.request.messages.slice(2, -1).map((message) => message.id),
+          ["assistant_2", "tool_2"]
+        );
+      } else {
+        assert.equal(call3.trace.activeContextVersion, 1);
+        assert.equal(call3.request.messages[2]?.id, "old_1");
+      }
+      const anchorIndex = call3.request.messages.length - 1;
+      const anchorText = call3.request.messages[anchorIndex]?.content ?? "";
+      assert.match(anchorText, /This is the runtime state snapshot[\s\S]*New state/);
+      assert.match(anchorText, /Remembered observation/);
+      assert.match(anchorText, /memory results are incomplete/);
+      assert.ok(call3.documentRefs.some((ref) => ref.documentId === "doc_note"));
+      await appendStep(3);
+      const call4 = await build("New state");
+      assert.equal(call4.request.messages[anchorIndex]?.content, anchorText);
+      const prefix = allSegmentHashes(call3);
+      assert.deepEqual(allSegmentHashes(call4).slice(0, prefix.length), prefix);
+      assert.equal(call4.trace.cache?.cacheablePrefixTokens, call3.breakdown.total);
+
+      await harness.manager.appendMessages(harness.session.id, [
+        { ...assistant("final_A"), ...run },
+      ]);
+      const nextRun = await build("New state", { runId: "run_B", turnId: "turn_B" });
+      assert.equal(nextRun.request.messages[anchorIndex]?.content, anchorText);
+      assert.equal(nextRun.trace.cache?.cacheablePrefixTokens, call4.breakdown.total);
+      assert.equal(nextRun.retrievalDiagnostics, undefined);
+      assert.equal(searches, 1, "the retry and subsequent calls keep retrieval warm");
+    });
+  }
+});
+
+test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and rotates for a large delta after short history", async () => {
   const base = await createInMemoryHarness();
   let memorySearchCalls = 0;
   let memorySummary = "Remembered sheep flock at (-120, 68, 45) and river farmland at (-98, 63, 30).";
@@ -1488,7 +1732,8 @@ test("Session Epoch Anchor preserves prefix across Runs, keeps recalled memories
       },
     ]);
 
-    // Run D (fast) sees Run C's updated memory AND rotates cleanly to Epoch_2 when >65% of tail changed!
+    // Run D sees Run C's updated memory. Its short post-anchor history allows
+    // the delta over 65% to start a new Epoch.
     const completelyNewStageWorkspace =
       `Workspace ws_stage_2 (revision 1, open): ${"Irrigate 9x9 riverbank plot at (-98,63,30), till hydrated soil, plant 16 wheat seeds, add scarecrow torches. ".repeat(6)}`;
     const mutatedSignals = [
@@ -1523,7 +1768,7 @@ test("Session Epoch Anchor preserves prefix across Runs, keeps recalled memories
     assert.doesNotMatch(
       runD1Joined,
       /Workspace ws_farm/,
-      "exceeding 65% delta ratio rotates away from Epoch_1 cleanly"
+      "a delta over 65% rotates the Epoch when the post-anchor history costs less than the anchor"
     );
     assert.match(runD1Joined, /next irrigate wheat plot/);
     const epoch2AnchorText = runD1Rotated.request.messages.at(-1)?.content ?? "";

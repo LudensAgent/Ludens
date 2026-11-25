@@ -124,7 +124,7 @@ function requestsWithToolResult(
   );
 }
 
-test("large completed results enter the next request as a reference view", async (t) => {
+test("a 512-entry window projects large completed results by reference", async (t) => {
   const provider = createFakeProvider([
     toolResponse([{ id: "call_bulk", name: "test__bulk" }]),
     textResponse("done"),
@@ -133,7 +133,7 @@ test("large completed results enter the next request as a reference view", async
     tools: { initial: [bulkTool] },
     contextState: {
       enabled: true,
-      projection: { minProjectedChars: 100 },
+      projection: { minProjectedChars: 100, maxEntries: 512 },
     },
   });
   t.after(harness.cleanup);
@@ -465,8 +465,8 @@ test("projection configuration rejects invalid limits and boundary options", asy
     readonly messageMatch: string;
   }> = [
     {
-      label: "maxEntries above 128",
-      projection: { maxEntries: 129 },
+      label: "maxEntries above 512",
+      projection: { maxEntries: 513 },
       messageMatch: "contextState.projection.maxEntries",
     },
     {

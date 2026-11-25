@@ -438,10 +438,10 @@ export function assembleContext(
     runtimeMessage === undefined
       ? 0
       : input.estimator.estimateMessage(runtimeMessage);
-  const historyTokens = input.history.reduce(
-    (total, message) => total + input.estimator.estimateMessage(message),
-    0
+  const historyMessageTokens = input.history.map((message) =>
+    input.estimator.estimateMessage(message)
   );
+  const historyTokens = historyMessageTokens.reduce((total, tokens) => total + tokens, 0);
   const toolsTotalTokens = toolTokens.reduce(
     (total, tool) => total + tool.tokens,
     0
@@ -519,7 +519,19 @@ export function assembleContext(
       (orderedSnapshots.length > 0 &&
         deltaContent.length < getMergedTailContent().length);
 
-    if (withinDeltaRatio && tombstonesWorthPinning) {
+    // Removing the anchor also invalidates the cached history that follows it.
+    const postAnchorHistoryTokens = historyMessageTokens
+      .slice(input.runAnchor.splitHistoryAt)
+      .reduce((total, tokens) => total + tokens, 0);
+    const anchorEstimatedTokens = input.estimator.estimateMessage({
+      id: "ctx_anchor_probe",
+      role: "user",
+      content: input.runAnchor.content,
+      createdAt: input.now,
+    });
+    const protectPostAnchorHistory =
+      orderedSnapshots.length > 0 && postAnchorHistoryTokens >= anchorEstimatedTokens;
+    if ((withinDeltaRatio && tombstonesWorthPinning) || protectPostAnchorHistory) {
       const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
       const deltaCandidate =
         deltaContent.length === 0

@@ -836,6 +836,59 @@ test("assembly places runtimeGuidance in system2 and preserves empty tail", () =
   );
 });
 
+test("cross-Run anchor retention weighs post-anchor history against the anchor within the input budget", () => {
+  const previous = entry("status", { content: "Initial reading" });
+  const current = { ...previous, content: "Updated reading" };
+  const external = entry("status", { content: "External reading", origin: "retrieval" });
+  const transient = entry("transient");
+  const opening = assembleContext(assemblyRequest({ dynamicEntries: [previous, transient] }));
+  assert.ok(opening.tailSnapshot);
+  const runAnchor = {
+    ...opening.tailSnapshot,
+    splitHistoryAt: 1,
+    maxDeltaRatio: 0.65,
+    captureSnapshotOnFallback: true,
+  };
+  // The fixture estimator charges one token per digit. Each history message
+  // after the anchor is smaller than the anchor on its own.
+  const anchorTokens = opening.breakdown.dynamic;
+  const firstHalf = Math.floor(anchorTokens / 2);
+  const cases = [
+    { name: "one token below", offset: -1, entries: [current, transient], pinned: false },
+    { name: "equal cost", offset: 0, entries: [current, transient], pinned: true },
+    { name: "cleared entry", offset: 1, entries: [current], pinned: true },
+    { name: "all entries cleared", offset: 1, entries: [], pinned: false },
+    { name: "trust classification changed", offset: 1, entries: [external], pinned: false },
+    { name: "only merged tail fits", offset: 1, entries: [current], pinned: false, tight: true },
+  ];
+  for (const { name, offset, entries, pinned, tight } of cases) {
+    const history = [
+      user("before", "1".repeat(1_000)),
+      assistant("after_1", "2".repeat(firstHalf)),
+      user("after_2", "3".repeat(anchorTokens - firstHalf + offset)),
+    ];
+    const input = { history, dynamicEntries: entries };
+    const merged = assembleContext(assemblyRequest(input));
+    const result = assembleContext(assemblyRequest({
+      ...input,
+      runAnchor,
+      profile: tight ? profile(merged.breakdown.total) : profile(),
+    }));
+    assert.equal(result.layout.runAnchor, pinned ? 3 : undefined, name);
+    if (pinned) {
+      assert.equal(result.request.messages[3]?.content, runAnchor.content, name);
+      assert.deepEqual(result.request.messages.slice(4, 6), history.slice(1), name);
+      const delta = result.request.messages.at(-1)?.content ?? "";
+      assert.match(delta, /Updated reading/, name);
+      assert.equal(delta.includes("[transient] (cleared"), !entries.includes(transient), name);
+    } else {
+      assert.deepEqual(result.layout, merged.layout, name);
+      assert.equal(result.tailSnapshot?.content, merged.tailSnapshot?.content, name);
+      assert.equal(result.breakdown.total, merged.breakdown.total, name);
+    }
+  }
+});
+
 test("assembly pins Run-start anchor before intra-Run history, emits only changed entries in step delta, and falls back when budget is tight", () => {
   const stableGoal = entry("goal:g1", {
     title: "Goal",

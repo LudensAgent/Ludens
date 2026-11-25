@@ -22,16 +22,23 @@ import {
   createSessionSpecStore,
   type SessionSpec,
 } from "@ludens/composition/profiles";
-import { createSessionService } from "@ludens/composition/session-service";
+import {
+  buildSessionReasoningProfiles,
+  createSessionService,
+} from "@ludens/composition/session-service";
 import { createSessionStateStore } from "@ludens/composition/session-state";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import {
   createSessionDriver,
+  type DriverServicePort,
   type DriverTimer,
 } from "@ludens/composition/driver";
 import { createWakeupStore } from "@ludens/composition/wakeups";
+import type { ContextSignal } from "@ludens/core/context";
 import type { ModelProvider } from "@ludens/core/providers";
 import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import { DEFAULT_FAST_REASONING_TEMPLATE } from "@ludens/core/reasoning";
+import type { MindRuntimeRunInput } from "@ludens/core/runtime";
 import { REFERENCE } from "./packages-fixtures.ts";
 
 const PACKAGE_ID = "ludens.gridworld";
@@ -314,6 +321,94 @@ function heartbeatFacts(
   throw new Error("heartbeat signal not found in the request");
 }
 
+function signalDriverFixture(firstRunError?: Error) {
+  const session = spec();
+  const { sessionKey, profileId, worldKey } = session;
+  const memoryPartition = { kind: "world" as const, profileId, worldKey };
+  const now = { value: 1_000 };
+  const executionIds: string[] = [];
+  const arrivals: ContextSignal[] = [];
+  const runs: MindRuntimeRunInput[] = [];
+  const unexpected = () => assert.fail("Unexpected operation in driver signal test");
+  const service: DriverServicePort = {
+    get: async () => ({
+      ...session,
+      phase: "running",
+      briefDelivered: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      pausedIntervals: [],
+      offlineIntervals: [],
+      memoryPartition,
+      world: { worldKey, worldId: worldKey, generation: "gen-1" },
+    }),
+    spec: async () => ({
+      ...session,
+      memoryPartition,
+      createdAt: "1970-01-01T00:00:01.000Z",
+      revision: 1,
+    }),
+    openingRunInput: unexpected,
+    markOpeningDelivered: unexpected,
+    recordRunFinished: async () => undefined,
+    subscribeReflexTriggers: () => () => undefined,
+    adapterHealth: () => null,
+    continuationState: () => ({ inFlight: null, queued: null }),
+    driverPort: async () => ({
+      sessionId: sessionKey,
+      observer: { subscribe: () => () => undefined, history: () => [] },
+      drainSignals: () => arrivals.splice(0),
+      runtime: {
+        getSessionStatus: async () => ({
+          sessionId: sessionKey,
+          worldSessionId: worldKey,
+          sessionStatus: "active",
+          runtimeState: "active",
+          openExecutionIds: executionIds,
+          adapterView: null,
+        }),
+        getPendingEventCount: async () => 0,
+        async run(input) {
+          runs.push(input);
+          if (runs.length === 1 && firstRunError !== undefined) {
+            throw firstRunError;
+          }
+          return {
+            runId: `run-${runs.length}`,
+            turnId: `turn-${runs.length}`,
+            status: "completed",
+            endReason: "final_response",
+            modelCallCount: 1,
+            toolCallCount: 0,
+          };
+        },
+        createSession: unexpected,
+        restoreSession: unexpected,
+        publishEvent: unexpected,
+        processPendingEvents: unexpected,
+        setNextRunMode: unexpected,
+        interruptRun: unexpected,
+        deliverPendingNotices: unexpected,
+        suspendSession: unexpected,
+        closeSession: unexpected,
+        shutdown: unexpected,
+      },
+    }),
+  };
+  const driver = createSessionDriver({
+    service,
+    wakeups: {
+      read: async () => null,
+      schedule: unexpected,
+      clear: unexpected,
+      subscribe: () => () => undefined,
+    },
+    clock: () => now.value,
+    timer: { schedule: () => () => undefined },
+  });
+  return { driver, now, executionIds, arrivals, runs };
+}
+
 describe("Session Driver", () => {
   it("starts with the opening input exactly once", async () => {
     const fx = await fixture();
@@ -417,6 +512,86 @@ describe("Session Driver", () => {
     } finally {
       await fx.cleanup();
     }
+  });
+
+  it("keeps heartbeat and pre-plan signal IDs stable across successive Runs", async (t) => {
+    const { driver, now, executionIds, runs } = signalDriverFixture();
+    t.after(() => driver.stop("session-1"));
+    await driver.start("session-1");
+
+    for (const at of [2_000, 4_000]) {
+      now.value = at;
+      await driver.tick("session-1");
+    }
+    for (const id of ["execution-1", "execution-2"]) {
+      executionIds[0] = id;
+      await driver.tick("session-1");
+      now.value += 20_000;
+      await driver.tick("session-1");
+    }
+
+    const ticks = runs.flatMap(({ signals }) => signals ?? []);
+    assert.deepEqual(ticks.map(({ id, createdAt }) => [id, createdAt]), [
+      ["session:session-1:idle_heartbeat", 2_000],
+      ["session:session-1:idle_heartbeat", 4_000],
+      ["session:session-1:pre_plan", 24_000],
+      ["session:session-1:pre_plan", 44_000],
+    ]);
+  });
+
+  it("delivers the newest signal per ID when retrying pending signals", async (t) => {
+    const { driver, now, arrivals, runs } = signalDriverFixture(
+      new Error("session already has an active run")
+    );
+    t.after(() => driver.stop("session-1"));
+    await driver.start("session-1");
+    const older = {
+      id: "reading",
+      kind: "observation" as const,
+      summary: "old",
+      createdAt: 1_000,
+    };
+    const latest = { ...older, summary: "latest", createdAt: 1_900 };
+    const pendingTie = { ...older, id: "tied-reading", summary: "pending" };
+    const serviceTie = { ...pendingTie, summary: "from service" };
+    const other = { ...older, id: "another-reading" };
+    const serviceHeartbeat = {
+      id: "session:session-1:idle_heartbeat",
+      kind: "event" as const,
+      source: "service",
+      summary: "service copy",
+      createdAt: 4_000,
+    };
+    arrivals.push(older, latest, pendingTie, {
+      ...serviceHeartbeat,
+      summary: "pending heartbeat",
+      createdAt: 1_000,
+    });
+    now.value = 2_000;
+    await driver.tick("session-1");
+    arrivals.push(
+      { ...older, createdAt: 1_500 },
+      serviceTie,
+      serviceHeartbeat,
+      other
+    );
+    now.value = 4_000;
+    await driver.tick("session-1");
+
+    assert.equal(runs.length, 2);
+    const delivered = runs[1].signals ?? [];
+    assert.deepEqual(
+      delivered.filter(({ id }) => id !== serviceHeartbeat.id),
+      [latest, serviceTie, other],
+      "newest observation wins, with service ahead of pending on ties"
+    );
+    assert.deepEqual(
+      delivered
+        .filter(({ id }) => id === serviceHeartbeat.id)
+        .map(({ source, createdAt }) => [source, createdAt]),
+      [["idle_heartbeat", 4_000]],
+      "current Run input wins its tie with the service"
+    );
   });
 
   it("reports a missed wakeup without replaying it", async () => {
@@ -1051,6 +1226,59 @@ describe("Session Driver", () => {
     const status = await port.runtime.getSessionStatus(port.sessionId);
     return status.currentReasoningMode;
   }
+
+  it("inherits a reasoning override only for two modes using the same model", () => {
+    const disabled = { enabled: false };
+    const enabled = { enabled: true };
+    const high = { enabled: true, effort: "high" } as const;
+    const cases = [
+      {
+        label: "shared model, only fast specifies reasoning",
+        models: { fastTemplate: { reasoning: disabled } },
+        expected: [disabled, disabled],
+      },
+      {
+        label: "shared model, only deliberate specifies reasoning, fast has its own context",
+        models: {
+          fastTemplate: { context: DEFAULT_FAST_REASONING_TEMPLATE.context },
+          deliberateTemplate: { reasoning: high },
+        },
+        expected: [high, high],
+      },
+      {
+        label: "shared model, both specify reasoning",
+        models: {
+          fastTemplate: { reasoning: high },
+          deliberateTemplate: { reasoning: disabled },
+        },
+        expected: [high, disabled],
+      },
+      {
+        label: "shared model, neither specifies reasoning",
+        models: {},
+        expected: [disabled, enabled],
+      },
+      {
+        label: "distinct models, only fast specifies reasoning",
+        models: { deliberate: "other", fastTemplate: { reasoning: high } },
+        expected: [high, enabled],
+      },
+      {
+        label: "distinct models, only deliberate specifies reasoning",
+        models: { deliberate: "other", deliberateTemplate: { reasoning: high } },
+        expected: [disabled, high],
+      },
+    ];
+    for (const { label, models, expected } of cases) {
+      const { fast, deliberate } = buildSessionReasoningProfiles({
+        provider: { providerId: "fake" },
+        fast: "shared",
+        deliberate: "shared",
+        ...models,
+      });
+      assert.deepEqual([fast.reasoning, deliberate.reasoning], expected, label);
+    }
+  });
 
   it("uses the trigger defaults for the two minds", async () => {
     const fx = await fixture();
