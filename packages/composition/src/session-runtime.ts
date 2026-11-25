@@ -1751,9 +1751,14 @@ export async function createSessionRuntime(
           ) ?? resolved.diagnostics[0];
         const detail =
           first === undefined ? "" : ` at ${first.path}: ${first.message}`;
+        const sigHint =
+          resolved.inputSignature === undefined ||
+          resolved.inputSignature.length === 0
+            ? ""
+            : `; expected inputContract: ${resolved.inputSignature}`;
         return {
           ok: false,
-          message: `skill resolution ${resolved.status}${detail} (skill: ${skill.namespace}/${skill.skillId}@${skill.version})`,
+          message: `skill resolution ${resolved.status}${detail} (skill: ${skill.namespace}/${skill.skillId}@${skill.version})${sigHint}`,
         };
       }
       if (lease.skillAdapterPort.validateInputs !== undefined) {
@@ -1780,12 +1785,17 @@ export async function createSessionRuntime(
           });
           if (!check.valid) {
             const issue = check.issues[0];
+            const sigHint =
+              resolved.inputSignature === undefined ||
+              resolved.inputSignature.length === 0
+                ? ""
+                : `; expected inputContract: ${resolved.inputSignature}`;
             return {
               ok: false,
               message:
                 issue === undefined
-                  ? `adapter rejected inputs for ${skill.namespace}/${skill.skillId}@${skill.version}`
-                  : `adapter rejected inputs at ${issue.path}: ${issue.message}`,
+                  ? `adapter rejected inputs for ${skill.namespace}/${skill.skillId}@${skill.version}${sigHint}`
+                  : `adapter rejected inputs at ${issue.path}: ${issue.message}${sigHint}`,
             };
           }
         }

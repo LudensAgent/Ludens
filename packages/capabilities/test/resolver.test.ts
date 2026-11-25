@@ -47,6 +47,7 @@ test("resolver binds a valid closure, inputs, environment, grant, and budget", a
   if (result.status !== "resolved") {
     assert.fail("valid resolution failed");
   }
+  assert.equal(result.inputSignature, "root(target: string)");
   const description = result.description;
   assert.equal(description.format, "ludens.fixed-execution");
   assert.equal(description.schemaVersion, 1);
@@ -240,12 +241,16 @@ test("resolver rejects invalid inputs and bounds them", async (t) => {
     })],
   ];
   for (const [label, inputs] of cases) {
+    const failed = await resolver.resolve(fixture.refs.root, inputs, trustedEnv());
     await expectFailure(
-      await resolver.resolve(fixture.refs.root, inputs, trustedEnv()),
+      failed,
       "invalid",
       "contract_mismatch",
       label,
     );
+    if (failed.status !== "resolved") {
+      assert.equal(failed.inputSignature, "root(target: string)", label);
+    }
   }
 
   const sparseResult = await resolver.resolve(
@@ -277,12 +282,15 @@ test("resolver rejects invalid inputs and bounds them", async (t) => {
     ],
   ];
   for (const [label, inputs, code] of boundCases) {
-    await expectFailure(
-      await resolver.resolve(fixture.refs.root, inputs, trustedEnv()),
-      "invalid",
-      code,
-      label,
+    const failedBound = await resolver.resolve(
+      fixture.refs.root,
+      inputs,
+      trustedEnv(),
     );
+    await expectFailure(failedBound, "invalid", code, label);
+    if (failedBound.status !== "resolved") {
+      assert.equal(failedBound.inputSignature, undefined, label);
+    }
   }
 
   const bounded = createSkillResolver({
@@ -937,4 +945,132 @@ test("resolver rejects budget overruns for nodes and calls", async (t) => {
     "budget_exceeded",
     "call budget",
   );
+});
+
+test("resolver bounds long inputSignature hints safely across UTF-16 surrogate pairs", async (t) => {
+  const fixture = await createClosureFixture();
+  t.after(() => fixture.registry.close());
+  // Build an inline-schema derived skill whose rendered signature exceeds 240
+  // UTF-16 code units and places a surrogate pair (🎯) right across index 204.
+  const prefix = "a".repeat(199);
+  const wideDef: SkillDefinitionInput = {
+    kind: "derived",
+    namespace: "fixture.game",
+    skillId: "wide",
+    version: "1.0.0",
+    gameVersionRequirement: {
+      type: "exact",
+      scheme: "fixture-build",
+      value: "r1",
+    },
+    description: "Wide input signature test.",
+    inputContract: contractRef("fixture.derived.input"),
+    outputContract: contractRef("fixture.derived.output"),
+    execution: {
+      type: "derived",
+      artifact: {
+        id: "wide-ir",
+        version: "1",
+        content: JSON.stringify({
+          format: "ludens.skill-ir",
+          schemaVersion: 1,
+          inputSchema: {
+            type: "object",
+            fields: {
+              [`${prefix}🎯tail_field_name_exceeding_bound`]: { type: "string" },
+            },
+            additional: false,
+          },
+          root: {
+            type: "call",
+            callId: "c1",
+            target: fixture.refs.base,
+            inputs: {
+              target: { type: "literal", value: "oak" },
+            },
+          },
+          outputs: {
+            result: { type: "ref", source: "call", callId: "c1", path: ["result"] },
+          },
+        }),
+      },
+    },
+    dependencyRefs: [fixture.refs.base],
+    lineage: { relation: "derived-from", sources: [fixture.refs.base] },
+  };
+  const wideRef = refOf(wideDef);
+  await fixture.registry.createCandidate(
+    {
+      definition: wideDef,
+      changeSummary: "wide schema",
+      mutationId: "m-wide",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+  const resolver = resolverFor(fixture);
+  const rejected = await resolver.resolve(wideRef, { bogus: 1 }, trustedEnv());
+  expectFailure(rejected, "invalid", "contract_mismatch", "wide mismatch");
+  if (rejected.status !== "resolved") {
+    assert.ok(rejected.inputSignature !== undefined);
+    assert.ok(rejected.inputSignature.length <= 240);
+    assert.ok(
+      rejected.inputSignature.endsWith(" ...(truncated; read inputContract)"),
+    );
+    // Verify no lone surrogate code units exist in the truncated string.
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(rejected.inputSignature), false);
+  }
+
+  // Also cover the pure-ASCII (>240 chars, non-surrogate cut) truncation path.
+  const asciiDef: SkillDefinitionInput = {
+    ...wideDef,
+    skillId: "wide-ascii",
+    execution: {
+      type: "derived",
+      artifact: {
+        id: "wide-ascii-ir",
+        version: "1",
+        content: JSON.stringify({
+          format: "ludens.skill-ir",
+          schemaVersion: 1,
+          inputSchema: {
+            type: "object",
+            fields: {
+              [`${"b".repeat(220)}_tail`]: { type: "string" },
+            },
+            additional: false,
+          },
+          root: {
+            type: "call",
+            callId: "c1",
+            target: fixture.refs.base,
+            inputs: {
+              target: { type: "literal", value: "oak" },
+            },
+          },
+          outputs: {
+            result: { type: "ref", source: "call", callId: "c1", path: ["result"] },
+          },
+        }),
+      },
+    },
+  };
+  const asciiRef = refOf(asciiDef);
+  await fixture.registry.createCandidate(
+    {
+      definition: asciiDef,
+      changeSummary: "wide ascii schema",
+      mutationId: "m-wide-ascii",
+      expectedRevision: 0,
+    },
+    agentContext,
+  );
+  const rejectedAscii = await resolver.resolve(asciiRef, { bogus: 1 }, trustedEnv());
+  expectFailure(rejectedAscii, "invalid", "contract_mismatch", "wide ascii mismatch");
+  if (rejectedAscii.status !== "resolved") {
+    assert.equal(rejectedAscii.inputSignature?.length, 240);
+    assert.ok(
+      rejectedAscii.inputSignature?.endsWith(" ...(truncated; read inputContract)"),
+    );
+  }
 });
