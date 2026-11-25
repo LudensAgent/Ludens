@@ -268,6 +268,7 @@ const DELTA_TAIL_OPENING =
   "<runtime_context>\n" +
   "Updated runtime context for this Model Call (supersedes matching [id] entries in the earlier <runtime_context> snapshot above; entries marked cleared are no longer active; unchanged earlier entries remain in effect. Not part of the conversation history.)";
 const TAIL_CLOSING = "</runtime_context>";
+const CROSS_RUN_DELTA_AMORTIZATION_CALLS = 4;
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
   // External sources stay untrusted even if a caller marks another origin.
@@ -519,49 +520,59 @@ export function assembleContext(
       (orderedSnapshots.length > 0 &&
         deltaContent.length < getMergedTailContent().length);
 
-    // Removing the anchor also invalidates the cached history that follows it,
-    // unless net dynamic growth beyond the anchor outstrips that history over
-    // the amortization horizon (e.g. an undersized cold-start anchor after
-    // workspace/catalog/storage slots expand). Cross-Run boundaries measure
-    // all changed + new entries over a wider horizon; intra-Run steps only
-    // consider brand-new unanchored slots so active loops stay pinned.
-    const isCrossRunAnchor = input.runAnchor.maxDeltaRatio !== undefined;
-    const growthAmortizationCalls = isCrossRunAnchor ? 24 : 8;
-    const postAnchorHistoryTokens = historyMessageTokens
-      .slice(input.runAnchor.splitHistoryAt)
-      .reduce((total, tokens) => total + tokens, 0);
-    const anchorEstimatedTokens = input.estimator.estimateMessage({
-      id: "ctx_anchor_probe",
-      role: "user",
-      content: input.runAnchor.content,
-      createdAt: input.now,
-    });
-    const growthProbeSnapshots = isCrossRunAnchor
-      ? changedSnapshots
-      : dynamicEntries.flatMap((entry) =>
-          input.runAnchor!.entriesById.has(entry.id)
-            ? []
-            : [currentEntriesById.get(entry.id)!]
-        );
-    const growthProbeTokens =
-      growthProbeSnapshots.length === 0
-        ? 0
-        : input.estimator.estimateMessage({
-            id: "ctx_growth_probe",
+    if (!withinDeltaRatio || !tombstonesWorthPinning) {
+      // Rotation loses cache hits on the history after the anchor. Cross-Run growth
+      // includes changed entries. Within a Run only new slots count as growth.
+      const isCrossRunAnchor = input.runAnchor.maxDeltaRatio !== undefined;
+      const growthAmortizationCalls = isCrossRunAnchor ? 24 : 8;
+      const postAnchorHistoryTokens = historyMessageTokens
+        .slice(input.runAnchor.splitHistoryAt)
+        .reduce((total, tokens) => total + tokens, 0);
+      const anchorEstimatedTokens = input.estimator.estimateMessage({
+        id: "ctx_anchor_probe",
+        role: "user",
+        content: input.runAnchor.content,
+        createdAt: input.now,
+      });
+      const growthProbeSnapshots = isCrossRunAnchor
+        ? changedSnapshots
+        : dynamicEntries.flatMap((entry) =>
+            input.runAnchor!.entriesById.has(entry.id)
+              ? []
+              : [currentEntriesById.get(entry.id)!]
+          );
+      const growthProbeTokens =
+        growthProbeSnapshots.length === 0
+          ? 0
+          : input.estimator.estimateMessage({
+              id: "ctx_growth_probe",
+              role: "user",
+              content: renderTailFromSnapshots(growthProbeSnapshots, TAIL_OPENING),
+              createdAt: input.now,
+            });
+      const netGrowthTokens = Math.max(
+        0,
+        growthProbeTokens - anchorEstimatedTokens
+      );
+      // Replacing existing entries can leave net growth at zero while the
+      // whole delta, including cleared entries, is sent uncached on every call.
+      const deltaEstimatedTokens = isCrossRunAnchor
+        ? input.estimator.estimateMessage({
+            id: "ctx_delta_probe",
             role: "user",
-            content: renderTailFromSnapshots(growthProbeSnapshots, TAIL_OPENING),
+            content: deltaContent,
             createdAt: input.now,
-          });
-    const netGrowthTokens = Math.max(
-      0,
-      growthProbeTokens - anchorEstimatedTokens
-    );
-    const retentionThresholdTokens =
-      anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls;
-    const protectPostAnchorHistory =
-      orderedSnapshots.length > 0 &&
-      postAnchorHistoryTokens >= retentionThresholdTokens;
-    if ((withinDeltaRatio && tombstonesWorthPinning) || protectPostAnchorHistory) {
+          })
+        : 0;
+      const retentionThresholdTokens = Math.max(
+        anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls,
+        deltaEstimatedTokens * CROSS_RUN_DELTA_AMORTIZATION_CALLS
+      );
+      useRunAnchor =
+        orderedSnapshots.length > 0 &&
+        postAnchorHistoryTokens >= retentionThresholdTokens;
+    }
+    if (useRunAnchor) {
       const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
       const deltaCandidate =
         deltaContent.length === 0
@@ -584,8 +595,6 @@ export function assembleContext(
         }
         useRunAnchor = false;
       }
-    } else {
-      useRunAnchor = false;
     }
   }
 

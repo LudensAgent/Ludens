@@ -277,7 +277,7 @@ describe("learning tools and delivery", () => {
     );
   });
 
-  it("emits severe opportunities through the composition event source", async () => {
+  it("routes learning wakeups by severity and occurrence and delivers their facts", async () => {
     const hub = createHub();
     hub.registerDetector({
       id: "severe",
@@ -303,6 +303,8 @@ describe("learning tools and delivery", () => {
     });
     const wakeups = await hub.drainWakeups("session-1", START);
     assert.equal(wakeups.length, 1);
+    const first = wakeups[0]!;
+    assert.equal(first.opportunity.occurrences, 1);
 
     const source = createLearningEventSource({
       gameId: "gridworld",
@@ -313,52 +315,51 @@ describe("learning tools and delivery", () => {
     const unsubscribe = await source.source.subscribe((value) => {
       raw.push(value);
     });
-    assert.equal(source.emit(wakeups[0]!), true);
-    const normalizer = source.normalizerFor("ses_1" as never);
-    const signal = normalizer.normalize(raw[0]);
-    assert.ok(signal !== null && !Array.isArray(signal));
-    const gameSignal = signal as {
-      source: string;
-      sessionId: string;
-      category: string;
-      type: string;
-      urgency: string;
-      handlingHint: string;
-      summary: string;
-      sequence: number;
-    };
-    assert.equal(gameSignal.source, LEARNING_EVENT_SOURCE_ID);
-    assert.equal(gameSignal.sessionId, "ses_1");
-    assert.equal(gameSignal.category, "learning");
-    assert.equal(gameSignal.type, "ludens.learning.opportunity");
-    assert.equal(gameSignal.urgency, "critical");
-    assert.equal(gameSignal.handlingHint, "deliberate_wakeup");
-    assert.equal(gameSignal.sequence, 1);
-    assertFactOnly(gameSignal.summary);
-    assert.deepEqual(
-      (JSON.parse(gameSignal.summary) as { availableToolPackages?: string[] })
-        .availableToolPackages,
-      ["cognitive-learning", "skill-access", "reflex"]
-    );
+    const normalizer = source.normalizerFor("ses_1");
+    const cases = [
+      { severity: "severe", occurrences: 1, urgency: "critical", hint: "deliberate_wakeup" },
+      { severity: "severe", occurrences: 2, urgency: "critical", hint: "fast_wakeup" },
+      { severity: "severe", occurrences: 24, urgency: "critical", hint: "fast_wakeup" },
+      { severity: "notable", occurrences: 1, urgency: "high", hint: "fast_wakeup" },
+    ] as const;
+    for (const [index, { severity, occurrences, urgency, hint }] of cases.entries()) {
+      const label = `${severity} occurrence ${occurrences}`;
+      const opportunity = { ...first.opportunity, severity, occurrences };
+      assert.equal(source.emit({ ...first, opportunity }), true, label);
+      const signal = normalizer.normalize(raw[index]);
+      assert.ok(signal !== null && !Array.isArray(signal), label);
+      assert.equal(signal.source, LEARNING_EVENT_SOURCE_ID, label);
+      assert.equal(signal.sessionId, "ses_1", label);
+      assert.equal(signal.category, "learning", label);
+      assert.equal(signal.type, "ludens.learning.opportunity", label);
+      assert.equal(signal.urgency, urgency, label);
+      assert.equal(signal.handlingHint, hint, label);
+      assert.equal(signal.sequence, index + 1, label);
+      assertFactOnly(signal.summary);
+      assert.deepEqual(JSON.parse(signal.summary), {
+        opportunityId: first.opportunity.opportunityId,
+        kind: "setback",
+        key: "severe-key",
+        severity,
+        occurrences,
+        facts: { eventType: "player.died" },
+        evidenceRefs: [{ type: "event", eventId: "e-1" }],
+        relatedSkills: [],
+        availableToolPackages: ["cognitive-learning", "skill-access", "reflex"],
+      }, label);
+    }
 
     unsubscribe();
-    assert.equal(source.emit(wakeups[0]!), false);
+    assert.equal(source.emit(first), false);
     await source.source.subscribe(() => undefined);
-    const notable = structuredClone(wakeups[0]!);
-    (notable.opportunity as { severity: string }).severity = "notable";
-    assert.equal(source.emit(notable), true);
-    const notableSignal = source.normalizerFor("ses_1" as never).normalize({
-      deliverable: notable,
-    }) as { urgency: string; handlingHint: string } | null;
-    assert.equal(notableSignal?.urgency, "high");
-    assert.equal(notableSignal?.handlingHint, "fast_wakeup");
-    const noSequence = source.normalizerFor("ses_1" as never).normalize({
-      deliverable: notable,
-      sequence: "not-a-number",
-    }) as { sequence: number } | null;
-    assert.equal(noSequence?.sequence, 0);
+    assert.equal(source.emit(first), true);
+    for (const envelope of [{ deliverable: first }, { deliverable: first, sequence: "not-a-number" }]) {
+      const signal = normalizer.normalize(envelope);
+      assert.ok(signal !== null && !Array.isArray(signal));
+      assert.equal(signal.sequence, 0);
+    }
     const noListener = createLearningEventSource({ gameId: "gridworld" });
-    assert.equal(noListener.emit(wakeups[0]!), false);
+    assert.equal(noListener.emit(first), false);
     assert.equal(
       noListener.normalizerFor("ses_1" as never).normalize(null),
       null
