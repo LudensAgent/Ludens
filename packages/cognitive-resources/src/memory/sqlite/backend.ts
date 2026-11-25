@@ -817,8 +817,21 @@ export async function createSqliteMemoryBackend(
         parameters.push(goalId);
       }
       if (query.query.length > 0) {
-        clauses.push("instr(lower(content), lower(?)) > 0");
-        parameters.push(query.query);
+        const tokens = [
+          ...new Set(
+            query.query
+              .trim()
+              .toLowerCase()
+              .split(/\s+/)
+              .filter((token) => token.length > 0),
+          ),
+        ].slice(0, 8);
+        for (const token of tokens) {
+          clauses.push(
+            "(instr(lower(content), ?) > 0 OR instr(lower(category), ?) > 0)",
+          );
+          parameters.push(token, token);
+        }
       }
       if (query.cursor !== undefined) {
         const cursor = decodeCursor(query.cursor);

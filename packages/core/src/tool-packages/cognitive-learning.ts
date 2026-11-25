@@ -23,7 +23,7 @@ export function createCognitiveLearningToolPackages(): ToolPackageInput[] {
           "learning__review",
         ],
         quickGuide:
-          "cognitive__analyze takes operation (context|evaluate), explicit moduleIds, exact inputRefs, and an optional narrowing budget; it never runs unselected modules. learning__propose saves one candidate with resolved evidence and one target. learning__review takes the candidate's exact ref plus expectedProposalHash and accept|reject|defer; acceptance applies only that frozen target after the approval intent is persisted.",
+          "cognitive__analyze takes operation (context|evaluate), explicit moduleIds (such as ['economics'] for carried + remembered storage holdings or ['environment'] for observed facilities), inputRefs (pass [] to analyze live observed world state), and an optional narrowing budget; it never runs unselected modules. learning__propose saves one candidate with resolved evidence and one target. learning__review takes the candidate's exact ref plus expectedProposalHash and accept|reject|defer; acceptance applies only that frozen target after the approval intent is persisted.",
         documents: [
           {
             id: "analysis",

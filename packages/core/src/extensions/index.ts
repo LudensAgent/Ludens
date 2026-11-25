@@ -25,6 +25,7 @@ export * from "@ludens/core/extensions/blueprint-tools.ts";
 export * from "@ludens/core/extensions/blueprint-design.ts";
 export * from "@ludens/core/extensions/learning-evidence.ts";
 export * from "@ludens/core/extensions/learning-tools.ts";
+export * from "@ludens/core/extensions/memory-tools.ts";
 export * from "@ludens/core/extensions/capabilities.ts";
 export * from "@ludens/core/extensions/capability-provider.ts";
 export * from "@ludens/core/extensions/resource-tools.ts";

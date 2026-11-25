@@ -876,6 +876,7 @@ describe("createSessionRuntime", () => {
   it("preloads additionalPreloadedPackageIds on turn 1 and admits on-demand context/cognitive loads above 8k schema tokens", async () => {
     await withRuntime(async (input) => {
       const seenByCall: string[][] = [];
+      const toolResults: string[] = [];
       const contextStateMod = await import("@ludens/core/context-state");
       const workspaceStore = contextStateMod.createWorkingContextStore({
         persistence: contextStateMod.createInMemoryWorkingContextPersistence(),
@@ -939,6 +940,13 @@ describe("createSessionRuntime", () => {
           id: "fake",
           async generate(request) {
             seenByCall.push((request.tools ?? []).map((tool) => tool.name));
+            if (seenByCall.length === 2) {
+              for (const msg of request.messages) {
+                if (msg.role === "tool") {
+                  toolResults.push(`${msg.toolCallId}:${msg.content}`);
+                }
+              }
+            }
             if (seenByCall.length === 1) {
               return {
                 finishReason: "tool_calls",
@@ -974,15 +982,30 @@ describe("createSessionRuntime", () => {
           seenByCall[0]?.includes("extra__note"),
           `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`
         );
+        for (const preloadedTool of [
+          "memory__record",
+          "cognitive__analyze",
+        ]) {
+          assert.ok(
+            seenByCall[0]?.includes(preloadedTool),
+            `call 1 missing preloaded ${preloadedTool} in ${seenByCall[0]?.join(",")}`
+          );
+        }
+        assert.equal(
+          seenByCall[0]?.includes("learning__propose"),
+          false,
+          "learning__propose should stay on-demand in cognitive-learning"
+        );
         for (const toolName of [
           "context__workspace",
           "context__commit",
           "cognitive__analyze",
           "learning__propose",
+          "learning__review",
         ]) {
           assert.ok(
             seenByCall[1]?.includes(toolName),
-            `call 2 missing on-demand ${toolName} in ${seenByCall[1]?.join(",")}`
+            `call 2 missing on-demand ${toolName} in ${seenByCall[1]?.join(",")} | results=${toolResults.join(" ; ")}`
           );
         }
       } finally {

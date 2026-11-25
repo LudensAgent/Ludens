@@ -1,0 +1,346 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  DomainProviderError,
+  type ResourceScope,
+} from "@ludens/cognitive-resources/contracts";
+import type {
+  MemoryCallContext,
+  MemoryProvider,
+  MemoryWriteInput,
+  MemoryWriteResult,
+} from "@ludens/cognitive-resources/memory";
+import {
+  createMemoryTools,
+  MEMORY_TOOL_NAMES,
+} from "@ludens/core/extensions/memory-tools.ts";
+import type { ToolCallContext } from "@ludens/core/tools/types.ts";
+
+const AGENT_SCOPE: ResourceScope = { type: "agent", agentId: "agent-1" };
+const SESSION_SCOPE: ResourceScope = { type: "session", sessionId: "ses_1" };
+
+function context(overrides: Partial<ToolCallContext> = {}): ToolCallContext {
+  return {
+    sessionId: "ses_1",
+    turnId: "turn_1",
+    runId: "run_1",
+    toolCallId: "call_1",
+    signal: new AbortController().signal,
+    ...overrides,
+  };
+}
+
+function fakeMemoryProvider(
+  onStore?: (
+    input: MemoryWriteInput,
+    callContext: MemoryCallContext,
+  ) => Promise<MemoryWriteResult>,
+): {
+  readonly provider: MemoryProvider;
+  readonly writes: MemoryWriteInput[];
+  readonly contexts: MemoryCallContext[];
+} {
+  const writes: MemoryWriteInput[] = [];
+  const contexts: MemoryCallContext[] = [];
+  const provider: MemoryProvider = {
+    identity: {
+      providerId: "memory:test",
+      domain: "memory",
+      contractVersion: "0.2.0",
+      implementationVersion: "1.0.0",
+    },
+    async health() {
+      return { status: "healthy" };
+    },
+    async store(input, callContext) {
+      writes.push(input);
+      contexts.push(callContext);
+      if (onStore !== undefined) {
+        return onStore(input, callContext);
+      }
+      return {
+        ref: {
+          providerId: "memory:test",
+          resourceType: "memory",
+          resourceId: `mem_${writes.length}`,
+          revision: `rev_${writes.length}`,
+          contentHash: `sha256:hash_${writes.length}`,
+        },
+        recordedAt: input.occurredAt,
+      };
+    },
+    async read() {
+      return null;
+    },
+    async retrieve() {
+      return {
+        items: [],
+        diagnostics: {
+          completeness: "complete",
+          failedProviderIds: [],
+          notQueriedProviderIds: [],
+          truncated: false,
+          issues: [],
+        },
+      };
+    },
+  };
+  return { provider, writes, contexts };
+}
+
+describe("createMemoryTools (memory__record)", () => {
+  it("persists durable memory records with honest provenance separation and forwards trusted call context", async () => {
+    const { provider, writes, contexts } = fakeMemoryProvider();
+    const [tool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      actorId: "profile-1",
+      clock: () => 12_345,
+    });
+    assert.equal(tool?.name, MEMORY_TOOL_NAMES.record);
+    assert.equal(tool?.sideEffect, "external");
+
+    const cases = [
+      {
+        label: "fact claim uses agent_experience provenance",
+        args: {
+          kind: "experience",
+          claim: "fact",
+          category: "storage",
+          content: "North depot holds 12 alloy bars and 2 containers.",
+          confidence: "high",
+          relatedEntityIds: ["depot-north"],
+          relatedGoalIds: ["ws_1"],
+          idempotencyKey: "k-storage-1",
+        },
+        expectedProvenance: "agent_experience",
+        expectedConfidence: { kind: "qualitative", level: "high" },
+      },
+      {
+        label: "interpretation claim uses model_inference provenance",
+        args: {
+          kind: "semantic",
+          claim: "interpretation",
+          category: "economics",
+          content: "Deep shaft round trip costs ~2 tools and 16 torches per haul.",
+          confidence: "medium",
+        },
+        expectedProvenance: "model_inference",
+        expectedConfidence: { kind: "qualitative", level: "medium" },
+      },
+      {
+        label: "hypothesis with unknown confidence preserves uncertainty and anchored supersedes ref",
+        args: {
+          kind: "procedural",
+          claim: "hypothesis",
+          category: "route",
+          content: "South ridge may avoid water hazard.",
+          confidence: "unknown",
+          supersedes: {
+            providerId: "memory:test",
+            resourceType: "memory",
+            resourceId: "mem_1",
+            revision: "rev_1",
+          },
+        },
+        expectedProvenance: "model_inference",
+        expectedConfidence: { kind: "unknown" },
+      },
+    ] as const;
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const testCase = cases[i]!;
+      const callCtx = context();
+      const res = await tool!.handler(testCase.args as Record<string, unknown>, callCtx);
+      assert.equal(res.status, "completed", `${testCase.label}: ${res.content}`);
+      const parsed = JSON.parse(res.content) as {
+        ref: { resourceId: string; resourceType: string };
+        recordedAt: number;
+      };
+      assert.equal(parsed.ref.resourceId, `mem_${i + 1}`, testCase.label);
+      assert.equal(parsed.ref.resourceType, "memory", testCase.label);
+      assert.equal(parsed.recordedAt, 12_345, testCase.label);
+      const written = writes[i]!;
+      assert.deepEqual(written.scope, AGENT_SCOPE, testCase.label);
+      assert.equal(written.occurredAt, 12_345, testCase.label);
+      assert.equal(written.provenance.kind, testCase.expectedProvenance, testCase.label);
+      assert.equal(written.provenance.actorId, "profile-1", testCase.label);
+      assert.deepEqual(written.confidence, testCase.expectedConfidence, testCase.label);
+      assert.deepEqual(contexts[i]?.scope, AGENT_SCOPE, testCase.label);
+      assert.equal(contexts[i]?.actorId, "profile-1", testCase.label);
+      assert.equal(contexts[i]?.signal, callCtx.signal, testCase.label);
+    }
+    assert.equal(writes[2]?.supersedes?.resourceId, "mem_1");
+    assert.equal(writes[2]?.supersedes?.resourceType, "memory");
+    assert.equal(writes[0]?.idempotencyKey, "k-storage-1");
+  });
+
+  it("enforces session binding construction, rejects unknown/model-supplied trusted fields, invalid args, and cancellation", async () => {
+    const { provider, writes } = fakeMemoryProvider();
+
+    // Session-scoped provider must fail closed when sessionId is omitted or mismatched.
+    assert.throws(
+      () => createMemoryTools({ provider, scope: SESSION_SCOPE }),
+      /session/i,
+    );
+    assert.throws(
+      () =>
+        createMemoryTools({
+          provider,
+          scope: SESSION_SCOPE,
+          sessionId: "ses_wrong",
+        }),
+      /session/i,
+    );
+
+    const [sessionTool] = createMemoryTools({
+      provider,
+      scope: SESSION_SCOPE,
+      sessionId: "ses_1",
+      clock: () => 1_000,
+    });
+
+    const wrongSession = await sessionTool!.handler(
+      {
+        kind: "semantic",
+        claim: "fact",
+        category: "storage",
+        content: "Denied cross-session write",
+      },
+      context({ sessionId: "ses_other" }),
+    );
+    assert.equal(wrongSession.status, "failed");
+    assert.equal(wrongSession.metadata?.errorCode, "memory_access_denied");
+
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await sessionTool!.handler(
+      {
+        kind: "semantic",
+        claim: "fact",
+        category: "storage",
+        content: "Cancelled write",
+      },
+      context({ signal: controller.signal }),
+    );
+    assert.equal(aborted.status, "cancelled");
+
+    const invalidCases: Array<[string, Record<string, unknown>]> = [
+      ["model-supplied scope rejected", { kind: "semantic", claim: "fact", category: "a", content: "b", scope: { type: "global" } }],
+      ["model-supplied occurredAt rejected", { kind: "semantic", claim: "fact", category: "a", content: "b", occurredAt: 1 }],
+      ["model-supplied provenance rejected", { kind: "semantic", claim: "fact", category: "a", content: "b", provenance: { kind: "direct_observation", recordedAt: 1 } }],
+      ["invalid kind", { kind: "unknown", claim: "fact", category: "a", content: "b" }],
+      ["invalid claim", { kind: "semantic", claim: "guess", category: "a", content: "b" }],
+      ["non-string category", { kind: "semantic", claim: "fact", category: 123, content: "b" }],
+      ["blank category", { kind: "semantic", claim: "fact", category: "   ", content: "b" }],
+      ["non-string content", { kind: "semantic", claim: "fact", category: "a", content: null }],
+      ["blank content", { kind: "semantic", claim: "fact", category: "a", content: "  " }],
+      ["overlong content", { kind: "semantic", claim: "fact", category: "a", content: "x".repeat(1001) }],
+      ["invalid confidence", { kind: "semantic", claim: "fact", category: "a", content: "b", confidence: "certain" }],
+      ["non-array relatedEntityIds", { kind: "semantic", claim: "fact", category: "a", content: "b", relatedEntityIds: "e1" }],
+      ["too many relatedEntityIds", { kind: "semantic", claim: "fact", category: "a", content: "b", relatedEntityIds: ["1", "2", "3", "4", "5", "6", "7", "8", "9"] }],
+      [
+        "unanchored supersedes",
+        {
+          kind: "semantic",
+          claim: "fact",
+          category: "a",
+          content: "b",
+          supersedes: {
+            providerId: "memory:test",
+            resourceType: "memory",
+            resourceId: "mem_1",
+          },
+        },
+      ],
+      [
+        "wrong supersedes resourceType",
+        {
+          kind: "semantic",
+          claim: "fact",
+          category: "a",
+          content: "b",
+          supersedes: {
+            providerId: "memory:test",
+            resourceType: "memory-record",
+            resourceId: "mem_1",
+            revision: "r1",
+          },
+        },
+      ],
+    ];
+
+    for (const [label, args] of invalidCases) {
+      const res = await sessionTool!.handler(args, context());
+      assert.equal(res.status, "failed", label);
+      assert.equal(res.metadata?.errorCode, "invalid_arguments", label);
+    }
+    assert.equal(writes.length, 0);
+  });
+
+  it("propagates provider errors, deduplicated receipts, and response byte budget enforcement", async () => {
+    const { provider } = fakeMemoryProvider(async (input) => {
+      if (input.category === "boom") {
+        throw new DomainProviderError("storage_error", "sqlite busy", {
+          retryable: true,
+        });
+      }
+      return {
+        ref: {
+          providerId: "memory:test",
+          resourceType: "memory",
+          resourceId: "mem_dup",
+          revision: "rev_1",
+        },
+        recordedAt: 500,
+        deduplicated: true,
+      };
+    });
+    const [tool] = createMemoryTools({ provider, scope: AGENT_SCOPE, clock: () => 500 });
+
+    const dedup = await tool!.handler(
+      {
+        kind: "experience",
+        claim: "summary",
+        category: "economics",
+        content: "Already saved.",
+        idempotencyKey: "dup-1",
+      },
+      context(),
+    );
+    assert.equal(dedup.status, "completed");
+    assert.equal(JSON.parse(dedup.content).deduplicated, true);
+
+    const err = await tool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "boom",
+        content: "Trigger storage error.",
+      },
+      context(),
+    );
+    assert.equal(err.status, "failed");
+    assert.equal(err.metadata?.errorCode, "storage_error");
+    assert.equal(err.metadata?.retryable, true);
+
+    const [tinyTool] = createMemoryTools({
+      provider,
+      scope: AGENT_SCOPE,
+      clock: () => 500,
+      maxResponseBytes: 32,
+    });
+    const overBudget = await tinyTool!.handler(
+      {
+        kind: "experience",
+        claim: "fact",
+        category: "ok",
+        content: "Small input whose JSON ref exceeds 32 bytes.",
+      },
+      context(),
+    );
+    assert.equal(overBudget.status, "failed");
+    assert.equal(overBudget.metadata?.errorCode, "response_budget_exceeded");
+  });
+});

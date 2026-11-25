@@ -217,6 +217,15 @@ describe("createToolAccessPolicy", () => {
     });
     assert.deepEqual(allow, { allowed: true });
     assert.equal(DEFAULT_ALLOWED_TOOLS.includes(SCHEDULE_WAKEUP_TOOL_NAME), true);
+    assert.equal(DEFAULT_ALLOWED_TOOLS.includes("memory__record"), true);
+    assert.equal(DEFAULT_ALLOWED_TOOLS.includes("cognitive__analyze"), true);
+    assert.deepEqual(
+      await policy.check({
+        tool: { name: "memory__record" } as never,
+        context: {} as never,
+      }),
+      { allowed: true }
+    );
     assert.deepEqual(
       await policy.check({
         tool: { name: SCHEDULE_WAKEUP_TOOL_NAME } as never,

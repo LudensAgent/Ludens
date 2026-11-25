@@ -1276,11 +1276,28 @@ export async function createSessionRuntime(
     },
     documents: [],
   };
+  const memoryProviderId = cognition.memoryProvider.identity.providerId;
+  const memoryAccessPackage = {
+    manifest: {
+      id: "memory-access",
+      version: "1.0.0",
+      title: "Long-term memory recording and economic analysis",
+      description:
+        "Persist durable cross-session observations, lessons, storage notes, and economic/route cost-yield facts via memory__record, and run explicit economics/environment analysis via cognitive__analyze.",
+      tags: ["memory", "record", "economics", "storage", "lessons", "cognitive"],
+      toolNames: ["memory__record", "cognitive__analyze"],
+      quickGuide:
+        `Use memory__record to save durable cross-session facts or lessons (storage summaries, round-trip supply/durability costs, expedition yields, hazards, reusable routes) with honest kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis); recall past records via resource__query (provider ${memoryProviderId}). Before starting a distant or multi-step stage, you may inspect carried + remembered storage holdings via cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[]) and track supply budgets in context__workspace needs.`,
+      documents: [],
+    },
+    documents: [],
+  };
   const preloadedPackageIds = [
     ...new Set([
       "skill-access",
       "resource-access",
       "workspace-planning",
+      "memory-access",
       ...(input.additionalPreloadedPackageIds ?? []),
     ]),
   ];
@@ -1292,19 +1309,23 @@ export async function createSessionRuntime(
         ...createCognitiveLearningToolPackages(),
         createSkillToolPackage(),
         workspacePlanningPackage,
+        memoryAccessPackage,
         spatialBlueprintPackage,
         ...(input.additionalToolPackages ?? []),
       ],
-      // Preload baseline skill/resource packages plus lightweight caller-supplied
-      // packages while keeping fast (16k) and deliberate (64k) tool exposures
-      // identical for prompt-cache stability. Raise schema/guidance limits so
-      // on-demand system_tools__load of context-management, cognitive-learning,
-      // or reflex succeeds without hitting the 8k default cap.
+      // Preload baseline skill/resource/workspace/memory packages plus
+      // lightweight caller-supplied packages while keeping fast (16k) and
+      // deliberate (64k) tool exposures identical for prompt-cache stability.
+      // Raise active-package and schema/guidance limits so on-demand
+      // system_tools__load of context-management, cognitive-learning,
+      // spatial-blueprint, or reflex succeeds without hitting default caps.
       preloadedPackageIds,
       limits: {
-        maxGuidanceTokens: 2_800,
-        maxQuickGuideChars: 6_000,
-        maxSchemaTokens: 32_000,
+        maxVisibleTools: 48,
+        maxActivePackages: 12,
+        maxGuidanceTokens: 4_000,
+        maxQuickGuideChars: 10_000,
+        maxSchemaTokens: 48_000,
       },
       residentToolNames: [
         "skill__execute",
