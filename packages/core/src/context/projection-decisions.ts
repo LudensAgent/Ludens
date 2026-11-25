@@ -4,7 +4,7 @@ import type {
 } from "@ludens/core/context/types.ts";
 
 /** Bounded first-seen projection decisions kept per Session composition. */
-export const DEFAULT_MAX_PROJECTION_DECISIONS = 256;
+export const DEFAULT_MAX_PROJECTION_DECISIONS = 1024;
 
 /**
  * A least-recently-used decision store. Reading a decision promotes it, so an

@@ -241,7 +241,7 @@ function signal(input: {
   readonly createdAt: number;
 }): ContextSignal {
   return {
-    id: `session:${input.sessionKey}:${input.kind}:${input.createdAt}`,
+    id: `session:${input.sessionKey}:${input.kind}`,
     kind: "event",
     source: input.source,
     summary: input.summary,
@@ -333,6 +333,18 @@ export function createSessionDriver(
     pruneRuns(state, now);
     state.runTimestamps.push(now);
     const serviceSignals = port.drainSignals();
+    const latestById = new Map<string, ContextSignal>();
+    // Equal timestamps favor current Run input, then fresh service signals.
+    for (const candidate of [
+      ...state.pendingSignals,
+      ...serviceSignals,
+      ...(input.signals ?? []),
+    ]) {
+      const previous = latestById.get(candidate.id);
+      if (previous === undefined || candidate.createdAt >= previous.createdAt) {
+        latestById.set(candidate.id, candidate);
+      }
+    }
     const seqAtStart = state.wakeupChangeSeq;
     const task = (async () => {
       let result: Awaited<ReturnType<typeof port.runtime.run>>;
@@ -340,11 +352,7 @@ export function createSessionDriver(
       try {
         result = await port.runtime.run({
           ...input,
-          signals: [
-            ...(input.signals ?? []),
-            ...state.pendingSignals,
-            ...serviceSignals,
-          ],
+          signals: [...latestById.values()],
         });
         state.pendingSignals.length = 0;
         state.lastError = null;

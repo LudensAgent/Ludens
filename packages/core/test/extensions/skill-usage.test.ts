@@ -265,6 +265,56 @@ test("activeSkillHandlesSignal renders readable names, skips read contracts, and
   });
 });
 
+test("active skill summaries stay stable across resolutions and retain recently used skills", () => {
+  const cases = [
+    {
+      scopeTag: undefined,
+      limit: undefined,
+      expected: "- skill7; skill6; skill5; skill4; skill3; skill1",
+    },
+    {
+      scopeTag: "f00d",
+      limit: 10,
+      expected: "- skill11; skill10; skill9; skill8; skill7; skill6; skill5; skill4; skill3; skill1",
+    },
+  ];
+  for (const { scopeTag, limit, expected } of cases) {
+    const handles = createToolHandleStore({ scopeTag });
+    const count = limit ?? 6;
+    const projected = Array.from({ length: count }, (_, index) =>
+      handles.projectSkillRef(ref(`skill${index + 1}`, `hash-${index + 1}`)),
+    );
+    const summary = () =>
+      activeSkillHandlesSignal(handles, 1_000, [], limit)?.summary;
+    const before = summary();
+    assert.ok(before, `initial summary for ${count} skills`);
+    for (const handle of [projected[2], projected[4], projected[0]]) {
+      assert.ok(handles.resolveSkillRef(handle), `resolve ${handle}`);
+      assert.equal(summary(), before, `summary after resolving ${handle}`);
+    }
+
+    handles.projectSkillRef(ref(`skill${count + 1}`, "hash-new"));
+    assert.deepEqual(
+      summary()?.split("\n").slice(1),
+      [expected],
+      `of ${count + 1} skills, keep the refreshed skill1 and drop skill2`,
+    );
+  }
+});
+
+test("active skill summaries keep unnumbered handles in order after numbered handles", () => {
+  const handles = {
+    ...createToolHandleStore(),
+    recentSkillMappings: () => [
+      { skillHandle: "custom", skillRef: ref("survey", "hash-a") },
+      { skillHandle: "sk_2", skillRef: ref("observe", "hash-b") },
+      { skillHandle: "alias", skillRef: ref("map", "hash-c") },
+    ],
+  };
+  const signal = activeSkillHandlesSignal(handles, 1_000);
+  assert.deepEqual(signal?.summary.split("\n").slice(1), ["- observe; survey; map"]);
+});
+
 test("disclosed signatures stay with their exact live handles and fit the recall limit", () => {
   const handles = createToolHandleStore({ maxEntriesPerKind: 2 });
   const first = ref("sample", "hash-a");

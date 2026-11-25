@@ -750,6 +750,22 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         }
       }
 
+      // A valid split can still exceed this call's budget. Keep it available
+      // for later calls, including when the Epoch opened with empty history.
+      const canReplaceMidRunAnchor =
+        anchorSplitAt === undefined &&
+        !isCall1OfRun &&
+        !hasPriorSameRunMessage &&
+        cachedEpoch !== undefined;
+      const isMidRunEpochReset =
+        canReplaceMidRunAnchor &&
+        (cachedEpoch.activeContextVersion !== active.version ||
+          cachedEpoch.anchorFirstHistoryId !== selection.history[0]?.id);
+      const isMidRunAnchorRetry =
+        canReplaceMidRunAnchor &&
+        cachedEpoch.originRunId === input.runId &&
+        cachedEpoch.anchorAfterMessageId === selection.history.at(-1)?.id;
+
       const assembled = assembleContext(
         {
           sessionId,
@@ -1103,7 +1119,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
             : cachedEpoch,
           MAX_TRACKED_EPOCH_ANCHORS
         );
-      } else if (isCall1OfRun) {
+      } else if (isCall1OfRun || isMidRunEpochReset || isMidRunAnchorRetry) {
         if (assembled.tailSnapshot !== undefined) {
           rememberBounded(
             epochAnchors,
