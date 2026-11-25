@@ -20,6 +20,10 @@ import type {
 } from "@ludens/cognitive-resources/knowledge";
 import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
 import type { MemoryProvider } from "@ludens/cognitive-resources/memory";
+import {
+  createHindsightMemoryProvider,
+  type HindsightRecallBudget,
+} from "@ludens/cognitive-resources/memory-hindsight";
 import { createSqliteMemoryProvider } from "@ludens/cognitive-resources/memory-sqlite";
 import type {
   WorldFreshnessPolicy,
@@ -75,6 +79,29 @@ export type MemoryPartitionScope =
 /** Session reads plus the explicit ingestion surface used by F2. */
 export type KnowledgeStore = KnowledgeProvider & KnowledgeIngestionProvider;
 
+export interface HindsightStoresConfig {
+  readonly baseUrl: string;
+  readonly budget?: HindsightRecallBudget;
+  readonly timeoutMs?: number;
+  readonly cacheTtlMs?: number;
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+export function hindsightBankIdForScope(scope: MemoryPartitionScope): string {
+  const tuple =
+    scope.kind === "world"
+      ? `world\u0000${scope.profileId}\u0000${scope.worldKey}`
+      : `shared\u0000${scope.profileId}`;
+  const hash = createHash("sha256").update(tuple, "utf8").digest("hex").slice(0, 12);
+  const labelRaw =
+    scope.kind === "world"
+      ? `ludens-w-${scope.profileId}-${scope.worldKey}`
+      : `ludens-s-${scope.profileId}`;
+  const sanitized = labelRaw.replace(/[^A-Za-z0-9._-]/g, "_");
+  const maxPrefix = 128 - hash.length - 1;
+  return `${sanitized.slice(0, maxPrefix)}-${hash}`;
+}
+
 export interface DeploymentStoresConfig {
   readonly dataDir: string;
   /**
@@ -85,6 +112,11 @@ export interface DeploymentStoresConfig {
   readonly memoryProvider?: (
     scope: MemoryPartitionScope
   ) => MemoryProvider | Promise<MemoryProvider>;
+  /**
+   * Optional pure Hindsight HTTP memory backend configuration. Used when
+   * `memoryProvider` is not explicitly injected.
+   */
+  readonly hindsight?: HindsightStoresConfig;
   /** Optional replacement backend. Default: <dataDir>/deployment/knowledge.sqlite. */
   readonly knowledgeProvider?: () =>
     | KnowledgeStore
@@ -560,6 +592,26 @@ export async function createDeploymentStores(
             const provider = await config.memoryProvider(scope);
             providerIdentity(provider, "memory");
             return { provider, owned: false } as const;
+          }
+          if (config.hindsight !== undefined) {
+            const provider = createHindsightMemoryProvider({
+              baseUrl: config.hindsight.baseUrl,
+              bankId: hindsightBankIdForScope(scope),
+              ...(config.hindsight.budget === undefined
+                ? {}
+                : { budget: config.hindsight.budget }),
+              ...(config.hindsight.timeoutMs === undefined
+                ? {}
+                : { timeoutMs: config.hindsight.timeoutMs }),
+              ...(config.hindsight.cacheTtlMs === undefined
+                ? {}
+                : { cacheTtlMs: config.hindsight.cacheTtlMs }),
+              ...(config.hindsight.fetch === undefined
+                ? {}
+                : { fetch: config.hindsight.fetch }),
+              clock,
+            });
+            return { provider, owned: true } as const;
           }
           const provider = await createSqliteMemoryProvider({ filePath });
           return { provider, owned: true } as const;

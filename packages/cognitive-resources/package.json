@@ -9,6 +9,7 @@
     "./contracts/*": "./src/contracts/*.ts",
     "./memory": "./src/memory/index.ts",
     "./memory-sqlite": "./src/memory/sqlite/index.ts",
+    "./memory-hindsight": "./src/memory/hindsight/index.ts",
     "./memory/*": "./src/memory/*.ts",
     "./knowledge": "./src/knowledge/index.ts",
     "./knowledge-sqlite": "./src/knowledge/sqlite/index.ts",

@@ -13,7 +13,10 @@ import type {
   KnowledgeStore,
   MemoryPartitionScope,
 } from "@ludens/composition/stores";
-import { createDeploymentStores } from "@ludens/composition/stores";
+import {
+  createDeploymentStores,
+  hindsightBankIdForScope,
+} from "@ludens/composition/stores";
 
 async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-stores-"));
@@ -693,6 +696,66 @@ describe("createDeploymentStores", () => {
       rejectFactory(new Error("late failure"));
       await assert.rejects(pending, /late failure/);
       await closing;
+    });
+  });
+
+  it("constructs owned Hindsight memory providers per partition with collision-safe bank ids", async () => {
+    const worldBank = hindsightBankIdForScope({
+      kind: "world",
+      profileId: "curio-test-01",
+      worldKey: "curio-test-02",
+    });
+    const sharedBank = hindsightBankIdForScope({
+      kind: "shared",
+      profileId: "curio-test-01",
+    });
+    assert.match(worldBank, /^ludens-w-curio-test-01-curio-test-02-[0-9a-f]{12}$/);
+    assert.match(sharedBank, /^ludens-s-curio-test-01-[0-9a-f]{12}$/);
+
+    // Negative collision tests: world vs shared and hyphen boundary ambiguity must never collide.
+    assert.notEqual(
+      hindsightBankIdForScope({ kind: "shared", profileId: "alice" }),
+      hindsightBankIdForScope({ kind: "world", profileId: "alice", worldKey: "shared" })
+    );
+    assert.notEqual(
+      hindsightBankIdForScope({ kind: "world", profileId: "a-b", worldKey: "c" }),
+      hindsightBankIdForScope({ kind: "world", profileId: "a", worldKey: "b-c" })
+    );
+    const sanitized = hindsightBankIdForScope({
+      kind: "world",
+      profileId: "p/1",
+      worldKey: "w:2",
+    });
+    assert.match(sanitized, /^ludens-w-p_1-w_2-[0-9a-f]{12}$/);
+
+    await withTempDir(async (dir) => {
+      const seenUrls: string[] = [];
+      const mockFetch: typeof globalThis.fetch = async (input) => {
+        seenUrls.push(typeof input === "string" ? input : input.toString());
+        return new Response(JSON.stringify({ status: "healthy" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+      const stores = await createDeploymentStores({
+        dataDir: dir,
+        hindsight: {
+          baseUrl: "http://192.168.50.2:8888",
+          budget: "low",
+          fetch: mockFetch,
+        },
+      });
+      const provider = await stores.getMemoryProvider({
+        kind: "world",
+        profileId: "curio-test-01",
+        worldKey: "curio-test-02",
+      });
+      assert.equal(provider.identity.providerId, "memory:hindsight");
+      assert.deepEqual(await provider.health(), { status: "healthy" });
+      assert.equal(seenUrls[0], "http://192.168.50.2:8888/health");
+      await assert.rejects(() => access(join(dir, "profiles")));
+      await stores.close();
+      assert.equal((await provider.health()).status, "unavailable");
     });
   });
 });

@@ -703,6 +703,61 @@ describe("SessionService", () => {
     });
   });
 
+  it("skips automatic memory recall on fast Runs while retaining it on deliberate Runs", async () => {
+    let retrieveCalls = 0;
+    const countingMemory = {
+      identity: {
+        providerId: "memory:counting",
+        domain: "memory" as const,
+        contractVersion: CONTRACT_VERSION,
+        implementationVersion: "1",
+      },
+      async health() {
+        return { status: "healthy" as const };
+      },
+      async store() {
+        throw new Error("unused");
+      },
+      async read() {
+        return null;
+      },
+      async retrieve() {
+        retrieveCalls += 1;
+        return {
+          items: [],
+          diagnostics: {
+            completeness: "complete" as const,
+            failedProviderIds: [],
+            notQueriedProviderIds: [],
+            truncated: false,
+            issues: [],
+          },
+        };
+      },
+    };
+    await fixture({
+      memoryProvider: () => countingMemory,
+    }).then(async (fx) => {
+      try {
+        await createAndStart(fx);
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port !== null);
+        // Fast trigger (idle_heartbeat) must NOT invoke automatic memory recall.
+        await port.runtime.run({
+          trigger: { type: "scheduled", reason: "idle_heartbeat" },
+        });
+        assert.equal(retrieveCalls, 0);
+        // Deliberate trigger (user_input) retains automatic memory recall.
+        await port.runtime.run({
+          trigger: { type: "user_input", content: "plan next stage" },
+        });
+        assert.equal(retrieveCalls, 1);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  });
+
   it("carries over open project and stage workspaces across a stopped Session restart", async () => {
     await fixture().then(async (fx) => {
       try {

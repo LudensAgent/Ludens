@@ -578,6 +578,13 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
       maxInputTokens: 24_000,
     },
   },
+  // Disable automatic memory recall on high-frequency fast Runs so remote
+  // memory backends (e.g. Hindsight) never add multi-second latency to every
+  // routine turn; deliberate Runs keep auto-retrieval and the Agent can query
+  // memory on demand via resource__query at any time.
+  retrievalPlan: {
+    sources: [],
+  },
 };
 
 function mergeTemplate(

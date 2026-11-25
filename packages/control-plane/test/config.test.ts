@@ -234,7 +234,93 @@ describe("control-plane configuration", () => {
       name: "empty world generation",
       input: { ...DATA, worldGeneration: "  " },
     },
+    {
+      name: "invalid memoryBackend",
+      input: { ...DATA, memoryBackend: "redis" },
+    },
+    {
+      name: "hindsight backend without hindsightUrl",
+      input: { ...DATA, memoryBackend: "hindsight" },
+    },
+    {
+      name: "hindsightUrl malformed",
+      input: { ...DATA, memoryBackend: "hindsight", hindsightUrl: "not-a-url" },
+    },
+    {
+      name: "hindsightUrl with non-http protocol",
+      input: { ...DATA, memoryBackend: "hindsight", hindsightUrl: "ftp://192.168.50.2:8888" },
+    },
+    {
+      name: "hindsightUrl with query parameters",
+      input: { ...DATA, memoryBackend: "hindsight", hindsightUrl: "http://192.168.50.2:8888?a=1" },
+    },
+    {
+      name: "hindsightUrl with fragment",
+      input: { ...DATA, memoryBackend: "hindsight", hindsightUrl: "http://192.168.50.2:8888#section" },
+    },
+    {
+      name: "hindsightUrl with credentials",
+      input: { ...DATA, memoryBackend: "hindsight", hindsightUrl: "http://u:p@192.168.50.2:8888" },
+    },
+    {
+      name: "invalid hindsightBudget",
+      input: { ...DATA, hindsightBudget: "ultra" },
+    },
+    {
+      name: "hindsightTimeoutMs below minimum",
+      input: { ...DATA, hindsightTimeoutMs: 100 },
+    },
+    {
+      name: "hindsightCacheTtlMs above maximum",
+      input: { ...DATA, hindsightCacheTtlMs: 900_000 },
+    },
   ];
+
+  it("loads pure Hindsight memory configuration from file, env, and explicit overrides with precedence", async () => {
+    const defaults = await loadControlPlaneConfig({ ...DATA, env: {} });
+    assert.equal(defaults.config.memoryBackend, "sqlite");
+    assert.equal(defaults.config.hindsightUrl, undefined);
+    assert.equal(defaults.config.hindsightBudget, "low");
+    assert.equal(defaults.config.hindsightTimeoutMs, 15_000);
+    assert.equal(defaults.config.hindsightCacheTtlMs, 90_000);
+
+    const fileJson = JSON.stringify({
+      memoryBackend: "hindsight",
+      hindsightUrl: "http://192.168.50.2:8888/",
+      hindsightBudget: "high",
+      hindsightTimeoutMs: 25_000,
+      hindsightCacheTtlMs: 30_000,
+    });
+    const fromFile = await loadControlPlaneConfig({
+      ...DATA,
+      env: {},
+      readFile: async () => fileJson,
+    });
+    assert.equal(fromFile.config.memoryBackend, "hindsight");
+    assert.equal(fromFile.config.hindsightUrl, "http://192.168.50.2:8888");
+    assert.equal(fromFile.config.hindsightBudget, "high");
+    assert.equal(fromFile.config.hindsightTimeoutMs, 25_000);
+    assert.equal(fromFile.config.hindsightCacheTtlMs, 30_000);
+
+    // Env overrides file; explicit overrides env.
+    const fromEnvAndExplicit = await loadControlPlaneConfig({
+      ...DATA,
+      hindsightBudget: "low",
+      env: {
+        LUDENS_MEMORY_BACKEND: "hindsight",
+        LUDENS_HINDSIGHT_URL: "http://10.0.0.2:8888/",
+        LUDENS_HINDSIGHT_BUDGET: "mid",
+        LUDENS_HINDSIGHT_TIMEOUT_MS: "20000",
+        LUDENS_HINDSIGHT_CACHE_TTL_MS: "120000",
+      },
+      readFile: async () => fileJson,
+    });
+    assert.equal(fromEnvAndExplicit.config.memoryBackend, "hindsight");
+    assert.equal(fromEnvAndExplicit.config.hindsightUrl, "http://10.0.0.2:8888");
+    assert.equal(fromEnvAndExplicit.config.hindsightBudget, "low");
+    assert.equal(fromEnvAndExplicit.config.hindsightTimeoutMs, 20_000);
+    assert.equal(fromEnvAndExplicit.config.hindsightCacheTtlMs, 120_000);
+  });
 
   it("rejects invalid configuration", async () => {
     for (const entry of invalidCases) {

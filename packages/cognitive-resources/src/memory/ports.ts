@@ -13,9 +13,10 @@
  * or Not Needed until a real consumer exists. Memory formation is explicit
  * through `store`; there is no automatic log/observation ingestion.
  *
- * Ports do not accept an `AbortSignal`: the composing provider checks
- * cancellation before and between port calls, preserving the public
- * cancellation contract without threading signals through storage code.
+ * Ports accept an optional `AbortSignal` so remote backends (such as HTTP
+ * providers) can abort in-flight requests immediately when a Run is cancelled,
+ * while local backends may ignore it because the composing provider also checks
+ * cancellation before and after port calls.
  */
 
 import type { ProviderHealth } from "@ludens/cognitive-resources/contracts/provider";
@@ -42,6 +43,7 @@ export interface MemoryStore {
   write(
     input: MemoryWriteInput,
     scope: ResourceScope,
+    signal?: AbortSignal,
   ): Promise<MemoryWriteResult>;
 
   /**
@@ -51,6 +53,7 @@ export interface MemoryStore {
   read(
     ref: MemoryExactRef,
     scope: ResourceScope,
+    signal?: AbortSignal,
   ): Promise<MemoryRecordLookup>;
 }
 
@@ -59,6 +62,7 @@ export interface MemoryRetriever {
   retrieve(
     query: MemoryQuery,
     scope: ResourceScope,
+    signal?: AbortSignal,
   ): Promise<MemoryQueryResult>;
 }
 

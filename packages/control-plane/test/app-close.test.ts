@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +9,10 @@ import { describe, it } from "node:test";
 import { createGridworldAdapterModule } from "@ludens/gridworld-adapter";
 import type { GameAdapterModule } from "@ludens/composition/adapter-module";
 import { createControlPlaneApp } from "@ludens/control-plane/app";
-import { loadControlPlaneConfig } from "@ludens/control-plane/config";
+import {
+  ControlPlaneConfigError,
+  loadControlPlaneConfig,
+} from "@ludens/control-plane/config";
 import {
   createSessionStateStore,
   type SessionStateRecord,
@@ -114,6 +119,114 @@ describe("control-plane app close", () => {
         stat(join(dataDir, "deployment", "registry.json.lock"))
       );
     } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when memoryBackend is hindsight without a non-empty hindsightUrl", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-app-hindsight-err-"));
+    try {
+      const { config: base } = await loadControlPlaneConfig({
+        dataDir,
+        port: 0,
+        readFile: async () => null,
+      });
+      for (const badUrl of [undefined, "", "   "]) {
+        await assert.rejects(
+          () =>
+            createControlPlaneApp({
+              config: {
+                ...base,
+                memoryBackend: "hindsight",
+                ...(badUrl === undefined ? {} : { hindsightUrl: badUrl }),
+              },
+              modules: [createGridworldAdapterModule()],
+            }),
+          (error: unknown) => error instanceof ControlPlaneConfigError
+        );
+      }
+      await assert.rejects(() =>
+        stat(join(dataDir, "deployment", "registry.json.lock"))
+      );
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires pure Hindsight memory config end-to-end without creating SQLite memory files", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "ludens-app-hindsight-ok-"));
+    const requests: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly body?: Record<string, unknown>;
+    }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed =
+          raw.length > 0 ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+        requests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "/",
+          ...(parsed === undefined ? {} : { body: parsed }),
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/health") {
+          res.end(JSON.stringify({ status: "healthy" }));
+          return;
+        }
+        if (req.url?.endsWith("/memories/recall")) {
+          res.end(JSON.stringify({ results: [] }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve())
+    );
+    const { port } = server.address() as AddressInfo;
+    try {
+      const { config } = await loadControlPlaneConfig({
+        dataDir,
+        port: 0,
+        memoryBackend: "hindsight",
+        hindsightUrl: `http://127.0.0.1:${port}`,
+        hindsightBudget: "mid",
+        hindsightTimeoutMs: 5_000,
+        hindsightCacheTtlMs: 30_000,
+        readFile: async () => null,
+      });
+      const app = await createControlPlaneApp({
+        config,
+        modules: [createGridworldAdapterModule()],
+      });
+      try {
+        const provider = await app.stores.getMemoryProvider({
+          kind: "world",
+          profileId: "curio-test-01",
+          worldKey: "curio-test-02",
+        });
+        assert.equal(provider.identity.providerId, "memory:hindsight");
+        assert.deepEqual(await provider.health(), { status: "healthy" });
+        const scope = { type: "agent", agentId: "curio-test-01" } as const;
+        await provider.retrieve({ query: "iron", scope }, { scope });
+        await provider.retrieve({ query: "iron", scope }, { scope });
+        const recallCalls = requests.filter((r) =>
+          r.url.endsWith("/memories/recall")
+        );
+        // Second identical query is served from the 30s TTL cache.
+        assert.equal(recallCalls.length, 1);
+        assert.equal(recallCalls[0]?.body?.budget, "mid");
+        // Pure Hindsight creates zero local SQLite memory files.
+        await assert.rejects(() => stat(join(dataDir, "profiles")));
+      } finally {
+        await app.close();
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
       await rm(dataDir, { recursive: true, force: true });
     }
   });
