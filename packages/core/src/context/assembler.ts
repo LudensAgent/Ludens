@@ -249,7 +249,7 @@ const TAIL_OPENING =
   "This is the runtime state snapshot for this Model Call. It is not part of the conversation history.";
 const DELTA_TAIL_OPENING =
   "<runtime_context>\n" +
-  "Updated runtime context for this Model Call (supersedes matching [id] entries in the Run-start <runtime_context> above; unchanged Run-start entries remain in effect. Not part of the conversation history.)";
+  "Updated runtime context for this Model Call (supersedes matching [id] entries in the Run-start <runtime_context> above; entries marked cleared are no longer active; unchanged Run-start entries remain in effect. Not part of the conversation history.)";
 const TAIL_CLOSING = "</runtime_context>";
 
 function isUntrustedEntry(entry: ContextEntry): boolean {
@@ -451,45 +451,81 @@ export function assembleContext(
     input.runAnchor !== undefined &&
     [...input.runAnchor.entriesById.entries()].every(([entryId, anchored]) => {
       const current = currentEntriesById.get(entryId);
-      return current !== undefined && current.untrusted === anchored.untrusted;
+      return current === undefined || current.untrusted === anchored.untrusted;
     });
 
+  let mergedTailContent: string | undefined;
+  const getMergedTailContent = (): string => {
+    if (mergedTailContent === undefined) {
+      mergedTailContent = renderTailFromSnapshots(orderedSnapshots, TAIL_OPENING);
+    }
+    return mergedTailContent;
+  };
+
   if (useRunAnchor && input.runAnchor !== undefined) {
-    const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
-    const deltaSnapshots = dynamicEntries.flatMap((entry) => {
+    const clearedSnapshots = [...input.runAnchor.entriesById.entries()].flatMap(
+      ([entryId, anchored]) => {
+        if (currentEntriesById.has(entryId)) {
+          return [];
+        }
+        const bracketEnd = anchored.rendered.indexOf("]");
+        const header =
+          anchored.rendered.startsWith("[") && bracketEnd > 1
+            ? anchored.rendered.slice(0, bracketEnd + 1)
+            : `[${isOpaqueMachineToken(entryId) ? "entry" : entryId}]`;
+        return [
+          {
+            untrusted: anchored.untrusted,
+            rendered: `${header} (cleared — no longer active in this Model Call)`,
+          },
+        ];
+      }
+    );
+    const changedSnapshots = dynamicEntries.flatMap((entry) => {
       const current = currentEntriesById.get(entry.id)!;
       const anchored = input.runAnchor!.entriesById.get(entry.id);
       return anchored?.rendered === current.rendered ? [] : [current];
     });
+    const deltaSnapshots = [...clearedSnapshots, ...changedSnapshots];
     const deltaContent = renderTailFromSnapshots(
       deltaSnapshots,
       DELTA_TAIL_OPENING
     );
-    const deltaCandidate =
-      deltaContent.length === 0
-        ? undefined
-        : syntheticMessage(deltaContent, "user");
-    const splitDynamicTokens =
-      input.estimator.estimateMessage(anchorCandidate) +
-      (deltaCandidate === undefined
-        ? 0
-        : input.estimator.estimateMessage(deltaCandidate));
-    if (nonDynamicTokens + splitDynamicTokens <= maxInputTokens) {
-      runAnchorMessage = anchorCandidate;
-      tailMessage = deltaCandidate;
-    } else {
-      // Fall back to a single merged tail if anchor + delta would exceed the
-      // input budget when a merged snapshot can still fit.
-      seenIds.delete(anchorCandidate.id);
-      if (deltaCandidate !== undefined) {
-        seenIds.delete(deltaCandidate.id);
+    const tombstonesWorthPinning =
+      clearedSnapshots.length === 0 ||
+      (orderedSnapshots.length > 0 &&
+        deltaContent.length < getMergedTailContent().length);
+
+    if (tombstonesWorthPinning) {
+      const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
+      const deltaCandidate =
+        deltaContent.length === 0
+          ? undefined
+          : syntheticMessage(deltaContent, "user");
+      const splitDynamicTokens =
+        input.estimator.estimateMessage(anchorCandidate) +
+        (deltaCandidate === undefined
+          ? 0
+          : input.estimator.estimateMessage(deltaCandidate));
+      if (nonDynamicTokens + splitDynamicTokens <= maxInputTokens) {
+        runAnchorMessage = anchorCandidate;
+        tailMessage = deltaCandidate;
+      } else {
+        // Fall back to a single merged tail if anchor + delta would exceed the
+        // input budget when a merged snapshot can still fit.
+        seenIds.delete(anchorCandidate.id);
+        if (deltaCandidate !== undefined) {
+          seenIds.delete(deltaCandidate.id);
+        }
+        useRunAnchor = false;
       }
+    } else {
       useRunAnchor = false;
     }
   }
 
   if (!useRunAnchor) {
-    const tailContent = renderTailFromSnapshots(orderedSnapshots, TAIL_OPENING);
+    const tailContent = getMergedTailContent();
     if (tailContent.length > 0) {
       tailMessage = syntheticMessage(tailContent, "user");
       if (input.runAnchor === undefined) {

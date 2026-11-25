@@ -1594,8 +1594,9 @@ export function createSessionService(
           // separate read merely to see them.
           projection: {
             minProjectedChars: 8_192,
-            boundaryMinProjectedChars: 2_400,
-            boundaryKeepRecentMessages: 8,
+            boundaryMinProjectedChars: 1_000,
+            boundaryKeepRecentMessages: 12,
+            maxEntries: 128,
           },
         },
         packages: options.lifecycle,
