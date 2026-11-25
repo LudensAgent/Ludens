@@ -645,6 +645,12 @@ async function readStorageAssetCounts(
   return undefined;
 }
 
+const UNATTRIBUTABLE_PROPERTY_NAMES = new Set([
+  "summary", "time_of_day", "velocity", "position", "eye_position",
+  "yaw", "pitch", "on_ground", "held_item", "empty_slots",
+  "in_water", "underwater", "in_lava", "on_fire", "is_sneaking", "is_sprinting", "air", "oxygen",
+]);
+
 function isAttributableWorldAssertion(
   subject: unknown,
   property: unknown
@@ -666,13 +672,12 @@ function isAttributableWorldAssertion(
   if (isRecord(property) && typeof property.name === "string") {
     const name = property.name;
     if (
-      name === "summary" ||
-      name.endsWith(".summary") ||
+      UNATTRIBUTABLE_PROPERTY_NAMES.has(name.slice(name.lastIndexOf(".") + 1)) ||
       name.endsWith("_summary") ||
       name === "entities.count" ||
       name.endsWith(".entities.count") ||
-      name === "time_of_day" ||
-      name.endsWith(".time_of_day")
+      name.startsWith("slot.") ||
+      name.includes(".slot.")
     ) {
       return false;
     }

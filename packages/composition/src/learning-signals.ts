@@ -170,11 +170,11 @@ const KIND_PRIORITY: Readonly<Record<LearningSignalKind, number>> = {
   untried_candidate: 0,
   repeated_success_sequence: 0,
   agent_flagged: 0,
-  effect_reverted: 1,
+  effect_reverted: NOISY_ALARM_TIER,
   catalog_hygiene: 1,
   setback: 1,
   skill_underperforming: NOISY_ALARM_TIER,
-  skill_thrash: 1,
+  skill_thrash: NOISY_ALARM_TIER,
   recurring_failure: NOISY_ALARM_TIER,
 };
 
@@ -185,11 +185,17 @@ function primarySkillKey(opportunity: LearningOpportunity): string | null {
 
 function compareReadyOpportunities(
   left: LearningOpportunity,
-  right: LearningOpportunity
+  right: LearningOpportunity,
+  withinSuccessSequences = false
 ): number {
   const tierDiff = KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind];
   if (tierDiff !== 0) {
     return tierDiff;
+  }
+  if (withinSuccessSequences) {
+    const batchDiff = Number(left.facts.pattern === "single_skill_batch") -
+      Number(right.facts.pattern === "single_skill_batch");
+    if (batchDiff !== 0) return batchDiff;
   }
   const freshDiff =
     (left.deliveryCount > 0 ? 1 : 0) - (right.deliveryCount > 0 ? 1 : 0);
@@ -1343,10 +1349,17 @@ export function createLearningSignalHub(
       mode === "wakeup"
         ? opportunity.severity === "severe" || escalates(opportunity)
         : opportunity.severity !== "severe" && !escalates(opportunity);
-    const ready = [...state.opportunities.values()]
+    const byDelivery = [...state.opportunities.values()]
       .filter((opportunity) => isReady(opportunity, onlineAt, wallAt))
       .filter(targets)
       .sort(compareReadyOpportunities);
+    // Reorder only the slots held by success sequences so other kinds retain their delivery order.
+    const sequences = byDelivery.filter(entry => entry.kind === "repeated_success_sequence")
+      .sort((left, right) => compareReadyOpportunities(left, right, true));
+    let sequenceIndex = 0;
+    const ready = byDelivery.map(entry =>
+      entry.kind === "repeated_success_sequence" ? sequences[sequenceIndex++]! : entry
+    );
     if (mode === "wakeup") {
       return ready;
     }

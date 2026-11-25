@@ -4597,8 +4597,22 @@ describe("SessionService", () => {
         const completion = port.observer.history().find(event => event.kind === "execution:completed");
         assert.ok(completion);
         const { executionId } = completion.payload as { executionId: string };
-        for (const [offset, delay, amount] of [[6, 0, 0], [7, 15_000, 2], [8, 1, 0], [9, 1, 2]] as const) {
-          fx.now.value += delay;
+        const attributable = ["state", "inventory.count", "alive", "self.alive", "target_position", "inventory.hot_slot.9"];
+        const ambient = [
+          "summary", "nearby.summary", "status_summary", "entities.count", "nearby.entities.count",
+          "time_of_day", "world.time_of_day",
+          ...[
+            "velocity", "position", "eye_position", "yaw", "pitch", "on_ground", "held_item",
+            "in_water", "underwater", "in_lava", "on_fire", "is_sneaking", "is_sprinting", "air", "oxygen",
+          ].flatMap(name => [name, `self.${name}`]),
+          "empty_slots", "inventory.empty_slots", "slot.9", "inventory.slot.9", "inventory.slot.40",
+        ];
+        const completedAt = fx.now.value;
+        let sequence = 5;
+        // Each of the first three changes has execution evidence, including the one at 15 s.
+        // The change at 15,001 ms cannot supply evidence for the final return.
+        for (const [elapsed, amount] of [[0, 0], [1, 1], [2, 0], [15_000, 1], [15_001, 0], [15_002, 1]] as const) {
+          fx.now.value = completedAt + elapsed;
           const ingested = new Promise<void>(resolve => {
             const off = port.observer.subscribe(event => {
               if (event.kind === "observation_ingested") {
@@ -4610,14 +4624,11 @@ describe("SessionService", () => {
           emitBatch({
             ...firstBatch,
             observations: [
-              ...["state", "inventory.count"].map((name, index) =>
-                makeAssertion(20 * offset + index, { namespace: "probe", name }, { type: "number", value: amount })
-              ),
-              ...["summary", "nearby.summary", "status_summary", "entities.count", "time_of_day"].map((name, index) =>
-                makeAssertion(20 * offset + 4 + index, { namespace: "probe", name }, { type: "number", value: amount })
+              ...[...attributable, ...ambient].map(name =>
+                makeAssertion(++sequence, { namespace: "probe", name }, { type: "number", value: amount })
               ),
               {
-                ...makeAssertion(20 * offset + 12, { namespace: "probe", name: "weather" }, { type: "number", value: amount }),
+                ...makeAssertion(++sequence, { namespace: "probe", name: "weather" }, { type: "number", value: amount }),
                 subject: { ...keySubject, entityId: "probe:world" },
               },
             ],
@@ -4627,21 +4638,19 @@ describe("SessionService", () => {
         await fx.service.flushLearning!("session-1");
         const snapshot: import("@ludens/composition/learning-signals").LearningHubSnapshot =
           JSON.parse(await readFile(loPath, "utf8"));
-        for (const property of ["state", "inventory.count"]) {
-          const reverted = snapshot.opportunities.find(entry =>
-            entry.kind === "effect_reverted" && String(entry.facts.property).includes(property)
-          );
-          assert.ok(reverted, property);
-          assert.equal(reverted.facts.reverts, 1);
-          assert.deepEqual(reverted.relatedSkills, [skill]);
-          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === executionId));
-          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "world_revision"));
+        const reverts = new Map(snapshot.opportunities
+          .filter(entry => entry.kind === "effect_reverted")
+          .map(entry => [entry.facts.property, entry]));
+        for (const name of attributable) {
+          const reverted = reverts.get(JSON.stringify({ name, namespace: "probe" }));
+          assert.ok(reverted, name);
+          assert.equal(reverted.facts.reverts, 3, name);
+          assert.deepEqual(reverted.relatedSkills, [skill], name);
+          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === executionId), name);
+          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "world_revision"), name);
         }
-        for (const ambient of ["summary", "nearby.summary", "status_summary", "entities.count", "time_of_day", "weather"]) {
-          const reverted = snapshot.opportunities.find(entry =>
-            entry.kind === "effect_reverted" && String(entry.facts.property).includes(ambient)
-          );
-          assert.equal(reverted, undefined, `ambient property ${ambient} must not trigger effect_reverted`);
+        for (const name of [...ambient, "weather"]) {
+          assert.equal(reverts.has(JSON.stringify({ name, namespace: "probe" })), false, name);
         }
       } finally {
         await fx.cleanup();
