@@ -16,6 +16,7 @@ import { useConsole } from "@ludens/console/console-context";
 import { formatTime, shortTime } from "@ludens/console/format";
 import {
   IconActivity,
+  IconAlert,
   IconArrowLeft,
   IconArrowUpRight,
   IconBrain,
@@ -44,6 +45,7 @@ import {
   SessionRunDetail,
 } from "@ludens/console/pages/session-run-detail";
 import { SessionSettingsModal } from "@ludens/console/pages/session-settings-modal";
+import { SessionSkillMetricsPanel } from "@ludens/console/pages/session-skill-metrics";
 import {
   MODE_LABELS,
   SOURCE_LABELS,
@@ -82,7 +84,14 @@ import styles from "./sessions.module.css";
 export { NewSessionPage } from "@ludens/console/pages/new-session";
 
 const tabs: readonly {
-  readonly id: "overview" | "workspace" | "llm" | "skills" | "events" | "timeline";
+  readonly id:
+    | "overview"
+    | "workspace"
+    | "llm"
+    | "skills"
+    | "skill-metrics"
+    | "events"
+    | "timeline";
   readonly label: string;
   readonly Icon: ComponentType<IconProps>;
 }[] = [
@@ -90,6 +99,7 @@ const tabs: readonly {
   { id: "workspace", label: "工作区与 Driver", Icon: IconLayers },
   { id: "llm", label: "LLM 追踪", Icon: IconSparkles },
   { id: "skills", label: "技能", Icon: IconWrench },
+  { id: "skill-metrics", label: "Skill 异常统计", Icon: IconAlert },
   { id: "events", label: "实时事件", Icon: IconRadio },
   { id: "timeline", label: "时间线", Icon: IconClock },
 ];
@@ -347,6 +357,7 @@ export function SessionPage({
     "stop" | "interrupt" | "delete" | null
   >(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [skillMetricsReload, setSkillMetricsReload] = useState(0);
   const [runFilter, setRunFilter] = useState<"all" | "running" | "failed">("all");
   const [dockTab, setDockTab] = useState<"world" | "executions">("world");
   const [message, setMessage] = useState("");
@@ -382,6 +393,9 @@ export function SessionPage({
     loadedTabsState.sessionKey === sessionKey ? loadedTabsState.tabs : undefined;
   const shouldLoadSkills =
     activeTab === "skills" || (loadedTabsForSession?.has("skills") ?? false);
+  const shouldLoadSkillMetrics =
+    activeTab === "skill-metrics" ||
+    (loadedTabsForSession?.has("skill-metrics") ?? false);
   const shouldLoadReflexes =
     activeTab === "workspace" || (loadedTabsForSession?.has("workspace") ?? false);
 
@@ -442,6 +456,9 @@ export function SessionPage({
       skillsRes.reload();
       skillActivityRes.reload();
     }
+    if (shouldLoadSkillMetrics) {
+      setSkillMetricsReload((current) => current + 1);
+    }
     workspaceRes.reload();
     if (shouldLoadReflexes) reflexesRes.reload();
   }, [
@@ -450,6 +467,7 @@ export function SessionPage({
     executionsRes.reload,
     worldRes.reload,
     shouldLoadSkills,
+    shouldLoadSkillMetrics,
     skillsRes.reload,
     skillActivityRes.reload,
     workspaceRes.reload,
@@ -609,7 +627,12 @@ export function SessionPage({
 
   const tabHref = (id: string): string => {
     const params = new URLSearchParams({ tab: id });
-    if (selectedRunId !== undefined && id !== "llm") {
+    if (
+      selectedRunId !== undefined &&
+      id !== "llm" &&
+      id !== "skills" &&
+      id !== "skill-metrics"
+    ) {
       params.set("run", selectedRunId);
     }
     return `#/sessions/${encodeURIComponent(sessionKey)}?${params.toString()}`;
@@ -764,6 +787,9 @@ export function SessionPage({
         </span>
         {detail.data?.spec?.debug?.llmTrace === true && (
           <Badge tone="positive">LLM 调试已开</Badge>
+        )}
+        {detail.data?.spec?.debug?.skillMetrics === true && (
+          <Badge tone="positive">Skill 指标已开</Badge>
         )}
         {(() => {
           const sup = live.supervision ?? detail.data?.supervision ?? null;
@@ -1184,6 +1210,17 @@ export function SessionPage({
             skillActivityRes.reload();
           }}
         />
+      ) : activeTab === "skill-metrics" ? (
+        <div className="stack view-enter">
+          <SessionSkillMetricsPanel
+            sessionKey={sessionKey}
+            initialRunId={runId}
+            reloadToken={skillMetricsReload}
+            onOpenSettings={
+              detail.data !== undefined ? () => setSettingsOpen(true) : undefined
+            }
+          />
+        </div>
       ) : activeTab === "events" ? (
         <EventsTab live={live} />
       ) : activeTab === "llm" ? (

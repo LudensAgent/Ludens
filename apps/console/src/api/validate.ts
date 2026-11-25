@@ -34,8 +34,15 @@ import type {
   SessionStateView,
   SkillActivityResponse,
   SkillAuthorJobView,
+  SkillFailedInvocationView,
   SkillLearningTriggerView,
   SkillManageCallView,
+  SkillMetricCountsView,
+  SkillMetricErrorCountView,
+  SkillMetricRunView,
+  SkillMetricSkillView,
+  SkillMetricSourceView,
+  SkillMetricsResponse,
   SkillRefView,
   SkillSummaryView,
   StandingOrderView,
@@ -1009,6 +1016,14 @@ export function parseSessionSpec(
                       `${path}.debug.llmTrace`
                     ),
                   }),
+              ...(debug["skillMetrics"] === undefined
+                ? {}
+                : {
+                    skillMetrics: boolean(
+                      debug["skillMetrics"],
+                      `${path}.debug.skillMetrics`
+                    ),
+                  }),
             };
           })(),
         }),
@@ -1696,6 +1711,160 @@ export function parseSkillActivity(value: unknown): SkillActivityResponse {
       entry["learningTriggers"],
       "skillActivity.learningTriggers",
       parseSkillLearningTrigger
+    ),
+  };
+}
+
+const SKILL_METRIC_KINDS = ["base", "derived", "unknown"] as const;
+const SKILL_METRIC_SOURCES: readonly SkillMetricSourceView[] = [
+  "execute",
+  "sequence",
+  "queued",
+  "standing_order",
+];
+const SKILL_FAILED_STATUSES = ["failed", "rejected", "unknown"] as const;
+
+function parseSkillMetricCounts(
+  entry: Record<string, unknown>,
+  path: string
+): SkillMetricCountsView {
+  return {
+    total: number(entry["total"], `${path}.total`),
+    decided: number(entry["decided"], `${path}.decided`),
+    completed: number(entry["completed"], `${path}.completed`),
+    failed: number(entry["failed"], `${path}.failed`),
+    rejected: number(entry["rejected"], `${path}.rejected`),
+    unknown: number(entry["unknown"], `${path}.unknown`),
+    cancelled: number(entry["cancelled"], `${path}.cancelled`),
+    failureCount: number(entry["failureCount"], `${path}.failureCount`),
+    failureRate: nullable(entry["failureRate"], `${path}.failureRate`, number),
+  };
+}
+
+function parseSkillMetricErrorCount(
+  value: unknown,
+  path: string
+): SkillMetricErrorCountView {
+  const entry = object(value, path);
+  return {
+    code: text(entry["code"], `${path}.code`),
+    count: number(entry["count"], `${path}.count`),
+  };
+}
+
+function parseSkillMetricSkill(
+  value: unknown,
+  path: string
+): SkillMetricSkillView {
+  const entry = object(value, path);
+  return {
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    skillId: text(entry["skillId"], `${path}.skillId`),
+    version: text(entry["version"], `${path}.version`),
+    kind: oneOf(entry["kind"], `${path}.kind`, SKILL_METRIC_KINDS),
+    ...parseSkillMetricCounts(entry, path),
+    topErrors: parseArray(
+      entry["topErrors"],
+      `${path}.topErrors`,
+      parseSkillMetricErrorCount
+    ),
+    lastInvokedAt: nullable(
+      entry["lastInvokedAt"],
+      `${path}.lastInvokedAt`,
+      number
+    ),
+    lastFailedAt: nullable(
+      entry["lastFailedAt"],
+      `${path}.lastFailedAt`,
+      number
+    ),
+  };
+}
+
+function parseSkillMetricRun(
+  value: unknown,
+  path: string
+): SkillMetricRunView {
+  const entry = object(value, path);
+  return {
+    runId: text(entry["runId"], `${path}.runId`),
+    ...parseSkillMetricCounts(entry, path),
+    firstAtMs: number(entry["firstAtMs"], `${path}.firstAtMs`),
+    lastAtMs: number(entry["lastAtMs"], `${path}.lastAtMs`),
+    failedSkills: parseArray(
+      entry["failedSkills"],
+      `${path}.failedSkills`,
+      text
+    ),
+  };
+}
+
+function parseSkillFailedInvocation(
+  value: unknown,
+  path: string
+): SkillFailedInvocationView {
+  const entry = object(value, path);
+  const runId = optionalText(entry["runId"], `${path}.runId`);
+  const turnId = optionalText(entry["turnId"], `${path}.turnId`);
+  const toolCallId = optionalText(entry["toolCallId"], `${path}.toolCallId`);
+  const executionId = optionalText(entry["executionId"], `${path}.executionId`);
+  const stepCallId = optionalText(entry["stepCallId"], `${path}.stepCallId`);
+  const errorCode = optionalText(entry["errorCode"], `${path}.errorCode`);
+  const errorMessage = optionalText(
+    entry["errorMessage"],
+    `${path}.errorMessage`
+  );
+  const summary = optionalText(entry["summary"], `${path}.summary`);
+  return {
+    id: text(entry["id"], `${path}.id`),
+    atMs: number(entry["atMs"], `${path}.atMs`),
+    ...(runId === undefined ? {} : { runId }),
+    ...(turnId === undefined ? {} : { turnId }),
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(executionId === undefined ? {} : { executionId }),
+    ...(stepCallId === undefined ? {} : { stepCallId }),
+    namespace: text(entry["namespace"], `${path}.namespace`),
+    skillId: text(entry["skillId"], `${path}.skillId`),
+    version: text(entry["version"], `${path}.version`),
+    kind: oneOf(entry["kind"], `${path}.kind`, SKILL_METRIC_KINDS),
+    source: oneOf(entry["source"], `${path}.source`, SKILL_METRIC_SOURCES),
+    status: oneOf(entry["status"], `${path}.status`, SKILL_FAILED_STATUSES),
+    ...(entry["durationMs"] === undefined
+      ? {}
+      : { durationMs: number(entry["durationMs"], `${path}.durationMs`) }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    ...(summary === undefined ? {} : { summary }),
+  };
+}
+
+export function parseSkillMetrics(value: unknown): SkillMetricsResponse {
+  const entry = object(value, "skillMetrics");
+  const summary = object(entry["summary"], "skillMetrics.summary");
+  return {
+    enabled: boolean(entry["enabled"], "skillMetrics.enabled"),
+    scope: oneOf(entry["scope"], "skillMetrics.scope", [
+      "all",
+      "current",
+    ] as const),
+    runId: nullable(entry["runId"], "skillMetrics.runId", text),
+    coreSessionId: nullable(
+      entry["coreSessionId"],
+      "skillMetrics.coreSessionId",
+      text
+    ),
+    totalRecorded: number(entry["totalRecorded"], "skillMetrics.totalRecorded"),
+    summary: parseSkillMetricCounts(summary, "skillMetrics.summary"),
+    runs: parseArray(entry["runs"], "skillMetrics.runs", parseSkillMetricRun),
+    skills: parseArray(
+      entry["skills"],
+      "skillMetrics.skills",
+      parseSkillMetricSkill
+    ),
+    failures: parseArray(
+      entry["failures"],
+      "skillMetrics.failures",
+      parseSkillFailedInvocation
     ),
   };
 }

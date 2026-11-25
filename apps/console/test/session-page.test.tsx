@@ -20,6 +20,7 @@ import {
   sampleBodyFor,
   sessionDetailSample,
   sessionStateSample,
+  skillMetricsSample,
 } from "./api-samples";
 
 const globalWithAct = globalThis as typeof globalThis & {
@@ -782,6 +783,475 @@ describe("session observatory", () => {
     await flush();
     expect(container.textContent).toContain("缺少关联时显示未知");
     expect(container.textContent).toContain("本次观察尚无模型调用");
+  });
+
+  it("separates skill metrics into its own skill-metrics tab, keeping skills tab clean, and links per-Run from Run detail", async () => {
+    const requestedUrls: string[] = [];
+    const putBodies: Array<Record<string, unknown>> = [];
+    const api = createApiClient({
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split("?", 2)[0] ?? "";
+        const method = init?.method ?? "GET";
+        requestedUrls.push(`${method} ${url}`);
+        if (method === "PUT" && path === "/api/v1/sessions/alpha" && init?.body !== undefined) {
+          putBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        }
+        if (path === "/api/v1/sessions/alpha" && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              ...sessionDetailSample,
+              spec: {
+                ...sessionDetailSample.spec,
+                debug: { skillMetrics: true },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (path.endsWith("/sessions/alpha/runs")) {
+          return new Response(
+            JSON.stringify({ items: [{ ...runSample, id: "run-1" }] }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify(sampleBodyFor(path, method)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    const stream = createStreamStore({
+      issueTicket: (sessions) => api.issueStreamTicket(sessions),
+      createEventSource: () => new FakeSource(),
+    });
+    const services: ConsoleServices = {
+      api,
+      auth: createAuthStore(),
+      stream,
+      setStreamSession: () => undefined,
+    };
+
+    await render(<SessionPage sessionKey="alpha" />, services);
+
+    // Overview must NOT request /skill-metrics
+    expect(requestedUrls.some((u) => u.includes("/skill-metrics"))).toBe(false);
+    expect(container.textContent).toContain("Skill 指标已开");
+
+    // Top Skills & Skill-Metrics tab links must NOT carry sticky ?run=run-1 from overview
+    const skillsTabLink = [...container.querySelectorAll("nav a")].find(
+      (a) => a.textContent?.trim() === "技能"
+    );
+    expect(skillsTabLink?.getAttribute("href")).toBe("#/sessions/alpha?tab=skills");
+
+    const metricsTabLink = [...container.querySelectorAll("nav a")].find((a) =>
+      a.textContent?.includes("Skill 异常统计")
+    );
+    expect(metricsTabLink?.getAttribute("href")).toBe(
+      "#/sessions/alpha?tab=skill-metrics"
+    );
+
+    // Run detail header provides a direct deep-link to this Run's skill-metrics tab
+    const runSkillLink = [...container.querySelectorAll("a")].find((a) =>
+      a.textContent?.includes("Skill 统计")
+    );
+    expect(runSkillLink?.getAttribute("href")).toBe(
+      "#/sessions/alpha?tab=skill-metrics&run=run-1"
+    );
+
+    // Rendering the `skills` tab must NOT fetch /skill-metrics or crowd skills with error tables
+    await render(<SessionPage sessionKey="alpha" tab="skills" />, services);
+    expect(requestedUrls.some((u) => u.includes("/skill-metrics"))).toBe(false);
+    expect(container.textContent).toContain("可见 Skill 目录");
+    expect(container.textContent).not.toContain("按 Skill 统计失败率");
+    expect(container.textContent).not.toContain("具体失败与异常调用明细");
+
+    // Toggling skillMetrics in SessionSettingsModal persists debug.skillMetrics
+    const openBtn = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent === "Session 设置"
+    );
+    act(() => openBtn!.click());
+    await flush();
+    const form = container.querySelector("dialog form")!;
+    const checkbox = form.querySelector(
+      'input[name="skillMetrics"]'
+    ) as HTMLInputElement;
+    expect(checkbox).not.toBeNull();
+    expect(checkbox.checked).toBe(true);
+    act(() => checkbox.click());
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    await flush();
+
+    expect(putBodies).toHaveLength(1);
+    expect((putBodies[0]!.session as Record<string, unknown>).debug).toEqual({
+      llmTrace: false,
+      skillMetrics: false,
+    });
+  });
+
+  it("renders per-Run breakdown, per-Skill failure rates, and exact failed skill invocations on skill-metrics tab with filtering and disabled guidance", async () => {
+    const metricQueries: string[] = [];
+    let collectionEnabled = true;
+    const api = createApiClient({
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const [path = "", query = ""] = url.split("?", 2);
+        const method = init?.method ?? "GET";
+        if (path.endsWith("/skill-metrics")) {
+          metricQueries.push(query);
+          if (!collectionEnabled) {
+            return new Response(
+              JSON.stringify({
+                ...skillMetricsSample,
+                enabled: false,
+                totalRecorded: 0,
+                summary: {
+                  total: 0,
+                  decided: 0,
+                  completed: 0,
+                  failed: 0,
+                  rejected: 0,
+                  unknown: 0,
+                  cancelled: 0,
+                  failureCount: 0,
+                  failureRate: null,
+                },
+                runs: [],
+                skills: [],
+                failures: [],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          const params = new URLSearchParams(query);
+          const runFilter = params.get("runId");
+          if (runFilter === "run-1") {
+            return new Response(
+              JSON.stringify({
+                ...skillMetricsSample,
+                scope: params.get("scope") ?? "all",
+                runId: "run-1",
+                summary: {
+                  total: 2,
+                  decided: 2,
+                  completed: 1,
+                  failed: 1,
+                  rejected: 0,
+                  unknown: 0,
+                  cancelled: 0,
+                  failureCount: 1,
+                  failureRate: 0.5,
+                },
+                skills: skillMetricsSample.skills.filter(
+                  (s) => s.skillId === "move.step"
+                ),
+                failures: skillMetricsSample.failures.filter(
+                  (f) => f.runId === "run-1"
+                ),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              ...skillMetricsSample,
+              scope: params.get("scope") ?? "all",
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify(sampleBodyFor(path, method)), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    const stream = createStreamStore({
+      issueTicket: (sessions) => api.issueStreamTicket(sessions),
+      createEventSource: () => new FakeSource(),
+    });
+    const services: ConsoleServices = {
+      api,
+      auth: createAuthStore(),
+      stream,
+      setStreamSession: () => undefined,
+    };
+
+    await render(<SessionPage sessionKey="alpha" tab="skill-metrics" />, services);
+
+    expect(metricQueries.some((q) => q.includes("scope=all"))).toBe(true);
+    // Overall KPI failure rate (2/3 = 66.7%) and distinct counts
+    expect(container.textContent).toContain("66.7%");
+    expect(container.textContent).toContain("gridworld.craft.table@1.0.0");
+    expect(container.textContent).toContain("gridworld.move.step@1.0.0");
+    expect(container.textContent).toContain("invalid_input");
+    expect(container.textContent).toContain("blocked");
+
+    // Exact failed skill invocations (stepCallId, errorMessage, executionId/toolCallId)
+    const invSection = container.querySelector(
+      '[aria-label="具体失败与异常调用明细"]'
+    );
+    expect(invSection).not.toBeNull();
+    expect(invSection!.textContent).toContain("missing wood planks");
+    expect(invSection!.textContent).toContain("s2");
+    expect(invSection!.textContent).toContain("tc_2");
+    expect(invSection!.textContent).toContain("socket dropped during swing");
+    expect(invSection!.textContent).toContain("exec_9");
+    expect(invSection!.textContent).toContain("target cell is blocked by wall");
+    expect(invSection!.textContent).toContain("exec_1");
+
+    // Filter invocations by status = rejected ("拒绝")
+    const rejectedFilterBtn = Array.from(
+      invSection!.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("拒绝"));
+    expect(rejectedFilterBtn).toBeDefined();
+    act(() => rejectedFilterBtn!.click());
+    await flush();
+    expect(invSection!.textContent).toContain("missing wood planks");
+    expect(invSection!.textContent).not.toContain("target cell is blocked by wall");
+
+    // Reset status filter back to all
+    const allStatusBtn = Array.from(
+      invSection!.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("全部异常"));
+    act(() => allStatusBtn!.click());
+    await flush();
+
+    // Filter invocations by clicking a Skill button in the per-Skill table
+    const skillTable = container.querySelector('[aria-label="按 Skill 统计失败率"]')!;
+    const craftSkillBtn = Array.from(
+      skillTable.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("gridworld.craft.table@1.0.0"));
+    expect(craftSkillBtn).toBeDefined();
+    act(() => craftSkillBtn!.click());
+    await flush();
+    expect(invSection!.textContent).toContain("missing wood planks");
+    expect(invSection!.textContent).not.toContain("exec_9");
+
+    // Clear selected skill filter
+    act(() => craftSkillBtn!.click());
+    await flush();
+
+    // Drill down into Run #run-1
+    const runStrip = container.querySelector('[aria-label="按 Run 拆分查看 Skill 指标"]')!;
+    const run1Btn = Array.from(
+      runStrip.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("#run-1"));
+    expect(run1Btn).toBeDefined();
+    act(() => run1Btn!.click());
+    await flush();
+    await flush();
+
+    expect(metricQueries.some((q) => q.includes("runId=run-1"))).toBe(true);
+    expect(container.textContent).toContain("50.0%");
+    expect(invSection!.textContent).toContain("target cell is blocked by wall");
+    expect(invSection!.textContent).not.toContain("missing wood planks");
+
+    // Switch scope to "current" ("当前运行实例")
+    const currentScopeBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent === "当前运行实例");
+    expect(currentScopeBtn).toBeDefined();
+    act(() => currentScopeBtn!.click());
+    await flush();
+    await flush();
+    expect(metricQueries.some((q) => q.includes("scope=current"))).toBe(true);
+
+    // Disabled collection state renders operator guidance and opens SessionSettingsModal
+    collectionEnabled = false;
+    const refreshMetricsBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("刷新指标"));
+    expect(refreshMetricsBtn).toBeDefined();
+    act(() => refreshMetricsBtn!.click());
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("未开启采集");
+    const openSettingsFromBanner = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button")
+    ).find((b) => b.textContent?.includes("前往开启采集"));
+    expect(openSettingsFromBanner).toBeDefined();
+    act(() => openSettingsFromBanner!.click());
+    await flush();
+    expect(container.querySelector("dialog")).not.toBeNull();
+  });
+
+  it("paginates per-Skill failure rates and failed invocations with selectable page sizes", async () => {
+    const manySkills = Array.from({ length: 12 }, (_, idx) => {
+      const n = idx + 1;
+      const padded = String(n).padStart(2, "0");
+      return {
+        namespace: "gw",
+        skillId: `skill_${padded}`,
+        version: "1.0.0",
+        kind: "base" as const,
+        total: 20 - idx,
+        decided: 20 - idx,
+        completed: 5,
+        failed: 15 - idx,
+        rejected: 0,
+        unknown: 0,
+        cancelled: 0,
+        failureCount: 15 - idx,
+        failureRate: (15 - idx) / (20 - idx),
+        topErrors: [{ code: `err_${padded}`, count: 15 - idx }],
+        lastInvokedAt: 10_000 - idx,
+        lastFailedAt: 10_000 - idx,
+      };
+    });
+    const manyFailures = Array.from({ length: 14 }, (_, idx) => {
+      const n = idx + 1;
+      const padded = String(n).padStart(2, "0");
+      return {
+        id: `inv_${padded}`,
+        atMs: 50_000 - idx * 100,
+        runId: "run-1",
+        executionId: `exec_${padded}`,
+        namespace: "gw",
+        skillId: n <= 6 ? "skill_01" : "skill_02",
+        version: "1.0.0",
+        kind: "base" as const,
+        source: "execute" as const,
+        status: "failed" as const,
+        errorCode: "blocked",
+        errorMessage: `failure_reason_${padded}`,
+      };
+    });
+
+    const { services } = createServices({
+      respond: (path, method) => {
+        if (path.endsWith("/skill-metrics")) {
+          return {
+            ...skillMetricsSample,
+            totalRecorded: 50,
+            skills: manySkills,
+            failures: manyFailures,
+          };
+        }
+        return sampleBodyFor(path, method);
+      },
+    });
+
+    await render(<SessionPage sessionKey="alpha" tab="skill-metrics" />, services);
+
+    const skillSection = container.querySelector('[aria-label="按 Skill 统计失败率"]')!;
+    const invSection = container.querySelector('[aria-label="具体失败与异常调用明细"]')!;
+
+    // Default page size is 10: page 1 of 2 for both tables
+    expect(skillSection.textContent).toContain("gw.skill_01@1.0.0");
+    expect(skillSection.textContent).toContain("gw.skill_10@1.0.0");
+    expect(skillSection.textContent).not.toContain("gw.skill_11@1.0.0");
+    expect(skillSection.textContent).toContain("第 1 / 2 页");
+
+    expect(invSection.textContent).toContain("failure_reason_01");
+    expect(invSection.textContent).toContain("failure_reason_10");
+    expect(invSection.textContent).not.toContain("failure_reason_11");
+    expect(invSection.textContent).toContain("第 1 / 2 页");
+
+    // Navigate per-Skill table to page 2
+    const skillNextBtn = skillSection.querySelector<HTMLButtonElement>(
+      '[aria-label="按 Skill 统计分页"] button[data-page-action="next"]'
+    );
+    expect(skillNextBtn).not.toBeNull();
+    act(() => skillNextBtn!.click());
+    await flush();
+    expect(skillSection.textContent).toContain("gw.skill_11@1.0.0");
+    expect(skillSection.textContent).toContain("gw.skill_12@1.0.0");
+    expect(skillSection.textContent).not.toContain("gw.skill_01@1.0.0");
+    expect(skillSection.textContent).toContain("第 2 / 2 页");
+
+    // Filtering while on page 2 clamps back to page 1 without empty table
+    const searchInput = skillSection.querySelector<HTMLInputElement>(
+      'input[aria-label="搜索统计技能"]'
+    )!;
+    act(() => setValue(searchInput, "skill_01"));
+    await flush();
+    expect(skillSection.textContent).toContain("gw.skill_01@1.0.0");
+    expect(skillSection.textContent).toContain("第 1 / 1 页");
+    act(() => setValue(searchInput, ""));
+    await flush();
+
+    // Change failed invocations page size from 10 to 5 (14 items -> 3 pages)
+    const invPageSizeSelect = invSection.querySelector<HTMLSelectElement>(
+      'select[aria-label="异常调用明细分页每页条数"]'
+    );
+    expect(invPageSizeSelect).not.toBeNull();
+    act(() => {
+      invPageSizeSelect!.value = "5";
+      invPageSizeSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(invSection.textContent).toContain("failure_reason_05");
+    expect(invSection.textContent).not.toContain("failure_reason_06");
+    expect(invSection.textContent).toContain("第 1 / 3 页");
+
+    // Navigate invocations to page 2 (items 6..10), then last (page 3), prev (page 2), first (page 1)
+    const invPager = invSection.querySelector('[aria-label="异常调用明细分页"]')!;
+    const invFirstBtn = invPager.querySelector<HTMLButtonElement>(
+      'button[data-page-action="first"]'
+    )!;
+    const invPrevBtn = invPager.querySelector<HTMLButtonElement>(
+      'button[data-page-action="prev"]'
+    )!;
+    const invNextBtn = invPager.querySelector<HTMLButtonElement>(
+      'button[data-page-action="next"]'
+    )!;
+    const invLastBtn = invPager.querySelector<HTMLButtonElement>(
+      'button[data-page-action="last"]'
+    )!;
+
+    expect(invFirstBtn.disabled).toBe(true);
+    expect(invPrevBtn.disabled).toBe(true);
+    expect(invNextBtn.disabled).toBe(false);
+    expect(invLastBtn.disabled).toBe(false);
+
+    act(() => invNextBtn.click());
+    await flush();
+    expect(invSection.textContent).toContain("failure_reason_06");
+    expect(invSection.textContent).toContain("failure_reason_10");
+    expect(invSection.textContent).not.toContain("failure_reason_05");
+    expect(invSection.textContent).toContain("第 2 / 3 页");
+
+    act(() => invLastBtn.click());
+    await flush();
+    expect(invSection.textContent).toContain("failure_reason_14");
+    expect(invSection.textContent).toContain("第 3 / 3 页");
+    expect(invNextBtn.disabled).toBe(true);
+    expect(invLastBtn.disabled).toBe(true);
+
+    act(() => invPrevBtn.click());
+    await flush();
+    expect(invSection.textContent).toContain("第 2 / 3 页");
+
+    act(() => invFirstBtn.click());
+    await flush();
+    expect(invSection.textContent).toContain("failure_reason_01");
+    expect(invSection.textContent).toContain("第 1 / 3 页");
+
+    // Change per-Skill page size as well to verify both page-size selectors
+    const skillPageSizeSelect = skillSection.querySelector<HTMLSelectElement>(
+      'select[aria-label="按 Skill 统计分页每页条数"]'
+    )!;
+    act(() => {
+      skillPageSizeSelect.value = "5";
+      skillPageSizeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(skillSection.textContent).toContain("第 1 / 3 页");
+
+    // Change invocations page size to 20 -> all 14 items fit on page 1
+    act(() => {
+      invPageSizeSelect!.value = "20";
+      invPageSizeSelect!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(invSection.textContent).toContain("failure_reason_01");
+    expect(invSection.textContent).toContain("failure_reason_14");
+    expect(invSection.textContent).toContain("第 1 / 1 页");
   });
 });
 

@@ -76,6 +76,7 @@ export function NewSessionPage() {
   const [heartbeat, setHeartbeat] = useState("120");
   const [reflex, setReflex] = useState(false);
   const [llmTrace, setLlmTrace] = useState(false);
+  const [skillMetrics, setSkillMetrics] = useState(false);
   const [actionThoughtEnabled, setActionThoughtEnabled] = useState(false);
   const [actionThoughtMaxChars, setActionThoughtMaxChars] = useState(
     String(DEFAULT_UI_ACTION_THOUGHT_MAX_CHARS)
@@ -353,6 +354,7 @@ export function NewSessionPage() {
       idleHeartbeatSeconds: Number(heartbeat),
       reflexEnabled: reflex,
       ...(llmTrace ? { llmTrace: true } : {}),
+      ...(skillMetrics ? { skillMetrics: true } : {}),
       ...(actionThoughtEnabled && thoughtDraft.value !== undefined
         ? { actionThought: thoughtDraft.value }
         : {}),
@@ -789,6 +791,15 @@ export function NewSessionPage() {
             </label>
             <label className={styles.check}>
               <input
+                name="skillMetrics"
+                type="checkbox"
+                checked={skillMetrics}
+                onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
+              />
+              采集 Skill 调用与失败率统计指标（默认关闭；仅操作员本地可读）
+            </label>
+            <label className={styles.check}>
+              <input
                 name="actionThoughtEnabled"
                 type="checkbox"
                 checked={actionThoughtEnabled}
@@ -956,6 +967,7 @@ export function NewSessionPage() {
               <dt>空闲心跳</dt><dd className="mono">{heartbeat} 秒{heartbeat === "0" ? "（关闭）" : ""}</dd>
               <dt>常备响应</dt><dd>{reflex ? "允许登记" : "关闭"}</dd>
               <dt>LLM 调试记录</dt><dd>{llmTrace ? "开启" : "关闭"}</dd>
+              <dt>Skill 失败率指标</dt><dd>{skillMetrics ? "开启" : "关闭"}</dd>
               <dt>动作前内心想法</dt>
               <dd>
                 {actionThoughtEnabled

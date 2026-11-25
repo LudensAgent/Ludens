@@ -26,6 +26,8 @@ export interface QueuedContinuation {
   readonly note?: string;
   readonly queuedAt: number;
   readonly scopeEpoch?: string;
+  readonly sourceRunId?: string;
+  readonly sourceTurnId?: string;
 }
 
 export interface ContinuationInFlight {
@@ -142,7 +144,12 @@ export interface QueueNextToolOptions {
     item: QueuedContinuation
   ) => Promise<
     | { readonly ok: true; readonly executionId: string; readonly summary: string }
-    | { readonly ok: false; readonly message: string }
+    | {
+        readonly ok: false;
+        readonly message: string;
+        readonly executionId?: string;
+        readonly recorded?: boolean;
+      }
   >;
   /**
    * When true, declares an optional top-level `thought` string property in
@@ -306,6 +313,12 @@ export function createQueueNextTool(
         ...(note === undefined || note.length === 0 ? {} : { note }),
         queuedAt: clock(),
         ...(scopeEpoch === undefined ? {} : { scopeEpoch }),
+        ...(typeof context?.runId === "string" && context.runId.length > 0
+          ? { sourceRunId: context.runId }
+          : {}),
+        ...(typeof context?.turnId === "string" && context.turnId.length > 0
+          ? { sourceTurnId: context.turnId }
+          : {}),
       };
 
       const activeNow = await options.hasActiveExecution();
@@ -324,7 +337,15 @@ export function createQueueNextTool(
           return {
             status: "failed",
             content: `No execution was running when queuing; immediate start failed: ${started.message}`,
-            metadata: { errorCode: "execution_failed" },
+            metadata: {
+              errorCode: "execution_failed",
+              ...(started.executionId === undefined
+                ? {}
+                : { continuationExecutionId: started.executionId }),
+              ...(started.recorded === true
+                ? { dispatchedImmediately: true }
+                : {}),
+            },
           };
         }
         if (turnId !== null) {

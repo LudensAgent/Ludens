@@ -11,6 +11,7 @@ import {
   parseRunDetail,
   parseSessionDetail,
   parseSessionState,
+  parseSkillMetrics,
   parseTicket,
   parseWorkspace,
   ResponseValidationError,
@@ -24,6 +25,7 @@ import {
   runSample,
   sessionDetailSample,
   sessionStateSample,
+  skillMetricsSample,
 } from "./api-samples";
 
 describe("response validation", () => {
@@ -54,6 +56,16 @@ describe("response validation", () => {
       emitOnTextOnlyStep: false,
     });
     expect(parseRun(runSample).id).toBe("run-1");
+    expect(parseSkillMetrics(skillMetricsSample).summary.failureRate).toBeCloseTo(2 / 3);
+    expect(
+      parseSessionDetail({
+        ...sessionDetailSample,
+        spec: {
+          ...sessionDetailSample.spec,
+          debug: { llmTrace: true, skillMetrics: true },
+        },
+      }).spec?.debug
+    ).toEqual({ llmTrace: true, skillMetrics: true });
     expect(parseRunDetail(runDetailSample).run.id).toBe("run-1");
     expect(parseProvider(providerSample).providerId).toBe("local");
     expect(parseProfile(profileSample).profileId).toBe("alpha");
@@ -157,6 +169,29 @@ describe("response validation", () => {
     {
       name: "page without items",
       parse: () => parsePaginated(parseRun)({ nextCursor: "x" }),
+    },
+    {
+      name: "skill metrics with invalid scope",
+      parse: () => parseSkillMetrics({ ...skillMetricsSample, scope: "bad" }),
+    },
+    {
+      name: "skill metrics with invalid invocation status",
+      parse: () =>
+        parseSkillMetrics({
+          ...skillMetricsSample,
+          failures: [{ ...skillMetricsSample.failures[0], status: "completed" }],
+        }),
+    },
+    {
+      name: "session spec with non-boolean debug.skillMetrics",
+      parse: () =>
+        parseSessionDetail({
+          ...sessionDetailSample,
+          spec: {
+            ...sessionDetailSample.spec,
+            debug: { skillMetrics: "yes" },
+          },
+        }),
     },
   ];
 

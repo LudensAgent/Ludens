@@ -305,7 +305,15 @@ describe("new session wizard", () => {
     expect(
       (container.querySelector('input[name="namespaces"]') as HTMLInputElement).value
     ).toBe("gridworld");
+    const skillMetricsInput = container.querySelector(
+      'input[name="skillMetrics"]'
+    ) as HTMLInputElement;
+    expect(skillMetricsInput).not.toBeNull();
+    act(() => skillMetricsInput.click());
     await submit(container.querySelector("form")!);
+
+    expect(container.textContent).toContain("Skill 失败率指标");
+    expect(container.textContent).toContain("开启");
 
     const launch = [...container.querySelectorAll("button")].find((button) =>
       button.textContent?.includes("创建并启动")
@@ -329,6 +337,7 @@ describe("new session wizard", () => {
         limits: unknown;
         grants: unknown;
         driver: unknown;
+        debug?: unknown;
       };
     };
     expect(body.session).toMatchObject({
@@ -341,6 +350,7 @@ describe("new session wizard", () => {
       limits: { maxRunsPerHour: 120, maxConsecutiveFailedRuns: 5 },
       grants: { allowedNamespaces: ["gridworld"] },
       driver: { idleHeartbeatSeconds: 120, reflexEnabled: false },
+      debug: { skillMetrics: true },
     });
 
     expect(container.textContent).toContain("启动失败");

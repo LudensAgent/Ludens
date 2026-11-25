@@ -216,6 +216,8 @@ export interface SessionSupervisionConfig {
 export interface SessionDebugConfig {
   /** Record exact LLM request/response files under the Session directory. */
   readonly llmTrace?: boolean;
+  /** Record per-Session Skill invocation and failure-rate metrics under the Session directory. */
+  readonly skillMetrics?: boolean;
 }
 
 export interface SessionActionThoughtConfig {
@@ -825,12 +827,25 @@ function validateSessionDebug(value: unknown): SessionDebugConfig | undefined {
   if (value === undefined) return undefined;
   if (!isRecord(value)) invalid("debug must be an object");
   for (const key of Object.keys(value)) {
-    if (key !== "llmTrace") invalid(`debug.${key} is not supported`);
+    if (key !== "llmTrace" && key !== "skillMetrics") {
+      invalid(`debug.${key} is not supported`);
+    }
   }
   if (value.llmTrace !== undefined && typeof value.llmTrace !== "boolean") {
     invalid("debug.llmTrace must be a boolean");
   }
-  return value.llmTrace === undefined ? {} : { llmTrace: value.llmTrace };
+  if (
+    value.skillMetrics !== undefined &&
+    typeof value.skillMetrics !== "boolean"
+  ) {
+    invalid("debug.skillMetrics must be a boolean");
+  }
+  return {
+    ...(value.llmTrace === undefined ? {} : { llmTrace: value.llmTrace }),
+    ...(value.skillMetrics === undefined
+      ? {}
+      : { skillMetrics: value.skillMetrics }),
+  };
 }
 
 const ACTION_THOUGHT_KEYS = new Set([

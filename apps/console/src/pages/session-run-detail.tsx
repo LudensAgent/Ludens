@@ -3,6 +3,7 @@ import type { RunDetailView } from "@ludens/control-plane/api-types";
 import { formatJsonSafe, shortTime } from "@ludens/console/format";
 import {
   IconActivity,
+  IconAlert,
   IconArrowUpRight,
   IconBrain,
   IconCheck,
@@ -725,6 +726,14 @@ export const SessionRunDetail = memo(function SessionRunDetail({
           >
             <IconSparkles size={13} />
             <span>LLM 追踪</span>
+            <IconArrowUpRight size={13} />
+          </a>
+          <a
+            className="button sm text"
+            href={`#/sessions/${encodeURIComponent(sessionKey)}?tab=skill-metrics&run=${encodeURIComponent(runId)}`}
+          >
+            <IconAlert size={13} />
+            <span>Skill 统计</span>
             <IconArrowUpRight size={13} />
           </a>
         </div>

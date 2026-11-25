@@ -46,6 +46,15 @@ describe("session draft", () => {
     expect(buildSessionSpec({ ...base, llmTrace: true }).debug).toEqual({
       llmTrace: true,
     });
+    expect(buildSessionSpec({ ...base, skillMetrics: true }).debug).toEqual({
+      skillMetrics: true,
+    });
+    expect(
+      buildSessionSpec({ ...base, llmTrace: true, skillMetrics: true }).debug
+    ).toEqual({
+      llmTrace: true,
+      skillMetrics: true,
+    });
     expect(
       buildSessionSpec({
         ...base,

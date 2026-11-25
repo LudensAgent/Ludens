@@ -32,6 +32,7 @@ import type {
   SessionSpecView,
   SessionStateView,
   SkillActivityResponse,
+  SkillMetricsResponse,
   SkillSummaryView,
   StandingOrderView,
   StreamTicketResponse,
@@ -68,6 +69,7 @@ import {
   parseSessionState,
   parseSkill,
   parseSkillActivity,
+  parseSkillMetrics,
   parseTicket,
   parseVoxelDatabaseSummary,
   parseVoxelRegionData,
@@ -103,6 +105,12 @@ export type TicketResponse = StreamTicketResponse;
 export interface PageOptions {
   readonly limit?: number;
   readonly cursor?: string;
+}
+
+export interface SkillMetricsQuery {
+  readonly scope?: "all" | "current";
+  readonly runId?: string;
+  readonly failureLimit?: number;
 }
 
 export interface RequestOptions {
@@ -343,6 +351,11 @@ export interface ApiClient {
     sessionKey: string,
     options?: RequestOptions
   ): Promise<SkillActivityResponse>;
+  getSkillMetrics(
+    sessionKey: string,
+    query?: SkillMetricsQuery,
+    options?: RequestOptions
+  ): Promise<SkillMetricsResponse>;
   getWorkspace(
     sessionKey: string,
     options?: RequestOptions
@@ -911,6 +924,21 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/skill-activity`,
         parseSkillActivity,
         readOptions(options)
+      );
+    },
+    getSkillMetrics(sessionKey, query, options) {
+      return request<SkillMetricsResponse>(
+        "GET",
+        `${API_PREFIX}/sessions/${encodeURIComponent(sessionKey)}/skill-metrics`,
+        parseSkillMetrics,
+        {
+          ...readOptions(options),
+          query: queryString({
+            scope: query?.scope,
+            runId: query?.runId,
+            failureLimit: query?.failureLimit,
+          }),
+        }
       );
     },
     getWorkspace(sessionKey, options) {

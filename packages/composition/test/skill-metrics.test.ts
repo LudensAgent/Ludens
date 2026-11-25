@@ -1,0 +1,1767 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { FixedExecutionDescription } from "@ludens/capabilities/resolution/fixed-description";
+import type { ModelResponse } from "@ludens/core/protocol";
+import type { ModelProvider } from "@ludens/core/providers";
+import type { RegisteredTool, ToolCallContext, ToolHandlerResult } from "@ludens/core/tools";
+import type {
+  CallOutput,
+  ExecutionCallReport,
+  ExecutionMaterial,
+  SkillExecutionStatus,
+} from "@ludens/execution";
+
+import {
+  createAdapterCatalog,
+  createPackageLifecycle,
+  createPackageStateStore,
+} from "@ludens/composition/packages";
+import {
+  createContinuationQueue,
+  createQueueNextTool,
+} from "@ludens/composition/continuation";
+import {
+  CompositionStoreError,
+  createProfileStore,
+  createSessionSpecStore,
+  validateSessionSpec,
+} from "@ludens/composition/profiles";
+import { createSessionService } from "@ludens/composition/session-service";
+import { createSessionStateStore } from "@ludens/composition/session-state";
+import {
+  aggregateSkillMetrics,
+  createSkillMetricsRecorder,
+  type SkillMetricRecord,
+} from "@ludens/composition/skill-metrics";
+import { createDeploymentStores } from "@ludens/composition/stores";
+import type { GridworldHost } from "@ludens/gridworld-adapter";
+import { REFERENCE } from "./packages-fixtures.ts";
+
+const NOW = 1_700_000_000_000;
+
+function skillRef(
+  namespace: string,
+  skillId: string,
+  version = "1.0.0",
+  contentHash = `hash_${skillId}`
+): SkillRef {
+  return { namespace, skillId, version, contentHash };
+}
+
+function fakeMaterial(options: {
+  readonly materialRef?: string;
+  readonly executionId?: string | null;
+  readonly sessionId?: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly toolCallId?: string;
+  readonly root: SkillRef;
+  readonly rootKind?: "base" | "derived";
+  readonly sequenceTarget?: SkillRef;
+  readonly status: SkillExecutionStatus;
+  readonly phase?: ExecutionMaterial["program"]["phase"];
+  readonly startedAt?: number;
+  readonly endedAt?: number;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly calls?: readonly ExecutionCallReport[];
+  readonly programCalls?: Readonly<Record<string, CallOutput>>;
+}): ExecutionMaterial {
+  const rootKind = options.rootKind ?? "base";
+  const seqTarget = options.sequenceTarget ?? skillRef("gridworld", "move.step");
+  const rootNode =
+    rootKind === "base"
+      ? {
+          kind: "base" as const,
+          ref: options.root,
+          inputContract: { id: "c", version: "1.0.0" },
+          outputContract: { id: "c", version: "1.0.0" },
+          base: {
+            registrationId: "reg-1",
+            providerRegistrationRevision: "rev-1",
+            implementation: {
+              bindingKey: "bk",
+              implementationId: "impl",
+              implementationVersion: "1.0.0",
+            },
+          },
+        }
+      : {
+          kind: "derived" as const,
+          ref: options.root,
+          inputContract: { id: "c", version: "1.0.0" },
+          outputContract: { id: "c", version: "1.0.0" },
+          derived: {
+            ir: {
+              format: "ludens.skill-ir" as const,
+              schemaVersion: 1 as const,
+              root: {
+                type: "sequence" as const,
+                steps: [
+                  {
+                    type: "call" as const,
+                    callId: "s1",
+                    target: seqTarget,
+                    inputs: {},
+                  },
+                ],
+              },
+              outputs: {},
+            },
+          },
+        };
+
+  const description = {
+    format: "ludens.fixed-execution",
+    schemaVersion: 1,
+    fingerprint: "fp",
+    closureFingerprint: "cfp",
+    root: options.root,
+    inputs: {},
+    nodes: [rootNode],
+    order: [options.root],
+    environment: {
+      gameVersion: { scheme: "exact", value: "1.0" },
+      environmentRevision: "e1",
+    },
+    authorization: {
+      grantRef: "session:s1",
+      allowedNamespaces: ["gridworld"],
+    },
+    budget: {
+      budgetRef: "b1",
+      request: { maxClosureNodes: 8, maxDepth: 4, maxCalls: 8, maxLoopIterations: 4 },
+      granted: { maxClosureNodes: 8, maxDepth: 4, maxCalls: 8, maxLoopIterations: 4 },
+    },
+    validator: { validatorId: "v", validatorVersion: "1" },
+  } as unknown as FixedExecutionDescription;
+
+  const materialRef = options.materialRef ?? "mat_1";
+  const startedAt = options.startedAt ?? NOW;
+  return {
+    format: "ludens.execution-material",
+    schemaVersion: 1,
+    materialRef,
+    executionId: options.executionId === undefined ? "exec_1" : options.executionId,
+    sessionId: options.sessionId ?? "ses_1",
+    origin: {
+      sessionId: options.sessionId ?? "ses_1",
+      turnId: options.turnId ?? "turn_1",
+      runId: options.runId ?? "run_1",
+      toolCallId: options.toolCallId ?? "call_1",
+    },
+    description,
+    descriptionFingerprint: "fp",
+    binding: { portId: "p1", scopeId: "w1" },
+    environment: {
+      adapterId: "gridworld",
+      gameVersion: { scheme: "exact", value: "1.0" },
+      environmentRevision: "e1",
+    },
+    interpreterVersion: "l4-ir-schema-1",
+    expectedEffects: [],
+    program: {
+      phase: options.phase ?? "completed",
+      programCounter: [],
+      calls: options.programCalls ?? {},
+      cancellationRequested: false,
+    },
+    budget: { calls: 1, loopIterations: 0, maxDepthObserved: 0, effects: {} },
+    report: {
+      executionId: options.executionId ?? "exec_1",
+      materialRef,
+      root: options.root,
+      descriptionFingerprint: "fp",
+      interpreterVersion: "l4-ir-schema-1",
+      startedAt,
+      ...(options.endedAt === undefined ? {} : { endedAt: options.endedAt }),
+      status: options.status,
+      ...(options.error === undefined ? {} : { error: options.error }),
+      calls: options.calls ?? [],
+      observedEffects: [],
+      expectedEffects: [],
+      domainValidations: [],
+      budgetRequested: {
+        closureNodes: 8,
+        maxDepth: 4,
+        maxCalls: 8,
+        maxLoopIterations: 4,
+        runtimeEnforcementRequired: false,
+      },
+      budgetGranted: { budgetRef: "b1", maxClosureNodes: 8, maxDepth: 4, maxCalls: 8, maxLoopIterations: 4 },
+      budgetConsumed: { calls: 1, loopIterations: 0, maxDepthObserved: 0, effects: {} },
+      validator: { validatorId: "v", validatorVersion: "1" },
+      effectEnforcement: "none",
+      completeness: "complete",
+      evidenceRefs: [],
+      untriedPaths: [],
+      environment: {
+        adapterId: "gridworld",
+        gameVersion: { scheme: "exact", value: "1.0" },
+        environmentRevision: "e1",
+      },
+      binding: { portId: "p1", scopeId: "w1" },
+    },
+    version: 1,
+    createdAt: startedAt,
+    updatedAt: options.endedAt ?? startedAt,
+  };
+}
+
+function fakeTool(
+  name: string,
+  handler: (args: Record<string, unknown>, context: ToolCallContext) => Promise<ToolHandlerResult>
+): RegisteredTool {
+  return {
+    name,
+    description: name,
+    parameters: { type: "object" },
+    category: "capability",
+    executionMode: "immediate",
+    sideEffect: "session",
+    availability: "available",
+    version: "1.0.0",
+    permissions: [],
+    handler,
+  };
+}
+
+const CALL_CONTEXT: ToolCallContext = {
+  sessionId: "ses_1" as ToolCallContext["sessionId"],
+  turnId: "turn_1" as ToolCallContext["turnId"],
+  runId: "run_1" as ToolCallContext["runId"],
+  toolCallId: "tc_1" as ToolCallContext["toolCallId"],
+  signal: new AbortController().signal,
+};
+
+describe("SessionDebugConfig skillMetrics validation", () => {
+  it("accepts boolean debug.skillMetrics alongside debug.llmTrace and rejects invalid values", () => {
+    const base = {
+      sessionKey: "s1",
+      profileId: "alpha",
+      profileRevision: 1,
+      packageId: "pkg",
+      connection: {},
+      worldKey: "w1",
+      limits: {},
+      grants: { allowedNamespaces: ["ns"] },
+      driver: {},
+    };
+    const cases: readonly {
+      readonly label: string;
+      readonly debug: unknown;
+      readonly expected?: { readonly llmTrace?: boolean; readonly skillMetrics?: boolean };
+      readonly invalid?: boolean;
+    }[] = [
+      { label: "skillMetrics true only", debug: { skillMetrics: true }, expected: { skillMetrics: true } },
+      { label: "both true and false", debug: { llmTrace: false, skillMetrics: true }, expected: { llmTrace: false, skillMetrics: true } },
+      { label: "empty debug object", debug: {}, expected: {} },
+      { label: "non-boolean skillMetrics", debug: { skillMetrics: "yes" }, invalid: true },
+      { label: "unknown debug key", debug: { skillMetrics: true, extra: true }, invalid: true },
+    ];
+
+    for (const tc of cases) {
+      if (tc.invalid === true) {
+        assert.throws(
+          () => validateSessionSpec({ ...base, debug: tc.debug }),
+          CompositionStoreError,
+          tc.label
+        );
+      } else {
+        const spec = validateSessionSpec({ ...base, debug: tc.debug });
+        assert.deepEqual(spec.debug, tc.expected, tc.label);
+      }
+    }
+  });
+});
+
+describe("aggregateSkillMetrics pure math and grouping", () => {
+  it("computes counts, failureRate, per-Run breakdown, topErrors, and scope/run filtering", () => {
+    const records: readonly SkillMetricRecord[] = [
+      {
+        id: "r1",
+        atMs: 1_000,
+        coreSessionId: "ses_old",
+        runId: "run_old",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "completed",
+        durationMs: 50,
+      },
+      {
+        id: "r2",
+        atMs: 2_000,
+        coreSessionId: "ses_cur",
+        runId: "run_1",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "failed",
+        durationMs: 120,
+        errorCode: "blocked",
+        errorMessage: "path blocked by wall",
+      },
+      {
+        id: "r3",
+        atMs: 2_500,
+        coreSessionId: "ses_cur",
+        runId: "run_1",
+        namespace: "gw",
+        skillId: "craft.make",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "rejected",
+        errorCode: "invalid_input",
+        errorMessage: "missing recipe",
+      },
+      {
+        id: "r4",
+        atMs: 3_000,
+        coreSessionId: "ses_cur",
+        runId: "run_2",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "sequence",
+        stepCallId: "step_1",
+        status: "unknown",
+        errorCode: "operation_unknown",
+        errorMessage: "socket dropped",
+      },
+      {
+        id: "r5",
+        atMs: 3_500,
+        coreSessionId: "ses_cur",
+        runId: "run_2",
+        namespace: "gw",
+        skillId: "gather.mine",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "cancelled",
+      },
+      // Duplicate id must be deduplicated cleanly; latest reconciled status wins.
+      {
+        id: "r4",
+        atMs: 3_200,
+        coreSessionId: "ses_cur",
+        runId: "run_2",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "sequence",
+        stepCallId: "step_1",
+        status: "unknown",
+        errorCode: "operation_unknown",
+        errorMessage: "socket dropped",
+      },
+      {
+        id: "r2",
+        atMs: 2_000,
+        coreSessionId: "ses_cur",
+        runId: "run_1",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "failed",
+        errorCode: "blocked",
+        errorMessage: "path blocked by wall",
+      },
+    ];
+
+    const all = aggregateSkillMetrics(records, {
+      scope: "all",
+      coreSessionId: "ses_cur",
+    });
+    assert.equal(all.totalRecorded, 5);
+    assert.deepEqual(all.summary, {
+      total: 5,
+      decided: 3,
+      completed: 1,
+      failed: 1,
+      rejected: 1,
+      unknown: 1,
+      cancelled: 1,
+      failureCount: 2,
+      failureRate: 2 / 3,
+    });
+    assert.equal(all.runs.length, 3);
+    assert.equal(all.runs[0]?.runId, "run_2");
+    assert.equal(all.runs[0]?.failureRate, null, "only unknown+cancelled has null failureRate");
+    assert.equal(all.runs[1]?.runId, "run_1");
+    assert.equal(all.runs[1]?.failureRate, 1);
+    assert.deepEqual(all.runs[1]?.failedSkills, ["gw.craft.make", "gw.move.goto"]);
+
+    const moveSkill = all.skills.find((s) => s.skillId === "move.goto");
+    assert.ok(moveSkill);
+    assert.equal(moveSkill.total, 3);
+    assert.equal(moveSkill.decided, 2);
+    assert.equal(moveSkill.failureCount, 1);
+    assert.equal(moveSkill.failureRate, 0.5);
+    assert.deepEqual(moveSkill.topErrors, [
+      { code: "blocked", count: 1 },
+      { code: "operation_unknown", count: 1 },
+    ]);
+    assert.equal(moveSkill.lastInvokedAt, 3_200);
+    assert.equal(moveSkill.lastFailedAt, 2_000);
+
+    // Filter to current coreSessionId AND run_1
+    const run1Only = aggregateSkillMetrics(records, {
+      scope: "current",
+      coreSessionId: "ses_cur",
+      runId: "run_1",
+    });
+    assert.equal(run1Only.totalRecorded, 4, "totalRecorded reflects current coreSessionId");
+    assert.equal(run1Only.runs.length, 2, "runs list retains both runs of current session");
+    assert.equal(run1Only.summary.total, 2, "summary reflects run_1");
+    assert.equal(run1Only.summary.failureCount, 2);
+    assert.equal(run1Only.failures.length, 2);
+    assert.equal(run1Only.failures[0]?.skillId, "craft.make");
+
+    // Current scope with missing coreSessionId returns empty
+    const noCore = aggregateSkillMetrics(records, { scope: "current" });
+    assert.equal(noCore.totalRecorded, 0);
+    assert.equal(noCore.summary.failureRate, null);
+
+    // Reconciling an earlier `unknown` record to `completed` or `failed` with the same id replaces `unknown`
+    const reconciled = aggregateSkillMetrics([
+      {
+        id: "exec_rec:call:root",
+        atMs: 1_000,
+        runId: "run_r",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "unknown",
+        errorCode: "operation_unknown",
+      },
+      {
+        id: "exec_rec:call:root",
+        atMs: 1_800,
+        runId: "run_r",
+        namespace: "gw",
+        skillId: "move.goto",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "completed",
+        durationMs: 800,
+      },
+    ]);
+    assert.equal(reconciled.totalRecorded, 1);
+    assert.equal(reconciled.summary.unknown, 0);
+    assert.equal(reconciled.summary.completed, 1);
+    assert.equal(reconciled.summary.failureRate, 0);
+    assert.equal(reconciled.failures.length, 0);
+  });
+});
+
+describe("SkillMetricsRecorder material decomposition, tool wrapping, and isolation", () => {
+  it("decomposes base, sequence, derived, admission-rejected, and unconfirmed-cancel materials while ignoring non-terminal ones", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-"));
+    try {
+      const recorder = createSkillMetricsRecorder({
+        dataDir: dir,
+        sessionKey: "s1",
+        clock: () => NOW,
+      });
+
+      // 1. Non-terminal running material is ignored
+      recorder.recordMaterial(
+        fakeMaterial({
+          materialRef: "mat_running",
+          executionId: "exec_running",
+          root: skillRef("gw", "move.step"),
+          status: "running",
+        })
+      );
+
+      // 2. Sequence material excludes synthetic ludens.sequence root and records steps
+      const step1 = skillRef("gw", "move.step");
+      const step2 = skillRef("gw", "mine.dig");
+      recorder.recordMaterial(
+        fakeMaterial({
+          materialRef: "mat_seq",
+          executionId: "exec_seq",
+          runId: "run_seq",
+          root: skillRef("ludens.sequence", "seq-123"),
+          rootKind: "derived",
+          status: "failed",
+          startedAt: 100,
+          endedAt: 250,
+          error: { code: "tool_broken", message: "pickaxe broke" },
+          calls: [
+            {
+              path: "root/steps[0]",
+              callId: "s1",
+              ref: step1,
+              kind: "base",
+              status: "completed",
+              summary: "moved",
+              observedAt: 150,
+              evidence: [],
+              consumedEffects: [],
+            },
+            {
+              path: "root/steps[1]",
+              callId: "s2",
+              ref: step2,
+              kind: "base",
+              status: "failed",
+              summary: "dig failed",
+              observedAt: 250,
+              evidence: [],
+              consumedEffects: [],
+            },
+          ],
+          programCalls: {
+            "root/steps[1]": {
+              path: "root/steps[1]",
+              callId: "s2",
+              ref: step2,
+              status: "failed",
+              summary: "dig failed",
+              observedAt: 250,
+              evidence: [],
+              consumedEffects: [],
+              error: { code: "tool_broken", message: "pickaxe broke" },
+            },
+          },
+        })
+      );
+
+      // 3. Derived root records both derived root and nested base call (including unconfirmed cancel -> unknown)
+      const derivedRoot = skillRef("gw", "routine.gather", "1.1.0");
+      recorder.recordMaterial(
+        fakeMaterial({
+          materialRef: "mat_der",
+          executionId: "exec_der",
+          runId: "run_der",
+          root: derivedRoot,
+          rootKind: "derived",
+          status: "unknown",
+          startedAt: 300,
+          endedAt: 500,
+          error: { code: "operation_unknown", message: "unconfirmed" },
+          calls: [
+            {
+              path: "root/steps[0]",
+              callId: "gather_step",
+              ref: step2,
+              kind: "base",
+              status: "cancelled",
+              summary: "cancelled mid-swing",
+              observedAt: 480,
+              evidence: [],
+              consumedEffects: [],
+            },
+          ],
+          programCalls: {
+            "root/steps[0]": {
+              path: "root/steps[0]",
+              callId: "gather_step",
+              ref: step2,
+              status: "cancelled",
+              effectsKnown: false,
+              summary: "cancelled mid-swing",
+              observedAt: 480,
+              evidence: [],
+              consumedEffects: [],
+            },
+          },
+        })
+      );
+
+      // 4. L4 start admission rejection on sequence material extracts first target skill
+      recorder.recordMaterial(
+        fakeMaterial({
+          materialRef: "mat_rej",
+          executionId: null,
+          runId: "run_seq",
+          root: skillRef("ludens.sequence", "seq-rej"),
+          rootKind: "derived",
+          sequenceTarget: step1,
+          status: "queued",
+        }),
+        {
+          executionId: "exec_rej",
+          rejected: { code: "grant_denied", reason: "namespace denied" },
+        }
+      );
+
+      await recorder.flush();
+      const snapshot = await recorder.query({ scope: "all" });
+      assert.equal(
+        snapshot.skills.some((s) => s.namespace === "ludens.sequence"),
+        false,
+        "synthetic sequence root must never appear as a skill"
+      );
+      assert.equal(snapshot.totalRecorded, 5);
+      const derivedStat = snapshot.skills.find((s) => s.skillId === "routine.gather");
+      assert.equal(derivedStat?.kind, "derived");
+      assert.equal(derivedStat?.unknown, 1);
+      const digStat = snapshot.skills.find((s) => s.skillId === "mine.dig");
+      assert.equal(digStat?.failed, 1);
+      assert.equal(digStat?.unknown, 1);
+      const stepStat = snapshot.skills.find((s) => s.skillId === "move.step");
+      assert.equal(stepStat?.completed, 1);
+      assert.equal(stepStat?.rejected, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wraps skill tools to capture pre-admission rejections without altering return values or double-counting L4 executions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-"));
+    try {
+      const recorder = createSkillMetricsRecorder({
+        dataDir: dir,
+        sessionKey: "s1",
+        clock: () => NOW,
+      });
+      const knownRef = skillRef("gw", "craft.table", "1.0.0");
+      const otherTool = fakeTool("resource__query", async () => ({
+        status: "failed",
+        content: "unrelated failure",
+      }));
+      const execTool = fakeTool("skill__execute", async (args) => {
+        if (args.admitted === true) {
+          return {
+            status: "failed",
+            content: "L4 failed after admission",
+            externalExecutionId: "exec_admitted" as ToolHandlerResult["externalExecutionId"],
+            metadata: { errorCode: "operation_failed" },
+          };
+        }
+        return {
+          status: "failed",
+          content: "invalid inputs.count: expected integer",
+          metadata: { errorCode: "invalid_input" },
+        };
+      });
+      const seqTool = fakeTool("skill__sequence", async () => ({
+        status: "failed",
+        content: 'skill resolution invalid: bad_input at steps[1].count (step "s2", skill: gw/mine.dig@1.0.0)',
+        metadata: { errorCode: "invalid_input" },
+      }));
+      const queueTool = fakeTool("skill__queue_next", async (args) => ({
+        status: "failed",
+        content: `invalid queue op ${String(args.operation)}`,
+        metadata: { errorCode: "invalid_input" },
+      }));
+
+      const wrapped = recorder.wrapTools(
+        [otherTool, execTool, seqTool, queueTool],
+        (id) => (id === "sk_1" ? knownRef : undefined)
+      );
+      assert.equal(wrapped[0], otherTool, "non-skill tools are untouched");
+
+      // Unrelated tool failure is not recorded
+      await wrapped[0]!.handler({}, CALL_CONTEXT);
+      // Admitted L4 failure (has externalExecutionId) is NOT recorded by tool wrapper
+      const admittedRes = await wrapped[1]!.handler(
+        { skill: "sk_1", admitted: true },
+        CALL_CONTEXT
+      );
+      assert.equal(admittedRes.externalExecutionId, "exec_admitted");
+
+      // Pre-admission skill__execute rejection IS recorded
+      const rejRes = await wrapped[1]!.handler(
+        { skill: "sk_1", inputs: {} },
+        { ...CALL_CONTEXT, toolCallId: "tc_pre_1" as ToolCallContext["toolCallId"] }
+      );
+      assert.equal(rejRes.status, "failed");
+
+      // Pre-admission skill__sequence rejection extracts failing step & skill
+      await wrapped[2]!.handler(
+        { steps: [{ id: "s1", skill: "sk_1", inputs: {} }] },
+        { ...CALL_CONTEXT, toolCallId: "tc_pre_2" as ToolCallContext["toolCallId"] }
+      );
+
+      // skill__queue_next read/clear ignored, set recorded
+      await wrapped[3]!.handler(
+        { operation: "read" },
+        { ...CALL_CONTEXT, toolCallId: "tc_q_read" as ToolCallContext["toolCallId"] }
+      );
+      await wrapped[3]!.handler(
+        { operation: "set", skill: "unknown.skill", inputs: {} },
+        { ...CALL_CONTEXT, toolCallId: "tc_q_set" as ToolCallContext["toolCallId"] }
+      );
+
+      await recorder.flush();
+      const snapshot = await recorder.query();
+      assert.equal(snapshot.totalRecorded, 3);
+      assert.deepEqual(
+        snapshot.failures.map((f) => ({
+          skillId: f.skillId,
+          source: f.source,
+          status: f.status,
+          stepCallId: f.stepCallId,
+        })),
+        [
+          { skillId: "craft.table", source: "execute", status: "rejected", stepCallId: undefined },
+          { skillId: "mine.dig", source: "sequence", status: "rejected", stepCallId: "s2" },
+          { skillId: "unknown.skill", source: "queued", status: "rejected", stepCallId: undefined },
+        ]
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("swallows disk write failures and malformed JSONL lines without affecting callers", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-"));
+    const notADir = join(dir, "blocker-file");
+    await writeFile(notADir, "not a directory", "utf8");
+    try {
+      const broken = createSkillMetricsRecorder({
+        dataDir: notADir,
+        sessionKey: "s1",
+      });
+      broken.recordMaterial(
+        fakeMaterial({
+          root: skillRef("gw", "move.step"),
+          status: "failed",
+          error: { code: "blocked", message: "blocked" },
+        })
+      );
+      await broken.flush();
+      const empty = await broken.query();
+      assert.equal(empty.totalRecorded, 0);
+
+      // Malformed lines alongside valid lines
+      const metricsDir = join(dir, "sessions", "s2", "skill-metrics");
+      await mkdir(metricsDir, { recursive: true });
+      await writeFile(
+        join(metricsDir, "invocations.jsonl"),
+        [
+          "not valid json",
+          "[]",
+          JSON.stringify({ id: "bad_status", status: "invented" }),
+          JSON.stringify({
+            id: "ok_1",
+            atMs: NOW,
+            runId: "run_1",
+            namespace: "gw",
+            skillId: "move.step",
+            version: "1.0.0",
+            kind: "base",
+            source: "execute",
+            status: "failed",
+            errorCode: "blocked",
+          }),
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      const reader = createSkillMetricsRecorder({
+        dataDir: dir,
+        sessionKey: "s2",
+      });
+      const snap = await reader.query();
+      assert.equal(snap.totalRecorded, 1);
+      assert.equal(snap.summary.failed, 1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("covers standing_order/queued origins, conditional/loop IR targets, object/qualified skill args, kind upgrades, and recorder options", async () => {
+    assert.throws(
+      () => createSkillMetricsRecorder({ dataDir: "", sessionKey: "s1" }),
+      TypeError
+    );
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-extra-"));
+    try {
+      const recorder = createSkillMetricsRecorder({
+        dataDir: dir,
+        sessionKey: "s-extra",
+        clock: () => NOW,
+        maxReadRecords: 6,
+      });
+
+      // Standing order & queued execution materials sanitize synthetic origin IDs
+      const standingMat = fakeMaterial({
+        materialRef: "mat_st",
+        executionId: "standing_ses_1_ord1_1",
+        runId: "agent_standing_order:ord1:1",
+        turnId: "agent_standing_order:ord1",
+        toolCallId: "standing:ord1:1",
+        root: skillRef("gw", "shield.raise"),
+        status: "failed",
+        phase: "admitted",
+        error: { code: "grant_denied", message: "not allowed" },
+      });
+      recorder.recordMaterial(standingMat);
+
+      // Sequence material with nested if + repeat IR nodes and synthetic ludens.sequence call entry
+      const targetRef = skillRef("gw", "harvest.crop", "2.0.0");
+      const baseDer = fakeMaterial({
+        materialRef: "mat_if_loop",
+        executionId: "queued_ses_1_q1",
+        runId: "agent_queued_next:q1",
+        turnId: "agent_queued_next:q1",
+        toolCallId: "queued:q1",
+        root: skillRef("ludens.sequence", "seq-if"),
+        rootKind: "derived",
+        sequenceTarget: targetRef,
+        status: "failed",
+        startedAt: 10,
+        endedAt: 40,
+        error: { code: "step_err", message: "crop missing" },
+        calls: [
+          {
+            path: "root",
+            callId: "root",
+            ref: skillRef("ludens.sequence", "seq-if"),
+            kind: "derived",
+            status: "failed",
+            summary: "seq",
+            observedAt: 40,
+            evidence: [],
+            consumedEffects: [],
+          },
+          {
+            path: "root/body",
+            callId: "c1",
+            ref: targetRef,
+            kind: "base",
+            status: "failed",
+            summary: "crop missing",
+            observedAt: 40,
+            evidence: [],
+            consumedEffects: [],
+          },
+        ],
+      });
+      const customIfRoot = {
+        type: "if" as const,
+        condition: { type: "literal" as const, value: true },
+        then: {
+          type: "repeat" as const,
+          maxIterations: 2,
+          until: { type: "literal" as const, value: true },
+          body: {
+            type: "call" as const,
+            callId: "c1",
+            target: targetRef,
+            inputs: {},
+          },
+        },
+      };
+      const patchedDesc = {
+        ...baseDer.description,
+        nodes: [
+          {
+            ...(baseDer.description.nodes[0] as Extract<
+              FixedExecutionDescription["nodes"][number],
+              { kind: "derived" }
+            >),
+            derived: {
+              ir: {
+                format: "ludens.skill-ir" as const,
+                schemaVersion: 1 as const,
+                root: customIfRoot,
+                outputs: {},
+              },
+            },
+          },
+        ],
+      } as unknown as FixedExecutionDescription;
+      recorder.recordMaterial({ ...baseDer, description: patchedDesc });
+      // Also admission rejection on the if/repeat IR tree
+      recorder.recordMaterial(
+        { ...baseDer, status: "queued" } as unknown as ExecutionMaterial,
+        {
+          executionId: "exec_if_rej",
+          rejected: { code: "busy", reason: "port busy" },
+        }
+      );
+
+      // Tool wrapper with object skill arg, qualified string arg, fallback empty arg, and sequence fallback
+      const execFail = fakeTool("skill__execute", async () => ({
+        status: "failed",
+        content: "bad call",
+      }));
+      const seqFail = fakeTool("skill__sequence", async () => ({
+        status: "failed",
+        content: "malformed sequence payload",
+      }));
+      const [wrappedExec, wrappedSeq] = recorder.wrapTools([execFail, seqFail]);
+      await wrappedExec!.handler(
+        { skill: { namespace: "gw", skillId: "harvest.crop", version: "2.0.0" } },
+        { ...CALL_CONTEXT, toolCallId: "tc_obj" as ToolCallContext["toolCallId"] }
+      );
+      await wrappedExec!.handler(
+        { skill: "gw/move.fast@1.2.0#abc" },
+        { ...CALL_CONTEXT, toolCallId: "tc_qual" as ToolCallContext["toolCallId"] }
+      );
+      await wrappedExec!.handler(
+        {},
+        { ...CALL_CONTEXT, toolCallId: "tc_empty" as ToolCallContext["toolCallId"] }
+      );
+      await wrappedSeq!.handler(
+        { steps: [{ id: "stepA", skill: "gw/chop.wood@1.0.0" }] },
+        { ...CALL_CONTEXT, toolCallId: "tc_seq_fb1" as ToolCallContext["toolCallId"] }
+      );
+      await wrappedSeq!.handler(
+        { steps: [] },
+        { ...CALL_CONTEXT, toolCallId: "tc_seq_fb2" as ToolCallContext["toolCallId"] }
+      );
+
+      // Direct record() call (single + array) to verify kind upgrade ("unknown" -> "base") and maxReadRecords cap
+      recorder.record({
+        id: "direct_single",
+        atMs: NOW + 10,
+        runId: "run_direct",
+        namespace: "gw",
+        skillId: "chop.wood",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "completed",
+      });
+      recorder.record([
+        {
+          id: "direct_arr_1",
+          atMs: NOW + 20,
+          runId: "run_direct",
+          namespace: "gw",
+          skillId: "move.fast",
+          version: "1.2.0",
+          kind: "base",
+          source: "execute",
+          status: "completed",
+        },
+      ]);
+
+      await recorder.flush();
+      const snap = await recorder.query();
+      assert.equal(snap.totalRecorded, 6, "maxReadRecords caps persisted tail");
+      const chop = snap.skills.find((s) => s.skillId === "chop.wood");
+      assert.equal(chop?.kind, "base", "unknown kind upgrades to base when observed");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("covers remaining IR branches, zero-call materials, sort tie-breakers, string clipping, and persisted optional fields", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-branches-"));
+    try {
+      const recorder = createSkillMetricsRecorder({
+        dataDir: dir,
+        sessionKey: "s-branches",
+        clock: () => NOW,
+      });
+
+      // 1. Sequence IR with if(empty-seq, empty-seq, foreach(call)) + targetNode present in nodes
+      const leafRef = skillRef("gw", "forage.berry", "1.0.0");
+      const seqRoot = skillRef("ludens.sequence", "seq-foreach");
+      const matForeachBase = fakeMaterial({
+        materialRef: "mat_only_ref",
+        executionId: "",
+        runId: "",
+        turnId: "",
+        toolCallId: "agent_standing_order:ord2",
+        root: seqRoot,
+        rootKind: "derived",
+        sequenceTarget: leafRef,
+        status: "completed",
+      });
+      const foreachIrRoot = {
+        type: "if" as const,
+        condition: { type: "literal" as const, value: false },
+        then: { type: "sequence" as const, steps: [] },
+        else: { type: "sequence" as const, steps: [] },
+        unknown: {
+          type: "foreach" as const,
+          items: { type: "literal" as const, value: [1] },
+          itemBinding: "item",
+          maxItems: 2,
+          body: {
+            type: "call" as const,
+            callId: "fe_1",
+            target: leafRef,
+            inputs: {},
+          },
+        },
+      };
+      const leafNode = {
+        kind: "base" as const,
+        ref: leafRef,
+        inputContract: { id: "c", version: "1.0.0" },
+        outputContract: { id: "c", version: "1.0.0" },
+        base: {
+          registrationId: "reg-leaf",
+          providerRegistrationRevision: "rev-1",
+          implementation: {
+            bindingKey: "bk",
+            implementationId: "impl",
+            implementationVersion: "1.0.0",
+          },
+        },
+      };
+      const patchedForeachDesc = {
+        ...matForeachBase.description,
+        nodes: [
+          {
+            ...(matForeachBase.description.nodes[0] as Extract<
+              FixedExecutionDescription["nodes"][number],
+              { kind: "derived" }
+            >),
+            derived: {
+              ir: {
+                format: "ludens.skill-ir" as const,
+                schemaVersion: 1 as const,
+                root: foreachIrRoot,
+                outputs: {},
+              },
+            },
+          },
+          leafNode,
+        ],
+      } as unknown as FixedExecutionDescription;
+      // Zero-call completed material (endedAt omitted, executionId "" -> mat_only_ref)
+      recorder.recordMaterial({
+        ...matForeachBase,
+        description: patchedForeachDesc,
+      });
+
+      // Sequence IR with completely empty steps (firstIrCallTarget -> undefined) and blank rejection reason
+      const emptySeqDesc = {
+        ...matForeachBase.description,
+        nodes: [
+          {
+            ...(matForeachBase.description.nodes[0] as Extract<
+              FixedExecutionDescription["nodes"][number],
+              { kind: "derived" }
+            >),
+            derived: {
+              ir: {
+                format: "ludens.skill-ir" as const,
+                schemaVersion: 1 as const,
+                root: { type: "sequence" as const, steps: [] },
+                outputs: {},
+              },
+            },
+          },
+        ],
+      } as unknown as FixedExecutionDescription;
+      recorder.recordMaterial(
+        { ...matForeachBase, description: emptySeqDesc },
+        { executionId: "exec_blank_rej", rejected: { code: "empty_seq", reason: "   " } }
+      );
+
+      // Zero-call failed material with stopReason (no report.error, rootNode missing from nodes, queued: toolCallId)
+      const zeroFailBase = fakeMaterial({
+        materialRef: "mat_zero_fail",
+        executionId: "exec_zero_fail",
+        toolCallId: "queued:q9",
+        root: skillRef("gw", "swim.cross"),
+        status: "failed",
+        phase: "failed",
+        startedAt: 100,
+        endedAt: 180,
+      });
+      recorder.recordMaterial({
+        ...zeroFailBase,
+        description: { ...zeroFailBase.description, nodes: [] } as unknown as FixedExecutionDescription,
+        report: { ...zeroFailBase.report, stopReason: "x".repeat(360) },
+      });
+
+      // Derived root completed (noendedAt) + call with status "derived", plus multi-call unknown & summary fallback
+      const derOk = skillRef("gw", "routine.patrol", "1.0.0");
+      recorder.recordMaterial(
+        fakeMaterial({
+          materialRef: "mat_der_ok",
+          executionId: "exec_der_ok",
+          root: derOk,
+          rootKind: "derived",
+          status: "completed",
+          calls: [
+            {
+              path: "root/s0",
+              callId: "sub_der",
+              ref: skillRef("gw", "sub.patrol"),
+              kind: "derived",
+              status: "derived",
+              summary: "",
+              evidence: [],
+              consumedEffects: [],
+            },
+            {
+              path: "root/s1",
+              callId: "sub_unk",
+              ref: leafRef,
+              kind: "base",
+              status: "unknown",
+              summary: "sensor lost",
+              evidence: [],
+              consumedEffects: [],
+            },
+            {
+              path: "root/s2",
+              callId: "root",
+              ref: leafRef,
+              kind: "base",
+              status: "failed",
+              summary: "fell in pit",
+              evidence: [],
+              consumedEffects: [],
+            },
+          ],
+        })
+      );
+
+      // Tool wrapper through real createQueueNextTool seam + table-driven target parsing
+      let immediateMode: "recorded_reject" | "unrecorded_unavailable" | "accepted" =
+        "recorded_reject";
+      const realQueueTool = createQueueNextTool({
+        queue: createContinuationQueue(),
+        sessionKey: "s-branches",
+        resolveHandle: (id) => (id === "sk_leaf" ? leafRef : undefined),
+        validateSkill: async (_skill, inputs) =>
+          inputs.bad === true
+            ? { ok: false, message: "bad input" }
+            : { ok: true },
+        currentScopeEpoch: () => "ep1",
+        hasActiveExecution: async () => false,
+        dispatchImmediately: async (item) => {
+          if (immediateMode === "recorded_reject") {
+            // Simulates handle.dispatchQueuedSkill having already recorded the rejection
+            recorder.record({
+              id: `queued_pre:ses_1:${item.id}`,
+              atMs: NOW,
+              runId: item.sourceRunId,
+              namespace: item.skill.namespace,
+              skillId: item.skill.skillId,
+              version: item.skill.version,
+              kind: "base",
+              source: "queued",
+              status: "rejected",
+              errorCode: "port_busy",
+            });
+            return {
+              ok: false,
+              message: "port busy",
+              executionId: `queued_ses_1_${item.id}`,
+              recorded: true,
+            };
+          }
+          if (immediateMode === "unrecorded_unavailable") {
+            return { ok: false, message: "continuation dispatcher is unavailable" };
+          }
+          return { ok: true, executionId: "cont_ok_1", summary: "started" };
+        },
+        clock: () => NOW,
+      });
+      const execInline = fakeTool("skill__execute", async (args) => ({
+        status: "failed",
+        content:
+          args.inline === true
+            ? "validation failed (skill: gw/inline.hit@1.2.3)"
+            : "",
+      }));
+      const seqEdge = fakeTool("skill__sequence", async (args) => ({
+        status: "failed",
+        content:
+          typeof args.errText === "string" ? args.errText : "bad sequence",
+      }));
+      const [wQueue, wExec, wSeq] = recorder.wrapTools(
+        [realQueueTool, execInline, seqEdge],
+        (id) => (id === "sk_leaf" ? leafRef : undefined)
+      );
+
+      // 1) Immediate dispatch rejection already recorded by dispatchQueuedSkill -> NOT double-counted by wrapTools
+      await wQueue!.handler(
+        { operation: "set", skill: "sk_leaf", inputs: {} },
+        { ...CALL_CONTEXT, turnId: "turn_q1" as ToolCallContext["turnId"], toolCallId: "tc_q_imm_rej" as ToolCallContext["toolCallId"] }
+      );
+      // 2) Immediate dispatch when runtime handle is unavailable (recorded !== true) -> recorded once by wrapTools
+      immediateMode = "unrecorded_unavailable";
+      await wQueue!.handler(
+        { operation: "set", skill: "sk_leaf", inputs: {} },
+        { ...CALL_CONTEXT, turnId: "turn_q2" as ToolCallContext["turnId"], toolCallId: "tc_q_unavail" as ToolCallContext["toolCallId"] }
+      );
+      // 3) Pre-dispatch input validation rejection -> recorded once by wrapTools
+      await wQueue!.handler(
+        { operation: "set", skill: "sk_leaf", inputs: { bad: true } },
+        { ...CALL_CONTEXT, turnId: "turn_q3" as ToolCallContext["turnId"], toolCallId: "tc_q_bad_in" as ToolCallContext["toolCallId"] }
+      );
+
+      const wrapperCases: readonly {
+        readonly label: string;
+        readonly tool: RegisteredTool;
+        readonly args: Record<string, unknown>;
+        readonly toolCallId: string;
+        readonly expected: {
+          readonly namespace: string;
+          readonly skillId: string;
+          readonly version: string;
+          readonly stepCallId?: string;
+        };
+      }[] = [
+        {
+          label: "inline (skill: ns/id@ver) match",
+          tool: wExec!,
+          args: { inline: true },
+          toolCallId: "tc_inl",
+          expected: { namespace: "gw", skillId: "inline.hit", version: "1.2.3" },
+        },
+        {
+          label: "partial object skillId only",
+          tool: wExec!,
+          args: { skill: { skillId: "only_id" } },
+          toolCallId: "tc_only_id",
+          expected: { namespace: "unresolved", skillId: "only_id", version: "unknown" },
+        },
+        {
+          label: "object missing skillId",
+          tool: wExec!,
+          args: { skill: { namespace: "gw" } },
+          toolCallId: "tc_no_id",
+          expected: { namespace: "unresolved", skillId: "unknown", version: "unknown" },
+        },
+        {
+          label: "whitespace string skill",
+          tool: wExec!,
+          args: { skill: "   " },
+          toolCallId: "tc_ws",
+          expected: { namespace: "unresolved", skillId: "unknown", version: "unknown" },
+        },
+        {
+          label: "qualified string without version",
+          tool: wExec!,
+          args: { skill: "gw/no_ver" },
+          toolCallId: "tc_no_ver",
+          expected: { namespace: "gw", skillId: "no_ver", version: "unknown" },
+        },
+        {
+          label: "bare string with @version",
+          tool: wExec!,
+          args: { skill: "bare_skill@2.0.0" },
+          toolCallId: "tc_bare_ver",
+          expected: { namespace: "unresolved", skillId: "bare_skill", version: "2.0.0" },
+        },
+        {
+          label: "sequence step[1] error attributes step.id and step[1].skill",
+          tool: wSeq!,
+          args: {
+            errText: "steps[1].inputs.count must be a string, number, boolean or null literal",
+            steps: [
+              { id: "step_zero", skill: "gw/move.step@1.0.0", inputs: {} },
+              { id: "step_one", skill: "gw/craft.table@2.1.0", inputs: {} },
+            ],
+          },
+          toolCallId: "tc_seq_step1",
+          expected: {
+            namespace: "gw",
+            skillId: "craft.table",
+            version: "2.1.0",
+            stepCallId: "step_one",
+          },
+        },
+        {
+          label: "sequence legacy callId fallback",
+          tool: wSeq!,
+          args: {
+            steps: [{ callId: "legacy_cid", skill: "gw/legacy.op@1.0.0" }],
+          },
+          toolCallId: "tc_seq_legacy_cid",
+          expected: {
+            namespace: "gw",
+            skillId: "legacy.op",
+            version: "1.0.0",
+            stepCallId: "legacy_cid",
+          },
+        },
+        {
+          label: "sequence non-record step",
+          tool: wSeq!,
+          args: { steps: ["bad_step"] },
+          toolCallId: "tc_seq_nonrec",
+          expected: { namespace: "unresolved", skillId: "sequence", version: "unknown" },
+        },
+        {
+          label: "sequence step without id",
+          tool: wSeq!,
+          args: { steps: [{ skill: "gw/no_call_id@1.0.0" }] },
+          toolCallId: "tc_seq_nocid",
+          expected: { namespace: "gw", skillId: "no_call_id", version: "1.0.0" },
+        },
+      ];
+
+      for (const wc of wrapperCases) {
+        await wc.tool.handler(wc.args, {
+          ...CALL_CONTEXT,
+          toolCallId: wc.toolCallId as ToolCallContext["toolCallId"],
+        });
+      }
+
+      await recorder.flush();
+
+      // Append a persisted record with all optional fields populated to exercise parsePersistedRecord
+      const fullLine = JSON.stringify({
+        id: "persisted_full",
+        atMs: NOW + 50,
+        coreSessionId: "ses_full",
+        runId: "run_full",
+        turnId: "turn_full",
+        toolCallId: "tc_full",
+        executionId: "exec_full",
+        stepCallId: "step_full",
+        namespace: "gw",
+        skillId: "full.skill",
+        version: "1.0.0",
+        kind: "base",
+        source: "execute",
+        status: "failed",
+        durationMs: 42,
+        errorCode: "err_a",
+        errorMessage: "msg",
+        summary: "sum",
+      });
+      await writeFile(
+        join(dir, "sessions", "s-branches", "skill-metrics", "invocations.jsonl"),
+        fullLine + "\n",
+        { flag: "a", encoding: "utf8" }
+      );
+
+      const queried = await recorder.query();
+      assert.ok(queried.failures.some((f) => f.id === "persisted_full" && f.durationMs === 42));
+      const clippedFailure = queried.failures.find((f) => f.id === "exec_zero_fail:root");
+      assert.equal(clippedFailure?.errorMessage?.endsWith("..."), true);
+
+      // Verify immediate-dispatch rejection is NOT double-counted, while unrecorded unavailable + invalid input ARE recorded
+      assert.equal(
+        queried.failures.some((f) => f.id === "pre:tc_q_imm_rej"),
+        false,
+        "immediate-dispatch rejection already recorded by runtime must not be double-counted"
+      );
+      assert.equal(
+        queried.failures.filter((f) => f.errorCode === "port_busy").length,
+        1
+      );
+      assert.equal(
+        queried.failures.some((f) => f.id === "pre:tc_q_unavail"),
+        true,
+        "unrecorded dispatcher-unavailable failure must be recorded by wrapper"
+      );
+      assert.equal(
+        queried.failures.some((f) => f.id === "pre:tc_q_bad_in"),
+        true,
+        "pre-dispatch validation failure must be recorded by wrapper"
+      );
+
+      // Verify every table-driven wrapper case parsed the exact expected target
+      for (const wc of wrapperCases) {
+        const match = queried.failures.find((f) => f.id === `pre:${wc.toolCallId}`);
+        assert.ok(match, wc.label);
+        assert.deepEqual(
+          {
+            namespace: match.namespace,
+            skillId: match.skillId,
+            version: match.version,
+            ...(match.stepCallId === undefined ? {} : { stepCallId: match.stepCallId }),
+          },
+          wc.expected,
+          wc.label
+        );
+      }
+
+      // Pure tie-breaker coverage on aggregateSkillMetrics (runs lastAtMs tie, out-of-order firstAtMs, skills failureRate/total/name ties, topErrors count sort, failures atMs tie)
+      const tieSnap = aggregateSkillMetrics([
+        {
+          id: "t2",
+          atMs: 5_000,
+          runId: "run_b",
+          namespace: "gw",
+          skillId: "alpha",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "failed",
+        },
+        {
+          id: "t1",
+          atMs: 5_000,
+          runId: "run_a",
+          namespace: "gw",
+          skillId: "alpha",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "completed",
+        },
+        {
+          id: "t0",
+          atMs: 1_000,
+          runId: "run_b",
+          namespace: "gw",
+          skillId: "beta",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "failed",
+          errorCode: "e1",
+        },
+        {
+          id: "t3",
+          atMs: 2_000,
+          runId: "run_c",
+          namespace: "gw",
+          skillId: "gamma",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "completed",
+        },
+        {
+          id: "t4",
+          atMs: 2_000,
+          runId: "run_c",
+          namespace: "gw",
+          skillId: "gamma",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "completed",
+        },
+        {
+          id: "t5",
+          atMs: 2_000,
+          runId: "run_c",
+          namespace: "gw",
+          skillId: "delta",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "completed",
+        },
+        {
+          id: "t6",
+          atMs: 2_000,
+          runId: "run_c",
+          namespace: "gw",
+          skillId: "epsilon",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "cancelled",
+        },
+        {
+          id: "t7",
+          atMs: 5_000,
+          runId: "run_a",
+          namespace: "gw",
+          skillId: "beta",
+          version: "1.0.0",
+          kind: "base",
+          source: "execute",
+          status: "unknown",
+          errorCode: "e1",
+        },
+      ]);
+      assert.equal(tieSnap.runs[0]?.runId, "run_a");
+      assert.equal(tieSnap.runs[1]?.runId, "run_b");
+      assert.equal(tieSnap.runs[1]?.firstAtMs, 1_000);
+      // beta (1 fail, rate 1.0) before alpha (1 fail, rate 0.5), then gamma (0 fail, rate 0, total 2) before delta (0 fail, rate 0, total 1) before epsilon (0 fail, rate null)
+      assert.deepEqual(
+        tieSnap.skills.map((s) => s.skillId),
+        ["beta", "alpha", "gamma", "delta", "epsilon"]
+      );
+      // Equal atMs=5000 sorted by id ("t2" before "t7")
+      assert.equal(tieSnap.failures[0]?.id, "t2");
+      assert.equal(tieSnap.failures[1]?.id, "t7");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SessionService debug.skillMetrics end-to-end gating and isolation", () => {
+  it("records zero files when debug.skillMetrics is disabled and records per-Run completed, failed, and pre-admission rejected skill calls when enabled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-skill-metrics-svc-"));
+    const dataDir = join(dir, "data");
+    const stores = await createDeploymentStores({ dataDir });
+    const catalog = await createAdapterCatalog([REFERENCE]);
+    const stateStore = createPackageStateStore({
+      path: join(dataDir, "deployment", "packages.json"),
+    });
+    await stateStore.open();
+    const lifecycle = createPackageLifecycle({
+      catalog,
+      stateStore,
+      stores: { registry: stores.registry, knowledge: stores.knowledge },
+      providerIdFor: () => "ludens.gridworld",
+    });
+    const operator = { actorId: "operator", source: "test" } as const;
+    assert.equal((await lifecycle.install("ludens.gridworld", operator)).ok, true);
+    assert.equal((await lifecycle.enable("ludens.gridworld", operator)).ok, true);
+
+    const profiles = createProfileStore({ dataDir });
+    await profiles.create({
+      profileId: "alpha",
+      displayName: "Alpha",
+      persona: "Careful explorer.",
+      models: {
+        provider: { providerId: "fake" },
+        fast: "fast-model",
+        deliberate: "deliberate-model",
+      },
+      memoryScope: "per_world",
+    });
+
+    let scriptedQueue: ModelResponse[] = [];
+    const model: ModelProvider = {
+      id: "fake",
+      async generate() {
+        return (
+          scriptedQueue.shift() ?? {
+            finishReason: "stop",
+            content: "done",
+            metadata: { providerId: "fake", model: "fast-model" },
+          }
+        );
+      },
+    };
+
+    const now = { value: 10_000 };
+    const hosts = new Map<string, GridworldHost>();
+    const service = createSessionService({
+      dataDir,
+      stores,
+      profiles,
+      specs: createSessionSpecStore({ dataDir }),
+      states: createSessionStateStore({ dataDir }),
+      catalog,
+      lifecycle,
+      modelFor: () => model,
+      hostFactory: async ({ module, host: hostInput }) => {
+        const created = await module.createHost(hostInput);
+        hosts.set(hostInput.worldIdentity.worldKey, created as GridworldHost);
+        return created;
+      },
+      worldIdentityFor: ({ worldKey }) => ({
+        worldKey,
+        worldId: worldKey,
+        generation: "gen-1",
+      }),
+      clock: () => {
+        now.value += 10;
+        return now.value;
+      },
+      pauseTimeoutMs: 500,
+    });
+
+    try {
+      // 1. Session with debug.skillMetrics omitted writes zero skill-metrics files
+      await service.createSession({
+        sessionKey: "s-off",
+        profileId: "alpha",
+        profileRevision: 1,
+        packageId: "ludens.gridworld",
+        connection: { seed: 0, tokenCount: 1 },
+        worldKey: "w-off",
+        limits: {},
+        grants: { allowedNamespaces: ["gridworld"] },
+        driver: {},
+      });
+      await service.start("s-off");
+      const portOff = await service.driverPort("s-off");
+      assert.ok(portOff);
+      scriptedQueue = [
+        {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "tc_off_ok",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: "east" } },
+            },
+            {
+              id: "tc_off_bad",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: 999 } },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+        {
+          finishReason: "stop",
+          content: "finished off run",
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+      ];
+      await portOff.runtime.run({
+        sessionId: portOff.sessionId,
+        trigger: { type: "scheduled", reason: "test_off" },
+      });
+      await service.flushSkillMetrics?.("s-off");
+      assert.equal(
+        existsSync(join(dataDir, "sessions", "s-off", "skill-metrics")),
+        false,
+        "disabled Session must not create skill-metrics directory"
+      );
+      await service.stop("s-off");
+
+      // 2. Session with debug.skillMetrics: true records across two distinct Runs
+      await service.createSession({
+        sessionKey: "s-on",
+        profileId: "alpha",
+        profileRevision: 1,
+        packageId: "ludens.gridworld",
+        connection: { seed: 0, tokenCount: 1 },
+        worldKey: "w-on",
+        limits: {},
+        grants: { allowedNamespaces: ["gridworld"] },
+        driver: {},
+        debug: { skillMetrics: true },
+      });
+      const stateOn = await service.start("s-on");
+      const portOn = await service.driverPort("s-on");
+      assert.ok(portOn);
+
+      // Run 1: 1 valid move (completed) + 1 invalid input (pre-admission rejected)
+      scriptedQueue = [
+        {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "tc_on_move_east",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: "east" } },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+        {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "tc_on_bad_input",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: 42 } },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+        {
+          finishReason: "stop",
+          content: "run 1 done",
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+      ];
+      const run1 = await portOn.runtime.run({
+        sessionId: portOn.sessionId,
+        trigger: { type: "scheduled", reason: "run_1" },
+      });
+
+      // Run 2: 1 adapter-level blocked move (rejected) + 1 adapter fault (failed)
+      scriptedQueue = [
+        {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "tc_on_hit_wall",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: "north" } },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+        {
+          finishReason: "stop",
+          content: "run 2 blocked",
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+      ];
+      const run2 = await portOn.runtime.run({
+        sessionId: portOn.sessionId,
+        trigger: { type: "scheduled", reason: "run_2" },
+      });
+
+      // Run 3: injected adapter failure -> L4 execution status === "failed"
+      hosts.get("w-on")?.injectFault("failed");
+      scriptedQueue = [
+        {
+          finishReason: "tool_calls",
+          toolCalls: [
+            {
+              id: "tc_on_fault",
+              name: "skill__execute",
+              arguments: { skill: "grid.move_step", inputs: { target: "south" } },
+            },
+          ],
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+        {
+          finishReason: "stop",
+          content: "run 3 done",
+          metadata: { providerId: "fake", model: "fast-model" },
+        },
+      ];
+      const run3 = await portOn.runtime.run({
+        sessionId: portOn.sessionId,
+        trigger: { type: "scheduled", reason: "run_3" },
+      });
+
+      await service.flushSkillMetrics?.("s-on");
+      const reader = createSkillMetricsRecorder({
+        dataDir,
+        sessionKey: "s-on",
+      });
+      const snapshot = await reader.query({
+        scope: "current",
+        coreSessionId: stateOn.coreSessionId,
+      });
+
+      assert.equal(snapshot.totalRecorded, 4);
+      assert.equal(snapshot.summary.completed, 1);
+      assert.equal(snapshot.summary.rejected, 2);
+      assert.equal(snapshot.summary.failed, 1);
+      assert.equal(snapshot.summary.failureCount, 3);
+      assert.equal(snapshot.summary.decided, 4);
+      assert.equal(snapshot.summary.failureRate, 3 / 4);
+      assert.equal(snapshot.runs.length, 3);
+      assert.deepEqual(
+        snapshot.runs.map((r) => r.runId).sort(),
+        [run1.runId, run2.runId, run3.runId].sort()
+      );
+      assert.equal(snapshot.failures.length, 3);
+      assert.equal(
+        snapshot.failures.every((f) => f.skillId === "grid.move_step"),
+        true
+      );
+
+      // Stopping and deleting the Session cleans up skill-metrics on disk
+      await service.stop("s-on");
+      await service.deleteSession("s-on");
+      assert.equal(
+        existsSync(join(dataDir, "sessions", "s-on", "skill-metrics")),
+        false,
+        "deleteSession must remove persisted skill-metrics"
+      );
+    } finally {
+      await service.close();
+      await stores.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
