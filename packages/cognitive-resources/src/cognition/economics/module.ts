@@ -117,7 +117,7 @@ function availabilityFindings(
   });
 }
 
-function stockPolicyAssessment(state: EconomicCognitionState): {
+function stockPolicyAssessment(state: EconomicCognitionState, includeCovered: boolean): {
   readonly findings: readonly CognitiveFinding[];
   readonly unknownCount: number;
   readonly shortageCount: number;
@@ -129,24 +129,17 @@ function stockPolicyAssessment(state: EconomicCognitionState): {
   const gap = analyzeStockGap(state.stockPolicy, state.snapshots);
   return {
     assessment: gap,
-    findings: gap.gaps.flatMap((entry): CognitiveFinding[] => {
-      if (entry.status === "satisfied") {
-        return [];
-      }
-      return [
-        {
-          id: `economic-stock-gap-${entry.targetId}`,
-          kind: `economic.stock.${entry.status}`,
-          summary: entry.reason ??
-            `stock target ${entry.targetId} is ${entry.status}`,
-          references: entry.evidence,
-          confidence:
-            entry.status === "unknown"
-              ? { kind: "unknown" as const }
-              : { kind: "qualitative" as const, level: "medium" as const },
-        },
-      ];
-    }),
+    findings: gap.gaps.filter((entry) => includeCovered || entry.status !== "satisfied").map((entry) => ({
+      id: `economic-stock-gap-${entry.targetId}`,
+      kind: `economic.stock.${entry.status}`,
+      summary: `${entry.resource.resourceId} (${entry.targetId}): ` + (entry.status === "unknown"
+        ? `stock gap unknown, ${entry.reason}`
+        : `reserve ${entry.reserve} ${entry.unit}, ${entry.available} available, ` +
+          (entry.gap! > 0 ? `short ${entry.gap}` : `surplus ${-entry.gap!}`) +
+          (entry.protectedGap === undefined ? "" : `, protected target minus available ${entry.protectedGap}`)),
+      references: entry.evidence,
+      confidence: entry.status === "unknown" ? { kind: "unknown" } : { kind: "qualitative", level: "medium" },
+    })),
     unknownCount: gap.gaps.filter((entry) => entry.status === "unknown").length,
     shortageCount: gap.gaps.filter(
       (entry) => entry.status === "known" && (entry.gap ?? 0) > 0,
@@ -154,7 +147,7 @@ function stockPolicyAssessment(state: EconomicCognitionState): {
   };
 }
 
-function projectEconomyAssessment(state: EconomicCognitionState): {
+function projectEconomyAssessment(state: EconomicCognitionState, includeCovered: boolean): {
   readonly findings: readonly CognitiveFinding[];
   readonly unknownCount: number;
   readonly assessment?: ProjectEconomyAssessment;
@@ -172,24 +165,16 @@ function projectEconomyAssessment(state: EconomicCognitionState): {
   });
   return {
     assessment: economy,
-    findings: economy.requirements.flatMap((entry): CognitiveFinding[] => {
-      if (entry.status === "covered") {
-        return [];
-      }
-      return [
-        {
-          id: `economic-project-${entry.requirementId}`,
-          kind: `economic.project.${entry.status}`,
-          summary: entry.reason ??
-            `project requirement ${entry.requirementId} is ${entry.status}`,
-          references: entry.evidence,
-          confidence:
-            entry.status === "unknown"
-              ? { kind: "unknown" as const }
-              : { kind: "qualitative" as const, level: "medium" as const },
-        },
-      ];
-    }),
+    findings: economy.requirements.filter((entry) => includeCovered || entry.status !== "covered").map((entry) => ({
+      id: `economic-project-${entry.requirementId}`,
+      kind: `economic.project.${entry.status}`,
+      summary: `${entry.resource.resourceId} (${entry.requirementId}): ` + (entry.status === "unknown"
+        ? `coverage unknown, ${entry.reason}`
+        : `${entry.required} ${entry.unit} required, ${entry.available} available, ` +
+          (entry.status === "covered" ? "covered" : `short ${entry.required! - entry.available!}`)),
+      references: entry.evidence,
+      confidence: entry.status === "unknown" ? { kind: "unknown" } : { kind: "qualitative", level: "medium" },
+    })),
     unknownCount: economy.requirements.filter(
       (entry) => entry.status === "unknown",
     ).length,
@@ -211,14 +196,20 @@ function candidateFindings(state: EconomicCognitionState): {
   if (state.candidates !== undefined) {
     comparison = compareEconomicCandidates(state.candidates);
     for (const candidate of comparison.candidates) {
-      if (candidate.unknowns.length === 0) {
+      const unknowns = new Set([
+        ...candidate.unknowns,
+        ...candidate.resources.filter((cost) => cost.status === "unknown").map((cost) => cost.resource.resourceId),
+        ...(candidate.time?.status === "unknown" ? ["time"] : []),
+        ...(candidate.space?.status === "unknown" ? ["space"] : []),
+      ]);
+      if (unknowns.size === 0) {
         continue;
       }
       unknownCount += 1;
       findings.push({
         id: `economic-candidate-${candidate.candidateId}`,
         kind: "economic.candidate.unknown",
-        summary: `${candidate.unknowns.length} unknown(s) remain for ${candidate.label}`,
+        summary: `${unknowns.size} unknown(s) remain for ${candidate.label}`,
         references: [],
         confidence: { kind: "unknown" },
       });
@@ -287,6 +278,48 @@ function economicSummary(
   );
 }
 
+/** Compact context view of the same itemized comparison returned by evaluate. */
+function comparisonFindings(comparison: ReturnType<typeof compareEconomicCandidates>): CognitiveFinding[] {
+  const findings: CognitiveFinding[] = [];
+  const described = new Set<string>();
+  for (const [index, candidate] of comparison.candidates.entries()) {
+    const details = candidate.resources.map((cost) => {
+      const quantity = cost.status === "known" ? `${cost.value} ${cost.unit}` : "unknown";
+      return `${cost.resource.resourceId} ${quantity}` + (cost.note === undefined ? "" : ` (${cost.note})`);
+    });
+    if (candidate.time) {
+      details.push(candidate.time.status === "known"
+        ? `time ${candidate.time.value} ${candidate.time.unit}`
+        : `time unknown${candidate.time.reason ? ` (${candidate.time.reason})` : ""}`);
+    }
+    if (candidate.durability) details.push(`durability ${candidate.durability}`);
+    if (candidate.space) details.push(candidate.space.status === "known"
+      ? `space ${candidate.space.value} ${candidate.space.unit}` : "space unknown");
+    for (const key of ["risks", "benefits", "displaces", "assumptions", "unknowns"] as const) {
+      if (candidate[key]?.length) details.push(`${key} ${candidate[key].join(", ")}`);
+    }
+    findings.push({
+      id: `economic-option-${index}`, kind: "economic.candidate.cost",
+      summary: [`Declared option ${candidate.candidateId} (${candidate.label})`, ...details].join(", "),
+      references: [],
+    });
+    for (const [otherIndex, other] of comparison.opportunityCosts[index]!.alternatives.entries()) {
+      if (described.has(other.alternativeId)) continue;
+      const deltas = other.resourceDifferences.map((cost) => `${cost.resource.resourceId} ` +
+        (cost.status === "known" ? `${cost.difference} ${cost.unit}` : "unknown"));
+      deltas.push(other.timeDifference === undefined ? "time difference unknown" : `time ${other.timeDifference} ${candidate.time!.unit}`);
+      if (other.riskDifferences.length) deltas.push(`differing risks ${other.riskDifferences.join(", ")}`);
+      findings.push({
+        id: `economic-comparison-${index}-${otherIndex}`, kind: "economic.opportunity-cost",
+        summary: [`${candidate.candidateId} minus ${other.alternativeId}`, ...deltas].join(", "),
+        references: [],
+      });
+    }
+    described.add(candidate.candidateId);
+  }
+  return findings;
+}
+
 interface EconomicsAssessment {
   readonly availability: ReturnType<typeof analyzeResourceEconomy>;
   readonly policy: ReturnType<typeof stockPolicyAssessment>;
@@ -306,7 +339,7 @@ interface EconomicsAssessment {
  * is not silently analyzed. `commitments` without `project` is reported as an
  * unused combination rather than dropped.
  */
-function assessEconomics(state: EconomicCognitionState): EconomicsAssessment {
+function assessEconomics(state: EconomicCognitionState, includeCovered = false): EconomicsAssessment {
   const availability = analyzeResourceEconomy({
     snapshots: state.snapshots,
     ...(state.uses === undefined ? {} : { uses: state.uses }),
@@ -314,8 +347,8 @@ function assessEconomics(state: EconomicCognitionState): EconomicsAssessment {
       ? {}
       : { costFactors: state.costFactors }),
   });
-  const policy = stockPolicyAssessment(state);
-  const project = projectEconomyAssessment(state);
+  const policy = stockPolicyAssessment(state, includeCovered);
+  const project = projectEconomyAssessment(state, includeCovered);
   const candidates = candidateFindings(state);
   const unusedInputs =
     state.commitments !== undefined && state.project === undefined
@@ -333,11 +366,11 @@ function assessEconomics(state: EconomicCognitionState): EconomicsAssessment {
     policy,
     project,
     findings: [
-      ...availabilityFindings(availability),
       ...policy.findings,
       ...project.findings,
       ...candidates.findings,
       ...unusedFindings,
+      ...availabilityFindings(availability),
     ],
     requiredUnknowns:
       availability.availability.filter((entry) => entry.status !== "known")
@@ -377,11 +410,35 @@ export function createEconomicCognitionModule(
         diagnostics: diagnostics(false, []),
       };
     }
-    const assessment = assessEconomics(state);
+    const assessment = assessEconomics(state, true);
     const known = assessment.availability.availability.filter(
       (entry) => entry.status === "known",
     ).length;
     const unknown = assessment.availability.availability.length - known;
+    const holdings = assessment.availability.availability.flatMap((entry, index): CognitiveFinding[] => {
+      if (entry.status !== "known") return [];
+      const snapshot = assessment.availability.snapshots[index]!;
+      return [{
+        id: `economic-holding-${index}`, kind: "economic.availability.known",
+        summary: `${snapshot.unknownReason ?? entry.resource.resourceId}, ${entry.available} ${entry.unit} available`,
+        references: [...new Map(entry.evidence.map((ref) => [ref.id, ref])).values()],
+      }];
+    });
+    const findings = [
+      ...(assessment.comparison ? comparisonFindings(assessment.comparison) : []),
+      ...assessment.findings, ...holdings,
+    ];
+    const visible = findings.slice(0, request.budget?.maxCandidates ?? 256);
+    const truncated = visible.length < findings.length || visible.some((row) => row.summary.length > 2_000);
+    const issues: ResourceIssue[] = [];
+    if (assessment.requiredUnknowns > 0) issues.push({
+      providerId: descriptor.id, code: "resource_unknown", retryable: true,
+      message: `${assessment.requiredUnknowns} economic information gaps remain`,
+    });
+    if (truncated) issues.push({
+      providerId: descriptor.id, code: "context_truncated", retryable: false,
+      message: "Economic context details were truncated. Evaluate a narrower selection for itemized results.",
+    });
     return {
       summary:
         `${economicSummary(state, assessment.availability)}; ${known} known, ${unknown} unknown` +
@@ -391,20 +448,9 @@ export function createEconomicCognitionModule(
         (assessment.knownShortages === 0
           ? ""
           : `; ${assessment.knownShortages} known stock shortage(s)`),
-      findings: assessment.findings,
+      findings: visible.map((row) => row.summary.length <= 2_000 ? row : { ...row, summary: row.summary.slice(0, 1999) + "…" }),
       references: [],
-      ...(assessment.requiredUnknowns === 0
-        ? {}
-        : {
-            diagnostics: diagnostics(false, [
-              {
-                providerId: descriptor.id,
-                code: "resource_unknown",
-                retryable: true,
-                message: `${assessment.requiredUnknowns} economic information gaps remain`,
-              },
-            ]),
-          }),
+      ...(issues.length ? { diagnostics: { ...diagnostics(false, issues), truncated } } : {}),
     };
   }
 

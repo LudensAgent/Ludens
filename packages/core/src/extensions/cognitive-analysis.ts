@@ -44,7 +44,43 @@ export interface CognitiveAnalysisSubject {
   readonly projectId: string;
 }
 
-export interface CognitiveAnalysisRequest {
+export interface CognitiveStockTargetInput {
+  readonly id?: string;
+  readonly resourceId: string;
+  readonly reserve: number;
+  readonly protected?: number;
+  readonly unit?: string;
+  readonly note?: string;
+}
+
+export interface CognitiveEconomicCandidateInput {
+  readonly id: string;
+  readonly label: string;
+  readonly resources?: readonly {
+    readonly resourceId: string;
+    readonly amount?: number;
+    readonly unit?: string;
+    readonly note?: string;
+  }[];
+  readonly time?:
+    | { readonly status: "known"; readonly value: number; readonly unit: string }
+    | { readonly status: "unknown"; readonly reason?: string };
+  readonly durability?: string;
+  readonly space?: { readonly value: number; readonly unit: string };
+  readonly risks?: readonly string[];
+  readonly benefits?: readonly string[];
+  readonly displaces?: readonly string[];
+  readonly assumptions?: readonly string[];
+  readonly unknowns?: readonly string[];
+}
+
+interface CognitiveEconomicInputs {
+  /** Agent-declared reserve intent and hypothetical costs for this analysis only. */
+  readonly stockTargets?: readonly CognitiveStockTargetInput[];
+  readonly candidates?: readonly CognitiveEconomicCandidateInput[];
+}
+
+export interface CognitiveAnalysisRequest extends CognitiveEconomicInputs {
   readonly operation: CognitiveAnalysisOperation;
   /** Explicit selection; never expanded from all registered modules. */
   readonly moduleIds: readonly string[];
@@ -59,7 +95,7 @@ export interface CognitiveAnalysisRequest {
   readonly signal?: AbortSignal;
 }
 
-export interface ResolveCognitiveInputsRequest {
+export interface ResolveCognitiveInputsRequest extends CognitiveEconomicInputs {
   readonly moduleIds: readonly string[];
   readonly refs: readonly ResourceRef[];
   readonly signal?: AbortSignal;
@@ -348,6 +384,8 @@ export function createCognitiveAnalysisPort(
           resolution = await options.resolveInputs({
             moduleIds: [...selected],
             refs,
+            ...(request.stockTargets === undefined ? {} : { stockTargets: request.stockTargets }),
+            ...(request.candidates === undefined ? {} : { candidates: request.candidates }),
             signal: controller.signal,
           });
         } catch (error) {

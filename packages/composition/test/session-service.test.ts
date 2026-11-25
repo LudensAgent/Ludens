@@ -13,7 +13,7 @@ import {
   type OperatorRef,
   type PackageLifecycle,
 } from "@ludens/composition/packages";
-import type { GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
+import type { AdapterHostInput, GameAdapterHost, GameAdapterModule } from "@ludens/composition/adapter-module";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
 import { createDeploymentStores } from "@ludens/composition/stores";
 import {
@@ -36,6 +36,7 @@ import {
   type SessionStateStore,
 } from "@ludens/composition/session-state";
 import { CONTRACT_VERSION } from "@ludens/cognitive-resources/contracts";
+import type { WorldAssertionObservation } from "@ludens/cognitive-resources/world";
 import {
   createFileWorkingContextPersistence,
   createInMemoryWorkingContextPersistence,
@@ -3831,6 +3832,138 @@ describe("SessionService", () => {
       }
     });
   });
+  it("reconciles a workspace budget with scoped container observations and keeps snapshots available during storage failures", async (t) => {
+    const needs: string[] = [];
+    const systemPrompts = new Set<string>();
+    const fx = await fixture({
+      async hostFactory({ module, host }) {
+        const adapter = await module.createHost(host as AdapterHostInput);
+        const read = adapter.readEnvironmentIdentity.bind(adapter);
+        t.mock.method(adapter, "readEnvironmentIdentity", async () => ({
+          ...await read(),
+          stateSnapshot: { selfSubject: { kind: "object", id: "avatar" }, fields: { inventory: "pack" } },
+        }));
+        return adapter;
+      },
+      modelFor: () => ({
+        id: "fake",
+        async generate(request) {
+          systemPrompts.add(JSON.stringify(request.messages.filter((m) => m.role === "system").map((m) => m.content)));
+          const tail = request.messages.filter((m) => m.role === "user").at(-1)?.content;
+          needs.push(typeof tail === "string" ? tail.split("\n").find((line) => line.includes("Declared needs (")) ?? "" : "");
+          return stopResponse();
+        },
+      }),
+    });
+    try {
+      const provider = fx.stores.openWorldProvider("world-1", {
+        trustedSourceIds: ["gridworld"],
+        clock: () => fx.now.value,
+        freshnessPolicy: { rules: [{ property: { namespace: "fixture", name: "contents" }, maxAgeMs: 3_000 }] },
+      });
+      await createAndStart(fx);
+      const port = await fx.service.driverPort("session-1");
+      assert.ok(port);
+      const store = createWorkingContextStore({ persistence: createFileWorkingContextPersistence({
+        dataDir: join(fx.dataDir, "sessions", "session-1", "workspace"),
+      }) });
+      const ws = await store.create({ sessionId: port.sessionId, needs: [{ resource: "coil", quantity: 11 }] });
+      const world = { worldId: "world-1", generation: "gen-1", adapterId: "gridworld" };
+      const locationRef = { providerId: "gridworld", resourceType: "location", resourceId: "depot" };
+      const subject = { kind: "object", worldId: world.worldId, objectId: "depot", locationRef } as const;
+      const base = {
+        kind: "assertion", world, subject, property: { namespace: "fixture", name: "contents" },
+        origin: "observed", observedAt: fx.now.value, recordedAt: fx.now.value,
+        source: { kind: "direct_observation", sourceId: "gridworld", recordedAt: fx.now.value }, evidenceRefs: [],
+      } satisfies Omit<WorldAssertionObservation, "observationId" | "value">;
+      const entries = [
+        { id: "map", subject, value: { items: { coil: 2 } } },
+        { id: "list", subject: { ...subject, objectId: "second" }, value: { holdings: [{ item: "coil", amount: 2 }] } },
+        { id: "raw-list", subject: { ...subject, objectId: "third" }, value: [{ id: "coil", quantity: 3 }] },
+        { id: "invalid", subject: { ...subject, objectId: "fourth" }, value: { items: [{ name: "coil", count: -1 }] } },
+        { id: "invalid-list", subject: { ...subject, objectId: "unknown" }, value: [{ id: "coil" }] },
+        { id: "no-location", subject: { kind: "object", worldId: world.worldId, objectId: "unlocated" }, value: { items: { coil: 100 } } },
+        { id: "entity", subject: { kind: "entity", worldId: world.worldId, entityId: "other", locationRef }, value: { items: { coil: 100 } } },
+        { id: "avatar", subject: { ...subject, objectId: "avatar" }, value: { items: { coil: 100 } } },
+        { id: "unrecognized", subject: { ...subject, objectId: "marker" }, value: { coil: 100 } },
+      ] as const;
+      const result = await provider.ingest({ world, observations: [
+        ...entries.map(({ id, subject, value }) => ({
+          ...base, subject, observationId: id, value: { type: "json" as const, schemaId: "collection", value },
+        })),
+        { ...base, observationId: "bare-map", subject: { ...subject, objectId: "fifth" },
+          property: { namespace: "fixture", name: "stock" }, value: { type: "json", schemaId: "totals", value: { coil: 1 } } },
+        { ...base, observationId: "temperature", property: { namespace: "fixture", name: "temperature" },
+          value: { type: "number", value: 40 } },
+        { ...base, observationId: "carried", subject: { ...subject, objectId: "avatar" },
+          property: { namespace: "fixture", name: "pack" }, value: { type: "string", value: "coil x3 [s1]" } },
+      ] }, { scope: { type: "agent", agentId: "session-1" } });
+      assert.ok(result.results.every((row) => row.status === "accepted"));
+      const run = () => port.runtime.run({ trigger: { type: "user_input", content: "Read the current budget." } });
+      await run();
+      await run();
+      assert.match(needs.at(-1) ?? "", /coil 3 carried \+ 8 remembered \(unverified\) \/ 11 \[covered with remembered\]/);
+      fx.now.value += 6_000;
+      await run();
+      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "a normal run after cache expiry still sees the last observed holdings");
+
+      const read = provider.getCurrent.bind(provider);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const failing = t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
+        if (args[0].text === "pack") return read(...args);
+        await gate;
+        throw new Error("storage unavailable");
+      });
+      fx.now.value += 10_000;
+      try {
+        await run();
+        assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "a pending refresh permits the model call to finish");
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await run();
+        assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/, "an expired read cannot contribute quantities");
+      } finally {
+        release();
+      }
+      await run();
+      assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/);
+      failing.mock.restore();
+      fx.now.value += 10_000;
+      await run();
+      await run();
+      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "stale last-known storage contributes after recovery");
+      for (const nextCursor of [undefined, "more"]) {
+        const partial = t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
+          if (args[0].text === "pack") return read(...args);
+          const page = await read({ ...args[0], cursor: undefined }, args[1]);
+          return { ...page, diagnostics: { ...page.diagnostics, completeness: "partial", truncated: true, nextCursor } };
+        });
+        fx.now.value += 6_000;
+        await run();
+        await run();
+        assert.match(needs.at(-1) ?? "", /coil 3\/11 \[short 8\]/, `partial storage totals, cursor ${nextCursor}`);
+        partial.mock.restore();
+      }
+      t.mock.method(provider, "getCurrent", async (...args: Parameters<typeof read>) => {
+        if (args[0].text === "pack") return read(...args);
+        const page = await read({ ...args[0], cursor: undefined }, args[1]);
+        const isDepot = (item: typeof page.items[number]) => item.subject.kind === "object" && item.subject.objectId === "depot";
+        return args[0].cursor === "rest"
+          ? { ...page, items: page.items.filter((item) => !isDepot(item)) }
+          : { ...page, items: page.items.filter(isDepot), nextCursor: "rest",
+              diagnostics: { ...page.diagnostics, completeness: "partial", truncated: true } };
+      });
+      fx.now.value += 6_000;
+      await run();
+      await run();
+      assert.match(needs.at(-1) ?? "", /8 remembered \(unverified\)/, "complete pages contribute each container once");
+      assert.equal(systemPrompts.size, 1, "changing holdings only affects the runtime context");
+      assert.equal((await store.getActive(port.sessionId))?.revision, ws.revision, "reading holdings leaves the workspace intact");
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("marks world facts observed before a pause as stale after resume", async () => {
     const modelState = { calls: 0 };
     await fixture({

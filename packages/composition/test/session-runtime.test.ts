@@ -42,6 +42,10 @@ import {
   DEFAULT_FAST_REASONING_TEMPLATE,
 } from "@ludens/core/reasoning";
 import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
+import {
+  createInMemoryWorkingContextPersistence,
+  createWorkingContextStore,
+} from "@ludens/core/context-state";
 
 const IDENTITIES = new Map<string, BaseImplementationIdentity>(
   GRIDWORLD_BASE_SKILLS.map((skill, index) => [
@@ -919,6 +923,7 @@ describe("createSessionRuntime", () => {
     await withRuntime(async (input) => {
       const seenByCall: string[][] = [];
       const toolResults: string[] = [];
+      const guides: string[] = [];
       const contextStateMod = await import("@ludens/core/context-state");
       const workspaceStore = contextStateMod.createWorkingContextStore({
         persistence: contextStateMod.createInMemoryWorkingContextPersistence(),
@@ -990,6 +995,11 @@ describe("createSessionRuntime", () => {
               }
             }
             if (seenByCall.length === 1) {
+              for (const message of request.messages) {
+                if (typeof message.content === "string") {
+                  guides.push(...message.content.split("\n").filter((line) => /^\[(workspace-planning|memory-access)@/.test(line)));
+                }
+              }
               return {
                 finishReason: "tool_calls",
                 toolCalls: [
@@ -1020,6 +1030,11 @@ describe("createSessionRuntime", () => {
           trigger: { type: "user_input", content: "check progressive packages" },
         });
         assert.equal(seenByCall.length, 2);
+        const planning = guides.find((line) => line.startsWith("[workspace-planning@")) ?? "";
+        const memory = guides.find((line) => line.startsWith("[memory-access@")) ?? "";
+        assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
+        assert.match(planning, /anchors.*(?:route.*junction|junction.*route)/i);
+        assert.match(memory, /<runtime_context>.*remembered.*unverified/i);
         assert.ok(
           seenByCall[0]?.includes("extra__note"),
           `call 1 missing preloaded extra__note in ${seenByCall[0]?.join(",")}`
@@ -2292,5 +2307,108 @@ describe("createSessionRuntime", () => {
         }
       });
     }
+  });
+
+  it("wires active workspace needs into cognitive__analyze economics context and advertises stockTargets/candidates", async () => {
+    await withRuntime(async (input) => {
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+        clock: () => 1_000,
+      });
+      let modelCalls = 0;
+      const toolResults: string[] = [];
+      let systemMessages = "";
+      const handle = await createSessionRuntime({
+        ...input,
+        profiles: buildReasoningProfiles({
+          provider: "fake",
+          models: { fast: "fast-model", deliberate: "deliberate-model" },
+          fast: {
+            ...DEFAULT_FAST_REASONING_TEMPLATE,
+            maxModelCalls: 3,
+            context: {
+              ...DEFAULT_FAST_REASONING_TEMPLATE.context,
+              budget: {
+                ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
+                maxInputTokens: 32_000,
+              },
+            },
+          },
+          deliberate: {
+            ...DEFAULT_DELIBERATE_REASONING_TEMPLATE,
+            maxModelCalls: 3,
+          },
+        }),
+        contextState: {
+          enabled: true,
+          workspace: { store: workspaceStore },
+          projection: { minProjectedChars: 16_384 },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            modelCalls += 1;
+            if (modelCalls === 1 || modelCalls === 3) {
+              if (modelCalls === 1) {
+                systemMessages = request.messages
+                  .map((m) => m.content ?? "")
+                  .join("\n");
+              }
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: `call-econ-${modelCalls}`,
+                    name: "cognitive__analyze",
+                    arguments: {
+                      operation: "context",
+                      moduleIds: ["economics"],
+                      inputRefs: [],
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            const lastTool = [...request.messages]
+              .reverse()
+              .find((m) => m.role === "tool" && typeof m.content === "string");
+            if (lastTool?.content !== undefined) {
+              toolResults.push(lastTool.content);
+            }
+            return {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        // Run 1: no active workspace -> economics has no workspace requirements yet.
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "check economics before workspace" },
+        });
+        assert.match(systemMessages, /stockTargets\/candidates/);
+        assert.equal(toolResults.length, 1);
+        assert.doesNotMatch(toolResults[0]!, /economic-project-need-1/);
+
+        // Run 2: active workspace declares needs -> economics projects requirements.
+        await workspaceStore.create({
+          sessionId: handle.sessionId,
+          goal: "Gather baseline resources",
+          horizon: "project",
+          needs: [{ resource: "ore", quantity: 8, note: "smelt tools" }],
+        });
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "check economics with workspace" },
+        });
+        assert.equal(toolResults.length, 2);
+        assert.match(toolResults[1]!, /economic-project-need-1/);
+        assert.match(toolResults[1]!, /ore \(need-1\)/);
+      } finally {
+        await handle.close();
+      }
+    });
   });
 });

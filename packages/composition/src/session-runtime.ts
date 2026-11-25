@@ -1173,6 +1173,11 @@ export async function createSessionRuntime(
     }
     rebuildInstalledSkillResolver();
   }
+  let activeSessionIdForTail: SessionId | undefined;
+  const workspaceStore =
+    input.contextState?.enabled === false
+      ? undefined
+      : input.contextState?.workspace?.store;
   const cognition = await createCognitionLayer({
     dataDir: input.stores.dataDir,
     profileId: input.profileId,
@@ -1206,6 +1211,19 @@ export async function createSessionRuntime(
     ...(input.cognitiveStates === undefined
       ? {}
       : { cognitiveStates: input.cognitiveStates }),
+    ...(workspaceStore === undefined
+      ? {}
+      : {
+          readActiveWorkspaceNeeds: async () => {
+            if (activeSessionIdForTail === undefined) {
+              return undefined;
+            }
+            const active = await workspaceStore.getActive(
+              activeSessionIdForTail
+            );
+            return active?.needs?.length ? active.needs : undefined;
+          },
+        }),
     ...(input.offlineSince === undefined
       ? {}
       : { offlineSince: input.offlineSince }),
@@ -1568,7 +1586,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace keeps your long-horizon project header, active stage goal, milestones/checklist, currentMethod, anchors, needs, and detours visible in the runtime tail without breaking prompt cache. For multi-stage initiatives create horizon:'project' with milestones (it stays pinned compactly above active stages), and create horizon:'stage' workspaces linked via parentWorkspaceId with 3 to 6 near-term verifiable checklist steps; update incrementally with workspaceId, expectedRevision, milestoneOps/checklistOps, and close each stage when finished. Keep summary brief and fresh so old notes never contradict live observations. For side trips record your frontier in anchors and call setDetour with resumeAnchorId, then clearDetour when resuming. For multi cell layouts, leveling pads, plots, enclosures, or 3D structures load spatial-blueprint via system_tools__load for blueprint__design and blueprint__plan.",
+        "context__workspace links a horizon:'stage' child to a horizon:'project' header via parentWorkspaceId. Updates take workspaceId and expectedRevision. Use milestoneOps or checklistOps for incremental changes. In <runtime_context>, workspace.needs automatically compares budgets with carried quantities and remembered storage (unverified) when available. Anchors preserve reusable route and junction coordinates. setDetour accepts a resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.",
       documents: [],
     },
     documents: [],
@@ -1613,7 +1631,7 @@ export async function createSessionRuntime(
       tags: ["memory", "record", "economics", "storage", "lessons", "cognitive"],
       toolNames: ["memory__record", "cognitive__analyze"],
       quickGuide:
-        `Use memory__record to save durable cross-session facts or lessons (storage summaries, round-trip supply/durability costs, expedition yields, hazards, reusable routes) with honest kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis); recall past records via resource__query (provider ${memoryProviderId}). Before starting a distant or multi-step stage, you may inspect carried + remembered storage holdings via cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[]) and track supply budgets in context__workspace needs.`,
+        `memory__record saves cross-session observations and lessons with kind (experience|semantic|procedural) and claim (fact|interpretation|summary|hypothesis). Recall them with resource__query (provider ${memoryProviderId}). In <runtime_context>, workspace.needs compares carried quantities and remembered storage (unverified) against declared budgets. For holdings, stock-gap/trade-off comparisons, or location details use cognitive__analyze (operation:'context', moduleIds:['economics'] or ['environment'], inputRefs:[], optional stockTargets/candidates).`,
       documents: [],
     },
     documents: [],
@@ -1681,7 +1699,6 @@ export async function createSessionRuntime(
   const hasQueueNext = input.additionalTools?.some((tool) => tool.name === "skill__queue_next");
   let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
   const resolveMetricSkill = (id: string) => activeHandles?.resolveSkillRef(id, false);
-  let activeSessionIdForTail: SessionId | undefined;
   let activeWakeupSignals:
     | {
         readonly runId: string;

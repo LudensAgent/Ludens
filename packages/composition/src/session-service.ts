@@ -15,6 +15,7 @@ import { join } from "node:path";
 
 import {
   resolveAdapterSpatialOptions,
+  type AdapterEnvironmentFacts,
   type AdapterHealth,
   type AdapterHostInput,
   type AdapterWorldIdentity,
@@ -164,6 +165,7 @@ import {
   CONTEXT_STATE_TOOL_NAMES,
   createFileWorkingContextPersistence,
   createWorkingContextStore,
+  parseAssetCounts,
   type WorkingContext,
   type WorkingContextStore,
 } from "@ludens/core/context-state";
@@ -572,6 +574,75 @@ interface LiveSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const RESOURCE_COLLECTION_KEY = /^(?:items|slots|inventory|resources|assets|counts|stock|holdings)$/i;
+const STORAGE_FACT_CACHE_MS = 5_000;
+
+/** Reads complete, bounded remembered holdings from this Session's World Model partition. */
+async function readStorageAssetCounts(
+  stores: DeploymentStores,
+  session: SessionStateRecord,
+  environment: AdapterEnvironmentFacts,
+): Promise<ReadonlyMap<string, number> | undefined> {
+  const provider = stores.openWorldProvider(session.world.worldKey);
+  const world = {
+    worldId: session.world.worldId,
+    generation: session.world.generation,
+    adapterId: environment.adapterId,
+  };
+  const self = environment.stateSnapshot?.selfSubject;
+  const signal = AbortSignal.timeout(150);
+  const timedOut = new Promise<undefined>((resolve) => {
+    signal.addEventListener("abort", () => resolve(undefined), { once: true });
+  });
+  const counts = new Map<string, number>();
+  let observedCollection = false;
+  let cursor: string | undefined;
+  for (let page = 0; page < 4; page += 1) {
+    const result = await Promise.race([
+      timedOut,
+      provider.getCurrent(
+        { world, origins: ["observed"], statuses: ["known", "stale"], limit: 64, cursor },
+        { scope: { type: "agent", agentId: session.sessionKey }, signal },
+      ),
+    ]);
+    if (result === undefined) return undefined;
+    for (const { subject, state, property } of result.items) {
+      if (
+        subject.kind !== "object" || subject.locationRef === undefined ||
+        (self?.kind === "object" && self.id === subject.objectId) ||
+        (state.status !== "known" && state.status !== "stale")
+      ) continue;
+      const value = state.status === "known" ? state.value : state.lastKnown;
+      if (value.type !== "json") continue;
+      const payload = value.value;
+      const collections = [];
+      if (Array.isArray(payload)) {
+        collections.push(parseAssetCounts(payload));
+      } else if (isRecord(payload)) {
+        for (const [key, entry] of Object.entries(payload)) {
+          if (RESOURCE_COLLECTION_KEY.test(key) && (Array.isArray(entry) || isRecord(entry))) {
+            const assets = parseAssetCounts(entry);
+            if (assets !== undefined) collections.push(assets);
+          }
+        }
+        if (collections.length === 0 && RESOURCE_COLLECTION_KEY.test(property.name)) {
+          collections.push(parseAssetCounts(payload));
+        }
+      }
+      for (const assets of collections) {
+        if (assets === undefined) continue;
+        observedCollection = true;
+        for (const [key, count] of assets) counts.set(key, (counts.get(key) ?? 0) + count);
+      }
+    }
+    cursor = result.nextCursor ?? result.diagnostics.nextCursor;
+    if (cursor === undefined) {
+      return observedCollection && result.diagnostics.completeness === "complete" ? counts : undefined;
+    }
+  }
+  return undefined;
 }
 
 function isAttributableWorldAssertion(
@@ -1626,6 +1697,24 @@ export function createSessionService(
       const offlineIntervalsRef = {
         current: record.offlineIntervals as readonly OfflineTimeInterval[],
       };
+      let storageAssetCounts: ReadonlyMap<string, number> | undefined;
+      let refreshStorageAt = -Infinity;
+      let readingStorage = false;
+      const readWorkspaceRuntimeFacts = () => {
+        const now = clock();
+        if (host.subscribeObservations !== undefined && !readingStorage && now >= refreshStorageAt) {
+          readingStorage = true;
+          refreshStorageAt = now + STORAGE_FACT_CACHE_MS;
+          // Serve the last completed observation while the synchronous model-call hook refreshes it.
+          void Promise.resolve()
+            .then(() => readStorageAssetCounts(options.stores, record, facts))
+            .catch(() => undefined)
+            .then((counts) => { storageAssetCounts = counts; })
+            .finally(() => { readingStorage = false; });
+        }
+        const progress = goalProgress.runtimeFacts(now, offlineIntervalsRef.current);
+        return storageAssetCounts === undefined ? progress : { ...progress, storageAssetCounts };
+      };
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
       handle = await createSessionRuntime({
@@ -1691,8 +1780,7 @@ export function createSessionService(
           enabled: true,
           workspace: {
             store: workspaceStore,
-            readRuntimeFacts: () =>
-              goalProgress.runtimeFacts(clock(), offlineIntervalsRef.current),
+            readRuntimeFacts: readWorkspaceRuntimeFacts,
           },
           // Bound large tool results into projected artifacts. Without this
           // option the runtime leaves every result inline, and one orientation

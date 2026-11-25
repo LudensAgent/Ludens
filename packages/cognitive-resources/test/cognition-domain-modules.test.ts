@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  DEFAULT_COGNITIVE_BUDGET,
   createBehavioralTrait,
   createCognitiveRegistry,
   createEconomicCognitionModule,
@@ -9,6 +10,7 @@ import {
   createPersonalProjectCandidate,
   createProject,
   createStockPolicy,
+  type EconomicCandidate,
 } from "@ludens/cognitive-resources/cognition";
 import { parseCognitiveDomainResults } from "@ludens/cognitive-resources/cognition/contracts/validation";
 import { evidence, expectInvalid } from "./cognition-test-helpers.ts";
@@ -28,6 +30,39 @@ const WOOD = {
   resourceType: "material",
   resourceId: "wood",
 };
+
+test("candidate context reports unknown costs and identifies omitted details within the requested budget", async () => {
+  const candidate: EconomicCandidate = {
+    id: "one", label: "First", resources: [], risks: [], benefits: [], assumptions: [], unknowns: [], evidence: [],
+  };
+  const options = createEconomicCognitionModule({ readState: () => ({
+    snapshots: [], candidates: [
+      { ...candidate, resources: [{ resource: STONE }], time: { status: "unknown", reason: "unmeasured" },
+        space: { status: "unknown", evidence: [] } },
+      { ...candidate, id: "two", label: "Second", time: { status: "unknown" }, benefits: ["a".repeat(2_000)] },
+    ],
+  }) });
+  for (const maxCandidates of [1, 8]) {
+    const result = await options.contributeContext({
+      context: { scope: SCOPE }, topic: "compare", budget: { ...DEFAULT_COGNITIVE_BUDGET, maxCandidates },
+    });
+    assert.equal(result.diagnostics?.truncated, true);
+    assert.equal(result.diagnostics?.completeness, "partial");
+    assert.equal(result.findings.length, maxCandidates === 1 ? 1 : 5);
+    assert.match(result.findings[0]!.summary, /time unknown \(unmeasured\), space unknown/);
+    if (maxCandidates === 8) {
+      assert.match(result.findings[1]!.summary, /time difference unknown/);
+      assert.match(result.findings[2]!.summary, /time unknown, benefits a.*…$/);
+      assert.equal(result.findings[2]!.summary.length, 2_000);
+    }
+  }
+  const evaluation = await options.evaluate({
+    context: { scope: SCOPE }, subject: { kind: "project", projectId: "comparison" },
+  });
+  assert.equal(evaluation.status, "partial");
+  assert.deepEqual(evaluation.findings.filter((row) => row.kind === "economic.candidate.unknown")
+    .map((row) => row.summary), ["3 unknown(s) remain for First", "1 unknown(s) remain for Second"]);
+});
 
 test("economic cognition module composes P1 behind the registry", async () => {
   const module = createEconomicCognitionModule({
@@ -57,7 +92,7 @@ test("economic cognition module composes P1 behind the registry", async () => {
             source: "committed",
             evidence: [],
           },
-          evidence: [evidence("inventory")],
+          evidence: [],
           asOf: 1,
         },
         {
@@ -80,11 +115,11 @@ test("economic cognition module composes P1 behind the registry", async () => {
     topic: "supplies",
   });
   assert.equal(contribution.diagnostics.completeness, "partial");
-  assert.equal(contribution.findings.length, 1);
-  assert.equal(
-    contribution.findings[0]?.kind,
-    "economic.availability.unknown",
-  );
+  assert.deepEqual(contribution.findings.map((finding) => finding.kind).sort(),
+    ["economic.availability.known", "economic.availability.unknown"]);
+  const holding = contribution.findings.find((finding) => finding.kind === "economic.availability.known");
+  assert.match(holding!.summary, /4 stone available/);
+  assert.ok(holding!.references.some((ref) => ref.id === evidence("inventory").id));
 
   const evaluation = await registry.evaluate({
     context: { scope: SCOPE },
@@ -97,7 +132,7 @@ test("economic cognition module composes P1 behind the registry", async () => {
   assert.equal(Object.hasOwn(evaluation, "allocate"), false);
 });
 
-test("economic module reports complete state without inventing findings", async () => {
+test("economic module reports known holdings without inventing shortages", async () => {
   const module = createEconomicCognitionModule({
     readState: () => ({
       snapshots: [
@@ -138,7 +173,8 @@ test("economic module reports complete state without inventing findings", async 
     context: { scope: SCOPE },
     topic: "supplies",
   });
-  assert.equal(contribution.findings.length, 0);
+  assert.deepEqual(contribution.findings.map((finding) => finding.kind), ["economic.availability.known"]);
+  assert.match(contribution.findings[0]!.summary, /5 stone available/);
   assert.ok(contribution.summary.includes("stock policy attached"));
   assert.equal(contribution.diagnostics, undefined);
   const evaluation = await module.evaluate({
@@ -258,6 +294,8 @@ test("economic module surfaces non-satisfied stock gaps", async () => {
       finding.kind.startsWith("economic.stock."),
     ),
   );
+  assert.match(contribution.findings.find((row) => row.kind === "economic.stock.known")!.summary, /reserve 10 stone.*0 available.*short 10/);
+  assert.match(contribution.findings.find((row) => row.kind === "economic.stock.satisfied")!.summary, /reserve 1 wood.*10 available.*surplus 9/);
   // A known shortage is information, not incompleteness.
   const evaluation = await module.evaluate({
     context: { scope: SCOPE },
@@ -538,6 +576,7 @@ test("economic module composes P3–P7 task inputs on demand", async () => {
   });
   const kinds = contribution.findings.map((finding) => finding.kind);
   assert.ok(kinds.includes("economic.project.short"));
+  assert.match(contribution.findings.find((row) => row.kind === "economic.project.short")!.summary, /90 stone required.*0 available.*short 90/);
   assert.ok(kinds.includes("economic.project.unknown"));
   assert.ok(kinds.includes("economic.candidate.unknown"));
   assert.ok(kinds.includes("economic.experience.memory-candidate"));

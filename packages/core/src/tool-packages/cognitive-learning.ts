@@ -23,7 +23,7 @@ export function createCognitiveLearningToolPackages(): ToolPackageInput[] {
           "learning__review",
         ],
         quickGuide:
-          "cognitive__analyze takes operation (context|evaluate), explicit moduleIds (such as ['economics'] for carried + remembered storage holdings or ['environment'] for observed facilities), inputRefs (pass [] to analyze live observed world state), and an optional narrowing budget; it never runs unselected modules. learning__propose saves one candidate with resolved evidence and one target. learning__review takes the candidate's exact ref plus expectedProposalHash and accept|reject|defer; acceptance applies only that frozen target after the approval intent is persisted.",
+          'Call cognitive__analyze with {"operation":"context","moduleIds":["economics"],"inputRefs":[]} for carried holdings, observed storage and unverified remembered storage. Add stockTargets for reserve gaps or candidates to compare resource, time, durability, space and risk costs. Use ["environment"] for observed facilities. For itemized results use evaluate with a project subject. learning__propose saves one candidate with resolved evidence and one target. learning__review takes its exact ref, expectedProposalHash and accept|reject|defer. Acceptance applies the frozen target after the approval intent is persisted.',
         documents: [
           {
             id: "analysis",
@@ -44,7 +44,7 @@ export function createCognitiveLearningToolPackages(): ToolPackageInput[] {
               id: "selection",
               title: "Explicit selection",
               content:
-                "Pass one or more moduleIds from the authorized composition and the exact refs L7 already selected. The tool does not read unselected sources, expand the module set, or choose a topic for you. A budget may narrow the trusted ceiling but never raise it.",
+                'Select the modules and optionally supply a topic. An omitted context topic uses the selected module names. With economics and inputRefs [], a stock target such as {"resourceId":"supply","reserve":6} compares six units with available holdings. Supply candidates with your own estimates for a comparison in declaration order. With active workspace needs available, economics reports requirement coverage when stockTargets is omitted. The budget may narrow the trusted ceiling.',
             },
             {
               id: "evidence",
