@@ -183,7 +183,13 @@ export function createScheduleWakeupTool(
 ): RegisteredTool {
   const clock = options.clock ?? Date.now;
   const generateId = options.generateId ?? (() => randomUUID());
-  let lastScheduledTurnId: string | null = null;
+  let lastTurnState: {
+    readonly turnId: string;
+    readonly afterSeconds: number;
+    readonly mode: ReasoningMode | undefined;
+    readonly note: string | undefined;
+    readonly updates: number;
+  } | null = null;
   return {
     name: SCHEDULE_WAKEUP_TOOL_NAME,
     description:
@@ -214,14 +220,6 @@ export function createScheduleWakeupTool(
         typeof context?.turnId === "string" && context.turnId.length > 0
           ? context.turnId
           : null;
-      if (turnId !== null && turnId === lastScheduledTurnId) {
-        return {
-          status: "failed",
-          content:
-            "A wakeup was already scheduled in this turn. End your turn now with plain text (no further tool calls).",
-          metadata: { errorCode: "duplicate_wakeup_in_turn" },
-        };
-      }
       const afterSeconds = args.afterSeconds;
       if (
         typeof afterSeconds !== "number" ||
@@ -233,18 +231,6 @@ export function createScheduleWakeupTool(
           status: "failed",
           content: "afterSeconds must be an integer between 0 and 3600.",
           metadata: { errorCode: "invalid_arguments" },
-        };
-      }
-      if (
-        afterSeconds === 0 &&
-        options.hasActiveExecution !== undefined &&
-        (await options.hasActiveExecution())
-      ) {
-        return {
-          status: "failed",
-          content:
-            "An execution is already running and will notify you automatically upon completion. End your turn with plain text instead of scheduling a 0-second wakeup.",
-          metadata: { errorCode: "execution_in_progress" },
         };
       }
       const mode = args.mode;
@@ -266,6 +252,34 @@ export function createScheduleWakeupTool(
           metadata: { errorCode: "invalid_arguments" },
         };
       }
+      const sameTurn =
+        turnId !== null && lastTurnState !== null && lastTurnState.turnId === turnId
+          ? lastTurnState
+          : null;
+      const unchangedInTurn =
+        sameTurn !== null &&
+        sameTurn.afterSeconds === afterSeconds &&
+        sameTurn.mode === mode &&
+        sameTurn.note === note;
+      if (sameTurn !== null && (unchangedInTurn || sameTurn.updates >= 1)) {
+        return {
+          status: "failed",
+          content:
+            "A wakeup was already scheduled in this turn. End your turn now with plain text (no further tool calls).",
+          metadata: { errorCode: "duplicate_wakeup_in_turn" },
+        };
+      }
+      const activeExecution =
+        options.hasActiveExecution !== undefined &&
+        (await options.hasActiveExecution());
+      if (afterSeconds === 0 && activeExecution) {
+        return {
+          status: "failed",
+          content:
+            "An execution is already running and will notify you automatically upon completion. End your turn with plain text instead of scheduling a 0-second wakeup.",
+          metadata: { errorCode: "execution_in_progress" },
+        };
+      }
       const now = clock();
       const wakeup: ScheduledWakeup = {
         id: generateId("wakeup"),
@@ -279,14 +293,22 @@ export function createScheduleWakeupTool(
         wakeup
       );
       if (turnId !== null) {
-        lastScheduledTurnId = turnId;
+        lastTurnState = {
+          turnId,
+          afterSeconds,
+          mode,
+          note,
+          updates: sameTurn === null ? 0 : sameTurn.updates + 1,
+        };
       }
       return {
         status: "completed",
         content: JSON.stringify({
           scheduled: wakeup,
           replaced,
-          hint: "Wakeup scheduled. End your turn now with plain text (no further tool calls) to wait — do not call session__schedule_wakeup again in this turn.",
+          hint: activeExecution
+            ? "Wakeup scheduled (active execution also auto-notifies on completion; do not poll skill__status). End your turn now with plain text."
+            : "Wakeup scheduled. End your turn now with plain text (no further tool calls) to wait.",
         }),
         metadata: {
           wakeupId: wakeup.id,
