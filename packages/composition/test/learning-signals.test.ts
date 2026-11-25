@@ -2520,4 +2520,50 @@ describe("learning signal hub", () => {
       "all four fresh Tier-2 items must beat the re-delivered beta item"
     );
   });
+
+  it("caps noisy alarms at 6 per online hour under default quotaPerHour=24 while preserving 18 slots for workflow learning", async () => {
+    const hub = createLearningSignalHub({ clock: () => START });
+    hub.registerDetector(
+      emittingDetector("mixed", (data, at) => {
+        const item = data as { readonly key: string; readonly kind: LearningSignal["kind"] };
+        return [signal({ key: item.key, kind: item.kind, at })];
+      })
+    );
+    for (let idx = 0; idx < 10; idx += 1) {
+      await hub.observe(
+        "quota-24",
+        fact(START + idx, { key: `noisy-${idx}`, kind: "recurring_failure" })
+      );
+    }
+    const noisyDelivered: string[] = [];
+    for (let drain = 0; drain < 4; drain += 1) {
+      const out = await hub.drainPassive("quota-24", START + 100 + drain);
+      noisyDelivered.push(...out.map((entry) => entry.opportunity.key));
+    }
+    assert.equal(
+      noisyDelivered.length,
+      6,
+      "noisy alarm tier must stop at 6 deliveries within the hour even when quotaPerHour is 24"
+    );
+
+    for (let idx = 0; idx < 20; idx += 1) {
+      await hub.observe(
+        "quota-24",
+        fact(START + 200 + idx, {
+          key: `workflow-${idx}`,
+          kind: "repeated_success_sequence",
+        })
+      );
+    }
+    const workflowDelivered: string[] = [];
+    for (let drain = 0; drain < 6; drain += 1) {
+      const out = await hub.drainPassive("quota-24", START + 400 + drain);
+      workflowDelivered.push(...out.map((entry) => entry.opportunity.key));
+    }
+    assert.equal(
+      workflowDelivered.length,
+      18,
+      "remaining 18 slots of default quotaPerHour=24 must remain available for non-noisy workflow opportunities"
+    );
+  });
 });

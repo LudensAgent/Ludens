@@ -232,6 +232,31 @@ describe("learning tools and delivery", () => {
     }
     assert.equal(signals[3]!.summary, "Additional learning opportunities: 1");
     assertFactOnly(signals[3]!.summary);
+
+    const seqHub = createHub();
+    seqHub.registerDetector({
+      id: "seq-detector",
+      subscribes: ["session"],
+      onFact(fact): readonly LearningSignal[] {
+        return Array.from({ length: 4 }, (_, idx) => ({
+          kind: "repeated_success_sequence" as const,
+          key: `rep-seq-${idx}`,
+          severity: "notable" as const,
+          facts: { pattern: "single_skill_batch", repetitions: 5 },
+          evidenceRefs: [{ type: "execution" as const, executionId: `ex-${idx}` }],
+          observedAt: new Date(fact.at).toISOString(),
+          source: "generic_detector" as const,
+        }));
+      },
+    });
+    await seqHub.observe("session-seq", { source: "session", at: START, data: null });
+    const seqDelivered = await seqHub.drainPassive("session-seq", START, 1);
+    const [seqSignal] = learningContextSignals(seqDelivered, () => START);
+    assert.match(
+      seqSignal!.summary,
+      /Options: inspect \(learning__opportunities read\) \/ skill__sequence \/ skill__author \/ skill__manage/
+    );
+    assertFactOnly(seqSignal!.summary);
   });
 
   it("limits one passive drain without consuming the remainder", async () => {
