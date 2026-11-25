@@ -505,22 +505,90 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
   interface NormalizedCall {
     readonly at: number;
     readonly eTok: number;
+    readonly trusted: boolean;
   }
 
-  const liveValid: NormalizedCall[] = input.modelCalls.flatMap((call) => {
-    if (
-      call.inputTokens === undefined ||
-      call.inputTokens <= 0 ||
-      isExcluded(call.at)
-    ) {
+  const REPLAY_BURST_SPAN_MS = 250;
+  const REPLAY_BURST_MIN_COUNT = 3;
+
+  const dropInitialUntrustedBurst = <T extends { readonly at: number }>(
+    items: readonly T[],
+    isTrusted: (item: T) => boolean,
+    sharedBurstOrigin?: number
+  ): {
+    readonly retained: readonly T[];
+    readonly burstDetected: boolean;
+    readonly originAt: number;
+  } => {
+    const untrusted = items.filter((item) => !isTrusted(item));
+    const originAt =
+      untrusted.length > 0
+        ? Math.min(...untrusted.map((item) => item.at))
+        : Number.POSITIVE_INFINITY;
+    const effectiveOrigin = Math.min(
+      originAt,
+      sharedBurstOrigin ?? Number.POSITIVE_INFINITY
+    );
+    const burstDetected =
+      untrusted.filter((item) => item.at - originAt <= REPLAY_BURST_SPAN_MS)
+        .length >= REPLAY_BURST_MIN_COUNT ||
+      (sharedBurstOrigin !== undefined &&
+        Number.isFinite(sharedBurstOrigin) &&
+        untrusted.some(
+          (item) =>
+            Math.abs(item.at - sharedBurstOrigin) <= REPLAY_BURST_SPAN_MS
+        ));
+    return {
+      retained: burstDetected
+        ? items.filter(
+            (item) =>
+              isTrusted(item) ||
+              item.at - effectiveOrigin > REPLAY_BURST_SPAN_MS
+          )
+        : items,
+      burstDetected,
+      originAt,
+    };
+  };
+
+  const traceByCallId = new Map(
+    (input.traceSummaries ?? []).map((trace) => [trace.callId, trace])
+  );
+  const matchedTraceIds = new Set<string>();
+  let hydratedFromTrace = false;
+  let hydratedBurstOrigin = Number.POSITIVE_INFINITY;
+
+  const rawLive: NormalizedCall[] = input.modelCalls.flatMap((call) => {
+    if (call.inputTokens === undefined || call.inputTokens <= 0) {
+      return [];
+    }
+    const matched =
+      call.operationId === undefined
+        ? undefined
+        : traceByCallId.get(call.operationId);
+    if (matched !== undefined && call.operationId !== undefined) {
+      matchedTraceIds.add(call.operationId);
+      if (call.serverTimestamp !== true) {
+        hydratedFromTrace = true;
+        hydratedBurstOrigin = Math.min(hydratedBurstOrigin, call.at);
+      }
+    }
+    const resolvedAt =
+      call.serverTimestamp === true
+        ? call.at
+        : (matched?.atMs ?? call.at);
+    const trusted = call.serverTimestamp === true || matched !== undefined;
+    if (isExcluded(resolvedAt)) {
       return [];
     }
     return [
       {
-        at: call.at,
+        at: resolvedAt,
         eTok: computeEquivalentTokens({
           inputTokens: call.inputTokens,
-          ...(call.outputTokens === undefined ? {} : { outputTokens: call.outputTokens }),
+          ...(call.outputTokens === undefined
+            ? {}
+            : { outputTokens: call.outputTokens }),
           ...(call.cacheReadTokens === undefined
             ? {}
             : { cacheReadTokens: call.cacheReadTokens }),
@@ -528,9 +596,19 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
             ? {}
             : { cacheMissTokens: call.cacheMissTokens }),
         }),
+        trusted,
       },
     ];
   });
+
+  // Guard against un-timestamped SSE `since=0` replay bursts (where many historical
+  // ring-buffer frames receive the browser's single connect millisecond): sequential
+  // LLM calls cannot physically complete within 250ms of one another.
+  const callBurst = dropInitialUntrustedBurst(rawLive, (c) => c.trusted);
+  const liveValid = callBurst.retained;
+  const sharedReplayOrigin = callBurst.burstDetected
+    ? Math.min(callBurst.originAt, hydratedBurstOrigin)
+    : hydratedBurstOrigin;
 
   const minLiveAt =
     liveValid.length > 0
@@ -543,6 +621,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
       if (
         usage === undefined ||
         usage.inputTokens <= 0 ||
+        matchedTraceIds.has(trace.callId) ||
         trace.atMs >= minLiveAt - 1_000 ||
         isExcluded(trace.atMs)
       ) {
@@ -552,6 +631,7 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         {
           at: trace.atMs,
           eTok: computeEquivalentTokens(usage),
+          trusted: true,
         },
       ];
     }
@@ -568,9 +648,15 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
     };
   }
 
-  const liveBatches = (input.toolBatches ?? []).filter(
+  const rawBatches = (input.toolBatches ?? []).filter(
     (batch) => batch.phase === "after" && !isExcluded(batch.at)
   );
+  const batchBurst = dropInitialUntrustedBurst(
+    rawBatches,
+    (b) => b.serverTimestamp === true,
+    sharedReplayOrigin
+  );
+  const liveBatches = batchBurst.retained;
   const minBatchAt =
     liveBatches.length > 0
       ? Math.min(...liveBatches.map((b) => b.at))
@@ -589,9 +675,11 @@ export function stehSummary(input: StehTelemetryInput): StehSummary {
         : []
     ),
   ].sort((a, b) => a - b);
+  const needsHistoricalExecutions =
+    backfilled.length > 0 || hydratedFromTrace || batchBurst.burstDetected;
   const hasActionTelemetry =
     (input.toolBatches !== undefined || input.executions !== undefined) &&
-    (backfilled.length === 0 || input.executions !== undefined);
+    (!needsHistoricalExecutions || input.executions !== undefined);
 
   const segments: NormalizedCall[][] = [];
   for (const call of calls) {

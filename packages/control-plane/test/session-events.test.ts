@@ -123,12 +123,25 @@ describe("session event projection", () => {
     const modelBefore = hub.history({ sessionKey: "s1" })[5]!;
     assert.deepEqual(modelBefore.data, {
       phase: "before",
+      occurredAt: 9,
       model: "fast",
       eventId: "evt-1",
       runId: "run-1",
       turnId: "turn-1",
       operationId: "call-1",
       ttftMs: null,
+    });
+    assert.deepEqual(hub.history({ sessionKey: "s1" })[8]!.data, {
+      phase: "before",
+      occurredAt: 12,
+      callCount: 1,
+      argumentSummaries: null,
+    });
+    assert.deepEqual(hub.history({ sessionKey: "s1" })[9]!.data, {
+      phase: "after",
+      occurredAt: 13,
+      callCount: 1,
+      argumentSummaries: null,
     });
 
     await projector.publishState({ sessionKey: "s1", phase: "running" }, "start");

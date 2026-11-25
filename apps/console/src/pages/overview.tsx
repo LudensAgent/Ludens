@@ -150,9 +150,19 @@ export function OverviewPage() {
     (signal) => activeKey === undefined ? Promise.resolve(null) : api.listRuns(activeKey, { limit: 50 }, { signal }),
     [activeKey]
   );
+  const tracesRes = useResource(
+    (signal) => activeKey === undefined ? Promise.resolve(null) : api.listLlmTraces(activeKey, 200, { signal }),
+    [activeKey]
+  );
+  const execsRes = useResource(
+    (signal) => activeKey === undefined ? Promise.resolve(null) : api.listExecutions(activeKey, { limit: 200 }, { signal }),
+    [activeKey]
+  );
   useGapReload(stream, () => {
     detail.reload();
     runsRes.reload();
+    tracesRes.reload();
+    execsRes.reload();
   });
 
   const runs = mergeRuns(runsRes.data?.items ?? [], live.runs);
@@ -182,17 +192,26 @@ export function OverviewPage() {
     : live.phase === undefined
       ? detail.data.state
       : { ...detail.data.state, phase: live.phase };
+  const traceItems = tracesRes.data?.items;
+  const execItems = useMemo(
+    () => execsRes.data?.items.map((item) => item.ref),
+    [execsRes.data?.items]
+  );
   const steh = useMemo(
     () =>
       stehSummary({
         modelCalls: live.modelCalls,
         toolBatches: live.toolBatches,
+        traceSummaries: traceItems,
+        executions: execItems,
         pausedIntervals: state?.pausedIntervals,
         offlineIntervals: state?.offlineIntervals,
       }),
     [
       live.modelCalls,
       live.toolBatches,
+      traceItems,
+      execItems,
       state?.pausedIntervals,
       state?.offlineIntervals,
     ]

@@ -948,6 +948,7 @@ export interface ModelOutputEventView {
 
 export interface ModelCallEventView {
   readonly phase: "before" | "after";
+  readonly occurredAt?: number;
   readonly model?: string;
   readonly messageCount?: number;
   readonly toolCount?: number;
@@ -986,6 +987,7 @@ export interface ContextBuiltEventView {
 
 export interface ToolBatchEventView {
   readonly phase: "before" | "after";
+  readonly occurredAt?: number;
   readonly callCount?: number;
   readonly toolNames?: readonly string[];
   readonly durationMs?: number;
