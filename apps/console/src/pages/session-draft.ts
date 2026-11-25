@@ -244,6 +244,8 @@ export interface SessionDraftInput {
   readonly reflexEnabled: boolean;
   /** Operator-only LLM input/output tracing; off by default. */
   readonly llmTrace?: boolean;
+  /** Operator-only Skill invocation and failure-rate metrics; off by default. */
+  readonly skillMetrics?: boolean;
   /** Optional pre-execution Action Thought observability configuration. */
   readonly actionThought?: SessionActionThoughtConfigView;
   /** Optional Session availability supervision (auto-reconnect/restart). */
@@ -306,7 +308,14 @@ export function buildSessionSpec(input: SessionDraftInput): SessionSpecView {
       idleHeartbeatSeconds: input.idleHeartbeatSeconds,
       reflexEnabled: input.reflexEnabled,
     },
-    ...(input.llmTrace === true ? { debug: { llmTrace: true } } : {}),
+    ...(input.llmTrace === true || input.skillMetrics === true
+      ? {
+          debug: {
+            ...(input.llmTrace === true ? { llmTrace: true } : {}),
+            ...(input.skillMetrics === true ? { skillMetrics: true } : {}),
+          },
+        }
+      : {}),
     ...(actionThought === undefined ? {} : { actionThought }),
     ...(input.supervision?.enabled === true
       ? { supervision: input.supervision }

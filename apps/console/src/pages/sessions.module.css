@@ -1088,6 +1088,115 @@
 
 .fieldError { color: var(--critical); font-size: 12px; }
 
+/* Skill Failure-Rate Metrics */
+.runMetricButton {
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+}
+
+.runMetricButton[data-active="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.rateCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rateTrack {
+  width: 68px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.rateFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.rateFill[data-tone="positive"] { background: var(--positive-dot); }
+.rateFill[data-tone="warning"] { background: var(--warning-dot); }
+.rateFill[data-tone="critical"] { background: var(--critical-dot); }
+
+.skillSelectBtn {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.skillSelectBtn:hover {
+  background: var(--fill-hover);
+}
+
+.skillSelectBtn[data-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.invocationMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.paginationBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.paginationInfo {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.paginationControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pageSizeLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.pageSizeSelect {
+  min-width: 96px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.paginationButtons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 /* Responsive Breakpoints */
 @media (max-width: 1140px) {
   .traceSplit { grid-template-columns: minmax(0, 1fr); }

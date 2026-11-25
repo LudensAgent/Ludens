@@ -75,6 +75,9 @@ function build(options: {
   readonly driverStatus?: Record<string, unknown> | null;
   readonly workspaceValue?: unknown;
   readonly skillAuthorJobs?: readonly Record<string, unknown>[];
+  readonly debugConfig?: { readonly llmTrace?: boolean; readonly skillMetrics?: boolean };
+  readonly flushSkillMetrics?: () => Promise<void>;
+  readonly stateOverride?: Partial<SessionStateRecord> | null;
   readonly stateLastError?: string;
   readonly limits?: Record<string, unknown>;
   readonly onSessionLive?: () => Promise<void>;
@@ -157,9 +160,16 @@ function build(options: {
   ];
   const service = {
     async get() {
+      if (options.stateOverride === null) {
+        return null;
+      }
+      const base =
+        options.stateOverride === undefined
+          ? STATE
+          : { ...STATE, ...options.stateOverride };
       return options.stateLastError === undefined
-        ? STATE
-        : { ...STATE, lastError: options.stateLastError };
+        ? base
+        : { ...base, lastError: options.stateLastError };
     },
     async list() {
       return [STATE];
@@ -170,6 +180,9 @@ function build(options: {
         : {
             grants: { allowedNamespaces: options.namespaces ?? [] },
             limits: options.limits ?? {},
+            ...(options.debugConfig === undefined
+              ? {}
+              : { debug: options.debugConfig }),
             revision: options.specRevision ?? 1,
           };
     },
@@ -210,6 +223,9 @@ function build(options: {
     async skillAuthorJobs() {
       return options.skillAuthorJobs ?? [];
     },
+    ...(options.flushSkillMetrics === undefined
+      ? {}
+      : { flushSkillMetrics: options.flushSkillMetrics }),
   } as unknown as SessionService;
   let driverStartCalls = 0;
   let driverStopCalls = 0;
@@ -1212,5 +1228,177 @@ describe("LLM trace routes", () => {
     assert.equal(body.learningTriggers[0]?.runId, "run-learn-1");
     assert.equal(body.learningTriggers[0]?.event, "ludens.learning.opportunity");
     assert.equal(body.learningTriggers[0]?.reasoningMode, "deliberate");
+  });
+
+  it("serves GET /sessions/:sessionKey/skill-metrics with scope, runId, failureLimit, error sanitization, and input validation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ludens-cp-skill-metrics-"));
+    try {
+      const metricsDir = join(dir, "sessions", "s1", "skill-metrics");
+      await mkdir(metricsDir, { recursive: true });
+      await writeFile(
+        join(metricsDir, "invocations.jsonl"),
+        [
+          JSON.stringify({
+            id: "rec_old",
+            atMs: 1_000,
+            coreSessionId: "ses_old",
+            runId: "run_old",
+            namespace: "gw",
+            skillId: "move.step",
+            version: "1.0.0",
+            kind: "base",
+            source: "execute",
+            status: "completed",
+          }),
+          JSON.stringify({
+            id: "rec_cur_1",
+            atMs: 2_000,
+            coreSessionId: "ses_1",
+            runId: "run_1",
+            namespace: "gw",
+            skillId: "move.step",
+            version: "1.0.0",
+            kind: "base",
+            source: "execute",
+            status: "failed",
+            errorCode: "blocked",
+            errorMessage: "ENOENT at E:\\LudensAgent\\secret\\map.sqlite",
+            summary: "failed at /opt/ludens/secret.json\nsecond line",
+          }),
+          JSON.stringify({
+            id: "rec_cur_2",
+            atMs: 3_000,
+            coreSessionId: "ses_1",
+            runId: "run_2",
+            namespace: "gw",
+            skillId: "craft.make",
+            version: "1.0.0",
+            kind: "base",
+            source: "sequence",
+            stepCallId: "s2",
+            status: "rejected",
+            errorCode: "invalid_input",
+            errorMessage: "missing recipe",
+          }),
+        ].join("\n") + "\n",
+        "utf8"
+      );
+
+      let flushed = 0;
+      const { handler } = build({
+        dataDir: dir,
+        debugConfig: { skillMetrics: true },
+        flushSkillMetrics: async () => {
+          flushed += 1;
+        },
+      });
+      const route = handler("GET", "/api/v1/sessions/s1/skill-metrics");
+
+      // Default scope=all
+      const resAll = await route.handler(
+        context(route.params, undefined, "GET", "")
+      );
+      assert.equal(resAll.status, 200);
+      assert.equal(flushed, 1);
+      const bodyAll = resAll.body as {
+        enabled: boolean;
+        scope: string;
+        totalRecorded: number;
+        summary: { failureCount: number; decided: number; failureRate: number | null };
+        runs: { runId: string }[];
+        failures: { id: string; errorMessage?: string; summary?: string }[];
+      };
+      assert.equal(bodyAll.enabled, true);
+      assert.equal(bodyAll.scope, "all");
+      assert.equal(bodyAll.totalRecorded, 3);
+      assert.equal(bodyAll.summary.failureCount, 2);
+      assert.equal(bodyAll.summary.decided, 3);
+      assert.equal(bodyAll.runs.length, 3);
+      // Sanitization check
+      const sanitizedRec = bodyAll.failures.find((f) => f.id === "rec_cur_1");
+      assert.ok(sanitizedRec);
+      assert.equal(
+        sanitizedRec.errorMessage?.includes("E:\\LudensAgent"),
+        false,
+        "filesystem paths must be sanitized"
+      );
+      assert.equal(
+        sanitizedRec.summary?.includes("/opt/ludens/secret.json"),
+        false,
+        "unix paths must be sanitized"
+      );
+      assert.equal(
+        sanitizedRec.summary?.includes("\n"),
+        false,
+        "newlines must be normalized"
+      );
+
+      // scope=current + runId=run_1 + failureLimit=1
+      const resFiltered = await route.handler(
+        context(
+          route.params,
+          undefined,
+          "GET",
+          "?scope=current&runId=run_1&failureLimit=1"
+        )
+      );
+      assert.equal(resFiltered.status, 200);
+      const bodyFiltered = resFiltered.body as {
+        scope: string;
+        runId: string | null;
+        totalRecorded: number;
+        runs: { runId: string }[];
+        summary: { total: number; failed: number };
+        failures: { id: string }[];
+      };
+      assert.equal(bodyFiltered.scope, "current");
+      assert.equal(bodyFiltered.runId, "run_1");
+      assert.equal(bodyFiltered.totalRecorded, 2);
+      assert.equal(bodyFiltered.runs.length, 2);
+      assert.equal(bodyFiltered.summary.total, 1);
+      assert.equal(bodyFiltered.summary.failed, 1);
+      assert.equal(bodyFiltered.failures.length, 1);
+
+      // Validation error table
+      const badQueries: readonly {
+        readonly label: string;
+        readonly search: string;
+        readonly code: string;
+      }[] = [
+        { label: "invalid scope", search: "?scope=invalid", code: "invalid_input" },
+        { label: "blank runId", search: "?runId=%20%20", code: "invalid_input" },
+        { label: "failureLimit 0", search: "?failureLimit=0", code: "invalid_limit" },
+        { label: "failureLimit 501", search: "?failureLimit=501", code: "invalid_limit" },
+        { label: "failureLimit NaN", search: "?failureLimit=abc", code: "invalid_limit" },
+      ];
+      for (const bad of badQueries) {
+        await assert.rejects(
+          async () => route.handler(context(route.params, undefined, "GET", bad.search)),
+          (err: unknown) => {
+            assert.ok(err instanceof HttpError, bad.label);
+            assert.equal(err.status, 400, bad.label);
+            assert.equal(err.code, bad.code, bad.label);
+            return true;
+          },
+          bad.label
+        );
+      }
+
+      // 404 when session missing
+      const missing = build({ dataDir: dir, stateOverride: null });
+      const missingRoute = missing.handler(
+        "GET",
+        "/api/v1/sessions/s1/skill-metrics"
+      );
+      await assert.rejects(
+        async () => missingRoute.handler(context(missingRoute.params, undefined, "GET")),
+        (err: unknown) =>
+          err instanceof HttpError &&
+          err.status === 404 &&
+          err.code === "session_not_found"
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

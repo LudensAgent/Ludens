@@ -473,6 +473,7 @@ export interface SessionSpecView {
   readonly memoryPartition?: MemoryPartitionView;
   readonly debug?: {
     readonly llmTrace?: boolean;
+    readonly skillMetrics?: boolean;
   };
   readonly actionThought?: SessionActionThoughtConfigView;
   readonly externalSignals?: SessionExternalSignalsConfigView;
@@ -743,6 +744,85 @@ export interface SkillActivityResponse {
   readonly authorJobs: readonly SkillAuthorJobView[];
   readonly manageCalls: readonly SkillManageCallView[];
   readonly learningTriggers: readonly SkillLearningTriggerView[];
+}
+
+export type SkillMetricStatusView =
+  | "completed"
+  | "failed"
+  | "rejected"
+  | "unknown"
+  | "cancelled";
+
+export type SkillMetricSourceView =
+  | "execute"
+  | "sequence"
+  | "queued"
+  | "standing_order";
+
+export interface SkillMetricCountsView {
+  readonly total: number;
+  readonly decided: number;
+  readonly completed: number;
+  readonly failed: number;
+  readonly rejected: number;
+  readonly unknown: number;
+  readonly cancelled: number;
+  readonly failureCount: number;
+  readonly failureRate: number | null;
+}
+
+export interface SkillMetricErrorCountView {
+  readonly code: string;
+  readonly count: number;
+}
+
+export interface SkillMetricSkillView extends SkillMetricCountsView {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly kind: "base" | "derived" | "unknown";
+  readonly topErrors: readonly SkillMetricErrorCountView[];
+  readonly lastInvokedAt: number | null;
+  readonly lastFailedAt: number | null;
+}
+
+export interface SkillMetricRunView extends SkillMetricCountsView {
+  readonly runId: string;
+  readonly firstAtMs: number;
+  readonly lastAtMs: number;
+  readonly failedSkills: readonly string[];
+}
+
+export interface SkillFailedInvocationView {
+  readonly id: string;
+  readonly atMs: number;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly toolCallId?: string;
+  readonly executionId?: string;
+  readonly stepCallId?: string;
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly kind: "base" | "derived" | "unknown";
+  readonly source: SkillMetricSourceView;
+  readonly status: "failed" | "rejected" | "unknown";
+  readonly durationMs?: number;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly summary?: string;
+}
+
+export interface SkillMetricsResponse {
+  readonly enabled: boolean;
+  readonly scope: "all" | "current";
+  readonly runId: string | null;
+  readonly coreSessionId: string | null;
+  readonly totalRecorded: number;
+  readonly summary: SkillMetricCountsView;
+  readonly runs: readonly SkillMetricRunView[];
+  readonly skills: readonly SkillMetricSkillView[];
+  readonly failures: readonly SkillFailedInvocationView[];
 }
 
 export interface WorkingContextFindingView {

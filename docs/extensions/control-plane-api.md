@@ -289,6 +289,8 @@ revision-guarded.
 | GET | `/api/v1/sessions/:sessionKey/executions` | Execution refs with journal entries |
 | GET | `/api/v1/sessions/:sessionKey/world` | Current normalized world view |
 | GET | `/api/v1/sessions/:sessionKey/skills` | Authorized skill summaries and releases |
+| GET | `/api/v1/sessions/:sessionKey/skill-activity` | Persisted `skill__author` jobs, `skill__manage`/`skill__author` calls, and learning triggers |
+| GET | `/api/v1/sessions/:sessionKey/skill-metrics` | Per-Session Skill invocation and failure-rate metrics (`scope=all\|current`, optional `runId`, `failureLimit` 1–500) |
 | GET | `/api/v1/sessions/:sessionKey/workspace` | Read-only Workspace partition |
 | GET | `/api/v1/sessions/:sessionKey/reflexes` | Paginated standing orders |
 
@@ -328,7 +330,7 @@ spec) returns `409 revision_conflict`; without a supplied revision a missing
 spec is `404 not_found`. A failed Session keeps its
 `lastError` after an edit.
 
-A Session spec may carry `debug.llmTrace: true` (editable while non-live). When enabled, the composition records each model call under `sessions/<sessionKey>/llm-traces/<callId>/input.json`, `output.json` and `meta.json`; recording is local observability only and never changes the prompt or gameplay. The trace routes are read-only and work for stopped Sessions; `limit` outside 1–200 is `400 invalid_limit`, an unknown call is `404 not_found`, and deletion removes the traces with the Session directory.
+A Session spec may carry `debug.llmTrace: true` and/or `debug.skillMetrics: true` (both default off and are editable while non-live). When `debug.llmTrace` is enabled, the composition records each model call under `sessions/<sessionKey>/llm-traces/<callId>/input.json`, `output.json` and `meta.json`. When `debug.skillMetrics` is enabled, the composition records terminal, `unknown`, and rejected Skill invocations asynchronously under `sessions/<sessionKey>/skill-metrics/invocations.jsonl`. Both switches are local operator observability only and never change prompts, tool schemas, or gameplay. The trace and skill-metrics routes are read-only and work for stopped Sessions; `GET /sessions/:sessionKey/skill-metrics` accepts `?scope=all|current` (default `all`), optional non-empty `?runId=...`, and `?failureLimit=1..500` (`400 invalid_input` / `400 invalid_limit` otherwise) and sanitizes operator-facing error strings. Deleting a Session removes both directories with `sessions/<sessionKey>`.
 
 Deleting a Session (`DELETE`, requires `Idempotency-Key`) is allowed only
 while it is `created`, `failed` or `stopped`. It removes the Session state,
@@ -429,6 +431,7 @@ above. Route-specific codes:
 | `GET /sessions`, `POST /sessions`, `GET /sessions/:key` | `400 invalid_input`, `400 connection_invalid`, `404 profile_not_found`/`package_not_found`, `409 already_exists`, `409 package_not_enabled`, `409 profile_revision_mismatch` |
 | `GET /sessions/:key/llm-traces` | `400 invalid_limit`, `404 session_not_found` |
 | `GET /sessions/:key/llm-traces/:callId` | `400 invalid_input`, `404 session_not_found`/`not_found` |
+| `GET /sessions/:key/skill-metrics` | `400 invalid_input` (`scope`, `runId`), `400 invalid_limit` (`failureLimit`), `404 session_not_found` |
 | `PUT /sessions/:key` | `400 invalid_body`, `400 invalid_input`, `400 invalid_configuration`, `400 connection_invalid`, `404 session_not_found`/`not_found` (missing spec)/`profile_not_found`/`package_not_found`, `409 invalid_phase`, `409 package_not_enabled`, `409 revision_conflict` |
 | `DELETE /sessions/:key` | `400 invalid_configuration`, `404 session_not_found`, `409 invalid_phase`; an already-absent Session is `404`, not a silent success |
 | `POST /sessions/:key/{start,pause,resume,stop}` | `404 session_not_found`, `409 invalid_phase`, `409 invalid_transition`, `409 session_not_live`, `409 run_active`; start/resume runtime assembly also `404 package_not_found`, `409 package_not_enabled`, `400 connection_invalid`, `500 activation_failed` |

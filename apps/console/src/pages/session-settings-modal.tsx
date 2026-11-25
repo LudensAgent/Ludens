@@ -66,6 +66,9 @@ export function SessionSettingsModal({
     spec?.driver.reflexEnabled ?? false
   );
   const [llmTrace, setLlmTrace] = useState(spec?.debug?.llmTrace ?? false);
+  const [skillMetrics, setSkillMetrics] = useState(
+    spec?.debug?.skillMetrics ?? false
+  );
   const existingThought = spec?.actionThought;
   const thoughtWasEnabled = existingThought?.enabled === true;
   const [actionThoughtEnabled, setActionThoughtEnabled] = useState(
@@ -234,7 +237,7 @@ export function SessionSettingsModal({
           idleHeartbeatSeconds: heartbeatParsed.value,
           reflexEnabled,
         },
-        debug: { ...spec.debug, llmTrace },
+        debug: { ...spec.debug, llmTrace, skillMetrics },
         ...(thoughtParsed.value === undefined ||
         (!thoughtParsed.value.enabled && existingThought === undefined)
           ? {}
@@ -304,6 +307,12 @@ export function SessionSettingsModal({
           <dd>
             <Badge tone={spec.debug?.llmTrace ? "positive" : "neutral"}>
               {spec.debug?.llmTrace ? "已开启" : "关闭"}
+            </Badge>
+          </dd>
+          <dt>Skill 失败率指标</dt>
+          <dd>
+            <Badge tone={spec.debug?.skillMetrics ? "positive" : "neutral"}>
+              {spec.debug?.skillMetrics ? "已开启" : "关闭"}
             </Badge>
           </dd>
           <dt>动作前内心想法</dt>
@@ -435,6 +444,15 @@ export function SessionSettingsModal({
                 onChange={(event) => setLlmTrace(event.currentTarget.checked)}
               />
               记录 LLM 输入/输出调试文件（下次启动生效）
+            </label>
+            <label className={styles.check}>
+              <input
+                name="skillMetrics"
+                type="checkbox"
+                checked={skillMetrics}
+                onChange={(event) => setSkillMetrics(event.currentTarget.checked)}
+              />
+              采集 Skill 调用与失败率统计指标（下次启动生效）
             </label>
           </div>
         </div>

@@ -17,6 +17,7 @@ import type { SessionDriver } from "@ludens/composition/driver";
 import { createReflexStore } from "@ludens/composition/reflex";
 import type { SessionService } from "@ludens/composition/session-service";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
+import { createSkillMetricsRecorder } from "@ludens/composition/skill-metrics";
 import type { SessionStateRecord } from "@ludens/composition/session-state";
 import type { SessionSupervisor } from "@ludens/composition/session-supervisor";
 import type { DeploymentStores } from "@ludens/composition/stores";
@@ -1184,6 +1185,84 @@ export function createSessionRoutes(
             authorJobs,
             manageCalls: extracted.manageCalls,
             learningTriggers: extracted.learningTriggers,
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      path: `${API_PREFIX}/sessions/:sessionKey/skill-metrics`,
+      handler: async (context) => {
+        const sessionKey = context.params["sessionKey"]!;
+        const state = await requireSession(sessionKey);
+        const spec = await service.spec(sessionKey);
+        const rawScope = context.url.searchParams.get("scope");
+        if (
+          rawScope !== null &&
+          rawScope !== "all" &&
+          rawScope !== "current"
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "query parameter scope must be all or current"
+          );
+        }
+        const scope = rawScope ?? "all";
+        const rawRunId = context.url.searchParams.get("runId");
+        if (rawRunId !== null && rawRunId.trim().length === 0) {
+          throw new HttpError(
+            400,
+            "invalid_input",
+            "query parameter runId must be a non-empty string"
+          );
+        }
+        const runId = rawRunId === null ? undefined : rawRunId.trim();
+        const rawFailureLimit = context.url.searchParams.get("failureLimit");
+        const failureLimit =
+          rawFailureLimit === null ? undefined : Number(rawFailureLimit);
+        if (
+          failureLimit !== undefined &&
+          (!Number.isSafeInteger(failureLimit) ||
+            failureLimit < 1 ||
+            failureLimit > 500)
+        ) {
+          throw new HttpError(
+            400,
+            "invalid_limit",
+            "failureLimit must be an integer between 1 and 500"
+          );
+        }
+        await service.flushSkillMetrics?.(sessionKey).catch(() => undefined);
+        const recorder = createSkillMetricsRecorder({
+          dataDir: options.dataDir,
+          sessionKey,
+          ...(options.clock === undefined ? {} : { clock: options.clock }),
+        });
+        const snapshot = await recorder.query({
+          scope,
+          ...(state.coreSessionId === undefined
+            ? {}
+            : { coreSessionId: state.coreSessionId }),
+          ...(runId === undefined ? {} : { runId }),
+          ...(failureLimit === undefined ? {} : { failureLimit }),
+        });
+        const failures = snapshot.failures.map((item) => {
+          const { errorMessage, summary, ...rest } = item;
+          const safeError = sanitizeOperatorError(errorMessage);
+          const safeSummary = sanitizeOperatorError(summary);
+          return {
+            ...rest,
+            ...(safeError === undefined ? {} : { errorMessage: safeError }),
+            ...(safeSummary === undefined ? {} : { summary: safeSummary }),
+          };
+        });
+        return {
+          status: 200,
+          body: {
+            enabled: spec?.debug?.skillMetrics === true,
+            ...snapshot,
+            failures,
           },
         };
       },

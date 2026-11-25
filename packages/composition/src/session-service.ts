@@ -49,6 +49,10 @@ import {
 import { createLeaseManager } from "@ludens/composition/lease";
 import { createLlmTraceRecorder } from "@ludens/composition/llm-trace";
 import {
+  createSkillMetricsRecorder,
+  type SkillMetricsRecorder,
+} from "@ludens/composition/skill-metrics";
+import {
   createGoalSnapshotWorkingContextStore,
   wrapModelProviderForActionThought,
 } from "@ludens/composition/action-thought";
@@ -403,6 +407,8 @@ export interface SessionService {
   externalSignalsStatus?(
     sessionKey: string
   ): Promise<ExternalSignalSamplerStatus | null>;
+  /** Flushes any pending operator-debug Skill metrics writes for a live Session. */
+  flushSkillMetrics?(sessionKey: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -549,6 +555,7 @@ interface LiveSession {
   readonly reflexStore?: ReflexStore;
   readonly reflexEngine?: ReflexEngine;
   readonly externalSignals?: ExternalSignalSampler;
+  readonly skillMetrics?: SkillMetricsRecorder;
   readonly goalProgress: GoalProgressTracker;
   readonly workspaceStore: WorkingContextStore;
   readonly offlineIntervals: { current: readonly OfflineTimeInterval[] };
@@ -1282,6 +1289,14 @@ export function createSessionService(
               clock,
             }).wrap(baseModel)
           : baseModel;
+      const skillMetrics =
+        spec.debug?.skillMetrics === true
+          ? createSkillMetricsRecorder({
+              dataDir: options.dataDir,
+              sessionKey: record.sessionKey,
+              clock,
+            })
+          : undefined;
       const model =
         spec.actionThought?.enabled === true && goalCachedWorkspace !== null
           ? wrapModelProviderForActionThought(tracedBaseModel, {
@@ -1475,11 +1490,21 @@ export function createSessionService(
             id: item.id,
             skill: item.skill,
             inputs: item.inputs,
+            ...(item.sourceRunId === undefined
+              ? {}
+              : { sourceRunId: item.sourceRunId }),
+            ...(item.sourceTurnId === undefined
+              ? {}
+              : { sourceTurnId: item.sourceTurnId }),
           });
           if (!started.ok || started.executionId === undefined) {
             return {
               ok: false as const,
               message: started.reason ?? started.code ?? "dispatch rejected",
+              ...(started.executionId === undefined
+                ? {}
+                : { executionId: started.executionId }),
+              recorded: true,
             };
           }
           const isTerminal =
@@ -1760,6 +1785,7 @@ export function createSessionService(
               }
             : { sessionId: record.coreSessionId as SessionId },
         clock,
+        ...(skillMetrics === undefined ? {} : { skillMetrics }),
         ...(spec.actionThought?.enabled === true
           ? {
               includeThoughtArgument: true,
@@ -2005,6 +2031,12 @@ export function createSessionService(
           id: staged.id,
           skill: staged.skill,
           inputs: staged.inputs,
+          ...(staged.sourceRunId === undefined
+            ? {}
+            : { sourceRunId: staged.sourceRunId }),
+          ...(staged.sourceTurnId === undefined
+            ? {}
+            : { sourceTurnId: staged.sourceTurnId }),
         });
         if (!dispatched.ok || dispatched.executionId === undefined) {
           signals.push({
@@ -2244,6 +2276,7 @@ export function createSessionService(
         ...(reflexStore === undefined ? {} : { reflexStore }),
         ...(reflexEngine === undefined ? {} : { reflexEngine }),
         ...(externalSignals === undefined ? {} : { externalSignals }),
+        ...(skillMetrics === undefined ? {} : { skillMetrics }),
       };
     } catch (error) {
       await externalSignals?.close().catch(() => undefined);
@@ -3503,6 +3536,15 @@ export function createSessionService(
         };
       }
       return disabledExternalSignalsStatus();
+    },
+
+    async flushSkillMetrics(sessionKey) {
+      const session = live.get(sessionKey);
+      if (session === undefined) {
+        return;
+      }
+      await session.handle.flushSkillMetrics?.();
+      await session.skillMetrics?.flush();
     },
 
     async close() {

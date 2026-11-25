@@ -36,6 +36,7 @@ import {
   createSkillLayer,
   createSkillToolPackage,
 } from "@ludens/composition/skills";
+import type { SkillMetricsRecorder } from "@ludens/composition/skill-metrics";
 import {
   formatSkillAuthorJobsTail,
   type SkillAuthorJobRecord,
@@ -229,11 +230,15 @@ export interface SessionRuntimeHandle {
     readonly id: string;
     readonly skill: SkillRef;
     readonly inputs: Readonly<Record<string, unknown>>;
+    readonly sourceRunId?: string;
+    readonly sourceTurnId?: string;
   }) => Promise<StandingOrderExecutionResult>;
   /** Terminal L4 results for executions started by Agent-queued continuations. */
   queuedExecutionResults?: {
     subscribe(listener: (event: StandingOrderResultEvent) => void): () => void;
   };
+  /** Flushes any pending operator-debug Skill metrics writes for this Session. */
+  flushSkillMetrics?: () => Promise<void>;
   close(options?: { readonly timeoutMs?: number }): Promise<void>;
 }
 
@@ -378,6 +383,12 @@ export interface CreateSessionRuntimeInput {
   readonly includeThoughtArgument?: boolean;
   /** Optional character limit advertised in the `thought` tool schema; defaults to 50. */
   readonly thoughtMaxChars?: number;
+  /**
+   * Optional operator-debug Skill invocation and failure-rate metrics recorder.
+   * Off unless `spec.debug.skillMetrics === true`; never alters prompts,
+   * tool schemas, or execution outcomes.
+   */
+  readonly skillMetrics?: SkillMetricsRecorder;
   /** Optional per-Session wakeup rate limit; defaults to 30 wakeups per 60s. */
   readonly wakeupRateLimit?: WakeupRateLimitOptions;
   readonly toolPackages?: MindRuntimeToolPackageOptions;
@@ -855,6 +866,32 @@ export async function createSessionRuntime(
     string,
     { readonly skillId: string; readonly targetKey?: string }
   >();
+  const recordedMetricExecutions = new Map<string, "terminal" | "unknown">();
+  const queuedExecSource = new Map<
+    string,
+    { readonly runId?: string; readonly turnId?: string }
+  >();
+  const pendingMetricReads = new Set<Promise<void>>();
+  const markMetricExecutionRecorded = (
+    executionId: string,
+    phase: "terminal" | "unknown" = "terminal"
+  ): boolean => {
+    const existing = recordedMetricExecutions.get(executionId);
+    if (existing === "terminal") {
+      return false;
+    }
+    if (existing === "unknown" && phase === "unknown") {
+      return false;
+    }
+    if (!recordedMetricExecutions.has(executionId) && recordedMetricExecutions.size >= 512) {
+      const oldest = recordedMetricExecutions.keys().next().value;
+      if (oldest !== undefined) {
+        recordedMetricExecutions.delete(oldest);
+      }
+    }
+    recordedMetricExecutions.set(executionId, phase);
+    return true;
+  };
   let activeGrantAuthority: SkillGrantAuthority | undefined;
   const grantAuthority: SkillGrantAuthority = {
     async check(request, signal) {
@@ -1163,6 +1200,17 @@ export async function createSessionRuntime(
       }
       if (reply.kind === "rejected") {
         activeExecMeta.delete(request.executionId);
+        if (
+          input.skillMetrics !== undefined &&
+          material !== null &&
+          markMetricExecutionRecorded(request.executionId)
+        ) {
+          input.skillMetrics.recordMaterial(material, {
+            executionId: request.executionId,
+            coreSessionId: request.sessionId,
+            rejected: { code: reply.code, reason: reply.reason },
+          });
+        }
         return reply;
       }
       consumeTerminalExecMeta(
@@ -1171,6 +1219,14 @@ export async function createSessionRuntime(
         reply.snapshot.summary,
         clock()
       );
+      if (
+        reply.snapshot.status === "completed" ||
+        reply.snapshot.status === "failed" ||
+        reply.snapshot.status === "cancelled" ||
+        reply.snapshot.status === "unknown"
+      ) {
+        recordTerminalExecution(request.executionId);
+      }
       return reply;
     },
     getStatus: (executionId, signal) =>
@@ -1235,7 +1291,8 @@ export async function createSessionRuntime(
     if (
       event.type === "completed" ||
       event.type === "failed" ||
-      event.type === "cancelled"
+      event.type === "cancelled" ||
+      event.status === "unknown"
     ) {
       consumeTerminalExecMeta(
         event.executionId,
@@ -1243,6 +1300,7 @@ export async function createSessionRuntime(
         event.summary,
         event.occurredAt
       );
+      recordTerminalExecution(event.executionId);
     }
     observer.push({
       kind: `execution:${event.type}`,
@@ -1380,6 +1438,46 @@ export async function createSessionRuntime(
     | { resolveSkillRef(handle: string): SkillRef | undefined }
     | undefined;
   let activeSessionIdForTail: SessionId | undefined;
+  const recordTerminalExecution = (executionId: string): void => {
+    const metrics = input.skillMetrics;
+    if (
+      metrics === undefined ||
+      recordedMetricExecutions.get(executionId) === "terminal"
+    ) {
+      return;
+    }
+    const task = input.stores.materialStore
+      .findByExecutionId(executionId)
+      .then((material) => {
+        if (material === null || material.sessionId !== activeSessionIdForTail) {
+          return;
+        }
+        const phase =
+          material.report.status === "unknown" ? "unknown" : "terminal";
+        if (!markMetricExecutionRecorded(executionId, phase)) {
+          return;
+        }
+        const queuedOrigin = queuedExecSource.get(executionId);
+        if (phase === "terminal") {
+          queuedExecSource.delete(executionId);
+        }
+        metrics.recordMaterial(material, {
+          executionId,
+          coreSessionId: material.sessionId,
+          ...(queuedOrigin?.runId === undefined
+            ? {}
+            : { runId: queuedOrigin.runId }),
+          ...(queuedOrigin?.turnId === undefined
+            ? {}
+            : { turnId: queuedOrigin.turnId }),
+        });
+      })
+      .catch(() => undefined);
+    pendingMetricReads.add(task);
+    void task.finally(() => {
+      pendingMetricReads.delete(task);
+    });
+  };
   const runtimeOptions = {
     model: input.model,
     storage: input.stores.sessionStorage,
@@ -1565,7 +1663,7 @@ export async function createSessionRuntime(
           resolveSkillRef: (handle) =>
             handles.resolveSkillRef(handle) ?? resolveInstalledSkill(handle),
         };
-        return createSkillExecutionTools({
+        const rawTools = createSkillExecutionTools({
           execution: executionRuntime,
           runtime: input.stores.l4,
           materialStore: input.stores.materialStore,
@@ -1605,13 +1703,25 @@ export async function createSessionRuntime(
           handles: activeHandles,
           clock,
         });
+        return input.skillMetrics === undefined
+          ? rawTools
+          : input.skillMetrics.wrapTools(rawTools, (identifier) =>
+              activeHandles?.resolveSkillRef(identifier)
+            );
       },
     },
     tools: {
       initial: [
         ...skills.managementTools,
         ...cognition.tools,
-        ...(input.additionalTools ?? []),
+        ...(input.additionalTools === undefined
+          ? []
+          : input.skillMetrics === undefined
+            ? input.additionalTools
+            : input.skillMetrics.wrapTools(
+                input.additionalTools,
+                (identifier) => activeHandles?.resolveSkillRef(identifier)
+              )),
       ],
       accessPolicy:
         input.accessPolicy ?? createToolAccessPolicy(),
@@ -1668,6 +1778,20 @@ export async function createSessionRuntime(
         environment
       );
       if (resolved.status !== "resolved") {
+        input.skillMetrics?.record({
+          id: `standing_pre:${sessionId}:${request.orderId}:${request.triggerIndex}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "standing_order",
+          status: "rejected",
+          errorCode: "skill_unavailable",
+          errorMessage: resolved.status,
+          summary: resolved.status,
+        });
         return {
           ok: false,
           code: "skill_unavailable",
@@ -1695,18 +1819,47 @@ export async function createSessionRuntime(
       try {
         created = await input.stores.materialStore.create(material);
       } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        input.skillMetrics?.record({
+          id: `standing_mat:${sessionId}:${request.orderId}:${request.triggerIndex}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "standing_order",
+          status: "rejected",
+          errorCode: "material_failed",
+          errorMessage: reason,
+          summary: reason,
+        });
         return {
           ok: false,
           code: "material_failed",
-          reason:
-            error instanceof Error ? error.message : String(error),
+          reason,
         };
       }
       if (created.kind === "conflict") {
+        const reason = "the standing-order execution already exists";
+        input.skillMetrics?.record({
+          id: `standing_dup:${sessionId}:${request.orderId}:${request.triggerIndex}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "standing_order",
+          status: "rejected",
+          errorCode: "duplicate_execution",
+          errorMessage: reason,
+          summary: reason,
+        });
         return {
           ok: false,
           code: "duplicate_execution",
-          reason: "the standing-order execution already exists",
+          reason,
         };
       }
       const executionId = `standing_${sessionId}_${request.orderId}_${request.triggerIndex}`;
@@ -1716,19 +1869,39 @@ export async function createSessionRuntime(
         adapter: lease.skillAdapterPort,
         grantAuthority,
       });
-      return outcome.kind === "rejected"
-        ? {
-            ok: false,
+      if (outcome.kind === "rejected") {
+        if (
+          input.skillMetrics !== undefined &&
+          markMetricExecutionRecorded(executionId)
+        ) {
+          input.skillMetrics.recordMaterial(material, {
             executionId,
-            code: outcome.code,
-            reason: outcome.reason,
-          }
-        : {
-            ok: true,
-            executionId,
-            status: outcome.status,
-            summary: outcome.summary,
-          };
+            coreSessionId: sessionId,
+            source: "standing_order",
+            rejected: { code: outcome.code, reason: outcome.reason },
+          });
+        }
+        return {
+          ok: false,
+          executionId,
+          code: outcome.code,
+          reason: outcome.reason,
+        };
+      }
+      if (
+        outcome.status === "completed" ||
+        outcome.status === "failed" ||
+        outcome.status === "cancelled" ||
+        outcome.status === "unknown"
+      ) {
+        recordTerminalExecution(executionId);
+      }
+      return {
+        ok: true,
+        executionId,
+        status: outcome.status,
+        summary: outcome.summary,
+      };
     };
     const standingOrderListeners = new Set<
       (event: StandingOrderResultEvent) => void
@@ -1806,6 +1979,8 @@ export async function createSessionRuntime(
       readonly id: string;
       readonly skill: SkillRef;
       readonly inputs: Readonly<Record<string, unknown>>;
+      readonly sourceRunId?: string;
+      readonly sourceTurnId?: string;
     }): Promise<StandingOrderExecutionResult> => {
       const environment = await envFor();
       const resolved = await skills.resolver.resolve(
@@ -1814,6 +1989,26 @@ export async function createSessionRuntime(
         environment
       );
       if (resolved.status !== "resolved") {
+        input.skillMetrics?.record({
+          id: `queued_pre:${sessionId}:${request.id}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          ...(request.sourceRunId === undefined
+            ? {}
+            : { runId: request.sourceRunId }),
+          ...(request.sourceTurnId === undefined
+            ? {}
+            : { turnId: request.sourceTurnId }),
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "queued",
+          status: "rejected",
+          errorCode: "skill_unavailable",
+          errorMessage: resolved.status,
+          summary: resolved.status,
+        });
         return {
           ok: false,
           code: "skill_unavailable",
@@ -1841,18 +2036,59 @@ export async function createSessionRuntime(
       try {
         created = await input.stores.materialStore.create(material);
       } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        input.skillMetrics?.record({
+          id: `queued_mat:${sessionId}:${request.id}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          ...(request.sourceRunId === undefined
+            ? {}
+            : { runId: request.sourceRunId }),
+          ...(request.sourceTurnId === undefined
+            ? {}
+            : { turnId: request.sourceTurnId }),
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "queued",
+          status: "rejected",
+          errorCode: "material_failed",
+          errorMessage: reason,
+          summary: reason,
+        });
         return {
           ok: false,
           code: "material_failed",
-          reason:
-            error instanceof Error ? error.message : String(error),
+          reason,
         };
       }
       if (created.kind === "conflict") {
+        const reason = "the queued execution already exists";
+        input.skillMetrics?.record({
+          id: `queued_dup:${sessionId}:${request.id}`,
+          atMs: clock(),
+          coreSessionId: sessionId,
+          ...(request.sourceRunId === undefined
+            ? {}
+            : { runId: request.sourceRunId }),
+          ...(request.sourceTurnId === undefined
+            ? {}
+            : { turnId: request.sourceTurnId }),
+          namespace: request.skill.namespace,
+          skillId: request.skill.skillId,
+          version: request.skill.version,
+          kind: "unknown",
+          source: "queued",
+          status: "rejected",
+          errorCode: "duplicate_execution",
+          errorMessage: reason,
+          summary: reason,
+        });
         return {
           ok: false,
           code: "duplicate_execution",
-          reason: "the queued execution already exists",
+          reason,
         };
       }
       const executionId = `queued_${sessionId}_${request.id}`;
@@ -1861,6 +2097,26 @@ export async function createSessionRuntime(
         skillId: request.skill.skillId,
         ...(queuedTargetKey === undefined ? {} : { targetKey: queuedTargetKey }),
       });
+      if (
+        input.skillMetrics !== undefined &&
+        (request.sourceRunId !== undefined ||
+          request.sourceTurnId !== undefined)
+      ) {
+        if (queuedExecSource.size >= 128) {
+          const oldest = queuedExecSource.keys().next().value;
+          if (oldest !== undefined) {
+            queuedExecSource.delete(oldest);
+          }
+        }
+        queuedExecSource.set(executionId, {
+          ...(request.sourceRunId === undefined
+            ? {}
+            : { runId: request.sourceRunId }),
+          ...(request.sourceTurnId === undefined
+            ? {}
+            : { turnId: request.sourceTurnId }),
+        });
+      }
       let outcome;
       try {
         outcome = await input.stores.l4.start({
@@ -1871,10 +2127,29 @@ export async function createSessionRuntime(
         });
       } catch (error) {
         activeExecMeta.delete(executionId);
+        queuedExecSource.delete(executionId);
         throw error;
       }
       if (outcome.kind === "rejected") {
         activeExecMeta.delete(executionId);
+        queuedExecSource.delete(executionId);
+        if (
+          input.skillMetrics !== undefined &&
+          markMetricExecutionRecorded(executionId)
+        ) {
+          input.skillMetrics.recordMaterial(material, {
+            executionId,
+            coreSessionId: sessionId,
+            ...(request.sourceRunId === undefined
+              ? {}
+              : { runId: request.sourceRunId }),
+            ...(request.sourceTurnId === undefined
+              ? {}
+              : { turnId: request.sourceTurnId }),
+            source: "queued",
+            rejected: { code: outcome.code, reason: outcome.reason },
+          });
+        }
         return {
           ok: false,
           executionId,
@@ -1888,6 +2163,14 @@ export async function createSessionRuntime(
         outcome.summary,
         clock()
       );
+      if (
+        outcome.status === "completed" ||
+        outcome.status === "failed" ||
+        outcome.status === "cancelled" ||
+        outcome.status === "unknown"
+      ) {
+        recordTerminalExecution(executionId);
+      }
       return {
         ok: true,
         executionId,
@@ -1952,15 +2235,16 @@ export async function createSessionRuntime(
           };
         },
       },
+      flushSkillMetrics: async () => {
+        if (pendingMetricReads.size > 0) {
+          await Promise.allSettled([...pendingMetricReads]);
+        }
+        await input.skillMetrics?.flush().catch(() => undefined);
+      },
       ...(restored === undefined ? {} : { restore: restored }),
       async close(closeOptions?: { readonly timeoutMs?: number }) {
         await skills.skillAuthor?.dispose();
         stopObservations?.();
-        stopExecution?.();
-        stopStandingOrderResults();
-        standingOrderListeners.clear();
-        queuedResultListeners.clear();
-        activeExecMeta.clear();
         try {
           await runtimeInstance.shutdown(
             closeOptions?.timeoutMs === undefined
@@ -1968,6 +2252,17 @@ export async function createSessionRuntime(
               : { timeoutMs: closeOptions.timeoutMs }
           );
         } finally {
+          stopExecution?.();
+          stopStandingOrderResults();
+          standingOrderListeners.clear();
+          queuedResultListeners.clear();
+          activeExecMeta.clear();
+          if (pendingMetricReads.size > 0) {
+            await Promise.allSettled([...pendingMetricReads]);
+          }
+          await input.skillMetrics?.flush().catch(() => undefined);
+          recordedMetricExecutions.clear();
+          queuedExecSource.clear();
           await observer.dispose();
         }
       },

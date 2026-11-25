@@ -1,0 +1,1077 @@
+/**
+ * Operator-only per-Session Skill invocation and failure-rate metrics recorder.
+ *
+ * Mirrors `llm-trace.ts`: collection is opt-in per Session via
+ * `debug.skillMetrics`. Recording appends compact JSONL entries on a background
+ * serial queue under `sessions/<sessionKey>/skill-metrics/invocations.jsonl`
+ * and swallows every I/O error so metrics collection never blocks, delays, or
+ * alters Session execution. Reading aggregates persisted records directly from
+ * disk without contending with `ExecutionMaterialStore` or `SessionStorage`.
+ */
+
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+import type { SkillIrNode } from "@ludens/capabilities/ir/types";
+import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { RegisteredTool } from "@ludens/core/tools";
+import type { ExecutionMaterial } from "@ludens/execution";
+
+export type SkillMetricStatus =
+  | "completed"
+  | "failed"
+  | "rejected"
+  | "unknown"
+  | "cancelled";
+
+export type SkillMetricSource =
+  | "execute"
+  | "sequence"
+  | "queued"
+  | "standing_order";
+
+export interface SkillMetricRecord {
+  readonly id: string;
+  readonly atMs: number;
+  readonly coreSessionId?: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly toolCallId?: string;
+  readonly executionId?: string;
+  readonly stepCallId?: string;
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly kind: "base" | "derived" | "unknown";
+  readonly source: SkillMetricSource;
+  readonly status: SkillMetricStatus;
+  readonly durationMs?: number;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly summary?: string;
+}
+
+export interface SkillMetricCounts {
+  readonly total: number;
+  readonly decided: number;
+  readonly completed: number;
+  readonly failed: number;
+  readonly rejected: number;
+  readonly unknown: number;
+  readonly cancelled: number;
+  readonly failureCount: number;
+  readonly failureRate: number | null;
+}
+
+export interface SkillMetricErrorCount {
+  readonly code: string;
+  readonly count: number;
+}
+
+export interface SkillMetricSkillSummary extends SkillMetricCounts {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly kind: "base" | "derived" | "unknown";
+  readonly topErrors: readonly SkillMetricErrorCount[];
+  readonly lastInvokedAt: number | null;
+  readonly lastFailedAt: number | null;
+}
+
+export interface SkillMetricRunSummary extends SkillMetricCounts {
+  readonly runId: string;
+  readonly firstAtMs: number;
+  readonly lastAtMs: number;
+  readonly failedSkills: readonly string[];
+}
+
+export interface SkillFailedInvocation {
+  readonly id: string;
+  readonly atMs: number;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly toolCallId?: string;
+  readonly executionId?: string;
+  readonly stepCallId?: string;
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly kind: "base" | "derived" | "unknown";
+  readonly source: SkillMetricSource;
+  readonly status: "failed" | "rejected" | "unknown";
+  readonly durationMs?: number;
+  readonly errorCode?: string;
+  readonly errorMessage?: string;
+  readonly summary?: string;
+}
+
+export interface SkillMetricsQueryOptions {
+  readonly scope?: "all" | "current";
+  readonly coreSessionId?: string;
+  readonly runId?: string;
+  readonly failureLimit?: number;
+}
+
+export interface SkillMetricsSnapshot {
+  readonly scope: "all" | "current";
+  readonly runId: string | null;
+  readonly coreSessionId: string | null;
+  readonly totalRecorded: number;
+  readonly summary: SkillMetricCounts;
+  readonly runs: readonly SkillMetricRunSummary[];
+  readonly skills: readonly SkillMetricSkillSummary[];
+  readonly failures: readonly SkillFailedInvocation[];
+}
+
+export interface MaterialOutcomeContext {
+  readonly executionId?: string;
+  readonly coreSessionId?: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly source?: SkillMetricSource;
+  readonly rejected?: { readonly code: string; readonly reason: string };
+}
+
+export interface SkillMetricsRecorderOptions {
+  readonly dataDir: string;
+  readonly sessionKey: string;
+  readonly clock?: () => number;
+  readonly maxReadRecords?: number;
+}
+
+export interface SkillMetricsRecorder {
+  record(entries: SkillMetricRecord | readonly SkillMetricRecord[]): void;
+  recordMaterial(
+    material: ExecutionMaterial,
+    context?: MaterialOutcomeContext
+  ): void;
+  wrapTools(
+    tools: readonly RegisteredTool[],
+    resolveSkill?: (identifier: string) => SkillRef | undefined
+  ): RegisteredTool[];
+  flush(): Promise<void>;
+  query(options?: SkillMetricsQueryOptions): Promise<SkillMetricsSnapshot>;
+}
+
+const VALID_STATUSES = new Set<SkillMetricStatus>([
+  "completed",
+  "failed",
+  "rejected",
+  "unknown",
+  "cancelled",
+]);
+
+const VALID_SOURCES = new Set<SkillMetricSource>([
+  "execute",
+  "sequence",
+  "queued",
+  "standing_order",
+]);
+
+const VALID_KINDS = new Set<SkillMetricRecord["kind"]>([
+  "base",
+  "derived",
+  "unknown",
+]);
+
+const DEFAULT_MAX_READ_RECORDS = 10_000;
+const DEFAULT_FAILURE_LIMIT = 200;
+const MAX_FAILURE_LIMIT = 500;
+const MAX_TEXT_CHARS = 320;
+const TOP_ERROR_LIMIT = 5;
+const SEQUENCE_ERROR_MATCH =
+  /\(step\s+"([^"]+)",\s*skill:\s*([^/\s]+)\/([^@\s)]+)@([^)\s]+)\)/;
+const SINGLE_SKILL_MATCH = /\(skill:\s*([^/\s]+)\/([^@\s)]+)@([^)\s]+)\)/;
+const STEP_INDEX_MATCH = /\bsteps\[(\d+)\]/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function clipText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return undefined;
+  return trimmed.length <= MAX_TEXT_CHARS
+    ? trimmed
+    : `${trimmed.slice(0, MAX_TEXT_CHARS - 3)}...`;
+}
+
+function metricsDir(dataDir: string, sessionKey: string): string {
+  return join(dataDir, "sessions", sessionKey, "skill-metrics");
+}
+
+function metricsFilePath(dataDir: string, sessionKey: string): string {
+  return join(metricsDir(dataDir, sessionKey), "invocations.jsonl");
+}
+
+function sanitizeOriginId(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  if (
+    value.startsWith("agent_standing_order:") ||
+    value.startsWith("agent_queued_next:")
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
+function inferMaterialSource(
+  material: ExecutionMaterial,
+  executionKey: string
+): SkillMetricSource {
+  const toolCallId = material.origin?.toolCallId ?? "";
+  if (
+    executionKey.startsWith("standing_") ||
+    toolCallId.startsWith("standing:") ||
+    toolCallId.startsWith("agent_standing_order:")
+  ) {
+    return "standing_order";
+  }
+  if (
+    executionKey.startsWith("queued_") ||
+    toolCallId.startsWith("queued:")
+  ) {
+    return "queued";
+  }
+  if (material.report.root.namespace === "ludens.sequence") {
+    return "sequence";
+  }
+  return "execute";
+}
+
+function firstIrCallTarget(node: SkillIrNode): SkillRef | undefined {
+  switch (node.type) {
+    case "call":
+      return node.target;
+    case "sequence":
+      for (const step of node.steps) {
+        const found = firstIrCallTarget(step);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case "if":
+      return (
+        firstIrCallTarget(node.then) ??
+        (node.else === undefined ? undefined : firstIrCallTarget(node.else)) ??
+        (node.unknown === undefined ? undefined : firstIrCallTarget(node.unknown))
+      );
+    case "foreach":
+    case "repeat":
+      return firstIrCallTarget(node.body);
+  }
+}
+
+function resolveRootTarget(material: ExecutionMaterial): {
+  readonly ref: Pick<SkillRef, "namespace" | "skillId" | "version">;
+  readonly kind: "base" | "derived";
+} {
+  const root = material.report.root;
+  const rootNode = material.description.nodes.find(
+    (node) =>
+      node.ref.namespace === root.namespace &&
+      node.ref.skillId === root.skillId &&
+      node.ref.version === root.version &&
+      node.ref.contentHash === root.contentHash
+  );
+  if (root.namespace === "ludens.sequence" && rootNode?.kind === "derived") {
+    const firstTarget = firstIrCallTarget(rootNode.derived.ir.root);
+    if (firstTarget !== undefined) {
+      const targetNode = material.description.nodes.find(
+        (node) =>
+          node.ref.namespace === firstTarget.namespace &&
+          node.ref.skillId === firstTarget.skillId &&
+          node.ref.version === firstTarget.version
+      );
+      return {
+        ref: firstTarget,
+        kind: targetNode?.kind ?? "base",
+      };
+    }
+  }
+  return {
+    ref: root,
+    kind: rootNode?.kind ?? "base",
+  };
+}
+
+/**
+ * Pure decomposition of one terminal, `unknown`, or admission-rejected
+ * `ExecutionMaterial` into per-Skill invocation metric records.
+ */
+export function extractMaterialSkillRecords(
+  material: ExecutionMaterial,
+  context?: MaterialOutcomeContext
+): readonly SkillMetricRecord[] {
+  const report = material.report;
+  const executionKey =
+    context?.executionId ??
+    (material.executionId !== null && material.executionId.length > 0
+      ? material.executionId
+      : material.materialRef);
+  const coreSessionId = context?.coreSessionId ?? material.sessionId;
+  const runId = context?.runId ?? sanitizeOriginId(material.origin?.runId);
+  const turnId = context?.turnId ?? sanitizeOriginId(material.origin?.turnId);
+  const toolCallId = material.origin?.toolCallId;
+  const source = context?.source ?? inferMaterialSource(material, executionKey);
+  const endedAt = report.endedAt ?? material.updatedAt;
+  const totalDurationMs =
+    report.endedAt !== undefined
+      ? Math.max(0, report.endedAt - report.startedAt)
+      : undefined;
+
+  const baseEnvelope = {
+    coreSessionId,
+    ...(runId === undefined ? {} : { runId }),
+    ...(turnId === undefined ? {} : { turnId }),
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(executionKey.startsWith("mat_") ? {} : { executionId: executionKey }),
+    source,
+  };
+
+  if (context?.rejected !== undefined) {
+    const target = resolveRootTarget(material);
+    const reason = clipText(context.rejected.reason);
+    return [
+      {
+        ...baseEnvelope,
+        id: `${executionKey}:rejected`,
+        atMs: endedAt,
+        namespace: target.ref.namespace,
+        skillId: target.ref.skillId,
+        version: target.ref.version,
+        kind: target.kind,
+        status: "rejected",
+        errorCode: context.rejected.code,
+        ...(reason === undefined ? {} : { errorMessage: reason, summary: reason }),
+      },
+    ];
+  }
+
+  if (
+    report.status !== "completed" &&
+    report.status !== "failed" &&
+    report.status !== "cancelled" &&
+    report.status !== "unknown"
+  ) {
+    return [];
+  }
+
+  if (report.calls.length === 0) {
+    const target = resolveRootTarget(material);
+    const status: SkillMetricStatus =
+      report.status === "failed" && material.program.phase === "admitted"
+        ? "rejected"
+        : report.status;
+    const isProblem =
+      status === "failed" || status === "rejected" || status === "unknown";
+    const errorMessage = clipText(report.error?.message ?? report.stopReason);
+    return [
+      {
+        ...baseEnvelope,
+        id: `${executionKey}:root`,
+        atMs: endedAt,
+        ...(totalDurationMs === undefined ? {} : { durationMs: totalDurationMs }),
+        namespace: target.ref.namespace,
+        skillId: target.ref.skillId,
+        version: target.ref.version,
+        kind: target.kind,
+        status,
+        ...(isProblem && report.error?.code !== undefined
+          ? { errorCode: report.error.code }
+          : {}),
+        ...(isProblem && errorMessage !== undefined
+          ? { errorMessage, summary: errorMessage }
+          : {}),
+      },
+    ];
+  }
+
+  const out: SkillMetricRecord[] = [];
+  const rootTarget = resolveRootTarget(material);
+  if (
+    rootTarget.kind === "derived" &&
+    report.root.namespace !== "ludens.sequence"
+  ) {
+    const rootStatus: SkillMetricStatus = report.status;
+    const rootProblem =
+      rootStatus === "failed" || rootStatus === "unknown";
+    const rootMsg = clipText(report.error?.message ?? report.stopReason);
+    out.push({
+      ...baseEnvelope,
+      id: `${executionKey}:derived-root`,
+      atMs: endedAt,
+      ...(totalDurationMs === undefined ? {} : { durationMs: totalDurationMs }),
+      namespace: report.root.namespace,
+      skillId: report.root.skillId,
+      version: report.root.version,
+      kind: "derived",
+      status: rootStatus,
+      ...(rootProblem && report.error?.code !== undefined
+        ? { errorCode: report.error.code }
+        : {}),
+      ...(rootProblem && rootMsg !== undefined
+        ? { errorMessage: rootMsg, summary: rootMsg }
+        : {}),
+    });
+  }
+
+  const singleCallDuration =
+    report.calls.length === 1 ? totalDurationMs : undefined;
+
+  for (let index = 0; index < report.calls.length; index += 1) {
+    const call = report.calls[index]!;
+    if (call.ref.namespace === "ludens.sequence") {
+      continue;
+    }
+    const callOut = material.program.calls[call.path];
+    const mapped: SkillMetricStatus =
+      call.status === "derived" ? "completed" : call.status;
+    const status: SkillMetricStatus =
+      mapped === "cancelled" && callOut?.effectsKnown === false
+        ? "unknown"
+        : mapped;
+    const isProblem =
+      status === "failed" || status === "rejected" || status === "unknown";
+    const isLast = index === report.calls.length - 1;
+    const errorCode = isProblem
+      ? callOut?.error?.code ??
+        (isLast ? report.error?.code : undefined) ??
+        (status === "unknown" ? "operation_unknown" : undefined)
+      : undefined;
+    const rawMsg = isProblem
+      ? callOut?.error?.message ??
+        (isLast ? report.error?.message : undefined) ??
+        call.summary
+      : call.summary;
+    const clippedMsg = clipText(rawMsg);
+    out.push({
+      ...baseEnvelope,
+      id: `${executionKey}:call:${call.path}`,
+      atMs: call.observedAt ?? endedAt,
+      ...(singleCallDuration === undefined
+        ? {}
+        : { durationMs: singleCallDuration }),
+      ...(call.callId !== "root" ? { stepCallId: call.callId } : {}),
+      namespace: call.ref.namespace,
+      skillId: call.ref.skillId,
+      version: call.ref.version,
+      kind: call.kind,
+      status,
+      ...(errorCode === undefined ? {} : { errorCode }),
+      ...(isProblem && clippedMsg !== undefined
+        ? { errorMessage: clippedMsg }
+        : {}),
+      ...(clippedMsg === undefined ? {} : { summary: clippedMsg }),
+    });
+  }
+
+  return out;
+}
+
+function parseSkillTargetArg(
+  raw: unknown,
+  errorContent: string,
+  resolveSkill?: (identifier: string) => SkillRef | undefined
+): {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+} {
+  const inlineMatch = SINGLE_SKILL_MATCH.exec(errorContent);
+  if (inlineMatch !== null) {
+    return {
+      namespace: inlineMatch[1]!,
+      skillId: inlineMatch[2]!,
+      version: inlineMatch[3]!,
+    };
+  }
+  if (isRecord(raw)) {
+    const ns = typeof raw.namespace === "string" ? raw.namespace.trim() : "";
+    const id = typeof raw.skillId === "string" ? raw.skillId.trim() : "";
+    const ver = typeof raw.version === "string" ? raw.version.trim() : "";
+    if (id.length > 0) {
+      return {
+        namespace: ns.length > 0 ? ns : "unresolved",
+        skillId: id,
+        version: ver.length > 0 ? ver : "unknown",
+      };
+    }
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      const resolved = resolveSkill?.(trimmed);
+      if (resolved !== undefined) {
+        return {
+          namespace: resolved.namespace,
+          skillId: resolved.skillId,
+          version: resolved.version,
+        };
+      }
+      const noHash = trimmed.split("#", 2)[0]!;
+      const [qualified, ver] = noHash.split("@", 2);
+      const slashIdx = qualified!.indexOf("/");
+      if (slashIdx > 0) {
+        return {
+          namespace: qualified!.slice(0, slashIdx),
+          skillId: qualified!.slice(slashIdx + 1),
+          version: ver && ver.length > 0 ? ver : "unknown",
+        };
+      }
+      return {
+        namespace: "unresolved",
+        skillId: qualified!,
+        version: ver && ver.length > 0 ? ver : "unknown",
+      };
+    }
+  }
+  return { namespace: "unresolved", skillId: "unknown", version: "unknown" };
+}
+
+function parseSequenceFailureTarget(
+  args: Readonly<Record<string, unknown>>,
+  errorContent: string,
+  resolveSkill?: (identifier: string) => SkillRef | undefined
+): {
+  readonly namespace: string;
+  readonly skillId: string;
+  readonly version: string;
+  readonly stepCallId?: string;
+} {
+  const stepMatch = SEQUENCE_ERROR_MATCH.exec(errorContent);
+  if (stepMatch !== null) {
+    return {
+      stepCallId: stepMatch[1]!,
+      namespace: stepMatch[2]!,
+      skillId: stepMatch[3]!,
+      version: stepMatch[4]!,
+    };
+  }
+  if (Array.isArray(args.steps) && args.steps.length > 0) {
+    const idxMatch = STEP_INDEX_MATCH.exec(errorContent);
+    const parsedIdx =
+      idxMatch !== null ? Number.parseInt(idxMatch[1]!, 10) : 0;
+    const candidate =
+      args.steps[parsedIdx] !== undefined
+        ? args.steps[parsedIdx]
+        : args.steps[0];
+    if (isRecord(candidate)) {
+      const rawStepId =
+        typeof candidate.id === "string" && candidate.id.trim().length > 0
+          ? candidate.id.trim()
+          : typeof candidate.callId === "string" &&
+              candidate.callId.trim().length > 0
+            ? candidate.callId.trim()
+            : undefined;
+      const target = parseSkillTargetArg(
+        candidate.skill,
+        errorContent,
+        resolveSkill
+      );
+      return {
+        ...target,
+        ...(rawStepId === undefined ? {} : { stepCallId: rawStepId }),
+      };
+    }
+  }
+  return { namespace: "unresolved", skillId: "sequence", version: "unknown" };
+}
+
+interface MutableBucket {
+  total: number;
+  completed: number;
+  failed: number;
+  rejected: number;
+  unknown: number;
+  cancelled: number;
+}
+
+function emptyBucket(): MutableBucket {
+  return {
+    total: 0,
+    completed: 0,
+    failed: 0,
+    rejected: 0,
+    unknown: 0,
+    cancelled: 0,
+  };
+}
+
+function addStatus(bucket: MutableBucket, status: SkillMetricStatus): void {
+  bucket.total += 1;
+  bucket[status] += 1;
+}
+
+function finalizeCounts(bucket: MutableBucket): SkillMetricCounts {
+  const decided = bucket.completed + bucket.failed + bucket.rejected;
+  const failureCount = bucket.failed + bucket.rejected;
+  return {
+    total: bucket.total,
+    decided,
+    completed: bucket.completed,
+    failed: bucket.failed,
+    rejected: bucket.rejected,
+    unknown: bucket.unknown,
+    cancelled: bucket.cancelled,
+    failureCount,
+    failureRate: decided > 0 ? failureCount / decided : null,
+  };
+}
+
+/**
+ * Pure aggregation over deduplicated `SkillMetricRecord`s, supporting `all` vs
+ * `current` (`coreSessionId`) scope and optional `runId` drill-down while
+ * preserving the full per-Run breakdown across the selected scope.
+ */
+export function aggregateSkillMetrics(
+  rawRecords: readonly SkillMetricRecord[],
+  options?: SkillMetricsQueryOptions
+): SkillMetricsSnapshot {
+  const scope = options?.scope ?? "all";
+  const coreSessionId = options?.coreSessionId ?? null;
+  const targetRunId =
+    options?.runId !== undefined && options.runId.length > 0
+      ? options.runId
+      : null;
+  const failureLimit = Math.min(
+    MAX_FAILURE_LIMIT,
+    Math.max(1, options?.failureLimit ?? DEFAULT_FAILURE_LIMIT)
+  );
+
+  // Deduplicate by stable record id while preserving latest observation order
+  // so reconciled terminal outcomes supersede earlier `unknown` snapshots.
+  const byId = new Map<string, SkillMetricRecord>();
+  for (const record of rawRecords) {
+    if (byId.has(record.id)) {
+      byId.delete(record.id);
+    }
+    byId.set(record.id, record);
+  }
+  const deduped = [...byId.values()];
+
+  const scopedRecords =
+    scope === "current"
+      ? coreSessionId === null
+        ? []
+        : deduped.filter((entry) => entry.coreSessionId === coreSessionId)
+      : deduped;
+
+  // Build per-Run breakdown across the whole selected scope so the UI always
+  // displays all Runs even when inspecting a single Run.
+  const runMap = new Map<
+    string,
+    {
+      readonly bucket: MutableBucket;
+      firstAtMs: number;
+      lastAtMs: number;
+      readonly failedSkills: Set<string>;
+    }
+  >();
+  for (const entry of scopedRecords) {
+    if (entry.runId === undefined || entry.runId.length === 0) continue;
+    let group = runMap.get(entry.runId);
+    if (group === undefined) {
+      group = {
+        bucket: emptyBucket(),
+        firstAtMs: entry.atMs,
+        lastAtMs: entry.atMs,
+        failedSkills: new Set<string>(),
+      };
+      runMap.set(entry.runId, group);
+    }
+    addStatus(group.bucket, entry.status);
+    if (entry.atMs < group.firstAtMs) group.firstAtMs = entry.atMs;
+    if (entry.atMs > group.lastAtMs) group.lastAtMs = entry.atMs;
+    if (entry.status === "failed" || entry.status === "rejected") {
+      group.failedSkills.add(`${entry.namespace}.${entry.skillId}`);
+    }
+  }
+
+  const runs: SkillMetricRunSummary[] = [...runMap.entries()]
+    .map(([runId, group]) => ({
+      runId,
+      ...finalizeCounts(group.bucket),
+      firstAtMs: group.firstAtMs,
+      lastAtMs: group.lastAtMs,
+      failedSkills: [...group.failedSkills].sort(),
+    }))
+    .sort((left, right) =>
+      right.lastAtMs !== left.lastAtMs
+        ? right.lastAtMs - left.lastAtMs
+        : left.runId.localeCompare(right.runId)
+    );
+
+  const activeRecords =
+    targetRunId === null
+      ? scopedRecords
+      : scopedRecords.filter((entry) => entry.runId === targetRunId);
+
+  const summaryBucket = emptyBucket();
+  const skillMap = new Map<
+    string,
+    {
+      readonly namespace: string;
+      readonly skillId: string;
+      readonly version: string;
+      kind: SkillMetricRecord["kind"];
+      readonly bucket: MutableBucket;
+      readonly errors: Map<string, number>;
+      lastInvokedAt: number | null;
+      lastFailedAt: number | null;
+    }
+  >();
+  const failedInvocations: SkillFailedInvocation[] = [];
+
+  for (const entry of activeRecords) {
+    addStatus(summaryBucket, entry.status);
+    const key = `${entry.namespace}/${entry.skillId}@${entry.version}`;
+    let skillGroup = skillMap.get(key);
+    if (skillGroup === undefined) {
+      skillGroup = {
+        namespace: entry.namespace,
+        skillId: entry.skillId,
+        version: entry.version,
+        kind: entry.kind,
+        bucket: emptyBucket(),
+        errors: new Map<string, number>(),
+        lastInvokedAt: null,
+        lastFailedAt: null,
+      };
+      skillMap.set(key, skillGroup);
+    } else if (skillGroup.kind === "unknown" && entry.kind !== "unknown") {
+      skillGroup.kind = entry.kind;
+    }
+    addStatus(skillGroup.bucket, entry.status);
+    if (skillGroup.lastInvokedAt === null || entry.atMs > skillGroup.lastInvokedAt) {
+      skillGroup.lastInvokedAt = entry.atMs;
+    }
+    const isProblem =
+      entry.status === "failed" ||
+      entry.status === "rejected" ||
+      entry.status === "unknown";
+    if (isProblem) {
+      const code =
+        entry.errorCode !== undefined && entry.errorCode.length > 0
+          ? entry.errorCode
+          : "unspecified";
+      skillGroup.errors.set(code, (skillGroup.errors.get(code) ?? 0) + 1);
+      if (entry.status === "failed" || entry.status === "rejected") {
+        if (skillGroup.lastFailedAt === null || entry.atMs > skillGroup.lastFailedAt) {
+          skillGroup.lastFailedAt = entry.atMs;
+        }
+      }
+      failedInvocations.push({
+        id: entry.id,
+        atMs: entry.atMs,
+        ...(entry.runId === undefined ? {} : { runId: entry.runId }),
+        ...(entry.turnId === undefined ? {} : { turnId: entry.turnId }),
+        ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
+        ...(entry.executionId === undefined ? {} : { executionId: entry.executionId }),
+        ...(entry.stepCallId === undefined ? {} : { stepCallId: entry.stepCallId }),
+        namespace: entry.namespace,
+        skillId: entry.skillId,
+        version: entry.version,
+        kind: entry.kind,
+        source: entry.source,
+        status: entry.status,
+        ...(entry.durationMs === undefined ? {} : { durationMs: entry.durationMs }),
+        ...(entry.errorCode === undefined ? {} : { errorCode: entry.errorCode }),
+        ...(entry.errorMessage === undefined ? {} : { errorMessage: entry.errorMessage }),
+        ...(entry.summary === undefined ? {} : { summary: entry.summary }),
+      });
+    }
+  }
+
+  const skills: SkillMetricSkillSummary[] = [...skillMap.values()]
+    .map((group) => {
+      const counts = finalizeCounts(group.bucket);
+      const topErrors: SkillMetricErrorCount[] = [...group.errors.entries()]
+        .map(([code, count]) => ({ code, count }))
+        .sort((left, right) =>
+          right.count !== left.count
+            ? right.count - left.count
+            : left.code.localeCompare(right.code)
+        )
+        .slice(0, TOP_ERROR_LIMIT);
+      return {
+        namespace: group.namespace,
+        skillId: group.skillId,
+        version: group.version,
+        kind: group.kind,
+        ...counts,
+        topErrors,
+        lastInvokedAt: group.lastInvokedAt,
+        lastFailedAt: group.lastFailedAt,
+      };
+    })
+    .sort((left, right) => {
+      if (right.failureCount !== left.failureCount) {
+        return right.failureCount - left.failureCount;
+      }
+      const leftRate = left.failureRate ?? -1;
+      const rightRate = right.failureRate ?? -1;
+      if (rightRate !== leftRate) {
+        return rightRate - leftRate;
+      }
+      if (right.total !== left.total) {
+        return right.total - left.total;
+      }
+      return `${left.namespace}.${left.skillId}@${left.version}`.localeCompare(
+        `${right.namespace}.${right.skillId}@${right.version}`
+      );
+    });
+
+  failedInvocations.sort((left, right) =>
+    right.atMs !== left.atMs
+      ? right.atMs - left.atMs
+      : left.id.localeCompare(right.id)
+  );
+
+  return {
+    scope,
+    runId: targetRunId,
+    coreSessionId,
+    totalRecorded: scopedRecords.length,
+    summary: finalizeCounts(summaryBucket),
+    runs,
+    skills,
+    failures: failedInvocations.slice(0, failureLimit),
+  };
+}
+
+function parsePersistedRecord(line: string): SkillMetricRecord | null {
+  if (line.length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  if (
+    typeof parsed.id !== "string" ||
+    parsed.id.length === 0 ||
+    typeof parsed.atMs !== "number" ||
+    !Number.isFinite(parsed.atMs) ||
+    typeof parsed.namespace !== "string" ||
+    parsed.namespace.length === 0 ||
+    typeof parsed.skillId !== "string" ||
+    parsed.skillId.length === 0 ||
+    typeof parsed.version !== "string" ||
+    parsed.version.length === 0 ||
+    typeof parsed.kind !== "string" ||
+    !VALID_KINDS.has(parsed.kind as SkillMetricRecord["kind"]) ||
+    typeof parsed.source !== "string" ||
+    !VALID_SOURCES.has(parsed.source as SkillMetricSource) ||
+    typeof parsed.status !== "string" ||
+    !VALID_STATUSES.has(parsed.status as SkillMetricStatus)
+  ) {
+    return null;
+  }
+  return {
+    id: parsed.id,
+    atMs: parsed.atMs,
+    ...(typeof parsed.coreSessionId === "string"
+      ? { coreSessionId: parsed.coreSessionId }
+      : {}),
+    ...(typeof parsed.runId === "string" ? { runId: parsed.runId } : {}),
+    ...(typeof parsed.turnId === "string" ? { turnId: parsed.turnId } : {}),
+    ...(typeof parsed.toolCallId === "string"
+      ? { toolCallId: parsed.toolCallId }
+      : {}),
+    ...(typeof parsed.executionId === "string"
+      ? { executionId: parsed.executionId }
+      : {}),
+    ...(typeof parsed.stepCallId === "string"
+      ? { stepCallId: parsed.stepCallId }
+      : {}),
+    namespace: parsed.namespace,
+    skillId: parsed.skillId,
+    version: parsed.version,
+    kind: parsed.kind as SkillMetricRecord["kind"],
+    source: parsed.source as SkillMetricSource,
+    status: parsed.status as SkillMetricStatus,
+    ...(typeof parsed.durationMs === "number" &&
+    Number.isFinite(parsed.durationMs)
+      ? { durationMs: parsed.durationMs }
+      : {}),
+    ...(typeof parsed.errorCode === "string"
+      ? { errorCode: parsed.errorCode }
+      : {}),
+    ...(typeof parsed.errorMessage === "string"
+      ? { errorMessage: parsed.errorMessage }
+      : {}),
+    ...(typeof parsed.summary === "string" ? { summary: parsed.summary } : {}),
+  };
+}
+
+export function createSkillMetricsRecorder(
+  options: SkillMetricsRecorderOptions
+): SkillMetricsRecorder {
+  if (
+    typeof options.dataDir !== "string" ||
+    options.dataDir.length === 0 ||
+    typeof options.sessionKey !== "string" ||
+    options.sessionKey.length === 0
+  ) {
+    throw new TypeError("skill metrics requires dataDir and sessionKey");
+  }
+  const clock = options.clock ?? Date.now;
+  const maxReadRecords = Math.max(
+    1,
+    options.maxReadRecords ?? DEFAULT_MAX_READ_RECORDS
+  );
+  const directory = metricsDir(options.dataDir, options.sessionKey);
+  const filePath = metricsFilePath(options.dataDir, options.sessionKey);
+  let dirCreated = false;
+  let writeTail: Promise<void> = Promise.resolve();
+
+  const enqueueLines = (entries: readonly SkillMetricRecord[]): void => {
+    if (entries.length === 0) return;
+    const payload = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+    writeTail = writeTail
+      .then(async () => {
+        if (!dirCreated) {
+          await mkdir(directory, { recursive: true });
+          dirCreated = true;
+        }
+        await appendFile(filePath, payload, "utf8");
+      })
+      .catch(() => {
+        dirCreated = false;
+      });
+  };
+
+  return {
+    record(entries) {
+      const list = Array.isArray(entries)
+        ? entries
+        : [entries as SkillMetricRecord];
+      enqueueLines(list);
+    },
+
+    recordMaterial(material, context) {
+      try {
+        const extracted = extractMaterialSkillRecords(material, context);
+        enqueueLines(extracted);
+      } catch {
+        // Observability never throws into execution flows.
+      }
+    },
+
+    wrapTools(tools, resolveSkill) {
+      return tools.map((tool) => {
+        if (
+          tool.name !== "skill__execute" &&
+          tool.name !== "skill__sequence" &&
+          tool.name !== "skill__queue_next"
+        ) {
+          return tool;
+        }
+        const source: SkillMetricSource =
+          tool.name === "skill__sequence"
+            ? "sequence"
+            : tool.name === "skill__queue_next"
+              ? "queued"
+              : "execute";
+        return {
+          ...tool,
+          async handler(args, context) {
+            const startedAt = clock();
+            const result = await tool.handler(args, context);
+            try {
+              if (
+                result.status === "failed" &&
+                result.externalExecutionId === undefined &&
+                result.metadata?.continuationExecutionId === undefined &&
+                result.metadata?.dispatchedImmediately !== true
+              ) {
+                if (
+                  tool.name === "skill__queue_next" &&
+                  args.operation !== undefined &&
+                  args.operation !== "set"
+                ) {
+                  return result;
+                }
+                const atMs = clock();
+                const errorCode =
+                  typeof result.metadata?.errorCode === "string" &&
+                  result.metadata.errorCode.length > 0
+                    ? result.metadata.errorCode
+                    : "invalid_input";
+                const clipped = clipText(result.content);
+                const target =
+                  tool.name === "skill__sequence"
+                    ? parseSequenceFailureTarget(
+                        args,
+                        result.content,
+                        resolveSkill
+                      )
+                    : parseSkillTargetArg(
+                        args.skill,
+                        result.content,
+                        resolveSkill
+                      );
+                enqueueLines([
+                  {
+                    id: `pre:${context.toolCallId}`,
+                    atMs,
+                    durationMs: Math.max(0, atMs - startedAt),
+                    coreSessionId: context.sessionId,
+                    runId: context.runId,
+                    turnId: context.turnId,
+                    toolCallId: context.toolCallId,
+                    ...("stepCallId" in target &&
+                    typeof target.stepCallId === "string"
+                      ? { stepCallId: target.stepCallId }
+                      : {}),
+                    namespace: target.namespace,
+                    skillId: target.skillId,
+                    version: target.version,
+                    kind: "unknown",
+                    source,
+                    status: "rejected",
+                    errorCode,
+                    ...(clipped === undefined
+                      ? {}
+                      : { errorMessage: clipped, summary: clipped }),
+                  },
+                ]);
+              }
+            } catch {
+              // Observability must never alter or fail a tool response.
+            }
+            return result;
+          },
+        };
+      });
+    },
+
+    async flush() {
+      await writeTail;
+    },
+
+    async query(queryOptions) {
+      let content: string;
+      try {
+        content = await readFile(filePath, "utf8");
+      } catch {
+        return aggregateSkillMetrics([], queryOptions);
+      }
+      const lines = content.split("\n");
+      const parsed: SkillMetricRecord[] = [];
+      for (const line of lines) {
+        const record = parsePersistedRecord(line.trim());
+        if (record !== null) {
+          parsed.push(record);
+        }
+      }
+      const bounded =
+        parsed.length > maxReadRecords
+          ? parsed.slice(parsed.length - maxReadRecords)
+          : parsed;
+      return aggregateSkillMetrics(bounded, queryOptions);
+    },
+  };
+}

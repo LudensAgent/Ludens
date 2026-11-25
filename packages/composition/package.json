@@ -39,6 +39,7 @@
     "./session-supervisor": "./src/session-supervisor.ts",
     "./skill-author-store": "./src/skill-author-store.ts",
     "./skill-lifecycle": "./src/skill-lifecycle.ts",
+    "./skill-metrics": "./src/skill-metrics.ts",
     "./skills": "./src/skills.ts",
     "./stores": "./src/stores.ts",
     "./wakeups": "./src/wakeups.ts",

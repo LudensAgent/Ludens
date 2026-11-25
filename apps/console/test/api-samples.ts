@@ -231,6 +231,156 @@ export const voxelRegionSample = {
   },
 };
 
+export const skillActivitySample = {
+  authorJobs: [],
+  manageCalls: [],
+  learningTriggers: [],
+};
+
+export const skillMetricsSample = {
+  enabled: true,
+  scope: "all" as const,
+  runId: null,
+  coreSessionId: "ses_1",
+  totalRecorded: 4,
+  summary: {
+    total: 4,
+    decided: 3,
+    completed: 1,
+    failed: 1,
+    rejected: 1,
+    unknown: 1,
+    cancelled: 0,
+    failureCount: 2,
+    failureRate: 2 / 3,
+  },
+  runs: [
+    {
+      runId: "run-2",
+      total: 2,
+      decided: 1,
+      completed: 0,
+      failed: 0,
+      rejected: 1,
+      unknown: 1,
+      cancelled: 0,
+      failureCount: 1,
+      failureRate: 1,
+      firstAtMs: 2_000,
+      lastAtMs: 2_500,
+      failedSkills: ["gridworld.craft.table"],
+    },
+    {
+      runId: "run-1",
+      total: 2,
+      decided: 2,
+      completed: 1,
+      failed: 1,
+      rejected: 0,
+      unknown: 0,
+      cancelled: 0,
+      failureCount: 1,
+      failureRate: 0.5,
+      firstAtMs: 1_000,
+      lastAtMs: 1_500,
+      failedSkills: ["gridworld.move.step"],
+    },
+  ],
+  skills: [
+    {
+      namespace: "gridworld",
+      skillId: "craft.table",
+      version: "1.0.0",
+      kind: "derived" as const,
+      total: 1,
+      decided: 1,
+      completed: 0,
+      failed: 0,
+      rejected: 1,
+      unknown: 0,
+      cancelled: 0,
+      failureCount: 1,
+      failureRate: 1,
+      topErrors: [{ code: "invalid_input", count: 1 }],
+      lastInvokedAt: 2_500,
+      lastFailedAt: 2_500,
+    },
+    {
+      namespace: "gridworld",
+      skillId: "move.step",
+      version: "1.0.0",
+      kind: "base" as const,
+      total: 3,
+      decided: 2,
+      completed: 1,
+      failed: 1,
+      rejected: 0,
+      unknown: 1,
+      cancelled: 0,
+      failureCount: 1,
+      failureRate: 0.5,
+      topErrors: [
+        { code: "blocked", count: 1 },
+        { code: "operation_unknown", count: 1 },
+      ],
+      lastInvokedAt: 2_000,
+      lastFailedAt: 1_500,
+    },
+  ],
+  failures: [
+    {
+      id: "pre:tc_2",
+      atMs: 2_500,
+      runId: "run-2",
+      turnId: "turn-2",
+      toolCallId: "tc_2",
+      stepCallId: "s2",
+      namespace: "gridworld",
+      skillId: "craft.table",
+      version: "1.0.0",
+      kind: "derived" as const,
+      source: "sequence" as const,
+      status: "rejected" as const,
+      durationMs: 4,
+      errorCode: "invalid_input",
+      errorMessage: "missing wood planks",
+      summary: "missing wood planks",
+    },
+    {
+      id: "exec_9:call:root",
+      atMs: 2_000,
+      runId: "run-2",
+      turnId: "turn-2",
+      executionId: "exec_9",
+      namespace: "gridworld",
+      skillId: "move.step",
+      version: "1.0.0",
+      kind: "base" as const,
+      source: "execute" as const,
+      status: "unknown" as const,
+      errorCode: "operation_unknown",
+      errorMessage: "socket dropped during swing",
+    },
+    {
+      id: "exec_1:call:root",
+      atMs: 1_500,
+      runId: "run-1",
+      turnId: "turn-1",
+      toolCallId: "tc_1",
+      executionId: "exec_1",
+      namespace: "gridworld",
+      skillId: "move.step",
+      version: "1.0.0",
+      kind: "base" as const,
+      source: "execute" as const,
+      status: "failed" as const,
+      durationMs: 85,
+      errorCode: "blocked",
+      errorMessage: "target cell is blocked by wall",
+    },
+  ],
+};
+
 export function sampleBodyFor(url: string, method: string): unknown {
   const path = url.split("?", 2)[0] ?? "";
   if (path.endsWith("/api/v1/health")) return healthSample;
@@ -288,6 +438,8 @@ export function sampleBodyFor(url: string, method: string): unknown {
   if (path.endsWith("/runs")) return { items: [] };
   if (path.endsWith("/executions")) return { items: [] };
   if (path.endsWith("/skills")) return { items: [] };
+  if (path.endsWith("/skill-activity")) return skillActivitySample;
+  if (path.endsWith("/skill-metrics")) return skillMetricsSample;
   if (path.endsWith("/reflexes")) return { items: [] };
   if (path.endsWith("/voxel-map/summary")) return voxelSummarySample;
   if (path.endsWith("/voxel-map/region")) return voxelRegionSample;
