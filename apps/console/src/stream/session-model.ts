@@ -53,6 +53,7 @@ export interface LiveExecution {
 export interface LiveModelCall {
   readonly id: number;
   readonly at: number;
+  readonly serverTimestamp?: boolean;
   readonly model?: string;
   /** Correlation carried by the projection, when the core envelope had it. */
   readonly runId?: string;
@@ -97,6 +98,7 @@ export interface LiveWorldIngest {
 export interface LiveToolBatch {
   readonly id: number;
   readonly at: number;
+  readonly serverTimestamp?: boolean;
   readonly phase: "before" | "after";
   readonly runId?: string;
   readonly turnId?: string;
@@ -335,9 +337,11 @@ function applyModelCall(model: SessionLiveModel, event: StreamEvent, data: unkno
   const runId = str(entry["runId"]);
   const turnId = str(entry["turnId"]);
   const operationId = str(entry["operationId"]);
+  const occurredAt = num(entry["occurredAt"]);
   const call: LiveModelCall = {
     id: event.id,
-    at: event.at,
+    at: occurredAt ?? event.at,
+    ...(occurredAt === undefined ? {} : { serverTimestamp: true }),
     model: str(entry["model"]),
     ...(runId === undefined ? {} : { runId }),
     ...(turnId === undefined ? {} : { turnId }),
@@ -423,6 +427,9 @@ function applyModelCall(model: SessionLiveModel, event: StreamEvent, data: unkno
   const pending = next[pendingIndex]!;
   next[pendingIndex] = {
     ...pending,
+    ...(call.serverTimestamp === true
+      ? { at: call.at, serverTimestamp: true }
+      : {}),
     ...(call.model === undefined ? {} : { model: call.model }),
     ...(call.runId === undefined ? {} : { runId: call.runId }),
     ...(call.turnId === undefined ? {} : { turnId: call.turnId }),
@@ -670,6 +677,7 @@ export function applySessionEvent(
       const runId = str(entry["runId"]);
       const turnId = str(entry["turnId"]);
       const operationId = str(entry["operationId"]);
+      const occurredAt = num(entry["occurredAt"]);
       const callCount = num(entry["callCount"]);
       const durationMs = num(entry["durationMs"]);
       const toolNames = Array.isArray(entry["toolNames"])
@@ -688,7 +696,8 @@ export function applySessionEvent(
             );
       const batch: LiveToolBatch = {
         id: event.id,
-        at: event.at,
+        at: occurredAt ?? event.at,
+        ...(occurredAt === undefined ? {} : { serverTimestamp: true }),
         phase,
         ...(runId === undefined ? {} : { runId }),
         ...(turnId === undefined ? {} : { turnId }),
@@ -729,6 +738,9 @@ export function applySessionEvent(
       const pending = next[pendingIndex]!;
       next[pendingIndex] = {
         ...pending,
+        ...(batch.serverTimestamp === true
+          ? { at: batch.at, serverTimestamp: true }
+          : {}),
         phase: "after",
         ...(batch.runId === undefined ? {} : { runId: batch.runId }),
         ...(batch.turnId === undefined ? {} : { turnId: batch.turnId }),

@@ -1362,4 +1362,144 @@ describe("stehSummary real-time estimation", () => {
     // Expected duty-cycle STEH: 0.25 * 0.48 + 0.55 * 0.72 + 0.20 * 0.96 = 0.12 + 0.396 + 0.192 = 0.708 -> 0.71 M ETok/h
     expect(summary.averageMegaETokPerHour).toBe(0.71);
   });
+
+  it("prevents fake 30x spikes on SSE since=0 replay bursts via trace hydration, server occurredAt, and untrusted burst filtering", () => {
+    // Simulate 9 historical calls spanning 0..230s (two >=105s windows, true rate ~0.85 M ETok/h)
+    // replayed over SSE in a single 4ms socket burst (browser receive at = 900_000..900_004)!
+    const trueTimes = [
+      0, 30_000, 60_000, 90_000, 120_000, 150_000, 180_000, 210_000, 230_000,
+    ];
+    const replayedCalls: LiveModelCall[] = trueTimes.map((_, idx) => ({
+      id: idx + 1,
+      at: 900_000 + Math.floor(idx / 2), // Collapsed onto browser receive millisecond!
+      operationId: `mcall_replay_${idx}`,
+      inputTokens: 28_000,
+      outputTokens: 200,
+      cacheReadTokens: 25_000,
+      cacheMissTokens: 3_000,
+      paired: true,
+    }));
+    const replayedBatches: LiveToolBatch[] = trueTimes.map((_, idx) => ({
+      id: idx + 1,
+      at: 900_000 + Math.floor(idx / 2),
+      phase: "after",
+      toolNames: ["skill__execute"],
+      paired: true,
+    }));
+
+    // 1) Before traceSummaries resolves on an un-restarted server: untrusted 4ms replay burst is suppressed, NOT multiplied by 120x!
+    const beforeTraces = stehSummary({
+      modelCalls: replayedCalls,
+      toolBatches: replayedBatches.slice(0, 2), // Even 1..2 asymmetric untrusted batches are aligned with callBurst!
+    });
+    expect(beforeTraces.available).toBe(false);
+
+    const traceSummaryItems = trueTimes.map((atMs, idx) => ({
+      callId: `mcall_replay_${idx}`,
+      at: new Date(atMs).toISOString(),
+      atMs,
+      model: "deepseek-flash",
+      messageCount: 20,
+      toolCount: 25,
+      maxOutputTokens: 2000,
+      durationMs: 1200,
+      status: "success" as const,
+      usage: {
+        inputTokens: 28_000,
+        outputTokens: 200,
+        totalTokens: 28_200,
+        cacheReadTokens: 25_000,
+        cacheMissTokens: 3_000,
+      },
+    }));
+
+    // 1b) If traceSummaries resolves before executions (executions === undefined), degraded IQM fallback is used rather than false standby!
+    const tracesBeforeExecs = stehSummary({
+      modelCalls: replayedCalls,
+      toolBatches: replayedBatches.slice(0, 2),
+      traceSummaries: traceSummaryItems,
+    });
+    expect(tracesBeforeExecs.available).toBe(true);
+    expect(tracesBeforeExecs.activeWindows).toBe(2);
+    expect(tracesBeforeExecs.standbyWindows).toBe(0);
+    expect(tracesBeforeExecs.averageMegaETokPerHour).toBeLessThan(1.0);
+
+    // 2) Once traceSummaries & executions resolve: operationId === callId hydrates exact historical timestamps without double-counting!
+    const hydrated = stehSummary({
+      modelCalls: replayedCalls,
+      toolBatches: replayedBatches,
+      traceSummaries: traceSummaryItems,
+      executions: trueTimes.map((startedAt) => ({ startedAt })),
+    });
+    expect(hydrated.available).toBe(true);
+    expect(hydrated.instantaneousMegaETokPerHour).toBeLessThan(1.2);
+    expect(hydrated.averageMegaETokPerHour).toBeLessThan(1.0);
+    expect(hydrated.rows).toHaveLength(2);
+
+    // 3) With server `occurredAt` projected over SSE (paired before -> after): reduceSessionEvents preserves true server timestamps even when event.at is identical!
+    const projected = reduceSessionEvents(
+      trueTimes.flatMap((occurredAt, idx) => [
+        {
+          id: idx * 4 + 1,
+          type: "model.call",
+          at: 900_000,
+          data: {
+            phase: "before",
+            occurredAt: Math.max(0, occurredAt - 1_000),
+            operationId: `mcall_srv_${idx}`,
+          },
+        },
+        {
+          id: idx * 4 + 2,
+          type: "model.call",
+          at: 900_000,
+          data: {
+            phase: "after",
+            occurredAt,
+            operationId: `mcall_srv_${idx}`,
+            outcome: {
+              outcome: "success",
+              value: {
+                usage: {
+                  inputTokens: 28_000,
+                  outputTokens: 200,
+                  cacheReadTokens: 25_000,
+                  cacheMissTokens: 3_000,
+                },
+              },
+            },
+          },
+        },
+        {
+          id: idx * 4 + 3,
+          type: "tool.batch",
+          at: 900_000,
+          data: {
+            phase: "before",
+            occurredAt: occurredAt + 100,
+            operationId: `tbatch_srv_${idx}`,
+            toolNames: ["skill__execute"],
+          },
+        },
+        {
+          id: idx * 4 + 4,
+          type: "tool.batch",
+          at: 900_000,
+          data: {
+            phase: "after",
+            occurredAt: occurredAt + 500,
+            operationId: `tbatch_srv_${idx}`,
+            toolNames: ["skill__execute"],
+          },
+        },
+      ])
+    );
+    const fromServerAt = stehSummary({
+      modelCalls: projected.modelCalls,
+      toolBatches: projected.toolBatches,
+    });
+    expect(fromServerAt.available).toBe(true);
+    expect(fromServerAt.instantaneousMegaETokPerHour).toBeLessThan(1.2);
+    expect(fromServerAt.averageMegaETokPerHour).toBeLessThan(1.0);
+  });
 });

@@ -154,6 +154,7 @@ export function createSessionEventProjector(
         "model.call",
         {
           phase: event.kind === "model:before" ? "before" : "after",
+          occurredAt: event.at,
           ...payload,
           ...correlation,
           // Hook payloads do not measure time-to-first-token.
@@ -176,6 +177,7 @@ export function createSessionEventProjector(
         "tool.batch",
         {
           phase: event.kind === "tool:batch_before" ? "before" : "after",
+          occurredAt: event.at,
           ...payload,
           ...correlation,
           // Tool arguments are not part of the bounded hook payload.
