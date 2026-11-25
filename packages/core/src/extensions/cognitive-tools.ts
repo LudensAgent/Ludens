@@ -141,10 +141,7 @@ function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisReques
 const BUDGET_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: Object.fromEntries(
-    COGNITIVE_BUDGET_KEYS.map((key) => [
-      key,
-      { type: "integer", minimum: 0 },
-    ]),
+    COGNITIVE_BUDGET_KEYS.map((key) => [key, { type: "integer" }]),
   ),
   additionalProperties: false,
 };
@@ -158,36 +155,31 @@ const ANALYZE_PARAMETERS: Record<string, unknown> = {
     },
     moduleIds: {
       type: "array",
-      items: { type: "string", minLength: 1, maxLength: 200 },
-      minItems: 1,
-      maxItems: 4,
+      items: { type: "string" },
     },
     inputRefs: {
       type: "array",
       items: {
         type: "object",
         properties: {
-          providerId: { type: "string", minLength: 1, maxLength: 500 },
-          resourceType: { type: "string", minLength: 1, maxLength: 200 },
-          resourceId: { type: "string", minLength: 1, maxLength: 500 },
-          revision: { type: "string", minLength: 1, maxLength: 500 },
-          contentHash: { type: "string", minLength: 1, maxLength: 500 },
+          providerId: { type: "string" },
+          resourceType: { type: "string" },
+          resourceId: { type: "string" },
+          revision: { type: "string" },
+          contentHash: { type: "string" },
         },
-        description:
-          "Each ref requires revision or contentHash; the handler rejects unanchored refs.",
+        description: "Requires revision or contentHash.",
         required: ["providerId", "resourceType", "resourceId"],
-        additionalProperties: false,
       },
-      maxItems: 32,
     },
-    topic: { type: "string", minLength: 1, maxLength: 2_000 },
-    projectId: { type: "string", maxLength: 200 },
-    planId: { type: "string", maxLength: 200 },
+    topic: { type: "string" },
+    projectId: { type: "string" },
+    planId: { type: "string" },
     subject: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["project"] },
-        projectId: { type: "string", minLength: 1, maxLength: 200 },
+        projectId: { type: "string" },
       },
       required: ["kind", "projectId"],
       additionalProperties: false,

@@ -160,26 +160,21 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
       type: "string",
       enum: [...MEMORY_RECORD_KINDS],
       description:
-        "Logical memory kind: experience (what happened), semantic (durable world/storage/economic fact), or procedural (reusable technique/route note).",
+        "experience (event), semantic (world/storage/economic fact), or procedural (technique/route).",
     },
     claim: {
       type: "string",
       enum: [...MEMORY_CLAIM_KINDS],
       description:
-        "Honest epistemic status: fact (directly observed), interpretation, summary, or hypothesis. Never label guesses as fact.",
+        "Epistemic status; use fact only for direct observations.",
     },
     category: {
       type: "string",
-      minLength: 1,
-      maxLength: MAX_CATEGORY_CHARS,
-      description:
-        "Short stable category tag (for example: economics, storage, route, hazard, lesson).",
+      description: "Short tag (e.g. economics, storage, route, hazard, lesson).",
     },
     content: {
       type: "string",
-      minLength: 1,
-      maxLength: MAX_CONTENT_CHARS,
-      description: "Concise durable memory text to store across sessions.",
+      description: "Concise durable memory text.",
     },
     confidence: {
       type: "string",
@@ -187,33 +182,27 @@ const RECORD_PARAMETERS: Record<string, unknown> = {
     },
     relatedEntityIds: {
       type: "array",
-      items: { type: "string", minLength: 1, maxLength: MAX_ID_CHARS },
-      maxItems: MAX_RELATED_IDS,
+      items: { type: "string" },
     },
     relatedGoalIds: {
       type: "array",
-      items: { type: "string", minLength: 1, maxLength: MAX_ID_CHARS },
-      maxItems: MAX_RELATED_IDS,
+      items: { type: "string" },
     },
     supersedes: {
       type: "object",
       properties: {
-        providerId: { type: "string", minLength: 1, maxLength: 500 },
+        providerId: { type: "string" },
         resourceType: { type: "string", enum: ["memory"] },
-        resourceId: { type: "string", minLength: 1, maxLength: 500 },
-        revision: { type: "string", minLength: 1, maxLength: 500 },
-        contentHash: { type: "string", minLength: 1, maxLength: 500 },
+        resourceId: { type: "string" },
+        revision: { type: "string" },
+        contentHash: { type: "string" },
       },
       required: ["providerId", "resourceType", "resourceId"],
       additionalProperties: false,
       description:
-        "Optional anchored ref (requires revision or contentHash) of an older memory record superseded by this one.",
+        "Anchored ref (needs revision or contentHash) of superseded memory.",
     },
-    idempotencyKey: {
-      type: "string",
-      minLength: 1,
-      maxLength: MAX_ID_CHARS,
-    },
+    idempotencyKey: { type: "string" },
   },
   required: ["kind", "claim", "category", "content"],
   additionalProperties: false,

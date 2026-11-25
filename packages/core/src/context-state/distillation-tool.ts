@@ -415,148 +415,87 @@ async function verifyEvidence(
   };
 }
 
-function commitParameters(
-  limits: WorkingContextLimits
-): Record<string, unknown> {
+function commitParameters(): Record<string, unknown> {
   const evidenceRef = {
     type: "object",
     properties: {
-      ref: { type: "string", maxLength: limits.maxRefChars },
-      contentHash: { type: "string", maxLength: 80 },
+      ref: { type: "string" },
+      contentHash: { type: "string" },
       freshness: {
         type: "string",
         enum: ["current", "recent", "historical", "unknown"],
       },
       ranges: {
         type: "array",
-        maxItems: limits.maxEvidenceRefs,
         items: {
           type: "object",
           properties: {
-            offset: { type: "integer", minimum: 0 },
-            endOffset: { type: "integer", minimum: 0 },
+            offset: { type: "integer" },
+            endOffset: { type: "integer" },
           },
           required: ["offset", "endOffset"],
-          additionalProperties: false,
         },
       },
     },
     required: ["ref"],
-    additionalProperties: false,
+  };
+  const stringArray = {
+    type: "array",
+    items: { type: "string" },
   };
   return {
     type: "object",
     properties: {
-      workspaceId: { type: "string", maxLength: 128 },
-      expectedRevision: { type: "integer", minimum: 1 },
-      summary: { type: "string", maxLength: limits.maxSummaryChars },
+      workspaceId: { type: "string" },
+      expectedRevision: { type: "integer" },
+      summary: { type: "string" },
       findings: {
         type: "array",
-        maxItems: limits.maxFindings,
         items: {
           type: "object",
           properties: {
-            id: { type: "string", maxLength: 128 },
-            statement: {
-              type: "string",
-              maxLength: limits.maxStatementChars,
-            },
+            id: { type: "string" },
+            statement: { type: "string" },
             kind: { type: "string", enum: ["extracted", "inferred"] },
             evidenceRefs: {
               type: "array",
-              maxItems: limits.maxEvidenceRefs,
               items: evidenceRef,
             },
-            assumptions: {
-              type: "array",
-              maxItems: limits.maxFindings,
-              items: {
-                type: "string",
-                maxLength: limits.maxStatementChars,
-              },
-            },
-            applicability: {
-              type: "array",
-              maxItems: limits.maxFindings,
-              items: {
-                type: "string",
-                maxLength: limits.maxStatementChars,
-              },
-            },
+            assumptions: stringArray,
+            applicability: stringArray,
           },
-          required: [
-            "id",
-            "statement",
-            "kind",
-            "evidenceRefs",
-          ],
-          additionalProperties: false,
+          required: ["id", "statement", "kind", "evidenceRefs"],
         },
       },
       constraints: {
         type: "array",
-        maxItems: limits.maxConstraints,
         items: {
           type: "object",
           properties: {
-            text: {
-              type: "string",
-              maxLength: limits.maxConstraintChars,
-            },
+            text: { type: "string" },
             evidenceRefs: {
               type: "array",
-              maxItems: limits.maxEvidenceRefs,
-              items: evidenceRef,
+              items: { type: "object" },
             },
           },
           required: ["text", "evidenceRefs"],
-          additionalProperties: false,
         },
       },
-      uncertainties: {
-        type: "array",
-        maxItems: limits.maxUncertainties,
-        items: {
-          type: "string",
-          maxLength: limits.maxStatementChars,
-        },
-      },
+      uncertainties: stringArray,
       coverage: {
         type: "object",
         properties: {
           reviewedRefs: {
             type: "array",
-            maxItems: limits.maxEvidenceRefs,
-            items: evidenceRef,
+            items: { type: "object" },
           },
-          omittedRefs: {
-            type: "array",
-            maxItems: limits.maxEvidenceRefs,
-            items: {
-              type: "string",
-              maxLength: limits.maxRefChars,
-            },
-          },
-          unresolved: {
-            type: "array",
-            maxItems: limits.maxPendingQueries,
-            items: {
-              type: "string",
-              maxLength: limits.maxStatementChars,
-            },
-          },
+          omittedRefs: stringArray,
+          unresolved: stringArray,
         },
         required: ["reviewedRefs", "omittedRefs", "unresolved"],
         additionalProperties: false,
       },
-      releaseCandidates: {
-        type: "array",
-        maxItems: limits.maxArtifactRefs,
-        items: {
-          type: "string",
-          maxLength: limits.maxRefChars,
-        },
-      },
+      releaseCandidates: stringArray,
     },
     required: [
       "workspaceId",
@@ -585,7 +524,7 @@ export function createDistillationTool(
       name: CONTEXT_STATE_TOOL_NAMES.commit,
       description:
         "Stage a structured task conclusion with evidence ranges and coverage. Returns accepted_pending_commit; publication happens after this tool result is persisted. Artifact evidence must have been read in this Session.",
-      parameters: commitParameters(options.limits),
+      parameters: commitParameters(),
       category: "memory",
       executionMode: "immediate",
       sideEffect: "session",
