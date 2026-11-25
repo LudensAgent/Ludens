@@ -41,9 +41,9 @@ import {
 import { isRecord } from "@ludens/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
-export const DEFAULT_RECENT_SKILL_MAPPINGS = 6;
+export const DEFAULT_RECENT_SKILL_MAPPINGS = 10;
 /** Maximum length of a provider or resolver signature retained for later model calls. */
-export const MAX_USAGE_SIGNATURE_CHARS = 300;
+export const MAX_USAGE_SIGNATURE_CHARS = 480;
 
 const SCOPE_TAG_PATTERN = /^[0-9a-z]{2,8}$/;
 const DOC_HANDLE_PATTERN = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
@@ -102,7 +102,11 @@ export interface ToolHandleStore {
   projectCursor(cursor: string): string;
   resolveCursor(handle: string): string | undefined;
   /** Retains a disclosed input signature for the lifetime of this exact handle. */
-  projectSkillRef(ref: SkillRef, signature?: string): string;
+  projectSkillRef(
+    ref: SkillRef,
+    signature?: string,
+    options?: { readonly markUsed?: boolean },
+  ): string;
   /**
    * Registers `ref` and returns the shortest unambiguous model-facing
    * identifier currently valid in this Session: bare `skillId`, then
@@ -370,13 +374,28 @@ export function createToolHandleStore(
     (value) => value,
   );
   const signatures = new Map<string, string>();
+  const usedEntries = new Map<
+    string,
+    { readonly key: string; readonly value: SkillRef }
+  >();
   const skills = createBoundedHandleMap<SkillRef>(
     `sk_${tagSegment}`,
     maxEntries,
     cloneSkillRef,
-    (handle) => signatures.delete(handle),
+    (handle) => {
+      signatures.delete(handle);
+      usedEntries.delete(handle);
+    },
   );
   const skillDocKeys = new Map<string, string>();
+  const recordUsedEntry = (
+    handle: string,
+    key: string,
+    ref: SkillRef,
+  ): void => {
+    usedEntries.delete(handle);
+    usedEntries.set(handle, { key, value: cloneSkillRef(ref) });
+  };
 
   return {
     projectDocumentRef(ref: ResourceRef): string {
@@ -391,14 +410,18 @@ export function createToolHandleStore(
     resolveCursor(handle: string): string | undefined {
       return isCursorHandle(handle) ? cursors.resolve(handle) : undefined;
     },
-    projectSkillRef(ref, signature) {
-      const handle = skills.project(skillRefKey(ref), ref);
+    projectSkillRef(ref, signature, projectOptions) {
+      const key = skillRefKey(ref);
+      const handle = skills.project(key, ref);
       if (
         signature !== undefined &&
         signature.trim().length > 0 &&
         signature.length <= MAX_USAGE_SIGNATURE_CHARS
       ) {
         signatures.set(handle, signature);
+      }
+      if (projectOptions?.markUsed === true) {
+        recordUsedEntry(handle, key, ref);
       }
       return handle;
     },
@@ -435,7 +458,11 @@ export function createToolHandleStore(
     },
     resolveSkillRef(handle, refreshRecency = true) {
       if (isSkillHandle(handle)) {
-        return skills.resolve(handle, refreshRecency);
+        const resolved = skills.resolve(handle, refreshRecency);
+        if (resolved !== undefined && refreshRecency) {
+          recordUsedEntry(handle, skillRefKey(resolved), resolved);
+        }
+        return resolved;
       }
       if (
         handle.length === 0 ||
@@ -448,12 +475,17 @@ export function createToolHandleStore(
       // (`namespace/skillId@version`, `namespace/skillId`, or bare `skillId`)
       // restricted strictly to Skills already projected in this Session.
       const lookup = refreshRecency ? skills.resolveUniqueMatch : skills.peekUniqueMatch;
-      return lookup(
+      const resolved = lookup(
         (ref) =>
           `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
           `${ref.namespace}/${ref.skillId}` === handle ||
           ref.skillId === handle,
       );
+      if (resolved !== undefined && refreshRecency) {
+        const key = skillRefKey(resolved);
+        recordUsedEntry(skills.project(key, resolved), key, resolved);
+      }
+      return resolved;
     },
     rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void {
       const normalized = baseDocumentRef(documentRef);
@@ -474,7 +506,43 @@ export function createToolHandleStore(
     recentSkillMappings(
       limit = DEFAULT_RECENT_SKILL_MAPPINGS,
     ): readonly ActiveSkillHandleMapping[] {
-      return skills.recentEntries(limit).map((entry) => {
+      if (limit <= 0) {
+        return [];
+      }
+      const selected: {
+        readonly handle: string;
+        readonly key: string;
+        readonly value: SkillRef;
+      }[] = [];
+      const seenHandles = new Set<string>();
+      const usedList = [...usedEntries.entries()];
+      for (
+        let index = usedList.length - 1;
+        index >= 0 && selected.length < limit;
+        index -= 1
+      ) {
+        const [handle, record] = usedList[index]!;
+        seenHandles.add(handle);
+        selected.push({
+          handle,
+          key: record.key,
+          value: cloneSkillRef(record.value),
+        });
+      }
+      const candidates = skills.recentEntries(limit + seenHandles.size);
+      for (
+        let index = 0;
+        index < candidates.length && selected.length < limit;
+        index += 1
+      ) {
+        const entry = candidates[index]!;
+        if (seenHandles.has(entry.handle)) {
+          continue;
+        }
+        seenHandles.add(entry.handle);
+        selected.push(entry);
+      }
+      return selected.map((entry) => {
         const docKey = skillDocKeys.get(entry.key);
         const documentHandle =
           docKey === undefined ? undefined : documents.peekHandleByKey(docKey);

@@ -2737,3 +2737,78 @@ test("closeSession settles persisted pending_wakeup notices on confirmed termina
     /session closing/
   );
 });
+
+test("runtime populates runningExecutionIds for event policy, suppressing superseded execution wakeups while another game execution is running", async (t) => {
+  const clock = createClock(9_000);
+  const port = createFakePort();
+  const journal = createInMemoryExecutionJournal();
+  const extraRunning = new Set<string>();
+  const provider = createFakeProvider([
+    toolResponse([
+      {
+        id: "call_long_1",
+        name: "test__long_task",
+        arguments: { value: "east" },
+      },
+    ]),
+    textResponse("handled active completion wakeup"),
+  ]);
+  const harness = await createHarness(provider, {
+    clock,
+    tools: { accessPolicy: allowAll },
+    execution: {
+      journal,
+      port: port.port,
+      tools: longRunningTools,
+    },
+    events: {
+      getRunningExecutionIds: () => [...extraRunning],
+    },
+  });
+  const runtime = composeRuntime(t, harness);
+  const session = await runtime.createSession({
+    worldSessionId: "world_superseded_wakeup",
+  });
+  await runtime.run({
+    trigger: { type: "user_input", content: "begin" },
+  });
+  assert.equal(port.starts.length, 1);
+  assert.equal(provider.requests.length, 1);
+
+  // While another game execution is still running (`extraRunning`), the older
+  // execution's completion defers in the queue without waking a redundant Run;
+  // once the active execution finishes, both notices coalesce into a single
+  // wakeup Run with full observation evidence preserved.
+  const firstId = port.starts[0]!.executionId;
+  extraRunning.add("exec_newer_2");
+  port.emit(completedEvent(firstId, clock()));
+  await waitFor(
+    async () => {
+      const processed = await runtime.processPendingEvents(session.id);
+      return processed.deferred === true;
+    },
+    "superseded notice defers while another execution is running"
+  );
+  assert.equal(provider.requests.length, 1);
+
+  // Once the newer execution finishes, the deferred notice wakes a single Run
+  // and commits its observation to the transcript without losing evidence.
+  extraRunning.clear();
+  await waitFor(
+    async () => {
+      await runtime.processPendingEvents(session.id).catch(() => undefined);
+      return provider.requests.length >= 2;
+    },
+    "deferred completion notice wakes once execution finishes"
+  );
+  assert.equal(provider.requests.length, 2);
+  const transcriptAfter = await harness.storage.read((stores) =>
+    stores.transcript.read(session.id)
+  );
+  assert.ok(
+    transcriptAfter.some((entry) =>
+      (entry.message.content ?? "").includes("the long task finished")
+    ),
+    "deferred execution notice must commit its observation once delivered"
+  );
+});

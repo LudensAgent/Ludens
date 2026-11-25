@@ -46,8 +46,10 @@ import type { ModelResponse } from "@ludens/core/protocol";
 import { REFERENCE } from "./packages-fixtures.ts";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import type { RegistryContext } from "@ludens/capabilities/registry";
+import { createDeploymentLockedClosureValidator } from "@ludens/composition/skills";
 import {
   GRIDWORLD_BASE_SKILLS,
+  GRIDWORLD_CONTRACTS,
   gridworldBaseDefinitionFor,
 } from "@ludens/gridworld-adapter";
 
@@ -211,16 +213,37 @@ async function fixture(
       readonly sessionKey: string;
     }) => string;
     readonly lifecycle?: (real: PackageLifecycle) => PackageLifecycle;
+    readonly lockedClosureValidator?: boolean;
   } = {}
 ): Promise<Fixture> {
   const dir = await mkdtemp(join(tmpdir(), "ludens-service-"));
   const dataDir = join(dir, "data");
+  const validatorHolder: {
+    validator?: ReturnType<typeof createDeploymentLockedClosureValidator>;
+  } = {};
   const stores = await createDeploymentStores({
     dataDir,
     ...(options.memoryProvider === undefined
       ? {}
       : { memoryProvider: options.memoryProvider }),
+    ...(options.lockedClosureValidator === true
+      ? {
+          lockedClosureValidator: {
+            validate: (input) =>
+              validatorHolder.validator === undefined
+                ? Promise.resolve({ status: "unavailable", reason: "not ready" })
+                : validatorHolder.validator.validate(input),
+          },
+        }
+      : {}),
   });
+  if (options.lockedClosureValidator === true) {
+    validatorHolder.validator = createDeploymentLockedClosureValidator({
+      registry: () => stores.registry,
+      contracts: GRIDWORLD_CONTRACTS,
+      namespaces: ["gridworld"],
+    });
+  }
   const hosts: GameAdapterHost[] = [];
   const skillCalls = { count: 0 };
   const catalog = await createAdapterCatalog([
@@ -4451,9 +4474,21 @@ describe("SessionService", () => {
               }
             });
           });
-          emitBatch({ ...firstBatch, observations: ["state", "inventory.count"].map((name, index) =>
-            makeAssertion(2 * offset + index, { namespace: "probe", name }, { type: "number", value: amount })
-          ) });
+          emitBatch({
+            ...firstBatch,
+            observations: [
+              ...["state", "inventory.count"].map((name, index) =>
+                makeAssertion(20 * offset + index, { namespace: "probe", name }, { type: "number", value: amount })
+              ),
+              ...["summary", "nearby.summary", "status_summary", "entities.count", "time_of_day"].map((name, index) =>
+                makeAssertion(20 * offset + 4 + index, { namespace: "probe", name }, { type: "number", value: amount })
+              ),
+              {
+                ...makeAssertion(20 * offset + 12, { namespace: "probe", name: "weather" }, { type: "number", value: amount }),
+                subject: { ...keySubject, entityId: "probe:world" },
+              },
+            ],
+          });
           await ingested;
         }
         await fx.service.flushLearning!("session-1");
@@ -4468,6 +4503,12 @@ describe("SessionService", () => {
           assert.deepEqual(reverted.relatedSkills, [skill]);
           assert.ok(reverted.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === executionId));
           assert.ok(reverted.evidenceRefs.some(ref => ref.type === "world_revision"));
+        }
+        for (const ambient of ["summary", "nearby.summary", "status_summary", "entities.count", "time_of_day", "weather"]) {
+          const reverted = snapshot.opportunities.find(entry =>
+            entry.kind === "effect_reverted" && String(entry.facts.property).includes(ambient)
+          );
+          assert.equal(reverted, undefined, `ambient property ${ambient} must not trigger effect_reverted`);
         }
       } finally {
         await fx.cleanup();
@@ -4734,6 +4775,385 @@ describe("SessionService", () => {
     });
     assert.equal(zeroHistory.fast.context.maxHistoryMessages, 0);
     assert.equal(zeroHistory.fast.context.historyRetainMessages, undefined);
+  });
+
+  it("delivers passive learning signals on event-wakeup Runs, keeps learning__opportunities resident, and indexes published skill signatures", async () => {
+    const move = GRIDWORLD_BASE_SKILLS.find(
+      (entry) => entry.skillId === "grid.move_step"
+    );
+    assert.ok(move);
+    const base = withContentHash(gridworldBaseDefinitionFor(move.skillId));
+    const moveRef = {
+      namespace: base.namespace,
+      skillId: base.skillId,
+      version: base.version,
+      contentHash: base.contentHash,
+    };
+    const seenCalls: {
+      readonly tools: readonly string[];
+      readonly serialized: string;
+    }[] = [];
+    const pendingGates: Array<() => void> = [];
+    let callIndex = 0;
+    let trialExecutionId = "";
+
+    await fixture({
+      lockedClosureValidator: true,
+      hostFactory: async ({ module, host: hostInput }) => {
+        const rawHost = await module.createHost(
+          hostInput as import("@ludens/composition/adapter-module").AdapterHostInput
+        );
+        return new Proxy(rawHost, {
+          get(target, property, receiver) {
+            if (property === "openLease") {
+              return (binding: Parameters<GameAdapterHost["openLease"]>[0]) => {
+                const lease = target.openLease(binding);
+                const port = lease.skillAdapterPort;
+                return {
+                  ...lease,
+                  skillAdapterPort: {
+                    ...port,
+                    async getBaseImplementation(
+                      identity: Parameters<typeof port.getBaseImplementation>[0]
+                    ) {
+                      const impl = await port.getBaseImplementation(identity);
+                      if (impl === null) {
+                        return null;
+                      }
+                      return {
+                        ...impl,
+                        async invoke(req: Parameters<typeof impl.invoke>[0]) {
+                          await new Promise<void>((resolve) => {
+                            pendingGates.push(resolve);
+                          });
+                          return impl.invoke(req);
+                        },
+                      };
+                    },
+                  },
+                };
+              };
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+      modelFor: () =>
+        ({
+          id: "fake",
+          async generate(request): Promise<ModelResponse> {
+            callIndex += 1;
+            for (const msg of request.messages) {
+              if (
+                msg.role === "user" &&
+                typeof msg.content === "string" &&
+                msg.content.includes("[Event observation]")
+              ) {
+                for (const match of msg.content.matchAll(/Execution (exec_[^\s]+) completed/g)) {
+                  if (match[1]) {
+                    trialExecutionId = match[1];
+                  }
+                }
+              }
+            }
+            seenCalls.push({
+              tools: (request.tools ?? []).map((t) => t.name),
+              serialized: JSON.stringify(request.messages),
+            });
+            // Run 1 (opening): Call 1 loads learning package; Call 2 flags 4
+            // passive items + starts async move_step (which immediately hands off Run 1).
+            if (callIndex === 1) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "load-learning-pkg",
+                    name: "system_tools__load",
+                    arguments: { packageId: "learning" },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (callIndex === 2) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "flag-passive-1",
+                    name: "learning__flag",
+                    arguments: {
+                      note: "Repeated eastward steps could be packaged",
+                      evidenceRefs: [{ type: "world_revision", revision: "1" }],
+                    },
+                  },
+                  {
+                    id: "flag-passive-2",
+                    name: "learning__flag",
+                    arguments: {
+                      note: "Westward return step shares same pattern",
+                      evidenceRefs: [{ type: "world_revision", revision: "2" }],
+                    },
+                  },
+                  {
+                    id: "flag-passive-3",
+                    name: "learning__flag",
+                    arguments: {
+                      note: "Direction input avoids duplicate skills",
+                      evidenceRefs: [{ type: "world_revision", revision: "3" }],
+                    },
+                  },
+                  {
+                    id: "flag-passive-4",
+                    name: "learning__flag",
+                    arguments: {
+                      note: "Fourth item fills batchMax=4 for immediate passive drain",
+                      evidenceRefs: [{ type: "world_revision", revision: "4" }],
+                    },
+                  },
+                  {
+                    id: "start-async-move",
+                    name: "skill__execute",
+                    arguments: { skill: moveRef, inputs: { target: "east" } },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            // Run 2 (P5 execution_completed wakeup Run, NO driver.runOnce!):
+            // Call 3 inspects opportunities and derives an IR candidate;
+            // Call 4 validates it; Call 5 starts trial (hands off Run 2).
+            if (callIndex === 3) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "list-opps",
+                    name: "learning__opportunities",
+                    arguments: { op: "list" },
+                  },
+                  {
+                    id: "derive-step",
+                    name: "skill__manage",
+                    arguments: {
+                      op: "derive",
+                      payload: {
+                        mutationId: "m-derive-east",
+                        expectedRevision: 0,
+                        changeSummary: "Derive parameterized step skill",
+                        definition: {
+                          kind: "derived",
+                          namespace: "gridworld",
+                          skillId: "grid.step_dir",
+                          version: "1.0.0",
+                          description: "Step once in a chosen direction.",
+                          execution: {
+                            type: "derived",
+                            artifact: {
+                              id: "grid.step_dir",
+                              version: "1.0.0",
+                              content: {
+                                format: "ludens.skill-ir",
+                                schemaVersion: 1,
+                                inputSchema: {
+                                  type: "object",
+                                  fields: {
+                                    direction: { type: "string" },
+                                  },
+                                },
+                                root: {
+                                  type: "sequence",
+                                  steps: [
+                                    {
+                                      type: "call",
+                                      callId: "s1",
+                                      target: moveRef,
+                                      inputs: {
+                                        target: {
+                                          type: "ref",
+                                          source: "input",
+                                          path: ["direction"],
+                                        },
+                                      },
+                                    },
+                                  ],
+                                },
+                                outputs: {
+                                  skill: { type: "literal", value: "grid.step_dir" },
+                                },
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (callIndex === 4) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "validate-derived",
+                    name: "skill__manage",
+                    arguments: {
+                      op: "validate",
+                      payload: {
+                        ref: "gridworld/grid.step_dir@1.0.0",
+                        mutationId: "m-val-step-dir",
+                        expectedRevision: 1,
+                      },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            if (callIndex === 5) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "trial-derived",
+                    name: "skill__execute",
+                    arguments: {
+                      skill: "gridworld/grid.step_dir@1.0.0",
+                      inputs: { direction: "west" },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            // Run 3 (P5 trial execution_completed wakeup Run): Call 6 promotes after trial;
+            // Call 7 observes active-skill-handles signature and stops.
+            if (callIndex === 6) {
+              return {
+                finishReason: "tool_calls",
+                toolCalls: [
+                  {
+                    id: "promote-derived",
+                    name: "skill__manage",
+                    arguments: {
+                      op: "promote_after_trial",
+                      payload: {
+                        ref: "gridworld/grid.step_dir@1.0.0",
+                        executionId: trialExecutionId,
+                        mutationId: "m-promote-trial",
+                      },
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "promoted derived skill",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        }) as ModelProvider,
+    }).then(async (fx) => {
+      try {
+        await fx.profiles.create({
+          profileId: "alpha",
+          displayName: "Alpha",
+          persona: "I am careful.",
+          models: {
+            provider: { providerId: "fake" },
+            fast: "fast-model",
+            deliberate: "deliberate-model",
+            fastTemplate: {
+              maxModelCalls: 8,
+              maxToolCalls: 16,
+            } as never,
+          },
+          memoryScope: "per_world",
+        });
+        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 0 } }));
+        await fx.service.start("session-1");
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+
+        const opening = await fx.service.openingRunInput("session-1");
+        assert.ok(opening !== null);
+        const run1 = await port.runtime.run(opening);
+        assert.equal(run1.status, "completed");
+        await fx.service.recordRunFinished("session-1", run1.runId);
+        await fx.service.flushLearning!("session-1");
+
+        const waitForGateAndRelease = async (label: string) => {
+          const gateDeadline = Date.now() + 5_000;
+          while (pendingGates.length === 0 && Date.now() < gateDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          assert.ok(
+            pendingGates.length > 0,
+            `expected pending execution gate for ${label}; calls=${seenCalls.length}; call4=${seenCalls[3]?.serialized.slice(-1200) ?? ""}; last=${seenCalls.at(-1)?.serialized.slice(-1200) ?? ""}`
+          );
+          pendingGates.shift()!();
+        };
+
+        await waitForGateAndRelease("start-async-move");
+
+        const wakeup1Deadline = Date.now() + 5_000;
+        while (
+          port.observer.history().filter((e) => e.kind === "wakeup_run_finished").length < 1 &&
+          Date.now() < wakeup1Deadline
+        ) {
+          await port.runtime.processPendingEvents(port.sessionId).catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        await waitForGateAndRelease("trial-derived");
+
+        const wakeup2Deadline = Date.now() + 5_000;
+        while (
+          (seenCalls.length < 7 ||
+            port.observer.history().filter((e) => e.kind === "wakeup_run_finished").length < 2) &&
+          Date.now() < wakeup2Deadline
+        ) {
+          await port.runtime.processPendingEvents(port.sessionId).catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        assert.equal(seenCalls.length, 7, `expected 7 calls across opening + 2 wakeup Runs; got ${seenCalls.length}`);
+        assert.ok(
+          seenCalls[0]!.tools.includes("learning__opportunities"),
+          "learning__opportunities must be resident from Call 1"
+        );
+        assert.match(
+          seenCalls[2]!.serialized,
+          /note=Repeated eastward steps could be packaged[\s\S]*Options: inspect \(learning__opportunities read\)/,
+          "passive learning signal must be delivered in runtime tail on P5 event-wakeup Run without driver.runOnce"
+        );
+        assert.match(
+          seenCalls[3]!.serialized,
+          /note=Repeated eastward steps could be packaged/,
+          "wakeup signal must stay pinned across intra-Run Model Calls"
+        );
+        assert.doesNotMatch(
+          seenCalls[3]!.serialized,
+          /\(cleared — no longer active in this Model Call\)/,
+          "wakeup signal must not produce cleared tombstones mid-Run"
+        );
+        assert.match(
+          seenCalls[6]!.serialized,
+          /grid\.step_dir[^\n]*inputs\(direction: string\)/,
+          `promote_after_trial must immediately surface the published skill signature in active-skill-handles; tail=${seenCalls[6]!.serialized.slice(-2000)}`
+        );
+      } finally {
+        while (pendingGates.length > 0) {
+          pendingGates.shift()!();
+        }
+        await fx.cleanup();
+      }
+    });
   });
 
 });

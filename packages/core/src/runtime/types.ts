@@ -351,6 +351,15 @@ export interface MindRuntimeEventOptions {
   onWakeupRunFinished?: (
     observation: WakeupRunFinishObservation
   ) => void | Promise<void>;
+
+  /**
+   * Optional composition hook returning additional in-flight game execution ids
+   * (such as staged continuations) so superseded execution or skill-author
+   * notices persist as passive observations instead of waking a busy Session.
+   */
+  getRunningExecutionIds?: (
+    sessionId: SessionId
+  ) => readonly string[] | Promise<readonly string[]>;
   /**
    * Borrowed explicit ingresses in addition to the active adapter's source.
    * The caller owns their Session routing and isolation contract; the runtime

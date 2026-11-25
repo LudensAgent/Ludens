@@ -284,6 +284,7 @@ export interface SkillLayerOptions {
   readonly onSkillRefMutated?: (
     ref: SkillRef,
     kind?: "candidate" | "release",
+    details?: { readonly inputSignature?: string },
   ) => void;
   /** Optional isolated asynchronous Skill authoring subagent configuration. */
   readonly authoringSubagent?: {

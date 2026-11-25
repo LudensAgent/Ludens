@@ -150,7 +150,9 @@ async function validateAdapterInputs(
   }
   const first = result.issues[0];
   const skillLabel = formatSkillLabel(root);
-  if (inputSignature) handles?.projectSkillRef?.(root, inputSignature);
+  if (inputSignature) {
+    handles?.projectSkillRef?.(root, inputSignature, { markUsed: true });
+  }
   const sigHint =
     typeof inputSignature === "string" && inputSignature.length > 0
       ? `; expected inputContract: ${inputSignature}`
@@ -190,7 +192,9 @@ function resolutionError(
   const hintRef = detail.step?.skill ?? context.skill;
   const resolvedRef = hintRef ?? result.root ?? undefined;
   if (hintRef !== undefined && result.inputSignature !== undefined) {
-    context.handles?.projectSkillRef?.(hintRef, result.inputSignature);
+    context.handles?.projectSkillRef?.(hintRef, result.inputSignature, {
+      markUsed: true,
+    });
   }
   const targetNote =
     detail.step !== undefined

@@ -1474,6 +1474,7 @@ function validateOptions(input: unknown): MindRuntimeInstOptions {
     for (const callback of [
       "onWakeupRunAccepted",
       "onWakeupRunFinished",
+      "getRunningExecutionIds",
     ] as const) {
       const value = events[callback];
       if (value !== undefined && typeof value !== "function") {
@@ -3920,6 +3921,37 @@ export function createMindRuntimeInst(
       throw sessionNotFound(sessionId);
     }
     const mode = await modes.getMode(sessionId);
+    const openRefs = await sessions.listOpenExecutionRefs(sessionId);
+    const composition = active?.session.id === sessionId ? active : null;
+    const runningSet = new Set<string>();
+    for (const ref of openRefs) {
+      if (isResearchCapability(ref.capability)) {
+        continue;
+      }
+      let isRunning = true;
+      if (composition !== null) {
+        for (const source of composition.noticeSources) {
+          const rec = await source.journal
+            .get(ref.externalExecutionId)
+            .catch(() => null);
+          if (rec !== null) {
+            isRunning = rec.knowledge !== "unknown" && !isExecutionClosed(rec);
+            break;
+          }
+        }
+      }
+      if (isRunning) {
+        runningSet.add(ref.externalExecutionId);
+      }
+    }
+    const extraRunning = await options.events?.getRunningExecutionIds?.(
+      sessionId
+    );
+    for (const id of extraRunning ?? []) {
+      if (isNonEmptyString(id)) {
+        runningSet.add(id);
+      }
+    }
     return {
       sessionId,
       now,
@@ -3931,6 +3963,9 @@ export function createMindRuntimeInst(
             activeRunId: activeRun.runId,
             activeRunStatus: "running",
           }),
+      ...(runningSet.size === 0
+        ? {}
+        : { runningExecutionIds: [...runningSet] }),
       currentMode: mode,
     };
   };

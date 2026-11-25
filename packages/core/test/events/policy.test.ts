@@ -553,6 +553,178 @@ test("default policy decisions follow urgency, evidence, and runtime facts", asy
         },
       },
     },
+    {
+      name: "superseded execution_completed defers when another execution is running",
+      events: [
+        event({
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_old" },
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred while another game execution is running",
+      },
+    },
+    {
+      name: "superseded execution_failed and execution_cancelled defer when another execution is running",
+      events: [
+        event({
+          id: "evt_fail",
+          source: "execution",
+          category: "execution",
+          type: "execution_failed",
+          urgency: "high",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_old_1" },
+        }),
+        event({
+          id: "evt_cancel",
+          source: "execution",
+          category: "execution",
+          type: "execution_cancelled",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: {},
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred while another game execution is running",
+      },
+    },
+    {
+      name: "active execution terminal notice wakes even when queued behind an earlier execution notice",
+      events: [
+        event({
+          id: "evt_old",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_old" },
+        }),
+        event({
+          id: "evt_active",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_active" },
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
+    {
+      name: "superseded execution notice defers while a Run is active",
+      events: [
+        event({
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_old" },
+        }),
+      ],
+      context: {
+        activeRunId: "run_1",
+        activeRunStatus: "running",
+        runningExecutionIds: ["exec_active"],
+      },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+      },
+    },
+    {
+      name: "skill_author completion defers in queue while game execution is running so it is not dropped",
+      events: [
+        event({
+          id: "evt_author_ok",
+          source: "ludens.learning",
+          category: "learning",
+          type: "ludens.skill_author.completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+        event({
+          id: "evt_author_err",
+          source: "ludens.learning",
+          category: "learning",
+          type: "ludens.skill_author.failed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: false,
+        handling: "passive",
+        deferred: true,
+        reason: "deferred while another game execution is running",
+      },
+    },
+    {
+      name: "skill_author completion wakes fast when no game execution is running",
+      events: [
+        event({
+          source: "ludens.learning",
+          category: "learning",
+          type: "ludens.skill_author.completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+        }),
+      ],
+      context: { runningExecutionIds: [] },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
+    {
+      name: "urgent world event in batch with superseded execution notice still wakes",
+      events: [
+        event({
+          id: "evt_superseded",
+          source: "execution",
+          category: "execution",
+          type: "execution_completed",
+          urgency: "normal",
+          handlingHint: "fast_wakeup",
+          payload: { executionId: "exec_old" },
+        }),
+        event({
+          id: "evt_world",
+          urgency: "high",
+        }),
+      ],
+      context: { runningExecutionIds: ["exec_active"] },
+      expected: {
+        wakeup: true,
+        handling: "fast_wakeup",
+        deferred: false,
+      },
+    },
   ];
 
   for (const { name, events, context: contextOverrides, options, expected } of cases) {
@@ -709,6 +881,14 @@ test("policy options and inputs are validated", async (t) => {
     {
       name: "negative wakeup window",
       context: { ...context(), maxWakeupsInWindow: -1 },
+    },
+    {
+      name: "non-array runningExecutionIds",
+      context: { ...context(), runningExecutionIds: "exec_1" },
+    },
+    {
+      name: "empty string in runningExecutionIds",
+      context: { ...context(), runningExecutionIds: [""] },
     },
   ];
   for (const { name, context: invalid } of invalidContexts) {

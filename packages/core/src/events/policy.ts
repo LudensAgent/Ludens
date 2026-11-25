@@ -14,7 +14,7 @@ import {
   validateMindEvent,
   validateMindEventContext,
 } from "@ludens/core/events/validation.ts";
-import { isPositiveInteger } from "@ludens/core/protocol/guards.ts";
+import { isPositiveInteger, isRecord } from "@ludens/core/protocol/guards.ts";
 import type {
   ReasoningMode,
   RunStatus,
@@ -159,6 +159,41 @@ function hasActiveRun(context: MindEventContext): boolean {
   );
 }
 
+/**
+ * An idle Session that still has another in-flight game execution cannot admit
+ * a new `skill__execute` call yet. Terminal notices from an earlier execution
+ * (or async `skill__author` completions ready for trial) defer in the queue
+ * until the active execution finishes, so their observations are appended and
+ * handled together in a single wakeup Run instead of spinning mid-execution or
+ * being dropped without observation.
+ */
+function terminalExecutionIdOf(event: MindEvent): string | undefined {
+  if (
+    event.source === "execution" &&
+    event.category === "execution" &&
+    (event.type === "execution_completed" ||
+      event.type === "execution_failed" ||
+      event.type === "execution_cancelled")
+  ) {
+    return isRecord(event.payload) &&
+      typeof event.payload.executionId === "string"
+      ? event.payload.executionId
+      : "";
+  }
+  return undefined;
+}
+
+function defersWhileOtherExecutionRunning(event: MindEvent): boolean {
+  if (terminalExecutionIdOf(event) !== undefined) {
+    return true;
+  }
+  return (
+    event.category === "learning" &&
+    (event.type === "ludens.skill_author.completed" ||
+      event.type === "ludens.skill_author.failed")
+  );
+}
+
 /** Only called for a non-passive, non-interrupt handling. */
 function suggestedModeFor(handling: EventHandling): ReasoningMode {
   return handling === "fast_wakeup" ? "fast" : "deliberate";
@@ -285,17 +320,38 @@ export function createDefaultEventPolicy(
       });
     }
 
+    const activeRun = hasActiveRun(validatedContext);
+    const terminalIdsInBatch = new Set<string>();
+    for (const event of participants) {
+      const terminalId = terminalExecutionIdOf(event);
+      if (terminalId !== undefined && terminalId.length > 0) {
+        terminalIdsInBatch.add(terminalId);
+      }
+    }
+    const hasOtherRunningExecution = (
+      validatedContext.runningExecutionIds ?? []
+    ).some((activeId) => !terminalIdsInBatch.has(activeId));
+
     let handling: EventHandling = "passive";
     let winningHint: EventHandling | undefined;
+    let anyDeferredByExecution = false;
     for (const event of participants) {
-      const candidate = effectiveHandling(event);
+      const rawHandling = effectiveHandling(event);
+      const deferForExecution =
+        !activeRun &&
+        hasOtherRunningExecution &&
+        rawHandling !== "passive" &&
+        defersWhileOtherExecutionRunning(event);
+      if (deferForExecution) {
+        anyDeferredByExecution = true;
+      }
+      const candidate = deferForExecution ? "passive" : rawHandling;
       if (HANDLING_RANK[candidate] > HANDLING_RANK[handling]) {
         handling = candidate;
         winningHint = event.handlingHint;
       }
     }
 
-    const activeRun = hasActiveRun(validatedContext);
     let interruptAuthorized = false;
     let downgradedFromInterrupt = false;
 
@@ -380,10 +436,12 @@ export function createDefaultEventPolicy(
     if (handling === "passive") {
       return passiveDecision({
         urgency,
-        deferred: false,
+        deferred: anyDeferredByExecution,
         contextRequirements,
         eventIds,
-        reason: "passive event",
+        reason: anyDeferredByExecution
+          ? "deferred while another game execution is running"
+          : "passive event",
       });
     }
 

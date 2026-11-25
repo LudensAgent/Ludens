@@ -559,6 +559,16 @@ export function validateMindEventContext(
             "event context.activeRunStatus"
           ),
         }),
+    ...(input.runningExecutionIds === undefined
+      ? {}
+      : {
+          runningExecutionIds: readUniqueStrings(
+            input.runningExecutionIds,
+            "event context.runningExecutionIds",
+            maxIdLength,
+            maxDecisionEventIds
+          ),
+        }),
     ...(input.currentMode === undefined
       ? {}
       : { currentMode: input.currentMode }),

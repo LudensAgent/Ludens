@@ -378,6 +378,18 @@ export interface CreateSessionRuntimeInput {
    */
   readonly readExternalSignals?: () => readonly ContextSignal[];
   /**
+   * Drains composition-buffered one-shot Session signals (e.g. passive learning
+   * opportunities, goal-progress facts, continuation outcomes) onto the first
+   * Model Call of a P5 event-wakeup Run so event-driven gameplay receives the
+   * same signals as Driver-scheduled Runs.
+   */
+  readonly drainWakeupSignals?: () => readonly ContextSignal[];
+  /**
+   * Optional async hook run after a P5 wakeup Run finishes so passive learning
+   * signals are flushed before the next event-driven wakeup Run begins.
+   */
+  readonly onWakeupRunCompleted?: (runId: string) => void | Promise<void>;
+  /**
    * When true, exposes the optional `thought` parameter in `skill__execute`
    * and `skill__sequence` JSON schemas. Defaults to false for zero schema cost.
    */
@@ -1030,15 +1042,39 @@ export async function createSessionRuntime(
       ...openCandidateHeadByKey.values(),
     ]);
   };
+  let projectPublishedSkill:
+    | ((
+        ref: SkillRef,
+        signature?: string,
+        options?: { readonly markUsed?: boolean }
+      ) => string)
+    | undefined;
+  const pendingPublishedSkills: Array<{
+    readonly ref: SkillRef;
+    readonly signature?: string;
+  }> = [];
   const indexLiveSkillRef = (
     ref: SkillRef,
-    kind: "candidate" | "release" = "candidate"
+    kind: "candidate" | "release" = "candidate",
+    details?: { readonly inputSignature?: string }
   ): void => {
     const key = `${ref.namespace}/${ref.skillId}`;
     if (kind === "release") {
       activeSkillKeys.add(key);
       openCandidateHeadByKey.delete(key);
       activeSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
+      const formattedSig =
+        details?.inputSignature === undefined
+          ? undefined
+          : `${ref.skillId}${details.inputSignature.startsWith("(") ? details.inputSignature : `(${details.inputSignature})`}`;
+      if (projectPublishedSkill !== undefined) {
+        projectPublishedSkill(ref, formattedSig, { markUsed: true });
+      } else {
+        pendingPublishedSkills.push({
+          ref,
+          ...(formattedSig === undefined ? {} : { signature: formattedSig }),
+        });
+      }
     } else if (!activeSkillKeys.has(key)) {
       // L6.1 keeps at most one open candidate head per (namespace, skillId);
       // revising supersedes prior revisions, so replace instead of appending
@@ -1646,6 +1682,12 @@ export async function createSessionRuntime(
   let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
   const resolveMetricSkill = (id: string) => activeHandles?.resolveSkillRef(id, false);
   let activeSessionIdForTail: SessionId | undefined;
+  let activeWakeupSignals:
+    | {
+        readonly runId: string;
+        drained?: readonly ContextSignal[];
+      }
+    | undefined;
   const recordTerminalExecution = (executionId: string): void => {
     const metrics = input.skillMetrics;
     if (
@@ -1823,6 +1865,12 @@ export async function createSessionRuntime(
             out.push(signal);
           }
         }
+        if (activeWakeupSignals !== undefined) {
+          activeWakeupSignals.drained ??= input.drainWakeupSignals?.() ?? [];
+          for (const signal of activeWakeupSignals.drained) {
+            out.push(signal);
+          }
+        }
         return out;
       },
     },
@@ -1875,7 +1923,19 @@ export async function createSessionRuntime(
         ...(input.additionalSources?.(context) ?? []),
       ],
       wakeupDelivery: input.stores.wakeupDelivery,
+      getRunningExecutionIds: () => {
+        const ids: string[] = [];
+        const cont = input.getActiveContinuation?.();
+        if (cont !== null && cont !== undefined) {
+          ids.push(cont.executionId);
+        }
+        if (runningSkill !== undefined) {
+          ids.push(runningSkill.executionId);
+        }
+        return ids;
+      },
       onWakeupRunAccepted: (observation) => {
+        activeWakeupSignals = { runId: observation.runId };
         beginRunHandoffTrace(observation.runId, observation.trigger);
         observer.push({
           kind: "wakeup_run_accepted",
@@ -1883,7 +1943,10 @@ export async function createSessionRuntime(
           payload: observation,
         });
       },
-      onWakeupRunFinished: (observation) => {
+      onWakeupRunFinished: async (observation) => {
+        if (activeWakeupSignals?.runId === observation.runId) {
+          activeWakeupSignals = undefined;
+        }
         finishRunHandoffTrace(
           observation.runId,
           observation.result?.status ??
@@ -1891,6 +1954,7 @@ export async function createSessionRuntime(
           clock(),
           observation.trigger
         );
+        await input.onWakeupRunCompleted?.(observation.runId);
         observer.push({
           kind: "wakeup_run_finished",
           at: clock(),
@@ -1908,6 +1972,12 @@ export async function createSessionRuntime(
       journal: input.stores.journal,
       port: executionPort,
       tools: (executionRuntime: ExecutionRuntime, { handles }) => {
+        projectPublishedSkill = handles.projectSkillRef;
+        for (const pending of pendingPublishedSkills.splice(0)) {
+          handles.projectSkillRef(pending.ref, pending.signature, {
+            markUsed: true,
+          });
+        }
         activeHandles = {
           resolveSkillRef: (handle, refreshRecency) =>
             handles.resolveSkillRef(handle, refreshRecency) ?? resolveInstalledSkill(handle),
