@@ -1098,14 +1098,13 @@ export async function createSessionRuntime(
     authoringSubagent: {
       model: input.blueprintModel ?? input.model,
       modelName: input.profiles.deliberate.model,
-      ...(input.profiles.deliberate.reasoning?.enabled === true
-        ? {
-            reasoning: {
-              enabled: true,
-              effort: input.profiles.deliberate.reasoning.effort ?? "low",
-            },
-          }
-        : {}),
+      // The isolated author uses reasoning regardless of the main loop's cache settings.
+      reasoning: {
+        enabled: true,
+        effort: input.profiles.deliberate.reasoning?.enabled === true
+          ? (input.profiles.deliberate.reasoning.effort ?? "low")
+          : "low",
+      },
       principalKey: input.profileId,
       ...(input.skillAuthorStore === undefined
         ? {}

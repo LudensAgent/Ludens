@@ -5615,12 +5615,14 @@ export function createMindRuntimeInst(
             ) {
               break;
             }
-            if (execStatus === "failed" || toolStatus === "failed") {
-              const execId = message.metadata?.externalExecutionId;
-              if (typeof execId === "string" && execId.length > 0) {
-                if (seenFailedExecIds.has(execId)) continue;
-                seenFailedExecIds.add(execId);
-              }
+            const execId = message.metadata?.externalExecutionId;
+            if (
+              (execStatus === "failed" || toolStatus === "failed") &&
+              typeof execId === "string" &&
+              execId.length > 0 &&
+              !seenFailedExecIds.has(execId)
+            ) {
+              seenFailedExecIds.add(execId);
               consecutiveExecutionFailures += 1;
             }
             continue;
@@ -5661,16 +5663,11 @@ export function createMindRuntimeInst(
         const eventRetrievalPlan = input.wakeup?.retrievalPlan;
 
         let mode = await modes.getMode(input.sessionId);
-        let modeDecisionSource:
-          | "agent_request"
-          | "event_suggestion"
-          | "runtime"
-          | "manual"
-          | "policy"
-          | undefined;
         const pending = await modes.peekPendingRequest(input.sessionId);
-        const hadPendingModeRequest = pending !== null;
         const manualOverride = manualModeOverrides.delete(input.sessionId);
+        const allowAutomaticMode = pending === null && !manualOverride;
+        let modeDecisionSource: MindRun["modeDecisionSource"] =
+          manualOverride ? "manual" : undefined;
         if (pending !== null) {
           const decision = await modes.evaluate({
             currentMode: mode,
@@ -5696,6 +5693,14 @@ export function createMindRuntimeInst(
             }
             mode = decision.mode;
             modeDecisionSource = decision.source;
+          } else if (
+            pending.scope === "session" &&
+            decision.mode === pending.mode &&
+            (decision.source === "agent_request" ||
+              decision.source === "runtime")
+          ) {
+            // A session request can explicitly retain an automatically selected mode.
+            modeDecisionSource = decision.source;
           }
           // Only the successfully consumed request id is acknowledged. A
           // newer overwriting request stays pending for a future Run.
@@ -5708,8 +5713,7 @@ export function createMindRuntimeInst(
         const defaultMode = options.reasoning?.modeDefaults?.(input.trigger);
         if (
           defaultMode !== undefined &&
-          !hadPendingModeRequest &&
-          !manualOverride &&
+          allowAutomaticMode &&
           suggestedMode === undefined
         ) {
           const defaultSource = defaultMode.source ?? "runtime";
@@ -5717,6 +5721,7 @@ export function createMindRuntimeInst(
             currentMode: mode,
             trigger: input.trigger,
             recentFailures,
+            ...(phaseCompleted ? { progressStatus: "completed" as const } : {}),
             suggestedMode: defaultMode.mode,
             suggestionSource: defaultSource,
             ...(defaultMode.reason === undefined
@@ -5735,11 +5740,7 @@ export function createMindRuntimeInst(
           }
         }
 
-        if (
-          suggestedMode !== undefined &&
-          !manualOverride &&
-          !hadPendingModeRequest
-        ) {
+        if (suggestedMode !== undefined && allowAutomaticMode) {
           const decision = await modes.evaluate({
             currentMode: mode,
             trigger: input.trigger,
@@ -5767,8 +5768,7 @@ export function createMindRuntimeInst(
         if (
           mode === "deliberate" &&
           consecutiveDeliberateFailures > 0 &&
-          !hadPendingModeRequest &&
-          !manualOverride &&
+          allowAutomaticMode &&
           defaultMode?.mode !== "deliberate"
         ) {
           // A failed deliberate Run (e.g. timeout or output truncation) must
@@ -5795,21 +5795,41 @@ export function createMindRuntimeInst(
           }
         }
 
-        if (
+        const considerFailureEscalation =
+          allowAutomaticMode &&
           mode === "fast" &&
           recentFailures > 0 &&
           !deescalatedFromFailedDeliberate &&
           defaultMode?.suppressFailureEscalation !== true &&
-          !hadPendingModeRequest &&
-          !manualOverride &&
-          defaultMode?.source !== "agent"
+          defaultMode?.source !== "agent";
+        let completedAutomaticPhase = false;
+        if (
+          allowAutomaticMode &&
+          mode === "deliberate" &&
+          phaseCompleted &&
+          defaultMode === undefined &&
+          suggestedMode === undefined
         ) {
-          // Even when the trigger default or event suggestion kept fast mode,
-          // let the factual policy escalate on repeated failures.
+          // Runs that continued the same mode may omit its decision source.
+          for (let index = runs.length - 1; index >= 0; index -= 1) {
+            const previous = runs[index];
+            if (previous.reasoningMode !== "deliberate") break;
+            if (previous.modeDecisionSource !== undefined) {
+              completedAutomaticPhase =
+                previous.modeDecisionSource === "policy" ||
+                previous.modeDecisionSource === "event_suggestion";
+              break;
+            }
+          }
+        }
+        if (considerFailureEscalation || completedAutomaticPhase) {
           const policyDecision = await modes.evaluate({
             currentMode: mode,
             trigger: input.trigger,
             recentFailures,
+            ...(completedAutomaticPhase
+              ? { progressStatus: "completed" as const }
+              : {}),
           });
           if (policyDecision.changed) {
             await modes.switchMode(

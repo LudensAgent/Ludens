@@ -1704,10 +1704,10 @@ test("mode defaults reject a non-function option", async (t) => {
   );
 });
 
-test("an event-sourced default cannot force a fast downgrade on failure", async (t) => {
+test("an event-sourced default cannot force a fast downgrade before the deliberate phase completes", async (t) => {
   const provider = createFakeProvider([
-    textResponse("opening"),
-    textResponse("failed run"),
+    textResponse("finish deliberate phase"),
+    textResponse("de-escalated to fast"),
   ]);
   const harness = await createRuntimeHarness(provider, profiles);
   t.after(harness.cleanup);
@@ -1731,10 +1731,13 @@ test("an event-sourced default cannot force a fast downgrade on failure", async 
   const session = await runtime.createSession({
     worldSessionId: "world_failure_mode",
   });
-  await runtime.run({
+  const opening = await runtime.run({
     sessionId: session.id,
     trigger: { type: "user_input", content: "start", opening: true },
+    signal: AbortSignal.abort(),
   });
+  assert.equal(opening.status, "interrupted");
+
   await runtime.run({
     sessionId: session.id,
     trigger: {
@@ -1743,8 +1746,23 @@ test("an event-sourced default cannot force a fast downgrade on failure", async 
       error: { code: "x" },
     },
   });
+  await runtime.run({
+    sessionId: session.id,
+    trigger: {
+      type: "execution_failed",
+      externalExecutionId: "exec-2",
+      error: { code: "x" },
+    },
+  });
   const records = await readSessionRecords(harness.storage, session.id);
-  assert.equal(records.runs.at(-1)?.reasoningMode, "deliberate");
+  assert.deepEqual(
+    records.runs.map((run) => [run.reasoningMode, run.status]),
+    [
+      ["deliberate", "interrupted"],
+      ["deliberate", "completed"],
+      ["fast", "completed"],
+    ]
+  );
   await runtime.closeSession(session.id);
 });
 
