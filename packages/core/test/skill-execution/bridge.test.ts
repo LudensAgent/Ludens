@@ -2526,6 +2526,7 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
       seqFailed.content,
       /expected inputContract: item\.pickup\(distance: int \[1,8\]\)/,
     );
+    assert.equal(handles.recentSkillMappings()[0]?.signature, "item.pickup(distance: int [1,8])");
 
     // Cancel on an already-terminal execution reports already_terminal clearly.
     const terminalFx = fixture({});
@@ -2797,6 +2798,7 @@ test("skill__execute rejects concurrent launches when getActiveExecution reports
 
 test("validateAdapterInputs appends expected inputContract when resolver supplies inputSignature", async () => {
   const baseFx = fixture();
+  const handles = createToolHandleStore();
   const adapterWithValidate: SkillAdapterPort = {
     ...baseFx.adapter,
     async validateInputs() {
@@ -2811,6 +2813,7 @@ test("validateAdapterInputs appends expected inputContract when resolver supplie
     runtime: createSkillExecutionRuntime({ store: baseFx.store }),
     materialStore: baseFx.store,
     adapter: adapterWithValidate,
+    handles,
     resolve: {
       resolve: async () => ({
         status: "resolved",
@@ -2859,6 +2862,7 @@ test("validateAdapterInputs appends expected inputContract when resolver supplie
       rejected.content,
       /at inputs\.target: unknown block id; expected inputContract: gather\(target: string, count\?: int \[1,64\]\)/,
     );
+    assert.equal(handles.recentSkillMappings()[0]?.signature, "gather(target: string, count?: int [1,64])");
   } finally {
     await baseFx.execution.shutdown();
   }

@@ -14,7 +14,8 @@ import { join } from "node:path";
 
 import type { SkillIrNode } from "@ludens/capabilities/ir/types";
 import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { RegisteredTool } from "@ludens/core/tools";
+import type { ToolCall } from "@ludens/core/protocol";
+import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools";
 import type { ExecutionMaterial } from "@ludens/execution";
 
 export type SkillMetricStatus =
@@ -140,6 +141,12 @@ export interface SkillMetricsRecorderOptions {
 }
 
 export interface SkillMetricsRecorder {
+  recordInvalidArguments?(
+    call: Readonly<ToolCall>,
+    context: ToolCallContext,
+    message: string,
+    resolveSkill?: (identifier: string) => SkillRef | undefined
+  ): void;
   record(entries: SkillMetricRecord | readonly SkillMetricRecord[]): void;
   recordMaterial(
     material: ExecutionMaterial,
@@ -182,7 +189,8 @@ const TOP_ERROR_LIMIT = 5;
 const SEQUENCE_ERROR_MATCH =
   /\(step\s+"([^"]+)",\s*skill:\s*([^/\s]+)\/([^@\s)]+)@([^)\s]+)\)/;
 const SINGLE_SKILL_MATCH = /\(skill:\s*([^/\s]+)\/([^@\s)]+)@([^)\s]+)\)/;
-const STEP_INDEX_MATCH = /\bsteps\[(\d+)\]/;
+// Schema validation reports JSON pointers, while Skill diagnostics use steps[i].
+const STEP_INDEX_MATCH = /\bsteps(?:\[|\/)(\d+)\b/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -515,13 +523,13 @@ function parseSkillTargetArg(
       if (slashIdx > 0) {
         return {
           namespace: qualified!.slice(0, slashIdx),
-          skillId: qualified!.slice(slashIdx + 1),
+          skillId: qualified!.slice(slashIdx + 1) || "unknown",
           version: ver && ver.length > 0 ? ver : "unknown",
         };
       }
       return {
         namespace: "unresolved",
-        skillId: qualified!,
+        skillId: qualified || "unknown",
         version: ver && ver.length > 0 ? ver : "unknown",
       };
     }
@@ -943,7 +951,69 @@ export function createSkillMetricsRecorder(
       });
   };
 
+  // Both dispatcher validation and pre-admission tool failures lack L4 material.
+  const recordRejection = (
+    source: "execute" | "sequence" | "queued",
+    args: Record<string, unknown>,
+    context: ToolCallContext,
+    errorCode: string,
+    message: string,
+    resolveSkill?: (identifier: string) => SkillRef | undefined,
+    startedAt?: number
+  ): void => {
+    try {
+      if (source === "queued" && args.operation !== undefined && args.operation !== "set") {
+        return;
+      }
+      const target = source === "sequence"
+        ? parseSequenceFailureTarget(args, message, resolveSkill)
+        : parseSkillTargetArg(args.skill, message, resolveSkill);
+      const clipped = clipText(message);
+      const atMs = clock();
+      enqueueLines([{
+        id: `pre:${context.toolCallId}`,
+        atMs,
+        ...(startedAt === undefined ? {} : { durationMs: Math.max(0, atMs - startedAt) }),
+        coreSessionId: context.sessionId,
+        runId: context.runId,
+        turnId: context.turnId,
+        toolCallId: context.toolCallId,
+        ...target,
+        kind: "unknown",
+        source,
+        status: "rejected",
+        errorCode,
+        ...(clipped === undefined ? {} : { errorMessage: clipped, summary: clipped }),
+      }]);
+    } catch {
+      // Reporting a failure must preserve the original outcome.
+    }
+  };
+
   return {
+    recordInvalidArguments(call, context, message, resolveSkill) {
+      if (
+        call.name !== "skill__execute" &&
+        call.name !== "skill__sequence" &&
+        call.name !== "skill__queue_next"
+      ) {
+        return;
+      }
+      const source: "execute" | "sequence" | "queued" =
+        call.name === "skill__sequence"
+          ? "sequence"
+          : call.name === "skill__queue_next"
+            ? "queued"
+            : "execute";
+      recordRejection(
+        source,
+        call.arguments,
+        context,
+        "invalid_arguments",
+        message,
+        resolveSkill
+      );
+    },
     record(entries) {
       const list = Array.isArray(entries)
         ? entries
@@ -979,68 +1049,31 @@ export function createSkillMetricsRecorder(
           ...tool,
           async handler(args, context) {
             const startedAt = clock();
-            const result = await tool.handler(args, context);
+            let result;
             try {
-              if (
-                result.status === "failed" &&
-                result.externalExecutionId === undefined &&
-                result.metadata?.continuationExecutionId === undefined &&
-                result.metadata?.dispatchedImmediately !== true
-              ) {
-                if (
-                  tool.name === "skill__queue_next" &&
-                  args.operation !== undefined &&
-                  args.operation !== "set"
-                ) {
-                  return result;
-                }
-                const atMs = clock();
-                const errorCode =
-                  typeof result.metadata?.errorCode === "string" &&
-                  result.metadata.errorCode.length > 0
-                    ? result.metadata.errorCode
-                    : "invalid_input";
-                const clipped = clipText(result.content);
-                const target =
-                  tool.name === "skill__sequence"
-                    ? parseSequenceFailureTarget(
-                        args,
-                        result.content,
-                        resolveSkill
-                      )
-                    : parseSkillTargetArg(
-                        args.skill,
-                        result.content,
-                        resolveSkill
-                      );
-                enqueueLines([
-                  {
-                    id: `pre:${context.toolCallId}`,
-                    atMs,
-                    durationMs: Math.max(0, atMs - startedAt),
-                    coreSessionId: context.sessionId,
-                    runId: context.runId,
-                    turnId: context.turnId,
-                    toolCallId: context.toolCallId,
-                    ...("stepCallId" in target &&
-                    typeof target.stepCallId === "string"
-                      ? { stepCallId: target.stepCallId }
-                      : {}),
-                    namespace: target.namespace,
-                    skillId: target.skillId,
-                    version: target.version,
-                    kind: "unknown",
-                    source,
-                    status: "rejected",
-                    errorCode,
-                    ...(clipped === undefined
-                      ? {}
-                      : { errorMessage: clipped, summary: clipped }),
-                  },
-                ]);
-              }
-            } catch {
-              // Observability must never alter or fail a tool response.
+              result = await tool.handler(args, context);
+            } catch (error) {
+              const code = isRecord(error) && typeof error.code === "string" && error.code
+                ? error.code
+                : error instanceof Error ? error.name || "handler_error" : "handler_error";
+              const message = error instanceof Error
+                ? error.message
+                : typeof error === "string" ? error : "Skill handler threw";
+              recordRejection(source, args, context, code, message, resolveSkill, startedAt);
+              throw error;
+            }
+            if (
+              result?.status === "failed" &&
+              result.externalExecutionId === undefined &&
+              result.metadata?.continuationExecutionId === undefined &&
+              result.metadata?.dispatchedImmediately !== true
+            ) {
+              const code = result.metadata?.errorCode;
+              recordRejection(
+                source, args, context,
+                typeof code === "string" && code.length > 0 ? code : "invalid_input",
+                result.content, resolveSkill, startedAt
+              );
             }
             return result;
           },

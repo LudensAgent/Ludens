@@ -42,6 +42,8 @@ import { isRecord } from "@ludens/core/protocol/guards.ts";
 
 export const DEFAULT_MAX_HANDLES_PER_KIND = 512;
 export const DEFAULT_RECENT_SKILL_MAPPINGS = 6;
+/** Maximum length of a provider or resolver signature retained for later model calls. */
+export const MAX_USAGE_SIGNATURE_CHARS = 300;
 
 const SCOPE_TAG_PATTERN = /^[0-9a-z]{2,8}$/;
 const DOC_HANDLE_PATTERN = /^doc_(?:[0-9a-z]{2,8}_)?[1-9]\d*$/;
@@ -90,6 +92,7 @@ export interface ToolHandleStoreOptions {
 export interface ActiveSkillHandleMapping {
   readonly skillHandle: string;
   readonly documentHandle?: string;
+  readonly signature?: string;
   readonly skillRef: SkillRef;
 }
 
@@ -98,7 +101,8 @@ export interface ToolHandleStore {
   resolveDocumentRef(handle: string): ResourceRef | undefined;
   projectCursor(cursor: string): string;
   resolveCursor(handle: string): string | undefined;
-  projectSkillRef(ref: SkillRef): string;
+  /** Retains a disclosed input signature for the lifetime of this exact handle. */
+  projectSkillRef(ref: SkillRef, signature?: string): string;
   /**
    * Registers `ref` and returns the shortest unambiguous model-facing
    * identifier currently valid in this Session: bare `skillId`, then
@@ -110,9 +114,10 @@ export interface ToolHandleStore {
    * Resolves a Session `sk_...` handle or an unambiguous discovered readable
    * Skill identifier (`namespace/skillId@version`, `namespace/skillId`, or bare
    * `skillId`) back to its exact `SkillRef`, failing closed on unknown,
-   * cross-kind, evicted, or ambiguous inputs.
+   * cross-kind, evicted, or ambiguous inputs. Diagnostic lookups can skip
+   * the recency update to leave the next model request and eviction order intact.
    */
-  resolveSkillRef(handle: string): SkillRef | undefined;
+  resolveSkillRef(handle: string, refreshRecency?: boolean): SkillRef | undefined;
   /** Associates an already-projected Skill with its base document ref for compact recall. */
   rememberSkillDocument(skillRef: SkillRef, documentRef?: ResourceRef): void;
   /** Most recently active Skill handle mappings still live in this store. */
@@ -175,9 +180,10 @@ function createBoundedHandleMap<T>(
   prefix: string,
   maxEntries: number,
   clone: (value: T) => T,
+  onEvict?: (handle: string) => void,
 ): {
   project(key: string, value: T): string;
-  resolve(handle: string): T | undefined;
+  resolve(handle: string, refreshRecency?: boolean): T | undefined;
   resolveUniqueMatch(predicate: (value: T) => boolean): T | undefined;
   peekUniqueMatch(predicate: (value: T) => boolean): T | undefined;
   peekHandleByKey(key: string): string | undefined;
@@ -209,6 +215,7 @@ function createBoundedHandleMap<T>(
         if (oldest !== undefined) {
           const evicted = byHandle.get(oldest);
           byHandle.delete(oldest);
+          onEvict?.(oldest);
           if (evicted !== undefined) {
             byKey.delete(evicted.key);
           }
@@ -222,13 +229,15 @@ function createBoundedHandleMap<T>(
       return handle;
     },
 
-    resolve(handle: string): T | undefined {
+    resolve(handle: string, refreshRecency = true): T | undefined {
       const record = byHandle.get(handle);
       if (record === undefined) {
         return undefined;
       }
-      byHandle.delete(handle);
-      byHandle.set(handle, record);
+      if (refreshRecency) {
+        byHandle.delete(handle);
+        byHandle.set(handle, record);
+      }
       return clone(record.value);
     },
 
@@ -360,10 +369,12 @@ export function createToolHandleStore(
     maxEntries,
     (value) => value,
   );
+  const signatures = new Map<string, string>();
   const skills = createBoundedHandleMap<SkillRef>(
     `sk_${tagSegment}`,
     maxEntries,
     cloneSkillRef,
+    (handle) => signatures.delete(handle),
   );
   const skillDocKeys = new Map<string, string>();
 
@@ -380,8 +391,16 @@ export function createToolHandleStore(
     resolveCursor(handle: string): string | undefined {
       return isCursorHandle(handle) ? cursors.resolve(handle) : undefined;
     },
-    projectSkillRef(ref: SkillRef): string {
-      return skills.project(skillRefKey(ref), ref);
+    projectSkillRef(ref, signature) {
+      const handle = skills.project(skillRefKey(ref), ref);
+      if (
+        signature !== undefined &&
+        signature.trim().length > 0 &&
+        signature.length <= MAX_USAGE_SIGNATURE_CHARS
+      ) {
+        signatures.set(handle, signature);
+      }
+      return handle;
     },
     preferredSkillIdentifier(ref: SkillRef): string {
       const targetKey = skillRefKey(ref);
@@ -414,9 +433,9 @@ export function createToolHandleStore(
       }
       return handle;
     },
-    resolveSkillRef(handle: string): SkillRef | undefined {
+    resolveSkillRef(handle, refreshRecency = true) {
       if (isSkillHandle(handle)) {
-        return skills.resolve(handle);
+        return skills.resolve(handle, refreshRecency);
       }
       if (
         handle.length === 0 ||
@@ -428,7 +447,8 @@ export function createToolHandleStore(
       // Allow unambiguous resolution by discovered readable Skill identifier
       // (`namespace/skillId@version`, `namespace/skillId`, or bare `skillId`)
       // restricted strictly to Skills already projected in this Session.
-      return skills.resolveUniqueMatch(
+      const lookup = refreshRecency ? skills.resolveUniqueMatch : skills.peekUniqueMatch;
+      return lookup(
         (ref) =>
           `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
           `${ref.namespace}/${ref.skillId}` === handle ||
@@ -458,8 +478,10 @@ export function createToolHandleStore(
         const docKey = skillDocKeys.get(entry.key);
         const documentHandle =
           docKey === undefined ? undefined : documents.peekHandleByKey(docKey);
+        const signature = signatures.get(entry.handle);
         return {
           skillHandle: entry.handle,
+          ...(signature === undefined ? {} : { signature }),
           ...(documentHandle === undefined ? {} : { documentHandle }),
           skillRef: entry.value,
         };
@@ -741,7 +763,7 @@ export function projectCapabilityPage(
   // collisions disambiguate symmetrically when selecting display identifiers.
   for (const item of page.items) {
     if (item.skillRef !== undefined) {
-      handles.projectSkillRef(item.skillRef);
+      handles.projectSkillRef(item.skillRef, item.signature);
       if (item.documentRef !== undefined) {
         handles.rememberSkillDocument(item.skillRef, item.documentRef);
       }

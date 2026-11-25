@@ -19,6 +19,7 @@ import {
   GRIDWORLD_CONTRACTS,
   GRIDWORLD_EVENT_SOURCE_ID,
   GRIDWORLD_MANIFEST,
+  GridworldHost,
   gridworldBaseDefinition,
 } from "@ludens/gridworld-adapter";
 import type { BaseImplementationIdentity } from "@ludens/execution";
@@ -44,7 +45,10 @@ const AGENT: RegistryContext = {
   permissions: ["registry.read", "registry.candidate.read"],
 };
 
-function stopModel(moveRef: { namespace: string; skillId: string; version: string; contentHash: string }): ModelProvider {
+function stopModel(
+  moveRef: { namespace: string; skillId: string; version: string; contentHash: string },
+  tails: string[]
+): ModelProvider {
   const responses: ModelResponse[] = [
     {
       finishReason: "tool_calls",
@@ -82,7 +86,10 @@ function stopModel(moveRef: { namespace: string; skillId: string; version: strin
   let index = 0;
   return {
     id: "fake",
-    async generate() {
+    async generate(request) {
+      tails.push(request.messages
+        .filter((message) => message.content?.includes("<runtime_context>"))
+        .map((message) => message.content).join("\n"));
       const response = responses[index] ?? responses[responses.length - 1]!;
       index += 1;
       return response;
@@ -174,7 +181,7 @@ describe("Session survives an execution-completion wakeup", () => {
 
     const module = createGridworldAdapterModule();
     const host = await module.createHost({
-      connection: { seed: 0, tokenCount: 2, operationDelayMs: 20 },
+      connection: { seed: 0, tokenCount: 2 },
       dataDir: join(dataDir, "adapter"),
       worldIdentity: WORLD,
       baseImplementations: {
@@ -184,6 +191,15 @@ describe("Session survives an execution-completion wakeup", () => {
       },
     });
     const leaseManager = createLeaseManager(host);
+    assert.ok(host instanceof GridworldHost);
+    let finishOperation!: () => void;
+    const operation = new Promise<void>((resolve) => { finishOperation = resolve; });
+    const invoke = host.invoke.bind(host);
+    host.invoke = async (...args) => {
+      await operation;
+      return invoke(...args);
+    };
+    const tails: string[] = [];
     const environment = {
       packageId: GRIDWORLD_MANIFEST.packageId,
       adapterId: "gridworld",
@@ -233,7 +249,13 @@ describe("Session survives an execution-completion wakeup", () => {
         allowedNamespaces: ["gridworld"],
         grants: [{ grantRef: "grant-1", allowedNamespaces: ["gridworld"] }],
         primaryGrantRef: "grant-1",
-        model: stopModel(moveRef),
+        model: stopModel(moveRef, tails),
+        getActiveExecution: async () => {
+          if (handle === undefined) return null;
+          const status = await handle.runtime.getSessionStatus(handle.sessionId);
+          const executionId = status.runningExecutionIds?.at(-1);
+          return executionId === undefined ? null : { executionId };
+        },
         prompts: createCompositionPrompts(),
         profiles: buildReasoningProfiles({
           provider: "fake",
@@ -258,6 +280,12 @@ describe("Session survives an execution-completion wakeup", () => {
         trigger: { type: "user_input", content: "hello" },
       });
       assert.equal(run.status, "completed", JSON.stringify(run));
+      await handle.runtime.run({ trigger: { type: "user_input", content: "observe current execution" } });
+      const active = await handle.runtime.getSessionStatus(handle.sessionId);
+      const executionId = active.runningExecutionIds?.at(-1);
+      assert.ok(executionId);
+      assert.ok(tails.at(-1)?.includes(`Execution ${executionId} (grid.move_step) is running`));
+      finishOperation();
       const started = Date.now();
       while (
         !handle.observer
@@ -274,6 +302,7 @@ describe("Session survives an execution-completion wakeup", () => {
         trigger: { type: "user_input", content: "again" },
       });
       assert.equal(second.status, "completed", JSON.stringify(second));
+      assert.doesNotMatch(tails.at(-1)!, /session\.in-flight-execution/);
       // A concurrent progress commit must not pause execution admission after
       // the wakeup Run; the second execution must reach the Adapter.
       const transcript = await stores.sessionStorage.read((sessionStores) =>
@@ -287,6 +316,7 @@ describe("Session survives an execution-completion wakeup", () => {
       );
       assert.equal(rejected, undefined, rejected?.message.content);
     } finally {
+      finishOperation();
       await handle?.close();
       await stores.close();
       await rm(dataDir, {

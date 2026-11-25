@@ -102,6 +102,7 @@ import {
   type L3SpatialEnvironmentIdentity,
   type OfflineSinceResolver,
   type ResourceBinding,
+  type ToolHandleStore,
 } from "@ludens/core/extensions";
 import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
 import { createSkillExecutionPort } from "@ludens/core/skill-execution";
@@ -866,6 +867,7 @@ export async function createSessionRuntime(
     string,
     { readonly skillId: string; readonly targetKey?: string }
   >();
+  let runningSkill: { executionId: string; skillLabel: string } | undefined;
   const recordedMetricExecutions = new Map<string, "terminal" | "unknown">();
   const queuedExecSource = new Map<
     string,
@@ -1156,6 +1158,9 @@ export async function createSessionRuntime(
     ) {
       return;
     }
+    if (runningSkill?.executionId === executionId) {
+      runningSkill = undefined;
+    }
     const meta = activeExecMeta.get(executionId);
     if (meta === undefined) return;
     activeExecMeta.delete(executionId);
@@ -1213,6 +1218,13 @@ export async function createSessionRuntime(
         }
         return reply;
       }
+      if (
+        (reply.snapshot.status === "running" || reply.snapshot.status === "queued") &&
+        meta !== undefined &&
+        activeExecMeta.has(request.executionId)
+      ) {
+        runningSkill = { executionId: request.executionId, skillLabel: meta.skillId };
+      }
       consumeTerminalExecMeta(
         request.executionId,
         reply.snapshot.status,
@@ -1229,8 +1241,17 @@ export async function createSessionRuntime(
       }
       return reply;
     },
-    getStatus: (executionId, signal) =>
-      rawExecutionPort.getStatus(executionId, signal),
+    async getStatus(executionId, signal) {
+      const reply = await rawExecutionPort.getStatus(executionId, signal);
+      if (
+        runningSkill?.executionId === executionId &&
+        (reply.kind !== "known" ||
+          (reply.snapshot.status !== "running" && reply.snapshot.status !== "queued"))
+      ) {
+        runningSkill = undefined;
+      }
+      return reply;
+    },
     cancel: (executionId, request, signal) =>
       rawExecutionPort.cancel(executionId, request, signal),
     subscribe: (listener) => rawExecutionPort.subscribe(listener),
@@ -1434,9 +1455,9 @@ export async function createSessionRuntime(
   const readRunObservations =
     input.host.readRunObservations?.bind(input.host);
   const readProgression = input.host.readProgression?.bind(input.host);
-  let activeHandles:
-    | { resolveSkillRef(handle: string): SkillRef | undefined }
-    | undefined;
+  const hasQueueNext = input.additionalTools?.some((tool) => tool.name === "skill__queue_next");
+  let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
+  const resolveMetricSkill = (id: string) => activeHandles?.resolveSkillRef(id, false);
   let activeSessionIdForTail: SessionId | undefined;
   const recordTerminalExecution = (executionId: string): void => {
     const metrics = input.skillMetrics;
@@ -1499,6 +1520,17 @@ export async function createSessionRuntime(
                   observation.source ?? input.module.descriptor.adapterId,
                 createdAt: observation.observedAt,
               }));
+        const inFlight = input.getActiveContinuation?.() ??
+          (input.getActiveExecution === undefined ? undefined : runningSkill);
+        if (inFlight !== undefined) {
+          out.push({
+            id: "session.in-flight-execution",
+            kind: "observation",
+            source: "execution",
+            summary: `Execution ${inFlight.executionId} (${inFlight.skillLabel}) is running. skill__execute is busy until completion. You can end the turn for automatic notification.${hasQueueNext ? " skill__queue_next can stage a follow-up." : ""}`,
+            createdAt: clock(),
+          });
+        }
         const progression = readProgression?.();
         if (
           progression !== undefined &&
@@ -1660,8 +1692,8 @@ export async function createSessionRuntime(
       port: executionPort,
       tools: (executionRuntime: ExecutionRuntime, { handles }) => {
         activeHandles = {
-          resolveSkillRef: (handle) =>
-            handles.resolveSkillRef(handle) ?? resolveInstalledSkill(handle),
+          resolveSkillRef: (handle, refreshRecency) =>
+            handles.resolveSkillRef(handle, refreshRecency) ?? resolveInstalledSkill(handle),
         };
         const rawTools = createSkillExecutionTools({
           execution: executionRuntime,
@@ -1678,9 +1710,7 @@ export async function createSessionRuntime(
           ...(input.shortActionWaitMs === undefined
             ? {}
             : { terminalWaitMs: input.shortActionWaitMs }),
-          ...(input.additionalTools?.some(
-            (tool) => tool.name === "skill__queue_next"
-          )
+          ...(hasQueueNext
             ? { queueNextToolName: "skill__queue_next" }
             : {}),
           ...(input.getActiveContinuation === undefined
@@ -1700,14 +1730,12 @@ export async function createSessionRuntime(
                   : { thoughtMaxChars: input.thoughtMaxChars }),
               }
             : {}),
-          handles: activeHandles,
+          handles: { ...activeHandles, projectSkillRef: handles.projectSkillRef },
           clock,
         });
         return input.skillMetrics === undefined
           ? rawTools
-          : input.skillMetrics.wrapTools(rawTools, (identifier) =>
-              activeHandles?.resolveSkillRef(identifier)
-            );
+          : input.skillMetrics.wrapTools(rawTools, resolveMetricSkill);
       },
     },
     tools: {
@@ -1718,13 +1746,14 @@ export async function createSessionRuntime(
           ? []
           : input.skillMetrics === undefined
             ? input.additionalTools
-            : input.skillMetrics.wrapTools(
-                input.additionalTools,
-                (identifier) => activeHandles?.resolveSkillRef(identifier)
-              )),
+            : input.skillMetrics.wrapTools(input.additionalTools, resolveMetricSkill)),
       ],
       accessPolicy:
         input.accessPolicy ?? createToolAccessPolicy(),
+      ...(input.skillMetrics?.recordInvalidArguments === undefined ? {} : {
+        onInvalidArguments: (call, context, message) =>
+          input.skillMetrics?.recordInvalidArguments?.(call, context, message, resolveMetricSkill),
+      }),
     },
     toolPackages,
     context: { ports: cognition.contextPorts },

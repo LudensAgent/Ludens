@@ -75,14 +75,14 @@ import type {
   IsolatedResearchRunner,
   SharedAdmissionWindow,
 } from "@ludens/core/subagents/types.ts";
-import type { ToolAccessPolicy } from "@ludens/core/tools/dispatcher.ts";
+import type { ToolAccessPolicy, ToolDispatcherDeps } from "@ludens/core/tools/dispatcher.ts";
 import type { RegisteredTool } from "@ludens/core/tools/types.ts";
 import type {
   ToolDisclosureLimits,
   ToolPackageInput,
 } from "@ludens/core/tool-packages/types.ts";
 
-export interface MindRuntimeToolOptions {
+export interface MindRuntimeToolOptions extends Pick<ToolDispatcherDeps, "onInvalidArguments"> {
   /**
    * Tools registered before the Session or Adapter contributes more. They are
    * copied into each Session's runtime-owned registry.

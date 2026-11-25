@@ -161,7 +161,14 @@ test("dispatcher reports invalid argument shapes before execution", async () => 
       },
     })
   );
-  const dispatcher = createToolDispatcher({ registry });
+  const observed: string[] = [];
+  const dispatcher = createToolDispatcher({
+    registry,
+    onInvalidArguments(_call, context) {
+      observed.push(context.toolCallId);
+      throw new Error("observer unavailable");
+    },
+  });
 
   const calls: ToolCall[] = [
     {
@@ -176,6 +183,7 @@ test("dispatcher reports invalid argument shapes before execution", async () => 
     toolCall("call_extra", "example__echo", { text: "ok", extra: 1 }),
   ];
   const results = await dispatcher.dispatch(calls, testContext());
+  assert.deepEqual(observed, ["call_json", "call_required", "call_type", "call_extra"]);
 
   for (const result of results) {
     assert.equal(result.status, "failed");

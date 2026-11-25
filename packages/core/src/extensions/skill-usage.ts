@@ -7,6 +7,7 @@ import type {
 import {
   baseDocumentRef,
   DEFAULT_RECENT_SKILL_MAPPINGS,
+  MAX_USAGE_SIGNATURE_CHARS,
   isSkillHandle,
   type ToolHandleStore,
 } from "@ludens/core/extensions/tool-projection.ts";
@@ -22,12 +23,6 @@ import {
  * executes, or selects a Skill on its own.
  */
 export const SKILL_USAGE_LIMIT = 5;
-
-/**
- * The provider's bounded signature is at most this long. A larger signature
- * from another provider is omitted rather than truncated or trusted.
- */
-const MAX_USAGE_SIGNATURE_CHARS = 300;
 
 export interface SkillUsageEntry {
   readonly ref: SkillRef;
@@ -204,17 +199,23 @@ export function activeSkillHandlesSignal(
   const collidedLines: string[] = [];
   for (const mapping of mappings) {
     const identifier = handles.preferredSkillIdentifier(mapping.skillRef);
+    const signature = mapping.signature;
+    const hint = signature === undefined
+      ? ""
+      : signature.startsWith(`${mapping.skillRef.skillId}(`)
+        ? ` inputs${signature.slice(mapping.skillRef.skillId.length)}`
+        : ` ${signature}`;
     const docPart =
       mapping.documentHandle === undefined
         ? undefined
         : `ref: ${mapping.documentHandle}`;
     if (isSkillHandle(identifier)) {
       collidedLines.push(
-        `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${identifier}${docPart === undefined ? "" : `, ${docPart}`}`,
+        `- ${mapping.skillRef.namespace}/${mapping.skillRef.skillId}@${mapping.skillRef.version} -> skill: ${identifier}${docPart === undefined ? "" : `, ${docPart}`}${hint}`,
       );
     } else {
       readableItems.push(
-        docPart === undefined ? identifier : `${identifier} (${docPart})`,
+        `${identifier}${docPart === undefined ? "" : ` (${docPart})`}${hint}`,
       );
     }
   }

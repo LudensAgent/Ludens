@@ -106,6 +106,7 @@ async function validateAdapterInputs(
   description: FixedExecutionDescription,
   signal?: AbortSignal,
   inputSignature?: string,
+  handles?: SkillExecutionToolOptions["handles"],
 ): Promise<void> {
   if (adapter.validateInputs === undefined) {
     return;
@@ -149,6 +150,7 @@ async function validateAdapterInputs(
   }
   const first = result.issues[0];
   const skillLabel = formatSkillLabel(root);
+  if (inputSignature) handles?.projectSkillRef?.(root, inputSignature);
   const sigHint =
     typeof inputSignature === "string" && inputSignature.length > 0
       ? `; expected inputContract: ${inputSignature}`
@@ -172,9 +174,10 @@ async function validateAdapterInputs(
 
 function resolutionError(
   result: ResolutionFailure,
-  context?: {
+  context: {
     readonly skill?: SkillRef;
     readonly steps?: readonly SkillSequenceStepArguments[];
+    readonly handles?: SkillExecutionToolOptions["handles"];
   },
 ): ExecutionError {
   const code =
@@ -183,9 +186,12 @@ function resolutionError(
       : result.status === "stale"
         ? "stale_decision"
         : "invalid_input";
-  const detail = resolutionDiagnosticDetail(result.diagnostics, context?.steps);
-  const resolvedRef =
-    detail.step?.skill ?? context?.skill ?? result.root ?? undefined;
+  const detail = resolutionDiagnosticDetail(result.diagnostics, context.steps);
+  const hintRef = detail.step?.skill ?? context.skill;
+  const resolvedRef = hintRef ?? result.root ?? undefined;
+  if (hintRef !== undefined && result.inputSignature !== undefined) {
+    context.handles?.projectSkillRef?.(hintRef, result.inputSignature);
+  }
   const targetNote =
     detail.step !== undefined
       ? ` (step "${detail.step.callId}", skill: ${formatSkillLabel(detail.step.skill)})`
@@ -387,6 +393,7 @@ export function createSkillExecutionTools(
       description,
       signal,
       inputSignature,
+      options.handles,
     );
     const material = createExecutionMaterial({
       materialRef,
@@ -502,7 +509,10 @@ export function createSkillExecutionTools(
           env,
         );
         if (resolved.status !== "resolved") {
-          throw resolutionError(resolved, { skill: args.skill });
+          throw resolutionError(resolved, {
+            skill: args.skill,
+            handles: options.handles,
+          });
         }
         return {
           description: resolved.description,
@@ -563,7 +573,10 @@ export function createSkillExecutionTools(
           budget === env.budget ? env : { ...env, budget },
         );
         if (resolved.status !== "resolved") {
-          throw resolutionError(resolved, { steps: args.steps });
+          throw resolutionError(resolved, {
+            steps: args.steps,
+            handles: options.handles,
+          });
         }
         return { description: resolved.description };
       },
