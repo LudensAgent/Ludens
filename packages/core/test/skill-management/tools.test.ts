@@ -1086,3 +1086,85 @@ test("skill__manage defaults omitted namespace in single-namespace sessions and 
   ).outcome.ref;
   assert.equal(createdRef.namespace, "fixture.game");
 });
+
+test("skill__manage revise auto-resolves namespace, skillId, candidateRevision, and expectedRevision, and gives version-bump guidance on identity_conflict", async () => {
+  const { registry, tool } = await fixture();
+
+  const baseDerived = derivedDefinition("auto-revise");
+  const withVersion = (version: string, description: string) => ({
+    ...baseDerived,
+    version,
+    description,
+    execution: {
+      ...baseDerived.execution,
+      artifact: {
+        ...baseDerived.execution.artifact,
+        version,
+      },
+    },
+  });
+
+  const v1 = withVersion("1.0.0", "Initial v1.0.0 candidate.");
+  const deriveRes = await call(tool, "derive", {
+    definition: v1,
+    changeSummary: "initial v1.0.0 candidate",
+  });
+  assert.equal(deriveRes.status, "completed", deriveRes.content);
+
+  // 1. Revising with different content at the same version reports identity_conflict with version-bump hint.
+  const sameVersionRes = await call(tool, "revise", {
+    changeSummary: "edit without bumping version",
+    definition: withVersion("1.0.0", "Updated description without version bump."),
+  });
+  assert.equal(sameVersionRes.status, "failed");
+  assert.equal(
+    (sameVersionRes.metadata as { errorCode?: string }).errorCode,
+    "identity_conflict",
+  );
+  assert.match(sameVersionRes.content, /definition\.version/);
+
+  // 2. Revising with bumped version 1.0.1 omitting namespace, skillId, candidateRevision, mutationId, expectedRevision succeeds.
+  const v2 = withVersion("1.0.1", "Revised v1.0.1 candidate.");
+  const revise1Res = await call(tool, "revise", {
+    changeSummary: "bump to 1.0.1",
+    definition: v2,
+  });
+  assert.equal(revise1Res.status, "completed", revise1Res.content);
+  const revise1Ref = (
+    JSON.parse(revise1Res.content) as { outcome: { ref: SkillRef } }
+  ).outcome.ref;
+  assert.equal(revise1Ref.version, "1.0.1");
+  const cand2 = await registry.getCandidate(
+    "fixture.game",
+    "auto-revise",
+    2,
+    candidateContext,
+  );
+  assert.equal(cand2.status, "open");
+
+  // 3. A second consecutive revise omitting candidateRevision auto-resolves head revision 2 -> 3.
+  const v3 = withVersion("1.0.2", "Revised v1.0.2 candidate.");
+  const revise2Res = await call(tool, "revise", {
+    changeSummary: "bump to 1.0.2",
+    definition: v3,
+  });
+  assert.equal(revise2Res.status, "completed", revise2Res.content);
+  const revise2Ref = (
+    JSON.parse(revise2Res.content) as { outcome: { ref: SkillRef } }
+  ).outcome.ref;
+  assert.equal(revise2Ref.version, "1.0.2");
+  const cand3 = await registry.getCandidate(
+    "fixture.game",
+    "auto-revise",
+    3,
+    candidateContext,
+  );
+  assert.equal(cand3.status, "open");
+
+  // 4. Revising a nonexistent skill omitting candidateRevision fails closed.
+  const missingRes = await call(tool, "revise", {
+    changeSummary: "no prior candidate",
+    definition: derivedDefinition("never-derived"),
+  });
+  assert.equal(missingRes.status, "failed");
+});

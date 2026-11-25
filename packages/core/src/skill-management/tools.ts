@@ -152,9 +152,15 @@ function failed(error: unknown): ToolHandlerResult {
       : error instanceof ExecutionError
         ? error.code
         : "internal_error";
+  const baseMessage =
+    error instanceof Error ? error.message : "skill management failed";
+  const content =
+    code === "identity_conflict"
+      ? `${baseMessage}; bump definition.version and artifact.version (e.g. 1.0.0 -> 1.0.1) when revising Skill content`
+      : baseMessage;
   return {
     status: "failed",
-    content: error instanceof Error ? error.message : "skill management failed",
+    content,
     metadata: { errorCode: code },
   };
 }
@@ -590,16 +596,47 @@ async function runOperation(
       const def = isPlainRecord(normalized.definition)
         ? normalized.definition
         : undefined;
+      const namespace = normalized.namespace ?? def?.namespace;
+      const skillId = normalized.skillId ?? def?.skillId;
+      let candidateRevision = normalized.candidateRevision;
+      if (
+        candidateRevision === undefined &&
+        typeof namespace === "string" &&
+        namespace.trim().length > 0 &&
+        typeof skillId === "string" &&
+        skillId.trim().length > 0
+      ) {
+        const summaries = await options.registry.listAuthorized(
+          { namespaces: [namespace], includeCandidates: true },
+          options.contexts.candidate,
+        );
+        let headRevision: number | undefined;
+        for (const entry of summaries) {
+          if (
+            entry.namespace === namespace &&
+            entry.skillId === skillId &&
+            entry.candidateRevision !== undefined &&
+            (headRevision === undefined ||
+              entry.candidateRevision > headRevision)
+          ) {
+            headRevision = entry.candidateRevision;
+          }
+        }
+        candidateRevision = headRevision;
+      }
       const expectedRevision = await resolveExpectedRevisionForDerivation(
         options,
-        normalized.namespace ?? def?.namespace,
-        normalized.skillId ?? def?.skillId,
+        namespace,
+        skillId,
         normalized.expectedRevision,
       );
       const result = await reviseDerivedCandidate(
         options.registry,
         {
           ...normalized,
+          ...(namespace === undefined ? {} : { namespace }),
+          ...(skillId === undefined ? {} : { skillId }),
+          ...(candidateRevision === undefined ? {} : { candidateRevision }),
           mutationId,
           expectedRevision,
         } as unknown as CandidateRevisionRequest,
