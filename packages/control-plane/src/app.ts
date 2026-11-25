@@ -57,7 +57,10 @@ import {
 } from "@ludens/composition/external-signals";
 import type { ModelProvider } from "@ludens/core/providers";
 import { createOpenAiCompatibleProvider } from "@ludens/core/providers";
-import type { ControlPlaneConfig } from "@ludens/control-plane/config";
+import {
+  ControlPlaneConfigError,
+  type ControlPlaneConfig,
+} from "@ludens/control-plane/config";
 import type { AuditLog } from "@ludens/control-plane/audit";
 import { createEventHub, type EventHub } from "@ludens/control-plane/event-hub";
 import { createAdapterRoutes } from "@ludens/control-plane/adapters-routes";
@@ -166,10 +169,30 @@ export async function createControlPlaneApp(
     contracts: catalog.list().flatMap((entry) => entry.contracts),
     namespaces: catalog.list().map((entry) => entry.manifest.skillNamespace),
   });
+  const hindsightUrl = options.config.hindsightUrl?.trim();
+  if (
+    options.config.memoryBackend === "hindsight" &&
+    (hindsightUrl === undefined || hindsightUrl.length === 0)
+  ) {
+    throw new ControlPlaneConfigError(
+      'hindsightUrl is required when memoryBackend is "hindsight"'
+    );
+  }
   const stores = await createDeploymentStores({
     dataDir: options.config.dataDir,
     clock,
     lockedClosureValidator,
+    ...(options.config.memoryBackend === "hindsight" &&
+    hindsightUrl !== undefined
+      ? {
+          hindsight: {
+            baseUrl: hindsightUrl,
+            budget: options.config.hindsightBudget,
+            timeoutMs: options.config.hindsightTimeoutMs,
+            cacheTtlMs: options.config.hindsightCacheTtlMs,
+          },
+        }
+      : {}),
   });
   storesRef = stores;
   try {

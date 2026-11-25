@@ -25,6 +25,13 @@ export const DEFAULT_AUDIT_MAX_BYTES = 5_242_880;
  * substitute for an operator-declared world generation.
  */
 export const DEFAULT_WORLD_GENERATION = "default";
+export const DEFAULT_MEMORY_BACKEND = "sqlite" as const;
+export const DEFAULT_HINDSIGHT_BUDGET = "low" as const;
+export const DEFAULT_HINDSIGHT_TIMEOUT_MS = 15_000;
+export const DEFAULT_HINDSIGHT_CACHE_TTL_MS = 90_000;
+
+export type MemoryBackendKind = "sqlite" | "hindsight";
+export type HindsightBudgetSetting = "low" | "mid" | "high";
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "127.0.0.1",
@@ -63,6 +70,16 @@ export interface ControlPlaneConfig {
   readonly worldGeneration: string;
   /** When false, requests are not authenticated. Local development only. */
   readonly requireToken: boolean;
+  /** Memory provider backend (`sqlite` or `hindsight`). */
+  readonly memoryBackend: MemoryBackendKind;
+  /** Hindsight server base HTTP(S) URL (required when `memoryBackend === "hindsight"`). */
+  readonly hindsightUrl?: string;
+  /** Recall budget tier passed to Hindsight (`low` | `mid` | `high`). */
+  readonly hindsightBudget: HindsightBudgetSetting;
+  /** Request timeout (ms) for Hindsight HTTP calls. */
+  readonly hindsightTimeoutMs: number;
+  /** Short-TTL recall cache window (ms) for Hindsight (`0` disables cache). */
+  readonly hindsightCacheTtlMs: number;
 }
 
 interface FileConfig {
@@ -74,6 +91,11 @@ interface FileConfig {
   readonly idempotencyMaxEntries?: number;
   readonly auditMaxBytes?: number;
   readonly worldGeneration?: string;
+  readonly memoryBackend?: string;
+  readonly hindsightUrl?: string;
+  readonly hindsightBudget?: string;
+  readonly hindsightTimeoutMs?: number;
+  readonly hindsightCacheTtlMs?: number;
 }
 
 const FILE_KEYS: ReadonlySet<string> = new Set([
@@ -85,6 +107,11 @@ const FILE_KEYS: ReadonlySet<string> = new Set([
   "idempotencyMaxEntries",
   "auditMaxBytes",
   "worldGeneration",
+  "memoryBackend",
+  "hindsightUrl",
+  "hindsightBudget",
+  "hindsightTimeoutMs",
+  "hindsightCacheTtlMs",
 ]);
 
 export interface LoadControlPlaneConfigInput {
@@ -102,6 +129,11 @@ export interface LoadControlPlaneConfigInput {
   readonly worldGeneration?: string;
   /** Explicit-only: local development without a token. */
   readonly requireToken?: boolean;
+  readonly memoryBackend?: string;
+  readonly hindsightUrl?: string;
+  readonly hindsightBudget?: string;
+  readonly hindsightTimeoutMs?: number | string;
+  readonly hindsightCacheTtlMs?: number | string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Overrides the default `<dataDir>/config.json`. */
   readonly filePath?: string;
@@ -286,6 +318,85 @@ export async function loadControlPlaneConfig(
       DEFAULT_WORLD_GENERATION,
     "worldGeneration"
   );
+  const rawMemoryBackend = stringValue(
+    input.memoryBackend ??
+      envValue(env, "LUDENS_MEMORY_BACKEND") ??
+      file.memoryBackend ??
+      DEFAULT_MEMORY_BACKEND,
+    "memoryBackend"
+  );
+  if (rawMemoryBackend !== "sqlite" && rawMemoryBackend !== "hindsight") {
+    fail('memoryBackend must be "sqlite" or "hindsight"');
+  }
+  const memoryBackend: MemoryBackendKind = rawMemoryBackend;
+  const rawHindsightUrl =
+    input.hindsightUrl ??
+    envValue(env, "LUDENS_HINDSIGHT_URL") ??
+    file.hindsightUrl;
+  let hindsightUrl: string | undefined;
+  if (rawHindsightUrl !== undefined) {
+    const trimmed = stringValue(rawHindsightUrl, "hindsightUrl").trim();
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      fail("hindsightUrl must be a valid HTTP(S) URL");
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      fail("hindsightUrl must use http or https protocol");
+    }
+    if (
+      parsedUrl.search.length > 0 ||
+      parsedUrl.hash.length > 0 ||
+      parsedUrl.username.length > 0 ||
+      parsedUrl.password.length > 0
+    ) {
+      fail(
+        "hindsightUrl must not contain query parameters, fragments, or embedded credentials"
+      );
+    }
+    hindsightUrl = parsedUrl.toString().replace(/\/+$/, "");
+  }
+  if (memoryBackend === "hindsight" && hindsightUrl === undefined) {
+    fail(
+      'hindsightUrl (or LUDENS_HINDSIGHT_URL) is required when memoryBackend is "hindsight"'
+    );
+  }
+  const rawHindsightBudget = stringValue(
+    input.hindsightBudget ??
+      envValue(env, "LUDENS_HINDSIGHT_BUDGET") ??
+      file.hindsightBudget ??
+      DEFAULT_HINDSIGHT_BUDGET,
+    "hindsightBudget"
+  );
+  if (
+    rawHindsightBudget !== "low" &&
+    rawHindsightBudget !== "mid" &&
+    rawHindsightBudget !== "high"
+  ) {
+    fail('hindsightBudget must be "low", "mid", or "high"');
+  }
+  const hindsightBudget: HindsightBudgetSetting = rawHindsightBudget;
+  const hindsightTimeoutMs = limitValue(
+    input.hindsightTimeoutMs,
+    env,
+    "LUDENS_HINDSIGHT_TIMEOUT_MS",
+    file.hindsightTimeoutMs,
+    DEFAULT_HINDSIGHT_TIMEOUT_MS,
+    "hindsightTimeoutMs",
+    500,
+    120_000
+  );
+  const hindsightCacheTtlMs = limitValue(
+    input.hindsightCacheTtlMs,
+    env,
+    "LUDENS_HINDSIGHT_CACHE_TTL_MS",
+    file.hindsightCacheTtlMs,
+    DEFAULT_HINDSIGHT_CACHE_TTL_MS,
+    "hindsightCacheTtlMs",
+    0,
+    600_000
+  );
   if (!LOOPBACK_HOSTS.has(host) && !allowRemote) {
     fail(
       `host ${host} is not a loopback address; pass --allow-remote to bind it`
@@ -324,6 +435,11 @@ export async function loadControlPlaneConfig(
       auditMaxBytes,
       worldGeneration,
       requireToken,
+      memoryBackend,
+      ...(hindsightUrl === undefined ? {} : { hindsightUrl }),
+      hindsightBudget,
+      hindsightTimeoutMs,
+      hindsightCacheTtlMs,
     },
     warnings,
   };

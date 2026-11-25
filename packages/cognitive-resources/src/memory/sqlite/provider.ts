@@ -561,7 +561,11 @@ export function createMemoryProvider(
       throwIfAborted(context.signal);
       const input = validateWriteInput(rawInput, providerId, context.scope);
       throwIfAborted(context.signal);
-      const result = await backend.store.write(input, context.scope);
+      const result = await backend.store.write(
+        input,
+        context.scope,
+        context.signal,
+      );
       throwIfAborted(context.signal);
       return result;
     },
@@ -593,6 +597,7 @@ export function createMemoryProvider(
       const lookup = await backend.store.read(
         ref as MemoryExactRef,
         context.scope,
+        context.signal,
       );
       throwIfAborted(context.signal);
       if (lookup.status === "not_found") {
@@ -611,7 +616,11 @@ export function createMemoryProvider(
       const context = readContext(rawContext);
       throwIfAborted(context.signal);
       const query = parseQuery(rawQuery, context.scope);
-      const result = await backend.retriever.retrieve(query, context.scope);
+      const result = await backend.retriever.retrieve(
+        query,
+        context.scope,
+        context.signal,
+      );
       throwIfAborted(context.signal);
       return result;
     },
