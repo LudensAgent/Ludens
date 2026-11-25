@@ -77,7 +77,10 @@ function truncateOverviewText(text: string, maxChars: number): string {
  * online duration; never creates goals, tasks, or strategies.
  */
 export interface WorkspaceRuntimeFacts {
+  /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
+  /** Last observed container quantities. Present access and contents are unverified. */
+  readonly storageAssetCounts?: ReadonlyMap<string, number>;
   readonly currentPosition?: readonly [number, number, number];
   /** Linked or active open long-horizon project workspace, rendered as a compact header. */
   readonly parentProject?: WorkingContext;
@@ -91,6 +94,12 @@ export interface WorkspaceRuntimeFacts {
   readonly runsSinceLastProgress?: number;
   /** Online duration (ms) that the active detour has remained open. */
   readonly detourOnlineMs?: number;
+  /** Workspace observed for the stage ledger, when supplied by a tracker. */
+  readonly stageWorkspaceId?: string;
+  /** Online milliseconds since this visit to the workspace was first observed. */
+  readonly stageOnlineMs?: number;
+  /** Runs with tool activity observed during this visit. */
+  readonly stageRuns?: number;
   /** Number of active runs spent on the currently active stage workspace. */
   readonly activeStageRuns?: number;
   /** Count of unfinished non-blocked stage switches observed in the recent sliding window. */
@@ -276,60 +285,41 @@ function addAssetCount(
 
 /**
  * Parses observed asset quantities from a generic inventory snapshot value.
- * Supports JSON maps/arrays, `"empty"` summaries, and comma-separated
- * `<name> x<count>` entries (summing across multiple stacks). Returns
+ * Supports structured or serialized count maps and item lists, `"empty"`
+ * summaries, and comma-separated `<name> x<count>` entries. Returns
  * `undefined` when the value does not encode observable asset counts.
  */
 export function parseAssetCounts(
-  text: string
+  value: string | Readonly<Record<string, unknown>> | readonly unknown[]
 ): ReadonlyMap<string, number> | undefined {
-  const trimmed = text.trim();
+  if (typeof value !== "string") {
+    const counts = new Map<string, number>();
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        const name = [rec.item, rec.name, rec.resource, rec.id]
+          .find((id) => typeof id === "string");
+        const quantity = [rec.count, rec.quantity, rec.amount]
+          .find((n) => typeof n === "number");
+        if (name !== undefined && quantity !== undefined) addAssetCount(counts, name, quantity);
+      }
+      return value.length === 0 || counts.size > 0 ? counts : undefined;
+    }
+    const entries = Object.entries(value);
+    for (const [key, count] of entries) {
+      if (typeof count === "number") addAssetCount(counts, key, count);
+    }
+    return entries.length === 0 || counts.size > 0 ? counts : undefined;
+  }
+  const trimmed = value.trim();
   if (trimmed.length === 0) {
     return undefined;
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
-      const counts = new Map<string, number>();
-      if (Array.isArray(parsed)) {
-        let recognized = parsed.length === 0;
-        for (const item of parsed) {
-          if (typeof item !== "object" || item === null || Array.isArray(item)) {
-            continue;
-          }
-          const rec = item as Record<string, unknown>;
-          const name =
-            typeof rec.name === "string"
-              ? rec.name
-              : typeof rec.resource === "string"
-                ? rec.resource
-                : typeof rec.id === "string"
-                  ? rec.id
-                  : undefined;
-          const qty =
-            typeof rec.count === "number"
-              ? rec.count
-              : typeof rec.quantity === "number"
-                ? rec.quantity
-                : undefined;
-          if (name !== undefined && qty !== undefined) {
-            addAssetCount(counts, name, qty);
-            recognized = true;
-          }
-        }
-        return recognized ? counts : undefined;
-      }
-      if (typeof parsed === "object" && parsed !== null) {
-        const entries = Object.entries(parsed as Record<string, unknown>);
-        let recognized = entries.length === 0;
-        for (const [key, value] of entries) {
-          if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-            addAssetCount(counts, key, value);
-            recognized = true;
-          }
-        }
-        return recognized ? counts : undefined;
-      }
+      const collection: Record<string, unknown> | unknown[] = JSON.parse(trimmed);
+      return parseAssetCounts(collection);
     } catch {
       // Fall through to text summary parser.
     }
@@ -451,6 +441,38 @@ export function renderWorkingContextOverview(
     }
     lines.push(`Stage scope: ${parts.join(" | ")}`);
   }
+  const stageFacts =
+    runtimeFacts?.stageWorkspaceId === undefined || runtimeFacts.stageWorkspaceId === workspace.workspaceId
+      ? runtimeFacts
+      : undefined;
+  const { stageOnlineMs, stageRuns } = stageFacts ?? {};
+  if (
+    workspace.lifecycle === "open" &&
+    ((stageRuns ?? 0) >= 2 || (stageOnlineMs ?? 0) >= 60_000)
+  ) {
+    const duration = stageOnlineMs !== undefined && stageOnlineMs >= 60_000
+      ? `~${Math.round(stageOnlineMs / 60_000)}m online`
+      : undefined;
+    const runs = stageRuns === undefined || stageRuns === 0
+      ? undefined
+      : `${stageRuns} ${stageRuns === 1 ? "run" : "runs"} with tool activity`;
+    lines.push(`Stage duration fact: ${[duration, runs].filter(Boolean).join(" across ")} in this workspace.`);
+  }
+  if (workspace.lifecycle === "open") {
+    const openMilestones = (workspace.milestones ?? []).filter(
+      (item) => item.status !== "dropped" && item.status !== "done"
+    );
+    const activeChecklist = (workspace.checklist ?? []).filter(
+      (item) => item.status !== "dropped" && item.status !== "done"
+    );
+    if (openMilestones.length >= 2 && activeChecklist.length >= 3) {
+      lines.push(
+        workspace.horizon === "project"
+          ? `Planning scope fact: active workspace is a multi-milestone project (${openMilestones.length} open milestones, ${activeChecklist.length} unfinished checklist items); if focusing on one near-term milestone, a bounded horizon:"stage" workspace can be linked via parentWorkspaceId:"${workspace.workspaceId}" while keeping this project pinned as the long-horizon header.`
+          : `Planning scope fact: this single workspace (horizon:"${workspace.horizon ?? "unspecified"}") holds ${openMilestones.length} open milestones and ${activeChecklist.length} unfinished checklist items. Multi-stage initiatives can keep a horizon:"project" parent header with bounded horizon:"stage" children, needs budgets, and anchors.`
+      );
+    }
+  }
   if (workspace.detour !== undefined) {
     const resume =
       workspace.detour.resumeAnchorId === undefined
@@ -460,10 +482,10 @@ export function renderWorkingContextOverview(
       workspace.detour.note === undefined ? "" : ` — ${workspace.detour.note}`;
     lines.push(`Active detour: ${workspace.detour.reason}${resume}${note}`);
     if (
-      runtimeFacts?.detourOnlineMs !== undefined &&
-      runtimeFacts.detourOnlineMs >= DETOUR_AGE_FACT_MIN_MS
+      stageFacts?.detourOnlineMs !== undefined &&
+      stageFacts.detourOnlineMs >= DETOUR_AGE_FACT_MIN_MS
     ) {
-      const minutes = Math.max(1, Math.round(runtimeFacts.detourOnlineMs / 60_000));
+      const minutes = Math.max(1, Math.round(stageFacts.detourOnlineMs / 60_000));
       lines.push(
         `Detour age fact: active detour has remained open for ~${minutes}m online.`
       );
@@ -560,59 +582,45 @@ export function renderWorkingContextOverview(
     }
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
-    const assetCounts = runtimeFacts?.assetCounts;
-    if (assetCounts !== undefined) {
-      const reconciledNeeds = workspace.needs
-        .slice(0, 8)
-        .map((need) => {
-          const have = lookupAssetCount(assetCounts, need.resource);
-          const status =
-            have >= need.quantity
-              ? "met"
-              : `short ${need.quantity - have}`;
-          const note = need.note === undefined ? "" : ` (${need.note})`;
-          return `${need.resource} ${have}/${need.quantity} [${status}]${note}`;
-        })
-        .join(", ");
-      lines.push(`Declared needs (observed vs budget): ${reconciledNeeds}`);
-    } else {
-      const formattedNeeds = workspace.needs
-        .slice(0, 8)
-        .map(
-          (need) =>
-            `${need.resource} x${need.quantity}${need.note === undefined ? "" : ` (${need.note})`}`
-        )
-        .join(", ");
-      lines.push(`Declared needs (budget only, not owned): ${formattedNeeds}`);
-    }
+    const { assetCounts, storageAssetCounts } = runtimeFacts ?? {};
+    const basis = storageAssetCounts === undefined
+      ? (assetCounts === undefined ? "budget only, not owned" : "observed vs budget")
+      : (assetCounts === undefined ? "remembered storage vs budget" : "carried and remembered storage vs budget");
+    const formattedNeeds = workspace.needs.slice(0, 8).map(({ resource, quantity, note }) => {
+      const suffix = note === undefined ? "" : ` (${note})`;
+      const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
+      if (assetCounts === undefined) {
+        return storageAssetCounts === undefined
+          ? `${resource} x${quantity}${suffix}`
+          : `${resource} ${stored} remembered (unverified) / ${quantity}${suffix}`;
+      }
+      const have = lookupAssetCount(assetCounts, resource);
+      if (stored === 0) {
+        const status = have >= quantity ? "met" : `short ${quantity - have}`;
+        return `${resource} ${have}/${quantity} [${status}]${suffix}`;
+      }
+      const remaining = quantity - have - stored;
+      const status = have >= quantity
+        ? "met carried"
+        : remaining <= 0 ? "covered with remembered" : `short ${remaining}`;
+      return `${resource} ${have} carried + ${stored} remembered (unverified) / ${quantity} [${status}]${suffix}`;
+    });
+    lines.push(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
     lines.push(
       `Plan stability fact: ${workspace.unfinishedRevisions} unfinished goal/checklist revision(s) since last completed item; consider setDetour + anchors to reuse reached progress instead of rewriting the plan.`
     );
   }
-  if (workspace.horizon === "project") {
-    const openMilestones = (workspace.milestones ?? []).filter(
-      (item) => item.status !== "dropped" && item.status !== "done"
-    );
-    const activeChecklist = (workspace.checklist ?? []).filter(
-      (item) => item.status !== "dropped" && item.status !== "done"
-    );
-    if (openMilestones.length >= 2 && activeChecklist.length >= 3) {
-      lines.push(
-        `Planning scope fact: active workspace is a multi-milestone project (${openMilestones.length} open milestones, ${activeChecklist.length} unfinished checklist items); if focusing on one near-term milestone, a bounded horizon:"stage" workspace can be linked via parentWorkspaceId:"${workspace.workspaceId}" while keeping this project pinned as the long-horizon header.`
-      );
-    }
-  }
   if (
-    runtimeFacts?.runsSinceLastProgress !== undefined &&
-    runtimeFacts.runsSinceLastProgress >= PROGRESS_FACT_RUN_THRESHOLD
+    stageFacts?.runsSinceLastProgress !== undefined &&
+    stageFacts.runsSinceLastProgress >= PROGRESS_FACT_RUN_THRESHOLD
   ) {
     const elapsedMs =
-      runtimeFacts.onlineNowMs !== undefined &&
+      stageFacts.onlineNowMs !== undefined &&
       workspace.lastProgressAt !== undefined &&
-      runtimeFacts.onlineNowMs > workspace.lastProgressAt
-        ? runtimeFacts.onlineNowMs - workspace.lastProgressAt
+      stageFacts.onlineNowMs > workspace.lastProgressAt
+        ? stageFacts.onlineNowMs - workspace.lastProgressAt
         : undefined;
     const elapsedSuffix =
       elapsedMs !== undefined && elapsedMs >= 60_000
@@ -627,7 +635,7 @@ export function renderWorkingContextOverview(
     const blockedSuffix =
       blockedCount > 0 ? `, ${blockedCount} blocked` : "";
     lines.push(
-      `Progress fact: ${runtimeFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}.`
+      `Progress fact: ${stageFacts.runsSinceLastProgress} run(s)${elapsedSuffix} since last checklist/milestone completion${blockedSuffix}.`
     );
   }
   if (workspace.constraints.length > 0) {
@@ -700,9 +708,9 @@ export function renderWorkingContextOverview(
   }
   if (
     workspace.horizon !== "project" &&
-    runtimeFacts?.activeStageRuns !== undefined &&
-    runtimeFacts.activeStageRuns > 0 &&
-    runtimeFacts.activeStageRuns < COMMITMENT_DWELL_HINT_RUNS
+    stageFacts?.activeStageRuns !== undefined &&
+    stageFacts.activeStageRuns > 0 &&
+    stageFacts.activeStageRuns < COMMITMENT_DWELL_HINT_RUNS
   ) {
     const activeItems = (workspace.checklist ?? []).filter(
       (item) => item.status !== "dropped"
@@ -711,7 +719,7 @@ export function renderWorkingContextOverview(
     const pendingItems = activeItems.filter((item) => item.status === "pending").length;
     if (doneItems === 0 && pendingItems > 0) {
       lines.push(
-        `Commitment fact: active stage has run ${runtimeFacts.activeStageRuns} run(s) with 0 completed steps.`
+        `Commitment fact: active stage has run ${stageFacts.activeStageRuns} run(s) with 0 completed steps.`
       );
     }
   }

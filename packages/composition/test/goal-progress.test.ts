@@ -94,6 +94,33 @@ describe("computeOnlineElapsedMs", () => {
 });
 
 describe("createGoalProgressTracker", () => {
+  it("measures each workspace visit from first observation, retaining elapsed online time across progress", () => {
+    const tracker = createGoalProgressTracker({ sessionKey: "session-ledger" });
+    const ws = workspace();
+    const progressed = { ...ws, lastProgressAt: 250_000 };
+    const project = workspace({ workspaceId: "ws_project", horizon: "project" });
+    const cases = [
+      ["first observation, older workspace", ws, false, 30_000, 0, 0],
+      ["completed tool run", ws, true, 40_000, 10_000, 1],
+      ["progress during the same visit", progressed, true, 250_000, 40_000, 2],
+      ["snapshot during an open offline interval", progressed, undefined, 360_000, 90_000, 2],
+      ["switch to project", project, true, 400_000, 0, 1],
+      ["suspend project", { ...project, lifecycle: "suspended" }, false, 410_000, undefined, undefined],
+      ["return to original stage", ws, true, 450_000, 0, 1],
+    ] as const;
+    for (const [label, current, hasToolCalls, at, elapsed, runs] of cases) {
+      if (hasToolCalls !== undefined) tracker.recordRun({ workspace: current, hasToolCalls, at });
+      const offline = [
+        { from: 60_000, to: 240_000 },
+        at < 390_000 ? { from: 300_000 } : { from: 300_000, to: 390_000 },
+      ];
+      const facts = tracker.runtimeFacts(at, offline);
+      assert.equal(facts?.stageOnlineMs, elapsed, label);
+      assert.equal(facts?.stageRuns, runs, label);
+      assert.equal(facts?.stageWorkspaceId, runs === undefined ? undefined : current.workspaceId, label);
+    }
+  });
+
   it("tracks active tool runs, excludes offline time, enforces cooldowns, and resets on progress", () => {
     const tracker = createGoalProgressTracker({
       sessionKey: "session-1",

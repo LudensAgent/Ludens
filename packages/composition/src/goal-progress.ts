@@ -175,7 +175,8 @@ export function createGoalProgressTracker(
   let lastDoneCount = 0;
   let lastProgressAt: number | undefined;
   let runsSinceLastProgress = 0;
-  let activeStageRuns = 0;
+  let stageStartedAt = 0;
+  let stageRuns = 0;
   let totalRuns = 0;
   let unfinishedSwitchRuns: number[] = [];
   let lastThrashingSignalAtRun = -Infinity;
@@ -209,7 +210,6 @@ export function createGoalProgressTracker(
     lastDoneCount = 0;
     lastProgressAt = undefined;
     runsSinceLastProgress = 0;
-    activeStageRuns = 0;
     trackedDetourStartedAt = undefined;
     trackedDetourReason = undefined;
     runsInDetour = 0;
@@ -289,28 +289,23 @@ export function createGoalProgressTracker(
           (sig.lastProgressAt !== undefined &&
             (lastProgressAt === undefined || sig.lastProgressAt > lastProgressAt)));
 
+      if (switchedWorkspace) {
+        stageStartedAt = observation.at;
+        stageRuns = 0;
+      }
+      if (observation.hasToolCalls) stageRuns += 1;
+      trackedHorizon = ws.horizon;
       if (switchedWorkspace || progressed) {
         trackedWorkspaceId = ws.workspaceId;
-        trackedHorizon = ws.horizon;
         lastDoneCount = sig.doneCount;
         lastProgressAt = sig.lastProgressAt ?? ws.createdAt;
         runsSinceLastProgress =
           switchedWorkspace && !progressed && observation.hasToolCalls ? 1 : 0;
-        if (ws.horizon === "project") {
-          activeStageRuns = 0;
-        } else if (switchedWorkspace) {
-          activeStageRuns = observation.hasToolCalls ? 1 : 0;
-        } else if (observation.hasToolCalls) {
-          activeStageRuns += 1;
-        }
         lastSignalAtRuns = -Infinity;
         lastEscalationAtRuns = -Infinity;
         pendingEscalation = false;
       } else if (observation.hasToolCalls) {
         runsSinceLastProgress += 1;
-        if (ws.horizon !== "project") {
-          activeStageRuns += 1;
-        }
       }
 
       if (ws.detour === undefined) {
@@ -379,7 +374,7 @@ export function createGoalProgressTracker(
         ...(detourOnlineMs === undefined ? {} : { detourOnlineMs }),
         runsInDetour,
         staleSummaryLag,
-        activeStageRuns,
+        activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
         recentUnfinishedSwitches: unfinishedSwitchRuns.length,
         switchWindowRuns,
       };
@@ -398,6 +393,9 @@ export function createGoalProgressTracker(
             : lastProgressAt + snap.onlineMsSinceLastProgress,
         runsSinceLastProgress: snap.runsSinceLastProgress,
         activeStageRuns: snap.activeStageRuns,
+        stageWorkspaceId: snap.workspaceId,
+        stageRuns,
+        stageOnlineMs: computeOnlineElapsedMs(stageStartedAt, now, offlineIntervals),
         recentUnfinishedSwitches: snap.recentUnfinishedSwitches,
         switchWindowRuns: snap.switchWindowRuns,
         ...(snap.detourOnlineMs === undefined
@@ -422,7 +420,7 @@ export function createGoalProgressTracker(
           workspaceId: trackedWorkspaceId,
           recentUnfinishedSwitches: unfinishedSwitchRuns.length,
           switchWindowRuns,
-          activeStageRuns,
+          activeStageRuns: trackedHorizon === "project" ? 0 : stageRuns,
           note: "Factual switching report only; the runtime never changes your goal or strategy.",
         };
         return {

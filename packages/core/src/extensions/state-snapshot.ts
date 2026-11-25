@@ -107,7 +107,7 @@ function formatScalarFloat(raw: string): string | undefined {
 
 const QUALIFIER_FREE_STACK_RE =
   /^([A-Za-z0-9_.: -]+?)\s+x(\d+)\s+\[([A-Za-z0-9_.:-]+)\]$/;
-const TRAILING_EMPTY_SLOTS_RE = /\s+(\(\s*\d+\s+empty\b.*\))$/i;
+const TRAILING_EMPTY_SLOTS_RE = /\s+\(\s*(\d+)\s+empty\b.*\)\s*$/i;
 
 /**
  * Coalesces duplicate qualifier-free `<item> x<qty> [<slot>]` entries in a
@@ -188,6 +188,78 @@ function compactInventorySummary(raw: string): string {
   });
 
   return `${rendered.join(", ")}${trailingSuffix}`;
+}
+
+/** Summarizes identifiable occupied slots in a capacity-constrained inventory. */
+function summarizeInventoryComposition(raw: string): string | undefined {
+  const capacity = TRAILING_EMPTY_SLOTS_RE.exec(raw);
+  if (capacity === null || Number(capacity[1]) > 2) return undefined;
+
+  type Group = {
+    slots: Set<string>;
+    count: number;
+    remaining: number;
+    maximum: number;
+  };
+  const bulk = new Map<string, Group>();
+  const worn = new Map<string, Group>();
+  // A compacted slot list contains commas, just like the list of items.
+  const entries = /(?:^|,\s*)([\w.:-][\w.: -]*?)\s+x(\d+)(?:\s+\((\d+)\/(\d+)\))?\s+\[([\w.:-]+(?:,\s*[\w.:-]+)*)\](?=\s*(?:,|$))/g;
+  for (const match of raw.slice(0, capacity.index).trim().matchAll(entries)) {
+    const name = match[1]!;
+    const quantity = Number(match[2]);
+    const hasDurability = match[3] !== undefined;
+    const cur = Number(match[3] ?? 0);
+    const max = Number(match[4] ?? 0);
+    if (!Number.isSafeInteger(quantity) || quantity < 1) continue;
+    if (hasDurability && (!Number.isSafeInteger(max * quantity) || max === 0 || cur / max >= 0.35)) continue;
+
+    const refs = match[5]!.split(/,\s*/);
+    const slots = refs.length === 1
+      ? [{ id: refs[0]!, count: quantity }]
+      : refs.flatMap((ref) => {
+          const split = /^(.+):([1-9]\d*)$/.exec(ref);
+          return split === null ? [] : [{ id: split[1]!, count: Number(split[2]) }];
+        });
+    if (slots.length !== refs.length || slots.reduce((sum, slot) => sum + slot.count, 0) !== quantity) {
+      continue;
+    }
+
+    const groups = hasDurability ? worn : bulk;
+    const group = groups.get(name) ?? { slots: new Set<string>(), count: 0, remaining: 0, maximum: 0 };
+    for (const slot of slots) {
+      if (group.slots.has(slot.id)) continue;
+      group.slots.add(slot.id);
+      group.count += slot.count;
+      group.remaining += cur * slot.count;
+      group.maximum += max * slot.count;
+    }
+    groups.set(name, group);
+  }
+
+  const sections: string[] = [];
+  for (const [label, groups] of [["multi-stack items", bulk], ["worn duplicates", worn]] as const) {
+    const isWorn = label === "worn duplicates";
+    const top = [...groups]
+      .filter(([, item]) => isWorn ? item.count >= 2 : item.slots.size >= 2)
+      .sort(([, a], [, b]) => b.slots.size - a.slots.size)
+      .slice(0, 2)
+      .map(([label, item]) => {
+        const name = label.length > 48 ? `${label.slice(0, 47)}…` : label;
+        const slots = `${item.slots.size} ${item.slots.size === 1 ? "slot" : "slots"}`;
+        return isWorn
+          ? `${name} x${item.count} (${slots}, combined ${item.remaining}/${item.maximum} durability)`
+          : `${name} (${slots}, x${item.count})`;
+      });
+    if (top.length > 0) sections.push(`${label}: ${top.join(", ")}`);
+  }
+  return sections.length > 0 ? sections.join(" | ") : undefined;
+}
+
+function isObservedInventory(entry: ContextEntry): boolean {
+  const origin = entry.metadata?.origin;
+  return (entry.freshness === "current" || entry.freshness === "recent") &&
+    entry.provenance === "source" && (origin === undefined || origin === "observed");
 }
 
 /**
@@ -347,6 +419,10 @@ export function createStateSnapshotSignal(
   );
   for (const item of selectedFacts) {
     lines.push(factLine(item.entry, item.slot, sharedObservedAt));
+    if (item.slot === "inventory" && isObservedInventory(item.entry)) {
+      const structure = summarizeInventoryComposition(worldValue(item.entry));
+      if (structure !== undefined) lines.push(`- inventory_structure: ${structure}`);
+    }
   }
 
   const running = input.executions
@@ -488,7 +564,7 @@ export function extractWorkspaceRuntimeFacts(
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
   const assetCounts =
-    invFact === undefined ? undefined : parseAssetCounts(worldValue(invFact));
+    invFact !== undefined && isObservedInventory(invFact) ? parseAssetCounts(worldValue(invFact)) : undefined;
 
   if (currentPosition === undefined && assetCounts === undefined) {
     return undefined;

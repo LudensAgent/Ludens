@@ -1,8 +1,8 @@
 /**
  * `cognitive__analyze` tool.
  *
- * The tool only accepts an explicit module selection, exact input refs and a
- * narrowing budget. It delegates to a composition-owned analysis port that
+ * The tool accepts an explicit module selection, exact refs, a narrowing
+ * budget and optional Agent-declared economic inputs. Its analysis port
  * resolves the refs, builds per-analysis modules and invokes the existing
  * registry/invocation path. It never selects goals, modules or extra reads.
  */
@@ -19,7 +19,10 @@ import {
 import type {
   CognitiveAnalysisPort,
   CognitiveAnalysisRequest,
+  CognitiveEconomicCandidateInput,
+  CognitiveStockTargetInput,
 } from "@ludens/core/extensions/cognitive-analysis.ts";
+import { isPlainObject } from "@ludens/core/protocol/guards.ts";
 import {
   L5_TOOL_DEFAULT_MAX_RESPONSE_BYTES,
   L5_TOOL_MAX_RESPONSE_BYTES,
@@ -89,7 +92,139 @@ function readRefs(value: unknown): ResourceRef[] {
   );
 }
 
+const MAX_ID = 128;
+const MAX_TEXT = 512;
+const MAX_TARGETS = 16;
+const MAX_CANDIDATES = 8;
+const MAX_DETAILS = 16;
+const STR = { type: "string" } as const;
+const NUM = { type: "number" } as const;
+const OBJ = { type: "object" } as const;
+const OBJ_LIST = { type: "array", items: OBJ } as const;
+const targetFields = { id: STR, resourceId: STR, reserve: NUM, protected: NUM, unit: STR, note: STR };
+const costFields = { resourceId: STR, amount: NUM, unit: STR, note: STR };
+const quantityFields = { value: NUM, unit: STR };
+const knownTimeFields = { status: STR, ...quantityFields };
+const unknownTimeFields = { status: STR, reason: STR };
+
+function objectSchema(properties: Record<string, unknown>, required: string[]) {
+  return { type: "object", properties, required };
+}
+
+const candidateFields = {
+  id: STR, label: STR,
+  resources: OBJ_LIST, time: OBJ, durability: STR, space: OBJ,
+  risks: STR, benefits: STR, displaces: STR, assumptions: STR, unknowns: STR,
+};
+
+function checkFields(value: Record<string, unknown>, fields: object, path: string) {
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(fields, key)) throw new Error(`${path}.${key} is not supported`);
+  }
+}
+
+function readFields(value: unknown, fields: object, path: string) {
+  if (!isPlainObject(value)) throw new Error(`${path} must be an object`);
+  checkFields(value, fields, path);
+  return value;
+}
+
+function readText(value: unknown, path: string, max: number) {
+  if (typeof value !== "string" || !value.trim() || value.length > max) {
+    throw new Error(`${path} must contain nonblank text of at most ${max} characters`);
+  }
+  return value;
+}
+
+function optionalText(record: Record<string, unknown>, key: string, path: string, max = MAX_TEXT) {
+  return record[key] === undefined ? {} : { [key]: readText(record[key], `${path}.${key}`, max) };
+}
+
+function amount(value: unknown, path: string) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${path} must be a finite, non-negative number`);
+  }
+  return value;
+}
+
+function entries<T>(value: unknown, path: string, max: number, read: (item: unknown, path: string) => T): T[] {
+  if (!Array.isArray(value) || value.length > max) {
+    throw new Error(`${path} must be an array with at most ${max} entries`);
+  }
+  return Array.from(value, (item: unknown, i) => read(item, `${path}[${i}]`));
+}
+
+function unique(values: readonly string[], path: string) {
+  if (new Set(values).size !== values.length) throw new Error(`${path} must use unique ids`);
+}
+
+function readStockTarget(value: unknown, path: string): CognitiveStockTargetInput {
+  const target = readFields(value, targetFields, path);
+  return {
+    resourceId: readText(target.resourceId, `${path}.resourceId`, MAX_ID),
+    reserve: amount(target.reserve, `${path}.reserve`),
+    ...(target.protected === undefined ? {} : { protected: amount(target.protected, `${path}.protected`) }),
+    ...optionalText(target, "id", path, MAX_ID),
+    ...optionalText(target, "unit", path, MAX_ID),
+    ...optionalText(target, "note", path),
+  };
+}
+
+function readQuantity(record: Record<string, unknown>, path: string) {
+  return {
+    value: amount(record.value, `${path}.value`),
+    unit: readText(record.unit, `${path}.unit`, MAX_ID),
+  };
+}
+
+function readTime(value: unknown, path: string): NonNullable<CognitiveEconomicCandidateInput["time"]> {
+  if (!isPlainObject(value)) throw new Error(`${path} must be an object`);
+  if (value.status === "unknown") {
+    checkFields(value, unknownTimeFields, path);
+    return { status: "unknown", ...optionalText(value, "reason", path) };
+  }
+  if (value.status !== "known") throw new Error(`${path}.status must be known or unknown`);
+  checkFields(value, knownTimeFields, path);
+  return { status: "known", ...readQuantity(value, path) };
+}
+
+function readCandidate(value: unknown, path: string): CognitiveEconomicCandidateInput {
+  const candidate = readFields(value, candidateFields, path);
+  const resources = candidate.resources === undefined ? undefined
+    : entries(candidate.resources, `${path}.resources`, MAX_DETAILS, (entry, field) => {
+      const cost = readFields(entry, costFields, field);
+      return {
+        resourceId: readText(cost.resourceId, `${field}.resourceId`, MAX_ID),
+        ...(cost.amount === undefined ? {} : { amount: amount(cost.amount, `${field}.amount`) }),
+        ...optionalText(cost, "unit", field, MAX_ID),
+        ...optionalText(cost, "note", field),
+      };
+    });
+  if (resources) unique(resources.map((cost) => cost.resourceId), `${path}.resources`);
+  const spacePath = `${path}.space`;
+  const space = candidate.space === undefined ? undefined
+    : readQuantity(readFields(candidate.space, quantityFields, spacePath), spacePath);
+  const listFields = ["risks", "benefits", "displaces", "assumptions", "unknowns"] as const;
+  const lists: Partial<Record<typeof listFields[number], string[]>> = {};
+  for (const key of listFields) {
+    if (candidate[key] === undefined) continue;
+    const maxLength = key === "displaces" ? MAX_ID : MAX_TEXT;
+    lists[key] = entries(candidate[key], `${path}.${key}`, MAX_DETAILS,
+      (item, field) => readText(item, field, maxLength));
+  }
+  return {
+    id: readText(candidate.id, `${path}.id`, MAX_ID),
+    label: readText(candidate.label, `${path}.label`, MAX_TEXT),
+    ...(resources === undefined ? {} : { resources }),
+    ...(candidate.time === undefined ? {} : { time: readTime(candidate.time, `${path}.time`) }),
+    ...(space === undefined ? {} : { space }),
+    ...optionalText(candidate, "durability", path),
+    ...lists,
+  };
+}
+
 function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisRequest {
+  checkFields(args, ANALYZE_PARAMETERS.properties, "arguments");
   const operation = args.operation;
   if (operation !== "context" && operation !== "evaluate") {
     throw new Error("operation must be context or evaluate");
@@ -98,7 +233,7 @@ function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisReques
     throw new Error("moduleIds must be a non-empty array");
   }
   const moduleIds = args.moduleIds.map((entry, index) => {
-    if (typeof entry !== "string" || entry.length === 0) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
       throw new Error(`moduleIds[${index}] must be a non-empty string`);
     }
     return entry;
@@ -110,6 +245,7 @@ function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisReques
           if (!isRecord(args.subject)) {
             throw new Error("subject must be an object");
           }
+          checkFields(args.subject, ANALYZE_PARAMETERS.properties.subject.properties, "subject");
           if (
             args.subject.kind !== "project" ||
             typeof args.subject.projectId !== "string" ||
@@ -124,11 +260,23 @@ function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisReques
             projectId: args.subject.projectId,
           };
         })();
+  const stockTargets = args.stockTargets === undefined ? undefined :
+    entries(args.stockTargets, "stockTargets", MAX_TARGETS, readStockTarget);
+  if (stockTargets) {
+    unique(stockTargets.map((target) => target.id ?? target.resourceId), "stockTargets");
+    unique(stockTargets.map((target) => target.resourceId), "stockTargets.resourceId");
+  }
+  const candidates = args.candidates === undefined ? undefined :
+    entries(args.candidates, "candidates", MAX_CANDIDATES, readCandidate);
+  if (candidates) unique(candidates.map((candidate) => candidate.id), "candidates");
+  const topic = args.topic === undefined && operation === "context" ? moduleIds.join(", ") : args.topic;
   return {
     operation,
     moduleIds,
     inputRefs: readRefs(args.inputRefs),
-    ...(typeof args.topic === "string" ? { topic: args.topic } : {}),
+    ...(typeof topic === "string" ? { topic } : {}),
+    ...(stockTargets === undefined ? {} : { stockTargets }),
+    ...(candidates === undefined ? {} : { candidates }),
     ...(typeof args.projectId === "string"
       ? { projectId: args.projectId }
       : {}),
@@ -146,44 +294,27 @@ const BUDGET_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
-const ANALYZE_PARAMETERS: Record<string, unknown> = {
+const ANALYZE_PARAMETERS = {
   type: "object",
   properties: {
-    operation: {
-      type: "string",
-      enum: ["context", "evaluate"],
-    },
-    moduleIds: {
-      type: "array",
-      items: { type: "string" },
-    },
+    operation: { type: "string", enum: ["context", "evaluate"] },
+    moduleIds: { type: "array", items: STR },
     inputRefs: {
       type: "array",
-      items: {
-        type: "object",
-        properties: {
-          providerId: { type: "string" },
-          resourceType: { type: "string" },
-          resourceId: { type: "string" },
-          revision: { type: "string" },
-          contentHash: { type: "string" },
-        },
-        description: "Requires revision or contentHash.",
-        required: ["providerId", "resourceType", "resourceId"],
-      },
+      items: objectSchema(
+        { providerId: STR, resourceType: STR, resourceId: STR, revision: STR, contentHash: STR },
+        ["providerId", "resourceType", "resourceId"],
+      ),
     },
-    topic: { type: "string" },
-    projectId: { type: "string" },
-    planId: { type: "string" },
-    subject: {
-      type: "object",
-      properties: {
-        kind: { type: "string", enum: ["project"] },
-        projectId: { type: "string" },
-      },
-      required: ["kind", "projectId"],
-      additionalProperties: false,
-    },
+    stockTargets: OBJ_LIST,
+    candidates: OBJ_LIST,
+    topic: STR,
+    projectId: STR,
+    planId: STR,
+    subject: objectSchema(
+      { kind: { type: "string", enum: ["project"] }, projectId: STR },
+      ["kind", "projectId"],
+    ),
     budget: BUDGET_SCHEMA,
   },
   required: ["operation", "moduleIds"],
@@ -265,7 +396,7 @@ export function createCognitiveTools(
     {
       name: COGNITIVE_TOOL_NAMES.analyze,
       description:
-        "Run an explicit cognitive context or project evaluation over selected modules and exact input refs. The caller chooses modules, refs and a narrowing budget; unselected resources/modules are not read or invoked.",
+        'Analyze live holdings/facilities with operation "context", moduleIds ["economics"]|["environment"], inputRefs [] (or exact refs with revision|contentHash; "evaluate" requires project subject). Optional stockTargets (max 16): [{resourceId,reserve,protected?,id?,unit?,note?}]. Optional candidates (max 8): [{id,label,resources?:[{resourceId,amount?,unit?,note?}],time?:{status:"known",value,unit}|{status:"unknown",reason?},durability?,space?:{value,unit},risks?,benefits?,displaces?,assumptions?,unknowns?}].',
       parameters: ANALYZE_PARAMETERS,
       category: "cognition",
       executionMode: "immediate",

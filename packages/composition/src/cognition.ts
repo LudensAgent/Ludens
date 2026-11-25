@@ -33,12 +33,15 @@ import {
   createEconomicCognitionModule,
   createEnvironmentCognitionModule,
   createJsonFileCognitiveAssetStorage,
+  createProject,
+  createStockPolicy,
   openCognitiveAssetStore,
   type CognitiveAssetStore,
   type EconomicCognitionState,
   type EnvironmentCognitionState,
   type FacilityComponent,
   type ResourceAssetSnapshot,
+  type ResourceAmountSource,
 } from "@ludens/cognitive-resources/cognition";
 import {
   createSpatialCognitionProvider,
@@ -90,6 +93,7 @@ import {
   type BlueprintDesignJobStore,
   type L3SpatialEnvironmentIdentity,
   type LearningEvidenceReader,
+  type ResolveCognitiveInputsRequest,
   type SpatialBlueprintBounds,
   type SpatialBlueprintObservedCell,
   type SpatialBlueprintRecord,
@@ -99,6 +103,7 @@ import {
 import { createDirectorySpatialBlueprintStore } from "@ludens/composition/blueprint-directory-store";
 import { readJsonFile, writeJsonAtomic } from "@ludens/composition/json-store";
 import type { ContextPorts } from "@ludens/core/context";
+import type { WorkingContextNeed } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
 import type {
   OfflineSinceResolver,
@@ -162,14 +167,16 @@ export interface CognitionOptions {
   readonly spatial?: CognitionSpatialOptions;
   /** Trusted module states supplied by the caller; never inferred here. */
   readonly cognitiveStates?: ReadonlyMap<string, unknown>;
+  /** Current Agent-declared requirements, read for economics when no stock targets override them. */
+  readonly readActiveWorkspaceNeeds?: () => Promise<readonly WorkingContextNeed[] | undefined>;
   /**
    * Start of the Session's most recent offline interval, resolved per read.
    * World facts verified before it are projected as stale.
    */
   readonly offlineSince?: OfflineSinceResolver;
   /**
-   * Optional adapter-declared self subject prioritized on the first page of
-   * unfiltered `world__status` queries.
+   * Adapter-declared owner of carried holdings, also prioritized on the first
+   * page of unfiltered `world__status` queries.
    */
   readonly selfSubject?: WorldSelfSubject;
   /** Optional World freshness policy override; defaults to `DEFAULT_WORLD_FRESHNESS_POLICY`. */
@@ -687,10 +694,10 @@ export async function createCognitionLayer(
           }),
       ],
     ]),
-    resolveInputs: async ({ moduleIds, signal }) => {
+    resolveInputs: async (request) => {
+      const { moduleIds, signal } = request;
       const selected = new Map<string, unknown>();
       const retrievedRefs: ResourceRef[] = [];
-      const missing: string[] = [];
       let truncatedEconomics = false;
       let truncatedEnvironment = false;
       for (const moduleId of moduleIds) {
@@ -706,17 +713,14 @@ export async function createCognitionLayer(
             },
             options.scope,
             clock,
+            options.selfSubject,
             await options.offlineSince?.(),
             signal
           );
-          if (liveEconomics !== undefined) {
+          truncatedEconomics = liveEconomics.truncated;
+          if (liveEconomics.state.snapshots.length > 0) {
             selected.set(moduleId, liveEconomics.state);
             retrievedRefs.push(...liveEconomics.retrievedRefs);
-            if (liveEconomics.truncated) {
-              truncatedEconomics = true;
-            }
-          } else {
-            missing.push(moduleId);
           }
         } else if (moduleId === "environment" && worldProvider !== undefined) {
           const liveEnvironment = await deriveLiveEnvironmentState(
@@ -733,16 +737,22 @@ export async function createCognitionLayer(
           if (liveEnvironment !== undefined) {
             selected.set(moduleId, liveEnvironment.state);
             retrievedRefs.push(...liveEnvironment.retrievedRefs);
-            if (liveEnvironment.truncated) {
-              truncatedEnvironment = true;
-            }
-          } else {
-            missing.push(moduleId);
+            truncatedEnvironment = liveEnvironment.truncated;
           }
-        } else {
-          missing.push(moduleId);
         }
       }
+      if (moduleIds.includes("economics")) {
+        const base = selected.get("economics") as EconomicCognitionState | undefined;
+        const needs = request.stockTargets === undefined && base?.project === undefined
+          ? await options.readActiveWorkspaceNeeds?.()
+          : undefined;
+        if (request.stockTargets !== undefined || request.candidates !== undefined || needs?.length) {
+          selected.set("economics", economicStateForRequest(
+            base ?? { snapshots: [] }, request, needs, worldProvider?.identity.providerId, options.scope, clock(),
+          ));
+        }
+      }
+      const missing = moduleIds.filter((id) => !selected.has(id));
       const anyTruncated = truncatedEconomics || truncatedEnvironment;
       const issues = [
         ...missing.map((moduleId) => ({
@@ -1173,6 +1183,65 @@ const RESOURCE_COLLECTION_KEYS = new Set([
   "holdings",
 ]);
 
+/** Bind Agent-declared quantities to the same resource identities as the trusted holdings. */
+function economicStateForRequest(
+  base: EconomicCognitionState,
+  { stockTargets, candidates }: ResolveCognitiveInputsRequest,
+  needs: readonly WorkingContextNeed[] | undefined,
+  worldProviderId: string | undefined,
+  scope: ResourceScope,
+  asOf: number,
+): EconomicCognitionState {
+  const resource = (resourceId: string): ResourceRef =>
+    base.snapshots.find((entry) => entry.resource.resourceId === resourceId)?.resource ??
+    { providerId: worldProviderId ?? "cognitive:request", resourceType: "world.resource", resourceId };
+  const quantity = (value: number, unit: string, source: ResourceAmountSource) =>
+    ({ status: "known", value, unit, source, evidence: [] } as const);
+  return {
+    ...base,
+    ...(needs?.length ? {
+      project: createProject({
+        id: "active-workspace-needs",
+        title: "Active workspace requirements",
+        scope: { resourceScope: scope, note: "Read-only projection of declared workspace needs" },
+        at: asOf,
+        resourceRequirements: needs.map((need, index) => ({
+          id: `need-${index + 1}`, resource: resource(need.resource), kind: "material", criticality: "required",
+          quantity: { value: need.quantity, unit: "count" },
+          ...(need.note === undefined ? {} : { note: need.note }),
+        })),
+      }),
+    } : {}),
+    ...(stockTargets === undefined ? {} : {
+      stockPolicy: createStockPolicy({
+        id: "analysis-stock", revision: {
+          id: "request", revision: "1", status: "active", evidence: [], createdAt: asOf,
+          targets: stockTargets.map((target) => ({
+            id: target.id ?? target.resourceId,
+            resource: resource(target.resourceId),
+            reserve: quantity(target.reserve, target.unit ?? "count", "reserved"),
+            ...(target.protected === undefined ? {} : {
+              protected: quantity(target.protected, target.unit ?? "count", "reserved"),
+            }),
+            ...(target.note === undefined ? {} : { note: target.note }),
+          })),
+        },
+      }),
+    }),
+    ...(candidates === undefined ? {} : {
+      candidates: candidates.map(({ resources = [], space, risks = [], benefits = [], assumptions = [], unknowns = [], ...candidate }) => ({
+        ...candidate, risks, benefits, assumptions, unknowns, evidence: [],
+        resources: resources.map((cost) => ({
+          resource: resource(cost.resourceId),
+          ...(cost.amount === undefined ? {} : { amount: quantity(cost.amount, cost.unit ?? "count", "estimated") }),
+          ...(cost.note === undefined ? {} : { note: cost.note }),
+        })),
+        ...(space === undefined ? {} : { space: quantity(space.value, space.unit, "estimated") }),
+      })),
+    }),
+  };
+}
+
 function extractCountMap(
   record: Record<string, unknown>
 ): Array<{ readonly resourceId: string; readonly count: number }> {
@@ -1190,74 +1259,37 @@ function extractCountMap(
   return out;
 }
 
-function extractResourcePairs(
-  value: unknown,
-  propertyName: string,
-  depth = 0
-): Array<{ readonly resourceId: string; readonly count: number }> {
-  if (depth > 3 || value === null || value === undefined) {
-    return [];
+const STACK_ID_FIELDS = ["item", "name", "resource", "id", "resourceId"] as const;
+const STACK_COUNT_FIELDS = ["count", "quantity", "amount"] as const;
+const HOLDING_PROPERTY = /(?:^|[.:/_-])(?:inventory|slots?|holdings?)(?:$|[.:/_-])/i;
+
+function extractStack(entry: unknown): { resourceId: string; count: number }[] {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
+  const stack = entry as Record<string, unknown>;
+  const resourceId = STACK_ID_FIELDS.map((key) => stack[key]).find((id) => typeof id === "string");
+  const count = STACK_COUNT_FIELDS.map((key) => stack[key]).find((value) => typeof value === "number");
+  if (!resourceId?.trim() || count === undefined || !Number.isFinite(count) || count < 0) return [];
+  return [{ resourceId, count }];
+}
+
+function extractResourcePairs(value: unknown, propertyName: string) {
+  if (Array.isArray(value)) return value.flatMap(extractStack);
+  if (typeof value !== "object" || value === null) return [];
+  const record = value as Record<string, unknown>;
+  const collections = Object.entries(record).filter(([key, child]) =>
+    RESOURCE_COLLECTION_KEYS.has(key.toLowerCase()) && typeof child === "object");
+  if (collections.length > 0) {
+    return collections.flatMap(([, child]) => {
+      if (Array.isArray(child)) return child.flatMap(extractStack);
+      if (child === null) return [];
+      return extractCountMap(child as Record<string, unknown>);
+    });
   }
-  if (Array.isArray(value)) {
-    const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
-    for (const entry of value) {
-      if (typeof entry !== "object" || entry === null) continue;
-      const rec = entry as Record<string, unknown>;
-      const rawId =
-        typeof rec.item === "string"
-          ? rec.item
-          : typeof rec.name === "string"
-            ? rec.name
-            : typeof rec.resource === "string"
-              ? rec.resource
-              : typeof rec.id === "string"
-                ? rec.id
-                : null;
-      const rawCount =
-        typeof rec.count === "number"
-          ? rec.count
-          : typeof rec.quantity === "number"
-            ? rec.quantity
-            : typeof rec.amount === "number"
-              ? rec.amount
-              : null;
-      if (
-        rawId !== null &&
-        rawId.length > 0 &&
-        rawCount !== null &&
-        Number.isFinite(rawCount) &&
-        rawCount >= 0
-      ) {
-        out.push({ resourceId: rawId, count: rawCount });
-      }
-    }
-    return out;
+  if (HOLDING_PROPERTY.test(propertyName) &&
+      (STACK_ID_FIELDS.some((key) => typeof record[key] === "string") || STACK_COUNT_FIELDS.some((key) => key in record))) {
+    return extractStack(record);
   }
-  if (typeof value === "object") {
-    const rec = value as Record<string, unknown>;
-    const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
-    for (const [key, child] of Object.entries(rec)) {
-      if (RESOURCE_COLLECTION_KEYS.has(key.toLowerCase())) {
-        if (
-          typeof child === "object" &&
-          child !== null &&
-          !Array.isArray(child)
-        ) {
-          out.push(...extractCountMap(child as Record<string, unknown>));
-        } else {
-          out.push(...extractResourcePairs(child, key, depth + 1));
-        }
-      }
-    }
-    if (
-      out.length === 0 &&
-      RESOURCE_COLLECTION_KEYS.has(propertyName.toLowerCase())
-    ) {
-      out.push(...extractCountMap(rec));
-    }
-    return out;
-  }
-  return [];
+  return RESOURCE_COLLECTION_KEYS.has(propertyName.toLowerCase()) ? extractCountMap(record) : [];
 }
 
 const MAX_LIVE_WORLD_PAGES = 8;
@@ -1330,30 +1362,19 @@ function isBeforeOffline(
 
 /**
  * Derives a game-agnostic EconomicCognitionState snapshot from observed
- * countable resource facts in the World Model (both avatar inventory and
- * located container objects). Stale or pre-offline entity facts remain
- * excluded; stale or pre-offline located container objects are kept separately
- * as remembered/unverified (`estimated`) so storage holdings do not disappear
- * between visits or across restarts. Returns undefined when no observed
- * resource counts exist so games without inventory semantics keep reporting
- * `state_not_supplied` honestly. `accessible` is never fabricated from raw
- * observation.
+ * and adapter-reported resource counts. Only the declared self's fresh
+ * holdings establish carried availability. Stale or pre-offline storage
+ * stays in the unverified estimate. Empty scans retain their truncation flag.
  */
 async function deriveLiveEconomicState(
   worldProvider: WorldModelProvider,
   world: WorldIdentity,
   scope: ResourceScope,
   clock: () => number,
+  selfSubject: WorldSelfSubject | undefined,
   offlineSinceMs?: number,
   signal?: AbortSignal
-): Promise<
-  | {
-      readonly state: EconomicCognitionState;
-      readonly retrievedRefs: readonly ResourceRef[];
-      readonly truncated: boolean;
-    }
-  | undefined
-> {
+) {
   const result = await readAllCurrentWorldFacts(
     worldProvider,
     world,
@@ -1366,50 +1387,42 @@ async function deriveLiveEconomicState(
       carried: number;
       freshStorage: number;
       rememberedStorage: number;
-      hasCarried: boolean;
-      hasFreshStorage: boolean;
       refs: ResourceRef[];
-      freshEvidence: EvidenceRef[];
+      carriedEvidence: EvidenceRef[];
+      storageEvidence: EvidenceRef[];
       rememberedEvidence: EvidenceRef[];
     }
   >();
   const retrievedRefs: ResourceRef[] = [];
   for (const item of result.items) {
-    if (item.state.status !== "known") continue;
-    if (item.state.origin !== "observed") continue;
-    if (item.state.value.type !== "json") continue;
+    const { state } = item;
+    if (state.status !== "known" && state.status !== "stale") continue;
+    if (state.origin !== "observed" && state.origin !== "reported") continue;
+    const fact = state.status === "known" ? state.value : state.lastKnown;
+    if (fact.type !== "json") continue;
     const isObject = item.subject.kind === "object";
+    const isSelf = item.subject.kind === selfSubject?.kind &&
+      (isObject ? item.subject.objectId : item.subject.entityId) === selfSubject.id;
+    if (!isSelf && !isObject) continue;
     const payloadRec =
-      typeof item.state.value.value === "object" &&
-      item.state.value.value !== null &&
-      !Array.isArray(item.state.value.value)
-        ? (item.state.value.value as Record<string, unknown>)
+      typeof fact.value === "object" && fact.value !== null && !Array.isArray(fact.value)
+        ? (fact.value as Record<string, unknown>)
         : null;
-    const preOffline = isBeforeOffline(item.state.freshness, offlineSinceMs);
-    const payloadMarksStale =
-      isObject &&
-      (payloadRec?.stale === true || payloadRec?.fromPriorSession === true);
-    const isFreshStatus =
-      item.state.freshness.status === "current" ||
-      item.state.freshness.status === "recent";
-    const isFresh = isFreshStatus && !preOffline && !payloadMarksStale;
-    const isRememberedStorage =
-      isObject &&
-      (item.state.freshness.status === "stale" ||
-        (isFreshStatus && (preOffline || payloadMarksStale)));
+    const payloadMarksStale = payloadRec?.stale === true || payloadRec?.fromPriorSession === true;
+    const freshness = state.status === "known" ? state.freshness : { status: "stale" } as const;
+    const isFreshStatus = freshness.status === "current" || freshness.status === "recent";
+    const isFresh = isFreshStatus && !payloadMarksStale && !isBeforeOffline(freshness, offlineSinceMs);
+    const isRememberedStorage = !isSelf && (freshness.status === "stale" || (isFreshStatus && !isFresh));
     if (!isFresh && !isRememberedStorage) {
       continue;
     }
-    const pairs = extractResourcePairs(
-      item.state.value.value,
-      item.property.name
-    );
+    const pairs = extractResourcePairs(fact.value, item.property.name);
     if (pairs.length === 0) continue;
     retrievedRefs.push(item.ref);
     const refEvidence: EvidenceRef = {
       id: `world:${item.ref.resourceId}`,
       source: item.ref,
-      relation: "observed_at",
+      relation: state.origin === "observed" ? "observed_at" : "supports",
     };
     for (const pair of pairs) {
       let existing = totals.get(pair.resourceId);
@@ -1418,10 +1431,9 @@ async function deriveLiveEconomicState(
           carried: 0,
           freshStorage: 0,
           rememberedStorage: 0,
-          hasCarried: false,
-          hasFreshStorage: false,
           refs: [],
-          freshEvidence: [],
+          carriedEvidence: [],
+          storageEvidence: [],
           rememberedEvidence: [],
         };
         totals.set(pair.resourceId, existing);
@@ -1433,26 +1445,21 @@ async function deriveLiveEconomicState(
         ) {
           existing.rememberedEvidence.push(refEvidence);
         }
-      } else if (isObject) {
+      } else if (!isSelf) {
         existing.freshStorage += pair.count;
-        existing.hasFreshStorage = true;
-        if (!existing.freshEvidence.some((ev) => ev.id === refEvidence.id)) {
-          existing.freshEvidence.push(refEvidence);
+        if (!existing.storageEvidence.some((ev) => ev.id === refEvidence.id)) {
+          existing.storageEvidence.push(refEvidence);
         }
       } else {
         existing.carried += pair.count;
-        existing.hasCarried = true;
-        if (!existing.freshEvidence.some((ev) => ev.id === refEvidence.id)) {
-          existing.freshEvidence.push(refEvidence);
+        if (!existing.carriedEvidence.some((ev) => ev.id === refEvidence.id)) {
+          existing.carriedEvidence.push(refEvidence);
         }
       }
       if (!existing.refs.some((r) => r.resourceId === item.ref.resourceId)) {
         existing.refs.push(item.ref);
       }
     }
-  }
-  if (totals.size === 0) {
-    return undefined;
   }
   const asOf = clock();
   const snapshots: ResourceAssetSnapshot[] = [];
@@ -1462,40 +1469,50 @@ async function deriveLiveEconomicState(
       resourceType: "world.resource",
       resourceId,
     };
-    const hasFresh = entry.freshEvidence.length > 0;
+    const freshEvidence = [...entry.carriedEvidence, ...entry.storageEvidence];
+    const hasCarried = entry.carriedEvidence.length > 0;
     const hasRemembered = entry.rememberedEvidence.length > 0;
     const freshTotal = entry.carried + entry.freshStorage;
-    const allEvidence = [...entry.freshEvidence, ...entry.rememberedEvidence];
+    const allEvidence = [...freshEvidence, ...entry.rememberedEvidence];
     const parts: string[] = [];
-    if (entry.carried > 0 || (entry.hasCarried && !entry.hasFreshStorage && !hasRemembered)) {
+    if (hasCarried) {
       parts.push(`${entry.carried} carried`);
     }
-    if (entry.freshStorage > 0 || (entry.hasFreshStorage && !entry.hasCarried && !hasRemembered)) {
-      parts.push(`${entry.freshStorage} in observed storage`);
+    if (entry.storageEvidence.length > 0) {
+      const hasReports = entry.storageEvidence.some((ref) => ref.relation === "supports");
+      const storage = !hasReports ? "observed storage"
+        : entry.storageEvidence.every((ref) => ref.relation === "supports") ? "reported storage"
+        : "observed and reported storage";
+      parts.push(`${entry.freshStorage} in ${storage}`);
     }
     if (hasRemembered) {
       parts.push(
         `${entry.rememberedStorage} in remembered storage (unverified)`
       );
     }
-    const breakdown =
-      parts.length > 0
-        ? `${resourceId}: ${parts.join(", ")}; reserves/commitments not modeled`
-        : `${resourceId}: 0 observed; reserves/commitments not modeled`;
+    const basis = hasCarried
+      ? "carried baseline assumes 0 reserved and 0 committed; stock targets are assessed separately"
+      : "accessible quantity unknown";
     snapshots.push({
       id: `live-econ-${resourceId}`,
       resource: resourceRef,
-      ...(hasFresh
+      ...(freshEvidence.length > 0
         ? {
             observed: {
               status: "known" as const,
               value: freshTotal,
               unit: "count",
               source: "observed" as const,
-              evidence: entry.freshEvidence,
+              evidence: freshEvidence,
             },
           }
         : {}),
+      ...(hasCarried ? {
+        accessible: { status: "known", value: entry.carried, unit: "count", source: "accessible", evidence: entry.carriedEvidence },
+        // These zeros describe the live accounting baseline, not observed allocations.
+        reserved: { status: "known", value: 0, unit: "count", source: "reserved", evidence: [] },
+        committed: { status: "known", value: 0, unit: "count", source: "committed", evidence: [] },
+      } as const : {}),
       ...(hasRemembered
         ? {
             estimated: {
@@ -1507,7 +1524,7 @@ async function deriveLiveEconomicState(
             },
           }
         : {}),
-      unknownReason: breakdown,
+      unknownReason: `${resourceId}: ${parts.join(", ")}; ${basis}`,
       evidence: allEvidence,
       asOf,
       sourceRefs: entry.refs,

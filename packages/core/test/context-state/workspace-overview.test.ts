@@ -290,6 +290,14 @@ test("parseAssetCounts sums stacks, handles empty/json, and stays undefined on o
   assert.equal(jsonMap.get("rope"), 3);
   assert.equal(jsonMap.get("ration"), 5);
 
+  const containers = parseAssetCounts([
+    { item: "Wire Coil", amount: 3 },
+    { id: "wire-coil", quantity: 1 },
+    { id: "invalid", amount: -1 },
+  ]);
+  assert.deepEqual([...containers ?? []], [["wire_coil", 4]]);
+  assert.deepEqual([...parseAssetCounts({ gear: 7 }) ?? []], [["gear", 7]]);
+
   assert.equal(parseAssetCounts("unavailable"), undefined);
   assert.equal(parseAssetCounts(""), undefined);
 
@@ -441,7 +449,66 @@ test("reconciles declared needs and annotates anchor distances when runtime fact
   );
 });
 
-test("emits factual planning scope note only when active workspace is a multi-milestone project with >=3 unfinished checklist items", () => {
+test("reconciles need budgets with carried and remembered quantities by provenance", () => {
+  const ws = workspaceOf({
+    needs: [
+      { resource: "parts", quantity: 5, note: "reserve" },
+      { resource: "spool", quantity: 3 },
+    ],
+  });
+  const cases = [
+    {
+      label: "remembered alone leaves carried unknown",
+      facts: { storageAssetCounts: new Map([["part", 7]]) },
+      expected: "parts 7 remembered (unverified) / 5 (reserve), spool 0 remembered (unverified) / 3",
+    },
+    {
+      label: "storage covers the remainder but does not establish possession",
+      facts: { assetCounts: new Map([["part", 2]]), storageAssetCounts: new Map([["part", 3]]) },
+      expected: "parts 2 carried + 3 remembered (unverified) / 5 [covered with remembered] (reserve), spool 0/3 [short 3]",
+    },
+    {
+      label: "carried alone meets the budget and remembered storage leaves a residual shortfall",
+      facts: {
+        assetCounts: new Map([["part", 5], ["spool", 1]]),
+        storageAssetCounts: new Map([["part", 8], ["spool", 1]]),
+      },
+      expected: "parts 5 carried + 8 remembered (unverified) / 5 [met carried] (reserve), spool 1 carried + 1 remembered (unverified) / 3 [short 1]",
+    },
+  ];
+  for (const { label, facts, expected } of cases) {
+    const line = renderWorkingContextOverview(ws, undefined, facts)
+      .split("\n").find((entry) => entry.startsWith("Declared needs"));
+    assert.ok(line?.endsWith(expected), `${label}: ${line}`);
+  }
+});
+
+test("shows stage duration at one online minute or two tool-active runs for the selected workspace", () => {
+  const cases = [
+    ["under both thresholds", { stageOnlineMs: 59_999, stageRuns: 1 }, undefined],
+    ["two runs, sub-minute visit", { stageOnlineMs: 59_999, stageRuns: 2 }, "2 runs with tool activity"],
+    ["only runs supplied", { stageRuns: 3 }, "3 runs with tool activity"],
+    ["only time supplied", { stageOnlineMs: 60_000 }, "~1m online"],
+    ["timed visit with zero runs omits 0-run phrase", { stageOnlineMs: 60_000, stageRuns: 0 }, "~1m online"],
+    ["a timed visit with one run", { stageOnlineMs: 121_000, stageRuns: 1 }, "~2m online across 1 run with tool activity"],
+    ["activity belongs to the previous workspace", { stageWorkspaceId: "ws_previous", stageOnlineMs: 121_000, stageRuns: 3 }, undefined],
+  ] as const;
+  for (const [label, facts, expected] of cases) {
+    const line = renderWorkingContextOverview(workspaceOf(), undefined, facts)
+      .split("\n").find((entry) => entry.startsWith("Stage duration fact:"));
+    assert.equal(line, expected && `Stage duration fact: ${expected} in this workspace.`, label);
+  }
+  const switched = renderWorkingContextOverview(workspaceOf({
+    checklist: [{ id: "step", text: "Measure", status: "pending", updatedAt: 1 }],
+    detour: { reason: "survey", startedAt: 1 },
+  }), undefined, {
+    stageWorkspaceId: "ws_previous", stageRuns: 2, activeStageRuns: 2,
+    runsSinceLastProgress: 8, detourOnlineMs: 600_000,
+  });
+  assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
+});
+
+test("reports planning scope for open workspaces with multiple milestones and three unfinished steps", () => {
   const twoOpenMilestones = [
     { id: "ms_1", title: "Phase 1", status: "pending" as const, updatedAt: 1 },
     { id: "ms_2", title: "Phase 2", status: "active" as const, updatedAt: 2 },
@@ -461,7 +528,7 @@ test("emits factual planning scope note only when active workspace is a multi-mi
         milestones: twoOpenMilestones,
         checklist: threeUnfinishedChecklist,
       }),
-      true,
+      "project",
     ],
     [
       "done and dropped checklist items do not count toward the >=3 threshold",
@@ -503,36 +570,54 @@ test("emits factual planning scope note only when active workspace is a multi-mi
       false,
     ],
     [
-      "stage workspace with checklist never emits project scope fact",
+      "an open stage describes its actual scope",
       workspaceOf({
         workspaceId: "ws_stage_1",
         horizon: "stage",
         milestones: twoOpenMilestones,
         checklist: threeUnfinishedChecklist,
       }),
-      false,
+      "stage",
     ],
     [
-      "workspace without horizon stays quiet",
+      "a legacy workspace describes its unspecified horizon",
       workspaceOf({
         workspaceId: "ws_unscoped",
         milestones: twoOpenMilestones,
         checklist: threeUnfinishedChecklist,
       }),
-      false,
+      "unspecified",
     ],
+    ...(["suspended", "closed"] as const).map((lifecycle) => [
+      `${lifecycle} project is not active`,
+      workspaceOf({ lifecycle, horizon: "project", milestones: twoOpenMilestones, checklist: threeUnfinishedChecklist }),
+      false,
+    ] as const),
   ] as const;
 
-  for (const [label, ws, shouldEmit] of cases) {
+  for (const [label, ws, expectedHorizon] of cases) {
     const overview = renderWorkingContextOverview(ws);
-    if (shouldEmit) {
+    if (expectedHorizon === "project") {
       assert.match(overview, /Planning scope fact: active workspace is a multi-milestone project/, label);
       assert.match(overview, /parentWorkspaceId:"ws_proj_big"/, label);
       assert.doesNotMatch(overview, /with no focused stage child/, label);
+    } else if (expectedHorizon !== false) {
+      const line = overview.split("\n").find((entry) => entry.startsWith("Planning scope fact:"));
+      assert.ok(line, label);
+      assert.ok(line.includes(`horizon:"${expectedHorizon}"`), label);
+      assert.match(line, /2 open milestones and 3 unfinished checklist items/, label);
+      assert.match(line, /horizon:"project".*horizon:"stage".*needs.*anchors/, label);
     } else {
       assert.doesNotMatch(overview, /Planning scope fact:/, label);
     }
   }
+  const crowded = workspaceOf({
+    milestones: twoOpenMilestones,
+    checklist: Array.from({ length: 10 }, (_, i) => ({
+      id: `step-${i}`, text: "Measure the reference point. ".repeat(16), status: "pending", updatedAt: 1,
+    })),
+  });
+  assert.match(renderWorkingContextOverview(crowded), /Planning scope fact:.*2 open milestones and 10 unfinished checklist items/);
 });
 
 test("prioritizes unfinished checklist items and milestones over earlier completed ones when exceeding display caps", () => {

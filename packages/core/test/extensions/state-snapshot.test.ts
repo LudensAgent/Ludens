@@ -756,6 +756,7 @@ test("readStateSnapshotWithFacts extracts self position and asset counts without
 });
 
 test("state snapshot collapses consecutive identical last executions and compacts high-precision scalar floats", () => {
+  const unrepresentable = `${"9".repeat(310)}.123`;
   const signal = createStateSnapshotSignal({
     declaration: {
       selfSubject: SELF,
@@ -763,12 +764,14 @@ test("state snapshot collapses consecutive identical last executions and compact
         health: "self.health",
         food: "self.food",
         status: "self.status",
+        held: "self.reading",
       },
     },
     facts: [
       fact(SELF, "self.health", "1.166666030883789"),
       fact(SELF, "self.food", "16.5"),
       fact(SELF, "self.status", "ok=1.2345"),
+      fact(SELF, "self.reading", unrepresentable),
     ],
     executions: [
       { capability: "skill__execute", status: "unknown", startedAt: 900, updatedAt: 930 },
@@ -782,6 +785,7 @@ test("state snapshot collapses consecutive identical last executions and compact
   assert.match(summary, /- health: 1\.17/);
   assert.match(summary, /- food: 16\.5/);
   assert.match(summary, /- status: ok=1\.2345/);
+  assert.ok(summary.includes(`- held: ${unrepresentable}`), "retains readings outside numeric range");
   assert.match(
     summary,
     /- last: skill__execute unknown x3 \(latest observedAt 930\)/
@@ -797,12 +801,14 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     readonly label: string;
     readonly raw: string;
     readonly expected: string;
+    readonly structure?: string;
   }> = [
     {
       label: "coalesces repeated stacks and keeps durability-qualified items and empty suffix",
-      raw: "iron_pickaxe x1 (240/250) [s36], stick x16 [s11], stick x1 [s16], cobblestone x10 [s19], cobblestone x64 [s39], cobblestone x62 [s44], torch x12 [s37] (2 empty, e.g. s30,s33)",
+      raw: "gauge x1 (240/250) [s36], strip x16 [s11], strip x1 [s16], fiber x10 [s19], fiber x64 [s39], fiber x62 [s44], lamp x12 [s37] (2 empty, e.g. s30,s33)",
       expected:
-        "iron_pickaxe x1 (240/250) [s36], stick x17 [s11:16,s16:1], cobblestone x136 [s19:10,s39:64,s44:62], torch x12 [s37] (2 empty, e.g. s30,s33)",
+        "gauge x1 (240/250) [s36], strip x17 [s11:16,s16:1], fiber x136 [s19:10,s39:64,s44:62], lamp x12 [s37] (2 empty, e.g. s30,s33)",
+      structure: "multi-stack items: fiber (3 slots, x136), strip (2 slots, x17)",
     },
     {
       label: "unique stacks stay unchanged",
@@ -837,7 +843,8 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     });
     assert.equal(
       signal?.summary,
-      `Runtime state snapshot (facts only; online: online).\n- inventory: ${tc.expected} (observedAt 1000)`,
+      `Runtime state snapshot (facts only; online: online).\n- inventory: ${tc.expected} (observedAt 1000)` +
+        (tc.structure === undefined ? "" : `\n- inventory_structure: ${tc.structure}`),
       tc.label
     );
   }
@@ -852,4 +859,56 @@ test("inventory slot coalesces duplicate qualifier-free stacks while preserving 
     fields: { inventory: "inventory.slots" },
   });
   assert.equal(runtimeFacts?.assetCounts?.get("cobblestone"), 74);
+});
+
+test("tight inventory reports observed slot occupancy and combined wear for duplicate equipment", () => {
+  const bulk = "fiber x11 [s1:5,s2:3,s3:3]";
+  const worn = "gauge x2 (20/100) [s4], gauge x1 (1/30) [s5]";
+  const longName = "p".repeat(60);
+  const cases = [
+    ["compacted bulk and worn stacks", `${bulk}, ${worn}, gauge x1 (35/100) [s6] (0 empty)`,
+      "multi-stack items: fiber (3 slots, x11) | worn duplicates: gauge x3 (2 slots, combined 41/230 durability)"],
+    ["uncompacted bulk", "fiber x4 [s2], fiber x1 [s8] (1 empty, e.g. s3)",
+      "multi-stack items: fiber (2 slots, x5)"],
+    ["worn copies in one slot", "gauge x2 (0/100) [s3] (2 empty slots)",
+      "worn duplicates: gauge x2 (1 slot, combined 0/200 durability)"],
+    ["one slot repeated", "fiber x5 [s1], fiber x5 [s1] (0 empty)", undefined],
+    ["unqualified, single worn, exactly 35%, and zero maximum", "fiber x5 [s2], gauge x1 (34/100) [s3], gauge x1 (35/100) [s4], gauge x1 (0/0) [s5], fiber x3 (tag) [s6] (0 empty)", undefined],
+    ["invalid compacted breakdown", "fiber x12 [s1:1,s2:2], gauge x0 (3/50) [s3] (0 empty)", undefined],
+    ["no slot quantities in compacted data", "fiber x3 [s1,s2] (1 empty)", undefined],
+    ["unrepresentable durability", `gauge x2 (1/${"9".repeat(310)}) [s1] (1 empty)`, undefined],
+    ["two largest groups and bounded labels",
+      `x x2 [a:1,b:1], ${longName} x4 [c:1,d:1,e:1,f:1], y x3 [g:1,h:1,i:1] (0 empty)`,
+      `multi-stack items: ${"p".repeat(47)}… (4 slots, x4), y (3 slots, x3)`],
+    ["capacity absent", bulk, undefined],
+    ["above tight capacity", `${worn} (3 empty)`, undefined],
+    ["capacity alone", "empty (0 empty)", undefined],
+  ] as const;
+  for (const [label, raw, expected] of cases) {
+    const signal = createStateSnapshotSignal({
+      declaration: DECLARATION,
+      facts: [fact(SELF, "inventory.slots", raw)],
+      executions: [], online: true, now: 2_000,
+    });
+    const line = signal?.summary.split("\n").find((entry) => entry.startsWith("- inventory_structure:"));
+    assert.equal(line, expected && `- inventory_structure: ${expected}`, label);
+  }
+});
+
+test("only observed current or recent inventory supplies carried counts and capacity facts", () => {
+  const cases = [
+    ["current", "observed", true],
+    ["recent", "observed", true],
+    ["unknown", "observed", false],
+    ["historical", "observed", false],
+    ["recent", "reported", false],
+  ] as const;
+  for (const [freshness, origin, usable] of cases) {
+    const entry = fact(SELF, "inventory.slots", "fiber x5 [s1], fiber x6 [s2] (0 empty)");
+    const facts = [{ ...entry, freshness, metadata: { ...entry.metadata, origin } }];
+    const snapshot = createStateSnapshotSignal({ declaration: DECLARATION, facts, executions: [], online: true, now: 2_000 });
+    const runtime = extractWorkspaceRuntimeFacts(facts, DECLARATION);
+    assert.equal(snapshot?.summary.includes("- inventory_structure:"), usable, `${freshness} ${origin}`);
+    assert.equal(runtime?.assetCounts?.get("fiber"), usable ? 11 : undefined, `${freshness} ${origin}`);
+  }
 });
