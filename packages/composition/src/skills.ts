@@ -82,11 +82,20 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "Use `skill__manage` when you choose to turn a repeated multi-step routine into a reusable, persisted derived Skill. Each call executes exactly one operation.",
   "",
   "## Lifecycle",
-  "1. `derive` — create a derived Skill candidate composing existing Skills (readable names like `domain.action` or exact `SkillRef`s). `mutationId` and `expectedRevision` are optional (auto-resolved when omitted).",
-  "2. `validate` — statically validate the candidate (`{ \"ref\": \"my.routine\" }`).",
-  "3. `skill__execute` — run one live trial of the candidate by its `skillId` to obtain an `executionId`.",
-  "4. `record_trial` — record observed trial evidence from that `executionId` (`{ \"ref\": \"my.routine\", \"executionId\": \"exec_...\" }`).",
-  "5. `publish` — publish the validated, trialed candidate as an active release (`{ \"ref\": \"my.routine\" }`).",
+  "1. Use skill__author to derive, revise or merge a candidate and validate its exact revision. For direct authoring use skill__manage derive/revise followed by validate.",
+  "2. Run skill__execute with the candidateRef and inputs matching its compact signature. Wait for the trial execution to finish.",
+  "3. To release it, explicitly call skill__manage with op promote_after_trial and payload {ref, executionId}. Separate record_trial and publish operations are also available.",
+  "",
+  "Use ludens.skill-js for computations, array filtering/sorting, branching, settling waits or a read-only verify post-check. Use ludens.skill-ir for simple declarative compositions.",
+  "Example JS artifact (substitute a discovered read-only dependency with matching contracts):",
+  JSON.stringify({
+    format: "ludens.skill-js", schemaVersion: 1,
+    inputSchema: { type: "object", fields: {} },
+    outputSchema: { type: "object", fields: { count: { type: "number" } } },
+    dependencies: { read: "example.read_values" },
+    code: "const r = await api.call('read', {}); return {count:r.output.values.length};",
+    verify: "const r = await api.call('read', {}); return {ok:r.output.values.length === output.count};",
+  }),
   "",
   "## Parameterized Derived Skills (`inputSchema` + Schema-1 IR)",
   "- `inputContract` / `outputContract` default to `{ \"id\": \"ludens.core/derived\", \"version\": \"1.0.0\" }` when omitted.",
@@ -207,7 +216,7 @@ export function createSkillToolPackage(): ToolPackageInput {
         "skill__author",
       ],
       quickGuide:
-        "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one skill__execute or skill__sequence per turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back with $from step refs and optional when. skill__status cancel result take executionId. To author, revise, merge, or review derived Skills asynchronously without blocking live gameplay (including after learning_opportunity signals or ludens.learning.opportunity wakeups when you choose to abstract a repeated workflow or failure workaround), call skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId? }) — returns immediately and auto-notifies when validated. Use skill__manage for direct single ops (record_trial, publish, inspect, retire); system_tools__read packageId skill-access documentId skill-authoring-guide documents Schema-1 IR. Discover via capability__list and read inputs via resource__read section inputContract.",
+        "skill__execute runs one discovered Skill by readable skill name from capability__list or sk_N plus inputs. Issue at most one skill__execute or skill__sequence per turn. Active executions auto notify on completion so never poll skill__status or schedule wakeups to wait; use skill__queue_next or end turn. skill__sequence runs 1 to 16 ordered steps back to back with $from step refs and optional when. skill__status cancel result take executionId. To author, revise, merge, or review derived Skills asynchronously without blocking live gameplay (including after learning_opportunity signals or ludens.learning.opportunity wakeups when you choose to abstract a repeated workflow or failure workaround), call skill__author({ mode: 'derive' | 'revise' | 'merge' | 'retire_review', intent, targetSkills?, desiredSkillId? }) — returns immediately and auto-notifies when validated. Use skill__manage for direct single ops (promote_after_trial, record_trial, publish, inspect, retire); system_tools__read packageId skill-access documentId skill-authoring-guide documents schema-1 JS and IR. Discover via capability__list and read inputs via resource__read section inputContract.",
       documents: [
         {
           id: SKILL_AUTHORING_GUIDE_DOC_ID,
@@ -222,7 +231,7 @@ export function createSkillToolPackage(): ToolPackageInput {
         sections: [
           {
             id: "workflow",
-            title: "Derived Skill lifecycle and Schema-1 IR format",
+            title: "Derived Skill lifecycle and schema-1 JS and IR formats",
             content: SKILL_AUTHORING_GUIDE_CONTENT,
           },
         ],
@@ -456,7 +465,7 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     resolveSkillName,
     defaultDerivedContract: DERIVED_SKILL_CONTRACT_REF,
     authoringGuideHint:
-      "Read the full IR & parameterized `foreach` example via `system_tools__read({ packageId: 'skill-access', documentId: 'skill-authoring-guide' })`.",
+      "Read the JS verification and parameterized IR `foreach` examples via `system_tools__read({ packageId: 'skill-access', documentId: 'skill-authoring-guide' })`.",
     ...(options.gameVersion === undefined
       ? {}
       : { defaultGameVersion: options.gameVersion }),

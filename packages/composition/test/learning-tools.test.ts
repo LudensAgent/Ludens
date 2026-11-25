@@ -220,15 +220,17 @@ describe("learning tools and delivery", () => {
     assert.equal(delivered.length, 4);
     const signals = learningContextSignals(delivered, () => START);
     assert.equal(signals.length, 4);
-    for (const signal of signals.slice(0, 3)) {
+    for (const [index, signal] of signals.slice(0, 3).entries()) {
+      assert.deepEqual(signal.opportunity, delivered[index]!.opportunity);
+      assert.match(signal.summary, /^\[agent_flagged\] \(.+?\)/);
+      assert.match(signal.summary, /fact \d/);
+      assert.match(signal.summary, /event:e\d/);
+      assert.match(signal.summary, /inspect/);
       assertFactOnly(signal.summary);
       assert.equal(signal.source, "learning_opportunity");
       assert.ok(signal.id.startsWith("learning:"));
     }
-    const count = JSON.parse(signals[3]!.summary) as {
-      additionalOpportunities: number;
-    };
-    assert.equal(count.additionalOpportunities, 1);
+    assert.equal(signals[3]!.summary, "Additional learning opportunities: 1");
     assertFactOnly(signals[3]!.summary);
   });
 

@@ -36,6 +36,7 @@ import { createSessionService } from "@ludens/composition/session-service";
 import { createSessionStateStore } from "@ludens/composition/session-state";
 import {
   aggregateSkillMetrics,
+  extractMaterialSkillRecords,
   createSkillMetricsRecorder,
   type SkillMetricRecord,
 } from "@ludens/composition/skill-metrics";
@@ -281,6 +282,24 @@ describe("SessionDebugConfig skillMetrics validation", () => {
 });
 
 describe("aggregateSkillMetrics pure math and grouping", () => {
+  it("attributes JS material without calls to its derived root", () => {
+    for (const namespace of ["fixture", "ludens.sequence"]) {
+      const material = fakeMaterial({ root: skillRef(namespace, "count"), rootKind: "derived", status: "completed" });
+      const nodes = material.description.nodes.map((node) => node.kind === "base" ? node : {
+        ...node,
+        derived: {
+          kind: "js" as const, artifactId: "count", artifactVersion: "1", jsSchemaVersion: 1 as const,
+          js: { format: "ludens.skill-js" as const, schemaVersion: 1 as const, dependencies: {}, code: "return {};" },
+          outputSchema: { type: "object" as const, fields: {} }, dependencyInputSchemas: {},
+          maxDepth: 1, callSites: 0, maxCalls: 1, maxDurationMs: 1000,
+        },
+      });
+      const records = extractMaterialSkillRecords({ ...material, description: { ...material.description, nodes } });
+      assert.deepEqual(records.map(({ namespace, skillId, kind }) => [namespace, skillId, kind]),
+        [[namespace, "count", "derived"]], namespace);
+    }
+  });
+
   it("computes counts, failureRate, per-Run breakdown, topErrors, and scope/run filtering", () => {
     const records: readonly SkillMetricRecord[] = [
       {

@@ -4270,14 +4270,24 @@ describe("SessionService", () => {
     });
   });
 
-  it("deduplicates unchanged world_ingest assertions and safely handles non-canonical values like -0", async () => {
+  it("deduplicates unchanged world assertions including -0 and attributes reversals to recent skill completions", async () => {
     let emitBatch:
       | ((batch: Parameters<NonNullable<GameAdapterHost["subscribeObservations"]>>[0] extends (b: infer B) => void ? B : never) => void)
       | undefined;
     type Batch = Parameters<NonNullable<GameAdapterHost["subscribeObservations"]>>[0] extends (b: infer B) => void ? B : never;
     let firstBatch: Batch | undefined;
 
+    const { namespace, skillId, version, contentHash } = withContentHash(
+      gridworldBaseDefinitionFor("grid.move_step")
+    );
+    const skill = { namespace, skillId, version, contentHash };
+    const responses: ModelResponse[] = [{
+      finishReason: "tool_calls",
+      toolCalls: [{ id: "probe-move", name: "skill__execute", arguments: { skill, inputs: { target: "east" } } }],
+      metadata: { providerId: "fake", model: "fast-model" },
+    }];
     await fixture({
+      modelFor: () => ({ id: "scripted", async generate() { return responses.shift() ?? stopResponse(); } }) as ModelProvider,
       hostFactory: async ({ module, host }) => {
         const inner = await module.createHost(
           host as import("@ludens/composition/adapter-module").AdapterHostInput
@@ -4302,7 +4312,9 @@ describe("SessionService", () => {
       },
     }).then(async (fx) => {
       try {
-        await createAndStart(fx);
+        await seedProfile(fx);
+        await fx.service.createSession(spec({ driver: { shortActionWaitMs: 1_500 } }));
+        await fx.service.start("session-1");
         assert.ok(emitBatch !== undefined, "expected subscribeObservations listener");
         assert.ok(firstBatch !== undefined, "expected initial gridworld observation batch");
         const baseAssertion = firstBatch.observations.find(
@@ -4423,6 +4435,40 @@ describe("SessionService", () => {
             { type: "json", schemaId: "probe.pos", value: { x: 3, y: 4 } },
           ]
         );
+        const port = await fx.service.driverPort("session-1");
+        assert.ok(port);
+        await port.runtime.run({ trigger: { type: "user_input", content: "move east" } });
+        const completion = port.observer.history().find(event => event.kind === "execution:completed");
+        assert.ok(completion);
+        const { executionId } = completion.payload as { executionId: string };
+        for (const [offset, delay, amount] of [[6, 0, 0], [7, 15_000, 2], [8, 1, 0], [9, 1, 2]] as const) {
+          fx.now.value += delay;
+          const ingested = new Promise<void>(resolve => {
+            const off = port.observer.subscribe(event => {
+              if (event.kind === "observation_ingested") {
+                off();
+                resolve();
+              }
+            });
+          });
+          emitBatch({ ...firstBatch, observations: ["state", "inventory.count"].map((name, index) =>
+            makeAssertion(2 * offset + index, { namespace: "probe", name }, { type: "number", value: amount })
+          ) });
+          await ingested;
+        }
+        await fx.service.flushLearning!("session-1");
+        const snapshot: import("@ludens/composition/learning-signals").LearningHubSnapshot =
+          JSON.parse(await readFile(loPath, "utf8"));
+        for (const property of ["state", "inventory.count"]) {
+          const reverted = snapshot.opportunities.find(entry =>
+            entry.kind === "effect_reverted" && String(entry.facts.property).includes(property)
+          );
+          assert.ok(reverted, property);
+          assert.equal(reverted.facts.reverts, 1);
+          assert.deepEqual(reverted.relatedSkills, [skill]);
+          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "execution" && ref.executionId === executionId));
+          assert.ok(reverted.evidenceRefs.some(ref => ref.type === "world_revision"));
+        }
       } finally {
         await fx.cleanup();
       }

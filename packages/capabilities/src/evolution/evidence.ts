@@ -80,6 +80,7 @@ function readFact(value: unknown): TrialExecutionFact {
       "environmentRevision",
       "errorCode",
       "callStatuses",
+      "verifyPassed",
     ],
     "fact",
   );
@@ -97,6 +98,12 @@ function readFact(value: unknown): TrialExecutionFact {
   ) {
     throw invalidInput("fact.completeness", "is not a supported completeness");
   }
+  if (
+    object.verifyPassed !== undefined &&
+    typeof object.verifyPassed !== "boolean"
+  ) {
+    throw invalidInput("fact.verifyPassed", "must be a boolean");
+  }
   const gameVersion = readPlainObject(object.gameVersion, "fact.gameVersion");
   assertKnownKeys(gameVersion, ["scheme", "value"], "fact.gameVersion");
   const evidenceRefs = readArray(object.evidenceRefs, "fact.evidenceRefs");
@@ -108,6 +115,9 @@ function readFact(value: unknown): TrialExecutionFact {
       readNonEmptyString(entry, `fact.callStatuses[${index}]`),
   );
   return {
+    ...(object.verifyPassed === undefined
+      ? {}
+      : { verifyPassed: object.verifyPassed }),
     executionId: readNonEmptyString(object.executionId, "fact.executionId"),
     root: validateSkillRef(object.root, "fact.root"),
     status: object.status as TrialExecutionFact["status"],
@@ -285,6 +295,15 @@ export function mapTrialEvidence(
     }
     return evidence("inconclusive", fact, ["verify_contract_unavailable"]);
   }
+  if (fact.verifyPassed === false)
+    return evidence("failed", fact, ["verification_failed"]);
+  if (
+    fact.verifyPassed &&
+    verification.requiredOutputKeys.length === 0 &&
+    Object.keys(verification.expectedLiterals).length === 0
+  ) {
+    return evidence("observed", fact, []);
+  }
   if (!isPlainObject(fact.output)) {
     return evidence("failed", fact, ["output_contract_mismatch"]);
   }
@@ -298,7 +317,7 @@ export function mapTrialEvidence(
     }
   }
   const expectedEntries = Object.entries(verification.expectedLiterals);
-  if (expectedEntries.length === 0) {
+  if (expectedEntries.length === 0 && !fact.verifyPassed) {
     return evidence("inconclusive", fact, [
       "identity_bound_expectation_missing",
     ]);

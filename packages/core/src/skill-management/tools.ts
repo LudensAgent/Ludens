@@ -8,6 +8,11 @@
 
 import { randomUUID } from "node:crypto";
 
+import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import { skillRefKey } from "@ludens/capabilities/registry/identity";
+import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
+import { describeSignature } from "@ludens/capabilities/validation/schema-description";
+import type { SkillDefinition } from "@ludens/capabilities/registry";
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   analyzeSkillConflicts,
@@ -63,6 +68,7 @@ export const SKILL_MANAGE_OPERATIONS = [
   "revise",
   "validate",
   "record_trial",
+  "promote_after_trial",
   "record_usage",
   "publish",
   "deprecate",
@@ -302,6 +308,7 @@ async function normalizeDerivedPayload(
   if (def.kind !== "derived") return payload;
 
   const collectedTargets = new Map<string, SkillRef>();
+  let hasJsDependencies = false;
   let execution = def.execution;
   if (
     isPlainRecord(execution) &&
@@ -320,7 +327,30 @@ async function normalizeDerivedPayload(
         // Leave malformed JSON string untouched so L6 validator reports the exact error.
       }
     }
-    if (parsedDoc !== null && parsedDoc.root !== undefined) {
+    if (parsedDoc?.format === "ludens.skill-js") {
+      let dependencies = parsedDoc.dependencies;
+      if (isPlainRecord(dependencies)) {
+        const entries = await Promise.all(
+          Object.entries(dependencies).sort(([a], [b]) => a.localeCompare(b)).map(async ([alias, value]) => {
+            const ref = await resolveSkillRefValue(value, `dependencies.${alias}`, options.resolveSkillName);
+            return [alias, ref] as const;
+          }),
+        );
+        dependencies = Object.fromEntries(entries);
+        for (const [, ref] of entries) {
+          if (isSkillRefObject(ref)) collectedTargets.set(skillRefKey(ref), ref);
+        }
+        hasJsDependencies = true;
+      }
+      const content = canonicalizeJson({
+        ...parsedDoc,
+        ...(dependencies === undefined ? {} : { dependencies }),
+        ...(parsedDoc.inputSchema === undefined && def.inputSchema !== undefined
+          ? { inputSchema: def.inputSchema }
+          : {}),
+      });
+      execution = { ...execution, artifact: { ...execution.artifact, content } };
+    } else if (parsedDoc !== null && parsedDoc.root !== undefined) {
       if (def.inputSchema !== undefined && parsedDoc.inputSchema !== undefined) {
         throw new ExecutionError(
           "invalid_input",
@@ -357,7 +387,7 @@ async function normalizeDerivedPayload(
         ),
       ),
     );
-  } else if (dependencyRefs === undefined && collectedTargets.size > 0) {
+  } else if (dependencyRefs === undefined && (hasJsDependencies || collectedTargets.size > 0)) {
     dependencyRefs = [...collectedTargets.values()];
   }
 
@@ -521,6 +551,18 @@ function mutatedRefOf(value: unknown): SkillRef | undefined {
   return undefined;
 }
 
+function artifactDetails(definition: SkillDefinition) {
+  if (definition.kind !== "derived") return {};
+  const parsed = parseDerivedArtifact(definition.execution.artifact.content);
+  if (!parsed.ok) return {};
+  const doc = parsed.document;
+  return {
+    format: doc.format,
+    hasVerify: doc.format === "ludens.skill-js" && doc.verify !== undefined,
+    ...(doc.inputSchema === undefined ? {} : { inputSignature: describeSignature(doc.inputSchema) }),
+  };
+}
+
 async function runOperation(
   options: SkillManagementToolOptions,
   operation: SkillManageOperation,
@@ -535,7 +577,8 @@ async function runOperation(
         "payload.ref",
         options.resolveSkillName,
       );
-      const profiles = await readSkillBehaviorProfiles(options.reader, {
+      const view = await options.reader.getExact(ref);
+      const profiles = await readSkillBehaviorProfiles({ getExact: async () => view }, {
         refs: [ref],
         ...(payload.declared === undefined
           ? {}
@@ -549,7 +592,7 @@ async function runOperation(
             }),
         ...(limits === undefined ? {} : { limits }),
       });
-      return profiles[0];
+      return { ...profiles[0], ...artifactDetails(view.definition) };
     }
     case "conflict": {
       if (Object.hasOwn(payload, "interactions")) {
@@ -590,8 +633,10 @@ async function runOperation(
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
-      if (ref !== undefined) options.onSkillRefMutated?.(ref, "candidate");
-      return result;
+      if (ref === undefined) return result;
+      options.onSkillRefMutated?.(ref, "candidate");
+      const view = await options.registry.getExact(ref, options.contexts.candidate);
+      return { ...result, ...artifactDetails(view.definition) };
     }
     case "revise": {
       const normalized = await normalizeDerivedPayload(payload, options);
@@ -646,8 +691,10 @@ async function runOperation(
         options.contexts.candidate,
       );
       const ref = mutatedRefOf(result);
-      if (ref !== undefined) options.onSkillRefMutated?.(ref, "candidate");
-      return result;
+      if (ref === undefined) return result;
+      options.onSkillRefMutated?.(ref, "candidate");
+      const view = await options.registry.getExact(ref, options.contexts.candidate);
+      return { ...result, ...artifactDetails(view.definition) };
     }
     case "validate": {
       const ref = await resolveSkillRefValue(
@@ -662,7 +709,7 @@ async function runOperation(
         ref,
         options.contexts.evidence,
       );
-      return recordCandidateValidation(
+      const validation = await recordCandidateValidation(
         options.registry,
         options.validator,
         {
@@ -676,8 +723,10 @@ async function runOperation(
         },
         options.contexts.evidence,
       );
+      return { ...validation, ref };
     }
-    case "record_trial": {
+    case "record_trial":
+    case "promote_after_trial": {
       const ref = await resolveSkillRefValue(
         payload.ref,
         "payload.ref",
@@ -704,10 +753,10 @@ async function runOperation(
         materialStore: options.materialStore,
         resolveOutputContract: options.resolveOutputContract,
       });
-      return recorder.recordTrial(
+      const trial = await recorder.recordTrial(
         {
           ...(payload as unknown as RecordTrialFromExecutionInput),
-          mutationId,
+          mutationId: operation === "promote_after_trial" ? `${mutationId}:trial` : mutationId,
           expectedRevision,
           ref,
           sessionId: trustedSessionId,
@@ -715,6 +764,43 @@ async function runOperation(
         },
         options.contexts.evidence,
       );
+      if (operation === "record_trial") return trial;
+      if (!trial.recorded || trial.outcome !== "observed") {
+        return { promoted: false, trial, reason: "trial_not_observed" };
+      }
+      const candidates = await options.registry.listAuthorized(
+        { namespaces: [ref.namespace], includeCandidates: true },
+        options.contexts.candidate,
+      );
+      const match = candidates.find((item) =>
+        item.skillId === ref.skillId && item.version === ref.version &&
+        item.contentHash === ref.contentHash && item.candidateRevision !== undefined,
+      );
+      if (match?.candidateRevision === undefined) {
+        throw new ExecutionError("invalid_input", "Expected an exact candidate");
+      }
+      const candidate = await options.registry.getCandidate(
+        ref.namespace, ref.skillId, match.candidateRevision, options.contexts.candidate,
+      );
+      if (!candidate.validationRecordIds.length || !trial.recordId || !candidate.trialRecordIds.includes(trial.recordId)) {
+        throw new ExecutionError("invalid_input", "Candidate lacks validation or exact trial evidence");
+      }
+      const publish = await options.registry.publish(
+        {
+          target: {
+            type: "candidate",
+            namespace: ref.namespace,
+            skillId: ref.skillId,
+            candidateRevision: match.candidateRevision,
+          },
+          expectedRevision: await resolveExpectedRevisionForRef(options, {}, ref, options.contexts.candidate),
+          mutationId: `${mutationId}:publish`,
+          ...(payload.policyRef === undefined ? {} : { policyRef: payload.policyRef as string }),
+        },
+        options.contexts.publish,
+      );
+      options.onSkillRefMutated?.(ref, "release");
+      return { promoted: true, trial, publish };
     }
     case "record_usage": {
       const ref = await resolveSkillRefValue(
@@ -921,7 +1007,7 @@ export function createSkillManagementTools(
   const tool: RegisteredTool = {
     name: SKILL_MANAGE_TOOL_NAME,
     description:
-      `Manage derived Skills (one op per call; never chains steps). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> record_trial ({ref, executionId}) -> publish ({ref}). Accepts readable skill names or SkillRef for ref and IR call target; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
+      `Manage derived Skills (one explicit operation per call). Lifecycle: derive/revise -> validate ({ref}) -> skill__execute trial -> promote_after_trial ({ref, executionId}), or record_trial then publish. Accepts readable skill names or SkillRef for refs, IR call targets and JS dependencies; mutationId and expectedRevision auto-resolve when omitted.${guideSuffix} Truncated output returns {truncated, preview}.`,
     parameters: {
       type: "object",
       properties: {

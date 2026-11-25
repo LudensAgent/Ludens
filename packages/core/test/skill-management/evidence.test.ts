@@ -914,3 +914,228 @@ test("a queued material is not recorded as a trial", async () => {
     reason: "execution_not_terminal",
   });
 });
+
+test("trial evidence uses only root JS verification and ignores child verifiers", async () => {
+  const cases = [
+    {
+      label: "root verifier passed",
+      hasVerify: true,
+      validations: [
+        {
+          valid: true,
+          summary: "root ok",
+          evidence: [
+            { kind: "skill_js_verify", ref: `js-verify:${EXECUTION}:root`, observedAt: 1500 },
+          ],
+        },
+      ],
+      expected: "observed",
+    },
+    {
+      label: "root verifier failed",
+      hasVerify: true,
+      validations: [
+        {
+          valid: false,
+          summary: "root fail",
+          evidence: [
+            { kind: "skill_js_verify", ref: `js-verify:${EXECUTION}:root`, observedAt: 1500 },
+          ],
+        },
+      ],
+      expected: "failed",
+    },
+    {
+      label: "child verifier cannot certify root without verifier",
+      hasVerify: false,
+      validations: [
+        {
+          valid: true,
+          summary: "child ok",
+          evidence: [
+            { kind: "skill_js_verify", ref: `js-verify:${EXECUTION}:root/code#1`, observedAt: 1500 },
+          ],
+        },
+      ],
+      expected: "inconclusive",
+    },
+  ] as const;
+
+  for (const item of cases) {
+    const registry = createSkillRegistry({ store: createMemoryRegistryStore() });
+    await registry.open();
+    await registry.registerBase(
+      {
+        definition: baseDefinition,
+        providerRegistrationRevision: IMPLEMENTATION.providerRegistrationRevision,
+        contract: { id: "fixture.move.exec", version: "1" },
+        implementation: {
+          implementationId: IMPLEMENTATION.implementationId,
+          implementationVersion: IMPLEMENTATION.implementationVersion,
+          bindingKey: IMPLEMENTATION.bindingKey,
+        },
+        mutationId: `m-base-${item.label}`,
+        expectedRevision: 0,
+      },
+      context,
+    );
+    const jsDoc = {
+      format: "ludens.skill-js" as const,
+      schemaVersion: 1 as const,
+      dependencies: { dep: REF },
+      outputSchema: MOVE_SCHEMA,
+      code: "await api.call('dep', {}); return { moved: true };",
+      ...(item.hasVerify ? { verify: "return { ok: output.moved };" } : {}),
+    };
+    const candidate = await registry.createCandidate(
+      {
+        definition: {
+          kind: "derived",
+          namespace: "fixture.game",
+          skillId: "js_verify_test",
+          version: "1.0.0",
+          gameVersionRequirement: baseDefinition.gameVersionRequirement,
+          description: "JS verification provenance test.",
+          inputContract: { id: "fixture.move.input", version: "1" },
+          outputContract: { id: "fixture.move.output", version: "1" },
+          execution: {
+            type: "derived",
+            artifact: {
+              id: "fixture.js.verify",
+              version: "1",
+              content: JSON.stringify(jsDoc),
+            },
+          },
+          dependencyRefs: [REF],
+          lineage: { relation: "derived-from", sources: [REF] },
+        },
+        changeSummary: item.label,
+        mutationId: `m-cand-${item.label}`,
+        expectedRevision: 0,
+      },
+      context,
+    );
+    const body = {
+      format: "ludens.fixed-execution" as const,
+      schemaVersion: 1 as const,
+      root: candidate.ref,
+      closureFingerprint: `sha256:${"c".repeat(64)}`,
+      order: [candidate.ref, REF],
+      nodes: [
+        {
+          ref: candidate.ref,
+          kind: "derived" as const,
+          gameVersionRequirement: baseDefinition.gameVersionRequirement,
+          versionMatch: { status: "compatible" as const },
+          derived: {
+            kind: "js" as const,
+            artifactId: "fixture.js.verify",
+            artifactVersion: "1",
+            jsSchemaVersion: 1 as const,
+            js: jsDoc,
+            outputSchema: MOVE_SCHEMA,
+            dependencyInputSchemas: { dep: { type: "object" as const, fields: {} } },
+            maxDepth: 1,
+            callSites: 1,
+            maxCalls: 2,
+            maxDurationMs: 10_000,
+          },
+        },
+        {
+          ref: REF,
+          kind: "base" as const,
+          gameVersionRequirement: baseDefinition.gameVersionRequirement,
+          versionMatch: { status: "compatible" as const },
+          base: {
+            registrationId: IMPLEMENTATION.registrationId,
+            providerId: "provider-1",
+            providerRegistrationRevision: IMPLEMENTATION.providerRegistrationRevision,
+            contract: { id: "fixture.move.exec", version: "1" },
+            implementation: {
+              bindingKey: IMPLEMENTATION.bindingKey,
+              implementationId: IMPLEMENTATION.implementationId,
+              implementationVersion: IMPLEMENTATION.implementationVersion,
+            },
+            bindingAvailability: "available" as const,
+          },
+        },
+      ],
+      edges: [{ from: candidate.ref, to: REF }],
+      inputs: {},
+      environment: {
+        actualGameVersion: { scheme: "fixture-build", value: "r1" },
+        environmentRevision: "env-r1",
+        allowedNamespaces: ["fixture.game"],
+      },
+      authorization: {
+        grantRef: "grant-1",
+        requiredNamespaces: ["fixture.game"],
+        allowedNamespaces: ["fixture.game"],
+      },
+      budget: {
+        request: {
+          closureNodes: 2,
+          maxDepth: 1,
+          maxCalls: 2,
+          maxLoopIterations: 0,
+          runtimeEnforcementRequired: true,
+        },
+        granted: {
+          budgetRef: "budget-1",
+          maxClosureNodes: 10,
+          maxDepth: 4,
+          maxCalls: 8,
+          maxLoopIterations: 8,
+        },
+      },
+      validator: { validatorId: "validator.test", validatorVersion: "1" },
+    };
+    const description: FixedExecutionDescription = {
+      ...body,
+      fingerprint: computeFixedDescriptionFingerprint(body),
+    };
+    const store = createInMemoryExecutionMaterialStore();
+    const material = createExecutionMaterial({
+      materialRef: `material-js-${item.label}`,
+      sessionId: SESSION,
+      origin: { sessionId: SESSION, turnId: "t1", runId: "r1", toolCallId: "c1" },
+      description,
+      binding: BINDING,
+      environment: {
+        adapterId: "adapter.fixture",
+        gameVersion: { scheme: "fixture-build", value: "r1" },
+        environmentRevision: "env-r1",
+      },
+      clock: () => 1_000,
+    });
+    await store.create(material);
+    await store.update(
+      {
+        ...material,
+        executionId: EXECUTION,
+        version: 1,
+        report: completedReport(material, {
+          executionId: EXECUTION,
+          domainValidations: item.validations,
+        }),
+      },
+      0,
+    );
+    const recorder = createSkillEvidenceRecorder({
+      registry,
+      materialStore: store,
+      resolveOutputContract: async () => MOVE_SCHEMA,
+    });
+    const trial = await recorder.recordTrial(
+      {
+        executionId: EXECUTION,
+        sessionId: SESSION,
+        ref: candidate.ref,
+        mutationId: `verify-${item.label}`,
+        expectedRevision: 1,
+      },
+      context,
+    );
+    assert.equal(trial.recorded && trial.outcome, item.expected, item.label);
+  }
+});

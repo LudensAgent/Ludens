@@ -89,6 +89,7 @@ test("fixed-description admission rejects unsupported or inconsistent input", ()
     FixedExecutionDescription["nodes"][number],
     { kind: "derived" }
   >;
+  if (derivedNode.derived.kind === "js") throw Error("Expected IR fixture");
   const unknownRef = {
     namespace: "example.game",
     skillId: "absent",

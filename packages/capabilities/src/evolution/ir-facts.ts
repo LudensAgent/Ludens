@@ -3,7 +3,8 @@
  */
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import { parseDerivedArtifact } from "@ludens/capabilities/js/parser";
+import { inspectJsBodies } from "@ludens/capabilities/js/validator";
 import type { SkillIrNode } from "@ludens/capabilities/ir/types";
 import type { SkillDefinition } from "@ludens/capabilities/registry";
 import { skillRefKey } from "@ludens/capabilities/registry/identity";
@@ -60,15 +61,37 @@ export function collectSkillCallTargets(
   }
 }
 
-export function irFactsOfDefinition(
+export function derivedFactsOfDefinition(
   definition: SkillDefinition,
 ): EvolutionIrFacts | null {
   if (definition.kind !== "derived") {
     return null;
   }
-  const parsed = parseSkillIr(definition.execution.artifact.content);
-  if (!parsed.ok) {
-    return null;
+  const content = definition.execution.artifact.content;
+  const parsed = parseDerivedArtifact(content);
+  if (!parsed.ok) return null;
+  if (!("nodeCount" in parsed)) {
+    const doc = parsed.document;
+    try {
+      const { nodeCount, maxDepth, callSites } = inspectJsBodies(doc);
+      return {
+        summary: {
+          format: doc.format,
+          schemaVersion: doc.schemaVersion,
+          nodeCount,
+          maxDepth,
+          callSites,
+          callTargets: Object.values(doc.dependencies),
+        },
+        outputKeys:
+          doc.outputSchema?.type === "object"
+            ? Object.keys(doc.outputSchema.fields).sort()
+            : [],
+        literalOutputs: {},
+      };
+    } catch {
+      return null;
+    }
   }
   const callTargets: SkillRef[] = [];
   collectSkillCallTargets(parsed.document.root, callTargets, new Set());
@@ -92,6 +115,8 @@ export function irFactsOfDefinition(
   };
 }
 
+
+export const irFactsOfDefinition = derivedFactsOfDefinition;
 
 /** Root output keys from a derived Skill's exact IR, or null for base Skills. */
 export function irOutputKeysOfDefinition(

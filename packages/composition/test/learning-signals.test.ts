@@ -275,6 +275,31 @@ describe("learning signal hub", () => {
     assert.equal(third[0]!.opportunity.deliveryCount, 3);
   });
 
+  it("reserves hourly deliveries for learning after diagnostic bursts across restore", async () => {
+    const store = createInMemoryLearningOpportunityStore();
+    await store.save("budget", {
+      version: 1, online: true, onlineMs: 0, deliveries: [0], opportunities: [], detectors: {},
+    });
+    const create = () => {
+      const hub = createLearningSignalHub({ store, clock: () => START, limits: limits({ quotaPerHour: 6 }) });
+      hub.registerDetector(emittingDetector("budget", (data, at) => [
+        signal({ key: String(data), kind: String(data).split("/")[0] as LearningSignalKind, at }),
+      ]));
+      return hub;
+    };
+    let hub = create();
+    for (const [key, expected] of [
+      ["recurring_failure/1", 1], ["skill_underperforming/2", 1], ["recurring_failure/3", 0],
+      ["skill_underperforming/4", 0], ["effect_reverted/5", 1], ["skill_thrash/6", 1],
+      ["repeated_success_sequence/7", 1], ["effect_reverted/8", 0],
+    ] as const) {
+      await hub.observe("budget", fact(START, key));
+      const delivered = await hub.drainPassive("budget", START);
+      assert.deepEqual(delivered.map(entry => entry.opportunity.key), expected ? [key] : [], key);
+      hub = create();
+    }
+  });
+
   it("caps passive deliveries per online hour but exempts severe opportunities", async () => {
     const hub = createLearningSignalHub({
       clock: () => START,
@@ -285,7 +310,7 @@ describe("learning signal hub", () => {
         if (typeof data === "object" && data !== null) {
           return data as LearningSignal[];
         }
-        return [signal({ key: `quota:${String(data)}`, at })];
+        return [signal({ key: `quota:${String(data)}`, kind: "effect_reverted", at })];
       })
     );
 
@@ -1662,7 +1687,7 @@ describe("learning signal hub", () => {
   it("counts escalated recurring failures against the quota", async () => {
     const hub = createLearningSignalHub({
       clock: () => START,
-      limits: limits({ quotaPerHour: 2, batchMax: 2 }),
+      limits: limits({ quotaPerHour: 4, batchMax: 2 }),
     });
     hub.registerDetector(
       emittingDetector("echo", (data, at) => [

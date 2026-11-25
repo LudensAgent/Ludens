@@ -10,6 +10,7 @@
  * added by L4-C; the admission and state model are shared.
  */
 
+import { runSkillJs, type JsRunnerOptions } from "@ludens/execution/js-runner";
 import { createHash } from "node:crypto";
 
 import type {
@@ -48,6 +49,8 @@ import {
   EXECUTION_MATERIAL_FORMAT,
   EXECUTION_MATERIAL_SCHEMA_VERSION,
   INTERPRETER_VERSION,
+  JS_INTERPRETER_VERSION,
+  SUPPORTED_INTERPRETER_VERSIONS,
 } from "@ludens/execution/contracts";
 import type { AdmissionResult } from "@ludens/execution/admission";
 import {
@@ -202,6 +205,7 @@ function resultPageEnd(
 }
 
 export interface SkillExecutionRuntimeOptions {
+  readonly js?: JsRunnerOptions;
   readonly store: ExecutionMaterialStore;
   readonly clock?: () => number;
 }
@@ -227,13 +231,21 @@ export function createExecutionMaterial(
   input: ExecutionMaterialDraft,
 ): ExecutionMaterial {
   verifyFixedDescription(input.description);
+  const root = input.description.nodes.find((node) =>
+    sameSkillRef(node.ref, input.description.root),
+  );
+  const interpreterVersion =
+    input.interpreterVersion ??
+    (root?.kind === "derived" && root.derived.kind === "js"
+      ? JS_INTERPRETER_VERSION
+      : INTERPRETER_VERSION);
   const now = input.clock?.() ?? Date.now();
   const report: ExecutionReport = {
     executionId: "",
     materialRef: input.materialRef,
     root: input.description.root,
     descriptionFingerprint: input.description.fingerprint,
-    interpreterVersion: input.interpreterVersion ?? INTERPRETER_VERSION,
+    interpreterVersion,
     startedAt: now,
     status: "queued",
     calls: [],
@@ -262,7 +274,7 @@ export function createExecutionMaterial(
     descriptionFingerprint: input.description.fingerprint,
     binding: input.binding,
     environment: input.environment,
-    interpreterVersion: input.interpreterVersion ?? INTERPRETER_VERSION,
+    interpreterVersion,
     expectedEffects: [...(input.expectedEffects ?? [])],
     program: {
       phase: "admitted",
@@ -395,7 +407,7 @@ function remainingPathsForPending(
   const rootNode = material.description.nodes.find((node) =>
     sameSkillRef(node.ref, material.description.root),
   );
-  if (rootNode?.kind !== "derived") {
+  if (rootNode?.kind !== "derived" || rootNode.derived.kind === "js") {
     return [];
   }
   return remainingUntriedPaths(
@@ -405,7 +417,7 @@ function remainingPathsForPending(
       const target = material.description.nodes.find((node) =>
         sameSkillRef(node.ref, callNode.target),
       );
-      return target?.kind === "derived" ? target.derived.ir : null;
+      return target?.kind === "derived" && target.derived.kind !== "js" ? target.derived.ir : null;
     },
   );
 }
@@ -613,8 +625,65 @@ function verifiedOutcomeDetail(
     : boundedText(parts.join(" | "), limit);
 }
 
+function hasJsExecutionActivity(material: ExecutionMaterial): boolean {
+  const isJsPath = (path: string | undefined): boolean =>
+    path !== undefined && (path.includes("/code#") || path.includes("/verify#"));
+  return (
+    material.program.programCounter.some(isJsPath) ||
+    Object.keys(material.program.calls).some(isJsPath) ||
+    material.report.calls.some((call) => isJsPath(call.path)) ||
+    isJsPath(material.program.pendingOperation?.path)
+  );
+}
+
+function buildJsInterruptedSummary(
+  material: ExecutionMaterial,
+  executionId: string,
+): string | undefined {
+  const root = material.description.nodes.find((node) =>
+    sameSkillRef(node.ref, material.description.root),
+  );
+  const rootIsJs = root?.kind === "derived" && root.derived.kind === "js";
+  const jsNodes = material.description.nodes.filter(
+    (
+      node,
+    ): node is Extract<FixedExecutionNode, { kind: "derived" }> & {
+      readonly derived: Extract<
+        Extract<FixedExecutionNode, { kind: "derived" }>["derived"],
+        { kind: "js" }
+      >;
+    } => node.kind === "derived" && node.derived.kind === "js",
+  );
+  if (!rootIsJs && (jsNodes.length === 0 || !hasJsExecutionActivity(material))) {
+    return undefined;
+  }
+  const hasVerify = rootIsJs
+    ? root.derived.js.verify !== undefined
+    : jsNodes.some((node) => node.derived.js.verify !== undefined);
+  const label = rootIsJs
+    ? `JS skill ${root.ref.skillId}`
+    : `Skill ${material.description.root.skillId} (active nested JS skill)`;
+  const calls = material.report.calls;
+  const entries = calls
+    .slice(0, 8)
+    .map((call) => `${call.ref.skillId}: ${call.status}`);
+  if (calls.length > 8) entries.push(`${calls.length - 8} more`);
+  const pending = material.program.pendingOperation;
+  const pendingRef =
+    pending?.ref ?? calls.find((call) => call.path === pending?.path)?.ref;
+  return [
+    `${label} (${executionId}) was interrupted by runtime restart and was NOT replayed.`,
+    `Recorded calls before interruption: ${calls.length}${entries.length ? " (" + entries.join("; ") + ")" : ""}.`,
+    pending?.status === "dispatching"
+      ? `Pending operation ${pending.operationId} (${pendingRef?.skillId ?? "unknown skill"}) remains unconfirmed by adapter.`
+      : "No unconfirmed pending operation.",
+    `Remaining JS code${hasVerify ? " and post-verify" : ""} did not finish; re-observe current state before deciding next step.`,
+  ].join(" ");
+}
+
 function summaryFor(material: ExecutionMaterial): string {
   const report = material.report;
+  if (report.error?.code === "js_interrupted_on_restart") return report.error.message;
   if (report.status === "completed") {
     const detail = verifiedOutcomeDetail(material);
     return detail.length === 0
@@ -1111,6 +1180,7 @@ export function createSkillExecutionRuntime(
     } catch {
       return null;
     }
+    if (rootNode?.kind === "derived" && rootNode.derived.kind === "js") return { kind: "resume", material: next };
     return {
       kind: "outcome",
       outcome: {
@@ -1130,6 +1200,7 @@ export function createSkillExecutionRuntime(
       readonly error?: { code: string; message: string };
       readonly stopReason?: string;
       readonly output?: unknown;
+      readonly jsLogs?: readonly string[];
       readonly budget: ExecutionMaterial["budget"];
       readonly completeness: ExecutionMaterial["report"]["completeness"];
       readonly untriedPaths?: readonly string[];
@@ -1149,6 +1220,7 @@ export function createSkillExecutionRuntime(
       report: {
         ...material.report,
         endedAt: clock(),
+        ...(outcome.jsLogs?.length ? {jsLogs: outcome.jsLogs} : {}),
         status: outcome.status,
         ...(outcome.stopReason === undefined
           ? {}
@@ -1235,6 +1307,7 @@ export function createSkillExecutionRuntime(
     admission: AdmissionResult,
     input: SkillExecutionStartInput,
     signal: AbortSignal,
+    readOnly = false,
   ): Promise<BaseOperationResult> => {
     // Admission fails closed unless every base node has an exact binding.
     const implementation = admission.implementations.get(
@@ -1265,6 +1338,19 @@ export function createSkillExecutionRuntime(
       implementation.declareEffects === undefined
         ? []
         : implementation.declareEffects(inputs);
+    if (
+      readOnly &&
+      (implementation.readOnly !== true || declaredEffects.length > 0)
+    ) {
+      return {
+        outcome: {
+          status: "failed",
+          code: "verify_write_denied",
+          message: "verify phase permits only read-only zero-effect calls",
+        },
+        budget: record.material.budget,
+      };
+    }
     const operationId = operationIdFor(record.executionId, path);
     // A persisted `prepared` checkpoint means the operation was reserved and
     // counted but never invoked. The retry keeps its persisted call charge
@@ -1938,6 +2024,7 @@ export function createSkillExecutionRuntime(
     signal: AbortSignal,
   ): Promise<void> => {
     const granted = record.material.description.budget.granted;
+    const jsLogs = [...(record.material.report.jsLogs ?? [])];
     const accountCallAndDepth = async (depth: number): Promise<void> => {
       const next = observeDepth(
         accountCall(record.material.budget, granted),
@@ -1953,10 +2040,7 @@ export function createSkillExecutionRuntime(
     const hooks: InterpreterHooks = {
       accountCall: accountCallAndDepth,
       async accountLoopIteration() {
-        const next = accountLoopIteration(
-          record.material.budget,
-          granted,
-        );
+        const next = accountLoopIteration(record.material.budget, granted);
         await mutate(record, (current) => ({
           ...current,
           budget: next,
@@ -1967,9 +2051,9 @@ export function createSkillExecutionRuntime(
         return record.material.program.calls[path];
       },
       loopIterationCompleted(path) {
-        return (
-          record.material.program.completedLoopIterations ?? []
-        ).includes(path);
+        return (record.material.program.completedLoopIterations ?? []).includes(
+          path,
+        );
       },
       async recordLoopIteration(path) {
         await mutate(record, (current) => {
@@ -2014,17 +2098,11 @@ export function createSkillExecutionRuntime(
         );
       },
       checkCancelled() {
-        if (
-          signal.aborted ||
-          record.material.program.cancellationRequested
-        ) {
-          throw executionFailure(
-            "cancelled",
-            "execution was cancelled",
-          );
+        if (signal.aborted || record.material.program.cancellationRequested) {
+          throw executionFailure("cancelled", "execution was cancelled");
         }
       },
-      async callBase(request, node) {
+      async callBase(request, node, nestedSignal = signal, readOnly = false) {
         // The interpreter checks completed/terminal memo first. Accounting
         // happens inside runBaseOperation once dispatch is certain.
         const result = await runBaseOperation(
@@ -2037,28 +2115,102 @@ export function createSkillExecutionRuntime(
           true,
           admission,
           input,
-          signal,
+          nestedSignal,
+          readOnly,
         );
+        if (
+          nestedSignal !== signal &&
+          result.callOutput?.effectsKnown === false
+        )
+          return {
+            status: "unknown",
+            code: "effect_boundary_unknown",
+            message: result.callOutput.summary,
+          };
         return result.outcome;
+      },
+      callJsDerived(request, node) {
+        return runSkillJs({
+          request,
+          node,
+          hooks,
+          admission,
+          executionId: record.executionId,
+          clock,
+          signal,
+          maxDepth: granted.maxDepth,
+          hasCallBudget: () => record.material.budget.calls < granted.maxCalls,
+          options: {
+            ...options.js,
+            onLog(message) {
+              if (jsLogs.length >= 32) return;
+              jsLogs.push(message);
+              options.js?.onLog?.(message);
+            },
+          },
+          recordValidation: (validation) =>
+            mutate(record, (current) => ({
+              ...current,
+              report: {
+                ...current.report,
+                domainValidations: [
+                  ...current.report.domainValidations,
+                  validation,
+                ],
+              },
+            })),
+        });
       },
       async recordDerivedCall(request, outcome) {
         await recordDerivedCall(record, request, outcome);
       },
     };
 
-    const result = await interpretSkillIr(
-      { nodes: admission.nodes, hooks },
-      rootNode.derived.ir,
-      descriptionInputs(record),
-      "root",
-      0,
-    );
-    const outcome = result.outcome;
+    const result =
+      rootNode.derived.kind === "js"
+        ? {
+            outcome: await hooks.callJsDerived!(
+              {
+                ref: rootNode.ref,
+                path: "root",
+                callId: "root",
+                inputs: descriptionInputs(record),
+                depth: 0,
+              },
+              rootNode,
+            ),
+            untriedPaths: [],
+          }
+        : await interpretSkillIr(
+            { nodes: admission.nodes, hooks },
+            rootNode.derived.ir,
+            descriptionInputs(record),
+            "root",
+            0,
+          );
     const boundary = effectBoundaryUnknown(record.material);
+    const pendingDispatch = record.material.program.pendingOperation?.status === "dispatching";
+    const outcome: NodeOutcome =
+      (result.outcome.status === "cancelled" ||
+        result.outcome.status === "failed") &&
+      (boundary || pendingDispatch) &&
+      record.material.description.nodes.some(
+        (node) => node.kind === "derived" && node.derived.kind === "js",
+      )
+        ? {
+            status: "unknown",
+            code: "effect_boundary_unknown",
+            message:
+              result.outcome.status === "cancelled"
+                ? "Cancellation left an Adapter operation unconfirmed."
+                : `JS interruption (${result.outcome.code}) left an Adapter operation unconfirmed.`,
+          }
+        : result.outcome;
     if (outcome.status === "completed") {
       await finish(record, {
         status: "completed",
         summary: "derived Skill execution completed.",
+        jsLogs,
         output: outcome.output,
         ...(boundary
           ? { stopReason: "effect_boundary_unknown" }
@@ -2078,12 +2230,18 @@ export function createSkillExecutionRuntime(
       return;
     }
     const status = outcome.status;
-    const completeness = failureCompleteness(record.material, status);
+    const completeness = pendingDispatch
+      ? "unknown"
+      : outcome.code === "verify_failed" && !boundary
+        ? "complete"
+        : failureCompleteness(record.material, status);
     await finish(record, {
       status,
       summary: outcome.message,
       error: { code: outcome.code, message: outcome.message },
-      stopReason: status,
+      stopReason: outcome.code === "verify_failed" ? outcome.code : status,
+      jsLogs,
+      ...(rootNode.derived.kind === "js" ? { output: outcome.output } : {}),
       budget: record.material.budget,
       completeness,
       untriedPaths: result.untriedPaths,
@@ -2256,6 +2414,64 @@ export function createSkillExecutionRuntime(
         summary: summaryFor(material),
       };
     }
+    const interrupted = buildJsInterruptedSummary(material, input.executionId);
+    if (
+      interrupted &&
+      (material.program.phase === "running" ||
+        material.program.programCounter.length ||
+        Object.keys(material.program.calls).length ||
+        material.report.stopReason === "js_interrupted_on_restart" ||
+        material.program.pendingOperation !== undefined)
+    ) {
+      if (
+        material.report.error?.message !== interrupted ||
+        material.report.stopReason !== "js_interrupted_on_restart"
+      ) {
+        const now = Math.max(material.updatedAt, clock());
+        try {
+          await store.update(
+            {
+              ...material,
+              executionId: input.executionId,
+              version: material.version + 1,
+              updatedAt: now,
+              program: { ...material.program, phase: "unknown" },
+              report: {
+                ...material.report,
+                executionId: input.executionId,
+                status: "unknown",
+                completeness: "unknown",
+                stopReason: "js_interrupted_on_restart",
+                endedAt: now,
+                error: {
+                  code: "js_interrupted_on_restart",
+                  message: interrupted,
+                },
+              },
+            },
+            material.version,
+          );
+        } catch (error) {
+          return {
+            kind: "rejected",
+            executionId: input.executionId,
+            code: isSkillExecutionError(error)
+              ? error.code
+              : "persistence_failure",
+            reason:
+              error instanceof Error
+                ? error.message
+                : "Could not persist the interrupted JS execution",
+          };
+        }
+      }
+      return {
+        kind: "accepted",
+        executionId: input.executionId,
+        status: "unknown",
+        summary: interrupted,
+      };
+    }
     if (
       material.report.status === "unknown" ||
       material.program.pendingOperation?.status === "dispatching"
@@ -2306,7 +2522,7 @@ export function createSkillExecutionRuntime(
       };
     }
 
-    if (material.interpreterVersion !== INTERPRETER_VERSION) {
+    if (!SUPPORTED_INTERPRETER_VERSIONS.some(version => version === material.interpreterVersion)) {
       return {
         kind: "rejected",
         executionId: input.executionId,
@@ -2382,6 +2598,7 @@ export function createSkillExecutionRuntime(
       };
     }
 
+    startedInInstance.add(input.executionId);
     record.task = runRecord(record, admission, rootNode, input, controller.signal)
       .finally(() => {
         if (signal !== undefined) {
@@ -2423,8 +2640,7 @@ export function createSkillExecutionRuntime(
         summary: `Skill execution ${input.executionId} is already running.`,
       };
     }
-    const run = startInternal(input, signal);
-    startedInInstance.add(input.executionId);
+    const run = startInternal(input, signal ?? input.signal);
     starting.set(input.executionId, run);
     try {
       return await run;
@@ -2451,6 +2667,15 @@ export function createSkillExecutionRuntime(
       !startedInInstance.has(executionId) &&
       material.report.status === "running"
     ) {
+      const summary = buildJsInterruptedSummary(material, executionId);
+      if (summary)
+        return {
+          ...statusRecord(material),
+          status: "unknown",
+          summary,
+          completeness: "unknown",
+          error: { code: "js_interrupted_on_restart", message: summary },
+        };
       // A persisted material still marked running that was never started in
       // this runtime instance was orphaned by a process restart or crash.
       // Reporting it as "running" would permanently deadlock P6 recovery and

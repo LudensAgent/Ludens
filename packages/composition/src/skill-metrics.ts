@@ -282,7 +282,7 @@ function resolveRootTarget(material: ExecutionMaterial): {
       node.ref.version === root.version &&
       node.ref.contentHash === root.contentHash
   );
-  if (root.namespace === "ludens.sequence" && rootNode?.kind === "derived") {
+  if (root.namespace === "ludens.sequence" && rootNode?.kind === "derived" && rootNode.derived.kind !== "js") {
     const firstTarget = firstIrCallTarget(rootNode.derived.ir.root);
     if (firstTarget !== undefined) {
       const targetNode = material.description.nodes.find(

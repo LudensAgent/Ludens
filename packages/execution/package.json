@@ -12,6 +12,7 @@
     "./runtime": "./src/runtime.ts",
     "./budget": "./src/budget.ts",
     "./feedback": "./src/feedback.ts",
+    "./js-runner": "./src/js-runner.ts",
     "./interpreter": "./src/interpreter.ts",
     "./admission": "./src/admission.ts",
     "./description": "./src/description.ts",
