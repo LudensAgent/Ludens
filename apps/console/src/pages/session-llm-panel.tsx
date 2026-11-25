@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { LlmTraceSummaryView } from "@ludens/control-plane/api-types";
+import type {
+  LlmTraceSummaryView,
+  SessionStateView,
+} from "@ludens/control-plane/api-types";
 import { useResource } from "@ludens/console/api/use-resource";
-import { AreaSparkline } from "@ludens/console/charts";
+import { AreaSparkline, InteractiveAreaChart } from "@ludens/console/charts";
 import { useConsole } from "@ludens/console/console-context";
 import { formatJsonSafe, formatTime, shortTime } from "@ludens/console/format";
 import { IconArrowUpRight, IconRefresh, IconSparkles } from "@ludens/console/icons";
 import {
   formatDuration,
   statusTone,
+  stehSummary,
   tokenSummary,
 } from "@ludens/console/pages/session-selectors";
 import type { SessionLiveModel } from "@ludens/console/stream/session-model";
@@ -341,11 +345,15 @@ export function SessionLlmPanel({
   sessionKey,
   runId,
   maxTokensPerHour,
+  executions,
+  state,
 }: {
   readonly live: SessionLiveModel;
   readonly sessionKey: string;
   readonly runId?: string;
   readonly maxTokensPerHour?: number | null;
+  readonly executions?: readonly { readonly startedAt?: number }[];
+  readonly state?: SessionStateView;
 }) {
   const { api } = useConsole();
   const [subView, setSubView] = useState<"traces" | "live">("traces");
@@ -356,7 +364,7 @@ export function SessionLlmPanel({
   const detailBodyRef = useRef<HTMLDivElement>(null);
 
   const traces = useResource(
-    (signal) => api.listLlmTraces(sessionKey, 100, { signal }),
+    (signal) => api.listLlmTraces(sessionKey, 200, { signal }),
     [sessionKey]
   );
   const items = traces.data?.items ?? [];
@@ -399,6 +407,25 @@ export function SessionLlmPanel({
   );
 
   const tokens = tokenSummary(live.modelCalls);
+  const steh = useMemo(
+    () =>
+      stehSummary({
+        modelCalls: live.modelCalls,
+        toolBatches: live.toolBatches,
+        traceSummaries: items,
+        executions,
+        pausedIntervals: state?.pausedIntervals,
+        offlineIntervals: state?.offlineIntervals,
+      }),
+    [
+      live.modelCalls,
+      live.toolBatches,
+      items,
+      executions,
+      state?.pausedIntervals,
+      state?.offlineIntervals,
+    ]
+  );
   const activeSummary = filtered.find((item) => item.callId === activeCallId);
 
   return (
@@ -425,6 +452,22 @@ export function SessionLlmPanel({
               {tokens.cacheKnown && tokens.hitRate !== undefined
                 ? `${(tokens.hitRate * 100).toFixed(1)}%`
                 : "未知"}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">瞬时 STEH 预估</span>
+            <strong className="mono">
+              {steh.instantaneousMegaETokPerHour === undefined
+                ? "—"
+                : `${steh.instantaneousMegaETokPerHour.toFixed(2)} M/h`}
+            </strong>
+          </div>
+          <div className={styles.kpiItem}>
+            <span className="muted">平均 STEH 预估</span>
+            <strong className="mono">
+              {steh.averageMegaETokPerHour === undefined
+                ? "—"
+                : `${steh.averageMegaETokPerHour.toFixed(2)} M/h`}
             </strong>
           </div>
           <div className={styles.kpiSpark}>
@@ -465,6 +508,33 @@ export function SessionLlmPanel({
             </button>
           )}
         </div>
+      </section>
+
+      <section className="panel stack-sm" aria-label="STEH 标准工况等效消耗实时曲线">
+        <div className={styles.sectionHead}>
+          <div className={styles.traceRow}>
+            <h2>STEH 实时等效消耗曲线</h2>
+            {steh.available && (
+              <Badge tone={steh.confidence === "standard" ? "positive" : "info"}>
+                {steh.confidence === "standard" ? "正式置信" : "预估收敛中"} · {steh.activeWindows} 活跃窗
+              </Badge>
+            )}
+          </div>
+          {steh.eTokPerCallIqm !== undefined && steh.eTokPerCallIqm > 0 && (
+            <span className="mono muted" style={{ fontSize: 12 }}>
+              单步 IQM {steh.eTokPerCallIqm.toLocaleString("zh-CN")} ETok
+            </span>
+          )}
+        </div>
+        <InteractiveAreaChart
+          unit="M ETok/h"
+          legend={["瞬时预估", "平均 STEH"]}
+          secondaryLabel="平均 STEH"
+          rows={steh.rows}
+          dataLabel="STEH 实时消耗"
+          empty="等待模型调用以计算瞬时与平均 STEH 曲线。"
+          accent="sky"
+        />
       </section>
 
       {subView === "live" ? (

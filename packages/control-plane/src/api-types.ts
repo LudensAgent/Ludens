@@ -497,6 +497,15 @@ export interface ActiveRunView {
   readonly status?: string;
 }
 
+export interface LlmTraceUsageView {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheMissTokens?: number;
+  readonly cacheWriteTokens?: number;
+}
+
 export interface LlmTraceSummaryView {
   readonly callId: string;
   readonly at: string;
@@ -511,6 +520,7 @@ export interface LlmTraceSummaryView {
   readonly errorMessage?: string;
   readonly runId?: string;
   readonly turnId?: string;
+  readonly usage?: LlmTraceUsageView;
 }
 
 export interface LlmTraceDetailView {

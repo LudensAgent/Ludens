@@ -25,6 +25,7 @@ import {
   mergeRuns,
   runDurations,
   sessionPhase,
+  stehSummary,
   tokenSummary,
 } from "@ludens/console/pages/session-selectors";
 import { reduceSessionEvents } from "@ludens/console/stream/session-model";
@@ -159,6 +160,7 @@ export function OverviewPage() {
   const finished = runDurations(runs);
   const chronologicalFinished = useMemo(() => [...finished].reverse(), [finished]);
   const latestFinished = finished[0];
+  const [usageMode, setUsageMode] = useState<"steh" | "tokens">("steh");
   const tokens = tokenSummary(live.modelCalls);
   const cacheSplitKnown =
     tokens.cacheKnown &&
@@ -180,6 +182,21 @@ export function OverviewPage() {
     : live.phase === undefined
       ? detail.data.state
       : { ...detail.data.state, phase: live.phase };
+  const steh = useMemo(
+    () =>
+      stehSummary({
+        modelCalls: live.modelCalls,
+        toolBatches: live.toolBatches,
+        pausedIntervals: state?.pausedIntervals,
+        offlineIntervals: state?.offlineIntervals,
+      }),
+    [
+      live.modelCalls,
+      live.toolBatches,
+      state?.pausedIntervals,
+      state?.offlineIntervals,
+    ]
+  );
   const limits = detail.data?.limits ?? null;
   const phase = sessionPhase(state?.phase ?? "unknown");
   const adapterEntries = adapters.data?.items ?? [];
@@ -342,6 +359,21 @@ export function OverviewPage() {
         <div className={styles.metrics}>
           <div className={styles.metricBlock}>
             <div className={styles.metricInline}>
+              <strong className="mono">
+                {steh.instantaneousMegaETokPerHour === undefined
+                  ? "—"
+                  : `${steh.instantaneousMegaETokPerHour.toFixed(2)} M/h`}
+              </strong>
+              {steh.averageMegaETokPerHour !== undefined && (
+                <span className="delta-pill" data-tone="positive">
+                  平均 {steh.averageMegaETokPerHour.toFixed(2)} M/h
+                </span>
+              )}
+            </div>
+            <span className="muted">STEH 瞬时 / 平均等效消耗 (M ETok/h)</span>
+          </div>
+          <div className={styles.metricBlock}>
+            <div className={styles.metricInline}>
               <strong className="mono">{count.format(tokens.observedInput)}</strong>
               {tokens.hitRate !== undefined && (
                 <span className="delta-pill" data-tone="positive">
@@ -349,13 +381,7 @@ export function OverviewPage() {
                 </span>
               )}
             </div>
-            <span className="muted">输入 token · 本次观察</span>
-          </div>
-          <div className={styles.metricBlock}>
-            <strong className="mono">
-              {tokens.hitRate === undefined ? "未知" : `${(tokens.hitRate * 100).toFixed(1)}%`}
-            </strong>
-            <span className="muted">缓存命中率</span>
+            <span className="muted">输入 token · 缓存命中率</span>
           </div>
         </div>
         {tokens.hitRate !== undefined && (
@@ -363,40 +389,73 @@ export function OverviewPage() {
             <span style={{ width: `${Math.min(100, Math.max(0, tokens.hitRate * 100))}%` }} />
           </div>
         )}
-        <p className="muted" style={{ fontSize: 12 }}>
-          部署每小时 token 上限{" "}
-          <span className="mono">
-            {limits?.maxTokensPerHour === null || limits === null ? "不设" : limits.maxTokensPerHour}
-          </span>{" "}
-          · 与本次观察用量分开展示
-          {tokens.inputUnknown > 0 ? ` · ${tokens.inputUnknown} 次调用未上报输入 token` : ""}
-        </p>
-        <InteractiveAreaChart
-          unit="输入 token"
-          legend={cacheSplitKnown ? ["输入 token", "缓存命中"] : []}
-          rows={tokens.samples.flatMap((sample) =>
-            sample.input === undefined
-              ? []
-              : [
-                  {
-                    id: String(sample.id),
-                    label: shortId(sample.at),
-                    value: sample.input,
-                    ...(cacheSplitKnown &&
-                    sample.cacheRead !== undefined &&
-                    sample.cacheMiss !== undefined
-                      ? { hit: sample.cacheRead, miss: sample.cacheMiss }
-                      : {}),
-                  },
-                ]
-          )}
-          dataLabel="用量数据"
-          empty="本次观察尚无模型调用。"
-          accent="sky"
-        />
+        <div className={styles.cardFoot} style={{ marginTop: 2, marginBottom: 4 }}>
+          <span className="muted" style={{ fontSize: 12 }}>
+            每小时上限{" "}
+            <span className="mono">
+              {limits?.maxTokensPerHour === null || limits === null ? "不设" : limits.maxTokensPerHour}
+            </span>
+            {tokens.inputUnknown > 0 ? ` · ${tokens.inputUnknown} 次未上报输入` : ""}
+          </span>
+          <div className="segmented" role="group" aria-label="Token 图表维度">
+            <button
+              type="button"
+              aria-pressed={usageMode === "steh"}
+              onClick={() => setUsageMode("steh")}
+            >
+              STEH 速率
+            </button>
+            <button
+              type="button"
+              aria-pressed={usageMode === "tokens"}
+              onClick={() => setUsageMode("tokens")}
+            >
+              单次输入
+            </button>
+          </div>
+        </div>
+        {usageMode === "steh" ? (
+          <InteractiveAreaChart
+            unit="M ETok/h"
+            legend={["瞬时预估", "平均 STEH"]}
+            secondaryLabel="平均 STEH"
+            rows={steh.rows}
+            dataLabel="STEH 速率"
+            empty="本次观察尚无模型调用。"
+            accent="sky"
+          />
+        ) : (
+          <InteractiveAreaChart
+            unit="输入 token"
+            legend={cacheSplitKnown ? ["输入 token", "缓存命中"] : []}
+            rows={tokens.samples.flatMap((sample) =>
+              sample.input === undefined
+                ? []
+                : [
+                    {
+                      id: String(sample.id),
+                      label: shortId(sample.at),
+                      value: sample.input,
+                      ...(cacheSplitKnown &&
+                      sample.cacheRead !== undefined &&
+                      sample.cacheMiss !== undefined
+                        ? { hit: sample.cacheRead, miss: sample.cacheMiss }
+                        : {}),
+                    },
+                  ]
+            )}
+            dataLabel="用量数据"
+            empty="本次观察尚无模型调用。"
+            accent="sky"
+          />
+        )}
         <div className={styles.cardFoot}>
           <span className="muted">
-            {tokens.cacheKnown ? "缓存按本次观察调用统计" : "缓存字段未全部上报"} · 费用估算：暂无费用数据
+            {steh.available
+              ? `STEH 置信：${steh.confidence === "standard" ? "正式" : "收敛中"} (${steh.activeWindows} 活跃窗)`
+              : tokens.cacheKnown
+                ? "缓存按本次观察调用统计"
+                : "缓存字段未全部上报"}
           </span>
           {activeKey !== undefined && (
             <a className="button sm text" href={`${sessionUrl(activeKey)}?tab=llm`}>

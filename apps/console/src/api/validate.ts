@@ -1869,6 +1869,24 @@ function traceStatus(value: unknown, path: string): "success" | "error" | "cance
   return status;
 }
 
+function parseTraceUsage(value: unknown, path: string): NonNullable<LlmTraceSummaryView["usage"]> {
+  const entry = object(value, path);
+  return {
+    inputTokens: number(entry["inputTokens"], `${path}.inputTokens`),
+    outputTokens: number(entry["outputTokens"], `${path}.outputTokens`),
+    totalTokens: number(entry["totalTokens"], `${path}.totalTokens`),
+    ...(entry["cacheReadTokens"] === undefined
+      ? {}
+      : { cacheReadTokens: number(entry["cacheReadTokens"], `${path}.cacheReadTokens`) }),
+    ...(entry["cacheMissTokens"] === undefined
+      ? {}
+      : { cacheMissTokens: number(entry["cacheMissTokens"], `${path}.cacheMissTokens`) }),
+    ...(entry["cacheWriteTokens"] === undefined
+      ? {}
+      : { cacheWriteTokens: number(entry["cacheWriteTokens"], `${path}.cacheWriteTokens`) }),
+  };
+}
+
 export function parseLlmTraceSummary(
   value: unknown,
   path = "llmTrace"
@@ -1899,6 +1917,9 @@ export function parseLlmTraceSummary(
     ...(entry["turnId"] === undefined
       ? {}
       : { turnId: text(entry["turnId"], `${path}.turnId`) }),
+    ...(entry["usage"] === undefined
+      ? {}
+      : { usage: parseTraceUsage(entry["usage"], `${path}.usage`) }),
   };
 }
 

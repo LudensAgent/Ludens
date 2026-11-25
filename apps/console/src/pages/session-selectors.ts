@@ -2,12 +2,14 @@
 
 import type {
   ExecutionView,
+  LlmTraceSummaryView,
   RunDetailView,
   RunTriggerView,
   RunView,
   SessionStateView,
   WorldStateView,
 } from "@ludens/control-plane/api-types";
+import type { ChartRow } from "@ludens/console/charts";
 import type {
   LiveExecution,
   LiveModelCall,
@@ -15,6 +17,7 @@ import type {
   LiveToolBatch,
   SessionLiveModel,
 } from "@ludens/console/stream/session-model";
+import { shortTime } from "@ludens/console/format";
 
 export { formatJsonSafe, type FormattedJson } from "@ludens/console/format";
 
@@ -346,6 +349,364 @@ export function tokenSummary(
       : {}),
     cacheKnown,
     inputUnknown: samples.length - withInput.length,
+  };
+}
+
+const STEH_ACTION_TOOLS = new Set([
+  "skill__execute",
+  "skill__sequence",
+  "skill__queue_next",
+]);
+const STEH_HIT_WEIGHT = 0.1;
+const STEH_MISS_WEIGHT = 1.0;
+const STEH_OUT_WEIGHT = 1.5;
+const STEH_WINDOW_MS = 120_000;
+const STEH_TAIL_SLACK_MS = 15_000;
+const STEH_INSTANT_MIN_SPAN_MS = 30_000;
+const STEH_MAX_GAP_MS = 120_000;
+const STEH_STANDBY_FLOOR_PER_HOUR = 90;
+const STEH_CRUISE_MAX_PER_HOUR = 480;
+const STEH_NORMAL_MAX_PER_HOUR = 780;
+
+export interface StehIntervalInput {
+  readonly from: number;
+  readonly to?: number | null;
+}
+
+export interface StehTelemetryInput {
+  readonly modelCalls: readonly LiveModelCall[];
+  readonly toolBatches?: readonly LiveToolBatch[];
+  readonly traceSummaries?: readonly LlmTraceSummaryView[];
+  readonly executions?: readonly { readonly startedAt?: number }[];
+  readonly pausedIntervals?: readonly StehIntervalInput[];
+  readonly offlineIntervals?: readonly StehIntervalInput[];
+}
+
+export interface StehSummary {
+  readonly available: boolean;
+  /** Trailing active-window equivalent token burn rate (M ETok/h). */
+  readonly instantaneousMegaETokPerHour?: number;
+  /** Standardized duty-cycle IQM expenditure rate (M ETok/h). */
+  readonly averageMegaETokPerHour?: number;
+  readonly confidence: "standard" | "provisional";
+  readonly activeWindows: number;
+  readonly standbyWindows: number;
+  readonly eTokPerCallIqm?: number;
+  /** Time-series rows (`value` = window M ETok/h, `secondary` = running average STEH M ETok/h). */
+  readonly rows: readonly ChartRow[];
+}
+
+function computeEquivalentTokens(usage: {
+  readonly inputTokens: number;
+  readonly outputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheMissTokens?: number;
+}): number {
+  const hit = usage.cacheReadTokens ?? 0;
+  const miss = usage.cacheMissTokens ?? Math.max(0, usage.inputTokens - hit);
+  const out = usage.outputTokens ?? 0;
+  return (
+    STEH_HIT_WEIGHT * hit + STEH_MISS_WEIGHT * miss + STEH_OUT_WEIGHT * out
+  );
+}
+
+function iqmValues(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((left, right) => left - right);
+  if (sorted.length < 4) {
+    return sorted.reduce((sum, item) => sum + item, 0) / sorted.length;
+  }
+  const q1 = Math.floor(sorted.length * 0.25);
+  const q3 = Math.ceil(sorted.length * 0.75);
+  const middle = sorted.slice(q1, q3);
+  return middle.reduce((sum, item) => sum + item, 0) / middle.length;
+}
+
+function dutyCycleSteh(
+  windows: readonly { readonly actionsPerHour: number; readonly eTokPerHour: number }[],
+  hasActionTelemetry: boolean
+): {
+  readonly ratePerHour: number | undefined;
+  readonly activeCount: number;
+  readonly standbyCount: number;
+  readonly hasAllRegimes: boolean;
+} {
+  if (windows.length === 0) {
+    return {
+      ratePerHour: undefined,
+      activeCount: 0,
+      standbyCount: 0,
+      hasAllRegimes: false,
+    };
+  }
+  if (!hasActionTelemetry) {
+    return {
+      ratePerHour: iqmValues(windows.map((w) => w.eTokPerHour)),
+      activeCount: windows.length,
+      standbyCount: 0,
+      hasAllRegimes: false,
+    };
+  }
+  const active = windows.filter(
+    (w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR
+  );
+  const standbyCount = windows.length - active.length;
+  if (active.length === 0) {
+    return {
+      ratePerHour: undefined,
+      activeCount: 0,
+      standbyCount,
+      hasAllRegimes: false,
+    };
+  }
+  const fallback = iqmValues(active.map((w) => w.eTokPerHour));
+  const cruise = active.filter(
+    (w) => w.actionsPerHour <= STEH_CRUISE_MAX_PER_HOUR
+  );
+  const normal = active.filter(
+    (w) =>
+      w.actionsPerHour > STEH_CRUISE_MAX_PER_HOUR &&
+      w.actionsPerHour <= STEH_NORMAL_MAX_PER_HOUR
+  );
+  const burst = active.filter(
+    (w) => w.actionsPerHour > STEH_NORMAL_MAX_PER_HOUR
+  );
+  const cruiseRate =
+    cruise.length > 0 ? iqmValues(cruise.map((w) => w.eTokPerHour)) : fallback;
+  const normalRate =
+    normal.length > 0 ? iqmValues(normal.map((w) => w.eTokPerHour)) : fallback;
+  const burstRate =
+    burst.length > 0 ? iqmValues(burst.map((w) => w.eTokPerHour)) : fallback;
+  return {
+    ratePerHour: 0.25 * cruiseRate + 0.55 * normalRate + 0.2 * burstRate,
+    activeCount: active.length,
+    standbyCount,
+    hasAllRegimes:
+      cruise.length > 0 && normal.length > 0 && burst.length > 0,
+  };
+}
+
+/**
+ * Pure client-side real-time STEH projection (instantaneous window estimate +
+ * cumulative standardized STEH curve). Runs strictly on already-delivered SSE
+ * frames and read-only trace summaries without touching the runtime or disk.
+ */
+export function stehSummary(input: StehTelemetryInput): StehSummary {
+  const excluded = [
+    ...(input.pausedIntervals ?? []),
+    ...(input.offlineIntervals ?? []),
+  ];
+  const isExcluded = (at: number): boolean =>
+    excluded.some(
+      (iv) =>
+        at >= iv.from && (iv.to === undefined || iv.to === null || at <= iv.to)
+    );
+
+  interface NormalizedCall {
+    readonly at: number;
+    readonly eTok: number;
+  }
+
+  const liveValid: NormalizedCall[] = input.modelCalls.flatMap((call) => {
+    if (
+      call.inputTokens === undefined ||
+      call.inputTokens <= 0 ||
+      isExcluded(call.at)
+    ) {
+      return [];
+    }
+    return [
+      {
+        at: call.at,
+        eTok: computeEquivalentTokens({
+          inputTokens: call.inputTokens,
+          ...(call.outputTokens === undefined ? {} : { outputTokens: call.outputTokens }),
+          ...(call.cacheReadTokens === undefined
+            ? {}
+            : { cacheReadTokens: call.cacheReadTokens }),
+          ...(call.cacheMissTokens === undefined
+            ? {}
+            : { cacheMissTokens: call.cacheMissTokens }),
+        }),
+      },
+    ];
+  });
+
+  const minLiveAt =
+    liveValid.length > 0
+      ? Math.min(...liveValid.map((c) => c.at))
+      : Number.POSITIVE_INFINITY;
+
+  const backfilled: NormalizedCall[] = (input.traceSummaries ?? []).flatMap(
+    (trace) => {
+      const usage = trace.usage;
+      if (
+        usage === undefined ||
+        usage.inputTokens <= 0 ||
+        trace.atMs >= minLiveAt - 1_000 ||
+        isExcluded(trace.atMs)
+      ) {
+        return [];
+      }
+      return [
+        {
+          at: trace.atMs,
+          eTok: computeEquivalentTokens(usage),
+        },
+      ];
+    }
+  );
+
+  const calls = [...backfilled, ...liveValid].sort((a, b) => a.at - b.at);
+  if (calls.length === 0) {
+    return {
+      available: false,
+      confidence: "provisional",
+      activeWindows: 0,
+      standbyWindows: 0,
+      rows: [],
+    };
+  }
+
+  const liveBatches = (input.toolBatches ?? []).filter(
+    (batch) => batch.phase === "after" && !isExcluded(batch.at)
+  );
+  const minBatchAt =
+    liveBatches.length > 0
+      ? Math.min(...liveBatches.map((b) => b.at))
+      : Number.POSITIVE_INFINITY;
+  const actionTimestamps: number[] = [
+    ...liveBatches.flatMap((batch) =>
+      batch.toolNames
+        .filter((name) => STEH_ACTION_TOOLS.has(name))
+        .map(() => batch.at)
+    ),
+    ...(input.executions ?? []).flatMap((exec) =>
+      exec.startedAt !== undefined &&
+      exec.startedAt < minBatchAt - 1_000 &&
+      !isExcluded(exec.startedAt)
+        ? [exec.startedAt]
+        : []
+    ),
+  ].sort((a, b) => a - b);
+  const hasActionTelemetry =
+    (input.toolBatches !== undefined || input.executions !== undefined) &&
+    (backfilled.length === 0 || input.executions !== undefined);
+
+  const segments: NormalizedCall[][] = [];
+  for (const call of calls) {
+    const current = segments.at(-1);
+    const prev = current?.at(-1);
+    const crossedExcluded =
+      prev !== undefined &&
+      excluded.some((iv) => iv.from > prev.at && iv.from < call.at);
+    if (
+      current === undefined ||
+      prev === undefined ||
+      call.at - prev.at > STEH_MAX_GAP_MS ||
+      crossedExcluded
+    ) {
+      segments.push([call]);
+    } else {
+      current.push(call);
+    }
+  }
+
+  const windows: Array<{
+    readonly endAt: number;
+    readonly actionsPerHour: number;
+    readonly eTokPerHour: number;
+    readonly eTokPerCall: number;
+  }> = [];
+
+  for (const segment of segments) {
+    const startAt = segment[0]!.at;
+    const endAt = segment.at(-1)!.at;
+    // Discard trailing partial fragments shorter than 105s (STEH_WINDOW_MS - STEH_TAIL_SLACK_MS)
+    // per steh-hourly-token-expenditure-metric.zh-CN.md §3.2 & §7.
+    for (
+      let t = startAt;
+      t + STEH_WINDOW_MS <= endAt + STEH_TAIL_SLACK_MS;
+      t += STEH_WINDOW_MS
+    ) {
+      const slice = segment.filter(
+        (c) => c.at >= t && c.at < t + STEH_WINDOW_MS
+      );
+      if (slice.length === 0) continue;
+      const spanMs = Math.min(
+        STEH_WINDOW_MS,
+        Math.max(STEH_WINDOW_MS - STEH_TAIL_SLACK_MS, endAt - t)
+      );
+      const hourScale = 3_600_000 / spanMs;
+      const eTokSum = slice.reduce((sum, item) => sum + item.eTok, 0);
+      const actionCount = actionTimestamps.filter(
+        (at) => at >= t && at < t + STEH_WINDOW_MS
+      ).length;
+      windows.push({
+        endAt: Math.min(endAt, t + STEH_WINDOW_MS - 1),
+        actionsPerHour: actionCount * hourScale,
+        eTokPerHour: eTokSum * hourScale,
+        eTokPerCall: eTokSum / slice.length,
+      });
+    }
+  }
+
+  const rows: ChartRow[] = windows.map((win, idx) => {
+    const prefix = dutyCycleSteh(windows.slice(0, idx + 1), hasActionTelemetry);
+    return {
+      id: `steh-${idx + 1}`,
+      label: shortTime(win.endAt),
+      value: Number((win.eTokPerHour / 1_000_000).toFixed(2)),
+      ...(prefix.ratePerHour === undefined
+        ? {}
+        : { secondary: Number((prefix.ratePerHour / 1_000_000).toFixed(2)) }),
+    };
+  });
+
+  // Compute smooth trailing 2-minute instantaneous rate on the latest segment.
+  const latestSeg = segments.at(-1)!;
+  const latestAt = latestSeg.at(-1)!.at;
+  const trailingStart = Math.max(latestSeg[0]!.at, latestAt - STEH_WINDOW_MS);
+  const trailingCalls = latestSeg.filter((c) => c.at >= trailingStart);
+  const trailingSpanMs = Math.max(
+    STEH_INSTANT_MIN_SPAN_MS,
+    Math.min(STEH_WINDOW_MS, latestAt - latestSeg[0]!.at)
+  );
+  const instantaneousRate =
+    trailingCalls.reduce((sum, c) => sum + c.eTok, 0) *
+    (3_600_000 / trailingSpanMs);
+
+  const overall = dutyCycleSteh(windows, hasActionTelemetry);
+  const activePool = hasActionTelemetry
+    ? windows.filter((w) => w.actionsPerHour >= STEH_STANDBY_FLOOR_PER_HOUR)
+    : windows;
+
+  return {
+    available: true,
+    instantaneousMegaETokPerHour: Number(
+      (instantaneousRate / 1_000_000).toFixed(2)
+    ),
+    ...(overall.ratePerHour === undefined
+      ? {}
+      : {
+          averageMegaETokPerHour: Number(
+            (overall.ratePerHour / 1_000_000).toFixed(2)
+          ),
+        }),
+    confidence:
+      overall.activeCount >= 10 && overall.hasAllRegimes
+        ? "standard"
+        : "provisional",
+    activeWindows: overall.activeCount,
+    standbyWindows: overall.standbyCount,
+    ...(activePool.length === 0
+      ? {}
+      : {
+          eTokPerCallIqm: Math.round(
+            iqmValues(activePool.map((w) => w.eTokPerCall))
+          ),
+        }),
+    rows,
   };
 }
 
