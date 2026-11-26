@@ -65,6 +65,8 @@ export interface StandingOrder {
   readonly maxTriggers: number;
   readonly cooldownSeconds: number;
   readonly triggerCount: number;
+  readonly rejectedCount?: number;
+  readonly expiryNotifiedAt?: number;
   readonly lastTriggeredAt?: number;
 }
 
@@ -377,12 +379,14 @@ export interface ReflexStore {
     origin: "agent_tool"
   ): Promise<StandingOrder>;
   update(sessionKey: string, order: StandingOrder): Promise<StandingOrder>;
-  /** Atomically increments triggerCount and returns the updated order. */
+  /** Records one dispatch attempt. Only accepted starts spend a trigger and start cooldown. */
   recordTrigger(
     sessionKey: string,
     orderId: string,
-    at: number
+    at: number,
+    outcome?: ReflexExecutionResult["kind"]
   ): Promise<StandingOrder | null>;
+  markExpired(sessionKey: string, orderId: string, at: number): Promise<StandingOrder | null>;
   remove(sessionKey: string, orderId: string): Promise<boolean>;
 }
 
@@ -430,6 +434,10 @@ function parseOrder(value: unknown): StandingOrder {
     value.lastTriggeredAt === undefined
       ? undefined
       : numeric("lastTriggeredAt");
+  const rejectedCount = value.rejectedCount === undefined ? undefined : numeric("rejectedCount");
+  if (rejectedCount !== undefined && (!Number.isSafeInteger(rejectedCount) || rejectedCount < 0)) {
+    throw new ReflexError("corrupt", "standing order rejectedCount is invalid");
+  }
   const interruptActive = value.interruptActive;
   return {
     id,
@@ -443,6 +451,8 @@ function parseOrder(value: unknown): StandingOrder {
     maxTriggers: numeric("maxTriggers"),
     cooldownSeconds: numeric("cooldownSeconds"),
     triggerCount,
+    ...(rejectedCount === undefined ? {} : { rejectedCount }),
+    ...(value.expiryNotifiedAt === undefined ? {} : { expiryNotifiedAt: numeric("expiryNotifiedAt") }),
     ...(lastTriggeredAt === undefined ? {} : { lastTriggeredAt }),
   };
 }
@@ -486,6 +496,19 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
   ): Promise<void> => {
     await writeJsonAtomic(pathFor(sessionKey), orders);
   };
+  const changeOrder = (rawSessionKey: string, orderId: string, change: (order: StandingOrder) => StandingOrder | null) =>
+    queue.serialize(async () => {
+      const sessionKey = key(rawSessionKey);
+      const orders = await read(sessionKey);
+      const index = orders.findIndex((order) => order.id === orderId);
+      if (index < 0) return null;
+      const updated = change(orders[index]);
+      if (updated !== null) {
+        orders[index] = updated;
+        await write(sessionKey, orders);
+      }
+      return updated;
+    });
 
   return {
     list(rawSessionKey) {
@@ -529,24 +552,16 @@ export function createReflexStore(options: ReflexStoreOptions): ReflexStore {
         return updated;
       });
     },
-    recordTrigger(rawSessionKey, orderId, at) {
-      return queue.serialize(async () => {
-        const sessionKey = key(rawSessionKey);
-        const orders = await read(sessionKey);
-        const index = orders.findIndex((entry) => entry.id === orderId);
-        if (index < 0) {
-          return null;
-        }
-        const updated: StandingOrder = {
-          ...orders[index],
-          triggerCount: orders[index].triggerCount + 1,
-          lastTriggeredAt: at,
-        };
-        const next = [...orders];
-        next[index] = updated;
-        await write(sessionKey, next);
-        return updated;
-      });
+    recordTrigger(sessionKey, orderId, at, outcome = "accepted") {
+      return changeOrder(sessionKey, orderId, (order) => outcome === "accepted"
+        ? { ...order, triggerCount: order.triggerCount + 1, lastTriggeredAt: at }
+        : { ...order, rejectedCount: (order.rejectedCount ?? 0) + 1 });
+    },
+    markExpired(sessionKey, orderId, at) {
+      return changeOrder(sessionKey, orderId, (order) =>
+        order.expiryNotifiedAt === undefined && (at >= order.expiresAt || order.triggerCount >= order.maxTriggers)
+          ? { ...order, expiryNotifiedAt: at }
+          : null);
     },
     remove(rawSessionKey, orderId) {
       return queue.serialize(async () => {
@@ -654,7 +669,7 @@ export function createReflexTools(
           type: "array",
           maxItems: 8,
           description:
-            "Array of 0-8 condition objects { field, op, value } matching top-level signal fields or payload.<path>.",
+            "Match top-level fields (including summary) or observed payload.<path> fields with 0-8 { field, op, value } conditions.",
           items: {
             type: "object",
             properties: {
@@ -703,7 +718,7 @@ export function createReflexTools(
         interruptActive: {
           type: "boolean",
           description:
-            "Cancel active non-reflex execution before running (default false).",
+            "Set true to preempt an in-flight action before this Skill runs. The default false leaves that action running and the reflex can be rejected as busy.",
         },
         expiresInSeconds: { type: "integer", minimum: 1, maximum: 86_400 },
         maxTriggers: { type: "integer", minimum: 1, maximum: 100 },
@@ -718,6 +733,9 @@ export function createReflexTools(
           invalid("eventType must be a non-empty string");
         }
         const conditions = validateConditions(args.conditions);
+        if (conditions.some(({ field }) => field === "payload.summary")) {
+          invalid("Use the top-level field 'summary' for the event summary.");
+        }
         const skill = await resolveSkillArgument(
           args.skill,
           options.resolveSkill
@@ -879,7 +897,7 @@ export interface ReflexEngineOptions {
     readonly summary: string;
     readonly createdAt: number;
     /** Typed control fact; never inferred from `summary`. */
-    readonly outcome: "started" | "not_started";
+    readonly outcome: "started" | "not_started" | "expired";
   }) => void;
   readonly clock?: () => number;
   /** True while a standing-order execution is still running. */
@@ -897,17 +915,30 @@ export function createReflexEngine(
   const inFlight = new Set<string>();
   const seen = new Set<string>();
   let executing = 0;
+  const notifyExpiry = async (order: StandingOrder, at: number) => {
+    if (order.expiryNotifiedAt !== undefined || (at < order.expiresAt && order.triggerCount < order.maxTriggers)) return;
+    const expired = await options.store.markExpired(options.sessionKey, order.id, at);
+    if (expired === null) return;
+    options.onNotice({
+      id: `reflex:${order.id}:expired`,
+      kind: "event",
+      source: "reflex_result",
+      outcome: "expired",
+      summary: JSON.stringify({
+        fact: "ludens.reflex.expired",
+        orderId: order.id,
+        reason: expired.triggerCount >= expired.maxTriggers ? "maxTriggers" : "expiresAt",
+        eventType: expired.eventType,
+        triggerCount: expired.triggerCount,
+      }),
+      createdAt: at,
+    });
+  };
   return {
     async handleSignal(signal) {
-      // Events produced by a standing order's own execution must not trigger
-      // another order (no cascade).
-      if (
-        executing > 0 ||
-        options.isExecutionInFlight?.() === true ||
-        seen.has(signal.id)
-      ) {
-        return;
-      }
+      if (seen.has(signal.id)) return;
+      // An in-flight standing order suppresses dispatch but still permits expiry notices.
+      const suppressDispatch = executing > 0 || options.isExecutionInFlight?.() === true;
       seen.add(signal.id);
       if (seen.size > 512) {
         seen.delete(seen.values().next().value as string);
@@ -915,12 +946,16 @@ export function createReflexEngine(
       const now = clock();
       const orders = await options.store.list(options.sessionKey);
       for (const order of orders) {
-        if (inFlight.has(order.id) || !matchesOrder(order, signal, now)) {
+        if (now >= order.expiresAt || order.triggerCount >= order.maxTriggers) {
+          await notifyExpiry(order, now);
+          continue;
+        }
+        if (suppressDispatch || inFlight.has(order.id) || !matchesOrder(order, signal, now)) {
           continue;
         }
         inFlight.add(order.id);
         try {
-          const triggerIndex = order.triggerCount + 1;
+          const triggerIndex = order.triggerCount + (order.rejectedCount ?? 0) + 1;
           const bound = resolveOrderInputs(order.inputs, signal);
           let result: ReflexExecutionResult;
           if (!bound.ok) {
@@ -944,10 +979,20 @@ export function createReflexEngine(
               executing -= 1;
             }
           }
+          if (result.kind === "accepted" && result.status === "rejected") {
+            result = {
+              kind: "rejected",
+              code: "rejected",
+              reason: result.summary ?? "Execution rejected",
+              ...(result.executionId === undefined ? {} : { executionId: result.executionId }),
+            };
+          }
+          const at = clock();
           const updated = await options.store.recordTrigger(
             options.sessionKey,
             order.id,
-            clock()
+            at,
+            result.kind
           );
           options.onNotice({
             id: `reflex:${order.id}:${triggerIndex}`,
@@ -959,7 +1004,7 @@ export function createReflexEngine(
                     fact: "standing_order_started",
                     actor: "agent_standing_order",
                     orderId: order.id,
-                    triggerCount: updated?.triggerCount ?? triggerIndex,
+                    triggerCount: updated?.triggerCount ?? order.triggerCount + 1,
                     executionId: result.executionId ?? null,
                     status: result.status ?? null,
                     summary: result.summary ?? null,
@@ -968,16 +1013,18 @@ export function createReflexEngine(
                     fact: "standing_order_not_started",
                     actor: "agent_standing_order",
                     orderId: order.id,
-                    triggerCount: updated?.triggerCount ?? triggerIndex,
+                    triggerCount: updated?.triggerCount ?? order.triggerCount,
+                    rejectedCount: updated?.rejectedCount ?? (order.rejectedCount ?? 0) + 1,
                     executionId: result.executionId ?? null,
                     code: result.code,
                     reason: result.reason,
                   }
             ),
-            createdAt: clock(),
+            createdAt: at,
             outcome:
               result.kind === "accepted" ? "started" : "not_started",
           });
+          if (updated !== null) await notifyExpiry(updated, at);
         } finally {
           inFlight.delete(order.id);
         }

@@ -10,6 +10,7 @@ import {
   type WorldModelProvider,
 } from "@ludens/cognitive-resources/world";
 import { createInMemoryWorldStore } from "@ludens/cognitive-resources/world/in-memory";
+import { createSqliteWorldStore } from "@ludens/cognitive-resources/world-sqlite";
 import { readWorldChanges } from "@ludens/cognitive-resources/world/read";
 import type { WorldStore } from "@ludens/cognitive-resources/world/ports";
 import {
@@ -21,6 +22,36 @@ import {
   WORLD,
   WORLD_CONTEXT,
 } from "./world-test-helpers.ts";
+
+test("current and historical world queries filter subject kinds before pagination on both stores", async (t) => {
+  for (const [backend, store] of [
+    ["memory", createInMemoryWorldStore({ providerId: "world:memory" })],
+    ["SQLite", createSqliteWorldStore({ filePath: ":memory:" })],
+  ] as const) {
+    const provider = createWorldModelProvider({ store });
+    t.after(() => provider.close?.());
+    const depot = { kind: "object", worldId: WORLD.worldId, objectId: SUBJECT.entityId } as const;
+    const first = await provider.ingest(batch([
+      assertion(),
+      assertion({ observationId: "depot", subject: depot }),
+    ]), WORLD_CONTEXT);
+    await provider.ingest(batch([assertion({ observationId: "later", subject: { ...depot, objectId: "spare" } })]), WORLD_CONTEXT);
+    const query = { world: WORLD, subjectKind: "object", limit: 1 } as const;
+    const page = await provider.getCurrent(query, WORLD_CONTEXT);
+    assert.deepEqual(page.items.map((item) => item.subject.kind), ["object"], backend);
+    assert.ok(page.nextCursor, backend);
+    const next = await provider.getCurrent({ ...query, cursor: page.nextCursor }, WORLD_CONTEXT);
+    assert.deepEqual(next.items.map((item) => item.subject.kind === "object" && item.subject.objectId), ["spare"], backend);
+    assert.equal(next.nextCursor, undefined, backend);
+    const historical = await provider.getAtRevision({ ...query, revision: first.revision }, WORLD_CONTEXT);
+    assert.deepEqual(historical.items.map((item) => item.subject.kind), ["object"], backend);
+    const entity = await provider.getCurrent({ world: WORLD, subjectKind: "entity", subjects: [SUBJECT] }, WORLD_CONTEXT);
+    assert.deepEqual(entity.items.map((item) => item.subject.kind), ["entity"], backend);
+    const mismatched = await provider.getCurrent({ ...query, subjects: [SUBJECT] }, WORLD_CONTEXT);
+    assert.deepEqual(mismatched.items, [], backend);
+    await assert.rejects(provider.getCurrent({ ...query, subjectKind: "unknown" as never }, WORLD_CONTEXT), /subjectKind.*entity.*object/, backend);
+  }
+});
 
 function setupQuery(
   options: {

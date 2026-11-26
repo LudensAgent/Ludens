@@ -256,10 +256,10 @@ function summarizeInventoryComposition(raw: string): string | undefined {
   return sections.length > 0 ? sections.join(" | ") : undefined;
 }
 
-function isObservedInventory(entry: ContextEntry): boolean {
+function isFreshInventory(entry: ContextEntry, includeReported = false): boolean {
   const origin = entry.metadata?.origin;
   return (entry.freshness === "current" || entry.freshness === "recent") &&
-    entry.provenance === "source" && (origin === undefined || origin === "observed");
+    entry.provenance === "source" && (origin === undefined || origin === "observed" || (includeReported && origin === "reported"));
 }
 
 /**
@@ -339,17 +339,22 @@ function factLine(
   sharedObservedAt?: number,
 ): string {
   const name =
-    slot ??
+    (slot === "food" ? "food meter" : slot) ??
     [worldSubject(entry), worldProperty(entry)]
       .filter((part): part is string => part !== undefined)
       .join(" · ");
-  const value = formatSnapshotValue(worldValue(entry), slot);
+  const raw = worldValue(entry);
+  const value = formatSnapshotValue(raw, slot);
+  const counts = slot === "inventory" && isFreshInventory(entry, true) ? parseAssetCounts(raw, "complete") : undefined;
+  const empty = counts !== undefined && [...counts.values()].every((quantity) => quantity === 0)
+    ? (entry.metadata?.origin === "reported" ? " (0 carried items reported)" : " (0 carried items)")
+    : "";
   const ts = observedTimestamp(entry);
   const timeSuffix =
     sharedObservedAt !== undefined && ts === sharedObservedAt
       ? ""
       : ` (${observedLabel(entry)})`;
-  return `- ${name === "" ? "fact" : name}: ${value}${timeSuffix}`;
+  return `- ${name === "" ? "fact" : name}: ${value}${empty}${timeSuffix}`;
 }
 
 function fieldFact(
@@ -419,7 +424,7 @@ export function createStateSnapshotSignal(
   );
   for (const item of selectedFacts) {
     lines.push(factLine(item.entry, item.slot, sharedObservedAt));
-    if (item.slot === "inventory" && isObservedInventory(item.entry)) {
+    if (item.slot === "inventory" && isFreshInventory(item.entry)) {
       const structure = summarizeInventoryComposition(worldValue(item.entry));
       if (structure !== undefined) lines.push(`- inventory_structure: ${structure}`);
     }
@@ -538,9 +543,9 @@ function hasMissingSelfField(
 }
 
 /**
- * Extracts read-only runtime facts (current 3D position and observed asset
- * quantities) from the adapter-declared `position` and `inventory` snapshot
- * slots. Absent or unparseable slots remain `undefined` rather than fabricated.
+ * Extracts the current 3D position and carries the origin of fresh inventory
+ * counts into separate observed and reported maps. Absent or unparseable
+ * adapter-declared slots leave the corresponding facts undefined.
  */
 export function extractWorkspaceRuntimeFacts(
   facts: readonly ContextEntry[],
@@ -563,15 +568,15 @@ export function extractWorkspaceRuntimeFacts(
     invProp === undefined
       ? undefined
       : fieldFact(facts, "inventory", invProp, declaration?.selfSubject);
-  const assetCounts =
-    invFact !== undefined && isObservedInventory(invFact) ? parseAssetCounts(worldValue(invFact)) : undefined;
+  const assetCounts = invFact !== undefined && isFreshInventory(invFact, true)
+    ? parseAssetCounts(worldValue(invFact), "complete") : undefined;
 
   if (currentPosition === undefined && assetCounts === undefined) {
     return undefined;
   }
   return {
     ...(currentPosition === undefined ? {} : { currentPosition }),
-    ...(assetCounts === undefined ? {} : { assetCounts }),
+    ...(assetCounts === undefined ? {} : invFact?.metadata?.origin === "reported" ? { reportedAssetCounts: assetCounts } : { assetCounts }),
   };
 }
 

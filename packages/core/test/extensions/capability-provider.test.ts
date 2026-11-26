@@ -2234,6 +2234,12 @@ test("provider calls preserve cancellation and validate trusted options", async 
 
   const cases: Array<[string, () => unknown]> = [
     ["null options", () => createSkillCapabilityProvider(null as never)],
+    ["invalid candidate evidence reader", () => createSkillCapabilityProvider({
+      id: PROVIDER_ID,
+      discovery: discoveryFor(fixture.registry, readerContext),
+      executionToolName: TOOL_NAME,
+      candidateTrialStatus: "passed" as never,
+    })],
     [
       "missing id",
       () =>

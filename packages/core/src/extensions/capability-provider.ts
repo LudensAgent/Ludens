@@ -102,6 +102,8 @@ export interface SkillCapabilityProviderOptions {
   readonly id: string;
 
   readonly discovery: SkillDiscovery;
+  /** Latest validation and trial evidence for an open candidate in this catalog. */
+  readonly candidateTrialStatus?: (ref: SkillRef, revision: number) => Promise<"untried" | "tried" | undefined>;
 
   /**
    * Live base implementations this Session's adapter has bound. A base Skill
@@ -149,6 +151,7 @@ export interface SkillCapabilityProviderOptions {
 interface ProviderOptions {
   readonly id: string;
   readonly discovery: SkillDiscovery;
+  readonly candidateTrialStatus: SkillCapabilityProviderOptions["candidateTrialStatus"];
   readonly contractResolver: ContractResolver | undefined;
   readonly executionToolName: string | SkillExecutionToolResolver;
   readonly executionBindings: readonly TrustedExecutionBinding[] | undefined;
@@ -531,6 +534,7 @@ function descriptorOf(
   toolName: string,
   options: ProviderOptions,
   signature?: string,
+  trialStatus?: "untried" | "tried",
 ): CapabilityDescriptor {
   const availability = availabilityOf(item, options);
   return {
@@ -539,7 +543,9 @@ function descriptorOf(
     providerId: options.id,
     name: bounded(item.ref.skillId, MAX_PROVIDER_NAME_CHARS).text,
     description: bounded(
-      item.description,
+      trialStatus === undefined ? item.description : trialStatus === "untried"
+        ? `[candidate / untried — trial via ${toolName} then promote_after_trial] ${item.description}`
+        : `[candidate / trial recorded — inspect trial evidence] ${item.description}`,
       options.maxDescriptionChars,
     ).text,
     kind: "skill",
@@ -716,6 +722,7 @@ function readOptions(value: unknown): ProviderOptions {
       ![
         "id",
         "discovery",
+        "candidateTrialStatus",
         "contractResolver",
         "executionToolName",
         "executionBindings",
@@ -743,6 +750,9 @@ function readOptions(value: unknown): ProviderOptions {
     throw invalidExtensionInput(
       "capability provider requires a SkillDiscovery facade",
     );
+  }
+  if (value.candidateTrialStatus !== undefined && typeof value.candidateTrialStatus !== "function") {
+    throw invalidExtensionInput("capability provider candidateTrialStatus must be a function");
   }
   const contractResolver = value.contractResolver;
   if (
@@ -816,6 +826,7 @@ function readOptions(value: unknown): ProviderOptions {
   return {
     id: identity.id,
     discovery: discovery as unknown as SkillDiscovery,
+    candidateTrialStatus: value.candidateTrialStatus as ProviderOptions["candidateTrialStatus"],
     contractResolver: contractResolver as ContractResolver | undefined,
     executionToolName: tool as string | SkillExecutionToolResolver,
     executionBindings,
@@ -1096,23 +1107,15 @@ export function createSkillCapabilityProvider(
         // A listing query must filter before paging. Falling back to the
         // unfiltered catalog would return empty pages while the caller keeps
         // following cursors through irrelevant Skills.
-        page =
-          query.length === 0
-            ? await resolved.discovery.list({
-                limit: request.limit,
-                ...(request.cursor === undefined
-                  ? {}
-                  : { cursor: request.cursor }),
-                compatibility: resolved.compatibility,
-              })
-            : await resolved.discovery.search({
-                query,
-                limit: request.limit,
-                ...(request.cursor === undefined
-                  ? {}
-                  : { cursor: request.cursor }),
-                compatibility: resolved.compatibility,
-              });
+        const filters = {
+          limit: request.limit,
+          ...(request.cursor === undefined ? {} : { cursor: request.cursor }),
+          compatibility: resolved.compatibility,
+          includeCandidates: resolved.candidateTrialStatus !== undefined,
+        };
+        page = query.length === 0
+          ? await resolved.discovery.list(filters)
+          : await resolved.discovery.search({ ...filters, query });
       } catch (error) {
         throw toExtensionError(error);
       }
@@ -1121,23 +1124,30 @@ export function createSkillCapabilityProvider(
       // Resolve the page's contracts together; contract refs are unique per
       // Skill and the page is already bounded. A late abort is re-checked
       // before any descriptor is returned.
-      const signatures = await Promise.all(
-        page.items.map((item) =>
-          signatureOf(item.ref, item.inputContract, item.inlineInputSchema),
-        ),
-      );
+      const entries = await Promise.all(page.items.map(async (item) => {
+        let trialStatus: "untried" | "tried" | undefined;
+        if (resolved.candidateTrialStatus !== undefined && item.candidate !== null && item.release?.status !== "active") {
+          if (item.release !== null || item.candidate.status !== "open") return;
+          trialStatus = await resolved.candidateTrialStatus(item.ref, item.candidate.candidateRevision);
+          if (trialStatus === undefined) return;
+        }
+        const signature = await signatureOf(item.ref, item.inputContract, item.inlineInputSchema);
+        return { item, signature, trialStatus };
+      }));
       ensureNotCancelled(call);
 
       const items: CapabilityDescriptor[] = [];
       let skipped = false;
-      for (const [index, item] of page.items.entries()) {
+      for (const entry of entries) {
+        if (entry === undefined) continue;
+        const { item, signature, trialStatus } = entry;
         const toolName = toolNameOf(item, resolved);
         if (toolName === undefined) {
           skipped = true;
           continue;
         }
         items.push(
-          descriptorOf(item, toolName, resolved, signatures[index]),
+          descriptorOf(item, toolName, resolved, signature, trialStatus),
         );
       }
       // Keep the skip explanation ahead of provider issues so the bounded

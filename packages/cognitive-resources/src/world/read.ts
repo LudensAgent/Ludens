@@ -324,6 +324,7 @@ function collectItems(
     }
     const page = tx.listProjections({
       partition,
+      ...(query.subjectKind === undefined ? {} : { subjectKind: query.subjectKind }),
       ...(query.subjects === undefined
         ? {}
         : { subjects: query.subjects }),
@@ -824,6 +825,7 @@ export async function readWorldAtRevision(
 
   const currentPage = tx.listProjections({
     partition,
+    ...(query.subjectKind === undefined ? {} : { subjectKind: query.subjectKind }),
     ...(query.subjects === undefined
       ? {}
       : { subjects: query.subjects }),

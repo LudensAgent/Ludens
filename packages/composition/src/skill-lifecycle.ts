@@ -98,6 +98,7 @@ export type RegistryFact =
       readonly createdAt: string;
       readonly hasTrial: boolean;
       readonly hasValidation: boolean;
+      readonly readyForTrial: boolean;
       readonly mutationId?: string;
     }
   | {
@@ -648,6 +649,11 @@ export function createSkillLifecycleReader(
           ...(mutationId === undefined ? {} : { mutationId }),
         });
         const emitted = state.candidates.get(key)!;
+        let latestValidation: SkillLifecycleObservation | null = null;
+        for (const recordId of candidate.validationRecordIds) {
+          latestValidation = await readValidation(recordId);
+          if (latestValidation !== null) pushObservation(latestValidation);
+        }
         const candidateFact: RegistryFact = {
           kind: "candidate",
           ref: summaryRef,
@@ -655,17 +661,15 @@ export function createSkillLifecycleReader(
           createdAt: candidate.candidate.createdAt,
           hasTrial: candidate.trialRecordIds.length > 0,
           hasValidation: candidate.validationRecordIds.length > 0,
+          readyForTrial:
+            candidate.status === "open" &&
+            view.releases.length === 0 &&
+            latestValidation?.status === "passed",
           ...(emitted.mutationId === undefined
             ? {}
             : { mutationId: emitted.mutationId }),
         };
         facts.push(candidateFact);
-        for (const recordId of candidate.validationRecordIds) {
-          const observation = await readValidation(recordId);
-          if (observation !== null) {
-            pushObservation(observation);
-          }
-        }
         for (const trialId of candidate.trialRecordIds) {
           if (
             emitted.emittedTrialIds.has(trialId) ||
@@ -808,6 +812,10 @@ export function createUntriedCandidateDetector(): LearningDetector {
       const data = fact.data as RegistryFact;
       if (data.kind === "candidate") {
         const key = candidateKey(data.ref, data.candidateRevision);
+        if (!data.readyForTrial) {
+          state.candidates.delete(key);
+          return [];
+        }
         const existing = state.candidates.get(key);
         state.candidates.set(key, {
           ref: data.ref,
@@ -848,6 +856,7 @@ export function createUntriedCandidateDetector(): LearningDetector {
         runs: state.runs,
         candidates: [...state.candidates.entries()].map(([key, value]) => ({
           key,
+          readyForTrial: true,
           ...value,
         })),
       };
@@ -878,6 +887,8 @@ export function createUntriedCandidateDetector(): LearningDetector {
         ) {
           throw new Error("untried candidate entry is invalid");
         }
+        // Older snapshots predate validation gating. The next catalog poll confirms eligibility.
+        if (entry.readyForTrial !== true) continue;
         state.candidates.set(entry.key, {
           ref: entry.ref,
           candidateRevision: entry.candidateRevision,

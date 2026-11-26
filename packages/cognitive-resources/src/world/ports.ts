@@ -77,6 +77,7 @@ export interface WorldRevisionState {
  */
 export interface WorldProjectionListQuery {
   readonly partition: WorldPartition;
+  readonly subjectKind?: WorldSubjectRef["kind"];
   readonly subjects?: readonly WorldSubjectRef[];
   readonly properties?: readonly WorldPropertyKey[];
   readonly text?: string;

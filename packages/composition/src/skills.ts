@@ -7,7 +7,7 @@
  * Discovery fail-open, so it is required here.
  */
 
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { isOptionalField, type ContractDefinition } from "@ludens/capabilities/validation/contracts";
 import { describeSignature } from "@ludens/capabilities/validation/schema-description";
 import { createSkillValidator } from "@ludens/capabilities/validation/validator";
 import { createSkillDiscovery } from "@ludens/capabilities/discovery";
@@ -88,13 +88,14 @@ const SKILL_AUTHORING_GUIDE_CONTENT = [
   "",
   "Use ludens.skill-js for computations, array filtering/sorting, branching, settling waits or a read-only verify post-check. Use ludens.skill-ir for simple declarative compositions.",
   "Example JS artifact (substitute a discovered read-only dependency with matching contracts):",
+  "api.call returns { ok: true, output } or { ok: false, error, summary }. Check ok before using output in code and verify.",
   JSON.stringify({
     format: "ludens.skill-js", schemaVersion: 1,
     inputSchema: { type: "object", fields: {} },
-    outputSchema: { type: "object", fields: { count: { type: "number" } } },
+    outputSchema: { type: "object", fields: { ok: { type: "boolean" }, count: { type: "number" }, reason: { type: "string" } }, optional: ["count", "reason"] },
     dependencies: { read: "example.read_values" },
-    code: "const r = await api.call('read', {}); return {count:r.output.values.length};",
-    verify: "const r = await api.call('read', {}); return {ok:r.output.values.length === output.count};",
+    code: "const r = await api.call('read', {}); if (r.ok === false) return { ok: false, reason: r.error?.message ?? r.summary }; return { ok: true, count: r.output.values.length };",
+    verify: "if (!output.ok) return { ok: false, reason: output.reason }; const r = await api.call('read', {}); if (r.ok === false) return { ok: false, reason: r.error?.message ?? r.summary }; return { ok: r.output.values.length === output.count };",
   }),
   "",
   "## Parameterized Derived Skills (`inputSchema` + Schema-1 IR)",
@@ -434,6 +435,14 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
   const capabilityProvider = createSkillCapabilityProvider({
     id: "l6-skills",
     discovery,
+    async candidateTrialStatus(ref, revision) {
+      const view = await options.registry.getCandidate(ref.namespace, ref.skillId, revision, readerContext);
+      const latest = view.validationRecordIds.at(-1);
+      if (view.status !== "open" || latest === undefined) return;
+      const record = await options.registry.getEvidenceRecord(latest, readerContext);
+      if (record === null || !("validationId" in record) || record.status !== "passed") return;
+      return view.trialRecordIds.length ? "tried" : "untried";
+    },
     contractResolver,
     executionToolName: "skill__execute",
     ...(options.executionBindings === undefined
@@ -445,7 +454,11 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
   const managementTools = createSkillManagementTools({
     registry: options.registry,
     reader: {
-      getExact: (ref) => options.registry.getExact(ref, readerContext),
+      async getExact(ref) {
+        const view = await options.registry.getExact(ref, readerContext);
+        const contract = await contractResolver.resolve(view.definition.outputContract);
+        return contract === null ? view : { ...view, outputSchema: contract.output };
+      },
     },
     evidenceReader: {
       getEvidenceRecord: (recordId) =>
@@ -558,14 +571,15 @@ export function createSkillLayer(options: SkillLayerOptions): SkillLayer {
     }
     return out;
   };
-  const readCandidateSignature = async (
-    ref: SkillRef,
-  ): Promise<string | undefined> => {
+  const readCandidateSignature = async (ref: SkillRef) => {
     const doc = await discovery.read(ref).catch(() => null);
-    if (doc?.inlineInputSchema === undefined) {
-      return undefined;
-    }
-    return describeSignature(doc.inlineInputSchema);
+    if (doc === null) return undefined;
+    const schema = doc.inlineInputSchema ?? (await contractResolver.resolve(doc.inputContract))?.input;
+    if (schema?.type !== "object") return undefined;
+    return {
+      signature: describeSignature(schema),
+      requiredInputKeys: Object.keys(schema.fields).filter((key) => !isOptionalField(schema, key)),
+    };
   };
   const skillAuthor =
     options.authoringSubagent === undefined || manageTool === undefined

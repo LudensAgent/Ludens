@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { ModelProvider } from "@ludens/core/providers";
+import { validateGameSignal } from "@ludens/core/events";
 
 import {
   createInMemoryLearningOpportunityStore,
@@ -46,6 +47,7 @@ it("triages in the background with only learning tools and one author start", { 
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const errors: unknown[] = [];
+  const mainSignals: string[] = [];
   const triage = createLearningTriageSubagent({
     model: {
       id: "fake",
@@ -55,6 +57,7 @@ it("triages in the background with only learning tools and one author start", { 
           "learning__opportunities", "capability__list", "skill__author",
         ]);
         assert.match(request.messages[1]!.content ?? "", /Repeated procedure/);
+         assert.doesNotMatch(request.messages[1]!.content ?? "", /trial-only/);
         const metadata = { providerId: "fake", model: request.model };
         if (modelCalls === 1) {
           await gate;
@@ -121,6 +124,7 @@ it("triages in the background with only learning tools and one author start", { 
     cooldownMs: 100,
     maxModelCalls: 2,
     hasActiveAuthorJob: () => authorActive,
+    onMainAgentSignal: (signal) => mainSignals.push(signal.summary),
     onError: (error) => errors.push(error),
     onRunFinished: (result) => {
       finished.push(result);
@@ -133,7 +137,12 @@ it("triages in the background with only learning tools and one author start", { 
     assert.equal(triage.trigger([opportunity]), false);
     authorActive = false;
     assert.equal(triage.canTrigger(), true);
-    assert.equal(triage.trigger([opportunity]), true);
+    const trial = { ...opportunity, kind: "untried_candidate" as const, opportunityId: "trial-only" };
+    assert.equal(triage.trigger([trial]), false);
+    assert.equal(triage.isRunning(), false);
+    assert.equal(triage.trigger([opportunity, { ...trial, opportunityId: "trial-only-2" }]), true);
+    assert.equal(mainSignals.length, 2);
+    assert.match(mainSignals[0], /trial-only.*skill__execute.*promote_after_trial/);
     assert.equal(modelCalls, 0);
     assert.equal(triage.isRunning(), true);
     assert.equal(triage.canTrigger(), false);
@@ -542,6 +551,17 @@ describe("learning tools and delivery", () => {
     }
     assert.equal(signals[3]!.summary, "Additional learning opportunities: 1");
     assertFactOnly(signals[3]!.summary);
+    const candidate = {
+      ...delivered[3]!,
+      opportunity: {
+        ...delivered[3]!.opportunity,
+        kind: "untried_candidate" as const,
+        relatedSkills: [{ namespace: "test", skillId: "trial", version: "1", contentHash: "sha256:example" }],
+      },
+    };
+    const withTrial = learningContextSignals([...delivered, candidate], () => START);
+    assert.match(withTrial[3]!.summary, /test\/trial@1#sha256:example.*skill__execute.*promote_after_trial/);
+    assert.equal(withTrial[4]!.summary, "Additional learning opportunities: 1");
 
     const seqHub = createHub();
     seqHub.registerDetector({
@@ -727,7 +747,8 @@ describe("learning tools and delivery", () => {
         contentHash: "sha256:candidate",
       },
       validationStatus: "passed",
-      inputHint: "navigation.batch(destination)",
+      inputHint: "navigation.batch(metadata?: string, destination: object)",
+      requiredInputKeys: ["destination"],
     };
     const cases = [
       { status: "failed", errorCode: "cannot_complete", errorMessage: "Invalid syntax" },
@@ -736,7 +757,7 @@ describe("learning tools and delivery", () => {
       { status: "completed", ...validated, trialSuggestion: "Trial the candidate" },
     ] as const;
     for (const [index, fields] of cases.entries()) {
-      const summary = { jobId: `job-${index}`, mode: "derive" as const, summary: "Authoring result", ...fields };
+      const summary = { jobId: `job-${index}`, mode: "derive" as const, summary: "Authoring result ".repeat(150), ...fields };
       assert.equal(source.emitSkillAuthorResult({
         ...summary,
         sessionId: "ses_1",
@@ -750,16 +771,55 @@ describe("learning tools and delivery", () => {
       }), true, summary.jobId);
       const signal = normalizer.normalize(raw[index]);
       assert.ok(signal !== null && !Array.isArray(signal), summary.jobId);
-      const { outcomeFact, ...jobFields } = JSON.parse(signal.summary);
-      assert.deepEqual(jobFields, summary, summary.jobId);
+      assert.doesNotThrow(() => validateGameSignal(signal), summary.jobId);
+      assert.ok(signal.summary.length <= 600, summary.jobId);
+      const payload = signal.payload as Record<string, unknown>;
+      assert.equal(payload.jobId, summary.jobId);
+      assert.equal(payload.summary, summary.summary);
+      assert.equal(payload.status, fields.status);
+      if ("candidateRef" in fields) {
+        assert.deepEqual(payload.candidateRef, validated.candidateRef);
+        assert.equal(payload.skillId, "navigation.batch");
+        assert.equal(payload.version, "1.0.0");
+        assert.equal(payload.validation, "passed");
+        assert.equal(payload.inputHint, validated.inputHint);
+      }
       if (fields.status === "completed") {
-        assert.equal(outcomeFact, undefined);
+        assert.equal(payload.trialSuggestion, fields.trialSuggestion);
+        for (const fragment of ["navigation.batch@1.0.0", "sha256:candidate", "passed", "destination", "skill__execute", "promote_after_trial"]) {
+          assert.ok(signal.summary.includes(fragment), fragment);
+        }
+        assert.doesNotMatch(signal.summary, /metadata/);
       } else {
-        assert.match(outcomeFact ?? "", /No validated candidate was delivered as a completed result/, summary.jobId);
-        assert.match(outcomeFact, /insufficient evidence to mark a related learning opportunity addressed/, summary.jobId);
-        assert.match(outcomeFact, /retry skill__author/, summary.jobId);
+        assert.equal(payload.errorMessage, fields.errorMessage);
+        assert.ok(signal.summary.includes(fields.errorCode), fields.errorCode);
+        assert.match(signal.summary, /insufficient evidence to mark a related learning opportunity addressed/i);
       }
     }
+    const oversized = {
+      ...validated, status: "completed", mode: "derive", jobId: "job-large",
+      summary: "结果".repeat(1_000), inputHint: "🌱".repeat(2_000), trialSuggestion: "证据".repeat(1_000),
+    };
+    const largeSignal = normalizer.normalize({ sequence: 5, skillAuthorResult: oversized });
+    assert.ok(largeSignal !== null && !Array.isArray(largeSignal));
+    assert.doesNotThrow(() => validateGameSignal(largeSignal));
+    assert.ok(Buffer.byteLength(JSON.stringify(largeSignal.payload), "utf8") <= 12_000);
+    const largePayload = largeSignal.payload as Record<string, unknown>;
+    assert.deepEqual(largePayload.candidateRef, validated.candidateRef);
+    assert.equal(largePayload.detailsTruncated, true);
+    assert.match(String(largePayload.trialSuggestion), /^证据/);
+    const oversizedRef = normalizer.normalize({
+      sequence: 6, skillAuthorResult: {
+        ...oversized, candidateRef: { ...validated.candidateRef, version: "long-version".repeat(1_200) },
+      },
+    });
+    assert.ok(oversizedRef !== null && !Array.isArray(oversizedRef));
+    assert.doesNotThrow(() => validateGameSignal(oversizedRef));
+    const fallback = oversizedRef.payload as Record<string, unknown>;
+    assert.equal(fallback.jobId, "job-large");
+    assert.equal(fallback.validation, "passed");
+    assert.equal(fallback.candidateRef, undefined, "a partial reference cannot identify an executable revision");
+    assert.match(String(fallback.refLookup), /skill__author/);
     unsubscribe();
   });
 

@@ -477,7 +477,10 @@ export function createToolHandleStore(
       const lookup = refreshRecency ? skills.resolveUniqueMatch : skills.peekUniqueMatch;
       const resolved = lookup(
         (ref) =>
+          `${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}` ===
+            handle ||
           `${ref.namespace}/${ref.skillId}@${ref.version}` === handle ||
+          `${ref.skillId}@${ref.version}` === handle ||
           `${ref.namespace}/${ref.skillId}` === handle ||
           ref.skillId === handle,
       );

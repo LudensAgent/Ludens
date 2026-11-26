@@ -20,6 +20,8 @@ import {
 } from "@ludens/core/extensions/cognitive-tools.ts";
 import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 import { createCognitiveLearningToolPackages } from "@ludens/core/tool-packages";
+import { createToolDispatcher } from "@ludens/core/tools/dispatcher.ts";
+import { createToolRegistry } from "@ludens/core/tools/registry.ts";
 import type {
   RegisteredTool,
   ToolCallContext,
@@ -334,15 +336,36 @@ test("analysis validates evaluate subjects and budget shapes", async () => {
     ]),
     resolveInputs: async () => resolution({ a: {} }),
   });
-  await assert.rejects(
-    port.analyze({
-      operation: "evaluate",
-      moduleIds: ["a"],
-      inputRefs: [],
-    }),
-    (error: unknown) =>
-      error instanceof ExtensionError && error.code === "invalid_input",
-  );
+  const tools = createCognitiveTools({ port });
+  const registry = createToolRegistry();
+  for (const tool of tools) registry.register(tool);
+  const dispatcher = createToolDispatcher({ registry });
+  const hint = /"subject"\s*:\s*\{\s*"kind"\s*:\s*"project",\s*"projectId"\s*:\s*"[^"]+"\s*\}/;
+  for (const [label, subject] of [
+    ["missing", undefined],
+    ["string", "project-1"],
+    ["missing kind", { projectId: "p" }],
+    ["wrong kind", { kind: "plan", projectId: "p" }],
+    ["missing id", { kind: "project" }],
+    ["numeric id", { kind: "project", projectId: 42 }],
+    ["blank id", { kind: "project", projectId: "  " }],
+  ] as const) {
+    const request = { operation: "evaluate" as const, moduleIds: ["a"], inputRefs: [], subject: subject as never };
+    await assert.rejects(
+      port.analyze(request),
+      (error) => error instanceof ExtensionError && error.code === "invalid_input" && hint.test(error.message),
+      label,
+    );
+    const result = await invokeTool(tools, COGNITIVE_TOOL_NAMES.analyze, request);
+    assert.equal(result.status, "failed", label);
+    assert.match(result.content, hint, label);
+    const [dispatched] = await dispatcher.dispatch(
+      [{ id: "call_test", name: COGNITIVE_TOOL_NAMES.analyze, arguments: request }],
+      toolContext(),
+    );
+    assert.equal(dispatched?.status, "failed", label);
+    assert.match(dispatched.content, hint, label);
+  }
   const narrowed = await port.analyze({
     operation: "context",
     moduleIds: ["a"],

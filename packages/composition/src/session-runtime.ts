@@ -218,6 +218,7 @@ export interface SessionRuntimeHandle {
     readonly skillAuthorTool: RegisteredTool;
     readonly capabilityListTool: RegisteredTool;
     readonly hasActiveAuthorJob: () => boolean;
+    readonly onMainAgentSignal?: (signal: ContextSignal) => void;
   };
   /**
    * Executes one Agent-authored standing order through L4. It is not a P6
@@ -277,8 +278,8 @@ export interface ResumeBudget {
 export const DEFAULT_RESUME_BUDGET: ResumeBudget = Object.freeze({
   budgetRef: "composition-session",
   maxClosureNodes: 32,
-  maxDepth: 8,
-  maxCalls: 32,
+  maxDepth: 32,
+  maxCalls: 64,
   maxLoopIterations: 16,
 });
 
@@ -512,7 +513,8 @@ function skillRefIdentityKey(ref: SkillRef): string {
  * (`sk_...`, `doc_...`, `cur_...`) remain strictly Session-local.
  */
 export function buildInstalledSkillResolver(
-  refs: readonly SkillRef[]
+  refs: readonly SkillRef[],
+  versionedOnlyRefs: readonly SkillRef[] = []
 ): (identifier: string) => SkillRef | undefined {
   const index = new Map<string, SkillRef | typeof AMBIGUOUS_SKILL_KEY>();
   const register = (key: string, ref: SkillRef): void => {
@@ -535,6 +537,9 @@ export function buildInstalledSkillResolver(
     register(`${ref.skillId}@${ref.version}`, ref);
     register(`${ref.namespace}/${ref.skillId}`, ref);
     register(ref.skillId, ref);
+  }
+  for (const ref of versionedOnlyRefs) {
+    register(`${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`, ref);
   }
   return (identifier: string): SkillRef | undefined => {
     if (
@@ -1048,13 +1053,17 @@ export async function createSessionRuntime(
   }
   const activeSkillRefsByIdentity = new Map<string, SkillRef>();
   const openCandidateHeadByKey = new Map<string, SkillRef>();
+  const shadowedCandidateHeadByKey = new Map<string, SkillRef>();
   const activeSkillKeys = new Set<string>();
   let resolveInstalledSkillImpl = buildInstalledSkillResolver([]);
   const rebuildInstalledSkillResolver = (): void => {
-    resolveInstalledSkillImpl = buildInstalledSkillResolver([
-      ...activeSkillRefsByIdentity.values(),
-      ...openCandidateHeadByKey.values(),
-    ]);
+    resolveInstalledSkillImpl = buildInstalledSkillResolver(
+      [
+        ...activeSkillRefsByIdentity.values(),
+        ...openCandidateHeadByKey.values(),
+      ],
+      [...shadowedCandidateHeadByKey.values()]
+    );
   };
   let projectPublishedSkill:
     | ((
@@ -1076,6 +1085,7 @@ export async function createSessionRuntime(
     if (kind === "release") {
       activeSkillKeys.add(key);
       openCandidateHeadByKey.delete(key);
+      shadowedCandidateHeadByKey.delete(key);
       activeSkillRefsByIdentity.set(skillRefIdentityKey(ref), ref);
       const formattedSig =
         details?.inputSignature === undefined
@@ -1094,6 +1104,10 @@ export async function createSessionRuntime(
       // revising supersedes prior revisions, so replace instead of appending
       // to avoid self-poisoning the bare skill name as ambiguous.
       openCandidateHeadByKey.set(key, ref);
+    } else {
+      // Revised candidates alongside an active release resolve by exact
+      // versioned/hash refs without shadowing the active release's bare name.
+      shadowedCandidateHeadByKey.set(key, ref);
     }
     rebuildInstalledSkillResolver();
   };
@@ -1177,11 +1191,14 @@ export async function createSessionRuntime(
     const highestOpenCandidateRevision = new Map<string, number>();
     for (const entry of openCandidates) {
       const key = `${entry.ref.namespace}/${entry.ref.skillId}`;
-      if (activeSkillKeys.has(key)) continue;
       const previousRevision = highestOpenCandidateRevision.get(key) ?? -1;
       if (entry.revision >= previousRevision) {
         highestOpenCandidateRevision.set(key, entry.revision);
-        openCandidateHeadByKey.set(key, entry.ref);
+        if (activeSkillKeys.has(key)) {
+          shadowedCandidateHeadByKey.set(key, entry.ref);
+        } else {
+          openCandidateHeadByKey.set(key, entry.ref);
+        }
       }
     }
     rebuildInstalledSkillResolver();
@@ -1781,6 +1798,7 @@ export async function createSessionRuntime(
   const readProgression = input.host.readProgression?.bind(input.host);
   const hasQueueNext = input.additionalTools?.some((tool) => tool.name === "skill__queue_next");
   let activeHandles: Pick<ToolHandleStore, "resolveSkillRef"> | undefined;
+  const candidateReminders: ContextSignal[] = [];
   const resolveMetricSkill = (id: string) => activeHandles?.resolveSkillRef(id, false);
   let activeWakeupSignals:
     | {
@@ -1981,6 +1999,7 @@ export async function createSessionRuntime(
             out.push(signal);
           }
         }
+        out.push(...candidateReminders.splice(0));
         return out;
       },
     },
@@ -2224,6 +2243,8 @@ export async function createSessionRuntime(
         environment
       );
       if (resolved.status !== "resolved") {
+        const issue = resolved.diagnostics[0];
+        const reason = issue ? `${resolved.code} at ${issue.path}: ${issue.message}` : resolved.code;
         input.skillMetrics?.record({
           id: `standing_pre:${sessionId}:${request.orderId}:${request.triggerIndex}`,
           atMs: clock(),
@@ -2235,13 +2256,13 @@ export async function createSessionRuntime(
           source: "standing_order",
           status: "rejected",
           errorCode: "skill_unavailable",
-          errorMessage: resolved.status,
-          summary: resolved.status,
+          errorMessage: reason,
+          summary: reason,
         });
         return {
           ok: false,
           code: "skill_unavailable",
-          reason: resolved.status,
+          reason,
         };
       }
       const snapshot = await lease.skillAdapterPort.getEnvironment();
@@ -2724,6 +2745,7 @@ export async function createSessionRuntime(
             learningTriageTools: {
               skillAuthorTool: skillAuthor.tool,
               capabilityListTool,
+              onMainAgentSignal: (signal: ContextSignal) => candidateReminders.push(signal),
               hasActiveAuthorJob: () =>
                 skillAuthor.readJobs(sessionId).some((job) => job.status === "running"),
             },

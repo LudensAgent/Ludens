@@ -63,6 +63,7 @@ import {
 import {
   createContextManagementPackage,
   createWorkspaceTools,
+  type WorkspaceToolsOptions,
 } from "@ludens/core/context-state/workspace-tools.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
@@ -448,6 +449,7 @@ interface ArtifactRuntimeConfig {
 
 interface WorkspaceRuntimeConfig extends WorkspaceLimitsConfig {
   store: WorkingContextStore;
+  currentFacts?: WorkspaceToolsOptions["currentFacts"];
   readRuntimeFacts?: (
     sessionId: SessionId
   ) => Partial<WorkspaceRuntimeFacts> | undefined;
@@ -1935,6 +1937,7 @@ async function createSessionComposition(
       for (const tool of createWorkspaceTools({
         store,
         limits: context.workspace.limits,
+        currentFacts: (call) => workspace?.currentFacts?.(call),
       })) {
         tools.register(tool);
       }
@@ -5940,6 +5943,10 @@ export function createMindRuntimeInst(
           }
         };
         let latestWorkspaceRuntimeFacts: WorkspaceRuntimeFacts | undefined;
+        if (composition.workspace !== undefined) {
+          composition.workspace.currentFacts = (call) =>
+            call.sessionId === input.sessionId && call.runId === run?.id ? latestWorkspaceRuntimeFacts : undefined;
+        }
         const requestBuilder = createContextAgentRequestBuilder({
           engine: composition.engine,
           model: profile.model,
@@ -5998,6 +6005,7 @@ export function createMindRuntimeInst(
                               }),
                         }),
                   };
+            latestWorkspaceRuntimeFacts = mergedRuntimeFacts;
             return mergeWorkingContextFocus(
               base,
               active,
@@ -6338,6 +6346,7 @@ export function createMindRuntimeInst(
           composition.disclosure?.endRun(run.id);
         }
         composition.requestBuilder = null;
+        if (composition.workspace !== undefined) delete composition.workspace.currentFacts;
         runInProgress = false;
         resolveRunCompletion?.();
         resolveRunCompletion = null;

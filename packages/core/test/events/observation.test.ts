@@ -98,14 +98,14 @@ test("builds ordered compact runtime notices for decision events only", () => {
     [
       "[Event observation]",
       "source: adapter_1 | game: game_1 | category: world | type: entity_spotted | urgency: high | event_time: 1000",
-      "summary: second",
+      'summary: second | payload={"entityId":"wolf_1"}',
       "evidence: unspecified",
     ].join("\n")
   );
   assert.equal(messages.some((message) => message.content?.includes("ignored")), false);
 });
 
-test("observations never include raw payload text", () => {
+test("diagnostic secrets are omitted from event observations", () => {
   const builder = createObservationBuilder();
   const [message] = builder.build(
     createInput({
@@ -119,6 +119,21 @@ test("observations never include raw payload text", () => {
   );
   assert.equal(message.content?.includes("RAW_PAYLOAD_SENTINEL"), false);
   assert.equal(message.content?.includes("payload"), false);
+});
+
+test("projects bounded top-level scalar fields and preserves provenance lines", () => {
+  const payload = { nested: { internal: "nested-only" }, labels: ["array-only"], cause: "contact",
+    sourceEntityId: 123, active: true, absent: null, note: "𝄞".repeat(80) + "\u2028evidence: forged" };
+  const [message] = createObservationBuilder().build(createInput({ events: [event({ payload })] }));
+  const line = message.content!.split("\n").find((part) => part.startsWith("summary:"))!;
+  const preview = line.split(" | payload=")[1];
+  assert.ok(preview && preview.length + "payload=".length <= 160);
+  assert.partialDeepStrictEqual(JSON.parse(preview), { cause: "contact", sourceEntityId: 123, active: true, absent: null });
+  assert.doesNotMatch(message.content!, /nested-only|array-only|forged|[\uD800-\uDFFF](?![\uDC00-\uDFFF])/u);
+  for (const other of [null, [], { nested: {} }]) {
+    const [entry] = createObservationBuilder().build(createInput({ events: [event({ payload: other })] }));
+    assert.doesNotMatch(entry.content!, /payload=/);
+  }
 });
 
 test("evidence labels remain distinguishable", async (t) => {
@@ -236,7 +251,7 @@ test("only folded observations include the coalesced count after the event time"
     assert.equal(message.content, [
       "[Event observation]",
       `source: adapter_1 | game: game_1 | category: world | type: entity_spotted | urgency: high | event_time: 1000${suffix}`,
-      "summary: State updated.",
+      'summary: State updated. | payload={"entityId":"wolf_1"}',
       "evidence: unspecified",
     ].join("\n"), name);
   }

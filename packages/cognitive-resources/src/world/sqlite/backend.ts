@@ -281,6 +281,9 @@ function projectionFilters(
   query: WorldProjectionListQuery,
 ): SqlFilter[] {
   const filters: SqlFilter[] = [];
+  if (query.subjectKind !== undefined) {
+    filters.push({ sql: "subject_kind = ?", params: [query.subjectKind] });
+  }
   if (query.subjects !== undefined) {
     filters.push(
       query.subjects.length === 0

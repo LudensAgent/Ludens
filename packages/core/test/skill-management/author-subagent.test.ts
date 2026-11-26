@@ -878,13 +878,16 @@ describe("createSkillAuthorSubagent", () => {
                 rawArguments: '{"op": "derive", "payload": {}} extra',
                 argumentsError: "Unexpected non-whitespace character after JSON",
               },
+              { id: "tc_wrapped", name: "skill__manage", arguments: { arguments: '{"op":"derive"}' } },
+              { id: "tc_no_op", name: "skill__manage", arguments: { payload: {} } },
+              { id: "tc_incomplete_finish", name: "author__finish", arguments: { status: "completed" } },
             ],
-            finishReason: "tool_calls",
+            finishReason: "length",
           };
         }
         if (callIndex === 2) {
-          const toolMsg = req.messages.find((m) => m.role === "tool");
-          seenToolErrors.push(String(toolMsg?.content ?? ""));
+          seenToolErrors.push(...req.messages.filter((m) => m.role === "tool").map((m) => String(m.content)));
+          assert.match(req.messages.at(-1)?.content ?? "", /2000.*tokens.*compact code/i);
           return {
             content: "",
             toolCalls: [
@@ -897,6 +900,11 @@ describe("createSkillAuthorSubagent", () => {
                 id: "tc_val",
                 name: "skill__manage",
                 arguments: { op: "validate", payload: { ref: BASE_REF } },
+              },
+              {
+                id: "tc_wrapped_finish",
+                name: "author__finish",
+                arguments: { arguments: '{"status":"completed","summary":"wrapped"}' },
               },
             ],
             finishReason: "tool_calls",
@@ -966,6 +974,11 @@ describe("createSkillAuthorSubagent", () => {
     assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
     assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
     assert.match(seenToolErrors[0] ?? "", /Unexpected non-whitespace character after JSON/);
+    for (const error of seenToolErrors.slice(1, 3)) {
+      assert.match(error, /invalid_input/);
+      assert.match(error, /top-level.*op.*arguments/i);
+    }
+    assert.match(seenToolErrors[3], /invalid_input.*Missing required author__finish argument: summary/);
     assert.match(
       seenBudgetNotices[0] ?? "",
       /Budget notice: 1 model call remaining.*minecraft\/inventory\.batch_drop@1\.0\.0/,

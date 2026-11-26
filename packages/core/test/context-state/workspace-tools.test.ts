@@ -435,6 +435,14 @@ test("the workspace tool advertises and applies checklist focus by id", async ()
 
   const { workspaceId } = await store.create({ sessionId: SESSION, checklist: ["Measure", "Verify"] });
   const update = { operation: "update", workspaceId, expectedRevision: 1 };
+  const renamed = { op: "activate" as const, id: "chk_2", text: "Calibrate" };
+  const batch = [{ op: "activate" as const, id: "chk_1" }, renamed];
+  const rejected = await tool.handler({ ...update, checklistOps: batch }, contextOf("rename"));
+  assert.equal(rejected.metadata?.errorCode, "invalid_request", rejected.content);
+  assert.match(rejected.content, /activate.*text.*add.*drop.*revisionReason/);
+  await assert.rejects(store.update({ sessionId: SESSION, workspaceId, operationId: "direct_rename", expectedRevision: 1, checklistOps: batch }),
+    /activate.*text.*add.*drop.*revisionReason/);
+  assert.equal((await store.get(SESSION, workspaceId))?.revision, 1);
   for (const [label, op, error] of [
     ["missing_id", { op: "activate" }, /id must be a non-empty string/],
     ["non_string_note", { op: "activate", id: "chk_1", note: 10 }, /note must be a string/],
@@ -445,7 +453,7 @@ test("the workspace tool advertises and applies checklist focus by id", async ()
     assert.match(rejected.content, error, label);
   }
   const updated = await tool.handler({
-    ...update, checklistOps: [{ op: "activate", id: "chk_1" }, activation],
+    ...update, checklistOps: [{ op: "activate", id: "chk_1", text: "Measure" }, activation],
   }, contextOf("select_focus"));
   assert.equal(updated.status, "completed");
   assert.equal(parsed(updated).checklistProgress, "0/2 done");
@@ -473,6 +481,23 @@ test("the tool schema accepts a representative update", () => {
     addArtifactRefs: ["ctx-artifact:one"],
   });
   assert.deepEqual(issues, []);
+});
+
+test("mark_done retains declared supply targets separately from completion evidence", async () => {
+  const { tool, store } = toolOf();
+  const { workspaceId } = await store.create({
+    sessionId: SESSION, horizon: "stage", checklist: ["Prepare supplies"], needs: [{ resource: "ration", quantity: 4 }],
+  });
+  const reply = await tool.handler({
+    operation: "update", workspaceId, expectedRevision: 1,
+    checklistOps: [{ op: "mark_done", id: "chk_1", evidence: "Report received" }],
+  }, contextOf("finish"));
+  assert.equal(reply.status, "completed");
+  assert.deepEqual(parsed(reply).declaredNeeds, [{ resource: "ration", quantity: 4 }]);
+  assert.match(String(parsed(reply).needsNote), /observed.*overview/i);
+  assert.equal((await store.get(SESSION, workspaceId))?.checklist?.[0]?.status, "done");
+  const { needs } = tool.parameters.properties as { needs: { description: string } };
+  assert.match(needs.description, /preparation.*resource.*quantity/i);
 });
 
 test("workspace tools declare session side effects and no permissions", () => {

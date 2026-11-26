@@ -94,6 +94,28 @@ describe("computeOnlineElapsedMs", () => {
 });
 
 describe("createGoalProgressTracker", () => {
+  it("keeps the stage ledger without stagnation or escalation after its checklist ends", () => {
+    for (const terminal of ["done", "dropped"] as const) {
+      const tracker = createGoalProgressTracker({
+        sessionKey: terminal, stagnationRunsThreshold: 2, detourRunsThreshold: 2, escalationCooldownRuns: 1,
+      });
+      const ws = workspace({ detour: { reason: "inspect", startedAt: 1_000 } });
+      const terminalStage = { ...ws, checklist: ws.checklist!.map((item) => ({ ...item, status: terminal })) };
+      for (let i = 1; i <= 5; i++) {
+        tracker.recordRun({ workspace: i <= 2 ? ws : terminalStage, hasToolCalls: true, at: i * 1_000 });
+        if (i > 2) {
+          assert.equal(tracker.signal(i * 1_000), undefined, terminal);
+          assert.equal(tracker.consumeEscalation(), false, terminal);
+        }
+      }
+      assert.equal(tracker.runtimeFacts(5_000)?.stageRuns, 5, terminal);
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: 6_000 });
+      assert.equal(tracker.signal(6_000), undefined, `reopened ${terminal}`);
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: 7_000 });
+      assert.match(tracker.signal(7_000)?.summary ?? "", /goal_progress_stagnation/, terminal);
+    }
+  });
+
   it("measures each workspace visit from first observation, retaining elapsed online time across progress", () => {
     const tracker = createGoalProgressTracker({ sessionKey: "session-ledger" });
     const ws = workspace();

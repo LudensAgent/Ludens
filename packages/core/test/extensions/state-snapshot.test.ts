@@ -7,6 +7,7 @@ import type {
   StateSnapshotDeclaration,
 } from "@ludens/core/context/types.ts";
 import type { ResourceService } from "@ludens/core/extensions/resources.ts";
+import { worldStateEntryFromDomain } from "@ludens/core/extensions/cognitive-resource-mapping.ts";
 import type { ResourceQueryResult } from "@ludens/core/extensions/types.ts";
 import {
   STATE_SNAPSHOT_MAX_TOKENS,
@@ -119,7 +120,7 @@ test("declared fields render in a stable order with observation times", () => {
       "- position: {x: 1, y: 64, z: 2}",
       "- dimension: overworld",
       "- health: 20",
-      "- food: 18",
+      "- food meter: 18",
       "- held: diamond_pickaxe",
       "- inventory: 3 items",
       "- nearby: [cow, sheep]",
@@ -146,7 +147,7 @@ test("hoists shared observedAt while preserving differing timestamps and compact
       "Runtime state snapshot (facts only; online: online; observedAt 1000).",
       "- position: (-772.5, 1, 369.3)",
       "- health: 20",
-      "- food: 18 (observedAt 900)",
+      "- food meter: 18 (observedAt 900)",
     ].join("\n"),
   );
 
@@ -783,7 +784,7 @@ test("state snapshot collapses consecutive identical last executions and compact
   });
   const summary = signal?.summary ?? "";
   assert.match(summary, /- health: 1\.17/);
-  assert.match(summary, /- food: 16\.5/);
+  assert.match(summary, /- food meter: 16\.5/);
   assert.match(summary, /- status: ok=1\.2345/);
   assert.ok(summary.includes(`- held: ${unrepresentable}`), "retains readings outside numeric range");
   assert.match(
@@ -895,20 +896,93 @@ test("tight inventory reports observed slot occupancy and combined wear for dupl
   }
 });
 
-test("only observed current or recent inventory supplies carried counts and capacity facts", () => {
+test("fresh inventory counts retain their origin and capacity facts require an observation", () => {
   const cases = [
-    ["current", "observed", true],
-    ["recent", "observed", true],
-    ["unknown", "observed", false],
-    ["historical", "observed", false],
-    ["recent", "reported", false],
+    ["current", "observed", true, false],
+    ["recent", "observed", true, false],
+    ["unknown", "observed", false, false],
+    ["historical", "observed", false, false],
+    ["recent", "reported", false, true],
+    ["historical", "reported", false, false],
   ] as const;
-  for (const [freshness, origin, usable] of cases) {
+  for (const [freshness, origin, observed, reported] of cases) {
     const entry = fact(SELF, "inventory.slots", "fiber x5 [s1], fiber x6 [s2] (0 empty)");
     const facts = [{ ...entry, freshness, metadata: { ...entry.metadata, origin } }];
     const snapshot = createStateSnapshotSignal({ declaration: DECLARATION, facts, executions: [], online: true, now: 2_000 });
     const runtime = extractWorkspaceRuntimeFacts(facts, DECLARATION);
-    assert.equal(snapshot?.summary.includes("- inventory_structure:"), usable, `${freshness} ${origin}`);
-    assert.equal(runtime?.assetCounts?.get("fiber"), usable ? 11 : undefined, `${freshness} ${origin}`);
+    assert.equal(snapshot?.summary.includes("- inventory_structure:"), observed, `${freshness} ${origin}`);
+    assert.equal(runtime?.assetCounts?.get("fiber"), observed ? 11 : undefined, `${freshness} ${origin}`);
+    assert.equal(runtime?.reportedAssetCounts?.get("fiber"), reported ? 11 : undefined, `${freshness} ${origin}`);
+  }
+});
+
+test("a full food meter and an empty carried inventory are independent facts", () => {
+  const meter = fact(SELF, "self.food", "20/20");
+  for (const [label, inventory, freshness, origin, zero] of [
+    ["observed empty slots", "empty (36 empty, e.g. s1,s2)", "current", "observed", true],
+    ["reported empty list", "json supplies.v1 []", "recent", "reported", true],
+    ["observed empty map", "{}", "recent", "observed", true],
+    ["reported zero only", 'json supplies.v1 {"ration":0}', "current", "reported", true],
+    ["observed zero stack", '[{"name":"probe","count":0}]', "current", "observed", true],
+    ["carried item with unknown properties", "probe x1 [s1] (35 empty)", "current", "observed", false],
+    ["unavailable", "unavailable", "current", "reported", false],
+    ["historical empty", "empty", "historical", "observed", false],
+    ["inferred empty", "empty", "current", "inferred", false],
+  ] as const) {
+    const inv = fact(SELF, "inventory.slots", inventory);
+    const summary = createStateSnapshotSignal({
+      declaration: DECLARATION, facts: [meter, { ...inv, freshness, metadata: { ...inv.metadata, origin } }],
+      executions: [], online: true, now: 2_000,
+    })!.summary;
+    assert.match(summary, /food meter: 20\/20/, label);
+    assert.ok(summary.includes(inventory), label);
+    assert.equal(summary.includes("0 carried items"), zero, label);
+    assert.equal(summary.includes("0 carried items reported"), zero && origin === "reported", label);
+  }
+  const meterOnly = createStateSnapshotSignal({ declaration: DECLARATION, facts: [meter], executions: [], online: true, now: 2_000 });
+  assert.doesNotMatch(meterOnly!.summary, /carried|inventory/);
+});
+
+test("truncated inventory summaries cannot establish workspace shortfalls", () => {
+  for (const raw of ["probe x1 [s1], +3 more (2 empty)", "probe x1 [s1], ration…"]) {
+    const facts = [fact(SELF, "inventory.slots", raw)];
+    assert.equal(extractWorkspaceRuntimeFacts(facts, DECLARATION)?.assetCounts, undefined, raw);
+    assert.ok(createStateSnapshotSignal({
+      declaration: DECLARATION, facts, executions: [], online: true, now: 2_000,
+    })?.summary.includes(raw), raw);
+  }
+  for (const raw of ["json supplies.v1 []", "empty (36 empty)", "0 items"]) {
+    const facts = [fact(SELF, "inventory.slots", raw)];
+    assert.equal(extractWorkspaceRuntimeFacts(facts, DECLARATION)?.assetCounts?.size, 0, raw);
+  }
+});
+
+test("only complete projected inventories supply workspace counts for exact resource IDs", () => {
+  for (const [label, value, expected] of [
+    ["tagged count map", { type: "json", schemaId: "supplies.v1", value: { "lab:part.alpha": 2 } }, 2],
+    ["distinct qualified IDs", { type: "json", schemaId: "supplies.v1", value: { "lab:part-alpha": 1, "lab:part_alpha": 3, "lab:part.alpha": 4 } }, 4],
+    ["tagged stack list", { type: "json", schemaId: "supplies.v1", value: [{ name: "lab:part.alpha", count: 3 }] }, 3],
+    ["qualified dotted stacks", { type: "string", value: "lab:part.alpha x4 [s1:1,s2:3], other:part.alpha x2 [s3] (7 empty)" }, 4],
+    ["qualified slot label", { type: "string", value: "lab:part.alpha x1 (4/9) [s45 off-hand] (2 empty, e.g. s2,s3)" }, 1],
+    ["unrecognized text entry", { type: "string", value: "probe x1 [s1], unknown entry" }, undefined],
+    ["unreadable list entry", { type: "json", schemaId: "supplies.v1", value: [{ name: "probe", count: 1 }, { label: "unknown" }] }, undefined],
+    ["unreadable map value", { type: "json", schemaId: "supplies.v1", value: { probe: 1, other: "unknown" } }, undefined],
+  ] as const) {
+    const entry = worldStateEntryFromDomain({
+      subject: { kind: "object", worldId: "lab", objectId: "self" },
+      property: { namespace: "lab", name: "inventory" },
+      ref: { providerId: "world", resourceType: "world-fact", resourceId: "inventory", revision: "r1" },
+      state: { status: "known", value, origin: "reported", freshness: { status: "current" },
+        confidence: { kind: "unknown" }, evidenceRefs: [], assertions: [] },
+    }, 1_000);
+    const counts = extractWorkspaceRuntimeFacts([entry], {
+      fields: { inventory: "lab:inventory" }, selfSubject: { kind: "object", id: "self" },
+    })?.reportedAssetCounts;
+    if (expected === undefined) assert.equal(counts, undefined, label);
+    else assert.equal(counts?.get("lab:part.alpha"), expected, label);
+    if (label === "distinct qualified IDs") {
+      assert.equal(counts?.get("lab:part-alpha"), 1);
+      assert.equal(counts?.get("lab:part_alpha"), 3);
+    }
   }
 });

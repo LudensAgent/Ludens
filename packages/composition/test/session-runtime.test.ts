@@ -268,6 +268,27 @@ describe("createSessionRuntime", () => {
     });
   }
 
+  it("delivers candidate reminders from learning triage to the main model", async () => {
+    await withRuntime(async (input) => {
+      const received: string[] = [];
+      const handle = await createSessionRuntime({ ...input, model: {
+        id: "fake",
+        async generate(request) {
+          received.push(request.messages.filter((m) => m.content?.includes("<runtime_context>")).map((m) => m.content).join("\n"));
+          return { finishReason: "stop", content: "done", metadata: { providerId: "fake", model: request.model } };
+        },
+      } });
+      try {
+        assert.ok(handle.learningTriageTools?.onMainAgentSignal);
+        handle.learningTriageTools.onMainAgentSignal({ id: "learning:trial", kind: "event", source: "learning_opportunity", summary: "Untried sample.scan@2", createdAt: 1_000 });
+        await handle.runtime.run({ trigger: { type: "user_input", content: "observe" } });
+        assert.match(received[0], /Untried sample\.scan@2/);
+      } finally {
+        await handle.close();
+      }
+    });
+  });
+
   it("shows an in-flight continuation only while it is active", async () => {
     await withRuntime(async (input) => {
       const tails: string[] = [];
@@ -1190,6 +1211,18 @@ describe("createSessionRuntime", () => {
     assert.equal(resolve("doc_abcd_1"), undefined, "opaque doc handle must not resolve");
     assert.equal(resolve("cur_abcd_1"), undefined, "opaque cursor handle must not resolve");
     assert.equal(resolve("nonexistent.skill"), undefined);
+
+    const shadowedCandidate = {
+      namespace: "game.a",
+      skillId: "move.descend",
+      version: "1.1.0",
+      contentHash: "sha256:bbb",
+    };
+    const resolveWithShadowed = buildInstalledSkillResolver([moveDescend], [shadowedCandidate]);
+    assert.deepEqual(resolveWithShadowed("move.descend"), moveDescend);
+    assert.deepEqual(resolveWithShadowed("game.a/move.descend"), moveDescend);
+    assert.equal(resolveWithShadowed("game.a/move.descend@1.1.0"), undefined);
+    assert.deepEqual(resolveWithShadowed("game.a/move.descend@1.1.0#sha256:bbb"), shadowedCandidate);
   });
 
   it("wires startup skill-name fallback and surfaces session.repetition-facts after queued/execution failures without double-counting", async () => {
@@ -1309,6 +1342,12 @@ describe("createSessionRuntime", () => {
         assert.equal(handle.resolveSkillHandle?.("cur_dead_1"), undefined);
         assert.ok(resolved !== undefined);
         assert.ok(handle.dispatchQueuedSkill !== undefined);
+        assert.ok(handle.standingOrderExecutor);
+        const invalidOrder = await handle.standingOrderExecutor({
+          orderId: "invalid-input", triggerIndex: 1, skill: resolved, inputs: {},
+        });
+        assert.equal(invalidOrder.ok, false);
+        assert.match(invalidOrder.reason ?? "", /inputs\.target.*required/i);
 
         // Rejected and thrown l4.start calls must clean up and never trigger repetition signal.
         l4Mode = "rejected";

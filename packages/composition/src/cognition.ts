@@ -10,6 +10,7 @@
  */
 
 import { join } from "node:path";
+import { scheduler } from "node:timers/promises";
 
 import type {
   EvidenceRef,
@@ -57,6 +58,8 @@ import type {
   WorldFreshnessPolicy,
   WorldIdentity,
   WorldModelProvider,
+  WorldStateItem,
+  WorldStateQuery,
 } from "@ludens/cognitive-resources/world";
 import type {
   AdapterHostInput,
@@ -191,6 +194,8 @@ export interface CognitionOptions {
     readonly modelName: string;
     readonly domainSpec?: BlueprintDesignDomainSpec;
   };
+  /** Optional finite page cap override for live object-projection scans. */
+  readonly maxLiveWorldPages?: number;
   readonly clock?: () => number;
 }
 
@@ -586,9 +591,9 @@ export async function createCognitionLayer(
               worldId: options.world.worldId,
               generation: options.world.generation,
             };
-            const current = await readAllCurrentWorldFacts(
+            const current = await readCurrentWorldFacts(
               worldProvider,
-              worldIdentity,
+              { world: worldIdentity },
               context.scope,
               context.signal
             );
@@ -699,6 +704,7 @@ export async function createCognitionLayer(
       const selected = new Map<string, unknown>();
       const retrievedRefs: ResourceRef[] = [];
       let truncatedEconomics = false;
+      let holdingReferencesTruncated = false;
       let truncatedEnvironment = false;
       for (const moduleId of moduleIds) {
         if (states.has(moduleId)) {
@@ -715,9 +721,11 @@ export async function createCognitionLayer(
             clock,
             options.selfSubject,
             await options.offlineSince?.(),
-            signal
+            signal,
+            options.maxLiveWorldPages
           );
           truncatedEconomics = liveEconomics.truncated;
+          holdingReferencesTruncated = liveEconomics.referencesTruncated;
           if (liveEconomics.state.snapshots.length > 0) {
             selected.set(moduleId, liveEconomics.state);
             retrievedRefs.push(...liveEconomics.retrievedRefs);
@@ -732,7 +740,8 @@ export async function createCognitionLayer(
             },
             options.scope,
             clock,
-            signal
+            signal,
+            options.maxLiveWorldPages
           );
           if (liveEnvironment !== undefined) {
             selected.set(moduleId, liveEnvironment.state);
@@ -753,7 +762,7 @@ export async function createCognitionLayer(
         }
       }
       const missing = moduleIds.filter((id) => !selected.has(id));
-      const anyTruncated = truncatedEconomics || truncatedEnvironment;
+      const anyTruncated = truncatedEconomics || truncatedEnvironment || holdingReferencesTruncated;
       const issues = [
         ...missing.map((moduleId) => ({
           providerId: moduleId,
@@ -768,10 +777,14 @@ export async function createCognitionLayer(
                 code: "world_facts_truncated",
                 retryable: false,
                 message:
-                  "world model current-state page was truncated; derived economic holdings may be partial",
+                  "a world fact scan reached its limit; holdings use the available self and object facts",
               },
             ]
           : []),
+        ...(holdingReferencesTruncated ? [{
+          providerId: "economics", code: "holding_references_truncated", retryable: false,
+          message: "Quantities include every recognized holding in the facts read. The analysis shows a bounded sample of their references.",
+        }] : []),
         ...(truncatedEnvironment
           ? [
               {
@@ -1242,10 +1255,14 @@ function economicStateForRequest(
   };
 }
 
-function extractCountMap(
-  record: Record<string, unknown>
-): Array<{ readonly resourceId: string; readonly count: number }> {
-  const out: Array<{ readonly resourceId: string; readonly count: number }> = [];
+interface ResourceStack {
+  resourceId: string;
+  count: number;
+  durability?: string;
+}
+
+function extractCountMap(record: Record<string, unknown>): ResourceStack[] {
+  const out: ResourceStack[] = [];
   for (const [assetId, rawCount] of Object.entries(record)) {
     if (
       assetId.length > 0 &&
@@ -1263,13 +1280,23 @@ const STACK_ID_FIELDS = ["item", "name", "resource", "id", "resourceId"] as cons
 const STACK_COUNT_FIELDS = ["count", "quantity", "amount"] as const;
 const HOLDING_PROPERTY = /(?:^|[.:/_-])(?:inventory|slots?|holdings?)(?:$|[.:/_-])/i;
 
-function extractStack(entry: unknown): { resourceId: string; count: number }[] {
+function extractStack(entry: unknown): ResourceStack[] {
   if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return [];
   const stack = entry as Record<string, unknown>;
   const resourceId = STACK_ID_FIELDS.map((key) => stack[key]).find((id) => typeof id === "string");
   const count = STACK_COUNT_FIELDS.map((key) => stack[key]).find((value) => typeof value === "number");
   if (!resourceId?.trim() || count === undefined || !Number.isFinite(count) || count < 0) return [];
-  return [{ resourceId, count }];
+  const { durabilityUsed: used, maxDurability: max, durability } = stack;
+  if (typeof used === "number" && typeof max === "number" &&
+      Number.isFinite(max) && max > 0 && used >= 0 && used <= max) {
+    return [{ resourceId, count, durability: `${max - used}/${max} remaining` }];
+  }
+  return [{
+    resourceId,
+    count,
+    ...(typeof durability === "number" && Number.isFinite(durability) && durability >= 0
+      ? { durability: String(durability) } : {}),
+  }];
 }
 
 function extractResourcePairs(value: unknown, propertyName: string) {
@@ -1293,28 +1320,26 @@ function extractResourcePairs(value: unknown, propertyName: string) {
 }
 
 const MAX_LIVE_WORLD_PAGES = 8;
+const MAX_LIVE_SELF_WORLD_PAGES = 32;
+const MAX_LIVE_OBJECT_WORLD_PAGES = 512;
 const LIVE_WORLD_PAGE_LIMIT = 64;
+// The tool repeats evidence in several domain fields within its serialized response budget.
+const MAX_HOLDING_EVIDENCE_PER_SOURCE = 4;
+const MAX_HOLDING_TRACE_REFS = 64;
 
-async function readAllCurrentWorldFacts(
+async function readCurrentWorldFacts(
   worldProvider: WorldModelProvider,
-  world: WorldIdentity,
+  query: WorldStateQuery,
   scope: ResourceScope,
-  signal?: AbortSignal
-): Promise<{
-  readonly items: readonly Awaited<
-    ReturnType<WorldModelProvider["getCurrent"]>
-  >["items"][number][];
-  readonly truncated: boolean;
-}> {
-  const items: Awaited<
-    ReturnType<WorldModelProvider["getCurrent"]>
-  >["items"][number][] = [];
+  signal?: AbortSignal,
+  maxPages = MAX_LIVE_WORLD_PAGES,
+) {
+  const items: WorldStateItem[] = [];
   let cursor: string | undefined;
-  let truncated = false;
-  for (let pageIndex = 0; pageIndex < MAX_LIVE_WORLD_PAGES; pageIndex += 1) {
+  for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
     const page = await worldProvider.getCurrent(
       {
-        world,
+        ...query,
         limit: LIVE_WORLD_PAGE_LIMIT,
         ...(cursor === undefined ? {} : { cursor }),
       },
@@ -1324,15 +1349,14 @@ async function readAllCurrentWorldFacts(
       }
     );
     items.push(...page.items);
-    const nextCursor = page.nextCursor ?? page.diagnostics.nextCursor;
-    if (nextCursor === undefined) {
-      truncated = false;
-      break;
+    cursor = page.nextCursor ?? page.diagnostics.nextCursor;
+    if (cursor === undefined) {
+      return { items, truncated: page.diagnostics.truncated };
     }
-    cursor = nextCursor;
-    truncated = true;
+    // SQLite reads are synchronous within each page. Yield to cancellation and deadline timers between pages.
+    await scheduler.yield();
   }
-  return { items, truncated };
+  return { items, truncated: true };
 }
 
 function verifiedAtOf(freshness: Freshness): number | undefined {
@@ -1373,28 +1397,37 @@ async function deriveLiveEconomicState(
   clock: () => number,
   selfSubject: WorldSelfSubject | undefined,
   offlineSinceMs?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES
 ) {
-  const result = await readAllCurrentWorldFacts(
-    worldProvider,
-    world,
-    scope,
-    signal
-  );
+  const self = selfSubject === undefined ? undefined : selfSubject.kind === "entity"
+    ? { kind: "entity" as const, entityId: selfSubject.id, worldId: world.worldId }
+    : { kind: "object" as const, objectId: selfSubject.id, worldId: world.worldId };
+  // Query self and object projections directly under finite page caps so
+  // unrelated entity rows are neither scanned nor counted as truncation.
+  const [carried, storage] = await Promise.all([
+    self && readCurrentWorldFacts(worldProvider, { world, subjects: [self] }, scope, signal, MAX_LIVE_SELF_WORLD_PAGES),
+    readCurrentWorldFacts(worldProvider, { world, subjectKind: "object" }, scope, signal, maxObjectPages),
+  ]);
+  const facts = new Map(carried?.items.map((item) => [item.ref.resourceId, item]));
+  for (const item of storage.items) {
+    if (!facts.has(item.ref.resourceId)) facts.set(item.ref.resourceId, item);
+  }
   const totals = new Map<
     string,
     {
       carried: number;
+      carriedDurability: Map<string, number>;
       freshStorage: number;
       rememberedStorage: number;
-      refs: ResourceRef[];
       carriedEvidence: EvidenceRef[];
       storageEvidence: EvidenceRef[];
       rememberedEvidence: EvidenceRef[];
     }
   >();
   const retrievedRefs: ResourceRef[] = [];
-  for (const item of result.items) {
+  let referencesTruncated = false;
+  for (const item of facts.values()) {
     const { state } = item;
     if (state.status !== "known" && state.status !== "stale") continue;
     if (state.origin !== "observed" && state.origin !== "reported") continue;
@@ -1403,7 +1436,6 @@ async function deriveLiveEconomicState(
     const isObject = item.subject.kind === "object";
     const isSelf = item.subject.kind === selfSubject?.kind &&
       (isObject ? item.subject.objectId : item.subject.entityId) === selfSubject.id;
-    if (!isSelf && !isObject) continue;
     const payloadRec =
       typeof fact.value === "object" && fact.value !== null && !Array.isArray(fact.value)
         ? (fact.value as Record<string, unknown>)
@@ -1418,7 +1450,8 @@ async function deriveLiveEconomicState(
     }
     const pairs = extractResourcePairs(fact.value, item.property.name);
     if (pairs.length === 0) continue;
-    retrievedRefs.push(item.ref);
+    if (retrievedRefs.length < MAX_HOLDING_TRACE_REFS) retrievedRefs.push(item.ref);
+    else referencesTruncated = true;
     const refEvidence: EvidenceRef = {
       id: `world:${item.ref.resourceId}`,
       source: item.ref,
@@ -1429,35 +1462,39 @@ async function deriveLiveEconomicState(
       if (existing === undefined) {
         existing = {
           carried: 0,
+          carriedDurability: new Map(),
           freshStorage: 0,
           rememberedStorage: 0,
-          refs: [],
           carriedEvidence: [],
           storageEvidence: [],
           rememberedEvidence: [],
         };
         totals.set(pair.resourceId, existing);
       }
+      let evidence: EvidenceRef[];
       if (isRememberedStorage) {
         existing.rememberedStorage += pair.count;
-        if (
-          !existing.rememberedEvidence.some((ev) => ev.id === refEvidence.id)
-        ) {
-          existing.rememberedEvidence.push(refEvidence);
-        }
+        evidence = existing.rememberedEvidence;
       } else if (!isSelf) {
         existing.freshStorage += pair.count;
-        if (!existing.storageEvidence.some((ev) => ev.id === refEvidence.id)) {
-          existing.storageEvidence.push(refEvidence);
-        }
+        evidence = existing.storageEvidence;
       } else {
         existing.carried += pair.count;
-        if (!existing.carriedEvidence.some((ev) => ev.id === refEvidence.id)) {
-          existing.carriedEvidence.push(refEvidence);
+        if (pair.count > 0 && pair.durability !== undefined) {
+          const stacks = existing.carriedDurability.get(pair.durability) ?? 0;
+          existing.carriedDurability.set(pair.durability, stacks + 1);
         }
+        evidence = existing.carriedEvidence;
       }
-      if (!existing.refs.some((r) => r.resourceId === item.ref.resourceId)) {
-        existing.refs.push(item.ref);
+      if (evidence.some((ev) => ev.id === refEvidence.id)) continue;
+      if (evidence.length < MAX_HOLDING_EVIDENCE_PER_SOURCE) {
+        evidence.push(refEvidence);
+      } else {
+        referencesTruncated = true;
+        // Keep both observed and reported origins represented when sampling.
+        if (!evidence.some((ev) => ev.relation === refEvidence.relation)) {
+          evidence[evidence.length - 1] = refEvidence;
+        }
       }
     }
   }
@@ -1477,6 +1514,15 @@ async function deriveLiveEconomicState(
     const parts: string[] = [];
     if (hasCarried) {
       parts.push(`${entry.carried} carried`);
+      const readings = [...entry.carriedDurability].map(([reading, stacks]) =>
+        stacks === 1 ? reading : `${reading} (${stacks} stacks)`);
+      if (readings.length > 0) {
+        // Leave room for quantities and provenance in the domain's 2,000-character snapshot note.
+        const details = readings.join(", ");
+        const summary = details.length <= 1_200 ? details :
+          `${details.slice(0, details.lastIndexOf(", ", 1_200))}, … (${readings.length} distinct readings)`;
+        parts.push(`carried durability ${summary}`);
+      }
     }
     if (entry.storageEvidence.length > 0) {
       const hasReports = entry.storageEvidence.some((ref) => ref.relation === "supports");
@@ -1527,13 +1573,14 @@ async function deriveLiveEconomicState(
       unknownReason: `${resourceId}: ${parts.join(", ")}; ${basis}`,
       evidence: allEvidence,
       asOf,
-      sourceRefs: entry.refs,
+      sourceRefs: allEvidence.map((ref) => ref.source),
     });
   }
   return {
     state: { snapshots },
     retrievedRefs,
-    truncated: result.truncated,
+    referencesTruncated,
+    truncated: storage.truncated || carried?.truncated === true,
   };
 }
 
@@ -1548,7 +1595,8 @@ async function deriveLiveEnvironmentState(
   world: WorldIdentity,
   scope: ResourceScope,
   clock: () => number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  maxObjectPages = MAX_LIVE_OBJECT_WORLD_PAGES
 ): Promise<
   | {
       readonly state: EnvironmentCognitionState;
@@ -1557,11 +1605,12 @@ async function deriveLiveEnvironmentState(
     }
   | undefined
 > {
-  const result = await readAllCurrentWorldFacts(
+  const result = await readCurrentWorldFacts(
     worldProvider,
-    world,
+    { world, subjectKind: "object" },
     scope,
-    signal
+    signal,
+    maxObjectPages
   );
   const byObject = new Map<
     string,

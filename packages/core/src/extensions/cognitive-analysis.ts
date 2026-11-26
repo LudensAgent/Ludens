@@ -36,6 +36,9 @@ import { ExtensionError } from "@ludens/core/extensions/errors.ts";
 /** Default and hard ceiling for explicit module selection. */
 export const COGNITIVE_ANALYSIS_MAX_MODULES = 4;
 export const COGNITIVE_ANALYSIS_MAX_INPUT_REFS = 32;
+export const COGNITIVE_PROJECT_SUBJECT_EXAMPLE = { kind: "project", projectId: "<project-id>" } as const;
+export const COGNITIVE_PROJECT_SUBJECT_HINT =
+  `Supply "subject": ${JSON.stringify(COGNITIVE_PROJECT_SUBJECT_EXAMPLE)} using your project ID.`;
 
 export type CognitiveAnalysisOperation = "context" | "evaluate";
 
@@ -310,20 +313,7 @@ export function createCognitiveAnalysisPort(
       if (isAborted(request.signal)) {
         throw new ExtensionError("cancelled", "cognitive analysis was cancelled");
       }
-      if (
-        request.operation === "evaluate" &&
-        (request.subject === undefined ||
-          request.subject.kind !== "project" ||
-          request.subject.projectId.length === 0)
-      ) {
-        throw invalid(
-          "evaluate requires a project subject",
-          "subject",
-        );
-      }
-      if (request.operation === "context" && request.topic === undefined) {
-        throw invalid("context requires a topic", "topic");
-      }
+      const target = invocationTarget(request);
 
       const missing = request.moduleIds.filter(
         (moduleId) => !options.moduleFactories.has(moduleId),
@@ -437,14 +427,12 @@ export function createCognitiveAnalysisPort(
         });
         let invocation: CognitiveInvocationResult;
         try {
-          invocation = await port.invoke(
-            invocationRequest(
-              request,
-              selected,
-              runBudget,
-              controller.signal,
-            ),
-          );
+          invocation = await port.invoke({
+            ...target,
+            modules: selected.map((id) => ({ id })),
+            budget: runBudget,
+            signal: controller.signal,
+          });
         } catch (error) {
           if (isAborted(request.signal)) {
             throw new ExtensionError(
@@ -493,25 +481,13 @@ export function createCognitiveAnalysisPort(
   };
 }
 
-function invocationRequest(
-  request: CognitiveAnalysisRequest,
-  moduleIds: readonly string[],
-  budget: CognitiveBudget,
-  signal: AbortSignal,
-) {
-  const modules = moduleIds.map((id) => ({ id }));
-  const base = {
-    modules,
-    budget,
-    signal,
-  };
+function invocationTarget(request: CognitiveAnalysisRequest) {
   if (request.operation === "context") {
     if (request.topic === undefined) {
       throw invalid("context requires a topic", "topic");
     }
     return {
       operation: "context" as const,
-      ...base,
       topic: request.topic,
       ...(request.projectId === undefined
         ? {}
@@ -519,12 +495,15 @@ function invocationRequest(
       ...(request.planId === undefined ? {} : { planId: request.planId }),
     };
   }
-  if (request.subject === undefined) {
-    throw invalid("evaluate requires a project subject", "subject");
+  if (
+    request.subject?.kind !== "project" ||
+    typeof request.subject.projectId !== "string" ||
+    request.subject.projectId.trim().length === 0
+  ) {
+    throw invalid(COGNITIVE_PROJECT_SUBJECT_HINT, "subject");
   }
   return {
     operation: "evaluate" as const,
-    ...base,
     subject: request.subject,
   };
 }

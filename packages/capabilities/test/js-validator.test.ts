@@ -183,6 +183,37 @@ test("JS validates both bodies against the pinned dependency and summarizes thei
     );
   }
 });
+test("types standard string matching, replacement, and RegExp captures", () => {
+  validateJsDocument({
+    ...valid,
+    document: { ...valid.document, code: [
+      "const name = inputs.names[0];",
+      "const match = name.match(/item(\\d+)/);",
+      "const capture = /item(\\d+)/.exec(name);",
+      "const trimmed = name.replace(/item/, (substring) => substring.trim());",
+      "return {result: /item/.test(trimmed) && capture && match ? trimmed.replace(match[0], capture[1]) : trimmed};",
+    ].join("\n") },
+  });
+});
+
+test("reports up to five source-located type errors across code and verify", () => {
+  const code = ["one", "two", "three"].map((field) => `inputs.${field};`).join("\n");
+  assert.throws(() => validateJsDocument({
+    ...valid,
+    document: { ...valid.document, code: code + "\nreturn {result:'ok'};",
+      verify: "inputs.four;\ninputs.five;\ninputs.six;\nreturn {ok:true};" },
+  }), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    for (const [location, field] of [["code:line:1", "one"], ["code:line:2", "two"],
+      ["code:line:3", "three"], ["verify:line:1", "four"], ["verify:line:2", "five"]]) {
+      assert.ok(error.message.includes(`js.${location}:column:8`), location);
+      assert.ok(error.message.includes(`'${field}'`), field);
+    }
+    assert.doesNotMatch(error.message, /'six'/);
+    return true;
+  });
+});
+
 test("static analysis types ordinary collections and math without executing the body", () => {
   const code = [
     "const unique = new Set(inputs.names);",

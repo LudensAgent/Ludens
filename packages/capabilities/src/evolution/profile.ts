@@ -22,7 +22,13 @@ import {
 } from "@ludens/capabilities/evolution/limits";
 import { readExactRefs } from "@ludens/capabilities/evolution/subjects";
 import { irFactsOfDefinition } from "@ludens/capabilities/evolution/ir-facts";
+import {
+  detectDerivedArtifactFormat,
+  parseSkillJs,
+} from "@ludens/capabilities/js/parser";
+import { SKILL_JS_FORMAT } from "@ludens/capabilities/js/types";
 import type { ExactSkillView } from "@ludens/capabilities/registry";
+import type { SkillDataSchema } from "@ludens/capabilities/validation/contracts";
 import {
   RegistryError,
   invalidInput,
@@ -51,8 +57,10 @@ const DECLARED_FIELDS = [
 
 const CONSTRAINT_FIELDS = ["key", "value", "hardness"] as const;
 
+type SkillBehaviorView = ExactSkillView & { readonly outputSchema?: SkillDataSchema };
+
 export interface SkillBehaviorReader {
-  getExact(ref: SkillRef): Promise<ExactSkillView>;
+  getExact(ref: SkillRef): Promise<SkillBehaviorView>;
 }
 
 export interface CandidateProfileEvidence {
@@ -62,7 +70,7 @@ export interface CandidateProfileEvidence {
 }
 
 export interface BuildSkillBehaviorProfileInput {
-  readonly view: ExactSkillView;
+  readonly view: SkillBehaviorView;
   readonly ref: SkillRef;
   readonly declared?: DeclaredSkillBehavior;
   readonly candidateEvidence?: CandidateProfileEvidence;
@@ -327,6 +335,31 @@ export function buildSkillBehaviorProfile(
   const definition = input.view.definition;
   const irFacts = irFactsOfDefinition(definition);
   const ir = irFacts?.summary ?? null;
+  const jsParsed =
+    definition.execution.type === "derived" &&
+    detectDerivedArtifactFormat(definition.execution.artifact.content) ===
+      SKILL_JS_FORMAT
+      ? parseSkillJs(definition.execution.artifact.content)
+      : null;
+  const isDefaultDerivedContract =
+    definition.outputContract.id === "ludens.core/derived";
+  const contractOutputSchema = isDefaultDerivedContract
+    ? undefined
+    : input.view.outputSchema;
+  const effectiveOutputSchema =
+    definition.kind === "base"
+      ? input.view.outputSchema
+      : jsParsed?.ok
+        ? (jsParsed.document.outputSchema ?? contractOutputSchema)
+        : irFacts !== null
+          ? contractOutputSchema
+          : undefined;
+  const outputKeys =
+    irFacts !== null
+      ? irFacts.outputKeys
+      : effectiveOutputSchema?.type === "object"
+        ? Object.keys(effectiveOutputSchema.fields).sort()
+        : [];
   const candidate =
     input.candidateEvidence === undefined
       ? undefined
@@ -373,7 +406,10 @@ export function buildSkillBehaviorProfile(
             ? "unavailable"
             : "ir-outputs",
       outputContract: definition.outputContract,
-      outputKeys: irFacts?.outputKeys ?? [],
+      outputKeys,
+      ...(effectiveOutputSchema === undefined
+        ? {}
+        : { outputSchema: effectiveOutputSchema }),
       hasInterpretableIr: ir !== null && definition.kind === "derived",
       notes: [...(declared.verifyNotes ?? [])],
     },

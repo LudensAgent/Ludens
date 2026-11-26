@@ -64,6 +64,8 @@ void _freshnessStatusesComplete;
 export interface WorldStateQuery {
   readonly world: WorldIdentity;
 
+  /** Restricts subjects by kind, intersecting with any exact subject filters. */
+  readonly subjectKind?: WorldSubjectRef["kind"];
   readonly subjects?: readonly WorldSubjectRef[];
   readonly properties?: readonly WorldPropertyKey[];
 

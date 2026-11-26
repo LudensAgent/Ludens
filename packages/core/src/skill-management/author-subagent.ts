@@ -107,6 +107,7 @@ export interface SkillAuthorJobRecord {
   readonly artifactFormat?: "ludens.skill-ir" | "ludens.skill-js";
   readonly hasVerify?: boolean;
   readonly inputHint?: string;
+  readonly requiredInputKeys?: readonly string[];
   readonly trialSuggestion?: string;
   readonly errorCode?: string;
   readonly errorMessage?: string;
@@ -155,12 +156,16 @@ export interface SkillAuthorSubagentOptions {
     readonly SkillAuthorOpenCandidateSummary[]
   >;
   /**
-   * Optional read-only helper that projects the authoritative compact input
-   * signature of a validated candidate into `inputHint` on completion.
+   * Reads the validated candidate's input signature and, when available,
+   * the required top-level keys for its trial handoff.
    */
   readonly readCandidateSignature?: (
     ref: SkillRef,
-  ) => Promise<string | undefined>;
+  ) => Promise<
+    | string
+    | { readonly signature: string; readonly requiredInputKeys: readonly string[] }
+    | undefined
+  >;
   readonly store?: SkillAuthorJobStore;
   /**
    * Optional stable persistence key (e.g. sessionKey) shared across core
@@ -793,35 +798,6 @@ export function createSkillAuthorSubagent(
     ];
     const tools = buildSubagentTools();
 
-    const resolveAuthoritativeInputHint = async (
-      modelInputHint: string | undefined,
-    ): Promise<string | undefined> => {
-      if (
-        candidateRef === undefined ||
-        !isPassingValidationStatus(validationStatus) ||
-        options.readCandidateSignature === undefined
-      ) {
-        return modelInputHint;
-      }
-      let signature: string | undefined;
-      try {
-        signature = await options.readCandidateSignature(candidateRef);
-      } catch {
-        return modelInputHint;
-      }
-      if (signature === undefined || signature.trim().length === 0) {
-        return modelInputHint;
-      }
-      const sigLabel = `${candidateRef.skillId}(${signature.trim()})`;
-      if (modelInputHint === undefined) {
-        return boundedText(sigLabel, MAX_INPUT_HINT_CHARS);
-      }
-      if (modelInputHint.includes(signature.trim())) {
-        return modelInputHint;
-      }
-      return boundedText(`${sigLabel} | ${modelInputHint}`, MAX_INPUT_HINT_CHARS);
-    };
-
     const finishJob = async (
       patch: Partial<SkillAuthorJobRecord> & {
         readonly status: SkillAuthorJobStatus;
@@ -830,14 +806,27 @@ export function createSkillAuthorSubagent(
     ): Promise<void> => {
       const now = clock();
       const artifact = candidateRef && artifacts.get(candidateRef.contentHash);
+      const ref = candidateRef;
+      const contract = ref && patch.status === "completed" && isPassingValidationStatus(validationStatus)
+        ? await Promise.resolve().then(() => options.readCandidateSignature?.(ref)).catch(() => undefined)
+        : undefined;
+      const signature = (typeof contract === "string" ? contract : contract?.signature)?.trim();
+      let inputHint = patch.inputHint;
+      if (candidateRef && artifact?.inputSignature !== undefined) {
+        inputHint = boundedText(`${candidateRef.skillId}(${artifact.inputSignature})`, MAX_INPUT_HINT_CHARS);
+      } else if (candidateRef && signature && !inputHint?.includes(signature)) {
+        inputHint = boundedText(
+          `${candidateRef.skillId}(${signature})${inputHint ? ` | ${inputHint}` : ""}`,
+          MAX_INPUT_HINT_CHARS,
+        );
+      }
       job = {
         ...job,
         ...patch,
         ...(artifact?.artifactFormat ? { artifactFormat: artifact.artifactFormat } : {}),
         ...(artifact?.hasVerify === undefined ? {} : { hasVerify: artifact.hasVerify }),
-        ...(candidateRef && artifact?.inputSignature !== undefined
-          ? { inputHint: boundedText(`${candidateRef.skillId}(${artifact.inputSignature})`, MAX_INPUT_HINT_CHARS) }
-          : {}),
+        ...(inputHint === undefined ? {} : { inputHint }),
+        ...(typeof contract === "object" ? { requiredInputKeys: contract.requiredInputKeys } : {}),
         ...(candidateRef && artifact && patch.status === "completed" && isPassingValidationStatus(validationStatus) ? {
           trialSuggestion: `Call skill__execute with the exact candidateRef as skill and inputs matching inputHint. After completion call skill__manage with op "promote_after_trial" and payload {ref: candidateRef, executionId}, or use record_trial followed by publish.`,
         } : {}),
@@ -912,22 +901,10 @@ export function createSkillAuthorSubagent(
           createdAt: clock(),
         });
 
-        if (assistantCalls.length === 0) {
-          if (
-            response.finishReason === "length" &&
-            lengthRetries < MAX_LENGTH_RECOVERY_RETRIES &&
-            modelCalls < maxModelCalls
-          ) {
-            lengthRetries += 1;
-            messages.push({
-              id: `msg_usr_${job.jobId}_len_${lengthRetries}`,
-              role: "user",
-              content:
-                "Your previous output hit the token limit before completing a tool call. Keep the next step focused and emit a complete tool call (or call author__finish) without repeating truncated text.",
-              createdAt: clock(),
-            });
-            continue;
-          }
+        const canRecoverLength = response.finishReason === "length" &&
+          lengthRetries < MAX_LENGTH_RECOVERY_RETRIES && modelCalls < maxModelCalls;
+        let incomplete = assistantCalls.length === 0;
+        if (incomplete && !canRecoverLength) {
           const fallbackSummary =
             (response.content ?? "").trim() ||
             "Skill authoring worker stopped without calling author__finish.";
@@ -935,16 +912,10 @@ export function createSkillAuthorSubagent(
             job.mode === "retire_review" ||
             (candidateRef !== undefined &&
               isPassingValidationStatus(validationStatus));
-          const resolvedInputHint = hasValidatedCandidate
-            ? await resolveAuthoritativeInputHint(undefined)
-            : undefined;
           await finishJob({
             status: hasValidatedCandidate ? "completed" : "failed",
             stage: "finished",
             summary: boundedText(fallbackSummary, MAX_SUMMARY_CHARS),
-            ...(resolvedInputHint === undefined
-              ? {}
-              : { inputHint: resolvedInputHint }),
             ...(hasValidatedCandidate
               ? {}
               : {
@@ -974,7 +945,43 @@ export function createSkillAuthorSubagent(
             return;
           }
 
+          const args = call.arguments;
+          const toolParams = tools.find((tool) => tool.name === call.name)?.parameters;
+          const required = toolParams?.required;
+          const rawProps = toolParams?.properties;
+          const declaredProps =
+            typeof rawProps === "object" &&
+            rawProps !== null &&
+            !Array.isArray(rawProps)
+              ? (rawProps as Record<string, unknown>)
+              : undefined;
+          const argKeys = Object.keys(args);
+          const singleWrapped =
+            argKeys.length === 1 &&
+            (argKeys[0] === "arguments" ||
+              argKeys[0] === "input" ||
+              argKeys[0] === "params") &&
+            declaredProps !== undefined &&
+            !Object.hasOwn(declaredProps, argKeys[0]);
+          const missing =
+            (response.finishReason === "length" || call.name === "author__finish") &&
+            Array.isArray(required)
+              ? required.find((key: string) => !Object.hasOwn(args, key))
+              : undefined;
+          let inputError;
           if (call.argumentsError !== undefined) {
+            inputError = { error: "invalid_arguments", message: `Invalid arguments JSON for ${call.name}: ${call.argumentsError}. Re-emit valid JSON matching the tool schema.` };
+          } else if (call.name === "skill__manage" && (typeof args.op !== "string" || !args.op.trim())) {
+            inputError = { error: "invalid_input", message: 'Expected top-level { op, payload } object. Do not wrap it inside an "arguments" string.' };
+          } else if (singleWrapped) {
+            inputError = { error: "invalid_input", message: `Expected top-level ${call.name} arguments object. Do not wrap it inside "${argKeys[0]}".` };
+          } else if (missing !== undefined) {
+            inputError = { error: "invalid_input", message: `Missing required ${call.name} argument: ${missing}.` };
+          } else if (call.name === "author__finish" && args.status !== "completed" && args.status !== "cannot_complete") {
+            inputError = { error: "invalid_input", message: 'Invalid author__finish status: expected "completed" or "cannot_complete".' };
+          }
+          if (inputError !== undefined) {
+            incomplete = true;
             if (call.name !== "author__finish" && toolCalls >= maxToolCalls) {
               messages.push({
                 id: `msg_tool_${job.jobId}_${toolCalls}`,
@@ -996,10 +1003,7 @@ export function createSkillAuthorSubagent(
               id: `msg_tool_${job.jobId}_argerr_${call.id}`,
               role: "tool",
               toolCallId: call.id,
-              content: JSON.stringify({
-                error: "invalid_arguments",
-                message: `Invalid arguments JSON for ${call.name}: ${call.argumentsError}. Re-emit valid JSON matching the tool schema.`,
-              }),
+              content: JSON.stringify(inputError),
               createdAt: clock(),
               metadata: { toolName: call.name },
             });
@@ -1007,7 +1011,6 @@ export function createSkillAuthorSubagent(
           }
 
           if (call.name === "author__finish") {
-            const args = isPlainRecord(call.arguments) ? call.arguments : {};
             const reportStatus =
               args.status === "completed" ? "completed" : "cannot_complete";
             const summary =
@@ -1050,17 +1053,11 @@ export function createSkillAuthorSubagent(
               });
               return;
             }
-            const resolvedInputHint =
-              reportStatus === "completed"
-                ? await resolveAuthoritativeInputHint(inputHint)
-                : inputHint;
             await finishJob({
               status: reportStatus === "completed" ? "completed" : "failed",
               stage: "finished",
               summary,
-              ...(resolvedInputHint === undefined
-                ? {}
-                : { inputHint: resolvedInputHint }),
+              ...(inputHint === undefined ? {} : { inputHint }),
               ...(trialSuggestion === undefined ? {} : { trialSuggestion }),
               ...(reportStatus === "cannot_complete"
                 ? {
@@ -1088,7 +1085,6 @@ export function createSkillAuthorSubagent(
           }
           toolCalls += 1;
 
-          const args = isPlainRecord(call.arguments) ? call.arguments : {};
           let toolResultContent: string;
 
           try {
@@ -1252,6 +1248,15 @@ export function createSkillAuthorSubagent(
           });
         }
 
+        if (canRecoverLength && incomplete) {
+          lengthRetries += 1;
+          messages.push({
+            id: `msg_usr_${job.jobId}_len_${lengthRetries}`,
+            role: "user",
+            content: "The output token limit cut off a tool call. Keep reasoning under 2000 tokens and emit compact code in a complete tool call. Retry only the incomplete call.",
+            createdAt: clock(),
+          });
+        }
         if (maxModelCalls >= 2 && modelCalls === maxModelCalls - 1) {
           messages.push({
             id: `msg_usr_${job.jobId}_budget_final`,

@@ -187,6 +187,59 @@ test("the workspace tool creates a task visible on the next Model Call", async (
   await runtime.closeSession(session.id);
 });
 
+test("mark_done uses this model call's carried quantities and never reuses a previous run's report", async (t) => {
+  let workspaceId: string;
+  let inventory: string | undefined = "sample x2 [slot1]";
+  const markDone = (revision: number) => () => toolResponse([{
+    id: `done_${revision}`, name: "context__workspace", arguments: {
+      operation: "update", workspaceId, expectedRevision: revision,
+      checklistOps: [{ op: "mark_done", id: `chk_${revision}`, evidence: "Report checked" }],
+    },
+  }]);
+  const provider = createFakeProvider([markDone(1), textResponse("first"), markDone(2), textResponse("second")]);
+  const store = createWorkspaceStore();
+  const harness = await createRuntimeHarness(provider, profiles, {
+    tools: { accessPolicy: allowWorkspace },
+    contextState: { enabled: true, workspace: { store } },
+    stateSnapshot: { declaration: { selfSubject: { kind: "object", id: "self" }, fields: { inventory: "lab:inventory" } } },
+    adapter: {
+      binding: { adapterId: "lab", worldKey: "demo", executionBindingKey: "lab-demo" }, principalKey: "operator",
+      adapter: {
+        manifest: { adapterId: "lab", gameId: "lab", extensionVersion: "1.0.0", capabilities: [], eventTypes: [] },
+        getResourceProviders: () => [{
+          id: "world-facts", kind: "worldState", scope: "general",
+          async getCurrentState() {
+            return { references: [], completeness: "complete", issues: [], truncated: false,
+              entries: inventory === undefined ? [] : [{
+                id: "inventory", type: "state", source: "world", title: "object self · lab:inventory",
+                content: `object self · lab:inventory: ${inventory}`, createdAt: 1,
+                freshness: "current", provenance: "source", metadata: {
+                  origin: "reported", subject: { kind: "object", objectId: "self" },
+                  property: { namespace: "lab", name: "inventory" },
+                },
+              }] };
+          },
+        }],
+      },
+    },
+  });
+  t.after(harness.cleanup);
+  const runtime = createMindRuntimeInst(harness.options);
+  t.after(() => runtime.shutdown());
+  const session = await runtime.createSession({ worldSessionId: "receipts" });
+  ({ workspaceId } = await store.create({
+    sessionId: session.id, horizon: "stage", checklist: ["Inspect", "Record"], needs: [{ resource: "sample", quantity: 5 }],
+  }));
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  inventory = undefined;
+  assert.equal((await runOnce(runtime)).endReason, "final_response");
+  const entries = await harness.storage.read((stores) => stores.transcript.read(session.id));
+  const receipts = entries.filter((entry) => entry.message.role === "tool").map((entry) => entry.message.content ?? "");
+  assert.match(receipts[0]!, /Reported carried shortfalls: sample short 3/);
+  assert.doesNotMatch(receipts[1]!, /shortfalls:/);
+  assert.match(receipts[1]!, /declaredNeeds/);
+});
+
 test("closing the active workspace removes its overview", async (t) => {
   const provider = createFakeProvider([
     textResponse("before"),

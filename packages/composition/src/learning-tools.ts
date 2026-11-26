@@ -41,7 +41,7 @@ export const LEARNING_OPPORTUNITY_TOOL_NAMES = {
 export const LEARNING_EVENT_SOURCE_ID = "ludens.learning";
 export const LEARNING_EVENT_SOURCE_EPOCH = "learning-v1";
 export const LEARNING_TAIL_LIMIT = 3;
-/** One drain may deliver up to this many; only the first three are shown. */
+/** Maximum number of passive opportunities delivered in one drain. */
 export const LEARNING_TAIL_DRAIN_LIMIT = 12;
 export const LEARNING_NOTE_MAX_CHARS = 200;
 
@@ -373,13 +373,15 @@ type PassiveLearningContextSignal = ContextSignal & { readonly opportunity?: Lea
 
 /**
  * Passive opportunities become fact-only ContextSignals for the next Run
- * tail. At most three are shown; the rest remain delivered but hidden.
+ * tail. Candidate trials require the main Agent's tools and retain their
+ * exact references even when the general opportunity tail is full.
  */
 export function learningContextSignals(
   deliverables: readonly LearningDeliverable[],
   clock: () => number
 ): PassiveLearningContextSignal[] {
-  const shown = deliverables.slice(0, LEARNING_TAIL_LIMIT);
+  const shown = deliverables.filter(({ opportunity }, index) =>
+    index < LEARNING_TAIL_LIMIT || opportunity.kind === "untried_candidate");
   const signals: PassiveLearningContextSignal[] = shown.map(({ opportunity }) => {
     const evidence = opportunity.evidenceRefs.map(({ type, ...ref }) =>
       `${type}:${Object.values(ref)[0]}`
@@ -387,7 +389,8 @@ export function learningContextSignals(
     const facts = Object.entries(opportunity.facts).slice(0, 5).map(([name, value]) =>
       `${name}=${String(value).replace(/\s+/g, " ").slice(0, 100)}`
     );
-    const skills = opportunity.relatedSkills.map(ref => `${ref.namespace}/${ref.skillId}@${ref.version}`);
+    const skills = opportunity.relatedSkills.map(ref =>
+      `${ref.namespace}/${ref.skillId}@${ref.version}${opportunity.kind === "untried_candidate" ? `#${ref.contentHash}` : ""}`);
     return {
       id: `learning:${opportunity.opportunityId}`,
       kind: "event",
@@ -397,7 +400,9 @@ export function learningContextSignals(
         `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
         ...facts,
         ...skills,
-        opportunity.kind === "repeated_success_sequence"
+        opportunity.kind === "untried_candidate"
+          ? "Trial option: skill__execute with the exact candidateRef, then skill__manage(promote_after_trial) with ref and executionId."
+          : opportunity.kind === "repeated_success_sequence"
           ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
           : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set",
       ].join(" | "),
@@ -406,12 +411,12 @@ export function learningContextSignals(
       createdAt: clock(),
     };
   });
-  if (deliverables.length > LEARNING_TAIL_LIMIT) {
+  if (deliverables.length > shown.length) {
     signals.push({
       id: "learning:additional-count",
       kind: "event",
       source: "learning_opportunity",
-      summary: `Additional learning opportunities: ${deliverables.length - LEARNING_TAIL_LIMIT}`,
+      summary: `Additional learning opportunities: ${deliverables.length - shown.length}`,
       createdAt: clock(),
     });
   }
@@ -427,6 +432,7 @@ export interface LearningTriageSubagentOptions {
   readonly skillAuthorTool: RegisteredTool;
   readonly capabilityListTool: RegisteredTool;
   readonly hasActiveAuthorJob: () => boolean;
+  readonly onMainAgentSignal?: (signal: ContextSignal) => void;
   readonly clock?: () => number;
   readonly cooldownMs?: number;
   readonly maxModelCalls?: number;
@@ -465,13 +471,21 @@ export function createLearningTriageSubagent(
   return {
     canTrigger,
     trigger(opportunities) {
-      if (!canTrigger() || opportunities.length === 0) {
+      if (disposed) return false;
+      const background = opportunities.filter((opportunity) => opportunity.kind !== "untried_candidate");
+      for (const opportunity of opportunities) {
+        if (opportunity.kind === "untried_candidate") {
+          const [signal] = learningContextSignals([{ delivery: "passive", opportunity }], clock);
+          options.onMainAgentSignal?.(signal);
+        }
+      }
+      if (!canTrigger() || background.length === 0) {
         return false;
       }
       const active = new AbortController();
       controller = active;
-      const opportunityIds = opportunities.map((item) => item.opportunityId);
-      const data = opportunities.map(opportunityView);
+      const opportunityIds = background.map((item) => item.opportunityId);
+      const data = background.map(opportunityView);
       worker = Promise.resolve().then(async () => {
         let status: "completed" | "failed" | "aborted" = "completed";
         let modelCalls = 0;
@@ -713,6 +727,55 @@ export function createLearningEventSource(
         job.status === "completed"
           ? "ludens.skill_author.completed"
           : "ludens.skill_author.failed";
+      const ref = job.candidateRef;
+      const compact = (text: string, limit: number) => text.length <= limit
+        ? text
+        : text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+      const candidate = ref === undefined
+        ? "none"
+        : compact(`${ref.namespace}/${ref.skillId}@${ref.version}#${ref.contentHash}`, 235);
+      const validation = job.validationStatus ?? "unknown";
+      const inputs = job.requiredInputKeys === undefined
+        ? `Input hint: ${compact(job.inputHint ?? "see candidate inputContract", 140)}`
+        : `Required inputs: ${compact(job.requiredInputKeys.join(", ") || "none", 140)}`;
+      const completed = job.status === "completed";
+      const trialReady = completed && ref !== undefined && (validation === "passed" || validation === "valid");
+      const details = {
+        jobId: job.jobId,
+        mode: job.mode,
+        status: job.status,
+        validation,
+        ...(ref === undefined ? {} : { candidateRef: ref, skillId: ref.skillId, version: ref.version }),
+        ...(job.errorCode === undefined ? {} : { errorCode: job.errorCode }),
+      };
+      const prose = {
+        ...(job.summary === undefined ? {} : { summary: job.summary }),
+        ...(job.inputHint === undefined ? {} : { inputHint: job.inputHint }),
+        ...(job.trialSuggestion === undefined ? {} : { trialSuggestion: job.trialSuggestion }),
+        ...(job.errorMessage === undefined ? {} : { errorMessage: job.errorMessage }),
+      };
+      let payload: Record<string, unknown> = { ...details, ...prose };
+      if (Buffer.byteLength(JSON.stringify(payload)) > 12_000) {
+        const abbreviated = Object.fromEntries(
+          Object.entries(prose).map(([key, value]) => [key, compact(value, 320)])
+        );
+        payload = { ...details, ...abbreviated, detailsTruncated: true };
+        if (Buffer.byteLength(JSON.stringify(payload)) > 12_000) {
+          payload = {
+            jobId: job.jobId, mode: job.mode, status: job.status, validation: compact(validation, 24),
+            ...abbreviated, detailsTruncated: true,
+            refLookup: "Read the full job via skill__author({operation:'status', jobId}).",
+          };
+        }
+      }
+      const summary = [
+        `skill__author ${compact(job.jobId, 60)} ${job.status}. candidateRef=${payload.refLookup ?? candidate}, validation=${compact(validation, 24)}.`,
+        trialReady
+          ? `${inputs}. Trial via skill__execute, then skill__manage(promote_after_trial) with ref and executionId.`
+          : completed
+            ? compact(job.summary ?? "Authoring review completed.", 160)
+            : `${compact(job.errorCode ?? job.status, 40)}: ${compact(job.errorMessage ?? "Incomplete handoff", 70)}. Insufficient evidence to mark a related learning opportunity addressed.`,
+      ].join(" ");
       return {
         id: `skill_author:${job.jobId}:${sequenceValue}`,
         sessionId,
@@ -721,33 +784,9 @@ export function createLearningEventSource(
         category: "learning",
         type: eventType,
         urgency: "normal",
-        summary: JSON.stringify({
-          jobId: job.jobId,
-          mode: job.mode,
-          status: job.status,
-          ...(job.status === "completed"
-            ? {}
-            : {
-                outcomeFact: "No validated candidate was delivered as a completed result. This job is insufficient evidence to mark a related learning opportunity addressed. You may retry skill__author with adjusted scope.",
-              }),
-          ...(job.candidateRef === undefined
-            ? {}
-            : { candidateRef: job.candidateRef }),
-          ...(job.validationStatus === undefined
-            ? {}
-            : { validationStatus: job.validationStatus }),
-          ...(job.summary === undefined ? {} : { summary: job.summary }),
-          ...(job.inputHint === undefined ? {} : { inputHint: job.inputHint }),
-          ...(job.trialSuggestion === undefined
-            ? {}
-            : { trialSuggestion: job.trialSuggestion }),
-          ...(job.errorCode === undefined ? {} : { errorCode: job.errorCode }),
-          ...(job.errorMessage === undefined
-            ? {}
-            : { errorMessage: job.errorMessage }),
-        }),
+        summary: compact(summary, 600),
         timestamp: clock(),
-        payload: null,
+        payload,
         sourceEpoch: LEARNING_EVENT_SOURCE_EPOCH,
         sourceEventId: String(sequenceValue),
         sequence: sequenceValue,

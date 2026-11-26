@@ -79,6 +79,7 @@ function validateObject(
       }
       continue;
     }
+    const firstIssueIndex = issues.length;
     validateValue(
       propertySchema,
       item,
@@ -86,6 +87,14 @@ function validateObject(
       depth + 1,
       issues
     );
+    const firstIssue = issues[firstIssueIndex];
+    if (
+      firstIssue && isPlainObject(propertySchema) &&
+      Array.isArray(propertySchema.examples) && propertySchema.examples.length > 0
+    ) {
+      const example = JSON.stringify({ [key]: propertySchema.examples[0] });
+      issues[firstIssueIndex] = { ...firstIssue, message: `${firstIssue.message}. Example: ${example}` };
+    }
   }
 }
 
@@ -137,7 +146,8 @@ function validateValue(
  * Validates arguments against the supported P0 JSON Schema subset.
  *
  * Supported keywords are type, properties, required, enum, items (one level),
- * and additionalProperties. Nested validation stops after one object level and
+ * and additionalProperties. A property's first JSON Schema example accompanies
+ * its first validation issue. Nested validation stops after one object level and
  * one array-item level. Unknown keywords are ignored. Tools that depend on
  * anything beyond the subset must provide their own validateArguments hook.
  */

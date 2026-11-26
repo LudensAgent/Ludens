@@ -1,4 +1,5 @@
-import type { RegisteredTool } from "@ludens/core/tools/types.ts";
+import type { RegisteredTool, ToolCallContext } from "@ludens/core/tools/types.ts";
+import { workspaceCarriedNeeds, type WorkspaceRuntimeFacts } from "@ludens/core/context-state/workspace-overview.ts";
 import {
   completedToolResult,
   toolFailure,
@@ -26,6 +27,8 @@ import type { ToolPackageInput } from "@ludens/core/tool-packages/types.ts";
 export interface WorkspaceToolsOptions {
   readonly store: WorkingContextStore;
   readonly limits: WorkingContextLimits;
+  /** The same model call's resolved inventory, when available. */
+  readonly currentFacts?: (context: ToolCallContext) => WorkspaceRuntimeFacts | undefined;
 }
 
 function invalid(message: string): WorkingContextError {
@@ -199,7 +202,9 @@ function optionalChecklistOps(
     if (op === "activate" || op === "mark_blocked" || op === "reopen" || op === "drop") {
       const id = requiredString(rec, "id");
       const note = optionalString(rec, "note");
-      return { op, id, ...(note === undefined ? {} : { note }) };
+      // Only the store can compare an echoed description with the current item.
+      const text = op === "activate" ? optionalString(rec, "text") : undefined;
+      return { op, id, ...(note === undefined ? {} : { note }), ...(text === undefined ? {} : { text }) };
     }
     throw invalid(`${key}[${index}].op is invalid`);
   });
@@ -482,7 +487,7 @@ function workspaceParameters(): Record<string, unknown> {
       checklistOps: {
         type: "array",
         description:
-          "Use activate to focus on one checklist item. When the stage is done, close the workspace and create a new one.",
+          "Use activate with the item id and optional note to focus it. To replace item text, add the replacement and drop the old item with a revisionReason. When the stage is done, close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
@@ -524,6 +529,7 @@ function workspaceParameters(): Record<string, unknown> {
       removeAnchorIds: stringArraySchema,
       needs: {
         type: "array",
+        description: "For a supply or preparation stage, declare each resource and target quantity to compare with observed or reported holdings in the overview.",
         items: {
           type: "object",
           properties: {
@@ -910,6 +916,9 @@ export function createWorkspaceTools(
               if (!hasChange) {
                 throw invalid("update requires at least one change");
               }
+              const markedDone = checklistOps?.some((op) => op.op === "mark_done") ||
+                milestoneOps?.some((op) => op.op === "mark_done");
+              const currentFacts = markedDone ? options.currentFacts?.(context) : undefined;
               const workspace = await store.update({
                 sessionId: context.sessionId,
                 workspaceId,
@@ -956,7 +965,14 @@ export function createWorkspaceTools(
               });
               return completedToolResult(
                 CONTEXT_STATE_TOOL_NAMES.workspace,
-                workspaceWriteReceipt("update", workspace),
+                {
+                  ...workspaceWriteReceipt("update", workspace),
+                  ...(markedDone && workspace.needs?.length ? {
+                    declaredNeeds: workspace.needs.map(({ resource, quantity }) => ({ resource, quantity })),
+                    needsNote: workspaceCarriedNeeds(workspace, currentFacts)?.shortfallNote ??
+                      "Compare these targets with observed or reported carried quantities in the workspace overview.",
+                  } : {}),
+                },
                 {
                   operation,
                   workspaceId: workspace.workspaceId,

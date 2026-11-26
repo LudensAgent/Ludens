@@ -85,6 +85,8 @@ function truncateOverviewText(text: string, maxChars: number): string {
 export interface WorkspaceRuntimeFacts {
   /** Observed carried quantities from the adapter's inventory field. */
   readonly assetCounts?: ReadonlyMap<string, number>;
+  /** Fresh adapter-reported carried quantities, with their report provenance preserved. */
+  readonly reportedAssetCounts?: ReadonlyMap<string, number>;
   /** Last observed container quantities. Present access and contents are unverified. */
   readonly storageAssetCounts?: ReadonlyMap<string, number>;
   readonly currentPosition?: readonly [number, number, number];
@@ -149,7 +151,7 @@ export async function resolveParentProject(
   }
   if (active.parentWorkspaceId !== undefined) {
     const linked = await store.get(sessionId, active.parentWorkspaceId);
-    return linked !== null && linked.lifecycle !== "closed"
+    return linked?.horizon === "project" && linked.lifecycle !== "closed"
       ? linked
       : undefined;
   }
@@ -282,106 +284,116 @@ function normalizeAssetKey(name: string): string {
 
 function addAssetCount(
   counts: Map<string, number>,
-  rawName: string,
-  quantity: number
-): void {
-  const key = normalizeAssetKey(rawName);
+  rawName: string | undefined,
+  quantity: unknown,
+  mode: "partial" | "complete",
+): boolean {
+  if (rawName === undefined || typeof quantity !== "number") return false;
+  const key = mode === "complete" ? rawName.trim() : normalizeAssetKey(rawName);
   if (key.length === 0 || !Number.isFinite(quantity) || quantity < 0) {
-    return;
+    return false;
   }
   counts.set(key, (counts.get(key) ?? 0) + quantity);
+  return true;
 }
 
 /**
  * Parses observed asset quantities from a generic inventory snapshot value.
  * Supports structured or serialized count maps and item lists, `"empty"`
  * summaries, and comma-separated `<name> x<count>` entries. Returns
- * `undefined` when the value does not encode observable asset counts.
+ * `undefined` when the value does not encode observable asset counts. Complete
+ * mode preserves qualified IDs and requires every entry before inferring absence.
  */
 export function parseAssetCounts(
-  value: string | Readonly<Record<string, unknown>> | readonly unknown[]
+  value: string | Readonly<Record<string, unknown>> | readonly unknown[],
+  mode: "partial" | "complete" = "partial",
 ): ReadonlyMap<string, number> | undefined {
   if (typeof value !== "string") {
     const counts = new Map<string, number>();
     if (Array.isArray(value)) {
       for (const item of value) {
-        if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          if (mode === "complete") return undefined;
+          continue;
+        }
         const rec = item as Record<string, unknown>;
-        const name = [rec.item, rec.name, rec.resource, rec.id]
+        const name = [rec.item, rec.name, rec.resource, rec.id, rec.resourceId]
           .find((id) => typeof id === "string");
         const quantity = [rec.count, rec.quantity, rec.amount]
           .find((n) => typeof n === "number");
-        if (name !== undefined && quantity !== undefined) addAssetCount(counts, name, quantity);
+        if (!addAssetCount(counts, name, quantity, mode) && mode === "complete") return undefined;
       }
       return value.length === 0 || counts.size > 0 ? counts : undefined;
     }
     const entries = Object.entries(value);
     for (const [key, count] of entries) {
-      if (typeof count === "number") addAssetCount(counts, key, count);
+      if (!addAssetCount(counts, key, count, mode) && mode === "complete") return undefined;
     }
     return entries.length === 0 || counts.size > 0 ? counts : undefined;
   }
-  const trimmed = value.trim();
-  if (trimmed.length === 0) {
+  const trimmed = value.trim().replace(/^json \S+ (?=[[{])/, "");
+  if (trimmed.length === 0 || (mode === "complete" && /(?:…|\.\.\.)$/.test(trimmed))) {
     return undefined;
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
       const collection: Record<string, unknown> | unknown[] = JSON.parse(trimmed);
-      return parseAssetCounts(collection);
+      return parseAssetCounts(collection, mode);
     } catch {
+      if (mode === "complete") return undefined;
       // Fall through to text summary parser.
     }
   }
-  if (/^empty(?:\s*\(|$)/i.test(trimmed)) {
+  if (/^(?:empty(?:\s*\(\s*\d+\s+empty\b.*\))?|0 items?)$/i.test(trimmed) ||
+      (mode === "partial" && /^empty(?:\s*\(|$)/i.test(trimmed))) {
     return new Map();
   }
   // Strip trailing capacity annotation such as "(32 empty, e.g. s9,s10)" or
   // "(0 empty — INVENTORY FULL ...)" before parsing item entries.
-  const withoutTrailingCapacity = trimmed.replace(/\(\s*\d+\s+empty\b.*$/i, "");
+  const withoutTrailingCapacity = trimmed.replace(/\(\s*\d+\s+empty\b.*$/i, "")
+    .replace(/\s+\[[^\[\]\r\n]+\]/g, "");
   const counts = new Map<string, number>();
-  let matchedAny = false;
   for (const part of withoutTrailingCapacity.split(",")) {
     const entry = part.trim();
-    if (entry.length === 0 || entry.startsWith("+")) {
-      continue;
-    }
-    const match = /^(?:[a-z0-9_-]+:)?([a-z0-9_ -]+?)\s+x(\d+)\b/i.exec(entry);
-    if (match === null) {
-      continue;
-    }
-    const name = match[1];
-    const quantity = Number(match[2]);
-    if (name !== undefined && Number.isFinite(quantity) && quantity >= 0) {
-      addAssetCount(counts, name, quantity);
-      matchedAny = true;
-    }
+    const match = /^([\w.:-][\w.: -]*?)\s+x(\d+)\b(?:\s+\([^()]*\))?/i.exec(entry);
+    if (mode === "complete" && match?.[0] !== entry) return undefined;
+    if (match === null) continue;
+    const name = mode === "complete" ? match[1] : match[1]!.replace(/^[\w.-]+:/, "");
+    if (!addAssetCount(counts, name, Number(match[2]), mode) && mode === "complete") return undefined;
   }
-  return matchedAny ? counts : undefined;
+  return counts.size > 0 ? counts : undefined;
 }
 
 function lookupAssetCount(
   counts: ReadonlyMap<string, number>,
   resource: string
-): number {
+): number | undefined {
+  const exact = counts.get(resource.trim());
+  if (exact !== undefined) return exact;
   const key = normalizeAssetKey(resource);
-  const exact = counts.get(key);
-  if (exact !== undefined) {
-    return exact;
-  }
-  if (key.endsWith("es") && key.length > 2) {
-    const singularEs = counts.get(key.slice(0, -2));
-    if (singularEs !== undefined) {
-      return singularEs;
-    }
-  }
-  if (key.endsWith("s") && key.length > 1) {
-    const singularS = counts.get(key.slice(0, -1));
-    if (singularS !== undefined) {
-      return singularS;
-    }
-  }
-  return 0;
+  const aliases = [key];
+  if (key.endsWith("es") && key.length > 2) aliases.push(key.slice(0, -2));
+  if (key.endsWith("s") && key.length > 1) aliases.push(key.slice(0, -1));
+  // A human-readable alias can refer to an exact asset only when the match is unique.
+  const matches = [...counts].filter(([id]) => {
+    const candidate = key.includes(":") ? id : id.slice(id.lastIndexOf(":") + 1);
+    return aliases.includes(normalizeAssetKey(candidate));
+  });
+  return matches.length > 1 ? undefined : matches[0]?.[1] ?? 0;
+}
+
+/** Compares declared targets only with the current carried inventory, retaining its provenance. */
+export function workspaceCarriedNeeds(workspace: WorkingContext, facts?: WorkspaceRuntimeFacts) {
+  const counts = facts?.assetCounts ?? facts?.reportedAssetCounts;
+  if (counts === undefined || !workspace.needs?.length) return undefined;
+  const reported = facts?.assetCounts === undefined;
+  const shortfalls = workspace.needs.flatMap(({ resource, quantity }) => {
+    const have = lookupAssetCount(counts, resource);
+    return have !== undefined && have < quantity ? [`${resource} short ${quantity - have}`] : [];
+  });
+  const shortfallNote = shortfalls.length > 0
+    ? `${reported ? "Reported" : "Observed"} carried shortfalls: ${shortfalls.join(", ")}.` : undefined;
+  return { counts, reported, shortfallNote };
 }
 
 function formatAnchorDistance(
@@ -437,6 +449,18 @@ export function renderWorkingContextOverview(
   lines.push(
     `Workspace ${workspace.workspaceId} (revision ${workspace.revision}, ${workspace.lifecycle}${horizonTag}${parentTag})`
   );
+  const checklist = workspace.checklist ?? [];
+  const checklistComplete = workspace.lifecycle === "open" && workspace.horizon !== "project" &&
+    checklist.length > 0 && checklist.every((item) => item.status === "done" || item.status === "dropped");
+  if (checklistComplete) {
+    const dropped = checklist.filter((item) => item.status === "dropped").length;
+    const outcome = dropped > 0 ? ` (${checklist.length - dropped} done, ${dropped} dropped)` : "";
+    lines.push(`[all checklist items completed — close or update this workspace]${outcome}`);
+  }
+  const carriedNeeds = workspaceCarriedNeeds(workspace, runtimeFacts);
+  const carried = carriedNeeds?.counts;
+  const reported = carriedNeeds?.reported;
+  if (carriedNeeds?.shortfallNote !== undefined) lines.push(carriedNeeds.shortfallNote);
   if (workspace.taskRef !== undefined) {
     lines.push(`Task: ${workspace.taskRef}`);
   }
@@ -622,19 +646,23 @@ export function renderWorkingContextOverview(
     }
   }
   if (workspace.needs !== undefined && workspace.needs.length > 0) {
-    const { assetCounts, storageAssetCounts } = runtimeFacts ?? {};
-    const basis = storageAssetCounts === undefined
-      ? (assetCounts === undefined ? "budget only, not owned" : "observed vs budget")
-      : (assetCounts === undefined ? "remembered storage vs budget" : "carried and remembered storage vs budget");
+    const storageAssetCounts = runtimeFacts?.storageAssetCounts;
+    const basis = carried === undefined
+      ? (storageAssetCounts === undefined ? "budget only, not owned" : "remembered storage vs budget")
+      : storageAssetCounts === undefined
+        ? `${reported ? "reported" : "observed"} vs budget`
+        : `${reported ? "reported carried" : "carried"} and remembered storage vs budget`;
     const formattedNeeds = workspace.needs.slice(0, 8).map(({ resource, quantity, note }) => {
       const suffix = note === undefined ? "" : ` (${note})`;
       const stored = storageAssetCounts === undefined ? 0 : lookupAssetCount(storageAssetCounts, resource);
-      if (assetCounts === undefined) {
+      if (carried === undefined) {
         return storageAssetCounts === undefined
           ? `${resource} x${quantity}${suffix}`
-          : `${resource} ${stored} remembered (unverified) / ${quantity}${suffix}`;
+          : `${resource} ${stored ?? "unknown"} remembered (unverified) / ${quantity}${suffix}`;
       }
-      const have = lookupAssetCount(assetCounts, resource);
+      const have = lookupAssetCount(carried, resource);
+      if (have === undefined) return `${resource} [carried quantity unknown for this resource ID] / ${quantity}${suffix}`;
+      if (stored === undefined) return `${resource} ${have} carried / ${quantity} [storage quantity unknown]${suffix}`;
       if (stored === 0) {
         const status = have >= quantity ? "met" : `short ${quantity - have}`;
         return `${resource} ${have}/${quantity} [${status}]${suffix}`;
@@ -646,6 +674,8 @@ export function renderWorkingContextOverview(
       return `${resource} ${have} carried + ${stored} remembered (unverified) / ${quantity} [${status}]${suffix}`;
     });
     lines.push(`Declared needs (${basis}): ${formattedNeeds.join(", ")}`);
+  } else if (workspace.lifecycle === "open" && workspace.horizon === "stage" && !checklistComplete) {
+    lines.push("For supply targets, needs can record each resource and quantity.");
   }
   if ((workspace.unfinishedRevisions ?? 0) >= 2) {
     lines.push(
@@ -653,6 +683,7 @@ export function renderWorkingContextOverview(
     );
   }
   if (
+    !checklistComplete &&
     stageFacts?.runsSinceLastProgress !== undefined &&
     stageFacts.runsSinceLastProgress >= PROGRESS_FACT_RUN_THRESHOLD
   ) {

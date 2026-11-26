@@ -106,6 +106,7 @@ export interface SkillVerifyContract {
   readonly kind: "ir-outputs" | "base-contract" | "unavailable";
   readonly outputContract: ContractRef;
   readonly outputKeys: readonly string[];
+  readonly outputSchema?: SkillDataSchema;
   readonly hasInterpretableIr: boolean;
   readonly notes: readonly string[];
 }

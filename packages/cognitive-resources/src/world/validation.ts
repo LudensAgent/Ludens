@@ -152,6 +152,7 @@ const WORLD_OBSERVATION_COMMON_KEYS = [
 
 const WORLD_STATE_QUERY_KEYS = [
   "world",
+  "subjectKind",
   "subjects",
   "properties",
   "locationRefs",
@@ -1196,6 +1197,9 @@ export function parseWorldStateQuery(
   );
   return {
     world,
+    ...(object.subjectKind === undefined ? {} : {
+      subjectKind: readOneOf(object.subjectKind, WORLD_SUBJECT_KINDS, `${path}.subjectKind`),
+    }),
     ...(subjects === undefined ? {} : { subjects }),
     ...(properties === undefined ? {} : { properties }),
     ...(locationRefs === undefined ? {} : { locationRefs }),

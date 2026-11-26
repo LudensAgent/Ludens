@@ -31,7 +31,7 @@ const STABLE_SYSTEM_PROMPT = [
   "",
   "Output rules:",
   "- Use only the tools visible in this request.",
-  "- When a tool is needed, call it with exact arguments; do not invent identifiers.",
+  "- Use exact tool arguments and known identifiers. When reasoning about parameters, use coordinates, slot numbers, counts, and brief arithmetic as needed.",
   "- On tool-call turns, keep prose empty or to one brief sentence; save detailed explanations for final responses or when reporting uncertainty or blockers.",
   "- Call independent read-only/lookup tools in parallel in one turn, but issue at most one action execution tool call per turn (never in parallel); use sequence tools for ordered multi-step chains.",
   "- When asynchronous skill-authoring tools are visible, delegating derived-skill authoring, revision, or merging runs in the background without blocking ongoing actions; whether to author or use derived skills is always your choice.",
@@ -56,7 +56,7 @@ function actionThoughtSection(
   const toolList = [...ACTION_THOUGHT_TOOL_NAMES].join(", ");
   return [
     "Action thought output rule:",
-    `- Before executing an action tool (${toolList}), provide a brief one-sentence thought in the \`thought\` argument explaining your immediate intention (at most ${maxChars} characters, plain natural language, no tool names, IDs, or raw coordinates).`,
+    `- Before executing an action tool (${toolList}), use the \`thought\` argument for one audience-facing sentence about your immediate intention (at most ${maxChars} characters). Use plain natural language and keep raw tool parameters in their argument fields.`,
     ...(guidance.length === 0 ? [] : [`- ${guidance}`]),
   ].join("\n");
 }

@@ -4,7 +4,7 @@ import type {
   EventEvidence,
   MindEvent,
 } from "@ludens/core/events/types.ts";
-import { isNonNegativeInteger } from "@ludens/core/protocol/guards.ts";
+import { isNonNegativeInteger, isRecord } from "@ludens/core/protocol/guards.ts";
 import type { MessageId } from "@ludens/core/protocol/ids.ts";
 import type { MindMessage } from "@ludens/core/protocol/message.ts";
 import type { SessionId } from "@ludens/core/session/types.ts";
@@ -59,10 +59,26 @@ function buildMessage(
   const coalesced = (event.coalesceCount ?? 1) > 1
     ? ` | coalesced: ${event.coalesceCount}`
     : "";
+  const fields: string[] = [];
+  let remaining = 160 - "payload={}".length;
+  if (isRecord(event.payload)) {
+    for (const [key, value] of Object.entries(event.payload)) {
+      if (!/^[\w-]{1,48}$/.test(key) || /secret|password|credential|token|authorization|cookie|api[_-]?key|private[_-]?key/i.test(key)) continue;
+      if (value !== null && typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") continue;
+      const scalar = typeof value === "string"
+        ? singleLine(value.length <= 40 ? value : value.slice(0, 39).replace(/[\uD800-\uDBFF]$/, "") + "…")
+        : value;
+      const pair = `${JSON.stringify(key)}:${JSON.stringify(scalar)}`;
+      const size = pair.length + (fields.length ? 1 : 0);
+      if (size > remaining) continue;
+      fields.push(pair);
+      remaining -= size;
+    }
+  }
   const content = [
     "[Event observation]",
     `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}${coalesced}`,
-    `summary: ${singleLine(event.summary)}`,
+    `summary: ${singleLine(event.summary)}${fields.length ? ` | payload={${fields.join(",")}}` : ""}`,
     `evidence: ${evidenceLabel(event.evidence)}`,
   ].join("\n");
 
@@ -92,8 +108,7 @@ function buildMessage(
  * in a wake decision. Passive or deferred decisions and events outside
  * `decision.eventIds` produce no message. One compact message per event
  * preserves deterministic per-event observation IDs for idempotent append
- * recovery. The Adapter summary is the only factual text; the diagnostic
- * payload is never read.
+ * recovery. A bounded scalar preview exposes event fields for declarative bindings.
  */
 export function createObservationBuilder(): ObservationBuilder {
   return {
