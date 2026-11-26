@@ -476,6 +476,34 @@ test("assembly validates input, cancellation, and duplicate ids", () => {
       },
     },
     {
+      name: "negative maxHistoryMessages",
+      value: {
+        ...assemblyRequest(),
+        profile: { ...profile(), maxHistoryMessages: -1 },
+      },
+    },
+    {
+      name: "non-integer maxHistoryMessages",
+      value: {
+        ...assemblyRequest(),
+        profile: { ...profile(), maxHistoryMessages: 10.5 },
+      },
+    },
+    {
+      name: "NaN maxHistoryMessages",
+      value: {
+        ...assemblyRequest(),
+        profile: { ...profile(), maxHistoryMessages: Number.NaN },
+      },
+    },
+    {
+      name: "missing maxHistoryMessages",
+      value: {
+        ...assemblyRequest(),
+        profile: { ...profile(), maxHistoryMessages: undefined as never },
+      },
+    },
+    {
       name: "invalid history",
       value: { ...assemblyRequest(), history: "no" },
     },
@@ -889,9 +917,10 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
     }
   }
 
-  // Cold-start anchor growth: cross-Run boundaries (`maxDeltaRatio !== undefined`)
-  // amortize net changed + new dynamic growth over 24 calls, while intra-Run
-  // steps (`maxDeltaRatio === undefined`) amortize brand-new unanchored slots over 8 calls.
+  // The cross-Run rows exercise the full 24-call horizon for changed and new entries.
+  // Three history messages in the default 10-message window leave only three calls.
+  // The intra-Run rows keep that small window and price new slots over eight calls.
+  const fullHorizonProfile = { ...profile(20_000), maxHistoryMessages: 140 };
   const catalogEntry = entry("catalog", { content: "9".repeat(1_100) });
   const expanded = [current, transient, catalogEntry];
   const crossRunChangedTokens = assembleContext(
@@ -910,12 +939,13 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
     content: opening.tailSnapshot!.content,
     entriesById: opening.tailSnapshot!.entriesById,
   };
-  for (const { label, postHistoryTokens, entries, anchor, expectedPinned } of [
+  for (const { label, postHistoryTokens, entries, anchor, expectedPinned, testProfile } of [
     {
       label: "one token below cross-Run amortized threshold rotates anchor",
       postHistoryTokens: crossGrowthThreshold - 1,
       entries: expanded,
       anchor: runAnchor,
+      testProfile: fullHorizonProfile,
       expectedPinned: false,
     },
     {
@@ -923,6 +953,7 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
       postHistoryTokens: crossGrowthThreshold,
       entries: expanded,
       anchor: runAnchor,
+      testProfile: fullHorizonProfile,
       expectedPinned: true,
     },
     {
@@ -947,7 +978,7 @@ test("cross-Run anchor retention weighs post-anchor history against the anchor w
     ];
     const result = assembleContext(
       assemblyRequest({
-        profile: profile(20_000),
+        profile: testProfile ?? profile(20_000),
         history,
         dynamicEntries: entries,
         runAnchor: anchor,
@@ -997,6 +1028,61 @@ test("cross-Run retention prices four calls of a large delta even when the ancho
       assert.equal(result.tailSnapshot?.content, mergedContent, name);
       assert.equal(result.request.messages.at(-1)?.content, mergedContent, name);
     }
+  }
+});
+
+test("cross-Run anchors price changed context only until the next history trim", () => {
+  const previous = entry("status", { content: "1".repeat(1_000) });
+  const drifted = { ...previous, content: "2".repeat(1_000) };
+  // Each appended digit adds one token to both the merged snapshot and the delta.
+  const growthTokens = 500;
+  const grown = { ...drifted, content: drifted.content + "2".repeat(growthTokens) };
+  const snapshot = snapshotRenderedRuntimeTail([previous]);
+  const sameRun = assembleContext(assemblyRequest({
+    dynamicEntries: [drifted],
+    runAnchor: { ...snapshot, splitHistoryAt: 1 },
+  }));
+  const deltaTokens = estimator.estimateMessage(sameRun.request.messages.at(-1)!);
+  const anchorTokens = estimator.estimateText(snapshot.content);
+  const midWindowGrowth = anchorTokens + 12 * growthTokens;
+  const fullWindowGrowth = anchorTokens + 24 * growthTokens;
+
+  for (const [name, historyLength, current, postTokens, pinned, maxHistoryMessages = 140] of [
+    ["three deltas covered before trim", 134, drifted, 3 * deltaTokens, true],
+    ["one token short of three deltas", 134, drifted, 3 * deltaTokens - 1, false],
+    ["grown entry covered for three calls", 134, grown, 3 * (deltaTokens + growthTokens), true],
+    ["twelve growth charges covered in a 95-message window", 70, grown, midWindowGrowth, true, 95],
+    ["one token short with 25 slots left", 70, grown, midWindowGrowth - 1, false, 95],
+    ["history covers the anchor at the watermark", 140, grown, anchorTokens, true],
+    ["history covers the anchor above the watermark", 142, grown, anchorTokens, true],
+    ["history falls short of the anchor above the watermark", 142, grown, anchorTokens - 1, false],
+    ["one token short of four deltas far from trim", 70, drifted, 4 * deltaTokens - 1, false],
+    ["four deltas covered far from trim", 70, drifted, 4 * deltaTokens, true],
+    ["one token short of full growth cost far from trim", 70, grown, fullWindowGrowth - 1, false],
+    ["full growth cost covered far from trim", 70, grown, fullWindowGrowth, true],
+  ] as const) {
+    const before = Array.from({ length: historyLength - 1 }, (_, index) => user(`before_${index}`));
+    const result = assembleContext(assemblyRequest({
+      profile: { ...profile(20_000), maxHistoryMessages },
+      history: [...before, assistant("after", "3".repeat(postTokens))],
+      dynamicEntries: [current],
+      runAnchor: {
+        ...snapshot,
+        splitHistoryAt: before.length,
+        maxDeltaRatio: 0.65,
+        captureSnapshotOnFallback: true,
+      },
+    }));
+    assert.equal(
+      result.layout.runAnchor,
+      pinned ? result.layout.historyStart + before.length : undefined,
+      name
+    );
+    assert.equal(
+      result.tailSnapshot?.content,
+      pinned ? undefined : snapshotRenderedRuntimeTail([current]).content,
+      name
+    );
   }
 });
 
