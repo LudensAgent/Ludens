@@ -3,7 +3,11 @@ import { describe, it } from "node:test";
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import type { CapabilityProvider } from "@ludens/core/extensions";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
+import {
+  validateModelRequest,
+  type ModelRequest,
+  type ModelResponse,
+} from "@ludens/core/protocol";
 import type { ModelProvider } from "@ludens/core/providers";
 import {
   createMemorySkillAuthorJobStore,
@@ -820,6 +824,83 @@ describe("createSkillAuthorSubagent", () => {
     await truncSubagent.dispose();
   });
 
+  for (const [label, response] of [
+    ["empty", { content: "" }],
+    ["whitespace-only", { content: " \n" }],
+    ["omitted", {}],
+  ] as const) {
+    it(`recovers a reasoning-only length truncation with ${label} assistant content`, async (t) => {
+      const subagent = createSkillAuthorSubagent({
+        model: makeModel(async (request, _signal, round) => {
+          validateModelRequest(request);
+          if (round === 1) {
+            return {
+              ...response,
+              reasoningContent: "Drafting the candidate.",
+              toolCalls: [],
+              finishReason: "length",
+            };
+          }
+          const assistant = request.messages.at(-2);
+          const retry = request.messages.at(-1);
+          assert.equal(assistant?.role, "assistant");
+          assert.equal(assistant.content, "[output truncated at maxOutputTokens before emitting a tool call]");
+          assert.equal(assistant.reasoningContent, "Drafting the candidate.");
+          assert.equal(retry?.role, "user");
+          assert.match(retry.content ?? "", /retry only the incomplete call/i);
+          return {
+            content: "",
+            finishReason: "tool_calls",
+            toolCalls: [
+              { id: "derive", name: "skill__manage", arguments: { op: "derive", payload: {} } },
+              { id: "validate", name: "skill__manage", arguments: { op: "validate", payload: { ref: BASE_REF } } },
+              { id: "finish", name: "author__finish", arguments: { status: "completed", summary: "Validated the candidate." } },
+            ],
+          };
+        }),
+        modelName: "test-model",
+        capabilityProvider: makeCapabilityProvider(),
+        managementTool: makeManageTool(),
+        principalKey: "agent-1",
+        generateId: () => "skauth_reasoning",
+      });
+      t.after(() => subagent.dispose());
+      await subagent.tool.handler({ mode: "derive", intent: "Derive a candidate" }, CONTEXT);
+      const job = await waitForTerminal(subagent, CONTEXT.sessionId, "skauth_reasoning");
+      assert.equal(job.status, "completed", job.errorMessage);
+      assert.equal(job.modelCalls, 2);
+      assert.deepEqual(job.candidateRef, BASE_REF);
+      assert.equal(job.validationStatus, "passed");
+    });
+  }
+
+  for (const [finishReason, errorCode, modelCalls] of [
+    ["stop", "incomplete_handoff", 1],
+    ["length", "output_truncated", 3],
+  ] as const) {
+    it(`reports a clean handoff summary for an empty terminal ${finishReason} response`, async (t) => {
+      const jobId = `skauth_empty_${finishReason}`;
+      const subagent = createSkillAuthorSubagent({
+        model: makeModel(async (request) => {
+          validateModelRequest(request);
+          return { content: "", toolCalls: [], finishReason };
+        }),
+        modelName: "test-model",
+        capabilityProvider: makeCapabilityProvider(),
+        managementTool: makeManageTool(),
+        principalKey: "agent-1",
+        generateId: () => jobId,
+      });
+      t.after(() => subagent.dispose());
+      await subagent.tool.handler({ mode: "derive", intent: "Derive a candidate" }, CONTEXT);
+      const job = await waitForTerminal(subagent, CONTEXT.sessionId, jobId);
+      assert.equal(job.status, "failed");
+      assert.equal(job.errorCode, errorCode, job.errorMessage);
+      assert.equal(job.modelCalls, modelCalls);
+      assert.equal(job.summary, "Skill authoring worker stopped without calling author__finish.");
+    });
+  }
+
   it("forwards configured low reasoning effort to authoring model calls", async () => {
     const seenReasoning: Array<ModelRequest["reasoning"]> = [];
     const subagent = createSkillAuthorSubagent({
@@ -861,6 +942,7 @@ describe("createSkillAuthorSubagent", () => {
 
   it("reports invalid_arguments on malformed tool JSON, surfaces allowedNamespaces, and nudges author__finish on the final model turn", async () => {
     let systemPrompt = "";
+    let retryPrompt = "";
     const seenToolErrors: string[] = [];
     const seenBudgetNotices: string[] = [];
     const subagent = createSkillAuthorSubagent({
@@ -887,7 +969,7 @@ describe("createSkillAuthorSubagent", () => {
         }
         if (callIndex === 2) {
           seenToolErrors.push(...req.messages.filter((m) => m.role === "tool").map((m) => String(m.content)));
-          assert.match(req.messages.at(-1)?.content ?? "", /2000.*tokens.*compact code/i);
+          retryPrompt = req.messages.at(-1)?.content ?? "";
           return {
             content: "",
             toolCalls: [
@@ -962,15 +1044,19 @@ describe("createSkillAuthorSubagent", () => {
     for (const [rule, pattern] of [
       ["missing state getter", /no read-only Base Skill[^\n]*typed caller inputs[^\n]*inputContract/],
       ["recoverable authoring errors", /If `derive` or `revise` fails with a JSON, syntax, schema, or limit error[^\n]*retry immediately[^\n]*budget/],
-      ["compact JS payload", /Keep `ludens\.skill-js` `code` and `verify` compact/],
+      ["optional integer JS limits", /`js\.limits` fields are optional integers/],
+      ["call and duration limits", /maxCalls 1\.\.64\b.*maxDurationMs 100\.\.180000\b/],
+      ["per-call sleep limit", /maxSleepMsPerCall 1\.\.10000 \(default 5000\)/],
+      ["total and verification sleep limits", /maxTotalSleepMs 1\.\.60000 \(default 30000\).*`verify`.*10000 ms total/],
+      ["immutable base skills", /`kind: "base"`.*adapter-backed.*immutable/],
+      ["derived wrappers", /`revise` a matching open derived wrapper.*`derive` a wrapper with a new `skillId`/],
+      ["concise reasoning", /reasoning concise.*< 1,500 tokens per step.*dry-runs/i],
+      ["compact JS payload", /Keep `ludens\.skill-js` `code` and `verify` compact.*< 80 lines.*`maxOutputTokens`/],
       ["validation round trip", /When `derive` or `revise` returns a candidate `ref`[^\n]*op: 'validate', payload: \{ ref \}[^\n]*before calling `author__finish`/],
     ] as const) {
       assert.match(systemPrompt, pattern, rule);
     }
-    assert.ok(
-      systemPrompt.includes("limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?})"),
-      "the authoring prompt must list all four optional JS runtime limits",
-    );
+    assert.match(retryPrompt, /1,500.*tokens.*compact code/i);
     assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
     assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
     assert.match(seenToolErrors[0] ?? "", /Unexpected non-whitespace character after JSON/);
