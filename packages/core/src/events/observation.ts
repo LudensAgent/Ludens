@@ -56,9 +56,12 @@ function buildMessage(
   event: MindEvent,
   input: ObservationBuildInput
 ): MindMessage {
+  const coalesced = (event.coalesceCount ?? 1) > 1
+    ? ` | coalesced: ${event.coalesceCount}`
+    : "";
   const content = [
     "[Event observation]",
-    `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}`,
+    `source: ${singleLine(event.source)} | game: ${singleLine(event.gameId ?? "unknown")} | category: ${singleLine(event.category)} | type: ${singleLine(event.type)} | urgency: ${event.urgency} | event_time: ${event.createdAt}${coalesced}`,
     `summary: ${singleLine(event.summary)}`,
     `evidence: ${evidenceLabel(event.evidence)}`,
   ].join("\n");

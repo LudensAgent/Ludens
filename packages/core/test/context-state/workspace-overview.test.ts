@@ -94,6 +94,7 @@ test("bounds retained findings, summary, checklist evidence, and uncertainties w
           note: "n".repeat(120),
           updatedAt: 1,
         },
+        { id: "chk_3", text: "f".repeat(240), status: "active", updatedAt: 1 },
       ],
       findings: Array.from({ length: 7 }, (_, index) => ({
         id: `wf_${index}`,
@@ -117,6 +118,7 @@ test("bounds retained findings, summary, checklist evidence, and uncertainties w
   assert.match(text, /- \.\.\. 3 more findings/);
   assert.equal(text.includes("Conclusion 2"), false);
   assert.match(text, /Summary: s{240}\.\.\./);
+  assert.match(text, /^Current focus item: \[>\] chk_3: f{140}\.\.\.$/m);
   assert.match(text, /\(evidence: e{80}\.\.\.\)/);
   assert.match(text, /\(n{80}\.\.\.\)/);
   assert.match(text, /- q{140}\.\.\./);
@@ -563,6 +565,30 @@ test("shows stage duration at one online minute or two tool-active runs for the 
   assert.doesNotMatch(switched, /Stage duration fact:|Commitment fact:|Progress fact:|Detour age fact:/);
 });
 
+test("reports early stage commitment when a pending or focused step remains and none are done", () => {
+  for (const [label, statuses, reportsCommitment] of [
+    ["only focused", ["active"], true],
+    ["only pending", ["pending"], true],
+    ["only blocked", ["blocked"], false],
+    ["already completed a step", ["active", "done"], false],
+    ["only dropped", ["dropped"], false],
+    ["no checklist", undefined, false],
+  ] as const) {
+    const workspace = workspaceOf({
+      horizon: "stage",
+      checklist: statuses?.map((status, i) => ({
+        id: `chk_${i + 1}`, text: "Measure", status, updatedAt: 1,
+      })),
+    });
+    const overview = renderWorkingContextOverview(workspace, undefined, { activeStageRuns: 1 });
+    assert.equal(
+      overview.includes("Commitment fact: active stage has run 1 run(s) with 0 completed steps."),
+      reportsCommitment,
+      label
+    );
+  }
+});
+
 test("reports planning scope for open workspaces with multiple milestones and three unfinished steps", () => {
   const twoOpenMilestones = [
     { id: "ms_1", title: "Phase 1", status: "pending" as const, updatedAt: 1 },
@@ -675,7 +701,7 @@ test("reports planning scope for open workspaces with multiple milestones and th
   assert.match(renderWorkingContextOverview(crowded), /Planning scope fact:.*2 open milestones and 10 unfinished checklist items/);
 });
 
-test("shows pending checklist items before recent blockers and counts omissions by status", () => {
+test("shows the checklist focus, pending items, and recent blockers in order and counts omissions by status", () => {
   const blocked = Array.from({ length: 10 }, (_, i) => ({
     id: `b${i + 1}`, text: "Await evidence", status: "blocked" as const, updatedAt: i === 0 ? 20 : i,
   }));
@@ -683,7 +709,22 @@ test("shows pending checklist items before recent blockers and counts omissions 
     id: `p${i + 1}`, text: "Measure", status: "pending" as const, updatedAt: 1,
   }));
   const firstTen = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"];
+  const focus = { id: "focus", text: "Verify the reading", status: "active" as const, updatedAt: 1 };
   const cases = [
+    {
+      label: "the selected item precedes pending work and the two most recent blockers",
+      checklist: [...blocked.slice(0, 3), ...pending.slice(0, 2), focus],
+      header: "Checklist (0/6 done):",
+      visible: ["focus", "p1", "p2", "b3", "b1"],
+      omissions: ["- [!] ... 1 earlier blocked checklist item"],
+    },
+    {
+      label: "a late focus stays visible even with a full window of pending work",
+      checklist: [...pending, focus],
+      header: "Checklist (0/13 done):",
+      visible: ["focus", ...firstTen.slice(0, 9)],
+      omissions: ["- ... 3 more checklist items"],
+    },
     {
       label: "ten blockers ahead of pending work still leave room for completed evidence",
       checklist: [
@@ -721,7 +762,14 @@ test("shows pending checklist items before recent blockers and counts omissions 
     const before = structuredClone(checklist);
     const lines = renderWorkingContextOverview(workspaceOf({ checklist })).split("\n");
     assert.ok(lines.includes(header), label);
-    const visibleIds = lines.flatMap((line) => /^- \[[ !x]\] (\w+): /.exec(line)?.[1] ?? []);
+    if (visible[0] === "focus") {
+      const headerIndex = lines.indexOf(header);
+      assert.equal(lines[headerIndex - 1], "Current focus item: [>] focus: Verify the reading", label);
+      assert.equal(lines[headerIndex + 1], "- [>] focus: Verify the reading", label);
+    } else {
+      assert.ok(!lines.some((line) => line.startsWith("Current focus item:")), label);
+    }
+    const visibleIds = lines.flatMap((line) => /^- \[[ >!x]\] (\w+): /.exec(line)?.[1] ?? []);
     assert.deepEqual(visibleIds, visible, label);
     assert.deepEqual(lines.filter((line) => line.includes("...")), omissions, label);
     assert.deepEqual(checklist, before, label);

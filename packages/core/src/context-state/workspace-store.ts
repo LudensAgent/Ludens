@@ -80,6 +80,7 @@ const SWITCH_KINDS: ReadonlySet<string> = new Set([
 ]);
 const CHECKLIST_STATUSES: ReadonlySet<string> = new Set([
   "pending",
+  "active",
   "done",
   "blocked",
   "dropped",
@@ -1999,11 +2000,13 @@ export function createWorkingContextStore(
     }
   };
 
-  function hasUnfinishedPendingChecklist(workspace: WorkingContext): boolean {
+  function hasActionableStageItems(workspace: WorkingContext): boolean {
     if (workspace.horizon === "project") {
       return false;
     }
-    return (workspace.checklist ?? []).some((item) => item.status === "pending");
+    return (workspace.checklist ?? []).some(
+      (item) => item.status === "pending" || item.status === "active"
+    );
   }
 
   async function listSuspendedStages(
@@ -2222,7 +2225,7 @@ export function createWorkingContextStore(
         if (
           activeRecord !== null &&
           activeRecord.workspace.lifecycle === "open" &&
-          hasUnfinishedPendingChecklist(activeRecord.workspace)
+          hasActionableStageItems(activeRecord.workspace)
         ) {
           if (
             input.switchKind === undefined ||
@@ -2478,7 +2481,7 @@ export function createWorkingContextStore(
         existing.workspace.horizon !== "project"
       ) {
         if (
-          hasUnfinishedPendingChecklist(existing.workspace) &&
+          hasActionableStageItems(existing.workspace) &&
           !isNonEmptyString(input.switchReason) &&
           !isNonEmptyString(input.revisionReason)
         ) {
@@ -2646,7 +2649,7 @@ export function createWorkingContextStore(
           throw invalidRequest("goal must be a non-empty string");
         }
         const hasUnfinished = (workspace.checklist ?? []).some(
-          (item) => item.status === "pending" || item.status === "blocked"
+          (item) => item.status !== "done" && item.status !== "dropped"
         );
         if (workspace.goal !== undefined && input.goal !== workspace.goal && hasUnfinished) {
           if (!hasReason) {
@@ -2719,6 +2722,25 @@ export function createWorkingContextStore(
               workspace.lastProgressAt ??= now;
               break;
             }
+            case "activate": {
+              const target = items.find((item) => item.id === op.id);
+              if (target === undefined) {
+                throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
+              }
+              if (op.note !== undefined && !isNonEmptyString(op.note)) {
+                throw invalidRequest("checklist activate note must be a non-empty string");
+              }
+              for (const item of items) {
+                if (item.id !== target.id && item.status === "active") {
+                  item.status = "pending";
+                  item.updatedAt = now;
+                }
+              }
+              target.status = "active";
+              if (op.note !== undefined) target.note = op.note;
+              target.updatedAt = now;
+              break;
+            }
             case "mark_done": {
               const target = items.find((item) => item.id === op.id);
               if (target === undefined) {
@@ -2769,7 +2791,7 @@ export function createWorkingContextStore(
               if (target === undefined) {
                 throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
               }
-              if (target.status === "pending" || target.status === "blocked") {
+              if (target.status !== "done" && target.status !== "dropped") {
                 if (!hasReason) {
                   throw invalidRequest(
                     "dropping an unfinished checklist item requires revisionReason"
@@ -2976,7 +2998,7 @@ export function createWorkingContextStore(
         existing.workspace.horizon !== "project"
       ) {
         if (
-          hasUnfinishedPendingChecklist(existing.workspace) &&
+          hasActionableStageItems(existing.workspace) &&
           !isNonEmptyString(input.switchReason) &&
           !isNonEmptyString(input.revisionReason)
         ) {
@@ -3068,7 +3090,7 @@ export function createWorkingContextStore(
       if (
         activeRecord !== null &&
         activeRecord.workspace.lifecycle === "open" &&
-        hasUnfinishedPendingChecklist(activeRecord.workspace)
+        hasActionableStageItems(activeRecord.workspace)
       ) {
         if (
           options?.switchKind === undefined ||

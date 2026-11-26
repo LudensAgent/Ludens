@@ -20,9 +20,11 @@ export type {
   SkillExecutionResolver,
   SkillExecutionRuntimePort,
   SkillExecutionToolOptions,
+  SkillFocusRefObservation,
 } from "@ludens/core/skill-execution/types.ts";
 export {
   canonicalJson,
+  normalizeFocusRef,
   readSkillSequenceArguments,
   readSkillStartArguments,
 } from "@ludens/core/skill-execution/arguments.ts";
@@ -39,3 +41,8 @@ export {
 export {
   createSkillExecutionTools,
 } from "@ludens/core/skill-execution/tools.ts";
+export {
+  createFocusAlignmentTracker,
+  type FocusAlignmentTracker,
+  type FocusAlignmentTrackerOptions,
+} from "@ludens/core/skill-execution/focus-alignment.ts";

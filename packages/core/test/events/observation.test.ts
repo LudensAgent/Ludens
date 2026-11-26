@@ -218,6 +218,30 @@ test("context refs keep the representative and coalesced history", () => {
   ]);
 });
 
+test("only folded observations include the coalesced count after the event time", () => {
+  const builder = createObservationBuilder();
+  const cases = [
+    { name: "count omitted", group: {}, suffix: "" },
+    { name: "one event", group: { coalesceCount: 1 }, suffix: "" },
+    {
+      name: "three events",
+      group: { coalesceCount: 3, coalescedEventIds: ["evt_previous", "evt_first"] },
+      suffix: " | coalesced: 3",
+    },
+  ];
+  for (const { name, group, suffix } of cases) {
+    const [message] = builder.build(createInput({
+      events: [event({ ...group, summary: "State updated." })],
+    }));
+    assert.equal(message.content, [
+      "[Event observation]",
+      `source: adapter_1 | game: game_1 | category: world | type: entity_spotted | urgency: high | event_time: 1000${suffix}`,
+      "summary: State updated.",
+      "evidence: unspecified",
+    ].join("\n"), name);
+  }
+});
+
 test("adapter text cannot forge a provenance line", () => {
   const [message] = createObservationBuilder().build(
     createInput({

@@ -2475,4 +2475,134 @@ describe("createSessionRuntime", () => {
       }
     });
   });
+
+  it("exposes optional focusRef on skill__execute and surfaces session.focus-alignment-facts on unaligned streak", async () => {
+    await withRuntime(async (input) => {
+      const moveSkill = GRIDWORLD_BASE_SKILLS.find(
+        (entry) => entry.skillId === "grid.move_step"
+      );
+      assert.ok(moveSkill !== undefined);
+      const definition = gridworldBaseDefinitionFor(moveSkill.skillId);
+      await input.stores.registry.registerBase(
+        {
+          definition,
+          providerRegistrationRevision: "r1",
+          contract: definition.execution.contract,
+          implementation: {
+            bindingKey: moveSkill.bindingKey,
+            implementationId: moveSkill.implementationId,
+            implementationVersion: moveSkill.implementationVersion,
+          },
+          mutationId: "m-focus-align-move-step",
+          expectedRevision: 0,
+        },
+        {
+          actorId: "installer",
+          source: "test",
+          providerId: "gridworld-package",
+          permissions: ["registry.read", "registry.base.register"],
+          readableNamespaces: ["gridworld"],
+        }
+      );
+      const workspaceStore = createWorkingContextStore({
+        persistence: createInMemoryWorkingContextPersistence(),
+      });
+      let step = 0;
+      const seenRequests: ModelRequest[] = [];
+      const wrappedL4: typeof input.stores.l4 = {
+        ...input.stores.l4,
+        async start(startInput) {
+          return {
+            kind: "accepted",
+            executionId: startInput.executionId,
+            status: "completed",
+            summary: "moved",
+            revision: 1,
+          };
+        },
+      };
+      const handle = await createSessionRuntime({
+        ...input,
+        stores: { ...input.stores, l4: wrappedL4 },
+        shortActionWaitMs: 500,
+        contextState: {
+          enabled: true,
+          workspace: { store: workspaceStore },
+          projection: { minProjectedChars: 100 },
+        },
+        model: {
+          id: "fake",
+          async generate(request) {
+            seenRequests.push(request);
+            step += 1;
+            const targets = ["east", "west", "north", "south"] as const;
+            if (step <= 4) {
+              return {
+                finishReason: "tool_calls",
+                content: "",
+                toolCalls: [
+                  {
+                    id: `tc_focus_${step}`,
+                    name: "skill__execute",
+                    arguments: {
+                      skill: "grid.move_step",
+                      inputs: { target: targets[step - 1] },
+                      focusRef: "detour",
+                    },
+                  },
+                ],
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
+            return {
+              finishReason: "stop",
+              content: "done",
+              metadata: { providerId: "fake", model: request.model },
+            };
+          },
+        },
+      });
+      try {
+        const ws = await workspaceStore.create({
+          sessionId: handle.sessionId,
+          horizon: "stage",
+          goal: "Advance active checklist item",
+          checklist: ["Primary task", "Secondary task"],
+        });
+        await workspaceStore.update({
+          sessionId: handle.sessionId,
+          workspaceId: ws.workspaceId,
+          expectedRevision: ws.revision,
+          operationId: "op_activate_chk_1",
+          checklistOps: [{ op: "activate", id: "chk_1" }],
+        });
+        await handle.runtime.run({
+          trigger: { type: "user_input", content: "execute steps" },
+        });
+        for (let round = 0; round < 5 && step < 5; round += 1) {
+          await handle.runtime.run({
+            trigger: { type: "scheduled", reason: `next_check_${round}` },
+          });
+        }
+        const skillExecTool = seenRequests[0]?.tools.find(
+          (t) => t.name === "skill__execute"
+        );
+        const props = skillExecTool?.parameters.properties as
+          | Record<string, unknown>
+          | undefined;
+        assert.ok(props !== undefined && "focusRef" in props);
+        const finalRequest = seenRequests.at(-1);
+        const finalTail = finalRequest?.messages.at(-1)?.content ?? "";
+        const finalRequestText =
+          finalRequest?.messages.map((m) => m.content ?? "").join("\n") ?? "";
+        assert.match(finalTail, /Active focus[\s\S]*Current focus item: \[>\] chk_1: Primary task/);
+        assert.match(
+          finalRequestText,
+          /\[signal:session\.focus-alignment-facts\][\s\S]*0\/4 aligned[\s\S]*detour=4/
+        );
+      } finally {
+        await handle.close();
+      }
+    });
+  });
 });

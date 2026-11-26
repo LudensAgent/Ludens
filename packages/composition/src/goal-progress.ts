@@ -137,7 +137,7 @@ function progressSignature(workspace: WorkingContext): {
     checklist.filter((item) => item.status === "done").length +
     milestones.filter((item) => item.status === "done").length;
   const pendingCount = checklist.filter(
-    (item) => item.status === "pending"
+    (item) => item.status === "pending" || item.status === "active"
   ).length;
   const blockedCount = checklist.filter(
     (item) => item.status === "blocked"

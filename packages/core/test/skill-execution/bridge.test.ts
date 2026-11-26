@@ -183,6 +183,7 @@ function fixture(
     readonly invoke?: (
       request: AdapterOperationRequest,
     ) => Promise<AdapterOperationResult>;
+    readonly validateInputs?: SkillAdapterPort["validateInputs"];
     readonly resolve?: (
       ref: SkillRef,
       inputs: unknown,
@@ -199,6 +200,7 @@ function fixture(
     readonly cancelOutcome?: "unconfirmed" | "unsupported";
     readonly cancelError?: Error;
     readonly noClock?: boolean;
+    readonly includeFocusRefArgument?: boolean;
     readonly handles?: Pick<ToolHandleStore, "resolveSkillRef">;
     readonly getActiveContinuation?: () => {
       readonly executionId: string;
@@ -262,6 +264,7 @@ function fixture(
   >();
   const adapter: SkillAdapterPort = {
     binding: { portId: "port.test", scopeId: "scope.test" },
+    validateInputs: options.validateInputs,
     subscribeOperationProgress(operationId, listener) {
       progressListeners.set(operationId, listener);
       return () => progressListeners.delete(operationId);
@@ -358,6 +361,7 @@ function fixture(
           };
   const tools = createSkillExecutionTools({
     execution: toolExecution,
+    includeFocusRefArgument: options.includeFocusRefArgument,
     runtime: l4,
     materialStore: store,
     adapter,
@@ -685,6 +689,40 @@ test("invalid bridge payloads fail before P6 starts", async () => {
   await value.execution.shutdown();
 });
 
+test("a focus annotation preserves material and adapter admission failures", async (t) => {
+  const { fingerprint: _fingerprint, ...body } = fixedDescription();
+  const inputs = { target: "tree" };
+  for (const [label, description, reason, checkedInputs] of [
+    ["missing root skill", { ...body, nodes: [] }, /does not contain its root Skill/, []],
+    ["mismatched material inputs", { ...body, inputs: null }, /does not match the persisted material/, []],
+    ["adapter rejection", body, /the Adapter rejected the Skill inputs/, [inputs]],
+  ] as const) {
+    const checked: Readonly<Record<string, unknown>>[] = [];
+    const value = fixture({
+      resolve: async () => ({
+        status: "resolved",
+        description: {
+          ...description,
+          fingerprint: computeFixedDescriptionFingerprint(description),
+        },
+      }),
+      async validateInputs(request) {
+        checked.push(request.inputs);
+        return { valid: false, issues: [] };
+      },
+    });
+    t.after(() => value.execution.shutdown());
+    const result = await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+      { skill: REF, inputs, focusRef: "unrelated-item" },
+      context(),
+    );
+    assert.equal(result.status, "failed", label);
+    assert.match(result.content, reason, label);
+    assert.deepEqual(checked, checkedInputs, label);
+    assert.deepEqual(value.invocations, [], label);
+  }
+});
+
 test("result reads are scoped to the owning session", async () => {
   const value = fixture();
   const execute = tool(value.tools, SKILL_EXECUTE_TOOL_NAME);
@@ -870,6 +908,35 @@ test("missing L4 material fails closed while missing P6 record leaves the report
   await recovered.execution.shutdown();
   await recovered.l4.shutdown();
   await value.execution.shutdown();
+});
+
+test("skill tools advertise the optional focus ref only in enabled schemas", async (t) => {
+  for (const [mode, options] of [
+    ["default", {}],
+    ["disabled", { includeFocusRefArgument: false }],
+    ["enabled", { includeFocusRefArgument: true }],
+  ] as const) {
+    const value = fixture(options);
+    t.after(() => value.execution.shutdown());
+    for (const name of [SKILL_EXECUTE_TOOL_NAME, SKILL_SEQUENCE_TOOL_NAME]) {
+      const { parameters } = tool(value.tools, name);
+      const label = `${name}, ${mode}`;
+      const properties = parameters.properties as Record<string, unknown>;
+      if (mode === "enabled") {
+        assert.deepEqual(properties.focusRef, {
+          oneOf: [{ type: "string" }, { type: "null" }],
+          description: "Optional checklist item id (e.g. chk_1), 'detour', or 'survival' that this action serves.",
+        }, label);
+        assert.equal(parameters.additionalProperties, false, label);
+        assert.ok(
+          Array.isArray(parameters.required) && !parameters.required.includes("focusRef"),
+          label,
+        );
+      } else {
+        assert.doesNotMatch(JSON.stringify(parameters), /focusRef/, label);
+      }
+    }
+  }
 });
 
 test("a terminal P6 Notice keeps resultRefs and is deliverable by the bridge", async () => {
@@ -2459,7 +2526,13 @@ test("skill tools surface step/field/skill diagnostics, cross-kind handle hints,
     const seqProps = seqTool.parameters.properties as Record<string, unknown>;
     assert.ok(seqProps.steps !== undefined && seqProps.limits !== undefined);
     assert.deepEqual(seqTool.parameters.required, ["steps"]);
-    assert.equal(seqTool.parameters.additionalProperties, false);
+    assert.match(
+      seqTool.validateArguments?.({
+        steps: [{ id: "a", skill: pickupHandle, inputs: {} }],
+        unexpected: true,
+      }, seqTool)[0]?.message ?? "",
+      /argument unexpected is not accepted/,
+    );
 
     // Cross-kind, direct-tool-name & JSON-string SkillRef errors are explicit.
     for (const [label, badSkill, pattern] of [

@@ -182,6 +182,104 @@ test("coalescing never upgrades evidence and keeps the missing value unknown", a
   });
 });
 
+test("unkeyed ambient events retain their history, urgency and evidence in a full queue", async () => {
+  const queue = createQueue({ maxEventsPerSession: 2, coalesceUnkeyedByType: {} });
+  const urgent = event({ id: "evt_urgent", urgency: "high" });
+  await queue.enqueue(urgent);
+  await queue.enqueue(event({
+    id: "evt_1",
+    urgency: "low",
+    evidence: { source: "game_event", confidence: 0.4, observedAt: 100 },
+  }));
+  await queue.enqueue(event({
+    id: "evt_2",
+    urgency: "normal",
+    evidence: { source: "game_event", confidence: 0.9, observedAt: 200 },
+  }));
+  const [, second] = await queue.peekBatch("ses_1", 2);
+  assert.deepEqual(second.evidence, {
+    source: "game_event",
+    confidence: 0.4,
+    observedAt: 200,
+  });
+
+  const latest = event({
+    id: "evt_3",
+    urgency: "low",
+    summary: "The state changed again.",
+    evidence: { source: "inference", confidence: 0.8, observedAt: 150 },
+  });
+  assert.deepEqual(await queue.enqueue(latest), {
+    eventId: "evt_3",
+    accepted: true,
+    duplicate: false,
+    coalescedWith: "evt_2",
+    coalescedEventIds: ["evt_2", "evt_1"],
+    coalesceCount: 3,
+    queueSize: 2,
+  });
+  assert.deepEqual(await queue.peekBatch("ses_1", 2), [
+    { ...urgent, firstSeenAt: 2_000 },
+    {
+      ...latest,
+      urgency: "normal",
+      evidence: { source: "inference", observedAt: 200 },
+      firstSeenAt: 2_001,
+      coalescedEventIds: ["evt_2", "evt_1"],
+      coalesceCount: 3,
+    },
+  ]);
+  assert.equal((await queue.enqueue(event({ id: "evt_1" }))).duplicate, true);
+});
+
+test("unkeyed coalescing respects event identity, urgency and category", async (t) => {
+  const cases: Array<{
+    name: string;
+    queued?: Partial<MindEvent>;
+    incoming?: Partial<MindEvent>;
+    maxUrgency?: "low" | "normal";
+    merges?: boolean;
+  }> = [
+    { name: "different source", incoming: { source: "adapter_2" } },
+    { name: "different category", incoming: { category: "environment" } },
+    { name: "different type", incoming: { type: "state_changed" } },
+    { name: "keyed then unkeyed", queued: { coalesceKey: "group" } },
+    { name: "unkeyed then keyed", incoming: { coalesceKey: "group" } },
+    ...(["high", "critical"] as const).flatMap((urgency) => [
+      { name: `two ${urgency} events`, queued: { urgency }, incoming: { urgency } },
+      { name: `${urgency} then normal`, queued: { urgency } },
+      { name: `normal then ${urgency}`, incoming: { urgency } },
+    ]),
+    ...["execution", "learning", "user", "system", "audit"].map((category) => ({
+      name: `excluded category ${category}`, queued: { category }, incoming: { category },
+    })),
+    { name: "low then normal at low ceiling", maxUrgency: "low", queued: { urgency: "low" } },
+    { name: "normal then low at low ceiling", maxUrgency: "low", incoming: { urgency: "low" } },
+    {
+      name: "two low events at low ceiling", maxUrgency: "low",
+      queued: { urgency: "low" }, incoming: { urgency: "low" }, merges: true,
+    },
+    {
+      name: "explicit key on critical system events", merges: true,
+      queued: { coalesceKey: "group", category: "system", urgency: "critical" },
+      incoming: { coalesceKey: "group", category: "system", urgency: "critical" },
+    },
+  ];
+
+  for (const { name, queued, incoming, maxUrgency, merges } of cases) {
+    await t.test(name, async () => {
+      const queue = createQueue({
+        coalesceUnkeyedByType: { maxUrgency, excludeCategories: ["audit"] },
+      });
+      await queue.enqueue(event({ ...queued, id: "evt_first" }));
+      const result = await queue.enqueue(event({ ...incoming, id: "evt_next" }));
+      assert.equal(result.accepted, true);
+      assert.equal(result.coalescedWith, merges ? "evt_first" : undefined);
+      assert.equal(result.queueSize, merges ? 1 : 2);
+    });
+  }
+});
+
 test("different sources, categories, types, or keys do not coalesce", async (t) => {
   const queue = createQueue();
   await queue.enqueue(event({ id: "evt_base", coalesceKey: "k" }));
@@ -744,6 +842,30 @@ test("queue construction rejects invalid capacity and clock values", async () =>
       return true;
     }
   );
+});
+
+test("queue construction rejects invalid unkeyed coalescing options", async (t) => {
+  const cases = [
+    { name: "null options", value: null },
+    { name: "boolean options", value: false },
+    { name: "array options", value: [] },
+    { name: "non-record options", value: new Set() },
+    { name: "high ceiling", value: { maxUrgency: "high" } },
+    { name: "critical ceiling", value: { maxUrgency: "critical" } },
+    { name: "null ceiling", value: { maxUrgency: null } },
+    { name: "non-array exclusions", value: { excludeCategories: "audit" } },
+    { name: "null exclusions", value: { excludeCategories: null } },
+    { name: "empty category", value: { excludeCategories: ["audit", ""] } },
+    { name: "non-string category", value: { excludeCategories: [42] } },
+    { name: "missing category", value: { excludeCategories: Array(1) } },
+  ];
+  for (const { name, value } of cases) {
+    await t.test(name, () => {
+      expectInvalidInput(() =>
+        createInMemoryEventQueue({ coalesceUnkeyedByType: value as never })
+      );
+    });
+  }
 });
 
 test("coalescing beyond maxCoalescedEventIds bounds history while keeping coalesceCount valid", async () => {

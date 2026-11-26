@@ -13,6 +13,7 @@ import {
 import {
   createInMemoryEventQueue,
   type EventQueue,
+  type InMemoryEventQueueOptions,
 } from "@ludens/core/events/queue.ts";
 import type {
   EventDecision,
@@ -51,6 +52,8 @@ export interface EventManagerOptions {
   interrupt?: RunInterruptPort;
 
   queue?: EventQueue;
+  /** The built-in queue folds low/normal ambient events. Set false to require explicit keys. */
+  coalesceUnkeyedByType?: InMemoryEventQueueOptions["coalesceUnkeyedByType"] | false;
   policy?: EventPolicyEngine;
   observationBuilder?: ObservationBuilder;
 
@@ -212,8 +215,12 @@ export function createEventManager(
   const wakeupPort = options.wakeup;
   const interrupt = options.interrupt;
   const clock = options.clock ?? Date.now;
-  const queue =
-    options.queue ?? createInMemoryEventQueue({ clock });
+  const { coalesceUnkeyedByType = {} } = options;
+  const queue = options.queue ?? createInMemoryEventQueue({
+    clock,
+    coalesceUnkeyedByType:
+      coalesceUnkeyedByType === false ? undefined : coalesceUnkeyedByType,
+  });
   if (
     !hasMethods(queue, [
       "enqueue",

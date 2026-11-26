@@ -4,7 +4,9 @@ import { CONTEXT_STATE_TOOL_NAMES } from "@ludens/core/context-state/types.ts";
 import {
   DEFAULT_WORKING_CONTEXT_LIMITS,
   type WorkingContext,
+  type WorkingContextChecklistStatus,
   type WorkingContextLimits,
+  type WorkingContextMilestoneStatus,
   type WorkingContextStore,
   type WorkingContextSummary,
 } from "@ludens/core/context-state/workspace-types.ts";
@@ -25,14 +27,16 @@ const COMMITMENT_DWELL_HINT_RUNS = 3;
 const SWITCH_FACT_MIN_COUNT = 2;
 const DEFAULT_SWITCH_WINDOW_RUNS = 20;
 
-function milestoneStatusGlyph(
-  status: NonNullable<WorkingContext["milestones"]>[number]["status"]
+function progressStatusGlyph(
+  status: WorkingContextChecklistStatus | WorkingContextMilestoneStatus
 ): string {
   switch (status) {
     case "done":
       return "[x]";
     case "active":
       return "[>]";
+    case "blocked":
+      return "[!]";
     case "deferred":
       return "[~]";
     default:
@@ -190,7 +194,7 @@ function renderProjectHeader(
       .slice(0, 5)
       .map(
         (item) =>
-          `${milestoneStatusGlyph(item.status)} ${item.id}: ${truncateOverviewText(item.title, 48)}`
+          `${progressStatusGlyph(item.status)} ${item.id}: ${truncateOverviewText(item.title, 48)}`
       )
       .join(" | ");
     const overflow =
@@ -521,7 +525,7 @@ export function renderWorkingContextOverview(
       );
     }
     for (const item of selection.visible) {
-      const box = milestoneStatusGlyph(item.status);
+      const box = progressStatusGlyph(item.status);
       const criterion =
         item.successCriterion === undefined
           ? ""
@@ -558,14 +562,16 @@ export function renderWorkingContextOverview(
     const selection = selectVisibleProgressItems(
       [...actionable, ...recentBlocked, ...done], MAX_OVERVIEW_CHECKLIST_ITEMS
     );
+    const firstActionable = actionable[0];
+    if (firstActionable?.status === "active") {
+      const text = truncateOverviewText(firstActionable.text, MAX_OVERVIEW_LINE_CHARS);
+      lines.push(
+        `Current focus item: ${progressStatusGlyph(firstActionable.status)} ${firstActionable.id}: ${text}`
+      );
+    }
     lines.push(`Checklist (${done.length}/${activeItems.length} done):`);
     for (const item of selection.visible) {
-      const box =
-        item.status === "done"
-          ? "[x]"
-          : item.status === "blocked"
-            ? "[!]"
-            : "[ ]";
+      const box = progressStatusGlyph(item.status);
       const detail =
         item.status === "done" && item.evidence !== undefined
           ? ` (evidence: ${truncateOverviewText(item.evidence, MAX_OVERVIEW_EVIDENCE_CHARS)})`
@@ -746,12 +752,11 @@ export function renderWorkingContextOverview(
     stageFacts.activeStageRuns > 0 &&
     stageFacts.activeStageRuns < COMMITMENT_DWELL_HINT_RUNS
   ) {
-    const activeItems = (workspace.checklist ?? []).filter(
-      (item) => item.status !== "dropped"
-    );
-    const doneItems = activeItems.filter((item) => item.status === "done").length;
-    const pendingItems = activeItems.filter((item) => item.status === "pending").length;
-    if (doneItems === 0 && pendingItems > 0) {
+    const checklist = workspace.checklist ?? [];
+    if (
+      checklist.some((item) => item.status === "pending" || item.status === "active") &&
+      !checklist.some((item) => item.status === "done")
+    ) {
       lines.push(
         `Commitment fact: active stage has run ${stageFacts.activeStageRuns} run(s) with 0 completed steps.`
       );

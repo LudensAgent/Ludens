@@ -71,6 +71,105 @@ test("creates, selects, reads, and lists a workspace", async () => {
   assert.equal((await store.list(SESSION)).length, 2);
 });
 
+test("persists only the explicitly focused checklist item and leaves completion to the Agent", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "ludens-checklist-focus-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const { store } = createTestStore({
+    persistence: createFileWorkingContextPersistence({ dataDir }),
+  });
+  const created = await store.create({
+    sessionId: SESSION,
+    goal: "Survey the route",
+    checklist: ["Measure distance", "Compare routes"],
+  });
+  const added = await store.update(updateOf(1, "add", {
+    goal: "Survey both routes",
+    revisionReason: "A second route is available",
+    checklistOps: [{ op: "add", text: "Record results", note: "Use the same units" }],
+  }));
+  assert.deepEqual(added.checklist?.map((item) => item.status), ["pending", "pending", "pending"]);
+
+  const first = await store.update(updateOf(2, "focus_second", {
+    checklistOps: [{ op: "activate", id: "chk_2", note: "Compare distances" }],
+  }));
+  assert.deepEqual(first.checklist?.map((item) => item.status), ["pending", "active", "pending"]);
+  const switched = await store.update(updateOf(3, "focus_third", {
+    checklistOps: [{ op: "activate", id: "chk_3" }],
+  }));
+
+  const { store: reopened } = createTestStore({
+    persistence: createFileWorkingContextPersistence({ dataDir }),
+  });
+  const loaded = await reopened.get(SESSION, created.workspaceId);
+  assert.ok(loaded);
+  assert.ok(switched.updatedAt > first.updatedAt);
+  assert.deepEqual(loaded.checklist, [
+    { id: "chk_1", text: "Measure distance", status: "pending", updatedAt: created.updatedAt },
+    { id: "chk_2", text: "Compare routes", status: "pending", note: "Compare distances", updatedAt: switched.updatedAt },
+    { id: "chk_3", text: "Record results", status: "active", note: "Use the same units", updatedAt: switched.updatedAt },
+  ]);
+  assert.equal(loaded.unfinishedRevisions, 1);
+  assert.equal(loaded.lastProgressAt, created.updatedAt);
+  const [summary] = await reopened.list(SESSION);
+  assert.equal(summary.checklistDone, 0);
+  assert.equal(summary.checklistTotal, 3);
+
+  const completed = await store.update(updateOf(4, "complete_focus", {
+    checklistOps: [{ op: "mark_done", id: "chk_3", evidence: "Measurements recorded" }],
+  }));
+  assert.deepEqual(completed.checklist?.map((item) => item.status), ["pending", "pending", "done"]);
+});
+
+test("protects an active-only stage against invalid focus changes and unreasoned revisions", async () => {
+  const { store } = createTestStore();
+  await store.create({ sessionId: SESSION, horizon: "stage", goal: "Survey", checklist: ["Measure"] });
+  const other = await store.create({ sessionId: SESSION, horizon: "stage", select: false, checklist: ["Compare"] });
+  await store.update(updateOf(1, "other_focus", {
+    workspaceId: other.workspaceId,
+    checklistOps: [{ op: "activate", id: "chk_1" }],
+  }));
+  const focused = await store.update(updateOf(1, "focus", {
+    checklistOps: [{ op: "activate", id: "chk_1" }],
+  }));
+  const edit = updateOf(focused.revision, "revise");
+  const cases = [
+    ["unknown item", () => store.update({
+      ...edit,
+      checklistOps: [{ op: "reopen", id: "chk_1" }, { op: "activate", id: "chk_missing" }],
+    }), /chk_missing does not exist/],
+    ["empty note", () => store.update({
+      ...edit, checklistOps: [{ op: "activate", id: "chk_1", note: "" }],
+    }), /activate note must be a non-empty string/],
+    ["drop focus", () => store.update({
+      ...edit, checklistOps: [{ op: "drop", id: "chk_1" }],
+    }), /requires revisionReason/],
+    ["change goal", () => store.update({ ...edit, goal: "Review" }), /requires revisionReason/],
+    ["suspend via update", () => store.update({ ...edit, lifecycle: "suspended" }),
+      /requires switchReason or revisionReason/],
+    ["suspend via lifecycle", () => store.setLifecycle({ ...edit, lifecycle: "suspended" }),
+      /requires switchReason or revisionReason/],
+    ["create another stage", () => store.create({ sessionId: SESSION, horizon: "stage" }),
+      /requires switchKind, switchReason, and exitCriterion/],
+    ["select another stage", () => store.select(SESSION, other.workspaceId),
+      /requires switchKind and switchReason/],
+  ] as const;
+  for (const [label, run, message] of cases) {
+    await assert.rejects(run(), { code: "invalid_request", message }, label);
+  }
+  assert.deepEqual(await store.getActive(SESSION), focused);
+
+  const revised = await store.update({ ...edit, goal: "Review", revisionReason: "Survey scope changed" });
+  assert.equal(revised.unfinishedRevisions, 1);
+  const dropped = await store.update(updateOf(3, "drop_with_reason", {
+    checklistOps: [{ op: "drop", id: "chk_1" }],
+    revisionReason: "Measurement is no longer required",
+  }));
+  assert.equal(dropped.checklist?.[0].status, "dropped");
+  assert.equal(dropped.unfinishedRevisions, 2);
+  assert.equal(dropped.lastProgressAt, focused.lastProgressAt);
+  assert.equal((await store.get(SESSION, other.workspaceId))?.checklist?.[0].status, "active");
+});
+
 test("updates with CAS, idempotency, and no partial writes", async () => {
   const { store } = createTestStore();
   await store.create({ sessionId: SESSION, summary: "initial" });
