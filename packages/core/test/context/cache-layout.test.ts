@@ -1924,3 +1924,197 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     await base.cleanup();
   }
 });
+
+test("switching fast thinkingGuidance on and off with shared low reasoning preserves 100% of cached prefix", async () => {
+  const guidance =
+    "Keep internal thinking concise (~60-150 words): verify current facts, constraints, prior errors, and exact parameter semantics.";
+  const harness = await createHarness(undefined, [user("msg_u1", "start"), assistant("msg_a1", "ready")], {
+    ports: {
+      memory: {
+        search: async () => ({
+          entries: [
+            {
+              id: "memory:shaft",
+              type: "memory",
+              source: "memory",
+              title: "Mine shaft",
+              content: "Staircase entrance at (-172, 66, -11) heading north.",
+              createdAt: 10,
+              provenance: "source",
+              freshness: "recent",
+            },
+          ],
+          references: [],
+        }),
+      },
+    },
+  });
+  try {
+    const sharedSignals = [
+      {
+        id: "session.active-skill-handles",
+        kind: "observation" as const,
+        summary: "Active skills: block.excavate, move.travel_to",
+        createdAt: 10,
+      },
+      {
+        id: "session.state-snapshot",
+        kind: "observation" as const,
+        summary: "position: -172,66,-11",
+        createdAt: 10,
+      },
+    ];
+
+    // Run 1: deliberate mode (reasoning low, no thinkingGuidance) opens the Epoch.
+    const deliberateRun = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_1",
+      runId: "run_delib_1",
+      modelCallId: "mcall_1",
+      model: "deepseek-flash",
+      profile: {
+        ...profile,
+        mode: "deliberate",
+        retrieval: "full",
+      },
+      trigger: { type: "scheduled", reason: "session_start" },
+      focus: { stateSummary: "Stage: inspect mine shaft" },
+      signals: sharedSignals,
+      retrievalPlan: { sources: ["memory"], limit: 2 },
+      reasoning: { enabled: true, effort: "low" },
+      tools: [tool],
+    });
+    const deliberateTail = deliberateRun.request.messages.at(-1)?.content ?? "";
+    assert.equal(deliberateTail.includes(guidance), false);
+    const anchorContent = deliberateRun.request.messages.at(-2)?.content ?? "";
+    assert.match(anchorContent, /Mine shaft/);
+
+    await harness.manager.appendMessages(harness.session.id, [
+      {
+        id: "msg_d1_a",
+        role: "assistant",
+        content: "Entering shaft.",
+        createdAt: 11,
+        metadata: { turnId: "turn_1", runId: "run_delib_1" },
+      },
+      {
+        id: "msg_d1_u",
+        role: "user",
+        content: "continue",
+        createdAt: 12,
+        metadata: { turnId: "turn_2", runId: "run_fast_2" },
+      },
+    ]);
+
+    // Run 2: fast mode (same reasoning low + thinkingGuidance) reuses the Epoch anchor and injects guidance in volatile tail.
+    const fastRun = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_2",
+      runId: "run_fast_2",
+      modelCallId: "mcall_2",
+      model: "deepseek-flash",
+      profile: { ...profile, mode: "fast", retrieval: "full" },
+      trigger: { type: "user_input", content: "continue" },
+      focus: { stateSummary: "Stage: descend mine shaft" },
+      signals: sharedSignals,
+      retrievalPlan: { sources: [] },
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: guidance,
+      tools: [tool],
+    });
+    assert.equal(
+      fastRun.request.messages.some((m) => m.content === anchorContent),
+      true
+    );
+    const fastTail = fastRun.request.messages.at(-1)?.content ?? "";
+    assert.ok(fastTail.includes(guidance));
+    assert.doesNotMatch(fastTail, /cleared — no longer active/);
+
+    // Run 3: switch back to deliberate (thinkingGuidance omitted) without any history change -> firstDivergent is strictly "tail"!
+    const deliberateAgain = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_2",
+      runId: "run_delib_3",
+      modelCallId: "mcall_3",
+      model: "deepseek-flash",
+      profile: { ...profile, mode: "deliberate", retrieval: "full" },
+      trigger: { type: "user_input", content: "continue" },
+      focus: { stateSummary: "Stage: descend mine shaft" },
+      signals: sharedSignals,
+      retrievalPlan: { sources: ["memory"], limit: 2 },
+      reasoning: { enabled: true, effort: "low" },
+      tools: [tool],
+    });
+    assert.equal(
+      deliberateAgain.trace.cache?.previous?.firstDivergent,
+      "tail"
+    );
+    assert.equal(
+      deliberateAgain.trace.cache?.cacheablePrefixTokens,
+      tokensBeforeTail(deliberateAgain)
+    );
+    const deliberateAgainTail =
+      deliberateAgain.request.messages.at(-1)?.content ?? "";
+    assert.equal(deliberateAgainTail.includes(guidance), false);
+    assert.doesNotMatch(deliberateAgainTail, /cleared — no longer active/);
+
+    // Disabled reasoning ignores thinkingGuidance; malformed thinkingGuidance throws invalid_request.
+    const disabledReasoning = await harness.engine.buildRequest({
+      sessionId: harness.session.id,
+      turnId: "turn_2",
+      runId: "run_fast_disabled",
+      modelCallId: "mcall_4",
+      model: "deepseek-flash",
+      profile: { ...profile, mode: "fast", retrieval: "full" },
+      trigger: { type: "user_input", content: "continue" },
+      focus: { stateSummary: "Stage: descend mine shaft" },
+      signals: sharedSignals,
+      retrievalPlan: { sources: [] },
+      reasoning: { enabled: false },
+      thinkingGuidance: guidance,
+      tools: [tool],
+    });
+    assert.equal(
+      disabledReasoning.request.messages
+        .map((m) => m.content ?? "")
+        .join("\n")
+        .includes(guidance),
+      false
+    );
+
+    await assert.rejects(
+      () =>
+        harness.engine.buildRequest({
+          sessionId: harness.session.id,
+          turnId: "turn_2",
+          runId: "run_bad",
+          modelCallId: "mcall_5",
+          model: "deepseek-flash",
+          profile,
+          trigger: { type: "user_input", content: "continue" },
+          focus: {},
+          thinkingGuidance: "x".repeat(1_001),
+        }),
+      (err: unknown) =>
+        err instanceof ContextError && err.code === "invalid_request"
+    );
+    await assert.rejects(
+      () =>
+        harness.engine.buildRequest({
+          sessionId: harness.session.id,
+          turnId: "turn_2",
+          runId: "run_bad_type",
+          modelCallId: "mcall_6",
+          model: "deepseek-flash",
+          profile,
+          trigger: { type: "user_input", content: "continue" },
+          focus: {},
+          thinkingGuidance: 99 as unknown as string,
+        }),
+      (err: unknown) =>
+        err instanceof ContextError && err.code === "invalid_request"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

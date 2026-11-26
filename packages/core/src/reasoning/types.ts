@@ -22,6 +22,13 @@ export interface ReasoningProfile {
   /** Reuses the P0 protocol type; the reasoning layer does not translate it. */
   reasoning?: ReasoningRequest;
 
+  /**
+   * Optional bounded guidance for internal reasoning when `reasoning.enabled`
+   * is true. Rendered in the volatile `<runtime_context>` tail so mode switches
+   * keep the cached message prefix intact.
+   */
+  thinkingGuidance?: string;
+
   maxModelCalls: number;
   maxToolCalls: number;
   maxDurationMs: number;
@@ -34,6 +41,7 @@ export interface ReasoningProfile {
 /** Mode-independent template; provider and model are supplied by the caller. */
 export interface ReasoningProfileTemplate {
   reasoning?: ReasoningRequest;
+  thinkingGuidance?: string;
   maxModelCalls: number;
   maxToolCalls: number;
   maxDurationMs: number;

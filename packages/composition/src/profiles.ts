@@ -15,7 +15,10 @@ import type { Dirent } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import type { ReasoningProfileTemplate } from "@ludens/core/reasoning";
+import {
+  MAX_THINKING_GUIDANCE_CHARS,
+  type ReasoningProfileTemplate,
+} from "@ludens/core/reasoning";
 import type { ReasoningMode } from "@ludens/core/session";
 import {
   assertNoCaseCollision,
@@ -43,6 +46,7 @@ export const DEFAULT_ACTION_THOUGHT_MAX_CHARS = 50;
 export const MIN_ACTION_THOUGHT_MAX_CHARS = 10;
 export const MAX_ACTION_THOUGHT_MAX_CHARS = 200;
 export const MAX_ACTION_THOUGHT_PROMPT_CHARS = 500;
+export { MAX_THINKING_GUIDANCE_CHARS };
 
 export const DEFAULT_SUPERVISION_HEALTH_CHECK_INTERVAL_SECONDS = 5;
 export const DEFAULT_SUPERVISION_INITIAL_BACKOFF_SECONDS = 5;
@@ -510,6 +514,14 @@ function validateTemplate(
     return invalid(`${field} must be an object`);
   }
   assertJsonValue(value, field, 0);
+  if (value.thinkingGuidance !== undefined) {
+    assertText(
+      value.thinkingGuidance,
+      `${field}.thinkingGuidance`,
+      MAX_THINKING_GUIDANCE_CHARS,
+      { allowEmpty: true }
+    );
+  }
   // Deep semantic validation belongs to buildReasoningProfiles; this store
   // only guarantees that a persisted template can be read back unchanged.
   return structuredClone(value) as Partial<ReasoningProfileTemplate>;

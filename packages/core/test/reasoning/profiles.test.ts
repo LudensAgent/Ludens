@@ -13,6 +13,7 @@ import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
+  MAX_THINKING_GUIDANCE_CHARS,
   toAgentRunBudget,
   validateReasoningProfile,
   validateReasoningProfiles,
@@ -689,4 +690,60 @@ test("default templates remain the documented fast and deliberate starting point
       sources: ["memory", "cognitive"],
     }
   );
+});
+
+test("preserves bounded thinkingGuidance and normalizes blank values", () => {
+  const guidance =
+    "Keep internal thinking concise (~60-150 words): verify current facts and parameters.";
+  const profiles = buildReasoningProfiles({
+    ...validInput,
+    fast: {
+      ...fastTemplate,
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: guidance,
+    },
+    deliberate: {
+      ...deliberateTemplate,
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: "   ",
+    },
+  });
+
+  assert.equal(profiles.fast.thinkingGuidance, guidance);
+  assert.equal(profiles.deliberate.thinkingGuidance, undefined);
+  assert.equal(
+    validateReasoningProfile({ ...profiles.fast, thinkingGuidance: "" }, "fast")
+      .thinkingGuidance,
+    undefined
+  );
+
+  const invalidGuidanceCases: Array<{ name: string; value: unknown }> = [
+    { name: "non-string", value: 42 },
+    { name: "exceeds max length", value: "x".repeat(MAX_THINKING_GUIDANCE_CHARS + 1) },
+    { name: "contains NUL", value: `ok\u0000bad` },
+    { name: "unpaired high surrogate", value: `bad${String.fromCharCode(0xd800)}x` },
+    { name: "unpaired low surrogate", value: `bad${String.fromCharCode(0xdc00)}x` },
+  ];
+  for (const { name, value } of invalidGuidanceCases) {
+    assert.throws(
+      () =>
+        buildReasoningProfiles({
+          ...validInput,
+          fast: { ...fastTemplate, thinkingGuidance: value as string },
+        }),
+      (error: unknown) =>
+        error instanceof ReasoningError && error.code === "invalid_input",
+      `template ${name}`
+    );
+    assert.throws(
+      () =>
+        validateReasoningProfile(
+          { ...profiles.fast, thinkingGuidance: value },
+          "fast"
+        ),
+      (error: unknown) =>
+        error instanceof ReasoningError && error.code === "invalid_input",
+      `profile ${name}`
+    );
+  }
 });

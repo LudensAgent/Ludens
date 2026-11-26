@@ -1,6 +1,7 @@
 export * from "@ludens/core/context/types.ts";
 export * from "@ludens/core/context/errors.ts";
 export * from "@ludens/core/context/abort.ts";
+export * from "@ludens/core/context/guidance.ts";
 export * from "@ludens/core/context/token-estimator.ts";
 export * from "@ludens/core/context/tracker.ts";
 export * from "@ludens/core/context/groups.ts";

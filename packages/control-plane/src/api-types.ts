@@ -279,6 +279,7 @@ export interface ProviderConfigRefView {
 
 export interface ReasoningTemplateView {
   readonly reasoning?: { readonly enabled: boolean; readonly effort?: string };
+  readonly thinkingGuidance?: string;
   readonly maxModelCalls?: number;
   readonly maxToolCalls?: number;
   readonly maxDurationMs?: number;

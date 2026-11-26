@@ -11,6 +11,7 @@ import {
 import {
   AdaptersPage,
   AuditPage,
+  DEFAULT_FAST_THINKING_GUIDANCE,
   ModelsPage,
   ProfilesPage,
 } from "@ludens/console/pages/management";
@@ -273,6 +274,12 @@ describe("profile management page", () => {
     await flush();
 
     const form = container.querySelector("form")!;
+    expect(
+      (form.querySelector('textarea[name="fast-thinkingGuidance"]') as HTMLTextAreaElement).value
+    ).toBe(DEFAULT_FAST_THINKING_GUIDANCE);
+    expect(
+      (form.querySelector('textarea[name="deliberate-thinkingGuidance"]') as HTMLTextAreaElement).value
+    ).toBe("");
     setValue(form.querySelector('input[name="profileId"]')! as HTMLInputElement, "alpha");
     setValue(form.querySelector('input[name="displayName"]')! as HTMLInputElement, "Alpha");
     setValue(form.querySelector('textarea[name="persona"]')! as HTMLTextAreaElement, "Calm.");
@@ -292,8 +299,17 @@ describe("profile management page", () => {
           provider: { providerId: string };
           fast: string;
           deliberate: string;
-          fastTemplate: { maxModelCalls: number; maxToolCalls: number; maxDurationMs: number };
-          deliberateTemplate: { maxModelCalls: number; maxDurationMs: number };
+          fastTemplate: {
+            thinkingGuidance?: string;
+            maxModelCalls: number;
+            maxToolCalls: number;
+            maxDurationMs: number;
+          };
+          deliberateTemplate: {
+            thinkingGuidance?: string;
+            maxModelCalls: number;
+            maxDurationMs: number;
+          };
         };
       };
     };
@@ -306,10 +322,92 @@ describe("profile management page", () => {
         provider: { providerId: "local" },
         fast: "fast-model",
         deliberate: "deep-model",
-        fastTemplate: { maxModelCalls: 2, maxToolCalls: 8, maxDurationMs: 30_000 },
+        fastTemplate: {
+          thinkingGuidance: DEFAULT_FAST_THINKING_GUIDANCE,
+          maxModelCalls: 2,
+          maxToolCalls: 8,
+          maxDurationMs: 30_000,
+        },
         deliberateTemplate: { maxModelCalls: 6, maxDurationMs: 120_000 },
       },
     });
+    expect(body.profile.models.deliberateTemplate.thinkingGuidance).toBeUndefined();
+  });
+
+  it("loads, edits, and clears thinkingGuidance on an existing profile while preserving template effort and context", async () => {
+    const puts: unknown[] = [];
+    const richProfile = {
+      ...profileSample,
+      models: {
+        ...profileSample.models,
+        fastTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          thinkingGuidance: "Existing fast guidance.",
+          maxModelCalls: 50,
+          maxToolCalls: 40,
+          maxDurationMs: 120_000,
+          maxOutputTokens: 4_000,
+          context: {
+            mode: "fast",
+            budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 },
+            maxHistoryMessages: 140,
+          },
+        },
+        deliberateTemplate: {
+          reasoning: { enabled: true, effort: "low" },
+          maxModelCalls: 12,
+          maxToolCalls: 24,
+          maxDurationMs: 120_000,
+          maxOutputTokens: 8_000,
+        },
+      },
+    };
+    renderWith(<ProfilesPage profileId="alpha" />, (path, _url, init) => {
+      if (path.endsWith("/stream-ticket")) {
+        return json({ ticket: "t", expiresAt: 1, sessions: [] });
+      }
+      if (path.endsWith("/providers")) return json({ items: [providerSample] });
+      if (path.endsWith("/profiles/alpha") && init.method === "PUT") {
+        puts.push(JSON.parse(String(init.body)));
+        return json({ ...richProfile, revision: 2 });
+      }
+      if (path.endsWith("/profiles")) return json({ items: [richProfile] });
+      return json({ items: [] });
+    });
+    await flush();
+    await flush();
+
+    const form = container.querySelector("form")!;
+    const fastGuidanceInput = form.querySelector(
+      'textarea[name="fast-thinkingGuidance"]'
+    ) as HTMLTextAreaElement;
+    const deepGuidanceInput = form.querySelector(
+      'textarea[name="deliberate-thinkingGuidance"]'
+    ) as HTMLTextAreaElement;
+    expect(fastGuidanceInput.value).toBe("Existing fast guidance.");
+    expect(deepGuidanceInput.value).toBe("");
+
+    // Clear fast guidance, set deliberate guidance, and adjust fast output tokens.
+    setValue(fastGuidanceInput, "   ");
+    setValue(deepGuidanceInput, "Custom deep guidance.");
+    setValue(
+      form.querySelector('input[name="fast-output"]') as HTMLInputElement,
+      "5000"
+    );
+    await submitForm(form);
+    await flush();
+
+    expect(puts).toHaveLength(1);
+    const updated = (puts[0] as { profile: typeof richProfile }).profile;
+    expect(updated.models.fastTemplate.thinkingGuidance).toBeUndefined();
+    expect(updated.models.fastTemplate.reasoning).toEqual({
+      enabled: true,
+      effort: "low",
+    });
+    expect(updated.models.fastTemplate.context.budget.maxOutputTokens).toBe(5_000);
+    expect(
+      (updated.models.deliberateTemplate as { thinkingGuidance?: string }).thinkingGuidance
+    ).toBe("Custom deep guidance.");
   });
 
   it("keeps the draft and shows the reloaded server value after a revision conflict", async () => {

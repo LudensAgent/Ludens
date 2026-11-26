@@ -542,6 +542,12 @@ export interface ContextSelectionRequest {
 
   /** Deterministic time used for focus entries. */
   now: number;
+
+  /**
+   * Optional already-gated internal thinking guidance reserved in the mandatory
+   * volatile tail budget when `reasoning.enabled` is true.
+   */
+  thinkingGuidance?: string;
 }
 
 export type ContextSelectionDropReason =
@@ -634,6 +640,13 @@ export interface ContextAssemblyRequest {
   runAnchor?: ContextRunTailAnchor;
 
   reasoning?: ReasoningRequest;
+
+  /**
+   * Optional bounded internal thinking guidance. Rendered at the end of the
+   * volatile `<runtime_context>` tail only when `reasoning.enabled` is true
+   * and the trimmed string is non-empty.
+   */
+  thinkingGuidance?: string;
 
   /** Caller/provider output cap; the profile reserve may not exceed it. */
   maxOutputTokensCap?: number;
@@ -1102,6 +1115,13 @@ export interface ContextBuildRequest {
 
   /** Passed through from P2/P4; the Context Engine does not choose it. */
   reasoning?: ReasoningRequest;
+
+  /**
+   * Optional bounded internal thinking guidance from the active reasoning
+   * profile. Injected into the volatile `<runtime_context>` tail only when
+   * `reasoning?.enabled === true` and non-empty.
+   */
+  thinkingGuidance?: string;
 
   retrievalPlan?: ContextRetrievalPlan;
 

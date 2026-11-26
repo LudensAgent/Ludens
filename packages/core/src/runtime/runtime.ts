@@ -6132,6 +6132,9 @@ export function createMindRuntimeInst(
           ...(profile.reasoning === undefined
             ? {}
             : { reasoning: profile.reasoning }),
+          ...(profile.thinkingGuidance === undefined
+            ? {}
+            : { thinkingGuidance: profile.thinkingGuidance }),
           ...(retrievalPlan === undefined
             ? {}
             : { retrievalPlan }),

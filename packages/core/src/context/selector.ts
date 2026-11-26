@@ -7,6 +7,11 @@ import {
 } from "@ludens/core/protocol/guards.ts";
 import type { MindTrigger } from "@ludens/core/session/types.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import {
+  hasMalformedTextEncoding,
+  MAX_THINKING_GUIDANCE_CHARS,
+  THINKING_GUIDANCE_HEADER,
+} from "@ludens/core/context/guidance.ts";
 import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
 import { DEFAULT_TAIL_BUDGET_RATIO } from "@ludens/core/context/types.ts";
 import type {
@@ -239,6 +244,19 @@ function validateSelectionInput(request: unknown): void {
     !isNonEmptyString(request.currentTurnId)
   ) {
     throw invalidRequest("selection currentTurnId is invalid");
+  }
+  if (request.thinkingGuidance !== undefined) {
+    if (
+      typeof request.thinkingGuidance !== "string" ||
+      hasMalformedTextEncoding(request.thinkingGuidance)
+    ) {
+      throw invalidRequest("selection thinkingGuidance is invalid");
+    }
+    if (request.thinkingGuidance.length > MAX_THINKING_GUIDANCE_CHARS) {
+      throw invalidRequest(
+        `selection thinkingGuidance exceeds ${MAX_THINKING_GUIDANCE_CHARS} characters`
+      );
+    }
   }
   validateContextFocus(request.focus);
   validateTrigger(request.trigger);
@@ -689,10 +707,21 @@ export function selectContext(
     ...focusDynamic,
     ...(derivedTrigger === undefined ? [] : [derivedTrigger]),
   ];
-  const requiredTokens = requiredDynamic.reduce(
-    (total, entry) => total + estimateEntryTokens(entry, estimator),
-    0
-  );
+  const trimmedThinkingGuidance = request.thinkingGuidance?.trim() ?? "";
+  const thinkingGuidanceTokens =
+    trimmedThinkingGuidance.length === 0
+      ? 0
+      : estimator.estimateMessage({
+          id: "ctx_thinking_guidance",
+          role: "user",
+          content: `<runtime_context>\n\n${THINKING_GUIDANCE_HEADER}\n\n${trimmedThinkingGuidance}\n</runtime_context>`,
+          createdAt: now,
+        });
+  const requiredTokens =
+    requiredDynamic.reduce(
+      (total, entry) => total + estimateEntryTokens(entry, estimator),
+      0
+    ) + thinkingGuidanceTokens;
 
   const pinnedGroups = groups.filter((group) => group.pinned);
   for (const group of pinnedGroups) {
@@ -965,10 +994,11 @@ export function selectContext(
     ...selectedSignals,
     ...selectedRetrieved,
   ];
-  const dynamicTokens = dynamicEntries.reduce(
-    (total, entry) => total + estimateEntryTokens(entry, estimator),
-    0
-  );
+  const dynamicTokens =
+    dynamicEntries.reduce(
+      (total, entry) => total + estimateEntryTokens(entry, estimator),
+      0
+    ) + thinkingGuidanceTokens;
   const totalHistoryTokens = historyTokens + pinnedTokens;
   if (fixedTokens + dynamicTokens + totalHistoryTokens > budget) {
     throw budgetExhausted(

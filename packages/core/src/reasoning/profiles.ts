@@ -1,4 +1,8 @@
 import type { AgentRunBudget } from "@ludens/core/agent/types.ts";
+import {
+  hasMalformedTextEncoding,
+  MAX_THINKING_GUIDANCE_CHARS,
+} from "@ludens/core/context/guidance.ts";
 import { contextProfileFieldIssue } from "@ludens/core/context/profile.ts";
 import {
   CONTEXT_RETRIEVAL_SOURCES,
@@ -56,6 +60,8 @@ function readNonNegativeInteger(
   return value;
 }
 
+export { MAX_THINKING_GUIDANCE_CHARS };
+
 function validateReasoningRequest(
   input: unknown,
   label: string
@@ -65,6 +71,26 @@ function validateReasoningRequest(
     throw invalidReasoningInput(result.issue);
   }
   return result.value;
+}
+
+function validateThinkingGuidance(
+  input: unknown,
+  label: string
+): string | undefined {
+  if (typeof input !== "string") {
+    throw invalidReasoningInput(`${label} must be a string`);
+  }
+  if (input.length > MAX_THINKING_GUIDANCE_CHARS) {
+    throw invalidReasoningInput(
+      `${label} must be at most ${MAX_THINKING_GUIDANCE_CHARS} characters`
+    );
+  }
+  if (hasMalformedTextEncoding(input)) {
+    throw invalidReasoningInput(
+      `${label} must not contain NUL or unpaired surrogates`
+    );
+  }
+  return input.trim().length === 0 ? undefined : input;
 }
 
 function validateContextProfile(input: unknown, label: string): ContextProfile {
@@ -235,6 +261,14 @@ function validateTemplate(
     );
   }
 
+  const thinkingGuidance =
+    value.thinkingGuidance === undefined
+      ? undefined
+      : validateThinkingGuidance(
+          value.thinkingGuidance,
+          `${mode} reasoning template.thinkingGuidance`
+        );
+
   return {
     ...(value.reasoning === undefined
       ? {}
@@ -244,6 +278,7 @@ function validateTemplate(
             `${mode} reasoning template.reasoning`
           ),
         }),
+    ...(thinkingGuidance === undefined ? {} : { thinkingGuidance }),
     ...readBudgetFields(value, `${mode} reasoning template`),
     context,
     ...(value.retrievalPlan === undefined
@@ -295,6 +330,14 @@ export function validateReasoningProfile(
     );
   }
 
+  const thinkingGuidance =
+    input.thinkingGuidance === undefined
+      ? undefined
+      : validateThinkingGuidance(
+          input.thinkingGuidance,
+          "reasoning profile.thinkingGuidance"
+        );
+
   return freezeConfig({
     mode: input.mode,
     provider: input.provider,
@@ -307,6 +350,7 @@ export function validateReasoningProfile(
             "reasoning profile.reasoning"
           ),
         }),
+    ...(thinkingGuidance === undefined ? {} : { thinkingGuidance }),
     ...budget,
     context,
     ...(input.retrievalPlan === undefined
@@ -366,6 +410,9 @@ function buildProfile(
     ...(template.reasoning === undefined
       ? {}
       : { reasoning: template.reasoning }),
+    ...(template.thinkingGuidance === undefined
+      ? {}
+      : { thinkingGuidance: template.thinkingGuidance }),
     maxModelCalls: template.maxModelCalls,
     maxToolCalls: template.maxToolCalls,
     maxDurationMs: template.maxDurationMs,
