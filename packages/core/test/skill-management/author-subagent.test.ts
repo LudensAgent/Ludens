@@ -1164,4 +1164,533 @@ describe("createSkillAuthorSubagent", () => {
       await sub.dispose();
     }
   });
+
+  it("projects capability__list pages into compact valid JSON with pagination, overflow shrinking, and search fallback", async () => {
+    interface ListCase {
+      readonly label: string;
+      readonly provider: CapabilityProvider;
+      readonly verify: (raw: string, parsed: Record<string, unknown>) => void;
+    }
+
+    const baseProvider = makeCapabilityProvider();
+    const cases: readonly ListCase[] = [
+      {
+        label: "50-item full catalog (hasMore: false)",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: Array.from({ length: 50 }, (_, index) => {
+                const suffix = String(index).padStart(2, "0");
+                if (index === 0) {
+                  return {
+                    id: `skill:hash_${suffix}`,
+                    ownerId: "skills",
+                    providerId: "skills",
+                    name: `cat.skill_${suffix}`,
+                    kind: "skill" as const,
+                    description: `Long description ${"d".repeat(200)}`,
+                    signature: `cat.skill_${suffix}(${"param: string, ".repeat(20)})`,
+                    availability: "available" as const,
+                    version: "1.0.0",
+                    skillRef: BASE_REF,
+                    documentRef: {
+                      providerId: "skills",
+                      documentId: `doc_skill_${suffix}`,
+                    },
+                    usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                    availabilityReason: "redundant availability explanation",
+                  };
+                }
+                if (index === 1) {
+                  return {
+                    id: `skill:hash_${suffix}`,
+                    ownerId: "skills",
+                    providerId: "skills",
+                    name: `cat.skill_${suffix}`,
+                    kind: "skill" as const,
+                    description: "   ",
+                    signature: "",
+                    availability: "available" as const,
+                    usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                  };
+                }
+                return {
+                  id: `skill:hash_${suffix}`,
+                  ownerId: "skills",
+                  providerId: "skills",
+                  name: `cat.skill_${suffix}`,
+                  kind: "skill" as const,
+                  description: `Perform action ${suffix} reliably`,
+                  signature: `cat.skill_${suffix}(target: string, count?: int)`,
+                  availability: "available" as const,
+                  skillRef: BASE_REF,
+                  documentRef: {
+                    providerId: "skills",
+                    documentId: `doc_skill_${suffix}`,
+                  },
+                  usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                };
+              }),
+              truncated: false,
+            };
+          },
+        },
+        verify(raw, parsed) {
+          assert.ok(
+            raw.length < 16_000,
+            `expected 50-item compact list < 16000 chars, got ${raw.length}`,
+          );
+          assert.equal(parsed.totalReturned, 50);
+          assert.equal(parsed.hasMore, false);
+          assert.equal(parsed.nextCursor, undefined);
+          assert.equal(parsed.truncated, undefined);
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.equal(items.length, 50);
+          const first = items[0]!;
+          assert.equal(first.name, "cat.skill_00");
+          assert.equal(first.documentId, "doc_skill_00");
+          assert.equal(first.kind, "skill");
+          assert.equal(typeof first.description, "string");
+          assert.ok((first.description as string).length <= 120);
+          assert.ok((first.description as string).endsWith("..."));
+          assert.equal(typeof first.signature, "string");
+          assert.ok((first.signature as string).length <= 160);
+          assert.ok((first.signature as string).endsWith("..."));
+          assert.equal("id" in first, false);
+          assert.equal("ownerId" in first, false);
+          assert.equal("providerId" in first, false);
+          assert.equal("skillRef" in first, false);
+          assert.equal("usage" in first, false);
+          const second = items[1]!;
+          assert.equal(second.name, "cat.skill_01");
+          assert.equal("documentId" in second, false);
+          assert.equal("description" in second, false);
+          assert.equal("signature" in second, false);
+        },
+      },
+      {
+        label: "paginated list preserves hasMore and nextCursor",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: [
+                {
+                  id: "skill:p1",
+                  ownerId: "skills",
+                  name: "move.step",
+                  kind: "skill" as const,
+                  description: "Move one block",
+                  documentRef: { providerId: "skills", documentId: "doc_move_step" },
+                  availability: "available" as const,
+                  usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                },
+                {
+                  id: "skill:p2",
+                  ownerId: "skills",
+                  name: "move.jump",
+                  kind: "skill" as const,
+                  description: "Jump once",
+                  documentRef: { providerId: "skills", documentId: "doc_move_jump" },
+                  availability: "available" as const,
+                  usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                },
+              ],
+              nextCursor: "cur_page_2",
+              truncated: true,
+            };
+          },
+        },
+        verify(_raw, parsed) {
+          assert.equal(parsed.totalReturned, 2);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.nextCursor, "cur_page_2");
+          assert.equal(parsed.truncated, undefined);
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.equal(items[0]?.documentId, "doc_move_step");
+        },
+      },
+      {
+        label: "oversized list cleanly shrinks items to valid JSON with truncated: true and hasMore: true",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: Array.from({ length: 50 }, (_, index) => ({
+                id: `skill:big_${index}`,
+                ownerId: "skills",
+                name: `big.skill_${String(index).padStart(2, "0")}`,
+                kind: "skill" as const,
+                description: "d".repeat(200),
+                signature: "s".repeat(240),
+                documentRef: {
+                  providerId: "skills",
+                  documentId: `doc_${"x".repeat(140)}_${index}`,
+                },
+                availability: "available" as const,
+                usage: { type: "tool" as const, executionToolName: "skill__execute" },
+              })),
+              truncated: false,
+            };
+          },
+        },
+        verify(raw, parsed) {
+          assert.ok(raw.length <= 16_000, `expected <= 16000 chars, got ${raw.length}`);
+          assert.equal(parsed.truncated, true);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.nextCursor, undefined);
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.ok(items.length > 0 && items.length < 50);
+          assert.equal(parsed.totalReturned, items.length);
+        },
+      },
+      {
+        label: "empty page returns totalReturned: 0 and hasMore: false",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return { items: [], truncated: false };
+          },
+        },
+        verify(_raw, parsed) {
+          assert.deepEqual(parsed.items, []);
+          assert.equal(parsed.totalReturned, 0);
+          assert.equal(parsed.hasMore, false);
+          assert.equal(parsed.truncated, undefined);
+        },
+      },
+      {
+        label: "single oversized item exceeding 16000 chars emits empty items with truncated: true and hasMore: true",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: [
+                {
+                  id: "skill:huge",
+                  ownerId: "skills",
+                  name: "huge.skill",
+                  kind: "skill" as const,
+                  description: "",
+                  documentRef: {
+                    providerId: "skills",
+                    documentId: `doc_${"z".repeat(16_100)}`,
+                  },
+                  availability: "available" as const,
+                  usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                },
+              ],
+              truncated: false,
+            };
+          },
+        },
+        verify(raw, parsed) {
+          assert.ok(raw.length <= 16_000, `expected <= 16000 chars, got ${raw.length}`);
+          assert.deepEqual(parsed.items, []);
+          assert.equal(parsed.totalReturned, 0);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.truncated, true);
+          assert.equal(parsed.nextCursor, undefined);
+        },
+      },
+      {
+        label: "provider truncated: true without nextCursor preserves truncated: true and hasMore: true plus non-available state",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: [
+                {
+                  id: "skill:unavail",
+                  ownerId: "skills",
+                  name: "combat.shield",
+                  kind: "skill" as const,
+                  description: "Raise shield",
+                  documentRef: { providerId: "skills", documentId: "doc_shield" },
+                  availability: "unavailable" as const,
+                  usage: { type: "tool" as const, executionToolName: "skill__execute" },
+                },
+              ],
+              truncated: true,
+            };
+          },
+        },
+        verify(_raw, parsed) {
+          assert.equal(parsed.totalReturned, 1);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.truncated, true);
+          assert.equal(parsed.nextCursor, undefined);
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.equal(items[0]?.availability, "unavailable");
+        },
+      },
+      {
+        label: "local truncation drops provider nextCursor so dropped tail items are never silently skipped",
+        provider: {
+          ...baseProvider,
+          async list() {
+            return {
+              items: Array.from({ length: 50 }, (_, index) => ({
+                id: `skill:paged_${index}`,
+                ownerId: "skills",
+                name: `paged.skill_${String(index).padStart(2, "0")}`,
+                kind: "skill" as const,
+                description: "d".repeat(200),
+                signature: "s".repeat(240),
+                documentRef: {
+                  providerId: "skills",
+                  documentId: `doc_${"y".repeat(140)}_${index}`,
+                },
+                availability: "available" as const,
+                usage: { type: "tool" as const, executionToolName: "skill__execute" },
+              })),
+              nextCursor: "cur_page_2",
+              truncated: true,
+            };
+          },
+        },
+        verify(raw, parsed) {
+          assert.ok(raw.length <= 16_000, `expected <= 16000 chars, got ${raw.length}`);
+          assert.equal(parsed.truncated, true);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.nextCursor, undefined);
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.ok(items.length > 0 && items.length < 50);
+          assert.equal(parsed.totalReturned, items.length);
+        },
+      },
+      {
+        label: "search fallback without list() returns compact valid JSON",
+        provider: {
+          id: "skills",
+          kind: "capability",
+          scope: "general",
+          async search() {
+            return {
+              entries: [
+                {
+                  id: "entry_1",
+                  type: "skill",
+                  source: "skill",
+                  title: "craft.planks",
+                  sourceId: "doc_craft_planks",
+                  content: `Craft planks ${"c".repeat(180)}`,
+                  createdAt: 1,
+                  provenance: "source",
+                  freshness: "current",
+                },
+                {
+                  id: "entry_2",
+                  type: "skill",
+                  source: "skill",
+                  title: "   ",
+                  content: "",
+                  createdAt: 1,
+                  provenance: "source",
+                  freshness: "current",
+                },
+              ],
+              references: [],
+              completeness: "complete",
+              issues: [],
+              truncated: true,
+              nextCursor: "search_cur_2",
+            };
+          },
+        },
+        verify(_raw, parsed) {
+          assert.equal(parsed.totalReturned, 2);
+          assert.equal(parsed.hasMore, true);
+          assert.equal(parsed.nextCursor, "search_cur_2");
+          const items = parsed.items as Array<Record<string, unknown>>;
+          assert.equal(items[0]?.name, "craft.planks");
+          assert.equal(items[0]?.documentId, "doc_craft_planks");
+          assert.equal(items[0]?.kind, "skill");
+          assert.ok((items[0]?.description as string).length <= 120);
+          assert.equal(items[1]?.name, "entry_2");
+          assert.equal("documentId" in (items[1] ?? {}), false);
+          assert.equal("description" in (items[1] ?? {}), false);
+        },
+      },
+    ];
+
+    for (const [caseIndex, tc] of cases.entries()) {
+      let observedContent = "";
+      const subagent = createSkillAuthorSubagent({
+        model: makeModel(async (req, _sig, callIndex) => {
+          if (callIndex === 1) {
+            return {
+              content: "",
+              toolCalls: [
+                { id: "cl_1", name: "capability__list", arguments: { limit: 50 } },
+              ],
+              finishReason: "tool_calls",
+            };
+          }
+          const toolMsg = req.messages.find((m) => m.role === "tool");
+          observedContent = String(toolMsg?.content ?? "");
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "fin_1",
+                name: "author__finish",
+                arguments: { status: "completed", summary: "Checked list projection." },
+              },
+            ],
+            finishReason: "tool_calls",
+          };
+        }),
+        modelName: "test-model",
+        capabilityProvider: tc.provider,
+        managementTool: makeManageTool(),
+        principalKey: "agent-1",
+        generateId: () => `skauth_list_${caseIndex}`,
+      });
+
+      await subagent.tool.handler(
+        { mode: "retire_review", intent: tc.label },
+        CONTEXT,
+      );
+      const done = await waitForTerminal(
+        subagent,
+        CONTEXT.sessionId,
+        `skauth_list_${caseIndex}`,
+      );
+      assert.equal(done.status, "completed", tc.label);
+      const parsed = JSON.parse(observedContent) as Record<string, unknown>;
+      tc.verify(observedContent, parsed);
+      await subagent.dispose();
+    }
+  });
+
+  it("documents single-pass discovery and SkillDataSchema syntax, and defaults budgets to 20 model calls / 44 tool calls", async () => {
+    let capturedSystemPrompt = "";
+    const budgetCases: ReadonlyArray<{
+      readonly label: string;
+      readonly limits?: { readonly maxModelCalls?: number };
+      readonly expectedModelCalls: number;
+      readonly expectedErrorPattern: RegExp;
+    }> = [
+      {
+        label: "default maxModelCalls is 20",
+        expectedModelCalls: 20,
+        expectedErrorPattern: /maxModelCalls \(20\)/,
+      },
+      {
+        label: "explicit limits.maxModelCalls override still applies",
+        limits: { maxModelCalls: 2 },
+        expectedModelCalls: 2,
+        expectedErrorPattern: /maxModelCalls \(2\)/,
+      },
+    ];
+
+    for (const [index, tc] of budgetCases.entries()) {
+      const subagent = createSkillAuthorSubagent({
+        model: makeModel(async (req, _sig, callIndex) => {
+          if (index === 0 && callIndex === 1) {
+            const sys = req.messages.find((m) => m.role === "system");
+            capturedSystemPrompt = String(sys?.content ?? "");
+          }
+          return {
+            content: "",
+            toolCalls: [
+              { id: `c_${callIndex}`, name: "capability__list", arguments: { limit: 50 } },
+            ],
+            finishReason: "tool_calls",
+          };
+        }),
+        modelName: "test-model",
+        capabilityProvider: makeCapabilityProvider(),
+        managementTool: makeManageTool(),
+        principalKey: "agent-1",
+        ...(tc.limits === undefined ? {} : { limits: tc.limits }),
+        generateId: () => `skauth_budget_case_${index}`,
+      });
+
+      await subagent.tool.handler(
+        { mode: "derive", intent: tc.label },
+        CONTEXT,
+      );
+      const done = await waitForTerminal(
+        subagent,
+        CONTEXT.sessionId,
+        `skauth_budget_case_${index}`,
+      );
+      assert.equal(done.status, "failed", tc.label);
+      assert.equal(done.errorCode, "budget_exceeded", tc.label);
+      assert.equal(done.modelCalls, tc.expectedModelCalls, tc.label);
+      assert.match(done.errorMessage ?? "", tc.expectedErrorPattern, tc.label);
+      await subagent.dispose();
+    }
+
+    assert.match(
+      capturedSystemPrompt,
+      /capability__list\(\{ limit: 50 \}\).*hasMore: false.*COMPLETE authorized Skill catalog/s,
+    );
+    assert.match(
+      capturedSystemPrompt,
+      /do NOT repeat keyword searches/i,
+    );
+    assert.match(
+      capturedSystemPrompt,
+      /\{ type: "object", fields: \{ \.\.\. \}, optional\?: \["fieldName"\] \}/,
+    );
+    assert.match(
+      capturedSystemPrompt,
+      /never per-field `"required": true\/false`/i,
+    );
+
+    // Verify default maxToolCalls is 44 when no explicit maxToolCalls override is set.
+    let overflowToolResult = "";
+    const toolBudgetSubagent = createSkillAuthorSubagent({
+      model: makeModel(async (req, _sig, callIndex) => {
+        if (callIndex === 1) {
+          return {
+            content: "",
+            toolCalls: Array.from({ length: 45 }, (_, i) => ({
+              id: `tc_${i}`,
+              name: "capability__list",
+              arguments: { limit: 1 },
+            })),
+            finishReason: "tool_calls",
+          };
+        }
+        const toolMsgs = req.messages.filter((m) => m.role === "tool");
+        overflowToolResult = String(toolMsgs[44]?.content ?? "");
+        return {
+          content: "",
+          toolCalls: [
+            {
+              id: "fin",
+              name: "author__finish",
+              arguments: { status: "completed", summary: "Observed tool budget." },
+            },
+          ],
+          finishReason: "tool_calls",
+        };
+      }),
+      modelName: "test-model",
+      capabilityProvider: makeCapabilityProvider(),
+      managementTool: makeManageTool(),
+      principalKey: "agent-1",
+      limits: { maxModelCalls: 2 },
+      generateId: () => "skauth_tool_budget_44",
+    });
+
+    await toolBudgetSubagent.tool.handler(
+      { mode: "retire_review", intent: "Verify default maxToolCalls" },
+      CONTEXT,
+    );
+    const toolBudgetDone = await waitForTerminal(
+      toolBudgetSubagent,
+      CONTEXT.sessionId,
+      "skauth_tool_budget_44",
+    );
+    assert.equal(toolBudgetDone.status, "completed");
+    assert.equal(toolBudgetDone.toolCalls, 44);
+    assert.match(overflowToolResult, /tool call budget \(44\) exhausted/);
+    await toolBudgetSubagent.dispose();
+  });
 });

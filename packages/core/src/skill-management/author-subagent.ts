@@ -25,8 +25,10 @@ import { randomUUID } from "node:crypto";
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import {
   DEFAULT_RESOURCE_QUERY_LIMITS,
+  type CapabilityPage,
   type CapabilityProvider,
   type ResourceCallContext,
+  type ResourceQueryResult,
 } from "@ludens/core/extensions";
 import {
   errorMessage,
@@ -181,8 +183,8 @@ export interface SkillAuthorSubagentHandle {
   dispose(): Promise<void>;
 }
 
-const DEFAULT_MAX_MODEL_CALLS = 16;
-const DEFAULT_MAX_TOOL_CALLS = 36;
+const DEFAULT_MAX_MODEL_CALLS = 20;
+const DEFAULT_MAX_TOOL_CALLS = 44;
 const DEFAULT_MAX_DURATION_MS = 360_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 12_288;
 const DEFAULT_MAX_STORED_JOBS = 64;
@@ -190,6 +192,8 @@ const MAX_INTENT_CHARS = 6_000;
 const MAX_CONSTRAINTS_CHARS = 4_000;
 const MAX_TARGET_SKILLS = 16;
 const MAX_TOOL_RESULT_CHARS = 16_000;
+const MAX_CAPABILITY_DESCRIPTION_CHARS = 120;
+const MAX_CAPABILITY_SIGNATURE_CHARS = 160;
 const MAX_SUMMARY_CHARS = 1_600;
 const MAX_INPUT_HINT_CHARS = 1_000;
 const MAX_TRIAL_SUGGESTION_CHARS = 800;
@@ -220,6 +224,125 @@ function boundedText(value: string, maxChars: number): string {
   return value.length <= maxChars
     ? value
     : `${value.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+interface CompactCapabilityItem {
+  readonly name: string;
+  readonly documentId?: string;
+  readonly kind: string;
+  readonly availability?: string;
+  readonly description?: string;
+  readonly signature?: string;
+}
+
+/**
+ * Project a capability list/search page into compact, valid JSON
+ * within `maxChars` so the subagent never sees mid-JSON chopped text.
+ */
+function formatCapabilityListPage(
+  page: CapabilityPage | ResourceQueryResult,
+  maxChars: number = MAX_TOOL_RESULT_CHARS,
+): string {
+  const compactItems: CompactCapabilityItem[] =
+    "items" in page
+      ? page.items.map((item) => {
+          const documentId =
+            typeof item.documentRef?.documentId === "string" &&
+            item.documentRef.documentId.length > 0
+              ? item.documentRef.documentId
+              : undefined;
+          const description =
+            typeof item.description === "string" &&
+            item.description.trim().length > 0
+              ? boundedText(
+                  item.description.trim(),
+                  MAX_CAPABILITY_DESCRIPTION_CHARS,
+                )
+              : undefined;
+          const signature =
+            typeof item.signature === "string" &&
+            item.signature.trim().length > 0
+              ? boundedText(
+                  item.signature.trim(),
+                  MAX_CAPABILITY_SIGNATURE_CHARS,
+                )
+              : undefined;
+          return {
+            name: item.name,
+            ...(documentId === undefined ? {} : { documentId }),
+            kind: item.kind,
+            ...(item.availability !== "available"
+              ? { availability: item.availability }
+              : {}),
+            ...(description === undefined ? {} : { description }),
+            ...(signature === undefined ? {} : { signature }),
+          };
+        })
+      : page.entries.map((entry) => {
+          const documentId =
+            typeof entry.sourceId === "string" && entry.sourceId.length > 0
+              ? entry.sourceId
+              : undefined;
+          const description =
+            typeof entry.content === "string" && entry.content.trim().length > 0
+              ? boundedText(
+                  entry.content.trim(),
+                  MAX_CAPABILITY_DESCRIPTION_CHARS,
+                )
+              : undefined;
+          const title =
+            typeof entry.title === "string" && entry.title.trim().length > 0
+              ? entry.title.trim()
+              : entry.id;
+          return {
+            name: title,
+            ...(documentId === undefined ? {} : { documentId }),
+            kind: entry.type,
+            ...(description === undefined ? {} : { description }),
+          };
+        });
+  const nextCursor =
+    typeof page.nextCursor === "string" && page.nextCursor.length > 0
+      ? page.nextCursor
+      : undefined;
+  const providerTruncatedWithoutCursor =
+    page.truncated === true && nextCursor === undefined;
+  const serialize = (
+    items: readonly CompactCapabilityItem[],
+    locallyTruncated: boolean,
+  ): string => {
+    const truncated = locallyTruncated || providerTruncatedWithoutCursor;
+    const emitCursor = !locallyTruncated && nextCursor !== undefined;
+    return JSON.stringify({
+      items,
+      totalReturned: items.length,
+      hasMore: emitCursor || truncated,
+      ...(emitCursor ? { nextCursor } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    });
+  };
+
+  const full = serialize(compactItems, false);
+  if (full.length <= maxChars) {
+    return full;
+  }
+
+  // Binary-search the largest item prefix that fits within maxChars so the
+  // returned payload is always valid JSON rather than mid-string truncated.
+  let low = 1;
+  let high = compactItems.length - 1;
+  let best = serialize([], true);
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = serialize(compactItems.slice(0, mid), true);
+    if (candidate.length <= maxChars) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 function failTool(code: string, message: string): ToolHandlerResult {
@@ -383,9 +506,9 @@ function buildSystemPrompt(
     "Your job is to inspect existing Skills/contracts and author, revise, merge, or review derived Skills WITHOUT blocking the parent Agent's live gameplay.",
     "Hard rules:",
     "1. You CANNOT execute game actions, publish Skills, record trials, or retire releases. Only produce and validate a candidate (or produce an analysis report for `retire_review`).",
-    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR call input matches the real contract.",
+    "2. Before calling `skill__manage({ op: 'derive' | 'revise' })`, ALWAYS inspect the target base/derived Skills via `capability__list` and `resource__read({ documentId, section: 'inputContract' })` so every IR/JS call input matches the real contract. One unfiltered `capability__list({ limit: 50 })` returning `hasMore: false` gives the COMPLETE authorized Skill catalog — do NOT repeat keyword searches for missing capabilities once `hasMore: false` on an unfiltered list.",
     "Prefer ludens.skill-js for arithmetic, filtering/sorting arrays, dynamic branching, settling waits, or read-only verification. Use ludens.skill-ir for requested IR or simple declarative compositions.",
-    "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?}). Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
+    "JS documents contain format, schemaVersion: 1, inputSchema, outputSchema, dependencies (alias to skill), code, optional verify and limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?}). Both inputSchema and outputSchema use SkillDataSchema object syntax `{ type: \"object\", fields: { ... }, optional?: [\"fieldName\"] }` (never per-field `\"required\": true/false`). Code uses inputs, api.call(alias, inputs), api.sleep(ms), api.log(msg), api.progress(fraction, summary). In verify use only read-only api.call, api.sleep and api.log, and return {ok, reason?, evidence?}. Use line-numbered syntax, AST and TS diagnostics to revise the reported line and validate again before finishing.",
     "In retire_review, use inspect and assess_retirement and return objective facts. For merge declare lineage {relation:'combined-from', sources} using the exact source refs.",
     "3. For `merge`, inspect and compare/conflict-check the target Skills first, then derive a clean unified parameterized candidate.",
     "4. Do NOT waste turns sending dummy or schema-probe `derive` calls; use the authoring reference below directly and author the real candidate.",
@@ -992,10 +1115,7 @@ export function createSkillAuthorSubagent(
                   },
                   callCtx,
                 );
-                toolResultContent = boundedText(
-                  JSON.stringify(page),
-                  MAX_TOOL_RESULT_CHARS,
-                );
+                toolResultContent = formatCapabilityListPage(page);
               } else {
                 const page = await options.capabilityProvider.search(
                   {
@@ -1005,10 +1125,7 @@ export function createSkillAuthorSubagent(
                   },
                   callCtx,
                 );
-                toolResultContent = boundedText(
-                  JSON.stringify(page),
-                  MAX_TOOL_RESULT_CHARS,
-                );
+                toolResultContent = formatCapabilityListPage(page);
               }
             } else if (call.name === "resource__read") {
               job = { ...job, stage: "inspecting", modelCalls, toolCalls, updatedAt: clock() };
