@@ -47,6 +47,19 @@ export interface SkillExecutionResolver {
   ): Promise<ResolveResult>;
 }
 
+/** Agent-supplied annotation on a skill request as it enters preparation. */
+export interface SkillFocusRefObservation {
+  readonly toolName:
+    | typeof SKILL_EXECUTE_TOOL_NAME
+    | typeof SKILL_SEQUENCE_TOOL_NAME;
+  readonly skillLabel: string;
+  readonly focusRef?: string;
+  readonly sessionId: string;
+  readonly runId?: string;
+  readonly turnId?: string;
+  readonly at: number;
+}
+
 export interface SkillExecutionToolOptions {
   /** Existing Core P6 runtime; it remains the handoff/Journal authority. */
   readonly execution: ExecutionRuntime;
@@ -110,6 +123,10 @@ export interface SkillExecutionToolOptions {
    * when `includeThoughtArgument` is true. Defaults to 50.
    */
   readonly thoughtMaxChars?: number;
+  /** Advertise the optional top-level focus annotation. Defaults to false. */
+  readonly includeFocusRefArgument?: boolean;
+  /** Called before resolution, including for retries and requests with omitted refs. */
+  readonly onFocusRefObserved?: (observation: SkillFocusRefObservation) => void;
   readonly clock?: () => number;
 }
 

@@ -106,9 +106,16 @@ import {
   type ResourceBinding,
   type ToolHandleStore,
 } from "@ludens/core/extensions";
+import type {
+  WorkingContext,
+  WorkingContextStore,
+} from "@ludens/core/context-state";
 import { createHookManager, HOOK_EVENT_NAMES } from "@ludens/core/hooks";
-import { createSkillExecutionPort } from "@ludens/core/skill-execution";
-import { createSkillExecutionTools } from "@ludens/core/skill-execution";
+import {
+  createFocusAlignmentTracker,
+  createSkillExecutionPort,
+  createSkillExecutionTools,
+} from "@ludens/core/skill-execution";
 import type { SessionId } from "@ludens/core/protocol";
 import type { GameSignal, WakeupRateLimitOptions } from "@ludens/core/events";
 import type {
@@ -1254,6 +1261,76 @@ export async function createSessionRuntime(
     clock,
   });
   const repetitionTracker = createExecutionRepetitionTracker();
+  const focusAlignmentTracker = createFocusAlignmentTracker();
+  let cachedActiveWorkspaceId: string | undefined;
+  let cachedActiveChecklistItemId: string | undefined;
+  const syncActiveChecklistItem = (
+    workspace: WorkingContext | null,
+    forceReplace: boolean
+  ): void => {
+    if (workspace === null) {
+      if (forceReplace) {
+        cachedActiveWorkspaceId = undefined;
+        cachedActiveChecklistItemId = undefined;
+      }
+      return;
+    }
+    if (!forceReplace && cachedActiveWorkspaceId !== workspace.workspaceId) {
+      return;
+    }
+    if (workspace.lifecycle !== "open") {
+      cachedActiveWorkspaceId = undefined;
+      cachedActiveChecklistItemId = undefined;
+      return;
+    }
+    cachedActiveWorkspaceId = workspace.workspaceId;
+    cachedActiveChecklistItemId = workspace.checklist?.find(
+      (item) => item.status === "active"
+    )?.id;
+  };
+  const observedWorkspaceStore: WorkingContextStore | undefined =
+    workspaceStore === undefined
+      ? undefined
+      : {
+          ...workspaceStore,
+          async create(createInput) {
+            const created = await workspaceStore.create(createInput);
+            if (createInput.select !== false) {
+              syncActiveChecklistItem(created, true);
+            }
+            return created;
+          },
+          async update(updateInput) {
+            const updated = await workspaceStore.update(updateInput);
+            syncActiveChecklistItem(updated, false);
+            return updated;
+          },
+          async setLifecycle(lifecycleInput) {
+            const updated = await workspaceStore.setLifecycle(lifecycleInput);
+            syncActiveChecklistItem(updated, false);
+            return updated;
+          },
+          async select(sid, wid) {
+            const selected = await workspaceStore.select(sid, wid);
+            syncActiveChecklistItem(selected, true);
+            return selected;
+          },
+          async getActive(sid) {
+            const active = await workspaceStore.getActive(sid);
+            syncActiveChecklistItem(active, true);
+            return active;
+          },
+          async publishCandidate(sid, wid, operationId, receipt) {
+            const updated = await workspaceStore.publishCandidate(
+              sid,
+              wid,
+              operationId,
+              receipt
+            );
+            syncActiveChecklistItem(updated, false);
+            return updated;
+          },
+        };
   interface RunActionSample {
     readonly executionId: string;
     readonly skillId: string;
@@ -1592,7 +1669,7 @@ export async function createSessionRuntime(
       tags: ["context", "workspace", "planning"],
       toolNames: ["context__workspace"],
       quickGuide:
-        "context__workspace links a horizon:'stage' child to a horizon:'project' header via parentWorkspaceId. Updates take workspaceId and expectedRevision. Use milestoneOps or checklistOps for incremental changes. In <runtime_context>, workspace.needs automatically compares budgets with carried quantities and remembered storage (unverified) when available. Anchors preserve reusable route and junction coordinates. setDetour accepts a resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.",
+        "context__workspace links a horizon:'stage' child to a horizon:'project' header via parentWorkspaceId. Updates take workspaceId and expectedRevision. Use milestoneOps or checklistOps (including activate to mark the single current focus item [>]) for incremental changes. In <runtime_context>, workspace.needs automatically compares budgets with carried quantities and remembered storage (unverified) when available. Anchors preserve reusable route and junction coordinates. setDetour accepts a resumeAnchorId and clearDetour ends the detour. The spatial-blueprint package provides blueprint__design and blueprint__plan for multi-cell layouts.",
       documents: [],
     },
     documents: [],
@@ -1883,6 +1960,16 @@ export async function createSessionRuntime(
         if (repetitionSignal !== undefined) {
           out.push(repetitionSignal);
         }
+        if (activeSessionIdForTail !== undefined) {
+          const focusAlignmentSignal = focusAlignmentTracker.signal(
+            activeSessionIdForTail,
+            cachedActiveChecklistItemId,
+            clock()
+          );
+          if (focusAlignmentSignal !== undefined) {
+            out.push(focusAlignmentSignal);
+          }
+        }
         if (input.readExternalSignals !== undefined) {
           for (const signal of input.readExternalSignals()) {
             out.push(signal);
@@ -2040,6 +2127,16 @@ export async function createSessionRuntime(
                   : { thoughtMaxChars: input.thoughtMaxChars }),
               }
             : {}),
+          includeFocusRefArgument: true,
+          onFocusRefObserved: (observation) => {
+            focusAlignmentTracker.record(observation.sessionId, {
+              ...(observation.focusRef === undefined
+                ? {}
+                : { focusRef: observation.focusRef }),
+              skillLabel: observation.skillLabel,
+              at: observation.at,
+            });
+          },
           handles: { ...activeHandles, projectSkillRef: handles.projectSkillRef },
           clock,
         });
@@ -2068,11 +2165,21 @@ export async function createSessionRuntime(
     toolPackages,
     context: { ports: cognition.contextPorts },
     contextState:
-      input.contextState ?? {
-        enabled: true,
-        workspace: {},
-        projection: { minProjectedChars: 100 },
-      },
+      input.contextState === undefined
+        ? {
+            enabled: true,
+            workspace: {},
+            projection: { minProjectedChars: 100 },
+          }
+        : observedWorkspaceStore === undefined
+          ? input.contextState
+          : {
+              ...input.contextState,
+              workspace: {
+                ...input.contextState.workspace,
+                store: observedWorkspaceStore,
+              },
+            },
     ...(input.reasoning === undefined
       ? {}
       : { reasoning: input.reasoning }),

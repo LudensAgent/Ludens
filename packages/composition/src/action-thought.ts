@@ -249,12 +249,16 @@ export function goalSnapshotFromWorkingContext(
     typeof workspace.goal === "string" && workspace.goal.trim().length > 0
       ? workspace.goal.trim()
       : null;
-  const nextPending = workspace.checklist?.find(
-    (item) => item.status === "pending" && item.text.trim().length > 0
-  );
+  const nextStepItem =
+    workspace.checklist?.find(
+      (item) => item.status === "active" && item.text.trim().length > 0
+    ) ??
+    workspace.checklist?.find(
+      (item) => item.status === "pending" && item.text.trim().length > 0
+    );
   return {
     goal,
-    nextStep: nextPending === undefined ? null : nextPending.text.trim(),
+    nextStep: nextStepItem === undefined ? null : nextStepItem.text.trim(),
   };
 }
 

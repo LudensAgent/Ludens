@@ -188,7 +188,7 @@ test("workspace supports structured goal, incremental checklistOps, anti-thrashi
   assert.doesNotMatch(finalOverview, /Plan stability fact/);
 });
 
-test("workspace prunes oldest dropped/done checklist items when adding beyond 16 while still enforcing the 16-entry cap on active items", async () => {
+test("a full checklist retains its focused item and prunes only closed items on add", async () => {
   let now = 1_000;
   const store = createWorkingContextStore({
     persistence: createInMemoryWorkingContextPersistence(),
@@ -214,13 +214,21 @@ test("workspace prunes oldest dropped/done checklist items when adding beyond 16
   assert.equal(created.status, "completed");
   const ws = JSON.parse(created.content);
 
-  // Adding a 17th active item with 16 active items must still be rejected.
+  const focused = await store.update({
+    sessionId: "ses_plan_test",
+    workspaceId: ws.workspaceId,
+    expectedRevision: 1,
+    operationId: "select_focus",
+    checklistOps: [{ op: "activate", id: "chk_3" }],
+  });
+
+  // The focus and the pending items all count toward the limit.
   const activeOverflow = await tool!.handler(
     {
       operation: "update",
       workspaceId: ws.workspaceId,
-      expectedRevision: 1,
-      checklistOps: [{ op: "add", text: "Step 17 while all 16 active" }],
+      expectedRevision: focused.revision,
+      checklistOps: [{ op: "add", text: "Step 17 while all 16 are unfinished" }],
     },
     callCtx("tc_p2")
   );
@@ -233,7 +241,7 @@ test("workspace prunes oldest dropped/done checklist items when adding beyond 16
     {
       operation: "update",
       workspaceId: ws.workspaceId,
-      expectedRevision: 1,
+      expectedRevision: focused.revision,
       revisionReason: "Retiring obsolete step and recording completed step",
       checklistOps: [
         { op: "drop", id: "chk_1" },
@@ -246,13 +254,15 @@ test("workspace prunes oldest dropped/done checklist items when adding beyond 16
   );
   assert.equal(prunedAdd.status, "completed");
   const receipt = JSON.parse(prunedAdd.content);
-  assert.equal(receipt.revision, 2);
+  assert.equal(receipt.revision, 3);
   assert.equal(receipt.checklistIds.length, 16);
   const ids = receipt.checklistIds as string[];
   assert.equal(ids.includes("chk_1"), false, "oldest dropped item should be pruned");
   assert.equal(ids.includes("chk_2"), false, "oldest done item should be pruned when needed");
   assert.equal(ids.includes("chk_17"), true);
   assert.equal(ids.includes("chk_18"), true);
+  const saved = await store.get(focused.sessionId, focused.workspaceId);
+  assert.equal(saved?.checklist?.find((item) => item.status === "active")?.id, "chk_3");
 });
 
 test("dual-horizon project + linked stage workspaces, milestoneOps, stale summary tagging, and progress/detour facts", async () => {

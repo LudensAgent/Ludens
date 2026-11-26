@@ -406,6 +406,32 @@ describe("Action Thought sanitization, extraction, prompt caching, and pre-execu
       }),
       { goal: null, nextStep: null }
     );
+    assert.deepEqual(
+      goalSnapshotFromWorkingContext({
+        workspaceId: "ws_active",
+        sessionId: "ses",
+        revision: 2,
+        lifecycle: "open",
+        summary: "",
+        goal: "Advance stage",
+        checklist: [
+          { id: "c1", text: "Blocked step", status: "blocked", updatedAt: 1 },
+          { id: "c2", text: "Pending step", status: "pending", updatedAt: 2 },
+          { id: "c3", text: "Active step", status: "active", updatedAt: 3 },
+        ],
+        findings: [],
+        constraints: [],
+        uncertainties: [],
+        conflicts: [],
+        pendingQueries: [],
+        decisionRefs: [],
+        evidenceRefs: [],
+        artifactRefs: [],
+        createdAt: 1,
+        updatedAt: 3,
+      }),
+      { goal: "Advance stage", nextStep: "Active step" }
+    );
   });
 
   it("emits thought synchronously before generate() resolves to caller and isolates errors", async () => {

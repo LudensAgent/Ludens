@@ -14,7 +14,9 @@ import {
   validateMindEvent,
 } from "@ludens/core/events/validation.ts";
 import {
+  isNonEmptyString,
   isNonNegativeInteger,
+  isPlainObject,
   isPositiveInteger,
 } from "@ludens/core/protocol/guards.ts";
 import type { SessionId } from "@ludens/core/session/types.ts";
@@ -40,6 +42,14 @@ export interface InMemoryEventQueueOptions {
 
   /** Queue entry clock for `firstSeenAt`. Defaults to Date.now. */
   clock?: () => number;
+
+  /** Opt in to folding unkeyed events with the same source, category and type. */
+  coalesceUnkeyedByType?: {
+    /** Highest eligible urgency. Defaults to "normal". */
+    readonly maxUrgency?: "low" | "normal";
+    /** Additional exclusions alongside execution, learning, user and system. */
+    readonly excludeCategories?: readonly string[];
+  };
 }
 
 type QueuedEvent = MindEvent & { firstSeenAt: number };
@@ -60,6 +70,36 @@ const URGENCY_RANK: Record<EventUrgency, number> = {
 
 function urgencyRank(urgency: EventUrgency): number {
   return URGENCY_RANK[urgency];
+}
+
+function readUnkeyedCoalescing(options: unknown) {
+  if (options === undefined) {
+    return undefined;
+  }
+  if (!isPlainObject(options)) {
+    throw invalidEventInput("coalesceUnkeyedByType must be an object");
+  }
+  const { maxUrgency = "normal", excludeCategories = [] } = options;
+  if (maxUrgency !== "low" && maxUrgency !== "normal") {
+    throw invalidEventInput(
+      "coalesceUnkeyedByType.maxUrgency must be low or normal"
+    );
+  }
+  if (!Array.isArray(excludeCategories)) {
+    throw invalidEventInput(
+      "coalesceUnkeyedByType.excludeCategories must be an array"
+    );
+  }
+  const excludedCategories = new Set(["execution", "learning", "user", "system"]);
+  for (const category of excludeCategories) {
+    if (!isNonEmptyString(category)) {
+      throw invalidEventInput(
+        "coalesceUnkeyedByType.excludeCategories entries must be non-empty strings"
+      );
+    }
+    excludedCategories.add(category);
+  }
+  return { maxUrgencyRank: urgencyRank(maxUrgency), excludedCategories };
 }
 
 /** Lowest urgency first, then oldest entry, then smallest id. */
@@ -252,7 +292,14 @@ export function createInMemoryEventQueue(
     );
   }
   const clock = options?.clock ?? Date.now;
+  const unkeyed = readUnkeyedCoalescing(options?.coalesceUnkeyedByType);
   const partitions = new Map<SessionId, QueuedEvent[]>();
+
+  const canCoalesce = (event: MindEvent): boolean =>
+    event.coalesceKey !== undefined ||
+    (unkeyed !== undefined &&
+      urgencyRank(event.urgency) <= unkeyed.maxUrgencyRank &&
+      !unkeyed.excludedCategories.has(event.category));
 
   const enqueue = async (event: MindEvent): Promise<PublishResult> => {
     const validated = validateMindEvent(event);
@@ -290,13 +337,14 @@ export function createInMemoryEventQueue(
       payload: structuredClone(validated.payload),
     };
 
-    if (validated.coalesceKey !== undefined) {
+    if (canCoalesce(validated)) {
       const index = events.findIndex(
         (existing) =>
           existing.coalesceKey === validated.coalesceKey &&
           existing.source === validated.source &&
           existing.category === validated.category &&
-          existing.type === validated.type
+          existing.type === validated.type &&
+          canCoalesce(existing)
       );
       if (index >= 0) {
         const merged = mergeEvents(events[index], pending);

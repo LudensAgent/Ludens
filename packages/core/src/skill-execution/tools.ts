@@ -21,9 +21,11 @@ import { createLongRunningToolHandler } from "@ludens/core/execution/tool-handle
 import type {
   ExecutionRuntime,
   ExecutionSnapshot,
+  ExecutionStartRequest,
 } from "@ludens/core/execution/types.ts";
 import type {
   RegisteredTool,
+  ToolArgumentValidator,
   ToolHandlerResult,
 } from "@ludens/core/tools/types.ts";
 import {
@@ -40,6 +42,7 @@ import {
   SKILL_SEQUENCE_TOOL_NAME,
   SKILL_STATUS_TOOL_NAME,
   type SkillExecutionToolOptions,
+  type SkillFocusRefObservation,
 } from "@ludens/core/skill-execution/types.ts";
 
 function bounded(content: string): string {
@@ -340,6 +343,42 @@ export function createSkillExecutionTools(
 ): RegisteredTool[] {
   const clock = options.clock ?? (() => Date.now());
   const actor = options.actor ?? "agent";
+  // When focusRef is unadvertised, the argument readers enforce the allowed
+  // keys so the dispatcher's schema check can pass the annotation through.
+  const advertiseFocusRef = options.includeFocusRefArgument === true;
+  const focusRefProperty = advertiseFocusRef
+    ? {
+        focusRef: {
+          description:
+            "Optional checklist item id (e.g. chk_1), 'detour', or 'survival' that this action serves.",
+          oneOf: [{ type: "string" }, { type: "null" }],
+        },
+      }
+    : {};
+
+  const observeFocusRef = (
+    request: ExecutionStartRequest,
+    toolName: SkillFocusRefObservation["toolName"],
+    skill: SkillRef,
+    focusRef: string | undefined,
+  ): void => {
+    if (options.onFocusRefObserved === undefined) return;
+    try {
+      const observed = options.onFocusRefObserved({
+        toolName,
+        skillLabel: formatSkillLabel(skill),
+        ...(focusRef === undefined ? {} : { focusRef }),
+        sessionId: request.sessionId,
+        ...(request.runId ? { runId: request.runId } : {}),
+        ...(request.turnId ? { turnId: request.turnId } : {}),
+        at: clock(),
+      });
+      // A void callback can be implemented by an async observer.
+      void Promise.resolve(observed).catch(() => {});
+    } catch {
+      // Continue preparing the requested action when a synchronous observer fails.
+    }
+  };
 
   const prepareMaterial = async (
     request: Parameters<ExecutionRuntime["start"]>[0],
@@ -486,6 +525,24 @@ export function createSkillExecutionTools(
       ? undefined
       : (handle: string) => options.handles?.resolveSkillRef(handle);
 
+  const validateSkillArguments = (
+    read: typeof readSkillStartArguments | typeof readSkillSequenceArguments,
+  ): ToolArgumentValidator => (args) => {
+    // Preserve dispatch's existing check for an unadvertised thought.
+    if (options.includeThoughtArgument !== true && args.thought !== undefined) {
+      return [{ path: "/thought", message: "is not an allowed property" }];
+    }
+    try {
+      read(args, resolveSkillHandle);
+      return [];
+    } catch (error) {
+      return [{
+        path: "/",
+        message: error instanceof Error ? error.message : "arguments are invalid",
+      }];
+    }
+  };
+
   const prepareSingle = async (
     request: Parameters<ExecutionRuntime["start"]>[0],
     signal?: AbortSignal,
@@ -494,6 +551,7 @@ export function createSkillExecutionTools(
     readonly idempotencyKey: string;
   }> => {
     const args = readSkillStartArguments(request.arguments, resolveSkillHandle);
+    observeFocusRef(request, SKILL_EXECUTE_TOOL_NAME, args.skill, args.focusRef);
     // Resolve short Session handles once at the tool boundary so P6 journal
     // records, idempotency keys, and durable recovery see canonical SkillRefs.
     const canonicalRequest: Parameters<ExecutionRuntime["start"]>[0] = {
@@ -542,6 +600,7 @@ export function createSkillExecutionTools(
       resolveSkillHandle,
     );
     const first = args.steps[0]!;
+    observeFocusRef(request, SKILL_SEQUENCE_TOOL_NAME, first.skill, args.focusRef);
     const rawSteps = request.arguments.steps as readonly Record<
       string,
       unknown
@@ -960,6 +1019,7 @@ export function createSkillExecutionTools(
             ],
           },
           inputs: { type: "object" },
+          ...focusRefProperty,
           ...(options.includeThoughtArgument === true
             ? {
                 thought: {
@@ -970,7 +1030,7 @@ export function createSkillExecutionTools(
             : {}),
         },
         required: ["skill", "inputs"],
-        additionalProperties: false,
+        additionalProperties: !advertiseFocusRef,
       },
       category: "capability",
       executionMode: "long_running",
@@ -980,22 +1040,7 @@ export function createSkillExecutionTools(
       permissions: [],
       externalExecutionOwner: "p6",
       timeoutMs: 30_000,
-      validateArguments: (args) => {
-        try {
-          readSkillStartArguments(args, resolveSkillHandle);
-          return [];
-        } catch (error) {
-          return [
-            {
-              path: "/",
-              message:
-                error instanceof Error
-                  ? error.message
-                  : "arguments are invalid",
-            },
-          ];
-        }
-      },
+      validateArguments: validateSkillArguments(readSkillStartArguments),
       handler: execute,
     },
     {
@@ -1048,6 +1093,7 @@ export function createSkillExecutionTools(
             type: "object",
             description: "Tighter { maxCalls, maxDepth, maxLoopIterations }.",
           },
+          ...focusRefProperty,
           ...(options.includeThoughtArgument === true
             ? {
                 thought: {
@@ -1058,7 +1104,7 @@ export function createSkillExecutionTools(
             : {}),
         },
         required: ["steps"],
-        additionalProperties: false,
+        additionalProperties: !advertiseFocusRef,
       },
       category: "capability",
       executionMode: "long_running",
@@ -1068,22 +1114,7 @@ export function createSkillExecutionTools(
       permissions: [],
       externalExecutionOwner: "p6",
       timeoutMs: 30_000,
-      validateArguments: (args) => {
-        try {
-          readSkillSequenceArguments(args, resolveSkillHandle);
-          return [];
-        } catch (error) {
-          return [
-            {
-              path: "/",
-              message:
-                error instanceof Error
-                  ? error.message
-                  : "arguments are invalid",
-            },
-          ];
-        }
-      },
+      validateArguments: validateSkillArguments(readSkillSequenceArguments),
       handler: executeSequence,
     },
     statusTool,

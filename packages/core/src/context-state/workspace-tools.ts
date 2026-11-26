@@ -196,7 +196,7 @@ function optionalChecklistOps(
         ...(note === undefined ? {} : { note }),
       };
     }
-    if (op === "mark_blocked" || op === "reopen" || op === "drop") {
+    if (op === "activate" || op === "mark_blocked" || op === "reopen" || op === "drop") {
       const id = requiredString(rec, "id");
       const note = optionalString(rec, "note");
       return { op, id, ...(note === undefined ? {} : { note }) };
@@ -482,13 +482,13 @@ function workspaceParameters(): Record<string, unknown> {
       checklistOps: {
         type: "array",
         description:
-          "Incremental stage checklist updates; when done, close the workspace and create a new one.",
+          "Use activate to focus on one checklist item. When the stage is done, close the workspace and create a new one.",
         items: {
           type: "object",
           properties: {
             op: {
               type: "string",
-              enum: ["add", "mark_done", "mark_blocked", "reopen", "drop"],
+              enum: ["add", "activate", "mark_done", "mark_blocked", "reopen", "drop"],
             },
             id: { type: "string" },
             text: { type: "string" },
@@ -679,7 +679,7 @@ export function createWorkspaceTools(
     {
       name: CONTEXT_STATE_TOOL_NAMES.workspace,
       description:
-        "Manage bounded task workspaces (create, select, read, update, suspend, close, list) scoped to one current-stage objective or project. Writes use expectedRevision (idempotent by tool call id); closing never completes a goal.",
+        "Manage bounded workspaces (create, select, read, update, suspend, close, list) for a current-stage objective or project. checklistOps activate selects one focus item. Updates require expectedRevision and are idempotent by tool call id. Closing never completes a goal.",
       parameters: workspaceParameters(),
       category: "memory",
       executionMode: "immediate",

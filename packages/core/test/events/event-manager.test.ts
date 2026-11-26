@@ -7,6 +7,7 @@ import {
 } from "@ludens/core/events/event-manager.ts";
 import { EventError } from "@ludens/core/events/errors.ts";
 import type { EventPolicyEngine } from "@ludens/core/events/policy.ts";
+import { createInMemoryEventQueue } from "@ludens/core/events/queue.ts";
 import type {
   EventDecision,
   GameSignal,
@@ -221,6 +222,69 @@ test("publishSignal normalizes adapter input before enqueueing", async () => {
     );
   } finally {
     await harness.cleanup();
+  }
+});
+
+test("a burst of normal unkeyed signals produces one observation with every event id", async (t) => {
+  const { base, manager, sessionId, cleanup } = await setup();
+  t.after(cleanup);
+  const ids = Array.from({ length: 29 }, (_, i) => `evt_${i + 1}`);
+  for (const id of ids) {
+    await manager.publishSignal(signal({
+      id,
+      sessionId,
+      type: "state_changed",
+      urgency: "normal",
+      handlingHint: "fast_wakeup",
+      summary: `State update ${id}.`,
+    }));
+  }
+  assert.equal(await manager.pendingCount(sessionId), 1);
+  const pending = await manager.peekPending(sessionId);
+  assert.deepEqual(pending.map((item) => item.id), ["evt_29"]);
+
+  const processed = await manager.process(sessionId, context({ sessionId }));
+  assert.equal(processed.observations.length, 1);
+  assert.equal(await manager.pendingCount(sessionId), 0);
+  const transcript = await base.manager.getTranscript(sessionId);
+  assert.equal(transcript.length, 1);
+  assert.match(
+    transcript[0].content ?? "",
+    /event_time: 2000 \| coalesced: 29\nsummary: State update evt_29\./
+  );
+  assert.deepEqual(transcript[0].metadata?.contextRefs, [...ids].reverse());
+});
+
+test("the manager respects unkeyed coalescing exclusions, opt-out and queue ownership", async (t) => {
+  const cases: Array<{
+    name: string;
+    options?: Partial<EventManagerOptions>;
+    category?: string;
+  }> = [
+    ...["execution", "learning", "user", "system"].map((category) => ({
+      name: `default ${category} exclusion`, category,
+    })),
+    { name: "explicit opt-out", options: { coalesceUnkeyedByType: false } },
+    { name: "low ceiling", options: { coalesceUnkeyedByType: { maxUrgency: "low" } } },
+    {
+      name: "custom exclusion",
+      options: { coalesceUnkeyedByType: { excludeCategories: ["world"] } },
+    },
+    {
+      name: "injected queue owns its policy",
+      options: { queue: createInMemoryEventQueue(), coalesceUnkeyedByType: {} },
+    },
+  ];
+  for (const { name, options, category = "world" } of cases) {
+    await t.test(name, async (t) => {
+      const { manager, sessionId, cleanup } = await setup(options);
+      t.after(cleanup);
+      const first = event({ id: "evt_first", sessionId, category, urgency: "normal" });
+      await manager.publish(first);
+      const result = await manager.publish({ ...first, id: "evt_second" });
+      assert.equal(result.queueSize, 2);
+      assert.equal(result.coalescedWith, undefined);
+    });
   }
 });
 
@@ -940,6 +1004,15 @@ test("factory and publish validate their inputs", async () => {
           sessions: harness.base.manager,
           wakeup: harness.wakeup.port,
           queue: {} as never,
+        }),
+      expectEventError("invalid_input")
+    );
+    assert.throws(
+      () =>
+        createEventManager({
+          sessions: harness.base.manager,
+          wakeup: harness.wakeup.port,
+          coalesceUnkeyedByType: null as never,
         }),
       expectEventError("invalid_input")
     );
@@ -1784,7 +1857,12 @@ test("deterministic observation ids batch-append in a single call when no duplic
       event({ sessionId: session.id, id: "evt_1", urgency: "low" })
     );
     await manager.publish(
-      event({ sessionId: session.id, id: "evt_2", urgency: "low" })
+      event({
+        sessionId: session.id,
+        id: "evt_2",
+        urgency: "low",
+        type: "visibility_changed",
+      })
     );
     await manager.publish(
       event({ sessionId: session.id, id: "evt_3", urgency: "high" })

@@ -24,6 +24,14 @@ export type SkillHandleResolver = (handle: string) => SkillRef | undefined;
 export interface SkillStartArguments {
   readonly skill: SkillRef;
   readonly inputs: Record<string, unknown>;
+  readonly focusRef?: string;
+}
+
+/** Keep an optional focus annotation to one line and 64 Unicode characters. */
+export function normalizeFocusRef(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const line = value.trim().replace(/\s+/gu, " ");
+  return line.match(/^.{1,64}/u)?.[0].trimEnd();
 }
 
 function readSkillRef(
@@ -119,7 +127,7 @@ export function readSkillStartArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillStartArguments {
   for (const key of Object.keys(value)) {
-    if (key !== "skill" && key !== "inputs" && key !== "thought") {
+    if (!["skill", "inputs", "thought", "focusRef"].includes(key)) {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -132,9 +140,11 @@ export function readSkillStartArguments(
       "inputs must be an object",
     );
   }
+  const focusRef = normalizeFocusRef(value.focusRef);
   return {
     skill: readSkillRef(value.skill, resolveSkillHandle),
     inputs: value.inputs,
+    ...(focusRef === undefined ? {} : { focusRef }),
   };
 }
 
@@ -154,6 +164,7 @@ export interface SkillSequenceStepArguments {
 export interface SkillSequenceArguments {
   readonly steps: readonly SkillSequenceStepArguments[];
   readonly limits?: SkillSequenceLimits;
+  readonly focusRef?: string;
 }
 
 const MAX_EXPRESSION_DEPTH = 8;
@@ -410,7 +421,7 @@ export function readSkillSequenceArguments(
   resolveSkillHandle?: SkillHandleResolver,
 ): SkillSequenceArguments {
   for (const key of Object.keys(value)) {
-    if (key !== "steps" && key !== "limits" && key !== "thought") {
+    if (!["steps", "limits", "thought", "focusRef"].includes(key)) {
       throw new ExecutionError(
         "invalid_input",
         `argument ${key} is not accepted by the skill bridge`,
@@ -467,9 +478,11 @@ export function readSkillSequenceArguments(
     };
   });
   const limits = readSequenceLimits(value.limits);
+  const focusRef = normalizeFocusRef(value.focusRef);
   return {
     steps,
     ...(limits === undefined ? {} : { limits }),
+    ...(focusRef === undefined ? {} : { focusRef }),
   };
 }
 

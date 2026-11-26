@@ -31,6 +31,7 @@ export type WorkingContextSwitchKind =
 
 export type WorkingContextChecklistStatus =
   | "pending"
+  | "active"
   | "done"
   | "blocked"
   | "dropped";
@@ -72,8 +73,7 @@ export type WorkingContextMilestoneOp =
 
 /**
  * One Agent-authored verifiable stage outcome inside a task workspace.
- * The framework records status changes chosen by the Agent; it never creates
- * or auto-completes checklist items on the Agent's behalf.
+ * The Agent chooses which item to focus on and when to record completion.
  */
 export interface WorkingContextChecklistItem {
   id: string;
@@ -86,6 +86,7 @@ export interface WorkingContextChecklistItem {
 
 export type WorkingContextChecklistOp =
   | { op: "add"; text: string; note?: string }
+  | { op: "activate"; id: string; note?: string }
   | { op: "mark_done"; id: string; evidence?: string; note?: string }
   | { op: "mark_blocked"; id: string; note?: string }
   | { op: "reopen"; id: string; note?: string }

@@ -421,6 +421,40 @@ test("the management package describes the workspace tool", () => {
   }
 });
 
+test("the workspace tool advertises and applies checklist focus by id", async () => {
+  const { tool, store } = toolOf();
+  const { checklistOps } = tool.parameters.properties as {
+    checklistOps: { items: Record<string, unknown>; description: string };
+  };
+  const activation = { op: "activate", id: "chk_2", note: "Repeat the measurement" };
+  assert.deepEqual(validateToolArguments(checklistOps.items, activation), []);
+  for (const description of [checklistOps.description, tool.description]) {
+    assert.match(description, /\bactivate\b/i);
+    assert.match(description, /\bfocus\b/i);
+  }
+
+  const { workspaceId } = await store.create({ sessionId: SESSION, checklist: ["Measure", "Verify"] });
+  const update = { operation: "update", workspaceId, expectedRevision: 1 };
+  for (const [label, op, error] of [
+    ["missing_id", { op: "activate" }, /id must be a non-empty string/],
+    ["non_string_note", { op: "activate", id: "chk_1", note: 10 }, /note must be a string/],
+    ["unknown_op", { op: "focus", id: "chk_1" }, /checklistOps\[0\]\.op is invalid/],
+  ] as const) {
+    const rejected = await tool.handler({ ...update, checklistOps: [op] }, contextOf(label));
+    assert.equal(rejected.metadata?.errorCode, "invalid_request", label);
+    assert.match(rejected.content, error, label);
+  }
+  const updated = await tool.handler({
+    ...update, checklistOps: [{ op: "activate", id: "chk_1" }, activation],
+  }, contextOf("select_focus"));
+  assert.equal(updated.status, "completed");
+  assert.equal(parsed(updated).checklistProgress, "0/2 done");
+  const workspace = await store.get(SESSION, workspaceId);
+  assert.deepEqual(workspace?.checklist?.map(({ status, note }) => [status, note]), [
+    ["pending", undefined], ["active", "Repeat the measurement"],
+  ]);
+});
+
 test("the tool schema accepts a representative update", () => {
   const { tool } = toolOf();
   const issues = validateToolArguments(tool.parameters, {

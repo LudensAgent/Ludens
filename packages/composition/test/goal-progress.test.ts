@@ -405,4 +405,26 @@ describe("createGoalProgressTracker", () => {
     assert.equal(tracker.runtimeFacts(44_000)?.activeStageRuns, 1);
     assert.equal(tracker.runtimeFacts(44_000)?.recentUnfinishedSwitches, 0);
   });
+
+  it("treats active checklist items as actionable unfinished work (not allBlocked)", () => {
+    const tracker = createGoalProgressTracker({
+      sessionKey: "session-active-item",
+      allBlockedRunsThreshold: 2,
+      stagnationRunsThreshold: 8,
+    });
+    const ws = workspace({
+      checklist: [
+        { id: "chk_1", text: "Active step", status: "active", updatedAt: 1_000 },
+        { id: "chk_2", text: "Blocked step", status: "blocked", updatedAt: 1_000 },
+      ],
+    });
+    for (let i = 1; i <= 4; i += 1) {
+      tracker.recordRun({ workspace: ws, hasToolCalls: true, at: 1_000 + i * 1_000 });
+    }
+    const snap = tracker.snapshot(6_000);
+    assert.equal(snap?.pendingCount, 1);
+    assert.equal(snap?.blockedCount, 1);
+    assert.equal(tracker.consumeEscalation(), false);
+    assert.equal(tracker.signal(6_000), undefined);
+  });
 });
