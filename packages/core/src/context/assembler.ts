@@ -90,6 +90,9 @@ function validateInput(
   ) {
     throw invalidRequest("assembly request.profile.budget is invalid");
   }
+  if (!isNonNegativeInteger(request.profile.maxHistoryMessages)) {
+    throw invalidRequest("assembly request.profile.maxHistoryMessages is invalid");
+  }
   if (!Array.isArray(request.history)) {
     throw invalidRequest("assembly request.history is invalid");
   }
@@ -524,7 +527,16 @@ export function assembleContext(
       // Rotation loses cache hits on the history after the anchor. Cross-Run growth
       // includes changed entries. Within a Run only new slots count as growth.
       const isCrossRunAnchor = input.runAnchor.maxDeltaRatio !== undefined;
-      const growthAmortizationCalls = isCrossRunAnchor ? 24 : 8;
+      // Each assistant/tool-result pair consumes two slots before the history prefix resets.
+      const remainingCallsBeforeTrim = Math.floor(
+        Math.max(0, input.profile.maxHistoryMessages - input.history.length) / 2
+      );
+      const growthAmortizationCalls = isCrossRunAnchor
+        ? Math.min(24, remainingCallsBeforeTrim)
+        : 8;
+      const deltaAmortizationCalls = isCrossRunAnchor
+        ? Math.min(CROSS_RUN_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim)
+        : 0;
       const postAnchorHistoryTokens = historyMessageTokens
         .slice(input.runAnchor.splitHistoryAt)
         .reduce((total, tokens) => total + tokens, 0);
@@ -556,7 +568,7 @@ export function assembleContext(
       );
       // Replacing existing entries can leave net growth at zero while the
       // whole delta, including cleared entries, is sent uncached on every call.
-      const deltaEstimatedTokens = isCrossRunAnchor
+      const deltaEstimatedTokens = deltaAmortizationCalls > 0
         ? input.estimator.estimateMessage({
             id: "ctx_delta_probe",
             role: "user",
@@ -566,7 +578,7 @@ export function assembleContext(
         : 0;
       const retentionThresholdTokens = Math.max(
         anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls,
-        deltaEstimatedTokens * CROSS_RUN_DELTA_AMORTIZATION_CALLS
+        deltaEstimatedTokens * deltaAmortizationCalls
       );
       useRunAnchor =
         orderedSnapshots.length > 0 &&
