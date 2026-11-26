@@ -74,6 +74,19 @@ test("JS artifacts accept pure computations and reject malformed declarations", 
   }
 });
 
+test("an unsupported JS runtime limit reports the field and the allowed keys", () => {
+  const parsed = parseSkillJs(JSON.stringify({
+    ...artifact,
+    limits: { maxWallTimeMs: 1_000 },
+  }));
+  assert.ok(!parsed.ok);
+  const { path, message } = parsed.diagnostics[0];
+  assert.match(`${path}: ${message}`, /js\.limits\.maxWallTimeMs/);
+  for (const key of ["maxCalls", "maxDurationMs", "maxSleepMsPerCall", "maxTotalSleepMs"]) {
+    assert.ok(message.includes(key), `missing ${key} in "${message}"`);
+  }
+});
+
 const empty = { type: "object", fields: {} } as const;
 const dependency = fakeRef("read", "a");
 const contract = contractMap().get("fixture.base.input@1")!;

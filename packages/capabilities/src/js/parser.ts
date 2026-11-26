@@ -1,5 +1,6 @@
 import { parseSkillIr } from "@ludens/capabilities/ir/parser";
 import type { SkillIrLimits } from "@ludens/capabilities/ir/types";
+import { invalidInput } from "@ludens/capabilities/registry/errors";
 import {
   assertKnownKeys,
   readPlainObject,
@@ -51,7 +52,13 @@ const runtimeRanges = {
 
 export function readRuntimeLimits(value: unknown): SkillJsRuntimeLimits {
   const limits = readPlainObject(value, "js.limits");
-  assertKnownKeys(limits, Object.keys(runtimeRanges), "js.limits");
+  const unsupported = Object.keys(limits).find((key) => !Object.hasOwn(runtimeRanges, key));
+  if (unsupported !== undefined) {
+    throw invalidInput(
+      `js.limits.${unsupported}`,
+      `is not a supported field. Allowed keys are ${Object.keys(runtimeRanges).join(", ")}`,
+    );
+  }
   for (const [key, [min, max]] of Object.entries(runtimeRanges)) {
     const n = limits[key];
     if (

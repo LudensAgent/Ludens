@@ -545,3 +545,58 @@ test("derivation surfaces exact schema-1 IR parser diagnostics on malformed IR",
     },
   );
 });
+
+for (const [label, patch, expected] of [
+  [
+    "an unsupported runtime limit",
+    { limits: { maxWallTimeMs: 1_000 } },
+    [
+      "js.limits.maxWallTimeMs",
+      "maxCalls",
+      "maxDurationMs",
+      "maxSleepMsPerCall",
+      "maxTotalSleepMs",
+    ],
+  ],
+  [
+    "a syntax error in code",
+    { code: "const value = 1;\nreturn );" },
+    ["js.code:line:2: Unexpected token ')'"],
+  ],
+  [
+    "an unsupported API method in verify",
+    { verify: "\nreturn api.missing();" },
+    ["js.verify:line:2: unsupported api method: missing"],
+  ],
+] as const) {
+  test(`derivation reports the JS diagnostic for ${label}`, async () => {
+    const { registry } = await fixture();
+    const content = JSON.stringify({
+      format: "ludens.skill-js",
+      schemaVersion: 1,
+      code: "return await api.call('move', {});",
+      dependencies: { move: baseRef },
+      ...patch,
+    });
+    await assert.rejects(
+      createDerivedCandidate(
+        registry,
+        candidateRequest(derivedDefinition({ content })),
+        agentContext,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof RegistryError);
+        assert.equal(error.code, "invalid_input");
+        assert.match(
+          error.message,
+          /definition\.execution\.artifact\.content must be a valid schema-1 ludens\.skill-js document/,
+        );
+        assert.doesNotMatch(error.message, /ir\.code/);
+        for (const detail of expected) {
+          assert.ok(error.message.includes(detail), `missing "${detail}" in "${error.message}"`);
+        }
+        return true;
+      },
+    );
+  });
+}
