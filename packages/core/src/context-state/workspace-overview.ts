@@ -14,6 +14,8 @@ const MAX_OVERVIEW_FINDING_CHARS = 140;
 const MAX_OVERVIEW_LINE_CHARS = 140;
 const MAX_OVERVIEW_EVIDENCE_CHARS = 80;
 const MAX_OVERVIEW_SUMMARY_CHARS = 240;
+const MAX_OVERVIEW_CHECKLIST_ITEMS = 10;
+const MAX_OVERVIEW_BLOCKED_ITEMS = 2;
 const MAX_PROJECT_HEADER_CHARS = 420;
 export const STALE_SUMMARY_REVISION_LAG = 3;
 const STALE_SUMMARY_NEWER_FINDINGS = 2;
@@ -161,10 +163,10 @@ export async function resolveParentProject(
   return loaded !== null && loaded.lifecycle === "open" ? loaded : undefined;
 }
 
-function renderProjectHeaderLines(
+function renderProjectHeader(
   project: WorkingContext,
   backgroundOnly = false
-): string[] {
+): string {
   const heading = truncateOverviewText(
     project.goal ?? project.summary ?? project.taskRef ?? "(untitled)",
     120
@@ -193,9 +195,12 @@ function renderProjectHeaderLines(
       .join(" | ");
     const overflow =
       milestones.length > 5 ? ` (+${milestones.length - 5} more)` : "";
-    lines.push(`- ${truncateOverviewText(`${compact}${overflow}`, MAX_PROJECT_HEADER_CHARS - 80)}`);
+    lines.push(`- ${compact}${overflow}`);
   }
-  return lines;
+  const header = lines.join("\n");
+  return header.length <= MAX_PROJECT_HEADER_CHARS
+    ? header
+    : `${header.slice(0, MAX_PROJECT_HEADER_CHARS - 3)}...`;
 }
 
 const LABELED_COORD_RE =
@@ -409,6 +414,16 @@ export function renderWorkingContextOverview(
   runtimeFacts?: WorkspaceRuntimeFacts
 ): string {
   const lines: string[] = [];
+  if (
+    runtimeFacts?.parentProject !== undefined &&
+    runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
+  ) {
+    const isPreemptiveSideStage =
+      workspace.horizon !== "project" &&
+      (workspace.switchKind !== undefined ||
+        workspace.resumeWorkspaceId !== undefined);
+    lines.push(renderProjectHeader(runtimeFacts.parentProject, isPreemptiveSideStage));
+  }
   const horizonTag =
     workspace.horizon === undefined ? "" : `, ${workspace.horizon}`;
   const parentTag =
@@ -527,14 +542,23 @@ export function renderWorkingContextOverview(
     const activeItems = workspace.checklist.filter(
       (item) => item.status !== "dropped"
     );
-    const doneCount = activeItems.filter((item) => item.status === "done").length;
-    const selection = selectVisibleProgressItems(activeItems, 10);
-    lines.push(`Checklist (${doneCount}/${activeItems.length} done):`);
-    if (selection.omittedEarlierDoneCount > 0) {
-      lines.push(
-        `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed checklist ${selection.omittedEarlierDoneCount === 1 ? "item" : "items"}`
-      );
-    }
+    const actionable = ["active", "pending"].flatMap((status) =>
+      activeItems.filter((item) => item.status === status)
+    );
+    const blocked = activeItems
+      .filter((item) => item.status === "blocked")
+      .sort((left, right) => left.updatedAt - right.updatedAt);
+    const blockedSlots = Math.min(
+      MAX_OVERVIEW_BLOCKED_ITEMS,
+      Math.max(0, MAX_OVERVIEW_CHECKLIST_ITEMS - actionable.length)
+    );
+    const recentBlocked = blocked.slice(Math.max(0, blocked.length - blockedSlots));
+    const omittedBlockedCount = blocked.length - recentBlocked.length;
+    const done = activeItems.filter((item) => item.status === "done");
+    const selection = selectVisibleProgressItems(
+      [...actionable, ...recentBlocked, ...done], MAX_OVERVIEW_CHECKLIST_ITEMS
+    );
+    lines.push(`Checklist (${done.length}/${activeItems.length} done):`);
     for (const item of selection.visible) {
       const box =
         item.status === "done"
@@ -552,6 +576,16 @@ export function renderWorkingContextOverview(
     }
     if (selection.omittedTrailingCount > 0) {
       lines.push(`- ... ${selection.omittedTrailingCount} more checklist items`);
+    }
+    if (omittedBlockedCount > 0) {
+      lines.push(
+        `- [!] ... ${omittedBlockedCount} earlier blocked checklist ${omittedBlockedCount === 1 ? "item" : "items"}`
+      );
+    }
+    if (selection.omittedEarlierDoneCount > 0) {
+      lines.push(
+        `- [x] ... ${selection.omittedEarlierDoneCount} earlier completed checklist ${selection.omittedEarlierDoneCount === 1 ? "item" : "items"}`
+      );
     }
   }
   if (
@@ -754,21 +788,6 @@ export function renderWorkingContextOverview(
           : "";
       lines.push(`- ${suspended.workspaceId}: ${label}${progress}`);
     }
-  }
-  if (
-    runtimeFacts?.parentProject !== undefined &&
-    runtimeFacts.parentProject.workspaceId !== workspace.workspaceId
-  ) {
-    const isPreemptiveSideStage =
-      workspace.horizon !== "project" &&
-      (workspace.switchKind !== undefined ||
-        workspace.resumeWorkspaceId !== undefined);
-    lines.push(
-      ...renderProjectHeaderLines(
-        runtimeFacts.parentProject,
-        isPreemptiveSideStage
-      )
-    );
   }
   lines.push(
     `Findings: ${workspace.findings.length}; Uncertainties: ${workspace.uncertainties.length}; Conflicts: ${workspace.conflicts.length}; Pending queries: ${workspace.pendingQueries.length}.`

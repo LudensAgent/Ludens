@@ -838,7 +838,7 @@ test("resolves an asynchronous focus before each Model Call", async () => {
       (request) =>
         request.messages
           .map((message) => message.content ?? "")
-          .filter((content) => content.includes("Runtime context"))
+          .filter((content) => content.includes("<runtime_context>"))
           .at(-1) ?? ""
     );
     assert.match(contexts[0], /workspace revision 1/);

@@ -779,6 +779,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(runtimeGuidance.length === 0 ? {} : { runtimeGuidance }),
           history: selection.history,
           dynamicEntries: selection.dynamicEntries,
+          splitVolatileTail: true,
           ...(anchorSplitAt !== undefined && cachedEpoch !== undefined
             ? {
                 runAnchor: {
@@ -1101,7 +1102,36 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           MAX_TRACKED_RETRIEVAL_SNAPSHOTS
         );
       }
-      if (assembled.layout.runAnchor !== undefined && cachedEpoch !== undefined) {
+      // A new split already has a layout.runAnchor on the call that opens the Epoch.
+      if (assembled.tailSnapshot !== undefined) {
+        rememberBounded(
+          epochAnchors,
+          sessionId,
+          {
+            originRunId: input.runId,
+            cacheModelKey,
+            activeContextVersion: active.version,
+            ...(selection.history.length === 0
+              ? {}
+              : {
+                  anchorFirstHistoryId: selection.history[0]!.id,
+                  anchorAfterMessageId: selection.history.at(-1)!.id,
+                }),
+            ...assembled.tailSnapshot,
+            retrievedEntries: extraction.entries.map((entry) => ({ ...entry })),
+            retrievedReferences: mergeDocumentRefs(
+              retrieval.references,
+              extraction.references
+            ),
+          },
+          MAX_TRACKED_EPOCH_ANCHORS
+        );
+      } else if (
+        cachedEpoch !== undefined &&
+        anchorSplitAt !== undefined &&
+        assembled.layout.runAnchor === assembled.layout.historyStart + anchorSplitAt
+      ) {
+        // A temporary fallback can also emit an anchor, but at the end of history.
         rememberBounded(
           epochAnchors,
           sessionId,
@@ -1120,35 +1150,7 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           MAX_TRACKED_EPOCH_ANCHORS
         );
       } else if (isCall1OfRun || isMidRunEpochReset || isMidRunAnchorRetry) {
-        if (assembled.tailSnapshot !== undefined) {
-          rememberBounded(
-            epochAnchors,
-            sessionId,
-            {
-              originRunId: input.runId,
-              cacheModelKey,
-              activeContextVersion: active.version,
-              ...(selection.history.length === 0
-                ? {}
-                : {
-                    anchorFirstHistoryId: selection.history[0]!.id,
-                    anchorAfterMessageId: selection.history.at(-1)!.id,
-                  }),
-              content: assembled.tailSnapshot.content,
-              entriesById: assembled.tailSnapshot.entriesById,
-              retrievedEntries: extraction.entries.map((entry) => ({
-                ...entry,
-              })),
-              retrievedReferences: mergeDocumentRefs(
-                retrieval.references,
-                extraction.references
-              ),
-            },
-            MAX_TRACKED_EPOCH_ANCHORS
-          );
-        } else {
-          epochAnchors.delete(sessionId);
-        }
+        epochAnchors.delete(sessionId);
       }
       // The token boundary is in-memory. After a restart the first build
       // recomputes it from the full candidates by trimming to the low

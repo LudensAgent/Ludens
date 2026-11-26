@@ -566,6 +566,8 @@ export type ContextHistoryTrimReasonKind =
 
 export interface ContextRunTailEntrySnapshot {
   readonly untrusted: boolean;
+  /** True for active focus. Older snapshots default to false. */
+  readonly focus?: boolean;
   readonly rendered: string;
 }
 
@@ -582,21 +584,18 @@ export interface ContextRunTailAnchor {
   /** Exact `<runtime_context>` message content rendered when the Epoch opened. */
   readonly content: string;
 
-  /** Rendered entry text and trust bucket keyed by `entry.id` when the Epoch opened. */
+  /** Rendered entries and their sections keyed by `entry.id` when the Epoch opened. */
   readonly entriesById: ReadonlyMap<string, ContextRunTailEntrySnapshot>;
 
   /**
    * Optional upper bound (`0 < maxDeltaRatio <= 1`) on `deltaContent.length /
-   * mergedTailContent.length`. Used at cross-Run boundaries so accumulated
-   * delta drift rotates cleanly to a fresh Epoch anchor instead of growing.
+   * mergedTailContent.length` for anchorable entries at cross-Run boundaries.
    */
   readonly maxDeltaRatio?: number;
 
   /**
-   * When true and assembly falls back from `runAnchor` to a single merged
-   * `<runtime_context>` tail (for example when `maxDeltaRatio` or input budget
-   * is exceeded on a new Run's Call 1), populate `tailSnapshot` on the result
-   * so `ContextEngine` can promote it as the new Epoch anchor.
+   * Capture a fresh snapshot on fallback if the anchorable content fits in
+   * its own message, so `ContextEngine` can open the next Epoch there.
    */
   readonly captureSnapshotOnFallback?: boolean;
 }
@@ -623,10 +622,14 @@ export interface ContextAssemblyRequest {
   dynamicEntries: ContextEntry[];
   tools: ToolDefinition[];
 
+  /** Keep focus, triggers, and the current state snapshot in a per-call tail. Defaults to false. */
+  splitVolatileTail?: boolean;
+
   /**
    * Optional Run-start `<runtime_context>` anchor for multi-step Runs. When
-   * supplied, unchanged entries stay pinned at `splitHistoryAt` while only
-   * changed or newly added entries are emitted in the trailing step tail.
+   * supplied, unchanged entries stay pinned at `splitHistoryAt`. The trailing
+   * tail carries anchor changes and any volatile entries. With splitVolatileTail,
+   * reuse the snapshot returned by a split-enabled assembly.
    */
   runAnchor?: ContextRunTailAnchor;
 
@@ -650,9 +653,8 @@ export interface ContextAssemblyResult {
   layout: ContextRequestLayout;
 
   /**
-   * Rendered `<runtime_context>` snapshot produced when `runAnchor` was not
-   * active and the tail was non-empty, allowing `ContextEngine` to record the
-   * Run-start anchor without re-rendering entries.
+   * Exact message eligible for pinning in a new Epoch. With a split tail,
+   * this is the anchorable message at the end of history.
    */
   tailSnapshot?: {
     readonly content: string;
@@ -695,8 +697,7 @@ export interface ContextRequestLayout {
   historyEnd: number;
 
   /**
-   * Index inside `[historyStart, historyEnd)` of the synthetic Run-start
-   * `<runtime_context>` anchor when intra-Run prefix pinning is active.
+   * Index inside `[historyStart, historyEnd)` of a new or reused Epoch anchor.
    */
   runAnchor?: number;
 

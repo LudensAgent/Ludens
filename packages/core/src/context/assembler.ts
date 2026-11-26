@@ -99,6 +99,12 @@ function validateInput(
   if (!Array.isArray(request.dynamicEntries)) {
     throw invalidRequest("assembly request.dynamicEntries is invalid");
   }
+  if (
+    request.splitVolatileTail !== undefined &&
+    typeof request.splitVolatileTail !== "boolean"
+  ) {
+    throw invalidRequest("assembly request.splitVolatileTail is invalid");
+  }
   if (request.runAnchor !== undefined) {
     if (
       !isRecord(request.runAnchor) ||
@@ -114,6 +120,7 @@ function validateInput(
         !isNonEmptyString(entryId) ||
         !isRecord(snap) ||
         typeof snap.untrusted !== "boolean" ||
+        (snap.focus !== undefined && typeof snap.focus !== "boolean") ||
         !isNonEmptyString(snap.rendered)
       ) {
         throw invalidRequest("assembly request.runAnchor.entriesById is invalid");
@@ -278,15 +285,35 @@ function isUntrustedEntry(entry: ContextEntry): boolean {
   return EXTERNAL_SOURCES.has(entry.source) || entry.origin === "retrieval";
 }
 
+function isVolatileAnchorExcluded(entry: ContextEntry): boolean {
+  return (
+    entry.origin === "focus" ||
+    entry.origin === "trigger" ||
+    entry.id === "signal:session.state-snapshot"
+  );
+}
+
+function snapshotEntry(entry: ContextEntry) {
+  const untrusted = isUntrustedEntry(entry);
+  return {
+    untrusted,
+    focus: !untrusted && entry.origin === "focus" && entry.type !== "execution",
+    rendered: renderEntry(entry),
+  };
+}
+
 function renderTailFromSnapshots(
   snapshots: ReadonlyArray<ContextRunTailEntrySnapshot>,
   opening: string
 ): string {
   const runtimeRendered: string[] = [];
   const retrievedRendered: string[] = [];
+  const focusRendered: string[] = [];
   for (const snap of snapshots) {
     if (snap.untrusted) {
       retrievedRendered.push(snap.rendered);
+    } else if (snap.focus) {
+      focusRendered.push(snap.rendered);
     } else {
       runtimeRendered.push(snap.rendered);
     }
@@ -309,6 +336,14 @@ function renderTailFromSnapshots(
       ].join("\n\n")
     );
   }
+  if (focusRendered.length > 0) {
+    sections.push(
+      [
+        "Active focus (authoritative goal, stage, and checklist for this Model Call)",
+        ...focusRendered,
+      ].join("\n\n")
+    );
+  }
   if (sections.length === 0) {
     return "";
   }
@@ -316,10 +351,8 @@ function renderTailFromSnapshots(
 }
 
 /**
- * Captures the rendered `<runtime_context>` text and per-entry rendered strings
- * plus trust buckets so later steps in the same Run can keep unchanged entries
- * pinned in the cached prefix without leaking removed entries or crossing
- * trusted/untrusted boundaries.
+ * Captures the exact message text and the section and text of each entry
+ * for comparison on later Model Calls.
  */
 export function snapshotRenderedRuntimeTail(
   entries: readonly ContextEntry[]
@@ -330,10 +363,7 @@ export function snapshotRenderedRuntimeTail(
   const entriesById = new Map<string, ContextRunTailEntrySnapshot>();
   const ordered: ContextRunTailEntrySnapshot[] = [];
   for (const entry of entries) {
-    const snap: ContextRunTailEntrySnapshot = {
-      untrusted: isUntrustedEntry(entry),
-      rendered: renderEntry(entry),
-    };
+    const snap = snapshotEntry(entry);
     entriesById.set(entry.id, snap);
     ordered.push(snap);
   }
@@ -347,9 +377,9 @@ export function snapshotRenderedRuntimeTail(
  * Builds the provider-neutral ModelRequest from selected context.
  *
  * The layout is cache-ordered: stable system messages first, then the
- * append-only history, then an ephemeral user-message tail that carries the
- * runtime snapshot for this call. The tail is never written to the transcript
- * and changes do not invalidate the cached prefix.
+ * append-only history, then an ephemeral user-message tail. An Epoch anchor
+ * can pin runtime facts at a fixed position inside the history segment.
+ * Both generated messages stay outside the transcript.
  *
  * The current user input stays in `history`; it is never copied into a system
  * message. External retrieved entries are placed in an explicitly untrusted
@@ -454,39 +484,56 @@ export function assembleContext(
     systemTokens + runtimeTokens + historyTokens + toolsTotalTokens;
   const maxInputTokens = input.profile.budget.maxInputTokens;
 
-  const currentEntriesById = new Map<string, ContextRunTailEntrySnapshot>();
-  const orderedSnapshots: ContextRunTailEntrySnapshot[] = [];
-  for (const entry of dynamicEntries) {
-    const snap: ContextRunTailEntrySnapshot = {
-      untrusted: isUntrustedEntry(entry),
-      rendered: renderEntry(entry),
-    };
-    currentEntriesById.set(entry.id, snap);
-    orderedSnapshots.push(snap);
-  }
-
-  let runAnchorMessage: MindMessage | undefined;
-  let tailMessage: MindMessage | undefined;
-  let tailSnapshot: ContextAssemblyResult["tailSnapshot"];
-  let useRunAnchor =
-    input.runAnchor !== undefined &&
-    [...input.runAnchor.entriesById.entries()].every(([entryId, anchored]) => {
-      const current = currentEntriesById.get(entryId);
-      return current === undefined || current.untrusted === anchored.untrusted;
-    });
-
-  let mergedTailContent: string | undefined;
-  const getMergedTailContent = (): string => {
-    if (mergedTailContent === undefined) {
-      mergedTailContent = renderTailFromSnapshots(orderedSnapshots, TAIL_OPENING);
+  const { runAnchor } = input;
+  let reuseAnchor = runAnchor !== undefined;
+  const anchorableById = new Map<string, ContextRunTailEntrySnapshot>();
+  const anchorableSnapshots: ContextRunTailEntrySnapshot[] = [];
+  const volatileSnapshots: ContextRunTailEntrySnapshot[] = [];
+  const orderedSnapshots = dynamicEntries.map((entry) => {
+    const snap = snapshotEntry(entry);
+    const volatile = input.splitVolatileTail === true && isVolatileAnchorExcluded(entry);
+    const anchored = runAnchor?.entriesById.get(entry.id);
+    // Replace the anchor when a pinned id changes section or becomes volatile.
+    if (
+      anchored !== undefined &&
+      (volatile ||
+        snap.untrusted !== anchored.untrusted ||
+        snap.focus !== (anchored.focus ?? false))
+    ) {
+      reuseAnchor = false;
     }
-    return mergedTailContent;
-  };
+    if (volatile) {
+      volatileSnapshots.push(snap);
+    } else {
+      anchorableById.set(entry.id, snap);
+      anchorableSnapshots.push(snap);
+    }
+    return snap;
+  });
 
-  if (useRunAnchor && input.runAnchor !== undefined) {
-    const clearedSnapshots = [...input.runAnchor.entriesById.entries()].flatMap(
+  const splitWithinBudget = (anchorContent: string, tailContent: string, splitAt: number) => {
+    const anchor = syntheticMessage(anchorContent, "user");
+    const tail = tailContent.length === 0 ? undefined : syntheticMessage(tailContent, "user");
+    const anchorTokens = input.estimator.estimateMessage(anchor);
+    const tailTokens = tail === undefined ? 0 : input.estimator.estimateMessage(tail);
+    if (nonDynamicTokens + anchorTokens + tailTokens <= maxInputTokens) {
+      return { anchor, tail, splitAt };
+    }
+    seenIds.delete(anchor.id);
+    if (tail !== undefined) {
+      seenIds.delete(tail.id);
+    }
+    return undefined;
+  };
+  let anchorableContent: string | undefined;
+  const getAnchorableContent = () =>
+    anchorableContent ??= renderTailFromSnapshots(anchorableSnapshots, TAIL_OPENING);
+
+  let split: ReturnType<typeof splitWithinBudget>;
+  if (reuseAnchor && runAnchor !== undefined) {
+    const clearedSnapshots = [...runAnchor.entriesById].flatMap(
       ([entryId, anchored]) => {
-        if (currentEntriesById.has(entryId)) {
+        if (anchorableById.has(entryId)) {
           return [];
         }
         const bracketEnd = anchored.rendered.indexOf("]");
@@ -502,31 +549,27 @@ export function assembleContext(
         ];
       }
     );
-    const changedSnapshots = dynamicEntries.flatMap((entry) => {
-      const current = currentEntriesById.get(entry.id)!;
-      const anchored = input.runAnchor!.entriesById.get(entry.id);
+    const changedSnapshots = [...anchorableById].flatMap(([id, current]) => {
+      const anchored = runAnchor.entriesById.get(id);
       return anchored?.rendered === current.rendered ? [] : [current];
     });
-    const deltaSnapshots = [...clearedSnapshots, ...changedSnapshots];
-    const deltaContent = renderTailFromSnapshots(
-      deltaSnapshots,
-      DELTA_TAIL_OPENING
-    );
+    const anchorableDelta = [...clearedSnapshots, ...changedSnapshots];
+    const deltaContent = renderTailFromSnapshots(anchorableDelta, DELTA_TAIL_OPENING);
     const withinDeltaRatio =
-      input.runAnchor.maxDeltaRatio === undefined ||
+      runAnchor.maxDeltaRatio === undefined ||
       deltaContent.length === 0 ||
-      (orderedSnapshots.length > 0 &&
+      (anchorableSnapshots.length > 0 &&
         deltaContent.length <=
-          getMergedTailContent().length * input.runAnchor.maxDeltaRatio);
+          getAnchorableContent().length * runAnchor.maxDeltaRatio);
     const tombstonesWorthPinning =
       clearedSnapshots.length === 0 ||
-      (orderedSnapshots.length > 0 &&
-        deltaContent.length < getMergedTailContent().length);
+      (anchorableSnapshots.length > 0 &&
+        deltaContent.length < getAnchorableContent().length);
 
     if (!withinDeltaRatio || !tombstonesWorthPinning) {
       // Rotation loses cache hits on the history after the anchor. Cross-Run growth
       // includes changed entries. Within a Run only new slots count as growth.
-      const isCrossRunAnchor = input.runAnchor.maxDeltaRatio !== undefined;
+      const isCrossRunAnchor = runAnchor.maxDeltaRatio !== undefined;
       // Each assistant/tool-result pair consumes two slots before the history prefix resets.
       const remainingCallsBeforeTrim = Math.floor(
         Math.max(0, input.profile.maxHistoryMessages - input.history.length) / 2
@@ -538,20 +581,18 @@ export function assembleContext(
         ? Math.min(CROSS_RUN_DELTA_AMORTIZATION_CALLS, remainingCallsBeforeTrim)
         : 0;
       const postAnchorHistoryTokens = historyMessageTokens
-        .slice(input.runAnchor.splitHistoryAt)
+        .slice(runAnchor.splitHistoryAt)
         .reduce((total, tokens) => total + tokens, 0);
       const anchorEstimatedTokens = input.estimator.estimateMessage({
         id: "ctx_anchor_probe",
         role: "user",
-        content: input.runAnchor.content,
+        content: runAnchor.content,
         createdAt: input.now,
       });
       const growthProbeSnapshots = isCrossRunAnchor
         ? changedSnapshots
-        : dynamicEntries.flatMap((entry) =>
-            input.runAnchor!.entriesById.has(entry.id)
-              ? []
-              : [currentEntriesById.get(entry.id)!]
+        : [...anchorableById].flatMap(([id, current]) =>
+            runAnchor.entriesById.has(id) ? [] : [current]
           );
       const growthProbeTokens =
         growthProbeSnapshots.length === 0
@@ -580,49 +621,39 @@ export function assembleContext(
         anchorEstimatedTokens + netGrowthTokens * growthAmortizationCalls,
         deltaEstimatedTokens * deltaAmortizationCalls
       );
-      useRunAnchor =
-        orderedSnapshots.length > 0 &&
+      reuseAnchor =
+        anchorableSnapshots.length > 0 &&
         postAnchorHistoryTokens >= retentionThresholdTokens;
     }
-    if (useRunAnchor) {
-      const anchorCandidate = syntheticMessage(input.runAnchor.content, "user");
-      const deltaCandidate =
-        deltaContent.length === 0
-          ? undefined
-          : syntheticMessage(deltaContent, "user");
-      const splitDynamicTokens =
-        input.estimator.estimateMessage(anchorCandidate) +
-        (deltaCandidate === undefined
-          ? 0
-          : input.estimator.estimateMessage(deltaCandidate));
-      if (nonDynamicTokens + splitDynamicTokens <= maxInputTokens) {
-        runAnchorMessage = anchorCandidate;
-        tailMessage = deltaCandidate;
-      } else {
-        // Fall back to a single merged tail if anchor + delta would exceed the
-        // input budget when a merged snapshot can still fit.
-        seenIds.delete(anchorCandidate.id);
-        if (deltaCandidate !== undefined) {
-          seenIds.delete(deltaCandidate.id);
-        }
-        useRunAnchor = false;
-      }
+    if (reuseAnchor) {
+      const tailContent = volatileSnapshots.length === 0
+        ? deltaContent
+        : renderTailFromSnapshots([...anchorableDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
+      split = splitWithinBudget(runAnchor.content, tailContent, runAnchor.splitHistoryAt);
     }
   }
 
-  if (!useRunAnchor) {
-    const tailContent = getMergedTailContent();
-    if (tailContent.length > 0) {
-      tailMessage = syntheticMessage(tailContent, "user");
-      if (
-        input.runAnchor === undefined ||
-        input.runAnchor.captureSnapshotOnFallback === true
-      ) {
-        tailSnapshot = {
-          content: tailContent,
-          entriesById: currentEntriesById,
-        };
-      }
+  let mergedTail: MindMessage | undefined;
+  let tailSnapshot: ContextAssemblyResult["tailSnapshot"];
+  if (split === undefined && orderedSnapshots.length > 0) {
+    if (anchorableSnapshots.length > 0 && volatileSnapshots.length > 0) {
+      split = splitWithinBudget(
+        getAnchorableContent(),
+        renderTailFromSnapshots(volatileSnapshots, TAIL_OPENING),
+        input.history.length
+      );
+    }
+    if (split === undefined) {
+      const tailContent = volatileSnapshots.length === 0
+        ? getAnchorableContent()
+        : renderTailFromSnapshots(orderedSnapshots, TAIL_OPENING);
+      mergedTail = syntheticMessage(tailContent, "user");
+    }
+    if (
+      (split !== undefined || volatileSnapshots.length === 0) &&
+      (runAnchor === undefined || runAnchor.captureSnapshotOnFallback === true)
+    ) {
+      tailSnapshot = { content: getAnchorableContent(), entriesById: anchorableById };
     }
   }
 
@@ -637,16 +668,16 @@ export function assembleContext(
     messages.push(runtimeMessage);
   }
   layout.historyStart = messages.length;
-  if (useRunAnchor && runAnchorMessage !== undefined && input.runAnchor !== undefined) {
-    const splitAt = input.runAnchor.splitHistoryAt;
-    messages.push(...input.history.slice(0, splitAt));
+  if (split !== undefined) {
+    messages.push(...input.history.slice(0, split.splitAt));
     layout.runAnchor = messages.length;
-    messages.push(runAnchorMessage);
-    messages.push(...input.history.slice(splitAt));
+    messages.push(split.anchor);
+    messages.push(...input.history.slice(split.splitAt));
   } else {
     messages.push(...input.history);
   }
   layout.historyEnd = messages.length;
+  const tailMessage = split?.tail ?? mergedTail;
   if (tailMessage !== undefined) {
     layout.tail = messages.length;
     messages.push(tailMessage);
@@ -681,9 +712,7 @@ export function assembleContext(
   }
 
   const dynamicTokens =
-    (runAnchorMessage === undefined
-      ? 0
-      : input.estimator.estimateMessage(runAnchorMessage)) +
+    (split === undefined ? 0 : input.estimator.estimateMessage(split.anchor)) +
     (tailMessage === undefined
       ? 0
       : input.estimator.estimateMessage(tailMessage));
