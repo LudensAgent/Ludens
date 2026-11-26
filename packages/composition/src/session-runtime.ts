@@ -92,6 +92,8 @@ import type {
   ToolAccessPolicy,
 } from "@ludens/core/tools";
 import {
+  createResourceService,
+  createResourceTools,
   deriveExecutionBindingKey,
   formatActiveBlueprintsTail,
   formatBlueprintDesignJobsTail,
@@ -205,6 +207,11 @@ export interface SessionRuntimeHandle {
   /** Appends one read-only observation to the Session observer stream. */
   record(event: SessionObserverEvent): void;
   readonly restore?: MindRuntimeRestoreResult;
+  readonly learningTriageTools?: {
+    readonly skillAuthorTool: RegisteredTool;
+    readonly capabilityListTool: RegisteredTool;
+    readonly hasActiveAuthorJob: () => boolean;
+  };
   /**
    * Executes one Agent-authored standing order through L4. It is not a P6
    * tool call: the order is recorded by the reflex log and reported to the
@@ -1614,7 +1621,7 @@ export async function createSessionRuntime(
       ],
       toolNames: ["blueprint__design", "blueprint__plan"],
       quickGuide:
-        "For any multi-cell layout, irrigated plot, terrain leveling pad, enclosure, or large 3D building (up to 16,384 cells, e.g. 16x16x16): call blueprint__design({ blueprintId, intent, siteBounds, availableMaterials?, constraints?, actorPosition? }) to have the isolated architect subagent inspect observed site terrain and game rules and persist a validated blueprint directory (geometry + route.phases + progress) on disk — or author small layouts directly with blueprint__plan(operation:\"define\"). To inspect a running, failed, or disconnected design subagent without submitting duplicate requests, call blueprint__design(operation:\"status\", jobId|blueprintId) or operation:\"list_jobs\". During construction, prefer blueprint__plan(operation:\"next_batch\", blueprintId, actorPosition?, maxCells?) to fetch small reachable work slices (default 8, max 16 cells) and auto-save per-phase progress without bloating context, or call operation:\"get_phase\" / \"reconcile\" to inspect phase details. For smooth continuous construction, discover any available batch-editing skill via capability__list(query:\"batch build\") and execute an entire reachable next_batch slice in ONE single batch call instead of placing one cell per turn. If interrupted (night/danger/resupply), call operation:\"pause\" and later operation:\"resume\" to recompute remaining work from live ground truth, or call operation:\"abandon\" / \"delete\" whenever you choose to drop the project.",
+        "blueprint__design delegates geometry and build phases for your chosen site (up to 16,384 cells), using observed terrain and game rules. It persists validated geometry, phases, and progress. Use status or list_jobs to inspect design jobs. blueprint__plan supports direct layouts via define, reachable slices via next_batch (default 8, max 16 cells), phase inspection via get_phase, and progress updates via reconcile. pause and resume track interruptions and recompute remaining work; abandon and delete let you drop a plan.",
       documents: [],
     },
     documents: [],
@@ -1641,6 +1648,7 @@ export async function createSessionRuntime(
       "resource-access",
       "workspace-planning",
       "memory-access",
+      "spatial-blueprint",
       ...(input.additionalPreloadedPackageIds ?? []),
     ]),
   ];
@@ -1656,12 +1664,11 @@ export async function createSessionRuntime(
         spatialBlueprintPackage,
         ...(input.additionalToolPackages ?? []),
       ],
-      // Preload baseline skill/resource/workspace/memory packages plus
-      // lightweight caller-supplied packages while keeping fast (16k) and
-      // deliberate (64k) tool exposures identical for prompt-cache stability.
+      // Preload baseline skill/resource/workspace/memory/spatial packages plus
+      // lightweight caller-supplied packages for prompt-cache stability.
       // Raise active-package and schema/guidance limits so on-demand
-      // system_tools__load of context-management, cognitive-learning,
-      // spatial-blueprint, or reflex succeeds without hitting default caps.
+      // system_tools__load of context-management, cognitive-learning, or
+      // reflex succeeds without hitting default disclosure caps.
       preloadedPackageIds,
       limits: {
         maxVisibleTools: 48,
@@ -2578,11 +2585,42 @@ export async function createSessionRuntime(
         }
       },
     };
+    const skillAuthor = skills.skillAuthor;
+    // Use the same listing tool with an isolated view of authorized skills.
+    const capabilityListTool = skillAuthor === undefined
+      ? undefined
+      : createResourceTools({
+          service: createResourceService({
+            access: { sessionId, principalKey: input.profileId, binding: resourceBinding },
+            view: () => ({
+              generation: 0,
+              providers: [skills.capabilityProvider],
+              info: {
+                generation: 0,
+                sessionId,
+                providerIds: [skills.capabilityProvider.id],
+                toolNames: ["capability__list"],
+                catalogRevision: "0",
+              },
+            }),
+            clock,
+          }),
+        }).find((tool) => tool.name === "capability__list");
     return {
       runtime: runtimeFacade,
       sessionId,
       observer: observer.observer,
       record: (event) => observer.push(event),
+      ...(skillAuthor === undefined || capabilityListTool === undefined
+        ? {}
+        : {
+            learningTriageTools: {
+              skillAuthorTool: skillAuthor.tool,
+              capabilityListTool,
+              hasActiveAuthorJob: () =>
+                skillAuthor.readJobs(sessionId).some((job) => job.status === "running"),
+            },
+          }),
       standingOrderExecutor,
       standingOrderResults: {
         subscribe(listener) {

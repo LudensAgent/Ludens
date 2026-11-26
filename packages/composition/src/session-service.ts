@@ -94,10 +94,12 @@ import {
   createLearningEventSource,
   createLearningToolPackage,
   createLearningTools,
+  createLearningTriageSubagent,
   learningContextSignals,
   LEARNING_OPPORTUNITY_TOOL_NAMES,
   LEARNING_TAIL_DRAIN_LIMIT,
   type LearningEventSource,
+  type LearningTriageSubagent,
 } from "@ludens/composition/learning-tools";
 import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
 import type { SkillRef } from "@ludens/capabilities/contracts";
@@ -418,6 +420,7 @@ export interface SessionService {
 }
 
 interface LearningRuntime {
+  triage?: LearningTriageSubagent;
   readonly hub: LearningSignalHub;
   readonly eventSource: LearningEventSource;
   readonly reader?: SkillLifecycleReader;
@@ -710,10 +713,6 @@ function phaseError(sessionKey: string, phase: SessionPhase): SessionServiceErro
   );
 }
 
-// Composition preloads skill-access, resource-access, workspace-planning, and
-// resident system tools (~15k conservative heuristic schema tokens before
-// provider calibration). Raising the default fast input budget from 16k to 24k
-// keeps the runtime tail budget large enough for signals and workspace focus.
 const DEFAULT_HISTORY_RETAIN_RATIO = 0.3;
 
 const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
@@ -722,7 +721,9 @@ const SESSION_FAST_REASONING_TEMPLATE: ReasoningProfileTemplate = {
     ...DEFAULT_FAST_REASONING_TEMPLATE.context,
     budget: {
       ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
-      maxInputTokens: 24_000,
+      // Allow the preloaded blueprint schemas alongside on-demand packages
+      // with room for dynamic context under the conservative token estimate.
+      maxInputTokens: 40_000,
     },
     maxHistoryMessages: 32,
     historyRetainMessages: 10,
@@ -802,7 +803,7 @@ export function buildSessionReasoningProfiles(
   // When fast and deliberate point to the exact same model and no explicit fast
   // context template is configured, align message-count watermarks so mode
   // switches do not shift `messages[2]` (`32 <-> 80`) and invalidate the shared
-  // KV cache; fast's 24k token budget still bounds history size via hysteresis.
+  // KV cache; fast's 40k token budget still bounds history size via hysteresis.
   const defaultFastTemplate =
     sameModel && fastOverrides?.context === undefined
       ? {
@@ -1740,6 +1741,7 @@ export function createSessionService(
       };
       const toolActivity = { seenInRun: false };
       let reflexEngine: ReflexEngine | undefined;
+      const profiles = buildModels(profile);
       handle = await createSessionRuntime({
         module: moduleEntry.module,
         manifest: {
@@ -1970,7 +1972,7 @@ export function createSessionService(
             ? undefined
             : { actionThought: spec.actionThought }
         ),
-        profiles: buildModels(profile),
+        profiles,
         session:
           record.coreSessionId === undefined
             ? {
@@ -2484,6 +2486,25 @@ export function createSessionService(
         // Seed the active workspace cache once after runtime creation/restore.
         await workspaceStore.getActive(handle.sessionId).catch(() => null);
       }
+      const learningOpportunitiesTool = learningTools.find(
+        (tool) => tool.name === LEARNING_OPPORTUNITY_TOOL_NAMES.opportunities
+      );
+      if (
+        handle.learningTriageTools !== undefined &&
+        tracedBaseModel !== undefined &&
+        learningOpportunitiesTool !== undefined
+      ) {
+        learning.triage = createLearningTriageSubagent({
+          model: tracedBaseModel,
+          modelName: profiles.fast.model,
+          ...(profiles.fast.reasoning === undefined ? {} : { reasoning: profiles.fast.reasoning }),
+          sessionId: handle.sessionId,
+          learningOpportunitiesTool,
+          ...handle.learningTriageTools,
+          clock,
+          onError: (error) => options.onLearningError?.(record.sessionKey, error),
+        });
+      }
       return {
         handle,
         host,
@@ -2608,6 +2629,7 @@ export function createSessionService(
     }
     try {
       await session.externalSignals?.close().catch(() => undefined);
+      await session.learning?.triage?.dispose();
       await session.handle.close(closeOptions);
       await session.learning?.pendingFlush.catch(() => undefined);
       await session.learning?.pendingWorldChanges.catch(() => undefined);
@@ -3710,12 +3732,26 @@ export function createSessionService(
               await learning.hub.observe(sessionKey, fact);
             }
           }
-          const passive = await learning.hub.drainPassive(
-            sessionKey,
-            clock(),
-            LEARNING_TAIL_DRAIN_LIMIT
-          );
-          session.signals.push(...learningContextSignals(passive, clock));
+          if (learning.closing || closing !== undefined) {
+            return;
+          }
+          if (learning.triage === undefined) {
+            const passive = await learning.hub.drainPassive(
+              sessionKey,
+              clock(),
+              LEARNING_TAIL_DRAIN_LIMIT
+            );
+            session.signals.push(...learningContextSignals(passive, clock));
+          } else if (learning.triage.canTrigger()) {
+            const passive = await learning.hub.drainPassive(
+              sessionKey,
+              clock(),
+              LEARNING_TAIL_DRAIN_LIMIT
+            );
+            if (passive.length > 0) {
+              learning.triage.trigger(passive.map((entry) => entry.opportunity));
+            }
+          }
           const wakeups = await learning.hub.drainWakeups(sessionKey, clock());
           emitLearningWakeups(learning, wakeups);
         } catch (error) {

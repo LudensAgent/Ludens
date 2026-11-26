@@ -981,6 +981,7 @@ describe("createSessionRuntime", () => {
       const seenByCall: string[][] = [];
       const toolResults: string[] = [];
       const guides: string[] = [];
+      let systemPrompt = "";
       const contextStateMod = await import("@ludens/core/context-state");
       const workspaceStore = contextStateMod.createWorkingContextStore({
         persistence: contextStateMod.createInMemoryWorkingContextPersistence(),
@@ -1024,7 +1025,7 @@ describe("createSessionRuntime", () => {
               ...DEFAULT_FAST_REASONING_TEMPLATE.context,
               budget: {
                 ...DEFAULT_FAST_REASONING_TEMPLATE.context.budget,
-                maxInputTokens: 32_000,
+                maxInputTokens: 40_000,
               },
             },
           },
@@ -1052,6 +1053,7 @@ describe("createSessionRuntime", () => {
               }
             }
             if (seenByCall.length === 1) {
+              systemPrompt = request.messages.find((message) => message.role === "system")?.content ?? "";
               for (const message of request.messages) {
                 if (typeof message.content === "string") {
                   guides.push(...message.content.split("\n").filter((line) => /^\[(workspace-planning|memory-access)@/.test(line)));
@@ -1087,6 +1089,9 @@ describe("createSessionRuntime", () => {
           trigger: { type: "user_input", content: "check progressive packages" },
         });
         assert.equal(seenByCall.length, 2);
+        assert.match(systemPrompt, /delegate layout geometry and phased build planning to blueprint__design/);
+        assert.match(systemPrompt, /active workspace goal and checklist.*explicit reason/);
+        assert.ok(seenByCall[0]!.length <= 48);
         const planning = guides.find((line) => line.startsWith("[workspace-planning@")) ?? "";
         const memory = guides.find((line) => line.startsWith("[memory-access@")) ?? "";
         assert.match(planning, /workspace\.needs.*carried.*remembered.*unverified/i);
@@ -1099,6 +1104,8 @@ describe("createSessionRuntime", () => {
         for (const preloadedTool of [
           "memory__record",
           "cognitive__analyze",
+          "blueprint__design",
+          "blueprint__plan",
         ]) {
           assert.ok(
             seenByCall[0]?.includes(preloadedTool),

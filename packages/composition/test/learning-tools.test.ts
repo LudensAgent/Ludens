@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { ModelProvider } from "@ludens/core/providers";
 
 import {
   createInMemoryLearningOpportunityStore,
@@ -11,6 +12,7 @@ import {
   createLearningEventSource,
   createLearningToolPackage,
   createLearningTools,
+  createLearningTriageSubagent,
   LEARNING_EVENT_SOURCE_ID,
   LEARNING_OPPORTUNITY_TOOL_NAMES,
   learningContextSignals,
@@ -24,6 +26,313 @@ const TOOL_CONTEXT = {
   toolCallId: "call_1",
   signal: new AbortController().signal,
 };
+
+it("triages in the background with only learning tools and one author start", { timeout: 5_000 }, async () => {
+  const hub = createHub();
+  const opportunity = await hub.flag("session-1", {
+    note: "Repeated procedure",
+    evidenceRefs: [{ type: "event", eventId: "observed" }],
+  });
+  const { opportunities } = toolsFor(hub);
+  let starts = 0;
+  let now = START;
+  let authorActive = true;
+  let modelCalls = 0;
+  const finished: unknown[] = [];
+  let reportFinished!: () => void;
+  const firstFinished = new Promise<void>((resolve) => { reportFinished = resolve; });
+  let reportSecondCall!: (signal: AbortSignal) => void;
+  const secondCall = new Promise<AbortSignal>((resolve) => { reportSecondCall = resolve; });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const errors: unknown[] = [];
+  const triage = createLearningTriageSubagent({
+    model: {
+      id: "fake",
+      async generate(request, signal) {
+        modelCalls += 1;
+        assert.deepEqual(request.tools.map((tool) => tool.name), [
+          "learning__opportunities", "capability__list", "skill__author",
+        ]);
+        assert.match(request.messages[1]!.content ?? "", /Repeated procedure/);
+        const metadata = { providerId: "fake", model: request.model };
+        if (modelCalls === 1) {
+          await gate;
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [
+              { id: "unknown", name: "skill__execute", arguments: {} },
+              { id: "discover", name: "capability__list", arguments: {} },
+              { id: "start", name: "skill__author", arguments: { mode: "derive", intent: "Reusable procedure" } },
+              { id: "again", name: "skill__author", arguments: { operation: "start", mode: "derive", intent: "Another procedure" } },
+              { id: "cancel", name: "skill__author", arguments: { operation: "cancel" } },
+              { id: "address", name: "learning__opportunities", arguments: { op: "mark_addressed", opportunityId: opportunity.opportunityId } },
+            ],
+          };
+        }
+        if (modelCalls === 2) {
+          const result = (id: string) =>
+            request.messages.find((message) => message.toolCallId === id)?.content ?? "";
+          assert.match(result("unknown"), /unknown tool: skill__execute/i);
+          assert.match(result("again"), /one authoring job/i);
+          assert.match(result("cancel"), /only start/i);
+          assert.match(result("address"), /read, snooze, or dismiss/i);
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [{
+              id: "snooze",
+              name: "learning__opportunities",
+              arguments: {
+                op: "snooze",
+                opportunityId: opportunity.opportunityId,
+                until: "2026-11-20T00:10:00.000Z",
+              },
+            }],
+          };
+        }
+        assert.ok(signal);
+        reportSecondCall(signal);
+        return new Promise(() => {});
+      },
+    } satisfies ModelProvider,
+    modelName: "fake",
+    sessionId: TOOL_CONTEXT.sessionId,
+    learningOpportunitiesTool: opportunities,
+    capabilityListTool: {
+      ...opportunities,
+      name: "capability__list",
+      parameters: { type: "object" },
+      async handler() {
+        return { status: "completed", content: '{"items":[]}' };
+      },
+    },
+    skillAuthorTool: {
+      ...opportunities,
+      name: "skill__author",
+      parameters: { type: "object" },
+      async handler() {
+        starts += 1;
+        return { status: "completed", content: '{"status":"started"}' };
+      },
+    },
+    clock: () => now,
+    cooldownMs: 100,
+    maxModelCalls: 2,
+    hasActiveAuthorJob: () => authorActive,
+    onError: (error) => errors.push(error),
+    onRunFinished: (result) => {
+      finished.push(result);
+      reportFinished();
+    },
+  });
+  try {
+    assert.equal(triage.canTrigger(), false);
+    assert.equal(triage.trigger([]), false);
+    assert.equal(triage.trigger([opportunity]), false);
+    authorActive = false;
+    assert.equal(triage.canTrigger(), true);
+    assert.equal(triage.trigger([opportunity]), true);
+    assert.equal(modelCalls, 0);
+    assert.equal(triage.isRunning(), true);
+    assert.equal(triage.canTrigger(), false);
+    assert.equal(triage.trigger([opportunity]), false);
+    release();
+    await firstFinished;
+    assert.deepEqual(finished[0], {
+      status: "completed", modelCalls: 2, toolCalls: 7,
+      opportunityIds: [opportunity.opportunityId],
+    });
+    assert.equal((await hub.get("session-1", opportunity.opportunityId))?.status, "snoozed");
+    assert.equal(starts, 1);
+    assert.equal(triage.isRunning(), false);
+    now += 99;
+    assert.equal(triage.canTrigger(), false);
+    assert.equal(triage.trigger([opportunity]), false);
+    now += 1;
+    assert.equal(triage.canTrigger(), true);
+    assert.equal(triage.trigger([opportunity]), true);
+    const signal = await secondCall;
+    await triage.dispose();
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(finished[1], {
+      status: "aborted", modelCalls: 1, toolCalls: 0,
+      opportunityIds: [opportunity.opportunityId],
+    });
+    assert.equal(triage.isRunning(), false);
+    assert.equal(triage.canTrigger(), false);
+    assert.equal(triage.trigger([opportunity]), false);
+    assert.deepEqual(errors, []);
+  } finally {
+    release();
+    await triage.dispose();
+  }
+});
+
+it("enforces triage permission, guard, and model failure paths", { timeout: 5_000 }, async () => {
+  const hub = createHub();
+  const opportunity = await hub.flag("session-1", {
+    note: "Guard check",
+    evidenceRefs: [{ type: "event", eventId: "observed-guard" }],
+  });
+  const { opportunities } = toolsFor(hub);
+  let now = START;
+  let authorActive = false;
+  let callIndex = 0;
+  let starts = 0;
+  const errors: unknown[] = [];
+  const finished: Array<{ status: string; modelCalls: number; toolCalls: number }> = [];
+  let onDone!: () => void;
+  const waitDone = () => new Promise<void>((resolve) => { onDone = resolve; });
+  const observedToolContents: Record<string, string> = {};
+
+  const triage = createLearningTriageSubagent({
+    model: {
+      id: "fake",
+      async generate(request) {
+        callIndex += 1;
+        for (const msg of request.messages) {
+          if (msg.toolCallId) observedToolContents[msg.toolCallId] = msg.content ?? "";
+        }
+        const metadata = { providerId: "fake", model: request.model };
+        if (callIndex === 1) {
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [
+              { id: "foreign-opp", name: "learning__opportunities", arguments: { op: "read", opportunityId: "opp_other" } },
+              { id: "bad-mode", name: "skill__author", arguments: { mode: "delete", intent: "invalid" } },
+              { id: "before-list", name: "skill__author", arguments: { mode: "derive", intent: "too early" } },
+              { id: "perm-denied", name: "capability__list", arguments: {} },
+            ],
+          };
+        }
+        if (callIndex === 2) {
+          return { finishReason: "error", metadata };
+        }
+        throw new Error("provider unavailable");
+      },
+    } satisfies ModelProvider,
+    modelName: "fake",
+    sessionId: TOOL_CONTEXT.sessionId,
+    learningOpportunitiesTool: opportunities,
+    capabilityListTool: {
+      ...opportunities,
+      name: "capability__list",
+      permissions: ["write"],
+      parameters: { type: "object" },
+      async handler() {
+        return { status: "completed", content: '{"items":[]}' };
+      },
+    },
+    skillAuthorTool: {
+      ...opportunities,
+      name: "skill__author",
+      parameters: { type: "object" },
+      async handler() {
+        starts += 1;
+        return { status: "completed", content: '{"status":"started"}' };
+      },
+    },
+    clock: () => now,
+    cooldownMs: 10,
+    maxModelCalls: 3,
+    hasActiveAuthorJob: () => authorActive,
+    onError: (error) => errors.push(error),
+    onRunFinished: (result) => {
+      finished.push({ status: result.status, modelCalls: result.modelCalls, toolCalls: result.toolCalls });
+      onDone();
+    },
+  });
+
+  // Also test hasActiveAuthorJob becoming true mid-run (after capability__list).
+  let midRunCall = 0;
+  let midRunActive = false;
+  const midRunContents: Record<string, string> = {};
+  let onMidDone!: () => void;
+  const midDone = new Promise<void>((resolve) => { onMidDone = resolve; });
+  const midTriage = createLearningTriageSubagent({
+    model: {
+      id: "fake",
+      async generate(request) {
+        midRunCall += 1;
+        for (const msg of request.messages) {
+          if (msg.toolCallId) midRunContents[msg.toolCallId] = msg.content ?? "";
+        }
+        const metadata = { providerId: "fake", model: request.model };
+        if (midRunCall === 1) {
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [{ id: "list", name: "capability__list", arguments: {} }],
+          };
+        }
+        if (midRunCall === 2) {
+          midRunActive = true;
+          return {
+            finishReason: "tool_calls",
+            metadata,
+            toolCalls: [{ id: "active-author", name: "skill__author", arguments: { mode: "derive", intent: "blocked" } }],
+          };
+        }
+        return { finishReason: "stop", content: "done", metadata };
+      },
+    } satisfies ModelProvider,
+    modelName: "fake",
+    sessionId: TOOL_CONTEXT.sessionId,
+    learningOpportunitiesTool: opportunities,
+    capabilityListTool: {
+      ...opportunities,
+      name: "capability__list",
+      parameters: { type: "object" },
+      async handler() {
+        return { status: "completed", content: '{"items":[]}' };
+      },
+    },
+    skillAuthorTool: {
+      ...opportunities,
+      name: "skill__author",
+      parameters: { type: "object" },
+      async handler() {
+        starts += 1;
+        return { status: "completed", content: '{"status":"started"}' };
+      },
+    },
+    clock: () => now,
+    cooldownMs: 10,
+    maxModelCalls: 3,
+    hasActiveAuthorJob: () => midRunActive,
+    onRunFinished: () => onMidDone(),
+  });
+
+  try {
+    const firstDone = waitDone();
+    assert.equal(triage.trigger([opportunity]), true);
+    await firstDone;
+    assert.equal(finished[0]?.status, "failed");
+    assert.equal(errors.length, 1);
+    assert.match(observedToolContents["foreign-opp"] ?? "", /provided in this run/i);
+    assert.match(observedToolContents["bad-mode"] ?? "", /derive, revise, or merge/i);
+    assert.match(observedToolContents["before-list"] ?? "", /capability__list/i);
+    assert.match(observedToolContents["perm-denied"] ?? "", /permission_denied|no additional tool permissions/i);
+
+    now += 10;
+    const secondDone = waitDone();
+    assert.equal(triage.trigger([opportunity]), true);
+    await secondDone;
+    assert.equal(finished[1]?.status, "failed");
+    assert.equal(errors.length, 2);
+
+    assert.equal(midTriage.trigger([opportunity]), true);
+    await midDone;
+    assert.match(midRunContents["active-author"] ?? "", /already active/i);
+    assert.equal(starts, 0);
+  } finally {
+    await triage.dispose();
+    await midTriage.dispose();
+  }
+});
 
 function call(
   tool: RegisteredTool,
@@ -213,7 +522,7 @@ describe("learning tools and delivery", () => {
     for (let index = 0; index < 4; index += 1) {
       await hub.flag("session-1", {
         note: `fact ${index}`,
-        evidenceRefs: [{ type: "event", eventId: `e${index}` }],
+        evidenceRefs: ["e0", "e1", "e2", "e3", "e4"].map((eventId) => ({ type: "event", eventId })),
       });
     }
     const delivered = await hub.drainPassive("session-1", START, 4);
@@ -224,7 +533,8 @@ describe("learning tools and delivery", () => {
       assert.deepEqual(signal.opportunity, delivered[index]!.opportunity);
       assert.match(signal.summary, /^\[agent_flagged\] \(.+?\)/);
       assert.match(signal.summary, /fact \d/);
-      assert.match(signal.summary, /event:e\d/);
+      assert.doesNotMatch(signal.summary, /event:e\d/);
+      assert.deepEqual(signal.references, ["event:e0", "event:e1", "event:e2"]);
       assert.match(signal.summary, /inspect/);
       assertFactOnly(signal.summary);
       assert.equal(signal.source, "learning_opportunity");

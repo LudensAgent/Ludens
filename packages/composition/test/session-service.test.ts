@@ -44,7 +44,7 @@ import {
   createWorkingContextStore,
 } from "@ludens/core/context-state";
 import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelResponse } from "@ludens/core/protocol";
+import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
 import { REFERENCE } from "./packages-fixtures.ts";
 import { withContentHash } from "@ludens/capabilities/registry/content-hash";
 import type { RegistryContext } from "@ludens/capabilities/registry";
@@ -3118,7 +3118,12 @@ describe("SessionService", () => {
     });
   });
 
-  it("delivers a flagged learning opportunity through the next Run signals", async () => {
+  it("routes a flagged learning opportunity to background triage during flush", { timeout: 5_000 }, async () => {
+    const triageRequests: ModelRequest[] = [];
+    let reportListResult!: () => void;
+    const listReturned = new Promise<void>((resolve) => { reportListResult = resolve; });
+    let reportSecondTriage!: () => void;
+    const secondTriage = new Promise<void>((resolve) => { reportSecondTriage = resolve; });
     const responses: ModelResponse[] = [
       {
         finishReason: "tool_calls",
@@ -3142,6 +3147,38 @@ describe("SessionService", () => {
               evidenceRefs: [{ type: "event", eventId: "event-1" }],
             },
           },
+          {
+            id: "flag-learning-2",
+            name: "learning__flag",
+            arguments: {
+              note: "second batch item",
+              evidenceRefs: [{ type: "event", eventId: "event-2" }],
+            },
+          },
+          {
+            id: "flag-learning-3",
+            name: "learning__flag",
+            arguments: {
+              note: "third batch item",
+              evidenceRefs: [{ type: "event", eventId: "event-3" }],
+            },
+          },
+          {
+            id: "flag-learning-4",
+            name: "learning__flag",
+            arguments: {
+              note: "fourth batch item",
+              evidenceRefs: [{ type: "event", eventId: "event-4" }],
+            },
+          },
+          {
+            id: "flag-during-cooldown",
+            name: "learning__flag",
+            arguments: {
+              note: "cooldown opportunity preserved",
+              evidenceRefs: [{ type: "event", eventId: "event-5" }],
+            },
+          },
         ],
         metadata: { providerId: "fake", model: "fast-model" },
       },
@@ -3155,7 +3192,27 @@ describe("SessionService", () => {
       modelFor: () =>
         ({
           id: "fake",
-          async generate(): Promise<ModelResponse> {
+          async generate(request: ModelRequest): Promise<ModelResponse> {
+            if (request.metadata?.subagent === "learning_triage") {
+              triageRequests.push(request);
+              if (triageRequests.length === 1) {
+                return {
+                  finishReason: "tool_calls",
+                  toolCalls: [{ id: "list-skills", name: "capability__list", arguments: {} }],
+                  metadata: { providerId: "fake", model: request.model },
+                };
+              }
+              if (triageRequests.length === 2) {
+                reportListResult();
+              } else if (triageRequests.length === 3) {
+                reportSecondTriage();
+              }
+              return {
+                finishReason: "stop",
+                content: "triage done",
+                metadata: { providerId: "fake", model: request.model },
+              };
+            }
             return responses.shift() ?? {
               finishReason: "stop",
               content: "done",
@@ -3176,12 +3233,49 @@ describe("SessionService", () => {
         fx.now.value += 181_000;
         await fx.service.flushLearning!("session-1");
         const signals = fx.service.drainSignals("session-1");
-        const learning = signals.filter(
-          (signal) => signal.source === "learning_opportunity"
-        );
-        assert.equal(learning.length, 1);
-        assert.ok(learning[0]!.summary.includes("agent_flagged"));
-        assert.ok(!learning[0]!.summary.toLowerCase().includes("should"));
+        assert.ok(!signals.some((signal) => signal.source === "learning_opportunity"));
+        await listReturned;
+        assert.deepEqual(triageRequests[0]!.tools.map((tool) => tool.name), [
+          "learning__opportunities", "capability__list", "skill__author",
+        ]);
+        const firstBatch = JSON.parse(triageRequests[0]!.messages[1]!.content ?? "{}") as {
+          opportunities?: Array<{ facts?: { note?: string } }>;
+        };
+        assert.equal(firstBatch.opportunities?.length, 4);
+        const listResult = triageRequests[1]!.messages.find((message) => message.toolCallId === "list-skills");
+        assert.equal(listResult?.metadata?.toolResultStatus, "completed");
+        assert.match(listResult?.content ?? "", /move_step/);
+
+        // Wait one tick so the first triage run finishes and enters its 10-minute cooldown.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        // Still within the 10-minute cooldown: flushLearning must NOT drain the 5th opportunity.
+        fx.now.value += 181_000;
+        await fx.service.flushLearning!("session-1");
+        assert.equal(triageRequests.length, 2);
+        const persisted = JSON.parse(
+          await readFile(
+            join(fx.dataDir, "sessions", "session-1", "learning-opportunities.json"),
+            "utf8"
+          )
+        ) as {
+          opportunities?: Array<{
+            facts?: { note?: string };
+            status?: string;
+            deliveryCount?: number;
+          }>;
+        };
+        const remaining = persisted.opportunities?.filter((entry) => entry.status === "open") ?? [];
+        assert.equal(remaining.length, 1);
+        assert.equal(remaining[0]?.deliveryCount, 0);
+        const remainingNote = remaining[0]?.facts?.note;
+        assert.ok(remainingNote);
+
+        // Once the cooldown elapses, flushLearning drains and dispatches the remaining opportunity to triage.
+        fx.now.value += 10 * 60_000;
+        await fx.service.flushLearning!("session-1");
+        await secondTriage;
+        assert.equal(triageRequests.length, 3);
+        assert.ok((triageRequests[2]!.messages[1]!.content ?? "").includes(remainingNote));
       } finally {
         await fx.cleanup();
       }
@@ -5064,7 +5158,7 @@ describe("SessionService", () => {
     } as const;
 
     const defaults = buildSessionReasoningProfiles(baseModels);
-    assert.equal(defaults.fast.context.budget.maxInputTokens, 24_000);
+    assert.equal(defaults.fast.context.budget.maxInputTokens, 40_000);
     assert.equal(defaults.fast.context.maxHistoryMessages, 32);
     assert.equal(defaults.fast.context.historyRetainMessages, 10);
     assert.equal(defaults.fast.context.maxDynamicEntries, 16);
@@ -5124,7 +5218,7 @@ describe("SessionService", () => {
     assert.equal(zeroHistory.fast.context.historyRetainMessages, undefined);
   });
 
-  it("delivers passive learning signals on event-wakeup Runs, keeps learning__opportunities resident, and indexes published skill signatures", async () => {
+  it("keeps passive learning in triage and indexes published skill signatures on event-wakeup Runs", async () => {
     const move = GRIDWORLD_BASE_SKILLS.find(
       (entry) => entry.skillId === "grid.move_step"
     );
@@ -5141,6 +5235,8 @@ describe("SessionService", () => {
       readonly serialized: string;
     }[] = [];
     const pendingGates: Array<() => void> = [];
+    const triageInputs: string[] = [];
+    let listedOpportunities = "";
     let callIndex = 0;
     let trialExecutionId = "";
 
@@ -5190,8 +5286,15 @@ describe("SessionService", () => {
         ({
           id: "fake",
           async generate(request): Promise<ModelResponse> {
+            if (request.metadata?.subagent === "learning_triage") {
+              triageInputs.push(request.messages[1]?.content ?? "");
+              return stopResponse();
+            }
             callIndex += 1;
             for (const msg of request.messages) {
+              if (msg.toolCallId === "list-opps") {
+                listedOpportunities = msg.content ?? "";
+              }
               if (
                 msg.role === "user" &&
                 typeof msg.content === "string" &&
@@ -5474,20 +5577,17 @@ describe("SessionService", () => {
           seenCalls[0]!.tools.includes("learning__opportunities"),
           "learning__opportunities must be resident from Call 1"
         );
+        assert.ok(seenCalls[0]!.tools.includes("blueprint__design"));
+        assert.ok(seenCalls[0]!.tools.includes("blueprint__plan"));
+        assert.equal(triageInputs.length, 1);
+        assert.match(triageInputs[0]!, /Repeated eastward steps could be packaged/);
+        for (const gameplayCall of seenCalls.slice(2)) {
+          assert.doesNotMatch(gameplayCall.serialized, /\[signal:learning:/);
+        }
         assert.match(
-          seenCalls[2]!.serialized,
-          /note=Repeated eastward steps could be packaged[\s\S]*Options: inspect \(learning__opportunities read\)/,
-          "passive learning signal must be delivered in runtime tail on P5 event-wakeup Run without driver.runOnce"
-        );
-        assert.match(
-          seenCalls[3]!.serialized,
-          /note=Repeated eastward steps could be packaged/,
-          "wakeup signal must stay pinned across intra-Run Model Calls"
-        );
-        assert.doesNotMatch(
-          seenCalls[3]!.serialized,
-          /\(cleared — no longer active in this Model Call\)/,
-          "wakeup signal must not produce cleared tombstones mid-Run"
+          listedOpportunities,
+          /Repeated eastward steps could be packaged/,
+          "explicit learning__opportunities list must still return passive facts"
         );
         assert.match(
           seenCalls[6]!.serialized,
