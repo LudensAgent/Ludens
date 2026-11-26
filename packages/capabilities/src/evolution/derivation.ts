@@ -3,19 +3,25 @@
  *
  * The Registry remains the single writer and identity authority. This seam
  * only rejects derivation requests that are structurally ambiguous before
- * they reach the Registry: base forgery, wrong lineage cardinality, invalid
- * IR, or a lineage/source that was silently turned into a runtime dependency.
+ * they reach the Registry: base forgery, wrong lineage cardinality, an invalid
+ * artifact, or a lineage/source that was silently turned into a runtime dependency.
  */
 
 import type { SkillRef } from "@ludens/capabilities/contracts";
 import { irFactsOfDefinition } from "@ludens/capabilities/evolution/ir-facts";
-import { parseSkillIr } from "@ludens/capabilities/ir/parser";
 import type {
   HistoricalDefinition,
   CandidateRevisionRequest,
   DerivationOutcome,
   DerivationRequest,
 } from "@ludens/capabilities/evolution/types";
+import { parseSkillIr } from "@ludens/capabilities/ir/parser";
+import {
+  detectDerivedArtifactFormat,
+  parseSkillJs,
+} from "@ludens/capabilities/js/parser";
+import { SKILL_JS_FORMAT } from "@ludens/capabilities/js/types";
+import { inspectJsBodies } from "@ludens/capabilities/js/validator";
 import type {
   MutationOutcome,
   RegistryContext,
@@ -31,6 +37,7 @@ import {
   skillRefKey,
   validateSkillRef,
 } from "@ludens/capabilities/registry/identity";
+import { SkillValidationFailure } from "@ludens/capabilities/validation/diagnostics";
 
 const CONTENT_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
@@ -86,18 +93,32 @@ function assertDependencySeparation(definition: SkillDefinition): void {
   const facts = irFactsOfDefinition(definition);
   if (facts === null) {
     let detail = "";
+    let isJs = false;
     if (definition.kind === "derived") {
-      const parsed = parseSkillIr(definition.execution.artifact.content);
+      const { content } = definition.execution.artifact;
+      isJs = detectDerivedArtifactFormat(content) === SKILL_JS_FORMAT;
+      const parsed = isJs ? parseSkillJs(content) : parseSkillIr(content);
       if (!parsed.ok && parsed.diagnostics.length > 0) {
         detail = ` (${parsed.diagnostics
           .slice(0, 3)
           .map((entry) => `${entry.path}: ${entry.message}`)
           .join("; ")})`;
+      } else if (parsed.ok && parsed.document.format === SKILL_JS_FORMAT) {
+        try {
+          inspectJsBodies(parsed.document);
+        } catch (error) {
+          if (error instanceof SkillValidationFailure) {
+            const { path, message } = error.diagnostic();
+            detail = ` (${path}: ${message})`;
+          } else if (error instanceof Error) {
+            detail = ` (${error.message})`;
+          }
+        }
       }
     }
     throw invalidInput(
       "definition.execution.artifact.content",
-      `must be a valid schema-1 Skill IR document${detail}`,
+      `must be a valid schema-1 ${isJs ? SKILL_JS_FORMAT : "Skill IR"} document${detail}`,
     );
   }
   const targetKeys = new Set(facts.summary.callTargets.map(skillRefKey));

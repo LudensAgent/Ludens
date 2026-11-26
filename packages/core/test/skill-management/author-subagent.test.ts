@@ -860,13 +860,14 @@ describe("createSkillAuthorSubagent", () => {
   });
 
   it("reports invalid_arguments on malformed tool JSON, surfaces allowedNamespaces, and nudges author__finish on the final model turn", async () => {
-    const seenSystemPrompts: string[] = [];
+    let systemPrompt = "";
     const seenToolErrors: string[] = [];
     const seenBudgetNotices: string[] = [];
     const subagent = createSkillAuthorSubagent({
       model: makeModel(async (req, _sig, callIndex) => {
         if (callIndex === 1) {
-          seenSystemPrompts.push(String(req.messages[0]?.content ?? ""));
+          const system = req.messages.find((message) => message.role === "system");
+          systemPrompt = String(system?.content ?? "");
           return {
             content: "",
             toolCalls: [
@@ -949,7 +950,11 @@ describe("createSkillAuthorSubagent", () => {
       "skauth_json_recover",
     );
     assert.equal(done.status, "completed");
-    assert.match(seenSystemPrompts[0] ?? "", /Authorized Skill namespaces for this session: minecraft\.java/);
+    assert.match(systemPrompt, /Authorized Skill namespaces for this session: minecraft\.java/);
+    assert.ok(
+      systemPrompt.includes("limits ({maxCalls?, maxDurationMs?, maxSleepMsPerCall?, maxTotalSleepMs?})"),
+      "the authoring prompt must list all four optional JS runtime limits",
+    );
     assert.match(seenToolErrors[0] ?? "", /"error":"invalid_arguments"/);
     assert.doesNotMatch(seenToolErrors[0] ?? "", /permission_denied/);
     assert.match(seenToolErrors[0] ?? "", /Unexpected non-whitespace character after JSON/);
