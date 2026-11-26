@@ -155,7 +155,7 @@ test("retrieval is a Run snapshot with labelled cases", async () => {
       expectedCalls: 3,
     },
   ];
-  let firstTail: string | undefined;
+  let firstAnchor: string | undefined;
   try {
     for (const item of cases) {
       const result = await harness.build(item.runId, item.plan);
@@ -167,13 +167,15 @@ test("retrieval is a Run snapshot with labelled cases", async () => {
       assert.equal(harness.calls(), item.expectedCalls, item.name);
       if (item.name === "first call retrieves") {
         assert.ok(result.selectedEntryIds.includes("memory:1"), item.name);
-        firstTail = result.trace.cache?.segments.tail;
+        assert.match(result.request.messages.at(-2)!.content!, /remembered fact/);
+        firstAnchor = result.trace.cache?.segments.history.at(-1);
+        assert.ok(firstAnchor, item.name);
       }
       if (item.name === "same Run and plan reuses") {
         assert.equal(
-          result.trace.cache?.segments.tail,
-          firstTail,
-          "retrieval tail bytes are stable within the Run"
+          result.trace.cache?.segments.history.at(-1),
+          firstAnchor,
+          "the anchor containing the retrieved fact is byte-identical on the Call 1 retry"
         );
       }
     }

@@ -199,6 +199,61 @@ test("truncates the overview with an explicit recoverable marker", () => {
   assert.match(text, /overview truncated; read ws_1 for details/);
 });
 
+test("keeps the project header and stage plan at the start of a truncated overview", () => {
+  const stage = workspaceOf({
+    horizon: "stage",
+    parentWorkspaceId: "ws_proj",
+    goal: "Survey the site",
+    milestones: [{ id: "m1", title: "Map the site", status: "active", updatedAt: 1 }],
+    checklist: [{ id: "c1", text: "Measure the north edge", status: "pending", updatedAt: 1 }],
+  });
+  const parentProject = workspaceOf({
+    workspaceId: "ws_proj",
+    horizon: "project",
+    goal: "Map the region",
+    milestones: [{ id: "p1", title: "Catalog sites", status: "pending", updatedAt: 1 }],
+  });
+  const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 375 };
+  const overview = renderWorkingContextOverview(stage, limits, { parentProject });
+
+  assert.deepEqual(overview.split("\n").slice(0, 8), [
+    "Long-horizon project ws_proj (rev 3, open): Map the region (milestones 0/1 done)",
+    "- [ ] p1: Catalog sites",
+    "Workspace ws_1 (revision 3, open, stage, parent ws_proj)",
+    "Goal: Survey the site",
+    "Milestones (0/1 done):",
+    "- [>] m1: Map the site",
+    "Checklist (0/1 done):",
+    "- [ ] c1: Measure the north edge",
+  ]);
+  assert.ok(overview.length <= limits.maxOverviewChars);
+  assert.match(overview, /\n\.\.\.\[workspace overview truncated; read ws_1 for details\]$/);
+});
+
+test("bounds the combined project goal and milestones so the stage checklist still fits", () => {
+  const parentProject = workspaceOf({
+    workspaceId: "ws_proj",
+    horizon: "project",
+    goal: "Map the region. ".repeat(8),
+    milestones: Array.from({ length: 5 }, (_, i) => ({
+      id: `ms_${i + 1}`, title: "Catalog the landmarks. ".repeat(3), status: "pending", updatedAt: 1,
+    })),
+  });
+  const stage = workspaceOf({
+    horizon: "stage",
+    parentWorkspaceId: "ws_proj",
+    goal: "Survey the site",
+    checklist: [{ id: "c1", text: "Measure the north edge", status: "pending", updatedAt: 1 }],
+  });
+  const limits = { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 625 };
+  const overview = renderWorkingContextOverview(stage, limits, { parentProject });
+  const headerChars = overview.indexOf("\nWorkspace ws_1 ");
+
+  assert.ok(headerChars > 0 && headerChars <= 420, `project header used ${headerChars} characters`);
+  assert.match(overview, /Goal: Survey the site\nChecklist \(0\/1 done\):\n- \[ \] c1: Measure the north edge/);
+  assert.match(overview, /workspace overview truncated; read ws_1 for details/);
+});
+
 test("merges only the selected workspace into the focus", () => {
   const base = {
     goal: { id: "goal_1", description: "Survive" },
@@ -618,6 +673,59 @@ test("reports planning scope for open workspaces with multiple milestones and th
     })),
   });
   assert.match(renderWorkingContextOverview(crowded), /Planning scope fact:.*2 open milestones and 10 unfinished checklist items/);
+});
+
+test("shows pending checklist items before recent blockers and counts omissions by status", () => {
+  const blocked = Array.from({ length: 10 }, (_, i) => ({
+    id: `b${i + 1}`, text: "Await evidence", status: "blocked" as const, updatedAt: i === 0 ? 20 : i,
+  }));
+  const pending = Array.from({ length: 12 }, (_, i) => ({
+    id: `p${i + 1}`, text: "Measure", status: "pending" as const, updatedAt: 1,
+  }));
+  const firstTen = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10"];
+  const cases = [
+    {
+      label: "ten blockers ahead of pending work still leave room for completed evidence",
+      checklist: [
+        { id: "d1", text: "Measured", status: "done" as const, evidence: "reading", updatedAt: 1 },
+        ...blocked, ...pending.slice(0, 2),
+        { id: "removed", text: "Retired", status: "dropped" as const, updatedAt: 1 },
+      ],
+      header: "Checklist (1/13 done):",
+      visible: ["p1", "p2", "b10", "b1", "d1"],
+      omissions: ["- [!] ... 8 earlier blocked checklist items"],
+    },
+    {
+      label: "one slot after pending work goes to the most recently updated blocker",
+      checklist: [...blocked.slice(0, 2), ...pending.slice(0, 9)],
+      header: "Checklist (0/11 done):",
+      visible: [...firstTen.slice(0, 9), "b1"],
+      omissions: ["- [!] ... 1 earlier blocked checklist item"],
+    },
+    {
+      label: "a full pending window reports overflow separately from blocked items",
+      checklist: [...blocked.slice(0, 3), ...pending],
+      header: "Checklist (0/15 done):",
+      visible: firstTen,
+      omissions: ["- ... 2 more checklist items", "- [!] ... 3 earlier blocked checklist items"],
+    },
+    {
+      label: "three equally recent blockers keep the last two even below the display cap",
+      checklist: blocked.slice(0, 3).map((item) => ({ ...item, updatedAt: 1 })),
+      header: "Checklist (0/3 done):",
+      visible: ["b2", "b3"],
+      omissions: ["- [!] ... 1 earlier blocked checklist item"],
+    },
+  ];
+  for (const { label, checklist, header, visible, omissions } of cases) {
+    const before = structuredClone(checklist);
+    const lines = renderWorkingContextOverview(workspaceOf({ checklist })).split("\n");
+    assert.ok(lines.includes(header), label);
+    const visibleIds = lines.flatMap((line) => /^- \[[ !x]\] (\w+): /.exec(line)?.[1] ?? []);
+    assert.deepEqual(visibleIds, visible, label);
+    assert.deepEqual(lines.filter((line) => line.includes("...")), omissions, label);
+    assert.deepEqual(checklist, before, label);
+  }
 });
 
 test("prioritizes unfinished checklist items and milestones over earlier completed ones when exceeding display caps", () => {

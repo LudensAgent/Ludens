@@ -151,6 +151,13 @@ function allSegmentHashes(result: ContextBuildResult): string[] {
   ];
 }
 
+function tokensBeforeTail({ request }: ContextBuildResult, factor = 1): number {
+  assert.ok(request.messages.at(-1)?.content?.startsWith("<runtime_context>"));
+  const messages = request.messages.slice(0, -1).map((message) => estimator.estimateMessage(message));
+  const tools = request.tools.map((tool) => estimator.estimateTool(tool));
+  return [...messages, ...tools].reduce((total, tokens) => total + Math.ceil(tokens * factor), 0);
+}
+
 test("cache attribution distinguishes the first divergent request segment", async () => {
   const cases: Array<{
     name: string;
@@ -870,7 +877,7 @@ test("tool additions are attributed as appends and reorders separately", async (
   }
 });
 
-test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits only changed step deltas", async () => {
+test("multi-step Run pins semi-static context and keeps live state and focus in the final tail", async () => {
   const harness = await createHarness(undefined, [user("msg_u1", "mine oak")]);
   const stableWorkspace = "Active workspace ws_1: gather 16 oak_log and craft planks.";
   try {
@@ -885,7 +892,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
       profile,
       trigger: { type: "user_input", content: "mine oak" },
       focus: { stateSummary: "Stale discarded attempt 1 workspace." },
-      signals: [],
+      signals: [{ id: "storage.overworld", kind: "observation", summary: "Discarded storage reading", createdAt: 1 }],
       tools: [tool],
     });
     const step1 = await harness.engine.buildRequest({
@@ -915,7 +922,9 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
     });
     const call1Tail = step1.request.messages.at(-1)?.content ?? "";
     assert.match(call1Tail, /gather 16 oak_log/);
-    assert.match(call1Tail, /Chest@\(2,64,2\)/);
+    const anchor = step1.request.messages[3]?.content ?? "";
+    assert.match(anchor, /Chest@\(2,64,2\)/);
+    assert.doesNotMatch(anchor, /state:summary|state-snapshot|trigger:|Active focus/);
 
     // Append intra-Run tool call & result (tagged with runId: "run_multi", matching AgentLoop).
     await harness.manager.appendMessages(harness.session.id, [
@@ -936,8 +945,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
       },
     ]);
 
-    // Step 2 (Call 2 of run_multi, unchanged signals after read-only inspect):
-    // Call 1's entire <runtime_context> stays in the cached prefix; trailing delta is omitted.
+    // Unchanged volatile facts still reach the model after the new tool result.
     const step2 = await harness.engine.buildRequest({
       sessionId: harness.session.id,
       turnId: "turn_multi",
@@ -963,15 +971,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
       ],
       tools: [tool],
     });
-    assert.equal(step2.request.messages[3]?.content, call1Tail);
-    assert.equal(step2.request.messages.at(-1)?.id, "msg_tool_s1");
-    assert.equal(step2.trace.cache?.segments.tail, undefined);
-    // Prefix tokens on Step 2 must include Call 1's entire <runtime_context> anchor!
-    assert.equal(
-      step2.trace.cache?.cacheablePrefixTokens,
-      step1.trace.cache?.totalTokens,
-      "Step 2 reuses 100% of Step 1 (including the Run-start runtime_context) as cached prefix"
-    );
+    assert.equal(step2.request.messages.at(-2)?.id, "msg_tool_s1");
     const step2Validation = await harness.engine.validate({
       sessionId: harness.session.id,
       request: step2.request,
@@ -1027,17 +1027,36 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
       ],
       tools: [tool],
     });
-    assert.equal(step3.request.messages[3]?.content, call1Tail);
-    const step3Delta = step3.request.messages.at(-1)?.content ?? "";
-    assert.match(step3Delta, /Updated runtime context for this Model Call/);
-    assert.match(step3Delta, /oak_log x4/);
-    assert.doesNotMatch(step3Delta, /Chest@\(2,64,2\)/);
-    assert.doesNotMatch(step3Delta, /gather 16 oak_log/);
-    assert.equal(
-      step3.trace.cache?.cacheablePrefixTokens,
-      step2.trace.cache?.totalTokens,
-      "Step 3 reuses Step 2's full prefix (including Run-start anchor and Step 1 tool turn)"
-    );
+    for (const { name, result, inventory } of [
+      { name: "opening", result: step1, inventory: "inventory: empty" },
+      { name: "unchanged state", result: step2, inventory: "inventory: empty" },
+      { name: "changed state", result: step3, inventory: "inventory: oak_log x4" },
+    ]) {
+      assert.equal(result.request.messages[3]?.content, anchor, name);
+      const tail = result.request.messages.at(-1)!.content!;
+      const text = result.request.messages.map((message) => message.content).join("\n");
+      assert.equal(text.match(/\[state:summary\]/g)?.length, 1, name);
+      assert.equal(text.match(/\[signal:session.state-snapshot\]/g)?.length, 1, name);
+      assert.doesNotMatch(text, /Discarded storage reading|Stale discarded attempt/, name);
+      assert.doesNotMatch(tail, /Chest@\(2,64,2\)/, name);
+      assert.ok(tail.includes(inventory), name);
+      assert.match(tail, /Active focus [^\n]+\n\n\[state:summary\]/, name);
+      assert.ok(tail.endsWith(stableWorkspace + "\n</runtime_context>"), name);
+    }
+    for (const [previous, next, historyIndex, firstNew] of [
+      [step1, step2, 2, "msg_asst_s1"],
+      [step2, step3, 4, "msg_asst_s2"],
+    ] as const) {
+      const comparison = next.trace.cache?.previous;
+      assert.equal(comparison?.firstDivergent, "history", firstNew);
+      assert.equal(comparison?.firstDivergentHistoryIndex, historyIndex, firstNew);
+      assert.equal(next.request.messages[2 + historyIndex]?.id, firstNew);
+      assert.equal(comparison?.commonPrefixMessages, 2 + historyIndex, firstNew);
+      assert.equal(comparison?.commonPrefixTokens, tokensBeforeTail(previous), firstNew);
+      const prefix = allSegmentHashes(previous).slice(0, -1);
+      assert.deepEqual(allSegmentHashes(next).slice(0, prefix.length), prefix, firstNew);
+      assert.match(next.request.messages.at(-1)!.content!, /Updated runtime context/);
+    }
     const step3Validation = await harness.engine.validate({
       sessionId: harness.session.id,
       request: step3.request,
@@ -1082,6 +1101,10 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
     const bareRun = await createHarness(undefined, []);
     try {
       const bareFocus = `Autonomous run workspace: ${"gather resources, check perimeter, maintain torches; ".repeat(8)}`;
+      const bareSignals = [
+        { id: "session.active-skill-handles", kind: "observation" as const, summary: "Available skill handles", createdAt: 1 },
+        { id: "session.state-snapshot", kind: "observation" as const, summary: "Original position", createdAt: 1 },
+      ];
       const bareStep1 = await bareRun.engine.buildRequest({
         sessionId: bareRun.session.id,
         turnId: "turn_bare",
@@ -1091,8 +1114,11 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
         profile,
         trigger: { type: "scheduled", reason: "tick" },
         focus: { stateSummary: bareFocus },
+        signals: bareSignals,
       });
-      const bareCall1Tail = bareStep1.request.messages.at(-1)?.content ?? "";
+      const bareAnchor = bareStep1.request.messages[2]?.content ?? "";
+      assert.match(bareAnchor, /Available skill handles/);
+      assert.doesNotMatch(bareAnchor, /state:summary|trigger:scheduled|state-snapshot/);
       await bareRun.manager.appendMessages(bareRun.session.id, [
         {
           id: "msg_bare_a1",
@@ -1119,12 +1145,11 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
         profile,
         trigger: { type: "scheduled", reason: "tick" },
         focus: { stateSummary: bareFocus },
+        signals: bareSignals,
       });
-      assert.equal(bareStep2.request.messages[2]?.content, bareCall1Tail);
-      assert.equal(
-        bareStep2.trace.cache?.cacheablePrefixTokens,
-        bareStep1.trace.cache?.totalTokens
-      );
+      assert.equal(bareStep2.request.messages[2]?.content, bareAnchor);
+      assert.equal(bareStep2.trace.cache?.previous?.firstDivergentHistoryIndex, 1);
+      assert.equal(bareStep2.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(bareStep1));
       await bareRun.manager.appendMessages(bareRun.session.id, [
         {
           id: "msg_bare_a2",
@@ -1141,14 +1166,20 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
         modelCallId: "mcall_bare_2_1",
         model: "fake-model",
         profile,
-        trigger: { type: "scheduled", reason: "wakeup" },
-        focus: { stateSummary: bareFocus },
+        trigger: { type: "game_event", event: "dawn", payload: {} },
+        focus: { stateSummary: "Revised checklist. ".repeat(90).trimEnd() },
+        signals: [bareSignals[0], { ...bareSignals[1], summary: "New coordinates. ".repeat(90).trimEnd() }],
       });
-      assert.equal(bareNextRun.request.messages[2]?.content, bareCall1Tail);
+      assert.equal(bareNextRun.request.messages[2]?.content, bareAnchor);
+      const nextRunText = bareNextRun.request.messages.map((message) => message.content).join("\n");
+      assert.doesNotMatch(nextRunText, /Original position|Autonomous run workspace|\[trigger:scheduled\]|\(cleared/);
+      assert.equal(nextRunText.match(/\[state:summary\]/g)?.length, 1);
+      assert.equal(nextRunText.match(/\[signal:session.state-snapshot\]/g)?.length, 1);
+      assert.match(nextRunText, /New coordinates[\s\S]*Active focus [\s\S]*Revised checklist\.\n<\/runtime_context>$/);
       assert.equal(
         bareNextRun.trace.cache?.cacheablePrefixTokens,
-        bareStep2.trace.cache?.totalTokens,
-        "empty-pre-history Epoch anchor stays pinned across consecutive autonomous Runs"
+        tokensBeforeTail(bareStep2),
+        "large volatile changes alone preserve the empty-history epoch across Runs"
       );
 
       // Retrying a new Run's Call 1 when dynamicEntries becomes empty clears any prior snapshot
@@ -1166,6 +1197,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
           profile,
           trigger: { type: "user_input", content: "mine oak" },
           focus: { stateSummary: "Temporary focus" },
+          signals: [bareSignals[0]],
         });
         assert.match(
           erAttempt1.request.messages.at(-1)?.content ?? "",
@@ -1212,6 +1244,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
           profile,
           trigger: { type: "user_input", content: "mine oak" },
           focus: { stateSummary: "Post-retry step 2 focus" },
+          signals: [bareSignals[0]],
         });
         const erStep2Joined = erStep2.request.messages
           .map((m) => m.content ?? "")
@@ -1222,6 +1255,7 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
           "discarded Call 1 attempt snapshot must be deleted when retried Call 1 has empty tail"
         );
         const erStep2Tail = erStep2.request.messages.at(-1)?.content ?? "";
+        assert.equal(erStep2.request.messages[3]?.id, "msg_er_a1");
         assert.match(
           erStep2Tail,
           /This is the runtime state snapshot for this Model Call/
@@ -1242,11 +1276,11 @@ test("multi-step Run pins Call 1 runtime_context in the cached prefix and emits 
   }
 });
 
-test("cross-Run retention prices the selected tool result when an execution clears", async (t) => {
-  for (const { name, projected, stateSummary, pinned } of [
-    { name: "full tool result pays for a small delta", projected: false, stateSummary: "Updated", pinned: true },
-    { name: "compact reference falls below the anchor cost", projected: true, stateSummary: "Updated", pinned: false },
-    { name: "full tool result falls below four large deltas", projected: false, stateSummary: "2".repeat(650), pinned: false },
+test("cross-Run retention prices the selected tool result while live executions clear", async (t) => {
+  for (const { name, projected, reading, pinned } of [
+    { name: "full tool result pays for a small delta", projected: false, reading: "Updated", pinned: true },
+    { name: "compact reference falls below the anchor cost", projected: true, reading: "Updated", pinned: false },
+    { name: "full tool result falls below four large deltas", projected: false, reading: "2".repeat(650), pinned: false },
   ]) {
     await t.test(name, async (t) => {
       const harness = await createHarness(undefined, [], {
@@ -1281,11 +1315,17 @@ test("cross-Run retention prices the selected tool result when an execution clea
 
       // The anchor costs more than the compact reference and less than the
       // full 1,000-digit tool result with this estimator.
-      const focus = { stateSummary: "1".repeat(650) };
-      const opening = await harness.build({ runId: "run_A", focus });
-      const anchorIndex = opening.request.messages.length - 1;
+      const focus = { stateSummary: "Current checklist" };
+      const signals = [
+        { id: "scan.catalog", kind: "observation" as const, summary: "1".repeat(650), createdAt: 1 },
+        { id: "scan.notice", kind: "observation" as const, summary: "Temporary reading", createdAt: 1 },
+      ];
+      const opening = await harness.build({ runId: "run_A", focus, signals });
+      const anchorIndex = opening.request.messages.length - 2;
       const anchor = opening.request.messages[anchorIndex]?.content ?? "";
-      assert.match(anchor, /exec_scan is running/);
+      assert.match(anchor, /Temporary reading/);
+      assert.doesNotMatch(anchor, /exec_scan/);
+      assert.match(opening.request.messages.at(-1)!.content!, /exec_scan is running/);
       const step = { metadata: { runId: "run_A" } };
       await manager.appendMessages(session.id, [
         assistantToolCall("msg_assistant", "call_scan", undefined, step),
@@ -1295,26 +1335,29 @@ test("cross-Run retention prices the selected tool result when an execution clea
         }),
       ]);
       const projection = projected ? plan({ sourceSequence: 4 }) : undefined;
-      const previous = await harness.build({ runId: "run_A", focus, projection });
-      assert.equal(previous.request.messages.at(-1)?.id, "msg_tool");
+      const previous = await harness.build({ runId: "run_A", focus, signals, projection });
+      assert.equal(previous.request.messages.at(-2)?.id, "msg_tool");
       await manager.recordExecutionRef({ ...execution, status: "completed", updatedAt: 2 });
       const next = await harness.build({
         runId: "run_B",
-        focus: { stateSummary },
+        focus,
+        signals: [{ ...signals[0], summary: reading }],
         projection,
       });
       const tail = next.request.messages.at(-1)?.content ?? "";
+      assert.doesNotMatch(tail, /exec_scan/);
       if (projected) {
         assert.equal(next.trace.projection?.applied, 1);
       }
       if (pinned) {
         assert.equal(next.request.messages[anchorIndex]?.content, anchor);
-        assert.equal(next.trace.cache?.cacheablePrefixTokens, previous.breakdown.total);
-        assert.match(tail, /\[execution:exec_scan\] \(cleared/);
+        assert.equal(next.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(previous, 1.25));
+        assert.match(tail, /\[signal:scan.notice\] \(cleared/);
+        assert.ok(tail.includes(reading));
       } else {
         assert.equal(next.request.messages[anchorIndex]?.id, "msg_assistant");
         assert.match(tail, /This is the runtime state snapshot/);
-        assert.doesNotMatch(tail, /exec_scan/);
+        assert.ok(next.request.messages.at(-2)?.content?.includes(reading));
       }
     });
   }
@@ -1323,9 +1366,12 @@ test("cross-Run retention prices the selected tool result when an execution clea
 test("an Epoch opened with empty history survives a temporary mid-Run budget fallback", async (t) => {
   const harness = await createHarness(undefined, []);
   t.after(harness.cleanup);
-  const focus = { stateSummary: "Original observation. ".repeat(24) };
-  const opening = await harness.build({ focus });
-  const anchor = opening.request.messages.at(-1)?.content;
+  const focus = { stateSummary: "Original focus" };
+  const signals = [{
+    id: "catalog", kind: "observation" as const, summary: "Original observation. ".repeat(24), createdAt: 1,
+  }];
+  const opening = await harness.build({ focus, signals });
+  const anchor = opening.request.messages[2]?.content;
   assert.match(anchor ?? "", /Original observation/);
   const run = { metadata: { runId: "run_1" } };
   await harness.manager.appendMessages(harness.session.id, [
@@ -1335,19 +1381,47 @@ test("an Epoch opened with empty history survives a temporary mid-Run budget fal
 
   const fallback = await harness.build({
     focus: { stateSummary: "Temporary change" },
+    signals,
     profile: {
       ...profile,
+      tailBudgetRatio: 0.75,
       budget: { ...profile.budget, maxInputTokens: opening.breakdown.total },
     },
   });
   assert.equal(fallback.request.messages[2]?.id, "first_reply");
+  assert.match(fallback.request.messages.at(-1)?.content ?? "", /Original observation/);
   assert.match(fallback.request.messages.at(-1)?.content ?? "", /Temporary change/);
-  const resumed = await harness.build({ focus });
+  const resumed = await harness.build({ focus, signals });
   assert.equal(resumed.request.messages[2]?.content, anchor, "the original anchor still precedes history");
-  assert.equal(resumed.request.messages.at(-1)?.id, "first_tool");
+  assert.equal(resumed.request.messages.at(-2)?.id, "first_tool");
 });
 
-test("a mid-Run history reset pins its merged tail on the next call and across Runs", async (t) => {
+test("an anchorable-only opening tail is counted when the next call pins it inside history", async (t) => {
+  const harness = await createHarness(undefined, [user()]);
+  t.after(harness.cleanup);
+  const input = {
+    tools: [tool],
+    trigger: { type: "user_input" as const, content: "go" },
+    signals: [{ id: "catalog", kind: "observation" as const, summary: "Available handles", createdAt: 1 }],
+  };
+  const first = await harness.build(input);
+  const anchor = first.request.messages.at(-1)!.content!;
+  assert.match(anchor, /Available handles/);
+  assert.equal(first.trace.cache?.segments.history.length, 1);
+  const owner = { metadata: { runId: "run_1" } };
+  await harness.manager.appendMessages(harness.session.id, [
+    assistantToolCall("step", "call", undefined, owner),
+    toolResultMessage("result", "call", undefined, owner),
+  ]);
+  const next = await harness.build({ ...input, focus: { stateSummary: "Current checklist" } });
+  assert.equal(next.request.messages[3]?.content, anchor);
+  assert.equal(next.request.messages[4]?.id, "step");
+  assert.equal(next.trace.cache?.previous?.firstDivergent, "history");
+  assert.equal(next.trace.cache?.previous?.firstDivergentHistoryIndex, 2);
+  assert.equal(next.trace.cache?.cacheablePrefixTokens, first.breakdown.total);
+});
+
+test("a mid-Run history reset pins its fresh anchor on the next call and across Runs", async (t) => {
   const cases = [
     { name: "history window trim", trim: true },
     { name: "retry after a history window trim", trim: true, retry: true },
@@ -1419,10 +1493,11 @@ test("a mid-Run history reset pins its merged tail on the next call and across R
         toolResultMessage(`tool_${step}`, `call_${step}`, undefined, run),
       ]);
 
-      const call1 = await build("Original state");
+      const signals = [{ id: "catalog", kind: "observation" as const, summary: "Original catalog", createdAt: 1 }];
+      const call1 = await build("Original state", { signals });
       await appendStep(1);
-      const call2 = await build("Original state");
-      assert.equal(call2.trace.cache?.cacheablePrefixTokens, call1.breakdown.total);
+      const call2 = await build("Original state", { signals });
+      assert.equal(call2.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(call1));
       await appendStep(2);
       if (!trim) {
         const active = await harness.manager.getActiveContext(harness.session.id);
@@ -1453,32 +1528,33 @@ test("a mid-Run history reset pins its merged tail on the next call and across R
       if (trim) {
         assert.deepEqual(call3.trace.unreadHistory, { fromSequence: 1, toSequence: 7 });
         assert.deepEqual(
-          call3.request.messages.slice(2, -1).map((message) => message.id),
+          call3.request.messages.slice(2, -2).map((message) => message.id),
           ["assistant_2", "tool_2"]
         );
       } else {
         assert.equal(call3.trace.activeContextVersion, 1);
         assert.equal(call3.request.messages[2]?.id, "old_1");
       }
-      const anchorIndex = call3.request.messages.length - 1;
+      const anchorIndex = call3.request.messages.length - 2;
       const anchorText = call3.request.messages[anchorIndex]?.content ?? "";
-      assert.match(anchorText, /This is the runtime state snapshot[\s\S]*New state/);
+      assert.match(call3.request.messages.at(-1)!.content!, /This is the runtime state snapshot[\s\S]*New state/);
+      assert.doesNotMatch(anchorText, /Original catalog|Discarded state|New state/);
       assert.match(anchorText, /Remembered observation/);
       assert.match(anchorText, /memory results are incomplete/);
       assert.ok(call3.documentRefs.some((ref) => ref.documentId === "doc_note"));
       await appendStep(3);
       const call4 = await build("New state");
       assert.equal(call4.request.messages[anchorIndex]?.content, anchorText);
-      const prefix = allSegmentHashes(call3);
+      const prefix = allSegmentHashes(call3).slice(0, -1);
       assert.deepEqual(allSegmentHashes(call4).slice(0, prefix.length), prefix);
-      assert.equal(call4.trace.cache?.cacheablePrefixTokens, call3.breakdown.total);
+      assert.equal(call4.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(call3));
 
       await harness.manager.appendMessages(harness.session.id, [
         { ...assistant("final_A"), ...run },
       ]);
       const nextRun = await build("New state", { runId: "run_B", turnId: "turn_B" });
       assert.equal(nextRun.request.messages[anchorIndex]?.content, anchorText);
-      assert.equal(nextRun.trace.cache?.cacheablePrefixTokens, call4.breakdown.total);
+      assert.equal(nextRun.trace.cache?.cacheablePrefixTokens, tokensBeforeTail(call4));
       assert.equal(nextRun.retrievalDiagnostics, undefined);
       assert.equal(searches, 1, "the retry and subsequent calls keep retrieval warm");
     });
@@ -1591,7 +1667,7 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     assert.equal(runA1.trace.retrievalSnapshotStatus, "fresh");
     assert.ok(runA1.selectedEntryIds.includes("memory:farm_notes"));
     assert.equal(runA1.documentRefs.some((r) => r.documentId === "doc_farm_notes"), true);
-    const epoch1AnchorText = runA1.request.messages.at(-1)?.content ?? "";
+    const epoch1AnchorText = runA1.request.messages.at(-2)?.content ?? "";
     assert.match(epoch1AnchorText, /Remembered sheep flock/);
 
     // Run A appends tool turn + final assistant text.
@@ -1644,8 +1720,8 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     assert.equal(runB1.request.messages[3]?.content, epoch1AnchorText);
     assert.equal(
       runB1.trace.cache?.cacheablePrefixTokens,
-      runA1.trace.cache?.totalTokens,
-      "Run B Call 1 reuses 100% of Run A Call 1 (including Epoch_1 anchor)"
+      tokensBeforeTail(runA1),
+      "Run B Call 1 reuses the complete prefix through the first Epoch anchor"
     );
     const runB1Delta = runB1.request.messages.at(-1)?.content ?? "";
     assert.match(runB1Delta, /-108,65,38/);
@@ -1683,12 +1759,9 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
       retrievalPlan: { sources: [] },
       tools: [tool],
     });
-    const runB1PrefixWithoutTail =
-      (runB1.trace.cache?.totalTokens ?? 0) -
-      estimator.estimateMessage(runB1.request.messages.at(-1)!);
     assert.equal(
       runB2.trace.cache?.cacheablePrefixTokens,
-      runB1PrefixWithoutTail,
+      tokensBeforeTail(runB1),
       "Run B Step 2 hits 100% of system + Epoch_1 + Run A history"
     );
 
@@ -1726,7 +1799,10 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     });
     assert.equal(memorySearchCalls, 2);
     assert.equal(runC1.request.messages[3]?.content, epoch1AnchorText);
-    assert.match(runC1.request.messages.at(-1)?.content ?? "", /next irrigate wheat plot/);
+    assert.match(
+      runC1.request.messages.at(-1)?.content ?? "",
+      /Runtime context \([\s\S]*state-snapshot[\s\S]*Retrieved context \([\s\S]*next irrigate wheat plot[\s\S]*Active focus \([\s\S]*\[state:summary\]/
+    );
 
     await base.manager.appendMessages(session.id, [
       {
@@ -1773,11 +1849,14 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     const runD1Joined = runD1Rotated.request.messages.map((m) => m.content ?? "").join("\n");
     assert.doesNotMatch(
       runD1Joined,
-      /Workspace ws_farm/,
+      /Workspace ws_farm|entity\.lure|Remembered sheep flock/,
       "a delta over 65% rotates the Epoch when the post-anchor history costs less than the anchor"
     );
     assert.match(runD1Joined, /next irrigate wheat plot/);
-    const epoch2AnchorText = runD1Rotated.request.messages.at(-1)?.content ?? "";
+    const epoch2Index = runD1Rotated.request.messages.length - 2;
+    const epoch2AnchorText = runD1Rotated.request.messages[epoch2Index]!.content!;
+    assert.match(epoch2AnchorText, /water\.collect/);
+    assert.doesNotMatch(epoch2AnchorText, /state:summary|state-snapshot|trigger:/);
 
     // Run D Step 2 pins the newly rotated Epoch_2 anchor!
     await base.manager.appendMessages(session.id, [
@@ -1812,10 +1891,10 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
     });
     assert.equal(
       runD2.trace.cache?.cacheablePrefixTokens,
-      runD1Rotated.trace.cache?.totalTokens,
+      tokensBeforeTail(runD1Rotated),
       "Step 2 after Epoch rotation reuses 100% of rotated Epoch_2 prefix"
     );
-    assert.ok(runD2.request.messages.some((m) => m.content === epoch2AnchorText));
+    assert.equal(runD2.request.messages[epoch2Index]?.content, epoch2AnchorText);
 
     // Switching to a different model/reasoning cache bucket rotates cleanly on Call 1 while keeping warm memory.
     const runE1DifferentModel = await engine.buildRequest({
@@ -1835,9 +1914,11 @@ test("Session Epoch Anchor preserves cross-Run prefixes and warm memories and ro
       runE1DifferentModel.request.messages.filter((m) =>
         (m.content ?? "").includes("<runtime_context>")
       ).length,
-      1,
-      "switching model bucket starts a fresh merged Epoch anchor instead of splitting across a cold model cache"
+      2,
+      "a new model bucket opens with its anchor and volatile tail after the selected history"
     );
+    assert.equal(runE1DifferentModel.request.messages.at(-2)?.content, epoch2AnchorText);
+    assert.equal(runE1DifferentModel.trace.cache?.previous?.firstDivergent, "model");
     assert.ok(runE1DifferentModel.selectedEntryIds.includes("memory:farm_notes"));
   } finally {
     await base.cleanup();

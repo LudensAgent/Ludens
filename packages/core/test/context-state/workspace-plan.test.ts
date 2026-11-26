@@ -677,8 +677,7 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
   const suspendedMining = await store.get("ses_switch_test", miningStage.workspaceId);
   assert.equal(suspendedMining?.lifecycle, "suspended");
 
-  // 3. Rebalanced overview puts active farm stage FIRST, shows Stage scope, suspended stage list, commitment/switch facts,
-  //    and collapses main-quest project into a single bottom background line (no milestone expansion pulling attention away).
+  // 3. A one-line background project header precedes the active stage, its scope, and the switch facts.
   const suspendedStages = await resolveSuspendedStages(
     store,
     "ses_switch_test",
@@ -697,9 +696,9 @@ test("stage switching enforces commitment gate, 3-suspended-stage cap, atomic pr
       switchWindowRuns: 20,
     }
   );
-  const wsIndex = overview.indexOf(`Workspace ${farmActive.workspaceId}`);
-  const projectIndex = overview.indexOf(`Long-horizon project (background) ${project.workspaceId}`);
-  assert.ok(wsIndex >= 0 && projectIndex > wsIndex, "active stage must appear before background project");
+  const [projectLine, stageLine] = overview.split("\n");
+  assert.ok(projectLine?.startsWith(`Long-horizon project (background) ${project.workspaceId} `));
+  assert.ok(stageLine?.startsWith(`Workspace ${farmActive.workspaceId} `));
   assert.match(overview, /Stage scope: mode=prerequisite \| exit when: 12 wheat planted and 16 food items stored \| resume after exit:/);
   assert.match(overview, /Commitment fact: active stage has run 1 run\(s\) with 0 completed steps/);
   assert.match(overview, /Goal switching fact: 2 unfinished stage switch\(es\) in the last 20 run\(s\)/);
