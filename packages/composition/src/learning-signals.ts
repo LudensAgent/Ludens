@@ -212,19 +212,23 @@ function compareReadyOpportunities(
 
 function selectDiversePassiveBatch(
   sorted: readonly LearningOpportunity[],
-  batchMax: number
+  batchMax: number,
+  noisyAllowanceRemaining: number,
+  requestedLimit = batchMax
 ): LearningOpportunity[] {
-  if (sorted.length <= batchMax) {
+  const limit = Math.min(requestedLimit, batchMax);
+  if (sorted.length <= limit) {
     return [...sorted];
   }
+  const diversifyNoisySkills = sorted.length > batchMax;
   const selected: LearningOpportunity[] = [];
   const deferred: LearningOpportunity[] = [];
   const noisySkillSeen = new Set<string>();
   for (const opportunity of sorted) {
-    if (selected.length >= batchMax) {
+    if (selected.length >= limit) {
       break;
     }
-    if (KIND_PRIORITY[opportunity.kind] === NOISY_ALARM_TIER) {
+    if (diversifyNoisySkills && KIND_PRIORITY[opportunity.kind] === NOISY_ALARM_TIER) {
       const skillKey = primarySkillKey(opportunity);
       if (skillKey !== null && noisySkillSeen.has(skillKey)) {
         deferred.push(opportunity);
@@ -237,10 +241,36 @@ function selectDiversePassiveBatch(
     selected.push(opportunity);
   }
   for (const opportunity of deferred) {
-    if (selected.length >= batchMax) {
+    if (selected.length >= limit) {
       break;
     }
     selected.push(opportunity);
+  }
+  // A long backlog of success sequences can otherwise hide chronic failures indefinitely.
+  if (
+    limit < 4 ||
+    noisyAllowanceRemaining <= 0 ||
+    selected.some(({ kind }) => KIND_PRIORITY[kind] === NOISY_ALARM_TIER)
+  ) {
+    return selected;
+  }
+  const sequences = selected.filter(({ kind }) => kind === "repeated_success_sequence");
+  if (sequences.length >= 3) {
+    const [chronicFailure] = sorted
+      .filter(({ kind, occurrences }) =>
+        kind === "skill_underperforming" || (kind === "recurring_failure" && occurrences >= 3)
+      )
+      .sort((left, right) =>
+        Number(left.deliveryCount > 0) - Number(right.deliveryCount > 0) ||
+        Number(left.kind === "recurring_failure") - Number(right.kind === "recurring_failure") ||
+        right.occurrences - left.occurrences ||
+        left.firstSeenAt.localeCompare(right.firstSeenAt) ||
+        left.opportunityId.localeCompare(right.opportunityId)
+      );
+    if (chronicFailure !== undefined) {
+      const lastSequence = sequences.at(-1)!;
+      selected[selected.indexOf(lastSequence)] = chronicFailure;
+    }
   }
   return selected;
 }
@@ -947,6 +977,7 @@ export function createLearningSignalHub(
     ...DEFAULT_LEARNING_HUB_LIMITS,
     ...(options.limits ?? {}),
   };
+  const maxNoisyPerHour = Math.min(6, Math.floor(limits.quotaPerHour / 2));
   const detectorRegistrations: {
     readonly id: string;
     readonly create: (sessionKey: string) => LearningDetector;
@@ -1339,7 +1370,7 @@ export function createLearningSignalHub(
     return true;
   };
 
-  const collect = (
+  const collectReady = (
     state: SessionState,
     onlineAt: number,
     wallAt: number,
@@ -1357,24 +1388,17 @@ export function createLearningSignalHub(
     const sequences = byDelivery.filter(entry => entry.kind === "repeated_success_sequence")
       .sort((left, right) => compareReadyOpportunities(left, right, true));
     let sequenceIndex = 0;
-    const ready = byDelivery.map(entry =>
+    return byDelivery.map(entry =>
       entry.kind === "repeated_success_sequence" ? sequences[sequenceIndex++]! : entry
     );
-    if (mode === "wakeup") {
-      return ready;
-    }
-    if (ready.length >= limits.batchMax) {
-      return selectDiversePassiveBatch(ready, limits.batchMax);
-    }
-    const firstReady = ready[0];
-    if (firstReady === undefined) {
-      return [];
-    }
-    const pendingSince = Math.min(
-      ...ready.map((opportunity) => opportunity.pendingSinceOnlineMs)
-    );
-    return onlineAt - pendingSince >= limits.batchWindowMs ? ready : [];
   };
+
+  const passiveWindowClosed = (
+    opportunities: readonly LearningOpportunity[],
+    onlineAt: number
+  ): boolean =>
+    opportunities.length < limits.batchMax &&
+    !opportunities.some(opportunity => onlineAt - opportunity.pendingSinceOnlineMs >= limits.batchWindowMs);
 
   const youngSkillGuard = async (
     opportunity: LearningOpportunity
@@ -1400,28 +1424,37 @@ export function createLearningSignalHub(
 
   const deliver = async (
     state: SessionState,
-    candidates: readonly LearningOpportunity[],
     onlineAt: number,
+    wallAt: number,
     mode: "passive" | "wakeup",
-    limit = candidates.length
+    limit?: number
   ): Promise<readonly LearningDeliverable[]> => {
-    if (candidates.length === 0) {
+    const ready = collectReady(state, onlineAt, wallAt, mode);
+    if (ready.length === 0 || (mode === "passive" && passiveWindowClosed(ready, onlineAt))) {
       return [];
     }
-    const deliverable: LearningDeliverable[] = [];
-    // Evaluate every guard before marking any opportunity delivered, so a
-    // failing injected lookup cannot lose an earlier deliverable.
-    const eligible: LearningOpportunity[] = [];
-    for (const candidate of candidates.slice(0, limit)) {
+    // Evaluate every guard before mutating state or selecting reserved batch slots,
+    // so young skills neither starve mature chronic failures nor shrink batch size,
+    // and a failing injected lookup cannot lose an earlier deliverable.
+    const guardedReady: LearningOpportunity[] = [];
+    for (const candidate of ready) {
       if (await youngSkillGuard(candidate)) {
-        eligible.push(candidate);
+        guardedReady.push(candidate);
       }
     }
+    if (guardedReady.length === 0 || (mode === "passive" && passiveWindowClosed(guardedReady, onlineAt))) {
+      return [];
+    }
     let remaining = limits.quotaPerHour - pruneDeliveries(state, onlineAt);
-    for (const candidate of eligible) {
+    const noisyAllowanceRemaining = Math.max(0, maxNoisyPerHour - state.noisyDeliveries.length);
+    const candidates = mode === "wakeup"
+      ? (limit === undefined ? guardedReady : guardedReady.slice(0, limit))
+      : selectDiversePassiveBatch(guardedReady, limits.batchMax, noisyAllowanceRemaining, limit);
+    const deliverable: LearningDeliverable[] = [];
+    for (const candidate of candidates) {
       const quotaExempt = candidate.severity === "severe";
       const noisyBudgetSpent = KIND_PRIORITY[candidate.kind] === NOISY_ALARM_TIER &&
-        state.noisyDeliveries.length >= Math.min(6, Math.floor(limits.quotaPerHour / 2));
+        state.noisyDeliveries.length >= maxNoisyPerHour;
       if (!quotaExempt && (remaining <= 0 || noisyBudgetSpent)) {
         continue;
       }
@@ -1621,13 +1654,7 @@ export function createLearningSignalHub(
           // an observation the Agent never made.
           return [];
         }
-        const delivered = await deliver(
-          state,
-          collect(state, onlineAt, wallAt, "passive"),
-          onlineAt,
-          "passive",
-          limit
-        );
+        const delivered = await deliver(state, onlineAt, wallAt, "passive", limit);
         if (state.dirty) {
           await save(sessionKey, state);
         }
@@ -1643,12 +1670,7 @@ export function createLearningSignalHub(
         if (!state.online) {
           return [];
         }
-        const delivered = await deliver(
-          state,
-          collect(state, onlineAt, wallAt, "wakeup"),
-          onlineAt,
-          "wakeup"
-        );
+        const delivered = await deliver(state, onlineAt, wallAt, "wakeup");
         if (state.dirty) {
           await save(sessionKey, state);
         }

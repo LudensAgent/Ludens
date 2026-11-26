@@ -15,6 +15,7 @@ import {
   type LearningHubLimits,
   type LearningHubSnapshot,
   type LearningSignal,
+  type LearningSignalHubOptions,
   type LearningSignalKind,
   type LearningSeverity,
 } from "@ludens/composition/learning-signals";
@@ -68,6 +69,23 @@ function limits(overrides: Partial<LearningHubLimits> = {}): Partial<LearningHub
     batchWindowMs: 0,
     ...overrides,
   };
+}
+
+function passiveBatchHub(options: LearningSignalHubOptions = {}) {
+  let nextId = 0;
+  const hub = createLearningSignalHub({
+    clock: () => START,
+    generateId: () => String(++nextId).padStart(3, "0"),
+    ...options,
+  });
+  hub.registerDetector(emittingDetector("batch", data => data as readonly LearningSignal[]));
+  return hub;
+}
+
+function successSequences(count: number, at = START) {
+  return Array.from({ length: count }, (_, index) =>
+    signal({ key: `workflow-${index}`, kind: "repeated_success_sequence", at })
+  );
 }
 
 async function expectCode(
@@ -2583,6 +2601,172 @@ describe("learning signal hub", () => {
       true,
       "all four fresh Tier-2 items must beat the re-delivered beta item"
     );
+  });
+
+  it("delivers chronic failures across consecutive batches of success sequences", async () => {
+    const hub = passiveBatchHub();
+    const underperforming = signal({
+      key: "underperforming:entity.engage", kind: "skill_underperforming", at: START,
+      facts: { trials: 40, failures: 40, successRate: 0 },
+    });
+    const recurring = signal({
+      key: "recurring:entity.engage:target_not_observed", kind: "recurring_failure", at: START,
+    });
+    await hub.observe("chronic", fact(START, [
+      ...successSequences(12), ...Array.from({ length: 24 }, () => recurring), underperforming,
+    ]));
+
+    const first = await hub.drainPassive("chronic", START, 4);
+    assert.deepEqual(first.map(({ opportunity }) => opportunity.key), [
+      "workflow-0", "workflow-1", "workflow-2", underperforming.key,
+    ]);
+
+    await hub.observe("chronic", fact(START, [underperforming]));
+    const second = await hub.drainPassive("chronic", START + 20 * MINUTE, 4);
+    assert.deepEqual(second.map(({ opportunity }) => opportunity.key), [
+      "workflow-3", "workflow-4", "workflow-5", recurring.key,
+    ]);
+    assert.equal(second[3]!.opportunity.occurrences, 24);
+    assert.equal(second[3]!.opportunity.deliveryCount, 1);
+  });
+
+  it("fills passive batches with workflows while the noisy allowance is spent and reserves a slot when it renews", async () => {
+    const hub = passiveBatchHub({ limits: { batchWindowMs: 0 } });
+    for (let index = 0; index < 6; index++) {
+      const alarm = signal({ key: `revert-${index}`, kind: "effect_reverted", at: START });
+      await hub.observe("allowance", fact(START, [alarm]));
+      const delivered = await hub.drainPassive("allowance", START, 1);
+      assert.deepEqual(delivered.map(({ opportunity }) => opportunity.key), [alarm.key]);
+    }
+    const failure = signal({
+      key: "underperforming:move.retreat", kind: "skill_underperforming", at: START,
+    });
+    await hub.observe("allowance", fact(START, [...successSequences(8), failure]));
+    const hour = START + 60 * MINUTE;
+    for (const [at, expected] of [
+      [hour - 1, ["workflow-0", "workflow-1", "workflow-2", "workflow-3"]],
+      [hour, ["workflow-4", "workflow-5", "workflow-6", failure.key]],
+    ] as const) {
+      const batch = await hub.drainPassive("allowance", at, 4);
+      assert.deepEqual(batch.map(({ opportunity }) => opportunity.key), expected, `drain at ${at}`);
+    }
+  });
+
+  it("keeps transient alarms behind workflows until a recurring failure reaches three occurrences", async () => {
+    const hub = passiveBatchHub();
+    const recurring = signal({ key: "recurring:brief", kind: "recurring_failure", at: START });
+    await hub.observe("transient", fact(START, [
+      ...successSequences(8),
+      signal({ key: "revert", kind: "effect_reverted", at: START }),
+      signal({ key: "thrash", kind: "skill_thrash", at: START }),
+      recurring, recurring,
+    ]));
+    const first = await hub.drainPassive("transient", START, 4);
+    assert.deepEqual(first.map(({ opportunity }) => opportunity.key), [
+      "workflow-0", "workflow-1", "workflow-2", "workflow-3",
+    ]);
+
+    await hub.observe("transient", fact(START, [recurring]));
+    const second = await hub.drainPassive("transient", START, 4);
+    assert.deepEqual(second.map(({ opportunity }) => opportunity.key), [
+      "workflow-4", "workflow-5", "workflow-6", recurring.key,
+    ]);
+    assert.equal(second[3]!.opportunity.occurrences, 3);
+  });
+
+  it("replaces only the last workflow in a requested batch with at least four slots and three workflows", async () => {
+    for (const [batchMax, limit, workflowCount, expected] of [
+      [4, 3, 3, ["workflow-0", "workflow-1", "workflow-2"]],
+      [4, 4, 2, ["workflow-0", "workflow-1", "flag-0", "flag-1"]],
+      [4, 4, 3, ["workflow-0", "workflow-1", "failure", "flag-0"]],
+      [6, 4, 6, ["workflow-0", "workflow-1", "workflow-2", "failure"]],
+    ] as const) {
+      const hub = passiveBatchHub({ limits: { batchMax } });
+      await hub.observe("size", fact(START, [
+        signal({ key: "flag-0", kind: "agent_flagged", at: START }),
+        signal({ key: "flag-1", kind: "agent_flagged", at: START }),
+        signal({ key: "failure", kind: "skill_underperforming", at: START }),
+      ]));
+      await hub.observe("size", fact(START + 1, successSequences(workflowCount, START + 1)));
+      const batch = await hub.drainPassive("size", START + 1, limit);
+      assert.deepEqual(
+        batch.map(({ opportunity }) => opportunity.key),
+        expected,
+        `batchMax=${batchMax}, limit=${limit}, workflows=${workflowCount}`
+      );
+    }
+    const hub = passiveBatchHub();
+    await expectCode(() => hub.drainPassive("size", START, 0), "invalid_input");
+  });
+
+  it("ranks only the reserved failure by occurrences, first observation, and opportunity ID", async () => {
+    const alarmIds = ["a", "z", "m", "b"];
+    let nextWorkflow = 0;
+    const hub = passiveBatchHub({
+      generateId: () => alarmIds.shift() ?? `sequence-${nextWorkflow++}`,
+    });
+    for (const [at, keys] of [
+      [START, ["fewer", "older-high-id", "older-low-id", "older-low-id"]],
+      [START + 1, ["newer", "newer", "older-high-id"]],
+    ] as const) {
+      const failures = keys.map(key => signal({ key, kind: "skill_underperforming", at }));
+      await hub.observe("rank", fact(at, failures));
+    }
+    const at = START + 2;
+    await hub.observe("rank", fact(at, successSequences(6, at)));
+    for (const expected of [
+      ["workflow-0", "workflow-1", "workflow-2", "older-low-id"],
+      ["workflow-3", "workflow-4", "workflow-5", "newer"],
+    ]) {
+      const batch = await hub.drainPassive("rank", at, 4);
+      assert.deepEqual(batch.map(({ opportunity }) => opportunity.key), expected);
+    }
+  });
+
+  it("does not let guarded young skill failures starve mature chronic failures or shrink workflow batches", async () => {
+    const youngSkill = { namespace: "mc", skillId: "mining.young_derived", version: "1.0.0", contentHash: "h1" };
+    const matureSkill = { namespace: "mc", skillId: "entity.engage", version: "1.0.0", contentHash: "h2" };
+    const hub = passiveBatchHub({
+      youngSkillUsageThreshold: 5,
+      skillUsage: async (ref) => (ref.skillId === "mining.young_derived" ? 1 : 20),
+    });
+    const youngUnderperforming = {
+      ...signal({ key: "underperforming:mining.young_derived", kind: "skill_underperforming", at: START }),
+      relatedSkills: [youngSkill],
+    };
+    const youngBriefFailure = {
+      ...signal({ key: "recurring:mining.young_derived:err", kind: "recurring_failure", at: START }),
+      relatedSkills: [youngSkill],
+    };
+    const matureChronic = {
+      ...signal({ key: "recurring:entity.engage:target_not_observed", kind: "recurring_failure", at: START + 1 }),
+      relatedSkills: [matureSkill],
+    };
+    await hub.observe("young-guard", fact(START, [
+      youngUnderperforming, youngUnderperforming, youngBriefFailure,
+    ]));
+    await hub.observe("young-guard", fact(START + 1, [
+      ...successSequences(7, START + 1), matureChronic, matureChronic, matureChronic,
+    ]));
+
+    const first = await hub.drainPassive("young-guard", START + 1, 4);
+    assert.deepEqual(first.map(({ opportunity }) => opportunity.key), [
+      "workflow-0", "workflow-1", "workflow-2", matureChronic.key,
+    ]);
+    const second = await hub.drainPassive("young-guard", START + 1, 4);
+    assert.deepEqual(second.map(({ opportunity }) => opportunity.key), [
+      "workflow-3", "workflow-4", "workflow-5", "workflow-6",
+    ]);
+
+    await hub.observe("young-guard", fact(START + 2, [
+      signal({ key: "workflow-7", kind: "repeated_success_sequence", at: START + 2 }),
+      signal({ key: "workflow-8", kind: "repeated_success_sequence", at: START + 2 }),
+    ]));
+    assert.deepEqual(await hub.drainPassive("young-guard", START + 2, 4), []);
+    const third = await hub.drainPassive("young-guard", START + 2 + 3 * MINUTE, 4);
+    assert.deepEqual(third.map(({ opportunity }) => opportunity.key), [
+      "workflow-7", "workflow-8",
+    ]);
   });
 
   it("caps noisy alarms at 6 per online hour under default quotaPerHour=24 while preserving 18 slots for workflow learning", async () => {
