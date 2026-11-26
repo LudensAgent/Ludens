@@ -1,21 +1,29 @@
 /**
  * Agent-facing learning tools and delivery helpers (F3a-T4).
  *
- * Tools only list or change opportunity state. Delivery carries facts only:
- * passive opportunities become ContextSignals for the next Run tail; severe
- * or escalated opportunities become composition-owned P5 events. Neither path
- * executes a Skill, writes the Registry, or chooses a goal.
+ * Passive opportunities feed background triage or the next Run tail. Severe
+ * or escalated opportunities become composition-owned P5 events.
  */
 
+import { randomUUID } from "node:crypto";
 import type { ContextSignal } from "@ludens/core/context";
 import type {
   GameEventNormalizer,
   GameEventSource,
   GameSignal,
 } from "@ludens/core/events";
-import type { SessionId } from "@ludens/core/protocol";
+import type {
+  MindMessage,
+  ReasoningRequest,
+  SessionId,
+} from "@ludens/core/protocol";
+import type { ModelProvider } from "@ludens/core/providers";
 import type { SkillAuthorJobRecord } from "@ludens/core/skill-management";
-import type { RegisteredTool } from "@ludens/core/tools";
+import {
+  createToolDispatcher,
+  createToolRegistry,
+  type RegisteredTool,
+} from "@ludens/core/tools";
 import type { ToolPackageInput } from "@ludens/core/tool-packages";
 import type {
   EvidenceRef,
@@ -389,13 +397,12 @@ export function learningContextSignals(
         `${opportunity.severity}, occurrences=${opportunity.occurrences}`,
         ...facts,
         ...skills,
-        ...evidence.slice(0, 3),
         opportunity.kind === "repeated_success_sequence"
           ? "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
           : "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set",
       ].join(" | "),
       opportunity,
-      references: evidence,
+      references: evidence.slice(0, 3),
       createdAt: clock(),
     };
   });
@@ -409,6 +416,233 @@ export function learningContextSignals(
     });
   }
   return signals;
+}
+
+export interface LearningTriageSubagentOptions {
+  readonly model: ModelProvider;
+  readonly modelName: string;
+  readonly reasoning?: ReasoningRequest;
+  readonly sessionId: SessionId;
+  readonly learningOpportunitiesTool: RegisteredTool;
+  readonly skillAuthorTool: RegisteredTool;
+  readonly capabilityListTool: RegisteredTool;
+  readonly hasActiveAuthorJob: () => boolean;
+  readonly clock?: () => number;
+  readonly cooldownMs?: number;
+  readonly maxModelCalls?: number;
+  readonly onError?: (error: unknown) => void;
+  readonly onRunFinished?: (result: {
+    readonly status: "completed" | "failed" | "aborted";
+    readonly modelCalls: number;
+    readonly toolCalls: number;
+    readonly opportunityIds: readonly string[];
+  }) => void;
+}
+
+export interface LearningTriageSubagent {
+  canTrigger(): boolean;
+  trigger(opportunities: readonly LearningOpportunity[]): boolean;
+  isRunning(): boolean;
+  dispose(): Promise<void>;
+}
+
+export function createLearningTriageSubagent(
+  options: LearningTriageSubagentOptions
+): LearningTriageSubagent {
+  const clock = options.clock ?? Date.now;
+  const cooldownMs = options.cooldownMs ?? 10 * 60_000;
+  const maxModelCalls = options.maxModelCalls ?? 4;
+  let disposed = false;
+  let controller: AbortController | undefined;
+  let worker: Promise<void> | undefined;
+  let lastCompletedAt: number | null = null;
+  const canTrigger = (): boolean =>
+    !disposed &&
+    controller === undefined &&
+    (lastCompletedAt === null || clock() - lastCompletedAt >= cooldownMs) &&
+    !options.hasActiveAuthorJob();
+
+  return {
+    canTrigger,
+    trigger(opportunities) {
+      if (!canTrigger() || opportunities.length === 0) {
+        return false;
+      }
+      const active = new AbortController();
+      controller = active;
+      const opportunityIds = opportunities.map((item) => item.opportunityId);
+      const data = opportunities.map(opportunityView);
+      worker = Promise.resolve().then(async () => {
+        let status: "completed" | "failed" | "aborted" = "completed";
+        let modelCalls = 0;
+        let toolCalls = 0;
+        try {
+          const runId = `run_triage_${randomUUID()}`;
+          const registry = createToolRegistry();
+          const learning = options.learningOpportunitiesTool;
+          const capability = options.capabilityListTool;
+          const author = options.skillAuthorTool;
+          let searchedCapabilities = false;
+          let authorStartInvoked = false;
+          registry.register({
+            ...learning,
+            async handler(args, context) {
+              if (args.op !== "read" && args.op !== "snooze" && args.op !== "dismiss") {
+                return failed("Triage can only read, snooze, or dismiss learning opportunities.");
+              }
+              if (
+                typeof args.opportunityId !== "string" ||
+                !opportunityIds.includes(args.opportunityId)
+              ) {
+                return failed("Triage can only review opportunities provided in this run.");
+              }
+              return learning.handler(args, context);
+            },
+          });
+          registry.register({
+            ...capability,
+            async handler(args, context) {
+              const result = await capability.handler(args, context);
+              searchedCapabilities ||= result.status === "completed";
+              return result;
+            },
+          });
+          registry.register({
+            ...author,
+            async handler(args, context) {
+              if (args.operation !== undefined && args.operation !== "start") {
+                return failed("Triage can only start an authoring job.");
+              }
+              if (authorStartInvoked) {
+                return failed("This triage run already invoked its one authoring job start.");
+              }
+              if (args.mode !== "derive" && args.mode !== "revise" && args.mode !== "merge") {
+                return failed("Triage can only derive, revise, or merge skills.");
+              }
+              if (!searchedCapabilities) {
+                return failed("Check existing skills via capability__list before starting an authoring job.");
+              }
+              if (options.hasActiveAuthorJob()) {
+                return failed("A skill authoring job is already active.");
+              }
+              authorStartInvoked = true;
+              return author.handler(args, context);
+            },
+          });
+          const dispatcher = createToolDispatcher({
+            registry,
+            accessPolicy: {
+              async check({ tool }) {
+                return tool.permissions.length === 0
+                  ? { allowed: true }
+                  : {
+                      allowed: false,
+                      code: "permission_denied",
+                      reason: "Triage has no additional tool permissions.",
+                    };
+              },
+            },
+          });
+          const tools = registry.definitions({ order: "registration" });
+          const messages: MindMessage[] = [];
+          const append = (message: Omit<MindMessage, "id" | "createdAt">) => {
+            messages.push({
+              ...message,
+              id: `msg_${runId}_${messages.length}`,
+              createdAt: clock(),
+            });
+          };
+          append({
+            role: "system",
+            content: [
+              "You triage learning asynchronously in the background. Your only tools are learning__opportunities, capability__list, and skill__author. You cannot execute game actions or alter the main Agent's goals or workspace.",
+              "Review the supplied opportunities as facts. Dismiss transient or obsolete noise with learning__opportunities({ op: 'dismiss', opportunityId, reason }). Snooze items that need more evidence with learning__opportunities({ op: 'snooze', opportunityId, until: ISO timestamp }).",
+              "For a reusable multi-step procedure or a recurring failure with a clear workaround, check capability__list for existing base or derived skills first. If coverage is missing, you may start one background job via skill__author({ mode: 'derive' | 'revise' | 'merge', intent, targetSkills?, desiredSkillId? }). After starting it, snooze the opportunity for about 10 minutes. Validated candidates notify the main Agent automatically.",
+              `Finish within ${maxModelCalls} model turns.`,
+            ].join("\n"),
+          });
+          append({
+            role: "user",
+            content: JSON.stringify({ now: new Date(clock()).toISOString(), opportunities: data }),
+          });
+          while (modelCalls < maxModelCalls) {
+            active.signal.throwIfAborted();
+            const signal = AbortSignal.any([active.signal, AbortSignal.timeout(90_000)]);
+            modelCalls += 1;
+            let onAbort: (() => void) | undefined;
+            const interrupted = new Promise<never>((_, reject) => {
+              onAbort = () => reject(signal.reason);
+              signal.addEventListener("abort", onAbort, { once: true });
+            });
+            const response = await Promise.race([
+              interrupted,
+              Promise.resolve().then(() => {
+                signal.throwIfAborted();
+                return options.model.generate(
+                  {
+                    requestId: `mcall_${runId}_${modelCalls}`,
+                    model: options.modelName,
+                    messages: [...messages],
+                    tools,
+                    maxOutputTokens: 2_048,
+                    ...(options.reasoning === undefined ? {} : { reasoning: options.reasoning }),
+                    metadata: { subagent: "learning_triage", sessionId: options.sessionId },
+                  },
+                  signal
+                );
+              }),
+            ]).finally(() => {
+              if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+            });
+            active.signal.throwIfAborted();
+            if (response.finishReason === "error") {
+              throw new Error("Learning triage model returned an error.");
+            }
+            const calls = response.toolCalls ?? [];
+            if (calls.length === 0) break;
+            append({
+              role: "assistant",
+              content: response.content ?? "",
+              ...(response.reasoningContent === undefined ? {} : { reasoningContent: response.reasoningContent }),
+              toolCalls: calls,
+            });
+            const results = await dispatcher.dispatch(calls, {
+              sessionId: options.sessionId,
+              runId,
+              turnId: `turn_${runId}_${modelCalls}`,
+              signal: active.signal,
+            });
+            active.signal.throwIfAborted();
+            toolCalls += results.length;
+            for (const result of results) {
+              append({
+                role: "tool",
+                toolCallId: result.callId,
+                content: result.content,
+                metadata: { toolResultStatus: result.status },
+              });
+            }
+          }
+        } catch (error) {
+          status = active.signal.aborted ? "aborted" : "failed";
+          if (status === "failed") options.onError?.(error);
+        } finally {
+          lastCompletedAt = clock();
+          controller = undefined;
+          options.onRunFinished?.({ status, modelCalls, toolCalls, opportunityIds });
+        }
+      }).catch(() => {
+        // Observer failures must not escape a detached worker.
+      });
+      return true;
+    },
+    isRunning: () => controller !== undefined,
+    async dispose() {
+      disposed = true;
+      controller?.abort();
+      await worker;
+    },
+  };
 }
 
 export interface LearningEventSource {
