@@ -252,11 +252,26 @@ describe("learning tools and delivery", () => {
     await seqHub.observe("session-seq", { source: "session", at: START, data: null });
     const seqDelivered = await seqHub.drainPassive("session-seq", START, 1);
     const [seqSignal] = learningContextSignals(seqDelivered, () => START);
-    assert.match(
-      seqSignal!.summary,
-      /Options: inspect \(learning__opportunities read\) \/ skill__sequence \/ skill__author \/ skill__manage/
+    assert.equal(
+      seqSignal!.summary.split(" | ").at(-1),
+      "Options: inspect (learning__opportunities read) / skill__sequence / skill__author / skill__manage"
     );
     assertFactOnly(seqSignal!.summary);
+
+    const [example] = delivered;
+    for (const kind of [
+      "setback", "recurring_failure", "skill_thrash", "skill_underperforming",
+      "effect_reverted", "agent_flagged",
+    ] as const) {
+      const [signal] = learningContextSignals([
+        { ...example!, opportunity: { ...example!.opportunity, kind } },
+      ], () => START);
+      assert.equal(
+        signal!.summary.split(" | ").at(-1),
+        "Options: inspect (learning__opportunities read) / skill__author / skill__manage / reflex__set",
+        kind
+      );
+    }
   });
 
   it("limits one passive drain without consuming the remainder", async () => {
@@ -389,6 +404,53 @@ describe("learning tools and delivery", () => {
       evidenceRefs: [{ type: "event", eventId: "e" }],
     });
     assert.equal(result.status, "completed");
+  });
+
+  it("reports incomplete authoring outcomes and preserves the job evidence", async () => {
+    const source = createLearningEventSource({ gameId: "gridworld", clock: () => START });
+    const raw: unknown[] = [];
+    const unsubscribe = await source.source.subscribe((value) => { raw.push(value); });
+    const normalizer = source.normalizerFor("ses_1");
+    const validated = {
+      candidateRef: {
+        namespace: "gridworld", skillId: "navigation.batch", version: "1.0.0",
+        contentHash: "sha256:candidate",
+      },
+      validationStatus: "passed",
+      inputHint: "navigation.batch(destination)",
+    };
+    const cases = [
+      { status: "failed", errorCode: "cannot_complete", errorMessage: "Invalid syntax" },
+      { status: "cancelled", errorCode: "cancelled", errorMessage: "Cancelled by agent" },
+      { status: "failed", ...validated, errorCode: "timeout", errorMessage: "Handoff timed out" },
+      { status: "completed", ...validated, trialSuggestion: "Trial the candidate" },
+    ] as const;
+    for (const [index, fields] of cases.entries()) {
+      const summary = { jobId: `job-${index}`, mode: "derive" as const, summary: "Authoring result", ...fields };
+      assert.equal(source.emitSkillAuthorResult({
+        ...summary,
+        sessionId: "ses_1",
+        intent: "Compose navigation actions",
+        targetSkills: [],
+        stage: "finished",
+        createdAt: START,
+        updatedAt: START,
+        modelCalls: 1,
+        toolCalls: 1,
+      }), true, summary.jobId);
+      const signal = normalizer.normalize(raw[index]);
+      assert.ok(signal !== null && !Array.isArray(signal), summary.jobId);
+      const { outcomeFact, ...jobFields } = JSON.parse(signal.summary);
+      assert.deepEqual(jobFields, summary, summary.jobId);
+      if (fields.status === "completed") {
+        assert.equal(outcomeFact, undefined);
+      } else {
+        assert.match(outcomeFact ?? "", /No validated candidate was delivered as a completed result/, summary.jobId);
+        assert.match(outcomeFact, /insufficient evidence to mark a related learning opportunity addressed/, summary.jobId);
+        assert.match(outcomeFact, /retry skill__author/, summary.jobId);
+      }
+    }
+    unsubscribe();
   });
 
   it("publishes a learning tool package", () => {

@@ -344,6 +344,27 @@ describe("createCompositionPrompts", () => {
     assert.equal(deliberate, "");
     assert.equal(fast, deliberate, "runtimeInstructions stays mode-invariant for prefix caching");
   });
+
+  it("keeps game-agnostic trade-off and standing-response guidance stable across modes", () => {
+    const prompts = createCompositionPrompts();
+    const fast = prompts.systemPrompt({
+      profile: { mode: "fast" },
+    } as ContextPromptInput);
+    const deliberate = prompts.systemPrompt({
+      profile: { mode: "deliberate" },
+    } as ContextPromptInput);
+    assert.equal(fast, deliberate);
+    assert.doesNotMatch(fast, /\b(?:minecraft|pickaxe|iron|shield|zombie|furnace)\b/i);
+    assert.match(
+      fast,
+      /^Evidence rules:\n- Distinguish request acceptance, execution start, execution completion, observed state change, and goal completion\.\n- A successful function return does not prove that the intended outcome happened\.\n- Separate external knowledge, direct observation, your own inference, and learned skills\.\n/
+    );
+    const [evidence, output] = fast.split("\n\nOutput rules:\n");
+    assert.match(evidence, /stale or prior-session observations.*unverified estimates until re-observed.*weigh verification cost/);
+    assert.match(output, /scarce or low-durability gear.*weigh consumption, replacement scarcity, and available lower-cost alternatives.*consult cognitive analysis tools when visible/);
+    assert.match(output, /standing-response \(reflex\) tools are visible, you may register bounded event-triggered standing orders.*cannot wait for a model turn; whether to set or clear reflexes is always your choice/);
+    assert.ok(fast.endsWith(autonomyClosing));
+  });
 });
 
 describe("event sources", () => {
