@@ -157,6 +157,7 @@ import {
 } from "@ludens/core/runtime";
 import {
   createDefaultModePolicy,
+  type DefaultModePolicyOptions,
   type ModeChangeRecord,
   type ModePolicy,
 } from "@ludens/core/reasoning";
@@ -469,10 +470,25 @@ function emitLearningWakeups(
   }
 }
 
+/**
+ * Default consecutive failure threshold before a session's learning-aware mode
+ * policy escalates from `fast` to `deliberate` mode. Raised above core's
+ * baseline of 3 so routine short execution failure streaks do not repeatedly
+ * toggle reasoning mode and invalidate the model KV cache.
+ */
+export const DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD = 6;
+
 export function createLearningAwareModePolicy(
-  pendingDeliberatePrefixes: Set<string>
+  pendingDeliberatePrefixes: Set<string>,
+  policyOptions?: DefaultModePolicyOptions
 ): ModePolicy {
-  const base = createDefaultModePolicy();
+  const base = createDefaultModePolicy({
+    ...policyOptions,
+    failureThreshold:
+      policyOptions?.failureThreshold === undefined
+        ? DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD
+        : policyOptions.failureThreshold,
+  });
   return {
     evaluate(input) {
       const decision = base.evaluate(input);
@@ -505,14 +521,16 @@ export function createLearningAwareModePolicy(
         return decision;
       }
       // Consume matched learning wakeup tickets unconditionally so budget
-      // pressure or already-deliberate runs cannot leak credits to later events.
+      // pressure, disabled event suggestions, or already-deliberate runs cannot
+      // leak credits to later events.
       for (const prefix of matched) {
         pendingDeliberatePrefixes.delete(prefix);
       }
       if (
         input.currentMode === "fast" &&
         !decision.changed &&
-        input.budgetPressure !== true
+        input.budgetPressure !== true &&
+        policyOptions?.honorEventSuggestion !== false
       ) {
         return {
           mode: "deliberate",

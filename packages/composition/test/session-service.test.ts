@@ -27,6 +27,7 @@ import {
   buildSessionReasoningProfiles,
   createLearningAwareModePolicy,
   createSessionService,
+  DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD,
   SessionServiceError,
   type SessionService,
 } from "@ludens/composition/session-service";
@@ -4849,6 +4850,210 @@ describe("SessionService", () => {
       assert.equal(decision.changed, c.expectedChanged, c.name);
       assert.equal(prefixes.size, c.expectedRemaining, c.name);
     }
+  });
+
+  it("createLearningAwareModePolicy uses session failure escalation threshold of 6 and preserves overrides and escalation triggers", () => {
+    assert.equal(DEFAULT_SESSION_FAILURE_ESCALATION_THRESHOLD, 6);
+
+    const cases = [
+      {
+        name: "3 recent failures in fast mode stays fast under session default threshold",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 3,
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "4 recent failures in fast mode stays fast under session default threshold",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 4,
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "5 recent failures in fast mode stays fast under session default threshold",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 5,
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "6 recent failures in fast mode escalates to deliberate",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 6,
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "6 recent failures with budgetPressure stays fast",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 6,
+          budgetPressure: true,
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "explicit policyOptions.failureThreshold of 3 escalates at 3 recent failures",
+        initialPrefixes: [] as string[],
+        policyOptions: { failureThreshold: 3 },
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 3,
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "policyOptions without failureThreshold keeps session default threshold (stays fast at 5)",
+        initialPrefixes: [] as string[],
+        policyOptions: { honorAgentRequest: true },
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 5,
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "policyOptions without failureThreshold keeps session default threshold (escalates at 6)",
+        initialPrefixes: [] as string[],
+        policyOptions: { honorAgentRequest: true },
+        input: {
+          currentMode: "fast" as const,
+          recentFailures: 6,
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "stalled progress still escalates to deliberate cleanly",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          progressStatus: "stalled" as const,
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "policy" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "explicit agent request still escalates to deliberate cleanly",
+        initialPrefixes: [] as string[],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "agent" as const,
+          suggestionReason: "agent requested deeper planning",
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "agent_request" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "severe learning wakeup ticket still escalates to deliberate and consumes ticket",
+        initialPrefixes: ["learning:opp_severe:"],
+        policyOptions: undefined,
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          suggestionReason: "severe setback learning wakeup",
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_severe:1"] },
+          },
+        },
+        expectedMode: "deliberate" as const,
+        expectedChanged: true,
+        expectedSource: "event_suggestion" as const,
+        expectedRemaining: 0,
+      },
+      {
+        name: "honorEventSuggestion: false suppresses severe learning wakeup upgrade and consumes ticket",
+        initialPrefixes: ["learning:opp_severe:"],
+        policyOptions: { honorEventSuggestion: false },
+        input: {
+          currentMode: "fast" as const,
+          suggestedMode: "deliberate" as const,
+          suggestionSource: "event" as const,
+          suggestionReason: "severe setback learning wakeup",
+          trigger: {
+            type: "game_event" as const,
+            event: "ludens.learning.opportunity",
+            payload: { eventIds: ["learning:opp_severe:1"] },
+          },
+        },
+        expectedMode: "fast" as const,
+        expectedChanged: false,
+        expectedSource: "event_suggestion" as const,
+        expectedRemaining: 0,
+      },
+    ];
+
+    for (const c of cases) {
+      const prefixes = new Set(c.initialPrefixes);
+      const policy = createLearningAwareModePolicy(prefixes, c.policyOptions);
+      const decision = policy.evaluate(c.input);
+      assert.equal(decision.mode, c.expectedMode, c.name);
+      assert.equal(decision.changed, c.expectedChanged, c.name);
+      assert.equal(decision.source, c.expectedSource, c.name);
+      assert.equal(prefixes.size, c.expectedRemaining, c.name);
+    }
+
+    assert.throws(
+      () => createLearningAwareModePolicy(new Set(), { failureThreshold: 0 }),
+      /failureThreshold must be a positive integer/,
+      "invalid failureThreshold 0 must throw rather than falling back to 6"
+    );
+    assert.throws(
+      () =>
+        createLearningAwareModePolicy(new Set(), {
+          failureThreshold: null as unknown as number,
+        }),
+      /failureThreshold must be a positive integer/,
+      "null failureThreshold must throw rather than coalescing to 6"
+    );
   });
 
   it("buildSessionReasoningProfiles applies 0.30 history retain defaults and honors explicit or zero watermarks", () => {
