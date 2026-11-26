@@ -847,3 +847,53 @@ test("resolves an asynchronous focus before each Model Call", async () => {
     await harness.cleanup();
   }
 });
+
+test("forwards mode-resolved thinkingGuidance to P3 and rejects non-string values", async () => {
+  const harness = await createAgentHarness({
+    responses: [textResponse("done")],
+    trigger: { type: "user_input", content: "hello" },
+  });
+  try {
+    const guidance = "Keep internal thinking concise (~60-150 words).";
+    const deliberateProfile: ContextProfile = {
+      ...profile,
+      mode: "deliberate",
+      retrieval: "full",
+    };
+    const builder = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: "deepseek-flash",
+      profile: (input) =>
+        input.reasoningMode === "fast" ? profile : deliberateProfile,
+      trigger: harness.turn.trigger,
+      reasoning: () => ({ enabled: true, effort: "low" }),
+      thinkingGuidance: (input) =>
+        input.reasoningMode === "fast" ? guidance : undefined,
+    });
+    const base = { ...runInputOf(harness), tools: [] };
+    const fastReq = await builder.build({ ...base, reasoningMode: "fast" });
+    const delibReq = await builder.build({
+      ...base,
+      reasoningMode: "deliberate",
+    });
+    assert.match(fastReq.messages.at(-1)?.content ?? "", new RegExp(guidance.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(
+      delibReq.messages.some((m) => (m.content ?? "").includes(guidance)),
+      false
+    );
+
+    const invalidBuilder = createContextAgentRequestBuilder({
+      engine: engineFor(harness.manager),
+      model: "deepseek-flash",
+      profile,
+      trigger: harness.turn.trigger,
+      thinkingGuidance: (() => 123) as unknown as () => string,
+    });
+    await expectInvalid(
+      invalidBuilder.build({ ...base, reasoningMode: "fast" }),
+      "non-string resolved thinkingGuidance"
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});

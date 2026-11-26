@@ -13,7 +13,11 @@ import { isCancelled } from "@ludens/core/context/abort.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
 import {
   composeRuntimeInstructions,
+  hasMalformedTextEncoding,
   MAX_RUNTIME_GUIDANCE_CHARS,
+  MAX_THINKING_GUIDANCE_CHARS,
+  resolveActiveThinkingGuidance,
+  THINKING_GUIDANCE_HEADER,
 } from "@ludens/core/context/guidance.ts";
 import { createTokenBreakdown } from "@ludens/core/context/tracker.ts";
 import type {
@@ -80,6 +84,19 @@ function validateInput(
     throw invalidRequest(
       `assembly request.runtimeGuidance exceeds ${MAX_RUNTIME_GUIDANCE_CHARS} characters`
     );
+  }
+  if (request.thinkingGuidance !== undefined) {
+    if (
+      typeof request.thinkingGuidance !== "string" ||
+      hasMalformedTextEncoding(request.thinkingGuidance)
+    ) {
+      throw invalidRequest("assembly request.thinkingGuidance is invalid");
+    }
+    if (request.thinkingGuidance.length > MAX_THINKING_GUIDANCE_CHARS) {
+      throw invalidRequest(
+        `assembly request.thinkingGuidance exceeds ${MAX_THINKING_GUIDANCE_CHARS} characters`
+      );
+    }
   }
   if (!isRecord(request.profile) || !isRecord(request.profile.budget)) {
     throw invalidRequest("assembly request.profile is invalid");
@@ -304,7 +321,8 @@ function snapshotEntry(entry: ContextEntry) {
 
 function renderTailFromSnapshots(
   snapshots: ReadonlyArray<ContextRunTailEntrySnapshot>,
-  opening: string
+  opening: string,
+  thinkingGuidance?: string
 ): string {
   const runtimeRendered: string[] = [];
   const retrievedRendered: string[] = [];
@@ -343,6 +361,9 @@ function renderTailFromSnapshots(
         ...focusRendered,
       ].join("\n\n")
     );
+  }
+  if (thinkingGuidance !== undefined) {
+    sections.push(`${THINKING_GUIDANCE_HEADER}\n\n${thinkingGuidance}`);
   }
   if (sections.length === 0) {
     return "";
@@ -529,6 +550,13 @@ export function assembleContext(
   const getAnchorableContent = () =>
     anchorableContent ??= renderTailFromSnapshots(anchorableSnapshots, TAIL_OPENING);
 
+  const activeThinkingGuidance = resolveActiveThinkingGuidance(
+    input.reasoning,
+    input.thinkingGuidance
+  );
+  const hasVolatileTail =
+    volatileSnapshots.length > 0 || activeThinkingGuidance !== undefined;
+
   let split: ReturnType<typeof splitWithinBudget>;
   if (reuseAnchor && runAnchor !== undefined) {
     const clearedSnapshots = [...runAnchor.entriesById].flatMap(
@@ -626,31 +654,48 @@ export function assembleContext(
         postAnchorHistoryTokens >= retentionThresholdTokens;
     }
     if (reuseAnchor) {
-      const tailContent = volatileSnapshots.length === 0
+      const tailContent = !hasVolatileTail
         ? deltaContent
-        : renderTailFromSnapshots([...anchorableDelta, ...volatileSnapshots], DELTA_TAIL_OPENING);
+        : renderTailFromSnapshots(
+            [...anchorableDelta, ...volatileSnapshots],
+            DELTA_TAIL_OPENING,
+            activeThinkingGuidance
+          );
       split = splitWithinBudget(runAnchor.content, tailContent, runAnchor.splitHistoryAt);
     }
   }
 
   let mergedTail: MindMessage | undefined;
   let tailSnapshot: ContextAssemblyResult["tailSnapshot"];
-  if (split === undefined && orderedSnapshots.length > 0) {
-    if (anchorableSnapshots.length > 0 && volatileSnapshots.length > 0) {
+  if (split === undefined && (orderedSnapshots.length > 0 || activeThinkingGuidance !== undefined)) {
+    if (
+      input.splitVolatileTail === true &&
+      anchorableSnapshots.length > 0 &&
+      hasVolatileTail
+    ) {
       split = splitWithinBudget(
         getAnchorableContent(),
-        renderTailFromSnapshots(volatileSnapshots, TAIL_OPENING),
+        renderTailFromSnapshots(
+          volatileSnapshots,
+          TAIL_OPENING,
+          activeThinkingGuidance
+        ),
         input.history.length
       );
     }
     if (split === undefined) {
-      const tailContent = volatileSnapshots.length === 0
+      const tailContent = !hasVolatileTail
         ? getAnchorableContent()
-        : renderTailFromSnapshots(orderedSnapshots, TAIL_OPENING);
+        : renderTailFromSnapshots(
+            orderedSnapshots,
+            TAIL_OPENING,
+            activeThinkingGuidance
+          );
       mergedTail = syntheticMessage(tailContent, "user");
     }
     if (
-      (split !== undefined || volatileSnapshots.length === 0) &&
+      anchorableSnapshots.length > 0 &&
+      (split !== undefined || !hasVolatileTail) &&
       (runAnchor === undefined || runAnchor.captureSnapshotOnFallback === true)
     ) {
       tailSnapshot = { content: getAnchorableContent(), entriesById: anchorableById };

@@ -8,6 +8,7 @@ import {
   DEFAULT_IDLE_HEARTBEAT_SECONDS,
   DEFAULT_SHORT_ACTION_WAIT_MS,
   MAX_CONSTRAINTS,
+  MAX_THINKING_GUIDANCE_CHARS,
   CompositionStoreError,
   createProfileStore,
   createSessionSpecStore,
@@ -17,6 +18,7 @@ import {
   type SessionSpec,
   type SessionSpecStore,
 } from "@ludens/composition/profiles";
+import { buildSessionReasoningProfiles } from "@ludens/composition/session-service";
 import type { MemoryPartitionScope } from "@ludens/composition/stores";
 
 const CLOCK = Date.UTC(2026, 10, 20, 0, 0, 0);
@@ -973,6 +975,66 @@ describe("Session Spec store", () => {
         "utf8"
       );
       assert.equal((await store.list()).length, 1);
+    });
+  });
+
+  it("validates and round-trips template thinkingGuidance through buildSessionReasoningProfiles", async () => {
+    await withDataDir(async (dataDir) => {
+      const store = createProfileStore({ dataDir, clock: () => CLOCK });
+      const guidance =
+        "Keep internal thinking concise (~60-150 words): verify current facts, constraints, prior errors, and exact parameter semantics.";
+      const created = await store.create(
+        profileDraft({
+          profileId: "flash-balanced",
+          models: {
+            provider: { providerId: "deepseek-flash" },
+            fast: "deepseek-flash",
+            deliberate: "deepseek-flash",
+            fastTemplate: {
+              reasoning: { enabled: true, effort: "low" },
+              thinkingGuidance: guidance,
+            },
+            deliberateTemplate: {
+              reasoning: { enabled: true, effort: "low" },
+              thinkingGuidance: "",
+            },
+          },
+        })
+      );
+      assert.equal(created.models.fastTemplate?.thinkingGuidance, guidance);
+      const reloaded = await store.get("flash-balanced");
+      assert.equal(reloaded?.models.fastTemplate?.thinkingGuidance, guidance);
+      assert.equal(reloaded?.models.deliberateTemplate?.thinkingGuidance, "");
+
+      const built = buildSessionReasoningProfiles(reloaded!.models);
+      assert.deepEqual(built.fast.reasoning, { enabled: true, effort: "low" });
+      assert.deepEqual(built.deliberate.reasoning, {
+        enabled: true,
+        effort: "low",
+      });
+      assert.equal(built.fast.thinkingGuidance, guidance);
+      assert.equal(built.deliberate.thinkingGuidance, undefined);
+
+      for (const [label, badValue] of [
+        ["non-string", 7],
+        ["too-long", "x".repeat(MAX_THINKING_GUIDANCE_CHARS + 1)],
+        ["nul", `bad\u0000text`],
+        ["lone-surrogate", `bad${String.fromCharCode(0xd800)}`],
+      ] as const) {
+        await expectInvalid(
+          () =>
+            store.create(
+              profileDraft({
+                profileId: "bad-guidance",
+                models: {
+                  ...profileDraft().models,
+                  fastTemplate: { thinkingGuidance: badValue as never },
+                },
+              })
+            ),
+          `fastTemplate.thinkingGuidance ${label}`
+        );
+      }
     });
   });
 });

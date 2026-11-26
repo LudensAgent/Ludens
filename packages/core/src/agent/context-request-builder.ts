@@ -103,6 +103,13 @@ export interface ContextAgentRequestBuilderOptions {
   reasoning?: Resolvable<ReasoningRequest>;
 
   /**
+   * Optional bounded internal thinking guidance for the active reasoning mode.
+   * Forwarded to P3, which renders it in the volatile tail only when
+   * `reasoning.enabled` is true.
+   */
+  thinkingGuidance?: Resolvable<string | undefined>;
+
+  /**
    * On `budget_exhausted`, compact once and rebuild with a fresh modelCallId.
    * Disabled by leaving `autoCompact` false. The retry is never repeated.
    */
@@ -347,6 +354,16 @@ export function createContextAgentRequestBuilder(
         options.reasoning === undefined
           ? undefined
           : resolve(options.reasoning, resolutionInput);
+      const thinkingGuidance =
+        options.thinkingGuidance === undefined
+          ? undefined
+          : resolve(options.thinkingGuidance, resolutionInput);
+      if (
+        thinkingGuidance !== undefined &&
+        typeof thinkingGuidance !== "string"
+      ) {
+        throw invalid("thinkingGuidance must be a string");
+      }
       const retrievalPlan =
         options.retrievalPlan === undefined
           ? undefined
@@ -374,6 +391,7 @@ export function createContextAgentRequestBuilder(
           ? {}
           : { runtimeGuidance: input.toolGuidance }),
         ...(reasoning === undefined ? {} : { reasoning }),
+        ...(thinkingGuidance === undefined ? {} : { thinkingGuidance }),
         ...(retrievalPlan === undefined ? {} : { retrievalPlan }),
         ...(projection === undefined ? {} : { projection }),
       });

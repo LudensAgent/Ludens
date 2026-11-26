@@ -27,6 +27,7 @@ import type {
   PlanOutcomeView,
   ProviderCheckResultWire,
   ProviderWireView,
+  ReasoningTemplateView,
   RunDetailView,
   RunView,
   SessionDetailView,
@@ -662,13 +663,23 @@ export function parseProviderCheck(
   return fail("providerCheck.ok", "a boolean");
 }
 
-function parseTemplate(value: unknown, path: string) {
+function parseTemplate(value: unknown, path: string): ReasoningTemplateView {
   const entry = object(value, path);
   const reasoning =
     entry["reasoning"] === undefined
       ? undefined
       : object(entry["reasoning"], `${path}.reasoning`);
+  const {
+    reasoning: _rawReasoning,
+    thinkingGuidance: rawThinkingGuidance,
+    maxModelCalls: rawMaxModelCalls,
+    maxToolCalls: rawMaxToolCalls,
+    maxDurationMs: rawMaxDurationMs,
+    maxOutputTokens: rawMaxOutputTokens,
+    ...rest
+  } = entry;
   return {
+    ...rest,
     ...(reasoning === undefined
       ? {}
       : {
@@ -684,20 +695,28 @@ function parseTemplate(value: unknown, path: string) {
                 }),
           },
         }),
-    ...(entry["maxModelCalls"] === undefined
+    ...(rawThinkingGuidance === undefined
       ? {}
-      : { maxModelCalls: number(entry["maxModelCalls"], `${path}.maxModelCalls`) }),
-    ...(entry["maxToolCalls"] === undefined
+      : {
+          thinkingGuidance: text(
+            rawThinkingGuidance,
+            `${path}.thinkingGuidance`
+          ),
+        }),
+    ...(rawMaxModelCalls === undefined
       ? {}
-      : { maxToolCalls: number(entry["maxToolCalls"], `${path}.maxToolCalls`) }),
-    ...(entry["maxDurationMs"] === undefined
+      : { maxModelCalls: number(rawMaxModelCalls, `${path}.maxModelCalls`) }),
+    ...(rawMaxToolCalls === undefined
       ? {}
-      : { maxDurationMs: number(entry["maxDurationMs"], `${path}.maxDurationMs`) }),
-    ...(entry["maxOutputTokens"] === undefined
+      : { maxToolCalls: number(rawMaxToolCalls, `${path}.maxToolCalls`) }),
+    ...(rawMaxDurationMs === undefined
+      ? {}
+      : { maxDurationMs: number(rawMaxDurationMs, `${path}.maxDurationMs`) }),
+    ...(rawMaxOutputTokens === undefined
       ? {}
       : {
           maxOutputTokens: number(
-            entry["maxOutputTokens"],
+            rawMaxOutputTokens,
             `${path}.maxOutputTokens`
           ),
         }),

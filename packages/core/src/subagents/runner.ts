@@ -668,6 +668,9 @@ export function createIsolatedResearchRunner(
           trigger: { type: "user_input", content },
           focus: {},
           reasoning: profile.reasoning,
+          ...(profile.thinkingGuidance === undefined
+            ? {}
+            : { thinkingGuidance: profile.thinkingGuidance }),
           autoCompact: false,
           generateModelCallId: () => ids("mc"),
         });

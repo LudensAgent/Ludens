@@ -1,4 +1,5 @@
 import type { TokenEstimator } from "@ludens/core/context/types.ts";
+import type { ReasoningRequest } from "@ludens/core/protocol/model.ts";
 
 /**
  * Upper bound for caller-derived tool guidance enforced by the Context
@@ -7,8 +8,48 @@ import type { TokenEstimator } from "@ludens/core/context/types.ts";
  */
 export const MAX_RUNTIME_GUIDANCE_CHARS = 16_000;
 
+/** Upper bound for optional per-mode internal thinking guidance in the volatile tail. */
+export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
+
 export const RUNTIME_GUIDANCE_HEADER =
   "Tool guidance (caller-provided usage notes for the currently visible tools)";
+
+export const THINKING_GUIDANCE_HEADER =
+  "Thinking guidance (operator-configured reasoning scope for this Model Call)";
+
+export function hasMalformedTextEncoding(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0) {
+      return true;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns trimmed thinking guidance only when internal reasoning is enabled
+ * for this call and non-empty guidance text is configured.
+ */
+export function resolveActiveThinkingGuidance(
+  reasoning: ReasoningRequest | undefined,
+  thinkingGuidance: string | undefined
+): string | undefined {
+  if (reasoning?.enabled !== true || thinkingGuidance === undefined) {
+    return undefined;
+  }
+  const trimmed = thinkingGuidance.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
 
 /**
  * Composes stable runtime instructions (`system2`) with caller-provided tool

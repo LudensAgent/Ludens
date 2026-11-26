@@ -69,6 +69,25 @@ describe("response validation", () => {
     expect(parseRunDetail(runDetailSample).run.id).toBe("run-1");
     expect(parseProvider(providerSample).providerId).toBe("local");
     expect(parseProfile(profileSample).profileId).toBe("alpha");
+    expect(
+      parseProfile({
+        ...profileSample,
+        models: {
+          ...profileSample.models,
+          fastTemplate: {
+            reasoning: { enabled: true, effort: "low" },
+            thinkingGuidance: "Keep internal thinking concise.",
+            maxModelCalls: 50,
+            context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
+          },
+        },
+      }).models.fastTemplate
+    ).toEqual({
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: "Keep internal thinking concise.",
+      maxModelCalls: 50,
+      context: { mode: "fast", budget: { maxInputTokens: 256_000, maxOutputTokens: 4_000 } },
+    });
     expect(parseWorkspace({ workspace: null }).workspace).toBeNull();
     expect(
       parseTicket({ ticket: "t", expiresAt: 1, sessions: ["alpha"] }).ticket
@@ -154,6 +173,17 @@ describe("response validation", () => {
     {
       name: "profile with an unknown memory scope",
       parse: () => parseProfile({ ...profileSample, memoryScope: "global" }),
+    },
+    {
+      name: "profile template with non-string thinkingGuidance",
+      parse: () =>
+        parseProfile({
+          ...profileSample,
+          models: {
+            ...profileSample.models,
+            fastTemplate: { thinkingGuidance: 42 },
+          },
+        }),
     },
     {
       name: "workspace without a revision",

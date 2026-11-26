@@ -6,6 +6,10 @@ import {
   snapshotRenderedRuntimeTail,
 } from "@ludens/core/context/assembler.ts";
 import { ContextError } from "@ludens/core/context/errors.ts";
+import {
+  MAX_THINKING_GUIDANCE_CHARS,
+  THINKING_GUIDANCE_HEADER,
+} from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { selectContext } from "@ludens/core/context/selector.ts";
 import { createTokenEstimator } from "@ludens/core/context/token-estimator.ts";
@@ -1583,6 +1587,193 @@ test("assembly pins Run-start anchor before intra-Run history, emits only change
         ),
       (err: unknown) =>
         err instanceof ContextError && err.code === "invalid_request"
+    );
+  }
+});
+
+test("thinkingGuidance renders at the end of volatile runtime_context only when reasoning is enabled", () => {
+  const guidance =
+    "Keep internal thinking concise (~60-150 words): verify current facts.";
+  const focusGoal = entry("state:summary", { content: "Stage: dig shaft" });
+  const anchorSignal = entry("signal:skills", {
+    origin: "signal",
+    content: "Active skills: block.excavate",
+  });
+
+  const gatingCases: ReadonlyArray<{
+    name: string;
+    reasoning: ContextAssemblyRequest["reasoning"];
+    thinkingGuidance: string | undefined;
+    dynamicEntries: ContextEntry[];
+    expectInjected: boolean;
+  }> = [
+    {
+      name: "enabled + non-empty with focus and anchorable signal",
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: `  ${guidance}  `,
+      dynamicEntries: [anchorSignal, focusGoal],
+      expectInjected: true,
+    },
+    {
+      name: "enabled + non-empty with zero dynamic entries",
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: guidance,
+      dynamicEntries: [],
+      expectInjected: true,
+    },
+    {
+      name: "disabled reasoning suppresses guidance",
+      reasoning: { enabled: false },
+      thinkingGuidance: guidance,
+      dynamicEntries: [focusGoal],
+      expectInjected: false,
+    },
+    {
+      name: "omitted reasoning suppresses guidance",
+      reasoning: undefined,
+      thinkingGuidance: guidance,
+      dynamicEntries: [focusGoal],
+      expectInjected: false,
+    },
+    {
+      name: "blank guidance is omitted",
+      reasoning: { enabled: true, effort: "low" },
+      thinkingGuidance: "   ",
+      dynamicEntries: [],
+      expectInjected: false,
+    },
+  ];
+
+  for (const testCase of gatingCases) {
+    const result = assembleContext(
+      assemblyRequest({
+        dynamicEntries: testCase.dynamicEntries,
+        splitVolatileTail: true,
+        reasoning: testCase.reasoning,
+        thinkingGuidance: testCase.thinkingGuidance,
+      })
+    );
+    const tailText =
+      result.layout.tail === undefined
+        ? ""
+        : (result.request.messages[result.layout.tail]?.content ?? "");
+    const allText = result.request.messages
+      .map((message) => message.content ?? "")
+      .join("\n");
+    if (testCase.expectInjected) {
+      assert.ok(result.layout.tail !== undefined, testCase.name);
+      assert.ok(
+        tailText.endsWith(
+          `${THINKING_GUIDANCE_HEADER}\n\n${guidance}\n</runtime_context>`
+        ),
+        `${testCase.name}: guidance must sit at the end of the volatile tail`
+      );
+      if (result.tailSnapshot !== undefined) {
+        assert.equal(
+          result.tailSnapshot.content.includes(guidance),
+          false,
+          `${testCase.name}: guidance must never enter the pinned Epoch snapshot`
+        );
+      } else {
+        assert.equal(
+          testCase.dynamicEntries.length,
+          0,
+          `${testCase.name}: volatile-only tail must not open an Epoch snapshot`
+        );
+      }
+    } else {
+      assert.equal(allText.includes(guidance), false, testCase.name);
+      assert.equal(
+        allText.includes(THINKING_GUIDANCE_HEADER),
+        false,
+        testCase.name
+      );
+    }
+  }
+
+  // Budget reservation and validation in selectContext + assembleContext.
+  const groups = groupMessages({
+    entries: [{ message: user("msg_u", "hello"), transcriptSequence: 1 }],
+    estimator,
+    currentTurnId: "turn_1",
+    trigger: { type: "user_input", content: "hello" },
+  });
+  const baseSelection = selectContext({
+    profile: profile(1_000, 100),
+    trigger: { type: "user_input", content: "hello" },
+    currentTurnId: "turn_1",
+    focus: {},
+    groups,
+    activeExecutions: [],
+    estimator,
+    fixedTokens: 10,
+    now: 100,
+  });
+  const guidedSelection = selectContext({
+    profile: profile(1_000, 100),
+    trigger: { type: "user_input", content: "hello" },
+    currentTurnId: "turn_1",
+    focus: {},
+    groups,
+    activeExecutions: [],
+    estimator,
+    fixedTokens: 10,
+    thinkingGuidance: guidance,
+    now: 100,
+  });
+  assert.equal(baseSelection.dynamicTokens, 0);
+  assert.ok(guidedSelection.dynamicTokens > 0);
+  expectContextError(
+    () =>
+      selectContext({
+        profile: profile(20, 10),
+        trigger: { type: "user_input", content: "hello" },
+        currentTurnId: "turn_1",
+        focus: {},
+        groups,
+        activeExecutions: [],
+        estimator,
+        fixedTokens: 10,
+        thinkingGuidance: guidance,
+        now: 100,
+      }),
+    "budget_exhausted",
+    "thinkingGuidance participates in mandatory tail budget check"
+  );
+
+  for (const badGuidance of [
+    123 as unknown as string,
+    "x".repeat(MAX_THINKING_GUIDANCE_CHARS + 1),
+    `nul\u0000char`,
+    `surrogate${String.fromCharCode(0xd800)}`,
+  ]) {
+    expectContextError(
+      () =>
+        selectContext({
+          profile: profile(1_000, 100),
+          trigger: { type: "user_input", content: "hello" },
+          currentTurnId: "turn_1",
+          focus: {},
+          groups,
+          activeExecutions: [],
+          estimator,
+          fixedTokens: 10,
+          thinkingGuidance: badGuidance,
+          now: 100,
+        }),
+      "invalid_request",
+      "selectContext rejects malformed thinkingGuidance"
+    );
+    expectContextError(
+      () =>
+        assembleContext(
+          assemblyRequest({
+            reasoning: { enabled: true },
+            thinkingGuidance: badGuidance,
+          })
+        ),
+      "invalid_request",
+      "assembleContext rejects malformed thinkingGuidance"
     );
   }
 });

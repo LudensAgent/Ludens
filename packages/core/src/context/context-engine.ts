@@ -34,7 +34,10 @@ import {
 import { createTruncatingExtractor } from "@ludens/core/context/extractor.ts";
 import {
   estimateRuntimeMessageTokens,
+  hasMalformedTextEncoding,
   MAX_RUNTIME_GUIDANCE_CHARS,
+  MAX_THINKING_GUIDANCE_CHARS,
+  resolveActiveThinkingGuidance,
 } from "@ludens/core/context/guidance.ts";
 import { groupMessages } from "@ludens/core/context/groups.ts";
 import { pruneEntries } from "@ludens/core/context/pruner.ts";
@@ -275,6 +278,21 @@ function validateBuildRequest(input: unknown): asserts input is ContextBuildRequ
     throw invalidRequest(
       `context build request.runtimeGuidance exceeds ${MAX_RUNTIME_GUIDANCE_CHARS} characters`
     );
+  }
+  if (input.thinkingGuidance !== undefined) {
+    if (
+      typeof input.thinkingGuidance !== "string" ||
+      hasMalformedTextEncoding(input.thinkingGuidance)
+    ) {
+      throw invalidRequest(
+        "context build request.thinkingGuidance is invalid"
+      );
+    }
+    if (input.thinkingGuidance.length > MAX_THINKING_GUIDANCE_CHARS) {
+      throw invalidRequest(
+        `context build request.thinkingGuidance exceeds ${MAX_THINKING_GUIDANCE_CHARS} characters`
+      );
+    }
   }
   if (input.retrievalPlan !== undefined) {
     if (
@@ -660,6 +678,10 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         deps.resolveExecutionStatus
       );
       const previousHistoryStart = historyStarts.get(sessionId);
+      const activeThinkingGuidance = resolveActiveThinkingGuidance(
+        input.reasoning,
+        input.thinkingGuidance
+      );
       const selection = selectContext({
         profile: input.profile,
         trigger: input.trigger,
@@ -674,6 +696,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
         ...(previousHistoryStart === undefined
           ? {}
           : { previousHistoryStartGroupId: previousHistoryStart }),
+        ...(activeThinkingGuidance === undefined
+          ? {}
+          : { thinkingGuidance: activeThinkingGuidance }),
         now,
       });
 
@@ -799,6 +824,9 @@ export function createContextEngine(deps: ContextEngineDeps): ContextEngine {
           ...(input.reasoning === undefined
             ? {}
             : { reasoning: input.reasoning }),
+          ...(input.thinkingGuidance === undefined
+            ? {}
+            : { thinkingGuidance: input.thinkingGuidance }),
           estimator: buildEstimator,
           validateModelRequest: deps.validateModelRequest,
           generateMessageId,

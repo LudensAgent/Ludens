@@ -10,6 +10,7 @@ import type {
   ProviderCheckResultWire,
   ProviderDraftWireView,
   ProviderWireView,
+  ReasoningTemplateView,
 } from "@ludens/control-plane/api-types";
 import { isApiError } from "@ludens/console/api/client";
 import { useResource } from "@ludens/console/api/use-resource";
@@ -798,6 +799,11 @@ function ProviderForm({
   );
 }
 
+export const MAX_THINKING_GUIDANCE_CHARS = 1_000;
+
+export const DEFAULT_FAST_THINKING_GUIDANCE =
+  'Keep internal thinking concise (~60-150 words): verify current facts, constraints, prior errors, and exact parameter semantics for this turn—whether acting, querying missing facts, recording key findings in workspace, or ending the turn with plain text. Avoid re-deriving unrelated future plans or repeating "Wait/Actually" loops in thinking.';
+
 const MIND_DEFAULTS = {
   fast: { reasoning: false, modelCalls: 2, toolCalls: 8, durationMs: 30_000, outputTokens: 2_000 },
   deliberate: { reasoning: true, modelCalls: 6, toolCalls: 24, durationMs: 120_000, outputTokens: 8_000 },
@@ -822,6 +828,61 @@ function templateValue(
   return typeof value === "number"
     ? value
     : MIND_DEFAULTS[mind][DEFAULT_FIELDS[field]];
+}
+
+function buildMindTemplate(
+  existing: ReasoningTemplateView | undefined,
+  input: {
+    readonly reasoning: boolean;
+    readonly thinkingGuidance: string;
+    readonly modelCalls: number;
+    readonly toolCalls: number;
+    readonly duration: number;
+    readonly output: number;
+  }
+): ReasoningTemplateView {
+  const {
+    thinkingGuidance: _prevGuidance,
+    reasoning: prevReasoning,
+    context: prevContext,
+    ...rest
+  } = existing ?? {};
+  const trimmedGuidance = input.thinkingGuidance.trim();
+  const syncedContext =
+    typeof prevContext === "object" &&
+    prevContext !== null &&
+    !Array.isArray(prevContext) &&
+    typeof (prevContext as Record<string, unknown>)["budget"] === "object" &&
+    (prevContext as Record<string, unknown>)["budget"] !== null &&
+    !Array.isArray((prevContext as Record<string, unknown>)["budget"])
+      ? {
+          ...(prevContext as Record<string, unknown>),
+          budget: {
+            ...((prevContext as Record<string, unknown>)["budget"] as Record<
+              string,
+              unknown
+            >),
+            maxOutputTokens: input.output,
+          },
+        }
+      : prevContext;
+  return {
+    ...rest,
+    ...(syncedContext === undefined ? {} : { context: syncedContext }),
+    reasoning: {
+      enabled: input.reasoning,
+      ...(input.reasoning && prevReasoning?.effort !== undefined
+        ? { effort: prevReasoning.effort }
+        : {}),
+    },
+    ...(trimmedGuidance.length === 0
+      ? {}
+      : { thinkingGuidance: trimmedGuidance }),
+    maxModelCalls: input.modelCalls,
+    maxToolCalls: input.toolCalls,
+    maxDurationMs: input.duration * 1_000,
+    maxOutputTokens: input.output,
+  };
 }
 
 export function ProfilesPage({ profileId }: { profileId?: string }) {
@@ -956,6 +1017,14 @@ function ProfileForm({
   const [deepModel, setDeepModel] = useState(profile?.models.deliberate ?? "");
   const [fastReasoning, setFastReasoning] = useState(profile?.models.fastTemplate?.reasoning?.enabled ?? MIND_DEFAULTS.fast.reasoning);
   const [deepReasoning, setDeepReasoning] = useState(profile?.models.deliberateTemplate?.reasoning?.enabled ?? MIND_DEFAULTS.deliberate.reasoning);
+  const [fastThinkingGuidance, setFastThinkingGuidance] = useState(
+    creating
+      ? DEFAULT_FAST_THINKING_GUIDANCE
+      : (profile?.models.fastTemplate?.thinkingGuidance ?? "")
+  );
+  const [deepThinkingGuidance, setDeepThinkingGuidance] = useState(
+    profile?.models.deliberateTemplate?.thinkingGuidance ?? ""
+  );
   const [fast, setFast] = useState({ modelCalls: templateValue(profile, "fast", "maxModelCalls"), toolCalls: templateValue(profile, "fast", "maxToolCalls"), duration: Math.round(templateValue(profile, "fast", "maxDurationMs") / 1_000), output: templateValue(profile, "fast", "maxOutputTokens") });
   const [deep, setDeep] = useState({ modelCalls: templateValue(profile, "deliberate", "maxModelCalls"), toolCalls: templateValue(profile, "deliberate", "maxToolCalls"), duration: Math.round(templateValue(profile, "deliberate", "maxDurationMs") / 1_000), output: templateValue(profile, "deliberate", "maxOutputTokens") });
   const [scope, setScope] = useState<"per_world" | "shared_across_worlds">(profile?.memoryScope ?? "per_world");
@@ -986,6 +1055,13 @@ function ProfileForm({
       setNotice("请先在模型页配置一个 Provider。");
       return;
     }
+    if (
+      fastThinkingGuidance.trim().length > MAX_THINKING_GUIDANCE_CHARS ||
+      deepThinkingGuidance.trim().length > MAX_THINKING_GUIDANCE_CHARS
+    ) {
+      setNotice(`思考引导词最多 ${MAX_THINKING_GUIDANCE_CHARS} 字符。`);
+      return;
+    }
     const draft: AgentProfileDraftView = {
       profileId,
       displayName,
@@ -994,20 +1070,25 @@ function ProfileForm({
         provider: { providerId },
         fast: fastModel,
         deliberate: deepModel,
-        fastTemplate: {
-          reasoning: { enabled: fastReasoning },
-          maxModelCalls: fast.modelCalls,
-          maxToolCalls: fast.toolCalls,
-          maxDurationMs: fast.duration * 1_000,
-          maxOutputTokens: fast.output,
-        },
-        deliberateTemplate: {
-          reasoning: { enabled: deepReasoning },
-          maxModelCalls: deep.modelCalls,
-          maxToolCalls: deep.toolCalls,
-          maxDurationMs: deep.duration * 1_000,
-          maxOutputTokens: deep.output,
-        },
+        fastTemplate: buildMindTemplate(profile?.models.fastTemplate, {
+          reasoning: fastReasoning,
+          thinkingGuidance: fastThinkingGuidance,
+          modelCalls: fast.modelCalls,
+          toolCalls: fast.toolCalls,
+          duration: fast.duration,
+          output: fast.output,
+        }),
+        deliberateTemplate: buildMindTemplate(
+          profile?.models.deliberateTemplate,
+          {
+            reasoning: deepReasoning,
+            thinkingGuidance: deepThinkingGuidance,
+            modelCalls: deep.modelCalls,
+            toolCalls: deep.toolCalls,
+            duration: deep.duration,
+            output: deep.output,
+          }
+        ),
       },
       memoryScope: scope,
     };
@@ -1091,6 +1172,8 @@ function ProfileForm({
               <div><dt>快速心智模型</dt><dd className="mono">{comparison.models.fast}</dd></div>
               <div><dt>深度心智模型</dt><dd className="mono">{comparison.models.deliberate}</dd></div>
               <div className={styles.full}><dt>人格</dt><dd>{comparison.persona || "—"}</dd></div>
+              <div className={styles.full}><dt>快速心智思考引导词</dt><dd>{comparison.models.fastTemplate?.thinkingGuidance || "—"}</dd></div>
+              <div className={styles.full}><dt>深度心智思考引导词</dt><dd>{comparison.models.deliberateTemplate?.thinkingGuidance || "—"}</dd></div>
             </dl>
           </details>
         )}
@@ -1101,6 +1184,12 @@ function ProfileForm({
           const label = MIND_LABELS[mind];
           const reasoning = mind === "fast" ? fastReasoning : deepReasoning;
           const setReasoning = mind === "fast" ? setFastReasoning : setDeepReasoning;
+          const thinkingGuidance =
+            mind === "fast" ? fastThinkingGuidance : deepThinkingGuidance;
+          const setThinkingGuidance =
+            mind === "fast"
+              ? setFastThinkingGuidance
+              : setDeepThinkingGuidance;
           const values = mind === "fast" ? fast : deep;
           const setValues = mind === "fast" ? setFast : setDeep;
           const model = mind === "fast" ? fastModel : deepModel;
@@ -1116,8 +1205,21 @@ function ProfileForm({
                 <input required name={`model-${mind}`} value={model} onChange={(event) => setModel(event.currentTarget.value)} placeholder="model-id" />
               </label>
               <label className={styles.checkbox}>
-                <input type="checkbox" checked={reasoning} onChange={(event) => setReasoning(event.currentTarget.checked)} />
+                <input type="checkbox" name={`${mind}-reasoning`} checked={reasoning} onChange={(event) => setReasoning(event.currentTarget.checked)} />
                 启用 reasoning
+              </label>
+              <label className="field">思考引导词（thinkingGuidance，可选）
+                <textarea
+                  name={`${mind}-thinkingGuidance`}
+                  rows={3}
+                  maxLength={MAX_THINKING_GUIDANCE_CHARS}
+                  value={thinkingGuidance}
+                  onChange={(event) => setThinkingGuidance(event.currentTarget.value)}
+                  placeholder="留空则不额外约束思考篇幅"
+                />
+                <small className="muted">
+                  仅在启用 reasoning 且内容非空时追加至末尾动态上下文，不影响历史 KV 缓存前缀（最多 {MAX_THINKING_GUIDANCE_CHARS} 字符）。
+                </small>
               </label>
               <div className="form-grid">
                 <label className="field">模型调用次数<input required name={`${mind}-modelCalls`} type="number" min={1} step={1} value={values.modelCalls} onChange={(event) => setValues({ ...values, modelCalls: Number(event.currentTarget.value) })} /></label>
