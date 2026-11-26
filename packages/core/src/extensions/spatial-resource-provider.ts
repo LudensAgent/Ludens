@@ -81,13 +81,11 @@ function queryTokens(query: string): readonly string[] {
   return [...new Set(raw)];
 }
 
-function parseQueryElevations(query: string): readonly number[] {
-  const levels = new Set<number>();
-  const addLevel = (n: number): void => {
-    levels.add(Object.is(n, -0) ? 0 : n);
-  };
+function parseQueryElevations(query: string, coordinateLevels: readonly number[]): readonly number[] {
+  const levels = new Set(coordinateLevels.filter(Number.isSafeInteger));
+  // A parenthesized coordinate triple already contributes its middle coordinate.
   for (const match of query.matchAll(
-    /\by\s*[:=]?\s*(-?\d+)(?:\s*(?:\.\.|[-~])\s*(-?\d+))?/gi,
+    /\b(?:y|elevation(?:\s+slice)?|slice)\s*[:=]?\s*(?:\(\s*(?!-?\d+\s*,))?(-?\d+)(?:\s*(?:\.\.|[-~])\s*(-?\d+))?/gi,
   )) {
     const start = Number(match[1]);
     if (!Number.isSafeInteger(start)) continue;
@@ -96,19 +94,65 @@ function parseQueryElevations(query: string): readonly number[] {
       if (Number.isSafeInteger(end)) {
         const lo = Math.min(start, end);
         const hi = Math.min(lo + 12, Math.max(start, end));
-        for (let y = lo; y <= hi; y += 1) addLevel(y);
+        for (let y = lo; y <= hi; y += 1) levels.add(y);
         continue;
       }
     }
-    addLevel(start);
-  }
-  for (const match of query.matchAll(
-    /\(\s*-?\d+\s*,\s*(-?\d+)\s*,\s*-?\d+\s*\)/g,
-  )) {
-    const y = Number(match[1]);
-    if (Number.isSafeInteger(y)) addLevel(y);
+    levels.add(start);
   }
   return [...levels].sort((a, b) => a - b);
+}
+
+function parseQueryHorizontalBounds(query: string) {
+  const bounds: Partial<Record<"x" | "z", readonly [number, number]>> = {};
+  for (const match of query.matchAll(
+    /\b([xz])\s*[:=]?\s*(-?\d+)\s*(?:\.\.|[-~])\s*(-?\d+)/gi,
+  )) {
+    const start = Number(match[2]);
+    const end = Number(match[3]);
+    if (Number.isSafeInteger(start) && Number.isSafeInteger(end)) {
+      const axis = match[1]!.toLowerCase() === "x" ? "x" : "z";
+      bounds[axis] = [Math.min(start, end), Math.max(start, end)];
+    }
+  }
+  return bounds;
+}
+
+interface OpenCell {
+  readonly x: number;
+  readonly z: number;
+  readonly distSq: number;
+}
+
+function horizontalExtent(points: readonly Pick<OpenCell, "x" | "z">[]) {
+  if (points.length === 0) return undefined;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const { x, z } of points) {
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  }
+  return { x: [minX, maxX], z: [minZ, maxZ] } as const;
+}
+
+function describeOpenCells(cells: OpenCell[], y: number, limit: number, spacing: number) {
+  const bounds = horizontalExtent(cells);
+  cells.sort((a, b) => a.distSq - b.distSq || a.x - b.x || a.z - b.z);
+  const nearest: OpenCell[] = [];
+  for (const cell of cells) {
+    if (nearest.every((point) => (cell.x - point.x) ** 2 + (cell.z - point.z) ** 2 >= spacing ** 2)) {
+      nearest.push(cell);
+      if (nearest.length === limit) break;
+    }
+  }
+  return {
+    extent: bounds ? ` x=${bounds.x.join("..")} z=${bounds.z.join("..")}` : "",
+    nearest: nearest.map(({ x, z }) => `(${x},${y},${z})`).join(", "),
+  };
 }
 
 function summarizeObservedOpenSpace(
@@ -117,17 +161,25 @@ function summarizeObservedOpenSpace(
   query: string,
 ): string | undefined {
   if (target.bounds.kind !== "bounds-3d") return undefined;
-  const centerY = Math.round((target.bounds.min[1]! + target.bounds.max[1]!) / 2);
-  const requestedY = parseQueryElevations(query);
-
-  interface LayerStats {
-    emptyCount: number;
-    minX: number;
-    maxX: number;
-    minZ: number;
-    maxZ: number;
-  }
-  const emptyByY = new Map<number, LayerStats>();
+  const { min, max } = target.bounds;
+  const coordinates = Array.from(
+    query.matchAll(/\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)/g),
+    ([, x, y, z]) => ({ x: Number(x), y: Number(y), z: Number(z) }),
+  );
+  const requestedY = parseQueryElevations(query, coordinates.map(({ y }) => y));
+  const { x: xBounds, z: zBounds } = parseQueryHorizontalBounds(query);
+  const coordinateBounds = horizontalExtent(
+    coordinates.filter(({ x, z }) => Number.isSafeInteger(x) && Number.isSafeInteger(z)),
+  );
+  const [minX, maxX] = xBounds ?? coordinateBounds?.x ?? [min[0]!, max[0]!];
+  const [minZ, maxZ] = zBounds ?? coordinateBounds?.z ?? [min[2]!, max[2]!];
+  const refX = (minX + maxX) / 2;
+  const refZ = (minZ + maxZ) / 2;
+  const inBounds = (x: number, z: number) =>
+    (xBounds === undefined || (x >= xBounds[0] && x <= xBounds[1])) &&
+    (zBounds === undefined || (z >= zBounds[0] && z <= zBounds[1]));
+  const centerY = Math.round((min[1]! + max[1]!) / 2);
+  const emptyByY = new Map<number, OpenCell[]>();
   const sliceMaterials = new Map<string, number>();
   const requestedSet = new Set(requestedY);
   let totalEmpty = 0;
@@ -140,18 +192,13 @@ function summarizeObservedOpenSpace(
     const z = coords[2]!;
     if (element.state === "empty") {
       totalEmpty += 1;
-      let layer = emptyByY.get(y);
-      if (layer === undefined) {
-        layer = { emptyCount: 0, minX: x, maxX: x, minZ: z, maxZ: z };
-        emptyByY.set(y, layer);
-      }
-      layer.emptyCount += 1;
-      if (x < layer.minX) layer.minX = x;
-      if (x > layer.maxX) layer.maxX = x;
-      if (z < layer.minZ) layer.minZ = z;
-      if (z > layer.maxZ) layer.maxZ = z;
+      const cell = { x, z, distSq: (x - refX) ** 2 + (z - refZ) ** 2 };
+      const layer = emptyByY.get(y);
+      if (layer === undefined) emptyByY.set(y, [cell]);
+      else layer.push(cell);
     } else if (
       requestedSet.has(y) &&
+      inBounds(x, z) &&
       element.material !== undefined &&
       element.material.trim().length > 0
     ) {
@@ -163,35 +210,43 @@ function summarizeObservedOpenSpace(
   if (totalEmpty === 0 && requestedY.length === 0) return undefined;
   const lines: string[] = [];
   if (requestedY.length > 0) {
+    const filter = [
+      xBounds && `x=${xBounds.join("..")}`,
+      zBounds && `z=${zBounds.join("..")}`,
+    ].filter(Boolean).join(" ");
+    const sliceSamples: string[] = [];
     const sliceLayers = requestedY.map((y) => {
-      const layer = emptyByY.get(y);
-      return layer === undefined
-        ? `y=${y}: open=0`
-        : `y=${y}: open=${layer.emptyCount} x=${layer.minX}..${layer.maxX} z=${layer.minZ}..${layer.maxZ}`;
+      const layer = emptyByY.get(y) ?? [];
+      const cells = filter ? layer.filter(({ x, z }) => inBounds(x, z)) : layer;
+      const { extent, nearest } = describeOpenCells(cells, y, 6, 4);
+      if (nearest) sliceSamples.push(nearest);
+      return `y=${y}: open=${cells.length}${filter ? `/${layer.length}` : extent}`;
     });
     const topSliceMats = [...sliceMaterials.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 6)
       .map(([name, count]) => `${name}(${count})`)
       .join(", ");
-    lines.push(
-      `requested elevation slice (${requestedY.join(",")}): ${sliceLayers.join("; ")}${
-        topSliceMats.length > 0 ? ` | occupied: ${topSliceMats}` : ""
-      }`,
-    );
+    const details = [
+      filter && `filter ${filter} (open=matched/layer)`,
+      sliceLayers.join("; "),
+      topSliceMats && `occupied: ${topSliceMats}`,
+      sliceSamples.length > 0 && `nearest: ${sliceSamples.join("; ")}`,
+    ].filter(Boolean).join(" | ");
+    lines.push(`requested elevation slice (${requestedY.join(",")}): ${details}`);
   }
   if (totalEmpty > 0) {
     const nearLayers = [...emptyByY.entries()]
       .sort((a, b) => Math.abs(a[0] - centerY) - Math.abs(b[0] - centerY) || a[0] - b[0])
       .slice(0, 6)
       .sort((a, b) => a[0] - b[0]);
-    const parts = nearLayers.map(
-      ([y, layer]) =>
-        `y=${y}(${layer.emptyCount} open, x=${layer.minX}..${layer.maxX} z=${layer.minZ}..${layer.maxZ})`,
-    );
+    const parts = nearLayers.map(([y, cells]) => {
+      const { extent, nearest } = describeOpenCells(cells, y, 3, 5);
+      return `y=${y}(${cells.length} open,${extent}; nearest ${nearest})`;
+    });
     lines.push(`observed open space (empty cells=${totalEmpty}): ${parts.join("; ")}`);
   }
-  return lines.length > 0 ? lines.join("\n") : undefined;
+  return lines.join("\n");
 }
 
 function formatCoords(coords: readonly number[], stale: boolean): string {
