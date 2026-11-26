@@ -12,6 +12,7 @@ import {
   SPATIAL_DEFAULT_LIMITS,
   createSpatialProviderIdentity,
   type SpatialCognitionProvider,
+  type SpatialElementFact,
   type SpatialProjection,
   type SpatialQuery,
   type SpatialReadTarget,
@@ -210,6 +211,150 @@ function fakeProvider(result: SpatialResult): SpatialCognitionProvider & {
     async close() {},
   };
 }
+
+function openSpaceQuery(elements: readonly SpatialElementFact[]) {
+  const scope = { ...SCOPE, representation: "voxel-3d" } as const;
+  const provider = createSpatialResourceProvider({
+    provider: fakeProvider(resultFor({ scope, projection: { ...PROJECTION, scope } })),
+    scope,
+    resourceScope: RESOURCE_SCOPE,
+    target: {
+      kind: "metric-window",
+      bounds: {
+        kind: "bounds-3d",
+        frameRef: FRAME_REF,
+        min: [-110, -80, 136],
+        max: [-10, -8, 224],
+      },
+    },
+    facts: {
+      async readWindow() {
+        return {
+          snapshot: {
+            scope,
+            revision: "r1",
+            sourceEpoch: "epoch-1",
+            elements,
+            partitions: [],
+            interfaces: [],
+            coverage: PROJECTION.coverage,
+            truncated: false,
+          },
+          diagnostics: DIAGNOSTICS,
+        };
+      },
+    },
+    limits: SPATIAL_DEFAULT_LIMITS,
+  });
+  const service = createResourceService({ access: TEST_ACCESS, view: () => resourceView([provider]) });
+  return async (query: string) => {
+    const page = await service.query({ source: "spatial", query }, service.createCallContext());
+    const lines = page.entries[0]!.content.split("\n");
+    return {
+      slice: lines.find((line) => line.startsWith("requested elevation slice")) ?? "",
+      overview: lines.find((line) => line.startsWith("observed open space")) ?? "",
+    };
+  };
+}
+
+test("spatial queries recognize named elevation slices and bound each requested range", async () => {
+  const query = openSpaceQuery([{ partitionId: "p0", coordinates: [-60, -44, 180], state: "empty" }]);
+  for (const [text, levels] of [
+    ["y=-44", "-44"],
+    ["requested elevation slice (-44)", "-44"],
+    ["elevation slice -44 open cells x -66..-58 z 175..183", "-44"],
+    ["elevation -44", "-44"],
+    ["slice -44", "-44"],
+    ["elevation slice -44..-40", "-44,-43,-42,-41,-40"],
+    ["slice -40~-44", "-44,-43,-42,-41,-40"],
+    ["elevation slice (-44..-20)", "-44,-43,-42,-41,-40,-39,-38,-37,-36,-35,-34,-33,-32"],
+    ["slice (-60, -44, 180)", "-44"],
+    ["slice 9007199254740992 y=-44", "-44"],
+  ] as const) {
+    const { slice } = await query(text);
+    assert.ok(slice.startsWith(`requested elevation slice (${levels}):`), `${text}\n${slice}`);
+    assert.match(slice, /y=-44: open=1\b/, text);
+  }
+});
+
+test("spatial queries show the nearest distinct observed empty cells on every reported layer", async () => {
+  const coordinates = [
+    [-14, -16, 223], [-59, -16, 180], [-60, -16, 181], [-61, -16, 180],
+    [-70, -44, 180], [-60, -44, 190], [-60, -44, 185], [-56, -44, 180],
+    [-60, -44, 175], [-63, -44, 184], [-66, -44, 176], [-60, -44, 180],
+    [-59, -44, 181], [-57, -44, 182],
+    [-40, -43, 160], [-90, -45, 182], [-90, -45, 178],
+  ];
+  const query = openSpaceQuery([
+    ...coordinates.map((point) => ({ partitionId: "p0", coordinates: point, state: "empty" as const })),
+    { partitionId: "p0", coordinates: [-60, -16, 180], state: "partial" },
+    { partitionId: "p0", coordinates: [-60, -45, 180], state: "unknown" },
+  ]);
+  const { overview } = await query("open space");
+  assert.match(overview, /empty cells=17/);
+  assert.deepEqual(overview.match(/\(-?\d+,-?\d+,-?\d+\)/g), [
+    "(-90,-45,178)",
+    "(-60,-44,180)", "(-63,-44,184)", "(-60,-44,175)",
+    "(-40,-43,160)",
+    "(-61,-16,180)", "(-14,-16,223)",
+  ]);
+  const { slice } = await query("y=-44 y=-16");
+  assert.deepEqual(slice.match(/\(-?\d+,-?\d+,-?\d+\)/g), [
+    "(-60,-44,180)", "(-56,-44,180)", "(-63,-44,184)", "(-60,-44,175)", "(-66,-44,176)", "(-70,-44,180)",
+    "(-61,-16,180)", "(-14,-16,223)",
+  ]);
+});
+
+test("spatial slice bounds filter the requested box and rank its cells from the midpoint", async () => {
+  const coordinates = [
+    [-14, -44, 223], [-66, -44, 183], [-58, -44, 175], [-62, -44, 179],
+    [-59, -44, 180], [-67, -44, 180], [-60, -44, 184],
+  ];
+  const query = openSpaceQuery([
+    ...coordinates.map((point) => ({ partitionId: "p0", coordinates: point, state: "empty" as const })),
+    { partitionId: "p0", coordinates: [-65, -44, 181], state: "occupied", material: "inner" },
+    { partitionId: "p0", coordinates: [-13, -44, 223], state: "occupied", material: "outer" },
+  ]);
+  const both = ["(-62,-44,179)", "(-66,-44,183)", "(-58,-44,175)"];
+  assert.match((await query("slice -44")).slice, /occupied: inner\(1\), outer\(1\)/);
+  for (const [bounds, filter, count, samples] of [
+    ["x -66..-58 z 175..183", "x=-66..-58 z=175..183", 4, both],
+    ["x:-58..-66 z=183..175", "x=-66..-58 z=175..183", 4, both],
+    ["x=-66..-58", "x=-66..-58", 5, ["(-62,-44,179)", "(-60,-44,184)", "(-66,-44,183)", "(-58,-44,175)"]],
+    ["z:175..183", "z=175..183", 5, ["(-59,-44,180)", "(-58,-44,175)", "(-67,-44,180)"]],
+    ["x -100..-90", "x=-100..-90", 0, []],
+  ] as const) {
+    const { slice, overview } = await query(`elevation slice -44 open cells ${bounds}`);
+    assert.ok(slice.includes(`filter ${filter}`), `${bounds}\n${slice}`);
+    assert.ok(slice.includes(`y=-44: open=${count}/7`), bounds);
+    assert.deepEqual(slice.match(/\(-?\d+,-?\d+,-?\d+\)/g) ?? [], samples, bounds);
+    assert.equal(slice.includes("inner(1)"), count > 0, bounds);
+    assert.doesNotMatch(slice, /outer/, bounds);
+    assert.match(overview, /observed open space \(empty cells=7\): y=-44\(7 open/, bounds);
+  }
+  const window = await query("x=-14..-14 z=223..223");
+  assert.equal(window.slice, "");
+  assert.match(window.overview, /empty cells=7/);
+  assert.equal(window.overview.match(/\(-?\d+,-?\d+,-?\d+\)/)?.[0], "(-14,-44,223)");
+});
+
+test("spatial slice coordinates set the reference without restricting the observed cells", async () => {
+  const coordinates = [
+    [-60, -44, 180], [-70, -44, 170], [-80, -44, 160], [-90, -44, 150],
+  ];
+  const query = openSpaceQuery(coordinates.map((point) => ({
+    partitionId: "p0", coordinates: point, state: "empty",
+  })));
+  for (const [text, count, nearest] of [
+    ["open cells near (-90, -44, 150)", "4", "(-90,-44,150)"],
+    ["between (-90,-44,150) and (-70,-44,170)", "4", "(-80,-44,160)"],
+    ["x=-90..-70 near (-60,-44,160)", "3/4", "(-80,-44,160)"],
+  ] as const) {
+    const { slice } = await query(text);
+    assert.ok(slice.includes(`y=-44: open=${count}`), text);
+    assert.equal(slice.match(/\(-?\d+,-?\d+,-?\d+\)/)?.[0], nearest, text);
+  }
+});
 
 test("P3 spatial port projects one bounded summary with an exact ref", async () => {
   const provider = fakeProvider(resultFor());
