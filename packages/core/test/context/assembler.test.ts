@@ -345,6 +345,60 @@ test("opening an epoch splits only anchorable entries within the exact input bud
   }
 });
 
+test("one-shot runtime signals leave the volatile tail without clearing the Epoch anchor", () => {
+  // A single cleared entry fits the delta budget while this catalog stays pinned.
+  const catalog = entry("signal:catalog", { origin: "signal", content: "Available capabilities. ".repeat(50) });
+  const focus = entry("state:summary");
+  for (const [id, pinned] of [
+    ["signal:continuation:started:exec1:10", false],
+    ["signal:continuation:terminal:exec1:2", false],
+    ["signal:pending_event:evt_1", false],
+    ["signal:session.in-flight-execution", false],
+    ["signal:session.repetition-facts", false],
+    ["signal:session.focus-alignment-facts", false],
+    ["signal:session.last-run-handoff", false],
+    ["signal:session:s1:idle_heartbeat", false],
+    ["signal:session:s1:pre_plan", false],
+    ["signal:session:s1:goal-progress-facts:4", false],
+    ["signal:session.active-skill-handles", true],
+    ["signal:session.skill-contracts-read", true],
+    ["signal:pending_event_history", true],
+    ["signal:session.in-flight-execution-summary", true],
+    ["signal:session.repetition-facts-history", true],
+    ["signal:session.focus-alignment-facts-history", true],
+    ["signal:clock", true],
+    ["signal:session:s1:pre_plan:history", true],
+    ["signal:adapter:goal-progress-facts:4", true],
+  ] as const) {
+    const signal = entry(id, { origin: "signal", source: "runtime", type: "observation" });
+    const input = assemblyRequest({ history: [user()], dynamicEntries: [catalog, focus, signal] });
+    const opening = assembleContext({ ...input, splitVolatileTail: true });
+    const { runAnchor, tail } = opening.layout;
+    assert.ok(opening.tailSnapshot && runAnchor !== undefined && tail !== undefined, id);
+    const anchor = opening.request.messages[runAnchor]!.content!;
+    assert.equal(anchor.includes(signal.content), pinned, `opening anchor for ${id}`);
+    assert.equal(opening.request.messages[tail]!.content!.includes(signal.content), !pinned, `opening tail for ${id}`);
+
+    const next = assembleContext(assemblyRequest({
+      runId: "run_2",
+      modelCallId: "mcall_2",
+      splitVolatileTail: true,
+      dynamicEntries: [catalog],
+      runAnchor: { ...opening.tailSnapshot, splitHistoryAt: 1, maxDeltaRatio: 0.65 },
+    }));
+    assert.equal(next.layout.runAnchor, runAnchor, id);
+    assert.equal(next.request.messages[runAnchor]?.content, anchor, id);
+    if (pinned) {
+      assert.ok(next.request.messages.at(-1)?.content?.includes(`[${id}] (cleared`), id);
+    } else {
+      assert.equal(next.layout.tail, undefined, `${id} left a delta after removal`);
+    }
+
+    const unsplit = assembleContext({ ...input, splitVolatileTail: false });
+    assert.ok(unsplit.tailSnapshot?.entriesById.has(id), `unsplit snapshot for ${id}`);
+  }
+});
+
 test("an entry changing sections cannot keep its old classification in a pinned anchor", () => {
   const stable = entry("catalog", { origin: "signal", content: "Stable catalog. ".repeat(90) });
   const previous = entry("reading", { origin: "signal" });

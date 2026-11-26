@@ -302,11 +302,21 @@ function isUntrustedEntry(entry: ContextEntry): boolean {
   return EXTERNAL_SOURCES.has(entry.source) || entry.origin === "retrieval";
 }
 
-function isVolatileAnchorExcluded(entry: ContextEntry): boolean {
+function isVolatileAnchorExcluded({ id, origin }: ContextEntry): boolean {
   return (
-    entry.origin === "focus" ||
-    entry.origin === "trigger" ||
-    entry.id === "signal:session.state-snapshot"
+    origin === "focus" ||
+    origin === "trigger" ||
+    id === "signal:session.state-snapshot" ||
+    id === "signal:session.last-run-handoff" ||
+    id === "signal:session.in-flight-execution" ||
+    id === "signal:session.repetition-facts" ||
+    id === "signal:session.focus-alignment-facts" ||
+    id.startsWith("signal:continuation:") ||
+    id.startsWith("signal:pending_event:") ||
+    (id.startsWith("signal:session:") &&
+      (id.endsWith(":idle_heartbeat") ||
+        id.endsWith(":pre_plan") ||
+        id.includes(":goal-progress-facts:")))
   );
 }
 
