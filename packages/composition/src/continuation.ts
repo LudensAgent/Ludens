@@ -353,7 +353,7 @@ export function createQueueNextTool(
         }
         return {
           status: "completed",
-          content: `No execution was running, so ${resolved.namespace}/${resolved.skillId}@${resolved.version} started immediately (continuation: ${started.executionId}). ${started.summary}. You will be notified automatically when it finishes; do not poll skill__status on this continuation id.`,
+          content: `No execution was running, so ${resolved.namespace}/${resolved.skillId}@${resolved.version} started immediately (continuation: ${started.executionId}). ${started.summary}. Mutating skill__execute and skill__sequence calls are now busy while ${started.executionId} runs (read-only Skills remain available); end your turn now with plain text (or non-execution / read-only tools) and wait for automatic completion notification — do not poll skill__status on this continuation id.`,
           metadata: {
             continuationExecutionId: started.executionId,
             dispatchedImmediately: true,
@@ -370,7 +370,7 @@ export function createQueueNextTool(
           (replaced === null
             ? "."
             : ` (replaced prior staged ${replaced.skill.skillId}).`) +
-          " You may end your turn now.",
+          " Mutating skill__execute and skill__sequence calls are busy while the active execution is still running (read-only Skills remain available); end your turn now with plain text (or non-execution / read-only tools).",
         metadata: {
           queuedId: item.id,
           skillId: resolved.skillId,

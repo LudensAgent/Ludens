@@ -333,6 +333,7 @@ export function createSessionDriver(
     pruneRuns(state, now);
     state.runTimestamps.push(now);
     const serviceSignals = port.drainSignals();
+    state.pendingContinuationWakeup = false;
     const latestById = new Map<string, ContextSignal>();
     // Equal timestamps favor current Run input, then fresh service signals.
     for (const candidate of [
@@ -349,11 +350,13 @@ export function createSessionDriver(
     const task = (async () => {
       let result: Awaited<ReturnType<typeof port.runtime.run>>;
       let productiveTimeout = false;
+      let signalsDelivered = false;
       try {
         result = await port.runtime.run({
           ...input,
           signals: [...latestById.values()],
         });
+        signalsDelivered = true;
         state.pendingSignals.length = 0;
         state.lastError = null;
         // A wall-clock timeout after real tool or multi-turn progress behaves
@@ -386,7 +389,17 @@ export function createSessionDriver(
         }
         await options.service.recordRunFinished(sessionKey, result.runId);
       } catch (error) {
-        state.pendingSignals.push(...serviceSignals);
+        if (!signalsDelivered) {
+          state.pendingSignals.push(...serviceSignals);
+          if (
+            state.pendingSignals.some(
+              (s) =>
+                s.source === "continuation_result" || s.source === "continuation"
+            )
+          ) {
+            state.pendingContinuationWakeup = true;
+          }
+        }
         if (isActiveRunRaceError(error)) {
           state.runTimestamps.pop();
           return "skipped_active_run";
@@ -478,6 +491,7 @@ export function createSessionDriver(
             port.sessionId
           );
           if (flushed.wakeup?.started) {
+            state.pendingContinuationWakeup = false;
             return;
           }
         } catch (error) {
@@ -504,7 +518,16 @@ export function createSessionDriver(
       }
       return;
     }
-    if (state.pendingContinuationWakeup) {
+    const continuation = options.service.continuationState?.(sessionKey) ?? null;
+    const runningIds = status.runningExecutionIds ?? status.openExecutionIds;
+    const newestOpenExecId =
+      runningIds.length > 0
+        ? runningIds[runningIds.length - 1]
+        : undefined;
+    const activeExecId =
+      continuation?.inFlight?.executionId ?? newestOpenExecId;
+
+    if (state.pendingContinuationWakeup && activeExecId === undefined) {
       state.pendingContinuationWakeup = false;
       if (!canRun(state, maxRuns, maxConsecutiveFailures, now)) {
         state.limited = true;
@@ -615,15 +638,6 @@ export function createSessionDriver(
     }
 
     const activeSleepWakeup = hasActiveSleepWakeup(state, wakeup);
-
-    const continuation = options.service.continuationState?.(sessionKey) ?? null;
-    const runningIds = status.runningExecutionIds ?? status.openExecutionIds;
-    const newestOpenExecId =
-      runningIds.length > 0
-        ? runningIds[runningIds.length - 1]
-        : undefined;
-    const activeExecId =
-      continuation?.inFlight?.executionId ?? newestOpenExecId;
     if (activeExecId !== undefined) {
       let seenAt = state.executionFirstSeen.get(activeExecId);
       if (seenAt === undefined) {
@@ -1020,6 +1034,7 @@ export function createSessionDriver(
           });
         } else if (event.kind === "wakeup_run_accepted") {
           state.wakeupSeqAtRunStart = state.wakeupChangeSeq;
+          state.pendingContinuationWakeup = false;
         } else if (event.kind === "wakeup_run_finished") {
           const wakeupOutcome = readWakeupFinishOutcome(event.payload);
           state.lastRunEndedAt = clock();

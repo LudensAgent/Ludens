@@ -831,11 +831,45 @@ function intervalEnd(
   intervals: readonly TimeInterval[],
   at: number
 ): readonly TimeInterval[] {
-  return intervals.map((interval, index) =>
-    index === intervals.length - 1 && interval.to === undefined
-      ? { ...interval, to: at }
+  return intervals.map((interval) =>
+    interval.to === undefined
+      ? { ...interval, to: Math.max(interval.from, at) }
       : interval
   );
+}
+
+/**
+ * Closes any open offline intervals at `at`, or appends a new closed interval
+ * from `fallbackFrom` to `at` when none are open.
+ */
+function closeOrAppendOfflineInterval(
+  intervals: readonly TimeInterval[],
+  fallbackFrom: number,
+  at: number
+): {
+  readonly intervals: readonly TimeInterval[];
+  readonly closed: TimeInterval;
+} {
+  let latestClosed: TimeInterval | undefined;
+  const next = intervals.map((interval) => {
+    if (interval.to === undefined) {
+      const closed: TimeInterval = {
+        ...interval,
+        to: Math.max(interval.from, at),
+      };
+      latestClosed = closed;
+      return closed;
+    }
+    return interval;
+  });
+  if (latestClosed !== undefined) {
+    return { intervals: next, closed: latestClosed };
+  }
+  const appended: TimeInterval = {
+    from: fallbackFrom,
+    to: Math.max(fallbackFrom, at),
+  };
+  return { intervals: [...intervals, appended], closed: appended };
 }
 
 /**
@@ -2886,11 +2920,44 @@ export function createSessionService(
         throw error;
       }
       live.set(sessionKey, session);
+      const now = clock();
+      const hasOpenOffline = starting.offlineIntervals.some(
+        (interval) => interval.to === undefined
+      );
+      let offlineIntervals = starting.offlineIntervals;
+      if (hasOpenOffline) {
+        const closedResult = closeOrAppendOfflineInterval(
+          starting.offlineIntervals,
+          starting.lastObservedAt ?? starting.updatedAt,
+          now
+        );
+        offlineIntervals = closedResult.intervals;
+        session.offlineIntervals.current = offlineIntervals;
+        session.signals.push(
+          sessionFactSignal({
+            sessionKey,
+            kind: "offline",
+            fact: "session_not_observing",
+            source: "session_offline",
+            at: now,
+            interval: closedResult.closed,
+            idAt: closedResult.closed.from,
+          })
+        );
+      }
+      const hasOpenPaused = starting.pausedIntervals.some(
+        (interval) => interval.to === undefined
+      );
+      const pausedIntervals = hasOpenPaused
+        ? intervalEnd(starting.pausedIntervals, now)
+        : starting.pausedIntervals;
       session.externalSignals?.start();
       return save(starting, {
         phase: "running",
         coreSessionId: session.handle.sessionId,
         carryOverFromCoreSessionId: undefined,
+        ...(hasOpenOffline ? { offlineIntervals } : {}),
+        ...(hasOpenPaused ? { pausedIntervals } : {}),
         lastError: undefined,
       });
     },
@@ -2937,10 +3004,12 @@ export function createSessionService(
       persisted = adopted.spec;
       const upgraded = record.profileRevision !== pinnedRevision;
       const now = clock();
-      const offline: TimeInterval = {
-        from: record.lastObservedAt ?? record.updatedAt,
-        to: now,
-      };
+      const { intervals: offlineIntervals, closed: offline } =
+        closeOrAppendOfflineInterval(
+          record.offlineIntervals,
+          record.lastObservedAt ?? record.updatedAt,
+          now
+        );
       let session = live.get(sessionKey);
       if (session !== undefined && upgraded) {
         // The live runtime was assembled with the old Profile. Persisting the
@@ -2965,6 +3034,7 @@ export function createSessionService(
       } else {
         await restoreRuntime(session);
       }
+      session.offlineIntervals.current = offlineIntervals;
       session.externalSignals?.resume();
       const pausedIntervals = intervalEnd(record.pausedIntervals, now);
       const last = pausedIntervals[pausedIntervals.length - 1];
@@ -2995,7 +3065,7 @@ export function createSessionService(
       return save(record, {
         phase: "running",
         pausedIntervals,
-        offlineIntervals: [...record.offlineIntervals, offline],
+        offlineIntervals,
         coreSessionId: session.handle.sessionId,
       });
     },
@@ -3086,11 +3156,25 @@ export function createSessionService(
       }
       return withStateLock(sessionKey, async () => {
         const latest = await recordFor(sessionKey);
+        const hasOpenPaused = latest.pausedIntervals.some(
+          (interval) => interval.to === undefined
+        );
+        const pausedIntervals = hasOpenPaused
+          ? intervalEnd(latest.pausedIntervals, clock())
+          : latest.pausedIntervals;
         return save(
           latest,
           stopIssue === undefined
-            ? { phase: "stopped", lastError: undefined }
-            : { phase: "stopped", lastError: stopIssue }
+            ? {
+                phase: "stopped",
+                ...(hasOpenPaused ? { pausedIntervals } : {}),
+                lastError: undefined,
+              }
+            : {
+                phase: "stopped",
+                ...(hasOpenPaused ? { pausedIntervals } : {}),
+                lastError: stopIssue,
+              }
         );
       });
     },
@@ -3131,10 +3215,13 @@ export function createSessionService(
       }
       live.set(sessionKey, session);
       const now = clock();
-      const offline: TimeInterval = {
-        from: record.lastObservedAt ?? record.updatedAt,
-        to: now,
-      };
+      const { intervals: offlineIntervals, closed: offline } =
+        closeOrAppendOfflineInterval(
+          record.offlineIntervals,
+          record.lastObservedAt ?? record.updatedAt,
+          now
+        );
+      session.offlineIntervals.current = offlineIntervals;
       session.signals.push(
         sessionFactSignal({
           sessionKey,
@@ -3155,7 +3242,7 @@ export function createSessionService(
       return save(recovering, {
         phase,
         coreSessionId: session.handle.sessionId,
-        offlineIntervals: [...record.offlineIntervals, offline],
+        offlineIntervals,
       });
     },
 
@@ -3176,9 +3263,10 @@ export function createSessionService(
         );
       }
       let current = record;
-      const lastInterval =
-        current.offlineIntervals[current.offlineIntervals.length - 1];
-      if (lastInterval === undefined || lastInterval.to !== undefined) {
+      const hasOpenOffline = current.offlineIntervals.some(
+        (interval) => interval.to === undefined
+      );
+      if (!hasOpenOffline) {
         current = await saveChange(current, {
           phase: "degraded",
           offlineIntervals: [
@@ -3302,16 +3390,12 @@ export function createSessionService(
       }
       live.set(sessionKey, session);
       const now = clock();
-      const lastOpen =
-        record.offlineIntervals[record.offlineIntervals.length - 1];
-      const nextOffline: readonly TimeInterval[] =
-        lastOpen !== undefined && lastOpen.to === undefined
-          ? intervalEnd(record.offlineIntervals, now)
-          : [
-              ...record.offlineIntervals,
-              { from: record.lastObservedAt ?? record.updatedAt, to: now },
-            ];
-      const closedInterval = nextOffline[nextOffline.length - 1]!;
+      const { intervals: nextOffline, closed: closedInterval } =
+        closeOrAppendOfflineInterval(
+          record.offlineIntervals,
+          record.lastObservedAt ?? record.updatedAt,
+          now
+        );
       session.offlineIntervals.current = nextOffline;
       session.signals.push(
         sessionFactSignal({
@@ -3360,13 +3444,20 @@ export function createSessionService(
           record.phase === "running" &&
           (health.state === "disconnected" || health.state === "failed")
         ) {
+          const hasOpenOffline = record.offlineIntervals.some(
+            (interval) => interval.to === undefined
+          );
           return saveChange(record, {
             phase: "degraded",
             // The connection is still down; close this interval on recovery.
-            offlineIntervals: [
-              ...record.offlineIntervals,
-              { from: record.lastObservedAt ?? record.updatedAt },
-            ],
+            ...(hasOpenOffline
+              ? {}
+              : {
+                  offlineIntervals: [
+                    ...record.offlineIntervals,
+                    { from: record.lastObservedAt ?? record.updatedAt },
+                  ],
+                }),
           });
         }
         if (record.phase === "degraded" && health.state === "ready") {

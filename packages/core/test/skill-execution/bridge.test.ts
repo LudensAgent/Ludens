@@ -230,6 +230,8 @@ function fixture(
     readonly progress?: (
       operationId: string,
     ) => readonly AdapterOperationProgress[];
+    readonly bindingReadOnly?: boolean;
+    readonly extraBindings?: TrustedResolveEnvironment["bindings"];
   } = {},
 ): Fixture {
   const baseStore = createInMemoryExecutionMaterialStore();
@@ -395,7 +397,11 @@ function fixture(
           implementationId: "impl.gather",
           implementationVersion: "1.0.0",
           available: true,
+          ...(options.bindingReadOnly === undefined
+            ? {}
+            : { readOnly: options.bindingReadOnly }),
         },
+        ...(options.extraBindings ?? []),
       ],
       authorization: {
         grantRef: "grant-1",
@@ -2866,6 +2872,203 @@ test("skill__execute rejects concurrent launches when getActiveExecution reports
     assert.notEqual(allowed.metadata?.errorCode, "resource_busy");
   } finally {
     await value.execution.shutdown();
+  }
+});
+
+test("read-only base Skills bypass in-flight busy gates while mutating or mixed descriptions remain blocked", async () => {
+  const cases = [
+    {
+      label: "strictly read-only skill__execute runs while getActiveExecution is set",
+      bindingReadOnly: true,
+      duplicateTrailingReadOnly: false,
+      useSequence: false,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: false,
+    },
+    {
+      label: "strictly read-only skill__execute runs while getActiveContinuation is set",
+      bindingReadOnly: true,
+      duplicateTrailingReadOnly: false,
+      useSequence: false,
+      hasContinuation: true,
+      hasActiveExec: false,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: false,
+    },
+    {
+      label: "strictly read-only skill__sequence runs while getActiveExecution is set",
+      bindingReadOnly: true,
+      duplicateTrailingReadOnly: false,
+      useSequence: true,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: false,
+    },
+    {
+      label: "explicit readOnly=false skill__execute stays blocked before getEnvironment/validateInputs/materialStore.create",
+      bindingReadOnly: false,
+      duplicateTrailingReadOnly: false,
+      useSequence: false,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: true,
+    },
+    {
+      label: "mutating skill__sequence stays blocked before getEnvironment/validateInputs/materialStore.create",
+      bindingReadOnly: false,
+      duplicateTrailingReadOnly: false,
+      useSequence: true,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: true,
+    },
+    {
+      label: "duplicate bindingKey with first match readOnly=false fails closed despite trailing readOnly=true",
+      bindingReadOnly: false,
+      duplicateTrailingReadOnly: true,
+      useSequence: false,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: false,
+      expectBusy: true,
+    },
+    {
+      label: "mixed description with an unknown/non-readOnly base node stays blocked",
+      bindingReadOnly: true,
+      duplicateTrailingReadOnly: false,
+      useSequence: false,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: true,
+      noBaseNodes: false,
+      expectBusy: true,
+    },
+    {
+      label: "derived-only description with zero base nodes stays blocked",
+      bindingReadOnly: true,
+      duplicateTrailingReadOnly: false,
+      useSequence: false,
+      hasContinuation: false,
+      hasActiveExec: true,
+      mixedNonReadOnlyNode: false,
+      noBaseNodes: true,
+      expectBusy: true,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    let invokeCount = 0;
+    let validateInputsCount = 0;
+    const baseDesc = fixedDescription();
+    const firstBase = baseDesc.nodes[0]!;
+    assert.equal(firstBase.kind, "base");
+    const mixedDesc = tc.noBaseNodes
+      ? { ...baseDesc, nodes: [] }
+      : tc.mixedNonReadOnlyNode
+        ? {
+            ...baseDesc,
+            nodes: [
+              ...baseDesc.nodes,
+              {
+                ...firstBase,
+                ref: { ...REF, skillId: "mutate.step" },
+                base: {
+                  ...firstBase.base,
+                  implementation: {
+                    bindingKey: "binding.mutate",
+                    implementationId: "impl.mutate",
+                    implementationVersion: "1.0.0",
+                  },
+                },
+              },
+            ],
+          }
+        : baseDesc;
+
+    const value = fixture({
+      bindingReadOnly: tc.bindingReadOnly,
+      ...(tc.duplicateTrailingReadOnly
+        ? {
+            extraBindings: [
+              {
+                bindingKey: "binding.gather",
+                implementationId: "impl.gather.ro",
+                implementationVersion: "1.0.0",
+                available: true,
+                readOnly: true,
+              },
+            ],
+          }
+        : {}),
+      ...(tc.expectBusy
+        ? {
+            environmentError: new Error("getEnvironment must not run before busy gate"),
+            storeCreateError: new Error("materialStore.create must not run before busy gate"),
+          }
+        : {}),
+      validateInputs: async () => {
+        validateInputsCount += 1;
+        return { valid: true, issues: [] };
+      },
+      resolve: async () => ({ status: "resolved", description: mixedDesc }),
+      resolveSequence: async () => ({ status: "resolved", description: mixedDesc }),
+      getActiveContinuation: () =>
+        tc.hasContinuation
+          ? { executionId: "queued_live_1", skillLabel: "move.travel_to" }
+          : null,
+      getActiveExecution: () =>
+        tc.hasActiveExec ? { executionId: "exec_live_1", label: "excavate" } : null,
+      invoke: async (request) => {
+        invokeCount += 1;
+        return {
+          operationId: request.operationId,
+          status: "completed" as const,
+          observedAt: 20,
+          summary: "observed",
+          output: { anchors: [] },
+          evidence: [],
+          consumedEffects: [],
+          effectsKnown: true,
+        };
+      },
+    });
+    try {
+      const out = tc.useSequence
+        ? await tool(value.tools, SKILL_SEQUENCE_TOOL_NAME).handler(
+            { steps: [{ id: "step_1", skill: REF, inputs: { target: "tree" } }] },
+            context(),
+          )
+        : await tool(value.tools, SKILL_EXECUTE_TOOL_NAME).handler(
+            { skill: REF, inputs: { target: "tree" } },
+            context(),
+          );
+      if (tc.expectBusy) {
+        assert.equal(out.status, "failed", tc.label);
+        assert.equal(out.metadata?.errorCode, "resource_busy", tc.label);
+        assert.equal(validateInputsCount, 0, tc.label);
+        assert.equal(invokeCount, 0, tc.label);
+      } else {
+        assert.notEqual(out.metadata?.errorCode, "resource_busy", tc.label);
+        assert.equal(validateInputsCount, 1, tc.label);
+        if (!tc.useSequence) {
+          await waitForStatus(value, out.externalExecutionId!, "completed");
+          assert.equal(invokeCount, 1, tc.label);
+        }
+      }
+    } finally {
+      await value.execution.shutdown();
+    }
   }
 });
 
