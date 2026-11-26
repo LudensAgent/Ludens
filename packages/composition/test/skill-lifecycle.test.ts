@@ -404,6 +404,38 @@ describe("skill lifecycle", () => {
     await reader.poll();
   });
 
+  it("requires a passed latest validation for an open, unpublished candidate", async () => {
+    const port = createPort();
+    const passed = await port.registry.getEvidenceRecord("validation-1", CONTEXT);
+    assert.ok(passed !== null && "validationId" in passed);
+    const cases = [
+      { label: "no validation", ids: [], ready: false },
+      { label: "newer validation failed", ids: ["passed", "failed"], ready: false },
+      { label: "newer record unavailable", ids: ["passed", "missing"], ready: false },
+      { label: "newer validation passed", ids: ["failed", "passed"], ready: true },
+      { label: "superseded", ids: ["passed"], superseded: true, ready: false },
+      { label: "published", ids: ["passed"], published: true, ready: false },
+    ];
+    for (const scenario of cases) {
+      const reader = createSkillLifecycleReader({
+        registry: {
+          ...port.registry,
+          getExact: async () => exactView({ releases: scenario.published ? [releaseRecord()] : [] }),
+          getCandidate: async () => candidateView({
+            validationRecordIds: scenario.ids, trialRecordIds: [],
+            status: scenario.superseded ? "superseded" : "open",
+          }),
+          getEvidenceRecord: async (id: string) => id === "passed" ? passed : id === "failed"
+            ? { ...passed, validationId: "failed", status: "failed" as const } : null,
+        } as never,
+        context: CONTEXT, namespaces: ["n"], clock: () => START,
+      });
+      const { facts } = await reader.poll();
+      const candidate = facts.map((fact) => fact.data as RegistryFact).find((fact) => fact.kind === "candidate");
+      assert.equal(candidate?.readyForTrial, scenario.ready, scenario.label);
+    }
+  });
+
   it("reports an untried candidate after ten Runs", () => {
     const detector = createUntriedCandidateDetector();
     const candidate = registryFact(0, {
@@ -413,6 +445,7 @@ describe("skill lifecycle", () => {
       createdAt: new Date(START).toISOString(),
       hasTrial: false,
       hasValidation: true,
+      readyForTrial: true,
       mutationId: "m-1",
     });
     assert.deepEqual(detector.onFact(candidate, context(0)), []);
@@ -448,6 +481,12 @@ describe("skill lifecycle", () => {
       none = trialed.onFact(sessionRun(run), context(run));
     }
     assert.deepEqual(none, []);
+    const failed = createUntriedCandidateDetector();
+    failed.onFact(candidate, context(0));
+    failed.onFact({ ...candidate, data: { ...candidate.data as object, readyForTrial: false } }, context(1));
+    for (let run = 1; run <= UNTRIED_CANDIDATE_RUNS; run++) {
+      assert.deepEqual(failed.onFact(sessionRun(run), context(run)), [], `latest validation failed at run ${run}`);
+    }
   });
 
   it("restores the untried candidate run counter", () => {
@@ -459,7 +498,8 @@ describe("skill lifecycle", () => {
         candidateRevision: 1,
         createdAt: new Date(START).toISOString(),
         hasTrial: false,
-        hasValidation: false,
+        hasValidation: true,
+        readyForTrial: true,
       }),
       context(0)
     );
@@ -1130,7 +1170,8 @@ describe("skill lifecycle", () => {
           candidateRevision: 1,
           createdAt: new Date(START).toISOString(),
           hasTrial: false,
-          hasValidation: false,
+          hasValidation: true,
+          readyForTrial: true,
         }),
         context(0)
       );

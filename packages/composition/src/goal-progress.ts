@@ -171,6 +171,7 @@ export function createGoalProgressTracker(
 
   let trackedWorkspaceId: string | null = null;
   let trackedHorizon: WorkingContext["horizon"];
+  let trackedChecklistComplete = false;
   let trackedPendingCount = 0;
   let lastDoneCount = 0;
   let lastProgressAt: number | undefined;
@@ -206,6 +207,7 @@ export function createGoalProgressTracker(
   const clearStagnation = (): void => {
     trackedWorkspaceId = null;
     trackedHorizon = undefined;
+    trackedChecklistComplete = false;
     trackedPendingCount = 0;
     lastDoneCount = 0;
     lastProgressAt = undefined;
@@ -234,6 +236,7 @@ export function createGoalProgressTracker(
   };
 
   const meetsStagnationCondition = (): boolean => {
+    if (trackedChecklistComplete) return false;
     const allBlocked = pendingCount === 0 && blockedCount > 0;
     return (
       runsSinceLastProgress >= stagnationThreshold ||
@@ -270,6 +273,10 @@ export function createGoalProgressTracker(
       }
       const sig = progressSignature(ws);
       const switchedWorkspace = trackedWorkspaceId !== ws.workspaceId;
+      const checklistComplete = ws.horizon !== "project" && (ws.checklist?.length ?? 0) > 0 &&
+        sig.pendingCount === 0 && sig.blockedCount === 0;
+      const checklistStateChanged = trackedChecklistComplete !== checklistComplete;
+      trackedChecklistComplete = checklistComplete;
       if (
         switchedWorkspace &&
         trackedWorkspaceId !== null &&
@@ -295,12 +302,12 @@ export function createGoalProgressTracker(
       }
       if (observation.hasToolCalls) stageRuns += 1;
       trackedHorizon = ws.horizon;
-      if (switchedWorkspace || progressed) {
+      if (switchedWorkspace || progressed || checklistStateChanged) {
         trackedWorkspaceId = ws.workspaceId;
         lastDoneCount = sig.doneCount;
         lastProgressAt = sig.lastProgressAt ?? ws.createdAt;
         runsSinceLastProgress =
-          switchedWorkspace && !progressed && observation.hasToolCalls ? 1 : 0;
+          (switchedWorkspace || checklistStateChanged) && !checklistComplete && !progressed && observation.hasToolCalls ? 1 : 0;
         lastSignalAtRuns = -Infinity;
         lastEscalationAtRuns = -Infinity;
         pendingEscalation = false;
@@ -314,6 +321,7 @@ export function createGoalProgressTracker(
         runsInDetour = 0;
       } else if (
         switchedWorkspace ||
+        checklistStateChanged ||
         trackedDetourStartedAt !== ws.detour.startedAt
       ) {
         trackedDetourStartedAt = ws.detour.startedAt;
@@ -335,14 +343,13 @@ export function createGoalProgressTracker(
       const thrashingDue =
         unfinishedSwitchRuns.length >= thrashingThreshold &&
         totalRuns - lastThrashingEscalationAtRun >= escalationCooldown;
-      const escalationDue =
+      const stagnationDue =
         (runsSinceLastProgress >= stagnationThreshold &&
           runsSinceLastProgress - lastEscalationAtRuns >= escalationCooldown) ||
         (allBlocked &&
           runsSinceLastProgress >= allBlockedThreshold &&
-          lastEscalationAtRuns < 0) ||
-        thrashingDue;
-      if (escalationDue) {
+          lastEscalationAtRuns < 0);
+      if ((!checklistComplete && stagnationDue) || thrashingDue) {
         pendingEscalation = true;
         if (thrashingDue) {
           lastThrashingEscalationAtRun = totalRuns;

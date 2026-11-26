@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { describeSignature } from "@ludens/capabilities/validation/schema-description";
+import { validateJsDocument } from "@ludens/capabilities/js/validator";
+import { skillRefKey } from "@ludens/capabilities/registry/identity";
 import { encodeSkillDocumentId } from "@ludens/capabilities/discovery";
 import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
 import { createSkillRegistry } from "@ludens/capabilities/registry";
@@ -214,6 +216,16 @@ describe("createSkillLayer", () => {
       pkg.documents.some((doc) => doc.id === "skill-authoring-guide"),
       "skill-access must expose on-demand skill-authoring-guide document"
     );
+    const guideText = pkg.documents.find((doc) => doc.id === "skill-authoring-guide")!.sections[0].content;
+    const example = JSON.parse(guideText.split("\n").find((line) => line.startsWith('{"format":"ludens.skill-js"'))!);
+    const { namespace, skillId, version, contentHash } = withContentHash(definition());
+    const read = { namespace, skillId, version, contentHash };
+    const contract = { ref: CONTRACTS[0].ref, input: { type: "object", fields: {} },
+      output: { type: "object", fields: { values: { type: "array", items: { type: "number" } } } } } as const;
+    validateJsDocument({
+      document: { ...example, dependencies: { read } }, input: example.inputSchema, output: example.outputSchema,
+      dependencyRefs: [read], callContracts: new Map([[skillRefKey(read), { input: contract, output: contract }]]),
+    });
   });
 
   it("supports end-to-end derived skill derive -> validate -> trial -> publish using readable names and locked-closure validation", async () => {
@@ -274,6 +286,8 @@ describe("createSkillLayer", () => {
         toolCtx
       );
       assert.equal(badInspect.status, "failed");
+      const baseInspect = await manage.handler({ op: "inspect", payload: { ref: "work" } }, toolCtx);
+      assert.deepEqual(JSON.parse(baseInspect.content).verify.outputKeys, ["value"]);
 
       // 1. Derive self-contained candidate using readable base skill name "work"
       // and built-in derived contract defaults (omitting inputContract, outputContract,
@@ -339,6 +353,15 @@ describe("createSkillLayer", () => {
         readonly outcome: { readonly ref: { readonly namespace: string; readonly skillId: string; readonly version: string; readonly contentHash: string }; readonly revision: number };
       };
       const candidateRef = derivedParsed.outcome.ref;
+      const service = createResourceService({
+        access: { sessionId: toolCtx.sessionId, principalKey: "agent" },
+        view: () => ({
+          generation: 1, providers: [layer.capabilityProvider],
+          info: { generation: 1, sessionId: toolCtx.sessionId, providerIds: [layer.capabilityProvider.id], toolNames: [], catalogRevision: "1" },
+        }),
+      });
+      const list = (query?: string) => service.listCapabilities({ limit: 10, query }, service.createCallContext());
+      assert.ok(!(await list()).items.some((item) => item.name === "work_twice"));
 
       // 2. Validate candidate by readable name.
       const valRes = await manage.handler(
@@ -359,6 +382,11 @@ describe("createSkillLayer", () => {
       };
       assert.equal(valParsed.recorded, true, valRes.content);
       assert.equal(valParsed.status, "passed", valRes.content);
+      for (const query of [undefined, "work_twice"]) {
+        const item = (await list(query)).items.find((entry) => entry.name === "work_twice");
+        assert.deepEqual(item?.skillRef, candidateRef, String(query));
+        assert.match(item.description, /candidate.*untried.*skill__execute.*promote_after_trial/i);
+      }
 
       // 3. Execute live trial of the validated candidate via L4.
       const resolved = await layer.resolver.resolve(
@@ -489,6 +517,7 @@ describe("createSkillLayer", () => {
       };
       assert.equal(trialParsed.recorded, true);
       assert.equal(trialParsed.outcome, "observed");
+      assert.match((await list("work_twice")).items[0].description, /candidate \/ trial recorded/);
 
       // 5. Publish active release — proves lockedClosureValidator passes for derived closure!
       const pubRes = await manage.handler(
@@ -503,6 +532,7 @@ describe("createSkillLayer", () => {
         toolCtx
       );
       assert.equal(pubRes.status, "completed", pubRes.content);
+      assert.doesNotMatch((await list("work_twice")).items[0].description, /\[candidate/);
 
       // 6. Verify published derived skill is now discoverable as an active release.
       const page = await layer.discovery.list({ limit: 10 });
@@ -1150,7 +1180,7 @@ describe("createSkillLayer", () => {
             version,
             content: version === "1.0.1" ? {
               format: "ludens.skill-js", schemaVersion: 1,
-              inputSchema: { type: "object", fields: { label: { type: "string" } } },
+              inputSchema: { type: "object", fields: { label: { type: "string" }, note: { type: "string" } }, optional: ["note"] },
               dependencies: { work: "work" },
               code: "await api.call('work', {value:inputs.label}); return {skill:'work_revised'};",
             } : {
@@ -1201,10 +1231,11 @@ describe("createSkillLayer", () => {
       }
       const completed = layer.skillAuthor!.readJobs(toolCtx.sessionId).find((j) => j.jobId === jobId);
       assert.equal(completed?.status, "completed", completed?.errorMessage);
-      assert.equal(completed.inputHint, "work_revised(label: string)");
+      assert.equal(completed.inputHint, "work_revised(label: string, note?: string)");
+      assert.deepEqual(completed.requiredInputKeys, ["label"]);
       await layer.skillAuthor!.dispose();
       const prompt = seenUserPrompts[0] ?? "";
-      assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string\)/);
+      assert.match(prompt, /test\/work_revised@1\.0\.1 \(rev 2, validation=passed, inputs: label: string, note\?: string\)/);
       assert.doesNotMatch(prompt, /work_revised@1\.0\.0/, "superseded rev 1 must be excluded from prompt");
       assert.doesNotMatch(prompt, /test\/work@/, "active base skill must not appear as open candidate");
     } finally {

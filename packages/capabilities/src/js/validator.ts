@@ -245,8 +245,11 @@ interface Number {
   toString(radix?: number): string;
   toFixed(digits?: number): string;
 }
+interface RegExpMatchArray extends Array<string> { index?: number; input?: string; groups?: Record<string, string> }
+interface RegExpExecArray extends RegExpMatchArray { index: number; input: string }
 interface RegExp {
   test(value: string): boolean;
+  exec(value: string): RegExpExecArray | null;
 }
 declare var RegExp: { new (pattern: string, flags?: string): RegExp };
 interface String {
@@ -255,7 +258,9 @@ interface String {
   trim(): string;
   startsWith(s: string): boolean;
   endsWith(s: string): boolean;
+  match(pattern: string | RegExp): RegExpMatchArray | null;
   replace(search: string | RegExp, replacement: string): string;
+  replace(search: string | RegExp, replacer: (substring: string, ...args: unknown[]) => string): string;
   indexOf(s: string): number;
   includes(s: string): boolean;
   split(s: string | RegExp): string[];
@@ -500,24 +505,32 @@ export function validateJsDocument(input: JsDocumentValidationInput) {
       getNewLine: () => "\n",
     },
   );
+  const diagnostics = [];
   for (const [filename, key] of [
     ["skill.ts", "code"],
     ["verify.ts", "verify"],
   ] as const) {
     const file = program.getSourceFile(filename);
     if (!file) continue;
-    const diagnostic = program.getSemanticDiagnostics(file)[0];
-    if (diagnostic) {
-      const line = Math.max(
-        1,
-        file.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line,
-      );
-      throw failure(
-        "dataflow_invalid",
-        `js.${key}:line:${line}`,
-        ts.flattenDiagnosticMessageText(diagnostic.messageText, " "),
-      );
+    for (const diagnostic of program.getSemanticDiagnostics(file).slice(0, 5 - diagnostics.length)) {
+      const { line, character } = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
+      // The generated function declaration occupies the first line.
+      const path = `js.${key}:line:${Math.max(1, line)}`;
+      const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, " ");
+      diagnostics.push({ path, text: `${path}:column:${character + 1} ${message}` });
     }
+    if (diagnostics.length === 5) break;
+  }
+  if (diagnostics.length > 0) {
+    // Share the 400-character public diagnostic budget across all locations.
+    const chars = Math.floor(400 / diagnostics.length) - 1;
+    throw failure("dataflow_invalid", diagnostics[0].path, diagnostics
+      .map(({ text }) =>
+        text.length <= chars
+          ? text
+          : text.slice(0, chars - 1).replace(/[\uD800-\uDBFF]$/, "") + "…"
+      )
+      .join("\n"));
   }
   return {
     ...facts,

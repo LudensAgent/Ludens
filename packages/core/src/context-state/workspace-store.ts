@@ -2727,6 +2727,9 @@ export function createWorkingContextStore(
               if (target === undefined) {
                 throw invalidRequest(`checklist item ${String(op.id)} does not exist`);
               }
+              if ("text" in op && op.text !== undefined && op.text !== target.text) {
+                throw invalidRequest("checklist activate cannot change text. To replace an item, add the new item and drop the old one with a revisionReason.");
+              }
               if (op.note !== undefined && !isNonEmptyString(op.note)) {
                 throw invalidRequest("checklist activate note must be a non-empty string");
               }

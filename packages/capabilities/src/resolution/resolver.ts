@@ -35,6 +35,7 @@ import {
   computeStaticBudgetRequest,
   type FixedExecutionDescription,
   type StaticBudgetGrant,
+  type StaticBudgetRequest,
 } from "@ludens/capabilities/resolution/fixed-description";
 import {
   SKILL_IR_FORMAT,
@@ -609,6 +610,15 @@ function cloneJsonValue(
   }
 }
 
+function exceededBudget(request: StaticBudgetRequest, grant: StaticBudgetGrant): string {
+  return (["maxClosureNodes", "maxDepth", "maxCalls", "maxLoopIterations"] as const)
+    .flatMap((field) => {
+      const requested = field === "maxClosureNodes" ? request.closureNodes : request[field];
+      return requested > grant[field] ? [`${field} requested=${requested}, granted=${grant[field]}`] : [];
+    })
+    .join("; ");
+}
+
 function failureResult(
   status: Exclude<ResolveStatus, "resolved">,
   code: SkillResolutionErrorCode,
@@ -824,18 +834,14 @@ export function createSkillResolver(
       }
 
       const budgetRequest = computeStaticBudgetRequest(closure.nodes);
-      if (
-        budgetRequest.closureNodes > env.budget.maxClosureNodes ||
-        budgetRequest.maxDepth > env.budget.maxDepth ||
-        budgetRequest.maxCalls > env.budget.maxCalls ||
-        budgetRequest.maxLoopIterations > env.budget.maxLoopIterations
-      ) {
+      const exceeded = exceededBudget(budgetRequest, env.budget);
+      if (exceeded) {
         return failureResult(
           "denied",
           "budget_exceeded",
           root,
           "budget",
-          "the static execution request exceeds the granted budget",
+          exceeded,
         );
       }
 
@@ -1123,18 +1129,14 @@ export function createSkillResolver(
         ),
         runtimeEnforcementRequired: true,
       };
-      if (
-        budgetRequest.closureNodes > env.budget.maxClosureNodes ||
-        budgetRequest.maxDepth > env.budget.maxDepth ||
-        budgetRequest.maxCalls > env.budget.maxCalls ||
-        budgetRequest.maxLoopIterations > env.budget.maxLoopIterations
-      ) {
+      const exceeded = exceededBudget(budgetRequest, env.budget);
+      if (exceeded) {
         return failureResult(
           "denied",
           "budget_exceeded",
           steps[0]!.ref,
           "budget",
-          "the static sequence request exceeds the granted budget",
+          exceeded,
         );
       }
 

@@ -195,6 +195,9 @@ function projectionMatchesFilters(
   record: WorldProjectionRecord,
   query: WorldProjectionListQuery,
 ): boolean {
+  if (query.subjectKind !== undefined && record.subject.kind !== query.subjectKind) {
+    return false;
+  }
   if (
     query.subjects !== undefined &&
     !query.subjects.some((subject) =>

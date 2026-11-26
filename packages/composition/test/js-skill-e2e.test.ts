@@ -5,6 +5,7 @@ import { createSkillRegistry } from "@ludens/capabilities/registry";
 import type { SkillDefinitionInput } from "@ludens/capabilities/registry";
 import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
 import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import { DEFAULT_RESUME_BUDGET } from "@ludens/composition/session-runtime";
 import {
   createDeploymentLockedClosureValidator,
   createSkillLayer,
@@ -194,7 +195,7 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
                     observe: "self.observe",
                     drop: "item.drop",
                   },
-                  limits: { maxCalls: 6, maxDurationMs: 10_000 },
+                  limits: { maxCalls: 64, maxDurationMs: 10_000 },
                   code: [
                     "const obs = await api.call('observe', {});",
                     "if (!obs.ok) return { before: 0, dropped: 0 };",
@@ -246,6 +247,21 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
       readonly status: string;
     };
     assert.equal(validatePayload.status, "passed", validateRes.content);
+
+    const inspectRes = await manageTool.handler(
+      { op: "inspect", payload: { ref: candidateRef } },
+      toolContext,
+    );
+    assert.equal(inspectRes.status, "completed", inspectRes.content);
+    const inspectPayload = JSON.parse(inspectRes.content) as {
+      readonly verify: {
+        readonly outputKeys: readonly string[];
+        readonly outputSchema?: { readonly type: string; readonly fields?: Record<string, unknown> };
+      };
+    };
+    assert.deepEqual(inspectPayload.verify.outputKeys, ["before", "dropped"]);
+    assert.equal(inspectPayload.verify.outputSchema?.type, "object");
+    assert.deepEqual(Object.keys(inspectPayload.verify.outputSchema?.fields ?? {}).sort(), ["before", "dropped"]);
 
     // 3. Discovery projects the JS skill's inline inputSchema
     const catalog = await layer.discovery.list({
@@ -339,15 +355,15 @@ describe("ludens.skill-js end-to-end across L6, L4, Core, and Composition", () =
         },
       ],
       authorization: { grantRef: "grant-e2e", allowedNamespaces: ["test"] },
-      budget: {
-        budgetRef: "budget-e2e",
-        maxClosureNodes: 8,
-        maxDepth: 4,
-        maxCalls: 16,
-        maxLoopIterations: 8,
-      },
+      budget: DEFAULT_RESUME_BUDGET,
     };
 
+    const denied = await layer.resolver.resolve(candidateRef, { amount: 2 }, {
+      ...resolveEnv, budget: { ...DEFAULT_RESUME_BUDGET, maxCalls: 32 },
+    });
+    assert.equal(denied.status, "denied");
+    assert.equal(denied.code, "budget_exceeded");
+    assert.match(denied.diagnostics[0].message, /maxCalls.*requested.?[ =:]64.*granted.?[ =:]32/i);
     const resolved = await layer.resolver.resolve(
       candidateRef,
       { amount: 2 },

@@ -16,11 +16,13 @@ import {
   parseCognitiveBudget,
   type CognitiveBudget,
 } from "@ludens/cognitive-resources/cognition";
-import type {
-  CognitiveAnalysisPort,
-  CognitiveAnalysisRequest,
-  CognitiveEconomicCandidateInput,
-  CognitiveStockTargetInput,
+import {
+  COGNITIVE_PROJECT_SUBJECT_EXAMPLE,
+  COGNITIVE_PROJECT_SUBJECT_HINT,
+  type CognitiveAnalysisPort,
+  type CognitiveAnalysisRequest,
+  type CognitiveEconomicCandidateInput,
+  type CognitiveStockTargetInput,
 } from "@ludens/core/extensions/cognitive-analysis.ts";
 import { isPlainObject } from "@ludens/core/protocol/guards.ts";
 import {
@@ -242,19 +244,15 @@ function requestFromArgs(args: Record<string, unknown>): CognitiveAnalysisReques
     args.subject === undefined
       ? undefined
       : (() => {
-          if (!isRecord(args.subject)) {
-            throw new Error("subject must be an object");
-          }
-          checkFields(args.subject, ANALYZE_PARAMETERS.properties.subject.properties, "subject");
           if (
+            !isRecord(args.subject) ||
             args.subject.kind !== "project" ||
             typeof args.subject.projectId !== "string" ||
-            args.subject.projectId.length === 0
+            args.subject.projectId.trim().length === 0
           ) {
-            throw new Error(
-              "subject must be { kind: \"project\", projectId }",
-            );
+            throw new Error(COGNITIVE_PROJECT_SUBJECT_HINT);
           }
+          checkFields(args.subject, ANALYZE_PARAMETERS.properties.subject.properties, "subject");
           return {
             kind: "project" as const,
             projectId: args.subject.projectId,
@@ -311,10 +309,11 @@ const ANALYZE_PARAMETERS = {
     topic: STR,
     projectId: STR,
     planId: STR,
-    subject: objectSchema(
-      { kind: { type: "string", enum: ["project"] }, projectId: STR },
-      ["kind", "projectId"],
-    ),
+    subject: {
+      ...objectSchema({ kind: { type: "string", enum: ["project"] }, projectId: STR }, ["kind", "projectId"]),
+      additionalProperties: false,
+      examples: [COGNITIVE_PROJECT_SUBJECT_EXAMPLE],
+    },
     budget: BUDGET_SCHEMA,
   },
   required: ["operation", "moduleIds"],

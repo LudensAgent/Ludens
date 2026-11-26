@@ -75,6 +75,57 @@ test("renders a bounded overview with the workspace revision", () => {
   );
 });
 
+test("an open stage shows its terminal checklist and observed supply shortfalls before the detail budget", () => {
+  const needs = [
+    ...Array.from({ length: 8 }, (_, i) => ({ resource: `supply-${i}`, quantity: 1 })),
+    { resource: "ration", quantity: 5 },
+  ];
+  const assetCounts = new Map(needs.slice(0, 8).map((need) => [need.resource.replace("-", "_"), 1]));
+  assetCounts.set("ration", 2);
+  const facts = { assetCounts, storageAssetCounts: new Map([["ration", 8]]), runsSinceLastProgress: 20 };
+  const item = { id: "step", text: "Verify", updatedAt: 1 } as const;
+  for (const [label, statuses, terminal] of [
+    ["done", ["done"], true], ["all dropped", ["dropped"], true], ["mixed terminal", ["done", "dropped"], true],
+    ["empty", [], false], ["still active", ["done", "active"], false], ["blocked", ["done", "blocked"], false],
+    ["pending", ["done", "pending"], false],
+  ] as const) {
+    const stage = workspaceOf({ horizon: "stage", needs, checklist: statuses.map((status, i) => ({ ...item, id: `step${i}`, status })) });
+    const overview = renderWorkingContextOverview(stage, { ...DEFAULT_WORKING_CONTEXT_LIMITS, maxOverviewChars: 600 }, facts);
+    assert.equal(overview.includes("[all checklist items completed — close or update this workspace]"), terminal, label);
+    if (label === "all dropped") assert.match(overview, /0 done, 1 dropped/, label);
+    if (label === "mixed terminal") assert.match(overview, /1 done, 1 dropped/, label);
+    assert.match(overview, /carried shortfalls.*ration.*short 3/i, label);
+    if (terminal) assert.doesNotMatch(renderWorkingContextOverview(stage, undefined, facts), /Progress fact:/, label);
+    assert.doesNotMatch(renderWorkingContextOverview(stage), /carried shortfalls/i, label);
+  }
+  const noTargets = renderWorkingContextOverview(workspaceOf({ horizon: "stage", needs: [] }));
+  assert.match(noTargets, /supply.*needs.*resource.*quantity/i);
+  const requested = workspaceOf({ needs: [{ resource: "ration", quantity: 5 }] });
+  const reported = { reportedAssetCounts: new Map([["ration", 2]]) };
+  for (const [label, facts, detail] of [
+    ["reported", reported, "reported vs budget"],
+    ["reported and remembered", { ...reported, storageAssetCounts: new Map([["ration", 9]]) }, "reported carried and remembered storage vs budget"],
+  ] as const) {
+    const overview = renderWorkingContextOverview(requested, undefined, facts);
+    assert.match(overview, /Reported carried shortfalls: ration short 3/, label);
+    assert.ok(overview.includes(`Declared needs (${detail})`), label);
+    assert.doesNotMatch(overview, /Observed carried shortfalls/, label);
+  }
+  assert.doesNotMatch(renderWorkingContextOverview(requested, undefined, {
+    ...reported, assetCounts: new Map([["ration", 5]]),
+  }), /shortfalls/i);
+  const qualified = new Map([["supply:ration", 5]]);
+  assert.doesNotMatch(renderWorkingContextOverview(requested, undefined, { reportedAssetCounts: qualified }), /shortfalls/i);
+  assert.match(renderWorkingContextOverview(requested, undefined, {
+    reportedAssetCounts: new Map([...qualified, ["other:ration", 7]]),
+  }), /carried quantity unknown/i);
+  const parts = { reportedAssetCounts: new Map([["lab:part-a", 1], ["lab:part_a", 3]]) };
+  const exact = workspaceOf({ needs: [{ resource: "lab:part-a", quantity: 4 }] });
+  assert.match(renderWorkingContextOverview(exact, undefined, parts), /Reported carried shortfalls: lab:part-a short 3/);
+  const ambiguous = workspaceOf({ needs: [{ resource: "lab:Part A", quantity: 4 }] });
+  assert.match(renderWorkingContextOverview(ambiguous, undefined, parts), /carried quantity unknown/i);
+});
+
 test("bounds retained findings, summary, checklist evidence, and uncertainties while keeping details readable", () => {
   const text = renderWorkingContextOverview(
     workspaceOf({
@@ -398,6 +449,12 @@ test("resolveParentProject returns undefined when no open project or linked pare
     ),
     undefined
   );
+  const finishedParent = workspaceOf({
+    horizon: "stage", checklist: [{ id: "chk_1", text: "Inspect", status: "done", updatedAt: 1 }],
+  });
+  const linkedStore = { ...emptyStore, async get() { return finishedParent; } };
+  assert.equal(await resolveParentProject(linkedStore, "ses_1",
+    workspaceOf({ workspaceId: "ws_child", horizon: "stage", parentWorkspaceId: finishedParent.workspaceId })), undefined);
   const withBgProject = mergeWorkingContextFocus(
     {},
     workspaceOf({ horizon: "stage", resumeWorkspaceId: "ws_prev" }),

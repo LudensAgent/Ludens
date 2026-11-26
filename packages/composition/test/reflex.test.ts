@@ -131,6 +131,8 @@ describe("reflex store", () => {
         { ...order(), id: "" },
         { ...order(), eventType: "" },
         { ...order(), triggerCount: -1 },
+        { ...order(), rejectedCount: -1 },
+        { ...order(), expiryNotifiedAt: "now" },
         { ...order(), createdAt: "now" },
         { ...order(), lastTriggeredAt: "now" },
         { ...order(), interruptActive: "yes" },
@@ -314,6 +316,10 @@ describe("reflex tools and engine", () => {
       });
       assert.match(set.description, /event ingress without waiting for a model turn/);
       assert.match(set.description, /expiry, cooldown, and maxTriggers.*never chains/);
+      assert.match(JSON.stringify(set.parameters.properties), /interruptActive[^]*preempt/i);
+      const wrongField = await set.handler({ eventType: "sample", conditions: [{ field: "payload.summary", op: "eq", value: "changed" }], skill: SKILL, inputs: {} }, { signal: new AbortController().signal } as never);
+      assert.equal(wrongField.status, "failed");
+      assert.match(wrongField.content, /top-level.*summary/i);
       assert.partialDeepStrictEqual(set.parameters, {
         properties: {
           eventType: {
@@ -482,11 +488,13 @@ describe("reflex tools and engine", () => {
         onNotice: (notice) => notices.push(notice.summary),
       });
       await engine.handleSignal(signal());
+      assert.equal(notices.length, 2, "the last accepted start also reports expiry");
       await engine.handleSignal(signal({ id: "event-2" }));
       assert.deepEqual(calls, [1]);
-      assert.equal(notices.length, 1);
+      assert.equal(notices.length, 2);
       assert.match(notices[0], /standing_order_started/);
       assert.match(notices[0], /agent_standing_order/);
+      assert.match(notices[1], /ludens\.reflex\.expired.*maxTriggers/);
       const stored = (await store.list("session-1"))[0];
       assert.equal(stored.triggerCount, 1);
       assert.equal(stored.lastTriggeredAt, now);
@@ -547,7 +555,7 @@ describe("reflex tools and engine", () => {
       assert.equal(notices.length, 1);
       assert.match(notices[0], /execution_error/);
       assert.match(notices[0], /adapter exploded/);
-      assert.equal((await store.list("session-1"))[0].triggerCount, 1);
+      assert.equal((await store.list("session-1"))[0].triggerCount, 0);
     });
   });
 
@@ -565,41 +573,66 @@ describe("reflex tools and engine", () => {
         sessionKey: "session-1",
         store,
         clock: () => 2_000,
+        isExecutionInFlight: () => true,
         async execute() {
           calls += 1;
           return { kind: "rejected", code: "grant_revoked", reason: "denied" };
         },
         onNotice: (notice) => notices.push(notice.summary),
       });
-      await engine.handleSignal(signal());
+      await engine.handleSignal(signal({ type: "unrelated" }));
+      await engine.handleSignal(signal({ id: "later" }));
       assert.equal(calls, 0);
-      assert.equal(notices.length, 0);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0], /ludens\.reflex\.expired.*expiresAt/);
+      const reopened = createReflexEngine({
+        sessionKey: "session-1",
+        store: createReflexStore({ dataDir }),
+        clock: () => 3_000,
+        execute: async () => assert.fail("Expired rule executed"),
+        onNotice: (notice) => notices.push(notice.summary),
+      });
+      await reopened.handleSignal(signal({ id: "after-reopen" }));
+      assert.equal(notices.length, 1, "expiry notification survives a restart");
     });
     await withDir(async (dataDir) => {
       const store = createReflexStore({ dataDir });
       await store.create(
         "session-1",
-        order({ cooldownSeconds: 5 }),
+        order({ cooldownSeconds: 60, maxTriggers: 1 }),
         "agent_tool"
       );
       const summaries: string[] = [];
+      const attempts: number[] = [];
       let now = 2_000;
       const engine = createReflexEngine({
         sessionKey: "session-1",
         store,
         clock: () => now,
-        async execute() {
-          return { kind: "rejected", code: "grant_revoked", reason: "denied" };
+        async execute(_order, attempt) {
+          attempts.push(attempt);
+          if (attempt === 1) return { kind: "rejected", code: "busy", reason: "An action was in flight" };
+          if (attempt === 2) return { kind: "accepted", status: "rejected", summary: "Input mismatch", executionId: "attempt-2" };
+          return { kind: "accepted", status: "running" };
         },
         onNotice: (notice) => summaries.push(notice.summary),
       });
       await engine.handleSignal(signal());
-      await engine.handleSignal(signal({ id: "event-2" }));
+      await engine.handleSignal(signal());
       assert.equal(summaries.length, 1);
-      assert.match(summaries[0], /grant_revoked/);
-      now += 6_000;
+      assert.match(summaries[0], /busy/);
+      const [rejected] = await store.list("session-1");
+      assert.equal(rejected.triggerCount, 0);
+      assert.equal(rejected.lastTriggeredAt, undefined);
+      assert.equal(rejected.rejectedCount, 1);
+      now += 1_000;
       await engine.handleSignal(signal({ id: "event-3" }));
-      assert.equal(summaries.length, 2);
+      assert.match(summaries[1], /standing_order_not_started.*attempt-2.*Input mismatch/);
+      assert.equal((await store.list("session-1"))[0].triggerCount, 0);
+      await engine.handleSignal(signal({ id: "event-4" }));
+      assert.deepEqual(attempts, [1, 2, 3]);
+      assert.equal(summaries.length, 4);
+      assert.equal((await store.list("session-1"))[0].triggerCount, 1);
     });
   });
 
